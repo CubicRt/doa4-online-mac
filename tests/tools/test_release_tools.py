@@ -6125,7 +6125,7 @@ def test_linux_workflow(root):
           f"'python3 -I tools/run_host_tests_posix.py --check-names' and nothing more: {name_calls}, {named}")
     check(len(named) == 1 and "continue-on-error" not in named[0] and re.search(r"(?m)^\s*if:", named[0]) is None,
           f"linux workflow: the 'Manifest names' step can fail the job: no continue-on-error and no if: key: {named}")
-    order = ["checkout" if "actions/checkout@" in s else "names" if s in named else "other" for s in steps]
+    order = ["checkout" if s in checkouts else "names" if s in named else "other" for s in steps]
     check(order[:2] == ["checkout", "names"] and "checkout" not in order[1:] and "names" not in order[2:],
           f"linux workflow: 'Manifest names' is the step after the checkout and before every other step: {order}")
     check(len([s for s in steps if "run_host_tests_posix.py" in s]) == 3 and bool(call) and "--check-names" not in call,
