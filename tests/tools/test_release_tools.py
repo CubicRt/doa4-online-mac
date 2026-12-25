@@ -3974,8 +3974,10 @@ def test_workflows_take_generated_from_the_pin(root):
                 "uses: actions/checkout@v5", "ref: ${{ steps.generated-pin.outputs.commit }}",
                 "ssh-key: ${{ secrets.GENERATED_READ_KEY }}", "path: doa4-recomp/generated", "persist-credentials: false")),
                 f"{name}: the pinned commit, read with the read-only key, into generated/, key not kept: {s}")
-            check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1] and "path: doa4-recomp," in steps[i - 2],
-                  f"{name}: it comes after the game's own checkout, which would wipe it: {steps[i - 2]!r}")
+            check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1], f"{name}: the pin is read just before: {steps[i - 1]!r}")
+        # the game's own checkout empties its folder, so in each job it comes first
+        order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
+        check(order == ("ccGcG" if jobs == 2 else "cG"), f"{name}: each building job checks out the game, then the generated code: {order}")
         check(t.count("secrets.GENERATED_READ_KEY") == jobs, f"{name}: no other step sees the key")
         check(re.search(r"(?m)^\s*pull_request", t) is None, f"{name}: never runs for a pull request")
 

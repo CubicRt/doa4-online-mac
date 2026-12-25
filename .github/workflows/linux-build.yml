@@ -30,6 +30,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }   # the build never sees a token
+      - name: Manifest names
+        working-directory: doa4-recomp
+        # the names on the lines of tests/host/posix_manifest.txt against the run_<name>_test.bat files of tests/host,
+        # before anything is installed or built; the Windows release-tools suite compares what the lines hold
+        run: python3 -I tools/run_host_tests_posix.py --check-names
       - name: Generated code pin
         id: generated-pin
         shell: bash
@@ -46,11 +51,6 @@ jobs:
           ssh-key: ${{ secrets.GENERATED_READ_KEY }}
           path: doa4-recomp/generated
           persist-credentials: false
-      - name: Manifest names
-        working-directory: doa4-recomp
-        # the names on the lines of tests/host/posix_manifest.txt against the run_<name>_test.bat files of tests/host,
-        # before anything is installed or built; the Windows release-tools suite compares what the lines hold
-        run: python3 -I tools/run_host_tests_posix.py --check-names
       - name: Runner size
         run: |
           nproc
