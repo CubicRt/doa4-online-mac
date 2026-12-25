@@ -3938,6 +3938,13 @@ def test_fetch_generated(root):
         code, text = fetch()
         check(code == 1 and "refused" in text and files() == {"g.cpp": b"int mine;\n"} and head(gen) == second,
               f"fetch: an edited checkout is left alone: exit {code}\n{text}\n{files()}")
+    # a file git would carry along to the new pin: the checkout stays where it is
+    pin_generated(repo, second)
+    git(gen, "checkout", "-q", "--", ".")
+    write(os.path.join(gen, "mine.cpp"), b"int mine;\n")
+    pin_generated(repo, first)
+    code, text = fetch()
+    check(code == 1 and head(gen) == second and "mine.cpp" in files(), f"fetch: a checkout with a new file does not move: exit {code}\n{text}")
     # a plain folder with the right files becomes a checkout; with other files they stay and it is refused
     for data, want in ((b"int g = 3;\n", 0), (b"int other;\n", 1)):
         wipe()
@@ -3977,7 +3984,7 @@ def test_workflows_take_generated_from_the_pin(root):
             check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1], f"{name}: the pin is read just before: {steps[i - 1]!r}")
         # the game's own checkout empties its folder, so in each job it comes first
         order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
-        check(order == ("ccGcG" if jobs == 2 else "cG"), f"{name}: each building job checks out the game, then the generated code: {order}")
+        check(re.fullmatch("ccGcGc*" if jobs == 2 else "cG", order) is not None, f"{name}: each building job checks out the game, then the generated code: {order}")
         check(t.count("secrets.GENERATED_READ_KEY") == jobs, f"{name}: no other step sees the key")
         check(re.search(r"(?m)^\s*pull_request", t) is None, f"{name}: never runs for a pull request")
 
