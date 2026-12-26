@@ -34,7 +34,7 @@ constexpr bool StageProcess(bool lobby_kind, bool session, bool test_process) {
   return !session && (lobby_kind || test_process);
 }
 
-// The answer now, asked again at every use: a room can open at any time, from another thread.
+// The answer now, asked again at every use: whether a room is open changes while the game runs.
 bool StagesAllowedNow(const uint8_t* base);
 
 }  // namespace doa4::doa2u_stages
