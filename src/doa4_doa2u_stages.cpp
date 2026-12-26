@@ -7004,21 +7004,21 @@ REX_HOOK_RAW(sub_82401390) {
     __imp__sub_82401390(ctx, base);
     return;
   }
-  const uint32_t s = ctx.r3.u32 & 0xFFu;
-  if (s < 2u) {
-    const uint32_t st = doa4::doa2u_stages::kStageSlotsAddr + 12u * s;
-    const uint32_t id = base[st + 2u];
-    if (doa4::doa2u_stages::g_swap.TrackLoad(base, s, doa4::doa2u_stages::kNumStageIds)) {
-      const PPCContext saved = ctx;
-      ctx.r3.u64 = s;
-      ctx.r4.u64 = id;
-      ctx.r5.u64 = base[st + 1u];
-      __imp__sub_82401640(ctx, base);
-      ctx = saved;
-      return;
-    }
-  }
-  __imp__sub_82401390(ctx, base);
+  const uint32_t slot = ctx.r3.u32 & 0xFFu;
+  ctx.r3.u64 = doa4::doa2u_stages::StepSlotLoad(
+      base, doa4::doa2u_stages::g_swap, slot, doa4::doa2u_stages::kNumStageIds,
+      [&](uint8_t id, uint8_t priority) {
+        const PPCContext saved = ctx;
+        ctx.r3.u64 = slot;
+        ctx.r4.u64 = id;
+        ctx.r5.u64 = priority;
+        __imp__sub_82401640(ctx, base);
+        ctx = saved;
+      },
+      [&] {
+        __imp__sub_82401390(ctx, base);
+        return ctx.r3.u64;
+      });
 }
 
 // Hook stage fog apply (0x8245E580): ensure DOA2U stages use clear sky fog (opacity=0)

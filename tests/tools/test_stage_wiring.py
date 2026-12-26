@@ -218,6 +218,15 @@ class StageWiring(unittest.TestCase):
         self.assertIn("REX_HOOK_RAW(sub_823E45F8) { doa4::doa2u_stages::OnFightStageLoad(base); ", tiers)
         self.assertIn("doa4::doa2u_stages::OnStagePageOpen(ctx, base); __imp__sub_825379D0(ctx, base); }", tiers)
 
+    # sub_823FBE18 reads the result of this hook: it must be StepSlotLoad's, and that is the game's own step's (host test)
+    def test_the_loader_gives_the_games_own_result(self):
+        body = self.hooks()["sub_82401390"]
+        self.assertRegex(body, r"\} const uint32_t slot = ctx\.r3\.u32 & 0xFFu; ctx\.r3\.u64 = doa4::doa2u_stages::StepSlotLoad\( "
+                         r"base, doa4::doa2u_stages::g_swap, slot, doa4::doa2u_stages::kNumStageIds, "
+                         r"\[&\]\(uint8_t id, uint8_t priority\) \{ const PPCContext saved = ctx; ctx\.r3\.u64 = slot; ctx\.r4\.u64 = id; "
+                         r"ctx\.r5\.u64 = priority; __imp__sub_82401640\(ctx, base\); ctx = saved; \}, "
+                         r"\[&\] \{ __imp__sub_82401390\(ctx, base\); return ctx\.r3\.u64; \}\); \} ")
+
     def test_no_replay_of_our_stages(self):
         body = self.hooks()["sub_823F74C8"]
         self.assertIn("const bool ours = g_swap.OurStageLoaded(base, IsGuestRwMapped);", body)

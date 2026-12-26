@@ -333,6 +333,21 @@ struct StageSwap {
   }
 };
 
+// One step of a slot's load, in place of the game's own (sub_82401390). `again(id, priority)` is the game's request
+// (sub_82401640), `step()` its own step, whose result says whether the slot still loads.
+//
+// The own step runs after a new request too, so that the result is always the game's: sub_823FBE18 puts the results of all
+// slots together and writes them over the flag that the request has just set. A false there stops the queue, and the slot
+// waits until something else is loaded.
+template <typename AgainFn, typename StepFn>
+uint64_t StepSlotLoad(uint8_t* base, StageSwap& s, uint32_t slot, uint32_t stage_count, AgainFn again, StepFn step) {
+  if (slot < StageSwap::kSlots) {
+    const uint8_t priority = base[s.SlotAt(slot) + 1u], id = base[s.SlotAt(slot) + 2u];
+    if (s.TrackLoad(base, slot, stage_count)) again(id, priority);
+  }
+  return step();
+}
+
 struct PutBack {
   bool files = false, light = false, table = false, walls = false, buffers = false, slope = false, list = false;
   uint8_t slots_dropped = 0u;  // bit per slot: idle with one of our stages, so its next use loads again

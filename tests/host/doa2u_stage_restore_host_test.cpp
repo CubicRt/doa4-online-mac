@@ -107,21 +107,20 @@ struct World {
   }
   uint32_t Row() const { return g::ReadBe32(base, s.at.list_row); }
 
-  // The game's own request and loader, as far as they touch a slot (sub_82401640, sub_82401390).
+  // The game's own request and loader, as far as they touch a slot (sub_82401640, sub_82401390, sub_823FBE18).
+  uint8_t queue = 0u;  // 0x830ADBE8: something loads. The request sets it; Service runs only then, and overwrites it
   bool Request(uint32_t i, uint8_t id) {
     if (Asked(i) == id) return false;
     base[s.SlotAt(i) + 2u] = id;
     base[s.SlotAt(i)] = 0u;
+    queue = 1u;
     return true;
   }
   uint16_t taken[2] = {};  // the file each slot was loaded from
-  void LoadStep(uint32_t i) {
-    if (s.TrackLoad(base, i, kStageCount)) {
-      CHECK(Request(i, kStage));
-      return;
-    }
+  // The game's step: true while the slot loads.
+  bool OwnStep(uint32_t i) {
     uint8_t& state = base[s.SlotAt(i)];
-    if (state == kIdle) return;
+    if (state == kIdle) return false;
     if (state == 0u) base[s.SlotAt(i) + 3u] = kNone;
     if (state == 4u) taken[i] = ReadBe16(base, s.FilesAt(Asked(i)));
     if (state == 7u) {
@@ -129,12 +128,31 @@ struct World {
       g::WriteBe32(base, s.at.slot_data + i * 4u, kData[i]);
       g::WriteBe32(base, kData[i] + 4u, taken[i] == kOurTpr || taken[i] == kOurTpr2 ? g::kD2ucMagic : 0x12345678u);
       state = kIdle;
-      return;
+      return false;
     }
     ++state;
+    return true;
+  }
+  int asked_again = 0;
+  // Once a frame: every slot's step through our hook, the results together are the new flag.
+  void Service() {
+    if (queue == 0u) return;
+    uint64_t busy = 0u;
+    for (uint32_t i = 0; i < 2u; ++i) {
+      const uint8_t want = Asked(i), prio = base[s.SlotAt(i) + 1u];
+      busy |= StepSlotLoad(
+          base, s, i, kStageCount,
+          [&](uint8_t id, uint8_t priority) {
+            CHECK(id == want && priority == prio);
+            CHECK(Request(i, id));
+            ++asked_again;
+          },
+          [&] { return OwnStep(i) ? uint64_t(1) : uint64_t(0); });
+    }
+    queue = static_cast<uint8_t>(busy);
   }
   void LoadAll(uint32_t i) {
-    for (int n = 0; n < 40 && State(i) != kIdle; ++n) LoadStep(i);
+    for (int n = 0; n < 40 && State(i) != kIdle; ++n) Service();
     CHECK(State(i) == kIdle);
   }
   void Pick(uint32_t i) {
@@ -357,26 +375,31 @@ void SlotIdleWithAnotherStage() {
   CHECK(!w.s.AnySlotIsOurs(w.base));
 }
 
-// A slot that loads, stopped at every step: nothing is written, and Tatami is what arrives.
+// A slot that loads, stopped at every step: nothing is written, and Tatami is what arrives. Nothing else loads, so only this
+// slot's own result keeps the queue going.
 void SlotStillLoading() {
-  for (uint8_t at = 0u; at <= 7u; ++at) {
-    World w;
-    w.OurFiles();
-    CHECK(w.Request(0u, kStage));
-    while (w.State(0u) != at) w.LoadStep(0u);
-    const auto slot = std::vector<uint8_t>(w.base + w.s.SlotAt(0u), w.base + w.s.SlotAt(0u) + 12u);
-    const PutBack done = w.Restore();
-    CHECK(done.files && done.slots_dropped == 0u);
-    CHECK(done.slots_loading == (at >= 4u ? 1u : 0u));  // before that it has taken no file yet
-    CHECK(slot == std::vector<uint8_t>(w.base + w.s.SlotAt(0u), w.base + w.s.SlotAt(0u) + 12u));
-    if (at >= 5u) {  // our files are in: the very next step starts again
-      w.LoadStep(0u);
-      CHECK(w.State(0u) == 0u);
+  for (uint32_t i = 0u; i < 2u; ++i) {
+    for (uint8_t at = 0u; at <= 7u; ++at) {
+      World w;
+      w.OurFiles();
+      w.base[w.s.SlotAt(i) + 1u] = 3u;
+      CHECK(w.Request(i, kStage));
+      while (w.State(i) != at) w.Service();
+      const auto slot = std::vector<uint8_t>(w.base + w.s.SlotAt(i), w.base + w.s.SlotAt(i) + 12u);
+      const PutBack done = w.Restore();
+      CHECK(done.files && done.slots_dropped == 0u);
+      CHECK(done.slots_loading == (at >= 4u ? 1u << i : 0u));  // before that it has taken no file yet
+      CHECK(slot == std::vector<uint8_t>(w.base + w.s.SlotAt(i), w.base + w.s.SlotAt(i) + 12u));
+      w.Service();
+      CHECK(w.asked_again == (at >= 5u ? 1 : 0));  // our files are in: the very next step starts again
+      CHECK(at < 5u || w.State(i) < 4u);
+      CHECK(w.queue == 1u);  // it still loads, and the game must hear so
+      w.LoadAll(i);
+      CHECK(w.queue == 0u);
+      CHECK(w.taken[i] == kTpr && w.Loaded(i) == kStage);
+      CHECK(!w.s.AnySlotIsOurs(w.base));
+      CHECK(!w.Restore().Any());
     }
-    w.LoadAll(0u);
-    CHECK(w.taken[0] == kTpr && w.Loaded(0u) == kStage);
-    CHECK(!w.s.AnySlotIsOurs(w.base));
-    CHECK(!w.Restore().Any());
   }
 }
 
@@ -465,7 +488,7 @@ void OnlyALoadedStageIsOurs() {
   w.Request(0u, kStage);
   for (int i = 0; i < 6; ++i) {
     CHECK(!w.s.OurStageLoaded(w.base, Mapped));
-    w.LoadStep(0u);
+    w.Service();
   }
   w.LoadAll(0u);
   CHECK(w.s.OurStageLoaded(w.base, Mapped));
