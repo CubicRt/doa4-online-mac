@@ -115,6 +115,11 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_ultrawide_copies.cpp
     src/doa4_colour_costumes.cpp
     src/doa4_colour_make.cpp
+    src/doa4_costume_art.cpp
+    src/doa4_costume_art_data.cpp
+    src/doa4_costume_art_texture.cpp
+    src/doa4_costume_moves.cpp
+    src/doa4_costume_moves_hooks.cpp
     src/doa4_suit_pack.cpp
     src/doa4_suits.cpp
     src/doa4_suits_hooks.cpp
@@ -495,7 +500,7 @@ set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of 
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
 set(DOA4_RELEASE_PORT_COMMIT "" CACHE STRING "Port git commit SHA for official CI release cross-play build ID")
 set(DOA4_RELEASE_SDK_COMMIT "" CACHE STRING "SDK git commit SHA for official CI release cross-play build ID")
-set(DOA4_NETPLAY_VERSION "0.4.46" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.47" CACHE STRING "major.minor.patch of the next release, set by hand")
 target_compile_definitions(dead_or_alive_4 PRIVATE
     DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"
@@ -511,6 +516,14 @@ set_source_files_properties(
     src/net/np_session.cpp
     PROPERTIES COMPILE_DEFINITIONS
     "DOA4_RELEASE_TAG=\"${DOA4_RELEASE_TAG}\";DOA4_RELEASE_REPO=\"${DOA4_RELEASE_REPO}\";DOA4_RELEASE_CHANNEL=\"${DOA4_RELEASE_CHANNEL}\";DOA4_RELEASE_PORT_COMMIT=\"${DOA4_RELEASE_PORT_COMMIT}\";DOA4_RELEASE_SDK_COMMIT=\"${DOA4_RELEASE_SDK_COMMIT}\"")
+
+# The art pack comes into doa4_costume_art_data.cpp by #embed, which ccache (the release workflow's) does not look at:
+# without the pack's SHA-1 on that file's command line it answers a changed pack with the old one's object.
+set(DOA4_ART_PACK ${CMAKE_CURRENT_SOURCE_DIR}/assets/costume_art/christmas.d4art)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DOA4_ART_PACK})
+file(SHA1 ${DOA4_ART_PACK} _doa4_art_pack_sha1)
+set_source_files_properties(src/doa4_costume_art_data.cpp PROPERTIES
+    COMPILE_DEFINITIONS "DOA4_ART_PACK_SHA1=${_doa4_art_pack_sha1}")
 
 # ---- rpo test build (begin) ----
 # Real online Task 22 (plan D22, rulings R282 and R283): the two-PC test build compiles with DOA4_RPO_TEST_BUILD (an

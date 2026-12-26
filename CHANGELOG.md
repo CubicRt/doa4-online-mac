@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.47 (2026-12-25)
+
+### Added
+- **Christmas costumes:** Ten new costumes for Spartan-458 and Alpha-152. They are made on your PC at the first start, with no import; together with the extra colours they take about 193 MB in `user/colour_costumes`.
+  - **Spartan-458 (offline and DOA ONLINE):** COS. 12 Santa (a hat that swings, and presents that get knocked off), COS. 13 Christmas Tree (her taunt switches the lights on), COS. 14 Ugly Sweater, COS. 15 Nutcracker.
+  - **Alpha-152 (offline, with Alpha-152 playable in Extras):** COS. 7 Santa, COS. 8 Candy Cane, COS. 9 Evergreen, COS. 10 Snow Queen, COS. 11 Tree Lights (changes colour), COS. 12 Rudolph.
+  - In a DOA ONLINE room, a player who is missing the costume's file sees Spartan-458's plain costume instead.
+- **Alpha-152 in DOA ONLINE lobbies:** **Create Lobby** has a new option, **Alpha-152** (Yes / No, off by default). In such a lobby everyone can pick her, in her original costume, also without the Extras switch.
+  - A match with Alpha-152 in it is unranked: no grade points, win streak or leaderboard entry. You still earn Zack Cash as normal. Matches without her in the same lobby count as always.
+  - The rules card in the lobby shows **Alpha-152: ON**. Quick Match offers you one of these lobbies only when no other lobby has room.
+- **Holiday gift (DOA ONLINE, for 48 hours):** Sign in during the event for 30,000 Zack Cash, then visit Zack's Shop and open a present with an avatar you do not have yet.
+
+### Changed
+- **0 frames of input delay on more connections (online rollback):** With Auto delay, rollback fights now use **0 frames** on a steady ping up to about 30 ms (was about 16 ms). In our test matches corrections rarely went back more than 2 frames and the fights kept 60 FPS.
+- **Smoother intros, breaks and winner scenes in DOA ONLINE rooms:** Outside the fight your game now sends its inputs further ahead, so these scenes no longer slow down when the delay is low for the ping. The delay in the fight stays the same.
+- **CUSTOM costume set:** Alpha-152's and Spartan-458's extra colours moved there from DOA4. The Christmas costumes are there too, and so are costume packs of your own (they were under DOAX2). Inside a set the numbers start at COS. 1 again; the numbers above are those of ALL. In ALL, your own packs for Alpha-152 and Spartan-458 now come after the Christmas costumes, so their COS. numbers are higher (by 6 for Alpha-152, by 4 for Spartan-458).
+
+### Fixed
+- **False "This match is out of sync" notice (DOA ONLINE rooms):** It could appear when a fighter touched a wall although both games agreed, seen between a Windows and a Linux player. The check now ignores where the stage lies in memory.
+- **120 / 240 FPS:** The game no longer crashes at the end of closing it.
+- **DOA2U and DOA3 outfits online (Windows):** After a rollback correction parts of the outfit could be drawn wrong for a frame or two.
+- **Zack's Shop:** With imported costumes installed, the shop kept offering costumes for characters who already had all of theirs. They now show as sold out, and playtime gifts no longer offer them.
+
+### Improved
+- **Performance:** Rebuilt Windows and Linux performance optimization profiles (PGO) for `0.4.47`.
+
 ## 0.4.46 (2026-12-24)
 
 ### Added
@@ -10,7 +36,7 @@
 - **Hide duplicate imported costumes:** A new switch in **Esc -> Extras**. If you imported from several games, an outfit they share is listed only once.
 
 ### Changed
-- **0 frames of input delay needs a very good connection:** Auto now picks 0 frames only on a steady ping up to about 16 ms (it was 30 ms) and 1 frame or more above it. With a higher ping the intro, the pauses between rounds and the winner scene ran slower than 60 FPS.
+- **0 frames of input delay on very low ping (online rollback):** Auto delay in rollback fights can now drop to **0 frames** (was 1 frame minimum in `0.4.45`) on a steady ping up to about 16 ms, saving another full 16.7 ms frame on LAN/local fiber. Above ~16 ms it stays at 1 frame or more so intros, pauses between rounds, and winner scenes keep running at 60 FPS.
 - **Lobbies in Search:** A full lobby with at least one public slot is now listed too. A lobby made with friend slots only is hidden from Search. If no public slot is free you get a message that says so, and Quick Match offers a lobby you can enter.
 - **Leaving at the KO counts as a loss.** A player whose connection drops and who is back within 20 seconds is not charged.
 - **VSync at 120 FPS and above** has no effect; the menu says so now. The special low-latency VSync mode of 0.4.1 and 0.4.2 is no longer in the game: measured again for this version, plain VSync at 60 Hz has less lag without it.
@@ -26,6 +52,10 @@
 - **Settings, updates and imports:** One typing mistake in the settings file no longer loses all settings. An update that was cut off is repaired at the next start. A failed costume import no longer costs you the costumes you had.
 
 ### Improved
+- **Lower input lag offline and online (low-latency GPU sync on by default at 60 and 120 FPS):** The game now waits on the current frame's GPU fence instead of queuing a full frame ahead (`doa4_low_latency_sync`, on by default), cutting nearly a full 60 Hz frame of game-side input delay without affecting online sync or determinism. It automatically steps back to 2-slot sync if sustained heavy GPU load or high render scale threatens 60 FPS (or 120 FPS pacing), and stays off during rollback resimulation and at 180/240 FPS.
+  - **Offline (60 FPS):** Button-to-present latency dropped from **18.8 ms** to **3.8 ms** median (**-15.0 ms / -80%**; p95 **19.7 ms -> 4.5 ms**), holding **3.9 ms** at 2x render scale on 6 cores.
+  - **Offline (120 FPS):** Real-frame button-to-present latency dropped from **20.1 ms** to **4.9 ms** (**-15.2 ms**; further tightened to **4.6 ms** median / **5.5 ms** slowest frames with the real-before-predicted present fix above).
+  - **Online (lobbies and private matches):** Eliminates the `+1 frame` GPU queue spikes that previously hit **46.8%** of frames in rollback play (**p95 17.8 ms -> 5.5 ms**, frames over 10 ms down from **1,683/3,600** to **0/3,600**, with 0 digest diffs) and removes the same **~15 ms** in lockstep rooms and lobby screens. Combined with **0-frame Auto rollback delay** on steady <= 16 ms connections, low-ping online fights now approach offline responsiveness.
 - **Quicker start with imported costumes:** The imported files are checked on several processor cores at once. With all DOA2U, DOA3 and DOAX2 costumes imported, our test PC was ready about 13 seconds sooner.
 - **Performance:** Rebuilt Windows and Linux performance optimization profiles (PGO) for `0.4.46`.
 

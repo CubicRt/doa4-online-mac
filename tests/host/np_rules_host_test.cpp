@@ -1426,6 +1426,42 @@ static void TestDelayPacer() {
     cur = 0;
     CHECK(rules::RollbackMenuDelay(0, false, 120.0f, &cur) == 4 && cur == 4);
   }
+
+  Group("RoomSceneLead: rooms send further ahead outside the fight, never less than the match's delay");
+  {
+    int cur = 0;
+    // no measurement: the match's own delay, not RoomAutoDelay's fallback of 8
+    CHECK(rules::RoomSceneLead(1, false, -1, &cur) == 1 && cur == 0);
+    // the waiting-scene table (RoomAutoDelay), from a fight delay of 0 and 1
+    CHECK(rules::RoomSceneLead(0, false, 0, &cur) == 1 && cur == 1);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(0, false, 16, &cur) == 1 && cur == 1);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(0, false, 26, &cur) == 2 && cur == 2);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(1, false, 50, &cur) == 2 && cur == 2);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(1, false, 66, &cur) == 3 && cur == 3);
+    // up at once, down only by more than one step
+    CHECK(rules::RoomSceneLead(1, false, 141, &cur) == 5 && cur == 5);
+    CHECK(rules::RoomSceneLead(1, false, 120, &cur) == 5 && cur == 5);
+    CHECK(rules::RoomSceneLead(1, false, 100, &cur) == 3 && cur == 3);
+    // the ping is lost for a moment: what it was
+    CHECK(rules::RoomSceneLead(1, false, -1, &cur) == 3 && cur == 3);
+    // the fight, or ticks that are not confirmed yet: the match's delay at once, and a fresh start after it
+    CHECK(rules::RoomSceneLead(1, true, 400, &cur) == 1 && cur == 0);
+    CHECK(rules::RoomSceneLead(1, false, 66, &cur) == 3 && cur == 3);
+    // a match delay above the table stays (a Manual choice), and the retail maximum of 10 is the cap
+    cur = 0;
+    CHECK(rules::RoomSceneLead(8, false, 30, &cur) == 8 && cur == 8);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(10, false, 30, &cur) == 10);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(7, false, 400, &cur) == 10 && cur == 10);
+    // a held lead below a new match's delay does not pull it down
+    cur = 2;
+    CHECK(rules::RoomSceneLead(4, false, -1, &cur) == 4);
+  }
 }
 
 // =====================================================================================================
@@ -2104,11 +2140,10 @@ static void TestRollbackHelpers() {
   Group("RollbackDelayFromRtt: RTT breakpoints and unmeasured default");
   CHECK(rules::RollbackDelayFromRtt(-1) == 2);
   CHECK(rules::RollbackDelayFromRtt(0) == 0);
-  // 0 frames only up to 16 ms: outside the fight nothing is predicted, so every tick waits for the other copy's input.
-  // Measured 2026-12-23, whole matches: 60 at 16 ms, 40 to 57 in the intro and between the rounds at 20 ms.
+  // 0 frames up to 30 ms: a correction then goes back 2 frames at most (np_rules.h has the measurements).
   CHECK(rules::RollbackDelayFromRtt(16) == 0);
-  CHECK(rules::RollbackDelayFromRtt(17) == 1);
-  CHECK(rules::RollbackDelayFromRtt(30) == 1);
+  CHECK(rules::RollbackDelayFromRtt(17) == 0);
+  CHECK(rules::RollbackDelayFromRtt(30) == 0);
   CHECK(rules::RollbackDelayFromRtt(31) == 1);
   CHECK(rules::RollbackDelayFromRtt(40) == 1);
   CHECK(rules::RollbackDelayFromRtt(55) == 1);
@@ -2131,10 +2166,11 @@ static void TestRollbackHelpers() {
 
   Group("RollbackDelayFromPing: the median picks the delay, 0 frames also needs the p90 inside the limit");
   CHECK(rules::RollbackDelayFromPing(10, 12) == 0);
-  CHECK(rules::RollbackDelayFromPing(10, 16) == 0);
-  CHECK(rules::RollbackDelayFromPing(10, 17) == 1);   // NOT the median alone: one ping in ten would stall a tick
+  CHECK(rules::RollbackDelayFromPing(10, 30) == 0);
+  CHECK(rules::RollbackDelayFromPing(30, 30) == 0);
+  CHECK(rules::RollbackDelayFromPing(10, 31) == 1);   // NOT the median alone: one ping in ten would go back further
   CHECK(rules::RollbackDelayFromPing(10, 400) == 1);  // one frame more, not the p90's own delay
-  CHECK(rules::RollbackDelayFromPing(17, 17) == 1);
+  CHECK(rules::RollbackDelayFromPing(31, 31) == 1);
   CHECK(rules::RollbackDelayFromPing(60, 200) == 2);  // above 0 frames the median alone decides, as before
   CHECK(rules::RollbackDelayFromPing(-1, 10) == 2);   // unmeasured
   CHECK(rules::RollbackDelayFromPing(10, -1) == 1);   // no p90: 0 frames is not proven

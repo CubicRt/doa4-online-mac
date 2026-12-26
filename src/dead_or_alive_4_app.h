@@ -82,6 +82,7 @@
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
 #include "doa4_costume_filter.h"
+#include "doa4_costume_moves_hooks.h"
 #include "doa4_costume_filter_overlay.h"
 #include "doa4_diag_overlay.h"
 #include "doa4_frame_data.h"
@@ -144,8 +145,8 @@
 #include "doa4_library.h"
 #include "doa4_library_layout.h"
 #include "doa4_colour_costumes.h"
+#include "doa4_colour_generator.h"
 #include "doa4_colour_make.h"
-#include "doa4_colourgen.h"
 #include "doa4_display.h"
 #include "doa4_extras_copies.h"
 #include "doa4_acc_overlay.h"
@@ -1362,6 +1363,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::costume_filter::SetOverlayVisibilityCallback(nullptr);
     costume_filter_overlay_.Reset();
     doa4::rpo::gate::SetRoomEnterCallback(nullptr);
+    doa4::rpo::gate::SetRoomAlphaCallback({});
     doa4::acc_overlay::SetOverlayVisibilityCallback(nullptr);
     doa4::acc_overlay::ClearAllPanels();
     acc_overlay_.Reset();
@@ -2749,6 +2751,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SaveLanguageChoice();
     SaveAgeChoice();
     SaveCreateMaxPingChoice();
+    SaveAlphaNoticeSeen();
     PollUpdateNotice();
     PollOnlineNotice();
     PollRetailUpnp();
@@ -2914,6 +2917,21 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     rex::cvar::SetFlagByName("online_create_max_ping", text);
     REXLOG_INFO("[doa4][RPO] saved online_create_max_ping = {}", text);
+  }
+
+  void SaveAlphaNoticeSeen() {
+    if (!doa4::rpo::max_ping_hooks::TakePendingAlphaNoticeSave()) return;
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][RPO] online_alpha152_notice_seen true not saved (a session process never saves)");
+      return;
+    }
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "online_alpha152_notice_seen", "true");
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][RPO] online_alpha152_notice_seen true not saved: {}", error);
+      return;
+    }
+    rex::cvar::SetFlagByName("online_alpha152_notice_seen", "true");
+    REXLOG_INFO("[doa4][RPO] saved online_alpha152_notice_seen = true");
   }
 
   void PollExtrasRequest() {
@@ -4516,21 +4534,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
-  void MakeColourFiles(const std::filesystem::path& colour_dir, const std::filesystem::path& game_root,
-                       bool folder_overridden) {
+  // What it found and made, for Load; nothing in a process that makes none.
+  std::optional<doa4::colour_costumes::MakeReport> MakeColourFiles(const std::filesystem::path& colour_dir,
+                                                                   const std::filesystem::path& game_root,
+                                                                   bool folder_overridden) {
     namespace cc = doa4::colour_costumes;
     if (!cc::ShouldMake(kind_, launch_refused_, folder_overridden)) {
       REXLOG_INFO("[doa4][COLOURS] making: off ({})",
                   kind_ != cc::ProcessKind::kLobby ? "a match process"
                   : launch_refused_               ? "the session start was refused"
                                                   : "folder override set");
-      return;
+      return std::nullopt;
     }
     cc::MakeOptions opt;
-    opt.generate = [](std::string_view slot, std::span<const uint8_t> source,
-                      std::string* why) -> std::optional<std::vector<uint8_t>> {
-      return doa4::colourgen::Make(slot, source, why);
-    };
+    opt.generate = cc::MakeSlotFile;
     opt.free_bytes = [](const std::filesystem::path& folder) -> uint64_t {
       std::error_code ec;
       const std::filesystem::space_info info = std::filesystem::space(folder, ec);
@@ -4564,6 +4581,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_WARN("[doa4][COLOURS] {}", note);
       }
     }
+    return report;
   }
 
   void InstallSuitsAndColours(rex::kernel::TitleRuntime& title, ColourSetup* colour) {
@@ -4588,13 +4606,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     using doa4::np::rules::SuitSession;
     const bool session = session_.has_value();
     // The colour costumes (doa4_colour_costumes.h), first, in every process: a lobby process makes the files this PC
-    // lacks (MakeColourFiles), then every process loads the seven slots (a slot without a good file gets its stand-in).
+    // lacks (MakeColourFiles), then every process loads every slot (one without a good file gets its stand-in).
     // Their entries go into the swimsuits' overlays and their rows into the same Apply, before the suits. The line names
     // the resolved folder, so a run can check the folder it really read (plan F17).
     const std::string colour_override = rex::cvar::Query<std::string>("doa4_colour_costumes_dir");
     const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
-    MakeColourFiles(colour_dir, game_root, !colour_override.empty());
-    doa4::colour_costumes::Status colours = doa4::colour_costumes::Load(colour_dir, game_root, guest_);
+    const auto made = MakeColourFiles(colour_dir, game_root, !colour_override.empty());
+    doa4::colour_costumes::Status colours =
+        doa4::colour_costumes::Load(colour_dir, game_root, guest_, made ? &*made : nullptr);
     REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
     for (const std::string& note : colours.notes) REXLOG_WARN("[doa4][COLOURS] {}", note);
     colour->load_notes = colours.notes;
@@ -4993,7 +5012,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       // and put it back, in a session and a replay as offline (the row is chosen by the model the fighter loaded).
       if (colour_rows) {
         const doa4::alpha_colours::RowMap rows = doa4::alpha_colours::RowsByModel(applied.applied);
-        doa4::alpha_colours::Install(rows.by_model, rows.names);
+        doa4::alpha_colours::Install(rows);
         std::string listed;
         for (uint32_t model = 0; model < rows.by_model.size(); ++model) {
           if (rows.by_model[model]) listed += (listed.empty() ? "" : ", ") + rows.names[model] + " = model " + std::to_string(model);
@@ -5045,7 +5064,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // here with kind_ kMatch: DOA2U fix 4 plan P8). Called by InstallSuitsAndColours once LoadImport has run: its status gives the
   // swimsuit checksum and the Extras tab's text only (no overlay is built from it, no dummy pair is replaced). In order,
   // all before any guest code runs (OnPostSetup):
-  //  1. library::Load (the legacy folder doax2_suits and the sub-folders of costumes/), library::Order with the seven
+  //  1. library::Load (the legacy folder doax2_suits and the sub-folders of costumes/), library::Order with the
   //     colour slots as `builtin` (Task 11, design 5.2: colour_costumes::LibraryEntries; listed exactly when the slots
   //     are usable, vanilla is off and DOA4_COLOURS_TEST_UNEQUAL is not set, ruling C91), so per character her slots come
   //     first and her library costumes after them (D1). Vanilla mode: no library at all (no rows, the archive is not
@@ -5741,14 +5760,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         }
       }
       suits_status_.suits = std::move(kept);
-      if (rows.colour_rows) {  // Alpha's colour rows per model, as InstallSuitsAndColours
-        const doa4::alpha_colours::RowMap alpha = doa4::alpha_colours::RowsByModel(applied.applied);
-        doa4::alpha_colours::Install(alpha.by_model, alpha.names);
+      if (rows.colour_rows) {  // Alpha's colour rows per model, as InstallSuitsAndColours, and what moves on the costumes
+        const doa4::alpha_colours::RowMap alpha = doa4::alpha_colours::RowsByModel(applied.applied, &colours);
+        doa4::alpha_colours::Install(alpha);
         std::string named;
         for (uint32_t model = 0; model < alpha.by_model.size(); ++model) {
           if (alpha.by_model[model]) named += (named.empty() ? "" : ", ") + alpha.names[model] + " = model " + std::to_string(model);
         }
         REXLOG_INFO("[doa4][COLOURS] Alpha-152's colour rows installed: {}", named.empty() ? std::string("none") : named);
+        doa4::costume_moves::Install(applied.applied, colours);
       }
       auto carried_variants = doa4::costumes::AppendedVariants(applied.applied);  // (first model, variant count) per costume
       for (const auto& [character, list] : doa4::costumes::AppendedModels(applied.applied)) {
@@ -6139,6 +6159,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         fd_mode != doa4::frame_data::DisplayMode::kOff) {
       PostToUI([this, fd_mode] { SetFrameDataMode(fd_mode); });
     }
+    // Capture the 3 original Alpha-152 camera/offset DATA slices before any tweak patches run so
+    // dynamic per-room Alpha-152 can toggle cleanly between Alpha-152 and original retail bytes
+    // regardless of the offline doa4_alpha152 setting.
+    constexpr uint32_t kAlphaChar = 0x10u;
+    constexpr uint32_t kAlphaOffsetAddr = 0x82C338F0u + 8u * kAlphaChar;
+    constexpr uint32_t kAlphaHoverCamAddr = 0x82C339B8u + 4u * kAlphaChar;
+    constexpr uint32_t kAlphaConfirmCamAddr = 0x82C33A50u + 4u * kAlphaChar;
+    std::array<uint8_t, 8> orig_alpha_offset{};
+    std::array<uint8_t, 4> orig_alpha_hover_cam{};
+    std::array<uint8_t, 4> orig_alpha_confirm_cam{};
+    std::memcpy(orig_alpha_offset.data(), membase.TranslateVirtual<uint8_t*>(kAlphaOffsetAddr), orig_alpha_offset.size());
+    std::memcpy(orig_alpha_hover_cam.data(), membase.TranslateVirtual<uint8_t*>(kAlphaHoverCamAddr), orig_alpha_hover_cam.size());
+    std::memcpy(orig_alpha_confirm_cam.data(), membase.TranslateVirtual<uint8_t*>(kAlphaConfirmCamAddr), orig_alpha_confirm_cam.size());
+
     const auto& tweaks = doa4::tweaks::AllTweaks();
     if (doa4::vanilla::Running()) REXLOG_INFO("[doa4][VANILLA] on: colour and swimsuit rows left out; tweaks and Age follow their own boxes");
     for (size_t i = 0; i < tweaks.size(); ++i) {
@@ -6156,30 +6190,51 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool running_alpha152 = patcher_.IsOn(guest_, doa4::tweaks::kAlpha152);
     doa4::alpha_select::Enable(running_alpha152);
     running_alpha152_.store(running_alpha152 ? 1 : 0, std::memory_order_release);
-    if (running_alpha152) {
-      doa4::suits::InstallSelectSwitchWriter([read = guest_.read, write = guest_.write,
-                                              protect = protect_](uint8_t value) {
-        static std::mutex mutex;
-        static bool off = false, warned_open = false;
-        constexpr uint32_t kSwitch = doa4::suits::kSelectSwitch;
-        std::lock_guard<std::mutex> lock(mutex);
-        if (off) return false;
-        if (read(kSwitch) == value) return true;
-        if (!protect(kSwitch, 1, true)) {
-          off = true;
-          REXLOG_WARN("[doa4][RPO] select switch {:#010x} could not be made writable; it stays {} thread={}", kSwitch,
-                      read(kSwitch), rex::platform::GetCallerSystemThreadID());
-          return false;
-        }
-        write(kSwitch, value);
-        if (!protect(kSwitch, 1, false) && !warned_open) {
-          warned_open = true;
-          REXLOG_WARN("[doa4][RPO] select switch {:#010x} = {}, but it could not be made read-only again thread={}", kSwitch,
-                      value, rex::platform::GetCallerSystemThreadID());
-        }
-        return true;
-      });
-    }
+    doa4::suits::InstallSelectSwitchWriter(
+        [read = guest_.read, write = guest_.write, protect = protect_](uint8_t value) {
+          static std::mutex mutex;
+          static bool off = false, warned_open = false;
+          constexpr uint32_t kSwitch = doa4::suits::kSelectSwitch;
+          std::lock_guard<std::mutex> lock(mutex);
+          if (off) return false;
+          if (read(kSwitch) == value) return true;
+          if (!protect(kSwitch, 1, true)) {
+            off = true;
+            REXLOG_WARN("[doa4][RPO] select switch {:#010x} could not be made writable; it stays {} thread={}", kSwitch,
+                        read(kSwitch), rex::platform::GetCallerSystemThreadID());
+            return false;
+          }
+          write(kSwitch, value);
+          if (!protect(kSwitch, 1, false) && !warned_open) {
+            warned_open = true;
+            REXLOG_WARN("[doa4][RPO] select switch {:#010x} = {}, but it could not be made read-only again thread={}",
+                        kSwitch, value, rex::platform::GetCallerSystemThreadID());
+          }
+          return true;
+        },
+        running_alpha152);
+    doa4::rpo::gate::SetRoomAlphaCallback(
+        [membase, running_alpha152, orig_alpha_offset, orig_alpha_hover_cam, orig_alpha_confirm_cam](bool in_room,
+                                                                                                     bool alpha152) {
+          constexpr std::array<uint8_t, 8> kAlphaOffsetBytes = {0xFF, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+          constexpr std::array<uint8_t, 4> kAlphaHoverCamBytes = {0x00, 0x00, 0x00, 0xF8};
+          constexpr std::array<uint8_t, 4> kAlphaConfirmCamBytes = {0x00, 0x00, 0x01, 0x0F};
+          const bool want = in_room ? alpha152 : running_alpha152;
+          doa4::alpha_select::Enable(want);
+          const auto write_slice = [&membase](uint32_t addr, const uint8_t* bytes, size_t size) {
+            uint8_t* dst = membase.TranslateVirtual<uint8_t*>(addr);
+            if (!dst) return;
+            DOA4_RB_ANNOUNCE(dst, size);
+            std::memcpy(dst, bytes, size);
+          };
+          write_slice(kAlphaOffsetAddr, want ? kAlphaOffsetBytes.data() : orig_alpha_offset.data(),
+                      orig_alpha_offset.size());
+          write_slice(kAlphaHoverCamAddr, want ? kAlphaHoverCamBytes.data() : orig_alpha_hover_cam.data(),
+                      orig_alpha_hover_cam.size());
+          write_slice(kAlphaConfirmCamAddr, want ? kAlphaConfirmCamBytes.data() : orig_alpha_confirm_cam.data(),
+                      orig_alpha_confirm_cam.size());
+          doa4::suits::WriteSelectSwitch(want ? 1u : 0u);
+        });
     StartExtrasTestWatcher();
   }
 

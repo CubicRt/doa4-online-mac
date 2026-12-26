@@ -48,7 +48,9 @@ audio_guard | tests/host/audio_guard_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 backup | tests/host/backup_host_test.cpp src/doa4_backup.cpp |
 button_prompts | tests/host/button_prompts_host_test.cpp src/doa4_button_prompts.cpp src/doa4_afs_overlay.cpp |
 cloth_fast | tests/host/cloth_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
+costume_art_texture | tests/host/costume_art_texture_host_test.cpp src/doa4_costume_art_texture.cpp src/doa4_colourgen_dxt.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 costume_filter | tests/host/costume_filter_host_test.cpp src/doa4_costume_filter.cpp src/doa4_library_layout.cpp src/doa4_library.cpp src/doa4_suit_pack.cpp src/doa4_suits.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp src/doa4_random_costume_slot.cpp | -D_GLIBCXX_ASSERTIONS
+costume_looks | tests/host/costume_looks_host_test.cpp src/doa4_colour_costumes.cpp src/doa4_library.cpp src/doa4_suit_pack.cpp src/doa4_suits.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 costumes | tests/host/costumes_host_test.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp |
 cpu_costumes | tests/host/cpu_costumes_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 cpu_info | tests/host/cpu_info_host_test.cpp |
@@ -185,8 +187,10 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !accconv | other: multi-step build (11 compile lines)
 !accconv_job | other: multi-step build (9 compile lines)
 !achievements | other: multi-step build (2 compile lines)
-!colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:57 windows.h
-!colourgen | other: multi-step build (6 compile lines)
+!colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:60 windows.h
+!colourgen | other: multi-step build (8 compile lines)
+!costume_art | other: multi-step build (2 compile lines)
+!costume_moves | other: multi-step build (2 compile lines)
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 !doa2u_importer_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
