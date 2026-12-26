@@ -112,6 +112,13 @@ class StageTiersCopiesTest(unittest.TestCase):
         self.assertNotIn("0x82FCCC43", txt)
         self.assertNotIn("0x830ACFCD", txt)
         for fn in EXPECTED_FUNCTIONS:
+            if fn == "sub_825FFB30":  # its hook is written out: the danger zone needs to know when a pass is done
+                hook = txt[txt.index(f"REX_HOOK_RAW({fn}) {{"):]
+                hook = hook[:hook.index("\n}\n")]
+                self.assertIn("if (const auto spoof = ActiveStorySpoof(base, st::kStageHeliportNormal)) {", hook)
+                self.assertIn(f"doa4::stage_tiers_copy::CopyOf_{fn}(ctx, base, *spoof);", hook)
+                self.assertIn(f"__imp__{fn}(ctx, base);", hook)
+                continue
             self.assertIn(f"DOA4_STORY_COPY_HOOK({fn},", txt)
 
 
