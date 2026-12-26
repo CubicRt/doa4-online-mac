@@ -1,0 +1,110 @@
+#!/bin/bash
+# Launch the experimental native ARM64/Metal build with an isolated save directory.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+build="$root/out/build/mac-arm64-metal"
+game="${DOA4_GAME_DATA:-$root/out/game-data/DOA4}"
+user_data="${DOA4_USER_DATA:-$root/out/macos-user-data}"
+if [[ ! -x "$build/dead_or_alive_4" ]]; then
+  echo "The macOS Metal build is missing. Run cmake --build --preset mac-arm64-metal first." >&2
+  exit 1
+fi
+# Assemble both scaled scene strips from the current swap.
+# Only fuse known ordinary 3x columns. Keep the high pair on separate blits.
+export XE_METAL_DOA4_4K_FUSE_SCENE="${XE_METAL_DOA4_4K_FUSE_SCENE:-1}"
+export XE_METAL_DOA4_DUAL_SCENE="${XE_METAL_DOA4_DUAL_SCENE:-0}"
+export XE_METAL_SCENE_STRIPS="${XE_METAL_SCENE_STRIPS:-1}"
+# Use guest writebacks for the aliased 320-wide effects only.
+export XE_METAL_GUEST_REDUCTIONS="${XE_METAL_GUEST_REDUCTIONS:-1}"
+# At 3x submit maps between passes and use paired direct gamma.
+export XE_METAL_DOA4_4K="${XE_METAL_DOA4_4K:-1}"
+export XE_METAL_DOA4_4K_BOUNDARY="${XE_METAL_DOA4_4K_BOUNDARY:-1}"
+# Start long first strips when the GPU has completed the effect maps.
+export XE_METAL_DOA4_4K_OVERLAP="${XE_METAL_DOA4_4K_OVERLAP:-1}"
+# Start earlier after sustained late frames, using existing swap timestamps.
+# Balance idle gaps around the existing first scene submission on late frames.
+export XE_METAL_DOA4_4K_BALANCE="${XE_METAL_DOA4_4K_BALANCE:-1}"
+export XE_METAL_DOA4_4K_ADAPTIVE="${XE_METAL_DOA4_4K_ADAPTIVE:-1}"
+# The experimental single pass requires LIGHT_STATS=0 as well.
+export XE_METAL_DOA4_DIRECT_GAMMA="${XE_METAL_DOA4_DIRECT_GAMMA:-0}"
+export XE_METAL_FUSE_PRESENT="${XE_METAL_FUSE_PRESENT:-0}"
+# Keep cache diagnostics and aggregate frame times without per-frame GPU readback.
+export XE_METAL_LIGHT_STATS="${XE_METAL_LIGHT_STATS:-0}"
+export XE_METAL_DOA4_FAST_A0A="${XE_METAL_DOA4_FAST_A0A:-1}"
+# Keep the pending scaled scene when the adjacent allocation shares its last page.
+export XE_METAL_DOA4_SCENE_TAIL="${XE_METAL_DOA4_SCENE_TAIL:-1}"
+# Leave the experimental brightness filter off.
+export XE_METAL_DOA4_LIGHT_GUARD="${XE_METAL_DOA4_LIGHT_GUARD:-0}"
+if [[ "$XE_METAL_FUSE_PRESENT" == 1 ]]; then
+  export XE_METAL_LIGHT_STATS=0
+fi
+export XE_METAL_RGBA8_STRIP="${XE_METAL_RGBA8_STRIP:-1}"
+# Restrict render-only color storage to 3x scene strips by default.
+export XE_METAL_DOA4_4K_STRIPS="${XE_METAL_DOA4_4K_STRIPS:-1}"
+export XE_METAL_RT_COMPRESSIBLE="${XE_METAL_RT_COMPRESSIBLE:-0}"
+export XE_METAL_POINT_VS="${XE_METAL_POINT_VS:-0}"
+# Preserve offscreen color maps at native scale.
+export XE_METAL_KEEP_SQUARE_MAPS="${XE_METAL_KEEP_SQUARE_MAPS:-1}"
+export XE_METAL_MAP_TRACE="${XE_METAL_MAP_TRACE:-0}"
+export XE_METAL_WATER_PROJECTION="${XE_METAL_WATER_PROJECTION:-1}"
+export XE_METAL_WATER_SAMPLING="${XE_METAL_WATER_SAMPLING:-1}"
+export XE_METAL_WATER_TRACE="${XE_METAL_WATER_TRACE:-0}"
+export XE_METAL_WATER_PREVIEW="${XE_METAL_WATER_PREVIEW-$build/water-reflection.ppm}"
+# Use native color clears only for strips with independently backed padding.
+export XE_METAL_DOA4_4K_STRIP_LOAD="${XE_METAL_DOA4_4K_STRIP_LOAD:-1}"
+# Overwrite complete 3x tile spans without first copying discarded pixels.
+export XE_METAL_DOA4_4K_CLEAR="${XE_METAL_DOA4_4K_CLEAR:-1}"
+# Pack 3x scene depth directly from its verified owner when the bridge is off.
+export XE_METAL_DOA4_4K_DIRECT_DEPTH="${XE_METAL_DOA4_4K_DIRECT_DEPTH:-1}"
+# Decode the tiled guest depth buffer, including both 640-wide strips.
+export XE_METAL_DEPTH_BRIDGE="${XE_METAL_DEPTH_BRIDGE:-0}"
+# Record aggregate GPU timings alongside the existing 128-frame stats.
+export XE_METAL_PRESENT_TIMING="${XE_METAL_PRESENT_TIMING:-1}"
+export XE_METAL_GPU_BUSY="${XE_METAL_GPU_BUSY:-1}"
+# Start GPU work before the end of a frame. The imported renderer defaults
+# to one large submission for DOA4, which prevents most CPU/GPU overlap
+# even though it uses asynchronous Metal submissions. Split at existing
+# resolve boundaries only (no additional render pass breaks or skipped waits).
+# Retain environment overrides for A/B profiling and other Macs.
+# Avoid a second full-resolution scaling pass on Retina displays.
+export XE_METAL_PRESENT_METALFX="${XE_METAL_PRESENT_METALFX:-0}"
+# Copy independent, completed results during the final GPU wait.
+export XE_METAL_DOA4_OVERLAP_PUBLICATION="${XE_METAL_DOA4_OVERLAP_PUBLICATION:-1}"
+# Specialize known pixel texture signs and omit unused bias/gamma switches.
+export XE_METAL_DOA4_PLAIN_FETCH="${XE_METAL_DOA4_PLAIN_FETCH:-1}"
+# Omit neutral integer factors and zero texture exponents on known slots.
+export XE_METAL_DOA4_FETCH_SCALE="${XE_METAL_DOA4_FETCH_SCALE:-1}"
+# Keep coarse gradients without scaling them by one at zero bias.
+export XE_METAL_DOA4_ZERO_LOD_BIAS="${XE_METAL_DOA4_ZERO_LOD_BIAS:-1}"
+# Use a single read path for non-exporting 3x vertex shaders.
+export XE_METAL_DOA4_VERTEX_SRV="${XE_METAL_DOA4_VERTEX_SRV:-1}"
+# Bake the actual vertex stream byte orders into 3x shader variants.
+export XE_METAL_DOA4_VERTEX_ORDERS="${XE_METAL_DOA4_VERTEX_ORDERS:-1}"
+# Replace the two per-vertex index byte order switches on Apple GPUs.
+export XE_METAL_DOA4_INDEX_SELECT="${XE_METAL_DOA4_INDEX_SELECT:-1}"
+# Select vertex byte order without switch blocks in each fetch.
+export XE_METAL_DOA4_VERTEX_SELECT="${XE_METAL_DOA4_VERTEX_SELECT:-1}"
+# Resolve live textures, then deduplicate identical 3x descriptor uploads.
+export XE_METAL_DOA4_MATERIALS="${XE_METAL_DOA4_MATERIALS:-1}"
+# Reserve the per-draw shader constants together when they fit contiguously.
+export XE_METAL_DOA4_BATCH_CONSTANTS="${XE_METAL_DOA4_BATCH_CONSTANTS:-1}"
+# Batch short 320/1280-wide post passes without changing the scene splits.
+export XE_METAL_DOA4_BATCH_POST="${XE_METAL_DOA4_BATCH_POST:-1}"
+# Reduce timer overshoot on the guest VSync thread without busy-waiting.
+export XE_METAL_DOA4_VBLANK_SLEEP="${XE_METAL_DOA4_VBLANK_SLEEP:-1}"
+# Start a closed map batch early only when late and the queue is idle.
+export XE_METAL_DOA4_4K_MAP_LEAD="${XE_METAL_DOA4_4K_MAP_LEAD:-1}"
+# Group small maps with the start of the scaled scene.
+export XE_METAL_DOA4_BATCH_MAPS="${XE_METAL_DOA4_BATCH_MAPS:-1}"
+export XE_METAL_RESOLVE_COMMIT_MIN_BYTES="${XE_METAL_RESOLVE_COMMIT_MIN_BYTES:-262144}"
+export XE_METAL_RESOLVE_COMMIT_MIN_DRAWS="${XE_METAL_RESOLVE_COMMIT_MIN_DRAWS:-128}"
+mkdir -p "$user_data"
+cd "$build"
+# On Apple Silicon, CoreAudio may report a six-channel built-in speaker
+# device without a discrete 5.1 speaker layout. Default to a proper stereo
+# downmix; allow explicit opt-in to automatic/surround output for HDMI users.
+args=(--gpu.driver=metal "--apu.speakers=${DOA4_MAC_SPEAKERS:-stereo}" "--user_data_root=$user_data")
+if [[ -f "$game/default.xex" ]]; then
+  args+=("--game_data_root=$game")
+fi
+exec ./dead_or_alive_4 "${args[@]}" "$@"

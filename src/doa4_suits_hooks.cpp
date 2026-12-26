@@ -100,7 +100,7 @@
 
 #include "doa4_suits_hooks.h"
 
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 
 #include <algorithm>
 #include <array>
@@ -535,11 +535,11 @@ thread_local std::array<uint8_t, 4>* tls_shared_owner_models = nullptr;
 
 bool IsRoomHost(PPCContext& ctx, uint8_t* base) {
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   sub_8243C3B0(ctx, base);
   const bool is_host = ctx.r3.s32 == 1;
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   return is_host;
 }
 
@@ -634,7 +634,7 @@ struct RoomReads {
 };
 RoomReads ReadRoom(PPCContext& ctx, uint8_t* base) {
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   RoomReads r;
   r.word = Be32(base, kOnlineWord);
   sub_8243C3B0(ctx, base);
@@ -642,7 +642,7 @@ RoomReads ReadRoom(PPCContext& ctx, uint8_t* base) {
   sub_8253E3C8(ctx, base);
   r.mode = ctx.r3.s32;
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   return r;
 }
 
@@ -1130,7 +1130,7 @@ bool IsQuickPickerDuplicateCostume(PPCContext& ctx, uint8_t* base, uint32_t pick
   namespace qp = doa4::quick_picker;
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, costume);
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = picker;
   ctx.r4.u64 = picker;
   ctx.r5.u64 = picker + qp::kCostumeOffset;
@@ -1138,7 +1138,7 @@ bool IsQuickPickerDuplicateCostume(PPCContext& ctx, uint8_t* base, uint32_t pick
   sub_8253A6C0(ctx, base);
   const bool dup = (ctx.r3.u32 & 0xFFu) != 0;
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   return dup;
 }
 
@@ -1163,12 +1163,12 @@ void FinalizeEnterCostumeStep(PPCContext& ctx, uint8_t* base, QuickPickerEnterCo
 
 void PlayQuickPickerSound(PPCContext& ctx, uint8_t* base, uint32_t sound_id) {
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = sound_id;
   ctx.f1.f64 = double(LoadGuestFloat(base, doa4::doa2u_select::kSoundGain));
   sub_82544640(ctx, base);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 // Draws a centered UTF-16BE label between the quick picker's left/right arrows using sub_823BB568 (exact draw struct
@@ -1176,7 +1176,7 @@ void PlayQuickPickerSound(PPCContext& ctx, uint8_t* base, uint32_t sound_id) {
 void DrawQuickPickerText(PPCContext& ctx, uint8_t* base, std::string_view text) {
   namespace qp = doa4::quick_picker;
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
   ctx.r1.u32 = sp;
   const uint32_t draw = sp + 16u;
@@ -1218,7 +1218,7 @@ void DrawQuickPickerText(PPCContext& ctx, uint8_t* base, std::string_view text) 
   ctx.r4.u64 = 0u;
   sub_823BB568(ctx, base);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 }  // namespace
 
@@ -1530,12 +1530,12 @@ REX_HOOK_RAW(sub_8253A590) {
   uint32_t cell = 0;
   {
     const PPCContext saved = ctx;
-    const unsigned csr = _mm_getcsr();
+    const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
     ctx.r3.u64 = pick.character;
     sub_825273C8(ctx, base);
     cell = ctx.r3.u32;
     ctx = saved;
-    _mm_setcsr(csr);
+    ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   }
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCellOffset, cell);
   rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCharOffset, uint32_t(pick.character));
@@ -1627,7 +1627,7 @@ extern "C" bool doa4_rpo_remote_commit_slot(PPCContext& ctx, uint8_t* base, uint
   const SlotOwner owner = SharedSelectSlotOwner(base, player);
   if (!owner.known || owner.is_local) return false;
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = select_struct;
   sub_825261B8(ctx, base);
   const uint8_t team = uint8_t(ctx.r3.u32 & 1u);
@@ -1635,7 +1635,7 @@ extern "C" bool doa4_rpo_remote_commit_slot(PPCContext& ctx, uint8_t* base, uint
   sub_82526430(ctx, base);
   const uint8_t idx = uint8_t(ctx.r3.u32 & 0xFFu);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   if (team >= 2 || idx >= 15) return false;
   *out_team = team;
   *out_idx = idx;
@@ -1689,12 +1689,12 @@ static std::vector<doa4::costume_filter::Catalog::CommittedEntry> CollectOpponen
   if (gate::InRoom() && Be32Bytes(base, kOnlineWord) != 0) return out;
 
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = select_struct;
   sub_825261B8(ctx, base);
   const uint8_t my_team = uint8_t(ctx.r3.u32 & 1u);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 
   const uint8_t opp_team = uint8_t(1u - my_team);
   const uint32_t opp_struct = sel::kStructBase + uint32_t(opp_team) * sel::kStructStride;
@@ -1831,7 +1831,7 @@ extern "C" bool doa4_random_costume_prepare_commit(PPCContext& ctx, uint8_t* bas
   // __imp__sub_82525848 increments slot_idx, and pass COS. 1 (0, 0) so sub_82525848 never reads OOB var[c][actual]
   // and renders a spoiler-free COS. 1 post-confirm box.
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = select_struct;
   sub_825261B8(ctx, base);
   const uint8_t team = uint8_t(ctx.r3.u32 & 1u);
@@ -1839,7 +1839,7 @@ extern "C" bool doa4_random_costume_prepare_commit(PPCContext& ctx, uint8_t* bas
   sub_82526430(ctx, base);
   const uint8_t idx = uint8_t(ctx.r3.u32 & 0xFFu);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   *out_team = team;
   *out_idx = idx;
   base[select_struct + sel::kCursorCostumeOffset + uint32_t(character)] = 0;
@@ -2143,11 +2143,11 @@ REX_HOOK_RAW(sub_82523120) {
       const auto draw31 = [&]() -> uint32_t {
         if (!use_guest_mt) return gate::HostDraw31();
         const PPCContext saved = ctx;
-        const unsigned csr = _mm_getcsr();
+        const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
         sub_824061A0(ctx, base);
         const uint32_t v = ctx.r3.u32 & 0x7FFFFFFFu;
         ctx = saved;
-        _mm_setcsr(csr);
+        ::rex::ppc::FPSCRPlatform::SetCSR(csr);
         return v;
       };
       const auto owner_for = [&](const rcs::CommittedSlot& s) -> rcs::SlotOwnerInfo {
@@ -2659,11 +2659,11 @@ REX_HOOK_RAW(sub_82526B78) {
   const auto roll_rng = [&]() -> uint32_t {
     if (gate::RetailOnly()) return gate::HostDraw31();
     const PPCContext saved = ctx;
-    const unsigned csr = _mm_getcsr();
+    const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
     sub_824061A0(ctx, base);
     const uint32_t v = ctx.r3.u32 & 0x7FFFFFFFu;
     ctx = saved;
-    _mm_setcsr(csr);
+    ::rex::ppc::FPSCRPlatform::SetCSR(csr);
     return v;
   };
   int slot = -1;

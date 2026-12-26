@@ -1,0 +1,532 @@
+# Experimental macOS ARM64 native Metal build
+
+This is a development build of DOA4 Online 0.4.46, not an upstream supported release.
+It uses the fork from `netplay_sdk.txt` (b4fd1327a40331cd4af674886357fe1632436bf6)
+with a native Metal driver adapted from ReXGlue pull request #634
+(`f5a34069d3f0daeb2c7fa5a075a1e0a361ede149`), itself derived from macXenos.
+The driver and shader/header source notices remain intact. The Windows and Linux
+presets retain their existing backends and defaults. The experimental macOS
+preset disables rollback, retail online, private online UI, and startup update
+checks. Vulkan remains built as a diagnostic fallback, but Metal is the selected
+runtime driver; it does not render through MoltenVK.
+
+## Run the local build
+
+Double-click `Play DOA4 macOS.command` in Finder, or run:
+
+```sh
+./tools/run_macos.sh
+```
+
+The Mac launcher uses bilinear scaling directly to the display to reduce
+fullscreen GPU time on Retina screens. The picture may look softer. To compare
+with MetalFX spatial scaling, run `XE_METAL_PRESENT_METALFX=1 ./tools/run_macos.sh`.
+Both modes keep the same internal game resolution and aspect ratio.
+
+The launcher explicitly selects `--gpu.driver=metal`. It uses the already
+extracted local game files at `out/game-data/DOA4` when available, and an isolated
+save/cache directory at `out/macos-user-data`. Set `DOA4_GAME_DATA` to your own
+extracted game directory or let the normal setup screen select your game files.
+It does not obtain game files from the internet. The matching Rev 1 XEX SHA-1
+is `af8011945037b37c98fb8a78d5a4e844dd56c33f`.
+
+Initial build verification: Apple Clang 21 generated an ARM64 Mach-O executable
+and Metal module; both the DXIL conversion and Metal IR dynamic libraries
+are staged beside it. The headless build environment loaded the Metal module,
+but lacked an SDL display/audio device, so interactive rendering and gameplay
+require validation in a normal macOS login session.
+
+## Rebuild the existing checkout
+
+Make sure the LunarG SDK environment is set up (use the path of your installed
+version), then:
+
+```sh
+source ~/VulkanSDK/1.4.370.0/setup-env.sh
+cmake --preset mac-arm64-metal
+cmake --build --preset mac-arm64-metal --target dead_or_alive_4 -j 4
+```
+
+The preset expects the SDK and shader converter dependencies under
+`out/sdk-source`. It uses the local native build of DXIL conversion. The
+game's executable and library modules are under `out/build/mac-arm64-metal`.
+
+## Source recovery if the SDK build folder is removed
+
+Clone the pinned SDK into `out/sdk-source/rexglue-sdk` and check out the
+commit from `netplay_sdk.txt`; initialize all its submodules recursively.
+Apply `patches/rexglue-b4fd1327-macos-metal.patch` from that SDK checkout,
+exactly once. The patch is against the original pinned SDK and includes
+the recovered BSD-licensed Metal reference driver and local adaptations,
+so downloading the removed fork again is not necessary.
+
+The shader dependencies used in this build:
+- `bourbonicfisky/DirectXShaderCompiler`, branch `dxilconv-ios-support-xe`,
+  commit `664855f893862e9b01ec25891ce1eed3eca1cde5`.
+- `xenios-jp/metal-shader-converter`, branch `ios-support-3.1.1`,
+  commit `2bbd3665b0143c1f18043ddd9a20de77ba65e834`.
+  Apple's converter has its own license and is used only for shader
+  conversion. Retain the license and acknowledgements in its include
+  directory.
+
+Install DirectX headers with `brew install directx-headers`. Build
+the DXIL converter in its checkout with the ARM64 settings in its
+`build_dxilconv_macos.sh`, plus `-DXE_DXILCONV_NO_SPIRV=ON` when configuring.
+Only the `dxilconv` target is required. Use the build directory
+`build_dxilconv_macos` (the preset points at its library). This avoids
+building or fetching the optional SPIR-V compiler submodules.
+
+### Vertex fetch byte order
+
+The launcher sets `XE_METAL_DOA4_VERTEX_SELECT=1` to replace the two byte-order
+switches in Metal vertex fetches with conditional selects. Vertex libraries
+are cached separately for each setting. The first launch may need to compile
+them. Use `XE_METAL_DOA4_VERTEX_SELECT=0 ./tools/run_macos.sh` to compare
+the original path. Keep the stage, characters and render scale the same.
+Compare warmed-up `MetalFrameStats` and `MetalSwapIntervals` samples.
+Enable `XE_METAL_PASS_TIMING=1` on both runs for vertex timing.
+Run `python3 tests/macos/check_vertex_select.py` to check the integer operations.
+
+### Material bindings and vertex indices
+
+At 3× with `XE_METAL_DOA4_MATERIALS=1`, the renderer resolves texture
+bindings and residency on every draw. It shares an upload only if all
+descriptor indices match byte for byte in the current open submission.
+Each stage has 64 entries for tables up to 16 words. Larger tables upload
+normally. This replaces the material history that failed a binding
+verification. `XE_METAL_DOA4_MATERIALS=0` selects the original single-draw
+binding memo. Verification mode `XE_METAL_BIND_MEMO=2` tests that original
+memo and bypasses the new reuse paths.
+
+The independent sampler lookup compares all six fetch words and four
+filter overrides. Water draws bypass it. The first match in every 256
+is resolved again and a mismatch disables sampler reuse for the session.
+Check `MetalTables` for descriptor reuse, uploads, sampler matches, checks
+and disable status. With `XE_METAL_DOA4_BATCH_CONSTANTS=1`, draws with
+renamed vertex addresses patch their fetch block in CPU memory before
+upload. No read from the write-combined arena is needed for that patch.
+
+`XE_METAL_DOA4_INDEX_SELECT=1` uses integer selects for Apple vertex index
+byte order. Line loop closure, base and bounds processing stay in order.
+The vertex library cache distinguishes all four combinations of the index
+and vertex fetch switches. The first run can need fresh shader compilation.
+
+For a comparison with both optimizations disabled, use the same stage and scale with
+`XE_METAL_DOA4_MATERIALS=0 XE_METAL_DOA4_INDEX_SELECT=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+CPU tests are in `tests/macos/check_materials.py` and
+`tests/macos/check_vertex_select.py`.
+
+### Whole scene clears at 3×
+
+The launcher sets `XE_METAL_DOA4_4K_CLEAR=1`. A 32-bit single-sample clear
+can overwrite contiguous emulated memory directly when it covers all tiles
+of a 640×720 or 1280×720 rectangle, begins at the surface origin and fits
+without wrapping. This skips packing previous pixels and writes four
+identical words per thread. Partial, padded, offset, multisampled and
+64-bit clears keep the original path. Both paths update the same tile
+ownership and clear records after encoding.
+
+Check `MetalSceneClear` for cumulative depth and color counts. These count
+eligible fills, not the number of dirty surfaces saved. Compare the same
+stage with `XE_METAL_DOA4_4K_CLEAR=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+Run `python3 tests/macos/check_whole_clear.py` for CPU address and boundary tests.
+
+### Direct scene depth at 3×
+
+With the depth bridge off, the launcher skips the unused R32F conversion for
+aligned single-sample 640×720 D24S8 scene columns at 3×. The snapshot stays
+registered for alias tracking. When all 360 tiles belong to one matching
+depth attachment, the raw resolve reads the center of each 3×3 block and
+packs depth and stencil straight into the existing guest writeback path.
+Mixed ownership or an unavailable stencil view retains canonical packing.
+The optimization leaves clear operations and framebuffer pairing unchanged.
+
+Compare the same stage with `XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`
+and with `XE_METAL_DOA4_4K_DIRECT_DEPTH=0` added to that command. Check
+the cumulative direct and canonical counts in *MetalSceneDepth* alongside
+*MetalGpuBusy* and *MetalFrameStats*. The CPU test
+`python3 tests/macos/check_scene_depth.py` checks tile ownership and packed
+samples. It does not execute the GPU shaders.
+
+### Read-only vertex fetches at 3×
+
+With `XE_METAL_DOA4_VERTEX_SRV=1`, Metal can generate a single read
+path for vertex shaders with known bindings and no memory exports.
+The shader key records that decision. Draws using writable memory,
+tessellation emulation, and older keys retain dynamic buffer selection.
+
+Look for `MetalVertex: 4K read-only vertex fetch active` in the log.
+Compare on the same stage after warmup with
+`XE_METAL_DOA4_VERTEX_SRV=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+Run `python3 tests/macos/check_vertex_srv.py` to check the CPU guards.
+
+### Vertex byte orders at 3×
+
+The launcher enables `XE_METAL_DOA4_VERTEX_ORDERS=1` with the 4K settings.
+For shaders with one to eight vertex bindings, each binding's byte order
+is part of the shader cache key. Each vertex fetch emits only the swaps
+required for its binding. Missing bindings, larger layouts and tessellation
+emulation retain dynamic selection. Index buffers are unchanged.
+
+Check for `MetalVertex: specialized 4K vertex byte orders active`.
+Compare with `XE_METAL_DOA4_VERTEX_ORDERS=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`
+on the same stage with the same characters after shader compilation.
+Run `python3 tests/macos/check_vertex_orders.py` for the CPU checks.
+
+### Pixel texture decoding
+
+The launcher sets `XE_METAL_DOA4_PLAIN_FETCH=1` at all scales. For pixel
+textures with known signed or unsigned channels, the translator embeds
+their sign byte and omits the bias and gamma switches. Integer scaling
+and exponent adjustment are specialized independently when
+`XE_METAL_DOA4_FETCH_SCALE=1` (default). The translator omits integer
+scaling only if all four scale fields are zero. It omits exponent
+adjustment only for a zero exponent. The mip flags are unchanged.
+Use `XE_METAL_DOA4_FETCH_SCALE=0 ./tools/run_macos.sh` to compare with
+sign specialization alone. Unknown, biased and gamma fetches
+keep dynamic decoding. The water projection shader stays separate.
+
+Look for `MetalFetch: plain texture decode specialization active` in the
+log. The first launch may compile new shader variants. For a comparison
+on the same stage, use `XE_METAL_DOA4_PLAIN_FETCH=0 ./tools/run_macos.sh`.
+This switch is independent of the 4K settings. Run
+`python3 tests/macos/check_plain_fetch.py` to check channel signs and
+worker reuse on the CPU.
+
+### Texture gradients at 3×
+
+The launcher enables `XE_METAL_DOA4_ZERO_LOD_BIAS=1`. When both texture
+and instruction bias are zero, a plain 2D sample with implicit gradients
+can use the coarse derivatives directly. Explicit levels, register
+gradients, base maps and nonzero biases retain their original paths.
+The shader cache distinguishes zero bias from dynamic bias. The first
+run may rebuild pipelines. Look for `MetalFetch: zero-bias 2D gradients emitted`.
+Compare with `XE_METAL_DOA4_ZERO_LOD_BIAS=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+
+### High render scales
+
+The launcher enables `XE_METAL_DOA4_4K_FUSE_SCENE=1` at 3× with
+`XE_METAL_SCENE_STRIPS=1`. Only ordinary scene destinations matching both
+the expected tiled address and the actual assembly offset can use the
+combined write. Look for `MetalScene: fused 4K columns`. Each complete pair
+avoids two blits and 31.64 MiB of logical texture reads. The high framebuffer
+keeps its separate copy because earlier experiments showed flicker.
+Use `XE_METAL_DOA4_4K_FUSE_SCENE=0 ./tools/run_macos.sh` for comparison.
+The broader `XE_METAL_DOA4_DUAL_SCENE` override remains off by default.
+
+For eligible 640×720 single-sample RGBA8
+halves, the compute shader writes each converted pixel to the strip and
+its position in the full scene in one dispatch. At 2× this saves two
+blits and 14.06 MiB of logical texture reads per complete pair. Actual
+memory traffic and speed depend on the GPU. The combined texture still
+requires both halves in one swap with matching byte order.
+
+`MetalScene: dual output ready` indicates pipeline creation. Unsupported
+resolves retain the strip copy or generic resolve path. Test dual output with
+`XE_METAL_DOA4_DUAL_SCENE=1 ./tools/run_macos.sh` at the same scale.
+`python3 tests/macos/check_dual_scene.py` checks coordinates and values
+on the CPU. Verify the center seam and reflections in gameplay.
+
+`XE_METAL_RGBA8_STRIP=1` also enables the direct red/blue exchange for
+eligible single-sample scaled RGBA8 copies. For a comparison at the same
+render scale, run the following from the project root.
+
+```sh
+XE_METAL_SCENE_STRIPS=0 XE_METAL_RGBA8_STRIP=0 ./tools/run_macos.sh
+```
+
+Set render scale to 2× in Graphics and restart for 2560×1440. The “Disable
+2x MSAA” checkbox reduces sampling cost independently of the render scale.
+
+At 3× (3840×2160), the launcher sets `XE_METAL_DOA4_4K=1`. With
+`XE_METAL_DOA4_4K_BOUNDARY=1`, pending effect maps can submit just before
+a 640-wide scene starts, provided no render pass or visibility query is
+open. If the maps already submitted, the scene stays together. Check for
+`4K maps submitted before scene pass` in the log. To compare with the
+previous mid-strip split after 192 draws, launch with
+`XE_METAL_DOA4_4K_BOUNDARY=0 ./tools/run_macos.sh`.
+
+With `XE_METAL_DOA4_4K_OVERLAP=1`, frames following at least 1,152 draws
+can submit part of the first scene strip once. Every 16 draws from 192
+through 288 the renderer checks that the maps have completed and no
+visibility query is open. Any intervening commit cancels the opportunity.
+
+With `XE_METAL_DOA4_4K_ADAPTIVE=1`, six of the last eight swap intervals
+above 17.5 ms lower the thresholds to 896 previous draws and 128
+current draws. Two or fewer late intervals restore the original thresholds.
+An interval of 50 ms or longer resets the history. The `adaptive` counter
+reports the subset of strip submissions that used the lower thresholds.
+For a same-stage comparison with the original thresholds, run
+`XE_METAL_DOA4_4K_ADAPTIVE=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+
+The launcher enables `XE_METAL_DOA4_4K_MAP_LEAD=1` at 3×. During sustained
+lag after at least 896 draws in the preceding frame, one batch of 16 to 64
+draws may submit at a closed effect map boundary if an earlier map is
+pending and all previous submissions have completed. The renderer keeps
+its visibility query and render pass boundaries. Compare the same stage
+with `XE_METAL_DOA4_4K_MAP_LEAD=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+
+`MetalGpuGaps` groups gaps between completed Metal command buffers by
+the next submission. The buckets cover a change in swap index, further
+work before the scene, and scene or post work. Pauses of 50 ms or longer
+are excluded. The counts cover this queue only and can include pacing.
+The map lead count covers the same 128-swap reporting window.
+
+With `XE_METAL_DOA4_4K_BALANCE=1`, late frames can adjust the 128-draw
+threshold using completed GPU timestamps. Eight valid pairs of gaps before
+and after the early strip produce one decision. A net four votes beyond
+a 0.15 ms difference moves the threshold by 16 draws within 64–192.
+Gaps of 5 ms or more and pairs crossing swaps are ignored. The normal
+192-draw threshold, idle queue requirement and visibility query checks
+remain unchanged. Check `MetalStripTiming` for measured gaps and actual
+submission sizes. Use `XE_METAL_DOA4_4K_BALANCE=0` for the fixed thresholds.
+
+A normal size or draw-limit submission of a 256×256 RGBA8 map can
+also qualify if the very next draw begins a 640-wide scene with no
+pass or query open. The log counts these as `regular map starts`.
+This trades an extra tile store and reload for earlier GPU work. Compare
+the heavy strip submission count in `MetalSceneBatch`, frame intervals
+and GPU busy time against the previous behavior with
+`XE_METAL_DOA4_4K_OVERLAP=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+
+The 4K path also combines A0A
+conversion and gamma on both ordinary and high RGBA8 array buffers.
+Check for `4K direct gamma active` on both buffer types and check
+`MetalSceneBatch` for early commits. Light statistics or the light guard
+disable this combined pass. Other scales keep their existing behavior.
+
+At 3×, `XE_METAL_DOA4_4K_STRIPS=1` lets Metal use lossless compression
+for the single-sample RGBA8 scene at tile zero. `MetalScene: compressible
+4K strip` confirms the allocation mode.
+
+With `XE_METAL_DOA4_4K_STRIP_LOAD=1`, a full 1920×2160 scene clear on
+the 1920×2208 attachment can use a native Metal clear if all eight extra
+tiles have independent backing. The renderer invalidates any clean copies
+of those tiles held by this attachment. Unknown tiles and tiles owned by
+this attachment keep the scissored path. The guest clear still covers
+exactly 360 tiles. Whole contiguous clear spans update ownership once.
+Check `MetalStripLoad` for native and scissored counts. Compare the same
+stage with `XE_METAL_DOA4_4K_STRIP_LOAD=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+Run `python3 tests/macos/check_strip_load.py` for CPU ownership tests.
+
+Actual compression and speed depend on the GPU. To compare the previous
+allocation on the same stage, run
+`XE_METAL_DOA4_4K_STRIPS=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+Compare the scene fragment time, GPU busy time and swap intervals together.
+
+Run `XE_METAL_DOA4_4K=0 ./tools/run_macos.sh` for a same-scale baseline
+if brightness flickers or frame pacing worsens. Keep dual output and
+`XE_METAL_FUSE_PRESENT` disabled. To isolate the older direct gamma
+experiment, add `XE_METAL_DOA4_DIRECT_GAMMA=1` to that baseline.
+The experimental pass combines channel selection and gamma on scaled RGBA8
+A0A frames at 08E62000, 0920C000 and 08688000. The high buffer 1F90F000
+keeps the separate conversion path in both runs.
+
+The launcher uses `XE_METAL_DOA4_FAST_A0A=1` for the fixed BGR1 mapping on
+RGBA8 array snapshots. Set it to 0 to compare the generic shader. Both
+paths retain the separate gamma pass. Every 128 swaps, `MetalSwapIntervals`
+reports the median, 95th percentile, maximum and count above 17 ms.
+These are intervals between guest swaps, not display timestamps.
+
+Brightness readback is off by default. For diagnostics, `XE_METAL_LIGHT_STATS=1` samples three
+strips for the first 10800 swaps. When a scene assembly is available,
+`raw` measures the composite before correction. Compare it with `scene`,
+`before` (after conversion, before gamma) and `after` (after gamma).
+MetalLight includes the
+framebuffer address, draw count and skipped draws. A scene value of −1
+means no matching assembly was available. Counts of −1 mean no consecutive
+sample was available for comparison.
+
+On Apple Silicon the high tiled scene ends at 1FCA7000, sharing a 16 KiB
+page with another allocation. With `XE_METAL_DOA4_SCENE_TAIL=1` (default),
+a CPU watch starting on the final page preserves the scaled color snapshots
+and assembly while a pending GPU span covers the tail. After publication,
+the watch at `1FCA4000+5C000` also preserves the completed 1280×720 scene
+and full-size color snapshot until the next swap. The log counts these
+as `MetalSceneTail published`. This assumes the CPU
+wrote the neighboring allocation, since the watch reports whole pages.
+Queued notifications drain before registering the next scene resolve.
+If a watch expands to `1FC94000+6C000` while the right strip is being
+registered, protection requires pending GPU coverage of the entire overlap.
+GPU invalidations and RAM upload eviction remain active. Check
+`MetalSceneTail drop` for current-frame assembly evictions and compare
+the swap numbers with RAM fallbacks. Look for
+`MetalSceneTail kept` and `MetalSceneTail RAM fallback` in the log.
+Set the flag to 0 for comparison.
+
+The launcher disables the experimental correction for flashes on alternating
+2× and higher A0A frames at guest address `1F90F000`. It requires separate
+conversion and two matching scene assemblies. A GPU reduction measures
+lighting at 2048 positions. The additive detector handles broad increases.
+If it does not trigger, a second detector counts brightening and dimming
+before the additive filter excludes negative values. It requires at least
+128 stable samples and a change in at least a quarter of those samples.
+The local adjustment follows luminance differences, fading out at moving
+edges and high contrast overlays. Legitimate lighting changes may still
+be attenuated.
+
+`MetalLightGuard ready for scaled scene (signed v4)` confirms pipeline
+creation. A gain below 1 indicates additive correction. `local=true`
+indicates a signed adjustment even when the gain is 1. Run
+`python3 tests/macos/check_light_guard.py` for CPU checks. To compare
+with the correction use `XE_METAL_DOA4_LIGHT_GUARD=1 ./tools/run_macos.sh`.
+
+Metal uses the draw scale for all attachment sizes, so the macOS title
+sets the native pitch threshold to zero. `XE_METAL_GUEST_REDUCTIONS=1`
+uses canonical guest writebacks for eligible 320×720 and 320×184 maps
+instead of creating extra scaled snapshots. The full scene, depth and
+square reflection maps retain their separate paths. To compare with the
+previous behavior, run
+`XE_METAL_GUEST_REDUCTIONS=0 ./tools/run_macos.sh --gpu.xenos.draw_resolution_scale_threshold=320`.
+
+## Diagnostics
+
+The launcher sets `XE_METAL_PRESENT_TIMING=1`. Compare `MetalCadence`
+(display intervals over 25 ms and dropped drawables) with `MetalFrameStats`
+(guest FPS). Intervals longer than a second reset the sample window.
+Set the variable to 0 to disable the presentation callbacks.
+
+Logs are in `out/build/mac-arm64-metal/logs`; build and launch probes
+are in `out/macos-check`. Check for the loaded
+`rexgpu-xenos-metal` module and a Metal provider/command processor
+initialization line, then test an offline match. Do not infer 60 FPS
+or visual correctness from a successful link alone.
+
+
+### CPU/GPU overlap and deferred publication
+
+The local macXenos 1.4 log reported on-demand RAM publication via read
+watches. This SDK only supports physical write watches. Its memory manager
+asserts that data providers are disabled. The Mac launcher instead enables
+`XE_METAL_DOA4_OVERLAP_PUBLICATION=1` to copy completed results into guest
+RAM while the GPU finishes later submissions. Publication still completes
+before the guest signal or presentation.
+
+Only a chronological prefix of completed GPU writes in unified memory can
+move earlier. Every pending writer must be a tagged GPU-current resolve.
+The first unfinished result or conflict with a later writer on a 64 KiB
+tracking page stops the prefix. Mixed writes, ranged reads and detailed
+seam timing retain the original path. The final GPU wait is preserved,
+including on early copy failure. Run `bash tests/macos/run_overlap_publication.sh`
+for boundary and randomized coverage.
+
+`MetalOverlap` reports eligible boundaries, early copies and pre-wait
+publication time per frame. That time is included in `MetalSync` publication
+and does not directly measure savings. Compare the same matchup and stage
+with `XE_METAL_DOA4_OVERLAP_PUBLICATION=0 ./tools/run_macos.sh` to measure
+the effect. Zero early resolves means no overlap was possible.
+
+The macOS launcher now defaults to a 256 KiB resolve split and a 128-draw
+split at existing resolve boundaries to start GPU work earlier. These are
+the Metal renderer's existing asynchronous submission controls, not a
+change to graphics quality or guest memory visibility. Override
+`XE_METAL_RESOLVE_COMMIT_MIN_BYTES=16777216` and
+`XE_METAL_RESOLVE_COMMIT_MIN_DRAWS=0` for the previous submission baseline.
+Use `XE_METAL_SEAM_TIMING=1` only for attribution, not a normal gameplay
+benchmark: it emits one detailed timing line per frame. True read-watch
+driven publication remains a separate OS-memory integration task.
+
+The launcher enables `XE_METAL_DOA4_BATCH_CONSTANTS=1` to reserve system,
+vertex, optional pixel, bool/loop and fetch constants in one operation.
+This preserves the individual 256-byte alignments. At a ring wrap or under
+memory pressure the renderer uses the original allocation and reclaim path.
+Run `python3 tests/macos/check_draw_constants.py` to compare layouts.
+Use `XE_METAL_DOA4_BATCH_CONSTANTS=0 ./tools/run_macos.sh` for comparison.
+
+### macOS frame pacing
+
+The launcher enables `XE_METAL_DOA4_VBLANK_SLEEP=1`. With guest VSync on,
+the Mac VSync worker divides waits of at least 1 ms into at most three sleeps
+against one deadline. This limits timer coalescing without spinning, at the
+cost of up to two extra wakeups per interval. The guest refresh rate and
+GPU synchronization rules stay unchanged. For comparison run
+`XE_METAL_DOA4_VBLANK_SLEEP=0 ./tools/run_macos.sh`. Compare displayed
+intervals in `MetalCadence` separately from guest `MetalSwapIntervals`.
+Run `python3 tests/macos/check_vblank_sleep.py` on macOS to measure timer
+overshoot independently of the renderer.
+
+The launcher enables `XE_METAL_DOA4_BATCH_MAPS=1`. In asynchronous scaled
+rendering it defers optional size splits for full-pitch 256×256 RGBA8
+maps with at most 64 draws accumulated. Outside the 4K boundary mode, if that submission reaches 192
+draws, the next 640-wide draw outside a visibility query starts a fresh
+submission. An intervening commit cancels this early split. The extra
+scene pass may cost tile bandwidth. Compare `MetalSceneBatch`, commits,
+GPU busy time and swap intervals with `XE_METAL_DOA4_BATCH_MAPS=0` on the
+same stage. Run `python3 tests/macos/check_scene_batch.py` for CPU checks.
+
+The launcher enables `XE_METAL_DOA4_BATCH_POST=1`. At 2× and higher,
+full-pitch RGBA8 resolves of 320×720 or 1280×720 with at most 16 draws
+in the open submission can stay in that submission. Draw limits, dependency
+flushes, square maps, 640-wide scene columns and depth resolves keep their
+existing rules. `MetalPostBatch` counts deferred size splits. A later hazard
+can still force a submission. Compare `MetalFrameStats` at similar draw counts
+against `XE_METAL_DOA4_BATCH_POST=0 ./tools/run_macos.sh`.
+
+The launcher sets `XE_METAL_GPU_BUSY=1` to report GPU work every 128 frames.
+`MetalSync` shows time waiting for GPU dependencies and time spent publishing
+pending writes to guest memory. The wait overlaps GPU execution, so avoid
+adding it to GPU busy time. Compare matching stages and draw counts.
+For the previous DOA4 submission settings use `XE_METAL_RESOLVE_COMMIT_MIN_BYTES=1048576`
+and `XE_METAL_RESOLVE_COMMIT_MIN_DRAWS=256`. Set `XE_METAL_BULK_PUBLISH=0`
+to compare the original per-row writeback. Run `bash tests/macos/run_tiled_publish.sh`
+to compare tile coverage with the SDK addressing function. Each aligned
+32×8 RGBA8 region occupies 1024 consecutive bytes within its tile. The
+copy loop combines whole rows of tiles when pitch equals width, and
+handles tails in 8-row groups without touching the surrounding bytes. The diagnostic
+luminance readback is now opt-in via `XE_METAL_FLICKER_LOG=1`.
+
+### Waterfall Valley
+
+The Mac launcher enables an experimental projection correction for water
+pixel shader `5D73D049C8A3DCAA`. It interpolates the vertex shader's
+projected U linearly across the full frame. Each 640-pixel render strip
+has its own horizontal pixel origin, so only V uses the pixel position
+(1 − y / scaled height). Slot 10 decodes unsigned RG8 with byte 64 mapped to 0.5.
+The workaround bypasses integer and exponent scaling for that fetch
+and limits displacement to four texels per axis after the shader's
+0.75 gain. This experimental limit may soften larger ripples.
+Run `XE_METAL_WATER_PROJECTION=0 ./tools/run_macos.sh` to compare with
+the unmodified shader. Each variant has a separate pipeline cache key.
+
+The Mac launcher enables an experimental sampling override for pixel shader
+`5D73D049C8A3DCAA` when slots 10 and 11 contain RG8 and RGBA8 respectively.
+It uses the full fetch decoder, repeats the ripple map and clamps the
+projected reflection to its edges. Both use linear filtering at the base
+level. To compare, run `XE_METAL_WATER_SAMPLING=0 ./tools/run_macos.sh`.
+
+Both map and water tracing default to off. `XE_METAL_WATER_TRACE=1` samples up to
+four frames at 300-swap intervals when the shader is active. MetalWater lines
+report constants and per-band color statistics for the resolved image.
+The launcher writes the latest sampled reflection with red and blue
+exchanged for the guest view to `out/build/mac-arm64-metal/water-reflection.ppm`.
+This is a snapshot at swap time, before any water shader distortion
+or blending. Set `XE_METAL_WATER_PREVIEW=` to skip writing the image.
+Set `XE_METAL_WATER_TRACE=0` to disable these checks.
+
+The Mac launcher keeps GPU snapshots for square RGBA8 maps from 128 to
+1024 pixels at 1×. Normal writeback and fetch compatibility checks remain
+active. Set `XE_METAL_KEEP_SQUARE_MAPS=0` for the previous behavior.
+With `XE_METAL_MAP_TRACE=1` the launcher records fighter passes once per
+fighter and pass in stage 0x1A, and samples GPU bindings every 300 swaps.
+Compare `[doa4][Waterfall]` passes 2 and 3 with `MetalMap` input addresses
+and the matching IssueCopy destinations. The path field is the SDK's
+ResolvedFetchService classification, not confirmation of pixel contents.
+Set `XE_METAL_MAP_TRACE=0` to turn tracing off.
+
+The launcher tries packed guest depth through the regular texture decoder.
+Set `XE_METAL_DEPTH_BRIDGE=1` to compare with the floating-point snapshot.
+Check for `MetalDepthFetch` and compare the same camera angle in training mode.
+
+### Presentation and audio
+
+When the swap's fetch constant 0 is unrelated to the canonical frontbuffer,
+the renderer now derives the red/blue decode from the matching snapshot
+generation's recorded resolve layout. This avoids alternating RGB/BGR
+presentation without forcing the slower CPU frontbuffer path.
+
+The launcher defaults `DOA4_MAC_SPEAKERS` to `stereo` to request the SDK's
+existing six-channel-to-stereo mix on macOS. SDL can report six built-in
+output channels even when surround routing is unsuitable. Set
+`DOA4_MAC_SPEAKERS=auto` or `DOA4_MAC_SPEAKERS=surround` for a suitable
+external audio device. Confirm effects and voices in a match; this is an
+audio-routing hypothesis rather than a verified sound fix.

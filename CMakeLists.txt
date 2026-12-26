@@ -461,6 +461,25 @@ endif()
 rexglue_setup_target(dead_or_alive_4)
 target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
 
+# Keep the experimental native macOS build offline until its rendering and
+# runtime are validated. Other platforms retain the existing netplay paths.
+if(APPLE)
+    option(DOA4_MAC_OFFLINE "Disable online play in the experimental macOS build" ON)
+    if(DOA4_MAC_OFFLINE)
+        if(DOA4_UNIFIED_ROLLBACK OR DOA4_RPO_RELEASE OR DOA4_RPO_TEST_BUILD)
+            message(FATAL_ERROR "DOA4_MAC_OFFLINE cannot be combined with rollback or online release/test builds")
+        endif()
+        target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_MAC_OFFLINE)
+        target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_MAC_OFFLINE)
+    endif()
+    if(TARGET rexgpu-xenos-metal)
+        add_custom_command(TARGET dead_or_alive_4 POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DXILCONV_LIBRARY}" "$<TARGET_FILE_DIR:dead_or_alive_4>"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${METAL_IRCONVERTER_LIBRARY}" "$<TARGET_FILE_DIR:dead_or_alive_4>"
+            VERBATIM)
+    endif()
+endif()
+
 if(DOA4_UNIFIED_ROLLBACK)
     foreach(_doa4_rb_u dead_or_alive_4 dead_or_alive_4_common)
         add_dependencies(${_doa4_rb_u} dead_or_alive_4_rb_patch)

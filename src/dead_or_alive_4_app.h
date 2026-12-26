@@ -1022,8 +1022,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
+    // Metal allocates and resolves all attachments at the draw scale.
+    // Keep the shared pitch and clear calculations in the same units.
+#if defined(__APPLE__)
+    constexpr auto scale_threshold = "0";
+#else
+    constexpr auto scale_threshold = "320";
+#endif
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
-                           "320");
+                           scale_threshold);
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_upload_prefetch", "true");
     // Restore 0.3.8 default: snapshots learned dynamic VBs at VdSwap and excludes them from
     // PrefetchFrameUploads so CPU workers cannot race GPU tile draws (e.g. Experimental Playground).
@@ -1263,7 +1270,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
       }
     }
+#if !defined(DOA4_MAC_OFFLINE)
     StartUpdateNotice();
+#endif
 
     // ---- Phase 3 (OnPreLaunchModule): final guard and lagtrace before main guest thread ----
     if (launch_refused_) {

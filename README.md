@@ -1,5 +1,7 @@
 # Dead or Alive 4 Online
 
+> **Apple Silicon** — This fork adds experimental offline play on macOS with native Metal rendering. See the [macOS build and launch instructions](docs/MACOS_METAL.md). Online play and rollback are disabled on macOS.
+
 [![Join the Discord](https://img.shields.io/badge/Join%20the%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/3VtKVreXww)
 [![r/doa4online](https://img.shields.io/badge/r%2Fdoa4online-FF4500?style=for-the-badge&logo=reddit&logoColor=white)](https://www.reddit.com/r/doa4online)
 

@@ -265,7 +265,11 @@ bool Rename(const fs::path& from, const fs::path& to, DWORD* err) {
 bool IsBlocked(DWORD e) { return e == EBUSY; }
 
 bool Rename(const fs::path& from, const fs::path& to, DWORD* err) {  // never replaces, as MoveFileExW without flags
+#if defined(__APPLE__)
+  if (renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0) return true;
+#else
   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
+#endif
   *err = DWORD(errno);
   return false;
 }

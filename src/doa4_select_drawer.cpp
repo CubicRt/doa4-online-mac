@@ -40,7 +40,7 @@
 // ("main thread only", doa4_doa2u_select.h). Not covered by a host test (no runner builds this file): ListWindow and
 // RowSprites are (tests/host/select_window_host_test.cpp).
 
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 
 #include <array>
 #include <atomic>
@@ -145,12 +145,12 @@ void PublishLiveBadge(PPCContext& __restrict ctx, uint8_t* base, uint32_t select
     return;
   }
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   ctx.r3.u64 = select;
   sub_825261B8(ctx, base);
   const uint32_t panel = ctx.r3.u32;
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
   if (panel >= 4u) {
     cf::HideOverlayBadge(player_idx);
     return;
@@ -406,7 +406,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   const uint8_t pos_layer = base[kPosition + 34] != 0u ? uint8_t(0) : base[kPosition + 33];
   const uint8_t layer = uint8_t(pos_layer + base[draw + 20]);
   const PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
   ctx.r1.u32 = sp;
   const uint32_t text_draw = sp + 16u;
@@ -434,7 +434,7 @@ void DrawRandomText(PPCContext& __restrict ctx, uint8_t* base, uint32_t draw, co
   ctx.r4.u64 = 0u;
   sub_823BB568(ctx, base);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 // One drawn row, in place of the body's `bl 0x823bb470`: r31 is the costume, r3 the draw struct (r1 + 96), and the

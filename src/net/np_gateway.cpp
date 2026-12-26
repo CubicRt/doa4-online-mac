@@ -34,7 +34,11 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#if defined(__APPLE__)
+#include <cstdlib>
+#else
 #include <sys/random.h>
+#endif
 #include <sys/types.h>
 
 #include <fstream>
@@ -222,7 +226,12 @@ class RealGatewayImpl final : public Gateway {
     if (BCryptGenRandom(nullptr, n.data(), ULONG(n.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0 && !IsZeroNonce(n))
       return n;
 #else
+#if defined(__APPLE__)
+    arc4random_buf(n.data(), n.size());
+    if (!IsZeroNonce(n)) return n;
+#else
     if (getrandom(n.data(), n.size(), 0) == ssize_t(n.size()) && !IsZeroNonce(n)) return n;
+#endif
 #endif
     // fallback: the steady clock, the process id and a call counter, mixed (splitmix64)
     static std::atomic<uint64_t> calls{0};

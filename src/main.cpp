@@ -8,6 +8,12 @@
 #include "doa4_costume_probe.h"
 
 static int DeadOrAlive4Main(DeadOrAlive4App& app, const rex::CLIArgList& args) {
+#if defined(DOA4_MAC_OFFLINE)
+  setenv("DOA4_RP", "off", 1);
+  unsetenv("DOA4_NP");
+  unsetenv("DOA4_NP_HANDOFF");
+  unsetenv("DOA4_NP_AFTER_SESSION");
+#endif
 #if defined(_WIN32)
   // Enable CheapPhysicalProtect by default for DOA4 (avoids per-frame VirtualProtect/TLB
   // shootdowns on dynamic VB locks); callers can still opt out via REX_CHEAP_PHYSICAL_PROTECT=0.
