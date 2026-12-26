@@ -860,6 +860,43 @@ def test_doa2u_portrait_test_cmake_guard(root):
           f"CMake guard: DOA4_DOA2U_PORTRAIT_TEST=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
 
 
+# ---- the DOA2U stages' test-build option DOA4_STAGES_TEST_NP, off by default, never in a preset, refused with a release tag
+# or a release build: a player's build never lets a recording use the stages --------------------------------------------
+
+def test_stages_test_np_option(root):
+    import json
+    text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
+    opts = re.findall(r'^\s*option\(\s*DOA4_STAGES_TEST_NP\s+"[^"]*"\s+(\w+)\s*\)', text, re.M)
+    check(opts == ["OFF"], f"CMakeLists.txt: one option DOA4_STAGES_TEST_NP, default OFF: {opts}")
+    presets = json.loads(read(os.path.join(REPO, "CMakePresets.json")).decode("utf-8"))
+    conf = {p["name"]: p for p in presets["configurePresets"]}
+    check(RPO_PRESET in conf and "win-amd64-release" in conf, f"CMakePresets.json: the presets are read: {sorted(conf)}")
+    # a preset that inherits a holder holds it too, so the direct holders are the whole answer
+    holders = sorted(n for n in conf if "DOA4_STAGES_TEST_NP" in conf[n].get("cacheVariables", {}))
+    check(holders == [], f"CMakePresets.json: no configure preset sets DOA4_STAGES_TEST_NP: {holders}")
+
+
+def test_stages_test_np_cmake_guard(root):
+    folder = root.replace(os.sep, "/") + "/out/build/win-amd64-release"  # this option has no folder guard
+    code, out = cmake_guard_run(root, 70, "doa2u", folder, "DOA4_STAGES_TEST_NP=ON")
+    check(code == 0 and "RECORDED tcd(dead_or_alive_4;PRIVATE;DOA4_STAGES_TEST_NP)" in out,
+          f"CMake guard: DOA4_STAGES_TEST_NP=ON with the dev tag: the define reaches dead_or_alive_4: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 71, "doa2u", folder, "DOA4_STAGES_TEST_NP=ON", "DOA4_RELEASE_TAG=alpha-v0.3.9")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_STAGES_TEST_NP=ON with DOA4_RELEASE_TAG=alpha-v0.3.9" in flat
+          and "a release never" in flat and "RECORDED" not in out,
+          f"CMake guard: DOA4_STAGES_TEST_NP=ON with a release tag: refused, no define: exit {code}\n{out}")
+    for i, defs in enumerate(([], ["DOA4_STAGES_TEST_NP=OFF"])):
+        code, out = cmake_guard_run(root, 72 + i, "doa2u", folder, *defs)
+        check(code == 0 and "RECORDED" not in out,
+              f"CMake guard: DOA4_STAGES_TEST_NP {defs or 'unset'}: no define: exit {code}\n{out}")
+    code, out = cmake_guard_run(root, 74, "doa2u", folder, "DOA4_STAGES_TEST_NP=ON", "DOA4_RPO_RELEASE=ON")
+    flat = " ".join(out.split())  # CMake wraps a FATAL_ERROR message at word boundaries
+    check(code not in (0, None) and "DOA4_STAGES_TEST_NP=ON with DOA4_RPO_RELEASE=ON: a release build never" in flat
+          and "RECORDED" not in out,
+          f"CMake guard: DOA4_STAGES_TEST_NP=ON with DOA4_RPO_RELEASE=ON: refused, no define: exit {code}\n{out}")
+
+
 def test_rollback_target_cmake_guard(root):
     import json
     text = read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8").replace("\r\n", "\n")
@@ -944,9 +981,9 @@ def test_np_build_rpo_test_verbs(root):
     # the DOA2U test-build options (fix 4 review I1; fix 5's DOA4_DOA2U_PORTRAIT_TEST): no preset sets them, so every
     # configure verb clears a cached ON
     check(all(bool(c) and all(w in c[0] for w in ("-DDOA4_DOA2U_TEST_NP=OFF", "-DDOA4_DOA2U_EYE_COUNTERS=OFF",
-                                                  "-DDOA4_DOA2U_PORTRAIT_TEST=OFF"))
+                                                  "-DDOA4_DOA2U_PORTRAIT_TEST=OFF", "-DDOA4_STAGES_TEST_NP=OFF"))
               for c in (plain, test, rel)),
-          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: all three DOA2U test options OFF: {plain} {test} {rel}")
+          f"np_build.bat configure, configure-rpo-test, configure-rpo-release: all four DOA2U test options OFF: {plain} {test} {rel}")
     inh_r, out_ir = calls_of(21, "configure", {"NP_PRESET": REL_PRESET, "NP_FRESH": " --fresh", "NP_RPO_OFF": "",
                                                 "NP_VERB": "configure-rpo-release"})
     check(bool(inh_r) and inh_r[0][:4] == ["--preset", "win-amd64-release", "-DDOA4_RPO_TEST_BUILD=OFF", "-DDOA4_RPO_RELEASE=OFF"]

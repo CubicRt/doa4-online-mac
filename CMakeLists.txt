@@ -619,6 +619,24 @@ if(DOA4_DOA2U_PORTRAIT_TEST)
     target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
     target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_DOA2U_PORTRAIT_TEST)
 endif()
+# DOA4_STAGES_TEST_NP (DOA2U stages; test builds only): in this build the variable DOA4_STAGES_TEST_NP=1 lets a recording
+# without a session (DOA4_NP=record) use the player's own DOA2U stages, which no other recording, replay or online game
+# may (src/doa4_doa2u_stage_gate.h). Default OFF; every configure passes =ON or =OFF explicitly; refused with a release
+# tag and with DOA4_RPO_RELEASE.
+option(DOA4_STAGES_TEST_NP "DOA2U stages: a recording may use them (test builds only)" OFF)
+if(DOA4_STAGES_TEST_NP)
+    if(DOA4_RPO_RELEASE)
+        message(FATAL_ERROR "DOA4_STAGES_TEST_NP=ON with DOA4_RPO_RELEASE=ON: a release build never carries "
+            "the DOA2U stages' record test build")
+    endif()
+    if(NOT DOA4_RELEASE_TAG STREQUAL "dev")
+        message(FATAL_ERROR "DOA4_STAGES_TEST_NP=ON with DOA4_RELEASE_TAG=${DOA4_RELEASE_TAG}: a release never "
+            "carries the DOA2U stages' record test build")
+    endif()
+    message(STATUS "DOA4_STAGES_TEST_NP: test build (DOA4_STAGES_TEST_NP=1 lets a recording use the DOA2U stages)")
+    target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_STAGES_TEST_NP)
+    target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_STAGES_TEST_NP)
+endif()
 # ---- doa2u fix 4 test-build options (end) ----
 
 # The DOA2U importer's pin (importer download plan, P1): when doa2u_importer_pin.txt exists, its seven key=value lines
