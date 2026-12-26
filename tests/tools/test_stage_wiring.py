@@ -272,6 +272,21 @@ class StageWiring(unittest.TestCase):
         self.assertIn("doa4::doa2u_stages::OnStagePageOpen(ctx, base); __imp__sub_825379D0(ctx, base); }", tiers)
 
     # sub_823FBE18 reads the result of this hook: it must be StepSlotLoad's, and that is the game's own step's (host test)
+    # Every address and size was traced to the game's code; a wrong one would overwrite something else.
+    def test_where_the_game_keeps_what_is_put_back(self):
+        text = code("doa4_doa2u_stage_restore.h")
+        places = text[text.index("struct StagePlaces {"):]
+        places = places[:places.index("};")]
+        fields = dict(re.findall(r"uint32_t (\w+) = (\w+)u;", places))
+        self.assertEqual(len(fields), places.count(";"))
+        tables = {"files": "0x82C5D6A8", "env": "0x82C44660", "world_env": "0x82C47498", "env_size": "232", "fog": "0x82C43E68",
+                  "fog_size": "40", "objects": "0x82C2A6F8"}
+        slots = {"slots": "0x830ADCDC", "active_slot": "0x82FCC967", "slot_stage": "0x83035CC4", "slot_data": "0x831A64E4",
+                 "slope_a": "0x831A4F03", "slope_b": "0x82FCC8E7"}
+        cards = {"list_ptr": "0x8310B728", "list_count": "0x8310B72C", "list_entries": "0x8310B764", "list_shown": "0x8310B744",
+                 "list_row": "0x8310B718"}
+        self.assertEqual(fields, {**tables, **slots, **cards})
+
     def test_the_loader_gives_the_games_own_result(self):
         body = self.hooks()["sub_82401390"]
         self.assertRegex(body, r"\} const uint32_t slot = ctx\.r3\.u32 & 0xFFu; ctx\.r3\.u64 = doa4::doa2u_stages::StepSlotLoad\( "
