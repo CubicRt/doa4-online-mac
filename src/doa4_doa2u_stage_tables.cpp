@@ -190,7 +190,8 @@ void Read(Reader& r, AquariumTables& t) {
   std::array<sea_fish::MotionParams, 2> motion{};
   r.Records("SeaFishMotion", motion);
   for (size_t i = 0; r.ok() && i < motion.size(); ++i) {
-    if (!(motion[i].point_speed > 0.0f)) r.FailRow("SeaFishMotion", i, "it does not move");
+    // The motion divides by it. A real one is far above this; below it the result would leave the range of a float.
+    if (!(motion[i].point_speed >= 1e-4f)) r.FailRow("SeaFishMotion", i, "it does not move");
   }
   t.motion_open_water = motion[0];
   t.motion_under_glass = motion[1];

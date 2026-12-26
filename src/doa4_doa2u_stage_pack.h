@@ -54,6 +54,7 @@ class PackedSource final : public afs::Source {
     if (block == 0 || block > kMaxBlock || size == 0 || size >= afs::kEntryLimit || count != (size + block - 1) / block) {
       return nullptr;
     }
+    if (count * 12 > packed->size()) return nullptr;  // before the memory for it is asked for
     std::vector<uint8_t> table(size_t(count) * 12);
     if (!packed->Read(kHeaderSize, table.data(), table.size())) return nullptr;
     const uint32_t want = Le32(h + 24);

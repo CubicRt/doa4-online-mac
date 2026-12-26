@@ -491,6 +491,9 @@ void TestMeaning() {
   CHECK(whole("RabbitParents", 3, -1) == bad("RabbitParents", 3, kRange));
   // the point a school chases moves
   CHECK(Set(kSea, "SeaFishMotion", 1, 0, 0.001f) == "listed");
+  CHECK(Set(kSea, "SeaFishMotion", 1, 0, 0.0001f) == "listed");
+  CHECK(Set(kSea, "SeaFishMotion", 1, 0, 0.00009f) == bad("SeaFishMotion", 1, "it does not move"));
+  CHECK(Set(kSea, "SeaFishMotion", 0, 0, 1e-38f) == bad("SeaFishMotion", 0, "it does not move"));
   CHECK(Set(kSea, "SeaFishMotion", 1, 0, 0) == bad("SeaFishMotion", 1, "it does not move"));
   CHECK(Set(kSea, "SeaFishMotion", 0, 0, -1) == bad("SeaFishMotion", 0, "it does not move"));
   // schools of fish

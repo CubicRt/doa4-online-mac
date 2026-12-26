@@ -172,6 +172,21 @@ void RefusesDamage() {
   more.push_back(0);
   CHECK(!Open(more));
   CHECK(!Open(Bytes(good.begin(), good.begin() + 20)) && !Open({}) && !PackedSource::Open(nullptr));
+  // a table of blocks longer than the file is refused before its memory (here about 50 GB) is asked for
+  Bytes many(good.begin(), good.begin() + 0x1C);
+  const uint32_t most = uint32_t(doa4::afs::kEntryLimit - 1u);
+  for (int i = 0; i < 4; ++i) {
+    many[8 + i] = i == 0 ? 1 : 0;
+    many[12 + i] = many[16 + i] = uint8_t(most >> (8 * i));
+    many[20 + i] = 0;
+  }
+  bool threw = false;
+  try {
+    CHECK(!Open(many));
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  CHECK(!threw);
 
   // sealed again, so only the value itself is wrong
   const auto sealed = [&](size_t at, uint32_t v) {
