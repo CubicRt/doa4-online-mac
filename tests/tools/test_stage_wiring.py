@@ -134,7 +134,8 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(app.count("StopSounds("), 2)
         self.assertEqual(app.count("doa4::doa2u_stages::StopSounds(); TitleApp::OnStop(); }"), 1)
         self.assertIn("~DeadOrAlive4App() override { doa4::doa2u_stages::StopSounds(); }", app)
-        self.assertLess(app.index("doa4_arm_shutdown_watchdog();"), app.index("StopSounds(); TitleApp::OnStop();"))
+        stop = app[app.index("void OnStop() override {"):]      # the watchdog is declared at the top of the file as well
+        self.assertLess(stop.index("doa4_arm_shutdown_watchdog();"), stop.index("StopSounds(); TitleApp::OnStop();"))
 
 
     # ---- where the stages may act (src/doa4_doa2u_stage_gate.h) and the way back to Tatami ----
