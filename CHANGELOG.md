@@ -12,8 +12,12 @@
 - **Short stalls in DOA ONLINE matches:** When inputs of the other player get lost on the way, your game now asks for all of the missing ones at once, over the direct connection and over the server.
 - **Watching a match with Alpha-152 from the lobby:** She was drawn huge over the whole room and was missing on the room's TV. Now she is on the TV like every other fighter, and the room stays clear.
 - **Teal smoke on Alpha-152's extra costumes:** When a costume's file was missing or could not be saved, she had the costume's colours with the smoke of her original look. The game now makes the costume in memory, so the smoke matches.
+- **Flickering Wired / Wi-Fi icons in online fights:** The icons beside the players' names blinked when the connection stalled or the game corrected a frame. They now stay on.
+- **Result page after a match with Alpha-152:** It could show 100 lost grade points although the match is unranked. It now shows **Unofficial Match** and your unchanged grade points, for a win and for a loss.
+- **False sync warnings:** The check that compares both players' games could report a difference that was only in how each PC had loaded the costumes. It now leaves that out.
 
 ### Improved
+- **Zack Cash for a lost match:** When you play a DOA ONLINE match to the end and lose, you now get half of the Zack Cash a win would have given you. Leaving a match and draws still give nothing.
 - **Rollback corrections** no longer save and load parts of the game's state that did not change.
 - **Steadier pace in rooms with more than two players:** Your game now keeps step with each player by that player's own ping.
 
