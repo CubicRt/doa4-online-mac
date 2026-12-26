@@ -27,7 +27,8 @@ PALM_PLACE_DIGITS, PALM_TURN_DIGITS = 3, 4
 FROND_DIGITS = 2
 RIM_DIGITS = 2
 CRYSTAL_PLACE_DIGITS, CRYSTAL_TOP_DIGITS = 2, 1
-# The sums below are far more exact than the last digit, so a tie never happens and any rounding rule gives the same.
+# Shapes and keys are summed far more exactly than their last digit. None of them ends on a tie, so any rounding rule gives the
+# same there. The lengths of the fronds are another matter, see FROND_LENGTH_MOVES.
 SHAPE_UNITS = 1000.0        # animal shapes in millimetres
 KEY_PLACE_UNITS, KEY_TURN_UNITS = 10000.0, 1000.0
 
@@ -37,7 +38,8 @@ CROWN_MOVES = ((0.0, -0.017, 0.001), (-0.001, -0.022, 0.002))
 # One ring of fronds serves both kinds of hero palm: that of part 244. Its heights count from this far below the middle.
 FROND_BASE_DROP = 0.0185
 # 8 of its 48 numbers were changed by hand: the height of one frond, the pitch of three (frond: what is added), and the
-# length of the last four.
+# length of the last four. Those four lengths are exact ties before they are rounded, so they come out right only when a tie
+# goes to the even digit, as Python's round does it.
 FROND_HEIGHT_MOVES = {0: 0.09}
 FROND_PITCH_MOVES = {0: -0.12, 2: -0.06, 9: -0.03}
 FROND_LENGTH_MOVES = dict.fromkeys(range(8, 12), 0.03)
@@ -300,7 +302,7 @@ def rounded(values, digits):
 def shorts(values):
     """The whole numbers nearest to `values` as int16; an error when one does not fit."""
     whole = np.rint(np.asarray(values, np.float64))
-    if not (np.abs(whole) < 32768).all():
+    if not ((whole >= -32768) & (whole <= 32767)).all():
         raise ValueError("a number does not fit into 16 bits")
     return whole.astype("<i2")
 

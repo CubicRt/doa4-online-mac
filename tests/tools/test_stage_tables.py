@@ -78,6 +78,8 @@ BAD_FILES = [
     ("sizes over the length", build([(b"A", 1, (2, 0, 0), bytes(4))]), "the sizes of table A do not match its length"),
     ("sizes that wrap around 64 bits", build([(b"A", 1, (0x80000000, 0x80000000, 8), b"")]),
      "the sizes of table A do not match its length"),
+    ("more columns than a table may have", build([(b"A", 1, (0, 4097, 0), b"")]), "table A has more than 4096 columns or layers"),
+    ("more layers than a table may have", build([(b"A", 2, (0, 1, 4097), b"")]), "table A has more than 4096 columns or layers"),
     ("offset between two numbers", struct.pack("<4sII", b"D2MO", 1, 1) + entry(b"A", 1, (1, 0, 0), 66, 4) + bytes(20),
      "table A starts at a bad place"),
     ("offset inside the list", struct.pack("<4sII", b"D2MO", 1, 1) + entry(b"A", 1, (1, 0, 0), 48, 4) + bytes(20),
@@ -106,6 +108,8 @@ class MotionFile(unittest.TestCase):
     def test_every_type_and_empty_tables_come_back(self):
         self.same(motion.read_motion(build(SAMPLE)), sample_tables())
         self.same(motion.read_motion(motion.pack({})), {})
+        widest = {"A": np.zeros((0, 4096, 4096), "<i2")}
+        self.same(motion.read_motion(motion.pack(widest)), widest)
 
     def test_bytes_after_the_last_table_are_no_matter(self):
         self.same(motion.read_motion(build(SAMPLE, tail=b"later")), sample_tables())
@@ -126,6 +130,8 @@ class MotionFile(unittest.TestCase):
         f4 = np.zeros(1, "<f4")
         for what, table in (("float64", {"A": np.zeros(1)}), ("4 sizes", {"A": np.zeros((1, 1, 1, 1), "<f4")}),
                             ("no size", {"A": np.float32(1)}), ("no columns", {"A": np.zeros((2, 0), "<f4")}),
+                            ("4097 columns", {"A": np.zeros((0, 4097), "<f4")}),
+                            ("4097 layers", {"A": np.zeros((0, 1, 4097), "<f4")}),
                             ("25 letters", {"A" * 25: f4}), ("a space", {"A B": f4}), ("no name", {"": f4})):
             with self.subTest(what), self.assertRaises(ValueError):
                 motion.pack(table)
@@ -423,6 +429,7 @@ class MadeUpFiles(unittest.TestCase):
         with self.assertRaises(ValueError):
             tables.mixed([[(1 << 24) + 1, 3]], [[0.5]])
         self.assertEqual(tables.shorts([-32767.4, 32767.4]).tolist(), [-32767, 32767])
+        self.assertEqual(tables.shorts([-32768, -32768.4]).tolist(), [-32768, -32768])
         for value in (32767.6, -32768.6, float("nan"), float("inf")):
             with self.subTest(value), self.assertRaises(ValueError):
                 tables.shorts([value])

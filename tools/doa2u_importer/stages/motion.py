@@ -15,6 +15,7 @@ ENTRY = struct.Struct("<24sB3III")       # name, type, sizes, place, length
 TYPES = {1: np.dtype("<f4"), 2: np.dtype("<i2")}
 NAME = re.compile(rb"[A-Za-z0-9_]{1,24}")
 ALIGN = 16
+MOST_COLUMNS = 4096      # and layers; the widest real table, an animal's points, has 424
 
 # What the game's stage code reads, by stage; the names are those of tables.read_tables().
 STAGE_TABLES = {
@@ -33,13 +34,14 @@ def write_motion(stage, tables):
 
 
 def pack(tables):
-    """The file of {name: array}: float32 or int16, one to three sizes, of which only the first may be 0."""
+    """The file of {name: array}: float32 or int16, one to three sizes; only the first may be 0 or over MOST_COLUMNS."""
     head, body = HEAD.pack(MARK, VERSION, len(tables)), b""
     start = HEAD.size + ENTRY.size * len(tables)
     for name in sorted(tables):
         table, raw_name = tables[name], name.encode("ascii", "replace")
         kind = next((k for k, dtype in TYPES.items() if table.dtype == dtype), None)
-        if kind is None or not 1 <= table.ndim <= 3 or 0 in table.shape[1:] or not NAME.fullmatch(raw_name):
+        if (kind is None or not 1 <= table.ndim <= 3 or not all(0 < n <= MOST_COLUMNS for n in table.shape[1:])
+                or not NAME.fullmatch(raw_name)):
             raise ValueError("table %r (%s %s) does not fit into a motion file" % (name, table.dtype, table.shape))
         data = table.astype(TYPES[kind]).tobytes()
         body += bytes(-(start + len(body)) % ALIGN)
@@ -75,6 +77,8 @@ def read_motion(data):
             raise ValueError("table %s has the unknown type %d" % (name, kind))
         if (layers and not columns) or rows * (columns or 1) * (layers or 1) * TYPES[kind].itemsize != length:
             raise ValueError("the sizes of table %s do not match its length" % name)
+        if columns > MOST_COLUMNS or layers > MOST_COLUMNS:
+            raise ValueError("table %s has more than %d columns or layers" % (name, MOST_COLUMNS))
         if place % ALIGN or place < end:
             raise ValueError("table %s starts at a bad place" % name)
         end = place + length

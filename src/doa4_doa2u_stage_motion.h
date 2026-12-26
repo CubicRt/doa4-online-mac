@@ -3,9 +3,9 @@
 // motion.bin beside each stage; the numbers are game content and are never in this repository.
 //
 // The file, all little-endian: "D2MO", u32 version 1, u32 count, then count entries of 45 bytes each: a 24-byte name
-// (letters, digits and _; the rest 0), u8 type (1 float, 2 int16), three u32 sizes (rows, then columns and layers, 0
-// where the table has none), u32 place in the file, u32 length in bytes. Then the data, each table at a multiple of 16.
-// Entries stand in ascending order of their names, their data in the same order.
+// (letters, digits and _; the rest 0), u8 type (1 float, 2 int16), three u32 sizes (rows, then columns and layers: at most
+// 4096 each, 0 where the table has none), u32 place in the file, u32 length in bytes. Then the data, each table at a
+// multiple of 16. Entries stand in ascending order of their names, their data in the same order.
 #pragma once
 
 #include <array>

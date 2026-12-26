@@ -37,7 +37,8 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 ALLOWED = {
     ("tests/tools/test_stage_content.py", "(path)"): {2: "made-up paths in the tests of the first version, e50aa9cc"},
     ("tests/tools/test_stage_tables.py", "SAMPLE"): {20: "types and sizes of the made-up motion file"},
-    ("tests/tools/test_stage_tables.py", "BAD_FILES"): {98: "types, sizes and offsets of damaged made-up motion files"},
+    ("tests/tools/test_stage_tables.py", "BAD_FILES"): {98: "types, sizes and offsets of damaged made-up motion files",
+                                                         106: "the same, with two files that are too wide"},
     ("tests/tools/test_stage_tables.py", "places"): {58: "addresses and offsets where the test changes a byte, no values"},
 }
 

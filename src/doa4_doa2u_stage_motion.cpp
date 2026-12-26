@@ -18,6 +18,7 @@ constexpr uint32_t kVersion = 1;
 constexpr size_t kHeadSize = 12, kNameSize = 24, kEntrySize = 45;
 constexpr uint8_t kFloat = 1, kShort = 2;
 constexpr uint64_t kAlign = 16;
+constexpr uint32_t kMostColumns = 4096;  // and layers; the widest real table, an animal's points, has 424
 
 uint32_t U32(const uint8_t* p) {
   return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -110,6 +111,9 @@ std::optional<Motion> ParseMotion(std::vector<uint8_t> file, std::string* error)
     const uint32_t place = U32(fields + 12), length = U32(fields + 16);
     if (!SizesMatch(table.dims, type == kFloat ? sizeof(float) : sizeof(int16_t), length)) {
       return refuse("the sizes of table " + table.name + " do not match its length");
+    }
+    if (table.dims[1] > kMostColumns || table.dims[2] > kMostColumns) {
+      return refuse("table " + table.name + " has more than " + std::to_string(kMostColumns) + " columns or layers");
     }
     if (place % kAlign || place < end) return refuse("table " + table.name + " starts at a bad place");
     end = uint64_t(place) + length;

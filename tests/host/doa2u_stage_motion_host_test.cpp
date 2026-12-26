@@ -183,6 +183,10 @@ void TestDamage() {
   CHECK(Refusal(Build({{"A", 2, {1, 0, 0}, one}})) == sizes);
   CHECK(Refusal(Build({{"A", 1, {0x80000000u, 0x80000000u, 8}, {}}})) == sizes);
   CHECK(Refusal(Build({{"A", 1, {0x40000000u, 0, 0}, {}}})) == sizes);
+  const std::string wide = "table A has more than 4096 columns or layers";
+  CHECK(Refusal(Build({{"A", 1, {0, 4097, 0}, {}}})) == wide);
+  CHECK(Refusal(Build({{"A", 2, {0, 1, 4097}, {}}})) == wide);
+  CHECK(Refusal(Build({{"A", 2, {0, 4096, 4096}, {}}})) == "read");
   Bytes f = Head(1);
   PutEntry(f, "A", 1, {0x60000000u, 0, 0}, 64, 0x80000000u);  // 4 times the rows, cut to 32 bits, is the length
   CHECK(Refusal(With(f, 20)) == sizes);
@@ -219,7 +223,8 @@ void TestCutAnywhere() {
 }
 
 // Every bit of the header and the list turned over, and every byte of them made 0 and 255: refused with a text, or read
-// as another file. Never the same tables again, and never a read outside the file (the hardened vector would stop it).
+// as another file. Never the same tables again. A read outside the file would go unseen here: the reader works on plain
+// pointers, which the hardened vector does not watch. A build with -fsanitize=address would show it.
 void TestHeaderBits() {
   const Bytes file = Sample();
   const size_t end = kHead + kEntry * 5;
