@@ -29,7 +29,8 @@ int failures = 0;
 
 // A sound device that plays 44,100 frames a second by the test's clock. Like the real ones it takes at most three blocks
 // and nothing while it is closed; waveOut gives a block's place back once the whole block has been played, SDL counts
-// every frame. It can refuse to open, refuse a write, stand still, and (SDL) say that it is gone.
+// every frame. It can refuse to open, refuse a write, stand still, and (SDL) say that it is gone. Its calls can take time,
+// while it plays nothing.
 struct FakeDevice final : SfxDevice {
   // what the test sets
   bool counts_frames = false;  // SDL's way
@@ -37,6 +38,8 @@ struct FakeDevice final : SfxDevice {
   bool refuse_write = false;
   bool stands_still = false;
   bool gone = false;
+  int64_t* now = nullptr;  // the test's clock
+  int64_t open_takes = 0, write_takes = 0, play_on_takes = 0;
   // what happened
   bool open = false;
   std::vector<int64_t> opens;  // when it was asked to, whether it did or not
@@ -50,8 +53,15 @@ struct FakeDevice final : SfxDevice {
     clock.MoveTo(ms);
     clock.paused = paused;
   }
+  void Take(int64_t ms) {
+    const bool still = stands_still;
+    stands_still = true;
+    MoveTo(*now += ms);
+    stands_still = still;
+  }
   bool Open() override {
     opens.push_back(clock.now_ms);
+    Take(open_takes);
     if (open) ++misuses;
     if (refuse_open || gone) return false;
     open = true;
@@ -70,6 +80,7 @@ struct FakeDevice final : SfxDevice {
       ++misuses;
       return false;
     }
+    Take(write_takes);
     if (refuse_write || gone) return false;
     written.insert(written.end(), frames.begin(), frames.end());
     clock.Add(1024);
@@ -82,6 +93,7 @@ struct FakeDevice final : SfxDevice {
   int QueuedFrames() override { return gone ? -1 : Waiting(); }
   void Pause(bool on) override {
     if (!open) ++misuses;
+    if (!on) Take(play_on_takes);
     clock.paused = on;
   }
   void Drop() override {
@@ -104,6 +116,7 @@ struct Rig {
   int64_t now = 0;
 
   Rig() {
+    device->now = &now;
     out.SetClip(sfx_script::kSaw, sfx_script::Saw());
     out.SetClip(sfx_script::kSquare, sfx_script::Square());
     out.SetClip(sfx_script::kNoise, sfx_script::Noise());
@@ -394,14 +407,12 @@ void ComesBackAfterALoss(Break how) {
   if (how == Break::kGone) r.device->gone = true;
   if (how == Break::kStandsStill) r.device->stands_still = true;
   r.device->refuse_open = true;
-  int64_t lost = 0;
-  r.Run(broke + 14000, [&] {
-    if (!r.device->open && lost == 0) lost = r.now - 20;  // the wait after the pass that found out
-  });
-  CHECK(lost > 0);
-  // A refused write or a device that is gone shows within a block, one that stands still after its second.
-  const int64_t least = how == Break::kStandsStill ? 960 : 0;
-  CHECK(lost - broke >= least && lost - broke <= least + 70);
+  while (r.device->open && r.now < broke + 5000) r.Run(r.now + 1);
+  const int64_t lost = r.now - 20;  // the wait after the pass that found out
+  // A refused write or a device that is gone shows within a block, one that stands still after its three seconds.
+  const int64_t least = how == Break::kStandsStill ? 2960 : 0;
+  CHECK(lost - broke >= least && lost - broke <= least + 90);
+  r.Run(lost + 12500);
   CHECK(r.device->closes == 1);
   CHECK(r.device->opens.size() == 4);  // the first one, and those after 1, 6 and 11 s
   CheckTries(r.device->opens, 1, lost);
@@ -409,16 +420,17 @@ void ComesBackAfterALoss(Break how) {
 
   const size_t before = r.device->written.size();
   r.device->refuse_write = r.device->gone = r.device->stands_still = r.device->refuse_open = false;
-  r.Run(broke + 18500);
+  r.Run(lost + 16600);
   CHECK(r.device->opens.size() == 5 && r.device->open);
   CheckTries(r.device->opens, 1, lost);
   CHECK(r.warnings.size() == 1 && r.notes.size() == 1);
   if (!r.notes.empty()) CHECK(r.notes[0] == "Stage sounds are back");
-  // The sound has gone on by the clock meanwhile, in whole blocks.
+  // The sound has gone on by the clock meanwhile: in whole blocks, and what was left of the block that played when the
+  // device was lost is not known either.
   CHECK(r.device->written.size() > before);
   if (r.device->written.size() > before && r.device->opens.size() == 5) {
     const int place = Place(r.device->written[before]), by_clock = FramesIn(r.device->opens[4]);
-    CHECK(place > by_clock - 1024 - kNear && place < by_clock + kNear);
+    CHECK(place > by_clock - 2048 - kNear && place < by_clock + kNear);
   }
   CHECK(r.device->misuses == 0);
 }
@@ -460,6 +472,109 @@ void ADeviceThatOpensButDoesNotPlayIsNotBack(Break how) {
   }
   CHECK(r.warnings.size() == 1 && r.notes.empty());
   CHECK(r.device->misuses == 0);
+}
+
+// A driver may take seconds to open, to play on or to take a block. That is no stall, and a real one is still found.
+template <typename Fn>
+void SlowCallsAreNoStall(bool counts_frames, int64_t silent_ms, Fn slow) {
+  Rig r;
+  UseRamp(r);
+  r.device->counts_frames = counts_frames;
+  int most = 0;
+  const auto watch = [&] { most = std::max(most, r.device->Waiting()); };
+  r.out.Play(kLong, 1.5f, 0);
+  slow(r);
+  r.Run(15000, watch);
+  CHECK(r.device->opens.size() == 1 && r.device->closes == 0 && r.device->open);
+  CHECK(r.warnings.empty());
+  CHECK(most > 2048 && most <= 3072);
+  CHECK(r.device->misuses == 0);  // among them: a write over the bound
+  const std::vector<int16_t>& written = r.device->written;
+  const int played = FramesIn(r.now - silent_ms);
+  CHECK(static_cast<int>(written.size()) > played - 100 && static_cast<int>(written.size()) <= played + 3072 + 2048);
+  CHECK(!written.empty() && std::abs(Place(written.back()) - static_cast<int>(written.size())) < kNear);  // all of it, in order
+
+  r.device->stands_still = true;
+  const int64_t broke = r.now;
+  while (r.device->open && r.now < broke + 5000) r.Run(r.now + 1, watch);
+  CHECK(!r.device->open && r.now - broke >= 2980 && r.now - broke <= 3080);
+  CHECK(r.warnings.size() == 1 && most <= 3072);
+}
+
+void SlowDevices() {
+  for (bool counts_frames : {false, true}) {
+    for (int64_t ms : {1000, 2000, 4000}) {
+      SlowCallsAreNoStall(counts_frames, ms, [ms](Rig& r) { r.device->open_takes = ms; });
+    }
+    SlowCallsAreNoStall(counts_frames, 1000 + 4000, [](Rig& r) {  // out of the pause menu
+      r.Run(1000);
+      r.device->play_on_takes = 4000;
+      r.Run(2000, [&] { r.out.SetPaused(true, r.now); });
+      r.out.SetPaused(false, r.now);
+    });
+    SlowCallsAreNoStall(counts_frames, 4000, [](Rig& r) {  // one block
+      r.Run(1000);
+      const size_t before = r.device->written.size();
+      r.device->write_takes = 4000;
+      while (r.device->written.size() == before) r.Run(r.now + 1);
+      r.device->write_takes = 0;
+    });
+    SlowCallsAreNoStall(counts_frames, 10000, [](Rig& r) {  // the PC slept
+      r.Run(1000);
+      r.device->Take(10000);
+    });
+    SlowCallsAreNoStall(counts_frames, 11000, [](Rig& r) {  // in the pause menu; the game thread woke up first
+      r.Run(1000);
+      r.Run(2000, [&] { r.out.SetPaused(true, r.now); });
+      r.device->Take(10000);
+      r.out.SetPaused(false, r.now);
+    });
+  }
+}
+
+// The three seconds of a stall count from the end of the call that made the device play, however short it was.
+void AStallCountsFromTheEndOfTheCall() {
+  Rig opened;
+  opened.device->stands_still = true;
+  opened.device->open_takes = 900;
+  opened.out.Play(sfx_script::kSquare, 1.0f, 0);
+  while (opened.device->closes == 0 && opened.now < 9000) opened.Run(opened.now + 1);
+  CHECK(opened.now >= 900 + 3000 && opened.now <= 900 + 3060);
+
+  Rig resumed;
+  UseRamp(resumed);
+  resumed.out.Play(kLong, 1.5f, 0);
+  resumed.Run(1000);
+  resumed.Run(2000, [&] { resumed.out.SetPaused(true, resumed.now); });
+  resumed.device->stands_still = true;
+  resumed.device->play_on_takes = 900;
+  resumed.out.SetPaused(false, resumed.now);
+  const int64_t start = resumed.now;
+  while (resumed.device->closes == 0 && resumed.now < 9000) resumed.Run(resumed.now + 1);
+  CHECK(resumed.now - start >= 900 + 3000 && resumed.now - start <= 900 + 3060);
+}
+
+// The seconds between two tries count from the end of the first, and the sounds go on while a device opens.
+void SlowTries() {
+  Rig r;
+  UseRamp(r);
+  r.device->refuse_open = true;
+  r.device->open_takes = 6000;  // longer than the wait between two tries
+  r.out.Play(kLong, 1.5f, 0);
+  r.Run(15000);
+  CHECK(r.device->opens.size() == 2);
+  if (r.device->opens.size() == 2) CHECK(r.device->opens[1] >= 7000 && r.device->opens[1] <= 7040);
+  r.device->refuse_open = false;
+  r.device->open_takes = 2000;
+  r.Run(22000);
+  CHECK(r.device->opens.size() == 3 && r.device->open);
+  if (r.device->opens.size() == 3) CHECK(r.device->opens[2] >= 18000 && r.device->opens[2] <= 18060);  // 7 s, 6 s and 5 s
+  CHECK(!r.device->written.empty());
+  if (!r.device->written.empty() && r.device->opens.size() == 3) {
+    const int place = Place(r.device->written[0]), by_clock = FramesIn(r.device->opens[2] + 2000);
+    CHECK(place > by_clock - 1024 - kNear && place < by_clock + kNear);
+  }
+  CHECK(r.warnings.size() == 1 && r.notes.size() == 1 && r.device->misuses == 0);
 }
 
 // Nobody asks for a sound: nothing is tried. The next sound does not have to wait either.
@@ -582,6 +697,9 @@ int main() {
   AFirstOpeningThatFailsIsTriedAgainAsSlowly();
   ADeviceThatOpensButDoesNotPlayIsNotBack(Break::kWrite);
   ADeviceThatOpensButDoesNotPlayIsNotBack(Break::kStandsStill);
+  SlowDevices();
+  AStallCountsFromTheEndOfTheCall();
+  SlowTries();
   NoTriesWithoutASound();
   ALossInThePauseMenu();
   SoundsStartedDuringALoss();

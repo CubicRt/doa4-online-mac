@@ -39,8 +39,8 @@ std::unique_ptr<SfxDevice> MakeSfxDevice();
 
 // SDL's audio has to be up while MakeSfxDevice()'s device is in use, and SDL allows starting and stopping it on the main
 // thread only. Hold(true) before the first sound, Hold(false) once the mixer has stopped; each may be called again.
-// Windows needs neither.
-void HoldSfxAudio(bool on);
+// Windows needs neither. Answers why SDL's audio did not start, or nothing.
+std::string HoldSfxAudio(bool on);
 
 // Read anew on every pass.
 struct SfxSettings {
@@ -56,7 +56,8 @@ class SfxOut {
   static constexpr size_t kMaxVoices = 8;
   static constexpr int64_t kLoopStaleMs = 350;    // a loop nobody has asked for again has ended
   static constexpr int64_t kIdleCloseMs = 2000;   // without a sound
-  static constexpr int64_t kStallMs = 1000;       // the device has stopped taking frames
+  static constexpr int64_t kStallMs = 3000;       // the device has stopped taking frames
+  static constexpr int64_t kLongPassMs = 1000;    // so long after the last pass its times say nothing
   static constexpr int64_t kFirstRetryMs = 1000;  // after a loss, and after a first opening that failed
   static constexpr int64_t kRetryMs = 5000;       // from then on
 
@@ -107,7 +108,12 @@ class SfxOut {
   bool open_ = false;
   bool held_ = false;           // the pause menu is up
   int queued_ = 0;              // as the last pass left it
-  int64_t progress_ms_ = 0;     // when the queue was last seen moving
+  int64_t progress_ms_ = 0;     // when the queue was last seen moving, or could begin to
+  // A device call can take seconds, and a pass knows only when it began. What counts from the end of such a call waits
+  // for the next pass:
+  bool started_ = false;        // the device was opened or let go on: progress_ms_ starts there
+  int64_t retry_in_ms_ = 0;     // next_open_ms_ is this long after it
+  bool reopened_ = false;       // the sounds ran on while it opened
   bool trouble_ = false;        // no working device; over once one has played something
   int64_t next_open_ms_ = 0;    // while trouble_
   int64_t behind_ = 0;          // while there is no device: thousandths of a frame the sounds still have to run on

@@ -42,7 +42,7 @@ void OnSparringReset(PPCContext& ctx, uint8_t* base);
 bool IsCustomStageActive(const uint8_t* base);
 // The game's own effects volume (0 to 1), which the stages' sounds follow.
 void SetHostSeVolume(float vol);
-// Ends the stages' sounds for good, before the program ends its own audio. Main thread only.
+// Ends the stages' sounds for good, before the program ends its own audio. Main thread only; a second call does nothing.
 void StopSounds();
 
 }  // namespace doa4::doa2u_stages

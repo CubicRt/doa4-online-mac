@@ -217,6 +217,8 @@ extern "C" void doa4_set_fiber_beat_enabled(bool on);                         //
 class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListener {
  public:
   DeadOrAlive4App() : TitleApp("dead_or_alive_4", kPPCImageConfig) {}
+  // An exception that leaves the main loop skips OnStop; the stages' sounds must not outlive the app even then.
+  ~DeadOrAlive4App() override { doa4::doa2u_stages::StopSounds(); }
 
   // True while first-run setup or a start-up import offer is open before LaunchTitle().
   bool NeedsSetup() const { return needs_setup_; }
@@ -1301,7 +1303,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     stopped_once_ = true;
     active_app_ = nullptr;
     doa4_arm_shutdown_watchdog();
-    doa4::doa2u_stages::StopSounds();  // while SDL is up; should a sound device hang, the watchdog ends the wait
     doa4::rp::FlushLog();
     doa4::rp::hash::FlushBetween();
 #if defined(DOA4_ROLLBACK)
@@ -1378,6 +1379,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     gfx_stop_.store(true, std::memory_order_release);
     if (gfx_test_thread_.joinable()) gfx_test_thread_.join();
     if (extras_thread_.joinable()) extras_thread_.join();
+    // While SDL is up, but after all that must be saved: should a sound device hang, the watchdog ends the wait.
+    doa4::doa2u_stages::StopSounds();
     TitleApp::OnStop();
   }
 

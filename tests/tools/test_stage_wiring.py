@@ -126,12 +126,15 @@ class StageWiring(unittest.TestCase):
         text, app = code("doa4_doa2u_stages.cpp"), code("dead_or_alive_4_app.h")
         self.assertEqual(text.count("HoldSfxAudio("), 2)
         install = text[text.index("void Install("):text.index("namespace { void ShowOurCards(")]
-        self.assertRegex(install, r"if \(!NoStages\(\)\) doa4::host_sfx::HoldSfxAudio\(true\); \}\s*$")
+        self.assertRegex(install, r"if \(!NoStages\(\)\) HoldSounds\(\); \}\s*$")
+        self.assertRegex(text, r"void HoldSounds\(\) \{ const std::string why = doa4::host_sfx::HoldSfxAudio\(true\); "
+                               r"if \(why\.empty\(\)\) return; SfxMixerThread\(\)\.Stop\(\); REXLOG_WARN\([^;]*why\); \}")
         self.assertIn("void StopSounds() { SfxMixerThread().Stop(); doa4::host_sfx::HoldSfxAudio(false); }", text)
-        self.assertEqual(app.count("StopSounds("), 1)
-        stop = app[app.index("void OnStop() override {"):]
-        self.assertRegex(stop, r"^[^}]*doa4_arm_shutdown_watchdog\(\); doa4::doa2u_stages::StopSounds\(\);")
-        self.assertGreater(stop.index("TitleApp::OnStop();"), stop.index("StopSounds("))
+        # last of the app's own work, so that a sound device that hangs costs nothing else; and after an exception
+        self.assertEqual(app.count("StopSounds("), 2)
+        self.assertEqual(app.count("doa4::doa2u_stages::StopSounds(); TitleApp::OnStop(); }"), 1)
+        self.assertIn("~DeadOrAlive4App() override { doa4::doa2u_stages::StopSounds(); }", app)
+        self.assertLess(app.index("doa4_arm_shutdown_watchdog();"), app.index("StopSounds(); TitleApp::OnStop();"))
 
 
     # ---- where the stages may act (src/doa4_doa2u_stage_gate.h) and the way back to Tatami ----
@@ -271,7 +274,6 @@ class StageWiring(unittest.TestCase):
         self.assertIn("REX_HOOK_RAW(sub_823E45F8) { doa4::doa2u_stages::OnFightStageLoad(base); ", tiers)
         self.assertIn("doa4::doa2u_stages::OnStagePageOpen(ctx, base); __imp__sub_825379D0(ctx, base); }", tiers)
 
-    # sub_823FBE18 reads the result of this hook: it must be StepSlotLoad's, and that is the game's own step's (host test)
     # Every address and size was traced to the game's code; a wrong one would overwrite something else.
     def test_where_the_game_keeps_what_is_put_back(self):
         text = code("doa4_doa2u_stage_restore.h")
@@ -287,6 +289,7 @@ class StageWiring(unittest.TestCase):
                  "list_row": "0x8310B718"}
         self.assertEqual(fields, {**tables, **slots, **cards})
 
+    # sub_823FBE18 reads the result of this hook: it must be StepSlotLoad's, and that is the game's own step's (host test)
     def test_the_loader_gives_the_games_own_result(self):
         body = self.hooks()["sub_82401390"]
         self.assertRegex(body, r"\} const uint32_t slot = ctx\.r3\.u32 & 0xFFu; ctx\.r3\.u64 = doa4::doa2u_stages::StepSlotLoad\( "

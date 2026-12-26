@@ -97,7 +97,7 @@ void SfxOut::Lost(int64_t now_ms, const char* what) {
   CloseDevice();
   if (trouble_) return;  // it never came back: the next try is due 5 s after the last one
   trouble_ = true;
-  next_open_ms_ = now_ms + kFirstRetryMs;
+  retry_in_ms_ = kFirstRetryMs;
   log_(true, std::string("Stage sounds stopped: ") + what + "; it is tried again every few seconds");
 }
 
@@ -147,6 +147,10 @@ void SfxOut::RunOn(bool loop_live) {
 int SfxOut::Tick(int64_t now_ms, const SfxSettings& settings) {
   const int64_t elapsed = now_ms - last_tick_ms_;
   last_tick_ms_ = now_ms;
+  if (started_ || elapsed > kLongPassMs) progress_ms_ = now_ms;
+  started_ = false;
+  if (retry_in_ms_ > 0) next_open_ms_ = now_ms + retry_in_ms_;
+  retry_in_ms_ = 0;
 
   SfxPause::Act act;
   size_t n_held = 0;
@@ -177,6 +181,7 @@ int SfxOut::Tick(int64_t now_ms, const SfxSettings& settings) {
         queued_ = 0;
       }
       device_->Pause(false);
+      started_ = true;
     }
     log_(false, std::string("Stage sounds ") + (act == SfxPause::Act::kDrop ? "dropped" : "resumed") + " (" +
                     std::to_string(n_held) + " held)");
@@ -197,23 +202,28 @@ int SfxOut::Tick(int64_t now_ms, const SfxSettings& settings) {
     return 30;
   }
 
+  if (trouble_ && (!open_ || reopened_)) {
+    behind_ += elapsed * kRate;
+    RunOn(loop_live);
+  }
+  reopened_ = false;
   if (!open_) {
-    if (trouble_) {
-      behind_ += elapsed * kRate;
-      RunOn(loop_live);
-    }
     if (!any_active || (trouble_ && now_ms < next_open_ms_)) return 20;
     progress_ms_ = now_ms;
     if (!device_->Open()) {
       if (trouble_) {
-        next_open_ms_ = now_ms + kRetryMs;
+        retry_in_ms_ = kRetryMs;
       } else {
         Lost(now_ms, "the sound device does not open");
       }
       return 20;
     }
-    open_ = true;
-    if (trouble_) next_open_ms_ = now_ms + kRetryMs;  // should this one not last either
+    open_ = started_ = true;
+    if (trouble_) {
+      retry_in_ms_ = kRetryMs;  // should this one not last either
+      reopened_ = true;
+      return 1;
+    }
   }
 
   const int queued = device_->QueuedFrames();
@@ -363,7 +373,7 @@ class WaveOutDevice final : public SfxDevice {
 }  // namespace
 
 std::unique_ptr<SfxDevice> MakeSfxDevice() { return std::make_unique<WaveOutDevice>(); }
-void HoldSfxAudio(bool) {}
+std::string HoldSfxAudio(bool) { return {}; }
 
 #else
 namespace {
@@ -399,6 +409,8 @@ class SdlDevice final : public SfxDevice {
 
   int QueuedFrames() override {
     if (!stream_) return 0;
+    // SDL has taken the stream off its device. A device that was unplugged does not show here: the stream stays with
+    // the dead one, which goes on taking frames, until SDL moves it to the new default device.
     if (SDL_GetAudioStreamDevice(stream_) == 0) return -1;
     const int bytes = SDL_GetAudioStreamQueued(stream_);
     return bytes < 0 ? -1 : bytes / static_cast<int>(sizeof(int16_t));
@@ -421,14 +433,16 @@ class SdlDevice final : public SfxDevice {
 std::unique_ptr<SfxDevice> MakeSfxDevice() { return std::make_unique<SdlDevice>(); }
 
 // SDL counts the starts, so this never takes the game's own sound away.
-void HoldSfxAudio(bool on) {
-  if (on == g_sdl_audio_held.load()) return;
+std::string HoldSfxAudio(bool on) {
+  if (on == g_sdl_audio_held.load()) return {};
   if (on) {
-    g_sdl_audio_held.store(SDL_InitSubSystem(SDL_INIT_AUDIO));
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return SDL_GetError();
+    g_sdl_audio_held.store(true);
   } else {
     g_sdl_audio_held.store(false);
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
   }
+  return {};
 }
 #endif
 #endif  // DOA4_HOST_SFX_TEST

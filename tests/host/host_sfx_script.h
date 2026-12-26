@@ -1,5 +1,5 @@
 // Made-up sounds and scripts for the stages' effects mixer (src/doa4_host_sfx.cpp). host_sfx_host_test.cpp plays them on
-// the mixer and compares the sound with kRecorded. Those numbers come from the mixer as it was before it moved to that
+// the mixer and compares the sound with `recorded`. Those numbers come from the mixer as it was before it moved to that
 // file (doa4_doa2u_stages.cpp of commit 3bac4c7a): a small program included its text and this header, gave it a waveOut
 // that plays by PlayClock, and moved the clock by the time the mixer slept. Nothing here comes from a game file.
 #pragma once

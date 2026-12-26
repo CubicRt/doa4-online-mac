@@ -5271,6 +5271,14 @@ doa4::host_sfx::SfxThread& SfxMixerThread() {
   return thread;
 }
 
+// Main thread only; StopSounds lets go of it. Without it no sound could ever play, so none is tried.
+void HoldSounds() {
+  const std::string why = doa4::host_sfx::HoldSfxAudio(true);
+  if (why.empty()) return;
+  SfxMixerThread().Stop();
+  REXLOG_WARN("[doa4][DOA2U_STAGES] The stages' own sounds stay off, SDL's audio did not start: {}", why);
+}
+
 // The mixer thread, before every pass. The settings have locks of their own, and the window's focus may be asked for on
 // any thread (rex/ui/ui_system.h). Without a window there is no focus to lose.
 doa4::host_sfx::SfxSettings ReadSfxSettings() {
@@ -6335,7 +6343,7 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
 
   REXLOG_INFO("[doa4][DOA2U_STAGES] Installed stg.afs overlay ({} entries, {} dedicated Stage Select slot(s), saf_env={:#04x})",
               labels.size(), g_slots.size(), unsigned(g_saf_stage_id));
-  if (!NoStages()) doa4::host_sfx::HoldSfxAudio(true);  // here, on the main thread; StopSounds lets go of it
+  if (!NoStages()) HoldSounds();
 }
 
 namespace {
