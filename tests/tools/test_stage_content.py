@@ -32,10 +32,10 @@ from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-# (path in the repository, name of the hit) -> (its count, why it is ours). A hit of another count is reported again. The
+# (path in the repository, name of the hit) -> {count: why it is ours, ...}. A hit of another count is reported again. The
 # name is the table's, or "(numbers)" for a block, "(binary)" for a file (count: bytes), "(path)" (count: lines with one).
 ALLOWED = {
-    ("tests/tools/test_stage_content.py", "(path)"): (2, "made-up paths in the tests of the first version, e50aa9cc"),
+    ("tests/tools/test_stage_content.py", "(path)"): {2: "made-up paths in the tests of the first version, e50aa9cc"},
 }
 
 # Arrays are looked for here; everything else in every file.
@@ -75,7 +75,7 @@ C_TOKEN = re.compile(r"""
 """, re.VERBOSE | re.DOTALL)
 PY_TOKEN = re.compile(r"""
   (?P<com>\#[^\n]*)
- |(?P<str>(?P<prefix>[rRbBuUfFtT]{0,2})(?P<quote>\"{3}|'{3}|"|')(?P<text>(?:\\.|(?!(?P=quote)).)*?)(?P=quote))
+ |(?P<str>(?P<prefix>[rRbBuUfFtT]{0,2})(?P<quote>\"{3}|'{3}|"|')(?P<text>(?:\\.|(?!(?P=quote))[^\\])*?)(?P=quote))
  |(?P<num>0[xXbBoO][0-9A-Fa-f_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?\d+)?[jJ]?)
  |(?P<id>[^\W\d]\w*)
  |(?P<cont>\\\r?\n)
@@ -490,9 +490,9 @@ def full_windows(items, limit, most_words):
             yield first, last
 
 
-def block_hits(rows, new):
-    """Hits in the lines `new` of a file's (line number, text) rows; what stands between them does not part a block."""
-    items, spans = [item for item in block_items(rows) if item[0] in new], []
+def block_hits(items, lines):
+    """Hits in these lines of a file's block_items; what stands between them does not part a block."""
+    items, spans = [item for item in items if item[0] in lines], []
     for first, last in sorted(w for limits in BLOCKS for w in full_windows(items, *limits)):
         if spans and first <= spans[-1][1]:
             spans[-1][1] = max(last, spans[-1][1])
@@ -530,7 +530,13 @@ def scan_blob(path, data, added=None):
     arrays = [h for h in arrays if any(n in new for n in range(h.line, h.end + 1))]
     inside = set().union(*(range(h.line, h.end + 1) for h in arrays))
     paths = [n for n, line in rows if LOCAL_PATH.search(line)]
-    found = arrays + block_hits(rows, new - inside)
+    items = block_items(rows)
+    found = arrays + block_hits(items, new - inside)
+    # what the array rule could not read in an array: hex, calculations, short calls
+    for first, end in sorted({(h.line, h.end) for h in arrays}):
+        for block in block_hits(items, range(first, end + 1)):
+            if block.count > sum(h.count for h in arrays if h.line <= block.end and block.line <= h.end):
+                found.append(block)
     found += [Hit(n, n, "(path)", len(paths), f"absolute local path ({len(paths)} line(s) with one)")
               for n in paths if n in new]
     return sorted(found, key=lambda h: h.line)
@@ -599,8 +605,7 @@ def commit_hits(repo, commit, parents):
 
 
 def is_listed(hit, allowed):
-    count, reason = allowed.get((hit.path, hit.name)) or (None, "")
-    return bool(hit.name) and count == hit.count and bool(reason.strip())
+    return bool(hit.name) and bool(allowed.get((hit.path, hit.name), {}).get(hit.count, "").strip())
 
 
 def run_guard(repo, commit_range, exclude=(), allowed=None):
@@ -904,6 +909,12 @@ class Scan(unittest.TestCase):
                    "spec.loader.exec_module(guard)\n"
                    "texts = ['12 ' * 200 + 'end', '1' * 20000 + 'x', '1.' * 9000 + 'x', '1_' * 9000 + '!', 'a1' * 9000 + '.',\n"
                    "         '(' * 900, 'a<' * 9000, '-' * 20000, 'a::' * 6000, chr(39) * 9001, '/*' * 9000]\n"
+                   "back, two, one, end = chr(92), chr(34), chr(39), chr(10)\n"
+                   "rules = ('r = ' + two + (back * 2 + 'd+') * 2 + two + end) * 20\n"
+                   "whole = ['x = f' + two + '{' + one + two + one + '}' + two + end + rules,\n"  # valid from Python 3.12 on
+                   "         one + (back + 'd') * 30, two + (back + 'd') * 30, 'T = [' + one + 'a' + end + rules]\n"
+                   "for text in whole:\n"
+                   "    guard.scan_blob('tools/x_stage.py', text.encode())\n"
                    "for text in texts:\n"
                    "    for shape, ending in (('K = %s%s%s', 'py'), ('k = %s%s%s;', 'cpp'), ('%s%s%s', 'txt')):\n"
                    "        for quote in (chr(34), ''):\n"
@@ -1056,27 +1067,70 @@ class Guard(unittest.TestCase):
     def test_listed_array_with_reason_passes(self):
         path = "src/x_stage.h"
         commit = self.repo.commit({path: c_array("kName", 17) + c_array("kOther", 17)})
-        listed = {(path, "kName"): (17, "drawn by us, 2026-12-20")}
+        listed = {(path, "kName"): {17: "drawn by us, 2026-12-20"}}
         self.assertEqual(self.hits(), [(commit, path, 1), (commit, path, 2)])
         self.assertEqual(self.hits(allowed=listed), [(commit, path, 2)])
-        self.assertEqual(len(self.hits(allowed={(path, "kName"): (17, "  ")})), 2)
-        self.assertEqual(len(self.hits(allowed={("src/y_stage.h", "kName"): (17, "drawn by us")})), 2)
+        self.assertEqual(len(self.hits(allowed={(path, "kName"): {17: "  "}})), 2)
+        self.assertEqual(len(self.hits(allowed={("src/y_stage.h", "kName"): {17: "drawn by us"}})), 2)
         # the entry is for the table that was looked at: one of another size is a hit again, bigger or smaller
-        self.assertEqual(len(self.hits(allowed={(path, "kName"): (18, "drawn by us")})), 2)
+        self.assertEqual(len(self.hits(allowed={(path, "kName"): {18: "drawn by us"}})), 2)
         grown = self.repo.commit({path: c_array("kName", 900) + c_array("kOther", 17)})
         self.assertEqual(self.hits(f"{commit}..HEAD", allowed=listed), [(grown, path, 1)])
+
+    def test_several_counts_of_one_name(self):
+        path = "assets/plain.txt"
+        prose = " ".join(letters(i) for i in range(200)) + "\n"
+        rows = [f"{100 + i} {i} 7\n" for i in range(30)]
+        self.repo.commit({path: "".join(rows[:20])})
+        self.repo.commit({path: "".join(rows[:20]) + prose + "".join(rows)})  # a second block in a later commit
+        both = {60: "our first", 90: "our second"}
+        self.assertEqual(len(self.hits()), 2)
+        self.assertEqual(self.hits(allowed={(path, "(numbers)"): both}), [])
+        self.assertEqual([h[2] for h in self.hits(allowed={(path, "(numbers)"): {60: "our first"}})], [22])
+        self.assertEqual([h[2] for h in self.hits(allowed={(path, "(numbers)"): {60: " ", 90: "our second"}})], [1])
+
+    def test_a_listed_array_does_not_hide_what_else_is_in_it(self):
+        path = "tools/x_stage.py"
+        listed = {(path, "T"): {17: "ours"}}
+        data = hex_text(6100)
+        inside = (
+            ("hex", ",\n".join(f'"{data[i * 60 + i % 7:][:60]}"' for i in range(100))),
+            ("times a scale", ",\n".join(f"{i}.5 * s" for i in range(100))),
+            ("short calls", ",\n".join(f"Key(s, {i}, 7)" for i in range(100))),
+        )
+        for label, rows in inside:
+            with self.subTest(label=label):
+                before = self.repo.git("rev-parse", "HEAD")
+                self.repo.commit({path: "T = [" + nums(17) + ",\n" + rows + "]\n"})
+                hits = run_guard(self.repo.dir, f"{before}..HEAD", allowed=listed).hits
+                self.assertEqual([h.name for h in hits], ["(numbers)"])
+                self.assertGreater(hits[0].count, 50)
+        # a few rows that come later hide behind a big count no better
+        big = "T = [\n" + "".join(f"{i}.5,\n" for i in range(400))
+        before = self.repo.commit({path: big + "]\n"})
+        self.repo.commit({path: big + "".join(f'"{data[i * 60:][:60]}",\n' for i in range(4)) + "]\n"})
+        hits = run_guard(self.repo.dir, f"{before}..HEAD", allowed={(path, "T"): {400: "ours"}}).hits
+        self.assertEqual([(h.name, h.count) for h in hits], [("(numbers)", 460)])
+        self.assertEqual(self.hits(f"{before}..HEAD", allowed={(path, "T"): {400: "ours"}, (path, "(numbers)"): {460: "ours"}}), [])
+        # what the array rule has read is not told twice, also for two arrays that share a line
+        for text in (big + "]\n", "A = [" + nums(40) + "]; B = [" + nums(40) + "]\n"):
+            self.assertNotIn("(numbers)", [h.name for h in scan(path, text)])
+        text = "A = [" + nums(17) + "]; B = [" + nums(17) + f", '{data[:240]}']\n"
+        self.assertEqual([h.name for h in scan(path, text)].count("(numbers)"), 1)
+        # a big array somewhere else in the file is no excuse
+        self.assertEqual([h.name for h in scan(path, text + big + "]\n")].count("(numbers)"), 1)
 
     def test_table_without_a_name_cannot_be_listed(self):
         path = "tools/x_stage.py"
         self.repo.commit({path: "def f():\n    return [" + nums(17) + "]\n"})
-        self.assertEqual(len(self.hits(allowed={(path, None): (17, "why"), (path, ""): (17, "why")})), 1)
+        self.assertEqual(len(self.hits(allowed={(path, None): {17: "why"}, (path, ""): {17: "why"}})), 1)
 
     def test_block_in_an_unwatched_file(self):
         path = "assets/plain.obj"
         rows = ["v 1.5 2.5 3.5\n"] * 40
         commit = self.repo.commit({path: "o x\n" + "".join(rows)})
         self.assertEqual(self.hits(), [(commit, path, 2)])
-        self.assertEqual(self.hits(allowed={(path, "(numbers)"): (120, "our cube")}), [])
+        self.assertEqual(self.hits(allowed={(path, "(numbers)"): {120: "our cube"}}), [])
         # rows between lines that were there before are one block
         frame = self.repo.commit({"assets/frame.txt": "{\n}\n" * 30})
         filled = self.repo.commit({"assets/frame.txt": "{\n1.5 2.5\n}\n" * 30})
@@ -1123,7 +1177,7 @@ class Guard(unittest.TestCase):
                 before = self.repo.git("rev-parse", "HEAD")
                 first = self.repo.commit({path: "int a;\n" + bad})
                 self.assertEqual(self.hits(f"{before}..HEAD"), [(first, path, 2)])
-                self.assertEqual(self.hits(f"{before}..HEAD", allowed={(path, "(path)"): (1, "a made-up one")}), [])
+                self.assertEqual(self.hits(f"{before}..HEAD", allowed={(path, "(path)"): {1: "a made-up one"}}), [])
                 self.repo.commit({path: "int a;\n" + bad + "int b;\n"})
                 self.assertEqual(self.hits(f"{first}..HEAD"), [])
 
@@ -1140,7 +1194,7 @@ class Guard(unittest.TestCase):
                 before = self.repo.git("rev-parse", "HEAD")
                 commit = self.repo.commit({path: b"\0\1\2"})
                 self.assertEqual(self.hits(f"{before}..HEAD"), [(commit, path, 1)])
-                self.assertEqual(self.hits(f"{before}..HEAD", allowed={(path, "(binary)"): (3, "our icon")}), [])
+                self.assertEqual(self.hits(f"{before}..HEAD", allowed={(path, "(binary)"): {3: "our icon"}}), [])
                 changed = self.repo.commit({path: b"\0\1\3"})
                 self.assertEqual(self.hits(f"{commit}..HEAD"), [(changed, path, 1)])
                 self.repo.commit({path: None})
