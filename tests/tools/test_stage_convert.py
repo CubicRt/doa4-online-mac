@@ -1,0 +1,782 @@
+"""Tests for the stage converter: tools/doa2u_importer/stages/ convert.py, sounds.py and pack.py.
+
+  py -3 -B tests/tools/test_stage_convert.py -v        needs numpy and Pillow, so not -I with per-user packages
+
+Most tests use small made-up game files that are built here. The proof needs the games, and output of the converter as it was
+before it moved into the importer; a test whose folder is not given in the environment says "skipped" with the variable's name:
+  DOA2U_TEST_FOLDER       the folder that holds DOA2U's datahdd.afs, or the one above it
+  DOA4_TEST_FOLDER        the folder that holds DOA4's stg.afs
+  DOA2U_STAGES_REFERENCE  <stage>/original/ and <stage>/upscaled/ with stage.tp and stage_dat.bin, <stage>/pictures/ with the
+                          finished pictures as <name>.png, <stage>/sounds/ with the sound files
+  DOA2U_STAGES_OLD_TREE   the tree that still has the old converter
+Upscaled references hold only for the numpy and Pillow they were made with: make them with the importer's own Python.
+A failed check names files and lengths, never a value.
+"""
+import ast
+import contextlib
+import hashlib
+import importlib.util
+import io
+import math
+import os
+import random
+import re
+import struct
+import sys
+import tempfile
+import unittest
+import zlib
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TOOLS = os.path.normpath(os.path.join(HERE, "..", "..", "tools"))
+sys.path.insert(0, TOOLS)
+
+HAS_NUMPY = all(importlib.util.find_spec(name) is not None for name in ("numpy", "PIL"))
+if HAS_NUMPY:
+    import numpy as np
+    from PIL import Image
+    from doa2u_importer import sources as folders
+    from doa2u_importer.stages import StageError, StagesRefused, convert, pack, sounds
+    from doa2u_importer.stages import tables as game_tables
+    PEAKS, ISLAND, AQUARIUM = convert.STAGES
+
+needs_numpy = unittest.skipUnless(HAS_NUMPY, "numpy or Pillow is not installed for this Python")
+
+
+# ---- made-up game files --------------------------------------------------------------------------------------------
+
+
+def archive(entries):
+    """An AFS archive of {name: bytes}."""
+    at, table, body = 8 + 8 * len(entries) + 8, b"", b""
+    for data in entries.values():
+        table += struct.pack("<II", at + len(body), len(data))
+        body += data
+    names = b"".join(name.encode("ascii").ljust(48, b"\0") for name in entries)
+    table += struct.pack("<II", at + len(body), len(names))
+    return struct.pack("<4sI", b"AFS\0", len(entries)) + table + body + names
+
+
+def picture(number, kind=0x0C, side=16):
+    """(format, bytes) of a square picture that no other number gives; its first block of DXT1 has a hole."""
+    size = side * side * {0x0C: 1, 0x0E: 2, 0x0F: 2, 0x06: 8}[kind] // 2
+    noise = random.Random(number * 7 + kind)
+    data = bytearray(noise.randbytes(size))
+    if kind == 0x0C:
+        data[:8] = struct.pack("<HHI", number, 0xFFFF, 0xFFFFFFFF)
+    return kind, side, bytes(data)
+
+
+def model(parts, pictures):
+    """A stage model. parts: [(points of (x, y, z), [picture numbers])]; every part has its points in both buffers and is drawn as
+    one strip per picture, from the first buffer and, for the first picture, from the second as well."""
+    head = 0x14 + 0x14 + 4 * len(parts)
+    blobs, at = [], 0x14 + 4 * len(parts) + 0x14
+    pointers = []
+    for points, numbers in parts:
+        pointers.append(at)
+        draws = [(0, n) for n in numbers] + [(1, n) for n in numbers[:1]]
+        at += 0x90 + 0x90 * len(draws) + 0x14
+        blobs.append((points, draws))
+    size = at
+    first_picture = 0x14 + size
+    head = (first_picture + 20 * len(pictures) + 4 + 0x7FF) & ~0x7FF
+    data, places = bytearray(), []
+    for _, _, body in pictures:
+        places.append(len(data))
+        data += body
+    out = bytearray(size)
+    struct.pack_into("<4s4I", out, 0, b"MDL\0", len(parts), len(pictures), 0, len(parts))
+    struct.pack_into("<%dI" % len(parts), out, 0x14, *pointers)
+    for pointer, (points, draws) in zip(pointers, blobs):
+        count = len(points)
+        big = head + len(data)
+        for i, (x, y, z) in enumerate(points):
+            data += struct.pack("<8f", x, y, z, 0.0, 1.0, 0.0, (i % 4) / 4, (i // 4) / 4)
+        small = head + len(data)
+        for i, (x, y, z) in enumerate(points):
+            data += struct.pack("<3fI2f", x, y, z, 0xFF808080, (i % 4) / 4, (i // 4) / 4)
+        order = head + len(data)
+        data += struct.pack("<%dH" % count, *range(count))
+        struct.pack_into("<8I", out, pointer + 0x0C, count, big, count, order, count, small, count, order)
+        for k, (buffer, number) in enumerate(draws):
+            at = pointer + 0x90 + 0x90 * k
+            struct.pack_into("<I4xI", out, at, 0x90, 0)
+            struct.pack_into("<4f", out, at + 0x20, 1.0, 1.0, 1.0, 1.0)
+            struct.pack_into("<I8xI", out, at + 0x60, 1, number)
+            struct.pack_into("<5I", out, at + 0x90 - 0x14, buffer << 16, 0, count - 2, 1, 0)
+        struct.pack_into("<I", out, pointer + 0x90 + 0x90 * len(draws), 0x12345678)
+    table = b"".join(struct.pack("<5I", 4 << 16 | 1, place, 0, kind << 8 | int(math.log2(side)) << 20 | int(math.log2(side)) << 24, 0)
+                     for place, (kind, side, _) in zip(places, pictures))
+    raw = struct.pack("<4s4I", b"XPR0", head + len(data), head, 0, size) + bytes(out) + table + b"\xff" * 4
+    return raw.ljust(head, b"\0") + bytes(data)
+
+
+def patch_of(part, count=8):
+    """A bumpy strip of points at a place of its own, near the middle of the stage."""
+    x, z = part % 13 * 1.5 - 9, part % 11 * 1.5 - 7
+    return [(x + i % 2 * 1.25, 0.01 * (i % 3) + part / 1000, z + i // 2 * 0.75) for i in range(count)]
+
+
+SKY = [(math.cos(i) * 700, 80.0 * (i % 3), math.sin(i) * 700) for i in range(12)]
+
+
+def stage_model(parts, pictures, drawn_with, sky, many=()):
+    """drawn_with: {part: [picture numbers]} where the converter looks for certain pictures; the others go around."""
+    kinds = (0x0C, 0x0C, 0x0F, 0x06, 0x0E)
+    return model([(SKY if part == sky else patch_of(part, 100 if part in many else 8), drawn_with.get(part, [part % pictures]))
+                  for part in range(parts)], [picture(i, kinds[i % 5]) for i in range(pictures)])
+
+
+def sections(*parts):
+    """A s*_dat.bin: the places of its sections, then these."""
+    at, table = 4 * len(parts), b""
+    for part in parts:
+        table += struct.pack("<I", at)
+        at += len(part)
+    return table + b"".join(parts)
+
+
+FLOOR_SIDE = 48
+
+
+def height_map(level):
+    rows = b"".join(struct.pack("<H", level + (i + k) % 7) for i in range(FLOOR_SIDE) for k in range(FLOOR_SIDE))
+    return struct.pack("<3I", 12, 12 + len(rows), 0) + rows
+
+
+def walls():
+    corners = [(-9.0, 0.0, -8.0), (9.0, 0.0, -8.0), (9.0, 0.0, 9.0), (-9.0, 0.0, 9.0)]
+    edges = [(0, 1, 0, 0x12), (1, 2, 0x4000, 0x1F), (2, 3, 0x8000, 0x21), (3, 0, 0xC000, 0x16)]
+    points = b"".join(struct.pack("<3f", *c) for c in corners)
+    lines = b"".join(struct.pack("<4H", *e) for e in edges)
+    return struct.pack("<6I", 0x18, 0x18, 0x18 + len(points), 0x18 + len(points) + len(lines), 0, 0) + points + lines
+
+
+def shields(count):
+    """A PVX section: shapes that fade, one triangle each."""
+    one = struct.pack("<2I", 0, 0) + struct.pack("<2I4f", 0x20, 0x20 + 4 + 36, 1.0, 2.0, 3.0, 4.0)
+    one += struct.pack("<I9f", 3, *range(9)) + struct.pack("<4I", 1, 0, 1, 2)
+    start = 0x14 + 4 * count
+    return b"PVX\0" + bytes(12) + struct.pack("<I", count) + b"".join(
+        struct.pack("<I", start + len(one) * i) for i in range(count)) + one * count
+
+
+def palms_and_boats():
+    head = [0] * 16
+    head[0], head[5], head[8], head[11] = 3, 69, 69, 2
+    rows = b"".join(struct.pack("<9f", i * 0.5 - 17, 0.0, 12.0, 0.0, i * 5.0, 0.0, 1.0, 1.0, 1.0).ljust(0x40, b"\0") for i in range(140))
+    return struct.pack("<16I", *head) + rows
+
+
+def rabbit():
+    """The two scrambled files of the rabbit: 29 parts, 24 joints."""
+    key = 0x1234
+    parts = [([(x / 10, y / 10, z / 10) for x, y, z in patch_of(i)], [i % 3]) for i in range(29)]
+    raw = model(parts, [picture(500 + i) for i in range(3)])
+    shape = game_tables.unscramble(raw, 0x0C, len(raw) - 0x0C, key)
+    joints = bytearray(0x13C + 24 * 16)
+    struct.pack_into("<I", joints, 0x10, len(joints) - 0x14)
+    for i in range(24):
+        struct.pack_into("<3f", joints, 0x13C + 16 * i, 0.01 * i, 0.02, -0.01 * i)
+    return struct.pack("<I", 0x30525058 ^ key) + shape[4:], game_tables.unscramble(bytes(joints), 0x14, len(joints) - 0x14, key)
+
+
+def bits(value):
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def made_up_tables():
+    """The tables the converter asks for, in the shapes of tables.py, with numbers of our own."""
+    floor = [bits(0.5), bits(1024.0), bits(-0.25), bits(-11.0), bits(-10.0), FLOOR_SIDE, FLOOR_SIDE]
+    made_up = {
+        "ShorePalmKinds": np.arange(69, dtype="<i4") % 5,
+        "HeroPalms": np.array([[244 + i % 2, i * 3 - 8, 0.5, i - 3, 0.1, 0.2, 0.0] for i in range(6)], "<f8"),
+        "HeroFrondRing": np.array([[0.1, 0.2, i / 2, 1.0] for i in range(12)], "<f8"),
+        "HeroCrownPos": np.array([[0.1, 5.0, 0.2], [0.2, 6.0, 0.1]], "<f8"),
+        "Gl1FadeParts": np.array([[75, 1, 0], [76, 2, 3]], "<i4"), "Gl2FadeParts": np.array([[203, 1, 0], [204, 2, 3]], "<i4"),
+        "SeaFadeParts": np.array([[82, 1, 0]], "<i4"), "SeaCutoutTextures": np.array([36, 45], "<i4"),
+        "FloorHmaps": np.array([floor] * 4, "<u4"), "Gl1SlopeEdge": np.array([[2, 6], [1, 7], [0, 8]], "<f4"),
+        "CrystalBoxes": np.array([[i, i - 2, 2.5] for i in range(5)], "<f8"),
+        "RabbitBones": np.array([[b, b - 1] for b in range(15)], "<i4"),
+        "RabbitSleevePairs": np.array([[15 + b, b, b + 1] for b in range(14)], "<i4"),
+        "RabbitPartBones": np.array([[b, b] for b in range(15)] + [[15 + b, b + 1] for b in range(14)], "<i4"),
+        "KelpSpots": np.array([[i, 3 - i] for i in range(5)], "<f8"),
+        "CausticSeq1": np.arange(32, dtype="<i2"), "CausticSeq2": np.arange(124, 155, dtype="<i2") % 154,
+        "SeaFishKinds": np.array([[28 + i, 2, i % 2] for i in range(18)], "<i4"),
+    }
+    return made_up
+
+
+def wave_file(*waves):
+    """A .wva file of (channels, rate, blocks of ADPCM)."""
+    at, table, body = 4 + 4 * len(waves), b"", b""
+    for ch, rate, data in waves:
+        table += struct.pack("<I", at + len(body))
+        body += struct.pack("<IHHIIHH", len(data), 0x69, ch, rate, 0, 36 * ch, 4).ljust(0x20, b"\0") + data
+    return struct.pack("<I", len(waves)) + table + body
+
+
+def noise_waves(count):
+    waves = []
+    for i in range(count):
+        ch, noise = 1 + i % 2, random.Random(i)
+        blocks = b"".join(b"".join(struct.pack("<hBx", noise.randrange(-9000, 9000), noise.randrange(89)) for _ in range(ch))
+                          + noise.randbytes(32 * ch) for _ in range(40))
+        waves.append((ch, 16000 + i, blocks))
+    return wave_file(*waves)
+
+
+GAME_FILES = {}
+
+
+def game_files():
+    """{archive: {name: bytes}}, made once."""
+    if not GAME_FILES:
+        peaks = {**dict.fromkeys(range(87, 152), [142]), 86: [141], 152: [100, 142], 165: [129], 157: [130, 158]}
+        cave = {**dict.fromkeys(range(82, 93), [129]), 118: [137], 119: [130], **dict.fromkeys(range(122, 127), [129, 99, 127])}
+        island = {**{part: [29 + part % 2] for part in range(236, 244)}, **{part: [7 + part % 3] for part in range(285, 329)},
+                  0: [126, 127, 128], 216: [156], 266: [153, 150], 62: [141, 143], 244: [157], 245: [157], 25: [137],
+                  **dict.fromkeys((165, 176, 184), [21])}
+        water = {40: [46, 47, 48], 88: [62], 93: [77, 80], 94: [81], 95: [122], 96: [121]}
+        shape, joints = rabbit()
+        made_up_files = {
+            "datahdd.afs": {
+                "stage_BC.xpr": stage_model(332, 165, island, 77, (165, 176, 184)),
+                "sBC_dat.bin": sections(palms_and_boats(), height_map(0x100), walls()),
+                "stage_SEA.xpr": stage_model(138, 154, water, 14), "sSEA_dat.bin": sections(height_map(0x100), shields(17), walls()),
+                "stage_GL1.xpr": stage_model(261, 163, peaks, 248), "sGL1_dat.bin": sections(height_map(0x100), bytes(16), shields(10), walls()),
+                "env_GL.wva": noise_waves(14), "env_BC.wva": noise_waves(15), "env_SEA.wva": noise_waves(3)},
+            "datadvd.afs": {
+                "stage_GL2.xpr": stage_model(215, 167, cave, 169), "sGL2_dat.bin": sections(height_map(0x100), shields(12), walls()),
+                "pdg01.xpr": shape, "pdg01.cat": joints},
+            "stg.afs": {"stage_AQU.tp": struct.pack(">4s3I", b"XPR2", 0, 0, 4) + bytes(48) + struct.pack(">4s3I", b"USER", 0x80, 0x20, 0)
+                        + bytes(0x8C - 0x50) + bytes(range(0x20)), "sBRI_dat.bin": b"rabbit"}}
+        GAME_FILES.update(made_up_files)
+    return GAME_FILES
+
+
+class Files:
+    """A folder with the made-up archives, with some entries exchanged ({name: bytes}; None leaves one out)."""
+
+    def __init__(self, **changed):
+        self.folder = tempfile.TemporaryDirectory()
+        changed = {name.replace("__", "."): data for name, data in changed.items()}
+        for file, entries in game_files().items():
+            kept = {name: changed.get(name, data) for name, data in entries.items()}
+            self.write(file, archive({name: data for name, data in kept.items() if data is not None}))
+        self.write("DOA2.xbe", b"program")
+
+    def path(self, name):
+        return os.path.join(self.folder.name, name)
+
+    def write(self, name, data):
+        with open(self.path(name), "wb") as f:
+            f.write(data)
+
+    def sources(self):
+        return convert.StageSources(*map(self.path, ("datahdd.afs", "datadvd.afs", "stg.afs", "DOA2.xbe")))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.folder.cleanup()
+
+
+def with_made_up_tables(test):
+    return mock.patch.object(convert, "read_tables", lambda **_: made_up_tables())(test) if HAS_NUMPY else test
+
+
+def stage_file(data):
+    """[(kind, head)] of a stage.tp's resources."""
+    mark, _, size = struct.unpack_from(">4sII", data, 0)
+    count = struct.unpack_from(">I", data, 12)[0]
+    rows = [struct.unpack_from(">4sIII", data, 16 + 16 * i) for i in range(count)]
+    return mark, size, [(kind, data[12 + at:12 + at + length]) for kind, at, length, _ in rows]
+
+
+# ---- the converter -------------------------------------------------------------------------------------------------
+
+
+class Refusals(unittest.TestCase):
+    @contextlib.contextmanager
+    def refused(self, code, text):
+        with self.assertRaises(StageError) as e:
+            yield
+        self.assertEqual(e.exception.code, code, e.exception)
+        self.assertIn(text, e.exception.text)
+
+
+@needs_numpy
+@mock.patch("sys.stdout", new_callable=io.StringIO)
+class MadeUpStages(Refusals):
+    @with_made_up_tables
+    def test_every_stage_is_built_and_says_what_it_did_only_to_log(self, out):
+        with Files() as files:
+            for name in convert.STAGES:
+                with self.subTest(name):
+                    lines = []
+                    stage, floor = convert.build_stage(name, files.sources(), log=lines.append)
+                    mark, size, resources = stage_file(stage)
+                    self.assertEqual(mark, b"XPR2")
+                    self.assertEqual(resources[3][1], bytes(range(0x20)))           # DOA4's own part is taken over
+                    kinds = [kind for kind, _ in resources]
+                    self.assertEqual(kinds.count(b"VBUF"), kinds.count(b"IBUF"))
+                    # both levels of Frozen Peaks have the same first 163 pictures here: each is stored once
+                    self.assertEqual(kinds.count(b"TX2D"), {PEAKS: 167 + 7, ISLAND: 165 + 3, AQUARIUM: 154 + 1}[name])
+                    self.assertEqual((floor[4:8], struct.unpack_from(">I", floor, 0x38)[0]),
+                                     (b"D2UC", {PEAKS: 1, ISLAND: 2, AQUARIUM: 3}[name]))
+                    self.assertEqual(struct.unpack_from(">I", floor, struct.unpack_from(">I", floor, 0x30)[0] + 4)[0],
+                                     {PEAKS: 10, ISLAND: 6, AQUARIUM: 17}[name])        # groups that fade
+                    self.assertTrue(lines and all(isinstance(line, str) for line in lines))
+        self.assertEqual(out.getvalue(), "")
+
+    @with_made_up_tables
+    def test_frozen_peaks_has_its_lower_level_behind_the_upper(self, _):
+        with Files() as files:
+            _, floor = convert.build_stage(PEAKS, files.sources())
+        lower = struct.unpack_from(">I", floor, 0x34)[0]
+        self.assertEqual((lower % 16, floor[lower + 4:lower + 8]), (0, b"D2UC"))
+        self.assertEqual(struct.unpack_from(">I", floor, lower + struct.unpack_from(">I", floor, lower + 0x30)[0] + 4)[0], 18)
+
+    @with_made_up_tables
+    def test_a_second_run_and_another_order_give_the_same(self, _):
+        with Files() as files:
+            shared, first = files.sources(), {}
+            for name in convert.STAGES:
+                first[name] = convert.build_stage(name, shared)
+            for name in reversed(convert.STAGES):
+                self.assertTrue(convert.build_stage(name, shared) == first[name], name)
+                self.assertTrue(convert.build_stage(name, files.sources()) == first[name], name)
+
+    @with_made_up_tables
+    def test_the_games_tables_reach_the_stage(self, _):
+        """Each table, changed, changes the output."""
+        changes = {PEAKS: ("Gl1FadeParts", "Gl2FadeParts", "FloorHmaps", "CrystalBoxes", "Gl1SlopeEdge", "RabbitPartBones"),
+                   ISLAND: ("ShorePalmKinds", "HeroPalms", "HeroFrondRing", "HeroCrownPos"),
+                   AQUARIUM: ("SeaFadeParts", "KelpSpots", "CausticSeq1", "CausticSeq2", "SeaFishKinds")}
+        with Files() as files:
+            for name, tables in changes.items():
+                plain = convert.build_stage(name, files.sources())
+                for table in tables:
+                    with self.subTest(table):
+                        other = made_up_tables()
+                        if table == "FloorHmaps":
+                            other[table][:, 2] = bits(-0.5)
+                        elif table == "ShorePalmKinds":
+                            other[table][:] = 0
+                        elif table == "RabbitPartBones":
+                            other[table][:, 1] = other[table][::-1, 1].copy()
+                        elif table == "HeroPalms":
+                            other[table][-1, 1:] += 1                       # column 0 is the part
+                        else:
+                            other[table][-1] += 1
+                        with mock.patch.object(convert, "read_tables", lambda **_: other):
+                            self.assertFalse(convert.build_stage(name, files.sources()) == plain)
+
+    @with_made_up_tables
+    def test_upscaled_pictures(self, _):
+        with Files() as files:
+            for name in convert.STAGES:
+                with self.subTest(name):
+                    sent = convert.pictures_to_upscale(name, files.sources())
+                    self.assertTrue(all(re.fullmatch(r"tex_\d{3}_(rgb|a)", key) for key in sent))
+                    self.assertTrue(any(key.endswith("_a") for key in sent))
+                    for key in sent:
+                        self.assertIn(key[:8] + "rgb", sent)
+                    done = {key: p.resize((p.width * 4, p.height * 4)) for key, p in sent.items()}
+                    plain, floor = convert.build_stage(name, files.sources())
+                    stage, new_floor = convert.build_stage(name, files.sources(), done)
+                    self.assertGreater(len(stage), len(plain))
+                    self.assertTrue(new_floor == floor)
+                    # one answer less: that picture stays, and it is all that got smaller
+                    key = next(key for key in sent if key.endswith("_a"))
+                    less = {k: p for k, p in done.items() if k != key}
+                    self.assertLess(len(convert.build_stage(name, files.sources(), less)[0]), len(stage))
+                    # none at all is allowed too
+                    self.assertGreater(len(convert.build_stage(name, files.sources(), {})[0]), len(plain))
+                    # another colour is seen
+                    done[key[:8] + "rgb"] = Image.new("RGB", done[key].size, (1, 2, 3))
+                    self.assertFalse(convert.build_stage(name, files.sources(), done)[0] == stage)
+
+    @with_made_up_tables
+    def test_an_upscaled_picture_of_the_wrong_size_is_refused(self, _):
+        with Files() as files:
+            for name in convert.STAGES:
+                sent = convert.pictures_to_upscale(name, files.sources())
+                done = {key: p.resize((p.width * 4, p.height * 4)) for key, p in sent.items()}
+                last = sorted(done)[-1]
+                done[last] = done[last].crop((0, 0, done[last].width, done[last].height - 1))
+                with self.subTest(name), self.refused("failed", last):
+                    convert.build_stage(name, files.sources(), done)
+
+    @with_made_up_tables
+    def test_a_stage_the_game_cannot_load_is_refused(self, _):
+        self.assertEqual(convert.LARGEST_STAGE, 44564480)
+        with Files() as files:
+            size = len(convert.build_stage(AQUARIUM, files.sources())[0])
+            with mock.patch.object(convert, "LARGEST_STAGE", size):
+                convert.build_stage(AQUARIUM, files.sources())
+            with mock.patch.object(convert, "LARGEST_STAGE", size - 1), self.refused("failed", str(size)):
+                convert.build_stage(AQUARIUM, files.sources())
+
+    @with_made_up_tables
+    def test_damaged_models_are_named_errors(self, _):
+        good = game_files()["datahdd.afs"]["stage_SEA.xpr"]
+        size = struct.unpack_from("<I", good, 0x10)[0]
+        last = 0x14 + size + 20 * 153
+        head = struct.unpack_from("<I", good, 8)[0]
+        end_of_pictures = head + struct.unpack_from("<I", good, last + 4)[0] + len(picture(153, 0x06)[2])
+
+        def changed(at, data):
+            return good[:at] + data + good[at + len(data):]
+        cases = {"empty": b"", "another mark": changed(0, b"XPR2"), "no list of parts": changed(0x14, b"XXXX"),
+                 "half": good[:len(good) // 2], "cut in the last picture": good[:end_of_pictures - 1],
+                 "a picture of an unknown format": changed(last + 13, b"\x33"), "a picture less": changed(last, b"\xff" * 4),
+                 "too many parts": changed(0x18, b"\xff\xff\xff\x7f"), "a part outside": changed(0x28, b"\xff\xff\xff\x7f")}
+        for what, data in cases.items():
+            with self.subTest(what), Files(stage_SEA__xpr=data) as files:
+                for call in (convert.build_stage, convert.pictures_to_upscale):
+                    with self.assertRaises(StageError) as e:
+                        call(AQUARIUM, files.sources())
+                    self.assertEqual((e.exception.code, e.exception.text), ("game-files", AQUARIUM))
+                    if what == "cut in the last picture":
+                        self.assertIn("cut off", str(e.exception.__cause__))
+
+    @with_made_up_tables
+    def test_a_strip_of_length_0_does_not_run_forever(self, _):
+        """In a sky below the ground, whose strips the converter looks through first."""
+        below = [(x, y - 160, z) for x, y, z in SKY]
+        with mock.patch.object(sys.modules[__name__], "patch_of", lambda part, count=8, plain=patch_of: below if part == 3 else plain(part, count)):
+            data = bytearray(stage_model(138, 154, {}, 14))
+        struct.pack_into("<I", data, 0x14 + struct.unpack_from("<I", data, 0x28 + 4 * 3)[0] + 0x90, 0)
+        with Files(stage_SEA__xpr=bytes(data)) as files:
+            try:
+                convert.build_stage(AQUARIUM, files.sources())
+            except StageError as e:
+                self.assertEqual(e.code, "game-files")
+
+    @with_made_up_tables
+    def test_damaged_other_files_are_named_errors(self, _):
+        for name, file in ((AQUARIUM, "sSEA_dat__bin"), (ISLAND, "sBC_dat__bin"), (PEAKS, "sGL1_dat__bin"), (PEAKS, "sGL2_dat__bin"),
+                           (PEAKS, "pdg01__xpr"), (PEAKS, "pdg01__cat"), (AQUARIUM, "stage_AQU__tp")):
+            for data in (b"", b"\xff" * 64):
+                with self.subTest(file), Files(**{file: data}) as files, self.refused("game-files", name):
+                    convert.build_stage(name, files.sources())
+
+    def test_whatever_damage_does_to_the_code_gets_a_name(self, _):
+        for error in (struct.error, KeyError, IndexError, ValueError, TypeError, ZeroDivisionError, OverflowError):
+            def broken(*_):
+                raise error("inside")
+            for call in (convert.build_stage, convert.pictures_to_upscale):
+                with self.subTest(error.__name__), mock.patch.dict(convert._ASSEMBLE, {PEAKS: broken}), self.refused("game-files", PEAKS):
+                    call(PEAKS, None)
+
+    def test_an_unknown_stage_is_the_callers_fault(self, _):
+        for call in (convert.build_stage, convert.pictures_to_upscale, sounds.build_sounds):
+            with self.assertRaises(ValueError):
+                call("04_elsewhere", None)
+
+
+@needs_numpy
+class Sources(Refusals):
+    def test_entries_come_from_the_right_archive(self):
+        with Files() as files:
+            sources = files.sources()
+            self.assertEqual(sources.doa2u("env_SEA.wva"), game_files()["datahdd.afs"]["env_SEA.wva"])
+            self.assertEqual(sources.doa2u("pdg01.cat"), game_files()["datadvd.afs"]["pdg01.cat"])
+            self.assertEqual(sources.doa4("sBRI_dat.bin"), b"rabbit")
+            with self.refused("missing-file", "sBRI_dat.bin"):
+                sources.doa2u("sBRI_dat.bin")
+            files.write("datadvd.afs", archive({"env_SEA.wva": b"other", "new": b""}))
+            self.assertEqual(files.sources().doa2u("env_SEA.wva"), game_files()["datahdd.afs"]["env_SEA.wva"])
+            self.assertEqual(files.sources().doa2u("new"), b"")
+            twice = archive({"a": b"first", "b": b"second"})
+            files.write("datahdd.afs", twice[:-48] + b"a".ljust(48, b"\0"))
+            self.assertEqual(files.sources().doa2u("a"), b"first")
+
+    def test_the_tables_are_read_once_from_these_files(self):
+        calls = []
+        with Files() as files, mock.patch.object(convert, "read_tables", lambda **given: calls.append(given) or {"A": 1}):
+            sources = files.sources()
+            self.assertIs(sources.tables(), sources.tables())
+        hdd, dvd = game_files()["datahdd.afs"], game_files()["datadvd.afs"]
+        self.assertEqual(calls, [{
+            "xbe": b"program", "bri_dat": b"rabbit", "sea_xpr": hdd["stage_SEA.xpr"], "sea_dat": hdd["sSEA_dat.bin"],
+            "gl1_xpr": hdd["stage_GL1.xpr"], "gl1_dat": hdd["sGL1_dat.bin"], "gl2_xpr": dvd["stage_GL2.xpr"],
+            "pdg_cat": dvd["pdg01.cat"], "pdg_xpr": dvd["pdg01.xpr"]}])
+
+    def test_another_version_of_the_game_is_named(self):
+        with Files() as files, self.refused("other-version", ""):
+            convert.build_stage(PEAKS, files.sources())
+
+    def test_missing_and_locked_files(self):
+        with Files() as files:
+            for name in ("datahdd.afs", "datadvd.afs", "stg.afs", "DOA2.xbe"):
+                paths = [files.path(n if n != name else "no " + n) for n in ("datahdd.afs", "datadvd.afs", "stg.afs", "DOA2.xbe")]
+                for call in (convert.build_stage, convert.pictures_to_upscale):
+                    with self.subTest(name), self.refused("missing-file", "no " + name):
+                        call(PEAKS, convert.StageSources(*paths))
+            for error, code in ((PermissionError(13, "denied"), "locked"), (OSError(5, "bad disk"), "failed")):
+                with mock.patch("builtins.open", side_effect=error), self.refused(code, "datahdd.afs"):
+                    files.sources().doa2u("env_SEA.wva")
+
+    def test_a_missing_entry_is_named(self):
+        for name, file in ((PEAKS, "pdg01.cat"), (AQUARIUM, "sSEA_dat.bin"), (ISLAND, "stage_BC.xpr"), (AQUARIUM, "stage_AQU.tp")):
+            with self.subTest(file), Files(**{file.replace(".", "__"): None}) as files, self.refused("missing-file", file), \
+                    mock.patch.object(convert.StageSources, "tables", lambda _: made_up_tables()):
+                convert.build_stage(name, files.sources())
+
+    def test_damaged_archives_are_named(self):
+        good = archive({"env_SEA.wva": noise_waves(3), "b": b"2"})
+        names_at = struct.unpack_from("<I", good, 8 + 16)[0]
+        cases = {"empty": b"", "no archive": b"FOR\0" + good[4:], "cut in its table": good[:20], "cut in its names": good[:-1],
+                 "a huge count": good[:4] + b"\xff\xff\xff\xff" + good[8:], "names outside": good[:24] + b"\xff\xff\xff\x7f" + good[28:],
+                 "the entry runs out": good[:12] + struct.pack("<I", len(good)) + good[16:]}
+        self.assertGreater(names_at, 32)
+        with Files() as files:
+            for what, data in cases.items():
+                files.write("datahdd.afs", data)
+                with self.subTest(what), self.refused("game-files", "datahdd.afs"):
+                    sounds.build_sounds(AQUARIUM, files.sources())
+
+    def test_only_the_sources_open_files(self):
+        """No fixed path, no output of its own, no other program: convert.py opens the player's files, nothing else does."""
+        folder = os.path.join(TOOLS, "doa2u_importer", "stages")
+        found = set()
+        for name in sorted(os.listdir(folder)):
+            if name.endswith(".py"):
+                with open(os.path.join(folder, name), encoding="utf-8") as f:
+                    tree = ast.parse(f.read())
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call):
+                        called = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                        if called in ("open", "print", "exit", "save", "input", "exec", "eval"):
+                            found.add((name, called))
+                    for module in ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                                   [node.module] if isinstance(node, ast.ImportFrom) else []):
+                        if module in ("sys", "pickle", "subprocess", "tempfile", "shutil", "pathlib"):
+                            found.add((name, module))
+        self.assertEqual(found, {("convert.py", "open")})
+
+
+@needs_numpy
+class Sounds(Refusals):
+    def test_a_block_by_hand(self):
+        # first sample 100, step number 0 (size 7): code 7 adds 0 + 1 + 3 + 7 and moves the number by 8 (size 16), code 15 takes
+        # 2 + 4 + 8 + 16 away and moves it to 16 (size 34), code 0 adds 34 >> 3 and moves it to 15
+        block = struct.pack("<hBx", 100, 0) + bytes([0xF7, 0x00]) + bytes(30)
+        got = sounds.decode_xbox_adpcm(block, 1, 36)
+        self.assertEqual((len(got), got[:4]), (65, [100, 111, 81, 85]))
+        self.assertEqual(sounds.decode_xbox_adpcm(block + block[:35], 1, 36), got)          # half a block is no block
+        stereo = block[:4] + struct.pack("<hBx", -5, 88) + block[4:8] + b"\x08\0\0\0" + bytes(56)
+        both = sounds.decode_xbox_adpcm(stereo, 2, 72)
+        self.assertEqual((len(both), both[0::2][:4], both[1::2][:2]), (130, got[:4], [-5, -5 - (32767 >> 3)]))
+        loud = sounds.decode_xbox_adpcm(struct.pack("<hBx", 32000, 200) + b"\x77" * 32, 1, 36)
+        self.assertEqual(loud[1:3], [32767, 32767])
+
+    def test_every_sound_is_a_wav_file(self):
+        with Files() as files:
+            for name, (file, wanted) in sounds.SOUNDS.items():
+                got = sounds.build_sounds(name, files.sources())
+                self.assertEqual(sorted(got), sorted(wanted))
+                for out, data in got.items():
+                    with self.subTest(out):
+                        mark, size, _, _, kind, ch, rate, _, _, width, tag, length = struct.unpack_from("<4sI8sIHHIIHH4sI", data)
+                        self.assertEqual((mark, size, kind, width, tag, length), (b"RIFF", len(data) - 8, 1, 16, b"data", len(data) - 44))
+                        number, _, fade = wanted[out]
+                        self.assertEqual(rate, 16000 + number)
+                        self.assertEqual(ch, 2 if out in sounds.LOOPS and number % 2 else 1)
+                        frames = 40 * 65
+                        self.assertEqual(length, 2 * ch * (frames - (min(frames // 8, rate * fade // 1000) if fade else 0)))
+        self.assertEqual(sum(len(wanted) for _, wanted in sounds.SOUNDS.values()), 21)
+        self.assertEqual(sorted(sounds.SOUNDS), sorted(convert.STAGES))
+
+    def test_two_channels_become_their_mean(self):
+        with Files() as files:
+            data = sounds.build_sounds(AQUARIUM, files.sources())["sfx_sea_chain_hit.wav"]
+            samples, ch, _ = sounds.read_wave(files.sources().doa2u("env_SEA.wva"), 1)
+        self.assertEqual(ch, 2)
+        self.assertEqual(data[44:], np.floor((np.array(samples[::2]) + np.array(samples[1::2])) / 2).astype("<i2").tobytes())
+
+    def test_louder_and_the_fade_of_a_loop(self):
+        self.assertEqual(sounds.louder([100, -100, 30000, -32768], 1, 1000, 1.5, 0), [150, -150, 32767, -32767])
+        level = [0] * 500 + [1000] * 500
+        got = sounds.louder(level, 1, 1000, 1.0, 100)
+        self.assertEqual((len(got), got[0], got[50], got[99], got[100], got[-1]), (900, 1000, 500, 10, 0, 1000))
+        self.assertEqual(sounds.louder([5] * 256, 1, 1000, 1.0, 100), [5] * 256)            # too short to fade
+
+    def test_damaged_waves_are_named_errors(self):
+        good = noise_waves(3)
+        at = struct.unpack_from("<I", good, 8)[0]
+        cases = {"empty": b"", "two waves": struct.pack("<I", 2) + good[4:], "cut": good[:-1],
+                 "a wave outside": good[:8] + b"\xff\xff\xff\x7f" + good[12:], "PCM": good[:at + 4] + b"\x01" + good[at + 5:],
+                 "three channels": good[:at + 6] + b"\x03" + good[at + 7:], "no block size": good[:at + 16] + b"\0\0" + good[at + 18:]}
+        for what, data in cases.items():
+            with self.subTest(what), Files(env_SEA__wva=data) as files, self.refused("game-files", "env_SEA.wva"):
+                sounds.build_sounds(AQUARIUM, files.sources())
+        with Files(env_SEA__wva=None) as files, self.refused("missing-file", "env_SEA.wva"):
+            sounds.build_sounds(AQUARIUM, files.sources())
+
+
+# ---- the packed form -----------------------------------------------------------------------------------------------
+
+
+def packed_by_hand(blocks, size, block, version=1, count=None, mark=b"D2SP", tail=b""):
+    """A packed file with right check sums, whatever else is wrong with it: blocks are (stored bytes, original, layout)."""
+    table = b"".join(struct.pack("<III", len(z), zlib.crc32(b), layout) for z, b, layout in blocks)
+    head = struct.pack("<4sIIIQ", mark, version, block, len(blocks) if count is None else count, size)
+    return head + struct.pack("<I", zlib.crc32(head + bytes(4) + table)) + table + b"".join(z for z, _, _ in blocks) + tail
+
+
+@needs_numpy
+class Pack(unittest.TestCase):
+    def small_blocks(self):
+        patch = mock.patch.object(pack, "BLOCK", 256)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_nothing_is_refused(self):
+        with self.assertRaises(ValueError):
+            pack.pack(b"")
+
+    def test_data_comes_back(self):
+        noise = random.Random(4)
+        for size in (1, 2, 19, pack.BLOCK - 1, pack.BLOCK, pack.BLOCK + 1, 3 * pack.BLOCK + 5):
+            for what, data in (("noise", noise.randbytes(size)), ("zeros", bytes(size))):
+                with self.subTest(what, size=size):
+                    packed = pack.pack(data)
+                    self.assertTrue(pack.unpack(packed) == data)
+                    self.assertLessEqual(len(packed), 0x1C + 12 * (size // pack.BLOCK + 1) + size)
+
+    def test_every_layout_is_undone(self):
+        data = bytes(b % 16 for b in random.Random(9).randbytes(16 * 99)) + b"end"
+        for number, widths in enumerate(pack.LAYOUTS):
+            if widths:
+                self.assertEqual(pack.undo(pack.columns(data, widths), widths), data)
+                self.assertNotEqual(pack.columns(data, widths), data)
+                blocks = [(zlib.compress(pack.columns(data, widths)), data, number)]
+                self.assertEqual(pack.unpack(packed_by_hand(blocks, len(data), 4096)), data)
+        rows = b"".join(struct.pack("<ff", 1000 + i / 7, i) for i in range(2000))
+        self.assertGreater(pack.pack_block(rows)[1], 0)         # and one is chosen where it helps
+
+    def test_a_changed_byte_never_gives_other_data(self):
+        self.small_blocks()
+        data = b"stage" * 100 + random.Random(1).randbytes(60)
+        packed, harmless = pack.pack(data), 0
+        for at in range(len(packed)):
+            for bit in (1, 0x80):
+                damaged = bytearray(packed)
+                damaged[at] ^= bit
+                try:
+                    got = pack.unpack(bytes(damaged))
+                except ValueError:
+                    continue
+                # deflate has several codes for the same data; the head and the table have no such freedom
+                self.assertTrue(at >= 0x1C + 12 * 3 and got == data, "byte %d" % at)
+                harmless += 1
+        self.assertLess(harmless, 10)
+
+    def test_a_cut_or_longer_file_is_refused(self):
+        self.small_blocks()
+        packed = pack.pack(b"stage" * 100)
+        for n in range(len(packed)):
+            with self.assertRaises(ValueError, msg="%d bytes" % n):
+                pack.unpack(packed[:n])
+        with self.assertRaises(ValueError):
+            pack.unpack(packed + b"\0")
+
+    def test_wrong_heads_with_right_check_sums(self):
+        data = b"stage" * 20
+        block = (zlib.compress(data), data, 0)
+        self.assertEqual(pack.unpack(packed_by_hand([block], 100, 100)), data)
+        bomb = (zlib.compress(bytes(1 << 24)), data, 0)
+        broken = (zlib.compress(data)[:-1], data, 0)
+        two = (zlib.compress(data) + b"x", data, 0)
+        wrong = (("another mark", packed_by_hand([block], 100, 100, mark=b"D2MO")), ("version 2", packed_by_hand([block], 100, 100, 2)),
+                 ("size 0", packed_by_hand([], 0, 100)), ("blocks of 0", packed_by_hand([block], 100, 0)),
+                 ("blocks over 4 MiB", packed_by_hand([block], 100, (4 << 20) + 1)),
+                 ("too few blocks", packed_by_hand([block], 101, 100)), ("a huge size", packed_by_hand([block], 1 << 63, 100)),
+                 ("a huge count", packed_by_hand([block], 100, 100, count=0xFFFFFFFF)),
+                 ("an empty block", packed_by_hand([(b"", data, 0)], 100, 100)),
+                 ("a block longer than its data", packed_by_hand([(data + b"x", data, 0)], 100, 100)),
+                 ("layout 5", packed_by_hand([(block[0], data, 5)], 100, 100)), ("a bomb", packed_by_hand([bomb], 100000, 100000)),
+                 ("a stream without its end", packed_by_hand([broken], 100, 100)), ("bytes behind a stream", packed_by_hand([two], 100, 100)),
+                 ("another block's sum", packed_by_hand([(block[0], b"other", 0)], 100, 100)),
+                 ("bytes behind the last block", packed_by_hand([block], 100, 100, tail=b"\0")))
+        for what, packed in wrong:
+            with self.subTest(what), self.assertRaises(ValueError):
+                pack.unpack(packed)
+
+    def test_a_result_that_does_not_give_the_original_back_is_refused(self):
+        with mock.patch.object(pack, "unpack", lambda _: b"other"), self.assertRaises(ValueError):
+            pack.pack(b"stage")
+
+
+# ---- the proof, with the games' files ------------------------------------------------------------------------------
+
+
+def folder_of(variable):
+    path = os.environ.get(variable)
+    if not path:
+        raise unittest.SkipTest("%s is not set" % variable)
+    return path
+
+
+def digest(data):
+    return len(data), hashlib.sha256(data).hexdigest()
+
+
+def digest_of(*path):
+    with open(os.path.join(*path), "rb") as f:
+        return digest(f.read())
+
+
+@needs_numpy
+class Proof(unittest.TestCase):
+    """The converter gives what it gave before it moved, byte for byte."""
+
+    def setUp(self):
+        doa2u, doa4 = folder_of("DOA2U_TEST_FOLDER"), folder_of("DOA4_TEST_FOLDER")
+        afs = folders.resolve_doa2u_folder(doa2u)
+        self.sources = convert.StageSources(os.path.join(afs, "datahdd.afs"), os.path.join(afs, "datadvd.afs"),
+                                            os.path.join(doa4, "stg.afs"), folders.find_xbe(afs))
+
+    def same(self, name, kind, got):
+        for file, data in zip(("stage.tp", "stage_dat.bin"), got):
+            self.assertTrue(digest(data) == digest_of(folder_of("DOA2U_STAGES_REFERENCE"), name, kind, file), "%s, %s %s" % (name, kind, file))
+
+    def finished(self, name):
+        folder = os.path.join(folder_of("DOA2U_STAGES_REFERENCE"), name, "pictures")
+        return {file[:-4]: Image.open(os.path.join(folder, file)) for file in os.listdir(folder)}
+
+    def test_original_pictures_in_any_order(self):
+        folder_of("DOA2U_STAGES_REFERENCE")
+        for name in convert.STAGES + convert.STAGES[::-1]:
+            self.same(name, "original", convert.build_stage(name, self.sources))
+
+    def test_upscaled_pictures(self):
+        folder_of("DOA2U_STAGES_REFERENCE")
+        for name in convert.STAGES[::-1]:
+            done = self.finished(name)
+            sent = convert.pictures_to_upscale(name, self.sources)
+            self.assertEqual({key: (4 * p.width, 4 * p.height) for key, p in sent.items()}, {key: p.size for key, p in done.items()}, name)
+            self.same(name, "upscaled", convert.build_stage(name, self.sources, done))
+
+    def test_sounds(self):
+        for name in convert.STAGES:
+            folder = os.path.join(folder_of("DOA2U_STAGES_REFERENCE"), name, "sounds")
+            got = {file: digest(data) for file, data in sounds.build_sounds(name, self.sources).items()}
+            self.assertEqual(sorted(got), sorted(os.listdir(folder)))
+            self.assertEqual([file for file in got if got[file] != digest_of(folder, file)], [])
+
+    def test_the_snowmans_place_is_the_old_one(self):
+        with open(os.path.join(folder_of("DOA2U_STAGES_OLD_TREE"), "tools", "doa2u_stage_to_doa4.py"), encoding="utf-8") as f:
+            old = re.search(r"_xform_raw_xz\((\d\.\d+), (\d\.\d+)\)", f.read())
+        self.assertTrue(convert._snowman(self.sources.doa2u("stage_GL1.xpr")) == [float(v) for v in old.groups()])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -34,13 +34,20 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 # (path in the repository, name of the hit) -> {count: why it is ours, ...}. A hit of another count is reported again. The
 # name is the table's, or "(numbers)" for a block, "(binary)" for a file (count: bytes), "(path)" (count: lines with one).
-ALLOWED = {
+# In parts, because no list in this file may hold more than 16 numbers either.
+ALLOWED_TESTS = {
     ("tests/tools/test_stage_content.py", "(path)"): {2: "made-up paths in the tests of the first version, e50aa9cc"},
     ("tests/tools/test_stage_tables.py", "SAMPLE"): {20: "types and sizes of the made-up motion file"},
     ("tests/tools/test_stage_tables.py", "BAD_FILES"): {98: "types, sizes and offsets of damaged made-up motion files",
                                                          106: "the same, with two files that are too wide"},
     ("tests/tools/test_stage_tables.py", "places"): {58: "addresses and offsets where the test changes a byte, no values",
                                                       80: "the same, for seven more tables"},
+    ("tests/tools/test_stage_convert.py", "made_up"): {35: "shapes and simple rules of made-up tables, no value of the game"},
+    ("tests/tools/test_stage_convert.py", "made_up_files"): {36: "how many parts and pictures the made-up stages have"},
+    ("tests/tools/test_stage_convert.py", "island"): {22: "which picture a made-up part has, where the converter looks for certain ones"},
+    ("tests/tools/test_stage_convert.py", "wrong"): {30: "sizes of damaged packed files"},
+}
+ALLOWED_GAME = {
     ("src/doa4_doa2u_stage_pack.h", "kLayouts"): {20: "column widths of the five layouts of our own packed file"},
     ("src/doa4_doa2u_stages.cpp", "kOrbits"): {180: "circles of the 20 gulls, made by us; the game has two flocks and other radii"},
     ("src/doa4_doa2u_stages.cpp", "kSeaSpecs"): {26: "our own list: which buffer a moving animal has and how many copies"},
@@ -51,6 +58,33 @@ ALLOWED = {
         205: "the code that finds each particle buffer, by our own tags and sizes",
         50: "kSeaSpecs again, as a block"},
 }
+ALLOWED_CONVERTER = {
+    ("tools/doa2u_importer/stages/sounds.py", "SOUNDS"): {48: "which wave is which sound of ours, with loudness and fade chosen by us"},
+    ("tools/doa2u_importer/stages/sounds.py", "IMA_STEP"): {89: "step sizes of IMA ADPCM, a published constant of the format"},
+    ("tools/doa2u_importer/stages/sounds.py", "(numbers)"): {92: "IMA_STEP again, as a block"},
+    ("tools/doa2u_importer/stages/doa2u_stage.py", "bc_instanced_templates"): {32: "part numbers chosen by us (which parts of the stage are left out or drawn elsewhere)",
+        35: "the same, Frozen Peaks above",
+        30: "the same, the Aquarium"},
+    ("tools/doa2u_importer/stages/doa2u_stage.py", "STAGE_LIT_PARAMS"): {40: "light of our materials, chosen by eye"},
+    ("tools/doa2u_importer/stages/doa4_stage.py", "bumpy"): {20: "layout of the points of our normal-mapped meshes: offsets and format codes"},
+    ("tools/doa2u_importer/stages/doa4_stage.py", "(numbers)"): {167: "the function that writes a material, field by field"},
+    ("tools/doa2u_importer/stages/floor.py", "faces"): {36: "corner numbers of the 12 triangles of a box"},
+    ("tools/doa2u_importer/stages/moving.py", "(numbers)"): {59: "the function that unpacks DXT1"},
+}
+ALLOWED_UPSCALED = {
+    ("tools/doa2u_importer/stages/hd_bc.py", "TILING_TIDS"): {25: "picture numbers chosen by us: they repeat"},
+    ("tools/doa2u_importer/stages/hd_bc.py", "NORMAL_MAP_SPECS"): {35: "picture numbers chosen by us, with the size and strength of the normal maps we make"},
+    ("tools/doa2u_importer/stages/hd_bc.py", "dyn_tids"): {19: "picture numbers chosen by us: they are on moving parts"},
+    ("tools/doa2u_importer/stages/hd_bc.py", "nmat"): {20: "light of our own material, chosen by eye",
+        17: "the same, for normal-mapped parts"},
+    ("tools/doa2u_importer/stages/hd_bc.py", "(numbers)"): {190: "the functions that unpack and pack DXT1 to DXT5"},
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL1_TILING"): {22: "picture numbers chosen by us: they repeat"},
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL2_TILING"): {21: "picture numbers chosen by us: they repeat"},
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL1_NORMAL_SPECS"): {52: "picture numbers chosen by us, with the strength and size of the normal maps we make"},
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL2_NORMAL_SPECS"): {56: "the same, for the lower level"},
+    ("tools/doa2u_importer/stages/hd_sea.py", "SEA_TILING"): {21: "picture numbers chosen by us: they repeat"},
+}
+ALLOWED = {**ALLOWED_TESTS, **ALLOWED_GAME, **ALLOWED_CONVERTER, **ALLOWED_UPSCALED}
 
 # Arrays are looked for here; everything else in every file.
 WATCHED = ("*stage*", "*sea_*", "*bunny*", "*host_sfx*", "*upscale*", "*_hd_assets*", "*doa2u*")

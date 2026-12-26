@@ -1,7 +1,9 @@
 """The three Dead or Alive 2 Ultimate stages, made from the player's own files.
 
 Modules: tables (the number tables, read from the player's DOA2U and DOA4 files), motion (motion.bin, the tables the game
-needs while a stage runs). They need numpy, which the importer's own Python has; the costume import does not load them.
+needs while a stage runs), convert (stage.tp and stage_dat.bin of a stage; its parts are doa2u_stage, moving, floor,
+doa4_stage, and hd_gl, hd_bc, hd_sea for upscaled pictures), sounds (the sound files), pack (the packed form of the two
+stage files). They need numpy and Pillow, which the importer's own Python has; the costume import does not load them.
 """
 
 # The codes of the stage import's `@refused <code> <text>` line.
@@ -19,3 +21,6 @@ class StagesRefused(Exception):
         super().__init__("%s: %s" % (code, text))
         self.code = code
         self.text = text
+
+
+StageError = StagesRefused      # the converter's name for it
