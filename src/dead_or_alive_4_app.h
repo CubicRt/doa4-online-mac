@@ -78,6 +78,7 @@
 #include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (T10h): empty in the plain target
 
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stage_gate.h"
 #include "doa4_doa2u_stages.h"
 #include "doa4_button_prompts.h"
 #include "doa4_config.h"
@@ -1238,6 +1239,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     MountCacheDevice(title);
     SetUpTitleWord(title);
+    SetUpStageProcess();
     doa4::doa2u_stages::Install(title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
                                 title.GetMembase().TranslateVirtual<uint8_t*>(0));
     SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
@@ -4467,6 +4469,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #else
   static constexpr bool kDoa2uTestNp = false;
 #endif
+#ifdef DOA4_STAGES_TEST_NP
+  static constexpr bool kStagesTestNp = true;
+#else
+  static constexpr bool kStagesTestNp = false;
+#endif
+  // Whether this process may list the DOA2U stages (doa4_doa2u_stage_gate.h); needs kind_, np_mode_ and session_.
+  void SetUpStageProcess() {
+    const char* test_np = kStagesTestNp ? std::getenv("DOA4_STAGES_TEST_NP") : nullptr;
+    const bool test = doa4::doa2u_stages::StagesTestProcess(kStagesTestNp, test_np ? test_np : "", session_.has_value(), np_mode_,
+                                                            std::getenv("DOA4_RP") != nullptr);
+    if (test) REXLOG_WARN("[doa4][DOA2U_STAGES] Test switch DOA4_STAGES_TEST_NP=1: this recording may use the stages");
+    doa4::doa2u_stages::SetStageProcess(doa4::doa2u_stages::StageProcess(
+        kind_ == doa4::colour_costumes::ProcessKind::kLobby, session_.has_value(), test));
+  }
   bool first_run_shown_ = false;
   std::string suits_swap_problem_;
   std::string doa2u_swap_problem_;

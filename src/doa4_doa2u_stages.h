@@ -19,11 +19,20 @@
 
 namespace doa4::doa2u_stages {
 
+// Offline only: doa4_doa2u_stage_gate.h has the rule, and every function and hook here asks it. The app says once, before
+// Install, whether this process may list stages at all (StageProcess); without it Install lists none.
+void SetStageProcess(bool stage_process);
 void Install(rex::filesystem::IFileSystem& vfs, const std::filesystem::path& game_root, uint8_t* guest_base);
+
+// Puts everything back that the stages changed in the game's memory, so that Tatami is Tatami again. Writes nothing when
+// nothing of ours is there. Main thread only.
+void RestoreTatami(uint8_t* base);
 
 // Called from existing 0.4.27 hooks on Stage Select init / preview / banner / tiers:
 void OnStageListInit(PPCContext& ctx, uint8_t* base);
+void OnStagePageOpen(PPCContext& ctx, uint8_t* base);
 void OnStagePreview(PPCContext& ctx, uint8_t* base);
+void OnFightStageLoad(uint8_t* base);
 const char16_t* HoveredStageLabel(const uint8_t* base);
 bool HoveredStageHasTiers(const uint8_t* base);
 bool ToggleHoveredStageTier(PPCContext& ctx, uint8_t* base, int dir);

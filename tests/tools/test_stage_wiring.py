@@ -6,6 +6,8 @@
   volume   the stages' sounds follow the game's effects volume
   names    no path is turned into text in the Windows code page, which throws for a name that the code page does not hold
   idle     while no stage is listed, every hook does the game's own work and nothing else
+  gate     every hook, and every function that another file's hook calls, asks first whether the stages may act here
+  way back every place that puts Tatami back, and the replay rule after a fight
 
 Run: py -3 -I tests/tools/test_stage_wiring.py
 """
@@ -48,8 +50,8 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(install.count("replacements.push_back"), 2)
         slots = install.index("for (const auto& dir : slot_folders)")
         self.assertGreater(install.index("replacements.push_back"), slots)
-        loose = install[install.index("directory_iterator(custom_dir, ec)"):install.index('custom_dir / "slots"')]
-        self.assertRegex(loose, r"REXLOG_WARN\([^;]*is not used: a stage needs its own folder[^;]*motion\.bin[^;]*; break; \}")
+        loose = install[install.index("ForEachEntry(custom_dir, "):install.index('custom_dir / "slots"')]
+        self.assertRegex(loose, r"REXLOG_WARN\([^;]*is not used: a stage needs its own folder[^;]*motion\.bin[^;]*; return false; \}")
         self.assertNotIn("Open(", loose)
 
     def test_no_path_goes_through_the_code_page(self):
@@ -65,7 +67,7 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(text.count("bool NoStages() { return g_slots.empty(); }"), 1)
         hooks = re.findall(r"REX_HOOK_RAW\((\w+)\) \{ (?=(.{0,200}))", text)
         self.assertEqual(len(hooks), text.count("REX_HOOK_RAW("))
-        self.assertGreaterEqual(len(hooks), 24)
+        self.assertGreaterEqual(len(hooks), 27)
         for name, body in hooks:
             self.assertTrue(body.startswith("if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; }" % name), name)
         # what other files' hooks ask first
@@ -79,7 +81,7 @@ class StageWiring(unittest.TestCase):
 
     def test_no_stage_is_listed_when_its_files_cannot_be_served(self):
         text = code("doa4_doa2u_stages.cpp")
-        install = text[text.index("void Install("):text.index("void OnStageListInit(")]
+        install = text[text.index("void Install("):text.index("namespace { void ShowOurCards(")]
         end = install[install.index("Overlay::Build("):]
         self.assertRegex(end, r"^Overlay::Build\(orig, std::move\(replacements\), &err\); "
                               r"if \(overlay\) err = doa4::afs::InstallOverlays\([^;]*; "
@@ -97,6 +99,148 @@ class StageWiring(unittest.TestCase):
         body = hook[hook.index("REX_HOOK_RAW(sub_82771650)"):]
         body = body[:body.index("__imp__sub_82771650")]
         self.assertIn("EffectsVolume(base)) doa4::doa2u_stages::SetHostSeVolume(*volume);", body)
+
+
+    # ---- where the stages may act (src/doa4_doa2u_stage_gate.h) and the way back to Tatami ----
+
+    NS = "doa4::doa2u_stages::"
+
+    # A hook asks the gate right after the NoStages() exit; closed, it runs the game's own function and nothing else.
+    # These do something more with the gate closed, each for the reason its comment in the source gives.
+    def closed_gate(self, name):
+        ns, call = self.NS, "__imp__%s(ctx, base);" % name
+        tile = ("if (!%sStagesAllowedNow(base)) { if (!%sg_swap.OurStageLoaded(base, %sIsGuestRwMapped)) { %s } return; }"
+                % (ns, ns, ns, call))
+        slot = "if (!%sGateOpen(base) && !%sg_swap.AnySlotIsOurs(base)) { %s return; }" % (ns, ns, call)
+        special = {
+            "sub_824019F8": slot, "sub_82401A48": slot, "sub_82401390": slot,
+            "sub_82580350": tile, "sub_82580788": tile,
+            "sub_823E1B30": "if (!%sGateOpen(base)) { %sg_in_stage_select = false; %s return; }" % (ns, ns, call),
+            "sub_823EF9C0": "%sRestoreTatami(base); {" % ns,
+        }
+        return [special[name]] if name in special else [
+            "if (!%s%s(base)) { %s return; }" % (ns, ask, call) for ask in ("GateOpen", "StagesAllowedNow")]
+
+    def hooks(self):
+        text = code("doa4_doa2u_stages.cpp")
+        parts = re.split(r"REX_HOOK_RAW\((\w+)\) \{ ", text)[1:]
+        found = dict(zip(parts[::2], parts[1::2]))
+        self.assertEqual(len(found) * 2, len(parts))
+        self.assertGreaterEqual(len(found), 27)
+        return found
+
+    def test_every_hook_asks_the_gate_first(self):
+        special = 0
+        for name, body in self.hooks().items():
+            idle = "if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } " % name
+            self.assertTrue(body.startswith(idle), name)
+            allowed = self.closed_gate(name)
+            special += len(allowed) == 1
+            self.assertTrue(body[len(idle):].startswith(tuple(allowed)), name)
+        self.assertEqual(special, 7)  # none of the names above has gone
+
+    def test_every_function_for_other_hooks_asks_the_gate_first(self):
+        header, text = code("doa4_doa2u_stages.h"), code("doa4_doa2u_stages.cpp")
+        declared = set(re.findall(r"\b(\w+)\([^()]*(?:\(\)[^()]*)?\);", header))
+        used = {}
+        for path in sorted(glob.glob(os.path.join(SRC, "**", "*.cpp"), recursive=True) + glob.glob(os.path.join(SRC, "**", "*.h"), recursive=True)):
+            name = os.path.relpath(path, SRC)
+            if not os.path.basename(name).startswith("doa4_doa2u_stage"):
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    raw = f.read()
+                if "doa2u_stages" in raw:
+                    for fn in re.findall(r"doa2u_stages::(\w+)\(", re.sub(r"//[^\n]*", "", raw)):
+                        used.setdefault(fn, set()).add(name)
+        # start-up, and the volume, which only a sound of ours hears
+        free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "SetHostSeVolume"}
+        gated = set(used) - free
+        self.assertEqual(gated, {"OnStageListInit", "OnStagePageOpen", "OnStagePreview", "OnFightStageLoad", "HoveredStageLabel",
+                                 "HoveredStageHasTiers", "ToggleHoveredStageTier", "OnSparringReset", "IsCustomStageActive",
+                                 "ComputeCustomPreviewCamera", "ApplyCustomFightCamera"})
+        self.assertEqual(declared - gated, {"Install", "SetStageProcess", "RestoreTatami", "SetHostSeVolume"})
+        for fn in gated:
+            found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,220})" % fn, text)
+            self.assertEqual(len(found), 1, fn)
+            ask = r"(?:!GateOpen\(base\)|!StagesAllowedNow\(base\))"
+            first = r"if \((?:base == nullptr \|\| )?NoStages\(\) \|\| (?:!g_swap\.valid \|\| )?%s(?: \|\| [^;{]*)?\) (?:\{ )?return[^;]*;" % ask
+            if fn == "OnStagePreview":  # closed, it may still have to free Tatami's own preview from a slot of ours
+                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{ if \(g_swap\.AnySlotIsOurs\(base\) &&"
+            elif fn in ("HoveredStageHasTiers", "IsCustomStageActive"):
+                first = r"return !NoStages\(\) && StagesAllowedNow\(base\) && \w+\(base\); \}"
+            self.assertRegex(found[0], "^" + first, fn)
+
+    def test_the_gate_is_one_place(self):
+        files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(SRC, "doa4_doa2u_stage*")))
+        self.assertGreaterEqual(len(files), 9)
+        whole = " ".join(code(name) for name in files)
+        gate = ("return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(), .rpo_in_room = doa4::rpo::gate::InRoom(), "
+                ".vanilla = doa4::vanilla::Running(), .lobby_process = g_stage_process, "
+                ".guest_online_word = LoadBe32(base, kOnlineWordAddr)}); }")
+        self.assertEqual(whole.count(gate), 1)
+        for once in ("np::Online(", "gate::InRoom(", "vanilla::Running("):
+            self.assertEqual(whole.count(once), 1, once)
+        self.assertNotRegex(whole, r"np::Active|RetailOnly|getenv\(\"DOA4_(NP|RP|STAGES)")
+        self.assertIn("kOnlineWordAddr = 0x8310B784u;", whole)
+        self.assertEqual(re.findall(r"g_stage_process(?: = \w+|\{\w+\})", whole), ["g_stage_process{false}", "g_stage_process = stage_process"])
+        install = whole[whole.index("void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base) {"):]
+        self.assertRegex(install, r"^[^{]*\{ if \(!g_stage_process\) return; ")
+
+    def test_who_may_list_stages(self):
+        app = code("dead_or_alive_4_app.h")
+        self.assertEqual(app.count("doa2u_stages::Install("), 1)
+        self.assertEqual(app.count("SetUpStageProcess(); doa4::doa2u_stages::Install("), 1)
+        self.assertEqual(app.count("SetStageProcess("), 1)
+        self.assertLess(app.index("kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode"), app.index("SetUpStageProcess();"))
+        self.assertLess(app.index("StartNetplaySession(title);"), app.index("SetUpStageProcess();"))
+        self.assertIn('void SetUpStageProcess() { const char* test_np = kStagesTestNp ? std::getenv("DOA4_STAGES_TEST_NP") : nullptr; '
+                      'const bool test = doa4::doa2u_stages::StagesTestProcess(kStagesTestNp, test_np ? test_np : "", session_.has_value(), '
+                      'np_mode_, std::getenv("DOA4_RP") != nullptr); if (test) REXLOG_WARN(', app)
+        self.assertIn("SetStageProcess(doa4::doa2u_stages::StageProcess( kind_ == doa4::colour_costumes::ProcessKind::kLobby, "
+                      "session_.has_value(), test));", app)
+        self.assertIn("#ifdef DOA4_STAGES_TEST_NP static constexpr bool kStagesTestNp = true; #else static constexpr bool kStagesTestNp = false; #endif", app)
+
+    def test_the_way_back_to_tatami(self):
+        text, tiers = code("doa4_doa2u_stages.cpp"), code("doa4_stage_tiers_hooks.cpp")
+        self.assertEqual(text.count("PutTatamiBack("), 1)
+        self.assertIn("bool GateOpen(uint8_t* base) { if (StagesAllowedNow(base)) return true; RestoreTatami(base); return false; }", text)
+        hooks = self.hooks()
+        # the stage page: only one of ours that was picked keeps its files
+        self.assertRegex(hooks["sub_825381A0"], r"if \(picked && idx >= 0 && static_cast<uint32_t>\(idx\) >= doa4::doa2u_stages::g_retail_count\) \{ "
+                         r"doa4::doa2u_stages::ApplyAquFilesForEntry\(base, idx, false\); \} else \{ doa4::doa2u_stages::RestoreTatami\(base\); \} "
+                         r"__imp__sub_825381A0\(ctx, base\); \}")
+        # a new choice begins; a fight somewhere else; the title and the online menus; a replay
+        self.assertRegex(text, r"void OnStageListInit\([^)]*\) \{ [^{}]*return; RestoreTatami\(base\); ")
+        self.assertIn("if (first != 0xFFu && first != g_aqu_stage_id && second != g_aqu_stage_id) RestoreTatami(base); }", text)
+        self.assertIn("(scene == 1u || scene == 2u)) doa4::doa2u_stages::RestoreTatami(base);", hooks["sub_82403200"])
+        replay = hooks["sub_823EF9C0"]
+        self.assertLess(replay.index("RestoreTatami(base);"), replay.rindex("__imp__sub_823EF9C0(ctx, base);"))
+        # and the two callers, before the game's own function
+        self.assertIn("REX_HOOK_RAW(sub_823E45F8) { doa4::doa2u_stages::OnFightStageLoad(base); ", tiers)
+        self.assertIn("doa4::doa2u_stages::OnStagePageOpen(ctx, base); __imp__sub_825379D0(ctx, base); }", tiers)
+
+    def test_no_replay_of_our_stages(self):
+        body = self.hooks()["sub_823F74C8"]
+        self.assertIn("const bool ours = g_swap.OurStageLoaded(base, IsGuestRwMapped);", body)
+        self.assertIn("WithoutReplayOffer(base, kReplayRuleAddr, ours, [&] { __imp__sub_823F74C8(ctx, base); });", body)
+        self.assertIn("kReplayRuleAddr = 0x82FCCC3Eu;", code("doa4_doa2u_stages.cpp"))
+
+    def test_no_hook_is_taken_twice(self):
+        ours = set(self.hooks())
+        for path in glob.glob(os.path.join(SRC, "**", "*.cpp"), recursive=True):
+            if os.path.basename(path) != "doa4_doa2u_stages.cpp":
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    both = ours & set(re.findall(r"REX_HOOK(?:_RAW)?\((\w+)\)", f.read()))
+                self.assertEqual(both, set(), path)
+
+    def test_a_damaged_folder_does_not_stop_the_start(self):
+        text = code("doa4_doa2u_stages.cpp")
+        self.assertNotIn("directory_iterator", text)
+        self.assertEqual(text.count("ForEachEntry("), 2)
+        self.assertEqual(text.count("unread(custom_dir, ForEachEntry(custom_dir, ") + text.count("unread(slots_dir, ForEachEntry(slots_dir, "), 2)
+        asked = re.findall(r"(?:fs::|\.)(?:is_directory|is_regular_file|file_size|exists)\(([^;{]*?)\)", text)
+        self.assertGreaterEqual(len(asked), 7)
+        for args in asked:
+            self.assertRegex(args, r"\bec$|_ec$")
 
 
 if __name__ == "__main__":

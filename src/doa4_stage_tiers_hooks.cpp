@@ -417,6 +417,7 @@ REX_HOOK_RAW(sub_825379D0) {
       StoreBe32(base, kSelectedStageAddr, norm);
     }
   }
+  doa4::doa2u_stages::OnStagePageOpen(ctx, base);
   __imp__sub_825379D0(ctx, base);
 }
 
@@ -592,6 +593,7 @@ REX_HOOK_RAW(sub_8252C2A8) {
 // ---- 4c. Match Stage Load Resolution (Offline, Fight Again, Online Fighter & Spectator) ----
 
 REX_HOOK_RAW(sub_823E45F8) {
+  doa4::doa2u_stages::OnFightStageLoad(base);  // online too: Tatami is Tatami before a match's stage is asked for
   if (!doa4::np::Online()) {
     const uint8_t req = base[kLoadStagePrimaryAddr];
     if (req != 0xFFu) {

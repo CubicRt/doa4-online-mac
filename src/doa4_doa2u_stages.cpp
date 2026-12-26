@@ -40,8 +40,11 @@
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
 #include "doa4_doa2u_sfx_pause.h"
+#include "doa4_doa2u_stage_files.h"
+#include "doa4_doa2u_stage_gate.h"
 #include "doa4_doa2u_stage_guards.h"
 #include "doa4_doa2u_stage_pack.h"
+#include "doa4_doa2u_stage_restore.h"
 #include "doa4_doa2u_stage_tables.h"
 #include "doa4_doa2u_vbuf_ring.h"
 #include "doa4_sea_fish_motion.h"
@@ -49,7 +52,9 @@
 #include "doa4_sdk.h"
 #include "doa4_unlocked_fps.h"
 #include "doa4_utf8.h"
+#include "doa4_vanilla.h"
 #include "net/np_session.h"
+#include "retail/rpo_costume_gate.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_8255AB40);  // STAGE_NO_COLL
@@ -59,6 +64,9 @@ REX_EXTERN(__imp__sub_82555860);  // SetWalls
 REX_EXTERN(__imp__sub_827930E0);  // Guest heap malloc(size, flags)
 REX_EXTERN(__imp__sub_82401390);  // STG_Update
 REX_EXTERN(__imp__sub_82401640);  // STG_Request
+REX_EXTERN(__imp__sub_82403200);  // scene_FrameUpdate: once a frame, before the scene's own work
+REX_EXTERN(__imp__sub_823EF9C0);  // fightmode_Replay_AfterSetup: takes a replay's stage and asks for it
+REX_EXTERN(__imp__sub_823F74C8);  // fightmode_ResultBannerStep: the menu after a fight, with "save replay"
 REX_EXTERN(__imp__sub_824019F8);  // STG_FindLoaded
 REX_EXTERN(__imp__sub_82401A48);  // STG_Find
 REX_EXTERN(__imp__sub_825381A0);  // StageSelectDone
@@ -110,8 +118,6 @@ constexpr uint32_t kStageFogStride     = 40u;
 
 constexpr uint32_t kStageListPtrAddr   = 0x8310B728u;
 constexpr uint32_t kStageListCntAddr   = 0x8310B72Cu;
-constexpr uint32_t kStageVisCountAddr  = 0x8310B764u;  // be16 total visible entries in carousel (r31 + 84)
-constexpr uint32_t kStageVisSlotsAddr  = 0x8310B744u;  // u8 visible slots shown (r31 + 52, max 5)
 constexpr uint32_t kStageCursorAddr    = 0x8310B718u;
 constexpr uint32_t kPreviewSlotAddr    = 0x83103675u;
 constexpr uint32_t kPreviewStageAddr   = 0x83103677u;
@@ -119,6 +125,12 @@ constexpr uint32_t kPreviewReadyAddr   = 0x8310367Bu;
 constexpr uint32_t kStageSlotsAddr     = 0x830ADCDCu;  // 2 slots * 12 bytes
 constexpr uint32_t kCurSlotAddr        = 0x82FCC967u;  // u8 active stage slot (0 or 1)
 constexpr uint32_t kStageIdTableAddr   = 0x83035CC4u;  // u8[2] active stage id per slot
+constexpr uint32_t kOnlineWordAddr     = 0x8310B784u;  // be32, not 0 in the game's online modes
+constexpr uint32_t kSceneStateAddr     = 0x830318FBu;  // u8: 1 title and replays, 2 online menus, 3 menus, 4 fight
+constexpr uint32_t kPageExitAddr       = 0x8310B63Cu;  // be32: 0x20 once something was picked on a menu page
+constexpr uint32_t kNextStageAddr      = 0x830AD0BDu;  // u8, u8: the stage and second stage of the fight to load
+constexpr uint32_t kReplayRuleAddr     = 0x82FCCC3Eu;  // u8: 5 = the menu after a fight has no "save replay"
+constexpr uint32_t kReplayHeaderAddr   = 0x830AD080u;  // be32: the replay's header, its stage at +0x24F
 
 constexpr uint32_t kCameraBaseAddr     = 0x8320D110u;
 constexpr uint32_t kCameraStride       = 0x10F0u;
@@ -209,8 +221,6 @@ uint8_t  g_active_stage_kind = 0u;  // 1 = Frozen Peaks Dual, 2 = New Zack Islan
 StageTables g_tables;  // filled by Install, before the game runs. While a kind above is active, its tables are there.
 uint32_t g_active_dat_ptr = 0u;
 uint32_t g_active_tier1_off = 0u;
-uint32_t g_aqu_orig_vtbl = 0u;
-uint32_t g_aqu_cliff_vtbl = 0u;
 bool     g_cliff_transition_in_progress = false;
 bool     g_gl1_entering_slope_displacement = false;
 bool     g_gl1_on_cliff_slope = false;
@@ -704,65 +714,12 @@ Gl1RabbitState g_gl1_rabbit{};
 // GL2 5 ice crystals/stalagmites = last 30 outline edges, 6 edges per crystal).
 // Disables DOA4 StageEdgeWorld wall edges (edge[+11]=0 + vertices parked off-arena)
 // immediately when a prop shatters, and restores them cleanly on round/sparring reset.
-struct PropWallBackup {
-  uint32_t edge_start = 0u;
-  uint32_t edge_count = 0u;
-  uint32_t vert_start = 0u;
-  uint32_t vert_count = 0u;
-  std::vector<float> orig_verts;
-  std::vector<uint8_t> orig_mat11;
-};
-uint32_t g_walls_p3_addr = 0u;
-uint32_t g_walls_p4_addr = 0u;
-uint32_t g_walls_ne = 0u;
-struct Gl1CliffEdgeBackup {
-  uint32_t edge_idx = 0u;
-  uint8_t orig_bytes[12]{};
-};
-PropWallBackup g_gl1_snowman_wall{};
-std::array<PropWallBackup, 5> g_gl2_crystal_walls{};
-std::vector<Gl1CliffEdgeBackup> g_gl1_cliff_rim_edges{};
-uint32_t g_gl1_cliff_rim_p4_addr = 0u;
-uint32_t g_gl1_cliff_rim_ne = 0u;
 // The stage data each backup came from. The next stage loads at the same address, so nothing is written back unless
 // that data is still there (writing blindly broke New Zack Island's floor after Frozen Peaks).
 bool IsGuestRwMapped(uint32_t address, uint32_t size);
-guards::WallSource g_walls_source{};
-guards::WallSource g_gl1_cliff_rim_source{};
+StageWalls g_walls;
 
-void SetGl1CliffRimWallsEnabled(uint8_t* base, bool enabled) {
-  if (base == nullptr || g_gl1_cliff_rim_p4_addr == 0u || g_gl1_cliff_rim_edges.empty()) return;
-  if (!guards::WallSourceStillLoaded(base, g_gl1_cliff_rim_source, IsGuestRwMapped)) {
-    g_gl1_cliff_rim_edges.clear();
-    g_gl1_cliff_rim_p4_addr = 0u;
-    g_gl1_cliff_rim_ne = 0u;
-    g_gl1_cliff_rim_source = {};
-    return;
-  }
-  for (const auto& ce : g_gl1_cliff_rim_edges) {
-    if (ce.edge_idx >= g_gl1_cliff_rim_ne) continue;
-    const uint32_t e_addr = g_gl1_cliff_rim_p4_addr + ce.edge_idx * 12u;
-    if (!sdk::IsGuestMapped(e_addr, 12u, true)) continue;
-    if (enabled) {
-      std::memcpy(base + e_addr, ce.orig_bytes, 12u);
-      // Ensure active collision class byte +0xB (normally populated by sub_82555860) is ALWAYS restored!
-      if (base[e_addr + 11u] == 0u) {
-        base[e_addr + 11u] = ce.orig_bytes[7];
-      }
-    } else {
-      std::memset(base + e_addr, 0, 12u);
-    }
-  }
-}
-
-void ClearPropWallBackups() {
-  g_walls_p3_addr = 0u;
-  g_walls_p4_addr = 0u;
-  g_walls_ne = 0u;
-  g_walls_source = {};
-  g_gl1_snowman_wall = PropWallBackup{};
-  for (auto& w : g_gl2_crystal_walls) w = PropWallBackup{};
-}
+void SetGl1CliffRimWallsEnabled(uint8_t* base, bool enabled) { g_walls.SetRim(base, enabled, IsGuestRwMapped); }
 
 // Exact right-hand boundary X(z) of stage_GL1.xpr obj[165]'s visible snowy mountainside.
 // Left of this line (below the rim's 0x21 edges) has a real 3D snow slope down to z~14.0m.
@@ -881,25 +838,18 @@ std::vector<CustomStageSlot> g_slots;
 // Set for good in Install, before the game runs. With no stage listed, every hook of this file does the game's own work
 // and nothing else.
 bool NoStages() { return g_slots.empty(); }
-uint8_t g_aqu_stage_id = 0x17u;  // Tatami (23 = 0x17; verified dynamically via FindStageIdByCode)
-uint16_t g_orig_aqu_tpr = 0;
-uint16_t g_orig_aqu_dat = 0;
-bool g_orig_aqu_valid = false;
+// All that is changed in the game's memory, with what stood there (doa4_doa2u_stage_restore.h).
+StageSwap g_swap;
+uint8_t& g_aqu_stage_id = g_swap.stage;  // Tatami (23 = 0x17; verified dynamically via FindStageIdByCode)
 uint8_t g_saf_stage_id = 0x18u;  // Savannah (sunny daylight outdoor env; verified dynamically)
 
-uint32_t g_guest_stage_list = 0;
 uint32_t g_retail_count = kRetailStages;
 int32_t g_last_preview_entry = -1;
 bool g_in_stage_select = false;
 
-// Per-slot loaded {tpr_file_id, dat_file_id} tracker (0xFFFF = disc default)
-uint16_t g_slot_files[2][2] = {{0xFFFFu, 0xFFFFu}, {0xFFFFu, 0xFFFFu}};
-
-// Saved vanilla AQU env/fog descriptors so vanilla Tatami stays untouched
-std::array<uint8_t, kStageEnvStride> g_orig_aqu_env{};
-std::array<uint8_t, kStageEnvStride> g_orig_aqu_world_env{};
-std::array<uint8_t, kStageFogStride> g_orig_aqu_fog{};
-bool g_orig_aqu_env_saved = false;
+std::atomic<bool> g_stage_process{false};  // SetStageProcess
+bool g_ours_ran = false;          // one of our stages was shown since the last RestoreTatami
+bool g_replay_line_due = true;    // one log line about the replay offer per fight
 
 fs::path GetCustomStagesDir() {
 #if defined(_WIN32)
@@ -934,11 +884,11 @@ void StoreBe32(uint8_t* base, uint32_t addr, uint32_t v) {
 }
 
 int32_t HoveredEntry(const uint8_t* base) {
-  if (g_guest_stage_list == 0u) return -1;
+  if (g_swap.our_list == 0u) return -1;
   const uint32_t list = LoadBe32(base, kStageListPtrAddr);
   const uint32_t count = LoadBe32(base, kStageListCntAddr);
   const uint32_t want = LoadBe32(base, kStageCursorAddr);
-  if (list != g_guest_stage_list || count > kMaxStages) return -1;
+  if (list != g_swap.our_list || count > kMaxStages) return -1;
   uint32_t seen = ~0u;
   for (uint32_t i = 0; i < count; ++i) {
     if (LoadBe32(base, list + i * 16u + 0x0Cu) != 0u) {
@@ -952,10 +902,10 @@ int32_t HoveredEntry(const uint8_t* base) {
 void ClearDynamicParticles(bool drop_snapshots = false);
 
 void ApplyAquFilesForEntry(uint8_t* base, int32_t entry_idx, bool for_preview) {
-  if (!g_orig_aqu_valid || g_slots.empty() || entry_idx < 0) return;
+  if (!g_swap.valid || g_slots.empty() || entry_idx < 0) return;
 
-  uint16_t want_tpr = g_orig_aqu_tpr;
-  uint16_t want_dat = g_orig_aqu_dat;
+  uint16_t want_tpr = g_swap.tpr;
+  uint16_t want_dat = g_swap.dat;
   const char* label = "vanilla Tatami";
 
   if (static_cast<uint32_t>(entry_idx) >= g_retail_count) {
@@ -967,11 +917,7 @@ void ApplyAquFilesForEntry(uint8_t* base, int32_t entry_idx, bool for_preview) {
     }
   }
 
-  const uint16_t cur_tpr = LoadBe16(base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u);
-  const uint16_t cur_dat = LoadBe16(base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u + 2u);
-  if (cur_tpr != want_tpr || cur_dat != want_dat) {
-    StoreBe16(base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u, want_tpr);
-    StoreBe16(base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u + 2u, want_dat);
+  if (g_swap.SetFiles(base, want_tpr, want_dat)) {
     REXLOG_INFO("[doa4][DOA2U_STAGES] {} entry {} -> {} (tpr={}, dat={})",
                 for_preview ? "Preview" : "Selected", entry_idx, label, want_tpr, want_dat);
   }
@@ -985,42 +931,11 @@ void ApplyAquFilesForEntry(uint8_t* base, int32_t entry_idx, bool for_preview) {
   }
 }
 
-bool SlotFilesMatch(const uint8_t* base, uint32_t s, uint32_t id) {
-  if (!g_orig_aqu_valid || id != g_aqu_stage_id) return true;
-  uint16_t t = g_slot_files[s][0];
-  uint16_t d = g_slot_files[s][1];
-  if (t == 0xFFFFu) {
-    t = g_orig_aqu_tpr;
-    d = g_orig_aqu_dat;
-  }
-  return t == LoadBe16(base, kStageFilesTable + id * 4u) &&
-         d == LoadBe16(base, kStageFilesTable + id * 4u + 2u);
-}
-
-int32_t StageSlotOf(uint8_t* base, uint32_t stage, bool loading_too) {
-  stage &= 0xFFu;
-  for (uint32_t s = 0; s < 2u; ++s) {
-    const uint32_t st = kStageSlotsAddr + 12u * s;
-    if (base[st] == 0xFFu) {
-      if (base[st + 3u] != stage) continue;
-      if (!SlotFilesMatch(base, s, stage)) {
-        base[st + 2u] = 0xFFu;
-        continue;
-      }
-      return static_cast<int32_t>(s);
-    }
-    if (loading_too && base[st + 2u] == stage) {
-      return static_cast<int32_t>(s);
-    }
-  }
-  return -1;
-}
-
 bool IsCustomStageActiveInAqu(const uint8_t* base) {
   if (NoStages()) return false;
-  if (g_orig_aqu_valid) {
+  if (g_swap.valid) {
     const uint16_t cur_tpr = LoadBe16(base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u);
-    if (cur_tpr != g_orig_aqu_tpr) return true;
+    if (cur_tpr != g_swap.tpr) return true;
   }
   constexpr uint32_t kDatTable = 0x831A64E4u;
   const uint8_t slot = base[kCurSlotAddr];
@@ -1600,45 +1515,14 @@ void UpdateDebrisPack(uint8_t* base, DebrisPack& pack, float dt, float bounce_re
   }
 }
 
-void SetPropWallEnabled(uint8_t* base, const PropWallBackup& wb, bool enabled) {
-  if (base == nullptr || g_walls_p3_addr == 0u || g_walls_p4_addr == 0u) return;
-  if (wb.edge_count == 0u || wb.edge_start + wb.edge_count > g_walls_ne) return;
-  if (wb.orig_mat11.size() != wb.edge_count || wb.orig_verts.size() != wb.vert_count * 3u) return;
-  if (!guards::WallSourceStillLoaded(base, g_walls_source, IsGuestRwMapped)) return;
-  if (!IsGuestRwMapped(g_walls_p4_addr + wb.edge_start * 12u, wb.edge_count * 12u) ||
-      !IsGuestRwMapped(g_walls_p3_addr + wb.vert_start * 12u, wb.vert_count * 12u)) {
-    return;
-  }
-  for (uint32_t i = 0; i < wb.edge_count; ++i) {
-    const uint32_t e_addr = g_walls_p4_addr + (wb.edge_start + i) * 12u;
-    base[e_addr + 11u] = enabled ? wb.orig_mat11[i] : 0x00u;
-  }
-  for (uint32_t i = 0; i < wb.vert_count; ++i) {
-    const uint32_t v_addr = g_walls_p3_addr + (wb.vert_start + i) * 12u;
-    if (enabled) {
-      StoreBeFloat(base, v_addr + 0u, wb.orig_verts[i * 3u + 0u]);
-      StoreBeFloat(base, v_addr + 4u, wb.orig_verts[i * 3u + 1u]);
-      StoreBeFloat(base, v_addr + 8u, wb.orig_verts[i * 3u + 2u]);
-    } else {
-      StoreBeFloat(base, v_addr + 0u, 9999.0f);
-      StoreBeFloat(base, v_addr + 4u, -500.0f);
-      StoreBeFloat(base, v_addr + 8u, 9999.0f);
-    }
-  }
-}
+void SetPropWallEnabled(uint8_t* base, PropWall& wb, bool enabled) { g_walls.Set(base, wb, enabled, IsGuestRwMapped); }
 
-void RestoreAllPropWalls(uint8_t* base) {
-  if (base == nullptr) return;
-  SetPropWallEnabled(base, g_gl1_snowman_wall, true);
-  for (uint32_t ci = 0; ci < 5u; ++ci) {
-    SetPropWallEnabled(base, g_gl2_crystal_walls[ci], true);
-  }
-}
+void RestoreAllPropWalls(uint8_t* base) { g_walls.AllOn(base, IsGuestRwMapped); }
 
 void TriggerGl1SnowmanShatter(uint8_t* base, float hit_x, float hit_z, float hit_vx, float hit_vz, float floor_y) {
   if (!g_gl1_snowman_present || g_gl1_snowman_broken) return;
   g_gl1_snowman_broken = true;
-  SetPropWallEnabled(base, g_gl1_snowman_wall, false);
+  SetPropWallEnabled(base, g_walls.snowman, false);
   PlayCustomStageSfx(CustomSfxId::kSnowmanBreak, 0.90f);
   const float sx = 0.71f, sy = floor_y + 0.68f, sz = 4.33f;
   float dir_x = sx - hit_x, dir_z = sz - hit_z;
@@ -1690,7 +1574,7 @@ void TriggerGl1SnowmanShatter(uint8_t* base, float hit_x, float hit_z, float hit
 void TriggerGl2CrystalShatter(uint8_t* base, uint32_t ci, float cx, float cz, float hit_x, float hit_z, float hit_vx, float hit_vz) {
   if (ci >= 5u || g_gl2_crystal_broken[ci]) return;
   g_gl2_crystal_broken[ci] = true;
-  SetPropWallEnabled(base, g_gl2_crystal_walls[ci], false);
+  SetPropWallEnabled(base, g_walls.crystals[ci], false);
   PlayCustomStageSfx(CustomSfxId::kCrystalShatter, 0.85f);
   // Match DOA2U 001AFCF0/001AF370/001AB090: 100-bit colored ice sparkle burst (0x7009A0) + ~3.65s icy mist!
   SpawnGl2CrystalSparkles(cx, 0.95f, cz, 100u, 3.60f);
@@ -1764,9 +1648,9 @@ void CheckGl2CrystalWallStun(uint8_t* base) {
     for (uint32_t ci = 0; ci < 5u; ++ci) {
       if (g_gl2_crystal_broken[ci]) continue;
       bool hit_this_crystal = false;
-      const auto& wb = g_gl2_crystal_walls[ci];
-      if (wseg != 0u && g_walls_p4_addr != 0u && wb.edge_count > 0u) {
-        const uint32_t elo = g_walls_p4_addr + wb.edge_start * 12u;
+      const auto& wb = g_walls.crystals[ci];
+      if (wseg != 0u && g_walls.p4 != 0u && wb.edge_count > 0u) {
+        const uint32_t elo = g_walls.p4 + wb.edge_start * 12u;
         const uint32_t ehi = elo + wb.edge_count * 12u;
         if (wseg >= elo && wseg < ehi) {
           hit_this_crystal = true;
@@ -1821,12 +1705,11 @@ void ResetRoundStageState(uint8_t* base = nullptr) {
   g_gl2_landing_burst_done = false;
   g_gl1_rabbit.inited = false;
   if (base != nullptr) {
-    base[0x831A4F03u] = 0u;
-    base[0x82FCC8E7u] = 0u;
+    g_swap.SlopeOff(base);
     SetGl1CliffRimWallsEnabled(base, true);
-    SetPropWallEnabled(base, g_gl1_snowman_wall, g_gl1_snowman_present);
+    SetPropWallEnabled(base, g_walls.snowman, g_gl1_snowman_present);
     for (uint32_t ci = 0; ci < 5u; ++ci) {
-      SetPropWallEnabled(base, g_gl2_crystal_walls[ci], true);
+      SetPropWallEnabled(base, g_walls.crystals[ci], true);
     }
     ResetGl1SnowFloorMesh(base);
     ResetBcSandFloorMesh(base);
@@ -2604,7 +2487,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     if (g_active_tier == 0u && !g_gl1_clear_weather) {
       SetAmbientLoopSfx(CustomSfxId::kGlWindBlizzard, (in_fight ? 0.56f : 0.34f) * dist_atten * gust);
       // Dynamic GL1 Blizzard fog gust pulsing (our own numbers)
-      if (g_orig_aqu_env_saved) {
+      if (g_swap.rows_held) {
         const uint32_t aqu_fog = kStageFogTable + static_cast<uint32_t>(g_aqu_stage_id) * kStageFogStride;
         const float pulse = 0.5f + 0.5f * std::sin(t * 0.48f) * std::cos(t * 0.23f);
         StoreBeFloat(base, aqu_fog + 16u, 98.0f + 46.0f * (1.0f - pulse));
@@ -3536,8 +3419,7 @@ void UpdateDynamicParticles(uint8_t* base) {
         };
 
         // Keep Seaside Market slope/cliff variant bytes locked so vtable +0xEC and +0xF0 stay active!
-        base[0x831A4F03u] = 1u;
-        base[0x82FCC8E7u] = 1u;
+        g_swap.SlopeOn(base);
 
         if (g_gl1_pair_slope_throw) {
           // Authentic DOA4/DOA2U pair slope-ride throw (e.g. Tina/Zack/Bass/Bayman 0x21 m2->m3->m5):
@@ -3571,8 +3453,7 @@ void UpdateDynamicParticles(uint8_t* base) {
           if ((g_gl1_slope_frames > 24u && st0 == 0u && st1 == 0u) || g_gl1_slope_frames > 300u) {
             g_gl1_on_cliff_slope = false;
             g_gl1_pair_slope_throw = false;
-            base[0x831A4F03u] = 0u;
-            base[0x82FCC8E7u] = 0u;
+            g_swap.SlopeOff(base);
             SetGl1CliffRimWallsEnabled(base, true);
           }
         } else {
@@ -5349,7 +5230,7 @@ void ClearDynamicParticles(bool drop_snapshots) {
     g_bc_d2uc_nx = 0u;
     g_bc_d2uc_nz = 0u;
     g_bc_d2uc_y.clear();
-    ClearPropWallBackups();
+    g_walls.ForgetProps();
     ResetRoundStageState();
   }
 }
@@ -5361,40 +5242,15 @@ int64_t NowMs() {
 }
 
 #if defined(_WIN32)
-bool LoadWavPcm16(const fs::path& path, std::vector<int16_t>& out_pcm, uint32_t& out_rate, uint16_t& out_channels) {
-  out_pcm.clear();
+// A bad file is one line in the log and no sound.
+bool LoadWavPcm16(const fs::path& path, WavPcm& out) {
+  std::error_code ec;
+  const uintmax_t size = fs::file_size(path, ec);
   std::ifstream f(path, std::ios::binary);
-  if (!f) return false;
-  char riff[12] = {};
-  if (!f.read(riff, 12) || std::memcmp(riff, "RIFF", 4) != 0 || std::memcmp(riff + 8, "WAVE", 4) != 0) {
-    return false;
-  }
-  uint16_t audio_fmt = 0, ch = 0, bps = 0;
-  uint32_t srate = 0;
-  bool got_fmt = false, got_data = false;
-  while (f && !got_data) {
-    char cid[4] = {};
-    uint32_t csz = 0;
-    if (!f.read(cid, 4) || !f.read(reinterpret_cast<char*>(&csz), 4)) break;
-    if (std::memcmp(cid, "fmt ", 4) == 0 && csz >= 16) {
-      std::vector<uint8_t> buf(csz);
-      if (!f.read(reinterpret_cast<char*>(buf.data()), csz)) return false;
-      std::memcpy(&audio_fmt, buf.data() + 0, 2);
-      std::memcpy(&ch,        buf.data() + 2, 2);
-      std::memcpy(&srate,     buf.data() + 4, 4);
-      std::memcpy(&bps,       buf.data() + 14, 2);
-      got_fmt = (audio_fmt == 1 && bps == 16 && (ch == 1 || ch == 2) && srate >= 8000 && srate <= 96000);
-    } else if (std::memcmp(cid, "data", 4) == 0 && got_fmt && csz >= 4) {
-      out_pcm.resize(csz / 2);
-      if (!f.read(reinterpret_cast<char*>(out_pcm.data()), out_pcm.size() * 2)) return false;
-      out_rate = srate;
-      out_channels = ch;
-      got_data = true;
-    } else {
-      f.seekg(static_cast<std::streamoff>(csz + (csz & 1u)), std::ios::cur);
-    }
-  }
-  return got_fmt && got_data && !out_pcm.empty();
+  const std::string why = (ec || !f) ? std::string("it cannot be read") : ReadWavPcm16(f, size, out);
+  if (why.empty()) return true;
+  REXLOG_WARN("[doa4][DOA2U_STAGES] The sound {} is not used: {}", doa4::Utf8(path), why);
+  return false;
 }
 
 #endif
@@ -5430,10 +5286,11 @@ std::thread g_sfx_thread;
 bool g_sfx_thread_started = false;
 
 bool LoadMono44kWav(const fs::path& path, std::vector<int16_t>& out_mono) {
-  std::vector<int16_t> raw;
-  uint32_t rate = 0;
-  uint16_t ch = 0;
-  if (!LoadWavPcm16(path, raw, rate, ch) || rate == 0 || ch == 0) return false;
+  WavPcm wav;
+  if (!LoadWavPcm16(path, wav)) return false;
+  const std::vector<int16_t>& raw = wav.samples;
+  const uint32_t rate = wav.rate;
+  const uint16_t ch = wav.channels;
   const size_t in_frames = raw.size() / ch;
   if (in_frames == 0) return false;
   std::vector<float> mono(in_frames, 0.0f);
@@ -5745,11 +5602,11 @@ void SetAquCliffVtable(PPCContext& ctx, uint8_t* base, bool enable) {
   const uint32_t obj0 = LoadBe32(base, kStageObjTableAddr + (static_cast<uint32_t>(g_aqu_stage_id) * 2u + 0u) * 4u);
   const uint32_t obj1 = LoadBe32(base, kStageObjTableAddr + (static_cast<uint32_t>(g_aqu_stage_id) * 2u + 1u) * 4u);
   if (enable) {
-    if (g_aqu_cliff_vtbl == 0u) {
+    if (g_swap.cliff_table == 0u) {
       const uint32_t ref_obj = (obj0 != 0u) ? obj0 : obj1;
       if (ref_obj == 0u) return;
-      g_aqu_orig_vtbl = LoadBe32(base, ref_obj);
-      if (g_aqu_orig_vtbl == 0u) return;
+      g_swap.own_table = LoadBe32(base, ref_obj);
+      if (g_swap.own_table == 0u) return;
       const PPCContext saved = ctx;
       ctx.r3.u64 = 0x420u;
       ctx.r4.u64 = 0u;
@@ -5757,8 +5614,8 @@ void SetAquCliffVtable(PPCContext& ctx, uint8_t* base, bool enable) {
       const uint32_t raw_alloc = ctx.r3.u32;
       ctx = saved;
       if (raw_alloc == 0u) return;
-      g_aqu_cliff_vtbl = raw_alloc + 0x10u;
-      std::memcpy(base + raw_alloc, base + g_aqu_orig_vtbl - 0x10u, 0x410u);
+      g_swap.cliff_table = raw_alloc + 0x10u;
+      std::memcpy(base + raw_alloc, base + g_swap.own_table - 0x10u, 0x410u);
       // Exact DOA4 Seaside Market (stage 0x0E) cliff/slope vtable hooks (ONLY active on GL1 Upper):
       //   +0x50 & +0xBC: 0x825C9E08 -> returns eventId 8 for 0x22/0x26/0x27 cliff edges, 0 for 0x12 rock walls
       //   +0xC4 & +0xE8: 0x825A9B38 -> returns 1 (enables 0x26 cliff/slope throws & oblique edge hits in 824F9CE0)
@@ -5768,21 +5625,17 @@ void SetAquCliffVtable(PPCContext& ctx, uint8_t* base, bool enable) {
       //       slope bounce & roll-down animations with camera tracking until landing on surfaceType 7 (0x0708) -> GL2!
       constexpr uint32_t kWallKind10FuncAddr = 0x825C9E08u;
       constexpr uint32_t kModeIs1PredAddr    = 0x82658680u;
-      StoreBe32(base, g_aqu_cliff_vtbl + 0x50u, kWallKind10FuncAddr);
-      StoreBe32(base, g_aqu_cliff_vtbl + 0xBCu, kWallKind10FuncAddr);
-      StoreBe32(base, g_aqu_cliff_vtbl + 0xC4u, kReturnOneFuncAddr);
-      StoreBe32(base, g_aqu_cliff_vtbl + 0xE8u, kReturnOneFuncAddr);
-      StoreBe32(base, g_aqu_cliff_vtbl + 0xECu, kModeIs1PredAddr);
-      StoreBe32(base, g_aqu_cliff_vtbl + 0xF0u, kModeIs1PredAddr);
+      StoreBe32(base, g_swap.cliff_table + 0x50u, kWallKind10FuncAddr);
+      StoreBe32(base, g_swap.cliff_table + 0xBCu, kWallKind10FuncAddr);
+      StoreBe32(base, g_swap.cliff_table + 0xC4u, kReturnOneFuncAddr);
+      StoreBe32(base, g_swap.cliff_table + 0xE8u, kReturnOneFuncAddr);
+      StoreBe32(base, g_swap.cliff_table + 0xECu, kModeIs1PredAddr);
+      StoreBe32(base, g_swap.cliff_table + 0xF0u, kModeIs1PredAddr);
       REXLOG_INFO("[doa4][DOA2U_STAGES] Created AQU Seaside-Market slope/cliff vtable {:#010x} (orig {:#010x}, +0x50/+0xBC={:#010x}, +0xC4/+0xE8={:#010x}, +0xEC/+0xF0={:#010x})",
-                  g_aqu_cliff_vtbl, g_aqu_orig_vtbl, kWallKind10FuncAddr, kReturnOneFuncAddr, kModeIs1PredAddr);
+                  g_swap.cliff_table, g_swap.own_table, kWallKind10FuncAddr, kReturnOneFuncAddr, kModeIs1PredAddr);
     }
-    if (obj0 != 0u) StoreBe32(base, obj0, g_aqu_cliff_vtbl);
-    if (obj1 != 0u) StoreBe32(base, obj1, g_aqu_cliff_vtbl);
-  } else if (g_aqu_orig_vtbl != 0u) {
-    if (obj0 != 0u && LoadBe32(base, obj0) == g_aqu_cliff_vtbl) StoreBe32(base, obj0, g_aqu_orig_vtbl);
-    if (obj1 != 0u && LoadBe32(base, obj1) == g_aqu_cliff_vtbl) StoreBe32(base, obj1, g_aqu_orig_vtbl);
   }
+  g_swap.SetTable(base, enable);
 }
 
 void ClearFadeOccluders() {
@@ -6171,21 +6024,9 @@ void UpdateAquEnvironment(uint8_t* base) {
   const uint32_t aqu_env  = kStageEnvTable      + static_cast<uint32_t>(g_aqu_stage_id) * kStageEnvStride;
   const uint32_t aqu_wenv = kStageWorldEnvTable + static_cast<uint32_t>(g_aqu_stage_id) * kStageEnvStride;
   const uint32_t aqu_fog  = kStageFogTable      + static_cast<uint32_t>(g_aqu_stage_id) * kStageFogStride;
-  if (!g_orig_aqu_env_saved) {
-    std::memcpy(g_orig_aqu_env.data(), base + aqu_env, kStageEnvStride);
-    std::memcpy(g_orig_aqu_world_env.data(), base + aqu_wenv, kStageEnvStride);
-    std::memcpy(g_orig_aqu_fog.data(), base + aqu_fog, kStageFogStride);
-    g_orig_aqu_env_saved = true;
-    REXLOG_INFO("[doa4][DOA2U_STAGES] Saved vanilla AQU fog: f0={} f16={} rgb=({},{},{}) f32={} opacity={}",
-                rex::memory::load_and_swap<float>(base + aqu_fog + 0u),
-                rex::memory::load_and_swap<float>(base + aqu_fog + 16u),
-                rex::memory::load_and_swap<float>(base + aqu_fog + 20u),
-                rex::memory::load_and_swap<float>(base + aqu_fog + 24u),
-                rex::memory::load_and_swap<float>(base + aqu_fog + 28u),
-                rex::memory::load_and_swap<float>(base + aqu_fog + 32u),
-                rex::memory::load_and_swap<float>(base + aqu_fog + 36u));
-  }
   if (IsCustomStageActiveInAqu(base)) {
+    g_swap.KeepRows(base);
+    g_ours_ran = true;
     const uint32_t saf_env  = kStageEnvTable      + static_cast<uint32_t>(g_saf_stage_id) * kStageEnvStride;
     const uint32_t saf_wenv = kStageWorldEnvTable + static_cast<uint32_t>(g_saf_stage_id) * kStageEnvStride;
     const uint32_t saf_fog  = kStageFogTable      + static_cast<uint32_t>(g_saf_stage_id) * kStageFogStride;
@@ -6295,9 +6136,7 @@ void UpdateAquEnvironment(uint8_t* base) {
       StoreBeFloat(base, aqu_fog + 36u, 0.0f);
     }
   } else {
-    std::memcpy(base + aqu_env, g_orig_aqu_env.data(), kStageEnvStride);
-    std::memcpy(base + aqu_wenv, g_orig_aqu_world_env.data(), kStageEnvStride);
-    std::memcpy(base + aqu_fog, g_orig_aqu_fog.data(), kStageFogStride);
+    g_swap.PutRowsBack(base);
   }
 }
 
@@ -6393,15 +6232,15 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
   SetGl1CliffRimWallsEnabled(base, true);
   const guards::WallSource source{g_active_dat_ptr, block_ptr, ne, p3, p4};
   RestoreAllPropWalls(base);
-  if (p3 != g_walls_p3_addr || p4 != g_walls_p4_addr || ne != g_walls_ne ||
-      !guards::WallSourceStillLoaded(base, g_walls_source, IsGuestRwMapped)) {
-    ClearPropWallBackups();
+  if (p3 != g_walls.p3 || p4 != g_walls.p4 || ne != g_walls.ne ||
+      !guards::WallSourceStillLoaded(base, g_walls.source, IsGuestRwMapped)) {
+    g_walls.ForgetProps();
   }
-  const bool need_snapshot = (p3 != g_walls_p3_addr || p4 != g_walls_p4_addr || ne != g_walls_ne);
-  g_walls_source = source;
-  g_walls_p3_addr = p3;
-  g_walls_p4_addr = p4;
-  g_walls_ne = ne;
+  const bool need_snapshot = (p3 != g_walls.p3 || p4 != g_walls.p4 || ne != g_walls.ne);
+  g_walls.source = source;
+  g_walls.p3 = p3;
+  g_walls.p4 = p4;
+  g_walls.ne = ne;
   StoreBe32(base, kWallsObj + 0x04u, ne);
   StoreBe32(base, kWallsObj + 0x08u, p3);
   StoreBe32(base, kWallsObj + 0x0Cu, p4);
@@ -6414,12 +6253,12 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
   // clamp (including the far-left corner's 0x10 edge) from teleporting a far-left tumbling victim back
   // uphill onto the plateau; SetGl1CliffRimWallsEnabled(true) restores every edge byte-for-byte!
   if (g_active_stage_kind == 1u && g_active_tier == 0u &&
-      (p4 != g_gl1_cliff_rim_p4_addr || ne != g_gl1_cliff_rim_ne || g_gl1_cliff_rim_edges.empty()) &&
+      (p4 != g_walls.rim_p4 || ne != g_walls.rim_ne || g_walls.rim.empty()) &&
       IsGuestRwMapped(p4, ne * 12u)) {
-    g_gl1_cliff_rim_edges.clear();
-    g_gl1_cliff_rim_p4_addr = p4;
-    g_gl1_cliff_rim_ne = ne;
-    g_gl1_cliff_rim_source = source;
+    g_walls.rim.clear();
+    g_walls.rim_p4 = p4;
+    g_walls.rim_ne = ne;
+    g_walls.rim_source = source;
     const uint32_t inner_limit = (ne > 6u) ? (ne - 6u) : ne;
     for (uint32_t ei = 0; ei < inner_limit; ++ei) {
       const uint32_t e_addr = p4 + ei * 12u;
@@ -6427,10 +6266,10 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
       const uint8_t m_lo = static_cast<uint8_t>(mat & 0xFFu);
       const uint8_t m_hi = static_cast<uint8_t>(mat >> 8);
       if (m_lo != 0xFEu && m_hi != 0xFEu) {
-        Gl1CliffEdgeBackup ce{};
+        RimEdge ce{};
         ce.edge_idx = ei;
         std::memcpy(ce.orig_bytes, base + e_addr, 12u);
-        g_gl1_cliff_rim_edges.push_back(ce);
+        g_walls.rim.push_back(ce);
       }
     }
   }
@@ -6440,7 +6279,7 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
   }
 
   const uint32_t n_ov = (p4 > p3) ? ((p4 - p3) / 12u) : 0u;
-  auto snapshot_prop = [&](PropWallBackup& wb, uint32_t e0, uint32_t ec) {
+  auto snapshot_prop = [&](PropWall& wb, uint32_t e0, uint32_t ec) {
     if (e0 + ec > ne || e0 + ec > n_ov) return;
     wb.edge_start = e0;
     wb.edge_count = ec;
@@ -6457,19 +6296,19 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
     }
   };
   if (g_active_stage_kind == 1u && g_active_tier == 0u && ne >= 6u) {
-    if (need_snapshot || g_gl1_snowman_wall.orig_verts.empty()) {
-      snapshot_prop(g_gl1_snowman_wall, ne - 6u, 6u);
+    if (need_snapshot || g_walls.snowman.orig_verts.empty()) {
+      snapshot_prop(g_walls.snowman, ne - 6u, 6u);
     }
     if (!g_gl1_snowman_present || g_gl1_snowman_broken) {
-      SetPropWallEnabled(base, g_gl1_snowman_wall, false);
+      SetPropWallEnabled(base, g_walls.snowman, false);
     }
   } else if (g_active_stage_kind == 1u && g_active_tier == 1u && ne >= 30u) {
     for (uint32_t ci = 0; ci < 5u; ++ci) {
-      if (need_snapshot || g_gl2_crystal_walls[ci].orig_verts.empty()) {
-        snapshot_prop(g_gl2_crystal_walls[ci], ne - 30u + ci * 6u, 6u);
+      if (need_snapshot || g_walls.crystals[ci].orig_verts.empty()) {
+        snapshot_prop(g_walls.crystals[ci], ne - 30u + ci * 6u, 6u);
       }
       if (g_gl2_crystal_broken[ci]) {
-        SetPropWallEnabled(base, g_gl2_crystal_walls[ci], false);
+        SetPropWallEnabled(base, g_walls.crystals[ci], false);
       }
     }
   }
@@ -6509,8 +6348,7 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
     g_round_active_frames = 0u;
     g_gl1_on_cliff_slope = false;
     g_gl1_slope_frames = 0u;
-    base[0x831A4F03u] = 0u;
-    base[0x82FCC8E7u] = 0u;
+    g_swap.SlopeOff(base);
   }
 
   const uint32_t block_ptr = (tier == 1u) ? (dat_ptr + tier1_off) : dat_ptr;
@@ -6522,7 +6360,7 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
 }
 
 bool IsHoveredDualTierSlot(const uint8_t* base) {
-  if (g_slots.empty() || !g_orig_aqu_valid || doa4::np::Online()) return false;
+  if (NoStages() || !g_swap.valid || !StagesAllowedNow(base)) return false;
   const int32_t idx = HoveredEntry(base);
   if (idx < 0 || static_cast<uint32_t>(idx) < g_retail_count) return false;
   const uint32_t ci = static_cast<uint32_t>(idx) - g_retail_count;
@@ -6534,6 +6372,51 @@ bool IsHoveredDualTierSlot(const uint8_t* base) {
 }
 
 }  // namespace
+
+void SetStageProcess(bool stage_process) { g_stage_process = stage_process; }
+
+bool StagesAllowedNow(const uint8_t* base) {
+  return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(),
+                                           .rpo_in_room = doa4::rpo::gate::InRoom(),
+                                           .vanilla = doa4::vanilla::Running(),
+                                           .lobby_process = g_stage_process,
+                                           .guest_online_word = LoadBe32(base, kOnlineWordAddr)});
+}
+
+void RestoreTatami(uint8_t* base) {
+  if (base == nullptr || NoStages() || !g_swap.valid) return;
+  const PutBack done = PutTatamiBack(base, g_swap, g_walls, g_vbuf_ring, IsGuestRwMapped);
+  if (g_ours_ran || done.Any()) {
+    // Our own side of it: the sounds stop, and nothing keeps an address in the stage that is left.
+    g_ours_ran = false;
+    ClearFadeOccluders();
+    ClearDynamicParticles();
+    g_last_preview_entry = -1;
+    g_gl1_on_cliff_slope = false;
+    g_gl1_pair_slope_throw = false;
+    g_gl1_entering_slope_displacement = false;
+    if (!g_swap.OurStageLoaded(base, IsGuestRwMapped)) {
+      g_active_stage_kind = 0u;
+      g_active_tier = 0u;
+      g_active_dat_ptr = 0u;
+      g_active_tier1_off = 0u;
+    }
+  }
+  if (done.Any()) {
+    REXLOG_INFO("[doa4][DOA2U_STAGES] Tatami put back: files={} light={} table={} walls={} buffers={} slope={} list={} "
+                "slots dropped={:#x} loading={:#x}",
+                done.files, done.light, done.table, done.walls, done.buffers, done.slope, done.list,
+                unsigned(done.slots_dropped), unsigned(done.slots_loading));
+  }
+}
+
+// For hooks on the game's main thread that do not draw: the gate, and when it is closed, Tatami put back before the game
+// goes on. The hooks that draw ask StagesAllowedNow only.
+bool GateOpen(uint8_t* base) {
+  if (StagesAllowedNow(base)) return true;
+  RestoreTatami(base);
+  return false;
+}
 
 // One of a stage's files: as it is under either name (a fresh converter run wins), else packed (NAME.pak). Null when
 // there is none or it is damaged.
@@ -6557,6 +6440,7 @@ uint32_t StageKindOf(const doa4::afs::Source& dat) {
 }
 
 void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base) {
+  if (!g_stage_process) return;
   const fs::path custom_dir = GetCustomStagesDir();
   std::error_code ec;
   if (custom_dir.empty() || !fs::is_directory(custom_dir, ec)) {
@@ -6579,29 +6463,33 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
   std::vector<doa4::afs::Replacement> replacements;
   std::map<uint32_t, std::string> labels;
 
-  for (const auto& entry : fs::directory_iterator(custom_dir, ec)) {
+  const auto unread = [](const fs::path& dir, const std::string& why) {
+    if (!why.empty()) REXLOG_WARN("[doa4][DOA2U_STAGES] {} could not be read to its end: {}", doa4::Utf8(dir), why);
+  };
+  unread(custom_dir, ForEachEntry(custom_dir, [](const fs::directory_entry& entry) {
+    std::error_code file_ec;
     const std::string ext = ToLowerAscii(doa4::Utf8(entry.path().extension()));
-    if (!entry.is_regular_file(ec) || (ext != ".tp" && ext != ".bin")) continue;
+    if (!entry.is_regular_file(file_ec) || (ext != ".tp" && ext != ".bin")) return true;
     REXLOG_WARN("[doa4][DOA2U_STAGES] {} is not used: a stage needs its own folder in custom_stages/slots, with its motion.bin",
                 doa4::Utf8(entry.path().filename()));
-    break;
-  }
+    return false;
+  }));
 
   const fs::path slots_dir = custom_dir / "slots";
   if (guest_base != nullptr && fs::is_directory(slots_dir, ec)) {
     const uint8_t aqu_id = FindStageIdByCode(guest_base, "AQU");
     if (aqu_id != 0xFFu) g_aqu_stage_id = aqu_id;
-    g_orig_aqu_tpr = LoadBe16(guest_base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u);
-    g_orig_aqu_dat = LoadBe16(guest_base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u + 2u);
-    g_orig_aqu_valid = (g_orig_aqu_tpr < kNumGameFiles && g_orig_aqu_dat < kNumGameFiles);
+    g_swap.tpr = LoadBe16(guest_base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u);
+    g_swap.dat = LoadBe16(guest_base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u + 2u);
+    g_swap.valid = (g_swap.tpr < kNumGameFiles && g_swap.dat < kNumGameFiles);
 
     const uint8_t saf_id = FindStageIdByCode(guest_base, "SAF");
     if (saf_id != 0xFFu) g_saf_stage_id = saf_id;
     REXLOG_INFO("[doa4][DOA2U_STAGES] Resolved AQU={:#04x} (tpr={}, dat={}), SAF={:#04x}",
-                unsigned(g_aqu_stage_id), g_orig_aqu_tpr, g_orig_aqu_dat, unsigned(g_saf_stage_id));
+                unsigned(g_aqu_stage_id), g_swap.tpr, g_swap.dat, unsigned(g_saf_stage_id));
 
-    if (g_orig_aqu_valid) {
-      const uint8_t stg_archive_id = guest_base[kFileRowsTable + g_orig_aqu_tpr * 4u];
+    if (g_swap.valid) {
+      const uint8_t stg_archive_id = guest_base[kFileRowsTable + g_swap.tpr * 4u];
 
       // Find all distinct unused dmy.bin entries in stg.afs (entries >= 49) that have file_ids
       std::vector<std::pair<uint16_t, uint16_t>> free_pairs;  // (file_id, afs_entry_idx)
@@ -6617,9 +6505,11 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
       }
 
       std::vector<fs::path> slot_folders;
-      for (const auto& entry : fs::directory_iterator(slots_dir, ec)) {
-        if (entry.is_directory(ec)) slot_folders.push_back(entry.path());
-      }
+      unread(slots_dir, ForEachEntry(slots_dir, [&](const fs::directory_entry& entry) {
+        std::error_code dir_ec;
+        if (entry.is_directory(dir_ec)) slot_folders.push_back(entry.path());
+        return true;
+      }));
       std::sort(slot_folders.begin(), slot_folders.end());
 
       size_t pair_cursor = 0;
@@ -6671,32 +6561,29 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
               labels.size(), g_slots.size(), unsigned(g_saf_stage_id));
 }
 
-void OnStageListInit(PPCContext& ctx, uint8_t* base) {
-  if (g_slots.empty() || !g_orig_aqu_valid || doa4::np::Online()) {
-    return;
-  }
-
+namespace {
+void ShowOurCards(PPCContext& ctx, uint8_t* base) {
   const uint32_t orig_ptr = LoadBe32(base, kStageListPtrAddr);
   const uint32_t orig_cnt = LoadBe32(base, kStageListCntAddr);
   if (orig_ptr == 0u || orig_cnt == 0u || orig_cnt + g_slots.size() > kMaxStages) {
     return;
   }
 
-  if (g_guest_stage_list == 0u) {
+  if (g_swap.our_list == 0u) {
     const PPCContext saved = ctx;
     ctx.r3.u64 = kMaxStages * 16u;
     ctx.r4.u64 = 0u;
     __imp__sub_827930E0(ctx, base);
-    g_guest_stage_list = ctx.r3.u32;
+    g_swap.our_list = ctx.r3.u32;
     ctx = saved;
-    if (g_guest_stage_list == 0u) {
+    if (g_swap.our_list == 0u) {
       REXLOG_WARN("[doa4][DOA2U_STAGES] Guest alloc for stage select list failed");
       return;
     }
   }
 
   g_retail_count = orig_cnt;
-  std::memcpy(base + g_guest_stage_list, base + orig_ptr, orig_cnt * 16u);
+  std::memcpy(base + g_swap.our_list, base + orig_ptr, orig_cnt * 16u);
 
   // Pick distinct Stage Select card thumbnails from retail entries (fallback to Tatami)
   uint8_t aqu_thumb[8] = {};
@@ -6718,7 +6605,7 @@ void OnStageListInit(PPCContext& ctx, uint8_t* base) {
   }
 
   for (size_t k = 0; k < g_slots.size(); ++k) {
-    const uint32_t dst = g_guest_stage_list + (orig_cnt + static_cast<uint32_t>(k)) * 16u;
+    const uint32_t dst = g_swap.our_list + (orig_cnt + static_cast<uint32_t>(k)) * 16u;
     std::memset(base + dst, 0, 16u);
     base[dst + 0u] = g_aqu_stage_id;
     base[dst + 1u] = 1u;  // visible in Tag / Team too
@@ -6734,26 +6621,69 @@ void OnStageListInit(PPCContext& ctx, uint8_t* base) {
   }
 
   const uint32_t new_cnt = orig_cnt + static_cast<uint32_t>(g_slots.size());
-  StoreBe32(base, kStageListPtrAddr, g_guest_stage_list);
-  StoreBe32(base, kStageListCntAddr, new_cnt);
-
-  // Update the carousel's visible stage count (r31 + 84 = 0x8310B764, u16) and visible slot cap (0x8310B744, u8)
   uint16_t visible = 0;
   for (uint32_t i = 0; i < new_cnt; ++i) {
-    if (LoadBe32(base, g_guest_stage_list + i * 16u + 0x0Cu) != 0u) {
+    if (LoadBe32(base, g_swap.our_list + i * 16u + 0x0Cu) != 0u) {
       ++visible;
     }
   }
-  StoreBe16(base, kStageVisCountAddr, visible);
-  base[kStageVisSlotsAddr] = static_cast<uint8_t>(std::min<uint16_t>(visible, 5u));
+  // pointer and count of the rows, the carousel's number of cards (u16) and how many of them are on the screen (u8)
+  g_swap.KeepList(base);
+  g_swap.ShowList(base, new_cnt, visible, static_cast<uint8_t>(std::min<uint16_t>(visible, 5u)));
   g_last_preview_entry = -1;
   g_in_stage_select = true;
   REXLOG_INFO("[doa4][DOA2U_STAGES] Expanded Stage Select list: {} -> {} entries ({} visible)",
               orig_cnt, new_cnt, visible);
 }
 
+// Has the game's own request load Tatami's number into a slot again that is idle with other files under that number: the
+// preview (0x8252C130) waits for ever for a slot that seems to be loaded already.
+void ReloadStaleSlot(PPCContext& ctx, uint8_t* base) {
+  if (g_swap.FindSlot(base, g_aqu_stage_id, false) >= 0) return;
+  uint8_t active = base[kPreviewSlotAddr];
+  if (active == 0xFFu) active = base[kCurSlotAddr];
+  const uint32_t target = (active < 2u) ? (1u - static_cast<uint32_t>(active)) : 0u;
+  const uint32_t st = kStageSlotsAddr + 12u * target;
+  if (base[st] == 0xFFu && base[st + 3u] == g_aqu_stage_id && !g_swap.SlotFilesMatch(base, target, g_aqu_stage_id)) {
+    base[st + 2u] = 0xFFu;
+    const PPCContext saved = ctx;
+    ctx.r3.u64 = target;
+    ctx.r4.u64 = g_aqu_stage_id;
+    ctx.r5.u64 = 0u;
+    __imp__sub_82401640(ctx, base);
+    ctx = saved;
+  }
+}
+}  // namespace
+
+// The game has just made the list, so a new choice begins: what the last one left is put back first.
+void OnStageListInit(PPCContext& ctx, uint8_t* base) {
+  if (NoStages() || !g_swap.valid || !GateOpen(base)) return;
+  RestoreTatami(base);
+  g_swap.left_on = StageSwap::kNoRow;
+  ShowOurCards(ctx, base);
+}
+
+// The game makes the list for the character page only, and not again on the way back from the stage page. Our cards went
+// with Tatami's return then, so they come back here.
+void OnStagePageOpen(PPCContext& ctx, uint8_t* base) {
+  if (NoStages() || !g_swap.valid || !GateOpen(base)) return;
+  if (!g_swap.ListIsOurs(base)) ShowOurCards(ctx, base);
+}
+
+// Before the stages of a fight are asked for. A fight somewhere else has no use for ours; "fight again" on ours keeps it.
+void OnFightStageLoad(uint8_t* base) {
+  if (NoStages() || !g_swap.valid || !GateOpen(base)) return;
+  g_replay_line_due = true;
+  const uint8_t first = base[kNextStageAddr], second = base[kNextStageAddr + 1u];
+  if (first != 0xFFu && first != g_aqu_stage_id && second != g_aqu_stage_id) RestoreTatami(base);
+}
+
 void OnStagePreview(PPCContext& ctx, uint8_t* base) {
-  if (g_slots.empty() || !g_orig_aqu_valid || doa4::np::Online()) {
+  if (NoStages() || !g_swap.valid) return;
+  if (!GateOpen(base)) {
+    // A slot that still holds our stage would stop Tatami's preview here too.
+    if (g_swap.AnySlotIsOurs(base) && ctx.r3.u32 == g_aqu_stage_id) ReloadStaleSlot(ctx, base);
     return;
   }
   g_in_stage_select = true;
@@ -6767,28 +6697,13 @@ void OnStagePreview(PPCContext& ctx, uint8_t* base) {
     // assign to select_PreviewLoaderFiberBody (0x8252C130) is already idle with loaded == AQU.
     // Because 0x8252C130 skips STG_Request when (state == -1 && loaded == requested_stage_id),
     // kick off STG_Request(target, AQU, 0) here so live preview reloads cleanly every time!
-    const uint8_t entry_stage = base[g_guest_stage_list + static_cast<uint32_t>(idx) * 16u];
-    if (entry_stage == g_aqu_stage_id && StageSlotOf(base, g_aqu_stage_id, false) < 0) {
-      uint8_t active = base[kPreviewSlotAddr];
-      if (active == 0xFFu) active = base[kCurSlotAddr];
-      const uint32_t target = (active < 2u) ? (1u - static_cast<uint32_t>(active)) : 0u;
-      const uint32_t st = kStageSlotsAddr + 12u * target;
-      if (base[st] == 0xFFu && base[st + 3u] == g_aqu_stage_id &&
-          !SlotFilesMatch(base, target, g_aqu_stage_id)) {
-        base[st + 2u] = 0xFFu;
-        const PPCContext saved = ctx;
-        ctx.r3.u64 = target;
-        ctx.r4.u64 = g_aqu_stage_id;
-        ctx.r5.u64 = 0u;
-        __imp__sub_82401640(ctx, base);
-        ctx = saved;
-      }
-    }
+    const uint8_t entry_stage = base[g_swap.our_list + static_cast<uint32_t>(idx) * 16u];
+    if (entry_stage == g_aqu_stage_id) ReloadStaleSlot(ctx, base);
   }
 }
 
 const char16_t* HoveredStageLabel(const uint8_t* base) {
-  if (g_slots.empty() || !g_orig_aqu_valid || doa4::np::Online()) {
+  if (NoStages() || !g_swap.valid || !StagesAllowedNow(base)) {
     return nullptr;
   }
   const int32_t idx = HoveredEntry(base);
@@ -6813,11 +6728,11 @@ const char16_t* HoveredStageLabel(const uint8_t* base) {
 }
 
 bool HoveredStageHasTiers(const uint8_t* base) {
-  return IsHoveredDualTierSlot(base);
+  return !NoStages() && StagesAllowedNow(base) && IsHoveredDualTierSlot(base);
 }
 
 bool ToggleHoveredStageTier(PPCContext& ctx, uint8_t* base, int dir) {
-  if (!IsHoveredDualTierSlot(base) || dir == 0) return false;
+  if (NoStages() || !StagesAllowedNow(base) || !IsHoveredDualTierSlot(base) || dir == 0) return false;
   g_fp_select_mode = static_cast<uint8_t>((g_fp_select_mode + (dir > 0 ? 1u : 2u)) % 3u);
   g_selected_start_tier = (g_fp_select_mode == 2u) ? 1u : 0u;
   g_gl1_clear_weather = (g_fp_select_mode == 1u);
@@ -6831,7 +6746,7 @@ bool ToggleHoveredStageTier(PPCContext& ctx, uint8_t* base, int dir) {
 }
 
 bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3], float target[3], float& fov_rad) {
-  if (g_slots.empty() || !g_orig_aqu_valid || doa4::np::Online()) return false;
+  if (NoStages() || !g_swap.valid || !StagesAllowedNow(base)) return false;
   const int32_t idx = HoveredEntry(base);
   if (idx < 0 || static_cast<uint32_t>(idx) < g_retail_count) return false;
   const uint32_t ci = static_cast<uint32_t>(idx) - g_retail_count;
@@ -6866,7 +6781,7 @@ bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3]
 }
 
 void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr) {
-  if (base == nullptr || NoStages() || doa4::np::Online()) return;
+  if (base == nullptr || NoStages() || !StagesAllowedNow(base)) return;
   if (!IsCustomStageActiveInAqu(base) || g_active_stage_kind != 1u) {
     g_gl1_slope_cam_blend = 0.0f;
     g_gl1_slope_cam_inited = false;
@@ -7003,6 +6918,7 @@ void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr) {
 }
 
 void OnSparringReset(PPCContext& ctx, uint8_t* base) {
+  if (NoStages() || !GateOpen(base)) return;
   if (IsCustomStageActiveInAqu(base)) {
     ResetRoundStageState(base);
     if (g_active_stage_kind == 1u && g_active_tier != g_selected_start_tier) {
@@ -7012,7 +6928,7 @@ void OnSparringReset(PPCContext& ctx, uint8_t* base) {
 }
 
 bool IsCustomStageActive(const uint8_t* base) {
-  return base != nullptr && IsCustomStageActiveInAqu(base);
+  return !NoStages() && StagesAllowedNow(base) && IsCustomStageActiveInAqu(base);
 }
 
 void SetHostSeVolume(float vol) {
@@ -7033,11 +6949,17 @@ REX_HOOK_RAW(sub_825381A0) {
     __imp__sub_825381A0(ctx, base);
     return;
   }
-  if (doa4::doa2u_stages::g_orig_aqu_valid && !doa4::np::Online()) {
-    const int32_t idx = doa4::doa2u_stages::HoveredEntry(base);
-    if (idx >= 0) {
-      doa4::doa2u_stages::ApplyAquFilesForEntry(base, idx, false);
-    }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    __imp__sub_825381A0(ctx, base);
+    return;
+  }
+  // One of ours was picked: its files stay for the fight. Another stage, or back to the characters: Tatami is put back.
+  const int32_t idx = doa4::doa2u_stages::HoveredEntry(base);
+  const bool picked = doa4::doa2u_stages::LoadBe32(base, doa4::doa2u_stages::kPageExitAddr) == 0x20u;
+  if (picked && idx >= 0 && static_cast<uint32_t>(idx) >= doa4::doa2u_stages::g_retail_count) {
+    doa4::doa2u_stages::ApplyAquFilesForEntry(base, idx, false);
+  } else {
+    doa4::doa2u_stages::RestoreTatami(base);
   }
   __imp__sub_825381A0(ctx, base);
 }
@@ -7048,11 +6970,12 @@ REX_HOOK_RAW(sub_824019F8) {
     __imp__sub_824019F8(ctx, base);
     return;
   }
-  if (doa4::doa2u_stages::g_orig_aqu_valid && !doa4::np::Online()) {
-    ctx.r3.s64 = doa4::doa2u_stages::StageSlotOf(base, ctx.r3.u32, false);
+  // With the gate closed too, as long as a slot still holds one of our stages: the game would take it for Tatami.
+  if (!doa4::doa2u_stages::GateOpen(base) && !doa4::doa2u_stages::g_swap.AnySlotIsOurs(base)) {
+    __imp__sub_824019F8(ctx, base);
     return;
   }
-  __imp__sub_824019F8(ctx, base);
+  ctx.r3.s64 = doa4::doa2u_stages::g_swap.FindSlot(base, ctx.r3.u32, false);
 }
 
 // Hook STG_Find (0x82401A48) so a cached AQU slot is only reused if its files match.
@@ -7061,11 +6984,12 @@ REX_HOOK_RAW(sub_82401A48) {
     __imp__sub_82401A48(ctx, base);
     return;
   }
-  if (doa4::doa2u_stages::g_orig_aqu_valid && !doa4::np::Online()) {
-    ctx.r3.s64 = doa4::doa2u_stages::StageSlotOf(base, ctx.r3.u32, true);
+  // With the gate closed too, as long as a slot still holds one of our stages: the game would take it for Tatami.
+  if (!doa4::doa2u_stages::GateOpen(base) && !doa4::doa2u_stages::g_swap.AnySlotIsOurs(base)) {
+    __imp__sub_82401A48(ctx, base);
     return;
   }
-  __imp__sub_82401A48(ctx, base);
+  ctx.r3.s64 = doa4::doa2u_stages::g_swap.FindSlot(base, ctx.r3.u32, true);
 }
 
 // Hook STG_Update (0x82401390) to track which files each stage slot loaded and restart on swap.
@@ -7074,30 +6998,24 @@ REX_HOOK_RAW(sub_82401390) {
     __imp__sub_82401390(ctx, base);
     return;
   }
-  if (doa4::doa2u_stages::g_orig_aqu_valid && !doa4::np::Online()) {
-    const uint32_t s = ctx.r3.u32 & 0xFFu;
-    if (s < 2u) {
-      const uint32_t st = doa4::doa2u_stages::kStageSlotsAddr + 12u * s;
-      const uint32_t id = base[st + 2u];
-      const int8_t state = static_cast<int8_t>(base[st]);
-      if (id < doa4::doa2u_stages::kNumStageIds) {
-        const uint16_t t = doa4::doa2u_stages::LoadBe16(base, doa4::doa2u_stages::kStageFilesTable + id * 4u);
-        const uint16_t d = doa4::doa2u_stages::LoadBe16(base, doa4::doa2u_stages::kStageFilesTable + id * 4u + 2u);
-        if (state == 3 || state == 4) {
-          doa4::doa2u_stages::g_slot_files[s][0] = t;
-          doa4::doa2u_stages::g_slot_files[s][1] = d;
-        } else if (state >= 5 && state <= 7 &&
-                   (doa4::doa2u_stages::g_slot_files[s][0] != t || doa4::doa2u_stages::g_slot_files[s][1] != d)) {
-          base[st + 2u] = 0xFFu;
-          const PPCContext saved = ctx;
-          ctx.r3.u64 = s;
-          ctx.r4.u64 = id;
-          ctx.r5.u64 = base[st + 1u];
-          __imp__sub_82401640(ctx, base);
-          ctx = saved;
-          return;
-        }
-      }
+  // With the gate closed too, as long as a slot still holds or loads one of our stages: a load that began with our files
+  // starts again with Tatami's.
+  if (!doa4::doa2u_stages::GateOpen(base) && !doa4::doa2u_stages::g_swap.AnySlotIsOurs(base)) {
+    __imp__sub_82401390(ctx, base);
+    return;
+  }
+  const uint32_t s = ctx.r3.u32 & 0xFFu;
+  if (s < 2u) {
+    const uint32_t st = doa4::doa2u_stages::kStageSlotsAddr + 12u * s;
+    const uint32_t id = base[st + 2u];
+    if (doa4::doa2u_stages::g_swap.TrackLoad(base, s, doa4::doa2u_stages::kNumStageIds)) {
+      const PPCContext saved = ctx;
+      ctx.r3.u64 = s;
+      ctx.r4.u64 = id;
+      ctx.r5.u64 = base[st + 1u];
+      __imp__sub_82401640(ctx, base);
+      ctx = saved;
+      return;
     }
   }
   __imp__sub_82401390(ctx, base);
@@ -7107,6 +7025,10 @@ REX_HOOK_RAW(sub_82401390) {
 // and vanilla Tatami keeps its original dark-void fog.
 REX_HOOK_RAW(sub_8245E580) {
   if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_8245E580(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
     __imp__sub_8245E580(ctx, base);
     return;
   }
@@ -7121,6 +7043,10 @@ REX_HOOK_RAW(sub_82580060) {
     __imp__sub_82580060(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    __imp__sub_82580060(ctx, base);
+    return;
+  }
   doa4::doa2u_stages::UpdateAquEnvironment(base);
   __imp__sub_82580060(ctx, base);
 }
@@ -7132,6 +7058,13 @@ REX_HOOK_RAW(sub_82580060) {
 REX_HOOK_RAW(sub_82580350) {
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_82580350(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    // The gate closed while our stage is shown: the game would lay our whole stage out as a floor tile, hundreds of times.
+    if (!doa4::doa2u_stages::g_swap.OurStageLoaded(base, doa4::doa2u_stages::IsGuestRwMapped)) {
+      __imp__sub_82580350(ctx, base);
+    }
     return;
   }
   if (!doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
@@ -7197,6 +7130,13 @@ REX_HOOK_RAW(sub_82580788) {
     __imp__sub_82580788(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    // The gate closed while our stage is shown: the game would lay our whole stage out as a floor tile, hundreds of times.
+    if (!doa4::doa2u_stages::g_swap.OurStageLoaded(base, doa4::doa2u_stages::IsGuestRwMapped)) {
+      __imp__sub_82580788(ctx, base);
+    }
+    return;
+  }
   if (!doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
     __imp__sub_82580788(ctx, base);
     return;
@@ -7242,6 +7182,10 @@ REX_HOOK_RAW(sub_8255AB40) {
     __imp__sub_8255AB40(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    __imp__sub_8255AB40(ctx, base);
+    return;
+  }
   // Always run the stock stub first so mesh2 / second outline are cleanly zeroed.
   __imp__sub_8255AB40(ctx, base);
   doa4::doa2u_stages::RestoreAllPropWalls(base);
@@ -7280,8 +7224,11 @@ REX_HOOK_RAW(sub_825C9E08) {
     __imp__sub_825C9E08(ctx, base);
     return;
   }
-  if (!doa4::np::Online() &&
-      doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_825C9E08(ctx, base);
+    return;
+  }
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
       doa4::doa2u_stages::g_active_stage_kind == 1u &&
       doa4::doa2u_stages::g_active_tier == 0u) {
     const uint32_t seg = ctx.r4.u32;
@@ -7306,8 +7253,11 @@ REX_HOOK_RAW(sub_824F7EE8) {
     __imp__sub_824F7EE8(ctx, base);
     return;
   }
-  const bool check_gl2 = !doa4::np::Online() &&
-                         doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_824F7EE8(ctx, base);
+    return;
+  }
+  const bool check_gl2 = doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
                          doa4::doa2u_stages::g_active_stage_kind == 1u &&
                          doa4::doa2u_stages::g_active_tier == 1u;
   if (check_gl2) {
@@ -7328,8 +7278,11 @@ REX_HOOK_RAW(sub_824FAE10) {
     __imp__sub_824FAE10(ctx, base);
     return;
   }
-  if (!doa4::np::Online() &&
-      doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_824FAE10(ctx, base);
+    return;
+  }
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
       doa4::doa2u_stages::g_active_stage_kind == 1u &&
       doa4::doa2u_stages::g_active_tier == 0u) {
     const uint32_t side = ctx.r3.u32 & 1u;
@@ -7354,8 +7307,11 @@ REX_HOOK_RAW(sub_824FABF8) {
     __imp__sub_824FABF8(ctx, base);
     return;
   }
-  if (!doa4::np::Online() &&
-      doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_824FABF8(ctx, base);
+    return;
+  }
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
       doa4::doa2u_stages::g_active_stage_kind == 1u &&
       doa4::doa2u_stages::g_active_tier == 0u &&
       ctx.r4.u32 == 0u) {
@@ -7382,8 +7338,11 @@ REX_HOOK_RAW(sub_824F8FE8) {
     __imp__sub_824F8FE8(ctx, base);
     return;
   }
-  if (!doa4::np::Online() &&
-      doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_824F8FE8(ctx, base);
+    return;
+  }
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
       doa4::doa2u_stages::g_active_stage_kind == 1u &&
       doa4::doa2u_stages::g_active_tier == 0u) {
     if (doa4::doa2u_stages::g_gl1_on_cliff_slope) {
@@ -7419,6 +7378,10 @@ REX_HOOK_RAW(sub_824F8FE8) {
 // - Call 2 (bottom of snowy cliffside -> GL2 Blue Cave): transport to GL2 cavern center (0.8, +5.2, 0.5)!
 REX_HOOK_RAW(sub_824F8F30) {
   if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_824F8F30(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
     __imp__sub_824F8F30(ctx, base);
     return;
   }
@@ -7471,8 +7434,11 @@ REX_HOOK_RAW(sub_824F9048) {
     __imp__sub_824F9048(ctx, base);
     return;
   }
-  if (!doa4::np::Online() &&
-      doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_824F9048(ctx, base);
+    return;
+  }
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
       doa4::doa2u_stages::g_active_stage_kind == 1u &&
       doa4::doa2u_stages::g_active_tier == 0u) {
     const uint32_t vside = (ctx.r3.u32 < 2u) ? ctx.r3.u32 : 0u;
@@ -7515,8 +7481,7 @@ REX_HOOK_RAW(sub_824F9048) {
       doa4::doa2u_stages::g_gl1_entering_slope_displacement = false;
       doa4::doa2u_stages::g_gl1_on_cliff_slope = true;
       doa4::doa2u_stages::g_gl1_pair_slope_throw = true;
-      base[0x831A4F03u] = 1u;
-      base[0x82FCC8E7u] = 1u;
+      doa4::doa2u_stages::g_swap.SlopeOn(base);
       doa4::doa2u_stages::SetGl1CliffRimWallsEnabled(base, false);
       const uint16_t mv = doa4::doa2u_stages::LoadBe16(base, vfrec0 + 0x2Eu);
       const float vx = doa4::doa2u_stages::LoadBeFloat(base, vfrec0 + 0u);
@@ -7556,8 +7521,7 @@ REX_HOOK_RAW(sub_824F9048) {
       doa4::doa2u_stages::g_gl1_entering_slope_displacement = false;
       // Restore Seaside Market slope-mode state & disable 0x2626 rim walls so victim rolls freely down obj[165]!
       doa4::doa2u_stages::g_gl1_on_cliff_slope = true;
-      base[0x831A4F03u] = 1u;
-      base[0x82FCC8E7u] = 1u;
+      doa4::doa2u_stages::g_swap.SlopeOn(base);
       doa4::doa2u_stages::SetGl1CliffRimWallsEnabled(base, false);
       // Ensure victim is cleanly past the cliff rim onto the steep 0x2188 snowy mountainside
       // and cap excessive horizontal knockback speed so even heavy strikes (4P+K) arc onto obj[165]'s
@@ -7607,8 +7571,7 @@ REX_HOOK_RAW(sub_824F9048) {
     doa4::doa2u_stages::g_gl1_on_cliff_slope = false;
     doa4::doa2u_stages::g_gl1_pair_slope_throw = false;
     doa4::doa2u_stages::SetGl1CliffRimWallsEnabled(base, true);
-    base[0x831A4F03u] = 0u;
-    base[0x82FCC8E7u] = 0u;
+    doa4::doa2u_stages::g_swap.SlopeOff(base);
     doa4::doa2u_stages::g_cliff_transition_in_progress = true;
     doa4::doa2u_stages::g_active_tier = 1u;
     __imp__sub_824F9048(ctx, base);
@@ -7645,6 +7608,10 @@ REX_HOOK_RAW(sub_82559C50) {
     __imp__sub_82559C50(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_82559C50(ctx, base);
+    return;
+  }
   if (g_gl1_skip_slope_wall_clip) {
     ctx.r3.u64 = 0u;
     return;
@@ -7657,9 +7624,12 @@ REX_HOOK_RAW(sub_82427020) {
     __imp__sub_82427020(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_82427020(ctx, base);
+    return;
+  }
   const uint32_t side = ctx.r3.u32;
   const bool skip =
-      !doa4::np::Online() &&
       doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
       doa4::doa2u_stages::g_active_stage_kind == 1u &&
       doa4::doa2u_stages::g_active_tier == 0u &&
@@ -7684,6 +7654,10 @@ REX_HOOK_RAW(sub_82427020) {
 //   forward cone and prefer any 0x21 hit in g_stage_EdgeHitLogRecords within the same vanilla radius.
 REX_HOOK_RAW(sub_825568A0) {
   if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_825568A0(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
     __imp__sub_825568A0(ctx, base);
     return;
   }
@@ -7776,8 +7750,11 @@ REX_HOOK_RAW(sub_825005F8) {
     __imp__sub_825005F8(ctx, base);
     return;
   }
-  const bool on_gl1 = !doa4::np::Online() &&
-                      doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_825005F8(ctx, base);
+    return;
+  }
+  const bool on_gl1 = doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
                       doa4::doa2u_stages::g_active_stage_kind == 1u &&
                       doa4::doa2u_stages::g_active_tier == 0u;
   if (!on_gl1) {
@@ -7831,8 +7808,13 @@ REX_HOOK_RAW(sub_823E1B30) {
     __imp__sub_823E1B30(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    doa4::doa2u_stages::g_in_stage_select = false;
+    __imp__sub_823E1B30(ctx, base);
+    return;
+  }
   doa4::doa2u_stages::g_in_stage_select = false;
-  if (!doa4::np::Online() && doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
     doa4::doa2u_stages::ResetRoundStageState(base);
     if (doa4::doa2u_stages::g_active_stage_kind == 1u &&
         doa4::doa2u_stages::g_active_tier != doa4::doa2u_stages::g_selected_start_tier) {
@@ -7849,6 +7831,10 @@ REX_HOOK_RAW(sub_823E1B30) {
 // 4) Smoothly fade DOA2U camera-occluder wall/pillar materials (0xD2TTaabb)
 REX_HOOK_RAW(sub_827830B0) {
   if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_827830B0(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
     __imp__sub_827830B0(ctx, base);
     return;
   }
@@ -8657,6 +8643,10 @@ REX_HOOK_RAW(sub_827835F8) {
     __imp__sub_827835F8(ctx, base);
     return;
   }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_827835F8(ctx, base);
+    return;
+  }
   if (doa4::doa2u_stages::g_mat_fade_alpha < 255u) {
     ctx.r4.u64 = (ctx.r4.u32 * doa4::doa2u_stages::g_mat_fade_alpha) / 255u;
   }
@@ -8674,7 +8664,11 @@ REX_HOOK_RAW(sub_82567D78) {
     __imp__sub_82567D78(ctx, base);
     return;
   }
-  if (!doa4::np::Online() && doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_82567D78(ctx, base);
+    return;
+  }
+  if (doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
     const uint32_t pos_ptr = ctx.r3.u32;
     if (pos_ptr != 0u) {
       const float px = doa4::doa2u_stages::LoadBeFloat(base, pos_ptr + 0u);
@@ -8711,4 +8705,74 @@ REX_HOOK_RAW(sub_82567D78) {
     }
   }
   __imp__sub_82567D78(ctx, base);
+}
+
+// Once a frame, before the scene's own work: the gate's closing puts Tatami back here at the latest. At the title and in
+// the online menus no fight of ours can go on; the title shows replays, which may be fought on Tatami.
+REX_HOOK_RAW(sub_82403200) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_82403200(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    __imp__sub_82403200(ctx, base);
+    return;
+  }
+  static uint8_t s_scene = 0xFFu;
+  const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];
+  if (scene != s_scene && (scene == 1u || scene == 2u)) doa4::doa2u_stages::RestoreTatami(base);
+  s_scene = scene;
+  __imp__sub_82403200(ctx, base);
+}
+
+// A replay names its stage by number and asks for it by number, past the search that knows our files: whatever it names,
+// Tatami is Tatami before it starts. This holds with the gate open or closed.
+REX_HOOK_RAW(sub_823EF9C0) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_823EF9C0(ctx, base);
+    return;
+  }
+  doa4::doa2u_stages::RestoreTatami(base);
+  {
+    using namespace doa4::doa2u_stages;
+    const uint32_t header = LoadBe32(base, kReplayHeaderAddr);
+    const uint32_t files = g_swap.FilesAt(g_aqu_stage_id);
+    const uint8_t* const a = base + kStageSlotsAddr;
+    const uint8_t* const b = a + 12u;
+    REXLOG_INFO("[doa4][DOA2U_STAGES] Replay starts: stage {:#04x}, Tatami's files tpr={} dat={} (its own: {} {}), "
+                "slot 0 state={:#04x} asked={:#04x} loaded={:#04x}, slot 1 state={:#04x} asked={:#04x} loaded={:#04x}",
+                header != 0u && IsGuestRwMapped(header + 0x24Fu, 1u) ? unsigned(base[header + 0x24Fu]) : 0xFFu,
+                LoadBe16(base, files), LoadBe16(base, files + 2u), g_swap.tpr, g_swap.dat, unsigned(a[0]), unsigned(a[2]),
+                unsigned(a[3]), unsigned(b[0]), unsigned(b[2]), unsigned(b[3]));
+  }
+  __imp__sub_823EF9C0(ctx, base);
+}
+
+// The menu after a fight offers no replay of a fight on one of our stages (WithoutReplayOffer says why). What counts is
+// the stage that is loaded, not the one that would be loaded next.
+REX_HOOK_RAW(sub_823F74C8) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_823F74C8(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_823F74C8(ctx, base);
+    return;
+  }
+  using namespace doa4::doa2u_stages;
+  const bool ours = g_swap.OurStageLoaded(base, IsGuestRwMapped);
+  const uint8_t slot = base[kCurSlotAddr];
+  const uint8_t stage = slot < 2u ? base[kStageIdTableAddr + slot] : uint8_t(0xFFu);
+  const ReplayOffer offer = WithoutReplayOffer(base, kReplayRuleAddr, ours, [&] { __imp__sub_823F74C8(ctx, base); });
+  if (g_replay_line_due) {
+    g_replay_line_due = false;
+    REXLOG_INFO("[doa4][DOA2U_STAGES] After the fight: stage {:#04x} loaded, ours={}, replay rule before={} during={} after={}",
+                unsigned(stage), ours, unsigned(offer.before), unsigned(offer.during), unsigned(offer.after));
+  }
+  static bool s_told = false;
+  if (offer.changed_by_game && !s_told) {
+    s_told = true;
+    REXLOG_WARN("[doa4][DOA2U_STAGES] After the fight: the game changed the replay rule itself, to {}; it is left so",
+                unsigned(offer.after));
+  }
 }
