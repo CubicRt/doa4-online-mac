@@ -7,8 +7,8 @@ uses (float64 where it calculates with them, int32 for part, picture and group n
 Numbers are rounded to the digits below because the stages were tuned and play-tested with the rounded ones. Where our
 stage differs from the game on purpose, the difference stands here by name as an adjustment of ours.
 
-DOA2U files: xbe = DOA2.xbe; datahdd.afs: stage_SEA.xpr, sSEA_dat.bin, sGL1_dat.bin; datadvd.afs: stage_GL2.xpr, pdg01.cat,
-pdg01.xpr (the white rabbit). DOA4 file: stg.afs: sBRI_dat.bin (the waterfall stage's rabbit, whose moves ours has).
+DOA2U files: xbe = DOA2.xbe; datahdd.afs: stage_SEA.xpr, sSEA_dat.bin, stage_GL1.xpr, sGL1_dat.bin; datadvd.afs: stage_GL2.xpr,
+pdg01.cat, pdg01.xpr (the white rabbit). DOA4 file: stg.afs: sBRI_dat.bin (the waterfall stage's rabbit, whose moves ours has).
 """
 import hashlib
 import math
@@ -27,12 +27,15 @@ PALM_PLACE_DIGITS, PALM_TURN_DIGITS = 3, 4
 FROND_DIGITS = 2
 RIM_DIGITS = 2
 CRYSTAL_PLACE_DIGITS, CRYSTAL_TOP_DIGITS = 2, 1
+SUN_DIGITS = 3
 # Shapes and keys are summed far more exactly than their last digit. None of them ends on a tie, so any rounding rule gives the
 # same there. The lengths of the fronds are another matter, see FROND_LENGTH_MOVES.
 SHAPE_UNITS = 1000.0        # animal shapes in millimetres
 KEY_PLACE_UNITS, KEY_TURN_UNITS = 10000.0, 1000.0
 
 # ---- adjustments of ours ----
+# The snow slope below the cliff rim ends on the right in a line that we take from its rim corner and at these two z.
+SLOPE_LOOKS = (9.5, 12.5)
 # The crown of a hero palm: the middle of the places of its 12 fronds, moved by hand (x, y, z), for parts 244 and 245.
 CROWN_MOVES = ((0.0, -0.017, 0.001), (-0.001, -0.022, 0.002))
 # One ring of fronds serves both kinds of hero palm: that of part 244. Its heights count from this far below the middle.
@@ -223,24 +226,45 @@ class Xpr:
                 found.append(np.frombuffer(self.data, "<f4", count * size // 4, place).reshape(-1, size // 4)[:, :3])
         return np.concatenate(found).astype(np.float64)
 
-    def drawn_points(self, part):
-        """(the point numbers that the pieces with the part's first picture draw, ascending; point size; buffer's place)"""
-        buffers = self.buffers(part)
-        which = 0 if buffers[0][0] else 1
-        _, place, total, indices = buffers[which]
+    def pieces(self, part):
+        """(place in the model, first index, indices) of each strip of triangles a part is drawn with"""
         end = self.parts[part + 1] - 0x14 if part + 1 < len(self.parts) else len(self.model)
-        at, picture, used = self.parts[part] + 0x90, None, set()
+        at = self.parts[part] + 0x90
         while at + 4 <= end:
             size = struct.unpack_from("<I", self.model, at)[0]
             if size in (0, 0x12345678) or at + size > end:
                 break
             first, count = struct.unpack_from("<2I", self.model, at + size - 0x10)
-            pictures, own = struct.unpack_from("<I8xI", self.model, at + 0x60)
+            yield at, first, count + 2
             at += size
-            if not pictures or not count or first + count + 2 > total or own != (own if picture is None else picture):
+
+    def rightmost(self, part, z):
+        """The largest x of the part's surface at this z, a part with 32-byte points."""
+        count, place, _, indices = self.buffers(part)[0]
+        points = np.frombuffer(self.data, "<f4", count * 8, place).reshape(-1, 8)[:, [0, 2]].astype(np.float64)
+        found = []
+        for _, first, length in self.pieces(part):
+            strip = np.frombuffer(self.data, "<u2", length, indices + 2 * first)
+            corners = np.stack([strip[:-2], strip[1:-1], strip[2:]], 1)
+            corners = corners[(corners[:, 0] != corners[:, 1]) & (corners[:, 1] != corners[:, 2]) & (corners[:, 2] != corners[:, 0])]
+            a, b = points[corners], points[np.roll(corners, 1, 1)]
+            cross = (np.minimum(a[..., 1], b[..., 1]) <= z) & (np.maximum(a[..., 1], b[..., 1]) >= z) & (a[..., 1] != b[..., 1])
+            a, b = a[cross], b[cross]
+            found.append(a[:, 0] + (b[:, 0] - a[:, 0]) * (z - a[:, 1]) / (b[:, 1] - a[:, 1]))
+        return np.concatenate(found).max()
+
+    def drawn_points(self, part):
+        """(the point numbers that the pieces with the part's first picture draw, ascending; point size; buffer's place)"""
+        buffers = self.buffers(part)
+        which = 0 if buffers[0][0] else 1
+        _, place, total, indices = buffers[which]
+        picture, used = None, set()
+        for at, first, count in self.pieces(part):
+            pictures, own = struct.unpack_from("<I8xI", self.model, at + 0x60)
+            if not pictures or count == 2 or first + count > total or own != (own if picture is None else picture):
                 continue
             picture = own
-            used.update(struct.unpack_from("<%dH" % (count + 2), self.data, indices + 2 * first))
+            used.update(struct.unpack_from("<%dH" % count, self.data, indices + 2 * first))
         return sorted(used), self.POINT_SIZES[which], place
 
     def pictures(self):
@@ -397,24 +421,53 @@ class Reader:
                            for place, row in zip((x, y, z), turn_matrix(*turns))])
         return rounded(crowns, PALM_PLACE_DIGITS).astype("<f4")
 
+    def BcSun(self):
+        return rounded(self.xbe().rows("3f", 0x6ED710, 1, 12), SUN_DIGITS).astype("<f4")
+
     # Frozen Peaks
 
-    def Gl1CliffRimPts(self):
-        """x and z along the rim: the one open chain of the outline's cliff edges, from its lower x on."""
+    def GlSuns(self):
+        """Of the upper and of the lower stage."""
+        return rounded([self.xbe().read("3f", address) for address in (0x6FED88, 0x7007D8)], SUN_DIGITS).astype("<f4")
+
+    def Gl2SparkColors(self):
+        """red, green, blue of the ice dust's eight colours"""
+        return shorts([(c >> 16 & 255, c >> 8 & 255, c & 255) for c in self.xbe().read("8I", 0x7009A0)])
+
+    def cliff_rim(self):
+        return self.keep("rim", self.read_cliff_rim)
+
+    def read_cliff_rim(self):
+        """x and z along the rim: the one open chain of the outline's cliff edges, from its lower x on; and each edge's kind
+        (0x21 above the snow slope, 0x16 above the sheer drop)."""
         data = self.files["gl1_dat"]
         section = struct.unpack_from("<I", data, 0)[0]
         points_at, edges_at = struct.unpack_from("<2I", data, section + 4)
         count = self.xbe().read("I", 0x13EF9B + 6)[0]       # the set-up code stores how many edges there are
         points = np.frombuffer(data, "<f4", (edges_at - points_at) // 12 * 3, section + points_at).reshape(-1, 3)
-        beside = {}
+        beside, kinds = {}, {}
         for a, b, _, kind in np.frombuffer(data, "<u2", count * 4, section + edges_at).reshape(-1, 4).tolist():
             if kind in (0x16, 0x21):
                 beside.setdefault(a, []).append(b)
                 beside.setdefault(b, []).append(a)
+                kinds[a, b] = kinds[b, a] = kind
         rim = [min((p for p in beside if len(beside[p]) == 1), key=lambda p: points[p, 0])]
         while len(rim) < len(beside):
             rim.append(next(p for p in beside[rim[-1]] if p not in rim[-2:]))
-        return rounded(points[rim][:, [0, 2]], RIM_DIGITS).astype("<f4")
+        return rounded(points[rim][:, [0, 2]], RIM_DIGITS), [kinds[pair] for pair in zip(rim, rim[1:])]
+
+    def Gl1CliffRimPts(self):
+        return self.cliff_rim()[0].astype("<f4")
+
+    def Gl1SlopeEdge(self):
+        """x and z where the snow slope (part 165) ends on the right: the rim's corner between slope and drop, then the
+        slope's rightmost x at each of SLOPE_LOOKS."""
+        rim, kinds = self.cliff_rim()
+        corner = kinds.index(0x16)
+        if kinds != [0x21] * corner + [0x16] * (len(kinds) - corner):
+            raise ValueError("slope and drop take turns along the rim")
+        slope = [(self.xpr("gl1_xpr").rightmost(165, z), z) for z in SLOPE_LOOKS]
+        return rounded([rim[corner], *slope], RIM_DIGITS).astype("<f4")
 
     def CrystalBoxes(self):
         """x, z and top of the five ice crystals, parts 122 to 126: the middle and the top of all their points."""
@@ -471,6 +524,10 @@ class Reader:
         """part, parent bone (-1: none); by bone."""
         parents = {child: parent for _, parent, child in self.RabbitSleevePairs().tolist()}
         return np.array([(self.rabbit()[1][node], parents.get(bone, -1)) for bone, node in enumerate(RABBIT_NODES)], "<i4")
+
+    def RabbitParents(self):
+        """The bone each bone hangs on; the first one on itself."""
+        return shorts(np.maximum(self.RabbitBones()[:, 1], 0))
 
     def RabbitPartBones(self):
         """part, the bone it moves with; by part."""
@@ -560,6 +617,15 @@ class Reader:
             numbers.append([round(v, d) for v, d in zip((start, s[0], s[11], s[14], s[13], s[17], s[18]), SCHOOL_DIGITS)])
         return mixed(whole, numbers)
 
+    def SeaFishMotion(self):
+        """How the schools move, in open water and under the glass: the first 13 numbers of their settings
+        (sea_fish::MotionParams). Four of the game's six blocks have the first row's, the other two the second row's."""
+        return np.array([self.xbe().read("13f", address) for address in (0x77EEC8, 0x77EF68)], "<f4")
+
+    def SeaGodrayDrift(self):
+        """What the picture of each of the eight curtains of light moves sideways in a frame."""
+        return np.array(self.xbe().rows("4xf", 0x77ED48, 8, 20), "<f4")[:, 0]
+
     def FishSchoolPts(self):
         return rounded(sum((points for _, points in self.school_paths().values()), []), PATH_DIGITS).astype("<f4")
 
@@ -638,12 +704,17 @@ SHA256 = {
     "HeroFrondRing": "413aac0120a2433fc814dd476039de1e588215fa2d4cb2d13f3cc5fb41a03674",
     "BcHeroTrunks": "778df16ded934c4e8f87ab8de9d1ff9c3a1b823d4992b1a2e0701d03aa0c42e5",
     "BcHeroCrowns": "0967698b499cf36af78c62fa8c1cd35973fdd9e9b7415f1338e338b8f9e12327",
+    "BcSun": "18d69214d26f80975dea43f562d6d4f782b5eb366060cf3e7c39cdcd6fcc9b25",
     "Gl1CliffRimPts": "a9bb33ee9b08f8dc86d6f81db184ad79894187b36f4fa02ae73cfa25c6867da8",
+    "Gl1SlopeEdge": "708981d3a9c657877d0ac98330f7de5b8a20fc526befd985371a6308be3067dd",
     "CrystalBoxes": "4089d1cc2eec75ec958acf501aa5f354b8c23fcc1017e8c89fc7f91c2a313c03",
     "Gl2Crystals": "811e7ca27e7557146ec23353c664cfb40fe20f285957f679ae904f8c61796f10",
+    "Gl2SparkColors": "49926e1005782e676801887c37d1c292755cdf93dc8e69caf1968bb7d677b591",
+    "GlSuns": "26fb48cff95e8af2c62825e3cb290e4e72d9ebc717ea61e90521792c55c33acb",
     "Gl1FadeParts": "498e171f781b049001544f2a9f7b882a488d05d5eb932de6909262d7bfc96724",
     "Gl2FadeParts": "ff8dd894d674edcd8019a23178c9c91ef0d687737c01a813aa25e3651fe09c28",
     "RabbitBones": "01cabd4a1e2f0a3a11144206992f3d3fcb991b1cf6262a021ea1a31f4d74afb9",
+    "RabbitParents": "a8a0679a585f0db4ecb29b8d5b71a8c4bd49efc056680517593eb5e9b903c1db",
     "RabbitSleevePairs": "35610f3700db950d14f4b967be1b2ba5a5c2d0ba0edb57cca26e6de9ac1408cb",
     "RabbitPartBones": "216ca976209a282aca4644a13601515eea1c8d7a09209d98310cb5b141ba21d6",
     "BunnyClips": "245871061d55eaf8298e0b97af7dca4e3b59f6077c82f9bacf3e99a0753fb0ef",
@@ -655,6 +726,7 @@ SHA256 = {
     "SeaFishKinds": "8e11dc567c43cc2fb736f17aa98c03d26b00a64cb7c8b1d6c12105440138631b",
     "FishSchools": "d7bb94b970aa8bcbf189f6d0eba50289f8df32c1dacd0230759b4998dae839b0",
     "FishSchoolPts": "39fb35ba392e79603cb8e40efcaf6b2e8915ac5b6cdc1c0631eb6b23b7e9ecb2",
+    "SeaFishMotion": "a00c84e95c938dfee672f53c8fbbbc17ea35c2e502c6ba8e977dd13f7beb9457",
     "BigSwimmers": "3bc7f0873063f87bb93a43f54dfa0286b80df88495e9c5f9f78cb7920d18c3e5",
     "BigSwimmerPts": "cb045d2080fe84792966fab14d70d5f3953f9898708ea19e44e6d1fb8f487bea",
     "SpecialWaypoints": "3850065b9e293e0302de18d23af7a0310b4c6b181f83716bc0ae6b3fbe567bb0",
@@ -669,6 +741,7 @@ SHA256 = {
     "MorphSpecialBody": "c24f2ee6d17b457b9fb14138f31f67799289afc41891e7156a87caefa8923c3d",
     "JellyPos": "62df8f8be194c9f10f7d9dd7d7de367931a19eab0d046a6976a6d019dc77ccb6",
     "ChainAnchors": "32ac089f3a51a9fbe68939a085b9db0938b49b31f1d55ce6c374441ee8f9fb85",
+    "SeaGodrayDrift": "396003b34ccce5965f04c6584bc1f3abed6ab96def0bd268f001c6a228d22bb3",
     "KelpSpots": "804f426c6a4e9dd9e79c1cf78ddc5ba655a194c2ff3ad82ad1a41eb09f9de49e",
     "SeaCutoutTextures": "0f1c5c0b5c56f3ab7c743328ce94623a9ad903a32f7e7c37bc281b6311e6054b",
     "SeaFadeParts": "f11a3caeaef18493347ed93d2b9e6d47382b8a8165af0bdf5d9acac5be072c47",
@@ -676,11 +749,11 @@ SHA256 = {
 }
 
 
-def read_tables(*, xbe, sea_xpr, sea_dat, bri_dat, gl1_dat, gl2_xpr, pdg_cat, pdg_xpr):
+def read_tables(*, xbe, sea_xpr, sea_dat, bri_dat, gl1_dat, gl1_xpr, gl2_xpr, pdg_cat, pdg_xpr):
     """{name: array} of every table, from the bytes of the files named above. StagesRefused(OTHER_VERSION, <table's name>)
     for the first table that cannot be read or is not the known one."""
     reader = Reader({"xbe": xbe, "sea_xpr": sea_xpr, "sea_dat": sea_dat, "bri_dat": bri_dat, "gl1_dat": gl1_dat,
-                     "gl2_xpr": gl2_xpr, "pdg_cat": pdg_cat, "pdg_xpr": pdg_xpr})
+                     "gl1_xpr": gl1_xpr, "gl2_xpr": gl2_xpr, "pdg_cat": pdg_cat, "pdg_xpr": pdg_xpr})
     found = {}
     for name, wanted in SHA256.items():
         try:

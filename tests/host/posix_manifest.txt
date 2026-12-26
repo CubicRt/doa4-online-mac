@@ -68,7 +68,11 @@ doa2u_portrait | tests/host/doa2u_portrait_host_test.cpp src/doa4_doa2u_portrait
 doa2u_props | tests/host/doa2u_props_host_test.cpp src/doa4_doa2u_props.cpp src/doa4_suitconv_tpr.cpp src/doa4_suitconv_num.cpp src/doa4_sha256.cpp src/doa4_afs_overlay.cpp src/doa4_costumes.cpp src/doa4_file_rows.cpp src/doa4_suits_manifest.cpp src/doa4_tweaks.cpp src/doa4_library_layout.cpp src/doa4_library.cpp src/doa4_suits.cpp src/doa4_suit_pack.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS -march=x86-64-v2 -mno-fma -ffp-contract=off -fno-fast-math -fno-math-errno
 doa2u_importer_get | tests/host/doa2u_importer_get_host_test.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_select | tests/host/doa2u_select_host_test.cpp src/doa4_doa2u_select.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_sfx_pause | tests/host/doa2u_sfx_pause_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_stage_guards | tests/host/doa2u_stage_guards_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_motion | tests/host/doa2u_stage_motion_host_test.cpp src/doa4_doa2u_stage_motion.cpp src/doa4_sha256.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_stage_tables | tests/host/doa2u_stage_tables_host_test.cpp src/doa4_doa2u_stage_tables.cpp src/doa4_doa2u_stage_motion.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_vbuf_ring | tests/host/doa2u_vbuf_ring_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_disc | tests/host/doa3_import_disc_host_test.cpp src/doa4_doa3_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_flow | tests/host/doa3_import_flow_host_test.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_swap | tests/host/doa3_import_swap_host_test.cpp src/doa4_doa3_import_swap.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
@@ -159,6 +163,7 @@ rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLI
 rpo_promos | tests/host/rpo_promos_host_test.cpp src/retail/rpo_promos.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_ready | tests/host/rpo_ready_host_test.cpp src/retail/rpo_ready.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_rollback | tests/host/rpo_rollback_host_test.cpp src/retail/rpo_rollback.cpp src/rollback/rb_sfx.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
+sea_fish_motion | tests/host/sea_fish_motion_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 spectator_camera_toggle | tests/host/spectator_camera_toggle_host_test.cpp | -D_GLIBCXX_ASSERTIONS
@@ -195,6 +200,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 !doa2u_importer_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
+!doa2u_stage_pack | other: multi-step build (2 compile lines)
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dpps | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde
 !early_swap | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include

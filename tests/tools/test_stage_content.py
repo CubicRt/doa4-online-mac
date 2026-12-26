@@ -39,7 +39,17 @@ ALLOWED = {
     ("tests/tools/test_stage_tables.py", "SAMPLE"): {20: "types and sizes of the made-up motion file"},
     ("tests/tools/test_stage_tables.py", "BAD_FILES"): {98: "types, sizes and offsets of damaged made-up motion files",
                                                          106: "the same, with two files that are too wide"},
-    ("tests/tools/test_stage_tables.py", "places"): {58: "addresses and offsets where the test changes a byte, no values"},
+    ("tests/tools/test_stage_tables.py", "places"): {58: "addresses and offsets where the test changes a byte, no values",
+                                                      80: "the same, for seven more tables"},
+    ("src/doa4_doa2u_stage_pack.h", "kLayouts"): {20: "column widths of the five layouts of our own packed file"},
+    ("src/doa4_doa2u_stages.cpp", "kOrbits"): {180: "circles of the 20 gulls, made by us; the game has two flocks and other radii"},
+    ("src/doa4_doa2u_stages.cpp", "kSeaSpecs"): {26: "our own list: which buffer a moving animal has and how many copies"},
+    ("src/doa4_doa2u_stages.cpp", "(numbers)"): {
+        86: "declarations of buffer addresses, all set to 0",
+        195: "the function that sets those and the other buffers back to 0",
+        53: "the same function, after a declaration in between",
+        205: "the code that finds each particle buffer, by our own tags and sizes",
+        50: "kSeaSpecs again, as a block"},
 }
 
 # Arrays are looked for here; everything else in every file.

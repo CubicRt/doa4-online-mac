@@ -16,6 +16,7 @@
 
 #include "doa4_heliport_danger_hooks.h"
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stages.h"
 #include "doa4_stage_tiers.h"
 #include "doa4_stage_tiers_copies.h"
 #include "doa4_stage_tiers_hooks.h"
@@ -444,6 +445,11 @@ REX_HOOK_RAW(sub_82538A88) {
   const int dir = PollUpDownDirectionForActivePicker(base);
   if (dir == 0) return;
 
+  if (doa4::doa2u_stages::ToggleHoveredStageTier(ctx, base, dir)) {
+    PlaySfx(ctx, base, kSfxMove);
+    return;
+  }
+
   const auto next_stage = st::CycleStageVariant(static_cast<uint8_t>(cur_stage), dir);
   if (!next_stage) return;
 
@@ -501,14 +507,18 @@ REX_HOOK_RAW(sub_82538438) {
   if (raw_stage < 0x100u) {
     const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
     const auto role = ComputeViewerRole(ctx, base);
-    const auto badge = st::BadgeForStage(stage_byte, role);
+    auto badge = st::BadgeForStage(stage_byte, role);
+    if (const char16_t* doa2u_label = doa4::doa2u_stages::HoveredStageLabel(base)) {
+      badge = st::TierBadge{doa2u_label, true};
+    }
     int32_t blink_frame = 0;
     if (Mapped(scene_obj + 0x30u, 4u, rex::memory::PageAccess::kReadOnly)) {
       blink_frame = static_cast<int32_t>(Be32(base, scene_obj + 0x30u));
     }
     std::optional<st::ThumbnailArrowLayout> arrows;
     if (st::ShouldBlinkArrowsVisible(blink_frame)) {
-      arrows = st::ComputeThumbnailArrows(stage_byte, role, base[kCarouselVisibleCountAddr],
+      const uint8_t arrow_stage = doa4::doa2u_stages::HoveredStageHasTiers(base) ? uint8_t(0x0Eu) : stage_byte;
+      arrows = st::ComputeThumbnailArrows(arrow_stage, role, base[kCarouselVisibleCountAddr],
                                           Be32(base, kCarouselVisibleSlotAddr),
                                           LoadFloat(base, kCarouselStrideXAddr),
                                           LoadFloat(base, kCarouselScrollXAddr));
@@ -563,6 +573,7 @@ REX_HOOK_RAW(sub_825382A8) {
 // ---- 4b. Live 3D Stage Select Preview Resolution & Instant Variant Reset ----
 
 REX_HOOK_RAW(sub_8252C2A8) {
+  doa4::doa2u_stages::OnStagePreview(ctx, base);
   if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
     const uint8_t req = static_cast<uint8_t>(ctx.r3.u32);
     const auto new_var = st::StoryVariantForStage(req);
@@ -677,6 +688,7 @@ DOA4_STORY_COPY_HOOK(sub_82606440, st::kStageHeliportNormal)
 
 REX_HOOK_RAW(sub_8272FC68) {
   if (!doa4::np::Online()) {
+    doa4::doa2u_stages::OnSparringReset(ctx, base);
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u) {
       const uint8_t match_start = base[kMatchChosenStageAddr];
@@ -707,6 +719,18 @@ REX_HOOK_RAW(sub_823E20E0) {
           StoreFloat(base, buf + 4u, sp->z);
           StoreFloat(base, buf + 8u, sp->yaw);
           StoreFloat(base, buf + 12u, sp->dist);
+          ctx.r3.u64 = buf;
+        }
+      } else if (doa4::doa2u_stages::IsCustomStageActive(base)) {
+        if (const uint32_t buf = CustomSpawnGuestBuf(); buf != 0u) {
+          // Center custom DOA2U stages deterministically at (0, 0) instead of Tatami's randomized spawn points
+          const uint32_t src = (ctx.r3.u32 != 0u) ? ctx.r3.u32 : 0x82C657A4u;
+          const float orig_dist = rex::memory::load_and_swap<float>(base + src + 12u);
+          const float dist = (orig_dist > 1.0f && orig_dist < 8.0f) ? orig_dist : 2.6f;
+          StoreFloat(base, buf + 0u, 0.0f);
+          StoreFloat(base, buf + 4u, 0.0f);
+          rex::memory::store_and_swap<uint32_t>(base + buf + 8u, 0u);
+          StoreFloat(base, buf + 12u, dist);
           ctx.r3.u64 = buf;
         }
       }
@@ -746,6 +770,21 @@ void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
 
   const uint8_t active_stage = g_preview_stage.load(std::memory_order_acquire);
   const uint8_t camera_mode = base[kCameraModeAddr];
+  if (camera_mode == 2u) {
+    float c_eye[3] = {}, c_tgt[3] = {}, c_fov = 0.68f;
+    const uint32_t tick = g_preview_tick.load(std::memory_order_acquire);
+    if (doa4::doa2u_stages::ComputeCustomPreviewCamera(base, tick, c_eye, c_tgt, c_fov)) {
+      StoreFloat(base, view_ptr + kCameraEyeOffset, c_eye[0]);
+      StoreFloat(base, view_ptr + kCameraEyeOffset + 4u, c_eye[1]);
+      StoreFloat(base, view_ptr + kCameraEyeOffset + 8u, c_eye[2]);
+      StoreFloat(base, view_ptr + kCameraTargetOffset, c_tgt[0]);
+      StoreFloat(base, view_ptr + kCameraTargetOffset + 4u, c_tgt[1]);
+      StoreFloat(base, view_ptr + kCameraTargetOffset + 8u, c_tgt[2]);
+      StoreFloat(base, view_ptr + kCameraFovOffset, c_fov);
+      StoreFloat(base, view_ptr + kCameraRollOffset, 0.0f);
+      return;
+    }
+  }
   if (!st::ShouldApplyLowerTierPreviewCamera(ttl, camera_mode, active_stage)) return;
 
   const uint32_t tick = g_preview_tick.load(std::memory_order_acquire);

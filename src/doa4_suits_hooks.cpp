@@ -132,6 +132,7 @@
 #include "doa4_random_costume.h"
 #include "doa4_random_costume_slot.h"
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stages.h"
 #include "doa4_stage_tiers.h"
 #include "doa4_suitconv_recipe.h"
 #include "doa4_suits_bust.h"
@@ -1016,6 +1017,7 @@ REX_HOOK_RAW(sub_82537458) {
   const Fixed fixed = FixedIf(gate::RetailOnly());
   if (!fixed) {
     __imp__sub_82537458(ctx, base);
+    doa4::doa2u_stages::OnStageListInit(ctx, base);
     return;
   }
   if (Be32(base, kOnlineWord) == 0) {

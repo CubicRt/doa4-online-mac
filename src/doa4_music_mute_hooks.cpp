@@ -18,6 +18,7 @@
 
 #include "doa4_fire_audio.h"
 #include "doa4_music_mute.h"
+#include "doa4_doa2u_stages.h"
 
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
@@ -36,6 +37,7 @@ REX_EXTERN(__imp__sub_82776988);
 }
 
 REX_HOOK_RAW(sub_82771650) {
+  if (const auto volume = doa4::music_mute::EffectsVolume(base)) doa4::doa2u_stages::SetHostSeVolume(*volume);
   doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
   __imp__sub_82771650(ctx, base);
 }

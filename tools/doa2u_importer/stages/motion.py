@@ -19,12 +19,13 @@ MOST_COLUMNS = 4096      # and layers; the widest real table, an animal's points
 
 # What the game's stage code reads, by stage; the names are those of tables.read_tables().
 STAGE_TABLES = {
-    "frozen_peaks": ("BunnyClips", "BunnyKeys", "Gl1CliffRimPts", "Gl2Crystals"),
-    "new_zack_island": ("BcHeroCrowns", "BcHeroTrunks"),
-    "aquarium": ("BigSwimmerPts", "BigSwimmers", "CausticSeq1", "CausticSeq2", "ChainAnchors", "FishSchoolPts",
-                 "FishSchools", "FishSpeciesCounts", "FishSpeciesObjIds", "JellyPos", "MorphShark0Body", "MorphShark0Caust",
-                 "MorphShark1Body", "MorphShark1Caust", "MorphShark2Body", "MorphShark2Caust", "MorphSpecialBody",
-                 "MorphWhaleBody", "MorphWhaleCaust", "SpecialWaypoints"),
+    "frozen_peaks": ("BunnyClips", "BunnyKeys", "Gl1CliffRimPts", "Gl1SlopeEdge", "Gl2Crystals", "Gl2SparkColors", "GlSuns",
+                     "RabbitParents"),
+    "new_zack_island": ("BcHeroCrowns", "BcHeroTrunks", "BcSun"),
+    "aquarium": ("BigSwimmerPts", "BigSwimmers", "ChainAnchors", "FishSchoolPts", "FishSchools", "FishSpeciesCounts", "JellyPos",
+                 "MorphShark0Body", "MorphShark0Caust", "MorphShark1Body", "MorphShark1Caust", "MorphShark2Body",
+                 "MorphShark2Caust", "MorphSpecialBody", "MorphWhaleBody", "MorphWhaleCaust", "SeaFishMotion", "SeaGodrayDrift",
+                 "SpecialWaypoints"),
 }
 
 

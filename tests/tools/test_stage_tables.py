@@ -189,6 +189,7 @@ def game_files():
         hdd, dvd = os.path.join(afs, "datahdd.afs"), os.path.join(afs, "datadvd.afs")
         _inputs.update(xbe=read_file(sources.find_xbe(afs)), sea_xpr=afs_entry(hdd, "stage_SEA.xpr"),
                        sea_dat=afs_entry(hdd, "sSEA_dat.bin"), gl1_dat=afs_entry(hdd, "sGL1_dat.bin"),
+                       gl1_xpr=afs_entry(hdd, "stage_GL1.xpr"),
                        gl2_xpr=afs_entry(dvd, "stage_GL2.xpr"), pdg_cat=afs_entry(dvd, "pdg01.cat"),
                        pdg_xpr=afs_entry(dvd, "pdg01.xpr"),
                        bri_dat=afs_entry(os.path.join(doa4, "stg.afs"), "sBRI_dat.bin"))
@@ -207,6 +208,7 @@ class OldTree:
             with open(os.path.join(root, *parts), encoding="utf-8") as f:
                 return f.read()
         self.sea, self.bunny = text("src", "doa4_sea_data.h"), text("src", "doa4_bri_bunny_anim.h")
+        self.fish = text("src", "doa4_sea_fish_motion.h")
         self.cpp = text("src", "doa4_doa2u_stages.cpp")
         self.converter = ast.parse(text("tools", "doa2u_stage_to_doa4.py"))
 
@@ -215,7 +217,34 @@ class OldTree:
         """The numbers of the C array whose declaration starts so, in rows of `columns`."""
         at = source.index("{", source.index("=", source.index(start)))
         body = re.sub(r"//[^\n]*", "", source[at:source.index("};", at)])
-        return np.array([float(x) for x in re.findall(r"-?\d+(?:\.\d*)?", body)]).reshape(-1, columns)
+        return np.array([float(x) for x in re.findall(r"-?\d+(?:\.\d*)?(?:e-?\d+)?", body)]).reshape(-1, columns)
+
+    def numbers(self, start, end):
+        """The numbers with a point in the stage code from one text to another, comments left out."""
+        at = self.cpp.index(start)
+        body = re.sub(r"//[^\n]*", "", self.cpp[at:self.cpp.index(end, at)])
+        return [float(x) for x in re.findall(r"(?<![\w.])-?\d+\.\d+", body)]
+
+    def slope(self):
+        """x and z of the corners of the snow slope's right-hand edge."""
+        at = self.cpp.index("float Gl1SlopeMaxX(float z)")
+        steps = re.findall(r"if \(z <= [^;]*;", self.cpp[at:self.cpp.index("\n}", at)])
+        first, second, third = ([float(x) for x in re.findall(r"(?<![\w.])-?\d+\.\d+", step)] for step in steps)
+        corners = [[first[1], first[0]], [second[2], second[0]], [third[2], third[0]]]
+        (ax, az), (bx, bz), (cx, cz) = corners
+        if second != [bz, ax, bx, ax, az, bz, az] or third != [cz, bx, cx, bx, bz, cz, bz]:
+            raise ValueError("the old slope function reads another way")
+        return corners
+
+    def suns(self):
+        """of Frozen Peaks, upper and lower"""
+        numbers = self.numbers("const float sun_x = show_gl1_sun", "float sdx = sun_x")
+        return [numbers[0::2], numbers[1::2]]
+
+    def island_sun(self):
+        """The one other sun of the stage code: its direction is taken a second time, after Frozen Peaks'."""
+        first, second = [m.start() for m in re.finditer(r"float sdx = \S+ - eye\[0\]", self.cpp)]
+        return self.numbers(self.cpp[second:second + 200], "const float slen")
 
     def assigned(self, name, which=0):
         nodes = [n for n in ast.walk(self.converter) if isinstance(n, ast.Assign)
@@ -275,6 +304,16 @@ class RealTables(unittest.TestCase):
                                      ("ChainAnchors", " kChainAnchors[4", 2)):
             self.equal(name, got, old.c(old.cpp, start, columns), "<f4")
         self.equal("Gl2Crystals", got, old.c(old.cpp, " kGl2Crystals[5", 3)[:, :2], "<f4")
+        self.equal("Gl1SlopeEdge", got, old.slope(), "<f4")
+        self.equal("GlSuns", got, old.suns(), "<f4")
+        self.equal("BcSun", got, [old.island_sun()], "<f4")
+        colours = re.findall(r"0x00([0-9A-F]{6})u", old.cpp[old.cpp.index("kGl2IceColorPal[8]"):].split("};")[0])
+        self.equal("Gl2SparkColors", got, [list(bytes.fromhex(c)) for c in colours], "<i2")
+        parents = old.cpp[old.cpp.index("kParentBone[15] = {"):].split("{")[1].split("}")[0]
+        self.equal("RabbitParents", got, [int(p) for p in parents.split(",")], "<i2")
+        self.equal("SeaGodrayDrift", got, old.c(old.cpp, " kGodrayDu[8", 1)[:, 0], "<f4")
+        self.equal("SeaFishMotion", got, [old.c(old.fish, "MotionParams kOpenWater", 13)[0],
+                                          old.c(old.fish, "MotionParams kUnderGlass", 13)[0]], "<f4")
         # the converter
         self.equal("ShorePalmKinds", got, old.value(old.assigned("_BC_PALM69_VARIANTS")), "<i4")
         self.equal("HeroPalms", got, [[part, *place, *turns] for part, place, turns in
@@ -308,7 +347,7 @@ class RealTables(unittest.TestCase):
             for name in names:
                 self.assertEqual(hashlib.sha256(back[name].tobytes()).hexdigest(), tables.SHA256[name], name)
                 count += 1
-        self.assertEqual(count, 26)
+        self.assertEqual(count, 30)
 
     def test_whole_numbers_in_the_mixed_tables_are_exact(self):
         got = tables.read_tables(**game_files())
@@ -321,7 +360,7 @@ class RealTables(unittest.TestCase):
 
     def test_each_table_is_held_to_its_own_hash(self):
         files = game_files()
-        self.assertEqual(len(tables.SHA256), 41)
+        self.assertEqual(len(tables.SHA256), 48)
         for name in tables.SHA256:
             with self.subTest(name), mock.patch.dict(tables.SHA256, {name: "0" * 64}):
                 with self.assertRaises(StagesRefused) as e:
@@ -367,6 +406,11 @@ class RealTables(unittest.TestCase):
             ("xbe", va(0x780570) + 3, 0x80, "SpecialWaypoints"), ("xbe", va(0x77ECC0), 1, "CausticSeq1"),
             ("xbe", va(0x77ED00), 1, "CausticSeq2"), ("xbe", va(0x780440) + 3, 0x80, "JellyPos"),
             ("xbe", va(0x7804E0) + 3, 0x80, "ChainAnchors"),
+            ("xbe", va(0x77EEC8) + 7, 0x80, "SeaFishMotion"), ("xbe", va(0x77EF68) + 7, 0x80, "SeaFishMotion"),
+            ("xbe", va(0x77ED48) + 7, 0x80, "SeaGodrayDrift"), ("xbe", va(0x6ED710) + 3, 0x80, "BcSun"),
+            ("xbe", va(0x6FED88) + 3, 0x80, "GlSuns"), ("xbe", va(0x7007D8) + 3, 0x80, "GlSuns"),
+            ("xbe", va(0x7009A0), 1, "Gl2SparkColors"),
+            ("gl1_xpr", left_of_the_slope(files["gl1_xpr"]) + 3, 0x80, "Gl1SlopeEdge"),
             ("gl1_dat", rim + 6, 0x40, "Gl1CliffRimPts"), ("gl2_xpr", crystal + 3, 0x40, "CrystalBoxes"),
             ("sea_xpr", first_dxt1_format(files["sea_xpr"]), 1, "SeaCutoutTextures"),
             ("pdg_cat", joints + u32(cat, joints + 4 * 6) + 8, 0x40, "RabbitSleevePairs"),
@@ -403,6 +447,15 @@ def gl1_edges(gl1):
     return section + u32(gl1, section + 8)
 
 
+def left_of_the_slope(xpr):
+    """Where the x of a point far to the left on the slope stands (part 165, near z 9.5): with its sign changed, the
+    slope ends elsewhere on the right."""
+    count, place = struct.unpack_from("<2I", xpr, 0x14 + u32(xpr, 0x14 + 0x14 + 4 * 165) + 0x0C)
+    points = [struct.unpack_from("<3f", xpr, place + 32 * i) for i in range(count)]
+    best = min((i for i in range(count) if abs(points[i][2] - 9.5) < 0.1), key=lambda i: points[i][0])
+    return place + 32 * best
+
+
 def first_dxt1_format(xpr):
     """The format byte of the first DXT1 picture that has see-through points in SEA's list (picture 36)."""
     at, pictures = 0x14 + u32(xpr, 0x10), 0
@@ -420,7 +473,7 @@ class MadeUpFiles(unittest.TestCase):
     def test_files_that_are_no_game_files_are_another_version(self):
         for fill in (b"", bytes(4096), b"\xff" * 4096, bytes(range(256)) * 16):
             with self.subTest(fill[:4]), self.assertRaises(StagesRefused) as e:
-                tables.read_tables(xbe=fill, sea_xpr=fill, sea_dat=fill, bri_dat=fill, gl1_dat=fill, gl2_xpr=fill,
+                tables.read_tables(xbe=fill, sea_xpr=fill, sea_dat=fill, bri_dat=fill, gl1_dat=fill, gl1_xpr=fill, gl2_xpr=fill,
                                    pdg_cat=fill, pdg_xpr=fill)
             self.assertEqual(e.exception.code, "other-version")
 

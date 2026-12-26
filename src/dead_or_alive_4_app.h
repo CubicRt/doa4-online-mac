@@ -78,6 +78,7 @@
 #include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (T10h): empty in the plain target
 
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stages.h"
 #include "doa4_button_prompts.h"
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
@@ -1237,6 +1238,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     MountCacheDevice(title);
     SetUpTitleWord(title);
+    doa4::doa2u_stages::Install(title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
+                                title.GetMembase().TranslateVirtual<uint8_t*>(0));
     SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();

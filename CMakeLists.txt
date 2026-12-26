@@ -38,6 +38,9 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_stage_tiers.cpp
     src/doa4_stage_tiers_copies.cpp
     src/doa4_stage_tiers_hooks.cpp
+    src/doa4_doa2u_stages.cpp
+    src/doa4_doa2u_stage_motion.cpp
+    src/doa4_doa2u_stage_tables.cpp
     src/doa4_alpha_select_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
     src/doa4_teleport_light_hooks.cpp
