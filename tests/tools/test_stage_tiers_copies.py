@@ -17,6 +17,7 @@ import sys
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.dont_write_bytecode = True  # the release suite allows no tools/__pycache__
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from generated_bodies import fold_register_locals  # noqa: E402
 
