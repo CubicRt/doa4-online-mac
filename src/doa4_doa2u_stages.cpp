@@ -8,8 +8,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <mmsystem.h>
-#pragma comment(lib, "winmm.lib")
 #endif
 
 #include <algorithm>
@@ -24,10 +22,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <set>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include <rex/kernel/heap.h>
@@ -35,11 +31,11 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/ui/ui_system.h>
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
-#include "doa4_doa2u_sfx_pause.h"
 #include "doa4_doa2u_stage_files.h"
 #include "doa4_doa2u_stage_gate.h"
 #include "doa4_doa2u_stage_guards.h"
@@ -49,6 +45,7 @@
 #include "doa4_doa2u_vbuf_ring.h"
 #include "doa4_sea_fish_motion.h"
 #include "doa4_freecam_runtime.h"
+#include "doa4_host_sfx.h"
 #include "doa4_sdk.h"
 #include "doa4_unlocked_fps.h"
 #include "doa4_utf8.h"
@@ -5241,7 +5238,6 @@ int64_t NowMs() {
       .count();
 }
 
-#if defined(_WIN32)
 // A bad file is one line in the log and no sound.
 bool LoadWavPcm16(const fs::path& path, WavPcm& out) {
   std::error_code ec;
@@ -5253,37 +5249,38 @@ bool LoadWavPcm16(const fs::path& path, WavPcm& out) {
   return false;
 }
 
-#endif
+// ============================================================================
+// The stages' own sounds (from DOA2U's env_GL, env_SEA and env_BC sound banks), on the mixer of doa4_host_sfx.h
+// ============================================================================
+std::atomic<float> g_sfx_host_vol{1.0f};  // SetHostSeVolume
 
-// ============================================================================
-// Lightweight 8-voice Windows waveOut SFX mixer for DOA2U stage one-shot SFX
-// (extracted from DOA2U env_GL.wva: crystal shatter, shard bounces, snowman)
-// ============================================================================
-#if defined(_WIN32)
-constexpr uint32_t kSfxSampleRate = 44100u;
-constexpr size_t   kSfxMaxVoices  = 8u;
-struct SfxVoice {
-  uint32_t clip_idx = 0u;
-  size_t   cursor   = 0u;
-  float    gain     = 1.0f;
-  bool     active   = false;
-};
-std::array<std::vector<int16_t>, static_cast<size_t>(CustomSfxId::kCount)> g_sfx_clips{};
-std::mutex g_sfx_mtx;
-std::array<SfxVoice, kSfxMaxVoices> g_sfx_voices{};
-SfxPause g_sfx_pause;  // g_sfx_mtx
-std::atomic<bool>  g_sfx_shutdown{false};
-std::atomic<float> g_sfx_host_vol{1.0f};
-std::atomic<float> g_sfx_master_vol{1.0f};
-std::atomic<bool>  g_sfx_user_muted{false};
-std::atomic<int64_t> g_sfx_last_active_ms{0};
-std::atomic<int32_t> g_sfx_amb_clip{-1};
-std::atomic<float>   g_sfx_amb_gain{0.0f};
-std::atomic<int64_t> g_sfx_amb_hb_ms{0};
-size_t               g_sfx_amb_cursor = 0u;
-int32_t              g_sfx_amb_cur_clip = -1;
-std::thread g_sfx_thread;
-bool g_sfx_thread_started = false;
+// Both stay until the process is gone: the game may ask for a sound while the program ends.
+doa4::host_sfx::SfxOut& SfxMixer() {
+  static auto& mixer = *new doa4::host_sfx::SfxOut(
+      doa4::host_sfx::MakeSfxDevice(), static_cast<size_t>(CustomSfxId::kCount), [](bool warning, const std::string& line) {
+        if (warning) {
+          REXLOG_WARN("[doa4][DOA2U_STAGES] {}", line);
+        } else {
+          REXLOG_INFO("[doa4][DOA2U_STAGES] {}", line);
+        }
+      });
+  return mixer;
+}
+doa4::host_sfx::SfxThread& SfxMixerThread() {
+  static auto& thread = *new doa4::host_sfx::SfxThread;
+  return thread;
+}
+
+// The mixer thread, before every pass. The settings have locks of their own, and the window's focus may be asked for on
+// any thread (rex/ui/ui_system.h). Without a window there is no focus to lose.
+doa4::host_sfx::SfxSettings ReadSfxSettings() {
+  const auto* ui = REX_INTERFACE(rex::ui::IUISystem);
+  return {.focused = !ui || !ui->HasWindow() || ui->IsFocused(),
+          .mute_unfocused = rex::cvar::Query<bool>("audio_mute_unfocused"),
+          .game_volume = g_sfx_host_vol.load(std::memory_order_relaxed),
+          .audio_volume = rex::cvar::Query<int32_t>("audio_volume"),
+          .audio_mute = rex::cvar::Query<bool>("audio_mute")};
+}
 
 bool LoadMono44kWav(const fs::path& path, std::vector<int16_t>& out_mono) {
   WavPcm wav;
@@ -5301,7 +5298,7 @@ bool LoadMono44kWav(const fs::path& path, std::vector<int16_t>& out_mono) {
       mono[i] = 0.5f * (static_cast<float>(raw[i * 2]) + static_cast<float>(raw[i * 2 + 1]));
     }
   }
-  const double ratio = static_cast<double>(rate) / static_cast<double>(kSfxSampleRate);
+  const double ratio = static_cast<double>(rate) / static_cast<double>(doa4::host_sfx::kRate);
   const size_t out_frames = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(in_frames) / ratio)));
   out_mono.resize(out_frames);
   for (size_t i = 0; i < out_frames; ++i) {
@@ -5346,8 +5343,7 @@ void LoadCustomSfxFromDir(const fs::path& dir) {
     if (!fs::is_regular_file(p, ec)) continue;
     std::vector<int16_t> pcm;
     if (LoadMono44kWav(p, pcm)) {
-      std::lock_guard<std::mutex> lk(g_sfx_mtx);
-      g_sfx_clips[i] = std::move(pcm);
+      SfxMixer().SetClip(i, std::move(pcm));
       ++loaded;
     }
   }
@@ -5356,247 +5352,23 @@ void LoadCustomSfxFromDir(const fs::path& dir) {
   }
 }
 
-void SfxThreadMain() {
-  constexpr size_t kNumBufs = 3;
-  constexpr size_t kChunkFrames = 1024;
-  HWAVEOUT hwo = nullptr;
-  WAVEHDR hdrs[kNumBufs] = {};
-  std::vector<int16_t> bufs[kNumBufs];
-  bool device_paused = false;
-
-  auto close_device = [&]() {
-    if (!hwo) return;
-    waveOutReset(hwo);
-    for (size_t i = 0; i < kNumBufs; ++i) {
-      if (hdrs[i].dwFlags & WHDR_PREPARED) {
-        waveOutUnprepareHeader(hwo, &hdrs[i], sizeof(WAVEHDR));
-      }
-      hdrs[i] = {};
-    }
-    waveOutClose(hwo);
-    hwo = nullptr;
-    device_paused = false;
-  };
-
-  while (!g_sfx_shutdown.load(std::memory_order_relaxed)) {
-    SfxPause::Act act;
-    size_t n_held = 0;
-    {
-      std::lock_guard<std::mutex> lk(g_sfx_mtx);
-      act = g_sfx_pause.Next(NowMs());
-      for (auto& v : g_sfx_voices) {
-        n_held += v.active ? 1u : 0u;
-        if (act == SfxPause::Act::kDrop) v.active = false;
-      }
-    }
-    if (act == SfxPause::Act::kHold) {
-      // Pausing the device also silences what is already queued on it, so the sound stops at once.
-      if (hwo && !device_paused) {
-        waveOutPause(hwo);
-        device_paused = true;
-        REXLOG_INFO("[doa4][DOA2U_STAGES] Stage sounds paused ({} playing)", n_held);
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-      continue;
-    }
-    if (device_paused) {
-      if (act == SfxPause::Act::kDrop) waveOutReset(hwo);  // the queued rest belongs to the match that was left
-      waveOutRestart(hwo);
-      device_paused = false;
-      REXLOG_INFO("[doa4][DOA2U_STAGES] Stage sounds {} ({} held)",
-                  act == SfxPause::Act::kDrop ? "dropped" : "resumed", n_held);
-    }
-    bool any_active = false;
-    const int32_t amb_id = g_sfx_amb_clip.load(std::memory_order_relaxed);
-    const bool amb_live = (amb_id >= 0 && static_cast<size_t>(amb_id) < g_sfx_clips.size() &&
-                           (NowMs() - g_sfx_amb_hb_ms.load(std::memory_order_relaxed)) < 350);
-    {
-      std::lock_guard<std::mutex> lk(g_sfx_mtx);
-      if (amb_live && !g_sfx_clips[static_cast<size_t>(amb_id)].empty()) {
-        any_active = true;
-      }
-      for (const auto& v : g_sfx_voices) {
-        if (v.active) { any_active = true; break; }
-      }
-    }
-    const int64_t idle_ms = NowMs() - g_sfx_last_active_ms.load(std::memory_order_relaxed);
-    if (!any_active && idle_ms > 2000) {
-      close_device();
-      std::this_thread::sleep_for(std::chrono::milliseconds(30));
-      continue;
-    }
-
-    if (!hwo && any_active) {
-      WAVEFORMATEX wfx = {};
-      wfx.wFormatTag = WAVE_FORMAT_PCM;
-      wfx.nChannels = 1;
-      wfx.nSamplesPerSec = kSfxSampleRate;
-      wfx.wBitsPerSample = 16;
-      wfx.nBlockAlign = 2;
-      wfx.nAvgBytesPerSec = kSfxSampleRate * 2;
-      if (waveOutOpen(&hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
-        hwo = nullptr;
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        continue;
-      }
-      for (size_t i = 0; i < kNumBufs; ++i) {
-        bufs[i].assign(kChunkFrames, 0);
-        hdrs[i] = {};
-        hdrs[i].lpData = reinterpret_cast<LPSTR>(bufs[i].data());
-        hdrs[i].dwBufferLength = static_cast<DWORD>(kChunkFrames * sizeof(int16_t));
-        waveOutPrepareHeader(hwo, &hdrs[i], sizeof(WAVEHDR));
-        hdrs[i].dwFlags |= WHDR_DONE;
-      }
-    }
-
-    if (!hwo) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      continue;
-    }
-
-    const bool muted = g_sfx_user_muted.load(std::memory_order_relaxed);
-    const float se_vol = std::clamp(g_sfx_host_vol.load(std::memory_order_relaxed), 0.0f, 1.0f);
-    const float master = std::clamp(g_sfx_master_vol.load(std::memory_order_relaxed), 0.0f, 2.0f);
-    const float base_gain = muted ? 0.0f : std::clamp(se_vol * master * 0.34f, 0.0f, 1.5f);
-
-    bool queued_any = false;
-    for (size_t bi = 0; bi < kNumBufs; ++bi) {
-      if ((hdrs[bi].dwFlags & WHDR_DONE) == 0) continue;
-      int16_t* dst = bufs[bi].data();
-      std::array<float, kChunkFrames> mix{};
-      {
-        std::lock_guard<std::mutex> lk(g_sfx_mtx);
-        if (amb_live && amb_id >= 0 && static_cast<size_t>(amb_id) < g_sfx_clips.size()) {
-          const auto& aclip = g_sfx_clips[static_cast<size_t>(amb_id)];
-          if (!aclip.empty()) {
-            if (g_sfx_amb_cur_clip != amb_id) {
-              g_sfx_amb_cur_clip = amb_id;
-              g_sfx_amb_cursor = 0u;
-            }
-            const float ag = g_sfx_amb_gain.load(std::memory_order_relaxed) * base_gain;
-            const size_t n = aclip.size();
-            for (size_t s = 0; s < kChunkFrames; ++s) {
-              mix[s] += static_cast<float>(aclip[g_sfx_amb_cursor]) * ag;
-              if (++g_sfx_amb_cursor >= n) g_sfx_amb_cursor = 0u;
-            }
-          }
-        } else {
-          g_sfx_amb_cur_clip = -1;
-        }
-        for (auto& v : g_sfx_voices) {
-          if (!v.active || v.clip_idx >= g_sfx_clips.size()) continue;
-          const auto& clip = g_sfx_clips[v.clip_idx];
-          if (clip.empty() || v.cursor >= clip.size()) {
-            v.active = false;
-            continue;
-          }
-          const float g = v.gain * base_gain;
-          const size_t avail = std::min(kChunkFrames, clip.size() - v.cursor);
-          for (size_t s = 0; s < avail; ++s) {
-            mix[s] += static_cast<float>(clip[v.cursor + s]) * g;
-          }
-          v.cursor += avail;
-          if (v.cursor >= clip.size()) {
-            v.active = false;
-          }
-        }
-      }
-      for (size_t s = 0; s < kChunkFrames; ++s) {
-        dst[s] = static_cast<int16_t>(std::clamp(mix[s], -32767.0f, 32767.0f));
-      }
-      hdrs[bi].dwFlags &= ~WHDR_DONE;
-      waveOutWrite(hwo, &hdrs[bi], sizeof(WAVEHDR));
-      queued_any = true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(queued_any ? 10 : 16));
-  }
-  close_device();
-}
-
-void ShutdownSfxThread() {
-  g_sfx_shutdown.store(true, std::memory_order_relaxed);
-  if (g_sfx_thread.joinable()) {
-    g_sfx_thread.join();
-  }
-}
-
+// Nothing plays before the first sound: no thread, no device.
 void PlayCustomStageSfx(CustomSfxId id, float vol_scale) {
-  const uint32_t idx = static_cast<uint32_t>(id);
-  if (idx >= static_cast<uint32_t>(CustomSfxId::kCount)) return;
-  const int32_t master_pct = std::clamp(rex::cvar::Query<int32_t>("audio_volume"), 0, 200);
-  const bool audio_muted = rex::cvar::Query<bool>("audio_mute");
-  g_sfx_master_vol.store(static_cast<float>(master_pct) * 0.01f, std::memory_order_relaxed);
-  g_sfx_user_muted.store(audio_muted, std::memory_order_relaxed);
-
-  std::lock_guard<std::mutex> lk(g_sfx_mtx);
-  if (g_sfx_clips[idx].empty()) return;
-  if (!g_sfx_thread_started) {
-    g_sfx_thread_started = true;
-    g_sfx_thread = std::thread(SfxThreadMain);
-    std::atexit(ShutdownSfxThread);
-  }
-  size_t slot = kSfxMaxVoices;
-  size_t oldest_slot = 0;
-  size_t oldest_cursor = 0;
-  for (size_t i = 0; i < kSfxMaxVoices; ++i) {
-    if (!g_sfx_voices[i].active) {
-      slot = i;
-      break;
-    }
-    if (g_sfx_voices[i].cursor >= oldest_cursor) {
-      oldest_cursor = g_sfx_voices[i].cursor;
-      oldest_slot = i;
-    }
-  }
-  if (slot >= kSfxMaxVoices) slot = oldest_slot;
-  g_sfx_voices[slot] = {idx, 0u, std::clamp(vol_scale, 0.05f, 1.5f), true};
-  g_sfx_last_active_ms.store(NowMs(), std::memory_order_relaxed);
-  REXLOG_INFO("[doa4][DOA2U_STAGES] PlayCustomStageSfx(id={}, vol={:.2f})", idx, vol_scale);
+  if (!SfxMixer().Play(static_cast<size_t>(id), vol_scale, NowMs())) return;
+  SfxMixerThread().Start(SfxMixer(), ReadSfxSettings, NowMs);
+  REXLOG_INFO("[doa4][DOA2U_STAGES] PlayCustomStageSfx(id={}, vol={:.2f})", static_cast<uint32_t>(id), vol_scale);
 }
 
 void SetAmbientLoopSfx(CustomSfxId id, float vol_scale) {
-  const uint32_t idx = static_cast<uint32_t>(id);
-  if (idx >= static_cast<uint32_t>(CustomSfxId::kCount)) return;
-  const int32_t master_pct = std::clamp(rex::cvar::Query<int32_t>("audio_volume"), 0, 200);
-  const bool audio_muted = rex::cvar::Query<bool>("audio_mute");
-  g_sfx_master_vol.store(static_cast<float>(master_pct) * 0.01f, std::memory_order_relaxed);
-  g_sfx_user_muted.store(audio_muted, std::memory_order_relaxed);
-  {
-    std::lock_guard<std::mutex> lk(g_sfx_mtx);
-    if (g_sfx_clips[idx].empty()) return;
-    if (!g_sfx_thread_started) {
-      g_sfx_thread_started = true;
-      g_sfx_thread = std::thread(SfxThreadMain);
-      std::atexit(ShutdownSfxThread);
-    }
-  }
-  g_sfx_amb_gain.store(std::clamp(vol_scale, 0.0f, 1.5f), std::memory_order_relaxed);
-  g_sfx_amb_hb_ms.store(NowMs(), std::memory_order_relaxed);
-  g_sfx_amb_clip.store(static_cast<int32_t>(idx), std::memory_order_relaxed);
-  g_sfx_last_active_ms.store(NowMs(), std::memory_order_relaxed);
+  if (!SfxMixer().SetLoop(static_cast<size_t>(id), vol_scale, NowMs())) return;
+  SfxMixerThread().Start(SfxMixer(), ReadSfxSettings, NowMs);
 }
 
-void StopAmbientLoopSfx() {
-  g_sfx_amb_clip.store(-1, std::memory_order_relaxed);
-}
+void StopAmbientLoopSfx() { SfxMixer().StopLoop(); }
 
-void SetStageSfxPaused(bool paused) {
-  std::lock_guard<std::mutex> lk(g_sfx_mtx);
-  g_sfx_pause.Set(paused, NowMs());
-}
+void SetStageSfxPaused(bool paused) { SfxMixer().SetPaused(paused, NowMs()); }
 
-void LeaveStageSfx() {
-  std::lock_guard<std::mutex> lk(g_sfx_mtx);
-  g_sfx_pause.Leave();
-}
-#else
-void LoadCustomSfxFromDir(const fs::path&) {}
-void PlayCustomStageSfx(CustomSfxId, float) {}
-void SetAmbientLoopSfx(CustomSfxId, float) {}
-void StopAmbientLoopSfx() {}
-void SetStageSfxPaused(bool) {}
-void LeaveStageSfx() {}
-#endif
+void LeaveStageSfx() { SfxMixer().Leave(); }
 
 void SetAquCliffVtable(PPCContext& ctx, uint8_t* base, bool enable) {
   const uint32_t obj0 = LoadBe32(base, kStageObjTableAddr + (static_cast<uint32_t>(g_aqu_stage_id) * 2u + 0u) * 4u);
@@ -6563,6 +6335,7 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
 
   REXLOG_INFO("[doa4][DOA2U_STAGES] Installed stg.afs overlay ({} entries, {} dedicated Stage Select slot(s), saf_env={:#04x})",
               labels.size(), g_slots.size(), unsigned(g_saf_stage_id));
+  if (!NoStages()) doa4::host_sfx::HoldSfxAudio(true);  // here, on the main thread; StopSounds lets go of it
 }
 
 namespace {
@@ -6936,13 +6709,14 @@ bool IsCustomStageActive(const uint8_t* base) {
 }
 
 void SetHostSeVolume(float vol) {
-#if defined(_WIN32)
   if (std::isfinite(vol)) {
     g_sfx_host_vol.store(std::clamp(vol, 0.0f, 1.0f), std::memory_order_relaxed);
   }
-#else
-  (void)vol;
-#endif
+}
+
+void StopSounds() {
+  SfxMixerThread().Stop();
+  doa4::host_sfx::HoldSfxAudio(false);
 }
 
 }  // namespace doa4::doa2u_stages

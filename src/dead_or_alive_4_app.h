@@ -1301,6 +1301,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     stopped_once_ = true;
     active_app_ = nullptr;
     doa4_arm_shutdown_watchdog();
+    doa4::doa2u_stages::StopSounds();  // while SDL is up; should a sound device hang, the watchdog ends the wait
     doa4::rp::FlushLog();
     doa4::rp::hash::FlushBetween();
 #if defined(DOA4_ROLLBACK)

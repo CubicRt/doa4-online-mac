@@ -5187,7 +5187,7 @@ def include_dirs_of(flags):
 
 # The runner's WINDOWS_HEADERS, written out here: a name dropped from or added to the constant fails a check below.
 WINDOWS_HEADERS_PIN = ("windows.h", "winsock2.h", "ws2tcpip.h", "winhttp.h", "bcrypt.h", "iphlpapi.h", "intrin.h", "process.h",
-                       "psapi.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
+                       "psapi.h", "mmsystem.h", "shlobj.h", "shellapi.h", "shobjidl.h", "knownfolders.h", "objbase.h", "wincodec.h",
                        "winioctl.h", "wrl/client.h", "mstcpip.h", "wlanapi.h", "tlhelp32.h", "share.h", "io.h", "direct.h",
                        "conio.h")
 # C and C++ standard headers that the sources include inside a Windows-only block (they are no Windows headers).

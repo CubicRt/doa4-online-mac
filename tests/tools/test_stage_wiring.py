@@ -4,6 +4,7 @@
   tables   a stage whose motion.bin is missing or bad is left out before it takes a place in the list, and says why
   folders  a stage file directly in custom_stages is not used, and one log line says what a stage needs
   volume   the stages' sounds follow the game's effects volume
+  sounds   the first sound starts the mixer, on every system, and it ends before the game's own audio
   names    no path is turned into text in the Windows code page, which throws for a name that the code page does not hold
   idle     while no stage is listed, every hook does the game's own work and nothing else
   gate     every hook, and every function that another file's hook calls, asks first whether the stages may act here
@@ -100,6 +101,38 @@ class StageWiring(unittest.TestCase):
         body = body[:body.index("__imp__sub_82771650")]
         self.assertIn("EffectsVolume(base)) doa4::doa2u_stages::SetHostSeVolume(*volume);", body)
 
+    # ---- the stages' own sounds (src/doa4_host_sfx.h) ----
+
+    def test_the_sounds_play_on_every_system(self):
+        text = code("doa4_doa2u_stages.cpp")
+        self.assertEqual(text.count("_WIN32"), 2)  # windows.h, and the program's own folder
+        self.assertNotRegex(text, r"waveOut|SDL_|mmsystem")
+
+    def test_the_mixer_reads_every_setting(self):
+        text = code("doa4_doa2u_stages.cpp")
+        self.assertIn("return {.focused = !ui || !ui->HasWindow() || ui->IsFocused(), "
+                      '.mute_unfocused = rex::cvar::Query<bool>("audio_mute_unfocused"), '
+                      ".game_volume = g_sfx_host_vol.load(std::memory_order_relaxed), "
+                      '.audio_volume = rex::cvar::Query<int32_t>("audio_volume"), '
+                      '.audio_mute = rex::cvar::Query<bool>("audio_mute")};', text)
+
+    def test_the_first_sound_starts_the_mixer(self):
+        text = code("doa4_doa2u_stages.cpp")
+        start = r"SfxMixerThread\(\)\.Start\(SfxMixer\(\), ReadSfxSettings, NowMs\);"
+        self.assertEqual(len(re.findall(start, text)), 2)
+        self.assertEqual(len(re.findall(r"if \(!SfxMixer\(\)\.(?:Play|SetLoop)\([^;]*\)\) return; " + start, text)), 2)
+
+    def test_the_sounds_end_before_the_games_audio(self):
+        text, app = code("doa4_doa2u_stages.cpp"), code("dead_or_alive_4_app.h")
+        self.assertEqual(text.count("HoldSfxAudio("), 2)
+        install = text[text.index("void Install("):text.index("namespace { void ShowOurCards(")]
+        self.assertRegex(install, r"if \(!NoStages\(\)\) doa4::host_sfx::HoldSfxAudio\(true\); \}\s*$")
+        self.assertIn("void StopSounds() { SfxMixerThread().Stop(); doa4::host_sfx::HoldSfxAudio(false); }", text)
+        self.assertEqual(app.count("StopSounds("), 1)
+        stop = app[app.index("void OnStop() override {"):]
+        self.assertRegex(stop, r"^[^}]*doa4_arm_shutdown_watchdog\(\); doa4::doa2u_stages::StopSounds\(\);")
+        self.assertGreater(stop.index("TitleApp::OnStop();"), stop.index("StopSounds("))
+
 
     # ---- where the stages may act (src/doa4_doa2u_stage_gate.h) and the way back to Tatami ----
 
@@ -166,11 +199,11 @@ class StageWiring(unittest.TestCase):
                 if "doa2u_stages" in raw:
                     for fn in re.findall(r"doa2u_stages::(\w+)\(", re.sub(r"//[^\n]*", "", raw)):
                         used.setdefault(fn, set()).add(name)
-        # start-up, and the volume, which only a sound of ours hears
-        free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "SetHostSeVolume"}
+        # start-up, the volume, which only a sound of ours hears, and the end of the program
+        free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "SetHostSeVolume", "StopSounds"}
         gated = set(used) - free
         self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
-        self.assertEqual(declared - gated, {"Install", "SetStageProcess", "RestoreTatami", "SetHostSeVolume"})
+        self.assertEqual(declared - gated, {"Install", "SetStageProcess", "RestoreTatami", "SetHostSeVolume", "StopSounds"})
         self.assertRegex(text, r"bool HoveredStageHasTiers\(const uint8_t\* base\) \{ return IsHoveredDualTierSlot\(base\); \}")
         for fn in gated - {"HoveredStageHasTiers"} | {"IsHoveredDualTierSlot"}:
             found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,220})" % fn, text)
