@@ -279,4 +279,24 @@ bool IsAlpha152InBout(const uint8_t* base, bool is_tag) {
   return IsAlpha152InBout([base](uint32_t addr) -> uint8_t { return base[addr]; }, is_tag);
 }
 
+int32_t ComputePredictedPostMatchCashBase(int32_t gp_delta, int32_t win_delta, bool completed_loss) {
+  if (gp_delta > 0) {
+    return gp_delta;
+  }
+  if (completed_loss && win_delta > 0) {
+    return win_delta / 2;
+  }
+  return 0;
+}
+
+int32_t ClampDisplayGp(int64_t gp) {
+  if (gp <= 0) {
+    return 0;
+  }
+  if (gp >= static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+    return std::numeric_limits<int32_t>::max();
+  }
+  return static_cast<int32_t>(gp);
+}
+
 }  // namespace doa4::rpo::economy

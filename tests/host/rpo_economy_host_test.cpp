@@ -597,6 +597,28 @@ static void IsAlpha152InBoutRows() {
   CHECK(!ec::IsAlpha152InBout(static_cast<const uint8_t*>(nullptr), true));
 }
 
+static void PostMatchCashAndDisplayHelpers() {
+  // Win uses gp_delta directly regardless of win_delta / completed_loss.
+  CHECK(ec::ComputePredictedPostMatchCashBase(130, 100, false) == 130);
+  CHECK(ec::ComputePredictedPostMatchCashBase(50, 0, true) == 50);
+  // Completed loss (including when GP was already 0 so gp_delta == 0) earns 0.5x win_delta.
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 100, true) == 50);
+  CHECK(ec::ComputePredictedPostMatchCashBase(0, 130, true) == 65);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 135, true) == 67);
+  // Draw / forfeit / spectator / non-positive win_delta earn 0.
+  CHECK(ec::ComputePredictedPostMatchCashBase(0, 100, false) == 0);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 100, false) == 0);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, 0, true) == 0);
+  CHECK(ec::ComputePredictedPostMatchCashBase(-100, -50, true) == 0);
+
+  // ClampDisplayGp clamps negative values to 0 and huge values to INT32_MAX.
+  CHECK(ec::ClampDisplayGp(-500) == 0);
+  CHECK(ec::ClampDisplayGp(0) == 0);
+  CHECK(ec::ClampDisplayGp(10500) == 10500);
+  CHECK(ec::ClampDisplayGp(static_cast<int64_t>(std::numeric_limits<int32_t>::max()) + 999ll) ==
+        std::numeric_limits<int32_t>::max());
+}
+
 int main() {
   Constants();
   DefaultBlobsMatch824BB948();
@@ -608,6 +630,7 @@ int main() {
   LobbyHelpers();
   BuildMatchOutcomeRows();
   IsAlpha152InBoutRows();
+  PostMatchCashAndDisplayHelpers();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

@@ -5,6 +5,8 @@
 // - rpo_promo_hooks.cpp keeps ownership of sub_823EA018, sub_824A6BC8, sub_824C0548, sub_824EC208
 //   (calling shared helpers in doa4::rpo::economy_hooks).
 // - This file owns:
+//     sub_8239F198 (post-match result rating display setup: unranked Alpha-152 GP/delta suppression),
+//     sub_8239F550 (post-match result rating points draw: unranked Alpha-152 "Unofficial Match" label),
 //     sub_823E95E0 (match start attestation),
 //     sub_823E98D8 (match result attestation),
 //     sub_824B0298 (room bonus claim: Tournament / Team Battle / Survival 100),
@@ -100,6 +102,8 @@
 #include "rpo_promo_hooks.h"
 #include "rpo_promos.h"
 
+REX_EXTERN(__imp__sub_8239F198);
+REX_EXTERN(__imp__sub_8239F550);
 REX_EXTERN(__imp__sub_823E95E0);
 REX_EXTERN(__imp__sub_823E98D8);
 REX_EXTERN(__imp__sub_824B0298);
@@ -134,6 +138,15 @@ constexpr size_t kStatsRingBufSize = 0x20u * 24u;  // 0x300 bytes
 constexpr uint32_t kGpSingleAddr = 0x833FDC08u;
 constexpr uint32_t kGpTagAddr = 0x833FDC28u;
 constexpr uint32_t kCashEarnedDisplayAddr = 0x8303DB44u;
+constexpr uint32_t kResultHandicapAddr = 0x8303DB48u;
+constexpr uint32_t kResultRankPointsAddr = 0x8303DB4Cu;
+constexpr uint32_t kResultBaseChangeAddr = 0x8303DB50u;
+constexpr uint32_t kResultStreakBonusAddr = 0x8303DB58u;
+constexpr uint32_t kRatingRecordPtrAddr = 0x830AD1CCu;
+constexpr uint32_t kRatingRecordFallbackAddr = 0x8303DB5Cu;
+constexpr uint32_t kRatingRecordWinBaseOff = 0x1Cu;
+constexpr uint32_t kLocalPlayerWonAddr = 0x83036917u;
+constexpr uint32_t kRoundResultWinnerSideAddr = 0x830ACFB9u;
 
 constexpr uint32_t kMgrPtrAddr = 0x82E6EC10u;
 constexpr uint32_t kMgrTrackOff = 0x01DCu;
@@ -443,6 +456,24 @@ void HandlePromoPresentAfterRun(PPCContext& ctx, uint8_t* base, const ShopPurcha
 
   ApplyAuthoritativeStateToGuest(base, profile, *ack_state);
   TriggerProfileSave(ctx, base);
+}
+
+bool IsLastMatchUnrankedAlphaForCurrentRoom() {
+  const auto cur_sid = live::CurrentRoomSid();
+  std::lock_guard<std::mutex> lock(g_mu);
+  if (!cur_sid || !g_last_match_unranked_alpha || g_last_match_unranked_sid != *cur_sid) {
+    return false;
+  }
+  return true;
+}
+
+uint8_t FirstLocalPlayerTeam(uint8_t* base) {
+  for (uint8_t s = 0; s < 4u; ++s) {
+    if (LoadU8(base, kSlotToPadAddr + s) != 0xFFu) {
+      return s & 1u;
+    }
+  }
+  return 0u;
 }
 
 }  // namespace
@@ -1104,4 +1135,75 @@ REX_HOOK_RAW(sub_824D3290) {
   if (doa4::rpo::live::Online()) {
     doa4::rpo::economy_hooks::SyncEquipIfChanged(base);
   }
+}
+
+// 11. Post-match result rating display setup (sub_8239F198 / result_FillRatingPointDisplay).
+// For unranked Alpha-152 matches, keep the displayed Grade/GP at the player's unchanged GP and zero
+// out the Handicap, BasePointChange (-100/+100), and Streak rows so stale local rating-table values
+// never appear on the post-match screen.
+REX_HOOK_RAW(sub_8239F198) {
+  __imp__sub_8239F198(ctx, base);
+  if (!doa4::rpo::live::Online()) {
+    return;
+  }
+  using namespace doa4::rpo::economy_hooks;
+  if (!IsLastMatchUnrankedAlphaForCurrentRoom()) {
+    return;
+  }
+  const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
+  const bool tag_track = (mgr != 0u && LoadU32(base, mgr + kMgrTrackOff) != 0u);
+  const int64_t cur_gp = static_cast<int64_t>(LoadU64(base, tag_track ? kGpTagAddr : kGpSingleAddr));
+  DOA4_RB_ANNOUNCE(base + kResultRankPointsAddr, 4);
+  StoreU32(base, kResultRankPointsAddr, static_cast<uint32_t>(doa4::rpo::economy::ClampDisplayGp(cur_gp)));
+  DOA4_RB_ANNOUNCE(base + kResultHandicapAddr, 4);
+  StoreU32(base, kResultHandicapAddr, 0u);
+  DOA4_RB_ANNOUNCE(base + kResultBaseChangeAddr, 4);
+  StoreU32(base, kResultBaseChangeAddr, 0u);
+  DOA4_RB_ANNOUNCE(base + kResultStreakBonusAddr, 4);
+  StoreU32(base, kResultStreakBonusAddr, 0u);
+}
+
+// 12. Post-match result rating points panel draw (sub_8239F550 / ui_DrawResultRatingPoints).
+// Retail DOA4 only draws the localized "Unofficial Match" label when rating_rec->winBase == 0 AND
+// g_fight_LocalPlayerWon != 0; on a loss it falls through and draws Handicap + BasePointChange (-100).
+// For unranked Alpha-152 matches, temporarily force winBase = 0 and the local-win flag inputs across
+// the draw call so BOTH wins and losses render DOA4's native "Unofficial Match" label cleanly, then
+// restore all modified guest bytes unconditionally.
+REX_HOOK_RAW(sub_8239F550) {
+  if (!doa4::rpo::live::Online()) {
+    __imp__sub_8239F550(ctx, base);
+    return;
+  }
+  using namespace doa4::rpo::economy_hooks;
+  if (!IsLastMatchUnrankedAlphaForCurrentRoom()) {
+    __imp__sub_8239F550(ctx, base);
+    return;
+  }
+  uint32_t rating_rec = LoadU32(base, kRatingRecordPtrAddr);
+  if (rating_rec == 0u) {
+    rating_rec = kRatingRecordFallbackAddr;
+  }
+  const uint32_t orig_win_base = LoadU32(base, rating_rec + kRatingRecordWinBaseOff);
+  const uint8_t orig_winner_side = LoadU8(base, kMatchWinnerSideAddr);
+  const uint8_t orig_round_winner = LoadU8(base, kRoundResultWinnerSideAddr);
+  const uint8_t orig_local_won = LoadU8(base, kLocalPlayerWonAddr);
+  const uint8_t local_team = FirstLocalPlayerTeam(base);
+
+  DOA4_RB_ANNOUNCE(base + rating_rec + kRatingRecordWinBaseOff, 4);
+  StoreU32(base, rating_rec + kRatingRecordWinBaseOff, 0u);
+  DOA4_RB_ANNOUNCE(base + kMatchWinnerSideAddr, 1);
+  base[kMatchWinnerSideAddr] = local_team;
+  DOA4_RB_ANNOUNCE(base + kRoundResultWinnerSideAddr, 1);
+  base[kRoundResultWinnerSideAddr] = local_team;
+
+  __imp__sub_8239F550(ctx, base);
+
+  DOA4_RB_ANNOUNCE(base + rating_rec + kRatingRecordWinBaseOff, 4);
+  StoreU32(base, rating_rec + kRatingRecordWinBaseOff, orig_win_base);
+  DOA4_RB_ANNOUNCE(base + kMatchWinnerSideAddr, 1);
+  base[kMatchWinnerSideAddr] = orig_winner_side;
+  DOA4_RB_ANNOUNCE(base + kRoundResultWinnerSideAddr, 1);
+  base[kRoundResultWinnerSideAddr] = orig_round_winner;
+  DOA4_RB_ANNOUNCE(base + kLocalPlayerWonAddr, 1);
+  base[kLocalPlayerWonAddr] = orig_local_won;
 }

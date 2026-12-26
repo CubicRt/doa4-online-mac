@@ -152,7 +152,11 @@ void ReadRegions(Memory& m, R* r, bool mask_model = false) {
   WallContactAsFlag(s1);
   const uint64_t with_model[2] = {RegionHash(s0, kSideLength), RegionHash(s1, kSideLength)};
   s0[kModelOffset] = 0;
+  s0[kModelSlotOffset] = 0;
+  s0[kMotionSlotOffset] = 0;
   s1[kModelOffset] = 0;
+  s1[kModelSlotOffset] = 0;
+  s1[kMotionSlotOffset] = 0;
   r->bare[0] = RegionHash(s0, kSideLength);
   r->bare[1] = RegionHash(s1, kSideLength);
   r->hash[0] = mask_model ? r->bare[0] : with_model[0];
