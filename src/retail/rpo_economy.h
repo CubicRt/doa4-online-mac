@@ -114,4 +114,13 @@ inline constexpr uint32_t kTagFighterSlotStride = 5u;
 bool IsAlpha152InBout(const std::function<uint8_t(uint32_t)>& read_u8, bool is_tag);
 bool IsAlpha152InBout(const uint8_t* base, bool is_tag);
 
+// Computes the unscaled post-match Zack Cash base predicted for the result screen (sub_823EA018):
+// - On a win (gp_delta > 0): returns gp_delta.
+// - On a completed loss (completed_loss && win_delta > 0): returns win_delta / 2 (matching server 0.5x loss cash).
+// - Otherwise (draw, forfeit, spectator, or non-positive win_delta): returns 0.
+int32_t ComputePredictedPostMatchCashBase(int32_t gp_delta, int32_t win_delta, bool completed_loss);
+
+// Clamps a 64-bit GP value to the signed 32-bit range expected by DOA4's result-screen GP display (0x8303DB4C).
+int32_t ClampDisplayGp(int64_t gp);
+
 }  // namespace doa4::rpo::economy

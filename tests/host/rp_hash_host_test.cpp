@@ -1581,9 +1581,9 @@ void TestOnline() {
 }
 
 // DOA ONLINE custom costumes (Task 7): when mask_model is true (mixed custom-costume match where peers legitimately
-// hold different local model indices at side0[2]/side1[2]), byte +2 is masked to 0 before hashing while all other 119
-// gameplay bytes remain hashed and raw diag dumps keep the unmasked bytes. When mask_model is false (retail-only),
-// byte +2 IS hashed as before.
+// hold different local model indices at +0x02 or local 4-slot cache indices at +0x21/+0x22), those three bytes are
+// masked to 0 before hashing while all other 117 gameplay bytes remain hashed and raw diag dumps keep the unmasked
+// bytes. When mask_model is false (retail-only), those bytes ARE hashed on the h line as before (rows always mask them).
 void TestMaskModel() {
   h::Config cfg;
   cfg.retail = true;
@@ -1597,18 +1597,30 @@ void TestMaskModel() {
   }
   m1.U32(kNm + 64, 10);
   m2.U32(kNm + 64, 10);
-  // Peers differ ONLY at byte +2 (local model index) on side1:
+  // Peers differ ONLY at byte +2 (local model index) and +0x21/+0x22 (local 4-slot model/motion cache indices):
   m1.bytes[kS1 + h::kModelOffset] = 19;
   m2.bytes[kS1 + h::kModelOffset] = 0;
+  m1.bytes[kS0 + h::kModelSlotOffset] = 3;
+  m2.bytes[kS0 + h::kModelSlotOffset] = 0;
+  m1.bytes[kS0 + h::kMotionSlotOffset] = 2;
+  m2.bytes[kS0 + h::kMotionSlotOffset] = 1;
+  m1.bytes[kS1 + h::kModelSlotOffset] = 0;
+  m2.bytes[kS1 + h::kModelSlotOffset] = 1;
+  m1.bytes[kS1 + h::kMotionSlotOffset] = 1;
+  m2.bytes[kS1 + h::kMotionSlotOffset] = 3;
 
-  // Unmasked (retail-only): hashes MUST differ on side1 and total.
+  // Unmasked (retail-only): h-lines MUST differ, while desync rows MUST match.
   {
     FakeSink s1, s2;
     h::Writer w1(cfg, &s1), w2(cfg, &s2);
+    std::vector<h::Row> r1, r2;
+    w1.SetRowSink([&](const h::Row& r) { r1.push_back(r); });
+    w2.SetRowSink([&](const h::Row& r) { r2.push_back(r); });
     w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, false);
     w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, false);
     CHECK(s1.file.size() >= 3 && s2.file.size() >= 3);
     CHECK(s1.file[1] != s2.file[1]);
+    CHECK(r1.size() == 1 && r2.size() == 1 && r1[0].side0 == r2[0].side0 && r1[0].side1 == r2[0].side1);
   }
   // Masked (custom_sync): h-lines MUST match identically, while raw diag lines still preserve unmasked bytes.
   {
@@ -1620,14 +1632,15 @@ void TestMaskModel() {
     CHECK_EQ_STR(s1.file[1], s2.file[1]);
     CHECK(s1.file[2] != s2.file[2]);  // raw line still records unmasked local bytes
   }
-  // Masked, but a gameplay byte (+0x24 life) differs: h-lines MUST still detect the divergence!
-  {
-    m2.bytes[kS1 + h::kLifeOffset] ^= 1u;
-    FakeSink s1, s2;
-    h::Writer w1(cfg, &s1), w2(cfg, &s2);
+  // Adjacent gameplay bytes (+0x20 active, +0x23 movedFlag, +0x24 life) MUST still detect divergence!
+  for (const uint32_t off : {0x20u, 0x23u, h::kLifeOffset}) {
+    FakeMemory m3 = m2;
+    m3.bytes[kS1 + off] ^= 1u;
+    FakeSink s1, s3;
+    h::Writer w1(cfg, &s1), w3(cfg, &s3);
     w1.OnReseed(kGen, 0x1111, kFight, m1, 0, 0, true);
-    w2.OnReseed(kGen, 0x1111, kFight, m2, 0, 0, true);
-    CHECK(s1.file[1] != s2.file[1]);
+    w3.OnReseed(kGen, 0x1111, kFight, m3, 0, 0, true);
+    CHECK(s1.file[1] != s3.file[1]);
   }
 }
 
@@ -1751,11 +1764,13 @@ void TestRollbackBuffering() {
 
 // ---- the rows of the desync check (SetRowSink) ----
 void SetMatchId(FakeMemory& m, uint32_t hi, uint32_t lo) { m.U32(kNm + 8, hi), m.U32(kNm + 12, lo); }
-// The row this memory gives, from the test's own ranges and hash: the sides without byte 2.
+// The row this memory gives, from the test's own ranges and hash: the sides without bytes +0x02, +0x21, +0x22.
 bool IsRowOf(const h::Row& r, const FakeMemory& m, uint64_t id, uint32_t frame) {
   auto s0 = SideBytes(m, kS0), s1 = SideBytes(m, kS1);
   const auto g = m.Range(kGen, 2504);
   s0[2] = s1[2] = 0;
+  s0[0x21] = s1[0x21] = 0;
+  s0[0x22] = s1[0x22] = 0;
   return r.match_id == id && r.frame == frame && r.side0 == XXH3_64bits(s0.data(), s0.size()) &&
          r.side1 == XXH3_64bits(s1.data(), s1.size()) && r.gen == XXH3_64bits(g.data(), g.size());
 }
@@ -1780,10 +1795,15 @@ void TestRowsWithoutRollback() {
   CHECK(rows.size() == 2 && IsRowOf(rows[1], m, 0x01020304A0B0C0D0ull, 11));
   Frame(w, m, 11);  // no h line: no row
   CHECK(rows.size() == 2 && line_first);
-  // the model index alone: the h line (unmasked here) sees it, the row does not; any other byte is seen
+  // the model index (+0x02) and local 4-slot model/motion cache indices (+0x21, +0x22): the h line (unmasked here)
+  // sees them, the row does not; any other byte is seen
   if (rows.size() == 2) {
     m.U8(kS0 + h::kModelOffset, 99);
     m.U8(kS1 + h::kModelOffset, 98);
+    m.U8(kS0 + h::kModelSlotOffset, 3);
+    m.U8(kS1 + h::kModelSlotOffset, 2);
+    m.U8(kS0 + h::kMotionSlotOffset, 1);
+    m.U8(kS1 + h::kMotionSlotOffset, 0);
     Frame(w, m, 12);
     CHECK(rows.size() == 3 && rows[2].side0 == rows[1].side0 && rows[2].side1 == rows[1].side1);
     const Lines hl = Kind(s, "h");

@@ -798,7 +798,7 @@ func TestE2EMatchAttestationEconomyAndAdminReset(t *testing.T) {
 		t.Fatalf("A MATCH_SETTLED = (%+v, %v)", sa, err)
 	}
 	sb, err := wire.UnmarshalMatchSettled(b.until(wire.TypeMatchSettled, nil).Body)
-	if err != nil || sb.NewGp != 9900 || sb.GpDelta != -100 || sb.NewCash != 10000 || sb.CashDelta != 0 {
+	if err != nil || sb.NewGp != 9900 || sb.GpDelta != -100 || sb.NewCash != 10100 || sb.CashDelta != 100 {
 		t.Fatalf("B MATCH_SETTLED = (%+v, %v)", sb, err)
 	}
 
