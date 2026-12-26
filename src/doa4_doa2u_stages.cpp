@@ -6412,6 +6412,10 @@ void RestoreTatami(uint8_t* base) {
 
 // For hooks on the game's main thread that do not draw: the gate, and when it is closed, Tatami put back before the game
 // goes on. The hooks that draw ask StagesAllowedNow only.
+//
+// For whoever lets a room open in another way than the online menus: a gate that closes between sub_823E45F8, which asks for
+// the fight's stage, and sub_823E4C48, which looks for it, is not covered. FindSlot then answers -1 for a slot loaded with
+// ours, and the game stores that as the active slot without a check.
 bool GateOpen(uint8_t* base) {
   if (StagesAllowedNow(base)) return true;
   RestoreTatami(base);
@@ -6728,7 +6732,7 @@ const char16_t* HoveredStageLabel(const uint8_t* base) {
 }
 
 bool HoveredStageHasTiers(const uint8_t* base) {
-  return !NoStages() && StagesAllowedNow(base) && IsHoveredDualTierSlot(base);
+  return IsHoveredDualTierSlot(base);  // asks the gate
 }
 
 bool ToggleHoveredStageTier(PPCContext& ctx, uint8_t* base, int dir) {
@@ -7061,7 +7065,9 @@ REX_HOOK_RAW(sub_82580350) {
     return;
   }
   if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
-    // The gate closed while our stage is shown: the game would lay our whole stage out as a floor tile, hundreds of times.
+    // Our stage is still the loaded one, and the game would lay the whole of it out as a floor tile, hundreds of times. This
+    // is only a safeguard: no room opens during an offline fight. The game makes and joins rooms from its online menus, and
+    // for an invite sub_82403200 ends the fight first.
     if (!doa4::doa2u_stages::g_swap.OurStageLoaded(base, doa4::doa2u_stages::IsGuestRwMapped)) {
       __imp__sub_82580350(ctx, base);
     }
@@ -7131,7 +7137,9 @@ REX_HOOK_RAW(sub_82580788) {
     return;
   }
   if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
-    // The gate closed while our stage is shown: the game would lay our whole stage out as a floor tile, hundreds of times.
+    // Our stage is still the loaded one, and the game would lay the whole of it out as a floor tile, hundreds of times. This
+    // is only a safeguard: no room opens during an offline fight. The game makes and joins rooms from its online menus, and
+    // for an invite sub_82403200 ends the fight first.
     if (!doa4::doa2u_stages::g_swap.OurStageLoaded(base, doa4::doa2u_stages::IsGuestRwMapped)) {
       __imp__sub_82580788(ctx, base);
     }

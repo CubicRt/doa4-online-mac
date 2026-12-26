@@ -105,8 +105,21 @@ class StageWiring(unittest.TestCase):
 
     NS = "doa4::doa2u_stages::"
 
+    # Who puts Tatami back when the gate is closed (GateOpen), and who only asks (StagesAllowedNow) as it draws or runs inside a
+    # fighter's step. A new hook or function must be put in one of the lists. sub_82403200 and OnFightStageLoad are the two that
+    # put Tatami back before an online match reads anything of it.
+    HOOKS_RESTORE = {"sub_825381A0", "sub_824019F8", "sub_82401A48", "sub_82401390", "sub_8245E580", "sub_82580060", "sub_8255AB40",
+                     "sub_823E1B30", "sub_82403200"}
+    HOOKS_ASK = {"sub_82580350", "sub_82580788", "sub_825C9E08", "sub_824F7EE8", "sub_824FAE10", "sub_824FABF8", "sub_824F8FE8",
+                 "sub_824F8F30", "sub_824F9048", "sub_82559C50", "sub_82427020", "sub_825568A0", "sub_825005F8", "sub_827830B0",
+                 "sub_827835F8", "sub_82567D78", "sub_823F74C8"}
+    HOOKS_ALWAYS_RESTORE = {"sub_823EF9C0"}
+    FUNCTIONS_RESTORE = {"OnStageListInit", "OnStagePageOpen", "OnFightStageLoad", "OnStagePreview", "OnSparringReset"}
+    FUNCTIONS_ASK = {"HoveredStageLabel", "HoveredStageHasTiers", "ToggleHoveredStageTier", "IsCustomStageActive",
+                     "ComputeCustomPreviewCamera", "ApplyCustomFightCamera"}
+
     # A hook asks the gate right after the NoStages() exit; closed, it runs the game's own function and nothing else.
-    # These do something more with the gate closed, each for the reason its comment in the source gives.
+    # The special ones do something more with the gate closed, each for the reason its comment in the source gives.
     def closed_gate(self, name):
         ns, call = self.NS, "__imp__%s(ctx, base);" % name
         tile = ("if (!%sStagesAllowedNow(base)) { if (!%sg_swap.OurStageLoaded(base, %sIsGuestRwMapped)) { %s } return; }"
@@ -118,8 +131,8 @@ class StageWiring(unittest.TestCase):
             "sub_823E1B30": "if (!%sGateOpen(base)) { %sg_in_stage_select = false; %s return; }" % (ns, ns, call),
             "sub_823EF9C0": "%sRestoreTatami(base); {" % ns,
         }
-        return [special[name]] if name in special else [
-            "if (!%s%s(base)) { %s return; }" % (ns, ask, call) for ask in ("GateOpen", "StagesAllowedNow")]
+        ask = "GateOpen" if name in self.HOOKS_RESTORE else "StagesAllowedNow"
+        return special.get(name, "if (!%s%s(base)) { %s return; }" % (ns, ask, call)), name in special
 
     def hooks(self):
         text = code("doa4_doa2u_stages.cpp")
@@ -130,13 +143,15 @@ class StageWiring(unittest.TestCase):
         return found
 
     def test_every_hook_asks_the_gate_first(self):
-        special = 0
-        for name, body in self.hooks().items():
+        special, hooks = 0, self.hooks()
+        lists = (self.HOOKS_RESTORE, self.HOOKS_ASK, self.HOOKS_ALWAYS_RESTORE)
+        self.assertEqual(sorted(hooks), sorted(name for names in lists for name in names))  # each in one list
+        for name, body in hooks.items():
             idle = "if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } " % name
             self.assertTrue(body.startswith(idle), name)
-            allowed = self.closed_gate(name)
-            special += len(allowed) == 1
-            self.assertTrue(body[len(idle):].startswith(tuple(allowed)), name)
+            closed, more = self.closed_gate(name)
+            special += more
+            self.assertTrue(body[len(idle):].startswith(closed), name)
         self.assertEqual(special, 7)  # none of the names above has gone
 
     def test_every_function_for_other_hooks_asks_the_gate_first(self):
@@ -154,18 +169,17 @@ class StageWiring(unittest.TestCase):
         # start-up, and the volume, which only a sound of ours hears
         free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "SetHostSeVolume"}
         gated = set(used) - free
-        self.assertEqual(gated, {"OnStageListInit", "OnStagePageOpen", "OnStagePreview", "OnFightStageLoad", "HoveredStageLabel",
-                                 "HoveredStageHasTiers", "ToggleHoveredStageTier", "OnSparringReset", "IsCustomStageActive",
-                                 "ComputeCustomPreviewCamera", "ApplyCustomFightCamera"})
+        self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "RestoreTatami", "SetHostSeVolume"})
-        for fn in gated:
+        self.assertRegex(text, r"bool HoveredStageHasTiers\(const uint8_t\* base\) \{ return IsHoveredDualTierSlot\(base\); \}")
+        for fn in gated - {"HoveredStageHasTiers"} | {"IsHoveredDualTierSlot"}:
             found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,220})" % fn, text)
             self.assertEqual(len(found), 1, fn)
-            ask = r"(?:!GateOpen\(base\)|!StagesAllowedNow\(base\))"
+            ask = r"!GateOpen\(base\)" if fn in self.FUNCTIONS_RESTORE else r"!StagesAllowedNow\(base\)"
             first = r"if \((?:base == nullptr \|\| )?NoStages\(\) \|\| (?:!g_swap\.valid \|\| )?%s(?: \|\| [^;{]*)?\) (?:\{ )?return[^;]*;" % ask
             if fn == "OnStagePreview":  # closed, it may still have to free Tatami's own preview from a slot of ours
                 first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{ if \(g_swap\.AnySlotIsOurs\(base\) &&"
-            elif fn in ("HoveredStageHasTiers", "IsCustomStageActive"):
+            elif fn == "IsCustomStageActive":
                 first = r"return !NoStages\(\) && StagesAllowedNow\(base\) && \w+\(base\); \}"
             self.assertRegex(found[0], "^" + first, fn)
 
@@ -204,6 +218,12 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(text.count("PutTatamiBack("), 1)
         self.assertIn("bool GateOpen(uint8_t* base) { if (StagesAllowedNow(base)) return true; RestoreTatami(base); return false; }", text)
         hooks = self.hooks()
+        # where the game keeps what these places go by
+        for name, address in (("kPageExitAddr", "0x8310B63Cu"), ("kSceneStateAddr", "0x830318FBu"), ("kNextStageAddr", "0x830AD0BDu")):
+            self.assertEqual(re.findall(r"\b%s = (\w+);" % name, text), [address], name)
+        self.assertIn("const bool picked = doa4::doa2u_stages::LoadBe32(base, doa4::doa2u_stages::kPageExitAddr) == 0x20u;", hooks["sub_825381A0"])
+        self.assertIn("const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];", hooks["sub_82403200"])
+        self.assertIn("const uint8_t first = base[kNextStageAddr], second = base[kNextStageAddr + 1u];", text)
         # the stage page: only one of ours that was picked keeps its files
         self.assertRegex(hooks["sub_825381A0"], r"if \(picked && idx >= 0 && static_cast<uint32_t>\(idx\) >= doa4::doa2u_stages::g_retail_count\) \{ "
                          r"doa4::doa2u_stages::ApplyAquFilesForEntry\(base, idx, false\); \} else \{ doa4::doa2u_stages::RestoreTatami\(base\); \} "
