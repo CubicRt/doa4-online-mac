@@ -1475,7 +1475,7 @@ static void TestBesideAllSwimsuits(bool image_follows = false) {
   CHECK(alpha_cos == 13 && spartan_cos == 16);
   // The list for the other PC, as the app makes it of the applied rows (dead_or_alive_4_app.h, LocalAppliedItem), but
   // without default_row: the app takes it from the outfit, here it stays 0, which is what these outfits have. It changes no
-  // size. Alpha is not in the list; the game's own four additions are.
+  // size. The game's own four additions are in the list too.
   const std::vector<size_t> row_of = AppliedRows(rows, r.applied);
   std::vector<doa4::rpo::gate::LocalAppliedItem> items;
   for (size_t i = 0; i < r.applied.size() && i < row_of.size() && row_of[i] < layout.list.size(); ++i) {
@@ -1488,7 +1488,19 @@ static void TestBesideAllSwimsuits(bool image_follows = false) {
     items.push_back(item);
   }
   const doa4::rpo::catalog::Catalog catalog = doa4::rpo::gate::BuildLocalCatalog(before, {true, true, true}, items);
-  CHECK(catalog.entries.size() == 113 + 8 + 4);
+  CHECK(catalog.entries.size() == 113 + 19 + 4);
+  // Alpha's eleven, each under its own file's fingerprint: COS. 2 taken over, COS. 3 to 12 appended, twelve in all.
+  std::set<std::string> alpha_files;
+  for (uint8_t cos = 1; cos < 12; ++cos) {
+    const auto* e = doa4::rpo::catalog::FindByCostume(catalog, 16, cos);
+    CHECK(e != nullptr);
+    if (!e) continue;
+    CHECK(e->kind == (cos == 1 ? doa4::rpo::catalog::EntryKind::kCustomReplaced : doa4::rpo::catalog::EntryKind::kCustomAppended));
+    alpha_files.insert(std::string(e->identity.begin(), e->identity.end()));
+  }
+  CHECK(alpha_files.size() == 11);
+  CHECK(before.by_character[16] == 2);
+  CHECK(doa4::rpo::catalog::TotalCountFor(&catalog, 16, before.by_character[16]) == 12);
   const std::vector<uint8_t> sent = doa4::rpo::catalog::Encode(catalog);  // empty when it is too long to send
   CHECK(!sent.empty() && sent.size() < 32768);
   std::printf("  beside all swimsuits: %zu costumes, file numbers to %llu, %zu bytes for the other PC\n", r.applied.size(),

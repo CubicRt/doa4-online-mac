@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.48 (unreleased)
+
+### Added
+- **Alpha-152's costumes in DOA ONLINE lobbies:** In a lobby created with **Alpha-152: Yes** she now has all of her costumes, COS. 1 to 12 (the extra colours and the Christmas costumes), and the costume packs you added for her yourself. Before, only her original costume could be picked there.
+  - A player who is missing the costume's file sees her original costume instead.
+  - Matches with her stay unranked, and picking a **RANDOM** fighter still never gives you Alpha-152.
+
+### Fixed
+- **Freeze in online rollback matches:** The game could stop for good while it corrected a frame, waiting for graphics work that had been skipped.
+- **Short stalls in DOA ONLINE matches:** When inputs of the other player get lost on the way, your game now asks for all of the missing ones at once, over the direct connection and over the server.
+
+### Improved
+- **Rollback corrections** no longer save and load parts of the game's state that did not change.
+- **Steadier pace in rooms with more than two players:** Your game now keeps step with each player by that player's own ping.
+
 ## 0.4.47 (2026-12-25)
 
 ### Added

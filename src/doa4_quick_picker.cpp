@@ -18,8 +18,8 @@ void Reset(State& s) {
 }
 
 uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
-                         const rpo::catalog::Catalog* own_cat) {
-  if (rpo::gate::FixedOpen(character, s)) {
+                         const rpo::catalog::Catalog* own_cat, bool include_alpha152) {
+  if (rpo::gate::FixedOpen(character, s, include_alpha152)) {
     const uint8_t retail = character < max.count ? max.by_character[character] : uint8_t(0);
     const uint8_t total = rpo::catalog::TotalCountFor(own_cat, character, retail);
     return std::clamp<uint32_t>(total, 1u, 255u);
