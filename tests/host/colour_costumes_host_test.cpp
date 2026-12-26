@@ -1894,6 +1894,89 @@ static size_t SlotNotes(const MakeReport& r) {
   return n;
 }
 
+// ---- what is still a stand-in after Load is made in memory (MakeInMemory) ----
+
+static bool HasNote(const Status& s, const std::string& note) {
+  return std::find(s.notes.begin(), s.notes.end(), note) != s.notes.end();
+}
+
+static void TestMakeInMemory() {
+  // No folder at all: every slot is a stand-in, then every slot has its own colour bytes. Nothing is written.
+  for (const unsigned threads : {1u, 4u}) {
+    World w;
+    const fs::path none = w.root / "no_such_folder";
+    FakeGuest g = PlantedGuest();
+    Status s = Load(TestSlots(), none, w.game, g.guest);
+    CHECK(s.usable && s.Summary() == "colour costumes: 19 slots, 0 from files, 19 stand-ins");
+    Gen gen;
+    CHECK(MakeInMemory(TestDefs(), w.game, g.guest, gen.Fn(), threads, &s) == kSlotCount);
+    CHECK(gen.Total() == int(kSlotCount));
+    CheckSlots(s, {});
+    for (const LoadedSlot& l : s.slots) CHECK(l.in_memory);
+    CHECK(s.Summary() == "colour costumes: 19 slots, 0 from files, 19 made in memory, 0 stand-ins");
+    CHECK(!fs::exists(none));
+  }
+  {
+    // One file missing: only that slot is made; the others stay the files' own.
+    World w;
+    CHECK(fs::remove(w.File(3)));
+    FakeGuest g = PlantedGuest();
+    Status s = Load(TestSlots(), w.colours, w.game, g.guest);
+    CheckSlots(s, {3});
+    Gen gen;
+    CHECK(MakeInMemory(TestDefs(), w.game, g.guest, gen.Fn(), 1, &s) == 1);
+    CHECK(gen.Total() == 1 && gen.Calls(3) == 1);
+    CheckSlots(s, {});
+    for (size_t i = 0; i < kSlotCount; ++i) CHECK(s.slots[i].in_memory == (i == 3));
+    CHECK(s.Summary() == "colour costumes: 19 slots, 18 from files, 1 made in memory, 0 stand-ins");
+    CHECK(!fs::exists(w.File(3)));
+  }
+  {
+    // Nothing missing: the generator is not asked.
+    World w;
+    FakeGuest g = PlantedGuest();
+    Status s = Load(TestSlots(), w.colours, w.game, g.guest);
+    Gen gen;
+    CHECK(MakeInMemory(TestDefs(), w.game, g.guest, gen.Fn(), 1, &s) == 0 && gen.Total() == 0 && s.notes.empty());
+    CheckSlots(s, {});
+  }
+  // A result that is refused, thrown, of the right size with one wrong byte, or short: the stand-in stays, with the cause.
+  const std::vector<std::pair<std::function<void(size_t, Made&, std::string*)>, std::string>> bad = {
+      {[](size_t, Made& r, std::string* why) { r.reset(), *why = "test refusal"; }, "generator: test refusal"},
+      {[](size_t, Made&, std::string*) { throw std::runtime_error("test throw"); }, "generator: test throw"},
+      {[](size_t, Made& r, std::string*) { (*r)[7] ^= 1; }, "made file fails its check"},
+      {[](size_t, Made& r, std::string*) { r->pop_back(); }, "made file fails its check"},
+  };
+  for (const auto& [post, cause] : bad) {
+    World w;
+    CHECK(fs::remove(w.File(2)) && fs::remove(w.File(3)));
+    FakeGuest g = PlantedGuest();
+    Status s = Load(TestSlots(), w.colours, w.game, g.guest);
+    Gen gen;
+    gen.post = [&post](size_t i, Made& r, std::string* why) {
+      if (i == 3) post(i, r, why);
+    };
+    CHECK(MakeInMemory(TestDefs(), w.game, g.guest, gen.Fn(), 1, &s) == 1);
+    CheckSlots(s, {3});
+    CHECK(s.usable && s.slots[2].in_memory && !s.slots[3].in_memory);
+    CHECK(HasNote(s, SlotName(3) + ": not made in memory: " + cause));
+  }
+  {
+    // A source that is not the supported disc's is never given to the generator.
+    std::vector<uint8_t> other = StandInBytes(34);
+    other[5] ^= 0x33;
+    World w;
+    WriteChrthree(w, 48, {{34, other}});
+    CHECK(fs::remove(w.File(3)));
+    FakeGuest g = PlantedGuest();
+    Status s = Load(TestSlots(), w.colours, w.game, g.guest);
+    Gen gen;
+    CHECK(MakeInMemory(TestDefs(), w.game, g.guest, gen.Fn(), 1, &s) == 0 && gen.Total() == 0);
+    CHECK(s.usable && s.slots[3].stand_in && Holds(s.slots[3].tpr, other));
+    CHECK(HasNote(s, SlotName(3) + ": not made in memory: source " + std::to_string(Slots()[3].stand_in_file) + " differs"));
+  }
+}
+
 struct FileState {
   std::vector<uint8_t> bytes;
   fs::file_time_type time;
@@ -4007,6 +4090,7 @@ int main() {
   TestAlphaRows();
   TestSummaryOff();
   TestLoadAllGood();
+  TestMakeInMemory();
   TestLoadNoFolder();
   TestLoadNoManifest();
   TestLoadWrongSize();

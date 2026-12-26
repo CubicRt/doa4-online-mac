@@ -10,6 +10,8 @@
 ### Fixed
 - **Freeze in online rollback matches:** The game could stop for good while it corrected a frame, waiting for graphics work that had been skipped.
 - **Short stalls in DOA ONLINE matches:** When inputs of the other player get lost on the way, your game now asks for all of the missing ones at once, over the direct connection and over the server.
+- **Watching a match with Alpha-152 from the lobby:** She was drawn huge over the whole room and was missing on the room's TV. Now she is on the TV like every other fighter, and the room stays clear.
+- **Teal smoke on Alpha-152's extra costumes:** When a costume's file was missing or could not be saved, she had the costume's colours with the smoke of her original look. The game now makes the costume in memory, so the smoke matches.
 
 ### Improved
 - **Rollback corrections** no longer save and load parts of the game's state that did not change.
