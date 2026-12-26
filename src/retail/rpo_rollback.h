@@ -121,18 +121,26 @@ std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window);
 bool IsRbCapPacket(std::span<const uint8_t> d);
 std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d);
 
-// Three-zone frame-period pacer:
-//   - Returns 0 if min_remote_max_frame == 0.
-//   - When max_rtt_ms is std::nullopt (unknown RTT during e.g. a 3s relay<->direct switch), holds exact 16667 us
+// Per-peer observation for multi-peer time-sync frame pacing.
+struct PeerPaceSample {
+  uint32_t max_remote_frame = 0;
+  std::optional<uint32_t> rtt_ms;
+};
+
+// Three-zone frame-period pacer (multi-peer overload):
+//   - Returns 0 if peers is empty, any peer has max_remote_frame == 0, or ema_ahead == nullptr.
+//   - When any peer's rtt_ms is std::nullopt (unknown RTT during e.g. a relay<->direct switch), holds exact 16667 us
 //     without corrupting *ema_ahead.
-//   - Estimates raw_ahead = (local_tick - (min_remote_max_frame - delay)) - rtt_ms / 33.333f.
-//     Because remote sends send_tick = (remote_tick + 1) + delay, raw_ahead is about 0 for synced peers. It is an
-//     estimate: in a model of two peers without vsync (2026-12-23, 1180 cases of delay, frame work and offset) both ran
-//     fast in 60 cases (up to 62.5 fps) and both a little slow in 24 (down to 59.72 fps).
+//   - Computes ahead_i = (local_tick - (peer_i.max_remote_frame - delay)) - peer_i.rtt_ms / 33.333f per peer
+//     using that peer's own RTT, then takes raw_ahead = max_i(ahead_i) so a slow low-ping peer is never hidden
+//     behind a high-ping peer in 3-4 player Tag rooms.
 //   - Smooths into *ema_ahead (0.85 / 0.15).
 //   - Behind (<= -0.75f) -> 16000 us gentle catch-up (~62.5 Hz);
-//     deadband (-0.75f, +0.60f) -> 16667 us (60 Hz);
-//     ahead (>= +0.60f) -> 16667 + clamp(lround((ahead - 0.60) * 550), 0, 1500).
+//     deadband (-0.75f, +2.50f) -> 16667 us (exact 60 Hz);
+//     ahead (>= +2.50f) -> 16667 + clamp(lround((ahead - 2.50) * 250), 0, 500) (max 17167 us, >= 58.25 Hz).
+int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t delay, float* ema_ahead);
+
+// Single-peer convenience wrapper around ComputeFramePaceUs(local_tick, peers, delay, ema_ahead).
 int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay,
                        std::optional<uint32_t> max_rtt_ms, float* ema_ahead);
 
@@ -140,9 +148,8 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
 //   - Resets *next_deadline_us = 0 and returns 0 when target_us <= 0.
 //   - Anchors *next_deadline_us = now_us on the first frame (*next_deadline_us == 0) and returns 0.
 //   - Advances *next_deadline_us += target_us. If now_us ran past *next_deadline_us (e.g. a rollback resim burst),
-//     preserves up to 1 frame (16667 us) of phase catch-up when target_us <= 16667 so single-frame resim bursts
-//     hold exact 60.000 Hz without dropping to 53-55 FPS or bursting >1 frame after long stalls; when braking
-//     (target_us > 16667), clamps *next_deadline_us >= now_us so catch-up never cancels braking.
+//     preserves up to 1 frame (16667 us) of phase catch-up even during gentle braking so single-frame resim bursts
+//     recover cleanly without permanently dropping ticks or bursting >1 frame after long stalls.
 //   - Returns microseconds to sleep (clamped to [0, 25000]).
 int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us);
 
@@ -201,7 +208,23 @@ class SentInputs {
 // Proactive resend tuning: cooldown >= 60 ms and >= 1.25 * RTT (never shorter than 1 full RTT),
 // and distinct age thresholds for out-of-order gaps (fast, 2 ticks) vs trailing-head peer stalls.
 int64_t ProactiveResendCooldownUs(uint32_t max_rtt_ms);
+// Faster resend cooldown while actively stalled at the rollback window edge: 0.75 * RTT clamped to [50 ms, 90 ms].
+// Combined with kMaxStallBurst (4 ticks per burst), caps single-peer stall resend load at <= 80 reqs/s, staying well
+// below d4ro's 240/s per-player UDP rate limit even when multiple Tag peers stall simultaneously.
+inline constexpr size_t kMaxStallBurst = 4;
+int64_t StallResendCooldownUs(uint32_t max_rtt_ms);
 uint32_t ProactiveResendMinAgeTicks(uint32_t max_rtt_ms, uint32_t delay, bool is_gap);
+
+struct StallResendReq {
+  uint32_t participant_idx = 0;
+  uint32_t tick = 0;
+};
+
+struct StallDiag {
+  uint32_t participant_idx = kMaxParticipants;
+  uint32_t earliest_missing_tick = 0;
+  bool is_gap = false;  // peer already delivered a newer frame > earliest_missing_tick
+};
 
 // Formatters for game.log structured telemetry.
 std::string MeterLine(uint64_t match_id, uint32_t delay, uint8_t window, const MeterDelta& d, float ahead_ema,
@@ -250,8 +273,11 @@ class RollbackEngine {
   void AbortResim();
 
   // Populates all member_count inputs for `tick` (local + remote real or predicted).
+  // When `count_stall` is false, window_stalls counters are left unchanged (used before a short wait+recheck).
   StepDecision PrepareTickInputs(uint32_t tick, bool allow_predict,
-                                 std::array<InputBytes, kMaxParticipants>& out_inputs, bool* out_used_prediction);
+                                 std::array<InputBytes, kMaxParticipants>& out_inputs, bool* out_used_prediction,
+                                 bool count_stall = true);
+  void NoteWindowStall();
 
   // Cut-key deduplication (prevents pushing duplicate keys on stalled/non-advancing frames).
   bool ShouldSaveCut(int64_t cut_key) const { return !has_last_saved_cut_ || cut_key != last_saved_cut_key_; }
@@ -274,6 +300,7 @@ class RollbackEngine {
   bool HasUnconfirmed(uint32_t current_tick) const { return active_ && current_tick > confirmed_tick_; }
   bool HasPredictedBefore(uint32_t tick) const;
   uint32_t MinRemoteMaxFrame() const;
+  uint32_t ParticipantMaxRemoteFrame(uint32_t participant_index) const;
 
   // CheckRollback's plan could not be loaded at now_us (any monotonic clock). kRetry: the plan stays, and
   // PrepareTickInputs answers kWaitWindow until BeginResim. kGaveUp: can_retry is false, or kLoadRetryLimitUs have passed
@@ -288,6 +315,15 @@ class RollbackEngine {
   // frame beyond that tick has arrived from that participant yet) and past `cooldown_us`.
   bool NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us, int64_t cooldown_us,
                             uint32_t* out_participant_idx, uint32_t* out_tick, uint32_t stall_min_age_ticks = 0);
+
+  // Collects missing ticks in [confirmed_tick_ + 1 .. current_tick] (capped to kMaxWindow ticks per peer) for remote
+  // participants whose stall resend cooldown has elapsed. Updates per-participant resend timestamp and increments
+  // summary_.proactive_resends for each emitted request.
+  size_t CollectMissingTicksForStall(uint32_t current_tick, int64_t now_us, int64_t cooldown_us,
+                                     std::span<StallResendReq> out, bool* out_any_gap = nullptr);
+
+  // Read-only inspection of the earliest missing remote tick blocking confirmation at `current_tick`.
+  std::optional<StallDiag> DiagnoseWindowStall(uint32_t current_tick) const;
 
   void NoteLoadTimingUs(double us);
   void NoteResimTimingUs(double us);

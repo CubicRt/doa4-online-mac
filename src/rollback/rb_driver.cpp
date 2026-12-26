@@ -464,21 +464,69 @@ RbLoad Driver::LoadFrame(uint32_t frame) {
   // and its line shows the depth). SitesDiffer showed it idle now (kind 2) or parked now at its saved site, sp and lr
   // (kind 1). Its line: id, kind (the saved row's), depth (this cut's row of that id).
   uint32_t nv_restored = 0;
-  for (const SavedRow& s : b->rows) {
-    if (!s.nv_restore || skip_nv_) continue;  // T16c (Z16 (f), RZ-3): SetSkipNvForTest skips the whole write-back
-    if (!ops_.write_nv(s.id, s.nv.data())) {
-      Log(2, "[rb] write_nv refused after Load (id=%u)", s.id);
-      Fatal("write_nv refused");
-      return RbLoad::kNotLoadable;
+  const bool log_each_nv = (ops_.verbose_log == nullptr) || ops_.verbose_log();
+  if (!skip_nv_) {
+    if (ops_.write_nv_batch != nullptr) {
+      std::array<uint32_t, kDriverRows> ids{};
+      std::array<const uint8_t*, kDriverRows> ins{};
+      std::array<const SavedRow*, kDriverRows> saved_ptrs{};
+      std::array<bool, kDriverRows> oks{};
+      size_t n_batch = 0;
+      for (const SavedRow& s : b->rows) {
+        if (!s.nv_restore) continue;
+        if (n_batch >= kDriverRows) {
+          Log(2, "[rb] write_nv_batch overflow (n_batch >= %zu)", kDriverRows);
+          Fatal("write_nv_batch overflow");
+          return RbLoad::kNotLoadable;
+        }
+        ids[n_batch] = s.id;
+        ins[n_batch] = s.nv.data();
+        saved_ptrs[n_batch] = &s;
+        ++n_batch;
+      }
+      if (n_batch > 0) {
+        ops_.write_nv_batch(ids.data(), ins.data(), oks.data(), n_batch);
+        if (!ops_.enabled()) {
+          Fatal("during the nv sets");
+          return RbLoad::kNotLoadable;
+        }
+        for (size_t i = 0; i < n_batch; ++i) {
+          if (!oks[i]) {
+            Log(2, "[rb] write_nv refused after Load (id=%u)", ids[i]);
+            Fatal("write_nv refused");
+            return RbLoad::kNotLoadable;
+          }
+          ++nv_restored;
+          if (log_each_nv) {
+            const SavedRow& s = *saved_ptrs[i];
+            const rex::savestate::ThreadRow* const now = RowNow(s.id);
+            Log(0, "[rb] nv restored id=%u kind=%u depth=%d", s.id, unsigned(s.kind),
+                now != nullptr ? int(now->depth) : -1);
+          }
+        }
+        totals_.nv_restored.fetch_add(nv_restored, std::memory_order_relaxed);
+      }
+    } else {
+      for (const SavedRow& s : b->rows) {
+        if (!s.nv_restore) continue;
+        if (!ops_.write_nv(s.id, s.nv.data())) {
+          Log(2, "[rb] write_nv refused after Load (id=%u)", s.id);
+          Fatal("write_nv refused");
+          return RbLoad::kNotLoadable;
+        }
+        if (!ops_.enabled()) {
+          Fatal("during the nv sets");
+          return RbLoad::kNotLoadable;
+        }
+        ++nv_restored;
+        totals_.nv_restored.fetch_add(1, std::memory_order_relaxed);
+        if (log_each_nv) {
+          const rex::savestate::ThreadRow* const now = RowNow(s.id);  // listed: SitesDiffer refused a gone row
+          Log(0, "[rb] nv restored id=%u kind=%u depth=%d", s.id, unsigned(s.kind),
+              now != nullptr ? int(now->depth) : -1);
+        }
+      }
     }
-    if (!ops_.enabled()) {
-      Fatal("during the nv sets");
-      return RbLoad::kNotLoadable;
-    }
-    ++nv_restored;
-    totals_.nv_restored.fetch_add(1, std::memory_order_relaxed);
-    const rex::savestate::ThreadRow* const now = RowNow(s.id);  // listed: SitesDiffer refused a gone row
-    Log(0, "[rb] nv restored id=%u kind=%u depth=%d", s.id, unsigned(s.kind), now != nullptr ? int(now->depth) : -1);
   }
   ops_.write_ctx(cut_ctx_, b->ctx.data(), std::min(b->ctx.size(), cut_ctx_bytes_));
   // The log reopened F (savestate.h:200): the next Boundary is F + 1; the ring keeps the log's frames (<= F).

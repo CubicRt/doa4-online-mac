@@ -1423,6 +1423,14 @@ void Carrier::CancelPreJoinProbe(wire::Token probe_token) {
 }
 
 bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram) {
+  return SendFromGameImpl(to_number, datagram, /*both_paths=*/false);
+}
+
+bool Carrier::SendFromGameBothPaths(uint32_t to_number, std::span<const uint8_t> datagram) {
+  return SendFromGameImpl(to_number, datagram, /*both_paths=*/true);
+}
+
+bool Carrier::SendFromGameImpl(uint32_t to_number, std::span<const uint8_t> datagram, bool both_paths) {
   Impl& m = *impl_;
   // Match-wait Task 4 (D3, D13): K is read once, before any carrier lock is taken (a caller's function is never called
   // under one), clamped to 0..kMaxRepeats; an empty function means kMaxRepeats
@@ -1431,13 +1439,15 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
   const auto info = match::ParseInput(datagram);
   const auto spec = info ? std::nullopt : match::ParseSpectatorBlock(datagram);
   Impl::Out o;
+  Impl::Out o_relay;
   bool direct = false;
   {
     std::lock_guard<std::mutex> l(m.mu);
     if (!m.room) return false;
     auto it = m.members.find(to_number);
     if (it == m.members.end()) return false;
-    // F12: the path is chosen here, under mu: one DIRECT to the member's endpoint on kDirect, else one RELAY; never both
+    // F12: normal traffic picks one path under mu (DIRECT on kDirect, else RELAY). Stall-recovery resend traffic
+    // (both_paths == true) sends DIRECT + RELAY when on kDirect so a dropping direct route recovers before fallback.
     direct = it->second.path.Current() == Path::kDirect;
     Bytes payload(datagram.begin(), datagram.end());
     // D4: a plain input is packed with the last K inputs sent to this member in this match (none: sent plain), then
@@ -1475,6 +1485,9 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     o = direct ? Impl::Out{it->second.ep, m.DirectBytes(to_number, kChanGame, payload)}
                : Impl::Out{m.cfg.server, m.RelayBytes(to_number, kChanGame, payload)};
     if (o.bytes.empty()) return true;  // 0 or over 1210 bytes: not a game datagram of WIRE.md W2; nothing sent
+    if (both_paths && direct) {
+      o_relay = Impl::Out{m.cfg.server, m.RelayBytes(to_number, kChanGame, payload)};
+    }
     if (spec && k > 0 && m.spec_dedupe[to_number].NoteIfNew(spec->stream_key, spec->block_seq)) {
       if (m.spec_resends.size() >= Impl::kMaxSpectatorResends) m.spec_resends.pop_front();
       m.spec_resends.push_back(
@@ -1496,6 +1509,7 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
       }
     }
   }
+  bool pushed_relay_dup = false;
   {
     std::lock_guard<std::mutex> l(m.out_mu);
     if (m.out.size() >= kRing) {
@@ -1504,6 +1518,15 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
       return true;
     }
     m.out.push_back(std::move(o));
+    if (!o_relay.bytes.empty()) {
+      if (m.out.size() >= kRing) {
+        std::lock_guard<std::mutex> l2(m.mu);
+        ++m.c.out_full;
+      } else {
+        m.out.push_back(std::move(o_relay));
+        pushed_relay_dup = true;
+      }
+    }
   }
   {
     std::lock_guard<std::mutex> l(m.mu);
@@ -1514,6 +1537,7 @@ bool Carrier::SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram
     } else {
       ++m.c.relays_queued;
     }
+    if (pushed_relay_dup) ++m.c.relays_queued;
   }
   m.DrainOut();
   return true;

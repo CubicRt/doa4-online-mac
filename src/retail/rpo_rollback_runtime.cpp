@@ -114,6 +114,16 @@ struct RuntimeState {
   uint32_t lead_lines = 0;  // such lines this match
   uint64_t lead_match = 0;
   uint32_t kept_inputs = 0;  // stores of the game that a sent input replaced, this match
+  // Per-stall episode diagnostics (logged once when a stall clears, or every 1000 ms during long freezes).
+  bool stall_active = false;
+  int64_t stall_start_us = 0;
+  int64_t stall_last_log_us = 0;
+  uint32_t stall_first_tick = 0;
+  uint32_t stall_last_tick = 0;
+  uint32_t stall_peer_num = 0;
+  uint32_t stall_frames = 0;
+  uint32_t stall_resends = 0;
+  bool stall_was_gap = false;
 };
 
 RuntimeState& St() {
@@ -332,6 +342,54 @@ std::optional<uint32_t> MaxParticipantRttMs(const mt::NetmatchView& v, uint32_t 
   return any_remote ? std::optional<uint32_t>(worst) : std::nullopt;
 }
 
+// Collects per-peer (max_remote_frame, median RTT) samples for time-sync pacing, and outputs max RTT across all
+// remote fighters (or std::nullopt if any remote fighter currently has no RTT reading).
+size_t CollectPeerPaceSamples(const mt::NetmatchView& v, uint32_t local_idx, const rb_core::RollbackEngine& eng,
+                              std::array<rb_core::PeerPaceSample, rb_core::kMaxParticipants>* out_samples,
+                              std::optional<uint32_t>* out_max_rtt) {
+  const auto pings = doa4::rpo::live::RoomPings();
+  const uint32_t n = std::min<uint32_t>(v.members, rb_core::kMaxParticipants);
+  size_t count = 0;
+  uint32_t worst = 0;
+  bool all_have_rtt = true;
+  for (uint32_t i = 0; i < n; ++i) {
+    if (i == local_idx) continue;
+    rb_core::PeerPaceSample sample{};
+    sample.max_remote_frame = eng.ParticipantMaxRemoteFrame(i);
+    if (const auto num = doa4::rpo::NumberOfXuid(v.ids[i])) {
+      for (const auto& p : pings) {
+        if (p.number == *num && p.ms) {
+          sample.rtt_ms = *p.ms;
+          worst = std::max(worst, *p.ms);
+          break;
+        }
+      }
+    }
+    if (!sample.rtt_ms) all_have_rtt = false;
+    (*out_samples)[count++] = sample;
+  }
+  if (out_max_rtt) {
+    *out_max_rtt = (count > 0 && all_have_rtt) ? std::optional<uint32_t>(worst) : std::nullopt;
+  }
+  return count;
+}
+
+std::optional<std::string> TakeStallLogLocked(RuntimeState& s, int64_t now_us, bool answered, bool clear) {
+  if (!s.stall_active) return std::nullopt;
+  const int64_t dur_ms = std::max<int64_t>(0, (now_us - s.stall_start_us) / 1000);
+  std::optional<std::string> line;
+  if (s.stall_frames > 0 || dur_ms >= 5) {
+    char buf[224];
+    std::snprintf(buf, sizeof buf, "wstall: peer=%u tick=%u..%u frames=%u dur_ms=%lld resends=%u answered=%u gap=%u",
+                  s.stall_peer_num, s.stall_first_tick, s.stall_last_tick, s.stall_frames,
+                  static_cast<long long>(dur_ms), s.stall_resends, answered ? 1u : 0u, s.stall_was_gap ? 1u : 0u);
+    line = std::string(buf);
+  }
+  s.stall_last_log_us = now_us;
+  if (clear) s.stall_active = false;
+  return line;
+}
+
 // Makes the game's match step find no remote input for `tick`, so it stalls there (sub_8242F6E0's own wait).
 void ClearRemoteInputBits(uint8_t* base, uint32_t tick, uint32_t local_idx) {
   const uint32_t bits_addr = kNetmatch + mt::kNmBits + (tick & 0x1Fu);
@@ -529,12 +587,16 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   bool fight_active = false;
   int pace_us = 0;
   std::optional<std::string> meter_line;
+  std::optional<std::string> stall_end_line;
 
   {
     std::lock_guard<std::mutex> lk(s.mu);
     const uint32_t sync_state = (fight_scene && me.is_member) ? v.state : 0u;
     finished_summary = s.eng.SyncMatch(v.match_id, sync_state, v.members, v.ids, me.index, v.delay, win);
     active_now = s.eng.Active();
+    if (!active_now || finished_summary.has_value()) {
+      stall_end_line = TakeStallLogLocked(s, now_us, /*answered=*/false, /*clear=*/true);
+    }
     if (!active_now) {
       EndGpuDiscardLocked(s);
       ClearSfxLocked(s);
@@ -581,6 +643,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     g_hud_recent_depth.store(0, std::memory_order_release);
     g_hud_depth_us.store(0, std::memory_order_release);
   }
+  if (stall_end_line) REXLOG_INFO("[doa4][RPO] {}", *stall_end_line);
   if (finished_summary) {
     uint64_t np_async = 0, np_cut = 0;
     {
@@ -734,12 +797,15 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       should_cut = s.eng.ShouldSaveCut(cut_key);
     }
 
-    // Time-sync pacing and proactive resend during active fight rounds (ticks >= 10).
+    // Time-sync pacing (per-peer RTT + max frame) and proactive resend during active fight rounds (ticks >= 10).
     if (fight_active && current_tick >= 10u) {
-      const uint32_t min_rem = s.eng.MinRemoteMaxFrame();
-      const std::optional<uint32_t> max_rtt_opt = MaxParticipantRttMs(v, me.index);
+      std::array<rb_core::PeerPaceSample, rb_core::kMaxParticipants> peer_samples{};
+      std::optional<uint32_t> max_rtt_opt;
+      const size_t peer_count = CollectPeerPaceSamples(v, me.index, s.eng, &peer_samples, &max_rtt_opt);
       if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
-      pace_us = rb_core::ComputeFramePaceUs(current_tick, min_rem, v.delay, max_rtt_opt, &s.ahead_ema);
+      pace_us = rb_core::ComputeFramePaceUs(
+          current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
+          &s.ahead_ema);
       s.last_pace_us = pace_us;
       const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
       const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
@@ -847,7 +913,7 @@ bool OnType9Receive(uint8_t* base, uint32_t pkt_addr, uint32_t from_addr) {
         PutBe64(reply.data() + 13, local_xuid);
         PutBe32(reply.data() + 21, req_frame);
         std::memcpy(reply.data() + 25, local_bytes.data(), rb_core::kInputBytes);
-        carrier->SendFromGame(*dest_num, reply);
+        carrier->SendFromGameBothPaths(*dest_num, reply);
         if (!ended) return true;
         static std::atomic<uint32_t> lines{0};  // the other copy's requests set the pace: a bounded number of lines
         if (lines.fetch_add(1, std::memory_order_relaxed) < 64)
@@ -1096,55 +1162,118 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
   rb_core::StepDecision decision = rb_core::StepDecision::kWaitLockstep;
   {
     std::lock_guard<std::mutex> lk(s.mu);
-    decision = s.eng.PrepareTickInputs(next_tick, allow_predict, inputs, &used_pred);
-  }
-
-  if (decision == rb_core::StepDecision::kAdvanceReal || decision == rb_core::StepDecision::kAdvancePredicted) {
-    InjectTickInputs(base, members, next_tick, inputs);
-    if (out_skip_store_send) *out_skip_store_send = true;
-    return true;
+    decision = s.eng.PrepareTickInputs(next_tick, allow_predict, inputs, &used_pred, /*count_stall=*/false);
   }
 
   if (decision == rb_core::StepDecision::kWaitWindow) {
-    // An earlier predicted tick is still unconfirmed beyond our rollback window even though `next_tick` arrived
-    // out-of-order. Request resend of the missing earlier tick, wait briefly for it to land, and clear remote bits
-    // on `next_tick` so DOA4 stalls cleanly here instead of advancing and evicting the needed savestate cut.
-    bool send_resend = false;
+    // An earlier predicted tick is still unconfirmed beyond our rollback window (or a pending misprediction
+    // sits at the window edge). Request the full missing range over both paths (direct + relay), wait up to
+    // 8 ms for incoming packets, re-drain, and re-run PrepareTickInputs so inputs arriving during the wait
+    // advance this frame immediately instead of stalling unnecessarily.
+    std::array<rb_core::StallResendReq, rb_core::kMaxWindow> reqs{};
+    size_t req_count = 0;
     bool has_mispred = false;
-    uint32_t resend_idx = 0;
-    uint32_t resend_tick = 0;
+    bool any_gap = false;
+    std::optional<rb_core::StallDiag> diag;
     const std::optional<uint32_t> max_rtt_opt = MaxParticipantRttMs(v, local_idx);
     const int64_t now_us = NowUs();
     {
       std::lock_guard<std::mutex> lk(s.mu);
       has_mispred = s.eng.HasPendingMisprediction();
+      diag = s.eng.DiagnoseWindowStall(v.tick);
       if (!has_mispred) {
         if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
-        const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(max_rtt_opt.value_or(s.last_known_rtt_ms));
-        send_resend = s.eng.NeedsProactiveResend(v.tick, /*min_age_ticks=*/1u, now_us, cooldown_us, &resend_idx,
-                                                 &resend_tick);
+        const int64_t cooldown_us = rb_core::StallResendCooldownUs(max_rtt_opt.value_or(s.last_known_rtt_ms));
+        req_count = s.eng.CollectMissingTicksForStall(v.tick, now_us, cooldown_us, reqs, &any_gap);
       }
+      if (!s.stall_active) {
+        s.stall_active = true;
+        s.stall_start_us = now_us;
+        s.stall_last_log_us = now_us;
+        s.stall_first_tick = diag ? diag->earliest_missing_tick : (s.eng.ConfirmedTick() + 1u);
+        s.stall_last_tick = s.stall_first_tick;
+        s.stall_peer_num = (diag && diag->participant_idx < members)
+                               ? doa4::rpo::NumberOfXuid(v.ids[diag->participant_idx]).value_or(0u)
+                               : 0u;
+        s.stall_frames = 0;
+        s.stall_resends = 0;
+        s.stall_was_gap = any_gap || (diag && diag->is_gap);
+      } else {
+        if (diag) {
+          s.stall_last_tick = std::max(s.stall_last_tick, diag->earliest_missing_tick);
+          if (diag->is_gap) s.stall_was_gap = true;
+        }
+        if (any_gap) s.stall_was_gap = true;
+      }
+      s.stall_resends += static_cast<uint32_t>(req_count);
     }
     doa4::rpo::Carrier* const carrier = doa4::rpo::live::MatchCarrier();
     const uint64_t local_id = LocalId(base);
-    if (send_resend && resend_idx < members && local_id != 0 && carrier) {
-      if (const auto dest_num = doa4::rpo::NumberOfXuid(v.ids[resend_idx])) {
-        std::array<uint8_t, 25> req{};
-        PutBe16(req.data() + 0, 23u);
-        req[2] = 9u;
-        PutBe64(req.data() + 3, v.match_id);
-        PutBe16(req.data() + 11, 0u);
-        PutBe64(req.data() + 13, local_id);
-        PutBe32(req.data() + 21, 0x80000000u | resend_tick);
-        carrier->SendFromGame(*dest_num, req);
+    if (req_count > 0 && local_id != 0 && carrier) {
+      for (size_t r = 0; r < req_count; ++r) {
+        if (reqs[r].participant_idx >= members) continue;
+        if (const auto dest_num = doa4::rpo::NumberOfXuid(v.ids[reqs[r].participant_idx])) {
+          std::array<uint8_t, 25> req{};
+          PutBe16(req.data() + 0, 23u);
+          req[2] = 9u;
+          PutBe64(req.data() + 3, v.match_id);
+          PutBe16(req.data() + 11, 0u);
+          PutBe64(req.data() + 13, local_id);
+          PutBe32(req.data() + 21, 0x80000000u | reqs[r].tick);
+          carrier->SendFromGameBothPaths(*dest_num, req);
+        }
       }
     }
     if (!has_mispred && carrier) {
-      carrier->WaitInput(std::chrono::milliseconds(8));
-      std::lock_guard<std::mutex> lk(s.mu);
-      DrainCarrierInputsLocked(s, v.match_id);
+      // Clear arrival sequence, then immediately drain+recheck so an arrival consumed by WaitInput(0) is never lost.
+      // Thereafter wait up to 8 ms total, draining on each wake and once more on timeout.
+      carrier->WaitInput(std::chrono::microseconds(0));
+      const auto drain_and_recheck = [&]() {
+        std::lock_guard<std::mutex> lk(s.mu);
+        DrainCarrierInputsLocked(s, v.match_id);
+        if (s.eng.HasPendingMisprediction()) {
+          has_mispred = true;
+          return true;
+        }
+        decision = s.eng.PrepareTickInputs(next_tick, allow_predict, inputs, &used_pred, /*count_stall=*/false);
+        return decision != rb_core::StepDecision::kWaitWindow;
+      };
+      if (!drain_and_recheck()) {
+        const int64_t wait_deadline_us = NowUs() + 8000;
+        for (;;) {
+          const int64_t rem_us = wait_deadline_us - NowUs();
+          if (rem_us <= 0) break;
+          const bool woke = carrier->WaitInput(std::chrono::microseconds(rem_us));
+          if (drain_and_recheck() || !woke) break;
+        }
+      }
     }
-    ClearRemoteInputBits(base, next_tick, local_idx);
+    if (decision == rb_core::StepDecision::kWaitWindow) {
+      std::optional<std::string> stall_line;
+      const int64_t after_us = NowUs();
+      {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.eng.NoteWindowStall();
+        ++s.stall_frames;
+        if (s.stall_active && (after_us - s.stall_last_log_us) >= 1000000) {
+          stall_line = TakeStallLogLocked(s, after_us, /*answered=*/false, /*clear=*/false);
+        }
+      }
+      if (stall_line) REXLOG_INFO("[doa4][RPO] {}", *stall_line);
+      ClearRemoteInputBits(base, next_tick, local_idx);
+      if (out_skip_store_send) *out_skip_store_send = true;
+      return true;
+    }
+  }
+
+  if (decision == rb_core::StepDecision::kAdvanceReal || decision == rb_core::StepDecision::kAdvancePredicted) {
+    std::optional<std::string> stall_line;
+    {
+      std::lock_guard<std::mutex> lk(s.mu);
+      if (s.stall_active) stall_line = TakeStallLogLocked(s, NowUs(), /*answered=*/true, /*clear=*/true);
+    }
+    if (stall_line) REXLOG_INFO("[doa4][RPO] {}", *stall_line);
+    InjectTickInputs(base, members, next_tick, inputs);
     if (out_skip_store_send) *out_skip_store_send = true;
     return true;
   }
@@ -1152,10 +1281,17 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
   // kWaitLockstep: local input was ALREADY pre-sent above, so tell caller to skip duplicate store/send
   // while letting existing WaitForOthers lockstep wait run cleanly! Ensure guest ring holds our real local
   // input and any already-drained remote inputs for next_tick before handing off to WaitForOthers/sub_8242F6E0.
+  std::optional<std::string> stall_line;
   {
     std::lock_guard<std::mutex> lk(s.mu);
+    if (allow_predict && !s.eng.RoundFallback() && s.eng.Window() > 0 && next_tick > s.eng.ConfirmedTick() &&
+        (next_tick - s.eng.ConfirmedTick()) > s.eng.Window()) {
+      s.eng.NoteWindowStall();
+    }
+    if (s.stall_active) stall_line = TakeStallLogLocked(s, NowUs(), /*answered=*/false, /*clear=*/true);
     SyncGuestRingInputsLocked(base, s.eng, next_tick, next_tick);
   }
+  if (stall_line) REXLOG_INFO("[doa4][RPO] {}", *stall_line);
   if (out_skip_store_send) *out_skip_store_send = true;
   return false;
 }

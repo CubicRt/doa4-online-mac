@@ -31,6 +31,7 @@
 #include "rollback/rb_judge_glue.h"
 #include "rollback/rb_judge_point.h"
 #include "rollback/rb_list.h"
+#include "rollback/rb_render_skip_hooks.h"
 #include "rollback/rb_rewind.h"
 #include "rollback/rb_rung2.h"
 #include "rollback/rb_rung2_glue.h"
@@ -241,7 +242,8 @@ void FightStopOp(const FightTotals& totals) {
 bool SaveViewCommitted(uint32_t address, uint32_t n) {
   if (!rex::savestate::Enabled() || n == 0) return false;
   const uint32_t last = address + n - 1;
-  for (uint32_t page = address & ~(kPage - 1);; page += kPage) {
+  const uint32_t last_page = last & ~(kPage - 1);
+  for (uint32_t page = address & ~(kPage - 1);;) {
     const uint8_t* const p = rex::savestate::SavePtr(page < address ? address : page);
 #if defined(_WIN32)
     MEMORY_BASIC_INFORMATION info{};
@@ -249,12 +251,28 @@ bool SaveViewCommitted(uint32_t address, uint32_t n) {
         (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || info.Protect == 0) {
       return false;
     }
+    if (page >= last_page) break;
+    // Advance across the entire contiguous committed host region covered by this VirtualQuery,
+    // clamped to the 4 KB page grid so SavePtr view-boundary transitions are never skipped unsafely.
+    const uintptr_t p_addr = reinterpret_cast<uintptr_t>(p);
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+    const size_t avail = (region_end > p_addr) ? (region_end - p_addr) : kPage;
+    // Note: SavePtr maps 4 KB guest pages contiguously inside each 64 KB virtual block (and guest
+    // physical/virtual views can differ across 64 KB allocation boundaries), so cap the step to the
+    // remainder of the current 64 KB guest block (still up to 16x fewer VirtualQuery syscalls).
+    constexpr uint32_t kBlock = 0x10000u;
+    const uint32_t block_rem = kBlock - (page & (kBlock - 1));
+    const uint32_t region_pages = static_cast<uint32_t>(std::min<size_t>(avail, block_rem)) & ~(kPage - 1);
+    const uint32_t step = region_pages >= kPage ? region_pages : kPage;
+    if (last_page - page < step) break;
+    page += step;
 #else
     if (p == nullptr || !doa4::rb::judge::PageCommitted(p)) {
       return false;
     }
+    if (page >= last_page) break;
+    page += kPage;
 #endif
-    if (page >= (last & ~(kPage - 1))) break;
   }
   return true;
 }
@@ -278,6 +296,9 @@ void CopyNvBatchOp(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t 
   rex::savestate::CopyThreadsNvBatch(ids, outs, oks, count);
 }
 bool WriteNvOp(uint32_t id, const uint8_t* in) { return rex::savestate::WriteThreadNv(id, in); }
+void WriteNvBatchOp(const uint32_t* ids, const uint8_t* const* ins, bool* oks, size_t count) {
+  rex::savestate::WriteThreadsNvBatch(ids, ins, oks, count);
+}
 
 constexpr uint32_t kGuestStackRedZone = 0x400u;    // 1024 B below sp (covers 288 B PPC64 red zone + alignment)
 constexpr uint32_t kGuestStackMaxBytes = 0x100000u;  // 1 MiB sanity cap per stack
@@ -482,6 +503,8 @@ DriverOps MakeOps() {
   o.disable = &SdkDisable;
   o.terminate = &Terminate;
   o.copy_nv_batch = &CopyNvBatchOp;
+  o.write_nv_batch = &WriteNvBatchOp;
+  o.verbose_log = &RbVerboseLog;
   o.collect_guest_stacks = &CollectGuestStacksOp;
   return o;
 }
@@ -798,6 +821,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
 }
 
 void Close() {
+  doa4::rb::render_skip::hooks::LogSummary();
   TheDriver().Close();
   judge::FinishJudge(TheInstalled().judge, TheDriver());  // T16e (Z38): after Driver::Close; Finish prints once
   FinishRung2(TheInstalled().rung2, TheDriver());          // T18c: the rung 2 totals, at most once

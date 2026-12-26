@@ -280,6 +280,10 @@ class Carrier {
   PreJoinProbeResult PollPreJoinProbe(wire::Token probe_token);
   void CancelPreJoinProbe(wire::Token probe_token);
   bool SendFromGame(uint32_t to_number, std::span<const uint8_t> datagram);
+  // Sends on the active path AND (when currently on kDirect) also duplicates over RELAY. Used only for stall-recovery
+  // resend requests and resend answers so an asymmetric/dropping direct route does not freeze a rollback window for
+  // the 1.5 s path fallback timeout. Receivers deliver kChanGame from both paths and deduplicate inputs idempotently.
+  bool SendFromGameBothPaths(uint32_t to_number, std::span<const uint8_t> datagram);
   bool RecvForGame(std::vector<uint8_t>* datagram, uint32_t* from_number);
   // Match-wait plan Task 8a, the game thread: the first ring entry for which rpo::match::ParseInput passes and whose
   // match_id equals; removed from the ring, the others keep their order. False when there is none. Takes in_mu only.
@@ -309,6 +313,7 @@ class Carrier {
   uint32_t SimDelayedForTest() const;  // the transport's Stats::sim_delayed (host tests)
 
  private:
+  bool SendFromGameImpl(uint32_t to_number, std::span<const uint8_t> datagram, bool both_paths);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

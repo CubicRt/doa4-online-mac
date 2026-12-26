@@ -437,6 +437,8 @@ if(DOA4_UNIFIED_ROLLBACK)
         src/rollback/rb_rung2_glue.cpp
         src/rollback/rb_owner_table.cpp
         src/rollback/rb_host_ring.cpp
+        src/rollback/rb_render_skip.cpp
+        src/rollback/rb_render_skip_hooks.cpp
         src/rollback/rb_sfx.cpp)
 
     # Pre-create dead_or_alive_4_recompiled from the patched sources so rexglue_setup_target links it directly.

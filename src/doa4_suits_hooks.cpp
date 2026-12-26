@@ -99,6 +99,7 @@
 // (about a second of the select screen). Off, each trace hook is one branch on that flag.
 
 #include "doa4_suits_hooks.h"
+#include "rollback/rb_render_skip_hooks.h"
 
 #include <xmmintrin.h>
 
@@ -3302,6 +3303,21 @@ int AgeWanted() {
 
 REX_HOOK_RAW(sub_82373E50) {
   const uint32_t state = ctx.r3.u32;
+  if (doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kWorkerMeshGroup)) {
+    // Preserve the exact 1-bit parity clear at *(state + 0x50) so the mesh-group object stays clean
+    // for the next live frame while skipping bust-age + vertex morph / draw-list submission.
+    if (state != 0u) {
+      constexpr uint32_t kFxBufferParityAddr = 0x83301930u;
+      const uint32_t parity = Be32(base, kFxBufferParityAddr) & 0x3Fu;
+      const uint32_t mask = (parity < 32u) ? (1u << parity) : 0u;
+      const uint32_t flags = Be32(base, state + 0x50u);
+      if ((flags & mask) != 0u) {
+        DOA4_RB_ANNOUNCE(base + state + 0x50u, 4u);
+        rex::memory::store_and_swap<uint32_t>(base + state + 0x50u, flags ^ mask);
+      }
+    }
+    return;
+  }
   const uint32_t mpp = state ? Be32(base, state) : 0;
   namespace bust = doa4::suits::bust;
   const bool bust_state = bust::IsBustState(state);

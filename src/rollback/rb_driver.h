@@ -340,8 +340,11 @@ struct DriverOps {
   // The fatal exit (M2, M10): TerminateProcess(GetCurrentProcess(), code). The test's fake returns; the driver then
   // makes no further call.
   void (*terminate)(uint32_t code);
-  // Optional batched NV register copy (acquires ThreadRegistry lock once for all parked rows).
+  // Optional batched NV register copy/write (acquires ThreadRegistry lock once for all parked rows).
   void (*copy_nv_batch)(const uint32_t* ids, uint8_t* const* outs, bool* oks, size_t count) = nullptr;
+  void (*write_nv_batch)(const uint32_t* ids, const uint8_t* const* ins, bool* oks, size_t count) = nullptr;
+  // Optional predicate: when non-null and returning false, skips per-thread "[rb] nv restored" formatting in LoadFrame.
+  bool (*verbose_log)() = nullptr;
   // Optional Mode 2 guest stack collector: enumerates live [addr, size) stack slices to snapshot into HostBlock
   // and restore directly in LoadFrame (allowing REX_STACK_STORE_* to skip the store-map test).
   bool (*collect_guest_stacks)(const void* ctx, size_t ctx_bytes, const rex::savestate::ThreadRow* rows,
