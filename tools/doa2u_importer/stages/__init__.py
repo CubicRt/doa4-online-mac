@@ -1,0 +1,21 @@
+"""The three Dead or Alive 2 Ultimate stages, made from the player's own files.
+
+Modules: tables (the number tables, read from the player's DOA2U and DOA4 files), motion (motion.bin, the tables the game
+needs while a stage runs). They need numpy, which the importer's own Python has; the costume import does not load them.
+"""
+
+# The codes of the stage import's `@refused <code> <text>` line.
+OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED = (
+    "other-version", "missing-file", "game-files", "no-space", "locked", "failed")
+REFUSAL_CODES = (OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED)
+
+
+class StagesRefused(Exception):
+    """The stage import refuses its input. `code` is one of REFUSAL_CODES, `text` says what it is about."""
+
+    def __init__(self, code, text):
+        if code not in REFUSAL_CODES:
+            raise ValueError("unknown refusal code %r" % (code,))
+        super().__init__("%s: %s" % (code, text))
+        self.code = code
+        self.text = text
