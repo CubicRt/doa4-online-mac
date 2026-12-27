@@ -377,6 +377,13 @@ class StageWiring(unittest.TestCase):
                                     "const std::function<StageSet()>& installed_set) {"):]
         self.assertRegex(install, r"^[^{]*\{ if \(!g_stage_process\) return \{\}; ")
 
+    def test_our_light_only_for_our_stage(self):
+        text = code("doa4_doa2u_stages.cpp")
+        light = text[text.index("void UpdateAquEnvironment(uint8_t* base) {"):text.index("uint8_t FindStageIdByCode(")]
+        self.assertIn("if (StagesAllowedNow(base) && g_swap.LightIsOurs(base, IsGuestRwMapped)) { g_swap.KeepRows(base);", light)
+        self.assertRegex(light, r"\} else \{ g_swap\.PutRowsBack\(base\); \} \} $")
+        self.assertEqual(text.count("g_swap.KeepRows("), 1)
+
     def test_who_may_list_stages(self):
         app = code("dead_or_alive_4_app.h")
         self.assertEqual(app.count("doa2u_stages::Install("), 1)

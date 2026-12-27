@@ -218,6 +218,12 @@ struct StageSwap {
   }
 
   // ---- light and fog ----
+  // Whether Tatami's rows hold our light now: our files are the ones to load, or ours is the stage the scene shows. The
+  // stage's number and the address of its data do not say so, as the game leaves both when it empties the slots.
+  template <typename MappedFn>
+  bool LightIsOurs(const uint8_t* base, MappedFn mapped) const {
+    return valid && (!FilesAre(base, tpr, dat) || OurStageLoaded(base, mapped));
+  }
   bool rows_held = false;
   std::vector<uint8_t> own_env, own_world_env, own_fog;
 

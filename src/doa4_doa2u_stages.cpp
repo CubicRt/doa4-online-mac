@@ -5801,7 +5801,7 @@ void UpdateAquEnvironment(uint8_t* base) {
   const uint32_t aqu_env  = kStageEnvTable      + static_cast<uint32_t>(g_aqu_stage_id) * kStageEnvStride;
   const uint32_t aqu_wenv = kStageWorldEnvTable + static_cast<uint32_t>(g_aqu_stage_id) * kStageEnvStride;
   const uint32_t aqu_fog  = kStageFogTable      + static_cast<uint32_t>(g_aqu_stage_id) * kStageFogStride;
-  if (IsCustomStageActiveInAqu(base)) {
+  if (StagesAllowedNow(base) && g_swap.LightIsOurs(base, IsGuestRwMapped)) {
     g_swap.KeepRows(base);
     g_ours_ran = true;
     const uint32_t saf_env  = kStageEnvTable      + static_cast<uint32_t>(g_saf_stage_id) * kStageEnvStride;

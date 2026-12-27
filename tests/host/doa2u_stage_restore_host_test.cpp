@@ -534,6 +534,34 @@ void NoReplayOfOurStage() {
   }
 }
 
+// Tatami's rows get our light while our stage is on its way or shown, and never again once it has gone. The game leaves the
+// stage's number and the address of its data as they were when it empties the slots (the way back from Stage Select).
+void OurLightOnlyForOurStage() {
+  World w;
+  CHECK(!w.s.LightIsOurs(w.base, Mapped));
+  w.OurFiles();  // picked, not loaded yet
+  CHECK(w.s.LightIsOurs(w.base, Mapped));
+  w.Request(0u, kStage);
+  w.LoadAll(0u);
+  w.Pick(0u);
+  CHECK(w.s.LightIsOurs(w.base, Mapped));
+  w.OurLight();
+  CHECK(w.Restore().light);
+  CHECK(w.s.LightIsOurs(w.base, Mapped));  // put back, and still the one that is drawn
+  w.base[w.s.SlotAt(0u) + 3u] = kNone;     // emptied
+  CHECK(w.s.OurStageLoaded(w.base, Mapped) == false);
+  CHECK(w.base[w.s.at.slot_stage] == kStage && g::ReadBe32(w.base, kData[0] + 4u) == g::kD2ucMagic);
+  CHECK(!w.s.LightIsOurs(w.base, Mapped));
+  w.Request(0u, kStage);  // Tatami itself
+  w.LoadAll(0u);
+  w.Pick(0u);
+  CHECK(!w.s.LightIsOurs(w.base, Mapped));
+
+  World never;  // before Install, or with files that could not be read
+  never.s.valid = false;
+  CHECK(!never.s.LightIsOurs(never.base, Mapped));
+}
+
 }  // namespace
 
 int main() {
@@ -552,6 +580,7 @@ int main() {
   RimEdgeWithoutActiveClass();
   OnlyALoadedStageIsOurs();
   NoReplayOfOurStage();
+  OurLightOnlyForOurStage();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }
