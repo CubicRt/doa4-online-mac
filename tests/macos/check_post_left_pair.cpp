@@ -42,5 +42,24 @@ int main(){
  first();assert(p.Begin(C,102,800,21));assert(!p.Finish(C,102,800,22,false)&&!p.active());
  first();assert(p.Begin(C,102,800,21));assert(!p.Finish(C,103,800,22,true)&&!p.active());
  first();assert(p.Begin(C,102,800,21));assert(p.Finish(C,102,800,22,true));assert(!p.ConsumeReady(103,800,22));
- puts("post-left pair: exact shape, both orders, DDC, third depth/duplicate color, draw/tag/writer/failure rejections, one-shot consume passed");
+ // Mapped (effect-map kickoff) admission is independent of unmapped;
+ // all safety/workload guards are mandatory, and a live trial wins.
+ MappedPostLeftGate g{true,true,true,true,true,false,false,true,false,false,false,1600};
+ assert(CanArmMappedPostLeft(g));auto bad=g;bad.enabled=false;assert(!CanArmMappedPostLeft(bad));
+ bad=g;bad.boundary=false;assert(!CanArmMappedPostLeft(bad));bad=g;bad.overlap=false;assert(!CanArmMappedPostLeft(bad));
+ bad=g;bad.async=false;assert(!CanArmMappedPostLeft(bad));bad=g;bad.lagging=false;assert(!CanArmMappedPostLeft(bad));
+ bad=g;bad.query=true;assert(!CanArmMappedPostLeft(bad));bad=g;bad.fault=true;assert(!CanArmMappedPostLeft(bad));
+ bad=g;bad.tagged=false;assert(!CanArmMappedPostLeft(bad));bad=g;bad.armed=true;assert(!CanArmMappedPostLeft(bad));
+ bad=g;bad.right_pending=true;assert(!CanArmMappedPostLeft(bad));bad=g;bad.trial_busy=true;assert(!CanArmMappedPostLeft(bad));
+ bad=g;bad.previous_draws=1439;assert(!CanArmMappedPostLeft(bad));
+ assert(PostLeftTrialAllowsCommit(false,true)&&!PostLeftTrialAllowsCommit(true,true)&&PostLeftTrialAllowsCommit(true,false));
+ bool left=true,right=true;assert(!ReplaceMappedRightSplit(false,true,left,right)&&left&&right);
+ assert(!ReplaceMappedRightSplit(true,false,left,right)&&left&&right);
+ assert(ReplaceMappedRightSplit(true,true,left,right)&&!left&&!right);
+ assert(!ReplaceMappedRightSplit(true,true,left,right)&&!left&&!right);
+ p.Arm(100,true);assert(p.mapped()&&p.Begin(D,101,800,20)&&p.Finish(D,102,800,21,true));
+ assert(p.mapped()&&p.Begin(D,102,800,21)&&p.Finish(D,102,800,22,true));
+ assert(p.Begin(C,102,800,22)&&p.Finish(C,102,800,23,true)&&p.ready()&&p.mapped());
+ assert(p.ConsumeReady(102,800,23)&&!p.mapped()&&!p.active());p.Arm(100);assert(!p.mapped());
+ puts("post-left pair: exact shape, DDC, chronology, one-shot, mapped gate/trial and no-stacked-split replacement passed");
 }

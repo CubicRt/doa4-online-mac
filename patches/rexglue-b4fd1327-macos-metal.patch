@@ -76600,10 +76600,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..e89ace4c63467543863ee12b00d7bf2a9506a0c6
+index 00000000..f8714def
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,27032 @@
+@@ -0,0 +1,27065 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -84720,6 +84720,11 @@ index 0000000000000000000000000000000000000000..e89ace4c63467543863ee12b00d7bf2a
 +      !std::getenv("XE_METAL_PROBE_RESOLVE") && !std::getenv("XE_METAL_COMMIT_EVERY_DRAWS");
 +  return on;
 +}
++bool Doa4MappedPostLeftPairEnabled() {
++  static const bool on=Doa4PostLeftPairEnabled() && metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_POST_LEFT_PAIR_MAPPED"), false);
++  return on;
++}
 +
 +// Low draw counts can still saturate the GPU with 4K multisampling.
 +// Only probe a single boundary in an already identified scene pass.
@@ -84908,6 +84913,14 @@ index 0000000000000000000000000000000000000000..e89ace4c63467543863ee12b00d7bf2a
 +    }
 +  }
 +  ServiceLazyCommitRequest();
++  // Don't contaminate an existing map/strip/padding policy comparison. The
++  // unmapped experiment keeps its original admission independently.
++  auto mapped_post_left_trial_busy = [&] {
++    return doa4_map_trial_.sampled || doa4_padding_trial_.sampled ||
++        doa4_strip_trial_.Measuring() || doa4_regular_strip_trial_.Measuring() ||
++        doa4_compact_trial_.Measuring() || doa4_second_trial_.Measuring() ||
++        doa4_regular_second_trial_.Measuring();
++  };
 +  if (doa4_post_left_pair_.active()) {
 +    const auto mode=register_file_->Get<reg::RB_MODECONTROL>().edram_mode;
 +    if (doa4_post_left_pair_.ready()) {
@@ -84919,23 +84932,30 @@ index 0000000000000000000000000000000000000000..e89ace4c63467543863ee12b00d7bf2a
 +          (mode==xenos::EDRAMMode::kDepthOnly || (mode==xenos::EDRAMMode::kColorDepth &&
 +           color.color_base==0 && uint32_t(color.color_format)==0)) &&
 +          (depth.depth_base==736 || depth.depth_base==720) && uint32_t(depth.depth_format)==0;
++      const bool mapped=doa4_post_left_pair_.mapped();
++      const bool policy_ok=metal::PostLeftTrialAllowsCommit(mapped,mapped && mapped_post_left_trial_busy());
 +      const bool tagged=doa4_post_left_pair_.ConsumeReady(
 +          CurrentEncodingSubmission(),draw_count_,memory_authority_sequence_);
 +      bool fault_free=!frame_gpu_fault_count_;
 +      if (tagged && shape) {std::lock_guard<std::mutex> lock(fault_mutex_);fault_free &= faulted_completions_.empty();}
-+      if (tagged && shape && index_count && frame_command_buffer_ && !frame_open_ &&
++      if (tagged && shape && policy_ok && index_count && frame_command_buffer_ && !frame_open_ &&
 +          !draws_since_commit_ && !zpd_query_open_ && !zpd_active_segment_.logical_active &&
 +          !in_pass_resolve_planner_.size() && fault_free && done<=submission_counter_ &&
 +          submission_counter_-done<=1) {
 +        static uint64_t commits=0;const auto n=++commits;
-+        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair commit={} swap={} tag={} next-depth={} queued={}",
-+            n,metal_swap_count_,CurrentEncodingSubmission(),uint32_t(depth.depth_base),submission_counter_-done);
++        const uint64_t tag=CurrentEncodingSubmission(),queue_depth=submission_counter_-done;
 +        EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++        // Only a real mapped replacement consumes the incumbent optional
++        // mid-right arm. A declined proof leaves both original flags intact.
++        const bool replaced=metal::ReplaceMappedRightSplit(mapped,submission_counter_==tag,
++            doa4_wait_left_,doa4_right_pending_);
++        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair commit={} swap={} tag={} next-depth={} queued={} mapped={} replaced-right={}",
++            n,metal_swap_count_,tag,uint32_t(depth.depth_base),queue_depth,mapped,replaced);
 +      } else {
 +        static uint64_t rejects=0;const auto n=++rejects;
-+        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair next-reject={} swap={} shape={} tagged={} pass={} draws={} query={} queue={} pitch={} depth={} mode={}",
++        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair next-reject={} swap={} shape={} tagged={} pass={} draws={} query={} queue={} pitch={} depth={} mode={} mapped={} policy={}",
 +            n,metal_swap_count_,shape,tagged,frame_open_,draws_since_commit_,zpd_query_open_,
-+            submission_counter_>=done?submission_counter_-done:99u,uint32_t(surf.surface_pitch),uint32_t(depth.depth_base),uint32_t(mode));
++            submission_counter_>=done?submission_counter_-done:99u,uint32_t(surf.surface_pitch),uint32_t(depth.depth_base),uint32_t(mode),mapped,policy_ok);
 +      }
 +    } else if(doa4_post_left_pair_.waiting_second() && mode!=xenos::EDRAMMode::kCopy) {
 +      doa4_post_left_pair_.Cancel();
@@ -84999,6 +85019,19 @@ index 0000000000000000000000000000000000000000..e89ace4c63467543863ee12b00d7bf2a
 +    ++doa4_scene_batches_;
 +    EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
 +    doa4_first_strip_pending_ = boundary_only && overlap_strip;
++    if (Doa4MappedPostLeftPairEnabled()) {
++      const metal::MappedPostLeftGate gate{true,boundary_only,overlap_strip,
++          AsyncSubmissionEnabled(),doa4_sustained_lag_,
++          zpd_query_open_ || zpd_active_segment_.logical_active,frame_gpu_fault_count_!=0,
++          !S7TagsOff(),doa4_post_left_pair_.active(),doa4_wait_left_ || doa4_right_pending_,
++          mapped_post_left_trial_busy(),doa4_previous_draws_};
++      if (metal::CanArmMappedPostLeft(gate)) {
++        doa4_post_left_pair_.Arm(submission_counter_,true);
++        static uint64_t mapped_arms=0;const auto n=++mapped_arms;
++        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair mapped-arm={} swap={} lead={} prior={}",
++            n,metal_swap_count_,submission_counter_,doa4_previous_draws_);
++      }
++    }
 +  } else if (doa4_first_strip_pending_ && draws_since_commit_ >= 64 &&
 +             draws_since_commit_ <= 448 && (draws_since_commit_ % 16) == 0 &&
 +             doa4_scene_started_) {
@@ -140480,10 +140513,10 @@ index 0000000000000000000000000000000000000000..031a2126af15311feaef636d4854a3b6
 +#endif
 diff --git a/include/rex/graphics/metal/metal_post_left_pair.h b/include/rex/graphics/metal/metal_post_left_pair.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..393a0cadd2ce311799f1edc9f42f03e3d314d619
+index 00000000..0b3762c4
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_post_left_pair.h
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,105 @@
 +#ifndef XENIA_GPU_METAL_METAL_POST_LEFT_PAIR_H_
 +#define XENIA_GPU_METAL_METAL_POST_LEFT_PAIR_H_
 +#include <cstdint>
@@ -140512,13 +140545,36 @@ index 0000000000000000000000000000000000000000..393a0cadd2ce311799f1edc9f42f03e3
 +      !r.source_base && r.format==6u &&
 +      !r.endian && r.sample==4u && r.swap==1u ? PostLeftPart::kColor : PostLeftPart::kNone;
 +}
++// Mapped scene admission is a separate opt-in. It observes an existing
++// kickoff, and may only replace the incumbent optional right-strip split.
++struct MappedPostLeftGate {
++  bool enabled=false, boundary=false, overlap=false, async=false, lagging=false;
++  bool query=false, fault=false, tagged=false, armed=false, right_pending=false, trial_busy=false;
++  uint32_t previous_draws=0;
++};
++inline bool CanArmMappedPostLeft(const MappedPostLeftGate& g) {
++  return g.enabled && g.boundary && g.overlap && g.async && g.lagging &&
++      !g.query && !g.fault && g.tagged && !g.armed && !g.right_pending &&
++      !g.trial_busy && g.previous_draws>=1440;
++}
++inline bool PostLeftTrialAllowsCommit(bool mapped, bool trial_busy) {
++  return !mapped || !trial_busy;
++}
++inline bool ReplaceMappedRightSplit(bool mapped, bool committed,
++                                    bool& wait_left, bool& right_pending) {
++  if (!mapped || !committed) return false;
++  const bool replaced=wait_left || right_pending;
++  wait_left=right_pending=false;
++  return replaced;
++}
 +// A single armed sequence per swap. Both exact publishes must be in the same
 +// open CB, have no intervening draw or producer, and succeed. The next draw's
 +// pass/queue proof is checked separately before consuming the ready state.
 +class PostLeftPair {
 + public:
-+  void Arm(uint64_t lead) { Cancel(); if (lead) { phase_=1; lead_=lead; } }
-+  void Cancel() { phase_=depth_count_=0; first_=PostLeftPart::kNone; lead_=tag_=draw_=sequence_=0; }
++  void Arm(uint64_t lead, bool mapped=false) { Cancel(); if (lead) { phase_=1; lead_=lead; mapped_=mapped; } }
++  void Cancel() { phase_=depth_count_=0; mapped_=false; first_=PostLeftPart::kNone; lead_=tag_=draw_=sequence_=0; }
++  bool mapped() const { return mapped_; }
 +  bool active() const { return phase_!=0; }
 +  bool waiting_second() const { return phase_==2; }
 +  bool ready() const { return phase_==3; }
@@ -140560,6 +140616,7 @@ index 0000000000000000000000000000000000000000..393a0cadd2ce311799f1edc9f42f03e3
 +  }
 + private:
 +  uint8_t phase_=0,depth_count_=0;
++  bool mapped_=false;
 +  PostLeftPart first_=PostLeftPart::kNone;
 +  uint64_t lead_=0,tag_=0,draw_=0,sequence_=0;
 +};
