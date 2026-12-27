@@ -114,9 +114,9 @@ struct StageTables {
 
   bool Has(uint32_t kind) const;
 
-  // Takes in motion.bin of the stage folder `dir`. False when that stage cannot be shown, with the reason in `why`;
-  // nothing has changed then. A second stage of one kind is checked too, and the tables of the first are kept.
-  bool Load(const std::filesystem::path& dir, uint32_t kind, std::string* why);
+  // Takes in the stage's motion.bin. False when that stage cannot be shown, with the reason in `why`; nothing has changed
+  // then. A second stage of one kind is checked too, and the tables of the first are kept.
+  bool Load(const std::filesystem::path& motion_file, uint32_t kind, std::string* why);
 };
 
 }  // namespace doa4::doa2u_stages

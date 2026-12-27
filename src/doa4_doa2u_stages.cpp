@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -5321,44 +5322,42 @@ bool LoadMono44kWav(const fs::path& path, std::vector<int16_t>& out_mono) {
   return true;
 }
 
-void LoadCustomSfxFromDir(const fs::path& dir) {
-  static constexpr const char* kNames[static_cast<size_t>(CustomSfxId::kCount)] = {
-      "sfx_crystal_shatter.wav",
-      "sfx_shard_bounce1.wav",
-      "sfx_shard_bounce2.wav",
-      "sfx_snowman_break.wav",
-      "sfx_sea_glass_hit.wav",
-      "sfx_sea_chain_hit.wav",
-      "sfx_sea_arch_hit.wav",
-      "sfx_bc_surf_loop.wav",
-      "sfx_bc_wave_swell.wav",
-      "sfx_bc_gull1.wav",
-      "sfx_bc_gull2.wav",
-      "sfx_bc_coco_kick.wav",
-      "sfx_bc_coco_bounce.wav",
-      "sfx_bc_palm_shake.wav",
-      "sfx_bc_splash.wav",
-      "sfx_gl_wind_blizzard.wav",
-      "sfx_gl_wind_cave.wav",
-      "sfx_gl_snow_step1.wav",
-      "sfx_gl_snow_step2.wav",
-      "sfx_gl_ice_scrape.wav",
-      "sfx_gl_snow_impact.wav",
-  };
-  std::error_code ec;
+// The files of the stages' sounds, in the order of CustomSfxId; in an installed set the stage's name comes first.
+constexpr const char* kSoundNames[static_cast<size_t>(CustomSfxId::kCount)] = {
+    "sfx_crystal_shatter.wav",
+    "sfx_shard_bounce1.wav",
+    "sfx_shard_bounce2.wav",
+    "sfx_snowman_break.wav",
+    "sfx_sea_glass_hit.wav",
+    "sfx_sea_chain_hit.wav",
+    "sfx_sea_arch_hit.wav",
+    "sfx_bc_surf_loop.wav",
+    "sfx_bc_wave_swell.wav",
+    "sfx_bc_gull1.wav",
+    "sfx_bc_gull2.wav",
+    "sfx_bc_coco_kick.wav",
+    "sfx_bc_coco_bounce.wav",
+    "sfx_bc_palm_shake.wav",
+    "sfx_bc_splash.wav",
+    "sfx_gl_wind_blizzard.wav",
+    "sfx_gl_wind_cave.wav",
+    "sfx_gl_snow_step1.wav",
+    "sfx_gl_snow_step2.wav",
+    "sfx_gl_ice_scrape.wav",
+    "sfx_gl_snow_impact.wav",
+};
+
+void LoadStageSounds(const StageFiles& stage) {
   uint32_t loaded = 0u;
-  for (size_t i = 0; i < static_cast<size_t>(CustomSfxId::kCount); ++i) {
-    const fs::path p = dir / kNames[i];
-    if (!fs::is_regular_file(p, ec)) continue;
+  for (size_t i = 0; i < std::size(kSoundNames); ++i) {
+    const fs::path* path = SoundFile(stage, kSoundNames[i]);
     std::vector<int16_t> pcm;
-    if (LoadMono44kWav(p, pcm)) {
+    if (path && LoadMono44kWav(*path, pcm)) {
       SfxMixer().SetClip(i, std::move(pcm));
       ++loaded;
     }
   }
-  if (loaded > 0u) {
-    REXLOG_INFO("[doa4][DOA2U_STAGES] Loaded {} DOA2U stage SFX WAVs from {}", loaded, doa4::Utf8(dir));
-  }
+  if (loaded > 0u) REXLOG_INFO("[doa4][DOA2U_STAGES] Loaded {} DOA2U stage SFX WAVs of {}", loaded, stage.name);
 }
 
 // Nothing plays before the first sound: no thread, no device.
@@ -6203,17 +6202,12 @@ bool GateOpen(uint8_t* base) {
   return false;
 }
 
-// One of a stage's files: as it is under either name (a fresh converter run wins), else packed (NAME.pak). Null when
-// there is none or it is damaged.
-std::shared_ptr<const doa4::afs::Source> OpenStageFile(const fs::path& dir, const char* name, const char* old_name) {
-  std::error_code ec;
-  for (const char* n : {name, old_name}) {
-    if (fs::is_regular_file(dir / n, ec)) return doa4::afs::FileSource::Open(dir / n);
-  }
-  const fs::path packed = dir / (std::string(name) + ".pak");
-  if (!fs::is_regular_file(packed, ec)) return nullptr;
-  auto src = PackedSource::Open(doa4::afs::FileSource::Open(packed));
-  if (!src) REXLOG_WARN("[doa4][DOA2U_STAGES] {} is damaged: this stage is left out", doa4::Utf8(packed));
+// One of a stage's files, as it is or packed (NAME.pak). Null when it cannot be opened or is damaged.
+std::shared_ptr<const doa4::afs::Source> OpenStageFile(const fs::path& path) {
+  std::shared_ptr<const doa4::afs::Source> file = doa4::afs::FileSource::Open(path);
+  if (path.extension() != ".pak") return file;
+  auto src = PackedSource::Open(std::move(file));
+  if (!src) REXLOG_WARN("[doa4][DOA2U_STAGES] {} is damaged: this stage is left out", doa4::Utf8(path));
   return src;
 }
 
@@ -6224,13 +6218,53 @@ uint32_t StageKindOf(const doa4::afs::Source& dat) {
   return LoadBe32(head, 0x38u);
 }
 
-void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base) {
-  if (!g_stage_process) return;
-  const fs::path custom_dir = GetCustomStagesDir();
-  std::error_code ec;
-  if (custom_dir.empty() || !fs::is_directory(custom_dir, ec)) {
-    return;
+struct OpenStage {
+  StageFiles files;
+  std::shared_ptr<const doa4::afs::Source> tp, dat;
+};
+
+// The stages of a set that can be shown: their files open, their number tables taken in.
+std::vector<OpenStage> OpenStages(StageSet set) {
+  for (const std::string& problem : set.problems) REXLOG_WARN("[doa4][DOA2U_STAGES] {}", problem);
+  std::vector<OpenStage> out;
+  for (StageFiles& stage : set.stages) {
+    auto tp = OpenStageFile(stage.tp), dat = OpenStageFile(stage.dat);
+    if (!tp || !dat) continue;
+    std::string why;
+    if (!g_tables.Load(stage.motion, StageKindOf(*dat), &why)) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] The stage '{}' is not listed: {}", stage.name, why);
+      continue;
+    }
+    out.push_back({std::move(stage), std::move(tp), std::move(dat)});
   }
+  return out;
+}
+
+void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base,
+             const std::function<StageSet()>& installed_set) {
+  if (!g_stage_process) return;
+  std::vector<OpenStage> stages;
+  std::error_code ec;
+  if (const fs::path custom_dir = GetCustomStagesDir(); !custom_dir.empty() && fs::is_directory(custom_dir, ec)) {
+    const std::string unread = ForEachEntry(custom_dir, [](const fs::directory_entry& entry) {
+      std::error_code file_ec;
+      const std::string ext = ToLowerAscii(doa4::Utf8(entry.path().extension()));
+      if (!entry.is_regular_file(file_ec) || (ext != ".tp" && ext != ".bin")) return true;
+      REXLOG_WARN("[doa4][DOA2U_STAGES] {} is not used: a stage needs its own folder in custom_stages/slots, with its motion.bin",
+                  doa4::Utf8(entry.path().filename()));
+      return false;
+    });
+    if (!unread.empty()) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] {} could not be read to its end: {}", doa4::Utf8(custom_dir), unread);
+    }
+    stages = OpenStages(FolderStageSet(custom_dir / "slots", kSoundNames));
+    if (!stages.empty()) {
+      REXLOG_INFO("[doa4][DOA2U_STAGES] The {} stage(s) of {} are used, and no installed set", stages.size(),
+                  doa4::Utf8(custom_dir / "slots"));
+    }
+  }
+  if (stages.empty()) stages = OpenStages(installed_set());
+  if (stages.empty()) return;
 
   const fs::path stg_path = game_root / "stg.afs";
   auto orig = doa4::afs::FileSource::Open(stg_path);
@@ -6248,20 +6282,7 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
   std::vector<doa4::afs::Replacement> replacements;
   std::map<uint32_t, std::string> labels;
 
-  const auto unread = [](const fs::path& dir, const std::string& why) {
-    if (!why.empty()) REXLOG_WARN("[doa4][DOA2U_STAGES] {} could not be read to its end: {}", doa4::Utf8(dir), why);
-  };
-  unread(custom_dir, ForEachEntry(custom_dir, [](const fs::directory_entry& entry) {
-    std::error_code file_ec;
-    const std::string ext = ToLowerAscii(doa4::Utf8(entry.path().extension()));
-    if (!entry.is_regular_file(file_ec) || (ext != ".tp" && ext != ".bin")) return true;
-    REXLOG_WARN("[doa4][DOA2U_STAGES] {} is not used: a stage needs its own folder in custom_stages/slots, with its motion.bin",
-                doa4::Utf8(entry.path().filename()));
-    return false;
-  }));
-
-  const fs::path slots_dir = custom_dir / "slots";
-  if (guest_base != nullptr && fs::is_directory(slots_dir, ec)) {
+  if (guest_base != nullptr) {
     const uint8_t aqu_id = FindStageIdByCode(guest_base, "AQU");
     if (aqu_id != 0xFFu) g_aqu_stage_id = aqu_id;
     g_swap.tpr = LoadBe16(guest_base, kStageFilesTable + static_cast<uint32_t>(g_aqu_stage_id) * 4u);
@@ -6289,43 +6310,26 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
         }
       }
 
-      std::vector<fs::path> slot_folders;
-      unread(slots_dir, ForEachEntry(slots_dir, [&](const fs::directory_entry& entry) {
-        std::error_code dir_ec;
-        if (entry.is_directory(dir_ec)) slot_folders.push_back(entry.path());
-        return true;
-      }));
-      std::sort(slot_folders.begin(), slot_folders.end());
-
       size_t pair_cursor = 0;
-      for (const auto& dir : slot_folders) {
+      for (const OpenStage& stage : stages) {
+        const std::string& sname = stage.files.name;
         if (pair_cursor + 1 >= free_pairs.size()) {
-          REXLOG_WARN("[doa4][DOA2U_STAGES] Out of stg.afs placeholder slots for {}", doa4::Utf8(dir.filename()));
+          REXLOG_WARN("[doa4][DOA2U_STAGES] Out of stg.afs placeholder slots for {}", sname);
           break;
         }
-        const auto tp_src = OpenStageFile(dir, "stage.tp", "stage_AQU.tp");
-        const auto dat_src = OpenStageFile(dir, "stage_dat.bin", "sAQU_dat.bin");
-        if (!tp_src || !dat_src) continue;
-        std::string why;
-        if (!g_tables.Load(dir, StageKindOf(*dat_src), &why)) {
-          REXLOG_WARN("[doa4][DOA2U_STAGES] The stage '{}' is not listed: {}", doa4::Utf8(dir.filename()), why);
-          continue;
-        }
-
         const auto [tpr_fid, tpr_afs] = free_pairs[pair_cursor++];
         const auto [dat_fid, dat_afs] = free_pairs[pair_cursor++];
 
-        replacements.push_back({tpr_afs, tp_src});
-        replacements.push_back({dat_afs, dat_src});
-        const std::string sname = doa4::Utf8(dir.filename());
+        replacements.push_back({tpr_afs, stage.tp});
+        replacements.push_back({dat_afs, stage.dat});
         labels[tpr_afs] = sname + " (.tp)";
         labels[dat_afs] = sname + " (_dat.bin)";
 
-        LoadCustomSfxFromDir(dir);
+        LoadStageSounds(stage.files);
 
         g_slots.push_back({sname, tpr_fid, dat_fid, tpr_afs, dat_afs});
         REXLOG_INFO("[doa4][DOA2U_STAGES] Registered dedicated slot '{}' -> stg.afs[{}, {}] (fid {}, {}, {} + {} bytes)",
-                    sname, tpr_afs, dat_afs, tpr_fid, dat_fid, tp_src->size(), dat_src->size());
+                    sname, tpr_afs, dat_afs, tpr_fid, dat_fid, stage.tp->size(), stage.dat->size());
       }
     }
   }

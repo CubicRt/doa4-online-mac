@@ -1,28 +1,36 @@
 // Custom DOA2U stage AFS overlay loader, dedicated Stage Select slots,
 // D2UC sloped/wall collision hook, and outdoor sky/lighting env override.
 //
-// Dedicated stages placed in `<exe_dir>/custom_stages/slots/<name>/` with
-// `stage.tp` + `stage_dat.bin` (or `stage_AQU.tp` + `sAQU_dat.bin`) are mounted
+// The stages of the set that the player imported (doa4_doa2u_stage_library.h) are mounted
 // into unused `stg.afs` placeholder slots and appended to Stage Select so
 // vanilla Tatami stays untouched and all DOA2U stages can be switched in-game.
-// Each folder also holds `motion.bin`, the stage's number tables (doa4_doa2u_stage_tables.h);
+// Each stage has a `motion.bin`, its number tables (doa4_doa2u_stage_tables.h);
 // a stage without a good one is not listed. DOA4's own music plays on these stages.
+//
+// For a self-built game: when `<exe_dir>/custom_stages/slots/<name>/` with
+// `stage.tp` + `stage_dat.bin` (or `stage_AQU.tp` + `sAQU_dat.bin`) and `motion.bin` gives
+// any stage, those folders are used instead of the set.
 // Stage files directly in `custom_stages/` are not used.
 
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 
 #include <rex/filesystem/file_system.h>
 #include <rex/ppc/context.h>
 
+#include "doa4_doa2u_stage_library.h"
+
 namespace doa4::doa2u_stages {
 
 // Offline only: doa4_doa2u_stage_gate.h has the rule, and every function and hook here asks it. The app says once, before
-// Install, whether this process may list stages at all (StageProcess); without it Install lists none.
+// Install, whether this process may list stages at all (StageProcess); without it Install lists none and opens no file.
 void SetStageProcess(bool stage_process);
-void Install(rex::filesystem::IFileSystem& vfs, const std::filesystem::path& game_root, uint8_t* guest_base);
+// installed_set reads the player's set (LoadStageSet). It is asked only when the set is needed.
+void Install(rex::filesystem::IFileSystem& vfs, const std::filesystem::path& game_root, uint8_t* guest_base,
+             const std::function<StageSet()>& installed_set);
 
 // Puts everything back that the stages changed in the game's memory, so that Tatami is Tatami again. Writes nothing when
 // nothing of ours is there. Main thread only.

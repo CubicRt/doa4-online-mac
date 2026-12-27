@@ -200,8 +200,7 @@ void Read(Reader& r, AquariumTables& t) {
 }
 
 // The parsed file of the stage folder, or nothing and the reason.
-std::optional<Motion> ReadFile(const std::filesystem::path& dir, std::string& why) {
-  const std::filesystem::path path = dir / "motion.bin";
+std::optional<Motion> ReadFile(const std::filesystem::path& path, std::string& why) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec)) {
     why = "there is no motion.bin in its folder";
@@ -243,12 +242,12 @@ bool StageTables::Has(uint32_t kind) const {
   return (kind == kFrozenPeaks && frozen_peaks) || (kind == kZackIsland && zack_island) || (kind == kAquarium && aquarium);
 }
 
-bool StageTables::Load(const std::filesystem::path& dir, uint32_t kind, std::string* why) {
+bool StageTables::Load(const std::filesystem::path& motion_file, uint32_t kind, std::string* why) {
   std::string reason;
   bool good = false;
   if (kind < kFrozenPeaks || kind > kAquarium) {
     reason = "its stage data is of no kind this version knows";
-  } else if (const auto motion = ReadFile(dir, reason)) {
+  } else if (const auto motion = ReadFile(motion_file, reason)) {
     good = kind == kFrozenPeaks  ? Take(*motion, frozen_peaks, reason)
            : kind == kZackIsland ? Take(*motion, zack_island, reason)
                                  : Take(*motion, aquarium, reason);

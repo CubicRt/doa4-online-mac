@@ -79,6 +79,7 @@
 
 #include "doa4_sdk.h"
 #include "doa4_doa2u_stage_gate.h"
+#include "doa4_doa2u_stage_library.h"
 #include "doa4_doa2u_stages.h"
 #include "doa4_button_prompts.h"
 #include "doa4_config.h"
@@ -1242,8 +1243,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     MountCacheDevice(title);
     SetUpTitleWord(title);
     SetUpStageProcess();
+    CompleteStageSwap();  // before Install, which keeps the stages' files open for the whole run
     doa4::doa2u_stages::Install(title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
-                                title.GetMembase().TranslateVirtual<uint8_t*>(0));
+                                title.GetMembase().TranslateVirtual<uint8_t*>(0), [this] { return InstalledStages(); });
     SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();
@@ -4487,12 +4489,44 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::doa2u_stages::SetStageProcess(doa4::doa2u_stages::StageProcess(
         kind_ == doa4::colour_costumes::ProcessKind::kLobby, session_.has_value(), test));
   }
+  // A finished import of the DOA2U stages is put in place as stages/doa2u, in the lobby process outside a session.
+  void CompleteStageSwap() {
+    if (!session_.has_value() && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      stages_swap_problem_ = doa4::doa2u_import::CompleteSwapAtStartFor(
+          doa4::doa2u_import::kStageSwap, UserData(),
+          [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U_STAGES] {}", line); }, {});
+      if (!stages_swap_problem_.empty()) {
+        REXLOG_WARN("[doa4][DOA2U_STAGES] the finished import: {}", stages_swap_problem_);
+      }
+    }
+    stages_swap_done_ = true;  // whatever the outcome
+  }
+  // For Install, which asks only in a process that may list stages.
+  doa4::doa2u_stages::StageSet InstalledStages() {
+    const std::string setting = rex::cvar::Query<std::string>("doa4_doa2u_stage_textures");
+    bool known = true;
+    const auto textures = doa4::doa2u_stages::StageTexturesOf(setting, &known);
+    if (!known) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] doa4_doa2u_stage_textures is '{}', not upscaled or original: upscaled is used", setting);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    doa4::doa2u_stages::StageSet set = doa4::doa2u_stages::LoadStageSet(UserData(), textures);
+    if (!set.stages.empty()) {
+      REXLOG_INFO("[doa4][DOA2U_STAGES] Installed set, version {}: {} stage(s), {} with upscaled textures, checked in {} ms",
+                  set.stages_version, set.stages.size(),
+                  std::count_if(set.stages.begin(), set.stages.end(), [](const auto& stage) { return stage.upscaled; }),
+                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    }
+    return set;
+  }
   bool first_run_shown_ = false;
   std::string suits_swap_problem_;
   std::string doa2u_swap_problem_;
   std::atomic<bool> doa2u_swap_done_{false};
   std::string doa3_swap_problem_;
   std::atomic<bool> doa3_swap_done_{false};
+  std::string stages_swap_problem_;  // for the Extras tab; read only after stages_swap_done_
+  std::atomic<bool> stages_swap_done_{false};
   std::string suits_checksum_;
   // spr.afs as the title word and the button prompts serve it (SetUpLabels goes on top)
   std::shared_ptr<const doa4::afs::Overlay> title_spr_;

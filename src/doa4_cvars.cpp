@@ -111,6 +111,10 @@ REXCVAR_DEFINE_BOOL(doa4_doa2u_import_pending, false, "DOA4",
                     "A DOA2U costume import was started and has not finished; the next start offers it again");
 REXCVAR_DEFINE_STRING(doa4_doa2u_source, "", "DOA4",
                       "The DOA2U folder or disc image the last DOA2U costume import used");
+// The textures of the imported DOA2U stages (doa4_doa2u_stage_library.h), read when the game starts. A stage without
+// upscaled ones has its original ones.
+REXCVAR_DEFINE_STRING(doa4_doa2u_stage_textures, "upscaled", "DOA4",
+                      "Textures of the imported DOA2U stages: upscaled or original (offline; from the next start)");
 
 // DOA3 costume import (doa4_doa3_import_flow.h): set when an import starts, cleared when it ends ready; while set, the
 // next start offers the import again. The source is the last DOA3 folder or disc image picked, so the offer can run it

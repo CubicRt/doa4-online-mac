@@ -185,7 +185,7 @@ std::string Verdict(uint32_t kind, const File& f) {
   Put(Bytes(f));
   StageTables tables;
   std::string why;
-  if (tables.Load(Dir(), kind, &why)) {
+  if (tables.Load(Dir() / "motion.bin", kind, &why)) {
     CHECK(why.empty() && tables.Has(kind));
     return "listed";
   }
@@ -235,7 +235,7 @@ void TestEveryNumberLandsInItsField() {
   CHECK(!all.Has(kPeaks) && !all.Has(kZack) && !all.Has(kSea));
   File f = Peaks();
   Put(Bytes(f));
-  CHECK(all.Load(Dir(), kPeaks, &why));
+  CHECK(all.Load(Dir() / "motion.bin", kPeaks, &why));
   CHECK(all.Has(kPeaks) && !all.Has(kZack) && !all.Has(kSea));
   if (const auto* t = all.frozen_peaks.get()) {
     for (uint32_t i = 0; i < kRabbitClips; ++i) {
@@ -264,7 +264,7 @@ void TestEveryNumberLandsInItsField() {
   }
   f = Zack();
   Put(Bytes(f));
-  CHECK(all.Load(Dir(), kZack, &why));
+  CHECK(all.Load(Dir() / "motion.bin", kZack, &why));
   if (const auto* t = all.zack_island.get()) {
     CHECK(Same(t->palm_trunks, f["BcHeroTrunks"]));
     CHECK(Same(t->palm_crowns, f["BcHeroCrowns"]));
@@ -272,7 +272,7 @@ void TestEveryNumberLandsInItsField() {
   }
   f = Sea();
   Put(Bytes(f));
-  CHECK(all.Load(Dir(), kSea, &why));
+  CHECK(all.Load(Dir() / "motion.bin", kSea, &why));
   CHECK(all.Has(kPeaks) && all.Has(kZack) && all.Has(kSea) && why.empty());
   if (const auto* t = all.aquarium.get()) {
     for (uint32_t i = 0; i < kFishSpecies; ++i) CHECK(t->species_counts[i] == f["FishSpeciesCounts"].shorts[i]);
@@ -319,23 +319,23 @@ void TestNoGoodFile() {
   StageTables tables;
   std::string why;
   fs::remove_all(Dir());
-  CHECK(!tables.Load(Dir(), kPeaks, &why) && why == "there is no motion.bin in its folder");
+  CHECK(!tables.Load(Dir() / "motion.bin", kPeaks, &why) && why == "there is no motion.bin in its folder");
   fs::create_directories(Dir() / "motion.bin");  // a folder of that name
-  CHECK(!tables.Load(Dir(), kPeaks, &why) && why == "there is no motion.bin in its folder");
+  CHECK(!tables.Load(Dir() / "motion.bin", kPeaks, &why) && why == "there is no motion.bin in its folder");
   fs::remove_all(Dir());
   Put("");
-  CHECK(!tables.Load(Dir(), kPeaks, &why) && why == "motion.bin: the file ends inside its header");
+  CHECK(!tables.Load(Dir() / "motion.bin", kPeaks, &why) && why == "motion.bin: the file ends inside its header");
   Put(Bytes(Peaks()).substr(0, 5000));
-  CHECK(!tables.Load(Dir(), kPeaks, &why) && why == "motion.bin: table BunnyKeys runs past the end of the file");
+  CHECK(!tables.Load(Dir() / "motion.bin", kPeaks, &why) && why == "motion.bin: table BunnyKeys runs past the end of the file");
   Put(Bytes(Peaks()) + std::string(1u << 20, 'x'));
-  CHECK(!tables.Load(Dir(), kPeaks, &why) && why == "motion.bin is too large");
+  CHECK(!tables.Load(Dir() / "motion.bin", kPeaks, &why) && why == "motion.bin is too large");
   CHECK(!tables.Has(kPeaks));
   Put(Bytes(Peaks()));
   for (uint32_t kind : {0u, 4u, 0x01000000u, 257u}) {
-    CHECK(!tables.Load(Dir(), kind, &why) && why == "its stage data is of no kind this version knows");
+    CHECK(!tables.Load(Dir() / "motion.bin", kind, &why) && why == "its stage data is of no kind this version knows");
     CHECK(!tables.Has(kind));
   }
-  CHECK(tables.Load(Dir(), kPeaks, nullptr));
+  CHECK(tables.Load(Dir() / "motion.bin", kPeaks, nullptr));
 }
 
 // A stage gets no other stage's file, and a stage that was taken in is not lost by a bad one after it.
@@ -345,16 +345,16 @@ void TestSecondFile() {
   StageTables tables;
   std::string why;
   Put(Bytes(Zack()));
-  CHECK(tables.Load(Dir(), kZack, &why));
+  CHECK(tables.Load(Dir() / "motion.bin", kZack, &why));
   const ZackIslandTables* first = tables.zack_island.get();
   File f = Zack();
   f["BcHeroTrunks"].F(0, 0) = 5.0f;
   Put(Bytes(f));
-  CHECK(tables.Load(Dir(), kZack, &why));
+  CHECK(tables.Load(Dir() / "motion.bin", kZack, &why));
   CHECK(tables.zack_island.get() == first);
   f.erase("BcHeroTrunks");
   Put(Bytes(f));
-  CHECK(!tables.Load(Dir(), kZack, &why) && why == "motion.bin: table BcHeroTrunks is missing");
+  CHECK(!tables.Load(Dir() / "motion.bin", kZack, &why) && why == "motion.bin: table BcHeroTrunks is missing");
   CHECK(tables.zack_island.get() == first && tables.Has(kZack));
 }
 
@@ -437,11 +437,11 @@ void TestAnyFolderName() {
   };
   StageTables tables;
   std::string why;
-  CHECK(!tables.Load(stage, kZack, &why) && why == "there is no motion.bin in its folder");
+  CHECK(!tables.Load(stage / "motion.bin", kZack, &why) && why == "there is no motion.bin in its folder");
   put("no motion file");
-  CHECK(!tables.Load(stage, kZack, &why) && why == "motion.bin: not a motion file");
+  CHECK(!tables.Load(stage / "motion.bin", kZack, &why) && why == "motion.bin: not a motion file");
   put(Bytes(Zack()));
-  CHECK(tables.Load(stage, kZack, &why) && why.empty() && tables.Has(kZack));
+  CHECK(tables.Load(stage / "motion.bin", kZack, &why) && why.empty() && tables.Has(kZack));
   fs::remove_all(parent);
 }
 
