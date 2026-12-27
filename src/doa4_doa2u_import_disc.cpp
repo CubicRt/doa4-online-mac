@@ -353,7 +353,7 @@ DiscResult Extract(xdvdfs::Source& source, const std::string& image_name, const 
     for (const char* name : {"datadvd.afs", "datahdd.afs", "datahdd2.afs", "DOA2.xbe", "default.xbe"}) {
       for (const fs::path& p : {out / name, out / (std::string(name) + ".part")}) {
         if (!RemoveOurs(p, &ec)) {
-          return Result(DiscResult::kNoWriteAccess, Utf8(p) + ": left by another disc image; cannot be removed" +
+          return Result(DiscResult::kNoWriteAccess, Utf8(p) + ": left by an earlier copy; cannot be removed" +
                                                         ErrorText(ec));
         }
       }

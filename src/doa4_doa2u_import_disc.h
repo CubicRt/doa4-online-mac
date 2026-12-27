@@ -16,8 +16,9 @@
 // - The source stamp <target_dir>/DOA2/source.txt is two lines: the image's absolute path, its size in bytes and its
 //   last-write time (file_time ticks), tab separated, then LF (ExtractDoa2uFilesFrom: image_name, the source's size,
 //   0); then "extract 2" and LF, the version of what is copied (version 1 had no such line, and no stages). The two are
-//   compared as a whole. When the stamp there is missing or differs, every name the extract writes (the three afs files, DOA2.xbe,
-//   default.xbe and their .part files) is removed first, and the stamp is written (temp + rename) before any copy.
+//   compared as a whole. When the stamp there is missing or differs, every name the extract writes (the three afs
+//   files, DOA2.xbe, default.xbe and their .part files) is removed first, and the stamp is written (temp + rename)
+//   before any copy.
 //   A file already present under its final name at the disc file's size is kept only when the stamp matched: a retry of
 //   the same image (after a cancel or a failure) keeps the files it finished; another image never keeps a file. The
 //   importer reads only the four names (sources.resolve_doa2u_folder, find_xbe), so source.txt changes nothing there.
