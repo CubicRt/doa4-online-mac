@@ -18,7 +18,7 @@
 
 ### Improved
 - **Zack Cash for a lost match:** When you play a DOA ONLINE match to the end and lose, you now get half of the Zack Cash a win would have given you. Leaving a match and draws still give nothing.
-- **Rollback corrections** no longer save and load parts of the game's state that did not change.
+- **Faster rollback corrections:** Going back to correct a frame no longer saves and loads parts of the game's state that did not change, and on Windows loading a state takes about 40% less time.
 - **Steadier pace in rooms with more than two players:** Your game now keeps step with each player by that player's own ping.
 
 ## 0.4.47 (2026-12-25)
