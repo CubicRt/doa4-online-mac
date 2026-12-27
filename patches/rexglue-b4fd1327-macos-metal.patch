@@ -9839,10 +9839,10 @@ index 00000000..8662ecc9
 +#endif  // XENIA_GPU_METAL_METAL_FETCH_OVERLAP_H_
 diff --git a/include/rex/graphics/metal/metal_fetch_static_info.h b/include/rex/graphics/metal/metal_fetch_static_info.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b84b143b4905e7c44f6b691fd15c3baf78a4731f
+index 0000000000000000000000000000000000000000..be87c2bf6cb70d8c1c588b32599d6673b3991880
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_fetch_static_info.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +/**
 + * The Metal backend's fetch-pattern analysis result.
 + *
@@ -9924,6 +9924,7 @@ index 0000000000000000000000000000000000000000..b84b143b4905e7c44f6b691fd15c3baf
 +// Late per-draw proof: the actual bound map view is single-level and the
 +// original sampler is exactly indistinguishable for implicit vs LOD0.
 +inline constexpr uint16_t kMetalFetchMapLod0 = 1u << 12;
++inline constexpr uint16_t kMetalFetchPostLod0 = 1u << 13;
 +
 +struct MetalFetchStaticInfo {
 +  uint8_t swizzled_signs;
@@ -21743,10 +21744,10 @@ index 00000000..e522785b
 \ No newline at end of file
 diff --git a/include/rex/graphics/metal/metal_shader.h b/include/rex/graphics/metal/metal_shader.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..16b730918cee9905f5e55a9684280a1e44242684
+index 0000000000000000000000000000000000000000..bb24be5ce8912c2f66ad33cf1edcbd483c6f7f5e
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_shader.h
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,367 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -21899,6 +21900,14 @@ index 0000000000000000000000000000000000000000..16b730918cee9905f5e55a9684280a1e
 +      return (fetch_mask & 1u) && (info[0].zero_lod_bias & kMetalFetchMapLod0);
 +    }
 +    void ClearMapLod0() { info[0].zero_lod_bias &= ~kMetalFetchMapLod0; }
++    bool HasPostLod0() const {
++      for (uint32_t i=0;i<3;++i)
++        if ((fetch_mask&(1u<<i)) && (info[i].zero_lod_bias&kMetalFetchPostLod0)) return true;
++      return false;
++    }
++    void ClearPostLod0() {
++      for (uint32_t i=0;i<3;++i) info[i].zero_lod_bias &= ~kMetalFetchPostLod0;
++    }
 +    void ClearStaticUnscaled() {
 +      for (uint32_t i = 0; i < 32; ++i)
 +        info[i].zero_lod_bias &= ~kMetalFetchStaticUnscaled;
@@ -21922,6 +21931,24 @@ index 0000000000000000000000000000000000000000..16b730918cee9905f5e55a9684280a1e
 +    fetch_patterns_.push_back(pattern);
 +    return uint32_t(fetch_patterns_.size());
 +  }
++  uint32_t FindOrAddPostLodPattern(uint32_t original_index, uint32_t mask) {
++    const auto* original=GetFetchPattern(original_index);
++    if (!original || !mask || (mask & ~7u) || original->fetch_mask!=mask ||
++        original->HasMapLod0() || original->HasPostLod0()) return 0;
++    FetchPattern pattern=*original;
++    for (uint32_t i=0;i<3;++i)
++      if (mask&(1u<<i)) pattern.info[i].zero_lod_bias |= kMetalFetchPostLod0;
++    uint32_t count=0;
++    for (size_t i=0;i<fetch_patterns_.size();++i) {
++      if (fetch_patterns_[i]==pattern) return uint32_t(i+1);
++      count += fetch_patterns_[i].HasPostLod0();
++    }
++    if (count>=2u || fetch_patterns_.size()>=12u) return 0;
++    std::lock_guard<std::mutex> lock(translate_mutex_);
++    fetch_patterns_.reserve(15);
++    fetch_patterns_.push_back(pattern);
++    return uint32_t(fetch_patterns_.size());
++  }
 +  // Returns the 1-based index of `pattern`, adding it while the table has
 +  // room (15), else 0 (fully dynamic translation). Patterns are stable per
 +  // material, so a shader sees few.
@@ -21937,7 +21964,7 @@ index 0000000000000000000000000000000000000000..16b730918cee9905f5e55a9684280a1e
 +    const bool has_bool = pattern.HasStaticBoolWord();
 +    uint32_t dimension_count = 0, unscaled_count = 0, bool_count = 0;
 +    for (const auto& existing : fetch_patterns_) {
-+      if (existing.HasMapLod0()) continue;
++      if (existing.HasMapLod0() || existing.HasPostLod0()) continue;
 +      if (existing.HasStaticBoolWord()) ++bool_count;
 +      else if (existing.HasStaticUnscaled()) ++unscaled_count;
 +      else if (existing.HasStaticDimensions()) ++dimension_count;
@@ -76573,10 +76600,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eeea90a5f86
+index 0000000000000000000000000000000000000000..e89ace4c63467543863ee12b00d7bf2a9506a0c6
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,26937 @@
+@@ -0,0 +1,27032 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -91057,11 +91084,17 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +      !MetalTextureCache::SlotAuditEnabled() && !sampler_census &&
 +      Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_);
 +  // Never skip texture resolution or replay a previous residency list here.
-+  const bool watched_lod_draw = metal::MapLodMetadataEnabled() && pixel_shader &&
++  const bool watched_lod_draw = (metal::MapLodCensusEnabled() || metal::MapLodSpecializationEnabled()) && pixel_shader &&
 +      metal::IsDoa4MapLodShader(pixel_shader->GetUcodeDataHash());
++  // Independent post route: never applies the original map proof to another
++  // shader. The 12-tap downsample has its own separately testable flag.
++  const bool post_lod_census_draw = pixel_shader &&
++      metal::IsDoa4PostLodShader(pixel_shader->GetUcodeDataHash()) &&
++      (metal::MapLodCensusEnabled() || metal::PostLodEnabledForShader(pixel_shader->GetUcodeDataHash()));
++  uint32_t post_lod_proven_mask=0;
 +  bool map_lod_eligible_this_draw = false;
 +  const bool bind_memo_on = !tables && s_bind_memo && !xe_lineage_base() &&
-+                            !MetalTextureCache::SlotAuditEnabled() && !watched_lod_draw;
++                            !MetalTextureCache::SlotAuditEnabled() && !watched_lod_draw && !post_lod_census_draw;
 +  const bool reuse_samplers = tables && !water_sampling;
 +  uint32_t marshal_bytes = 0;
 +  uint32_t marshal_stage = 0;
@@ -91657,6 +91690,56 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +                    samp.addr_s, samp.addr_t, samp.border, samp.lod_min, samp.lod_max,
 +                    int32_t(fetch.lod_bias));
 +    }
++    if (post_lod_census_draw && shader && shader == pixel_shader) {
++      uint32_t views=0, samplers=0, bad_views=0, bad_samplers=0, bad_bias=0, exact_bad=0;
++      bool indices_ok=true;
++      struct PostCount { uint64_t n=0, all=0, any=0, exact=0; };
++      static std::map<uint64_t,PostCount> post_counts;
++      const auto hash=shader->GetUcodeDataHash();
++      auto& c=post_counts[hash];
++      ++c.n;
++      const bool report=c.n==1 || !(c.n&127u);
++      for (const auto& b : shader->GetTextureBindingsAfterTranslation()) {
++        if (b.fetch_constant>=32u || b.bindless_descriptor_index>=count) { indices_ok=false; continue; }
++        const uint32_t bit=1u<<b.fetch_constant;
++        views|=bit;
++        const auto info=texture_cache_->GetMapLodTextureInfo(indices[b.bindless_descriptor_index]);
++        if (!metal::MapLodTextureEligible(info)) bad_views|=bit;
++        if (!metal::PostLodObservedTexture(hash,b.fetch_constant,b.is_signed,info)) exact_bad|=bit;
++        if (report) REXLOG_INFO("MetalPostLodView swap#{} ps={:016X} n={} fc={} idx={} slot={} size={}x{} fmt={} mips={} layers={} samples={} arr2d={} signed={}",
++            metal_swap_count_,hash,c.n,b.fetch_constant,b.bindless_descriptor_index,
++            indices[b.bindless_descriptor_index],info.width,info.height,info.format,
++            info.levels,info.layers,info.samples,info.array2d,b.is_signed);
++      }
++      for (const auto& b : shader->GetSamplerBindingsAfterTranslation()) {
++        if (b.fetch_constant>=32u || b.bindless_descriptor_index>=count) { indices_ok=false; continue; }
++        const uint32_t bit=1u<<b.fetch_constant;
++        samplers|=bit;
++        const uint32_t slot=indices[b.bindless_descriptor_index];
++        const auto info=slot && slot<map_lod_sampler_info_.size()
++            ? map_lod_sampler_info_[slot] : metal::MapLodSamplerInfo{};
++        const auto f=regs.GetTextureFetch(b.fetch_constant);
++        if (!metal::MapLodSamplerEligible(info)) bad_samplers|=bit;
++        if (!metal::MapLodObservedBias(f.lod_bias)) bad_bias|=bit;
++        if (!metal::PostLodObservedSampler(hash,b.fetch_constant,f.lod_bias,info)) exact_bad|=bit;
++        if (report) REXLOG_INFO("MetalPostLodSampler swap#{} ps={:016X} n={} fc={} idx={} slot={} min={} mag={} mip={} aniso={} addr={}/{} border={} lod={}:{} bias={} valid={}",
++            metal_swap_count_,hash,c.n,b.fetch_constant,b.bindless_descriptor_index,slot,
++            info.min_filter,info.mag_filter,info.mip_filter,info.aniso,info.addr_s,info.addr_t,
++            info.border,info.lod_min,info.lod_max,int32_t(f.lod_bias),info.valid);
++      }
++      const uint32_t eligible=(views&samplers)&~(bad_views|bad_samplers|bad_bias);
++      c.any+=eligible!=0;
++      c.all+=eligible && views==samplers && eligible==views;
++      const uint32_t required=metal::Doa4PostLodMask(hash);
++      if (indices_ok && required && views==required && samplers==required && !exact_bad)
++        post_lod_proven_mask=required;
++      c.exact+=post_lod_proven_mask!=0;
++      if (report) REXLOG_INFO("MetalPostLodCensus swap#{} ps={:016X} vs={:016X} n={} all={} any={} exact={} proof={:08X} eligible={:08X} views={:08X} samplers={:08X} bad_view={:08X} bad_samp={:08X} bad_bias={:08X} rt_base={} pitch={} msaa={} prim={} count={}",
++          metal_swap_count_,hash,vertex_shader->GetUcodeDataHash(),c.n,c.all,c.any,c.exact,post_lod_proven_mask,eligible,
++          views,samplers,bad_views,bad_samplers,bad_bias,uint32_t(rt0_info.color_base),
++          uint32_t(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch),
++          uint32_t(regs.Get<reg::RB_SURFACE_INFO>().msaa_samples),uint32_t(prim_type),index_count);
++    }
 +    if (tables) {
 +      // Select by hash, prove equality byte for byte. Never read the
 +      // write-combined arena. Its open submission cannot be reclaimed.
@@ -92181,14 +92264,20 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +  // been selected and ALL final descriptors have been resolved. Any failed
 +  // proof, pattern capacity, shader or PSO build leaves that PSO untouched.
 +  // This never changes the texture/sampler binding layout or descriptor table.
-+  if (map_lod_eligible_this_draw && metal::MapLodSpecializationEnabled()) {
++  const bool primary_lod_route = map_lod_eligible_this_draw && metal::MapLodSpecializationEnabled();
++  const bool post_lod_route = post_lod_proven_mask && pixel_shader &&
++      metal::PostLodEnabledForShader(pixel_shader->GetUcodeDataHash());
++  if (primary_lod_route || post_lod_route) {
 +    // The known two VS programs output W=1, direct float3 position and float2
 +    // UV. The five PS programs only form t0 coordinates from that interpolant
 +    // and c27..c30 offsets. Certify finite bounded values from the actual
 +    // GPU-consumed immutable mirror (including renamed streams), rather than
 +    // reading potentially newer guest RAM or an unresolved GPU producer.
 +    const auto finite_input_proof = [&]() {
-+      if (!vertex_shader || !metal::IsDoa4MapLodVertex(vertex_shader->GetUcodeDataHash()) ||
++      const uint64_t vs_hash = vertex_shader ? vertex_shader->GetUcodeDataHash() : 0;
++      const uint64_t ps_hash = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
++      if (!vertex_shader || !(post_lod_route ? metal::IsDoa4PostLodVertex(ps_hash,vs_hash)
++                                             : metal::IsDoa4MapLodVertex(vs_hash)) ||
 +          prim_type != xenos::PrimitiveType::kQuadList || index_count != 4u ||
 +          !auto_quad_route || !pp_routed || index_buffer_info || use_geometry_emulation ||
 +          use_tessellation_emulation || memexport_uav_bound || pixel_export_only ||
@@ -92274,10 +92363,22 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +        corners |= 1u << (unsigned(p[0]==x1) | (unsigned(p[1]==y1)<<1u));
 +      }
 +      if (corners != 15u) return false;
-+      for (uint32_t c=27;c<=30;++c) for (uint32_t k=0;k<4;++k) {
-+        float f;
-+        std::memcpy(&f, &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + c*4u+k], 4);
-+        if (!std::isfinite(f) || std::abs(f)>64.0f) return false;
++      const auto finite_constant_range = [&](uint32_t base, uint32_t first, uint32_t last, uint32_t components) {
++        for (uint32_t c=first;c<=last;++c) for (uint32_t k=0;k<components;++k) {
++          float f;
++          std::memcpy(&f,&regs[base+c*4u+k],4);
++          if (!std::isfinite(f) || std::abs(f)>64.0f) return false;
++        }
++        return true;
++      };
++      if (!post_lod_route) {
++        if (!finite_constant_range(XE_GPU_REG_SHADER_CONSTANT_256_X,27,30,4)) return false;
++      } else if (ps_hash==0x707AEA0C12A2332Bull) {
++        // Six UV.xy + VS c200..205.xy outputs. PS c26.xy forms the six
++        // additional pairs, all affine; no earlier sample supplies a later
++        // coordinate. Other proven post shaders sample only raw UV.xy.
++        if (!finite_constant_range(XE_GPU_REG_SHADER_CONSTANT_000_X,200,205,2) ||
++            !finite_constant_range(XE_GPU_REG_SHADER_CONSTANT_256_X,26,26,2)) return false;
 +      }
 +      return true;
 +    };
@@ -92290,7 +92391,9 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +        vs_translation && vs_translation->has_metal_function() &&
 +        ps_translation->GetModification() == ps_mod_value) {
 +      ::rex::gpu::DXBCShaderTranslator::Modification mod(ps_mod_value);
-+      const uint32_t special = pixel_shader->FindOrAddMapLodPattern(mod.pixel.fetch_plain_pattern);
++      const uint32_t special = post_lod_route
++          ? pixel_shader->FindOrAddPostLodPattern(mod.pixel.fetch_plain_pattern,post_lod_proven_mask)
++          : pixel_shader->FindOrAddMapLodPattern(mod.pixel.fetch_plain_pattern);
 +      if (special) {
 +        mod.pixel.fetch_plain_pattern = special;
 +        auto* translation = static_cast<MetalShader::MetalTranslation*>(
@@ -92310,10 +92413,16 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +    static std::map<uint64_t,Count> counts;
 +    auto& c=counts[pixel_shader->GetUcodeDataHash()];
 +    ++c.n; c.inputs+=inputs_ok; c.used+=used;
-+    if (c.n==1 || !(c.n&127u))
-+      REXLOG_INFO("MetalMapLod0 swap#{} ps={:016X} routed={} finite={} specialized={} this={} vs={:016X}",
-+          metal_swap_count_,pixel_shader->GetUcodeDataHash(),c.n,c.inputs,c.used,used,
-+          vertex_shader->GetUcodeDataHash());
++    if (c.n==1 || !(c.n&127u)) {
++      if (post_lod_route)
++        REXLOG_INFO("MetalPostLod0 swap#{} ps={:016X} routed={} finite={} specialized={} this={} vs={:016X} mask={:08X}",
++            metal_swap_count_,pixel_shader->GetUcodeDataHash(),c.n,c.inputs,c.used,used,
++            vertex_shader->GetUcodeDataHash(),post_lod_proven_mask);
++      else
++        REXLOG_INFO("MetalMapLod0 swap#{} ps={:016X} routed={} finite={} specialized={} this={} vs={:016X}",
++            metal_swap_count_,pixel_shader->GetUcodeDataHash(),c.n,c.inputs,c.used,used,
++            vertex_shader->GetUcodeDataHash());
++    }
 +  }
 +
 +  // --- Bind. ---
@@ -94057,17 +94166,26 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +      uint32_t(info.copy_dest_format),uint32_t(info.copy_dest_endian),uint32_t(dst.copy_sample_select),uint32_t(info.copy_dest_swap),
 +      uint32_t(info.copy_dest_layer),uint32_t(info.copy_dest_array),uint32_t(info.copy_dest_number),
 +      uint32_t(info.copy_dest_exp_bias),uint32_t(src.format_is_64bpp)};
-+    post_left_part=metal::ClassifyPostLeftResolve(shape);
++    static const bool post_left_high=metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_POST_LEFT_PAIR_HIGH"), false);
++    post_left_part=metal::ClassifyPostLeftResolve(shape,post_left_high);
 +    post_left_before=memory_authority_sequence_;
-+    post_left_attempt=!zpd_query_open_ && !zpd_active_segment_.logical_active && !frame_gpu_fault_count_ &&
-+        render_target_cache_ && render_target_cache_->sample_edram_raster_enabled() && pending_memexports_.empty() &&
-+        doa4_post_left_pair_.Begin(post_left_part,CurrentEncodingSubmission(),draw_count_,post_left_before);
++    const uint32_t phase=doa4_post_left_pair_.phase();
++    const uint64_t lead_tag=doa4_post_left_pair_.lead(), saved_tag=doa4_post_left_pair_.tag(),
++        saved_draw=doa4_post_left_pair_.draw(),saved_sequence=doa4_post_left_pair_.sequence();
++    const bool canonical=render_target_cache_ && render_target_cache_->sample_edram_raster_enabled();
++    const bool host_gate=!zpd_query_open_ && !zpd_active_segment_.logical_active && !frame_gpu_fault_count_ &&
++        canonical && pending_memexports_.empty();
++    post_left_attempt=host_gate && doa4_post_left_pair_.Begin(
++        post_left_part,CurrentEncodingSubmission(),draw_count_,post_left_before);
 +    if(!post_left_attempt) {
 +      doa4_post_left_pair_.Cancel();
 +      static uint64_t rejects=0;const auto n=++rejects;
-+      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair copy-reject={} swap={} base={:08X} part={} depth={} shape={}x{} pitch={} src={} pitch={} msaa={}",
++      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair copy-reject={} swap={} base={:08X} part={} depth={} shape={}x{} pitch={} src={} pitch={} msaa={} phase={} host={} query-open={} query-logical={} faults={} canonical={} memexports={} lead={} current={} saved={} draws={}/{} seq={}/{}",
 +          n,metal_swap_count_,shape.base,uint32_t(post_left_part),shape.depth,shape.width,shape.height,
-+          shape.pitch,shape.source_base,shape.source_pitch,shape.source_msaa);
++          shape.pitch,shape.source_base,shape.source_pitch,shape.source_msaa,phase,host_gate,
++          zpd_query_open_,zpd_active_segment_.logical_active,frame_gpu_fault_count_,canonical,pending_memexports_.size(),
++          lead_tag,CurrentEncodingSubmission(),saved_tag,draw_count_,saved_draw,post_left_before,saved_sequence);
 +    }
 +  }
 +  // XE_METAL_RESOLVE_CLASS_CENSUS=1 (diagnostic, default off): resolves per
@@ -96696,8 +96814,12 @@ index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eee
 +    post_left_guard.keep=doa4_post_left_pair_.Finish(post_left_part,tag,draw_count_,memory_authority_sequence_,ok);
 +    if(doa4_post_left_pair_.ready()) {
 +      static uint64_t pairs=0;const auto n=++pairs;
-+      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair ready={} swap={} tag={} draws={} sequence={}",
-+          n,metal_swap_count_,tag,draw_count_,memory_authority_sequence_);
++      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair ready={} swap={} tag={} draws={} sequence={} base={:08X}",
++          n,metal_swap_count_,tag,draw_count_,memory_authority_sequence_,resolve_info.copy_dest_base);
++    } else if (post_left_guard.keep) {
++      static uint64_t first=0;const auto n=++first;
++      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair member={} swap={} part={} depth-count={} tag={} draw={} seq={}",
++          n,metal_swap_count_,uint32_t(post_left_part),doa4_post_left_pair_.depth_count(),tag,draw_count_,memory_authority_sequence_);
 +    } else if(!ok) {
 +      static uint64_t failures=0;const auto n=++failures;
 +      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair writeback-reject={} swap={} base={:08X} published={} clear={} pass={} draws={}",
@@ -106864,10 +106986,10 @@ index 00000000..d1cba551
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_pipeline_cache.mm b/src/gpu/xenos/metal/metal_pipeline_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791e5623652
+index 0000000000000000000000000000000000000000..0832683443fffa3e8f9b7b0e45690c799f228713
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_pipeline_cache.mm
-@@ -0,0 +1,2941 @@
+@@ -0,0 +1,2944 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -108029,7 +108151,7 @@ index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791
 +  identity.modification = translation->GetModification();
 +  identity.shader_type = uint32_t(translation->GetShader().GetType());
 +  identity.present = UseWaterProjection(identity.ucode_hash) ? 5 : 1;
-+  if ((UseDoa4StaticUnscaledFetch() || UseDoa4StaticBool() || MapLodSpecializationEnabled()) &&
++  if ((UseDoa4StaticUnscaledFetch() || UseDoa4StaticBool() || LodProofEnabled()) &&
 +      identity.shader_type == uint32_t(xenos::ShaderType::kPixel)) {
 +    ::rex::gpu::DXBCShaderTranslator::Modification modification(identity.modification);
 +    const uint64_t pattern_hash =
@@ -108040,7 +108162,8 @@ index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791
 +            .GetFetchPattern(modification.pixel.fetch_plain_pattern);
 +    const bool static_bool = UseDoa4StaticBool() && pattern && pattern->HasStaticBoolWord();
 +    const bool map_lod0 = pattern && pattern->HasMapLod0();
-+    if (pattern_hash && (UseDoa4StaticUnscaledFetch() || static_bool || map_lod0)) {
++    const bool post_lod0 = pattern && pattern->HasPostLod0();
++    if (pattern_hash && (UseDoa4StaticUnscaledFetch() || static_bool || map_lod0 || post_lod0)) {
 +      // Keep the legacy identity layout exactly unchanged when the
 +      // experiment is disabled. Under the distinct mode salt, hash the
 +      // actual modification plus full pattern content, not a session index.
@@ -108050,6 +108173,7 @@ index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791
 +      if (UseDoa4StaticUnscaledFetch()) identity.present |= 0x08000000u;
 +      if (static_bool) identity.present |= 0x04000000u;
 +      if (map_lod0) identity.present |= 0x02000000u;
++      if (post_lod0) identity.present |= 0x01000000u;
 +    }
 +  }
 +  if (UseDoa4StructuredCF()) identity.present |= 0x80000000u;
@@ -109049,7 +109173,7 @@ index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791
 +            pixel_shader->GetFetchPattern(
 +                modification.pixel.fetch_plain_pattern)) {
 +      // The actual-bound proof must be reacquired, never prewarmed from disk.
-+      if (pattern->HasMapLod0()) return;
++      if (pattern->HasMapLod0() || pattern->HasPostLod0()) return;
 +      std::memcpy(&description.pixel_fetch_pattern, pattern,
 +                  sizeof(description.pixel_fetch_pattern));
 +    }
@@ -109188,6 +109312,7 @@ index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791
 +        // slot with offset variants before their material is encountered.
 +        MetalShader::FetchPattern pattern = description.pixel_fetch_pattern;
 +        pattern.ClearMapLod0();
++        pattern.ClearPostLod0();
 +        const bool old_tagged_offsets = pattern.HasStaticBoolWord() &&
 +            (pattern.HasStaticDimensions() || pattern.HasStaticUnscaled());
 +        if (!UseDoa4FetchOffsets()) {
@@ -123130,7 +123255,7 @@ index 00000000..a5289073
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_shared_memory.mm b/src/gpu/xenos/metal/metal_shared_memory.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..519c6355e13fc6e1a1bf89e95b5a75bafc8e843d
+index 0000000000000000000000000000000000000000..407fb19315a268fd94efc508461b5d83d1bf3d60
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_shared_memory.mm
 @@ -0,0 +1,1382 @@
@@ -124463,12 +124588,12 @@ index 0000000000000000000000000000000000000000..519c6355e13fc6e1a1bf89e95b5a75ba
 +            // Side-command-buffer texture loads must not read these pages
 +            // before the blit runs (AnyStagedUploadPending). Entries of
 +            // earlier, committed submissions are dropped as we go.
-+            const uint64_t retired_for_lod = MapLodSpecializationEnabled() && completed_submission_provider_
++            const uint64_t retired_for_lod = LodProofEnabled() && completed_submission_provider_
 +                ? completed_submission_provider_() : 0;
 +            staged_open_.erase(
 +                std::remove_if(staged_open_.begin(), staged_open_.end(),
 +                               [&](const StagedRange& s) {
-+                                 return MapLodSpecializationEnabled()
++                                 return LodProofEnabled()
 +                                     ? s.submission <= retired_for_lod
 +                                     : s.submission < blit_submission;
 +                               }),
@@ -124518,10 +124643,10 @@ index 0000000000000000000000000000000000000000..519c6355e13fc6e1a1bf89e95b5a75ba
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_shared_texture_cache.mm b/src/gpu/xenos/metal/metal_shared_texture_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e9162970e80
+index 0000000000000000000000000000000000000000..1ffde205b3e6e084966bcb871d4177cfa052186c
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_shared_texture_cache.mm
-@@ -0,0 +1,2669 @@
+@@ -0,0 +1,2732 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -124643,6 +124768,15 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +  }();
 +  return enabled;
 +}
++// Independent strict 256x256 RGBA8 range trial. The ordinary load planner
++// and hazard registration remain unchanged.
++static bool ResolveRGBA8Exact256RangeEnabled() {
++  static const bool enabled = [] {
++    const char* v = std::getenv("XE_METAL_DOA4_RGBA8_FORWARD_EXACT_256");
++    return v && v[0] == '1' && !v[1];
++  }();
++  return enabled;
++}
 +// The xe_resolve_forward_store kind a resolve can write this texture with:
 +// single-level tiled 2D textures whose load is a plain copy of the guest
 +// words (after the fetch endianness), else 0.
@@ -124752,6 +124886,33 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +    return false;
 +  }
 +  *end = base + actual_upper_bound;
++  return true;
++}
++
++// The 32bpp planner's size-clamped scan origin moves a zero Y into
++// row 1, expanding a 256-square map's envelope past its actual guest
++// allocation. Only for an exact full 256x256 native layout, every logical
++// texel is written by the existing scatter/forward shader. Require also
++// the entire watched guest span, no overlap/offset into another allocation,
++// and the exact tiled bound. Do not change any real load's hazard scan.
++static bool ExactRGBA8Forward256Range(
++    bool key_scaled, uint32_t base, uint32_t base_size,
++    uint32_t texture_width, uint32_t texture_height,
++    uint32_t dest_base, uint32_t dest_pitch, uint32_t offset_x,
++    uint32_t offset_y, uint32_t width, uint32_t height,
++    uint32_t extent_bytes, uint32_t actual_upper_bound,
++    uint32_t guest_buffer_size, uint32_t* end) {
++  constexpr uint32_t kMapSize = 256u;
++  constexpr uint32_t kMapBytes = kMapSize * kMapSize * 4u;
++  if (key_scaled || (base & 0xFFFu) || base != dest_base ||
++      texture_width != kMapSize || texture_height != kMapSize ||
++      width != kMapSize || height != kMapSize ||
++      dest_pitch != kMapSize || offset_x || offset_y ||
++      base_size != kMapBytes || extent_bytes != kMapBytes ||
++      actual_upper_bound != kMapBytes ||
++      uint64_t(base) + kMapBytes > guest_buffer_size)
++    return false;
++  *end = base + kMapBytes;
 +  return true;
 +}
 +
@@ -126903,6 +127064,7 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +  uint32_t best_kind = 0, best_origin_y = 0;
 +  bool best_superset = false;
 +  bool best_565_exact_range = false;
++  bool best_rgba8_exact256_range = false;
 +  // Textures starting at or below the destination, nearest first; no
 +  // forwardable texture is larger than 32 MB.
 +  constexpr uint32_t kMaxTextureBytes = 32u << 20;
@@ -126947,6 +127109,7 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +    // as scaled forwarding. Never publish a partially updated 565 texture.
 +    bool rgba8_superset = false;
 +    bool packed_565_exact_range = false;
++    bool rgba8_exact256_range = false;
 +    if (scaled_source || kind == 4u) {
 +      const MipLevelPlan& level = plan[0];
 +      id<MTLTexture> host = (__bridge id<MTLTexture>)texture.mtl_texture();
@@ -126970,6 +127133,25 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +          // scatter, this over-approximate LOAD envelope cannot reject it.
 +          // The same actual base and full watched size remain required.
 +          packed_565_exact_range = cover_begin != base || cover_end != real_end;
++          cover_begin = base;
++          cover_end = real_end;
++        }
++      }
++      if (scaled_source && kind == 1u && ResolveRGBA8Exact256RangeEnabled() &&
++          !delta && !offset_x && !offset_y &&
++          width == 256u && height == 256u && dest_pitch == 256u &&
++          !level.px && !level.py && !level.pz &&
++          host && host.pixelFormat == MTLPixelFormatRGBA8Unorm &&
++          host.sampleCount == 1u && host.arrayLength == 1u) {
++        const uint32_t upper = ::rex::xenos::GetTiledAddressUpperBound2D(
++            width, height, dest_pitch, 2u);
++        uint32_t real_end = 0;
++        if (ExactRGBA8Forward256Range(
++                key.scaled_resolve, base, texture.GetGuestBaseSize(),
++                key.GetWidth(), key.GetHeight(), dest_base, dest_pitch,
++                offset_x, offset_y, width, height, extent_bytes, upper,
++                ::rex::gpu::SharedMemory::kBufferSize, &real_end)) {
++          rgba8_exact256_range = cover_begin != base || cover_end != real_end;
 +          cover_begin = base;
 +          cover_end = real_end;
 +        }
@@ -127024,6 +127206,7 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +      best_origin_y = origin_y;
 +      best_superset = rgba8_superset;
 +      best_565_exact_range = packed_565_exact_range;
++      best_rgba8_exact256_range = rgba8_exact256_range;
 +    }
 +  }
 +  if (!best) {
@@ -127058,6 +127241,11 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +  out->guest_size = best->GetGuestBaseSize();
 +  out->rgba8_superset = best_superset;
 +  out->packed_565_exact_range = best_565_exact_range;
++  if (best_rgba8_exact256_range) {
++    static uint64_t selected = 0;
++    if ((++selected & 255u) == 1u)
++      REXLOG_INFO("MetalRGBA8Exact256Range: selected={} base={:08X}", selected, dest_base);
++  }
 +  return true;
 +}
 +
@@ -138019,7 +138207,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..559969d5a21346fe757c85d0ffb2b1c4
        }
        if (is_writing_float24_depth || shader_writes_depth) {
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
-index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed29710706 100644
+index 27e47fc014f4c56af255f6a518e1855dca66fbe4..bd1e37af64d78449446ccadbea0f1cce042ff639 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 @@ -16,6 +16,12 @@
@@ -138379,7 +138567,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed
          if (normalized_components_with_scaled_offsets) {
            a_.OpAnd(dxbc::Dest::R(coord_and_sampler_temp, 0b1000),
                     LoadSystemConstant(SystemConstants::Index::kTexturesResolutionScaled,
-@@ -1154,6 +1330,38 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1154,6 +1330,47 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
        u32 grad_component_count = 0;
        u32 grad_h_lod_temp = UINT32_MAX;
        u32 grad_v_temp = UINT32_MAX;
@@ -138402,7 +138590,16 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed
 +          !instr.attributes.use_register_gradients && !instr.attributes.use_register_lod &&
 +          instr.attributes.lod_bias == 0.0f &&
 +          instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap;
-+      if (map_lod0) {
++      const bool post_lod0 = tfetch_index < 3u &&
++          (fetch_proof_flags & ::rex::graphics::metal::kMetalFetchPostLod0) &&
++          ::rex::graphics::metal::IsDoa4PostLodShader(GetCurrentShader().GetUcodeDataHash()) &&
++          (::rex::graphics::metal::Doa4PostLodMask(GetCurrentShader().GetUcodeDataHash()) & (1u<<tfetch_index)) &&
++          instr.dimension == xenos::FetchOpDimension::k2D && use_computed_lod &&
++          !instr.attributes.unnormalized_coordinates &&
++          !instr.attributes.use_register_gradients && !instr.attributes.use_register_lod &&
++          instr.attributes.lod_bias == 0.0f &&
++          instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap;
++      if (map_lod0 || post_lod0) {
 +        // Explicit level(0) will use the same final sampler and texture.
 +      } else if (direct_gradients) {
 +        ++metal_direct_gradients_;
@@ -138418,7 +138615,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed
        if (instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap) {
          grad_h_lod_temp = PushSystemTemp();
          lod_src = dxbc::Src::R(grad_h_lod_temp, dxbc::Src::kWWWW);
-@@ -1590,6 +1798,10 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1590,6 +1807,10 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
      // Gamma is applied after filtering as host sampler filtering is outside translator control.
      if (instr.opcode == FetchOpcode::kTextureFetch) {
        REX_ASSERT(signs_temp != UINT32_MAX);
@@ -138429,7 +138626,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed
        for (u32 i = 0; i < 4; ++i) {
          if (!(used_result_nonzero_components & (1 << i))) {
            continue;
-@@ -1608,36 +1820,53 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1608,36 +1829,53 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
          a_.OpBreak();
          a_.OpEndSwitch();
        }
@@ -138513,7 +138710,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed
      }
      if (signs_temp != UINT32_MAX) {
        PopSystemTemp();
-@@ -1648,7 +1877,14 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1648,7 +1886,14 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
      PopSystemTemp();
    }
  
@@ -140283,10 +140480,10 @@ index 0000000000000000000000000000000000000000..031a2126af15311feaef636d4854a3b6
 +#endif
 diff --git a/include/rex/graphics/metal/metal_post_left_pair.h b/include/rex/graphics/metal/metal_post_left_pair.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0ba8cc5d29
+index 0000000000000000000000000000000000000000..393a0cadd2ce311799f1edc9f42f03e3d314d619
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_post_left_pair.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,81 @@
 +#ifndef XENIA_GPU_METAL_METAL_POST_LEFT_PAIR_H_
 +#define XENIA_GPU_METAL_METAL_POST_LEFT_PAIR_H_
 +#include <cstdint>
@@ -140300,7 +140497,7 @@ index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0b
 +  uint32_t source_x=0,source_y=0,format=0,endian=0,sample=0,swap=0;
 +  uint32_t layer=0,array=0,number=0,exp_bias=0,source_64=0;
 +};
-+inline PostLeftPart ClassifyPostLeftResolve(const PostLeftResolveShape& r) {
++inline PostLeftPart ClassifyPostLeftResolve(const PostLeftResolveShape& r, bool allow_high = false) {
 +  if (!r.copy || r.extent_start!=r.base || r.extent_bytes!=3686400u ||
 +      r.width!=640 || r.height!=720 || r.pitch!=1280 || r.dest_x || r.dest_y ||
 +      r.source_pitch!=8 || r.source_msaa!=1 || r.source_format ||
@@ -140309,7 +140506,10 @@ index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0b
 +  if (r.depth)
 +    return r.base==0x0B631000u && r.source_base==736u && r.format==22u &&
 +        r.endian==2u && !r.sample && !r.swap ? PostLeftPart::kDepth : PostLeftPart::kNone;
-+  return r.base==0x08E62000u && !r.source_base && r.format==6u &&
++  // High alternate output is independently opt-in. This is observation
++  // for a later CB-only boundary, not permission to fuse or change watches.
++  return (r.base==0x08E62000u || (allow_high && r.base==0x1F90F000u)) &&
++      !r.source_base && r.format==6u &&
 +      !r.endian && r.sample==4u && r.swap==1u ? PostLeftPart::kColor : PostLeftPart::kNone;
 +}
 +// A single armed sequence per swap. Both exact publishes must be in the same
@@ -140318,15 +140518,24 @@ index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0b
 +class PostLeftPair {
 + public:
 +  void Arm(uint64_t lead) { Cancel(); if (lead) { phase_=1; lead_=lead; } }
-+  void Cancel() { phase_=0; first_=PostLeftPart::kNone; lead_=tag_=draw_=sequence_=0; }
++  void Cancel() { phase_=depth_count_=0; first_=PostLeftPart::kNone; lead_=tag_=draw_=sequence_=0; }
 +  bool active() const { return phase_!=0; }
 +  bool waiting_second() const { return phase_==2; }
 +  bool ready() const { return phase_==3; }
 +  uint64_t tag() const { return tag_; }
++  uint32_t phase() const { return phase_; }
++  uint32_t depth_count() const { return depth_count_; }
++  uint64_t lead() const { return lead_; }
++  uint64_t draw() const { return draw_; }
++  uint64_t sequence() const { return sequence_; }
 +  bool Begin(PostLeftPart part,uint64_t tag,uint64_t draw,uint64_t sequence) {
++    // Live Watch left columns issue D,D,C: the two exact depth resolves
++    // are distinct complete writes in one CB, never a redundant copy. Allow
++    // exactly one repeated depth observation, not repeated color or a third D.
++    const bool repeated_depth=part==PostLeftPart::kDepth && first_==part && depth_count_==1;
 +    if (part==PostLeftPart::kNone || !tag || tag<=lead_ ||
 +        (phase_!=1 && phase_!=2) ||
-+        (phase_==2 && (part==first_ || tag!=tag_ || draw!=draw_ || sequence!=sequence_))) {
++        (phase_==2 && ((part==first_ && !repeated_depth) || tag!=tag_ || draw!=draw_ || sequence!=sequence_))) {
 +      Cancel();return false;
 +    }
 +    return true;
@@ -140334,8 +140543,15 @@ index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0b
 +  bool Finish(PostLeftPart part,uint64_t tag,uint64_t draw,uint64_t sequence,bool success) {
 +    if (!success || !tag || tag<=lead_ || part==PostLeftPart::kNone ||
 +        (phase_!=1 && phase_!=2)) {Cancel();return false;}
-+    if (phase_==1) {first_=part;tag_=tag;draw_=draw;sequence_=sequence;phase_=2;return true;}
-+    if (part==first_ || tag!=tag_ || draw!=draw_ || sequence!=sequence_+1) {Cancel();return false;}
++    if (phase_==1) {first_=part;depth_count_=part==PostLeftPart::kDepth?1:0;
++      tag_=tag;draw_=draw;sequence_=sequence;phase_=2;return true;}
++    if (tag!=tag_ || draw!=draw_ || sequence!=sequence_+1) {Cancel();return false;}
++    if (part==first_) {
++      if (part!=PostLeftPart::kDepth || depth_count_!=1) {Cancel();return false;}
++      // Keep waiting for color, advancing the exact producer chronology.
++      depth_count_=2;sequence_=sequence;return true;
++    }
++    if (part==PostLeftPart::kDepth) ++depth_count_;
 +    sequence_=sequence;phase_=3;return true;
 +  }
 +  bool ConsumeReady(uint64_t tag,uint64_t draw,uint64_t sequence) {
@@ -140343,7 +140559,7 @@ index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0b
 +    Cancel();return ok;
 +  }
 + private:
-+  uint8_t phase_=0;
++  uint8_t phase_=0,depth_count_=0;
 +  PostLeftPart first_=PostLeftPart::kNone;
 +  uint64_t lead_=0,tag_=0,draw_=0,sequence_=0;
 +};
@@ -140351,13 +140567,14 @@ index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0b
 +#endif
 diff --git a/include/rex/graphics/metal/metal_map_lod_admission.h b/include/rex/graphics/metal/metal_map_lod_admission.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..b68031ca41dc6ec58d915a75e8cd81628ac13798
+index 0000000000000000000000000000000000000000..8a6e42b173f8e982bd8b298ac194c655e086f421
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_map_lod_admission.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,148 @@
 +#pragma once
 +#include <cstdint>
 +#include <cstdlib>
++#include <limits>
 +
 +namespace rex::graphics::metal {
 +constexpr bool IsDoa4MapLodShader(uint64_t hash) {
@@ -140390,8 +140607,49 @@ index 0000000000000000000000000000000000000000..b68031ca41dc6ec58d915a75e8cd8162
 +  return enabled;
 +}
 +
++constexpr bool IsDoa4PostLodShader(uint64_t hash) {
++  switch (hash) {
++    case 0x03E3A300A4318F08ull:
++    case 0x707AEA0C12A2332Bull:
++    case 0xDFA4E0829A1514EFull:
++    case 0x697E71D8E1360BA9ull:
++    case 0x80CF35E7C2F7C188ull: return true;
++    default: return false;
++  }
++}
++constexpr uint32_t Doa4PostLodMask(uint64_t hash) {
++  return hash == 0x03E3A300A4318F08ull ? 7u : IsDoa4PostLodShader(hash) ? 1u : 0u;
++}
++constexpr bool IsDoa4PostLodVertex(uint64_t ps, uint64_t vs) {
++  if (ps == 0x03E3A300A4318F08ull) return vs == 0x2721589F5BB02CD6ull;
++  if (ps == 0x707AEA0C12A2332Bull) return vs == 0xB9DBDE27146CA776ull;
++  return IsDoa4PostLodShader(ps) && vs == 0x84E84A34660A2FD1ull;
++}
++inline bool PostLodSpecializationEnabled() {
++  static const bool enabled = [] {
++    const char* s = std::getenv("XE_METAL_DOA4_POST_LOD0");
++    return s && s[0]=='1' && !s[1];
++  }();
++  return enabled;
++}
++inline bool PostLod12TapEnabled() {
++  // Distinct A/B flag: the isolated 12-tap downsample was exact but
++  // bandwidth-bound; its performance benefit was not established.
++  static const bool enabled = [] {
++    const char* s = std::getenv("XE_METAL_DOA4_POST_LOD0_12TAP");
++    return s && s[0]=='1' && !s[1];
++  }();
++  return enabled;
++}
++inline bool PostLodEnabledForShader(uint64_t hash) {
++  return hash == 0x707AEA0C12A2332Bull ? PostLod12TapEnabled() :
++      IsDoa4PostLodShader(hash) && PostLodSpecializationEnabled();
++}
++inline bool LodProofEnabled() {
++  return MapLodSpecializationEnabled() || PostLodSpecializationEnabled() || PostLod12TapEnabled();
++}
 +inline bool MapLodMetadataEnabled() {
-+  return MapLodCensusEnabled() || MapLodSpecializationEnabled();
++  return MapLodCensusEnabled() || LodProofEnabled();
 +}
 +
 +// Actual immutable descriptor-slot properties, not guesses from guest fetch
@@ -140427,4 +140685,37 @@ index 0000000000000000000000000000000000000000..b68031ca41dc6ec58d915a75e8cd8162
 +      s.addr_s == 5u && s.addr_t == 5u && s.border == 0u && s.lod_max == 0.25f;
 +}
 +constexpr bool MapLodObservedBias(int32_t bias) { return bias == -32 || bias == 0; }
++// Exact observed actual bound post routes. Restrict sizes and formats to
++// the measured views (including the immutable signed alias).
++constexpr bool PostLodObservedTexture(uint64_t hash, uint32_t fc, bool is_signed,
++                                      const MapLodTextureInfo& t) {
++  if (!IsDoa4PostLodShader(hash) || fc >= 3u ||
++      !(Doa4PostLodMask(hash) & (1u << fc)) ||
++      t.levels != 1u || t.layers != 1u || t.samples != 1u || !t.array2d) return false;
++  if (hash == 0x03E3A300A4318F08ull && fc < 2u)
++    return t.width==512u && t.height==512u && t.format==40u && t.rgba8_or_565;
++  if (t.format != (is_signed ? 72u : 70u)) return false;
++  if (hash == 0x03E3A300A4318F08ull) return t.width==32u && t.height==32u;
++  if (hash == 0x707AEA0C12A2332Bull)
++    return (t.width==160u && (t.height==90u || t.height==180u)) ||
++           (t.width==320u && t.height==720u) ||
++           (is_signed && t.width==1280u && t.height==720u) ||
++           (!is_signed && t.width==3840u && t.height==2160u);
++  if (hash == 0x80CF35E7C2F7C188ull) return t.width==160u && t.height==90u;
++  return is_signed ? t.width==1280u && t.height==720u : t.width==3840u && t.height==2160u;
++}
++constexpr bool PostLodObservedSampler(uint64_t hash, uint32_t fc, int32_t bias,
++                                      const MapLodSamplerInfo& s) {
++  if (!IsDoa4PostLodShader(hash) || fc>=3u || !(Doa4PostLodMask(hash)&(1u<<fc)) ||
++      !MapLodSamplerEligible(s) || s.min_filter!=1u || s.mip_filter!=1u || s.border!=0u)
++    return false;
++  if (hash == 0x03E3A300A4318F08ull) {
++    if (s.lod_max!=0.25f || s.addr_s!=(fc==1u?0u:2u) || s.addr_t!=s.addr_s) return false;
++    return fc==0u ? bias==-32 : fc==1u ? bias==0 : MapLodObservedBias(bias);
++  }
++  // The observed .25-clamped variant of 707 remains baseline until that
++  // exact clamp-to-edge/bias combination is covered by the separate test.
++  return s.addr_s==0u && s.addr_t==0u && bias==-48 &&
++      s.lod_max==std::numeric_limits<float>::max();
++}
 +}  // namespace rex::graphics::metal

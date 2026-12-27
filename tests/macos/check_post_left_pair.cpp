@@ -12,6 +12,9 @@ int main(){
  const auto D=PostLeftPart::kDepth,C=PostLeftPart::kColor,N=PostLeftPart::kNone;
  assert(ClassifyPostLeftResolve(Shape(true))==D&&ClassifyPostLeftResolve(Shape(false))==C);
  auto r=Shape(false);r.base+=0x14000;r.extent_start=r.base;assert(ClassifyPostLeftResolve(r)==N);
+ r=Shape(false);r.base=r.extent_start=0x1F90F000;assert(ClassifyPostLeftResolve(r)==N&&ClassifyPostLeftResolve(r,true)==C);
+ r.base=r.extent_start=0x1F923000;assert(ClassifyPostLeftResolve(r,true)==N);
+ r=Shape(false);r.base=r.extent_start=0x1F90F000;r.sample=0;assert(ClassifyPostLeftResolve(r,true)==N);
  r=Shape(true);r.source_msaa=0;assert(ClassifyPostLeftResolve(r)==N);r=Shape(false);r.dest_y=1;assert(ClassifyPostLeftResolve(r)==N);
  r=Shape(false);r.endian=2;assert(ClassifyPostLeftResolve(r)==N);r=Shape(true);r.extent_bytes--;assert(ClassifyPostLeftResolve(r)==N);
  for(bool order:{false,true}){PostLeftPair p;p.Arm(100);auto a=order?D:C,b=order?C:D;
@@ -19,10 +22,25 @@ int main(){
    assert(p.Begin(b,102,800,21));assert(p.Finish(b,102,800,22,true)&&p.ready());
    assert(p.ConsumeReady(102,800,22)&&!p.active()&&!p.ConsumeReady(102,800,22));}
  PostLeftPair p;auto first=[&]{p.Arm(100);assert(p.Begin(D,101,800,20));assert(p.Finish(D,102,800,21,true));};
- first();assert(!p.Begin(D,102,800,21)&&!p.active());first();assert(!p.Begin(C,103,800,21));
+ // D,D,C is the observed combat sequence; both depth records must be
+ // successfully registered at monotonically successive exact authority ids.
+ first();assert(p.Begin(D,102,800,21));assert(p.Finish(D,102,800,22,true));
+ assert(p.waiting_second()&&p.depth_count()==2&&!p.ready());
+ assert(p.Begin(C,102,800,22));assert(p.Finish(C,102,800,23,true));
+ assert(p.ready()&&p.ConsumeReady(102,800,23)&&!p.active());
+ first();assert(p.Begin(D,102,800,21));assert(p.Finish(D,102,800,22,true));
+ assert(!p.Begin(D,102,800,22)&&!p.active()); // third duplicate depth
+ first();assert(!p.Begin(D,103,800,21)); // duplicate across tags
+ first();assert(!p.Begin(D,102,801,21)); // intervening draw
+ first();assert(!p.Begin(D,102,800,22)); // intervening writer
+ first();assert(p.Begin(D,102,800,21));assert(!p.Finish(D,102,800,22,false));
+ first();assert(p.Begin(D,102,800,21));assert(!p.Finish(D,102,800,23,true)); // missing seq
+ p.Arm(100);assert(p.Begin(C,101,800,20));assert(p.Finish(C,102,800,21,true));
+ assert(!p.Begin(C,102,800,21)&&!p.active()); // duplicate color
+ first();assert(!p.Begin(C,103,800,21));
  first();assert(!p.Begin(C,102,801,21));first();assert(!p.Begin(C,102,800,22));
  first();assert(p.Begin(C,102,800,21));assert(!p.Finish(C,102,800,22,false)&&!p.active());
  first();assert(p.Begin(C,102,800,21));assert(!p.Finish(C,103,800,22,true)&&!p.active());
  first();assert(p.Begin(C,102,800,21));assert(p.Finish(C,102,800,22,true));assert(!p.ConsumeReady(103,800,22));
- puts("post-left pair: exact shape, both orders, draw/tag/writer/failure rejections, one-shot consume passed");
+ puts("post-left pair: exact shape, both orders, DDC, third depth/duplicate color, draw/tag/writer/failure rejections, one-shot consume passed");
 }

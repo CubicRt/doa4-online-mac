@@ -84,6 +84,35 @@ fragment float4 p_lod(V in [[stage_in]], texture2d_array<float> t [[texture(0)]]
                      sampler s [[sampler(0)]], constant Params &p [[buffer(0)]]) {
   return run<true>(in,t,s,p);
 }
+// The post filter consumes six affine UV pairs and six additional affine
+// offsets, with no coordinate taken from any earlier sample result. Sample
+// each independently and preserve the arithmetic order in the reduction.
+template<bool L>
+float4 run12(V in, texture2d_array<float> t, sampler s, constant Params &p) {
+  const float2 u=in.position.xy*p.step+p.origin;
+  const float2 r=1.5f/1024.0f*p.inv_source;
+  float4 a[12];
+  for (uint i=0;i<12;++i) {
+    // Distinct coordinates and both signs of offsets, including repeat and
+    // edge boundaries. The guest programs use uniform affine offsets.
+    const float2 o=float2(int(i%4)-2,int(i/4)-1)*p.inv_source;
+    a[i]=Tap<L>(t,s,(u+o)+r,p.gradient_scale);
+  }
+  if (p.operation==0) return a[p.tap%12];
+  float3 sum=a[0].xyz;
+  for (uint i=1;i<12;++i) sum+=a[i].xyz*float(i+1)*0.015625f;
+  if (p.operation==1) return float4(sum*0.125f,1.0f);
+  if (p.operation==2) return float4(dot(sum,sum),sum.x-sum.y,sum.z,1.0f);
+  return float4(select(sum,-sum,sum < float3(0.0f)),1.0f);
+}
+fragment float4 p_grad12(V in [[stage_in]], texture2d_array<float> t [[texture(0)]],
+                        sampler s [[sampler(0)]], constant Params &p [[buffer(0)]]) {
+  return run12<false>(in,t,s,p);
+}
+fragment float4 p_lod12(V in [[stage_in]], texture2d_array<float> t [[texture(0)]],
+                       sampler s [[sampler(0)]], constant Params &p [[buffer(0)]]) {
+  return run12<true>(in,t,s,p);
+}
 )MSL";
 
 static id<MTLTexture> texture(id<MTLDevice> dev, MTLPixelFormat fmt,
@@ -243,6 +272,74 @@ int main() { @autoreleasepool {
   }
   printf("PASS: %llu cases, %llu pixels per arm byte-identical (native RGBA8/B5G6R5 -> RGBA32F/RGBA8)\n",
          (unsigned long long)cases,(unsigned long long)pixels);
+  // Observed post shaders: one-level RGBA8Unorm/RGBA8Snorm (including
+  // signed fallback view), actual gradient bias -48/32=-1.5 and -32/32=-1,
+  // or zero, effective linear clamp-to-edge/repeat and nearest mip with
+  // either lodMax=FLT_MAX or 0.25. Exercise all 12 individual taps and
+  // representative arithmetic, comparing raw float and packed output.
+  uint64_t post_cases=0,post_pixels=0;
+  for(auto in:{MTLPixelFormatRGBA8Unorm,MTLPixelFormatRGBA8Snorm})
+    for(auto out:outputs) {
+      auto ga=texture(dev,out,w,h,true),lo=texture(dev,out,w,h,true);
+      auto gp=pipeline(dev,lib,@"p_grad12",out),lp=pipeline(dev,lib,@"p_lod12",out);
+      if(!ga||!lo||!gp||!lp)return 2;
+      const uint32_t bpp=out==MTLPixelFormatRGBA32Float?16:4;
+      std::vector<uint8_t> a(size_t(w)*h*bpp),b(a.size());
+      const std::array<std::array<uint32_t,2>,6> shapes={{{32,32},{160,90},{160,180},{320,720},{1280,720},{3840,2160}}};
+      for(auto dims:shapes) { @autoreleasepool {
+        auto tex=source(dev,in,dims[0],dims[1]);
+        if(!tex)return 2;
+        for(bool base:{false,true}) {
+          auto s=makeSampler(dev,true,base?MTLSamplerAddressModeRepeat:MTLSamplerAddressModeClampToEdge,
+                            MTLSamplerBorderColorTransparentBlack,false,base);
+          if(!s)return 2;
+          for(float grad:{1.0f,0.5f,std::exp2(-1.5f)})
+            for(float scale:{0.0f,1.0f/3.0f,1.0f,3.5f,16.0f}) {
+              Params p{simd_make_float2(scale/float(dims[0]),scale/float(dims[1])),
+                       simd_make_float2(-0.125f,0.875f),
+                       simd_make_float2(1.f/float(dims[0]),1.f/float(dims[1])),0,0,grad,0};
+              for(unsigned op=0;op<15;++op) {
+                p.operation=op<12?0u:op-11u;p.tap=op%12u;
+                @autoreleasepool {
+                  auto cb=[queue commandBuffer];
+                  if(!cb||!encode(cb,gp,ga,tex,s,p)||!encode(cb,lp,lo,tex,s,p)||!done(cb))return 2;
+                  auto region=MTLRegionMake2D(0,0,w,h);
+                  [ga getBytes:a.data() bytesPerRow:size_t(w)*bpp fromRegion:region mipmapLevel:0];
+                  [lo getBytes:b.data() bytesPerRow:size_t(w)*bpp fromRegion:region mipmapLevel:0];
+                  if(a!=b){fprintf(stderr,"FAIL post srcfmt=%lu dstfmt=%lu size=%ux%u biasScale=%g coordScale=%g base=%d op=%u\n",
+                      (unsigned long)in,(unsigned long)out,dims[0],dims[1],grad,scale,int(base),op);return 1;}
+                }
+                ++post_cases;post_pixels+=uint64_t(w)*h;
+              }
+            }
+        }
+      }}
+    }
+  printf("PASS post: %llu cases, %llu pixels per arm byte-identical (RGBA8Unorm/Snorm actual post dimensions, 12 taps, bias -48/-32/0)\n",
+          (unsigned long long)post_cases,(unsigned long long)post_pixels);
+  // Time the 12-tap downsample separately at the two actual post pitches,
+  // scaled by 3 like the title. These are diagnostic GPU costs, not FPS.
+  for(auto shape:std::array<std::array<uint32_t,4>,2>{{{3840,2160,960,540},{320,720,480,270}}}) {
+    auto tex=source(dev,MTLPixelFormatRGBA8Unorm,shape[0],shape[1]);
+    auto dest=texture(dev,MTLPixelFormatRGBA8Unorm,shape[2],shape[3],true,true);
+    auto gp=pipeline(dev,lib,@"p_grad12",MTLPixelFormatRGBA8Unorm);
+    auto lp=pipeline(dev,lib,@"p_lod12",MTLPixelFormatRGBA8Unorm);
+    auto s=makeSampler(dev,true,MTLSamplerAddressModeClampToEdge,
+                       MTLSamplerBorderColorTransparentBlack,false,false);
+    if(!tex||!dest||!gp||!lp||!s)return 2;
+    Params p{simd_make_float2(1.f/shape[2],1.f/shape[3]),simd_make_float2(0,0),
+             simd_make_float2(1.f/shape[0],1.f/shape[1]),1,0,std::exp2(-1.5f),0};
+    std::array<std::vector<double>,2> times;
+    for(int i=0;i<18;++i)for(int j=0;j<2;++j) {
+      int arm=(j+i)%2;auto cb=[queue commandBuffer];
+      for(int k=0;k<8;++k)if(!encode(cb,arm?lp:gp,dest,tex,s,p))return 2;
+      if(!done(cb))return 2;
+      if(i>=2)times[arm].push_back((cb.GPUEndTime-cb.GPUStartTime)*1000/8);
+    }
+    for(auto& t:times)std::sort(t.begin(),t.end());
+    printf("Timing post src=%ux%u dst=%ux%u 12 taps median ms/pass gradient %.4f LOD0 %.4f\n",
+           shape[0],shape[1],shape[2],shape[3],times[0][times[0].size()/2],times[1][times[1].size()/2]);
+  }
   // Warm and time equivalent 1536x1536 five-tap map output, a distinct
   // diagnostic—not proof of whole-game performance.
   for(auto fmt:inputs) {
