@@ -75,6 +75,7 @@ doa2u_stage_files | tests/host/doa2u_stage_files_host_test.cpp | -D_GLIBCXX_ASSE
 doa2u_stage_choice | tests/host/doa2u_stage_choice_host_test.cpp src/doa4_doa2u_stage_choice.cpp src/doa4_doa2u_upscale_job.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_doa2u_stage_library.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_gate | tests/host/doa2u_stage_gate_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_guards | tests/host/doa2u_stage_guards_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_stage_snowman | tests/host/doa2u_stage_snowman_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_motion | tests/host/doa2u_stage_motion_host_test.cpp src/doa4_doa2u_stage_motion.cpp src/doa4_sha256.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_tables | tests/host/doa2u_stage_tables_host_test.cpp src/doa4_doa2u_stage_tables.cpp src/doa4_doa2u_stage_motion.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_restore | tests/host/doa2u_stage_restore_host_test.cpp | -D_GLIBCXX_ASSERTIONS

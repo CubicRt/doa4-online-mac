@@ -4706,7 +4706,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                                             std::getenv("DOA4_RP") != nullptr);
     if (test) REXLOG_WARN("[doa4][DOA2U_STAGES] Test switch DOA4_STAGES_TEST_NP=1: this recording may use the stages");
     doa4::doa2u_stages::SetStageProcess(doa4::doa2u_stages::StageProcess(
-        kind_ == doa4::colour_costumes::ProcessKind::kLobby, session_.has_value(), test));
+        kind_ == doa4::colour_costumes::ProcessKind::kLobby, session_.has_value(), test), test);
   }
   // A finished import of the DOA2U stages is put in place as stages/doa2u, in the lobby process outside a session.
   void CompleteStageSwap() {

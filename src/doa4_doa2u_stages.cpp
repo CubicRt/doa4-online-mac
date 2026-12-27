@@ -42,6 +42,7 @@
 #include "doa4_doa2u_stage_guards.h"
 #include "doa4_doa2u_stage_pack.h"
 #include "doa4_doa2u_stage_restore.h"
+#include "doa4_doa2u_stage_snowman.h"
 #include "doa4_doa2u_stage_tables.h"
 #include "doa4_doa2u_vbuf_ring.h"
 #include "doa4_sea_fish_motion.h"
@@ -848,6 +849,7 @@ int32_t g_last_preview_entry = -1;
 bool g_in_stage_select = false;
 
 std::atomic<bool> g_stage_process{false};  // SetStageProcess
+SnowmanDice g_snowman_dice(true, 0u);      // SetStageProcess
 bool g_ours_ran = false;          // one of our stages was shown since the last RestoreTatami
 bool g_replay_line_due = true;    // one log line about the replay offer per fight
 
@@ -1682,12 +1684,10 @@ void CheckGl2CrystalWallStun(uint8_t* base) {
 
 void ResetRoundStageState(uint8_t* base = nullptr) {
   g_round_active_frames = 0u;
-  // Match DOA2U 0x1A9720: the GL1 snowman is a rare 1-in-16 (6.25%) Easter egg in normal fights
-  // (absent in Sparring/Story). Toggle both its mesh and its 6 collision edges cleanly.
-  static uint32_t s_snowman_rng = 0x51A7C32Du;
-  s_snowman_rng = s_snowman_rng * 1664525u + 1013904223u;
-  const bool is_sparring_or_story = (base != nullptr) && (base[0x83035CC0u] == 3u || base[0x83035CC0u] == 6u);
-  g_gl1_snowman_present = (!is_sparring_or_story) && (((s_snowman_rng >> 16) & 0xFu) == 0u);
+  // As DOA2U does it (0x1A9720): the GL1 snowman stands there in 1 of 16 rounds, never in Story and Sparring. Its mesh and
+  // its 6 collision edges go together.
+  constexpr uint32_t kGameModeAddr = 0x83035CC0u;
+  g_gl1_snowman_present = g_snowman_dice.NextRound(base != nullptr ? base[kGameModeAddr] : uint8_t(0));
   g_gl1_snowman_broken = false;
   g_gl2_crystal_broken = {false, false, false, false, false};
   g_gl2_shard_next_bank = 0u;
@@ -6149,7 +6149,10 @@ bool IsHoveredDualTierSlot(const uint8_t* base) {
 
 }  // namespace
 
-void SetStageProcess(bool stage_process) { g_stage_process = stage_process; }
+void SetStageProcess(bool stage_process, bool scripted) {
+  g_snowman_dice = SnowmanDice(scripted, static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()));
+  g_stage_process = stage_process;
+}
 
 bool StagesAllowedNow(const uint8_t* base) {
   return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(),

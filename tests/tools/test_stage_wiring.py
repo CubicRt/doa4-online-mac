@@ -384,7 +384,7 @@ class StageWiring(unittest.TestCase):
                       'const bool test = doa4::doa2u_stages::StagesTestProcess(kStagesTestNp, test_np ? test_np : "", session_.has_value(), '
                       'np_mode_, std::getenv("DOA4_RP") != nullptr); if (test) REXLOG_WARN(', app)
         self.assertIn("SetStageProcess(doa4::doa2u_stages::StageProcess( kind_ == doa4::colour_costumes::ProcessKind::kLobby, "
-                      "session_.has_value(), test));", app)
+                      "session_.has_value(), test), test);", app)
         self.assertIn("#ifdef DOA4_STAGES_TEST_NP static constexpr bool kStagesTestNp = true; #else static constexpr bool kStagesTestNp = false; #endif", app)
 
     def test_the_way_back_to_tatami(self):

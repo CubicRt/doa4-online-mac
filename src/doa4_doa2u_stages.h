@@ -27,7 +27,8 @@ namespace doa4::doa2u_stages {
 
 // Offline only: doa4_doa2u_stage_gate.h has the rule, and every function and hook here asks it. The app says once, before
 // Install, whether this process may list stages at all (StageProcess); without it Install lists none and opens no file.
-void SetStageProcess(bool stage_process);
+// `scripted`: StagesTestProcess, a recording that must come out the same every time.
+void SetStageProcess(bool stage_process, bool scripted);
 // installed_set reads the player's set (LoadStageSet). It is asked only when the set is needed. The answer is what was listed.
 ListedStages Install(rex::filesystem::IFileSystem& vfs, const std::filesystem::path& game_root, uint8_t* guest_base,
                      const std::function<StageSet()>& installed_set);
