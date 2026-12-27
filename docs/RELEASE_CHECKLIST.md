@@ -142,6 +142,10 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
   - `DOA2U-importer-linux-<12hex>.zip` (matches `doa2u_importer_pin_linux.txt`)
   - `DOA2U-upscaler-<12hex>.zip` (matches `doa2u_upscaler_pin.txt`)
   - `DOA2U-upscaler-linux-<12hex>.zip` (matches `doa2u_upscaler_pin_linux.txt`)
+- [ ] Compare the four importer and upscaler files of the draft with their pins (names, sizes, SHA-256). It only reads; it must print `ok` four times:
+  ```powershell
+  py -3 -I tools/release_assets_check.py alpha-v<x.y.z>
+  ```
 - [ ] Spot-check the release title and body notes (`CHANGELOG.md` section).
 - [ ] Publish the release:
   ```powershell

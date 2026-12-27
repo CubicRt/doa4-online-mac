@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -208,7 +209,7 @@ HANDLE CreateLog(const std::filesystem::path& log, std::filesystem::path* create
 
 std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
                                           const std::filesystem::path& cwd, const std::filesystem::path& log,
-                                          std::string* error, bool reject_cfg) {
+                                          std::string* error, bool reject_cfg, bool low_priority) {
   std::string scratch;
   std::string& err = error != nullptr ? *error : scratch;
   std::vector<std::wstring> argv;
@@ -278,7 +279,8 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   const std::wstring dir = cwd.wstring();
   const BOOL started =
       CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
-                     CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                     CREATE_NO_WINDOW | (low_priority ? BELOW_NORMAL_PRIORITY_CLASS : NORMAL_PRIORITY_CLASS) | CREATE_SUSPENDED |
+                         EXTENDED_STARTUPINFO_PRESENT,
                      nullptr, dir.empty() ? nullptr : dir.c_str(), &si.StartupInfo, &pi);
   const DWORD start_error = GetLastError();
   DeleteProcThreadAttributeList(attrs);
@@ -403,7 +405,7 @@ std::string WideToUtf8(const std::wstring& w) {
 
 std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
                                           const std::filesystem::path& cwd, const std::filesystem::path& log,
-                                          std::string* error, bool) {
+                                          std::string* error, bool, bool low_priority) {
   std::string scratch;
   std::string& err = error != nullptr ? *error : scratch;
 
@@ -455,6 +457,7 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
     // Signal Python worker_pool/probe_client to keep descendants in this process group
     // so Kill() tears down the entire importer + worker + probe tree atomically.
     (void)::setenv("DOA4_CHILD_JOB", "1", 1);
+    if (low_priority) (void)::setpriority(PRIO_PROCESS, 0, ::getpriority(PRIO_PROCESS, 0) + 10);
     if (!cwd_utf8.empty() && ::chdir(cwd_utf8.c_str()) != 0) {
       const int e = errno;
       (void)::write(err_pipe[1], &e, sizeof(e));

@@ -57,6 +57,7 @@ jobs:
           $global:LASTEXITCODE = 0
           "tag=$tag" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "tag $tag"
+      # the exe is built with this pin and downloads the importer file it names (tools/doa2u_asset.py makes both)
       - name: Importer pin
         shell: pwsh
         run: |
@@ -66,7 +67,6 @@ jobs:
             python -I doa4-recomp/tools/doa2u_asset.py --check-pin doa4-recomp/doa2u_importer_pin_linux.txt
             if ($LASTEXITCODE -ne 0) { throw 'the Linux DOA2U importer pin is malformed' }
           }
-          # the exe is built with this pin and downloads the importer file it names (tools/doa2u_asset.py makes both)
           python -I doa4-recomp/tools/doa2u_upscaler_asset.py --platform windows --check-pin doa4-recomp/doa2u_upscaler_pin.txt
           if ($LASTEXITCODE -ne 0) { throw 'the upscaler pin is missing or malformed' }
           python -I doa4-recomp/tools/doa2u_upscaler_asset.py --platform linux --check-pin doa4-recomp/doa2u_upscaler_pin_linux.txt

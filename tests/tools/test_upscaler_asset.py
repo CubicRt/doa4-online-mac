@@ -7,8 +7,10 @@ import contextlib
 import copy
 import hashlib
 import io
+import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,7 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import doa2u_asset  # noqa: E402
 import doa2u_upscaler_asset as upscaler  # noqa: E402
+import release_assets_check  # noqa: E402
 
 
 def sha(data):
@@ -188,6 +191,58 @@ class Asset(Case):
         self.assertIn("library_version '2' is not 1", verdict(good[:-1] + ["library_version=2"])[1])
         self.assertIn("6 lines, expected 7", verdict(good[:-1])[1])
         self.assertIn("sha256 'A", verdict([good[0], "sha256=" + "A" * 64] + good[2:])[1])
+
+
+class ReleaseAssets(unittest.TestCase):
+    """tools/release_assets_check.py: the files of a draft release against the four pins of this repository."""
+
+    def setUp(self):
+        self.assets = [{"name": "SHA256SUMS", "size": 3, "digest": "sha256:" + "0" * 64}]
+        for pin in release_assets_check.PINS:
+            values = dict(line.split("=", 1) for line in read(pin).split())
+            self.assets.append({"name": values["name"], "size": int(values["zip_bytes"]), "digest": "sha256:" + values["sha256"]})
+
+    def run_it(self, assets, returncode=0, text=None):
+        asked = []
+
+        def gh(command, **how):
+            asked.append(command)
+            return subprocess.CompletedProcess(command, returncode, json.dumps({"assets": assets}) if text is None else text, "no such release")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = release_assets_check.main(["alpha-v0.4.49"], run=gh)
+        self.assertEqual(asked, [["gh", "release", "view", "alpha-v0.4.49", "--repo", "Dwreckgg/doa4-online", "--json", "assets"]])
+        return code, out.getvalue()
+
+    def test_four_pins(self):
+        self.assertEqual(sorted(release_assets_check.PINS), sorted(n for n in os.listdir(REPO) if re.fullmatch(r"doa2u_.*_pin.*\.txt", n)))
+
+    def test_all_there(self):
+        code, out = self.run_it(self.assets)
+        self.assertEqual((code, out.count(": ok")), (0, 4), out)
+
+    def test_each_fault(self):
+        for i in range(1, 5):
+            name = self.assets[i]["name"]
+            for change, said in (({"name": "x.zip"}, "is not in the release"), ({"size": 7}, "7 bytes"), ({"digest": "sha256:" + "1" * 64}, "SHA-256"),
+                                 ({"digest": None}, "SHA-256"), ({"digest": ""}, "SHA-256")):
+                with self.subTest(name=name, change=change):
+                    assets = copy.deepcopy(self.assets)
+                    assets[i].update(change)
+                    code, out = self.run_it(assets)
+                    self.assertEqual((code, out.count(": ok")), (1, 3), out)
+                    self.assertIn(name, [line.split(": ")[0] for line in out.splitlines() if said in line])
+        self.assertEqual(self.run_it([])[0], 1)
+
+    def test_no_answer(self):
+        self.assertEqual(self.run_it(self.assets, returncode=1)[0], 1)
+        self.assertEqual(self.run_it(self.assets, text="not json")[0], 1)
+        self.assertEqual(self.run_it(self.assets, text="[]")[0], 1)
+
+    def test_checklist_has_the_command(self):
+        text = read("docs", "RELEASE_CHECKLIST.md")
+        command, publish = text.find("tools/release_assets_check.py alpha-v<x.y.z>"), text.find("--draft=false")
+        self.assertTrue(0 < text.rfind("gh release upload") < command < publish)
 
 
 class Repository(unittest.TestCase):

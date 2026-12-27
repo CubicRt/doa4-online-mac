@@ -41,6 +41,7 @@ struct Run {
   StartJobFn start_job;
   ExtractFn extract_disc;
   GetImporterFn get_importer;
+  std::function<bool(const std::function<bool()>&)> stop_upscaler;
   bool download = false;    // Start's Decide said kDownload (P15: the worker never reads the folder again)
   doa2u_importer::Pin pin;  // download only: the release pin
   int poll_ms = 250;
@@ -224,13 +225,17 @@ struct ChildJobAdapter : Job {
   int exit_code() const override { return child->exit_code(); }
   void Kill() override { child->Kill(); }
   fs::path log_path() const override { return child->log_path(); }
+  bool gone() const override {
+    const int processes = child->active_processes();  // -1: it cannot be read
+    return processes < 0 ? !child->running() : processes == 0;
+  }
 };
 
 }  // namespace
 
 std::unique_ptr<Job> StartChildJob(const JobRequest& request, std::string* error) {
   std::unique_ptr<ChildJob> child =
-      ChildJob::Start(request.exe, request.args, request.cwd, request.log, error, /*reject_cfg=*/true);
+      ChildJob::Start(request.exe, request.args, request.cwd, request.log, error, /*reject_cfg=*/true, request.low_priority);
   if (!child) return nullptr;
   auto job = std::make_unique<ChildJobAdapter>();
   job->child = std::move(child);
@@ -286,6 +291,9 @@ struct FlowBridge {
     if (!R.stages) stages = CheckFiles(run, kStageSwap, R.stages_unread);
     const bool make_costumes = !R.update && costumes.due(), make_stages = stages.due();
     if (R.cancel.load()) return Make(Outcome::kCancelled);
+    if ((make_costumes || make_stages) && R.stop_upscaler && !R.stop_upscaler([&R] { return R.cancel.load(); })) {
+      return R.cancel.load() ? Make(Outcome::kCancelled) : Make(Outcome::kFailed, std::string(kStillUpscaling));
+    }
     if (R.download && (make_costumes || make_stages)) {
       if (std::optional<Result> stop = Download(run)) return std::move(*stop);
     }
@@ -924,6 +932,28 @@ bool ReadStageFailures(const fs::path& path, StageResult& out) {
   out.failed = std::move(failed);
   out.kept = std::move(kept);
   return true;
+}
+
+std::optional<UpscaledPictures> ReadUpscaledPictures(const fs::path& path) {
+  const FileText text = ReadNow(path);
+  if (text.state != LibraryState::kWhole) return std::nullopt;
+  std::optional<uint64_t> all;
+  std::optional<int> kept;
+  JsonReader json(text.bytes);
+  const auto pictures = [&](const std::string& key) {
+    if (key == "all" && std::isdigit(static_cast<unsigned char>(json.Peek()))) return json.Number(&all.emplace());
+    if (key != "kept_original" || json.Peek() != '[') return json.Skip();
+    kept = 0;
+    return json.Array([&] {
+      ++*kept;
+      return json.Skip();
+    });
+  };
+  const bool ok = json.Object([&](const std::string& key) {
+    return key == "pictures" && json.Peek() == '{' ? json.Object(pictures) : json.Skip();
+  });
+  if (!ok || !all || !kept || *all > 1000000) return std::nullopt;
+  return UpscaledPictures{int(*all), *kept};
 }
 
 std::string FailedText(const ImportFailures& f) {
@@ -1971,6 +2001,7 @@ void Flow::Launch() {
   run->start_job = fx_.start_job;
   run->extract_disc = fx_.extract_disc;
   run->get_importer = fx_.get_importer;
+  run->stop_upscaler = fx_.stop_upscaler;
   run->download = need_ == doa2u_importer::Need::kDownload && fx_.pin.has_value();
   if (run->download) run->pin = *fx_.pin;
   run->poll_ms = std::max(1, fx_.poll_ms);

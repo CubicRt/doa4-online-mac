@@ -271,7 +271,7 @@ std::optional<Pin> GameReleasePin();
 // self-built exe, which never downloads: Decide(kUpscalerPackage, exe, UpscalerPin()) is then kUse when <exe>/upscaler
 // holds the program, else kMissing. A release without the file for its system has no pin either.
 std::optional<Pin> UpscalerPin();
-// The real deps: updater::GameEnv()'s get, repo and current (the tag); updater::Sha256File; UnpackPackage.
-GetDeps GameDeps(const Package& package = kImporterPackage);
+// The real deps for this package alone: updater::GameEnv()'s get, repo and current (the tag); updater::Sha256File; UnpackPackage.
+GetDeps GameDeps(const Package& package);
 
 }  // namespace doa4::doa2u_importer

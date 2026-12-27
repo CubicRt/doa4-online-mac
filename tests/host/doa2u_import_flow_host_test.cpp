@@ -251,6 +251,9 @@ struct Fake {
   bool get_throw = false, get_wait_cancel = false, get_install = false, get_install_old = false;
   std::atomic<bool> get_started{false}, get_saw_cancel{false};
   std::map<fs::path, uint64_t> free_by;  // free_bytes by folder, before `free`
+  // Effects::stop_upscaler. Contract (UpscaleJob::Stopper): on the worker; true when the upscaling is gone, false after its bound or
+  // once `cancelled` says so.
+  std::function<bool(const std::function<bool()>&)> stop;
 
   ~Fake() {
     job->release = true;
@@ -388,6 +391,15 @@ struct Fake {
     };
     e.pin = pin;
     e.exe_folder = exe_folder;
+    if (stop) {
+      e.stop_upscaler = [this](const std::function<bool()>& cancelled) {
+        {
+          std::lock_guard<std::mutex> lock(m);
+          order.push_back("stop");
+        }
+        return stop(cancelled);
+      };
+    }
     e.get_importer = [this](const fs::path& exe, const doa4::doa2u_importer::Pin& p,
                             const std::function<bool()>& cancelled,
                             const std::function<void(const doa4::doa2u_importer::GetProgress&)>& progress) {
@@ -4361,14 +4373,19 @@ static void TestUnreadMarkerStays() {
     }
     const std::string bytes = ReadText(marker);
     std::unique_ptr<Held> held;
+    bool unreadable = false;
     Fake f;
-    f.on_extract = [&] { held = std::make_unique<Held>(marker); };  // after what is due was found out
+    f.on_extract = [&] {  // after what is due was found out
+      held = std::make_unique<Held>(marker);
+      unreadable = held->ok();
+    };
     f.chunks = f.stage_chunks = {"@refused locked doa2u.ready is in use\n@result failed -\n"};
     f.exit = f.stage_exit = 1;
     f.writes = f.stage_writes = [&] { held.reset(); };
     Flow flow(f.Make());
     flow.SetSource(e.root / "d.iso");
     CHECK(flow.Start(e.game, e.ud, e.exe));
+    if (!unreadable) continue;  // Linux as root
     CHECK_LINES(f.order, (Lines{"extract", costumes ? "start" : "stages"}));
     CHECK(ReadText(marker) == bytes);
     CHECK(FindInUse(costumes ? kSwapGame : kStageSwap, e.ud).waits && flow.result() && flow.result()->restart_needed);
@@ -4397,6 +4414,120 @@ static void TestUnreadMarkerStays() {
     if (held && held->ok()) {
       CHECK(fs::exists(marker) && AnyHas(f.logs, "doa2u.ready stays: "));
     }
+  }
+}
+
+// The upscaling of the stages is gone before anything of an import starts.
+static void TestStopUpscaler() {
+  const auto gone = [](const std::function<bool()>&) { return true; };
+  g_row = "stop_upscaler_first";
+  {
+    Env e = MakeStageEnv(g_row);
+    WriteFile(e.root / "d.iso", "x");
+    Fake f;
+    f.stop = gone;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"stop", "extract", "start", "stages"}));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+  }
+  g_row = "stop_upscaler_before_the_download";  // the download replaces the folder that the upscaling runs from
+  {
+    Env e = MakeReleaseEnv(g_row, false, "", true);
+    Fake f;
+    f.pin = TestPin();
+    f.get_install = true;
+    f.stop = gone;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.order.size() >= 2 && f.order[0] == "stop" && f.order[1] == "get");
+  }
+  g_row = "stop_upscaler_stage_update";
+  {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    f.stop = gone;
+    Flow flow(f.Make());
+    CHECK(flow.StartStageUpdate(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"stop", "stages"}));
+  }
+  g_row = "stop_upscaler_nothing_due";
+  {
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    PutStages(e.ud / "stages" / "doa2u");
+    Fake f;
+    f.stop = gone;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(f.order.empty() && AllCurrent(flow));
+  }
+  g_row = "stop_upscaler_never_ends";  // the import does not go on beside it
+  for (const bool update : {false, true}) {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    f.stop = [](const std::function<bool()>&) { return false; };
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(update ? flow.StartStageUpdate(e.game, e.ud, e.exe) : flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, Lines{"stop"});
+    CHECK(flow.stage() == Stage::kResult && flow.result()->outcome == Outcome::kFailed && !flow.result()->stages && flow.can_retry());
+    CHECK_LINES(flow.ResultLines(), (Lines{"The DOA2U import failed (the upscaling of the stages has not ended yet; wait a minute, then "
+                                           "import again). Nothing was changed."}));
+    CHECK(f.pending_calls == (update ? std::vector<bool>{} : std::vector<bool>{true}));  // it is offered again
+  }
+  g_row = "stop_upscaler_cancelled";
+  {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    f.real_thread = true;
+    std::atomic<bool> inside{false}, asked{false};
+    f.stop = [&](const std::function<bool()>& cancelled) {
+      inside = true;
+      const auto end = Clock::now() + std::chrono::seconds(4);
+      while (!cancelled() && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      asked = cancelled();
+      return false;
+    };
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    const auto end = Clock::now() + std::chrono::seconds(4);
+    while (!inside && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    flow.Cancel();
+    if (f.thread.joinable()) f.thread.join();
+    while (!f.posts.empty()) {
+      const auto post = std::move(f.posts.front());
+      f.posts.pop_front();
+      post();
+    }
+    CHECK(asked && flow.result() && flow.result()->outcome == Outcome::kCancelled);
+    CHECK_LINES(f.order, Lines{"stop"});
+  }
+}
+
+// The report of the command `upscale`.
+static void TestUpscaledPictures() {
+  g_row = "upscaled_pictures";
+  const fs::path path = Fresh(g_row) / "r.json";
+  const auto read = [&](const std::string& text) {
+    WriteFile(path, text);
+    return ReadUpscaledPictures(path);
+  };
+  CHECK(!ReadUpscaledPictures(path));
+  const auto r = read("{\"failed\": [{\"stage\": \"x\"}], \"pictures\": {\"all\": 221, \"made\": 2, \"kept_original\": [\"a\", \"b\"], \"from_store\": 0}, \"result\": \"ready\"}");
+  CHECK(r && r->all == 221 && r->kept_original == 2);
+  const auto none = read("{\"pictures\": {\"kept_original\": [], \"all\": 5}}");
+  CHECK(none && none->all == 5 && none->kept_original == 0);
+  for (const char* bad : {"", "[]", "{}", "{\"pictures\": 3}", "{\"pictures\": {\"all\": 5}}", "{\"pictures\": {\"kept_original\": [\"a\"]}}",
+                          "{\"pictures\": {\"all\": \"5\", \"kept_original\": []}}", "{\"pictures\": {\"all\": 5, \"kept_original\": [\"a\""}) {
+    CHECK(!read(bad));
   }
 }
 
@@ -5332,6 +5463,8 @@ int main() {
   TestUnreadReport();
   TestReadyMarkerIsOurs();
   TestUnreadMarkerStays();
+  TestStopUpscaler();
+  TestUpscaledPictures();
   TestOldImporter();
   TestRestartForEarlier();
   TestDamagedManifest();

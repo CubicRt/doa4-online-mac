@@ -1,5 +1,5 @@
 // The DOA2U one-pick import: the child-process runner (one-pick plan Task 3, spec 4.2). The game runs the Python
-// importer in the background through ChildJob (hidden, below-normal priority, inside a Job Object that ends the whole
+// importer in the background through ChildJob (hidden, at normal priority unless asked, inside a Job Object that ends the whole
 // tree), and reads its "@" progress lines from the log file with LogTail and ParseAtLine. The code is generic: an exe,
 // its arguments, a working folder and a log. ParseAtLine, QuoteArg, BuildCommandLine and LogTail build everywhere;
 // ChildJob runs on Windows only (elsewhere Start returns null with the error "unsupported").
@@ -65,7 +65,7 @@ inline constexpr unsigned kKilledExitCode = 0xC000013A;
 
 // A child process tree inside a Job Object (Windows). Start creates the log with CREATE_NEW (on a clash it takes
 // <stem>-2<ext> ... <stem>-99<ext>; log_path() is the name actually created, so a reader never sees an earlier run's
-// lines), starts `exe` with `args` in `cwd` with CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
+// lines), starts `exe` with `args` in `cwd` with CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED,
 // stdout and stderr on the log, stdin on the NUL device, and only those two handles inherited
 // (PROC_THREAD_ATTRIBUTE_HANDLE_LIST); it assigns the process to a job with KILL_ON_JOB_CLOSE, then resumes it.
 // Kill ends the whole tree (TerminateJobObject with kKilledExitCode); so does the destructor, by closing the job.
@@ -73,10 +73,12 @@ class ChildJob {
  public:
   // Null on failure, with the reason in *error (when error is not null). When reject_cfg is true on Windows, a child
   // created with Control Flow Guard (CFG) enabled is terminated while still suspended and refused (Unicorn's longjmp
-  // fast-fails with 0xC0000409 under CFG).
+  // fast-fails with 0xC0000409 under CFG). low_priority: BELOW_NORMAL_PRIORITY_CLASS instead (Linux: 10 nicer than the
+  // game), for the child and for what it starts.
   static std::unique_ptr<ChildJob> Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
                                          const std::filesystem::path& cwd, const std::filesystem::path& log,
-                                         std::string* error, bool reject_cfg = false);
+                                         std::string* error, bool reject_cfg = false,
+                                         bool low_priority = false);
   ~ChildJob();
   ChildJob(const ChildJob&) = delete;
   ChildJob& operator=(const ChildJob&) = delete;

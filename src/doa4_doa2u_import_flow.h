@@ -93,6 +93,9 @@ inline constexpr std::string_view kMissingImporterLine =
 inline constexpr std::string_view kUnsupportedLine = "The DOA2U import runs on Windows only for now.";
 inline constexpr std::string_view kReimportLine =
     "These costumes were built by an older importer. Import them again to get the newest ones.";
+// kFailed's detail when Effects::stop_upscaler gave up.
+inline constexpr std::string_view kStillUpscaling =
+    "the upscaling of the stages has not ended yet; wait a minute, then import again";
 inline constexpr std::string_view kBusyText = "Wait for the DOA2U import to finish first.";
 inline constexpr std::string_view kAsciiLimitLine =
     "The DOA2U import cannot use a folder whose name has letters outside English yet.";
@@ -243,6 +246,7 @@ struct JobRequest {
   std::vector<std::wstring> args;  // after the program
   std::filesystem::path cwd;
   std::filesystem::path log;       // the requested log name; the job may create another (log_path)
+  bool low_priority = false;       // below the game's; the imports run at normal priority
 };
 // What ChildJob offers. running() and exit_code() are called by the worker; Kill() by the worker and by Shutdown (UI
 // thread), so it must be safe from two threads.
@@ -252,6 +256,8 @@ struct Job {
   virtual int exit_code() const = 0;
   virtual void Kill() = 0;
   virtual std::filesystem::path log_path() const = 0;
+  // Everything the child started has ended too. running() is about the child itself, and a kill takes a moment.
+  virtual bool gone() const { return !running(); }
 };
 // Null with *error on failure; may throw (ChildJob::Start's u8string, Task 3 review M5): the flow catches it.
 using StartJobFn = std::function<std::unique_ptr<Job>(const JobRequest&, std::string* error)>;
@@ -313,6 +319,11 @@ struct Effects {
   std::optional<doa2u_importer::Pin> pin;
   GetImporterFn get_importer;
   std::filesystem::path exe_folder;
+  // The upscaling of the stages (doa2u_upscale::UpscaleJob::Stopper) uses the same importer and the same files. When something is
+  // due, the worker calls this first of all, before a download (which replaces the importer's folder) and before any child: it ends
+  // the upscaling and waits until it is gone, with a bound of its own, or until `cancelled` says so. False: the import ends there
+  // (kFailed, kStillUpscaling), nothing was started. It captures nothing of the app, as start_job. Empty: nothing to stop.
+  std::function<bool(const std::function<bool()>& cancelled)> stop_upscaler;
 };
 
 struct ResultLine;
@@ -446,6 +457,11 @@ Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested)
 StageResult JudgeStages(const ChildLines& lines, int exit_code, bool cancel_requested);
 // `failed` and `kept` of a kPartial result, from the report of stages/run.py. False when it cannot be read.
 bool ReadStageFailures(const std::filesystem::path& report, StageResult& out);
+// What the report of `upscale` (stages/upscale.py) says of its pictures. nullopt when it cannot be read or does not say it.
+struct UpscaledPictures {
+  int all = 0, kept_original = 0;
+};
+std::optional<UpscaledPictures> ReadUpscaledPictures(const std::filesystem::path& report);
 // wrong-doa2u, doa4-files-differ, no-space, no-write, read-error -> their outcome; every other code -> kFailed.
 Outcome OutcomeForRefusal(std::string_view code);
 // The result screen's lines for `r`: the costumes, then the stages, then the restart. A line of a part that is ready or up to date

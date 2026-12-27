@@ -583,7 +583,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // app, flow.h Effects); exe_folder is what DownloadNote() reads (left empty, a release exe would always show it).
     fx.pin = doa4::doa2u_importer::GameReleasePin();
     fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
-      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(doa4::doa2u_importer::kImporterPackage), c, p);
     };
     fx.exe_folder = ExeFolder();
     doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
@@ -721,7 +721,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA3-IMPORT] {}", line); };
     fx.pin = doa4::doa2u_importer::GameReleasePin();
     fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
-      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(doa4::doa2u_importer::kImporterPackage), c, p);
     };
     fx.exe_folder = ExeFolder();
     doa3_flow_ = std::make_unique<doa4::doa3_import::Flow>(std::move(fx));

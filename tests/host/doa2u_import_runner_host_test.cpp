@@ -30,6 +30,9 @@
 #include <shellapi.h>
 #include <tlhelp32.h>
 #pragma comment(lib, "shell32.lib")
+#else
+#include <algorithm>
+#include <sys/resource.h>
 #endif
 
 static int g_checks = 0;
@@ -540,11 +543,28 @@ void EndSurvivors() {
 }
 #endif
 
+#if defined(_WIN32)
+void TestLowPriority() {
+  Group("child_low_priority");
+  std::string err;
+  const auto before = ChildrenOf(GetCurrentProcessId(), L"cmd.exe");
+  auto j = imp::ChildJob::Start(ComSpec(), {L"/d", L"/c", kPing}, g_dir, g_dir / "low.log", &err, false, true);
+  CHECK(j != nullptr);
+  if (!j) return;
+  const Tree t = FindTree(before);
+  CHECK(t.cmd_h != nullptr && GetPriorityClass(t.cmd_h) == BELOW_NORMAL_PRIORITY_CLASS);
+  CHECK(t.ping_h != nullptr && GetPriorityClass(t.ping_h) == BELOW_NORMAL_PRIORITY_CLASS);  // what it starts too
+  j->Kill();
+  CHECK(WaitFor([&] { return j->active_processes() == 0; }, 5000));
+}
+#endif
+
 void TestChild() {
 #if defined(_WIN32)
   TestChildBasics();
   TestChildRejectCfg();
   TestChildKill();
+  TestLowPriority();
   TestChildDestructor();
   TestChildHandleList();
   EndSurvivors();
@@ -563,6 +583,17 @@ void TestChild() {
     imp::LogTail tail(j->log_path());
     const auto lines = tail.ReadNewLines();
     CHECK(lines.size() == 1 && lines[0] == "hello_posix");
+  }
+  for (const bool low : {false, true}) {
+    auto nice = imp::ChildJob::Start("/bin/sh", {L"-c", L"nice"}, g_dir, g_dir / "nice.log", &err, false, low);
+    CHECK(nice != nullptr);
+    if (!nice) continue;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (nice->running() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const auto lines = imp::LogTail(nice->log_path()).ReadNewLines();
+    CHECK(lines.size() == 1 && lines[0] == std::to_string(std::min(19, ::getpriority(PRIO_PROCESS, 0) + (low ? 10 : 0))));
   }
   // Kill stops a long-running child process group cleanly.
   auto sleeper = imp::ChildJob::Start("/bin/sh", {L"-c", L"sleep 30"}, g_dir, g_dir / "x.log", &err);
