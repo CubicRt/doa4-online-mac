@@ -604,7 +604,8 @@ The same names are in the README's Credits section.
 - sheikproject (https://github.com/sheikproject): the DOAX2 swimsuit converter is built on their version of the
   original Blender script to import models into DOA4, found on the XeNTaX forums. That script could load a basic
   armature and the models; sheikproject heavily modified and updated it, and the converter's recipe follows their
-  version. The original script's author is not known.
+  version. The original script's author is not known. The DOA2U stage converter's code for
+  the Xbox 360's picture tiling comes from the same script.
 - Kenney (https://kenney.nl): the PlayStation, Nintendo Switch and Steam Deck button icons ("Input Prompts", CC0; above).
 - Thanks to everyone who helped playtest the online play.
 - GGPO: no GGPO code is taken. GekkoNet is inspired by it and carries no GGPO code, so no GGPO notice is needed.
