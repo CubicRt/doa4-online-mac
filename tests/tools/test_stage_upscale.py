@@ -671,6 +671,26 @@ class Starts(WithTheFake):
             self.upscale(some(20))
         self.assertEqual(len(self.starts()), 1)
 
+    @unittest.skipIf(os.name == "nt", "Windows gives a code and no text")
+    def test_a_library_that_cannot_be_loaded_just_now(self):
+        """It is there, and the system had no memory or file number for it, or it was being replaced. The next start may find it."""
+        number = 1000
+        for library in ("libvulkan.so.1", "libgomp.so.1"):
+            for why in ("failed to map segment from shared object", "cannot open shared object file: Error 24",
+                        "cannot open shared object file: Too many open files", "cannot open shared object file: Permission denied", "file too short",
+                        "cannot read file data: Input/output error", "cannot allocate memory in static TLS block"):
+                order = "library %s: %s" % (library, why)
+                with self.subTest(order):
+                    self.orders(starts=[order, "good"])
+                    number += 3
+                    pictures = {"p%d" % n: picture(n) for n in range(number, number + 3)}
+                    self.right(self.upscale(pictures), pictures)
+                    self.assertGreater(len(self.starts()), 1)
+        self.orders(starts=["library libvulkan.so.1: file too short"])
+        with self.refused("upscaler-failed", "code 127"):      # it stays so: the usual three starts
+            self.upscale(some(20))
+        self.assertEqual(len(self.starts()), 3)
+
     def test_nothing_works_at_all(self):
         """Three starts say so, each with other pictures, the last with a small one alone."""
         pictures = {**some(20, w=32, h=32), "small": picture(99)}

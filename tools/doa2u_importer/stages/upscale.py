@@ -88,7 +88,8 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 NO_MESSAGE_BOXES = 1 | 2                # SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX
 LIBRARY_MISSING = 0xC0000135            # Windows found no vulkan-1.dll; the upscaler brings its other library itself
-NO_LIBRARY = re.compile(r"error while loading shared libraries: ([^\s:]+):")     # Linux; the upscaler ends with 127 then
+# Linux; the upscaler ends with 127 then. Only this text means that the library is not there: with any other the next start may work.
+NO_LIBRARY = re.compile(r"error while loading shared libraries: ([^\s:]+): cannot open shared object file: No such file or directory")
 LONGEST_PATH = 259                      # letters: what a program for Windows can open
 LINK = "doa2u-upscaler-"                # the junctions in the temporary folder (_plain_name)
 LAST_CHUNK = bytes(4) + b"IEND" + bytes([0xAE, 0x42, 0x60, 0x82])       # the end of every PNG file
