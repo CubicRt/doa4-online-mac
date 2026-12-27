@@ -18,6 +18,7 @@
 #include <map>
 #include <string>
 #include <system_error>
+#include <tuple>
 #include <vector>
 
 #if defined(_WIN32)
@@ -87,6 +88,10 @@ File Peaks() {
   AddFloats(f, "Gl2Crystals", 5, 2);
   AddFloats(f, "Gl1SlopeEdge", 3, 2);
   AddFloats(f, "GlSuns", 2, 3);
+  AddFloats(f, "Gl2Skylight", 1, 2);
+  AddFloats(f, "RabbitJoints", kRabbitBones, 3);
+  AddFloats(f, "Gl2SparkDrag", 1, 1);
+  f["Gl2SparkDrag"].F(0, 0) = 0.5f;
   AddShorts(f, "Gl2SparkColors", 8, 3);
   for (int i = 0; i < 24; ++i) f["Gl2SparkColors"].shorts[size_t(i)] = int16_t(i * 11);
   AddShorts(f, "RabbitParents", kRabbitBones);
@@ -132,6 +137,11 @@ File Sea() {
   AddFloats(f, "ChainAnchors", 4, 2);
   AddFloats(f, "SeaFishMotion", 2, 13);
   AddFloats(f, "SeaGodrayDrift", 8, 0);
+  AddFloats(f, "SeaFishWag", 1, 2);
+  AddFloats(f, "SeaTunnel", 1, 4);
+  AddFloats(f, "ChainMotion", 1, 4);
+  AddFloats(f, "SpecialMotion", 1, 7);
+  for (uint32_t i = 0; i < 3; ++i) f["SpecialMotion"].F(0, i) = 0.25f * float(i + 1);
   AddShorts(f, "MorphShark0Body", 5, 186, 3);
   AddShorts(f, "MorphShark1Body", 5, 186, 3);
   AddShorts(f, "MorphShark2Body", 5, 186, 3);
@@ -259,6 +269,9 @@ void TestEveryNumberLandsInItsField() {
       CHECK(t->slope_edge[i].x == f["Gl1SlopeEdge"].F(i, 0) && t->slope_edge[i].z == f["Gl1SlopeEdge"].F(i, 1));
     }
     CHECK(Same(t->suns, f["GlSuns"]));
+    CHECK(t->skylight.x == f["Gl2Skylight"].F(0, 0) && t->skylight.z == f["Gl2Skylight"].F(0, 1));
+    CHECK(Same(t->rabbit_joints, f["RabbitJoints"]));
+    CHECK(t->spark_drag == 0.5f);
     for (uint32_t i = 0; i < 8; ++i) CHECK(t->spark_colors[i] == ((33 * i) << 16 | (33 * i + 11) << 8 | (33 * i + 22)));
     for (uint32_t i = 0; i < kRabbitBones; ++i) CHECK(t->rabbit_parents[i] == i / 2);
   }
@@ -306,6 +319,15 @@ void TestEveryNumberLandsInItsField() {
             m.offset == w.F(i, 12));
     }
     for (uint32_t i = 0; i < 8; ++i) CHECK(t->godray_drift[i] == f["SeaGodrayDrift"].F(i, 0));
+    Table &wag = f["SeaFishWag"], &tunnel = f["SeaTunnel"], &chain = f["ChainMotion"], &m = f["SpecialMotion"];
+    CHECK(t->fish_wag.turn == wag.F(0, 0) && t->fish_wag.beat == wag.F(0, 1));
+    CHECK(t->tunnel.rings_y == tunnel.F(0, 0) && t->tunnel.rings_z == tunnel.F(0, 1) && t->tunnel.end_z == tunnel.F(0, 2) &&
+          t->tunnel.left_x == tunnel.F(0, 3));
+    CHECK(t->chain_motion.keeps == chain.F(0, 0) && t->chain_motion.back == chain.F(0, 1) &&
+          t->chain_motion.follows == chain.F(0, 2) && t->chain_motion.knock == chain.F(0, 3));
+    CHECK(t->special_motion.drag == m.F(0, 0) && t->special_motion.brake == m.F(0, 1) && t->special_motion.idle_brake == m.F(0, 2) &&
+          t->special_motion.thrust == m.F(0, 3) && t->special_motion.drift == m.F(0, 4) &&
+          t->special_motion.slow == m.F(0, 5) && t->special_motion.fastest == m.F(0, 6));
     const char* const animals[] = {"Shark0", "Shark1", "Shark2", "Whale"};
     for (uint32_t i = 0; i < kBigSwimmers; ++i) {
       CHECK(Same(t->big_bodies[i], f[std::string("Morph") + animals[i] + "Body"]));
@@ -387,7 +409,7 @@ void TestEveryTableAndSize() {
       }
     }
   }
-  CHECK(tables == 8 + 3 + 19);
+  CHECK(tables == 11 + 3 + 23);
 }
 
 void TestNoNumberThatIsNone() {
@@ -496,6 +518,14 @@ void TestMeaning() {
   CHECK(Set(kSea, "SeaFishMotion", 0, 0, 1e-38f) == bad("SeaFishMotion", 0, "it does not move"));
   CHECK(Set(kSea, "SeaFishMotion", 1, 0, 0) == bad("SeaFishMotion", 1, "it does not move"));
   CHECK(Set(kSea, "SeaFishMotion", 0, 0, -1) == bad("SeaFishMotion", 0, "it does not move"));
+  // what is left of a speed after a frame: a part of it
+  for (const auto& [kind, table, column] : {std::tuple(kPeaks, "Gl2SparkDrag", 0u), std::tuple(kSea, "SpecialMotion", 0u),
+                                            std::tuple(kSea, "SpecialMotion", 1u), std::tuple(kSea, "SpecialMotion", 2u)}) {
+    CHECK(Set(kind, table, 0, column, 1.0f) == "listed");
+    CHECK(Set(kind, table, 0, column, std::nextafter(1.0f, 2.0f)) == bad(table, 0, "it is no part of a speed"));
+    CHECK(Set(kind, table, 0, column, 0.001f) == "listed");
+    CHECK(Set(kind, table, 0, column, 0.0f) == bad(table, 0, "it is no part of a speed"));
+  }
   // schools of fish
   const char* const s = "FishSchools";
   CHECK(Set(kSea, s, 20, 0, 17) == "listed");

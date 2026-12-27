@@ -47,6 +47,9 @@ struct FrozenPeaksTables {
   std::array<Point, 2> suns{};              // of the upper and of the lower stage
   std::array<uint32_t, 8> spark_colors{};   // of ice dust and crystal splinters, 0xRRGGBB
   std::array<uint8_t, kRabbitBones> rabbit_parents{};  // the bone each bone hangs on; the first one on itself
+  std::array<Point, kRabbitBones> rabbit_joints{};     // the place of each bone on that one; the first one's says nothing
+  GroundPoint skylight{};                              // of the lower stage; the ice motes fall round it
+  float spark_drag = 0.0f;  // the part of its speed that a splinter's spark has after a 1/60 s
 };
 
 // ---- New Zack Island (kind 2) ----
@@ -82,6 +85,30 @@ struct BigSwimmer {
   uint8_t can_roll;
 };
 
+// The turning of a rigid fish from side to side, in 65536ths of a turn.
+struct FishWag {
+  float turn;  // how far
+  float beat;  // how much of a whole beat a 1/60 s is, at the school's speed
+};
+// Where the glass tunnel begins and its chains hang, before the stage is moved down.
+struct Tunnel {
+  float rings_y, rings_z;  // of the rings that the chains hang on
+  float end_z, left_x;     // the wall beyond end_z is the tunnel's, from left_x to -left_x its arch
+};
+// The swinging of a chain's two ends, a 1/60 s at a time.
+struct ChainMotion {
+  float keeps;    // the part of its speed that an end keeps
+  float back;     // how much of its place pulls it back, below 0
+  float follows;  // how much of the other end's lead pulls it along
+  float knock;    // the speed from a hit
+};
+// The special swimmer: speeds are in metres a 1/60 s.
+struct SpecialMotion {
+  float drag, brake, idle_brake;  // the part of its speed that it has after a 1/60 s: always, braking, and beside a waypoint
+  float thrust, drift;            // what a stroke and a small turn of its fins add
+  float slow, fastest;            // below the one it strikes again, over the other it never swims
+};
+
 // An animal's points in each of its poses.
 struct Shape {
   uint32_t points = 0;
@@ -103,6 +130,10 @@ struct AquariumTables {
   std::array<Point, 10> jellyfish{};
   std::array<std::array<float, 2>, 4> chain_anchors{};  // x of the right and of the left end
   sea_fish::MotionParams motion_open_water{}, motion_under_glass{};  // how fast the schools are and how they bunch
+  FishWag fish_wag{};
+  Tunnel tunnel{};
+  ChainMotion chain_motion{};
+  SpecialMotion special_motion{};
   std::array<float, 8> godray_drift{};  // how far the picture of each curtain of light moves in a frame
 };
 

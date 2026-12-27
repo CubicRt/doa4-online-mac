@@ -615,13 +615,14 @@ inline float GlRand01() {
 }
 void InitGl2IceMotes() {
   g_gl2_motes_inited = true;
+  const GroundPoint middle = g_tables.frozen_peaks->skylight;
   for (uint32_t i = 0; i < kGl2MoteCount; ++i) {
     auto& m = g_gl2_motes[i];
     const float ang = GlRand01() * 6.2831853f;
     const float rad = std::sqrt(GlRand01()) * 8.2f;
-    m.x = 0.0f + std::cos(ang) * rad;
+    m.x = middle.x + std::cos(ang) * rad;
     m.y = 0.20f + GlRand01() * 9.5f;
-    m.z = 0.0f + std::sin(ang) * rad;
+    m.z = middle.z + std::sin(ang) * rad;
     m.vx = (GlRand01() - 0.5f) * 0.14f;
     m.vy = -(0.28f + GlRand01() * 0.32f);
     m.vz = -(0.08f + GlRand01() * 0.22f);
@@ -3845,7 +3846,7 @@ void UpdateDynamicParticles(uint8_t* base) {
         return mm(mm(rot_y(ry), rot_x(rx)), rot_z(rz));
       };
 
-      // Exact pdg01.cat bone rest offsets scaled by 0.0f
+      // Ours has 0.72 of the size of DOA2U's rabbit, so its bones are that much closer together too
       constexpr float kS = 0.72f;
       constexpr float kPiHalf = 1.57079632f;
       const Mat3 kRxP90 = rot_x( kPiHalf);
@@ -3855,9 +3856,10 @@ void UpdateDynamicParticles(uint8_t* base) {
 
       Mat3 bm[15];
       float bp[15][3];
-      auto child_pos = [&](int par, const Mat3& pm, float ox, float oy, float oz, int dst) {
+      auto child_pos = [&](int par, const Mat3& pm, int dst) {
+        const Point& joint = rabbit.rabbit_joints[dst];
         float dx, dy, dz;
-        mv(pm, ox * kS, oy * kS, oz * kS, dx, dy, dz);
+        mv(pm, joint[0] * kS, joint[1] * kS, joint[2] * kS, dx, dy, dz);
         bp[dst][0] = bp[par][0] + dx;
         bp[dst][1] = bp[par][1] + dy;
         bp[dst][2] = bp[par][2] + dz;
@@ -3870,48 +3872,48 @@ void UpdateDynamicParticles(uint8_t* base) {
       bm[0] = mm(M0_s, kRxP90);
 
       // Torso (bone 1) & Head+Ears (bone 2)
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(0, bm[0], 1);
       const Mat3 B1 = sample_bone(1);
       const Mat3 M1_s = mm(M0_s, B1);
       bm[1] = mm(bm[0], B1);
 
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(1, bm[1], 2);
       bm[2] = mm(M1_s, sample_bone(2));
 
       // Left Hind Leg (DOA4 sBRI bones 3, 4, 5)
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(0, bm[0], 3);
       bm[3] = mm(M0_s, sample_bone(3));
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(3, bm[3], 4);
       bm[4] = mm(bm[3], sample_bone(4));
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(4, bm[4], 5);
       bm[5] = mm(bm[4], sample_bone(5));
 
       // Right Hind Leg (DOA4 sBRI bones 6, 7, 8)
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(0, bm[0], 6);
       bm[6] = mm(M0_s, sample_bone(6));
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(6, bm[6], 7);
       bm[7] = mm(bm[6], sample_bone(7));
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(7, bm[7], 8);
       bm[8] = mm(bm[7], sample_bone(8));
 
       // Left Front Arm (DOA4 sBRI bones 9, 10, 11; pdg01 -X arm mapped to -Y via Rz(+90 deg))
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(1, bm[1], 9);
       const Mat3 M9_s = mm(M1_s, sample_bone(9));
       bm[9] = mm(M9_s, kRzP90);
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(9, bm[9], 10);
       const Mat3 M10_s = mm(M9_s, sample_bone(10));
       bm[10] = mm(M10_s, kRzP90);
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(10, bm[10], 11);
       bm[11] = mm(mm(mm(M10_s, sample_bone(11)), kPawFix), kRzP90);
 
       // Right Front Arm (DOA4 sBRI bones 12, 13, 14; pdg01 +X arm mapped to -Y via Rz(-90 deg))
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(1, bm[1], 12);
       const Mat3 M12_s = mm(M1_s, sample_bone(12));
       bm[12] = mm(M12_s, kRzM90);
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(12, bm[12], 13);
       const Mat3 M13_s = mm(M12_s, sample_bone(13));
       bm[13] = mm(M13_s, kRzM90);
-      child_pos(kRabbitJointFromTheGame);
+      child_pos(13, bm[13], 14);
       bm[14] = mm(mm(mm(M13_s, sample_bone(14)), kPawFix), kRzM90);
 
       // Ear bounce/twitch angles from DOA4 sBRI bones 15 (L ear) & 16 (R ear)
@@ -4125,6 +4127,7 @@ void UpdateDynamicParticles(uint8_t* base) {
       IsGuestRwMapped(g_gl2_motes_vb_addr, 300u * 4u * 20u)) {
     if (g_active_tier == 1u && g_fp_select_mode != 0u) {
       if (!g_gl2_motes_inited) InitGl2IceMotes();
+      const GroundPoint middle = g_tables.frozen_peaks->skylight;
       for (uint32_t i = 0; i < kGl2MoteCount; ++i) {
         auto& m = g_gl2_motes[i];
         m.x += m.vx * dt;
@@ -4143,21 +4146,21 @@ void UpdateDynamicParticles(uint8_t* base) {
             // Respawn near cavern skylight opening (0x700990)
             const float ang = GlRand01() * 6.2831853f;
             const float rad = std::sqrt(GlRand01()) * 8.2f;
-            m.x = 0.0f + std::cos(ang) * rad;
+            m.x = middle.x + std::cos(ang) * rad;
             m.y = 5.5f + GlRand01() * 5.0f;
-            m.z = 0.0f + std::sin(ang) * rad;
+            m.z = middle.z + std::sin(ang) * rad;
             m.vx = (GlRand01() - 0.5f) * 0.14f;
             m.vy = -(0.28f + GlRand01() * 0.32f);
             m.vz = -(0.08f + GlRand01() * 0.22f);
           }
         }
         // Second cavern slope/wall bounce plane around perimeter radius ~8.5m
-        const float dx_c = m.x - 0.0f, dz_c = m.z - 0.0f;
+        const float dx_c = m.x - middle.x, dz_c = m.z - middle.z;
         const float r_c = std::sqrt(dx_c * dx_c + dz_c * dz_c);
         if (r_c > 8.6f) {
           const float inv = 1.0f / r_c;
-          m.x = 0.0f + dx_c * inv * 0.0f;
-          m.z = 0.0f + dz_c * inv * 0.0f;
+          m.x = middle.x + dx_c * inv * 8.5f;
+          m.z = middle.z + dz_c * inv * 8.5f;
           m.vx = -m.vx * 0.7f - dx_c * inv * 0.15f;
           m.vz = -m.vz * 0.7f - dz_c * inv * 0.15f;
         }
@@ -4209,7 +4212,7 @@ void UpdateDynamicParticles(uint8_t* base) {
   // 10c. GL2 159-Slot Colored Crystal Shatter Sparkles & Shard-Bounce Sparkle Trails (DOA2U 0x1AD0F0 / 0x1AE0A0 / 0x7009A0)!
   if (g_active_stage_kind == 1u && g_gl2_csparks_vb_addr != 0u &&
       IsGuestRwMapped(g_gl2_csparks_vb_addr, 160u * 4u * 20u)) {
-    const float drag = std::pow(0.0f, dt * 0.0f);  // exact DOA2U 0x7014D0 = 0.0f
+    const float drag = std::pow(g_tables.frozen_peaks->spark_drag, dt * 60.0f);
     for (uint32_t i = 0; i < kGl2CSparkMax; ++i) {
       auto& sp = g_gl2_csparks[i];
       if (!sp.active || g_active_tier != 1u) {
@@ -4420,11 +4423,10 @@ void UpdateDynamicParticles(uint8_t* base) {
           WriteSeaSwimmerCopy(base, slot, copy_idx, px, py, pz, heading + wag, pitch, 0.0f, fsc, fsc, fsc,
                               0.045f, fish.swim * (11.0f + h3 * 3.0f) + h0 * 6.283f, 7.5f, s_alpha);
         } else {
-          // 0x2243F0: every species turns by sin(phase) * 1092/65536 of a turn (6 degrees). The phase moves on
-          // 1456/65536 of a turn a frame (0.0f Hz) at the school's speed.
+          // 0x2243F0: every species turns from side to side by a sine whose phase moves on at the school's speed.
           constexpr float kTurn = 6.2831853f;
-          const float wag = (0.0f / 0.0f * kTurn) *
-                            std::sin(fish.swim * 0.0f * (0.0f / 0.0f * kTurn) + h0 * kTurn);
+          const float wag = (sea.fish_wag.turn / 65536.0f * kTurn) *
+                            std::sin(fish.swim * 60.0f * (sea.fish_wag.beat / 65536.0f * kTurn) + h0 * kTurn);
           WriteSeaSwimmerCopy(base, slot, copy_idx, px, py, pz, heading, pitch, 0.0f, fsc, fsc, fsc,
                               0.0f, 0.0f, 0.0f, s_alpha, wag);
         }
@@ -4579,6 +4581,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     //       + True 11-Pose APV Morph Blending (sSEA_dat.bin sub[18]) + Sightline Fade!
     if (g_sea_swimmers[7].vb_addr != 0u && !g_sea_swimmers[7].tpl.empty()) {
       auto& sp = g_sea_special;
+      const SpecialMotion& motion = sea.special_motion;
       if (!sp.inited) {
         sp.inited = true;
         sp.wp_idx = 2u;
@@ -4609,14 +4612,14 @@ void UpdateDynamicParticles(uint8_t* base) {
       };
       if (!sim_paused) {
         const float df = dt * 60.0f;
-        // Integrate position & global drag (0x780634 = 0.0f, max speed 0x78064C = 0.0f)
+        // Integrate position, global drag & greatest speed
         for (int c = 0; c < 3; ++c) {
           sp.pos[c] += sp.vel[c] * df;
-          sp.vel[c] *= std::pow(0.0f, df);
+          sp.vel[c] *= std::pow(motion.drag, df);
         }
         const float vlen = std::sqrt(sp.vel[0] * sp.vel[0] + sp.vel[1] * sp.vel[1] + sp.vel[2] * sp.vel[2]);
-        if (vlen > 0.0f) {
-          const float s = 0.0f / vlen;
+        if (vlen > motion.fastest) {
+          const float s = motion.fastest / vlen;
           sp.vel[0] *= s; sp.vel[1] *= s; sp.vel[2] *= s;
         }
         const float dx = sp.tgt[0] - sp.pos[0];
@@ -4659,14 +4662,14 @@ void UpdateDynamicParticles(uint8_t* base) {
             sp.morph_w = 0.0f;
             if (sp.t_state >= 1.0f) { sp.state = 2u; sp.t_state = 0.0f; }
             break;
-          case 2:  // Power thrust stroke (0x780640 = 0.0f)
+          case 2:  // Power thrust stroke
             sp.t_state = std::min(1.0f, sp.t_state + 0.016667f * df);
             sp.yaw = wrap_pi(sp.yaw + wrap_pi(want_yaw - sp.yaw) * 0.06f * df);
             sp.pitch += (want_pitch - sp.pitch) * 0.06f * df;
-            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(0.0f, df);
-            sp.vel[0] += fwd_x * 0.0f * df;
-            sp.vel[1] += fwd_y * 0.0f * df;
-            sp.vel[2] += fwd_z * 0.0f * df;
+            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(motion.brake, df);
+            sp.vel[0] += fwd_x * motion.thrust * df;
+            sp.vel[1] += fwd_y * motion.thrust * df;
+            sp.vel[2] += fwd_z * motion.thrust * df;
             sp.morph_mode = 0u;
             sp.morph_w = 0.5f * (1.0f - std::cos(sp.t_state * 3.1415926f));
             if (sp.t_state >= 1.0f) { sp.state = 3u; sp.t_state = 0.0f; sp.morph_w = 1.0f; }
@@ -4677,14 +4680,14 @@ void UpdateDynamicParticles(uint8_t* base) {
             if (dist_tgt < 5.0f) {
               sp.t_state = 0.0f;
               sp.state = ((sp_rand() & 7u) < 5u) ? 15u : 14u;
-            } else if (vlen < 0.0f) {
+            } else if (vlen < motion.slow) {
               sp.t_state = 0.0f;
               sp.state = 5u;
             }
             break;
           case 4:  // Slowdown recovery stroke
             sp.t_state = std::min(1.0f, sp.t_state + 0.016667f * df);
-            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(0.0f, df);
+            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(motion.brake, df);
             sp.morph_mode = 0u;
             sp.morph_w = 0.5f * (1.0f + std::cos(sp.t_state * 3.1415926f));
             if (sp.t_state >= 1.0f) {
@@ -4707,7 +4710,7 @@ void UpdateDynamicParticles(uint8_t* base) {
           case 6:  // Level out pitch
             sp.t_state = std::min(1.0f, sp.t_state + 0.016667f * df);
             sp.pitch *= std::pow(0.92f, df);
-            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(0.0f, df);
+            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(motion.idle_brake, df);
             if (sp.t_state >= 1.0f) { sp.state = 7u; sp.t_state = 0.0f; sp.morph_mode = 0u; sp.morph_w = 0.0f; }
             break;
           case 7:  // Hover decision
@@ -4722,8 +4725,8 @@ void UpdateDynamicParticles(uint8_t* base) {
           case 8: case 9: case 10: case 11: case 12: case 13: {
             // Subtle hover drifts with exact morph modes 1..4 (poses 7..10!)
             sp.t_state = std::min(1.0f, sp.t_state + 0.008333f * df);
-            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(0.0f, df);
-            const float impulse = (sp.t_state < 0.0f) ? (0.0f * df) : 0.0f;
+            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(motion.idle_brake, df);
+            const float impulse = (sp.t_state < 0.5f) ? (motion.drift * df) : 0.0f;
             if (sp.state == 8u)       { sp.morph_mode = 2u; sp.morph_w = 0.5f - 0.5f * std::cos(sp.t_state * 6.2831853f); sp.vel[0] += fwd_x * impulse; sp.vel[2] += fwd_z * impulse; }
             else if (sp.state == 9u)  { sp.morph_mode = 1u; sp.morph_w = 0.5f - 0.5f * std::cos(sp.t_state * 6.2831853f); sp.vel[0] -= fwd_x * impulse; sp.vel[2] -= fwd_z * impulse; }
             else if (sp.state == 10u) { sp.morph_mode = 4u; sp.morph_w = 0.5f - 0.5f * std::cos(sp.t_state * 6.2831853f); sp.vel[0] += rx_dir * impulse; sp.vel[2] += rz_dir * impulse; }
@@ -4736,7 +4739,7 @@ void UpdateDynamicParticles(uint8_t* base) {
           case 14:  // Arrival brake & level
             sp.t_state = std::min(1.0f, sp.t_state + 0.011111f * df);
             sp.pitch *= std::pow(0.92f, df);
-            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(0.0f, df);
+            for (int c = 0; c < 3; ++c) sp.vel[c] *= std::pow(motion.brake, df);
             sp.morph_mode = 0u;
             sp.morph_w = 0.5f * (1.0f + std::cos(sp.t_state * 3.1415926f));
             if (sp.t_state >= 1.0f) { sp.state = 7u; sp.t_state = 0.0f; sp.morph_w = 0.0f; }
@@ -4810,8 +4813,10 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
 
     // 12h. 4 Interactive Hanging Chains + Tunnel Arch + Glass Tank Wall Hits (exact DOA2U 0x224EB0!)
-    //      Triggers authentic env_SEA.wva SFX (0x1AB glass, 0x1AC chain rattle, 0x1AD arch clang) + spark bursts at y=0.0f!
+    //      Triggers authentic env_SEA.wva SFX (0x1AB glass, 0x1AC chain rattle, 0x1AD arch clang) + spark bursts at the rings' height!
     const auto& anchors = sea.chain_anchors;
+    const Tunnel& tunnel = sea.tunnel;
+    const ChainMotion& swing = sea.chain_motion;
     for (uint32_t p = 0; p < 2u; ++p) {
       if (g_sea_wall_sfx_cd[p] > 0.0f) g_sea_wall_sfx_cd[p] = std::max(0.0f, g_sea_wall_sfx_cd[p] - dt);
     }
@@ -4827,7 +4832,7 @@ void UpdateDynamicParticles(uint8_t* base) {
 
         if (wall_hit && g_sea_wall_sfx_cd[p] <= 0.0f) {
           g_sea_wall_sfx_cd[p] = 0.55f;
-          if (pz >= 0.0f) {
+          if (pz >= tunnel.end_z) {
             // Circular glass tank wall impact -> DOA2U cue 0x1AB (env_SEA[0])
             PlayCustomStageSfx(CustomSfxId::kSeaGlassHit, 0.85f);
           } else {
@@ -4840,30 +4845,21 @@ void UpdateDynamicParticles(uint8_t* base) {
             }
             if (hit_chain >= 0) {
               // Exact DOA2U 0x224EB0 hanging chain strike -> impulse + 3D spatial cue 0x1AC (emitter 0x371 is audio, not VFX).
-              // Optional custom bubble-burst VFX documented in docs/notes/custom_wall_hit_particle_bursts.md.
-              constexpr bool kEnableCustomSeaChainBubbles = false;
-              const float imp0 = 0.0f * (0.0f + hash01(g_particle_frame * 23u + p * 17u));
-              const float imp1 = 0.0f * (0.0f + hash01(g_particle_frame * 31u + p * 29u));
+              const float imp0 = swing.knock * (0.5f + hash01(g_particle_frame * 23u + p * 17u));
+              const float imp1 = swing.knock * (0.5f + hash01(g_particle_frame * 31u + p * 29u));
               g_sea_chains[hit_chain].v0 = -imp0;
               g_sea_chains[hit_chain].v1 = -imp1;
               g_sea_chains[hit_chain].hit_cd = 0.50f;
-              if constexpr (kEnableCustomSeaChainBubbles) {
-                SpawnSeaSparkBurst(px, 0.0f, pz, 16u, true);
-              }
               PlayCustomStageSfx(CustomSfxId::kSeaChainHit, 0.95f);
-            } else if (px >= 0.0f && px <= 0.0f &&
+            } else if (px >= tunnel.left_x && px <= -tunnel.left_x &&
                        !((px >= anchors[3][0] && px <= anchors[2][1]) || (px >= anchors[1][0] && px <= anchors[0][1]))) {
               // Exact DOA2U 0x224EB0 tunnel arch metal strike -> 3D spatial cue 0x1AD (emitter 0x372 is audio, not VFX).
-              constexpr bool kEnableCustomSeaChainBubbles = false;
-              if constexpr (kEnableCustomSeaChainBubbles) {
-                SpawnSeaSparkBurst(px, 0.0f, pz, 14u, false);
-              }
               PlayCustomStageSfx(CustomSfxId::kSeaArchHit, 0.90f);
             } else {
               PlayCustomStageSfx(CustomSfxId::kSeaGlassHit, 0.80f);
             }
           }
-        } else if (pz < 0.0f && pz > 0.0f && fspd[p] > 0.0f) {
+        } else if (pz < tunnel.end_z && pz > -12.5f && fspd[p] > 1.35f) {
           // Brushing past a chain while moving/attacking in the tunnel still sways it + soft rattle!
           for (uint32_t ci = 0; ci < 4u; ++ci) {
             if (g_sea_chains[ci].hit_cd > 0.0f) continue;
@@ -4882,22 +4878,22 @@ void UpdateDynamicParticles(uint8_t* base) {
       auto& ch = g_sea_chains[ci];
       if (!sim_paused) {
         if (ch.hit_cd > 0.0f) ch.hit_cd = std::max(0.0f, ch.hit_cd - dt);
-        const float nv0 = (ch.a1 - ch.a0) * 0.0f + ch.v0 * 0.0f + ch.a0 * 0.0f;
+        const float nv0 = (ch.a1 - ch.a0) * swing.follows + ch.v0 * swing.keeps + ch.a0 * swing.back;
         const float old_a0 = ch.a0;
         ch.v0 = nv0;
         ch.a0 = std::clamp(ch.a0 + ch.v0, -1.0f, 1.0f);
-        const float nv1 = (old_a0 - ch.a1) * 0.0f + ch.a1 * 0.0f + ch.v1 * 0.0f;
+        const float nv1 = (old_a0 - ch.a1) * swing.follows + ch.a1 * swing.back + ch.v1 * swing.keeps;
         ch.v1 = nv1;
         ch.a1 = std::clamp(ch.a1 + ch.v1, -1.0f, 1.0f);
       }
       if (g_sea_swimmers[0].vb_addr != 0u && !g_sea_swimmers[0].tpl.empty()) {
         // Exact DOA2U 0x2252F0 + 0x02DC70 + 0x2251C0: 6 interlocking chain links along cubic Bezier catenary
-        // between anchor rings at y = 0.0f + kSeaWorldYOff = 0.0fm, z = 0.0fm!
+        // between the anchor rings!
         const auto& slot = g_sea_swimmers[0];
         const float xA = anchors[ci][0];
         const float xB = anchors[ci][1];
-        const float yAnchor = 0.0f + kSeaWorldYOff;  // 0.0fm: exact railing & dolphin pedestal ring height!
-        const float zAnchor = 0.0f;
+        const float yAnchor = tunnel.rings_y + kSeaWorldYOff;  // the railing's rings
+        const float zAnchor = tunnel.rings_z;
         const float ang0 = (ch.a0 + 0.025f * std::sin(t * 1.1f + static_cast<float>(ci))) * 1.309f;
         const float ang1 = (ch.a1 + 0.025f * std::cos(t * 1.0f + static_cast<float>(ci))) * 1.309f;
         constexpr float kCtrlDrop = 0.28f;

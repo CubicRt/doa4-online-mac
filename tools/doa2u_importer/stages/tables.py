@@ -28,6 +28,7 @@ FROND_DIGITS = 2
 RIM_DIGITS = 2
 CRYSTAL_PLACE_DIGITS, CRYSTAL_TOP_DIGITS = 2, 1
 SUN_DIGITS = 3
+SKYLIGHT_DIGITS = 3
 # Shapes and keys are summed far more exactly than their last digit. None of them ends on a tie, so any rounding rule gives the
 # same there. The lengths of the fronds are another matter, see FROND_LENGTH_MOVES.
 SHAPE_UNITS = 1000.0        # animal shapes in millimetres
@@ -434,6 +435,14 @@ class Reader:
         """red, green, blue of the ice dust's eight colours"""
         return shorts([(c >> 16 & 255, c >> 8 & 255, c & 255) for c in self.xbe().read("8I", 0x7009A0)])
 
+    def Gl2Skylight(self):
+        """x and z of the opening in the ceiling of the lower stage."""
+        return rounded([self.xbe().read("f4xf", 0x700990)], SKYLIGHT_DIGITS).astype("<f4")
+
+    def Gl2SparkDrag(self):
+        """The part of its speed that a splinter's spark has after a frame."""
+        return np.array([self.xbe().read("f", 0x7014D0)], "<f4")
+
     def cliff_rim(self):
         return self.keep("rim", self.read_cliff_rim)
 
@@ -529,6 +538,11 @@ class Reader:
         """The bone each bone hangs on; the first one on itself."""
         return shorts(np.maximum(self.RabbitBones()[:, 1], 0))
 
+    def RabbitJoints(self):
+        """The place of each bone on the bone it hangs on; the game has them by node."""
+        nodes = self.xbe().rows("3f", 0x697460, len(RABBIT_NODES), 16)
+        return np.array([nodes[node] for node in RABBIT_NODES], "<f4")
+
     def RabbitPartBones(self):
         """part, the bone it moves with; by part."""
         own = [(part, bone) for bone, (part, _) in enumerate(self.RabbitBones().tolist())]
@@ -622,6 +636,23 @@ class Reader:
         (sea_fish::MotionParams). Four of the game's six blocks have the first row's, the other two the second row's."""
         return np.array([self.xbe().read("13f", address) for address in (0x77EEC8, 0x77EF68)], "<f4")
 
+    def SeaFishWag(self):
+        """How far a fish turns from side to side, and how much of a beat a frame is; 65536ths of a turn."""
+        return np.array([self.xbe().read("2f", 0x444764)], "<f4")
+
+    def SeaTunnel(self):
+        """y and z of the rings that the chains hang on, z where the tunnel begins, x of its left end."""
+        xbe = self.xbe()
+        return np.array([xbe.read("2f", 0x7804E4) + xbe.read("f", 0x4426A4) + xbe.read("f", 0x442C90)], "<f4")
+
+    def ChainMotion(self):
+        """What an end of a chain keeps of its speed, its pull back, the other end's pull, the speed from a hit."""
+        return np.array([self.xbe().read("4f", 0x780560)], "<f4")
+
+    def SpecialMotion(self):
+        """The special swimmer: three parts of its speed that it keeps, two pushes, the least and the most speed."""
+        return np.array([self.xbe().read("7f", 0x780634)], "<f4")
+
     def SeaGodrayDrift(self):
         """What the picture of each of the eight curtains of light moves sideways in a frame."""
         return np.array(self.xbe().rows("4xf", 0x77ED48, 8, 20), "<f4")[:, 0]
@@ -710,11 +741,14 @@ SHA256 = {
     "CrystalBoxes": "4089d1cc2eec75ec958acf501aa5f354b8c23fcc1017e8c89fc7f91c2a313c03",
     "Gl2Crystals": "811e7ca27e7557146ec23353c664cfb40fe20f285957f679ae904f8c61796f10",
     "Gl2SparkColors": "49926e1005782e676801887c37d1c292755cdf93dc8e69caf1968bb7d677b591",
+    "Gl2Skylight": "f5c461c753fbc70b0fb7f0d736c327a91d777c6fc8de3a27fc18c8f54ddc1462",
+    "Gl2SparkDrag": "93fcb1dc96468ce1443c3096a780db2a2d00361cc1feaeaae5688dd90d65d14a",
     "GlSuns": "26fb48cff95e8af2c62825e3cb290e4e72d9ebc717ea61e90521792c55c33acb",
     "Gl1FadeParts": "498e171f781b049001544f2a9f7b882a488d05d5eb932de6909262d7bfc96724",
     "Gl2FadeParts": "ff8dd894d674edcd8019a23178c9c91ef0d687737c01a813aa25e3651fe09c28",
     "RabbitBones": "01cabd4a1e2f0a3a11144206992f3d3fcb991b1cf6262a021ea1a31f4d74afb9",
     "RabbitParents": "a8a0679a585f0db4ecb29b8d5b71a8c4bd49efc056680517593eb5e9b903c1db",
+    "RabbitJoints": "3f2536578f2abf051d6c623657b4d4d2c2141a311af9262d7b57fbbd4dcc48ca",
     "RabbitSleevePairs": "35610f3700db950d14f4b967be1b2ba5a5c2d0ba0edb57cca26e6de9ac1408cb",
     "RabbitPartBones": "216ca976209a282aca4644a13601515eea1c8d7a09209d98310cb5b141ba21d6",
     "BunnyClips": "245871061d55eaf8298e0b97af7dca4e3b59f6077c82f9bacf3e99a0753fb0ef",
@@ -741,6 +775,10 @@ SHA256 = {
     "MorphSpecialBody": "c24f2ee6d17b457b9fb14138f31f67799289afc41891e7156a87caefa8923c3d",
     "JellyPos": "62df8f8be194c9f10f7d9dd7d7de367931a19eab0d046a6976a6d019dc77ccb6",
     "ChainAnchors": "32ac089f3a51a9fbe68939a085b9db0938b49b31f1d55ce6c374441ee8f9fb85",
+    "ChainMotion": "f3376e30b5ab31749a714f3fc8ee52ed889b248249ea773a3b95eadaa4c0d613",
+    "SeaTunnel": "e99b60e98d9ab84802754de2a602499a90875d751962e74e096c7bb05fb30cb5",
+    "SeaFishWag": "68409c1391c6784e0ce081434223b229c035945d63b1c8974e1a844eb1f1d2a0",
+    "SpecialMotion": "d86352a3b624a7a9eeac4cc3a35b38c99fd8c83f8e6f226e59aa4b7bcbbdf250",
     "SeaGodrayDrift": "396003b34ccce5965f04c6584bc1f3abed6ab96def0bd268f001c6a228d22bb3",
     "KelpSpots": "804f426c6a4e9dd9e79c1cf78ddc5ba655a194c2ff3ad82ad1a41eb09f9de49e",
     "SeaCutoutTextures": "0f1c5c0b5c56f3ab7c743328ce94623a9ad903a32f7e7c37bc281b6311e6054b",

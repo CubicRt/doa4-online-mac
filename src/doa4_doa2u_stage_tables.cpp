@@ -57,6 +57,19 @@ class Reader {
     if (!all.empty()) std::memcpy(out.data(), all.data(), sizeof(out));
   }
 
+  // A float table of one row, the record `out`.
+  template <typename Record>
+  void One(const char* table, Record& out) {
+    std::array<Record, 1> row{};
+    Records(table, row);
+    out = row[0];
+  }
+
+  // The part of a speed that is left after a frame. The stage code takes powers of it.
+  void PartOfSpeed(const char* table, float v) {
+    if (!(v > 0.0f && v <= 1.0f)) FailRow(table, 0, "it is no part of a speed");
+  }
+
   Shape Animal(const std::string& table, uint32_t poses, uint32_t points) {
     static_assert(sizeof(ShapePoint) == 3 * sizeof(int16_t));
     const auto all = Shorts(table.c_str(), poses, points, 3);
@@ -122,14 +135,16 @@ void Read(Reader& r, FrozenPeaksTables& t) {
   for (size_t i = 0; r.ok() && i < parents.size(); ++i) {
     t.rabbit_parents[i] = uint8_t(r.Whole("RabbitParents", i, parents[i], 0, int32_t(i)));
   }
+  r.Records("RabbitJoints", t.rabbit_joints);
+  r.One("Gl2Skylight", t.skylight);
+  r.One("Gl2SparkDrag", t.spark_drag);
+  r.PartOfSpeed("Gl2SparkDrag", t.spark_drag);
 }
 
 void Read(Reader& r, ZackIslandTables& t) {
   r.Records("BcHeroCrowns", t.palm_crowns);
   r.Records("BcHeroTrunks", t.palm_trunks);
-  std::array<Point, 1> sun{};
-  r.Records("BcSun", sun);
-  t.sun = sun[0];
+  r.One("BcSun", t.sun);
 }
 
 void ReadSchools(Reader& r, AquariumTables& t) {
@@ -195,6 +210,11 @@ void Read(Reader& r, AquariumTables& t) {
   }
   t.motion_open_water = motion[0];
   t.motion_under_glass = motion[1];
+  r.One("SeaFishWag", t.fish_wag);
+  r.One("SeaTunnel", t.tunnel);
+  r.One("ChainMotion", t.chain_motion);
+  r.One("SpecialMotion", t.special_motion);
+  for (float part : {t.special_motion.drag, t.special_motion.brake, t.special_motion.idle_brake}) r.PartOfSpeed("SpecialMotion", part);
   const auto drift = r.Floats("SeaGodrayDrift", uint32_t(t.godray_drift.size()));
   std::copy(drift.begin(), drift.end(), t.godray_drift.begin());
 }

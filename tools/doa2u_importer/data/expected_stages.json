@@ -9,8 +9,8 @@
  "stages": {
   "frozen_peaks": {
    "motion.bin": [
-    40302,
-    "e8b8a7eec70fc35f2bc4bedcfd9d81622599c099d4886625066dbaa6bfad0f39"
+    40654,
+    "8416e133acae1dae25e739ae12230c8ea34e7f0b441a49f4dd3f0a034f136a1c"
    ],
    "sfx_crystal_shatter.wav": [
     131344,
@@ -109,8 +109,8 @@
   },
   "aquarium": {
    "motion.bin": [
-    68276,
-    "b1ffb721d9d8e57668ed80c96dbe8f08af2f7005fa2ad39d04adb4d318883a19"
+    68532,
+    "40886a8bef69f23b1bc9cd07ac7cbfd559a7a73b7604917abe0c8aa5ee8b7d0c"
    ],
    "sfx_sea_arch_hit.wav": [
     47884,

@@ -246,6 +246,28 @@ class OldTree:
         first, second = [m.start() for m in re.finditer(r"float sdx = \S+ - eye\[0\]", self.cpp)]
         return self.numbers(self.cpp[second:second + 200], "const float slen")
 
+    def rabbit_joints(self):
+        """The place of each of the rabbit's 15 bones on the bone it hangs on; the first one hangs on none."""
+        number, rows = r"([-+]?\d+\.\d+)f", {0: [0.0] * 3}
+        for *place, bone in re.findall(r"child_pos\(\d+, bm\[\d+\], %s, %s, %s, (\d+)\);" % ((number,) * 3), self.cpp):
+            rows[int(bone)] = [float(x) for x in place]
+        return [rows[bone] for bone in range(15)]
+
+    def skylight(self):
+        """x and z of the middle that the ice motes fall round, written four times over."""
+        found = {(float(x), float(z)) for x, z in re.findall(
+            r"m\.x = (\d+\.\d+)f \+ std::cos\(ang\) \* rad;\n[^\n]*\n *m\.z = (\d+\.\d+)f", self.cpp)}
+        (middle,) = found
+        return [middle]
+
+    def few(self, *patterns):
+        """[the numbers that the patterns find in the stage code]; each pattern has the same ones wherever it fits."""
+        row = []
+        for pattern in patterns:
+            (found,) = {m if isinstance(m, tuple) else (m,) for m in re.findall(pattern.replace("NUM", r"(-?\d+\.\d+)f"), self.cpp)}
+            row += [float(x) for x in found]
+        return [row]
+
     def assigned(self, name, which=0):
         nodes = [n for n in ast.walk(self.converter) if isinstance(n, ast.Assign)
                  and any(getattr(t, "id", "") == name for t in n.targets)]
@@ -306,6 +328,8 @@ class RealTables(unittest.TestCase):
         self.equal("Gl2Crystals", got, old.c(old.cpp, " kGl2Crystals[5", 3)[:, :2], "<f4")
         self.equal("Gl1SlopeEdge", got, old.slope(), "<f4")
         self.equal("GlSuns", got, old.suns(), "<f4")
+        self.equal("Gl2Skylight", got, old.skylight(), "<f4")
+        self.equal("RabbitJoints", got, old.rabbit_joints(), "<f4")
         self.equal("BcSun", got, [old.island_sun()], "<f4")
         colours = re.findall(r"0x00([0-9A-F]{6})u", old.cpp[old.cpp.index("kGl2IceColorPal[8]"):].split("};")[0])
         self.equal("Gl2SparkColors", got, [list(bytes.fromhex(c)) for c in colours], "<i2")
@@ -314,6 +338,16 @@ class RealTables(unittest.TestCase):
         self.equal("SeaGodrayDrift", got, old.c(old.cpp, " kGodrayDu[8", 1)[:, 0], "<f4")
         self.equal("SeaFishMotion", got, [old.c(old.fish, "MotionParams kOpenWater", 13)[0],
                                           old.c(old.fish, "MotionParams kUnderGlass", 13)[0]], "<f4")
+        self.equal("Gl2SparkDrag", got, old.few(r"const float drag = std::pow\(NUM, dt \* 60"), "<f4")
+        self.equal("SeaFishWag", got, old.few(r"wag = \(NUM / 65536", r"swim \* 60\.0f \* \(NUM / 65536"), "<f4")
+        self.equal("SeaTunnel", got, old.few(r"yAnchor = NUM \+", r"zAnchor = NUM;", r"if \(pz >= NUM\)", r"if \(px >= NUM && px <="),
+                   "<f4")
+        self.equal("ChainMotion", got, old.few(r"\+ ch\.v\d \* NUM", r"ch\.a\d \* (-\d\.\d+)f", r"- ch\.a\d\) \* NUM \+",
+                                               r"imp\d = NUM \* \(0"), "<f4")
+        self.equal("SpecialMotion", got, old.few(
+            r"\[c\] \*= std::pow\(NUM, df\);\n        }", r"t_state = std::min\(1\.0f, [^\n]*\n            for[^\n]*pow\(NUM, df\);\n"
+            r"            sp\.morph", r"sp\.pitch[^\n]*\n            for[^\n]*pow\(NUM, df\);\n            if", r"fwd_x \* NUM \* df",
+            r"\? \(NUM \* df\)", r"vlen < NUM\)", r"NUM / vlen"), "<f4")
         # the converter
         self.equal("ShorePalmKinds", got, old.value(old.assigned("_BC_PALM69_VARIANTS")), "<i4")
         self.equal("HeroPalms", got, [[part, *place, *turns] for part, place, turns in
@@ -347,7 +381,7 @@ class RealTables(unittest.TestCase):
             for name in names:
                 self.assertEqual(hashlib.sha256(back[name].tobytes()).hexdigest(), tables.SHA256[name], name)
                 count += 1
-        self.assertEqual(count, 30)
+        self.assertEqual(count, 37)
 
     def test_whole_numbers_in_the_mixed_tables_are_exact(self):
         got = tables.read_tables(**game_files())
@@ -360,7 +394,7 @@ class RealTables(unittest.TestCase):
 
     def test_each_table_is_held_to_its_own_hash(self):
         files = game_files()
-        self.assertEqual(len(tables.SHA256), 48)
+        self.assertEqual(len(tables.SHA256), 55)
         for name in tables.SHA256:
             with self.subTest(name), mock.patch.dict(tables.SHA256, {name: "0" * 64}):
                 with self.assertRaises(StagesRefused) as e:
