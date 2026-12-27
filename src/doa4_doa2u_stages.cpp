@@ -66,7 +66,9 @@ REX_EXTERN(__imp__sub_823EF9C0);  // fightmode_Replay_AfterSetup: takes a replay
 REX_EXTERN(__imp__sub_823F74C8);  // fightmode_ResultBannerStep: the menu after a fight, with "save replay"
 REX_EXTERN(__imp__sub_824019F8);  // STG_FindLoaded
 REX_EXTERN(__imp__sub_82401A48);  // STG_Find
-REX_EXTERN(__imp__sub_825381A0);  // StageSelectDone
+REX_EXTERN(__imp__sub_825381A0);  // netsel_FinishSelectScene: the stage page ends with a pick
+REX_EXTERN(__imp__sub_82538178);  // netsel_StopFiberTask3: the stage page ends with a step back
+REX_EXTERN(__imp__sub_82522F30);  // scene_ExitFightCleanup: the character page ends with a step back
 REX_EXTERN(__imp__sub_82580060);  // AQU stage env/lighting init
 REX_EXTERN(__imp__sub_82580350);  // AQU tiled Tatami floor draw loop (ObjGeo[1]/ObjGeo[2])
 REX_EXTERN(__imp__sub_82580788);  // AQU skybox draw (ObjGeo[0] translated to cam.x, 0, cam.z)
@@ -124,7 +126,6 @@ constexpr uint32_t kCurSlotAddr        = 0x82FCC967u;  // u8 active stage slot (
 constexpr uint32_t kStageIdTableAddr   = 0x83035CC4u;  // u8[2] active stage id per slot
 constexpr uint32_t kOnlineWordAddr     = 0x8310B784u;  // be32, not 0 in the game's online modes
 constexpr uint32_t kSceneStateAddr     = 0x830318FBu;  // u8: 1 title and replays, 2 online menus, 3 menus, 4 fight
-constexpr uint32_t kPageExitAddr       = 0x8310B63Cu;  // be32: 0x20 once something was picked on a menu page
 constexpr uint32_t kNextStageAddr      = 0x830AD0BDu;  // u8, u8: the stage and second stage of the fight to load
 constexpr uint32_t kReplayRuleAddr     = 0x82FCCC3Eu;  // u8: 5 = the menu after a fight has no "save replay"
 constexpr uint32_t kReplayHeaderAddr   = 0x830AD080u;  // be32: the replay's header, its stage at +0x24F
@@ -6729,7 +6730,9 @@ void StopSounds() {
 
 }  // namespace doa4::doa2u_stages
 
-// Hook StageSelectDone (0x825381A0) to lock in the chosen DOA2U stage's files.
+// The stage page ends with a pick (the word at +0x1C of its record 0x821B4E64; a step back goes to sub_82538178 instead). One
+// of ours: its files stay for the fight. Another stage: Tatami is put back. An invitation leaves the page this way too, with
+// nothing picked; sub_82403200 puts Tatami back when the online menus begin.
 REX_HOOK_RAW(sub_825381A0) {
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_825381A0(ctx, base);
@@ -6739,15 +6742,44 @@ REX_HOOK_RAW(sub_825381A0) {
     __imp__sub_825381A0(ctx, base);
     return;
   }
-  // One of ours was picked: its files stay for the fight. Another stage, or back to the characters: Tatami is put back.
   const int32_t idx = doa4::doa2u_stages::HoveredEntry(base);
-  const bool picked = doa4::doa2u_stages::LoadBe32(base, doa4::doa2u_stages::kPageExitAddr) == 0x20u;
-  if (picked && idx >= 0 && static_cast<uint32_t>(idx) >= doa4::doa2u_stages::g_retail_count) {
+  if (idx >= 0 && static_cast<uint32_t>(idx) >= doa4::doa2u_stages::g_retail_count) {
     doa4::doa2u_stages::ApplyAquFilesForEntry(base, idx, false);
   } else {
     doa4::doa2u_stages::RestoreTatami(base);
   }
   __imp__sub_825381A0(ctx, base);
+}
+
+// The stage page ends with a step back (+0x10 of the same record), half a second after B. The preview may still be shown, or
+// load: the character page, which begins in this same step, stops the picture before anything is drawn, and empties both
+// stage slots a frame later. OnStagePageOpen brings our cards and the cursor back.
+REX_HOOK_RAW(sub_82538178) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_82538178(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    __imp__sub_82538178(ctx, base);
+    return;
+  }
+  doa4::doa2u_stages::RestoreTatami(base);
+  __imp__sub_82538178(ctx, base);
+}
+
+// The character page ends with a step back. After a fight on one of ours, "Character Select" opens that page with our files
+// and list still in place, and B leads from there to the main menu without the stage page.
+REX_HOOK_RAW(sub_82522F30) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_82522F30(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::GateOpen(base)) {
+    __imp__sub_82522F30(ctx, base);
+    return;
+  }
+  doa4::doa2u_stages::RestoreTatami(base);
+  __imp__sub_82522F30(ctx, base);
 }
 
 // Hook STG_FindLoaded (0x824019F8) so a cached AQU slot is only reused if its files match.

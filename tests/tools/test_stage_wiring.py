@@ -68,7 +68,7 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(text.count("bool NoStages() { return g_slots.empty(); }"), 1)
         hooks = re.findall(r"REX_HOOK_RAW\((\w+)\) \{ (?=(.{0,200}))", text)
         self.assertEqual(len(hooks), text.count("REX_HOOK_RAW("))
-        self.assertGreaterEqual(len(hooks), 27)
+        self.assertGreaterEqual(len(hooks), 29)
         for name, body in hooks:
             self.assertTrue(body.startswith("if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; }" % name), name)
         # what other files' hooks ask first
@@ -145,8 +145,8 @@ class StageWiring(unittest.TestCase):
     # Who puts Tatami back when the gate is closed (GateOpen), and who only asks (StagesAllowedNow) as it draws or runs inside a
     # fighter's step. A new hook or function must be put in one of the lists. sub_82403200 and OnFightStageLoad are the two that
     # put Tatami back before an online match reads anything of it.
-    HOOKS_RESTORE = {"sub_825381A0", "sub_824019F8", "sub_82401A48", "sub_82401390", "sub_8245E580", "sub_82580060", "sub_8255AB40",
-                     "sub_823E1B30", "sub_82403200"}
+    HOOKS_RESTORE = {"sub_825381A0", "sub_82538178", "sub_82522F30", "sub_824019F8", "sub_82401A48", "sub_82401390", "sub_8245E580",
+                     "sub_82580060", "sub_8255AB40", "sub_823E1B30", "sub_82403200"}
     HOOKS_ASK = {"sub_82580350", "sub_82580788", "sub_825C9E08", "sub_824F7EE8", "sub_824FAE10", "sub_824FABF8", "sub_824F8FE8",
                  "sub_824F8F30", "sub_824F9048", "sub_82559C50", "sub_82427020", "sub_825568A0", "sub_825005F8", "sub_827830B0",
                  "sub_827835F8", "sub_82567D78", "sub_823F74C8"}
@@ -176,7 +176,7 @@ class StageWiring(unittest.TestCase):
         parts = re.split(r"REX_HOOK_RAW\((\w+)\) \{ ", text)[1:]
         found = dict(zip(parts[::2], parts[1::2]))
         self.assertEqual(len(found) * 2, len(parts))
-        self.assertGreaterEqual(len(found), 27)
+        self.assertGreaterEqual(len(found), 29)
         return found
 
     def test_every_hook_asks_the_gate_first(self):
@@ -256,15 +256,20 @@ class StageWiring(unittest.TestCase):
         self.assertIn("bool GateOpen(uint8_t* base) { if (StagesAllowedNow(base)) return true; RestoreTatami(base); return false; }", text)
         hooks = self.hooks()
         # where the game keeps what these places go by
-        for name, address in (("kPageExitAddr", "0x8310B63Cu"), ("kSceneStateAddr", "0x830318FBu"), ("kNextStageAddr", "0x830AD0BDu")):
+        for name, address in (("kSceneStateAddr", "0x830318FBu"), ("kNextStageAddr", "0x830AD0BDu")):
             self.assertEqual(re.findall(r"\b%s = (\w+);" % name, text), [address], name)
-        self.assertIn("const bool picked = doa4::doa2u_stages::LoadBe32(base, doa4::doa2u_stages::kPageExitAddr) == 0x20u;", hooks["sub_825381A0"])
         self.assertIn("const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];", hooks["sub_82403200"])
         self.assertIn("const uint8_t first = base[kNextStageAddr], second = base[kNextStageAddr + 1u];", text)
-        # the stage page: only one of ours that was picked keeps its files
-        self.assertRegex(hooks["sub_825381A0"], r"if \(picked && idx >= 0 && static_cast<uint32_t>\(idx\) >= doa4::doa2u_stages::g_retail_count\) \{ "
+        # the stage page left with a pick: only one of ours keeps its files
+        self.assertRegex(hooks["sub_825381A0"], r"const int32_t idx = doa4::doa2u_stages::HoveredEntry\(base\); "
+                         r"if \(idx >= 0 && static_cast<uint32_t>\(idx\) >= doa4::doa2u_stages::g_retail_count\) \{ "
                          r"doa4::doa2u_stages::ApplyAquFilesForEntry\(base, idx, false\); \} else \{ doa4::doa2u_stages::RestoreTatami\(base\); \} "
                          r"__imp__sub_825381A0\(ctx, base\); \}")
+        # the stage page and the character page left with B, always
+        for name in ("sub_82538178", "sub_82522F30"):
+            self.assertTrue(hooks[name].startswith("if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } %s "
+                                                   "doa4::doa2u_stages::RestoreTatami(base); __imp__%s(ctx, base); }"
+                                                   % (name, self.closed_gate(name)[0], name)), name)
         # a new choice begins; a fight somewhere else; the title and the online menus; a replay
         self.assertRegex(text, r"void OnStageListInit\([^)]*\) \{ [^{}]*return; RestoreTatami\(base\); ")
         self.assertIn("if (first != 0xFFu && first != g_aqu_stage_id && second != g_aqu_stage_id) RestoreTatami(base); }", text)
