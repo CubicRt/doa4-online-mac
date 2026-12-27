@@ -37,7 +37,10 @@ int main(int argc,char**argv){
   unsigned modnum=0;
   for(auto vm:mods){if(modnum>=2)break;++modnum;DXBCShaderTranslator::Modification base(vm);
    // All-zero, all-one and a deterministic mixed word, each obeying the proof mask.
-   for(uint32_t word:{0u,mask,mask&0x5555u,mask&0xAAAAu}){
+   std::vector<uint32_t> words{0u,mask,mask&0x5555u,mask&0xAAAAu};
+   // Exact live Heliport Tag VS words admitted by the optional late budget.
+   if(hash==0xDFA00DACD3B85296ull)words.insert(words.end(),{0x2E2u,0x2E3u,0x622u,0x662u});
+   for(uint32_t word:words){
     for(bool specialize:{false,true}){
      DXBCShaderTranslator tt(settings,opts,GraphicsProvider::GPUVendorID::kApple,true,false,false,true,3,3);
      const uint8_t signs[32]={};tt.SetMetalPlainFetchSigns(0,signs);

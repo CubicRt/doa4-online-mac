@@ -330,3 +330,41 @@ mirror. Median 59.6 FPS, minimum 57.9 FPS, no severe collapse, no GPU faults,
 clean shutdown. This is an improvement over the earlier 59.0/56.9 Heliport
 checkpoint but not a strict locked-60 result. The strict Kyoto night, Nassau
 and Crash Club results above are not claims for all stages.
+
+### Heavy tag stability (third iteration)
+
+With native 3840×2160 internal rendering, 2× MSAA, and full 5120×2880
+display presentation (no MetalFX), the original tile-authority profile
+measured 54.2 FPS median / 50.4 minimum over a 75-second Tritower Heliport
+Watch Tag Alpha mirror. Timing traced the slowdown primarily to late GPU
+submissions rather than shader compilation or thermal throttling.
+
+The new profile admits a first-map lead only after measured blocked
+heavy frames and proven safe pass/query/queue state. A companion continuous
+right-strip split preserves the existing resolve order. It reserves bounded
+exact late vertex boolean variants, memoizes only proven no-op GPU-ordered
+texture dependencies (periodically recomputing and disabling on mismatch),
+and keeps an already-proven regular 11-map second-strip schedule across
+modest draw-count changes. All quality and resource authority checks remain
+intact.
+
+| Stage (CPU Watch Tag, Alpha/Christie mirror) | Active duration | Median/minimum FPS | Both Alpha active checkpoints | Strict pass |
+| --- | ---: | ---: | ---: | --- |
+| Tritower Heliport (measurement instrumentation on) | 75.1s | 60.0/57.0 | 23/50 | No |
+| Tritower Heliport (default launcher) | 75.1s | 60.0/59.9 | 50/50 | Yes |
+| D.W.A. Coliseum | 60.3s | 60.0/59.6 | 39/40 | Yes |
+| The Crash Club (default launcher) | 60.0s | 60.0/59.6 | 40/40 | Yes |
+
+All four runs used full display output and completed cleanly, with no GPU
+faults. The final ordinary-launcher Heliport run passed all 34 complete
+windows. The instrumented Heliport run had one window below 59 FPS, so
+this is not an unconditional locked-60 claim for any scene or every frame. The ordered memo's live checks found
+zero mismatches (mode 2 additionally recomputed over 1.22 million candidate
+hits). The gate, scheduling and memo have portable CPU regression tests
+in `tests/macos/check_tag_stability.py`; the late-variant translation has
+an actual-shader verification test.
+
+The launcher enables the profile automatically when the tile-authority
+profile is enabled. Set `DOA4_MAC_TAG_STABILITY_PERF=0` to compare the
+previous behavior, or override the individual `XE_METAL_DOA4_*` flags.
+No game graphics settings are changed.

@@ -204,6 +204,18 @@ if [[ "${DOA4_MAC_TILE_AUTHORITY_PERF:-${DOA4_MAC_REDESIGN_PERF:-1}}" == 1 ]]; t
   export XE_METAL_DOA4_VERTEX_BOOL_FAST="${XE_METAL_DOA4_VERTEX_BOOL_FAST:-1}"
   export XE_METAL_DOA4_EARLY_GAMMA="${XE_METAL_DOA4_EARLY_GAMMA:-1}"
 fi
+# Exact tag-stability profile, enabled with the tile-authority renderer.
+# It changes only submission boundaries, shader specialization and redundant
+# ordered dependency checks; render resolution and MSAA are untouched.
+# Disable independently when comparing the previous renderer.
+if [[ "${DOA4_MAC_TAG_STABILITY_PERF:-${DOA4_MAC_TILE_AUTHORITY_PERF:-${DOA4_MAC_REDESIGN_PERF:-1}}}" == 1 ]]; then
+  export XE_METAL_DOA4_4K_MAP_STALL_LEAD="${XE_METAL_DOA4_4K_MAP_STALL_LEAD:-1}"
+  export XE_METAL_DOA4_4K_MAP_STALL_LIVE="${XE_METAL_DOA4_4K_MAP_STALL_LIVE:-1}"
+  export XE_METAL_DOA4_4K_MAP_STALL_RIGHT="${XE_METAL_DOA4_4K_MAP_STALL_RIGHT:-1}"
+  export XE_METAL_DOA4_VERTEX_BOOL_LATE_VARIANTS="${XE_METAL_DOA4_VERTEX_BOOL_LATE_VARIANTS:-1}"
+  export XE_METAL_DOA4_ORDERED_TEX_DEP_MEMO="${XE_METAL_DOA4_ORDERED_TEX_DEP_MEMO:-1}"
+  export XE_METAL_DOA4_4K_SEED_REGULAR_CONTINUE="${XE_METAL_DOA4_4K_SEED_REGULAR_CONTINUE:-1}"
+fi
 # Optional development profile for reproducing the native-4K performance
 # experiments. These do not change render resolution, MSAA, or game settings.
 # Individual XE_* overrides remain available. The default redesign profile

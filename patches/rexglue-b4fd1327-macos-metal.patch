@@ -2697,10 +2697,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..186ce630e95e9cf9d064ccef3d9e8194b21952f6
+index 0000000000000000000000000000000000000000..7252a2cfe0e5614f9efc1ab35a1d041261c9babe
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,2131 @@
+@@ -0,0 +1,2141 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2739,9 +2739,11 @@ index 0000000000000000000000000000000000000000..186ce630e95e9cf9d064ccef3d9e8194
 +#include "rex/graphics/metal/metal_gamma_ramp_apply.h"
 +#include "rex/graphics/metal/metal_memexport_gap_report.h"
 +#include "rex/graphics/metal/metal_memory_authority.h"
++#include "rex/graphics/metal/metal_ordered_texture_dependency_memo.h"
 +#include "rex/graphics/metal/metal_publication_components.h"
 +#include "rex/graphics/metal/metal_post_left_pair.h"
 +#include "rex/graphics/metal/metal_proven_second_strip.h"
++#include "rex/graphics/metal/metal_blocked_map_lead.h"
 +#include "rex/graphics/metal/metal_gpu_timing_window.h"
 +#include "rex/graphics/metal/metal_seeded_heavy_second.h"
 +#include "rex/graphics/metal/metal_depth_repeat_census.h"
@@ -4249,6 +4251,13 @@ index 0000000000000000000000000000000000000000..186ce630e95e9cf9d064ccef3d9e8194
 +    uint64_t verify_checked = 0, verify_mismatches = 0;
 +  };
 +  TexDependencyMemo tex_dependency_memo_;
++  // Separate exact-key pool: an invalidated positive entry cannot evict or
++  // weaken the existing negative dependency memo. The stamp also covers the
++  // texture descriptor generation and submission of positive GPU ordering.
++  TexDependencyMemo ordered_tex_dependency_memo_;
++  OrderedTextureDependencyStamp ordered_tex_dep_stamp_;
++  uint64_t ordered_tex_dep_skips_ = 0;
++  bool ordered_tex_dep_disabled_ = false;
 +  metal::GuestRangeSet unserved_ranges_scratch_;
 +
 +  // Memexport draws executed this frame whose exports are not yet coherent in
@@ -4503,6 +4512,7 @@ index 0000000000000000000000000000000000000000..186ce630e95e9cf9d064ccef3d9e8194
 +  bool doa4_maps_pending_ = false;
 +  bool doa4_scene_started_ = false;
 +  bool doa4_unmapped_lead_sent_ = false;
++  metal::BlockedMapLead doa4_blocked_map_lead_;
 +  uint32_t doa4_scene_batches_ = 0;
 +  uint32_t doa4_swap_draw_base_ = 0;
 +  uint32_t doa4_previous_draws_ = 0;
@@ -76948,10 +76958,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9511a907a
+index 0000000000000000000000000000000000000000..ed220bc00c0575141b7649ed171003bf7f5fa204
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,28387 @@
+@@ -0,0 +1,28645 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -76967,6 +76977,7 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +#include "rex/graphics/metal/metal_xenos_sample_positions.h"
 +#include "rex/graphics/metal/metal_command_processor.h"
 +#include "rex/graphics/metal/doa4_vertex_fetch.h"
++#include "rex/graphics/metal/metal_vertex_bool_variants.h"
 +#include "rex/graphics/metal/metal_encode_stream.h"
 +#include "rex/graphics/metal/metal_early_gamma_admission.h"
 +#include "rex/graphics/metal/metal_tiled_publish_run.h"
@@ -83927,6 +83938,27 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +  }
 +}
 +
++// Optional targeted first-CB stall route. Keep explicitly requested probes
++// and serialized execution on the incumbent schedule.
++static bool Doa4BlockedMapLeadEnabled() {
++  static const bool on=metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_MAP_STALL_LEAD"),false) &&
++      !std::getenv("XE_METAL_SYNC_WAIT") && !std::getenv("XE_METAL_SYNC_WAIT_REASONS") &&
++      !std::getenv("XE_METAL_SERIALIZE_RESOLVES") && !std::getenv("XE_METAL_COMMIT_EVERY_DRAWS") &&
++      (!std::getenv("XE_METAL_RESOLVE_COMMIT_MIN_DRAWS") || !std::strcmp(std::getenv("XE_METAL_RESOLVE_COMMIT_MIN_DRAWS"),"128"));
++  return on;
++}
++
++static bool Doa4BlockedMapRightEnabled() {
++  static const bool on=Doa4BlockedMapLeadEnabled() &&
++      metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_4K_MAP_STALL_RIGHT"),false) &&
++      metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_4K_SECOND_STRIP"),false) &&
++      !metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_4K_TUNE_STRIP"),false) &&
++      !metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_4K_TUNE_MAPS"),false) &&
++      !metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_POST_LEFT_PAIR_MAPPED"),false);
++  return on;
++}
++
 +void MetalCommandProcessor::EndFrameEncoder(metal::SeamBoundaryReason reason, bool diagnostic_565_trigger) {
 +  // Consume the one-shot label before closing the encoder, even on no-op or
 +  // early return. Nested/default commit paths cannot steal the label.
@@ -83957,6 +83989,8 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +  doa4_depth_repeat_dispatch_.Invalidate();
 +  ++doa4_color_repeat_writer_epoch_;
 +  ++frame_commit_count_;
++  if (Doa4BlockedMapLeadEnabled())
++    doa4_blocked_map_lead_.NoteCommit(draws_since_commit_);
 +  const uint32_t gap_draws = gap_timing ? draws_since_commit_ : 0;
 +  const uint32_t gap_packed565 = gap_timing ? diagnostic_packed565_since_commit_ : 0;
 +  diagnostic_packed565_since_commit_ = 0;
@@ -84307,6 +84341,15 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +// metal_swap_count_ does not advance on suppressed frames.
 +void MetalCommandProcessor::FinalizeSwapFrame() {
 +  doa4_previous_draws_ = draw_count_ - doa4_swap_draw_base_;
++  if (Doa4BlockedMapLeadEnabled()) {
++    if (doa4_blocked_map_lead_.right_armed && !doa4_blocked_map_lead_.right_committed) {
++      static uint64_t right_misses=0;const auto n=++right_misses;
++      if(n<=8 || (n&127u)==0u)
++        REXLOG_INFO("MetalMapStallRight miss={} swap={} waiting-left={} right-pending={}",
++            n,metal_swap_count_,doa4_wait_left_,doa4_right_pending_);
++    }
++    doa4_blocked_map_lead_.FinishFrame();
++  }
 +  doa4_seed_packed565_previous_ = frame_gpu_fault_count_ ? 0 : doa4_seed_packed565_this_swap_;
 +  doa4_seed_packed565_this_swap_ = 0;
 +  doa4_seeded_right_committed_ = false;
@@ -85399,6 +85442,11 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +      std::getenv("XE_METAL_DOA4_4K_SEED_HEAVY_SECOND"),false);
 +  return on;
 +}
++bool Doa4SeedRegularContinuationEnabled() {
++  static const bool on=Doa4SeedHeavySecondEnabled() && metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_SEED_REGULAR_CONTINUE"),false);
++  return on;
++}
 +uint32_t Doa4RightTarget(uint32_t prior) {
 +  return prior >= 1440 ? 320u : 288u;
 +}
@@ -85709,7 +85757,78 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +          doa4_late_swaps_, zpd_query_open_, frame_open_,
 +          unmapped_lead_minimum, doa4_unmapped_lead_sent_) &&
 +      completed_submission_.load(std::memory_order_acquire) >= submission_counter_;
-+  if (unmapped_lead) {
++  // Tag Heliport can defer the ordinary prefix maps but never enter the
++  // 640-wide closed-pass kickoff. If the measured first CB was >512 draws
++  // and late for consecutive frames, submit an already-closed map prefix,
++  // or (separate opt-in) the exact live 640-wide 2x strip. Never compete
++  // with a successful incumbent kickoff/unmapped lead.
++  bool blocked_map_lead=false, blocked_map_live=false;
++  if (Doa4BlockedMapLeadEnabled() && boundary_only && overlap_strip &&
++      !unmapped_lead && AsyncSubmissionEnabled() && frame_command_buffer_ &&
++      !doa4_scene_started_ && !doa4_first_strip_pending_ && !doa4_unmapped_lead_sent_ &&
++      doa4_blocked_map_lead_.Eligible(doa4_previous_draws_,doa4_sustained_lag_)) {
++    static const bool live=metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_MAP_STALL_LIVE"),false);
++    static const uint32_t live_target=metal::BlockedMapLeadPrefix(
++        std::getenv("XE_METAL_DOA4_4K_MAP_STALL_PREFIX"));
++    const auto surf=register_file_->Get<reg::RB_SURFACE_INFO>();
++    const uint32_t fd=draw_count_-doa4_swap_draw_base_;
++    const bool incumbent=Doa4StartScene(allow_kickoff,draws_since_commit_,
++        surf.surface_pitch,zpd_query_open_,boundary_only,doa4_maps_pending_,frame_open_);
++    const bool qlogical=zpd_active_segment_.logical_active || ZPDSegmentPending();
++    const bool idle=completed_submission_.load(std::memory_order_acquire)>=submission_counter_;
++    const bool safe=!S7TagsOff() && !frame_gpu_fault_count_ && !discrete_mirror_ &&
++        !memexport_pass_ && !dummy_depth_pass_ && !pixel_export_pass_ &&
++        !frame_encoder_deferred_ && !in_pass_resolve_planner_.size() &&
++        pending_memexports_.empty() && (!frame_open_ || frame_render_encoder_);
++    const metal::BlockedMapLeadGate gate{fd,draws_since_commit_,uint32_t(surf.surface_pitch),
++        uint32_t(surf.msaa_samples),doa4_maps_pending_,frame_open_,incumbent,live,
++        zpd_query_open_,qlogical,idle,safe,live_target};
++    blocked_map_live=gate.Live();
++    blocked_map_lead=gate.Closed() || blocked_map_live;
++    // Bounded prefix census, even on rejection. All scene shape fields
++    // are the actual live values, not an inferred stage identity.
++    if (!blocked_map_lead && (metal_swap_count_&127u)==0u &&
++        (fd==16 || fd==32 || fd==64 || fd==96 || fd==128 || fd==192 || fd==240)) {
++      const auto mode=register_file_->Get<reg::RB_MODECONTROL>().edram_mode;
++      const auto color=register_file_->Get<reg::RB_COLOR_INFO>();
++      const auto depth=register_file_->Get<reg::RB_DEPTH_INFO>();
++      REXLOG_INFO("MetalMapStallLead reject swap={} draws={} batch={} prior={} pitch={} msaa={} mode={} color={} depth={} maps={} pass={} incumbent={} query={} logical={} idle={} safe={} lease={}",
++          metal_swap_count_,fd,draws_since_commit_,doa4_previous_draws_,
++          gate.pitch,gate.msaa,uint32_t(mode),uint32_t(color.color_base),uint32_t(depth.depth_base),
++          gate.maps_pending,gate.pass_open,gate.existing_kickoff,gate.query,gate.logical_query,
++          gate.queue_idle,gate.safe,doa4_blocked_map_lead_.lease);
++    }
++    if (blocked_map_lead) {
++      std::lock_guard<std::mutex> lock(fault_mutex_);
++      blocked_map_lead=faulted_completions_.empty();
++    }
++  }
++  if (blocked_map_lead) {
++    const uint32_t prefix=draws_since_commit_;
++    const uint64_t before=submission_counter_;
++    if (SubmissionGapTimingEnabled()) diagnostic_next_gap_site=GapSite::kUnmapped;
++    EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++    if (submission_counter_==before+1) {
++      doa4_blocked_map_lead_.MarkLead(blocked_map_live);
++      doa4_unmapped_lead_sent_=true;
++      // The next depth-to-depth seam was independently measured at
++      // ~1.2-1.6ms after the first lead. Arm the already-existing left
++      // resolve intent and right-strip boundary only after a real live CB.
++      if (blocked_map_live && Doa4BlockedMapRightEnabled() &&
++          !doa4_map_trial_.sampled && !doa4_strip_trial_.Measuring() &&
++          !doa4_regular_strip_trial_.Measuring() &&
++          !doa4_wait_left_ && !doa4_right_pending_) {
++        doa4_wait_left_=true;
++        doa4_blocked_map_lead_.right_armed=true;
++      }
++      static uint64_t leads=0;const auto n=++leads;
++      if(n<=8 || (n&127u)==0u)
++        REXLOG_INFO("MetalMapStallLead commit={} swap={} prefix={} live={} prior={} lease={} baseline={:.3f}",
++            n,metal_swap_count_,prefix,blocked_map_live,doa4_previous_draws_,
++            doa4_blocked_map_lead_.lease,doa4_blocked_map_lead_.baseline);
++    }
++  } else if (unmapped_lead) {
 +    doa4_unmapped_lead_sent_ = true;
 +    ++doa4_strip_submissions_;
 +    doa4_strip_draws_ += draws_since_commit_;
@@ -85841,19 +85960,53 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +  if (doa4_right_pending_ &&
 +      draws_since_commit_ >= Doa4RightTarget(doa4_previous_draws_)) {
 +    doa4_right_pending_ = false;
-+    if (boundary_only && frame_command_buffer_ && scene_lag &&
++    const bool map_stall_right=Doa4BlockedMapRightEnabled() &&
++        doa4_blocked_map_lead_.live_committed && doa4_blocked_map_lead_.right_armed;
++    const bool original_gate=boundary_only && frame_command_buffer_ &&
 +        Doa4SecondStrip(doa4_previous_draws_, draws_since_commit_,
 +            (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu,
 +            zpd_query_open_, frame_open_, submission_counter_,
-+            completed_submission_.load(std::memory_order_acquire))) {
++            completed_submission_.load(std::memory_order_acquire));
++    bool right_safe=true;
++    if (map_stall_right) {
++      const auto surf=register_file_->Get<reg::RB_SURFACE_INFO>();
++      const auto mode=register_file_->Get<reg::RB_MODECONTROL>().edram_mode;
++      const auto color=register_file_->Get<reg::RB_COLOR_INFO>();
++      const auto depth=register_file_->Get<reg::RB_DEPTH_INFO>();
++      const bool shape=surf.surface_pitch==640 && surf.msaa_samples==xenos::MSAASamples::k2X &&
++          (mode==xenos::EDRAMMode::kDepthOnly || (mode==xenos::EDRAMMode::kColorDepth &&
++           color.color_base==0 && uint32_t(color.color_format)==0)) &&
++          (depth.depth_base==736 || depth.depth_base==720) && uint32_t(depth.depth_format)==0;
++      right_safe=shape && AsyncSubmissionEnabled() && !S7TagsOff() &&
++          !zpd_active_segment_.logical_active && !ZPDSegmentPending() &&
++          !frame_gpu_fault_count_ && !discrete_mirror_ && !memexport_pass_ &&
++          !dummy_depth_pass_ && !pixel_export_pass_ && !frame_encoder_deferred_ &&
++          frame_render_encoder_ && !in_pass_resolve_planner_.size() && pending_memexports_.empty();
++      if (right_safe) {
++        std::lock_guard<std::mutex> lock(fault_mutex_);
++        right_safe=faulted_completions_.empty();
++      }
++      if (!original_gate || !right_safe) {
++        static uint64_t right_rejects=0;const auto n=++right_rejects;
++        if(n<=8 || (n&127u)==0u)
++          REXLOG_INFO("MetalMapStallRight reject={} swap={} draws={} prior={} pitch={} msaa={} mode={} color={} depth={} original={} safe={} query={} logical={}",
++              n,metal_swap_count_,draws_since_commit_,doa4_previous_draws_,
++              uint32_t(surf.surface_pitch),uint32_t(surf.msaa_samples),uint32_t(mode),
++              uint32_t(color.color_base),uint32_t(depth.depth_base),original_gate,right_safe,
++              zpd_query_open_,zpd_active_segment_.logical_active);
++      }
++    }
++    if (original_gate && (map_stall_right ? right_safe : scene_lag)) {
 +      // Keep the second submission policy fixed during padding comparisons.
 +      auto& trial = doa4_previous_draws_ >= 1440 ? doa4_second_trial_
 +                                                : doa4_regular_second_trial_;
 +      // Proven policy only suppresses the slower trial arm. Queue depth,
 +      // active-query, shape and frame-open guards above still decide whether
 +      // this exact split may run. A missed gate cannot be overridden.
-+      const bool seed_candidate=Doa4SeedHeavySecondEnabled() && !proven_second &&
-+          doa4_previous_draws_>=1440 && doa4_previous_draws_<=2304;
++      const bool seed_continuation=doa4_seeded_heavy_second_.ContinuePrefix(
++          doa4_previous_draws_,doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_);
++      const bool seed_candidate=Doa4SeedHeavySecondEnabled() && !proven_second && !map_stall_right &&
++          (seed_continuation || (doa4_previous_draws_>=1440 && doa4_previous_draws_<=2304));
 +      // The observed Kyoto eleven-map family resolves all packed565 maps
 +      // AFTER the right-strip scene boundary. The current count is a
 +      // prefix here, never the completed swap total. Observe still compares
@@ -85861,8 +86014,8 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +      const bool seed_shape=seed_candidate &&
 +          doa4_scene_started_ && !frame_gpu_fault_count_ &&
 +          register_file_->Get<reg::RB_SURFACE_INFO>().msaa_samples==xenos::MSAASamples::k2X &&
-+          metal::SeededHeavySecond::Prefix(doa4_previous_draws_,
-+              doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_);
++          (seed_continuation || metal::SeededHeavySecond::Prefix(doa4_previous_draws_,
++              doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_));
 +      if (seed_candidate && (!seed_shape || doa4_seeded_heavy_second_.blocked)) {
 +        static uint64_t seed_rejects=0;
 +        const auto n=++seed_rejects;
@@ -85874,12 +86027,14 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +              doa4_scene_started_,frame_gpu_fault_count_,doa4_seeded_heavy_second_.blocked);
 +      }
 +      if (seed_shape && doa4_seeded_heavy_second_.Admit(doa4_previous_draws_,
-+          doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_,true))
-+        REXLOG_INFO("MetalSecondSeed engaged swap={} prior={} prev565={} prefix565={}",
-+            metal_swap_count_,doa4_previous_draws_,doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_);
++          doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_,true,
++          Doa4SeedRegularContinuationEnabled()))
++        REXLOG_INFO("MetalSecondSeed engaged swap={} prior={} prev565={} prefix565={} floor={}",
++            metal_swap_count_,doa4_previous_draws_,doa4_seed_packed565_previous_,
++            doa4_seed_packed565_this_swap_,doa4_seeded_heavy_second_.continuation_floor);
 +      const bool seeded=seed_shape && doa4_seeded_heavy_second_.Matches(
 +          doa4_previous_draws_,doa4_seed_packed565_previous_);
-+      if (proven_second || seeded || (doa4_padding_trial_.sampled ? trial.enabled : trial.Choose())) {
++      if (map_stall_right || proven_second || seeded || (doa4_padding_trial_.sampled ? trial.enabled : trial.Choose())) {
 +        if (proven_second) {
 +          static uint64_t pinned_commits=0;
 +          if ((++pinned_commits&127u)==1u)
@@ -85890,6 +86045,13 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +        if (SubmissionGapTimingEnabled()) diagnostic_next_gap_site=GapSite::kRightStrip;
 +        const uint64_t submission_before=submission_counter_;
 +        EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++        if (map_stall_right && submission_counter_==submission_before+1) {
++          doa4_blocked_map_lead_.right_committed=true;
++          static uint64_t right_commits=0;const auto n=++right_commits;
++          if(n<=8 || (n&127u)==0u)
++            REXLOG_INFO("MetalMapStallRight commit={} swap={} prior={} target={}",
++                n,metal_swap_count_,doa4_previous_draws_,Doa4RightTarget(doa4_previous_draws_));
++        }
 +        if (seeded && submission_counter_==submission_before+1) {
 +          doa4_seeded_right_committed_=true;
 +          static uint64_t seeded_commits=0;
@@ -89613,6 +89775,32 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +  }();
 +  bool tex_dep_memo_hit = false;
 +  uint64_t tex_dep_memo_hash = 0;
++  // 1 = proven ordered reuse with periodic full recomputation; 2 = count
++  // would-hit opportunities but recompute every one. Invalid / 0 is off.
++  static const uint32_t s_ordered_tex_dep_memo = [] {
++    const char* v = std::getenv("XE_METAL_DOA4_ORDERED_TEX_DEP_MEMO");
++    return v && (v[0]=='1' || v[0]=='2') && !v[1] ? uint32_t(v[0]-'0') : 0u;
++  }();
++  // No alteration to diagnostic selection or ordered-consumer logs when
++  // explicitly requested. The regular mode 2 still runs the entire corridor.
++  static const bool s_ordered_memo_diagnostics = s_ordered_tex_dep_memo && (SeamTimingEnabled() ||
++      ServingCensusEnabled() || ScaleCoverageCensusEnabled() || RcCensusEnabled() ||
++      std::getenv("XE_METAL_ORDER_SKIP_DRAWS") || std::getenv("XE_METAL_ORDER_LOG") ||
++      std::getenv("XE_METAL_DECIDE_CENSUS") || std::getenv("XE_METAL_DRAW_TRACE") ||
++      std::getenv("XE_METAL_PRODUCER_INDEX_VERIFY") || s_memexport_log);
++  auto capture_ordered_stamp = [&]() {
++    return OrderedTextureDependencyStamp{
++        uintptr_t(texture_cache_.get()), uintptr_t(shared_texture_cache_.get()),
++        memory_authority_sequence_, texture_cache_ ? texture_cache_->registry_epoch() : 0,
++        texture_cache_ ? texture_cache_->binding_generation() : 0,
++        CurrentEncodingSubmission(), pending_writebacks_.size(), pending_memexports_.size(),
++        draw_resolution_scale_x_, draw_resolution_scale_y_,
++        ::rex::graphics::metal::GetMetalSettings().gpu_allow_invalid_fetch_constants.Get(),
++        !texture_cache_ || texture_cache_->HasPendingInvalidations()};
++  };
++  OrderedTextureDependencyStamp ordered_stamp;
++  bool ordered_memo_eligible = false, ordered_memo_hit = false, ordered_memo_reuse = false;
++  uint64_t ordered_memo_hash = 0;
 +  if (s_tex_dep_memo &&
 +      (!pending_writebacks_.empty() || !pending_memexports_.empty())) {
 +    TexDependencyMemo& memo = tex_dependency_memo_;
@@ -89651,6 +89839,8 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +    key.push_back(uint32_t(ps_bits));
 +    key.push_back(uint32_t(ps_bits >> 32));
 +    uint32_t bound_mask = 0;
++    bool complete_ordered_key = true;
++    uint32_t ordered_signed_mask = 0, ordered_unsigned_mask = 0;
 +    for (MetalShader* shader : {vertex_shader, pixel_shader}) {
 +      if (!shader) {
 +        continue;
@@ -89658,6 +89848,12 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +      for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
 +        if (binding.fetch_constant < 32) {
 +          bound_mask |= 1u << binding.fetch_constant;
++          if (s_ordered_tex_dep_memo) {
++            (binding.is_signed ? ordered_signed_mask : ordered_unsigned_mask) |=
++                1u << binding.fetch_constant;
++          }
++        } else {
++          complete_ordered_key = false;
 +        }
 +      }
 +    }
@@ -89680,6 +89876,51 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +    } else {
 +      ++memo.misses;
 +    }
++    // The only newly skipped corridor is a previously proven, unchanged
++    // GPU-ordered texture consumer. These producers retain their original
++    // writeback records, tags and ordered encoding. Unserved routed fetches
++    // and all later draw/texture checks still run as before.
++    if (s_ordered_tex_dep_memo && !s_ordered_memo_diagnostics &&
++        !ordered_tex_dep_disabled_ && !tex_dep_memo_hit && complete_ordered_key &&
++        Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++        !lazy_read_callback_handle_ && !frame_gpu_fault_count_ &&
++        AsyncSubmissionEnabled() && !S7TagsOff()) {
++      ordered_stamp = capture_ordered_stamp();
++      ordered_memo_eligible = ordered_stamp.eligible();
++      if (ordered_memo_eligible) {
++        auto& ordered = ordered_tex_dependency_memo_;
++        if (!OrderedTextureDependencyReusable(ordered_tex_dep_stamp_, ordered_stamp)) {
++          if (!ordered.Empty()) { ordered.Clear(); ++ordered.clears; }
++          ordered_tex_dep_stamp_ = ordered_stamp;
++        }
++        // Include both signed/unsigned binding sets explicitly; a changed
++        // translation must not masquerade as the same ORed fetch-slot mask.
++        ordered.key_scratch = key;
++        ordered.key_scratch.push_back(ordered_signed_mask);
++        ordered.key_scratch.push_back(ordered_unsigned_mask);
++        ordered_memo_hash = ((hash ^ ordered_signed_mask) * 0x100000001b3ull ^
++                             ordered_unsigned_mask) * 0x100000001b3ull;
++        ordered_memo_hit = ordered.Contains(ordered_memo_hash, ordered.key_scratch) &&
++            OrderedTextureDependencyReusable(ordered_stamp, capture_ordered_stamp());
++        if (ordered_memo_hit) {
++          ++ordered.hits;
++          ordered_memo_reuse = s_ordered_tex_dep_memo == 1 && s_tex_dep_memo == 1 &&
++                                (ordered.hits & 255u) != 1u;
++          if (ordered_memo_reuse) {
++            draw_gpu_ordering_active_ = true;
++            ++ordered_tex_dep_skips_;
++          }
++        } else {
++          ++ordered.misses;
++        }
++        if (((ordered.hits + ordered.misses) & 0x7FFFFu) == 1u) {
++          REXLOG_INFO("MetalOrderedTexDepMemo mode={} hits={} misses={} inserts={} clears={} skips={} verified={} mismatches={} disabled={}",
++                      s_ordered_tex_dep_memo, ordered.hits, ordered.misses,
++                      ordered.inserts, ordered.clears, ordered_tex_dep_skips_,
++                      ordered.verify_checked, ordered.verify_mismatches, ordered_tex_dep_disabled_);
++        }
++      }
++    }
 +    if (((memo.hits + memo.misses) & 0xFFFFF) == 0) {
 +      REXLOG_INFO(
 +          "MetalTexDepMemo hits={} misses={} ({:.1f}% hit) inserts={} "
@@ -89691,7 +89932,7 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +    }
 +  }
 +  if ((!pending_writebacks_.empty() || !pending_memexports_.empty()) &&
-+      !(tex_dep_memo_hit && s_tex_dep_memo == 1)) {
++      !(tex_dep_memo_hit && s_tex_dep_memo == 1) && !ordered_memo_reuse) {
 +    // CENSUS ONLY: the same request with GPU-served fetches omitting their
 +    // resolve range, so the decision the repair WOULD take can be compared
 +    // against the one taken. Never passed to the production path.
@@ -90248,6 +90489,28 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +        }
 +        REXLOG_INFO("MetalOrderedDraw draw={} producers={}:{}", trace_draw_index_,
 +               authority_decision.selected.size(), sel);
++      }
++    }
++    // Compare the live decision on every mode-2 hit and every 256th mode-1
++    // hit. On any disagreement, disable reuse immediately, but execute THIS
++    // draw's real decision below, including any required wait and drain.
++    if (ordered_memo_eligible) {
++      auto& ordered = ordered_tex_dependency_memo_;
++      const bool same_stamp = OrderedTextureDependencyReusable(
++          ordered_stamp, capture_ordered_stamp());
++      const bool exact_order = CanMemoizeOrderedTextureDependency(authority_decision);
++      if (ordered_memo_hit) {
++        ++ordered.verify_checked;
++        if (!exact_order) {
++          ++ordered.verify_mismatches;
++          ordered_tex_dep_disabled_ = true;
++          ordered.Clear();
++          REXLOG_ERROR("MetalOrderedTexDepMemo VERIFY MISMATCH draw={} action={} selected={}; disabled",
++                       trace_draw_index_, uint32_t(authority_decision.action), authority_decision.selected.size());
++        }
++      } else if (exact_order && same_stamp) {
++        ordered.Insert(ordered_memo_hash, ordered.key_scratch);
++        ++ordered.inserts;
 +      }
 +    }
 +    ProducerDependencyOutcome dependency_outcome =
@@ -93488,6 +93751,8 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +      std::getenv("XE_METAL_DOA4_VERTEX_BOOL"),false) &&
 +      metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_STRUCTURED_CF"),false) &&
 +      !std::getenv("XE_METAL_FORCE_BOOL");
++  static const bool vertex_bool_late_variants = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_VERTEX_BOOL_LATE_VARIANTS"),false);
 +  static const bool vertex_bool_census = vertex_bool_enabled || metal::ParseMetalEnvironmentFlag(
 +      std::getenv("XE_METAL_DOA4_VERTEX_BOOL_CENSUS"),false);
 +  if (vertex_bool_census && pixel_shader && vertex_shader && raster_sample_count==2u &&
@@ -93510,8 +93775,7 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +      uint64_t draws=0, eligible=0, used=0;
 +      std::map<uint32_t,uint64_t> words;
 +      std::map<uint64_t,uint32_t> hot;
-+      std::array<uint64_t,4> admitted{};
-+      uint32_t admitted_count=0;
++      metal::MetalVertexBoolVariantBudget budget;
 +    };
 +    static std::map<uint64_t,VertexBoolCensus> counts;
 +    auto& c=counts[hash];++c.draws;
@@ -93523,19 +93787,16 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +          vs_translation->GetModification()==vs_mod && ps_translation->GetModification()==ps_mod_value) {
 +        ::rex::gpu::DXBCShaderTranslator::Modification mod(vs_mod);
 +        mod.vertex.metal_vertex_byte_orders=packed;
-+        // Avoid compiling a stream of uncommon/title-time combinations.
-+        // Track at most 64 candidates and admit four complete modification
-+        // keys per VS only after 128 observed draws. Original PSO remains.
-+        bool admitted=false;
-+        for (uint32_t i=0;i<c.admitted_count;++i) admitted |= c.admitted[i]==mod.value;
-+        if (!admitted && c.admitted_count<c.admitted.size()) {
++        // Original four-key cap except for bounded, observed late DFA words.
++        // Each admitted key still requires 128 draws and the ordinary PSO.
++        // The same full modification value encodes all static bool bits.
++        auto pool=c.budget.Select(hash,word,vertex_bool_late_variants);
++        bool admitted=pool.Contains(mod.value);
++        if (!admitted && pool.HasRoom()) {
 +          auto it=c.hot.find(mod.value);
 +          if (it!=c.hot.end() || c.hot.size()<64u) {
 +            uint32_t& n=c.hot[mod.value];
-+            if (++n>=128u) {
-+              c.admitted[c.admitted_count++]=mod.value;
-+              admitted=true;
-+            }
++            if (++n>=128u) admitted=pool.Admit(mod.value);
 +          }
 +        }
 +        if (admitted) {
@@ -93576,8 +93837,8 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +        if (++emitted>16u) break;
 +        words+=std::format(" {:08X}:{}",value,n);
 +      }
-+      REXLOG_INFO("MetalVertexBool vs={:016X} ps={:016X} draws={} eligible={} used={} mask={:08X} variants={} words={}{}",
-+          hash,pixel_shader->GetUcodeDataHash(),c.draws,c.eligible,c.used,mask,c.admitted_count,c.words.size(),words);
++      REXLOG_INFO("MetalVertexBool vs={:016X} ps={:016X} draws={} eligible={} used={} mask={:08X} variants={} words={} late_variants={}{}",
++          hash,pixel_shader->GetUcodeDataHash(),c.draws,c.eligible,c.used,mask,c.budget.TotalCount(),c.words.size(),c.budget.LateCount(),words);
 +    }
 +  }
 +
@@ -103334,6 +103595,13 @@ index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9
 +    }
 +    const uint32_t current_draws=draw_count_ - doa4_swap_draw_base_;
 +    const double current_ms=count ? intervals[(count - 1) & 127] : 0.0;
++    if (Doa4BlockedMapLeadEnabled()) {
++      const bool was_leased=doa4_blocked_map_lead_.lease!=0;
++      doa4_blocked_map_lead_.Observe(current_draws,current_ms,!frame_gpu_fault_count_);
++      if (was_leased && !doa4_blocked_map_lead_.lease)
++        REXLOG_INFO("MetalMapStallLead released swap={} draws={} ms={:.3f} blocked={}",
++            count,current_draws,current_ms,doa4_blocked_map_lead_.blocked);
++    }
 +    const bool second_proof_enabled=Doa4ProvenSecondStripEnabled() &&
 +        Doa4Use4K(draw_resolution_scale_x_,draw_resolution_scale_y_);
 +    if (doa4_proven_second_strip_.active() &&
@@ -143813,10 +144081,10 @@ index 0000000000000000000000000000000000000000..49958f7b3a4a8f7aa348cc558989bf82
 +} // namespace rex::graphics::metal
 diff --git a/include/rex/graphics/metal/metal_seeded_heavy_second.h b/include/rex/graphics/metal/metal_seeded_heavy_second.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6baa0a7f94bd3fc8a823cf6f72840e8a40b09f6a
+index 0000000000000000000000000000000000000000..2393409fc2177ddd4ddca408d672ae7f7e6211c3
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_seeded_heavy_second.h
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,93 @@
 +#pragma once
 +#include <cmath>
 +#include <cstdint>
@@ -143832,26 +144100,36 @@ index 0000000000000000000000000000000000000000..6baa0a7f94bd3fc8a823cf6f72840e8a
 +struct SeededHeavySecond {
 +  uint32_t anchor=0, frames_left=0, warm_samples=0, misses=0, relearns=0;
 +  SecondStripRegression regression;
-+  uint32_t outside_frames=0;
++  uint32_t outside_frames=0, continuation_floor=1440;
 +  double warm_sum=0.0;
 +  bool blocked=false;
 +  static bool Shape(uint32_t draws,uint32_t packed565) {
 +    return draws>=1440 && draws<=2304 && packed565==11;
++  }
++  bool ContinuationShape(uint32_t draws,uint32_t packed565) const {
++    return draws>=continuation_floor && draws<=2304 && packed565==11;
 +  }
 +  bool active() const { return frames_left!=0; }
 +  bool Matches(uint32_t draws,uint32_t packed565) const {
 +    // The complete map count plus heavy draw band defines the seed family.
 +    // During stage entry draws can move from 1501 to 1895 in 28 frames;
 +    // the learning anchor is for comparable timing, not admission.
-+    return active() && Shape(draws,packed565);
++    return active() && ContinuationShape(draws,packed565);
 +  }
 +  static bool Prefix(uint32_t prior,uint32_t previous565,uint32_t current_prefix565) {
 +    return Shape(prior,previous565) && current_prefix565==0;
 +  }
++  bool ContinuePrefix(uint32_t prior,uint32_t previous565,uint32_t current_prefix565) const {
++    return Matches(prior,previous565) && current_prefix565==0;
++  }
 +  bool Admit(uint32_t prior,uint32_t previous565,uint32_t current_prefix565,
-+             bool exact_shape) {
++             bool exact_shape,bool regular_continuation=false) {
 +    if(active() || blocked || !exact_shape || !Prefix(prior,previous565,current_prefix565))
 +      return false;
++    // Admission stays at >=1440; only an already admitted full 11-map
++    // family may continue across the 1440-draw threshold into 1360–1439.
++    // Coliseum released at 1422/1428/1429 despite 11 maps and fast frames.
++    continuation_floor=regular_continuation ? 1360u : 1440u;
 +    anchor=prior;frames_left=4096;warm_samples=misses=relearns=0;
 +    regression={};
 +    warm_sum=0.0;outside_frames=0;
@@ -143861,12 +144139,13 @@ index 0000000000000000000000000000000000000000..6baa0a7f94bd3fc8a823cf6f72840e8a
 +  void Release() {
 +    // Refuse immediate re-seed after a miss or regression. A different
 +    // workload must run for eight frames before this prior can be used again.
-+    *this={};blocked=true;
++    const uint32_t floor=continuation_floor;
++    *this={};continuation_floor=floor;blocked=true;
 +  }
 +  bool Observe(uint32_t draws,uint32_t current565,double ms,bool split,bool fault_free) {
 +    if(!active()) {
 +      if(blocked) {
-+        if(!Shape(draws,current565)) { if(++outside_frames>=8) blocked=false; }
++        if(!ContinuationShape(draws,current565)) { if(++outside_frames>=8) blocked=false; }
 +        else outside_frames=0;
 +      }
 +      return false;
@@ -143935,4 +144214,230 @@ index 0000000000000000000000000000000000000000..41955eeeccef8417e80b1a48003c081e
 +        busy_seconds>0.0 && busy_seconds<=seconds*1.05;
 +  }
 +};
++}  // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_blocked_map_lead.h b/include/rex/graphics/metal/metal_blocked_map_lead.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b173cfa7ee4099abd97c036cf2e55f78f6eed75
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_blocked_map_lead.h
+@@ -0,0 +1,105 @@
++#pragma once
++#include <cmath>
++#include <cstdint>
++#include <string_view>
++#include "rex/graphics/metal/metal_proven_second_strip.h"
++
++namespace rex::graphics::metal {
++// Performance-only one-shot schedule for an empirically late FIRST CB.
++// All ordinary guest work, query, pass, queue and resource guards remain
++// external. A successful lead can clear the global lag flag and shrink
++// first-CB draws; keep a bounded local lease instead of oscillating.
++struct BlockedMapLead {
++  uint32_t first_draws=0, large_frames=0, lease=0, misses=0, splits=0;
++  double large_mean=0.0, baseline=0.0, split_sum=0.0;
++  bool first_seen=false, committed=false, live_committed=false, right_armed=false,
++       right_committed=false, observed=false, blocked=false;
++  SecondStripRegression regression;
++  static bool Heavy(uint32_t draws) { return draws>=1180 && draws<=4096; }
++  void NoteCommit(uint32_t draws) {
++    if(!first_seen) { first_seen=true;first_draws=draws; }
++  }
++  bool Eligible(uint32_t prior,bool lag) const {
++    return !first_seen && !committed && !blocked && Heavy(prior) &&
++        (lease || (lag && large_frames>=4));
++  }
++  void MarkLead(bool live=false) {
++    committed=true;live_committed=live;
++    if(!lease) {
++      baseline=large_mean;lease=4096;misses=splits=0;split_sum=0.0;regression={};
++    }
++  }
++  void Decline() {
++    // Don't keep probing the same shape after an ineffective/worse route.
++    lease=large_frames=misses=splits=0;large_mean=baseline=split_sum=0.0;
++    regression={};blocked=true;
++  }
++  void Observe(uint32_t draws,double ms,bool fault_free) {
++    observed=true;
++    if(!Heavy(draws)||!fault_free||!std::isfinite(ms)||ms<10||ms>=50) {
++      lease=large_frames=misses=splits=0;large_mean=baseline=split_sum=0.0;
++      regression={};blocked=false;return;
++    }
++    if(blocked) return;
++    if(lease) {
++      if(!committed) {
++        if(++misses>=8) {Decline();return;}
++      } else {
++        misses=0;
++        if(!regression.Stable(ms,baseline)) {Decline();return;}
++        if(splits<64) {
++          split_sum+=ms;
++          if(++splits==64 && split_sum/64.0>baseline-0.20) {Decline();return;}
++        }
++      }
++      if(!--lease) {large_frames=0;large_mean=0.0;}
++      return;
++    }
++    if(first_seen && first_draws>=512 && ms>17.5) {
++      if(large_frames<8) {
++        ++large_frames;large_mean+=(ms-large_mean)/double(large_frames);
++      } else large_mean+=(ms-large_mean)/8.0;
++    } else {large_frames=0;large_mean=0.0;}
++  }
++  void FinishFrame() {
++    if(!observed) *this={}; // suppressed/failed swap, don't carry a proof
++    first_draws=0;first_seen=committed=live_committed=right_armed=right_committed=observed=false;
++  }
++};
++
++// Keep the actual early prefix inside the existing 240-frame-draw cap.
++// A 224-batch target leaves room for geometry draws omitted from batch count.
++inline uint32_t BlockedMapLeadPrefix(const char* value) {
++  if (!value) return 96;
++  const std::string_view v(value);
++  if(v=="128") return 128;
++  if(v=="160") return 160;
++  if(v=="192") return 192;
++  if(v=="224") return 224;
++  return 96;
++}
++
++struct BlockedMapLeadGate {
++  uint32_t frame_draws, batch_draws, pitch, msaa;
++  bool maps_pending, pass_open, existing_kickoff, live_enabled;
++  bool query, logical_query, queue_idle, safe;
++  uint32_t live_target=96;
++  bool FirstBatch() const {
++    return batch_draws>0 && batch_draws<=frame_draws && frame_draws<=240 && maps_pending &&
++        !query && !logical_query && queue_idle && safe;
++  }
++  bool Closed() const {
++    // An already-completed effect-map pass has no live tiles to store/reload.
++    // The first-CB stall proof limits this new closed boundary to bad frames.
++    return FirstBatch() && !pass_open && !existing_kickoff &&
++        batch_draws>=4 && frame_draws<=64;
++  }
++  bool Live() const {
++    // Same live strip shape as the existing early-unmapped route. True 2x,
++    // first batch only; no open query or logical query segment.
++    return FirstBatch() && live_enabled && pass_open && !existing_kickoff &&
++        pitch==640 && msaa==1 && batch_draws>=live_target && batch_draws<=240 &&
++        (batch_draws%16u)==0u;
++  }
++};
++}  // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_ordered_texture_dependency_memo.h b/include/rex/graphics/metal/metal_ordered_texture_dependency_memo.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c35325fbb0b31dad079b44b4a1609fb9a77bd1f9
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_ordered_texture_dependency_memo.h
+@@ -0,0 +1,46 @@
++// Exact admission to the DOA4 ordered texture dependency memo. No producer,
++// resource, or command-buffer ownership is cached here.
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include "rex/graphics/metal/metal_memory_authority.h"
++
++namespace rex::graphics::metal {
++struct OrderedTextureDependencyStamp {
++  uintptr_t texture_cache = 0, shared_texture_cache = 0;
++  uint64_t authority_sequence = 0, registry_epoch = 0, binding_generation = 0;
++  uint64_t encoding_submission = 0;
++  size_t writebacks = 0, memexports = 0;
++  uint32_t scale_x = 0, scale_y = 0;
++  bool allow_invalid_fetch = false;
++  bool invalidations = true;
++  bool operator==(const OrderedTextureDependencyStamp&) const = default;
++  bool eligible() const {
++    return texture_cache && shared_texture_cache && encoding_submission &&
++           writebacks && !memexports && !invalidations &&
++           scale_x == 3 && scale_y == 3;
++  }
++};
++inline bool OrderedTextureDependencyReusable(
++    const OrderedTextureDependencyStamp& old,
++    const OrderedTextureDependencyStamp& current) {
++  return current.eligible() && old == current;
++}
++// A positive memo entry permits exactly the no-op ordered executor. It may
++// not represent a RAM convergence, memexport in-encoder barrier, or an
++// untagged producer. Its single effect on a subsequent draw is restoring the
++// existing draw_gpu_ordering_active_ flag (all serving/fallback checks run).
++inline bool CanMemoizeOrderedTextureDependency(const ConsumerDecision& d) {
++  if (d.consumer != ConsumerKind::kTexture ||
++      d.action != AuthorityAction::kOrderAgainstGpuProducers ||
++      d.selected.empty() || !d.requires_gpu_ordering || d.await || d.drain ||
++      d.max_wait_submission || !d.max_order_submission) return false;
++  uint64_t last = 0;
++  for (const auto& p : d.selected) {
++    if (p.state != TransitState::kGpuCurrentShared || !p.sequence ||
++        !p.submission) return false;
++    last = std::max(last, p.submission);
++  }
++  return last == d.max_order_submission;
++}
++}  // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_vertex_bool_variants.h b/include/rex/graphics/metal/metal_vertex_bool_variants.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d96b364603477e68b9c34d9322de645a74dec754
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_vertex_bool_variants.h
+@@ -0,0 +1,57 @@
++#pragma once
++
++#include <cstdint>
++
++namespace rex::graphics::metal {
++
++// Long Heliport Tag sessions observed these exact DFA00DACD3B85296 words
++// after four ordinary keys were admitted in the menu. Keep three complete
++// keys per observed word in independent, bounded pools, rather than letting
++// another early phase exhaust the reserve. Other shader/word pairs and the
++// flag-off route retain the original four-key limit. This is only admission:
++// the original hash/bitmap/resource proof and full shader key are unchanged.
++inline constexpr uint32_t Doa4VertexBoolLateSlot(uint64_t vs, uint32_t word) {
++  if (vs != 0xDFA00DACD3B85296ull) return 4u;
++  switch (word) {
++    case 0x2E2u: return 0u;
++    case 0x2E3u: return 1u;
++    case 0x622u: return 2u;
++    case 0x662u: return 3u;
++    default: return 4u;
++  }
++}
++
++struct MetalVertexBoolVariantBudget {
++  struct Pool {
++    uint64_t* keys;
++    uint32_t& count;
++    uint32_t capacity;
++    bool Contains(uint64_t key) const {
++      for (uint32_t i=0; i<count; ++i) if (keys[i]==key) return true;
++      return false;
++    }
++    bool HasRoom() const { return count<capacity; }
++    bool Admit(uint64_t key) {
++      if (Contains(key)) return true;
++      if (!HasRoom()) return false;
++      keys[count++]=key;
++      return true;
++    }
++  };
++  Pool Select(uint64_t vs, uint32_t word, bool enable_late) {
++    const uint32_t slot = enable_late ? Doa4VertexBoolLateSlot(vs,word) : 4u;
++    if (slot<4u) return Pool{late_keys[slot],late_counts[slot],3u};
++    return Pool{early_keys,early_count,4u};
++  }
++  uint32_t LateCount() const {
++    return late_counts[0]+late_counts[1]+late_counts[2]+late_counts[3];
++  }
++  uint32_t TotalCount() const { return early_count+LateCount(); }
++ private:
++  uint64_t early_keys[4]{};
++  uint64_t late_keys[4][3]{};
++  uint32_t early_count=0;
++  uint32_t late_counts[4]{};
++};
++
 +}  // namespace rex::graphics::metal

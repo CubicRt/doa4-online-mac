@@ -64,7 +64,7 @@ def watch_single_ok(pair, mode):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--window", default="2560x1440")
-    ap.add_argument("--stage", choices=("heliport", "kyoto-day", "kyoto-night", "nassau", "crash-club"), default="heliport")
+    ap.add_argument("--stage", choices=("heliport", "kyoto-day", "kyoto-night", "nassau", "crash-club", "coliseum"), default="heliport")
     ap.add_argument("--cpu-tag", action="store_true",
                     help="Enter offline Tag Battle with one human and CPU, selecting Alpha-152 as both starting fighters")
     ap.add_argument("--watch-tag", action="store_true",
@@ -155,7 +155,7 @@ def main():
         ap.error("--spawn-wait must be between 0 and 30 seconds")
     width, height = map(int, args.window.split("x"))
     stage_id = {"heliport": 0x25, "kyoto-day": 0x15, "kyoto-night": 0x1f,
-                "nassau": 0x13, "crash-club": 0x24}[args.stage]
+                "nassau": 0x13, "crash-club": 0x24, "coliseum": 0x14}[args.stage]
     work = Path(tempfile.mkdtemp(prefix="doa4-benchmark-"))
     data = work / "user"
     shutil.copytree(args.source_save, data, ignore=shutil.ignore_patterns("online", "doa4_save_backups"))
