@@ -281,6 +281,7 @@ src/doa4_texture_guard_hooks.cpp
     src/render/doa4_native_driver.cpp
     src/render/doa4_native_provider.cpp
     src/render/doa4_native_hooks.cpp
+    src/render/doa4_native_texture.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
@@ -459,6 +460,31 @@ endif()
 
 add_library(dead_or_alive_4_common OBJECT ${DEADORALIVE4_HOST_SOURCES})
 rexglue_setup_host_library(dead_or_alive_4_common)
+
+if(WIN32)
+    find_package(Python3 3.8 COMPONENTS Interpreter REQUIRED)
+    set(DOA4_NATIVE_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders)
+    set(DOA4_NATIVE_SHADER_TOOL ${CMAKE_CURRENT_SOURCE_DIR}/tools/compile_native_shaders.py)
+    set(DOA4_NATIVE_SHADER_OUT_DIR ${CMAKE_BINARY_DIR}/generated_shaders)
+    set(DOA4_NATIVE_SHADER_HEADER ${DOA4_NATIVE_SHADER_OUT_DIR}/doa4_native_shaders_dxbc.h)
+    set(DOA4_NATIVE_SHADER_SOURCES
+        ${DOA4_NATIVE_SHADER_DIR}/blit_2d_vs.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/blit_untextured_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/blit_textured_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/blit_paletted_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/yuv_video_ps.hlsl)
+    add_custom_command(
+        OUTPUT ${DOA4_NATIVE_SHADER_HEADER}
+        COMMAND ${Python3_EXECUTABLE} -I ${DOA4_NATIVE_SHADER_TOOL}
+                --shader-dir ${DOA4_NATIVE_SHADER_DIR}
+                --out ${DOA4_NATIVE_SHADER_HEADER}
+        DEPENDS ${DOA4_NATIVE_SHADER_TOOL} ${DOA4_NATIVE_SHADER_SOURCES}
+        COMMENT "native render: compiling Tier 1 SM5_1 HLSL shaders into ${DOA4_NATIVE_SHADER_HEADER}"
+        VERBATIM)
+    add_custom_target(doa4_native_shaders DEPENDS ${DOA4_NATIVE_SHADER_HEADER})
+    add_dependencies(dead_or_alive_4_common doa4_native_shaders)
+    target_include_directories(dead_or_alive_4_common PRIVATE ${DOA4_NATIVE_SHADER_OUT_DIR})
+endif()
 
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
