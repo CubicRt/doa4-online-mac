@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Run the local Alpha-152 mirror-match regression on a selected stage.
 
---watch-tag selects Watch/Tag Battle and lets all four CPU fighters play
-without gameplay inputs; verify the initial roster and each active checkpoint.
+--watch-tag selects Watch/Tag Battle; --watch-single selects Watch/Single
+Battle. Both let the CPUs play without gameplay inputs, verifying the initial
+roster and every active checkpoint.
 
 Uses a disposable copy of local saves. No network, real controller, or changes
 to the user's game configuration. The game must previously be set up with
@@ -53,6 +54,13 @@ def tag_fight_ok(check, expected_tag, *, initial=False, watch=False, mode=None):
     return a0 in expected_tag[:2] and a1 in expected_tag[2:]
 
 
+def watch_single_ok(pair, mode):
+    # Watch Single should be mode 11 (adjacent to observed Watch Tag 12).
+    # Treat this as a strict fixture expectation until the first live probe;
+    # never accept an unknown mode or infer CPU play solely from a UI flag.
+    return pair == (16, 16, 1, 0, 255, 0) and mode == (11, 11)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--window", default="2560x1440")
@@ -61,6 +69,8 @@ def main():
                     help="Enter offline Tag Battle with one human and CPU, selecting Alpha-152 as both starting fighters")
     ap.add_argument("--watch-tag", action="store_true",
                     help="Enter offline Watch Tag Battle; select both Alpha leaders and let CPU vs CPU fight uninterrupted")
+    ap.add_argument("--watch-single", action="store_true",
+                    help="Enter offline Watch Single Battle with both Alpha-152 fighters and no gameplay inputs")
     ap.add_argument("--seconds", type=int, default=75)
     ap.add_argument("--tag-select-seconds", type=int, default=0,
                     help="Measure the four-character CPU Tag costume screen before the final confirmation, then exit")
@@ -107,13 +117,16 @@ def main():
     ap.add_argument("--present-limit", type=int, default=0,
                     help="Limit presentation pixels, retaining the internal render resolution (0=unlimited)")
     args = ap.parse_args()
-    if args.cpu_tag and args.watch_tag:
-        ap.error("Choose either --cpu-tag or --watch-tag")
+    if sum((args.cpu_tag, args.watch_tag, args.watch_single)) > 1:
+        ap.error("Choose only one of --cpu-tag, --watch-tag, --watch-single")
     tag_mode = args.cpu_tag or args.watch_tag
+    watch_mode = args.watch_tag or args.watch_single
     if args.tag_select_seconds and (not tag_mode or not 5 <= args.tag_select_seconds <= 90):
         ap.error("--tag-select-seconds requires CPU Tag or Watch Tag and 5–90 seconds")
-    if tag_mode and args.dual_pad:
-        ap.error("--cpu-tag/--watch-tag cannot be combined with --dual-pad")
+    if (tag_mode or args.watch_single) and args.dual_pad:
+        ap.error("Tag/Watch fixtures cannot be combined with --dual-pad")
+    if watch_mode and args.long_match:
+        ap.error("Watch fixtures use the game's own no-limit rules; omit --long-match")
     if args.dual_motion in ("sweep", "endpoint") and not args.dual_pad:
         ap.error("--dual-motion sweep/endpoint requires --dual-pad")
     if args.dual_motion == "endpoint" and not args.stage.startswith("kyoto"):
@@ -166,7 +179,7 @@ def main():
             f"--gpu.resolution_scale_x={args.scale}", f"--gpu.resolution_scale_y={args.scale}",
             f"--ui.fullscreen={str(args.fullscreen and not args.late_fullscreen).lower()}",
             f"--ui.window_width={width}", f"--ui.window_height={height}"]
-    if args.dual_pad or tag_mode:
+    if args.dual_pad or tag_mode or args.watch_single:
         # Stock local two-player entry test needs the sign-in dialog's default
         # answer; this kernel setting is independent of video/headless display.
         argv.append("--kernel.headless=true")
@@ -178,7 +191,7 @@ def main():
     stop_reason = None
     valid_seconds = 0.0
     strict_upper = args.stage.startswith("kyoto")
-    strict_active = strict_upper or args.dual_pad or tag_mode or args.stage == "nassau"
+    strict_active = strict_upper or args.dual_pad or tag_mode or args.watch_single or args.stage == "nassau"
     endpoint_mode = args.dual_pad and args.dual_motion == "endpoint"
     endpoint_axis = None
     endpoint_radii = []
@@ -363,15 +376,15 @@ def main():
         player = select_pad(snapshot, 0)
         return snapshot, player, counts.get(player[2]) if player else None
 
-    def wait_tag_cursor(count, state):
+    def wait_tag_cursor(count, state, limit=4):
         until = time.monotonic() + 18
         while time.monotonic() < until:
             snapshot, player, progress = tag_cursor()
-            if player and player[5] == state and progress == (count, 4):
+            if player and player[5] == state and progress == (count, limit):
                 return snapshot, player
             time.sleep(.25)
         command(photo=True)
-        raise RuntimeError(f"CPU Tag expected commitment {count}/4 select state {state}; "
+        raise RuntimeError(f"Expected commitment {count}/{limit} select state {state}; "
                            f"last player={player}, progress={progress}")
 
     def verify_tag_commit(index, expected):
@@ -458,6 +471,49 @@ def main():
         time.sleep(7)
         return tuple(chosen)
 
+    def watch_single_select():
+        # Watch uses pad0 for sequential UI selection, not human combat.
+        # Verify the 2-commit limit, each actual grid and costume character,
+        # and the committed team-major roster (one fighter per side).
+        for index in range(2):
+            snapshot, player = wait_tag_cursor(index, 1, limit=2)
+            snapshot = select_alpha(0, snapshot)
+            player = select_pad(snapshot, 0)
+            if not player or player[7] != 16:
+                raise RuntimeError("Alpha cursor steering failed in Watch Single")
+            command(0x1000, delay=1.1)
+            _, costume_player = wait_tag_cursor(index, 2, limit=2)
+            if costume_player[7] != 16:
+                raise RuntimeError(f"Watch Single wrong costume character: {costume_player}")
+            if index == 1:
+                command(2)  # Different costume for the second Alpha.
+            command(0x1000, delay=1.5)
+            if index == 0:
+                wait_tag_cursor(1, 1, limit=2)
+            until = time.monotonic() + 15
+            while time.monotonic() < until:
+                roster = tag_roster()
+                member = 2 + index * 2
+                if (roster and roster[:2] == (1, 1) and roster[member] == 16
+                        and roster[member + 4] != 255):
+                    break
+                stage_status()
+                time.sleep(.2)
+            else:
+                command(photo=True)
+                raise RuntimeError(f"Watch Single commitment {index} failed: {roster}")
+            print(f"Watch Single committed team{index}: char=16 costume={roster[member+4]}", flush=True)
+        if roster[2] != 16 or roster[4] != 16:
+            raise RuntimeError(f"Wrong final Watch Single roster: {roster}")
+        command(photo=True)
+        time.sleep(7)
+
+    def single_fight_status():
+        m = re.search(rf"fight fighters seq={seq} chars=\((\d+), (\d+)\) "
+                      r"human=\((\d+), (\d+)\) time=(\d+) tag=(\d+)",
+                      log.read_text(errors="replace"))
+        return tuple(map(int, m.groups())) if m else None
+
     def tag_fight_status():
         pattern = (rf"fight tag roster seq={seq} active=\((\d+), (\d+)\) "
                    r"mates=\((\d+), (\d+)\) human=\((\d+), (\d+), (\d+), (\d+)\) "
@@ -466,7 +522,7 @@ def main():
         return tuple(map(int, m.groups())) if m else None
 
     def watch_mode_status():
-        if not args.watch_tag:
+        if not watch_mode:
             return None
         m = re.search(rf"fight mode seq={seq} menu=(\d+) active=(\d+)",
                       log.read_text(errors="replace"))
@@ -494,8 +550,8 @@ def main():
             if args.fullscreen and args.late_fullscreen:
                 command(photo=3, delay=3)
             command(0x10, delay=2)
-            for _ in range(7 if args.watch_tag else 4):
-                command(4 if args.watch_tag else 8)
+            for _ in range(7 if watch_mode else 4):
+                command(4 if watch_mode else 8)
             command(0x1000, delay=1.5)
             if tag_mode:
                 command(8)  # Watch/Versus list: RIGHT from Single to Tag Battle.
@@ -504,6 +560,8 @@ def main():
                 expected_tag = cpu_tag_select()
                 if args.tag_select_seconds:
                     return
+            elif args.watch_single:
+                watch_single_select()
             elif args.dual_pad:
                 dual_select()
             else:
@@ -554,6 +612,22 @@ def main():
                 else:
                     command(photo=True)
                     raise RuntimeError(f"Did not verify {'Watch' if args.watch_tag else 'CPU'} Tag roster/stage: {tag}, mode={actual_mode}")
+            elif args.watch_single:
+                command(0x1000, delay=.45)
+                until = time.monotonic() + 40
+                while time.monotonic() < until:
+                    selected, cursor, exit_reason, active = stage_status()
+                    pair, actual_mode = single_fight_status(), watch_mode_status()
+                    if pair and actual_mode:
+                        print(f"Watch Single live telemetry: fighters={pair}, mode={actual_mode}, stage={active:#x}", flush=True)
+                        if not watch_single_ok(pair, actual_mode):
+                            raise RuntimeError(f"Watch Single entered unexpected fixture: {pair}, mode={actual_mode}")
+                        if active == stage_id:
+                            break
+                    time.sleep(.25)
+                else:
+                    command(photo=True)
+                    raise RuntimeError("Did not verify Watch Single Alpha mirror and stage")
             else:
                 command(0x1000, delay=7)
             command(photo=True)
@@ -589,7 +663,8 @@ def main():
                     pos = fight_position()
                     if (pos and pos[0] == 2 and (not strict_upper or min(pos[1:]) > -1.0) and
                             (not args.dual_pad or dual_match() == (16, 16, 1, 1, 255, 0)) and
-                            (not tag_mode or tag_fight_ok(tag_fight_status(), expected_tag, watch=args.watch_tag, mode=watch_mode_status()))):
+                            (not tag_mode or tag_fight_ok(tag_fight_status(), expected_tag, watch=args.watch_tag, mode=watch_mode_status())) and
+                            (not args.watch_single or watch_single_ok(single_fight_status(), watch_mode_status()))):
                         break
                     stage_status()
                 else:
@@ -672,8 +747,8 @@ def main():
                 # Neutral short attacks and guard: avoid deliberately pushing
                 # the opponent off the bridge with repeated directional throws.
                 attacks = (0x4000, 0x4000, 0x8000, 0x2000, 0x4000, 0x1000)
-            if args.watch_tag:
-                print("Watch Tag combat: CPU vs CPU, no gameplay input", flush=True)
+            if watch_mode:
+                print(f"Watch {'Tag' if args.watch_tag else 'Single'} combat: CPU vs CPU, no gameplay input", flush=True)
             elif tag_mode:
                 # Tag drill: neutral holds, punch and kick only. In particular
                 # never inject A (which can tag), or a tag-related chord.
@@ -769,6 +844,10 @@ def main():
                             stop_reason = "Fighter dropped below upper Kyoto area"
                             print(stop_reason, flush=True)
                             break
+                    if args.watch_single and not watch_single_ok(single_fight_status(), watch_mode_status()):
+                        stop_reason = f"Watch Single fixture became invalid: {single_fight_status()}, mode={watch_mode_status()}"
+                        print(stop_reason, flush=True)
+                        break
                     if tag_mode:
                         tag = tag_fight_status()
                         if not tag_fight_ok(tag, expected_tag, watch=args.watch_tag, mode=watch_mode_status()):
@@ -824,7 +903,7 @@ def main():
                             stop_reason = "FPS collapse reproduced"
                             print(stop_reason, flush=True)
                             break
-                if args.watch_tag:
+                if watch_mode:
                     # Buttons remain released after the stage-confirm pulse.
                     # Periodic action4 commands read telemetry only; no
                     # camera, fight, or tag inputs perturb the two CPUs.
@@ -948,6 +1027,7 @@ def main():
                 if (active != stage_id or not final_pos or final_pos[0] != 2 or
                         (args.dual_pad and dual_match() != (16, 16, 1, 1, 255, 0)) or
                         (tag_mode and not tag_fight_ok(tag_fight_status(), expected_tag, watch=args.watch_tag, mode=watch_mode_status())) or
+                        (args.watch_single and not watch_single_ok(single_fight_status(), watch_mode_status())) or
                         (strict_upper and min(final_pos[1:]) <= -1.0) or
                         (endpoint_mode and not endpoint_ok(final_xyz))):
                     stop_reason = "Final checkpoint failed stage/fight/height/endpoint validation"
@@ -958,7 +1038,7 @@ def main():
                 # A failed match/position check only proves continuity up to
                 # the previous successful checkpoint, not its failure's time.
                 valid_seconds = max(0.0, last_valid_wall - start_wall)
-            phase_end = last_valid_offset if args.watch_tag and stop_reason else log.stat().st_size
+            phase_end = last_valid_offset if watch_mode and stop_reason else log.stat().st_size
             command(photo=True)
         finally:
             if game.poll() is None:

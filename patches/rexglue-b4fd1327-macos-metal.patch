@@ -2690,10 +2690,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73090c0e8d
+index 0000000000000000000000000000000000000000..a8ceed6c3fea2415881d887c186cd28bb550f620
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,2096 @@
+@@ -0,0 +1,2101 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2705,6 +2705,7 @@ index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73
 +
 +#ifndef XENIA_GPU_METAL_METAL_COMMAND_PROCESSOR_H_
 +#define XENIA_GPU_METAL_METAL_COMMAND_PROCESSOR_H_
++#include "rex/graphics/metal/metal_map_lod_admission.h"
 +
 +#include <array>
 +#include <map>
@@ -2732,6 +2733,7 @@ index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73
 +#include "rex/graphics/metal/metal_memexport_gap_report.h"
 +#include "rex/graphics/metal/metal_memory_authority.h"
 +#include "rex/graphics/metal/metal_publication_components.h"
++#include "rex/graphics/metal/metal_post_left_pair.h"
 +#include "rex/graphics/metal/metal_need_wait_classify.h"
 +#include "rex/graphics/metal/metal_resolve_shader_pipelines.h"
 +#include "rex/graphics/metal/metal_seam_timing.h"
@@ -3153,7 +3155,7 @@ index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73
 +  // The reason parameter is the seam-timing global attribution layer
 +  // (metal_seam_timing.h) and is deliberately DEFAULT-FREE: a new call site
 +  // does not compile until it declares why it closes the frame buffer.
-+  void EndFrameEncoder(metal::SeamBoundaryReason reason);
++  void EndFrameEncoder(metal::SeamBoundaryReason reason, bool diagnostic_565_trigger = false);
 +  // Staged hazard upload (see MetalSharedMemory::SetStagedUploadCallback):
 +  // copies guest RAM [offset, offset+length) into a staging buffer and
 +  // encodes a blit into the shared buffer on the open frame command buffer.
@@ -3262,6 +3264,7 @@ index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73
 +  } sampler_lookup_[256];
 +  uint64_t sampler_reuses_ = 0;
 +  std::unordered_map<uint64_t, uint32_t> sampler_slot_cache_;
++  std::vector<MapLodSamplerInfo> map_lod_sampler_info_;
 +  uint32_t next_sampler_slot_ = 1;     // 0 == null sampler.
 +  uint32_t sampler_heap_slots_ = 0;    // Set when the heap is created.
 +  // XE_METAL_SAMPLER_CENSUS: unique guest sampler tuple -> binding count.
@@ -4463,6 +4466,7 @@ index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73
 +  // Draws encoded into the current frame command buffer since its last
 +  // commit — gates the commit-before-resolve submission boundary.
 +  uint32_t draws_since_commit_ = 0;
++  uint32_t diagnostic_packed565_since_commit_ = 0;
 +  uint32_t doa4_565_deferred_splits_ = 0;
 +  bool doa4_maps_pending_ = false;
 +  bool doa4_scene_started_ = false;
@@ -4641,6 +4645,7 @@ index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73
 +  StripTrial doa4_regular_second_trial_{{false}};
 +  bool doa4_wait_left_ = false;
 +  bool doa4_right_pending_ = false;
++  metal::PostLeftPair doa4_post_left_pair_;
 +  bool doa4_map_lead_sent_ = false;
 +  uint32_t doa4_map_leads_ = 0;
 +
@@ -9834,10 +9839,10 @@ index 00000000..8662ecc9
 +#endif  // XENIA_GPU_METAL_METAL_FETCH_OVERLAP_H_
 diff --git a/include/rex/graphics/metal/metal_fetch_static_info.h b/include/rex/graphics/metal/metal_fetch_static_info.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..c1788e083afda4f468b4993fd8e5ba17c8570ad9
+index 0000000000000000000000000000000000000000..b84b143b4905e7c44f6b691fd15c3baf78a4731f
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_fetch_static_info.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,90 @@
 +/**
 + * The Metal backend's fetch-pattern analysis result.
 + *
@@ -9916,6 +9921,9 @@ index 0000000000000000000000000000000000000000..c1788e083afda4f468b4993fd8e5ba17
 +  return bitmap[4];
 +}
 +inline constexpr uint16_t kMetalFetchBoolWordTag = 1u << 11;
++// Late per-draw proof: the actual bound map view is single-level and the
++// original sampler is exactly indistinguishable for implicit vs LOD0.
++inline constexpr uint16_t kMetalFetchMapLod0 = 1u << 12;
 +
 +struct MetalFetchStaticInfo {
 +  uint8_t swizzled_signs;
@@ -21735,10 +21743,10 @@ index 00000000..e522785b
 \ No newline at end of file
 diff --git a/include/rex/graphics/metal/metal_shader.h b/include/rex/graphics/metal/metal_shader.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9f4276fc8877b256d709219399119db87792b71
+index 0000000000000000000000000000000000000000..16b730918cee9905f5e55a9684280a1e44242684
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_shader.h
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,341 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -21887,11 +21895,33 @@ index 0000000000000000000000000000000000000000..e9f4276fc8877b256d709219399119db
 +      for (uint32_t i = 0; i < 32; ++i)
 +        info[i].zero_lod_bias &= ~kMetalFetchDimensionProofBits;
 +    }
++    bool HasMapLod0() const {
++      return (fetch_mask & 1u) && (info[0].zero_lod_bias & kMetalFetchMapLod0);
++    }
++    void ClearMapLod0() { info[0].zero_lod_bias &= ~kMetalFetchMapLod0; }
 +    void ClearStaticUnscaled() {
 +      for (uint32_t i = 0; i < 32; ++i)
 +        info[i].zero_lod_bias &= ~kMetalFetchStaticUnscaled;
 +    }
 +  };
++  // Insert only after actual routed view/sampler proof. Budget two variants
++  // per shader, leaving at least three entry slots for ordinary material keys.
++  uint32_t FindOrAddMapLodPattern(uint32_t original_index) {
++    const auto* original = GetFetchPattern(original_index);
++    if (!original || original->fetch_mask != 1u || original->HasMapLod0()) return 0;
++    FetchPattern pattern = *original;
++    pattern.info[0].zero_lod_bias |= kMetalFetchMapLod0;
++    uint32_t count = 0;
++    for (size_t i=0; i<fetch_patterns_.size(); ++i) {
++      if (fetch_patterns_[i] == pattern) return uint32_t(i+1);
++      count += fetch_patterns_[i].HasMapLod0();
++    }
++    if (count >= 2u || fetch_patterns_.size() >= 12u) return 0;
++    std::lock_guard<std::mutex> lock(translate_mutex_);
++    fetch_patterns_.reserve(15);
++    fetch_patterns_.push_back(pattern);
++    return uint32_t(fetch_patterns_.size());
++  }
 +  // Returns the 1-based index of `pattern`, adding it while the table has
 +  // room (15), else 0 (fully dynamic translation). Patterns are stable per
 +  // material, so a shader sees few.
@@ -21907,6 +21937,7 @@ index 0000000000000000000000000000000000000000..e9f4276fc8877b256d709219399119db
 +    const bool has_bool = pattern.HasStaticBoolWord();
 +    uint32_t dimension_count = 0, unscaled_count = 0, bool_count = 0;
 +    for (const auto& existing : fetch_patterns_) {
++      if (existing.HasMapLod0()) continue;
 +      if (existing.HasStaticBoolWord()) ++bool_count;
 +      else if (existing.HasStaticUnscaled()) ++unscaled_count;
 +      else if (existing.HasStaticDimensions()) ++dimension_count;
@@ -22637,10 +22668,10 @@ index 00000000..38df727a
 +#endif  // XENIA_GPU_METAL_METAL_SHADER_CONVERTER_H_
 diff --git a/include/rex/graphics/metal/metal_shared_memory.h b/include/rex/graphics/metal/metal_shared_memory.h
 new file mode 100644
-index 00000000..8e3b2758
+index 0000000000000000000000000000000000000000..fa5041e4ab7d457f137fded0fefb76e93d390a7c
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_shared_memory.h
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,616 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -22988,6 +23019,14 @@ index 00000000..8e3b2758
 +        return true;
 +      }
 +    }
++    return false;
++  }
++
++  bool AnyStagedUploadForCpuProof(uint32_t start, uint32_t length,
++                                  uint64_t completed) const {
++    const uint64_t end = uint64_t(start) + length;
++    for (const StagedRange& s : staged_open_)
++      if (s.submission > completed && start < s.end && end > s.start) return true;
 +    return false;
 +  }
 +
@@ -24512,10 +24551,10 @@ index 00000000..1fbf020c
 +#endif  // XENIA_GPU_METAL_METAL_TESSELLATION_FLAGS_H_
 diff --git a/include/rex/graphics/metal/metal_texture_cache.h b/include/rex/graphics/metal/metal_texture_cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7302d4473a0660080d375abb89f801f2d147f74
+index 0000000000000000000000000000000000000000..99a40a2ff9d0638465e253bb8d9464e5f8060412
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_texture_cache.h
-@@ -0,0 +1,889 @@
+@@ -0,0 +1,895 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -24527,6 +24566,7 @@ index 0000000000000000000000000000000000000000..e7302d4473a0660080d375abb89f801f
 +
 +#ifndef XENIA_GPU_METAL_METAL_TEXTURE_CACHE_H_
 +#define XENIA_GPU_METAL_METAL_TEXTURE_CACHE_H_
++#include "rex/graphics/metal/metal_map_lod_admission.h"
 +
 +#include <atomic>
 +#include <cstdint>
@@ -24946,6 +24986,10 @@ index 0000000000000000000000000000000000000000..e7302d4473a0660080d375abb89f801f
 +  // Points `slot` at a retained id<MTLTexture> the caller keeps alive.
 +  void BindExternalSlot(uint32_t slot, void* texture_bridge);
 +  static bool SlotAuditEnabled();
++  MapLodTextureInfo GetMapLodTextureInfo(uint32_t slot) const {
++    return slot && slot < map_lod_texture_info_.size()
++        ? map_lod_texture_info_[slot] : MapLodTextureInfo{};
++  }
 +  // XE_METAL_SLOT_AUDIT: checks one draw's texture slots, referenced by
 +  // `submission`: each must hold a texture registered active for the draw or
 +  // one in a texture heap (heaps are resident on every encoder).
@@ -25044,6 +25088,7 @@ index 0000000000000000000000000000000000000000..e7302d4473a0660080d375abb89f801f
 +  static std::string DescribeAuditTexture(void* texture_bridge);
 +  static std::string DescribeAuditCaller(void* address);
 +  std::vector<void*> audit_slot_texture_;
++  std::vector<MapLodTextureInfo> map_lod_texture_info_;
 +  std::vector<uint64_t> audit_slot_last_ref_;
 +  uint64_t audit_completed_ = 0;
 +  uint32_t audit_live_rewrites_ = 0;
@@ -76528,10 +76573,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2ee7c4d030
+index 0000000000000000000000000000000000000000..f3eb19c908339237a700144832e39eeea90a5f86
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,26523 @@
+@@ -0,0 +1,26937 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -76551,6 +76596,7 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +#include "rex/graphics/metal/metal_early_gamma_admission.h"
 +#include "rex/graphics/metal/metal_tiled_publish_run.h"
 +#include "rex/graphics/metal/metal_publication_components.h"
++#include "rex/graphics/metal/metal_submission_gap.h"
 +#include "rex/graphics/metal/doa4_map_lease_census.h"
 +#include "rex/graphics/metal/doa4_bounded_scene_pass.h"
 +#include "rex/graphics/metal/doa4_dead_565_census.h"
@@ -77839,6 +77885,14 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +        base_map ? 1 : 0);
 +  }
 +  uint32_t slot = next_sampler_slot_++;
++  if (metal::MapLodMetadataEnabled()) {
++    if (map_lod_sampler_info_.size() < sampler_heap_slots_)
++      map_lod_sampler_info_.resize(sampler_heap_slots_);
++    map_lod_sampler_info_[slot] = {
++      uint32_t(d.minFilter), uint32_t(d.magFilter), uint32_t(d.mipFilter),
++      uint32_t(d.maxAnisotropy), uint32_t(d.sAddressMode), uint32_t(d.tAddressMode),
++      uint32_t(d.borderColor), d.lodMinClamp, d.lodMaxClamp, true};
++  }
 +  auto* entries = static_cast<IRDescriptorTableEntry*>(
 +      [(__bridge id<MTLBuffer>)sampler_bindless_heap_ contents]);
 +  IRDescriptorTableSetSampler(&entries[slot], state, 0.0f);
@@ -83121,6 +83175,89 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +                      .count());
 +}
 +
++// Opt-in per-submission gap attribution; never changes commit decisions.
++bool SubmissionGapTimingEnabled() {
++  static const bool enabled = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_SUBMISSION_GAP_TIMING"), false);
++  return enabled;
++}
++struct SubmissionGapStamp {
++  uint64_t tag=0, frame=0;
++  uint32_t draws=0, packed565=0;
++  bool trigger565=false, size=false;
++  double host_commit=0;
++};
++struct SubmissionGapBucket {
++  uint64_t buffers=0, positive=0, draws=0, packed565=0;
++  double busy=0, total=0, late=0, queued=0;
++};
++struct SubmissionGapCensus {
++  std::mutex mutex;
++  std::array<SubmissionGapStamp,512> stamps{};
++  std::array<SubmissionGapBucket,size_t(metal::SubmissionGapKind::kCount)> buckets{};
++  uint64_t last_tag=0,last_frame=0,unpaired=0,rejected=0;
++  double last_end=0;
++};
++SubmissionGapCensus& GetSubmissionGapCensus() {
++  static SubmissionGapCensus c;
++  return c;
++}
++void NoteSubmissionGapCommit(uint64_t tag,uint64_t frame,uint32_t draws,
++                             uint32_t packed565,bool trigger565,bool size) {
++  auto& c=GetSubmissionGapCensus();
++  std::lock_guard<std::mutex> lock(c.mutex);
++  // Sample the CPU's system uptime immediately before MTL commit, from the
++  // same clock used by Metal GPUStartTime/GPUEndTime. No completion-clock
++  // estimate or CPU callback scheduling delay enters the split.
++  const double host=[NSProcessInfo processInfo].systemUptime;
++  c.stamps[tag%c.stamps.size()]={tag,frame,draws,packed565,trigger565,size,host};
++}
++void NoteSubmissionGapCompletion(uint64_t tag,double start,double end,bool ok) {
++  auto& c=GetSubmissionGapCensus();
++  std::lock_guard<std::mutex> lock(c.mutex);
++  const auto& stamp=c.stamps[tag%c.stamps.size()];
++  if (stamp.tag!=tag || tag<=c.last_tag || !ok || !std::isfinite(start) ||
++      !std::isfinite(end) || start<=0 || end<=start || end-start>5.0) {
++    ++c.rejected;
++    if (tag>c.last_tag) {c.last_tag=tag;c.last_end=0;}
++    return;
++  }
++  const bool paired=c.last_tag&&tag==c.last_tag+1&&c.last_end>0;
++  const bool first=!paired || stamp.frame!=c.last_frame;
++  auto& b=c.buckets[size_t(metal::ClassifySubmissionGap(
++      first,stamp.packed565,stamp.trigger565,stamp.size))];
++  ++b.buffers;b.draws+=stamp.draws;b.packed565+=stamp.packed565;
++  b.busy+=end-start;
++  if (paired) {
++    const auto gap=metal::SplitSubmissionGap(c.last_end,start,stamp.host_commit);
++    if (gap.valid) {
++      b.positive+=gap.total>0;
++      b.total+=gap.total;b.late+=gap.late;b.queued+=gap.queued;
++    } else ++c.rejected;
++  } else ++c.unpaired;
++  c.last_tag=tag;c.last_frame=stamp.frame;
++  c.last_end=paired?std::max(c.last_end,end):end;
++}
++void ReportSubmissionGapTiming(uint64_t swap) {
++  auto& c=GetSubmissionGapCensus();
++  decltype(c.buckets) buckets;
++  uint64_t unpaired,rejected;
++  {
++    std::lock_guard<std::mutex> lock(c.mutex);
++    buckets=c.buckets;c.buckets={};
++    unpaired=c.unpaired;rejected=c.rejected;c.unpaired=c.rejected=0;
++  }
++  constexpr const char* names[]={"first","packed565","565-trigger","other-size","other"};
++  std::string out;
++  for(size_t i=0;i<buckets.size();++i){const auto& b=buckets[i];
++    out+=std::format(" {}[cb={:.2f} draws={:.1f} packed={:.2f} busy={:.3f} gap={:.3f} late={:.3f} queued={:.3f} positive={}]",
++        names[i],double(b.buffers)/128.0,double(b.draws)/128.0,double(b.packed565)/128.0,
++        b.busy*1000.0/128.0,b.total*1000.0/128.0,b.late*1000.0/128.0,
++        b.queued*1000.0/128.0,b.positive);
++  }
++  REXLOG_INFO("MetalSubmissionGap swap#{} ms/frame (late=precommit lower bound, queued=after-submit upper bound; external queue work included) unpaired={} rejected={}:{}",
++              swap,unpaired,rejected,out);
++}
 +// Read-only component publication attribution. No GPU waits or guest writes.
 +bool PublicationComponentInventoryEnabled() {
 +  static const bool on=metal::ParseMetalEnvironmentFlag(
@@ -83225,7 +83362,7 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +  }
 +}
 +
-+void MetalCommandProcessor::EndFrameEncoder(metal::SeamBoundaryReason reason) {
++void MetalCommandProcessor::EndFrameEncoder(metal::SeamBoundaryReason reason, bool diagnostic_565_trigger) {
 +  const bool seam_on = SeamTimingEnabled();
 +  // Clock starts at ENTRY so `close` includes EndRenderEncoder -- "encoder
 +  // close through commit" measured as claimed. A noop (no buffer) is counted
@@ -83246,6 +83383,10 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +      (__bridge_transfer id<MTLCommandBuffer>)frame_command_buffer_;
 +  frame_command_buffer_ = nullptr;
 +  ++frame_commit_count_;
++  const bool gap_timing = SubmissionGapTimingEnabled();
++  const uint32_t gap_draws = gap_timing ? draws_since_commit_ : 0;
++  const uint32_t gap_packed565 = gap_timing ? diagnostic_packed565_since_commit_ : 0;
++  diagnostic_packed565_since_commit_ = 0;
 +  draws_since_commit_ = 0;
 +  doa4_565_deferred_splits_ = 0;
 +  // A hazard or ordinary resolve already submitted the outstanding strip.
@@ -83297,6 +83438,9 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +  [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
 +    if (PublicationComponentInventoryEnabled())
 +      NotePublicationComponentCompletion(submission,cb.GPUEndTime);
++    if (gap_timing)
++      NoteSubmissionGapCompletion(submission, cb.GPUStartTime, cb.GPUEndTime,
++                                  cb.status == MTLCommandBufferStatusCompleted);
 +    if (GpuBusyTimingEnabled()) {
 +      NoteGpuBusyInterval(cb.GPUStartTime, cb.GPUEndTime, timing_frame, timing_scene,
 +                          submission, timing_strip);
@@ -83330,6 +83474,9 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +  // Side loads first: the queue runs command buffers in commit order, and
 +  // the frame's draws read what they loaded.
 +  CommitSideCommandBuffer(submission, submit_epoch);
++  if (gap_timing) NoteSubmissionGapCommit(submission, timing_frame, gap_draws,
++      gap_packed565, diagnostic_565_trigger,
++      reason == metal::SeamBoundaryReason::kResolveSizeSplit);
 +  [command_buffer commit];
 +  if (lazy_rearm_needed_.exchange(false, std::memory_order_acq_rel)) {
 +    
@@ -83600,6 +83747,7 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +  if (doa4_regular_second_trial_.sampled) doa4_regular_second_trial_.Finish(0, 0);
 +  if (doa4_padding_trial_.columns) doa4_padding_trial_.Complete(0, 0);
 +  doa4_wait_left_ = doa4_right_pending_ = false;
++  doa4_post_left_pair_.Cancel();
 +  doa4_map_lead_sent_ = false;
 +  doa4_lead_submission_ = 0;
 +  playback_gpu_written_.clear();
@@ -84537,6 +84685,14 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +uint32_t Doa4RightTarget(uint32_t prior) {
 +  return prior >= 1440 ? 320u : 288u;
 +}
++bool Doa4PostLeftPairEnabled() {
++  static const bool on = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_POST_LEFT_PAIR_COMMIT"), false) &&
++      !std::getenv("XE_METAL_SYNC_WAIT") && !std::getenv("XE_METAL_SYNC_WAIT_REASONS") &&
++      !std::getenv("XE_METAL_SERIALIZE_RESOLVES") && !std::getenv("XE_METAL_RESOLVE_DUMP") &&
++      !std::getenv("XE_METAL_PROBE_RESOLVE") && !std::getenv("XE_METAL_COMMIT_EVERY_DRAWS");
++  return on;
++}
 +
 +// Low draw counts can still saturate the GPU with 4K multisampling.
 +// Only probe a single boundary in an already identified scene pass.
@@ -84725,6 +84881,39 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +    }
 +  }
 +  ServiceLazyCommitRequest();
++  if (doa4_post_left_pair_.active()) {
++    const auto mode=register_file_->Get<reg::RB_MODECONTROL>().edram_mode;
++    if (doa4_post_left_pair_.ready()) {
++      const auto surf=register_file_->Get<reg::RB_SURFACE_INFO>();
++      const auto color=register_file_->Get<reg::RB_COLOR_INFO>();
++      const auto depth=register_file_->Get<reg::RB_DEPTH_INFO>();
++      const auto done=completed_submission_.load(std::memory_order_acquire);
++      const bool shape=surf.surface_pitch==640 && surf.msaa_samples==xenos::MSAASamples::k2X &&
++          (mode==xenos::EDRAMMode::kDepthOnly || (mode==xenos::EDRAMMode::kColorDepth &&
++           color.color_base==0 && uint32_t(color.color_format)==0)) &&
++          (depth.depth_base==736 || depth.depth_base==720) && uint32_t(depth.depth_format)==0;
++      const bool tagged=doa4_post_left_pair_.ConsumeReady(
++          CurrentEncodingSubmission(),draw_count_,memory_authority_sequence_);
++      bool fault_free=!frame_gpu_fault_count_;
++      if (tagged && shape) {std::lock_guard<std::mutex> lock(fault_mutex_);fault_free &= faulted_completions_.empty();}
++      if (tagged && shape && index_count && frame_command_buffer_ && !frame_open_ &&
++          !draws_since_commit_ && !zpd_query_open_ && !zpd_active_segment_.logical_active &&
++          !in_pass_resolve_planner_.size() && fault_free && done<=submission_counter_ &&
++          submission_counter_-done<=1) {
++        static uint64_t commits=0;const auto n=++commits;
++        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair commit={} swap={} tag={} next-depth={} queued={}",
++            n,metal_swap_count_,CurrentEncodingSubmission(),uint32_t(depth.depth_base),submission_counter_-done);
++        EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++      } else {
++        static uint64_t rejects=0;const auto n=++rejects;
++        if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair next-reject={} swap={} shape={} tagged={} pass={} draws={} query={} queue={} pitch={} depth={} mode={}",
++            n,metal_swap_count_,shape,tagged,frame_open_,draws_since_commit_,zpd_query_open_,
++            submission_counter_>=done?submission_counter_-done:99u,uint32_t(surf.surface_pitch),uint32_t(depth.depth_base),uint32_t(mode));
++      }
++    } else if(doa4_post_left_pair_.waiting_second() && mode!=xenos::EDRAMMode::kCopy) {
++      doa4_post_left_pair_.Cancel();
++    }
++  }
 +  // Submit the completed maps before opening the first 4K scene strip.
 +  // Splitting a live strip would store and reload its color and depth tiles.
 +  static const bool prefer_boundary = metal::ParseMetalEnvironmentFlag(
@@ -84765,6 +84954,10 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +    ++doa4_strip_submissions_;
 +    doa4_strip_draws_ += draws_since_commit_;
 +    EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++    if (Doa4PostLeftPairEnabled() && doa4_sustained_lag_ && doa4_previous_draws_>=1440 &&
++        !zpd_query_open_ && !zpd_active_segment_.logical_active && !frame_gpu_fault_count_ &&
++        !S7TagsOff() && !doa4_wait_left_ && !doa4_right_pending_)
++      doa4_post_left_pair_.Arm(submission_counter_);
 +  } else if (allow_kickoff && Doa4StartScene(allow_kickoff, draws_since_commit_,
 +          (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu, zpd_query_open_,
 +          boundary_only, doa4_maps_pending_, frame_open_)) {
@@ -90864,8 +91057,11 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +      !MetalTextureCache::SlotAuditEnabled() && !sampler_census &&
 +      Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_);
 +  // Never skip texture resolution or replay a previous residency list here.
++  const bool watched_lod_draw = metal::MapLodMetadataEnabled() && pixel_shader &&
++      metal::IsDoa4MapLodShader(pixel_shader->GetUcodeDataHash());
++  bool map_lod_eligible_this_draw = false;
 +  const bool bind_memo_on = !tables && s_bind_memo && !xe_lineage_base() &&
-+                            !MetalTextureCache::SlotAuditEnabled();
++                            !MetalTextureCache::SlotAuditEnabled() && !watched_lod_draw;
 +  const bool reuse_samplers = tables && !water_sampling;
 +  uint32_t marshal_bytes = 0;
 +  uint32_t marshal_stage = 0;
@@ -91418,6 +91614,49 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +        indices[sb.bindless_descriptor_index] = sampler_slot;
 +      }
 +    }
++    if (watched_lod_draw && shader && shader == pixel_shader) {
++      // Both caches write through WriteSlotDescriptor. The final descriptor
++      // indices include any legacy fallback, actual swizzled/signed views and
++      // immutable sampler reuse. This census never changes their contents.
++      bool eligible = true, texture_seen = false, sampler_seen = false;
++      metal::MapLodTextureInfo tex{};
++      metal::MapLodSamplerInfo samp{};
++      for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
++        if (binding.fetch_constant != 0 || binding.bindless_descriptor_index >= count) {
++          eligible = false; continue;
++        }
++        tex = texture_cache_->GetMapLodTextureInfo(indices[binding.bindless_descriptor_index]);
++        texture_seen = true;
++        eligible &= metal::MapLodObservedTexture(tex);
++      }
++      for (const auto& binding : shader->GetSamplerBindingsAfterTranslation()) {
++        if (binding.fetch_constant != 0 || binding.bindless_descriptor_index >= count) {
++          eligible = false; continue;
++        }
++        uint32_t slot = indices[binding.bindless_descriptor_index];
++        samp = slot && slot < map_lod_sampler_info_.size()
++            ? map_lod_sampler_info_[slot] : metal::MapLodSamplerInfo{};
++        sampler_seen = true;
++        eligible &= metal::MapLodObservedSampler(samp);
++      }
++      const auto fetch = regs.GetTextureFetch(0);
++      eligible &= texture_seen && sampler_seen && metal::MapLodObservedBias(fetch.lod_bias);
++      map_lod_eligible_this_draw = eligible;
++      struct Counters { uint64_t seen=0, admitted=0; };
++      static std::map<uint64_t, Counters> counters;
++      auto& c = counters[shader->GetUcodeDataHash()];
++      ++c.seen;
++      c.admitted += eligible;
++      if (c.seen == 1 || (c.seen & 127u) == 0)
++        REXLOG_INFO("MetalMapLodCensus swap#{} ps={:016X} seen={} eligible={} this={} "
++                    "texture={}x{} fmt={} mips={} layers={} samples={} arr2d={} "
++                    "min={} mag={} mip={} aniso={} addr={}/{} border={} lod={}:{} bias={}",
++                    metal_swap_count_, shader->GetUcodeDataHash(), c.seen, c.admitted, eligible,
++                    tex.width, tex.height, tex.format, tex.levels, tex.layers, tex.samples, tex.array2d,
++                    samp.min_filter, samp.mag_filter, samp.mip_filter, samp.aniso,
++                    samp.addr_s, samp.addr_t, samp.border, samp.lod_min, samp.lod_max,
++                    int32_t(fetch.lod_bias));
++    }
 +    if (tables) {
 +      // Select by hash, prove equality byte for byte. Never read the
 +      // write-combined arena. Its open submission cannot be reclaimed.
@@ -91937,6 +92176,145 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +      BuildMetalTopLevelArgumentBuffer(binding_addresses, pixel_shader != nullptr,
 +                                       memexport_uav_bound);
 +  std::memcpy(ab_alloc.cpu_ptr, argument_buffer.data(), sizeof(argument_buffer));
++
++  // Exact one-level map sample specialization. The primary PSO has already
++  // been selected and ALL final descriptors have been resolved. Any failed
++  // proof, pattern capacity, shader or PSO build leaves that PSO untouched.
++  // This never changes the texture/sampler binding layout or descriptor table.
++  if (map_lod_eligible_this_draw && metal::MapLodSpecializationEnabled()) {
++    // The known two VS programs output W=1, direct float3 position and float2
++    // UV. The five PS programs only form t0 coordinates from that interpolant
++    // and c27..c30 offsets. Certify finite bounded values from the actual
++    // GPU-consumed immutable mirror (including renamed streams), rather than
++    // reading potentially newer guest RAM or an unresolved GPU producer.
++    const auto finite_input_proof = [&]() {
++      if (!vertex_shader || !metal::IsDoa4MapLodVertex(vertex_shader->GetUcodeDataHash()) ||
++          prim_type != xenos::PrimitiveType::kQuadList || index_count != 4u ||
++          !auto_quad_route || !pp_routed || index_buffer_info || use_geometry_emulation ||
++          use_tessellation_emulation || memexport_uav_bound || pixel_export_only ||
++          kDebugSolidFragment || !shared_memory_ || shared_memory_->is_zero_copy() ||
++          shared_memory_->GetCpuBuffer() != shared_memory_->GetBuffer()) return false;
++      auto vfbuf = (__bridge id<MTLBuffer>)shared_memory_->GetCpuBuffer();
++      if (!vfbuf || vfbuf.storageMode == MTLStorageModePrivate || !vfbuf.contents) return false;
++      const auto* bytes = static_cast<const uint8_t*>(vfbuf.contents);
++      const auto& bindings = vertex_shader->GetVertexBindings();
++      if (bindings.empty() || bindings.size() > 2) return false;
++      const uint32_t base_index = regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
++      const uint32_t min_index = regs.Get<reg::VGT_MIN_VTX_INDX>().min_indx;
++      const uint32_t max_index = regs.Get<reg::VGT_MAX_VTX_INDX>().max_indx;
++      if (min_index > max_index || base_index > 0xFFFFFCu) return false;
++      float pos[4][3] = {}, uv[4][2] = {};
++      bool pos_seen = false, uv_seen = false;
++      for (const auto& binding : bindings) {
++        const auto vf = regs.GetVertexFetch(binding.fetch_constant);
++        if (vf.type != xenos::FetchConstantType::kVertex || !vf.size) return false;
++        const uint64_t base = uint64_t(vf.address) * 4u;
++        const uint64_t length = uint64_t(vf.size) * 4u;
++        constexpr uint64_t limit = ::rex::gpu::SharedMemory::kBufferSize;
++        if (base >= limit || length > limit - base) return false;
++        uint64_t resolved_base = base;
++        bool renamed = false;
++        for (const auto& rename : draw_vfetch_renames_) {
++          if (rename.fetch_constant != binding.fetch_constant) continue;
++          if (base < rename.guest_start || base + length > uint64_t(rename.guest_start) + rename.length)
++            return false;
++          resolved_base = uint64_t(rename.buffer_offset) + base - rename.guest_start;
++          renamed = true;
++          break;
++        }
++        if (resolved_base > vfbuf.length || length > vfbuf.length - resolved_base) return false;
++        if (!renamed && (shared_memory_->AnyPageGpuWritten(uint32_t(base), uint32_t(length)) ||
++            shared_memory_->AnyPendingGpuProducerSpan(uint32_t(base), uint32_t(length)) ||
++            shared_memory_->AnyStagedUploadForCpuProof(uint32_t(base), uint32_t(length),
++                                                       completed_submission_.load(std::memory_order_acquire)))) return false;
++        for (const auto& attr : binding.attributes) {
++          const auto& a = attr.fetch_instr.attributes;
++          const bool is_pos = a.data_format == xenos::VertexFormat::k_32_32_32_FLOAT;
++          const bool is_uv = a.data_format == xenos::VertexFormat::k_32_32_FLOAT;
++          if ((!is_pos && !is_uv) || (is_pos && pos_seen) || (is_uv && uv_seen) || a.offset < 0) return false;
++          const uint32_t n = is_pos ? 3u : 2u;
++          const uint32_t stride = a.stride ? a.stride : binding.stride_words;
++          if (!stride) return false;
++          for (uint32_t v=0; v<4; ++v) {
++            const uint32_t index = std::min(max_index, std::max(min_index, base_index + v));
++            const uint64_t offset = (uint64_t(index)*stride + uint32_t(a.offset))*4u;
++            if (offset > length || uint64_t(n)*4u > length-offset) return false;
++            for (uint32_t k=0; k<n; ++k) {
++              uint32_t raw;
++              std::memcpy(&raw, bytes + resolved_base + offset + k*4u, 4);
++              raw = xenos::GPUSwap(raw, xenos::Endian(vf.endian));
++              float f;
++              std::memcpy(&f, &raw, 4);
++              if (!std::isfinite(f) || std::abs(f) > (is_pos ? 65536.0f : 16.0f)) return false;
++              if (is_pos) pos[v][k] = f; else uv[v][k] = f;
++            }
++          }
++          pos_seen |= is_pos; uv_seen |= is_uv;
++        }
++      }
++      if (!pos_seen || !uv_seen) return false;
++      // A nondegenerate axis-aligned W=1 quad has finite linear gradients,
++      // including at inactive helper lanes. Restrict to at least one guest
++      // pixel on each transformed axis; UV/offset bounds leave enormous
++      // headroom even for extrapolation outside the viewport.
++      float x0=pos[0][0], x1=x0, y0=pos[0][1], y1=y0;
++      for (const auto& p : pos) { x0=std::min(x0,p[0]); x1=std::max(x1,p[0]);
++                                  y0=std::min(y0,p[1]); y1=std::max(y1,p[1]); }
++      const auto vte = regs.Get<reg::PA_CL_VTE_CNTL>();
++      const float xs = vte.vport_x_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE) : 1.0f;
++      const float ys = vte.vport_y_scale_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE) : 1.0f;
++      const float xo = vte.vport_x_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET) : 0.0f;
++      const float yo = vte.vport_y_offset_ena ? regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET) : 0.0f;
++      if (!std::isfinite(xs) || !std::isfinite(ys) || !std::isfinite(xo) || !std::isfinite(yo) ||
++          std::abs(xs)>65536.f || std::abs(ys)>65536.f || std::abs(xo)>65536.f || std::abs(yo)>65536.f ||
++          (x1-x0)*std::abs(xs)<1.f || (y1-y0)*std::abs(ys)<1.f) return false;
++      unsigned corners=0;
++      for (const auto& p : pos) {
++        if ((p[0]!=x0 && p[0]!=x1) || (p[1]!=y0 && p[1]!=y1)) return false;
++        corners |= 1u << (unsigned(p[0]==x1) | (unsigned(p[1]==y1)<<1u));
++      }
++      if (corners != 15u) return false;
++      for (uint32_t c=27;c<=30;++c) for (uint32_t k=0;k<4;++k) {
++        float f;
++        std::memcpy(&f, &regs[XE_GPU_REG_SHADER_CONSTANT_256_X + c*4u+k], 4);
++        if (!std::isfinite(f) || std::abs(f)>64.0f) return false;
++      }
++      return true;
++    };
++    static const bool plain_fetch = [] {
++      const char* v=std::getenv("XE_METAL_DOA4_PLAIN_FETCH"); return v && v[0]=='1' && !v[1];
++    }();
++    const bool inputs_ok = finite_input_proof();
++    bool used = false;
++    if (plain_fetch && inputs_ok && ps_translation && !deferred_pipeline &&
++        vs_translation && vs_translation->has_metal_function() &&
++        ps_translation->GetModification() == ps_mod_value) {
++      ::rex::gpu::DXBCShaderTranslator::Modification mod(ps_mod_value);
++      const uint32_t special = pixel_shader->FindOrAddMapLodPattern(mod.pixel.fetch_plain_pattern);
++      if (special) {
++        mod.pixel.fetch_plain_pattern = special;
++        auto* translation = static_cast<MetalShader::MetalTranslation*>(
++            pixel_shader->GetOrCreateTranslation(mod.value));
++        if (pipeline_cache_->TranslateShader(*translation)) {
++          if (void* state = pipeline_cache_->GetOrCreateRenderPipelineState(
++                  vs_translation, translation, color_pixel_formats,
++                  pipeline_depth_format, pipeline_raster_state.pipeline_key(),
++                  blend_controls, normalized_color_mask)) {
++            pipeline = state;
++            used = true;
++          }
++        }
++      }
++    }
++    struct Count { uint64_t n=0, inputs=0, used=0; };
++    static std::map<uint64_t,Count> counts;
++    auto& c=counts[pixel_shader->GetUcodeDataHash()];
++    ++c.n; c.inputs+=inputs_ok; c.used+=used;
++    if (c.n==1 || !(c.n&127u))
++      REXLOG_INFO("MetalMapLod0 swap#{} ps={:016X} routed={} finite={} specialized={} this={} vs={:016X}",
++          metal_swap_count_,pixel_shader->GetUcodeDataHash(),c.n,c.inputs,c.used,used,
++          vertex_shader->GetUcodeDataHash());
++  }
 +
 +  // --- Bind. ---
 +  if (!state_dedupe || encoder_fixed_state_.pipeline != pipeline) {
@@ -93549,6 +93927,13 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +
 +bool MetalCommandProcessor::IssueCopy() {
 +  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return false;
++  // Every malformed, unrelated or failed copy cancels the armed pair.
++  struct PostLeftGuard { metal::PostLeftPair* pair; bool keep=false;
++    ~PostLeftGuard(){if(pair&&!keep)pair->Cancel();} } post_left_guard{
++      doa4_post_left_pair_.active()?&doa4_post_left_pair_:nullptr};
++  metal::PostLeftPart post_left_part=metal::PostLeftPart::kNone;
++  uint64_t post_left_before=0;
++  bool post_left_attempt=false,post_left_clear_ok=true;
 +  // First slice of the EDRAM->guest resolve (the gameplay gray-screen blocker):
 +  // decode the resolve with the reusable draw_util helper and record the guest
 +  // destination base so the texture cache can bridge it to our color RT. No data
@@ -93654,6 +94039,36 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +        resolve_info.color_edram_info.pitch_tiles!=7 ||
 +        uint32_t(resolve_info.color_edram_info.msaa_samples)!=0))
 +      ++metal::Doa4LeaseCensus().other_copy_spans;
++  }
++  if (post_left_guard.pair) {
++    const auto& dst=resolve_info.copy_dest_coordinate_info;
++    const auto& info=resolve_info.copy_dest_info;
++    const bool depth=resolve_info.IsCopyingDepth();
++    const auto& src=depth?resolve_info.depth_edram_info:resolve_info.color_edram_info;
++    const auto command=resolve_info.rb_copy_control.copy_command;
++    const metal::PostLeftResolveShape shape{depth,
++      (command==xenos::CopyCommand::kRaw || command==xenos::CopyCommand::kConvert) &&
++        (depth || resolve_info.rb_copy_control.copy_src_select==0),
++      resolve_info.copy_dest_base,resolve_info.copy_dest_extent_start,resolve_info.copy_dest_extent_length,
++      uint32_t(resolve_info.coordinate_info.width_div_8)*8u,resolve_info.height_div_8*8u,
++      uint32_t(dst.pitch_aligned_div_32)*32u,uint32_t(dst.offset_x_div_8),uint32_t(dst.offset_y_div_8),
++      uint32_t(src.base_tiles),uint32_t(src.pitch_tiles),uint32_t(src.msaa_samples),uint32_t(src.format),
++      uint32_t(resolve_info.coordinate_info.edram_offset_x_div_8),uint32_t(resolve_info.coordinate_info.edram_offset_y_div_8),
++      uint32_t(info.copy_dest_format),uint32_t(info.copy_dest_endian),uint32_t(dst.copy_sample_select),uint32_t(info.copy_dest_swap),
++      uint32_t(info.copy_dest_layer),uint32_t(info.copy_dest_array),uint32_t(info.copy_dest_number),
++      uint32_t(info.copy_dest_exp_bias),uint32_t(src.format_is_64bpp)};
++    post_left_part=metal::ClassifyPostLeftResolve(shape);
++    post_left_before=memory_authority_sequence_;
++    post_left_attempt=!zpd_query_open_ && !zpd_active_segment_.logical_active && !frame_gpu_fault_count_ &&
++        render_target_cache_ && render_target_cache_->sample_edram_raster_enabled() && pending_memexports_.empty() &&
++        doa4_post_left_pair_.Begin(post_left_part,CurrentEncodingSubmission(),draw_count_,post_left_before);
++    if(!post_left_attempt) {
++      doa4_post_left_pair_.Cancel();
++      static uint64_t rejects=0;const auto n=++rejects;
++      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair copy-reject={} swap={} base={:08X} part={} depth={} shape={}x{} pitch={} src={} pitch={} msaa={}",
++          n,metal_swap_count_,shape.base,uint32_t(post_left_part),shape.depth,shape.width,shape.height,
++          shape.pitch,shape.source_base,shape.source_pitch,shape.source_msaa);
++    }
 +  }
 +  // XE_METAL_RESOLVE_CLASS_CENSUS=1 (diagnostic, default off): resolves per
 +  // frame by class -- depth/color, EDRAM format, MSAA, destination format,
@@ -93853,7 +94268,19 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +    } else if (!small_post_batch) {
 +      const bool candidate = effect_map && frame_command_buffer_ &&
 +          Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_);
-+      EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++      // The pre-resolve boundary belongs to the upcoming shape; the CB's
++      // actual packed count is separately recorded at successful dispatch.
++      const auto& gap_dst = resolve_info.copy_dest_coordinate_info;
++      const bool gap_trigger565 = SubmissionGapTimingEnabled() &&
++          Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++          !resolve_info.IsCopyingDepth() && !uint32_t(resolve_info.color_edram_info.msaa_samples) &&
++          resolve_info.copy_dest_info.copy_dest_format == xenos::ColorFormat::k_5_6_5 &&
++          width == 512 && height == 512 && pitch == 512 &&
++          resolve_info.copy_dest_extent_start == resolve_info.copy_dest_base &&
++          resolve_info.copy_dest_extent_length == 512u * 512u * 2u &&
++          !gap_dst.offset_x_div_8 && !gap_dst.offset_y_div_8 &&
++          !resolve_info.copy_dest_info.copy_dest_layer && !resolve_info.copy_dest_info.copy_dest_array;
++      EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit, gap_trigger565);
 +      if (lead) {
 +        doa4_map_lead_sent_ = true;
 +        doa4_lead_submission_ = submission_counter_;
@@ -94574,7 +95001,10 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +                      uint32_t(dead565_info.copy_dest_endian), false,
 +                      (__bridge void*)native565_preflight.buffer, rw, rh, &scatter_dest,
 +                      0u, exact_forward ? &native565_forward : nullptr);
-+                  if (native565_packed) native565_submission = CurrentEncodingSubmission();
++                  if (native565_packed) {
++                    native565_submission = CurrentEncodingSubmission();
++                    if (SubmissionGapTimingEnabled()) ++diagnostic_packed565_since_commit_;
++                  }
 +                  if (metal::Native565CanOmitAfterEncode(native565_packed,native565_forward.encoded,
 +                                                         native565_packed_only)) {
 +                    texture_cache_->RetireResolvedTargetsNaming(native565_old_snapshot);
@@ -95959,6 +96389,8 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +             frame_command_buffer_ != nil);
 +    }
 +  }
++  if (post_left_attempt && (resolve_info.IsClearingColor() || resolve_info.IsClearingDepth()) &&
++      (!render_target_cache_ || !frame_command_buffer_)) post_left_clear_ok=false;
 +  if ((resolve_info.IsClearingColor() || resolve_info.IsClearingDepth()) &&
 +      render_target_cache_ && frame_command_buffer_) {
 +    uint32_t span_base, span_row_length, span_rows, span_pitch;
@@ -96047,6 +96479,7 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +                         clear_height, resolve_info.rb_depth_clear,
 +                         resolve_info.rb_depth_clear);
 +      if (!cleared) {
++        if (post_left_attempt) post_left_clear_ok=false;
 +        render_target_cache_->PerformResolveClear(
 +            frame_command_buffer_, dbase, drowlen, drows,
 +            uint32_t(resolve_info.depth_edram_info.pitch_tiles), /*is_depth=*/true,
@@ -96111,6 +96544,7 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +                         clear_source_x, clear_source_y, clear_width,
 +                         clear_height, color_clear_lo, color_clear_hi));
 +      if (!cleared) {
++        if (post_left_attempt) post_left_clear_ok=false;
 +        if (IssueCopyCanonicalSyncLog()) {
 +          REXLOG_WARN("MetalCanonicalSync colour-clear FALLBACK draw={} canonical={} "
 +                 "base={} pitch={} msaa={} 64bpp={} span=[{},+{}x{}] "
@@ -96244,6 +96678,30 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +                 resolve_info.copy_dest_extent_start,
 +             1, resolve_info.copy_dest_extent_length, f);
 +      fclose(f);
++    }
++  }
++  if (post_left_attempt) {
++    const PendingWriteback* wb=pending_writebacks_.empty()?nullptr:&pending_writebacks_.back();
++    const uint64_t tag=CurrentEncodingSubmission();
++    const bool published=wb && wb->gpu_current && !wb->staging && !wb->lazy_armed &&
++        wb->authority_sequence==post_left_before+1 && memory_authority_sequence_==wb->authority_sequence &&
++        wb->submission==tag && wb->guest_addr==resolve_info.copy_dest_base && wb->range_bytes()==3686400u &&
++        wb->width==640 && wb->height==720 && wb->bpp==4 && wb->dest_pitch_aligned==1280 &&
++        !wb->dest_offset_x && !wb->dest_offset_y && !wb->dest_is_3d && !wb->dest_slice &&
++        wb->dest_format==uint32_t(resolve_info.copy_dest_info.copy_dest_format) &&
++        wb->layout_endian==uint32_t(resolve_info.copy_dest_info.copy_dest_endian);
++    const bool ok=published && post_left_clear_ok && frame_command_buffer_ && !frame_open_ &&
++        !draws_since_commit_ && !zpd_query_open_ && !zpd_active_segment_.logical_active &&
++        !in_pass_resolve_planner_.size() && !frame_gpu_fault_count_;
++    post_left_guard.keep=doa4_post_left_pair_.Finish(post_left_part,tag,draw_count_,memory_authority_sequence_,ok);
++    if(doa4_post_left_pair_.ready()) {
++      static uint64_t pairs=0;const auto n=++pairs;
++      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair ready={} swap={} tag={} draws={} sequence={}",
++          n,metal_swap_count_,tag,draw_count_,memory_authority_sequence_);
++    } else if(!ok) {
++      static uint64_t failures=0;const auto n=++failures;
++      if(n<=8 || (n&127u)==0u) REXLOG_INFO("MetalPostLeftPair writeback-reject={} swap={} base={:08X} published={} clear={} pass={} draws={}",
++          n,metal_swap_count_,resolve_info.copy_dest_base,published,post_left_clear_ok,frame_open_,draws_since_commit_);
 +    }
 +  }
 +  return true;
@@ -101392,6 +101850,7 @@ index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2e
 +      if (PassTimingEnabled()) {
 +        REXLOG_INFO("{}", PassTimingReport(128, count));
 +      }
++      if (SubmissionGapTimingEnabled()) ReportSubmissionGapTiming(count);
 +      if (GpuBusyTimingEnabled()) {
 +        double busy_ms = ConsumeGpuBusySeconds() * 1000.0;
 +        double gaps[3];
@@ -106405,10 +106864,10 @@ index 00000000..d1cba551
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_pipeline_cache.mm b/src/gpu/xenos/metal/metal_pipeline_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b40684680
+index 0000000000000000000000000000000000000000..d3b9ebb3290e1c91660d728579311791e5623652
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_pipeline_cache.mm
-@@ -0,0 +1,2935 @@
+@@ -0,0 +1,2941 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -106427,6 +106886,7 @@ index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b
 +#include <rex/graphics/metal/doa4_water.h>
 +#include <rex/graphics/metal/doa4_vertex_fetch.h>
 +#include <rex/graphics/metal/doa4_shader_alu.h>
++#include <rex/graphics/metal/metal_map_lod_admission.h>
 +#include <atomic>
 +#include <chrono>
 +#include <cstdio>
@@ -107569,7 +108029,7 @@ index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b
 +  identity.modification = translation->GetModification();
 +  identity.shader_type = uint32_t(translation->GetShader().GetType());
 +  identity.present = UseWaterProjection(identity.ucode_hash) ? 5 : 1;
-+  if ((UseDoa4StaticUnscaledFetch() || UseDoa4StaticBool()) &&
++  if ((UseDoa4StaticUnscaledFetch() || UseDoa4StaticBool() || MapLodSpecializationEnabled()) &&
 +      identity.shader_type == uint32_t(xenos::ShaderType::kPixel)) {
 +    ::rex::gpu::DXBCShaderTranslator::Modification modification(identity.modification);
 +    const uint64_t pattern_hash =
@@ -107579,7 +108039,8 @@ index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b
 +        static_cast<const MetalShader&>(translation->GetShader())
 +            .GetFetchPattern(modification.pixel.fetch_plain_pattern);
 +    const bool static_bool = UseDoa4StaticBool() && pattern && pattern->HasStaticBoolWord();
-+    if (pattern_hash && (UseDoa4StaticUnscaledFetch() || static_bool)) {
++    const bool map_lod0 = pattern && pattern->HasMapLod0();
++    if (pattern_hash && (UseDoa4StaticUnscaledFetch() || static_bool || map_lod0)) {
 +      // Keep the legacy identity layout exactly unchanged when the
 +      // experiment is disabled. Under the distinct mode salt, hash the
 +      // actual modification plus full pattern content, not a session index.
@@ -107588,6 +108049,7 @@ index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b
 +      identity.modification = XXH3_64bits(material_identity, sizeof(material_identity));
 +      if (UseDoa4StaticUnscaledFetch()) identity.present |= 0x08000000u;
 +      if (static_bool) identity.present |= 0x04000000u;
++      if (map_lod0) identity.present |= 0x02000000u;
 +    }
 +  }
 +  if (UseDoa4StructuredCF()) identity.present |= 0x80000000u;
@@ -108586,6 +109048,8 @@ index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b
 +    if (const MetalShader::FetchPattern* pattern =
 +            pixel_shader->GetFetchPattern(
 +                modification.pixel.fetch_plain_pattern)) {
++      // The actual-bound proof must be reacquired, never prewarmed from disk.
++      if (pattern->HasMapLod0()) return;
 +      std::memcpy(&description.pixel_fetch_pattern, pattern,
 +                  sizeof(description.pixel_fetch_pattern));
 +    }
@@ -108723,6 +109187,7 @@ index 0000000000000000000000000000000000000000..9c03cdc5e6a23ab42200249e5cce905b
 +        // as live draws, otherwise old prewarm entries could occupy every
 +        // slot with offset variants before their material is encountered.
 +        MetalShader::FetchPattern pattern = description.pixel_fetch_pattern;
++        pattern.ClearMapLod0();
 +        const bool old_tagged_offsets = pattern.HasStaticBoolWord() &&
 +            (pattern.HasStaticDimensions() || pattern.HasStaticUnscaled());
 +        if (!UseDoa4FetchOffsets()) {
@@ -122665,10 +123130,10 @@ index 00000000..a5289073
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_shared_memory.mm b/src/gpu/xenos/metal/metal_shared_memory.mm
 new file mode 100644
-index 00000000..5687bf9f
+index 0000000000000000000000000000000000000000..519c6355e13fc6e1a1bf89e95b5a75bafc8e843d
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_shared_memory.mm
-@@ -0,0 +1,1377 @@
+@@ -0,0 +1,1382 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -122678,6 +123143,7 @@ index 00000000..5687bf9f
 + ******************************************************************************
 + */
 +
++#include <rex/graphics/metal/metal_map_lod_admission.h>
 +#include <unistd.h>
 +#include "rex/graphics/metal/metal_shared_memory.h"
 +
@@ -123997,10 +124463,14 @@ index 00000000..5687bf9f
 +            // Side-command-buffer texture loads must not read these pages
 +            // before the blit runs (AnyStagedUploadPending). Entries of
 +            // earlier, committed submissions are dropped as we go.
++            const uint64_t retired_for_lod = MapLodSpecializationEnabled() && completed_submission_provider_
++                ? completed_submission_provider_() : 0;
 +            staged_open_.erase(
 +                std::remove_if(staged_open_.begin(), staged_open_.end(),
 +                               [&](const StagedRange& s) {
-+                                 return s.submission < blit_submission;
++                                 return MapLodSpecializationEnabled()
++                                     ? s.submission <= retired_for_lod
++                                     : s.submission < blit_submission;
 +                               }),
 +                staged_open_.end());
 +            staged_open_.push_back(StagedRange{
@@ -126723,10 +127193,10 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_texture_cache.mm b/src/gpu/xenos/metal/metal_texture_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..e2115d90a9af74c9e39210fc648beaab5357c459
+index 0000000000000000000000000000000000000000..d0e6674d6cb1e335b2fc880e040f2cf52234d5f5
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_texture_cache.mm
-@@ -0,0 +1,4329 @@
+@@ -0,0 +1,4346 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -130291,6 +130761,23 @@ index 0000000000000000000000000000000000000000..e2115d90a9af74c9e39210fc648beaab
 +  auto* entries = static_cast<IRDescriptorTableEntry*>(view_heap_contents_);
 +  if (!entries || !slot || slot >= view_heap_slots_) {
 +    return;
++  }
++  if (MapLodMetadataEnabled()) {
++    if (map_lod_texture_info_.size() < view_heap_slots_)
++      map_lod_texture_info_.resize(view_heap_slots_);
++    MapLodTextureInfo info{};
++    id<MTLTexture> t = (__bridge id<MTLTexture>)texture_bridge;
++    if (t) {
++      info.width = uint32_t(t.width); info.height = uint32_t(t.height);
++      info.levels = uint32_t(t.mipmapLevelCount);
++      info.layers = uint32_t(t.arrayLength);
++      info.samples = uint32_t(t.sampleCount);
++      info.format = uint32_t(t.pixelFormat);
++      info.rgba8_or_565 = t.pixelFormat == MTLPixelFormatRGBA8Unorm ||
++                         t.pixelFormat == MTLPixelFormatB5G6R5Unorm;
++      info.array2d = t.textureType == MTLTextureType2DArray;
++    }
++    map_lod_texture_info_[slot] = info;
 +  }
 +  if (SlotAuditEnabled()) {
 +    if (audit_slot_texture_.size() < view_heap_slots_) {
@@ -137532,10 +138019,10 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..559969d5a21346fe757c85d0ffb2b1c4
        }
        if (is_writing_float24_depth || shader_writes_depth) {
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
-index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93b117855e 100644
+index 27e47fc014f4c56af255f6a518e1855dca66fbe4..7c656828f324e7f35cabf307c8d202ed29710706 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator_fetch.cpp
-@@ -16,6 +16,11 @@
+@@ -16,6 +16,12 @@
  
  #include <format>
  
@@ -137543,11 +138030,12 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
 +#include <rex/graphics/metal/doa4_water.h>
 +#include <rex/graphics/metal/doa4_vertex_fetch.h>
 +#include <rex/graphics/metal/metal_fetch_static_info.h>
++#include <rex/graphics/metal/metal_map_lod_admission.h>
 +#endif
  #include <rex/assert.h>
  #include "gpu/xenos/pipeline/render_target/cache.h"
  #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
-@@ -24,6 +29,33 @@
+@@ -24,6 +30,33 @@
  namespace rex::gpu {
  using namespace xenos::ucode;
  
@@ -137581,7 +138069,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
  /**
   * The address `base + index * stride` is kept in system_temp_grad_v_vfetch_address_.w and shared
   * by a vfetch_full and its vfetch_mini.
-@@ -62,25 +94,33 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
+@@ -62,25 +95,33 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
    if (!instr.is_mini_fetch) {
      dxbc::Dest address_dest(dxbc::Dest::R(system_temp_grad_v_vfetch_address_, 0b1000));
      if (instr.attributes.stride) {
@@ -137630,7 +138118,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
                  dxbc::Src::R(system_temp_result_, dxbc::Src::kWWWW));
      } else {
        a_.OpAnd(address_dest, fetch_constant_src.SelectFromSwizzled(0),
-@@ -111,17 +151,27 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
+@@ -111,17 +152,27 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
  
    // Load like FXC, as Load2 plus Load for xyw, which suits both AMD and Nvidia buffers.
  
@@ -137664,7 +138152,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
      if (i) {
        a_.OpElse();
      }
-@@ -159,10 +209,60 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
+@@ -159,10 +210,60 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
        }
      }
    }
@@ -137726,7 +138214,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
    {
      u32 swap_temp = PushSystemTemp();
  
-@@ -182,23 +282,32 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
+@@ -182,23 +283,32 @@ void DXBCShaderTranslator::ProcessVertexFetchInstruction(
      dxbc::Src swap_temp_src(dxbc::Src::R(swap_temp));
      dxbc::Dest swap_result_dest(dxbc::Dest::R(system_temp_result_, needed_words));
  
@@ -137775,7 +138263,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
  
      PopSystemTemp((endian_temp != swap_temp) ? 2 : 1);
    }
-@@ -590,6 +699,15 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -590,6 +700,15 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
    }
  
    u32 tfetch_index = instr.operands[1].storage_index;
@@ -137791,7 +138279,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
  
    bool use_computed_lod = instr.attributes.use_computed_lod &&
                            (IsPixelShader() || instr.attributes.use_register_gradients);
-@@ -652,6 +770,15 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -652,6 +771,15 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
    }
    dxbc::Src offsets_src(dxbc::Src::LF(offsets[0], offsets[1], offsets[2], 0.0f));
  
@@ -137807,7 +138295,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
    u32 size_needed_components = 0b0000;
    if (instr.opcode == FetchOpcode::kGetTextureWeights) {
      if (!instr.attributes.unnormalized_coordinates) {
-@@ -699,6 +826,12 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -699,6 +827,12 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
          break;
      }
    }
@@ -137820,7 +138308,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
    if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked && size_needed_components) {
      // Stacked and 3D textures pack the size differently, so whether it is 3D is always needed.
      size_needed_components |= 0b1000;
-@@ -748,6 +881,18 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -748,6 +882,18 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
                                                 (static_cast<u32>(draw_resolution_scale_y_ > 1) << 1)
                                           : 0;
  
@@ -137839,7 +138327,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
    if (instr.opcode == FetchOpcode::kGetTextureWeights) {
      REX_ASSERT((used_result_nonzero_components & 0b1000) == 0);
  
-@@ -813,6 +958,18 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -813,6 +959,18 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
      dxbc::Src signs_uint_src(GetSystemConstantSrc(
          offsetof(SystemConstants, texture_swizzled_signs) + sizeof(u32) * (tfetch_index >> 2),
          dxbc::Src::kXXXX));
@@ -137858,7 +138346,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
      u32 signs_shift = (tfetch_index & 3) * 8;
      u32 signs_temp = UINT32_MAX;
      if (instr.opcode == FetchOpcode::kTextureFetch) {
-@@ -904,10 +1061,28 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -904,10 +1062,28 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
        }
      } else {
        if (normalized_components_with_offsets) {
@@ -137891,7 +138379,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
          if (normalized_components_with_scaled_offsets) {
            a_.OpAnd(dxbc::Dest::R(coord_and_sampler_temp, 0b1000),
                     LoadSystemConstant(SystemConstants::Index::kTexturesResolutionScaled,
-@@ -1154,6 +1329,25 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1154,6 +1330,38 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
        u32 grad_component_count = 0;
        u32 grad_h_lod_temp = UINT32_MAX;
        u32 grad_v_temp = UINT32_MAX;
@@ -137903,7 +138391,20 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
 +          !instr.attributes.use_register_gradients && !instr.attributes.use_register_lod &&
 +          instr.attributes.lod_bias == 0.0f &&
 +          instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap;
-+      if (direct_gradients) {
++      // Keep use_computed_lod, texture and sampler allocation exactly as in
++      // the original shader. Only the sample operation changes; LOD is the
++      // existing immediate 0, no derivative/bias temporaries are emitted.
++      const bool map_lod0 = tfetch_index == 0u &&
++          (fetch_proof_flags & ::rex::graphics::metal::kMetalFetchMapLod0) &&
++          ::rex::graphics::metal::IsDoa4MapLodShader(GetCurrentShader().GetUcodeDataHash()) &&
++          instr.dimension == xenos::FetchOpDimension::k2D && use_computed_lod &&
++          !instr.attributes.unnormalized_coordinates &&
++          !instr.attributes.use_register_gradients && !instr.attributes.use_register_lod &&
++          instr.attributes.lod_bias == 0.0f &&
++          instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap;
++      if (map_lod0) {
++        // Explicit level(0) will use the same final sampler and texture.
++      } else if (direct_gradients) {
 +        ++metal_direct_gradients_;
 +        grad_h_lod_temp = PushSystemTemp();
 +        grad_v_temp = PushSystemTemp();
@@ -137917,7 +138418,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
        if (instr.attributes.mip_filter != xenos::TextureFilter::kBaseMap) {
          grad_h_lod_temp = PushSystemTemp();
          lod_src = dxbc::Src::R(grad_h_lod_temp, dxbc::Src::kWWWW);
-@@ -1590,6 +1784,10 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1590,6 +1798,10 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
      // Gamma is applied after filtering as host sampler filtering is outside translator control.
      if (instr.opcode == FetchOpcode::kTextureFetch) {
        REX_ASSERT(signs_temp != UINT32_MAX);
@@ -137928,7 +138429,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
        for (u32 i = 0; i < 4; ++i) {
          if (!(used_result_nonzero_components & (1 << i))) {
            continue;
-@@ -1608,36 +1806,53 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1608,36 +1820,53 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
          a_.OpBreak();
          a_.OpEndSwitch();
        }
@@ -138012,7 +138513,7 @@ index 27e47fc014f4c56af255f6a518e1855dca66fbe4..cbbf8e277ef354e021effbd453822a93
      }
      if (signs_temp != UINT32_MAX) {
        PopSystemTemp();
-@@ -1648,7 +1863,14 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
+@@ -1648,7 +1877,14 @@ void DXBCShaderTranslator::ProcessTextureFetchInstruction(
      PopSystemTemp();
    }
  
@@ -139742,3 +140243,188 @@ index 0000000000000000000000000000000000000000..b8a57dc7bd2b4c92704f051e185b62f6
 +  return packed && (forwarded || packed_only_proven);
 +}
 +}
+diff --git a/include/rex/graphics/metal/metal_submission_gap.h b/include/rex/graphics/metal/metal_submission_gap.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..031a2126af15311feaef636d4854a3b69ff54f19
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_submission_gap.h
+@@ -0,0 +1,32 @@
++#ifndef XENIA_GPU_METAL_METAL_SUBMISSION_GAP_H_
++#define XENIA_GPU_METAL_METAL_SUBMISSION_GAP_H_
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++namespace rex::graphics::metal {
++// All timestamps use the same monotonic uptime clock. Host commit is sampled
++// immediately BEFORE the MTL commit call: late is a conservative lower bound,
++// queued includes the call itself and any separate present/transfer queue work.
++struct SubmissionGap { bool valid=false; double total=0, late=0, queued=0; };
++inline SubmissionGap SplitSubmissionGap(double previous_end, double start,
++                                        double host_commit) {
++  if (!std::isfinite(previous_end) || !std::isfinite(start) ||
++      !std::isfinite(host_commit) || previous_end <= 0 || start <= 0 ||
++      host_commit <= 0 || start - host_commit > 5.0 ||
++      host_commit > start + 0.001 || start - previous_end >= 0.050)
++    return {};
++  const double total = std::max(0.0, start - previous_end);
++  const double late = std::clamp(host_commit - previous_end, 0.0, total);
++  return {true, total, late, total - late};
++}
++enum class SubmissionGapKind : uint32_t { kFrameFirst, kPacked565, k565Trigger,
++                                          kOtherSize, kOther, kCount };
++inline SubmissionGapKind ClassifySubmissionGap(bool first, uint32_t packed565,
++                                               bool trigger565, bool size) {
++  if (first) return SubmissionGapKind::kFrameFirst;
++  if (packed565) return SubmissionGapKind::kPacked565;
++  if (trigger565) return SubmissionGapKind::k565Trigger;
++  return size ? SubmissionGapKind::kOtherSize : SubmissionGapKind::kOther;
++}
++} // namespace rex::graphics::metal
++#endif
+diff --git a/include/rex/graphics/metal/metal_post_left_pair.h b/include/rex/graphics/metal/metal_post_left_pair.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeb2ae3d69755a244d31430a8493ae0ba8cc5d29
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_post_left_pair.h
+@@ -0,0 +1,62 @@
++#ifndef XENIA_GPU_METAL_METAL_POST_LEFT_PAIR_H_
++#define XENIA_GPU_METAL_METAL_POST_LEFT_PAIR_H_
++#include <cstdint>
++namespace rex::graphics::metal {
++enum class PostLeftPart : uint8_t { kNone=0, kDepth=1, kColor=2 };
++struct PostLeftResolveShape {
++  bool depth=false, copy=true;
++  uint32_t base=0, extent_start=0, extent_bytes=0;
++  uint32_t width=0,height=0,pitch=0,dest_x=0,dest_y=0;
++  uint32_t source_base=0,source_pitch=0,source_msaa=0,source_format=0;
++  uint32_t source_x=0,source_y=0,format=0,endian=0,sample=0,swap=0;
++  uint32_t layer=0,array=0,number=0,exp_bias=0,source_64=0;
++};
++inline PostLeftPart ClassifyPostLeftResolve(const PostLeftResolveShape& r) {
++  if (!r.copy || r.extent_start!=r.base || r.extent_bytes!=3686400u ||
++      r.width!=640 || r.height!=720 || r.pitch!=1280 || r.dest_x || r.dest_y ||
++      r.source_pitch!=8 || r.source_msaa!=1 || r.source_format ||
++      r.source_x || r.source_y || r.layer || r.array || r.number || r.exp_bias || r.source_64)
++    return PostLeftPart::kNone;
++  if (r.depth)
++    return r.base==0x0B631000u && r.source_base==736u && r.format==22u &&
++        r.endian==2u && !r.sample && !r.swap ? PostLeftPart::kDepth : PostLeftPart::kNone;
++  return r.base==0x08E62000u && !r.source_base && r.format==6u &&
++      !r.endian && r.sample==4u && r.swap==1u ? PostLeftPart::kColor : PostLeftPart::kNone;
++}
++// A single armed sequence per swap. Both exact publishes must be in the same
++// open CB, have no intervening draw or producer, and succeed. The next draw's
++// pass/queue proof is checked separately before consuming the ready state.
++class PostLeftPair {
++ public:
++  void Arm(uint64_t lead) { Cancel(); if (lead) { phase_=1; lead_=lead; } }
++  void Cancel() { phase_=0; first_=PostLeftPart::kNone; lead_=tag_=draw_=sequence_=0; }
++  bool active() const { return phase_!=0; }
++  bool waiting_second() const { return phase_==2; }
++  bool ready() const { return phase_==3; }
++  uint64_t tag() const { return tag_; }
++  bool Begin(PostLeftPart part,uint64_t tag,uint64_t draw,uint64_t sequence) {
++    if (part==PostLeftPart::kNone || !tag || tag<=lead_ ||
++        (phase_!=1 && phase_!=2) ||
++        (phase_==2 && (part==first_ || tag!=tag_ || draw!=draw_ || sequence!=sequence_))) {
++      Cancel();return false;
++    }
++    return true;
++  }
++  bool Finish(PostLeftPart part,uint64_t tag,uint64_t draw,uint64_t sequence,bool success) {
++    if (!success || !tag || tag<=lead_ || part==PostLeftPart::kNone ||
++        (phase_!=1 && phase_!=2)) {Cancel();return false;}
++    if (phase_==1) {first_=part;tag_=tag;draw_=draw;sequence_=sequence;phase_=2;return true;}
++    if (part==first_ || tag!=tag_ || draw!=draw_ || sequence!=sequence_+1) {Cancel();return false;}
++    sequence_=sequence;phase_=3;return true;
++  }
++  bool ConsumeReady(uint64_t tag,uint64_t draw,uint64_t sequence) {
++    const bool ok=ready() && tag==tag_ && draw==draw_ && sequence==sequence_;
++    Cancel();return ok;
++  }
++ private:
++  uint8_t phase_=0;
++  PostLeftPart first_=PostLeftPart::kNone;
++  uint64_t lead_=0,tag_=0,draw_=0,sequence_=0;
++};
++} // namespace rex::graphics::metal
++#endif
+diff --git a/include/rex/graphics/metal/metal_map_lod_admission.h b/include/rex/graphics/metal/metal_map_lod_admission.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b68031ca41dc6ec58d915a75e8cd81628ac13798
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_map_lod_admission.h
+@@ -0,0 +1,73 @@
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++
++namespace rex::graphics::metal {
++constexpr bool IsDoa4MapLodShader(uint64_t hash) {
++  switch (hash) {
++    case 0x3A182AA6CA79D3E6ull:
++    case 0xFB43CF9EB41FCEADull:
++    case 0x85E4E9F1EA061387ull:
++    case 0xD43D961BB1AD3275ull:
++    case 0x5C915F38C8121B5Eull:
++      return true;
++    default:
++      return false;
++  }
++}
++constexpr bool IsDoa4MapLodVertex(uint64_t hash) {
++  return hash == 0x2721589F5BB02CD6ull || hash == 0x957419AE534C19D6ull;
++}
++inline bool MapLodSpecializationEnabled() {
++  static const bool enabled = [] {
++    const char* s = std::getenv("XE_METAL_DOA4_MAP_LOD0");
++    return s && s[0] == '1' && !s[1];
++  }();
++  return enabled;
++}
++inline bool MapLodCensusEnabled() {
++  static const bool enabled = [] {
++    const char* s = std::getenv("XE_METAL_DOA4_MAP_LOD_CENSUS");
++    return s && s[0] == '1' && !s[1];
++  }();
++  return enabled;
++}
++
++inline bool MapLodMetadataEnabled() {
++  return MapLodCensusEnabled() || MapLodSpecializationEnabled();
++}
++
++// Actual immutable descriptor-slot properties, not guesses from guest fetch
++// registers. Store values rather than an unretained texture/sampler pointer.
++struct MapLodTextureInfo {
++  uint32_t width=0, height=0, levels=0, layers=0, samples=0, format=0;
++  bool rgba8_or_565=false, array2d=false;
++};
++struct MapLodSamplerInfo {
++  uint32_t min_filter=0, mag_filter=0, mip_filter=0, aniso=0;
++  uint32_t addr_s=0, addr_t=0, border=0;
++  float lod_min=0, lod_max=0;
++  bool valid=false;
++};
++constexpr bool MapLodTextureEligible(const MapLodTextureInfo& t) {
++  return t.width && t.height && t.levels == 1 && t.layers == 1 &&
++         t.samples == 1 && t.rgba8_or_565 && t.array2d;
++}
++constexpr bool MapLodSamplerEligible(const MapLodSamplerInfo& s) {
++  // Metal nearest/linear are enums 0/1. One level and identical filters
++  // eliminate the minification vs magnification distinction. Use original
++  // sampler, so address mode, border and clamp are retained verbatim.
++  return s.valid && s.min_filter <= 1u && s.min_filter == s.mag_filter &&
++         s.aniso == 1u && s.lod_min == 0.0f && s.lod_max >= 0.0f;
++}
++// The experimental runtime gate deliberately admits only the exact recorded
++// title view/sampler combination. Other single-level views stay baseline.
++constexpr bool MapLodObservedTexture(const MapLodTextureInfo& t) {
++  return MapLodTextureEligible(t) && t.width == 512u && t.height == 512u && t.format == 40u;
++}
++constexpr bool MapLodObservedSampler(const MapLodSamplerInfo& s) {
++  return MapLodSamplerEligible(s) && s.min_filter == 1u && s.mip_filter == 1u &&
++      s.addr_s == 5u && s.addr_t == 5u && s.border == 0u && s.lod_max == 0.25f;
++}
++constexpr bool MapLodObservedBias(int32_t bias) { return bias == -32 || bias == 0; }
++}  // namespace rex::graphics::metal
