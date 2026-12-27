@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.48 (unreleased)
+## 0.4.48 (2026-12-26)
 
 ### Added
 - **Alpha-152's costumes in DOA ONLINE lobbies:** In a lobby created with **Alpha-152: Yes** she now has all of her costumes, COS. 1 to 12 (the extra colours and the Christmas costumes), and the costume packs you added for her yourself. Before, only her original costume could be picked there.
