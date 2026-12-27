@@ -3298,7 +3298,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     uint64_t seq = 0;
     unsigned mask = 0, hold_ms = 0, photo = 0, mask_p2 = 0;
     if (!(command >> seq >> mask >> hold_ms >> photo) ||
-        seq <= last_seq || mask > 0xffff || hold_ms > 10000 || photo > 5 ||
+        seq <= last_seq || mask > 0xffff || hold_ms > 10000 || photo > 4 ||
         (dual_enabled && (!(command >> mask_p2) || mask_p2 > 0xffff))) return;
     last_seq = seq;
     if (dual_enabled) {
@@ -3308,10 +3308,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     held = mask != 0 || mask_p2 != 0;
     release_at = now + std::chrono::milliseconds(hold_ms);
-    if (photo == 5) {
-      rex::app::RequestShutdown(0);
-      return;
-    }
     if (photo == 4 && guest_.read) {
       // Read the stage-selection fields used by the existing stage-tier hooks.
       // Never change guest RAM: this is confirmation for the controller script.

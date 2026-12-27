@@ -52,7 +52,6 @@ def main():
     ap.add_argument("--teleports", action=argparse.BooleanOptionalAction, default=False,
                     help="Alternate L2 + directional Alpha teleports with normal attacks")
     ap.add_argument("--fullscreen", action="store_true")
-    ap.add_argument("--app-bundle", action="store_true", help="Launch a proper macOS game bundle with Game Mode metadata")
     ap.add_argument("--late-fullscreen", action="store_true", help="Enter fullscreen only after the title screen is visible")
     ap.add_argument("--exclusive-resolution", help="Temporary exclusive display mode, e.g. 3840x2160")
     ap.add_argument("--fullscreen-inset", type=int, default=0)
@@ -115,8 +114,6 @@ def main():
     env.pop("DOA4_MAC_TEST_DUAL_PAD", None)
     if args.dual_pad:
         env["DOA4_MAC_TEST_DUAL_PAD"] = "1"
-    if args.app_bundle:
-        env.update(DOA4_MAC_APP_BUNDLE_DIR=str(work / "DOA4 Regression.app"), DOA4_MAC_APP_LOG=str(log))
     print(f"Test directory: {work} (scale={args.scale}, MetalFX={args.metalfx}, native Spaces={args.native_spaces}, cap={args.present_limit})", flush=True)
     argv = [str(ROOT / "tools/run_macos.sh"), "--offline", "--apu.mute=true",
             "--gpu.xenos.force_1x_msaa=" + ("false" if args.msaa else "true"),
@@ -300,7 +297,7 @@ def main():
         game = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
         try:
             # Title screen: the existing intro-skip setting is respected.
-            deadline = time.monotonic() + (150 if args.app_bundle else 45)
+            deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
                 if game.poll() is not None:
                     raise RuntimeError("game exited during startup")
@@ -715,27 +712,12 @@ def main():
             command(photo=True)
         finally:
             if game.poll() is None:
-                if args.app_bundle:
-                    command(photo=5, delay=.2)
-                    try:
-                        game.wait(timeout=12)
-                    except subprocess.TimeoutExpired:
-                        # Only terminate the exact disposable bundle created for this run.
-                        import signal
-                        executable = str((work / "DOA4 Regression.app/Contents/MacOS/dead_or_alive_4").resolve())
-                        for line in subprocess.run(["/usr/bin/pgrep", "-f", "^" + re.escape(executable)],
-                                                   capture_output=True, text=True).stdout.splitlines():
-                            try:
-                                os.kill(int(line), signal.SIGTERM)
-                            except ProcessLookupError:
-                                pass
-                if game.poll() is None:
-                    game.terminate()
-                    try:
-                        game.wait(timeout=10)
-                    except subprocess.TimeoutExpired:
-                        game.kill()
-                        game.wait()
+                game.terminate()
+                try:
+                    game.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    game.kill()
+                    game.wait()
     combat = log.read_bytes()[phase_start:phase_end].decode(errors="replace")
     all_points = [(float(fps), int(draws)) for fps, draws in re.findall(
         r"MetalFrameStats swap#\d+: ([\d.]+) fps, [\d.]+ commits/frame, (\d+) draws/frame", combat)]

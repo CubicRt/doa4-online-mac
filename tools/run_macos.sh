@@ -185,21 +185,4 @@ args=(--gpu.driver=metal "--apu.speakers=${DOA4_MAC_SPEAKERS:-stereo}" "--user_d
 if [[ -f "$game/default.xex" ]]; then
   args+=("--game_data_root=$game")
 fi
-# Optional local app packaging lets Launch Services identify the process as
-# a game. This leaves the bare executable workflow unchanged.
-if [[ -n "${DOA4_MAC_APP_BUNDLE_DIR:-}" ]]; then
-  bundle="$DOA4_MAC_APP_BUNDLE_DIR"
-  python3 "$root/tools/macos_app_bundle.py" --build "$build" --bundle "$bundle"
-  launch_env=()
-  while IFS= read -r line; do
-    case "$line" in
-      XE_*=*|DOA4_*=*|SDL_*=*) launch_env+=(--env "$line");;
-    esac
-  done < <(env)
-  output_args=()
-  if [[ -n "${DOA4_MAC_APP_LOG:-}" ]]; then
-    output_args+=(--stdout "$DOA4_MAC_APP_LOG" --stderr "$DOA4_MAC_APP_LOG.stderr")
-  fi
-  exec /usr/bin/open -n -W -a "$bundle" "${launch_env[@]}" "${output_args[@]}" --args "${args[@]}" "$@"
-fi
 exec ./dead_or_alive_4 "${args[@]}" "$@"
