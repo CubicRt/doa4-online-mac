@@ -1161,7 +1161,7 @@ class UpscaledPictures(unittest.TestCase):
 
     def test_faint_points_are_seen_and_clear_ones_are_not(self):
         grain = np.random.default_rng(4).normal(0, 9, (64, 64, 1))
-        for alpha, comes_back in ((60, True), (4, False), (0, False)):
+        for alpha, comes_back in ((60, True), (8, True), (7, False), (4, False), (0, False)):
             original = self.with_alpha(np.full((64, 64), alpha), (120 + grain).round().astype(int))
             answer = np.full((256, 256, 4), (110, 110, 110, alpha), np.uint8)
             for module in self.MODULES:
@@ -1340,6 +1340,23 @@ class Colour(unittest.TestCase):
                 self.assertLessEqual(after[left], 1, left)
         self.assertLess(after[89], 0.92)
         self.assertGreater(min(after[72], after[50], after[20]), 0.93)
+
+    def test_a_seen_corner_is_measured_by_itself(self):
+        """It lost a fifth of its grain, so a part comes back, as much as where the whole picture is like that. What lies under the clear
+        points, more detail or none, changes nothing."""
+        seen = np.zeros((128, 128), bool)
+        seen[:48, :48] = True
+        grain, steps = self.grain(5), np.where(np.arange(128) // 4 % 2, 140, 100)[:, None, None]
+        answer = self.points(120 + 0.8 * grain, (128, 128))
+        whole = hd_bc.in_the_originals_colour(answer.repeat(4, 0).repeat(4, 1), self.points(120 + grain, (128, 128)), False)
+        inside = np.s_[:160, :160]
+        self.assertGreater(abs(whole[inside].astype(int) - answer.repeat(4, 0).repeat(4, 1)[inside]).max(), 3, "a part came back")
+        for what, under in (("steps", steps), ("one colour", 120)):
+            with self.subTest(what):
+                original = self.points(np.where(seen[:, :, None], 120 + grain, under), (128, 128))
+                points = np.where(seen[:, :, None], answer, original).repeat(4, 0).repeat(4, 1)
+                got = hd_bc.in_the_originals_colour(points, original, False, seen)
+                self.assertLessEqual(abs(got[inside].astype(int) - whole[inside]).max(), 1)
 
     def test_bright_sand_does_not_get_darker_with_its_grain(self):
         """What the grain would lift beyond white is lost; the picture as a whole must not change by that."""
