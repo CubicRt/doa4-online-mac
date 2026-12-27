@@ -5,7 +5,7 @@
 
 ![Dead or Alive 4 Online title screen running on PC](docs/images/title-screen.jpg)
 
-**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies with **rollback netcode**, leaderboards, and Zack's Shop with **Windows–Linux cross-play**, alongside optional **DOAX2 swimsuits**, **DOA2U costumes**, **DOA3 costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
+**Dead or Alive 4 Online** is a native Windows and Linux (x86-64) PC port of **Dead or Alive 4** (Xbox 360), statically recompiled with the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk). It brings back **DOA ONLINE** public lobbies with **rollback netcode**, leaderboards, and **Windows–Linux cross-play**, alongside a **live frame data display**, **playable Alpha-152**, **all stages unlocked for Tag mode**, optional **DOAX2 swimsuits**, **DOA2U costumes**, **DOA3 costumes**, **120/240 FPS** support, **Free Camera**, **live hitboxes**, and more.
 
 > **No game data is included.** You need your own copy of *Dead or Alive 4* (USA/Europe Rev 1), and optional costume imports require your own *DOAX2* (USA), *DOA2U* (NTSC), or *DOA3* (Japan) discs. This project is currently in **alpha (`0.4.38`)** — see [Known issues](#known-issues).
 

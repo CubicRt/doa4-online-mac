@@ -3,21 +3,20 @@
 ## 0.4.48 (2026-12-26)
 
 ### Added
-- **Alpha-152's costumes in DOA ONLINE lobbies:** In a lobby created with **Alpha-152: Yes** she now has all of her costumes, COS. 1 to 12 (the extra colours and the Christmas costumes), and the costume packs you added for her yourself. Before, only her original costume could be picked there.
+- **Alpha-152's costumes in DOA ONLINE lobbies:** In a lobby created with **Alpha-152: Yes** you can now pick her other costumes too. Before, only her original costume could be picked there.
   - A player who is missing the costume's file sees her original costume instead.
   - Matches with her stay unranked, and picking a **RANDOM** fighter still never gives you Alpha-152.
+- **Zack Cash for a lost match:** When you play a DOA ONLINE match to the end and lose, you now get half of the Zack Cash a win would have given you. Leaving a match and draws still give nothing.
 
 ### Fixed
 - **Freeze in online rollback matches:** The game could stop for good while it corrected a frame, waiting for graphics work that had been skipped.
 - **Short stalls in DOA ONLINE matches:** When inputs of the other player get lost on the way, your game now asks for all of the missing ones at once, over the direct connection and over the server.
 - **Watching a match with Alpha-152 from the lobby:** She was drawn huge over the whole room and was missing on the room's TV. Now she is on the TV like every other fighter, and the room stays clear.
-- **Teal smoke on Alpha-152's extra costumes:** When a costume's file was missing or could not be saved, she had the costume's colours with the smoke of her original look. The game now makes the costume in memory, so the smoke matches.
 - **Flickering Wired / Wi-Fi icons in online fights:** The icons beside the players' names blinked when the connection stalled or the game corrected a frame. They now stay on.
 - **Result page after a match with Alpha-152:** It could show 100 lost grade points although the match is unranked. It now shows **Unofficial Match** and your unchanged grade points, for a win and for a loss.
 - **False sync warnings:** The check that compares both players' games could report a difference that was only in how each PC had loaded the costumes. It now leaves that out.
 
 ### Improved
-- **Zack Cash for a lost match:** When you play a DOA ONLINE match to the end and lose, you now get half of the Zack Cash a win would have given you. Leaving a match and draws still give nothing.
 - **Faster rollback corrections:** Going back to correct a frame no longer saves and loads parts of the game's state that did not change, and on Windows loading a state takes about 40% less time.
 - **Steadier pace in rooms with more than two players:** Your game now keeps step with each player by that player's own ping.
 
