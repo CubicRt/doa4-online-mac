@@ -94,6 +94,7 @@ library_layout | tests/host/library_layout_host_test.cpp src/doa4_library_layout
 lobby_tv | tests/host/lobby_tv_host_test.cpp |
 move_guard | tests/host/move_guard_host_test.cpp |
 music_mute | tests/host/music_mute_host_test.cpp |
+native_renderer_config | tests/host/native_renderer_config_host_test.cpp | -D_GLIBCXX_ASSERTIONS -I src
 np_core | tests/host/np_core_host_test.cpp src/net/np_core.cpp |
 np_lanes | tests/host/np_lanes_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS
 np_rpo_workers | tests/host/np_rpo_workers_host_test.cpp src/net/np_lanes_pure.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
