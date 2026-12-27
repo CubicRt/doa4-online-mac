@@ -2697,10 +2697,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d1b17f0f3e85bb131e637cb1899de56073338ecf
+index 0000000000000000000000000000000000000000..186ce630e95e9cf9d064ccef3d9e8194b21952f6
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,2117 @@
+@@ -0,0 +1,2131 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2742,6 +2742,7 @@ index 0000000000000000000000000000000000000000..d1b17f0f3e85bb131e637cb1899de560
 +#include "rex/graphics/metal/metal_publication_components.h"
 +#include "rex/graphics/metal/metal_post_left_pair.h"
 +#include "rex/graphics/metal/metal_proven_second_strip.h"
++#include "rex/graphics/metal/metal_gpu_timing_window.h"
 +#include "rex/graphics/metal/metal_seeded_heavy_second.h"
 +#include "rex/graphics/metal/metal_depth_repeat_census.h"
 +#include "rex/graphics/metal/metal_need_wait_classify.h"
@@ -2827,6 +2828,7 @@ index 0000000000000000000000000000000000000000..d1b17f0f3e85bb131e637cb1899de560
 +  ~MetalCommandProcessor();
 +
 +  void TracePlaybackWroteMemory(uint32_t base_ptr, uint32_t length);
++  bool GetGpuTimingStats(pace_stats::GpuTimingStats* out) const override;
 +
 +  // Cache-clear request (F5 / GPU menu, or a trace player rewinding to an
 +  // earlier command). Latches ONLY -- the request arrives on another thread's
@@ -3819,8 +3821,20 @@ index 0000000000000000000000000000000000000000..d1b17f0f3e85bb131e637cb1899de560
 +  // XE_METAL_GPU_BUSY (see the .mm): GPU busy time of frame submissions.
 +  static bool GpuBusyTimingEnabled();
 +  void NoteGpuBusyInterval(double start, double end, uint64_t frame, bool scene,
-+                           uint64_t submission, bool strip);
-+  static double ConsumeGpuBusySeconds();
++                           uint64_t submission, bool strip, bool completed);
++  pace_stats::GpuTimingStats HarvestGpuTimingStats(double seconds, double& busy_ms,
++                                                  double (&gaps)[3]);
++  // Per processor, not process-static: callback collection, CP harvest and
++  // guest-thread reads share the existing short timing lock.
++  struct GpuBusyAccumulator {
++    uint64_t last_frame=0;
++    double gaps[3]={};
++    double last_end=0.0, busy_s=0.0;
++    metal::GpuTimingWindowCoverage coverage;
++    pace_stats::GpuTimingStats snapshot;
++    mutable std::mutex mutex;
++  } gpu_busy_;
++
 +  // Read lock-free (acquire) from everywhere; ADVANCED only by
 +  // PublishCompletedSubmission, and only while holding completion_mutex_. That
 +  // mutex is the truth boundary WaitForSubmission's locked re-check reads
@@ -76934,10 +76948,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c8611d2a8da
+index 0000000000000000000000000000000000000000..0992bd2add78cc3ada9f61f80e7f6fc9511a907a
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,28371 @@
+@@ -0,0 +1,28387 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -84002,7 +84016,8 @@ index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c86
 +                                  cb.status == MTLCommandBufferStatusCompleted);
 +    if (GpuBusyTimingEnabled()) {
 +      NoteGpuBusyInterval(cb.GPUStartTime, cb.GPUEndTime, timing_frame, timing_scene,
-+                          submission, timing_strip);
++                          submission, timing_strip,
++                          cb.status == MTLCommandBufferStatusCompleted);
 +    }
 +    if (PassTimingEnabled()) {
 +      PassTimingResolve(pass_timing_range);
@@ -101900,20 +101915,6 @@ index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c86
 +// command buffers' GPUStartTime..GPUEndTime; one queue, so the intervals are
 +// ordered and only overlap at the edges), reported per frame with
 +// MetalFrameStats. Lets an on/off arm read GPU ms/frame without a trace.
-+namespace {
-+struct GpuBusyAccumulator {
-+  uint64_t last_frame = 0;
-+  double gaps[3] = {};
-+  std::mutex mutex;
-+  double last_end = 0.0;
-+  double busy_s = 0.0;
-+};
-+GpuBusyAccumulator& GpuBusy() {
-+  static GpuBusyAccumulator accumulator;
-+  return accumulator;
-+}
-+}  // namespace
-+
 +bool MetalCommandProcessor::GpuBusyTimingEnabled() {
 +  static const bool enabled = [] {
 +    const char* v = std::getenv("XE_METAL_GPU_BUSY");
@@ -101924,21 +101925,20 @@ index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c86
 +
 +void MetalCommandProcessor::NoteGpuBusyInterval(double start, double end,
 +                                                uint64_t frame, bool scene,
-+                                                uint64_t submission, bool strip) {
-+  if (!(end > start) || start <= 0.0) {
-+    return;
-+  }
++                                                uint64_t submission, bool strip,
++                                                bool completed) {
 +  // A command buffer that never ran on the GPU (faulted, or dropped by the
 +  // driver) can report a garbage end stamp; one such interval would push
-+  // last_end years ahead and clamp every later interval to zero for the rest
-+  // of the run (Banjo/Judgment attribution 2026-10-15 read 0.00 ms after one
-+  // 48037563206 ms interval). Reject anything over 5 s or in the future.
++  // last_end years ahead and clamp every later interval to zero.
 +  const double now = [NSProcessInfo processInfo].systemUptime;
-+  if (end - start > 5.0 || end > now + 1.0) {
-+    return;
-+  }
-+  GpuBusyAccumulator& accumulator = GpuBusy();
++  const bool valid=completed && std::isfinite(start) && std::isfinite(end) &&
++      end>start && start>0.0 && end-start<=5.0 && end<=now+1.0;
++  auto& accumulator=gpu_busy_;
 +  std::lock_guard<std::mutex> lock(accumulator.mutex);
++  // An out-of-order completion may have an otherwise valid stamp, but
++  // would undercount the ordered union; never advise a cool window then.
++  accumulator.coverage.Note(frame,valid && end>accumulator.last_end);
++  if (!valid) return;
 +  // Attribute gaps to the next submission. Exclude pauses over 50 ms.
 +  const double gap = start - accumulator.last_end;
 +  if (accumulator.last_end > 0 && gap > 0 && gap < 0.050) {
@@ -101974,12 +101974,46 @@ index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c86
 +  accumulator.last_end = std::max(accumulator.last_end, end);
 +}
 +
-+double MetalCommandProcessor::ConsumeGpuBusySeconds() {
-+  GpuBusyAccumulator& accumulator = GpuBusy();
-+  std::lock_guard<std::mutex> lock(accumulator.mutex);
-+  double busy = accumulator.busy_s;
-+  accumulator.busy_s = 0.0;
-+  return busy;
++bool MetalCommandProcessor::GetGpuTimingStats(pace_stats::GpuTimingStats* out) const {
++  if (!out) return false;
++  {
++    std::lock_guard<std::mutex> lock(gpu_busy_.mutex);
++    *out=gpu_busy_.snapshot;
++  }
++  // Atomic base counter may be refreshed on any guest thread. Other totals
++  // belong to the harvested window, not unsynchronized CP data members.
++  out->guest_swap_count=GetSwapCount();
++  return true;
++}
++
++pace_stats::GpuTimingStats MetalCommandProcessor::HarvestGpuTimingStats(
++    double seconds,double& busy_ms,double (&gaps)[3]) {
++  constexpr uint64_t kFrames=128;  // same window as MetalFrameStats
++  auto& gpu=gpu_busy_;
++  std::lock_guard<std::mutex> lock(gpu.mutex);
++  pace_stats::GpuTimingStats stats{};
++  stats.window_seconds=seconds;
++  stats.window_frames=gpu.coverage.frames;
++  stats.window_submissions=gpu.coverage.submissions;
++  stats.command_submissions=submission_counter_;
++  stats.guest_swap_count=GetSwapCount();
++  stats.gpu_timestamps_valid=gpu.coverage.Valid(kFrames,seconds,gpu.busy_s);
++  busy_ms=gpu.busy_s*1000.0;
++  for (unsigned i=0;i<3;++i) {
++    gaps[i]=gpu.gaps[i]*1000.0/double(kFrames);
++    gpu.gaps[i]=0.0;
++  }
++  if (stats.gpu_timestamps_valid) {
++    // The hardware metric is the guest frame command-buffer GPU union,
++    // not CP wall/wait time. Presenter work and unmeasured zones/cpu time
++    // retain the default unavailable values, rather than fabricated stats.
++    stats.gpu_frame_ms=busy_ms/double(stats.window_frames);
++    stats.gpu_idle_ms=(gaps[0]+gaps[1]+gaps[2])*double(kFrames)/double(stats.window_frames);
++  }
++  gpu.busy_s=0.0;
++  gpu.coverage={};
++  gpu.snapshot=stats;
++  return stats;
 +}
 +
 +void MetalCommandProcessor::InitializeResidencySet(void* device_ptr,
@@ -103401,7 +103435,7 @@ index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c86
 +          double before, after;
 +          unsigned pairs;
 +          {
-+            auto& gpu = GpuBusy();
++            auto& gpu = gpu_busy_;
 +            std::lock_guard<std::mutex> lock(gpu.mutex);
 +            before = doa4_gap_before_sum_;
 +            after = doa4_gap_after_sum_;
@@ -103562,16 +103596,12 @@ index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c86
 +      }
 +      if (SubmissionGapTimingEnabled()) ReportSubmissionGapTiming(count);
 +      if (GpuBusyTimingEnabled()) {
-+        double busy_ms = ConsumeGpuBusySeconds() * 1000.0;
-+        double gaps[3];
-+        {
-+          auto& gpu = GpuBusy();
-+          std::lock_guard<std::mutex> lock(gpu.mutex);
-+          for (unsigned i = 0; i < 3; ++i) {
-+            gaps[i] = gpu.gaps[i] * (1000.0 / 128.0);
-+            gpu.gaps[i] = 0;
-+          }
-+        }
++        double busy_ms=0.0, gaps[3];
++        const auto timing_stats=HarvestGpuTimingStats(
++            std::chrono::duration<double>(now-s_last_time).count(),busy_ms,gaps);
++        REXLOG_INFO("MetalNativeTiming swap#{}: valid={} frames={} completions={} gpu={:.3f} ms",
++            count,timing_stats.gpu_timestamps_valid,timing_stats.window_frames,
++            timing_stats.window_submissions,timing_stats.gpu_frame_ms);
 +        REXLOG_INFO("MetalGpuGaps swap#{}: frame={:.3f} pre-scene={:.3f} "
 +                    "scene/post={:.3f} ms/frame, {} map leads, {} paired starts, {} late starts",
 +                    count, gaps[0], gaps[1], gaps[2], doa4_map_leads_, doa4_map_pair_batches_,
@@ -143869,3 +143899,40 @@ index 0000000000000000000000000000000000000000..6baa0a7f94bd3fc8a823cf6f72840e8a
 +  }
 +};
 +} // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_gpu_timing_window.h b/include/rex/graphics/metal/metal_gpu_timing_window.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..41955eeeccef8417e80b1a48003c081e340c5546
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_gpu_timing_window.h
+@@ -0,0 +1,31 @@
++#pragma once
++#include <cmath>
++#include <cstdint>
++
++namespace rex::graphics::metal {
++// GPU completion callbacks can straddle a CPU swap-window boundary.
++// Check coverage and ordering before exposing this diagnostic union to
++// latency-control policy. A failed/missing/out-of-order interval is not
++// a "cool" frame. No synchronization with the GPU is introduced.
++struct GpuTimingWindowCoverage {
++  uint64_t frames=0, submissions=0, last_frame=0;
++  bool bad=false;
++  void Note(uint64_t frame,bool valid) {
++    ++submissions;
++    if(!valid) { bad=true;return; }
++    if(!frames) { frames=1;last_frame=frame;return; }
++    if(frame==last_frame) return;
++    if(frame<last_frame || frame-last_frame!=1u) bad=true;
++    if(frame>last_frame) { ++frames;last_frame=frame; }
++  }
++  bool Valid(uint64_t expected,double seconds,double busy_seconds) const {
++    // At most two edge frames may still be in flight / carried over.
++    // A missing middle frame, invalid stamp or completion invalidates.
++    return !bad && expected>=10 && frames>=expected-2 &&
++        frames<=expected+2 && submissions>=frames &&
++        std::isfinite(seconds) && std::isfinite(busy_seconds) &&
++        seconds>0.0 && seconds<=double(expected)*0.050 &&
++        busy_seconds>0.0 && busy_seconds<=seconds*1.05;
++  }
++};
++}  // namespace rex::graphics::metal

@@ -13,7 +13,10 @@ assert 'regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031] & mask' in cp
 assert '!std::getenv("XE_METAL_FORCE_BOOL")' in cp
 assert 'vertex_shader->GetTextureBindings().empty()' in cp
 assert 'if (++n>=128u)' in cp and 'std::array<uint64_t,4> admitted' in cp
-assert 'if (pipeline_cache_->TranslateShader(*specialized)) {' in cp and 'pipeline=state;' in cp[cp.index('if (vertex_bool_census && pixel_shader'):cp.index('// --- Bind. ---')]
+route=cp[cp.index('if (vertex_bool_census && pixel_shader'):cp.index('// --- Bind. ---')]
+assert 'specialized->is_metal_translated()' in route and 'specialized->IsValid() && specialized->has_metal_function()' in route
+assert 'pipeline_cache_->TranslateShader(*specialized)' in route and 'if (ready) {' in route and 'pipeline=state;' in route
+assert 'vertex_shader->GetTranslation(mod.value)' in route and 'vertex_shader->GetOrCreateTranslation(mod.value)' in route
 assert 'key_bytes.modification = translation.GetModification();' in cache
 assert 'identity.modification = translation->GetModification();' in cache
 assert 'StripDoa4VertexBoolOrderKey(vertex_mod.vertex.metal_vertex_byte_orders)' in cache

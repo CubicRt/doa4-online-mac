@@ -270,3 +270,24 @@ within 270ms. Seed stayed engaged with 11.00 commits/frame. Still not a strict
 60 pass. GPU busy ~14.9ms in the dip, no GPU faults. The 25-second lower Beach
 Sparring visual regression test held median 60.0 / minimum 59.4 FPS; ocean
 animation and sparkling ripples appear correct, no black bands or faults.
+
+### Strict far-end 60 FPS pass, final timing fix
+
+Metal now publishes coherent, measured GPU command-buffer busy intervals
+through the existing GPU timing stats interface. The pre-existing game's
+adaptive one-slot low-latency sync can then promote a fallback frame-overrun
+standdown to measured GPU load; only two valid cool windows re-arm. Missing,
+misordered, faulted, or implausible GPU intervals cannot be treated as cool;
+no-timing fallback remains intact. No global forced low-latency disable, no
+quality or resolution change. The live menu log verified a 13.53ms GPU-driven
+standdown, a 6.72ms cool rearm, and another hot standdown before the fight.
+No blind 60s cooldown retry occurred during the fight.
+
+Final profile `DOA4_MAC_TILE_AUTHORITY_PERF=1` with usual Mac renderer
+default, native 3840x2160 and actual 2x MSAA: **Kyoto in Bloom Night positive
+far end, 45.5 seconds active, 84 continuous location checkpoints, radius
+20.02–21.35, 21 complete windows, median 60.0 FPS, minimum 59.9 FPS, strict
+pass true.** Both Alpha-152s verified, zero GPU faults, clean shutdown.
+Native GPU busy was about 14.6–14.9ms through the heaviest combat; no skipped
+or middle-bridge or lower-tier windows counted. This is a strict measured
+window pass, not a proof that every individual frame in every mode is 60.
