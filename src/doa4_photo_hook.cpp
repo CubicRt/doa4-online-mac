@@ -17,6 +17,7 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/savestate.h>
 
 #include "generated/default/dead_or_alive_4_init.h"
 
@@ -27,6 +28,8 @@
 #include "doa4_photo_watch.h"
 #include "doa4_sdk.h"
 #include "net/np_det.h"
+#include "render/doa4_native_driver.h"
+#include "render/doa4_native_sync.h"
 
 namespace {
 std::atomic<doa4::photo::SnapshotWatcher*> g_watcher{nullptr};
@@ -50,7 +53,8 @@ REX_EXTERN(__imp__sub_823078C8);
 REX_HOOK_RAW(sub_8275AEE0) {
   if (doa4::lagtrace::On()) doa4::lagtrace::OnSwapCall();  // the latency trace (doa4_lagtrace.h): the guest swap
   // Netplay (keepalive fix): in a session the D3D kick thread's timeout re-present returns at once (false offline).
-  if (doa4::np::det::SkipKeepAliveSwap(uint32_t(ctx.lr))) return;
+  const uint32_t lr = uint32_t(ctx.lr);
+  if (doa4::np::det::SkipKeepAliveSwap(lr)) return;
   const uint32_t state =
       rex::memory::load_and_swap<uint32_t>(base + doa4::photo::kSnapshotStateAddress);
   // Enable readback_resolve="some" only while the game's snapshot capture is active (state != 0),
@@ -66,6 +70,11 @@ REX_HOOK_RAW(sub_8275AEE0) {
   doa4::intro_skip::CountSwap();  // the movie log's swap clock (doa4_intro_skip.h), host-only
   if (doa4::lagtrace::On()) doa4::lagtrace::OnSwapReturn();
   if (auto* watcher = g_watcher.load(std::memory_order_acquire)) watcher->OnSwap(state);
+  if (auto* native_drv = doa4::native_render::ActiveNativeDriver()) {
+    if (!doa4::native_render::IsKeepAliveSwapLr(lr)) {
+      native_drv->OnGuestSwap(rex::savestate::IsGpuDiscardActive());
+    }
+  }
 }
 
 REX_HOOK_RAW(sub_823078C8) {
