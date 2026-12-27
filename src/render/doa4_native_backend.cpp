@@ -695,16 +695,22 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
   const bool need_tex_uploads = need_white_upload || !uploads.empty();
   const bool need_vtx_upload = !frame.vertices.empty();
 
+  bool vtx_uploaded = false;
   if (need_tex_uploads || need_vtx_upload) {
     struct PlannedTexUpload {
+      uint64_t key = 0;
       SDL_GPUTexture* dst_tex = nullptr;
       uint32_t offset = 0;
-      uint32_t pixels_per_row = 0;
       uint32_t w = 0;
       uint32_t h = 0;
+      int32_t sdl_fmt = 0;
       const uint8_t* src = nullptr;
+      uint32_t src_row_pitch = 0;
+      uint32_t dst_row_bytes = 0;
+      uint32_t rows_count = 0;
       uint32_t size = 0;
       bool is_white = false;
+      bool is_new_tex = false;
     };
 
     static constexpr uint8_t kWhitePixel[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
@@ -713,13 +719,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
 
     if (need_white_upload) {
       planned_tex.push_back(PlannedTexUpload{
-          white_tex_, 0u, 0u, 1u, 1u, kWhitePixel, 4u, true,
+          0u, white_tex_, 0u, 1u, 1u, static_cast<int32_t>(kMainColorFormat), kWhitePixel, 4u, 4u,
+          1u, 4u, true, false,
       });
       tex_cursor = 4u;
     }
 
     planned_tex.reserve(planned_tex.size() + uploads.size());
-    for (const TextureUploadCmd& u : uploads) {
+    size_t overflow_start = uploads.size();
+    for (size_t idx = 0u; idx < uploads.size(); ++idx) {
+      const TextureUploadCmd& u = uploads[idx];
       if (u.width == 0u || u.height == 0u || u.pixels.empty()) {
         continue;
       }
@@ -741,51 +750,50 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       const uint32_t block_w = tex_w / block_dim;
       const uint32_t block_h = tex_h / block_dim;
       const uint32_t min_row_bytes = block_w * layout.bytes_per_block;
-      if (u.row_pitch_bytes < min_row_bytes ||
-          (u.row_pitch_bytes % layout.bytes_per_block) != 0u) {
+      if (block_h == 0u || u.row_pitch_bytes < min_row_bytes || u.pixels.size() < min_row_bytes) {
         continue;
       }
-      const uint64_t upload_bytes_64 =
-          static_cast<uint64_t>(u.row_pitch_bytes) * static_cast<uint64_t>(block_h);
-      if (upload_bytes_64 == 0u || upload_bytes_64 > u.pixels.size() ||
-          upload_bytes_64 > std::numeric_limits<uint32_t>::max()) {
+      if (static_cast<uint64_t>(block_h - 1u) >
+          (u.pixels.size() - min_row_bytes) / static_cast<size_t>(u.row_pitch_bytes)) {
         continue;
       }
-      const uint32_t upload_bytes = static_cast<uint32_t>(upload_bytes_64);
+      // Repack tightly to min_row_bytes in the transfer buffer so SDL3 D3D12 never allocates a
+      // smaller aligned temporaryBuffer than rowPitch (SDL_gpu_d3d12.c:6035-6070).
+      const uint64_t dst_bytes_64 =
+          static_cast<uint64_t>(min_row_bytes) * static_cast<uint64_t>(block_h);
+      if (dst_bytes_64 == 0u || dst_bytes_64 > std::numeric_limits<uint32_t>::max()) {
+        continue;
+      }
+      const uint32_t upload_bytes = static_cast<uint32_t>(dst_bytes_64);
       if (tex_cursor > std::numeric_limits<uint32_t>::max() - (kTexTransferAlign - 1u)) {
+        overflow_start = idx;
         break;
       }
       const uint32_t aligned_offset = AlignUpU32(tex_cursor, kTexTransferAlign);
       if (aligned_offset > std::numeric_limits<uint32_t>::max() - upload_bytes) {
+        overflow_start = idx;
         break;
       }
 
       const int32_t sdl_fmt_int = static_cast<int32_t>(layout.sdl_format);
       auto it = texture_cache_.find(u.key);
       SDL_GPUTexture* dst_tex = nullptr;
+      bool is_new_tex = false;
       if (it != texture_cache_.end() && it->second.texture && it->second.width == tex_w &&
           it->second.height == tex_h && it->second.format == sdl_fmt_int) {
         dst_tex = it->second.texture;
       } else {
-        if (it != texture_cache_.end() && it->second.texture) {
-          SDL_ReleaseGPUTexture(device_, it->second.texture);
-          it->second.texture = nullptr;
-        }
         dst_tex =
             CreateTexture2D(device_, layout.sdl_format, SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h);
         if (!dst_tex) {
-          if (it != texture_cache_.end()) {
-            texture_cache_.erase(it);
-          }
           continue;
         }
-        texture_cache_[u.key] = CachedTexture{dst_tex, tex_w, tex_h, sdl_fmt_int};
+        is_new_tex = true;
       }
 
-      const uint32_t pixels_per_row = (u.row_pitch_bytes / layout.bytes_per_block) * block_dim;
       planned_tex.push_back(PlannedTexUpload{
-          dst_tex, aligned_offset, pixels_per_row, tex_w, tex_h, u.pixels.data(), upload_bytes,
-          false,
+          u.key, dst_tex, aligned_offset, tex_w, tex_h, sdl_fmt_int, u.pixels.data(),
+          u.row_pitch_bytes, min_row_bytes, block_h, upload_bytes, false, is_new_tex,
       });
       tex_cursor = aligned_offset + upload_bytes;
     }
@@ -796,7 +804,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       if (mapped) {
         auto* dst = static_cast<uint8_t*>(mapped);
         for (const PlannedTexUpload& p : planned_tex) {
-          std::memcpy(dst + p.offset, p.src, p.size);
+          if (p.src_row_pitch == p.dst_row_bytes) {
+            std::memcpy(dst + p.offset, p.src, p.size);
+          } else {
+            for (uint32_t row = 0u; row < p.rows_count; ++row) {
+              std::memcpy(dst + p.offset + static_cast<size_t>(row) * p.dst_row_bytes,
+                          p.src + static_cast<size_t>(row) * p.src_row_pitch, p.dst_row_bytes);
+            }
+          }
         }
         SDL_UnmapGPUTransferBuffer(device_, tex_transfer_buf_);
         copy_tex_ready = true;
@@ -821,6 +836,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       }
     }
 
+    bool tex_committed = false;
     if (copy_tex_ready || copy_vtx_ready) {
       SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
       if (copy_pass) {
@@ -829,7 +845,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
             SDL_GPUTextureTransferInfo src_info{};
             src_info.transfer_buffer = tex_transfer_buf_;
             src_info.offset = p.offset;
-            src_info.pixels_per_row = p.pixels_per_row;
+            src_info.pixels_per_row = 0u;
             src_info.rows_per_layer = 0u;
 
             SDL_GPUTextureRegion dst_region{};
@@ -842,9 +858,18 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
             if (p.is_white) {
               white_tex_uploaded_ = true;
             } else {
+              if (p.is_new_tex) {
+                auto it = texture_cache_.find(p.key);
+                if (it != texture_cache_.end() && it->second.texture &&
+                    it->second.texture != p.dst_tex) {
+                  SDL_ReleaseGPUTexture(device_, it->second.texture);
+                }
+                texture_cache_[p.key] = CachedTexture{p.dst_tex, p.w, p.h, p.sdl_fmt};
+              }
               stats_.textures_uploaded += 1u;
             }
           }
+          tex_committed = true;
         }
         if (copy_vtx_ready) {
           SDL_GPUTransferBufferLocation src_loc{};
@@ -857,12 +882,27 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
           dst_reg.size = vtx_bytes;
 
           SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
+          vtx_uploaded = true;
         }
         SDL_EndGPUCopyPass(copy_pass);
       }
     }
 
-    uploads.clear();
+    if (tex_committed) {
+      if (overflow_start >= uploads.size()) {
+        uploads.clear();
+      } else if (overflow_start > 0u) {
+        uploads.erase(uploads.begin(), uploads.begin() + static_cast<ptrdiff_t>(overflow_start));
+      }
+    } else if (planned_tex.empty()) {
+      uploads.clear();
+    } else {
+      for (const PlannedTexUpload& p : planned_tex) {
+        if (p.is_new_tex && p.dst_tex) {
+          SDL_ReleaseGPUTexture(device_, p.dst_tex);
+        }
+      }
+    }
   }
 
   if (frame.Empty()) {
@@ -982,7 +1022,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       }
 
       case NativeCmdType::kDraw2D: {
-        if (entry.index >= frame.draws.size() || !active_rt || !vertex_buf_) {
+        if (entry.index >= frame.draws.size() || !active_rt || !vertex_buf_ || !vtx_uploaded) {
           break;
         }
         const Draw2DCmd& draw = frame.draws[entry.index];
