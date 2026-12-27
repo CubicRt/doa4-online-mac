@@ -53,7 +53,7 @@ constexpr bool ShouldRaiseNativeVblank(bool has_interrupts,
 // Drift-free 60 Hz pacer with stall re-anchoring and backwards clock-jump guard.
 class FramePacer60Hz {
  public:
-  static constexpr int64_t kNsPerSecond = 1'000'000'000LL;
+  static constexpr int64_t kNsPerSecond = 1000000000LL;
   static constexpr int64_t kTargetHz = 60LL;
   static constexpr int64_t kMaxCatchupFrames = 2LL;
 

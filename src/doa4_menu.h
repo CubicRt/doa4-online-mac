@@ -79,6 +79,7 @@ struct MenuHost {
   // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked): read once at start, saved for next start.
   int running_frame_rate = 60;
   int* saved_frame_rate = nullptr;
+  bool native_renderer = false;
   // force_1x_msaa (draw guest 2x MSAA targets as 1x): read once at start, saved for next start.
   bool running_force_1x_msaa = false;
   bool* saved_force_1x_msaa = nullptr;

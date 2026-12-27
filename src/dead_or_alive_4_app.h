@@ -1286,7 +1286,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       } else {
         doa4::photo::InstallReadbackCommandProcessor(native_gfx ? nullptr : xenos,
                                                      !native_gfx && xenos != nullptr);
-        REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
+        if (native_gfx) {
+          REXLOG_INFO("[doa4][GPU] readback_resolve=native (handled directly by doa4_native)");
+        } else {
+          REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
+        }
       }
     }
     StartUpdateNotice();
@@ -3648,6 +3652,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.saved_scale = &saved_scale_;
     host.running_frame_rate = running_frame_rate_;
     host.saved_frame_rate = &saved_frame_rate_;
+    host.native_renderer = doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName());
     host.running_force_1x_msaa = running_force_1x_msaa_;
     host.saved_force_1x_msaa = &saved_force_1x_msaa_;
     host.running_speakers = running_speakers_;

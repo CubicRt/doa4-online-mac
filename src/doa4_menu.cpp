@@ -4,6 +4,7 @@
 #include "doa4_ta_tag_all.h"
 #include "doa4_vanilla.h"
 #include "doa4_duplicate_costumes.h"
+#include "render/doa4_native_config.h"
 
 #include <imgui.h>
 // SetFocusID, ClosePopupToLevel, IsPopupOpen(ImGuiID), ImGuiContext (quit confirm plan, HK74). Never an inline
@@ -1471,12 +1472,16 @@ void MenuDialog::DrawVideoSettings() {
     ImGui::PopID();
     ImGui::SameLine(0.0f, display::MenuPx(14.0f, ImGui::GetFontSize()));
     draw_show_fps();
-    if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
+    if (doa4::native_render::ShouldStanddownUnlockedFps(host_.native_renderer, saved_fps)) {
+      ImGui::TextColored(kNoteColor,
+                         "Native renderer currently runs at 60 FPS (high-refresh interpolation coming later).");
+    } else if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
       ImGui::TextColored(kNoteColor, "VSync has no effect at 120+ FPS. Active in offline fights.");
     } else if (saved_fps != 60) {
       ImGui::TextColored(kNoteColor, "Active in offline fights; auto-adapts to GPU headroom.");
     }
-    if (saved_fps != host_.running_frame_rate) {
+    if (doa4::native_render::ShowUnlockedFpsRestartPrompt(host_.native_renderer, saved_fps,
+                                                          host_.running_frame_rate)) {
       ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).",
                          graphics::FrameRateShortName(host_.running_frame_rate));
       ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));

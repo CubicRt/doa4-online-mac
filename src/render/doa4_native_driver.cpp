@@ -1,19 +1,26 @@
 #include "render/doa4_native_driver.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <cstdint>
 #include <format>
 #include <string>
+#include <thread>
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_video.h>
 #include <backends/imgui_impl_sdlgpu3.h>
 #include <imgui.h>
 
+#include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
+#include <rex/savestate.h>
 
 #include "render/doa4_native_config.h"
+#include "render/doa4_native_sync.h"
+#include "rollback/rb_wait.h"
 
 namespace doa4::native_render {
 
@@ -44,6 +51,28 @@ constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept 
   return SDL_GPU_SHADERFORMAT_DXBC;
 }
 
+int64_t SteadyNowNs() noexcept {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool IsEnvFlagEnabled(const char* name) noexcept {
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&value, &len, name) != 0 || value == nullptr) {
+    return false;
+  }
+  const bool enabled = value[0] == '1';
+  std::free(value);
+  return enabled;
+#else
+  const char* value = std::getenv(name);
+  return value != nullptr && value[0] == '1';
+#endif
+}
+
 class ScopedImGuiContext {
  public:
   explicit ScopedImGuiContext(ImGuiContext* ctx) : previous_(ImGui::GetCurrentContext()) {
@@ -72,6 +101,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   (void)context;
   frame_ready_.store(false, std::memory_order_release);
   gpu_discard_active_.store(false, std::memory_order_release);
+  gpu_discard_frames_.store(0, std::memory_order_release);
+  gpu_discard_draws_.store(0, std::memory_order_release);
+  gpu_discard_waits_.store(0, std::memory_order_release);
   swap_count_.store(0, std::memory_order_release);
   present_count_.store(0, std::memory_order_release);
   last_swap_qpc_.store(0, std::memory_order_release);
@@ -93,8 +125,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   }
 
   const SDL_GPUShaderFormat format = ToSdlShaderFormat(DefaultShaderFormat(CurrentPlatform()));
-  const char* dbg_env = std::getenv("DOA4_NATIVE_GPU_DEBUG");
-  const bool debug_mode = dbg_env != nullptr && dbg_env[0] == '1';
+  const bool debug_mode = IsEnvFlagEnabled("DOA4_NATIVE_GPU_DEBUG");
 
   SDL_GPUDevice* device = SDL_CreateGPUDevice(format, debug_mode, nullptr);
   if (!device) {
@@ -130,6 +161,52 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   }
 
   return rex::Ok();
+}
+
+rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& info,
+                                                        rex::IPhysicalMemory& memory,
+                                                        rex::IPhysicalWriteWatch& watch,
+                                                        rex::IGuestInterrupts& interrupts) {
+  (void)info;
+  (void)memory;
+  (void)watch;
+  // Clean re-attach safety if AttachTitle is called again without an intervening DetachTitle.
+  DetachTitle();
+
+  guest_interrupts_ = &interrupts;
+  swap_pacer_.Reset();
+  vsync_running_.store(true, std::memory_order_release);
+
+  auto thread = interrupts.StartHostThread("Native VSync", [this](std::stop_token stop) {
+    rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuVsync);
+    FramePacer60Hz vblank_pacer;
+    while (vsync_running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
+      const int64_t sleep_ns = vblank_pacer.NextSleepNs(SteadyNowNs());
+      if (sleep_ns > 0) {
+        const int64_t clamped_ns = std::min<int64_t>(sleep_ns, 50000000LL);
+        rex::savestate::WaitScope ss_wait(true);
+        std::this_thread::sleep_for(std::chrono::nanoseconds(clamped_ns));
+      }
+      if (ShouldRaiseNativeVblank(
+              guest_interrupts_ != nullptr,
+              stop.stop_requested() || !vsync_running_.load(std::memory_order_acquire))) {
+        (void)guest_interrupts_->RaiseGraphicsInterrupt(0, 2);
+      }
+    }
+  });
+  if (!thread) {
+    vsync_running_.store(false, std::memory_order_release);
+    guest_interrupts_ = nullptr;
+    return rex::Err(std::move(thread.error()));
+  }
+  vsync_thread_ = std::move(*thread);
+  return rex::Ok();
+}
+
+void Doa4NativeGraphicsDriver::DetachTitle() {
+  vsync_running_.store(false, std::memory_order_release);
+  vsync_thread_ = rex::ScopeGuard{};
+  guest_interrupts_ = nullptr;
 }
 
 rex::gpu::FrameStatus Doa4NativeGraphicsDriver::WaitForFrame(rex::u32 timeout_ms) {
@@ -234,7 +311,10 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
   overlay_tex_snapshot_.clear();
   if (draw_data.Textures != nullptr) {
     overlay_tex_snapshot_.reserve(static_cast<size_t>(draw_data.Textures->Size));
-    for (const ImTextureData* tex : *draw_data.Textures) {
+    for (ImTextureData* tex : *draw_data.Textures) {
+      if (tex && tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames == 0) {
+        tex->UnusedFrames = 1;
+      }
       overlay_tex_snapshot_.push_back(
           tex ? reinterpret_cast<SDL_GPUTexture*>(static_cast<uintptr_t>(tex->GetTexID()))
               : nullptr);
@@ -287,6 +367,27 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   swap_w_ = 0;
   swap_h_ = 0;
   present_count_.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active) {
+  const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
+  if (discard) {
+    gpu_discard_frames_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (ShouldSignalNativeFrame(discard, false)) {
+    swap_count_.fetch_add(1, std::memory_order_acq_rel);
+    last_swap_ordinal_.fetch_add(1, std::memory_order_acq_rel);
+    last_swap_qpc_.store(static_cast<rex::i64>(rex::Clock::GetHostTickCount()),
+                         std::memory_order_release);
+    frame_ready_.store(true, std::memory_order_release);
+  }
+  if (ShouldPaceGuestSwap(discard, false)) {
+    const int64_t sleep_ns = swap_pacer_.NextSleepNs(SteadyNowNs());
+    if (sleep_ns > 0) {
+      DOA4_RB_WAIT(4);
+      std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+    }
+  }
 }
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
@@ -343,6 +444,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
 }
 
 void Doa4NativeGraphicsDriver::Shutdown() {
+  DetachTitle();
   Doa4NativeGraphicsDriver* expected = this;
   g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   ReleaseSurfaceResources();
@@ -378,10 +480,17 @@ void Doa4NativeGraphicsDriver::EndGpuDiscard() {
 
 void Doa4NativeGraphicsDriver::ResetGpuDiscard() {
   gpu_discard_active_.store(false, std::memory_order_release);
+  gpu_discard_frames_.store(0, std::memory_order_relaxed);
+  gpu_discard_draws_.store(0, std::memory_order_relaxed);
+  gpu_discard_waits_.store(0, std::memory_order_relaxed);
 }
 
 rex::savestate::GpuDiscardStats Doa4NativeGraphicsDriver::GetGpuDiscardStats() const {
-  return {};
+  return rex::savestate::GpuDiscardStats{
+      gpu_discard_frames_.load(std::memory_order_relaxed),
+      gpu_discard_draws_.load(std::memory_order_relaxed),
+      gpu_discard_waits_.load(std::memory_order_relaxed),
+  };
 }
 
 bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) {

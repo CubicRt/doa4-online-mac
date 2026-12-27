@@ -8,8 +8,12 @@
 #include <vector>
 
 #include <rex/gpu/graphics_driver.h>
+#include <rex/guest.h>
 #include <rex/result.h>
 #include <rex/types.h>
+#include <rex/utility.h>
+
+#include "render/doa4_native_sync.h"
 
 struct ImGuiContext;
 struct SDL_GPUCommandBuffer;
@@ -36,11 +40,17 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   rex::gpu::IXenosGraphicsDriver* AsXenos() override { return nullptr; }
   bool RequiresMainThreadPresent() const override { return true; }
   [[nodiscard]] rex::Result<void> SetSurface(const rex::NativeWindow& window) override;
+  [[nodiscard]] rex::Result<void> AttachTitle(const rex::TitleInfo& info,
+                                              rex::IPhysicalMemory& memory,
+                                              rex::IPhysicalWriteWatch& watch,
+                                              rex::IGuestInterrupts& interrupts) override;
+  void DetachTitle() override;
   rex::gpu::FrameStatus WaitForFrame(rex::u32 timeout_ms) override;
   void ResizeSurface(rex::u32 width, rex::u32 height) override;
   [[nodiscard]] bool BeginPresent() override;
   void RenderOverlays(ImDrawData& draw_data) override;
   void EndPresent() override;
+  void OnGuestSwap(bool gpu_discard_active);
 
   // Title-control / telemetry overrides
   rex::u64 GetSwapCount() const override;
@@ -73,10 +83,18 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
 
   std::atomic<bool> frame_ready_{false};
   std::atomic<bool> gpu_discard_active_{false};
+  std::atomic<rex::u64> gpu_discard_frames_{0};
+  std::atomic<rex::u64> gpu_discard_draws_{0};
+  std::atomic<rex::u64> gpu_discard_waits_{0};
   std::atomic<rex::u64> swap_count_{0};
   std::atomic<rex::u64> present_count_{0};
   std::atomic<rex::i64> last_swap_qpc_{0};
   std::atomic<rex::u32> last_swap_ordinal_{0};
+
+  FramePacer60Hz swap_pacer_{};
+  rex::IGuestInterrupts* guest_interrupts_ = nullptr;
+  std::atomic<bool> vsync_running_{false};
+  rex::ScopeGuard vsync_thread_{};
 };
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();
