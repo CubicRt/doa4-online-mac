@@ -37,10 +37,13 @@ TOOLS, needs_numpy = made_up.TOOLS, made_up.needs_numpy
 if made_up.HAS_NUMPY:
     import numpy as np
     from doa2u_importer import ImportRefused, cli, importer, sources
-    from doa2u_importer.stages import convert, motion, pack, run, sounds
+    from doa2u_importer.stages import convert, kept, motion, pack, run, sounds
 
 STAGES = {"frozen_peaks": "01_frozen_peaks", "new_zack_island": "02_new_zack_island_bc", "aquarium": "03_aquarium_sea"}
+ENTRIES = ("stage_GL1.xpr", "sGL1_dat.bin", "stage_BC.xpr", "sBC_dat.bin", "stage_SEA.xpr", "sSEA_dat.bin", "env_GL.wva", "env_BC.wva",
+           "env_SEA.wva", "stage_GL2.xpr", "sGL2_dat.bin", "pdg01.xpr", "pdg01.cat")       # the design's table, section 4
 WHEN = datetime.datetime(2026, 12, 26, 20, 30, 1)
+NEWER = "the finished stages that wait are of a newer version"
 REPORT = "stages_work/doa2u-stages-20261226-203001.json"
 VERSION = 7                 # of the made-up list; the older sets here have 3
 LOCK_HOLDER = """import sys
@@ -149,6 +152,7 @@ class Command(unittest.TestCase):
                          "stages": {stage: {file: self.size_and_hash(data) for file, data in files.items()}
                                     for stage, files in self.right.items()}}
         self.patch(run, "load_data", lambda name: self.expected)
+        self.patch(kept, "load_data", lambda name: {"doa2u_xbe": {"sha256": sha256(b"program")}})
 
     @staticmethod
     def size_and_hash(data):
@@ -223,7 +227,8 @@ class Command(unittest.TestCase):
 
     def next_start(self):
         """{file: bytes} of the set that the game's next start puts in place, by the table in src/doa4_doa2u_import_swap.h: the new
-        one with its marker, else the one set aside with its marker. None: nothing to put in place."""
+        one with its marker, else the one set aside with its marker. None: nothing to put in place. A model of the markers only: the
+        game also checks the files, which is tested with the real code (tests/host)."""
         work, found = os.path.join(self.ud, "stages_work"), None
         for folder, marker in (("doa2u.finished", "doa2u.finished.ready"), ("doa2u.new", "doa2u.ready")):
             manifest = os.path.join(work, folder, "manifest.txt")
@@ -263,7 +268,7 @@ class Command(unittest.TestCase):
 
     def fails_for(self, stage, error):
         def build(name, files, log=None):
-            if name == STAGES[stage]:
+            if name == STAGES.get(stage):
                 raise error
             return built(name, files, log)
         return mock.patch.object(convert, "build_stage", build)
@@ -280,7 +285,8 @@ class Finished(Command):
             self.is_new(stage, stages, files)
         self.assertEqual(lines[-1], "@result ok " + os.path.join(self.ud, *REPORT.split("/")))
         self.assertEqual({name for name in tree(self.ud) if name.count("/") < 2},
-                         {"stages_work", "stages_work/doa2u.lock", "stages_work/doa2u.new", "stages_work/doa2u.ready", REPORT})
+                         {"stages_work", "stages_work/doa2u.lock", "stages_work/doa2u.new", "stages_work/doa2u.ready", REPORT,
+                          "stages_work/sources"})
         self.assertEqual((tree(self.doa2u), tree(self.game)), games)            # only read
         self.assertEqual((self.report()["result"], self.report()["failed"]), ("ok", []))
 
@@ -325,6 +331,7 @@ class Finished(Command):
         for folder, name in ((os.path.join(self.doa2u, "DOA2"), "datahdd.afs"), (self.game, "stg.afs")):
             os.rename(os.path.join(folder, name), os.path.join(folder, name.upper()))
         self.assertEqual(self.command()[0], 0)
+        self.assertEqual(self.command("stages", "--user-data", self.ud, "--game", self.game, "--from-kept")[0], 0)
 
     def test_an_unfinished_set_is_removed(self):
         old = os.path.join(self.ud, "stages_work", "doa2u.new")
@@ -341,7 +348,7 @@ class Finished(Command):
                 self.new_set()
                 self.assertEqual({name for name in tree(self.ud) if name.count("/") < 2}, {
                     "stages_work", "stages_work/doa2u.lock", "stages_work/doa2u.new", "stages_work/doa2u.ready", REPORT,
-                    "stages_work/doa2u.notes"})
+                    "stages_work/doa2u.notes", "stages_work/sources"})
 
     def test_an_unfinished_set_goes_even_if_the_new_run_is_refused(self):
         write(b"half", self.ud, "stages_work/doa2u.new/aquarium.stage.tp.pak")
@@ -367,7 +374,8 @@ class Finished(Command):
         self.assertEqual(self.new_set(), waiting)
 
     def names(self):
-        return {name for name in tree(self.ud) if name.count("/") < 2} - {"stages_work", "stages_work/doa2u.lock", REPORT}
+        return {name for name in tree(self.ud) if name.count("/") < 2} - {
+            "stages_work", "stages_work/doa2u.lock", "stages_work/sources", REPORT}
 
     def test_the_replaced_set_is_where_the_game_looks_for_it(self):
         """The game takes the new one, or the replaced one when the new one is damaged; then it goes to stages_old. One that was there
@@ -393,9 +401,10 @@ class Finished(Command):
 
     def test_temporary_files_of_a_killed_run_go(self):
         ours = ["doa2u.ready.tmp7", "doa2u.part.ready", "doa2u.part.ready.tmp7", "doa2u.finished.ready", "doa2u.finished.ready.tmp7",
-                "doa2u.ready.before", "doa2u.finished.ready.before", "doa2u-stages-20260101-000000.json.tmp7", "doa2u-xbe/DOA2.xbe.tmp999"]
+                "doa2u.ready.before", "doa2u.finished.ready.before", "doa2u-stages-20260101-000000.json.tmp7", "doa2u-xbe/DOA2.xbe",
+                "doa2u-xbe/DOA2.xbe.tmp999", "sources.new/env_GL.wva"]
         others = ["doa2u.ready.tmp", "doa2u.ready.tmp7x", "xdoa2u.ready.tmp7", "doa2u.other.before", "doa2u-stages-20260101-000000.json",
-                  "doa2u-xbe/DOA2.xbe", "doa2u-xbe/DOA2.xbe.tmp", "doa2u-xbe/DOA2.xbe.tmp7x", "doa2u-xbe/DOA2.xbe.tmp7.txt",
+                  "doa2u-xbe/DOA2.xbe.tmp", "doa2u-xbe/DOA2.xbe.tmp7x", "doa2u-xbe/DOA2.xbe.tmp7.txt",
                   "doa2u-xbe/xDOA2.xbe.tmp7"]
         for name in ours + others:
             write(name.encode(), self.ud, "stages_work", name)
@@ -552,15 +561,35 @@ class OneStageWrong(Command):
                     shutil.rmtree(os.path.join(self.ud, "stages_work"))
 
     def test_a_set_with_fewer_stages_does_not_replace_the_one_that_waits(self):
-        error = convert.StageError("game-files", "stage_SEA.xpr")
+        """It can only have more when it is of a newer importer, which has a stage that this one does not know."""
+        error, newer = convert.StageError("game-files", "stage_SEA.xpr"), (*STAGES, "harbour")
         for set_aside in (False, True):
-            with self.subTest(set_aside=set_aside):
-                self.waits(set_aside=set_aside)
-                write(b"other", self.ud, "stages_work", "doa2u.finished" if set_aside else "doa2u.new", "aquarium.motion.bin")
-                with self.fails_for("aquarium", error):
-                    self.refused("game-files", "stage_SEA.xpr")
-                self.assertEqual([failed["stage"] for failed in self.report()["failed"]], ["aquarium"])
+            folder = os.path.join(self.ud, "stages_work", "doa2u.finished" if set_aside else "doa2u.new")
+            for what, fails, damaged, refusal in (
+                    ("no stage fails", None, None, ("other-version", NEWER)), ("one is taken over", error, None, ("other-version", NEWER)),
+                    ("one is lost", error, "aquarium.motion.bin", ("game-files", "stage_SEA.xpr"))):
+                with self.subTest(what, set_aside=set_aside), self.fails_for("aquarium" if fails else "none", fails):
+                    self.waits(stages=newer, set_aside=set_aside)
+                    if damaged:
+                        write(b"other", folder, damaged)
+                    self.refused(*refusal)
+                    self.assertEqual([failed["stage"] for failed in self.report()["failed"]], ["aquarium"] * bool(fails))
+                    shutil.rmtree(os.path.join(self.ud, "stages_work"))
+
+    def test_only_whole_stages_of_the_set_that_waits_count(self):
+        """The game would not list a damaged one, so it is no loss."""
+        for name, data in (("harbour.motion.bin", b"other"), ("harbour.stage.tp.pak", None)):
+            with self.subTest(name):
+                self.waits(stages=(*STAGES, "harbour"))
+                path = os.path.join(self.ud, "stages_work", "doa2u.new", name)
+                write(data, path) if data else os.remove(path)
+                self.assertIn("@result ok ", self.command()[1][-1])
+                self.assertEqual(sorted(self.new_set()[0]), sorted(STAGES))
                 shutil.rmtree(os.path.join(self.ud, "stages_work"))
+        self.waits()
+        write(b"other", self.ud, "stages_work/doa2u.new/aquarium.motion.bin")
+        self.left_out()
+        shutil.rmtree(os.path.join(self.ud, "stages_work"))
         self.waits(stages=("frozen_peaks", "new_zack_island"))      # as many: the newer ones are taken
         self.left_out()
 
@@ -683,6 +712,30 @@ class Refused(Command):
         self.patch(sources, "check_doa2u", in_use)
         self.refused("locked", "datahdd2.afs")
 
+    def test_a_folder_of_ours_in_use(self):
+        """A viewer or another program has a file of the set open: Windows refuses to move or remove its folder."""
+        def refuses(where, name, at, which):
+            real = getattr(where, name)
+
+            def act(*arguments):
+                if arguments[which] == at:
+                    raise PermissionError(errno.EACCES, "Access is denied", at)
+                return real(*arguments)
+            return mock.patch.object(where, name, act)
+        self.waits()
+        folder = os.path.join(self.ud, "stages_work", "doa2u.new")
+        with refuses(importer, "_rename", folder, 0):
+            code, lines = self.command()
+        self.assertEqual((code, lines[-2:]), (1, ["@refused locked %s is in use" % folder, "@result failed -"]))
+        self.no_report()
+        for name in ("doa2u.new", "doa2u.part"):
+            with self.subTest(name):
+                shutil.rmtree(os.path.join(self.ud, "stages_work"))
+                write(b"half", self.ud, "stages_work", name, "aquarium.stage.tp.pak")
+                folder = os.path.join(self.ud, "stages_work", name)
+                with refuses(run.reuse, "remove_path", folder, 0):
+                    self.refused("locked", "%s is in use" % folder)
+
     def test_no_user_data_folder(self):
         gone = os.path.join(self.root, "gone")
         arguments = self.arguments()
@@ -702,14 +755,16 @@ class WritingFails(Command):
     """Everything that is written goes through run._write_file or, for the marker, importer._write_new."""
 
     def writes(self):
-        """The files of one good run in the order they are written."""
+        """The files of one good run in the order they are written, without the kept DOA2U files."""
         order = []
         real_file, real_new = run._write_file, importer._write_new
         with mock.patch.object(run, "_write_file", lambda path, data: (order.append(os.path.basename(path)), real_file(path, data))), \
                 mock.patch.object(importer, "_write_new", lambda path, data: (order.append(os.path.basename(path)), real_new(path, data))):
             self.assertEqual(self.command()[0], 0)
         shutil.rmtree(os.path.join(self.ud, "stages_work"))
-        return order
+        kept_files = [*ENTRIES, "DOA2.xbe", "sources.txt"]
+        self.assertEqual(sorted(order[-1 - len(kept_files):-1]), sorted(kept_files))      # after the marker, before the report
+        return [name for name in order if name not in kept_files]
 
     def test_the_marker_is_the_last_file_of_the_set(self):
         order = self.writes()
@@ -831,13 +886,14 @@ class OneWaits(Command):
                 if name not in ("stages_work/doa2u.lock", REPORT) and not name.startswith("stages_work/doa2u.part")}
 
     def steps(self, act):
-        """Every step of a run calls act(number, path) first. The report is no step: a run goes on without it."""
+        """Every step of a run calls act(number, path) first. The report and the kept DOA2U files are no steps: a run goes on without
+        them (class Kept)."""
         self.done = []
 
         def step(real, which):
             def one(*arguments):
                 path = arguments[which]
-                if ".json" not in path:
+                if ".json" not in path and not os.path.relpath(path, self.ud).startswith(os.path.join("stages_work", "sources")):
                     self.done.append(path)
                     act(len(self.done) - 1, path, *arguments)
                 return real(*arguments)
@@ -895,14 +951,14 @@ class OneWaits(Command):
         for last in (1, 1000):
             def failure(number, path, *arguments):
                 if number == 0:
-                    self.first = path
+                    self.first = path, arguments[0]     # of a rename: where to, and what was to be moved
                 if 0 <= number <= last:
                     self.broken(path, *arguments)
 
             def after(waiting, before, code):
                 self.assertEqual(self.next_start(), self.new_set()[1] if code == 0 else waiting)
                 if code != 0 and self.lines[-2] != "@refused no-space the disk is full":
-                    self.assertIn(os.path.basename(self.first) + "'", self.lines[-2])
+                    self.assertTrue(any(name in self.lines[-2] for name in self.first), self.lines[-2])
             for place in self.PLACES:
                 with self.subTest(last=last):
                     self.each_step(place, failure, after)
@@ -929,7 +985,7 @@ class OneWaits(Command):
                 os.rename(stg + "x", stg)
             self.assertEqual(self.next_start(), found)
             names = {name for name in os.listdir(os.path.join(self.ud, "stages_work")) if not name.endswith(".json")}
-            self.assertLessEqual(names, {"doa2u.lock", "doa2u.new", "doa2u.ready", "doa2u.finished", "doa2u.finished.ready"})
+            self.assertLessEqual(names, {"doa2u.lock", "doa2u.new", "doa2u.ready", "doa2u.finished", "doa2u.finished.ready", "sources"})
             self.assertEqual("doa2u.new" in names, "doa2u.ready" in names)
             self.assertEqual("doa2u.finished" in names, "doa2u.finished.ready" in names)
         for place in self.PLACES:
@@ -942,6 +998,281 @@ class OneWaits(Command):
         moves = [os.path.basename(path) for path in self.done[self.done.index(os.path.join(self.ud, "stages_work", "doa2u.part.ready")) + 1:]]
         self.assertEqual(moves[:5], ["doa2u.finished.ready", "doa2u.finished", "doa2u.ready.before", "doa2u.new", "doa2u.ready"])
         self.assertEqual(sum("doa2u.part" in path for path in self.done), 3 * 3 + 21 + 2)
+
+
+class Kept(Command):
+    """The DOA2U files that a run keeps in stages_work/sources, and the run that uses them instead of the disc."""
+
+    def setUp(self):
+        super().setUp()
+        self.disc = {name: data for archive in ("datahdd.afs", "datadvd.afs") for name, data in made_up.game_files()[archive].items()}
+        self.disc["DOA2.xbe"] = b"program"
+        self.sources = os.path.join(self.ud, "stages_work", "sources")
+
+    def from_kept(self, *more):
+        return ["stages", "--user-data", self.ud, "--game", self.game, "--from-kept", "--progress", *more]
+
+    def keep(self):
+        """A run with the disc; after it only the kept files are there, no set and no report."""
+        self.assertIn("@result ok ", self.command()[1][-1])
+        self.assertEqual(self.report()["sources"], "kept")
+        for name in os.listdir(os.path.join(self.ud, "stages_work")):
+            path = os.path.join(self.ud, "stages_work", name)
+            if name != "sources":
+                shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+
+    def no_set(self):
+        shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"))
+        os.remove(os.path.join(self.ud, "stages_work", "doa2u.ready"))
+
+    def on_disk(self):
+        return {name: read(self.sources, name) for name in os.listdir(self.sources)}
+
+    @staticmethod
+    def listing(files):
+        """sources.txt as the task words it: `file <name> <size> <sha1>`, sorted."""
+        return "".join(sorted("file %s %d %s\n" % (name, len(data), sha1(data)) for name, data in files.items())).encode()
+
+    def test_the_thirteen_entries_and_the_program_are_kept(self):
+        self.assertEqual(sorted(self.disc), sorted(ENTRIES + ("DOA2.xbe",)))
+        self.keep()
+        self.assertEqual(self.on_disk(), {**self.disc, "sources.txt": self.listing(self.disc)})
+
+    def test_the_same_stages_without_the_disc(self):
+        """Made from the kept files alone, byte for byte; and the entries that the converter asks for are the ones that are kept."""
+        asked, given = set(), []
+        for where in (convert.StageSources, convert.KeptSources):
+            real = where.doa2u
+            self.patch(where, "doa2u", lambda files, name, real=real: (asked.add(name), real(files, name))[1])
+        self.patch(convert, "build_stage", REAL_BUILD)
+        self.patch(convert, "read_tables", lambda **files: (given.append(files), all_tables())[1])
+        self.assertIn("@result ok ", self.command()[1][-1])
+        from_disc = self.new_set()
+        self.assertEqual(asked, set(ENTRIES))
+        kept = tree(self.sources)
+        shutil.rmtree(self.doa2u)
+        self.no_set()
+        self.no_report()
+        asked.clear()
+        self.assertIn("@result ok ", self.command(*self.from_kept())[1][-1])
+        self.assertTrue(self.new_set() == from_disc)
+        self.assertEqual((asked, len(given)), (set(ENTRIES), 2))
+        self.assertNotIn("sources", self.report())
+        self.assertEqual(given[0], given[1])
+        self.assertEqual(given[1]["xbe"], b"program")
+        self.assertEqual(tree(self.sources), kept)
+
+    def spoiled(self, name, text=None, code="missing-file"):
+        """The stages are refused because of this kept file; the installed ones and the kept files stay as they are."""
+        self.refused(code, text or name, *self.from_kept())
+        self.no_report()
+
+    def test_each_kept_file_must_be_whole(self):
+        self.installed()
+        self.keep()
+        for name in [*self.disc, "sources.txt"]:
+            path, good = os.path.join(self.sources, name), read(self.sources, name)
+            for what, data in (("short", good[:-1]), ("empty", b""), ("longer", good + b"\0"), ("another byte", bytes([good[0] ^ 1]) + good[1:]),
+                               ("missing", None)):
+                with self.subTest(name, what=what):
+                    os.remove(path)
+                    if data is not None:
+                        write(data, path)
+                    self.spoiled(name)
+            os.mkdir(path)                      # opening a folder is a PermissionError on Windows
+            self.spoiled(name)
+            os.rmdir(path)
+            write(good, path)
+        self.assertEqual(self.command(*self.from_kept())[0], 0)
+
+    def test_the_list_of_kept_files(self):
+        self.keep()
+        good = read(self.sources, "sources.txt")
+        line = [line for line in good.splitlines(True) if line.startswith(b"file pdg01.cat ")][0]
+        for what, data, name in (
+                ("a line less", good.replace(line, b""), "sources.txt"), ("more on a line", good.replace(line, line[:-1] + b" x\n"), "sources.txt"),
+                ("a line of another kind", good + b"stage x\n", "sources.txt"),
+                ("a path", good.replace(b"file pdg01.cat", b"file ../pdg01.cat"), "sources.txt"), ("no text", b"\xff" + good, "sources.txt"),
+                ("no size", good.replace(line, b"file pdg01.cat x " + line.split(b" ")[3]), "sources.txt")):
+            with self.subTest(what):
+                self.assertNotEqual(data, good)
+                write(data, self.sources, "sources.txt")
+                self.spoiled(name)
+
+    def test_the_program_is_the_pinned_one(self):
+        """Its list may agree with it; the number tables stand at fixed places in the one version."""
+        self.keep()
+        write(b"another", self.sources, "DOA2.xbe")
+        write(self.listing({**self.disc, "DOA2.xbe": b"another"}), self.sources, "sources.txt")
+        self.spoiled("DOA2.xbe")
+
+    def test_a_kept_file_in_use(self):
+        self.keep()
+        real = kept._read_file
+
+        def in_use(path):
+            if path.endswith("sBC_dat.bin"):
+                raise PermissionError(errno.EACCES, "in use", path)
+            return real(path)
+        with mock.patch.object(kept, "_read_file", in_use):
+            self.spoiled("sBC_dat.bin", code="locked")
+
+    def test_doa4s_file_still_comes_from_the_game(self):
+        self.keep()
+        os.remove(os.path.join(self.game, "stg.afs"))
+        self.spoiled("stg.afs")
+
+    def test_equal_files_are_kept_as_they_are(self):
+        self.keep()
+        write(b"mine", self.sources, "note.txt")
+        self.assertEqual(self.command()[0], 0)
+        self.assertEqual(self.on_disk()["note.txt"], b"mine")
+        self.assertEqual(self.report()["sources"], "kept")
+
+    def test_damaged_ones_are_replaced(self):
+        self.keep()
+        write(b"other", self.sources, "env_GL.wva")
+        self.assertEqual(self.command()[0], 0)
+        self.assertEqual(self.on_disk(), {**self.disc, "sources.txt": self.listing(self.disc)})
+        self.assertEqual([name for name in os.listdir(os.path.join(self.ud, "stages_work")) if "sources" in name], ["sources"])
+
+    def another_disc(self):
+        self.disc["env_GL.wva"] += b"\0"
+        self.put_games(env_GL__wva=self.disc["env_GL.wva"])
+
+    def test_another_disc(self):
+        self.keep()
+        self.another_disc()
+        self.assertEqual(self.command()[0], 0)
+        self.assertEqual(self.on_disk(), {**self.disc, "sources.txt": self.listing(self.disc)})
+
+    def test_a_run_with_a_stage_missing(self):
+        """Its files are kept if there are none, but they do not replace whole ones: those may give the stage that failed."""
+        error = convert.StageError("game-files", "stage_GL1.xpr")
+        with self.fails_for("frozen_peaks", error):
+            self.assertIn("@result partial ", self.command()[1][-1])
+        first = self.on_disk()
+        self.assertEqual(first, {**self.disc, "sources.txt": self.listing(self.disc)})
+        self.another_disc()
+        self.no_set()
+        self.no_report()
+        with self.fails_for("frozen_peaks", error):
+            code, lines = self.command()
+        self.assertIn("@result partial ", lines[-1])
+        self.assertEqual(self.on_disk(), first)
+        self.assertEqual(self.report()["sources"], "the ones of an earlier run stay")
+
+    def test_the_restored_program_does_not_stay_twice(self):
+        """check_doa2u writes a restored copy to stages_work/doa2u-xbe; it goes when the run ends, however it ends."""
+        copy = os.path.join(self.ud, "stages_work", "doa2u-xbe")
+
+        def restored(folder, work_dir):
+            self.assertEqual(work_dir, copy)
+            write(b"restored", work_dir, "DOA2.xbe")
+            return os.path.join(work_dir, "DOA2.xbe")
+        self.patch(sources, "check_doa2u", restored)
+        self.assertIn("@result ok ", self.command()[1][-1])
+        self.assertEqual(self.on_disk()["DOA2.xbe"], b"restored")
+        self.assertFalse(os.path.exists(copy))
+        write(b"mine", copy, "note.txt")
+        with self.fails_for("aquarium", MemoryError()):
+            self.assertEqual(self.command()[0], 1)
+        self.assertEqual(os.listdir(copy), ["note.txt"])
+
+    def broken_at(self, act):
+        """Every write, rename and removal of a run that has to do with the kept files calls act(number, path) first."""
+        self.seen = []
+
+        def step(real, which):
+            def one(*arguments):
+                path = arguments[which]
+                if os.path.basename(path).startswith("sources") or "sources.new" in path:
+                    self.seen.append(path)
+                    act(len(self.seen) - 1, path, *arguments)
+                return real(*arguments)
+            return one
+        patches = contextlib.ExitStack()
+        for where, name, which in ((run, "_write_file", 0), (importer, "_rename", 1), (run.reuse, "remove_path", 0)):
+            patches.enter_context(mock.patch.object(where, name, step(getattr(where, name), which)))
+        return patches
+
+    def each_step(self, older, act, after):
+        """Runs with act at the first, the second, ... of those steps until there are no more; the number of steps."""
+        at, ended = 0, False
+        while not ended:
+            shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
+            if older:
+                for name, data in {**older, "sources.txt": self.listing(older)}.items():
+                    write(data, self.sources, name)
+            code = lines = None
+            with self.subTest(older=bool(older), at=at), self.broken_at(lambda number, *more: act(*more) if number == at else None):
+                with contextlib.suppress(Killed):
+                    code, lines = self.command()
+                ended = len(self.seen) <= at
+            with self.subTest(older=bool(older), at=at):
+                if not ended:
+                    after(code, lines)
+            at += 1
+        return at - 1
+
+    def test_a_failure_to_keep_them_does_not_cost_the_stages(self):
+        older = {**self.disc, "env_GL.wva": b"of another disc"}
+
+        def full(path, *arguments):
+            OneWaits.broken(path, *arguments)
+
+        def after(code, lines):
+            self.assertEqual((code, lines[-1]), (0, "@result ok " + os.path.join(self.ud, *REPORT.split("/"))))
+            for stage in STAGES:
+                self.is_new(stage, *self.new_set())
+            names = {name for name in os.listdir(os.path.join(self.ud, "stages_work")) if name.startswith("sources")}
+            if self.on_disk_or_none() == {**self.disc, "sources.txt": self.listing(self.disc)}:
+                self.assertEqual(self.report()["sources"], "kept")          # only the older ones could not be removed
+                return
+            self.assertTrue(self.report()["sources"].startswith("not kept: "), self.report()["sources"])
+            line, = [line for line in lines if line.startswith("the DOA2U files could not be kept")]
+            self.assertIn(line, self.report()["log"])
+            self.assertEqual(names, {"sources"} if self.older else set())
+            self.no_report()
+            self.no_set()
+            if self.older:
+                self.assertEqual(self.on_disk(), {**self.older, "sources.txt": self.listing(self.older)})
+                self.assertEqual(self.command(*self.from_kept())[0], 0)
+            else:
+                self.spoiled("", "no DOA2U files were kept")
+        self.older = None
+        self.assertEqual(self.each_step(None, full, after), 14 + 1 + 1)         # the files, their list, the rename
+        self.older = older
+        self.assertEqual(self.each_step(older, full, after), 14 + 1 + 2 + 1)    # the older ones move away first and go at the end
+
+    def on_disk_or_none(self):
+        return self.on_disk() if os.path.isdir(self.sources) else None
+
+    def test_killed_while_they_are_kept(self):
+        """The next run finds the older ones or the new ones whole, and nothing half written stays."""
+        older = {**self.disc, "env_GL.wva": b"of another disc"}
+
+        def killed(path, *arguments):
+            with contextlib.suppress(OSError):
+                OneWaits.broken(path, *arguments)
+            raise Killed()
+
+        def after(code, lines):
+            self.assertIsNone(code)
+            self.new_set()
+            stg = os.path.join(self.game, "stg.afs")
+            os.rename(stg, stg + "x")
+            try:
+                self.no_report()
+                self.assertEqual(self.command()[1][-2:], ["@refused missing-file stg.afs", "@result failed -"])
+            finally:
+                os.rename(stg + "x", stg)
+            names = {name for name in os.listdir(os.path.join(self.ud, "stages_work")) if name.startswith("sources")}
+            self.assertEqual(names, {"sources"} if self.older else set())
+            if self.older:
+                self.assertIn(self.on_disk(), [{**files, "sources.txt": self.listing(files)} for files in (self.disc, self.older)])
+        for self.older, steps in ((None, 16), (older, 18)):
+            self.assertEqual(self.each_step(self.older, killed, after), steps)
 
 
 class ExpectedFiles(Command):
@@ -1026,11 +1357,12 @@ class WithTheGames(unittest.TestCase):
         self.ud = folder.name
         self.games = made_up.folder_of("DOA2U_TEST_FOLDER"), made_up.folder_of("DOA4_TEST_FOLDER")
 
-    def run_stages(self):
+    def run_stages(self, **changed):
         lines = []
         with contextlib.redirect_stdout(io.StringIO()):
             try:
-                run.run_stages(self.ud, game_dir=self.games[1], doa2u_dir=self.games[0], from_game=True, progress=lines.append)
+                run.run_stages(self.ud, **{"game_dir": self.games[1], "doa2u_dir": self.games[0], "from_game": True,
+                                           "progress": lines.append, **changed})
             except run.StagesRefused:
                 pass
         return lines
@@ -1053,6 +1385,18 @@ class WithTheGames(unittest.TestCase):
             want.add(stage + ".motion.bin")
             motion.read_motion(read(new, stage + ".motion.bin"))
         self.assertEqual(set(os.listdir(new)), want)
+
+    def test_the_same_from_the_kept_files(self):
+        self.assertTrue(self.run_stages()[-1].startswith("@result ok "))
+        work = os.path.join(self.ud, "stages_work")
+        self.assertEqual(set(os.listdir(os.path.join(work, "sources"))), {*ENTRIES, "DOA2.xbe", "sources.txt"})
+        from_disc, kept_files = tree(os.path.join(work, "doa2u.new")), tree(os.path.join(work, "sources"))
+        shutil.rmtree(os.path.join(work, "doa2u.new"))
+        os.remove(os.path.join(work, "doa2u.ready"))
+        self.assertTrue(self.run_stages(doa2u_dir=None, from_kept=True)[-1].startswith("@result ok "))
+        self.assertEqual(tree(os.path.join(work, "doa2u.new")), from_disc)
+        self.assertEqual(tree(os.path.join(work, "sources")), kept_files)
+        self.assertFalse(os.path.exists(os.path.join(work, "doa2u-xbe")))
 
     def test_a_stage_over_the_games_room_is_refused(self):
         self.assertEqual(convert.LARGEST_STAGE, 44564480)

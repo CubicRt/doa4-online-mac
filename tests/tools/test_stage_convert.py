@@ -967,8 +967,8 @@ class Sources(Refusals):
                     sounds.build_sounds(AQUARIUM, files.sources())
 
     def test_only_the_sources_open_files(self):
-        """No fixed path, no output of its own, no other program: convert.py opens the player's files, run.py (the command) those of
-        the user data folder, nothing else opens any."""
+        """No fixed path, no output of its own, no other program: convert.py opens the player's files, run.py (the command) and
+        kept.py (the kept DOA2U files) those of the user data folder, nothing else opens any."""
         folder = os.path.join(TOOLS, "doa2u_importer", "stages")
         found = set()
         for name in sorted(os.listdir(folder)):
@@ -984,7 +984,7 @@ class Sources(Refusals):
                                    [node.module] if isinstance(node, ast.ImportFrom) else []):
                         if module in ("sys", "pickle", "subprocess", "tempfile", "shutil", "pathlib"):
                             found.add((name, module))
-        self.assertEqual(found, {("convert.py", "open"), ("run.py", "open")})
+        self.assertEqual(found, {("convert.py", "open"), ("run.py", "open"), ("kept.py", "open")})
 
 
 @needs_numpy

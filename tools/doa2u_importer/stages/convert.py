@@ -29,7 +29,8 @@ DOA2U_LOD_BIAS = -2.0           # what DOA2U draws nearly every picture of these
 
 
 class StageSources:
-    """The player's files that the stages are made from; the only place that knows their paths.
+    """The player's files that the stages are made from; the only place that knows their paths. The converter asks for entries with
+    doa2u and doa4, and for the number tables.
 
     datahdd, datadvd: DOA2U's archives; stg: DOA4's stg.afs; xbe: DOA2U's DOA2.xbe, restored to the original."""
 
@@ -89,16 +90,35 @@ class StageSources:
         """An entry of DOA4's stg.afs."""
         return self._entry(self._doa4, name)
 
+    def xbe(self):
+        """DOA2U's program."""
+        with self._open(self._xbe) as f:
+            return f.read()
+
     def tables(self):
         """tables.read_tables of these files, read once."""
         if self._tables is None:
-            with self._open(self._xbe) as f:
-                xbe = f.read()
             self._tables = read_tables(
-                xbe=xbe, bri_dat=self.doa4("sBRI_dat.bin"), sea_xpr=self.doa2u("stage_SEA.xpr"), sea_dat=self.doa2u("sSEA_dat.bin"),
+                xbe=self.xbe(), bri_dat=self.doa4("sBRI_dat.bin"), sea_xpr=self.doa2u("stage_SEA.xpr"), sea_dat=self.doa2u("sSEA_dat.bin"),
                 gl1_xpr=self.doa2u("stage_GL1.xpr"), gl1_dat=self.doa2u("sGL1_dat.bin"), gl2_xpr=self.doa2u("stage_GL2.xpr"),
                 pdg_cat=self.doa2u("pdg01.cat"), pdg_xpr=self.doa2u("pdg01.xpr"))
         return self._tables
+
+
+class KeptSources(StageSources):
+    """The same with DOA2U's files from an earlier run. files: {name: bytes}, as kept.read gives them."""
+
+    def __init__(self, files, stg):
+        super().__init__(None, None, stg, None)
+        self._files = files
+
+    def doa2u(self, name):
+        if name not in self._files:
+            raise StageError(MISSING_FILE, name)
+        return self._files[name]
+
+    def xbe(self):
+        return self._files["DOA2.xbe"]
 
 
 class Made(NamedTuple):
