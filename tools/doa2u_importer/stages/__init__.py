@@ -4,7 +4,7 @@ Modules: tables (the number tables, read from the player's DOA2U and DOA4 files)
 needs while a stage runs), convert (stage.tp and stage_dat.bin of a stage; its parts are doa2u_stage, moving, floor,
 doa4_stage, and hd_gl, hd_bc, hd_sea for upscaled pictures), sounds (the sound files), pack (the packed form of the two
 stage files), kept (the form of the DOA2U files that are kept), run (the command that makes the finished set), upscale (the command
-that has the pictures upscaled). They need numpy and Pillow, which the importer's own Python has; the costume import does not load
+that has the pictures upscaled and adds them to the finished set). They need numpy and Pillow, which the importer's own Python has; the costume import does not load
 them.
 """
 

@@ -66,8 +66,8 @@ def parser():
                         help="for developers: write the list of expected files to FILE instead of making the stages")
     upscale = sub.add_parser("upscale", help="have the pictures of the stages upscaled (minutes, by the graphics chip)",
                              description="Have an outside program make the pictures of the three stages four times as wide and "
-                                         "high, from the DOA2U files that the command stages kept, and keep them in "
-                                         "<user data>/stages_work/pictures. It goes on where an earlier run was stopped.")
+                                         "high, from the DOA2U files that the command stages kept, and add them to the newest set of "
+                                         "stages, for the game's next start. It goes on where an earlier run was stopped.")
     upscale.add_argument("--user-data", required=True, help="the DOA4 user data folder (it must exist)")
     upscale.add_argument("--game", required=True, help="the DOA4 folder holding stg.afs")
     upscale.add_argument("--tool", required=True, help="the program realesrgan-ncnn-vulkan, with its models folder beside it")

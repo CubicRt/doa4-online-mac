@@ -7,6 +7,7 @@ and says "skipped" with the variable's name without them: DOA2U_TEST_FOLDER, DOA
 """
 import collections
 import contextlib
+import gc
 import importlib.util
 import io
 import itertools
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+import weakref
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,7 +40,7 @@ if made_up.HAS_NUMPY:
     import numpy as np
     from PIL import Image
     from doa2u_importer import cli, importer, reuse
-    from doa2u_importer.stages import StagesRefused, convert, kept, upscale
+    from doa2u_importer.stages import StagesRefused, convert, kept, pack, upscale
 
 FAKE = os.path.join(HERE, "fake_upscaler.py")
 REPORT = "stages_work/doa2u-upscale-20261226-203001.json"
@@ -339,8 +341,12 @@ class ForeignLetters(WithTheFake):
 
     def test_no_way_is_left(self):
         self.no_short_names()
-        with mock.patch.object(_winapi, "CreateJunction", side_effect=OSError(1, "no")), self.refused("upscaler-failed", "letters", self.room):
+        def without_a_target(folder, path):
+            os.mkdir(path)              # as Windows does it on a drive that has no junctions
+            raise OSError(1, "no")
+        with mock.patch.object(_winapi, "CreateJunction", without_a_target), self.refused("upscaler-failed", "letters", self.room):
             self.upscale(some(3))
+        self.assertEqual(os.listdir(self.temp), [])
         self.temp = os.path.join(self.root, "temp \u30b2")
         os.makedirs(self.temp)
         with self.refused("upscaler-failed", "letters", self.room):
@@ -862,20 +868,22 @@ class Starts(WithTheFake):
         self.assertEqual(set(ends), {0, 1, "too-many-bad", "upscaler-failed"})
 
     def test_the_largest_number_of_starts(self):
-        """Every batch dies at once, and every picture alone at its first try. Only a picture from the store still works."""
+        """Every batch dies at once, every picture alone at its first try, and as many as may stay original at their second one too. Only a
+        picture from the store still works. The real pictures make 40 batches, so 40 + 220 + 220 + (40 + 220 + 22) / 2 = 621 starts."""
         pictures = some(221)
         self.upscale({"p220": pictures["p220"]})
-        tried = set()
+        tried, fatal = set(), {"p%03d" % n for n in range(22)}
 
         def does(batch):
-            if batch == ["p220"] or len(batch) == 1 and batch[0] in tried:
+            if batch == ["p220"] or len(batch) == 1 and batch[0] in tried - fatal:
                 return 0, batch, []
             tried.update(batch if len(batch) == 1 else ())
             return 1, [], []
         given, end = self.simulated(pictures, does)
-        self.assertEqual((len(end.done), end.kept_original), (221, []))
+        self.assertEqual((len(end.done), end.kept_original), (221 - 22, sorted(fatal)))
         batches = sum(len(one) > 1 for one in given)
-        self.assertEqual((batches, len(given)), (28, 28 + 2 * 220 + (28 + 220) // 2))
+        self.assertEqual((batches, len(given)), (28, 28 + 2 * 220 + (28 + 220 + 22) // 2))
+        self.assertEqual(len(given), 603)
 
     def test_a_failed_start_is_no_try_of_all_its_pictures(self):
         pictures = some(8)
@@ -1062,7 +1070,7 @@ class Killed(WithTheFake):
 
 @needs_numpy
 class Command(stage_run.Command):
-    """The command line, with the made-up games of test_stage_run.py and the DOA2U files kept by an earlier run."""
+    """The command line, with the made-up games of test_stage_run.py, the DOA2U files kept by an earlier run and its set in place."""
     use_fake, orders, starts = WithTheFake.use_fake, WithTheFake.orders, WithTheFake.starts
 
     def setUp(self):
@@ -1074,12 +1082,16 @@ class Command(stage_run.Command):
             write(data, self.ud, "stages_work/sources", name)
         self.sent = {stage: {"tex_%03d_rgb" % n: picture(100 * i + n) for n in range(5)} for i, stage in enumerate(convert.STAGES)}
         self.sent[convert.STAGES[0]]["tex_000_a"] = picture(77, mode="L")
+        self.asked = []             # the stages whose pictures were read
         self.patch(convert, "pictures_to_upscale", lambda stage, files, log=None: self.answer(stage))
+        self.built, self.building = [], {}      # the stages that were built, and what comes instead: an exception or (stage.tp, stage_dat.bin)
+        self.patch(convert, "build_stage", self.build)
+        self.older = self.put_set()
         self.finished = None
         real = upscale._Run.use_pictures
 
         def use_pictures(run, files, finished):
-            self.files, self.finished = files, finished
+            self.files, self.finished = files, {stage: dict(one) for stage, one in finished.items()}
             return real(run, files, finished)
         self.patch(upscale._Run, "use_pictures", use_pictures)
 
@@ -1088,9 +1100,22 @@ class Command(stage_run.Command):
                                     os.path.join(self.game, "stg.afs"), os.path.join(self.doa2u, "DOA2.xbe"))
 
     def answer(self, stage):
+        self.asked.append(stage)
         if isinstance(self.sent[stage], Exception):
             raise self.sent[stage]
         return self.sent[stage]
+
+    def build(self, stage, files, pictures=None, log=None):
+        self.built.append(stage)
+        instead = self.building.get(stage)
+        if isinstance(instead, BaseException):
+            raise instead
+        return instead or (self.with_pictures(stage, pictures), stage_run.built(stage)[1])
+
+    @staticmethod
+    def with_pictures(stage, pictures):
+        """A stage.tp that is another one for each picture that is another one."""
+        return stage_run.built(stage)[0] + "".join("%s %s\n" % (name, sha256(points(one))) for name, one in sorted(pictures.items())).encode()
 
     def arguments(self, *more):
         return ["upscale", "--user-data", self.ud, "--game", self.game, "--tool", FAKE, "--progress", *more]
@@ -1106,59 +1131,136 @@ class Command(stage_run.Command):
         self.assertTrue(self.errors.getvalue().startswith("upscaling refused: %s: %s" % (code, text)), self.errors.getvalue())
         self.assertIsNone(self.finished)
 
+    def no_report(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(os.path.join(self.ud, *REPORT.split("/")))
+
+    def ends(self, word):
+        """The command ends so with exit code 0; its lines."""
+        self.no_report()
+        self.starts()
+        self.asked, self.built, self.finished = [], [], None
+        code, lines = self.command()
+        self.assertEqual((code, lines[-1], self.errors.getvalue()), (0, "@result %s %s" % (word, os.path.join(self.ud, *REPORT.split("/"))), ""))
+        self.assertEqual(self.report()["result"], word)
+        return lines
+
+    def refuses(self, code, text):
+        """The command is refused so; its lines."""
+        self.no_report()
+        self.starts()
+        self.asked, self.built, self.finished = [], [], None
+        exit_code, lines = self.command()
+        self.assertEqual((exit_code, lines[-2:]), (1, ["@refused %s %s" % (code, text), "@result failed -"]))
+        return lines
+
+    def nothing_was_done(self):
+        """No picture was read or made, no stage was built."""
+        self.assertEqual((self.asked, self.starts(), self.built), ([], [], []))
+
+    def upscaled(self, name):
+        """The packed file with all pictures of this stage"""
+        stage = stage_run.STAGES[name]
+        return pack.pack(self.with_pictures(stage, {key: four_times(one) for key, one in self.sent[stage].items()}))
+
+    def in_line(self, older, *names):
+        """The set that waits is this older one and the upscaled textures of these stages, and nothing else."""
+        stages, files = self.new_set()
+        right = {**older, **{name + stage_run.UPSCALED: self.upscaled(name) for name in names}}
+        self.assertEqual(sorted(files), sorted(right))
+        self.assertEqual([file for file in right if files[file] != right[file]], [])
+        return stages
+
+    def left(self):
+        """What is in stages_work, without what always is."""
+        return set(os.listdir(os.path.join(self.ud, "stages_work"))) - {"sources", "doa2u.lock", *(REPORT.split("/")[1:])}
+
     def stored(self):
         return {name for name in tree(self.ud) if name.startswith("stages_work/pictures/")}
+
+    def fill_store(self):
+        """All pictures are there from an earlier run."""
+        for one in self.sent.values():
+            for sent in one.values():
+                write(as_png(four_times(sent)), self.ud, "stages_work/pictures", upscale.key_of(sent) + ".png")
+
+
+ALL = tuple(stage_run.STAGES)
+IN_LINE = {"doa2u.new", "doa2u.ready"}
 
 
 class Commands(Command):
     def test_from_nothing_and_again(self):
-        before = tree(self.ud)
-        code, lines = self.command()
-        self.assertEqual((code, self.errors.getvalue()), (0, ""))
-        self.assertEqual([line for line in lines if line.startswith("@")],
-                         ["@phase pictures", "@progress 0 16", "@progress 8 16", "@progress 16 16",
-                          "@result pictures " + os.path.join(self.ud, *REPORT.split("/"))])
+        installed = tree(os.path.join(self.ud, "stages"))
+        lines = self.ends("ready")
+        marked = [line for line in lines if line.startswith("@")]
+        self.assertEqual(marked[:5], ["@phase pictures", "@progress 0 16", "@progress 8 16", "@progress 16 16", "@phase set"])
         self.assertEqual(sorted(self.finished), sorted(convert.STAGES))
         for stage, sent in self.sent.items():
             self.assertEqual({name: points(one) for name, one in self.finished[stage].items()},
                              {name: points(four_times(one)) for name, one in sent.items()})
+        stages = self.in_line(self.older, *ALL)
+        self.assertEqual({version for version, _ in stages.values()}, {stage_run.VERSION})
         report = self.report()
-        self.assertEqual((report["result"], report["pictures"]), ("pictures", {"all": 16, "made": 16, "from_store": 0, "kept_original": []}))
+        self.assertEqual(report["pictures"], {"all": 16, "made": 16, "from_store": 0, "kept_original": []})
         self.assertEqual((report["graphics_chips"], report["failed"]), ("Fake Chip 5070, Fake(TM) Graphics", []))
-        self.assertEqual({name: data for name, data in tree(self.ud).items() if name not in self.stored()},
-                         {**before, "stages_work/doa2u.lock": "lock", "stages_work/pictures": "folder", REPORT: sha1(read(self.ud, REPORT))})
-        self.starts()
-        os.remove(os.path.join(self.ud, *REPORT.split("/")))
-        code, lines = self.command()
-        self.assertEqual((code, self.starts()), (0, []))
+        self.assertEqual((self.left(), tree(os.path.join(self.ud, "stages"))), (IN_LINE, installed))
+        before = {name: data for name, data in tree(self.ud).items() if name != REPORT}
+        with mock.patch.object(kept, "read", mock.Mock(side_effect=AssertionError("the DOA2U files are not needed"))):
+            lines = self.ends("current")
+        self.nothing_was_done()
+        self.assertEqual([line for line in lines if line.startswith("@")], ["@phase pictures", lines[-1]])
+        self.assertEqual({name: data for name, data in tree(self.ud).items() if name != REPORT}, before)
+        self.assertEqual(self.report()["pictures"], {"all": 0, "made": 0, "from_store": 0, "kept_original": []})
+
+    def test_progress_while_the_set_is_made(self):
+        for failing in ({}, {convert.STAGES[1]: StagesRefused("game-files", "x")}):
+            with self.subTest(failing):
+                self.building = failing
+                lines = self.ends("ready")
+                at = lines.index("@phase set")
+                counts = [tuple(map(int, line.split(" ")[1:])) for line in lines if line.startswith("@progress ")]
+                self.assertEqual(counts, sorted(counts))
+                rows = [tuple(map(int, line.split(" ")[1:])) for line in lines[at:] if line.startswith("@progress ")]
+                self.assertEqual((len({total for _, total in rows}), rows[-1][0]), (1, rows[-1][1]))
+                self.assertGreater(len(rows), 3)
+                self.assertGreater(rows[0][0], 16)
+                self.assertEqual(len(rows), len(set(rows)))
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"))
+
+    def test_pictures_from_the_store(self):
+        self.fill_store()
+        lines = self.ends("ready")
+        self.assertEqual(self.starts(), [])
         self.assertIn("@progress 16 16", lines)
+        self.in_line(self.older, *ALL)
         self.assertEqual(self.report()["pictures"], {"all": 16, "made": 0, "from_store": 16, "kept_original": []})
 
     def test_the_report_names_the_pictures_that_stay_original(self):
         self.orders([(self.sent["03_aquarium_sea"]["tex_004_rgb"], ["black"])])
-        self.assertEqual(self.command()[0], 0)
+        self.ends("ready")
         self.assertEqual(self.report()["pictures"], {"all": 16, "made": 15, "from_store": 0, "kept_original": ["aquarium/tex_004_rgb"]})
         self.assertNotIn("tex_004_rgb", self.finished["03_aquarium_sea"])
         self.assertIn("tex_004_rgb", self.finished["01_frozen_peaks"])
+        del self.sent["03_aquarium_sea"]["tex_004_rgb"]         # the stage was built without it
+        self.in_line(self.older, *ALL)
+        self.ends("current")                                    # and that is that
+        self.nothing_was_done()
 
-    def test_no_set_marker_or_kept_file_is_touched(self):
-        """Not even what the command `stages` would clear away."""
-        self.installed(upscaled=("aquarium",))
-        self.waits(set_aside=True)
+    def test_what_a_killed_run_of_stages_left_goes(self):
+        """The same as `stages` clears. A restored DOA2.xbe is left to that command."""
+        waiting = self.put_waiting(set_aside=True, sounds=b"waits")
         write(b"half", self.ud, "stages_work/doa2u.new/manifest.txt")
         for name in ("doa2u.part/x", "doa2u.part.ready", "doa2u.ready.before", "sources.new/env_GL.wva", "doa2u-xbe/DOA2.xbe", "doa2u-xbe.ours"):
             write(b"x", self.ud, "stages_work", name)
-        before = tree(self.ud)
-        self.assertEqual(self.command()[0], 0)
-        after = tree(self.ud)
-        self.assertEqual({name: after.get(name) for name in before}, before)
-        self.orders(starts=["no driver"])
-        shutil.rmtree(os.path.join(self.ud, "stages_work", "pictures"))
-        self.finished = None
-        self.result("no-gpu", "")
-        self.assertEqual({name: tree(self.ud).get(name) for name in before}, before)
+        installed = tree(os.path.join(self.ud, "stages"))
+        self.ends("ready")
+        self.in_line(waiting, *ALL)
+        self.assertEqual(self.left(), {*IN_LINE, "doa2u.finished", "doa2u.finished.ready", "doa2u-xbe", "doa2u-xbe.ours"})
+        self.assertEqual(tree(os.path.join(self.ud, "stages")), installed)
 
     def test_refusals_of_the_upscaler(self):
+        before = tree(self.ud)
         for code, orders in (("no-gpu", dict(starts=["no driver"])), ("upscaler-failed", dict(starts=["cut model"])),
                              ("too-many-bad", dict(every=["black"]))):
             with self.subTest(code):
@@ -1168,13 +1270,8 @@ class Commands(Command):
                 self.assertEqual((report["result"], report["refusal"]["code"]), ("refused", code))
                 self.assertTrue(report["refusal"]["traceback"])
                 self.no_report()
-
-    def no_report(self):
-        os.remove(os.path.join(self.ud, *REPORT.split("/")))
-
-    def test_no_space(self):
-        with mock.patch.object(upscale.shutil, "disk_usage", lambda path: mock.Mock(free=1000)):
-            self.result("no-space", "")
+                self.assertEqual({name: tree(self.ud).get(name) for name in before}, before)
+                self.assertEqual((self.left(), self.built), ({"pictures"}, []))
 
     def test_files_that_are_missing(self):
         os.rename(os.path.join(self.game, "stg.afs"), os.path.join(self.game, "away"))
@@ -1193,38 +1290,17 @@ class Commands(Command):
             self.result("locked", "another DOA2U import is running")
         self.assertEqual((self.starts(), os.path.exists(os.path.join(self.ud, *REPORT.split("/")))), ([], False))
 
-    def test_a_stage_that_cannot_be_read_does_not_stop_the_others(self):
-        self.assertEqual(self.command()[0], 0)
-        all_three = self.stored()
-        self.no_report()
-        self.sent["01_frozen_peaks"] = StagesRefused("game-files", "01_frozen_peaks")
-        self.assertEqual(self.command()[0], 0)
-        self.assertEqual(sorted(self.finished), ["02_new_zack_island_bc", "03_aquarium_sea"])
-        self.assertEqual([(one["stage"], one["code"]) for one in self.report()["failed"]], [("frozen_peaks", "game-files")])
-        self.assertEqual(self.stored(), all_three, "its pictures are not unused")
-        self.finished = None
-        self.sent = {stage: StagesRefused("game-files", stage) for stage in convert.STAGES}
-        self.result("game-files", "01_frozen_peaks")
-
     def test_a_fault_that_is_about_all_stages_ends_the_run(self):
+        """It is not remembered as one of the stage."""
         for error, code, text in ((StagesRefused("locked", "stg.afs"), "locked", "stg.afs"), (MemoryError(), "failed", "not enough memory")):
-            self.sent["01_frozen_peaks"] = error
-            self.result(code, text)
-        self.assertEqual(self.starts(), [])
-
-    def test_pictures_that_no_stage_uses_any_more(self):
-        self.assertEqual(self.command()[0], 0)
-        before = self.stored()
-        old = self.sent["03_aquarium_sea"].pop("tex_001_rgb")
-        self.sent["03_aquarium_sea"]["tex_009_rgb"] = picture(999)
-        self.orders(starts=["no driver"])
-        self.finished = None
-        self.result("no-gpu", "")
-        self.assertEqual(self.stored(), before, "only a complete run removes them")
-        self.orders()
-        self.assertEqual(self.command()[0], 0)
-        self.assertEqual(before - self.stored(), {"stages_work/pictures/%s.png" % upscale.key_of(old)})
-        self.assertEqual(len(self.stored()), 16)
+            for where in (self.sent, self.building):
+                with self.subTest(code, building=where is self.building):
+                    before, where["01_frozen_peaks"] = where.get("01_frozen_peaks"), error
+                    self.refuses(code, text)
+                    where["01_frozen_peaks"] = before
+                    self.assertLessEqual(self.left(), {"pictures"})
+        self.ends("ready")
+        self.in_line(self.older, *ALL)
 
     def test_without_the_switch_there_are_no_marked_lines_and_the_game_changes_nothing(self):
         arguments = self.arguments("--from-game")
@@ -1232,7 +1308,7 @@ class Commands(Command):
         code, lines = self.command(*arguments)
         self.assertEqual((code, [line for line in lines if line.startswith("@")]), (0, []))
         self.assertTrue(lines)
-        self.assertEqual(len(self.stored()), 16)
+        self.in_line(self.older, *ALL)
 
     def test_the_arguments(self):
         for missing in ("--user-data", "--game", "--tool"):
@@ -1249,7 +1325,550 @@ class Commands(Command):
 
     def test_an_unfinished_report_is_cleared_by_the_command_stages(self):
         self.assertTrue(stage_run.run.TEMPORARY.fullmatch("doa2u-upscale-20260101-000000.json.tmp7"))
+        self.assertTrue(stage_run.run.TEMPORARY.fullmatch("doa2u-upscale-failed.json.tmp7"))
         self.assertFalse(stage_run.run.TEMPORARY.fullmatch("doa2u-upscale-20260101-000000.json"))
+
+
+class WhichSet(Command):
+    """The new set is the newest whole one with the upscaled textures."""
+
+    def test_only_the_one_that_waits(self):
+        for set_aside in (False, True):
+            with self.subTest(set_aside=set_aside):
+                shutil.rmtree(os.path.join(self.ud, "stages"), ignore_errors=True)
+                waiting = self.put_waiting(set_aside=set_aside, sounds=b"waits")
+                self.ends("ready")
+                self.in_line(waiting, *ALL)
+                self.assertEqual(self.next_start(), self.new_set()[1])
+                self.assertEqual({name: read(self.ud, "stages_work", "doa2u.finished", name) for name in waiting}, waiting)   # stays behind it
+                self.assertFalse(os.path.exists(os.path.join(self.ud, "stages")))
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.finished"))
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"))
+
+    def test_the_one_that_waits_before_the_installed_one(self):
+        installed = tree(os.path.join(self.ud, "stages"))
+        waiting = self.put_waiting(sounds=b"waits")
+        self.assertNotEqual(waiting, self.older)
+        self.ends("ready")
+        self.in_line(waiting, *ALL)
+        self.assertEqual(tree(os.path.join(self.ud, "stages")), installed)
+
+    def test_the_installed_one_when_the_waiting_one_is_not_finished(self):
+        self.put_waiting(sounds=b"waits")
+        os.remove(os.path.join(self.ud, "stages_work", "doa2u.ready"))
+        self.ends("ready")
+        self.in_line(self.older, *ALL)
+
+    def test_a_damaged_one_that_waits(self):
+        """The game would not put it in place while there is another one."""
+        for name, data in (("aquarium.sfx_sea_arch_hit.wav", b"other"), ("frozen_peaks.stage.tp.pak", None)):
+            with self.subTest(name):
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.finished"), ignore_errors=True)
+                self.assertIn(name, self.put_waiting(sounds=b"waits"))
+                path = os.path.join(self.ud, "stages_work", "doa2u.new", name)
+                write(data, path) if data else os.remove(path)
+                self.ends("ready")
+                self.in_line(self.older, *ALL)
+        self.put_waiting(sounds=b"waits")
+        write(b"other", self.ud, "stages_work/doa2u.new/aquarium.motion.bin")
+        aside = self.put_waiting(sounds=b"aside", set_aside=True)           # the game takes this one then
+        self.ends("ready")
+        self.in_line(aside, *ALL)
+
+    def test_the_whole_stages_of_a_damaged_set_when_there_is_no_other(self):
+        for what, put, folder in (("waits", self.put_waiting, "stages_work/doa2u.new"), ("installed", self.put_set, "stages/doa2u")):
+            with self.subTest(what):
+                shutil.rmtree(os.path.join(self.ud, "stages"), ignore_errors=True)
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"), ignore_errors=True)
+                older = {name: data for name, data in put().items() if not name.startswith("aquarium.")}
+                write(b"other", self.ud, folder, "aquarium.motion.bin")
+                self.ends("ready")
+                self.in_line(older, "frozen_peaks", "new_zack_island")
+                failed, = self.report()["failed"]
+                self.assertEqual((failed["stage"], failed["reason"]), ("aquarium", "aquarium.motion.bin is damaged"))
+                self.assertIn("pictures", self.left())
+
+    def test_only_a_damaged_stage_lacks_them(self):
+        """It needs another import: that is no finished set."""
+        self.put_set(upscaled=ALL)
+        write(b"other", self.ud, "stages/doa2u", "aquarium.motion.bin")
+        self.refuses("game-files", "aquarium.motion.bin is damaged")
+        self.nothing_was_done()
+
+    def test_there_is_none(self):
+        shutil.rmtree(os.path.join(self.ud, "stages"))
+        self.refuses("missing-file", "there is no whole stage")
+        self.nothing_was_done()
+        self.put_set(stages=("aquarium",))
+        os.remove(os.path.join(self.ud, "stages", "doa2u", "aquarium.motion.bin"))
+        self.refuses("missing-file", "there is no whole stage")
+        write(b"version 2\n", self.ud, "stages/doa2u/manifest.txt")
+        self.refuses("missing-file", "there is no whole stage")
+        self.nothing_was_done()
+
+    def test_a_set_in_use(self):
+        with stage_run.Kept.in_use("aquarium.motion.bin"):
+            self.refuses("locked", "aquarium.motion.bin")
+        self.nothing_was_done()
+
+    def test_a_stage_of_another_version(self):
+        """It stays as it is. Told by its files: the number stands for all three."""
+        for file in ("stage.tp", "stage_dat.bin", "motion.bin"):
+            with self.subTest(file):
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"), ignore_errors=True)
+                older = self.put_set(changed=("aquarium." + file,))
+                self.ends("ready")
+                self.assertEqual(self.asked, ["01_frozen_peaks", "02_new_zack_island_bc"])
+                self.in_line(older, "frozen_peaks", "new_zack_island")
+                failed, = self.report()["failed"]
+                self.assertEqual((failed["stage"], failed["reason"]), ("aquarium", "aquarium is of another version"))
+                self.assertIn("pictures", self.left())
+                self.refuses("game-files", "aquarium is of another version")       # at the next start of the game
+                self.nothing_was_done()
+
+    def test_a_manifest_that_names_another_fingerprint(self):
+        manifest = read(self.ud, "stages/doa2u/manifest.txt")
+        right = self.right["aquarium"]
+        fingerprint = sha256(right["stage_dat.bin"] + right["motion.bin"]).encode()
+        self.assertEqual(manifest.count(fingerprint), 1)
+        write(manifest.replace(fingerprint, b"0" * 64), self.ud, "stages/doa2u/manifest.txt")
+        self.ends("ready")
+        self.assertNotIn("03_aquarium_sea", self.asked)
+
+    def test_a_stage_that_this_importer_does_not_know(self):
+        files = self.put_set()
+        more = {"harbour.stage.tp.pak": b"a", "harbour.stage_dat.bin.pak": b"b", "harbour.motion.bin": b"c"}
+        listed = {name: (stage_run.VERSION, sha256(one["stage_dat.bin"] + one["motion.bin"])) for name, one in self.right.items()}
+        manifest = stage_run.run.write_manifest({**listed, "harbour": (9, "1" * 64)}, {**files, **more})
+        for name, data in {**more, "manifest.txt": manifest}.items():
+            write(data, self.ud, "stages/doa2u", name)
+        self.ends("ready")
+        self.assertEqual(self.in_line({**files, **more}, *ALL)["harbour"], (9, "1" * 64))
+        self.refuses("game-files", "harbour is of another version")
+        self.nothing_was_done()
+
+    def test_no_stage_can_get_them(self):
+        self.put_set(changed=[name + ".stage.tp" for name in ALL])
+        with mock.patch.object(kept, "read", mock.Mock(side_effect=AssertionError)):
+            self.refuses("game-files", ", ".join("%s is of another version" % name for name in sorted(ALL)))
+        self.nothing_was_done()
+        self.assertEqual(self.left(), set())
+
+    def test_only_those_that_lack_them_are_made(self):
+        older = self.put_set(upscaled=("frozen_peaks",))
+        self.ends("ready")
+        self.assertEqual((self.asked, self.built), ([stage_run.STAGES[name] for name in ("new_zack_island", "aquarium")],) * 2)
+        self.in_line(older, "new_zack_island", "aquarium")
+        self.assertEqual(self.report()["pictures"]["all"], 10)
+        self.assertEqual(self.left(), IN_LINE)
+
+    def test_a_damaged_upscaled_file_is_made_anew(self):
+        older = self.put_set(upscaled=ALL)
+        for data in (b"other", None):
+            with self.subTest(data):
+                path = os.path.join(self.ud, "stages", "doa2u", "aquarium" + stage_run.UPSCALED)
+                write(data, path) if data else os.remove(path)
+                self.ends("ready")
+                self.assertEqual(self.built, ["03_aquarium_sea"])
+                self.in_line(older, "aquarium")
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"))
+
+    def test_a_set_that_changes_meanwhile(self):
+        """The job tries again by itself."""
+        def another():
+            self.put_set(sounds=b"new")
+
+        def damaged():
+            write(b"version 1\n", self.ud, "stages/doa2u/manifest.txt")
+
+        def gone():
+            shutil.rmtree(os.path.join(self.ud, "stages"))
+
+        def newer():
+            self.put_waiting(sounds=b"new")
+        self.fill_store()
+        for change in (another, damaged, gone, newer):
+            with self.subTest(change.__name__):
+                self.older = self.put_set()
+                shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"), ignore_errors=True)
+                real = self.build
+
+                def build(stage, files, pictures=None, log=None):
+                    if stage == convert.STAGES[2]:
+                        change()
+                    return real(stage, files, pictures, log)
+                with mock.patch.object(convert, "build_stage", build):
+                    self.refuses("locked", "the stages were changed by another program")
+                after = self.next_start()
+                self.assertEqual(after is None, change != newer)
+                self.assertEqual(len(self.stored()), 16)
+        self.put_waiting(sounds=b"new")
+        self.ends("ready")
+        self.in_line(self.put_set(sounds=b"new"), *ALL)
+
+    def test_a_marker_that_goes_meanwhile(self):
+        """The game has just put that set in place."""
+        self.put_waiting(sounds=b"waits")
+
+        def build(stage, files, pictures=None, log=None):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(os.path.join(self.ud, "stages_work", "doa2u.ready"))
+            return self.build(stage, files, pictures, log)
+        with mock.patch.object(convert, "build_stage", build):
+            self.refuses("locked", "the stages were changed by another program")
+
+
+class StagesThatFail(Command):
+    """One stage cannot get its upscaled textures: the others do, and no later run works on it for nothing."""
+
+    def fails(self, stage, reason, *others):
+        name = {one: name for name, one in stage_run.STAGES.items()}[stage]
+        self.ends("ready")
+        self.in_line(self.older, *others)
+        failed, = self.report()["failed"]
+        self.assertEqual((failed["stage"], failed["reason"]), (name, reason))
+        self.assertTrue(failed["cause"] and failed["traceback"])
+        self.assertIn("pictures", self.left())
+
+    def test_its_pictures_cannot_be_read(self):
+        good, self.sent["01_frozen_peaks"] = self.sent["01_frozen_peaks"], StagesRefused("game-files", "stage_GL1.xpr")
+        self.fails("01_frozen_peaks", "stage_GL1.xpr", "new_zack_island", "aquarium")
+        self.assertEqual(sorted(self.finished), ["02_new_zack_island_bc", "03_aquarium_sea"])
+        self.not_again("stage_GL1.xpr")
+        self.sent["01_frozen_peaks"] = good
+
+    def not_again(self, reason):
+        """The next runs find it out at once; one that was killed meanwhile changes nothing about that."""
+        for _ in range(2):
+            self.refuses("game-files", reason)
+            self.nothing_was_done()
+
+    def test_it_cannot_be_built(self):
+        self.building["02_new_zack_island_bc"] = StagesRefused("failed", "stage.tp has too many bytes")
+        self.fails("02_new_zack_island_bc", "stage.tp has too many bytes", "frozen_peaks", "aquarium")
+        self.not_again("stage.tp has too many bytes")
+
+    def test_it_is_built_with_another_floor(self):
+        """stage_dat.bin and motion.bin must give the fingerprint that the set names."""
+        tp, dat = stage_run.built("03_aquarium_sea")
+        self.building["03_aquarium_sea"] = tp, dat + b"\0"
+        self.fails("03_aquarium_sea", "aquarium came out different from the one of the set", "frozen_peaks", "new_zack_island")
+        self.not_again("aquarium came out different from the one of the set")
+
+    def test_it_is_built_with_other_tables(self):
+        real = upscale.motion.write_motion
+        with mock.patch.object(upscale.motion, "write_motion", lambda name, tables: real(name, tables) + b"\0" * (name == "aquarium")):
+            self.fails("03_aquarium_sea", "aquarium came out different from the one of the set", "frozen_peaks", "new_zack_island")
+
+    def test_all_of_them(self):
+        for where in (self.sent, self.building):
+            with self.subTest(building=where is self.building):
+                before = dict(where)
+                where.update({stage: StagesRefused("game-files", stage) for stage in convert.STAGES})
+                self.refuses("game-files", ", ".join(convert.STAGES))
+                self.assertIsNone(self.next_start())
+                self.not_again(", ".join(stage_run.STAGES[name] for name in sorted(ALL)))
+                where.clear()
+                where.update(before)
+                self.forget()
+
+    def forget(self):
+        os.remove(os.path.join(self.ud, "stages_work", "doa2u-upscale-failed.json"))
+
+    def test_one_after_the_other(self):
+        """The first one is not forgotten over the second."""
+        self.building["01_frozen_peaks"] = StagesRefused("game-files", "one")
+        self.older = self.put_set(stages=("frozen_peaks", "aquarium"))
+        self.ends("ready")
+        self.building["02_new_zack_island_bc"] = StagesRefused("game-files", "two")
+        shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"))
+        self.put_set(upscaled=("aquarium",))
+        self.refuses("game-files", "one, two")
+        self.assertEqual(self.built, ["02_new_zack_island_bc"])
+        self.not_again("one, two")
+
+    def tried_again(self):
+        self.building = {}
+        self.ends("ready")
+        self.assertIn("03_aquarium_sea", self.built)
+
+    def test_a_new_import_makes_it_due_again(self):
+        """Also one that gives the very same stages: it brings other DOA2U files."""
+        self.building["03_aquarium_sea"] = StagesRefused("game-files", "x")
+        self.ends("ready")
+        self.no_report()
+        with mock.patch.object(convert, "build_stage", stage_run.built):
+            code, lines = self.command("stages", "--user-data", self.ud, "--game", self.game, "--from-kept", "--progress")
+        self.assertTrue(lines[-1].startswith("@result ok "), lines[-1])
+        self.assertIn("frozen_peaks" + stage_run.UPSCALED, self.new_set()[1])
+        self.tried_again()
+        self.assertEqual(self.built, ["03_aquarium_sea"])
+
+    def test_another_importer_makes_it_due_again(self):
+        self.building["03_aquarium_sea"] = StagesRefused("game-files", "x")
+        self.ends("ready")
+        with mock.patch.object(upscale, "importer_id", lambda: "another"):
+            self.tried_again()
+
+    def test_another_stage_in_the_set_makes_it_due_again(self):
+        self.building["03_aquarium_sea"] = StagesRefused("game-files", "x")
+        self.ends("ready")
+        path = os.path.join(self.ud, "stages_work", "doa2u-upscale-failed.json")
+        known = json.loads(read(path))
+        self.assertEqual(sorted(known["stages"]), ["aquarium"])
+        known["stages"]["aquarium"][0] = "0" * 64
+        write(json.dumps(known).encode(), path)
+        self.tried_again()
+
+    def test_a_damaged_list_of_them_is_none(self):
+        self.building["03_aquarium_sea"] = StagesRefused("game-files", "x")
+        self.ends("ready")
+        path = os.path.join(self.ud, "stages_work", "doa2u-upscale-failed.json")
+        whole = json.loads(read(path))
+        for data in (b"", b"[]", b"{}", b"\xff", json.dumps({**whole, "stages": []}).encode(), json.dumps({**whole, "stages": {"aquarium": 1}}).encode()):
+            with self.subTest(data):
+                write(data, path)
+                self.refuses("game-files", "x")
+                self.assertEqual(self.built, ["03_aquarium_sea"])
+
+    def test_a_list_that_cannot_be_written(self):
+        self.building["03_aquarium_sea"] = StagesRefused("game-files", "x")
+        real = importer._write_new
+
+        def refuses(path, data):
+            if path.endswith("doa2u-upscale-failed.json"):
+                raise stage_run.ImportRefused(path, "no", code="no-write")
+            real(path, data)
+        with mock.patch.object(importer, "_write_new", refuses):
+            self.ends("ready")
+        self.in_line(self.older, "frozen_peaks", "new_zack_island")
+
+    def test_a_bad_disk_is_not_the_stages_fault(self):
+        for where in (self.sent, self.building):
+            with self.subTest(building=where is self.building):
+                error = StagesRefused("failed", "stg.afs: broken")
+                error.__cause__ = OSError(5, "broken")
+                before, where["03_aquarium_sea"] = where.get("03_aquarium_sea"), error
+                self.ends("ready")
+                where["03_aquarium_sea"] = before
+                self.ends("ready")
+                self.assertEqual(self.built, ["03_aquarium_sea"])
+                for name in ("doa2u.new", "doa2u.finished"):
+                    shutil.rmtree(os.path.join(self.ud, "stages_work", name))
+
+    def test_the_pictures_that_no_stage_uses_any_more(self):
+        self.building["02_new_zack_island_bc"] = StagesRefused("game-files", "x")
+        old = "stages_work/pictures/%s.png" % upscale.key_of(picture(999))
+        write(b"old", self.ud, old)
+        self.ends("ready")
+        self.assertEqual((old in self.stored(), len(self.stored())), (False, 16))
+        self.forget()
+        write(b"old", self.ud, old)
+        self.refuses("game-files", "x")
+        self.assertEqual((old in self.stored(), len(self.stored())), (True, 17), "only a run with all pictures knows")
+
+    def test_the_importers_own_files_make_its_name(self):
+        folder = os.path.join(os.path.dirname(self.root), "stages")
+        shutil.copytree(os.path.dirname(upscale.__file__), folder)
+        first = upscale.importer_id()
+        self.assertEqual((first, upscale.importer_id()), (upscale.importer_id(folder), first))
+        with open(os.path.join(folder, "hd_sea.py"), "ab") as f:
+            f.write(b"# changed\n")
+        self.assertNotEqual(upscale.importer_id(folder), first)
+        write(read(upscale.DATA_DIR, stage_run.run.EXPECTED) + b"\n", self.root, stage_run.run.EXPECTED)
+        with mock.patch.object(upscale, "DATA_DIR", self.root):
+            self.assertNotEqual(upscale.importer_id(), first)
+
+
+class Clearing(Command):
+    def test_the_pictures_stay_while_a_stage_is_missing(self):
+        self.older = self.put_set(stages=("frozen_peaks", "aquarium"))
+        self.ends("ready")
+        self.assertEqual((self.left(), len(self.stored())), ({*IN_LINE, "pictures"}, 11))
+        self.ends("current")
+        self.nothing_was_done()
+        self.assertEqual(len(self.stored()), 11)
+
+    def test_a_failure_to_remove_them_ends_nothing(self):
+        real = os.remove
+
+        def held(path, *more, **others):
+            if os.path.join("stages_work", "pictures") in path:
+                raise PermissionError(13, "in use", path)
+            real(path, *more, **others)
+        with mock.patch.object(os, "remove", held):
+            self.ends("ready")
+        self.in_line(self.older, *ALL)
+        self.assertEqual(len(self.stored()), 16)
+        self.ends("current")
+        self.nothing_was_done()
+        self.assertEqual(self.left(), IN_LINE)
+
+    def test_what_is_not_ours_stays(self):
+        for name in ("mine.txt", "0" * 32 + ".png/x", "0" * 31 + ".png"):
+            write(b"x", self.ud, "stages_work/pictures", name)
+        self.ends("ready")
+        self.assertEqual(self.stored(), {"stages_work/pictures/" + name for name in
+                                         ("mine.txt", "0" * 32 + ".png", "0" * 32 + ".png/x", "0" * 31 + ".png")})
+
+    def test_the_newest_five_reports_stay(self):
+        others = ["doa2u-stages-20260101-000000.json", "doa2u-upscale-20260101-000000.log", "doa2u-upscale-x.json", "xdoa2u-upscale-20260101-000000.json"]
+        ours = ["doa2u-upscale-202601%02d-000000%s.json" % (n, "-1" * (n % 2)) for n in range(1, 9)]
+        for n, name in enumerate([*others, *reversed(ours)]):          # by their time, not their name
+            write(b"x", self.ud, "stages_work", name)
+            os.utime(os.path.join(self.ud, "stages_work", name), (10 ** 9 + n,) * 2)
+        self.ends("ready")
+        self.assertEqual(self.left() - IN_LINE, {*others, *ours[:4]})
+        self.assertTrue(self.report())
+        os.utime(os.path.join(self.ud, *REPORT.split("/")), (10 ** 9,) * 2)
+        with mock.patch.object(self, "no_report", lambda: None):       # a refused run too; its own report is there whatever the clock says
+            shutil.rmtree(os.path.join(self.ud, "stages"))
+            shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.new"))
+            self.refuses("missing-file", "there is no whole stage")
+        self.assertEqual(self.left() - {"doa2u.ready"}, {*others, *ours[:4], REPORT.split("/")[1][:-5] + "-1.json"})
+        self.assertFalse(os.path.exists(os.path.join(self.ud, *REPORT.split("/"))))
+
+    def test_a_report_in_use(self):
+        for n in range(1, 9):
+            write(b"x", self.ud, "stages_work", "doa2u-upscale-2026010%d-000000.json" % n)
+        real = os.remove
+
+        def held(path, *more, **others):
+            if path.endswith("-000000.json"):
+                raise PermissionError(13, "in use", path)
+            real(path, *more, **others)
+        with mock.patch.object(os, "remove", held):
+            self.ends("ready")
+
+
+class SpaceForTheSet(Command):
+    def free(self, megabytes):
+        return mock.patch.object(upscale.shutil, "disk_usage", lambda path: mock.Mock(free=int(megabytes * 10 ** 6)))
+
+    def test_it_is_looked_for_before_anything_is_done(self):
+        """Also with all pictures there; else each start of the game would build the stages again for nothing."""
+        self.fill_store()
+        for upscaled, stages in ((), 3), (("aquarium",), 2):
+            older = self.put_set(upscaled=upscaled)
+            needed = -(-(sum(map(len, older.values())) + stages * convert.LARGEST_STAGE) // 10 ** 6)
+            with self.subTest(stages), self.free(needed - 1):
+                self.refuses("no-space", "the upscaled stages need %d MB, %d MB are free" % (needed, needed - 1))
+                self.nothing_was_done()
+        with self.free(needed):
+            self.ends("ready")
+
+    def test_a_disk_that_is_full_while_the_set_is_written(self):
+        """What was in place stays, the pictures too."""
+        for put in (lambda: None, lambda: self.put_waiting(sounds=b"waits")):
+            put()
+            before, real = self.next_start(), stage_run.run._write_file
+
+            def full(path, data):
+                if path.endswith("frozen_peaks" + stage_run.UPSCALED):
+                    raise OSError(28, "No space left on device")
+                real(path, data)
+            with mock.patch.object(stage_run.run, "_write_file", full):
+                self.refuses("no-space", "the disk is full")
+            self.assertEqual((self.next_start(), len(self.stored())), (before, 16))
+            self.assertNotIn("doa2u-upscale-failed.json", self.left())
+        self.ends("ready")
+        self.assertEqual(self.left(), {*IN_LINE, "doa2u.finished", "doa2u.finished.ready"})
+
+
+class LittleMemory(Command):
+    def test_pictures_are_let_go_as_soon_as_they_were_used(self):
+        """All of them opened would be some 500 MB, those of the largest stage some 400."""
+        mock.patch.stopall()                    # use_pictures of the class above holds them
+        super().setUp()
+        self.patch(upscale._Run, "use_pictures", REAL_USE_PICTURES)
+        stages = []
+
+        def build(stage, files, pictures=None, log=None):
+            gc.collect()
+            self.assertEqual([one() for one in stages if one() is not None], [])
+            stages.append(weakref.ref(pictures))
+            for name in pictures:
+                one = pictures[name]
+                one.load()
+                one = weakref.ref(one)
+                gc.collect()
+                self.assertIsNone(one())
+            return self.build(stage, files, pictures, log)
+        self.patch(convert, "build_stage", build)
+        self.ends("ready")
+        self.assertEqual(len(stages), 3)
+
+    def test_packing_takes_one_thread(self):
+        threads = []
+        real = pack.ThreadPoolExecutor
+        with mock.patch.object(pack, "ThreadPoolExecutor", lambda n: (threads.append(n), real(n))[1]):
+            self.sent["01_frozen_peaks"]["tex_000_rgb"] = picture(5555)     # nothing that was packed before
+            self.sent["02_new_zack_island_bc"]["tex_000_rgb"] = picture(5556)
+            self.ends("ready")
+        self.assertEqual(set(threads), {1})
+
+
+class EachStep(Command):
+    """A run that fails or is killed at each file it writes, each rename and each removal, with all pictures in the store."""
+    steps, each_step, broken = stage_run.OneWaits.steps, stage_run.OneWaits.each_step, staticmethod(stage_run.OneWaits.broken)
+    PLACES = {"installed": (), "waits": ("new",), "set aside by the game": ("finished",), "both": ("finished", "new")}
+
+    def without_ours(self):
+        return None
+
+    def put(self, place):
+        for folder in ("stages_old", "stages_work/doa2u.new", "stages_work/doa2u.finished", "stages_work/doa2u.part"):
+            shutil.rmtree(os.path.join(self.ud, *folder.split("/")), ignore_errors=True)
+        for name in self.left() - {"pictures"}:
+            path = os.path.join(self.ud, "stages_work", name)
+            shutil.rmtree(path) if os.path.isdir(path) else os.remove(path)
+        self.no_report()
+        self.fill_store()
+        self.newest = self.older
+        for one in self.PLACES[place]:
+            self.newest = self.put_waiting(set_aside=one == "finished", sounds=one.encode())
+        waiting = self.next_start()
+        self.assertEqual(waiting, self.newest if self.PLACES[place] else None)
+        self.installed_before = tree(os.path.join(self.ud, "stages"))
+        return waiting
+
+    def whole(self, waiting):
+        """The next start takes the set of before or the new one, and the next run finishes what is left."""
+        found = self.next_start()
+        if found != waiting:
+            self.in_line(self.newest, *ALL)
+            self.assertEqual(found, self.new_set()[1])
+        self.assertEqual(tree(os.path.join(self.ud, "stages")), self.installed_before)
+        self.ends("current" if found != waiting else "ready")
+        self.assertEqual(self.starts(), [])
+        self.in_line(self.newest, *ALL)
+        self.assertLessEqual(self.left(), {*IN_LINE, "doa2u.finished", "doa2u.finished.ready"})
+        self.assertEqual(tree(os.path.join(self.ud, "stages")), self.installed_before)
+
+    def test_killed_at_any_step(self):
+        def failure(number, path, *arguments):
+            if number == 0:
+                with contextlib.suppress(OSError):
+                    self.broken(path, *arguments)               # a file is half written
+                raise stage_run.Killed()
+
+        def after(waiting, before, code):
+            self.assertIsNone(code)
+            self.whole(waiting)
+        for place in self.PLACES:
+            self.each_step(place, failure, after)
+
+    def test_a_failure_at_any_step(self):
+        def failure(number, path, *arguments):
+            if number == 0:
+                self.broken(path, *arguments)
+
+        def after(waiting, before, code):
+            if code:
+                self.assertEqual(self.next_start(), waiting)
+            self.whole(waiting)
+        for place in ("installed", "both"):
+            self.each_step(place, failure, after)
 
 
 class WholeStages(Command):
@@ -1257,19 +1876,20 @@ class WholeStages(Command):
 
     def test_one_run_from_an_empty_store_gives_the_stages(self):
         """The old converter needed two for Frozen Peaks."""
-        real = REAL_PICTURES
-        self.sent = {stage: real(stage, self.source()) for stage in convert.STAGES}
-        self.assertEqual(self.command()[0], 0)
-        first = self.finished
-        os.remove(os.path.join(self.ud, *REPORT.split("/")))
-        self.assertEqual(self.command()[0], 0)
-        for stage in convert.STAGES:
-            self.assertEqual(sorted(first[stage]), sorted(self.sent[stage]))
-            one, other = (stage_run.REAL_BUILD(stage, self.files, pictures) for pictures in (first[stage], self.finished[stage]))
-            self.assertTrue(one == other, stage)
+        self.patch(convert, "build_stage", stage_run.REAL_BUILD)
+        self.sent = {stage: REAL_PICTURES(stage, self.source()) for stage in convert.STAGES}
+        self.ends("ready")
+        files = self.new_set()[1]
+        for name, stage in stage_run.STAGES.items():
+            self.assertEqual(sorted(self.finished[stage]), sorted(self.sent[stage]))
+            pictures = {key: four_times(one) for key, one in self.sent[stage].items()}
+            right = stage_run.REAL_BUILD(stage, self.source(), pictures)[0]
+            self.assertTrue(pack.unpack(files[name + stage_run.UPSCALED]) == right, stage)
+            self.assertFalse(right == self.right[name]["stage.tp"], stage)
 
 
-REAL_PICTURES = convert.pictures_to_upscale if made_up.HAS_NUMPY else None
+if made_up.HAS_NUMPY:
+    REAL_PICTURES, REAL_USE_PICTURES = convert.pictures_to_upscale, upscale._Run.use_pictures
 
 
 @needs_numpy
@@ -1280,6 +1900,33 @@ class WithTheGames(made_up.WithTheGames):
         sent = convert.pictures_to_upscale(convert.STAGES[1], self.sources)
         self.assertEqual([name for name in sent if int(name.split("_")[1]) in ours], [])
         self.assertTrue({mesh[3]["tex0"] for mesh in made.meshes} & set(ours), "they are in use, so this says something")
+
+    @staticmethod
+    def files(*folder):
+        return {name: read(*folder, name) for name in os.listdir(os.path.join(*folder))}
+
+    def test_the_finished_pictures_give_the_set(self):
+        """With the finished pictures of DOA2U_STAGES_REFERENCE no upscaler is started. A few minutes."""
+        reference = made_up.folder_of("DOA2U_STAGES_REFERENCE")
+        with tempfile.TemporaryDirectory(suffix=" " + "".join(map(chr, (0x30B2, 0x30FC, 0x30E0)))) as ud:
+            work, lines = os.path.join(ud, "stages_work"), []
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                stage_run.run.run_stages(ud, game_dir=os.environ["DOA4_TEST_FOLDER"], doa2u_dir=os.environ["DOA2U_TEST_FOLDER"])
+                before = self.files(work, "doa2u.new")
+                for stage in convert.STAGES:
+                    for name, sent in convert.pictures_to_upscale(stage, self.sources).items():
+                        write(read(reference, stage, "pictures", name + ".png"), work, "pictures", upscale.key_of(sent) + ".png")
+                upscale.run_upscale(ud, game_dir=os.environ["DOA4_TEST_FOLDER"], tool="no upscaler", progress=lines.append)
+            self.assertTrue(lines[-1].startswith("@result ready "), lines[-1])
+            after = self.files(work, "doa2u.new")
+            for name, stage in stage_run.STAGES.items():
+                got = pack.unpack(after.pop(name + stage_run.UPSCALED))
+                self.assertTrue(got == read(reference, stage, "upscaled", "stage.tp"), stage)
+            listed = after.pop("manifest.txt").splitlines()
+            self.assertEqual([line for line in before.pop("manifest.txt").splitlines() if line not in listed], [])
+            self.assertEqual(sorted(after), sorted(before))
+            self.assertEqual([name for name in after if after[name] != before[name]], [])
+            self.assertFalse(os.path.exists(os.path.join(work, "pictures")))
 
 
 if __name__ == "__main__":

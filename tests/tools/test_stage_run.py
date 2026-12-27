@@ -45,6 +45,7 @@ ENTRIES = ("stage_GL1.xpr", "sGL1_dat.bin", "stage_BC.xpr", "sBC_dat.bin", "stag
 WHEN = datetime.datetime(2026, 12, 26, 20, 30, 1)
 NEWER = "the finished stages that wait are of a newer version"
 REPORT = "stages_work/doa2u-stages-20261226-203001.json"
+UPSCALED = ".stage_hd.tp.pak"
 VERSION = 7                 # of the made-up list; the older sets here have 3
 LOCK_HOLDER = """import sys
 sys.path.insert(0, sys.argv[1])
@@ -224,6 +225,32 @@ class Command(unittest.TestCase):
         (SetFinishedAside in src/doa4_doa2u_import_swap.h)."""
         name = "stages_work/doa2u." + ("finished" if set_aside else "new")
         return self.installed(version=version, folder=name, marker=name + ".ready" if set_aside else "stages_work/doa2u.ready", **more)
+
+    def put_set(self, folder="stages/doa2u", marker=None, stages=tuple(STAGES), upscaled=(), changed=(), version=VERSION, sounds=b"",
+                packed=None):
+        """Puts a set of this importer's stages in place; {file: bytes}. upscaled: the stages with upscaled textures. changed: the files, as
+        in "aquarium.stage.tp", that are not this importer's. sounds: added to each of them, so that sets differ. packed: another way to pack."""
+        files, listed = {}, {}
+        for stage in stages:
+            own = {file: data + b"changed" * ("%s.%s" % (stage, file) in changed) + sounds * file.startswith("sfx_")
+                   for file, data in self.right[stage].items()}
+            listed[stage] = version, sha256(own["stage_dat.bin"] + own["motion.bin"])
+            for file, data in own.items():
+                pak = file.startswith("stage")
+                files["%s.%s%s" % (stage, file, ".pak" * pak)] = (packed or pack.pack)(data) if pak else data
+            if stage in upscaled:
+                files[stage + UPSCALED] = b"upscaled " + stage.encode() + sounds
+        manifest = run.write_manifest(listed, files)
+        shutil.rmtree(os.path.join(self.ud, *folder.split("/")), ignore_errors=True)
+        for name, data in {**files, "manifest.txt": manifest}.items():
+            write(data, self.ud, folder, name)
+        if marker:
+            write(sha1(manifest).encode() + b"\n", self.ud, marker)
+        return files
+
+    def put_waiting(self, set_aside=False, **more):
+        name = "stages_work/doa2u." + ("finished" if set_aside else "new")
+        return self.put_set(name, name + ".ready" if set_aside else "stages_work/doa2u.ready", **more)
 
     def next_start(self):
         """{file: bytes} of the set that the game's next start puts in place, by the table in src/doa4_doa2u_import_swap.h: the new
@@ -630,6 +657,122 @@ class OneStageWrong(Command):
         self.assertEqual((failed["code"], failed["cause"]), ("failed", ["AttributeError: no such thing"]))
         self.assertIn("in build", failed["traceback"])
         self.assertIn("built 03_aquarium_sea", self.report()["log"])        # what the converter says is there too
+
+
+class UpscaledBefore(Command):
+    """The older set has upscaled textures, which the new import keeps where they still belong to its stages."""
+
+    def upscaled(self):
+        """{stage: bytes} of the upscaled files of the new set, after a run with that set"""
+        self.no_report()
+        shutil.rmtree(os.path.join(self.ud, "stages_work", "doa2u.part"), ignore_errors=True)
+        code, self.lines = self.command()
+        self.assertEqual((code, self.lines[-1]), (0, "@result ok " + os.path.join(self.ud, *REPORT.split("/"))))
+        stages, files = self.new_set()
+        found = {stage: files.pop(stage + UPSCALED) for stage in STAGES if stage + UPSCALED in files}
+        for stage in STAGES:
+            self.is_new(stage, stages, files)
+        return found
+
+    @staticmethod
+    def those_of(older):
+        return {stage: older[stage + UPSCALED] for stage in STAGES if stage + UPSCALED in older}
+
+    def test_they_are_taken_over(self):
+        for upscaled in (tuple(STAGES), ("aquarium",)):
+            for what, put in (("installed", self.put_set), ("waits", self.put_waiting),
+                              ("set aside by the game", lambda **more: self.put_waiting(set_aside=True, **more))):
+                with self.subTest(what, upscaled=upscaled):
+                    shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
+                    shutil.rmtree(os.path.join(self.ud, "stages"), ignore_errors=True)
+                    older = put(upscaled=upscaled)
+                    self.assertEqual(self.upscaled(), self.those_of(older))
+                    self.assertEqual(len(self.those_of(older)), len(upscaled))
+                    self.assertEqual(len([line for line in self.lines if "are taken over from" in line]), len(upscaled))
+
+    def test_the_set_that_waits_comes_first(self):
+        installed = self.put_set(upscaled=("aquarium", "frozen_peaks"), sounds=b"1")
+        waiting = self.put_waiting(upscaled=("aquarium",), sounds=b"2")
+        self.assertEqual(self.upscaled(), {"aquarium": waiting["aquarium" + UPSCALED], "frozen_peaks": installed["frozen_peaks" + UPSCALED]})
+
+    def test_another_way_to_pack_the_same_originals(self):
+        def packed(data):
+            with mock.patch.object(pack.zlib, "compress", lambda block, level: REAL_COMPRESS(block, 1)):
+                return REAL_PACK(data)
+        older = self.put_set(upscaled=STAGES, packed=packed)
+        self.assertNotEqual(older["aquarium.stage.tp.pak"], pack.pack(self.right["aquarium"]["stage.tp"]))
+        self.assertEqual(self.upscaled(), self.those_of(older))
+
+    def test_they_are_not_those_of_another_stage(self):
+        """Each time the two others are taken over, so nothing else keeps this one out."""
+        for what, more in (("other textures", {"changed": ("aquarium.stage.tp",)}), ("another floor", {"changed": ("aquarium.stage_dat.bin",)}),
+                           ("other tables", {"changed": ("aquarium.motion.bin",)})):
+            with self.subTest(what):
+                older = self.those_of(self.put_set(upscaled=STAGES, **more))
+                del older["aquarium"]
+                self.assertEqual(self.upscaled(), older)
+                shutil.rmtree(os.path.join(self.ud, "stages_work"))
+        self.put_set(upscaled=STAGES, version=VERSION - 1)
+        self.assertEqual(self.upscaled(), {})
+
+    def test_what_is_damaged_or_in_use_is_left_out(self):
+        path = os.path.join(self.ud, "stages", "doa2u", "aquarium")
+        for what, file, data in (("one letter", UPSCALED, b"Upscaled aquarium"), ("shorter", UPSCALED, b"upscaled"), ("gone", UPSCALED, None),
+                                 ("the original beside it", ".stage.tp.pak", b"other")):
+            with self.subTest(what):
+                older = self.those_of(self.put_set(upscaled=STAGES))
+                del older["aquarium"]
+                write(data, path + file) if data else os.remove(path + file)
+                self.assertEqual(self.upscaled(), older)
+                self.assertTrue([line for line in self.lines if line.startswith("the upscaled textures of aquarium are not taken over from ")])
+                shutil.rmtree(os.path.join(self.ud, "stages_work"))
+        older = self.those_of(self.put_set(upscaled=STAGES))
+        del older["aquarium"]
+        with Kept.in_use("aquarium" + UPSCALED):            # the import does not fail for that
+            self.assertEqual(self.upscaled(), older)
+
+    def test_a_damaged_one_in_the_set_that_waits(self):
+        installed = self.put_set(upscaled=STAGES)
+        self.put_waiting(upscaled=STAGES, sounds=b"2")
+        write(b"other", self.ud, "stages_work/doa2u.new/aquarium" + UPSCALED)
+        self.assertEqual(self.upscaled()["aquarium"], installed["aquarium" + UPSCALED])
+
+    def test_a_damaged_sound_or_floor_does_not_cost_them(self):
+        """That is why a player imports again."""
+        older = self.put_set(upscaled=STAGES)
+        for name in ("aquarium.sfx_sea_arch_hit.wav", "aquarium.stage_dat.bin.pak"):
+            self.assertIn(name, older)
+            write(b"other", self.ud, "stages/doa2u", name)
+        self.assertEqual(self.upscaled(), self.those_of(older))
+
+    def test_what_upscaling_left_behind(self):
+        """The pictures go when no stage needs them any more. What `upscale` knew about the stages before goes with each new set."""
+        key = "0" * 32 + ".png"
+        for upscaled, stay in ((tuple(STAGES), False), (("aquarium", "frozen_peaks"), True)):
+            with self.subTest(upscaled):
+                shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
+                self.put_set(upscaled=upscaled)
+                for name in ("pictures/" + key, "upscale/in/" + key, "doa2u-upscale-failed.json"):
+                    write(b"x", self.ud, "stages_work", name)
+                self.upscaled()
+                left = tree(os.path.join(self.ud, "stages_work"))
+                self.assertEqual(["pictures/" + key in left, "pictures" in left, "upscale/in/" + key in left], [stay] * 3)
+                self.assertNotIn("doa2u-upscale-failed.json", left)
+
+    def test_an_import_that_is_refused_leaves_them(self):
+        self.put_set(upscaled=STAGES)
+        write(b"x", self.ud, "stages_work/pictures", "0" * 32 + ".png")
+        write(b"x", self.ud, "stages_work/doa2u-upscale-failed.json")
+        os.remove(os.path.join(self.game, "stg.afs"))
+        self.refused("missing-file", "stg.afs")
+
+    def test_an_import_whose_set_cannot_be_written_leaves_the_pictures(self):
+        self.put_set(upscaled=STAGES)
+        write(b"x", self.ud, "stages_work/pictures", "0" * 32 + ".png")
+        with mock.patch.object(run, "_write_file", side_effect=OSError(errno.ENOSPC, "full")):
+            code, lines = self.command()
+        self.assertEqual((code, lines[-1]), (1, "@result failed -"))
+        self.assertIn("pictures/" + "0" * 32 + ".png", tree(os.path.join(self.ud, "stages_work")))
 
 
 class Refused(Command):
@@ -1584,6 +1727,7 @@ class WithTheGames(unittest.TestCase):
 
 if made_up.HAS_NUMPY:
     REAL_BUILD, REAL_CHECK = convert.build_stage, sources.check_doa2u
+    REAL_PACK, REAL_COMPRESS = pack.pack, pack.zlib.compress
 
 if __name__ == "__main__":
     unittest.main()

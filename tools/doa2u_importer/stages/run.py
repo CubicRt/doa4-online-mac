@@ -38,6 +38,11 @@ installed one, or left out, and the result is `partial`. The run is refused when
 more stages or one that this importer does not know, and when a file is missing, in use or of another version, or the disk or the
 memory is full.
 
+The stages are made with DOA2U's own textures. The upscaled ones that the command `upscale` added to the set that waits or else to the
+installed one (<stage>.stage_hd.tp.pak) are taken over where they belong to exactly this stage: the same version and fingerprint, and
+the same stage.tp. A stage without them is upscaled again by the game's own rule. When all three have them, what `upscale` left in
+stages_work goes: pictures/ and upscale/. Its list of stages that it cannot upscale (NOT_UPSCALED) goes with each new set.
+
 Lines with --progress: `@phase stages`, `@progress <n> <total>`, then `@result ok|partial <report>` with exit 0, or
 `@refused <code> <text>` and `@result failed -` with exit 1. The codes are those of stages/__init__.py.
 
@@ -69,6 +74,8 @@ ONE_STAGE = (GAME_FILES, FAILED)        # a stage can fail with these alone; any
 BUILT, HEARD, PACKED, WRITTEN = 60, 70, 100, 10      # progress: within a stage, and for writing the set; about its share of the time
 STAGE_LINE = re.compile(r"stage ([a-z_]+) ([1-9][0-9]{0,8}) ([0-9a-f]{64})")
 TEMPORARY = re.compile(r"doa2u(\.part|\.finished)?\.ready(\.tmp\d+|\.before)|doa2u\.part\.ready|doa2u-(stages|upscale)-.*\.json\.tmp\d+")
+PICTURE_FILE = re.compile(r"([0-9a-f]{32})\.png")     # of upscale.py, in stages_work/pictures
+NOT_UPSCALED = "doa2u-upscale-failed.json"              # of upscale.py, in stages_work
 RESTORED_MARK = re.compile(r"(doa2u-xbe(-\d+)?)\.ours")
 RESTORED_XBE = re.compile(r"DOA2\.xbe(\.tmp\d+)?")
 FILE_LINE = re.compile(r"file (([a-z_]+)\.[A-Za-z0-9_][A-Za-z0-9_.]*) ([0-9]{1,12}) ([0-9a-f]{40})")
@@ -257,8 +264,12 @@ class _Run:
         found = {file: data for _, one in made.values() for file, data in one.items()}
         for entry in self.report["failed"]:
             entry["kept_version"] = self.take_over(entry["stage"], stages, found)
+        for name in made:
+            found.update(self.older_upscaled(name, stages[name], expected["stages"][name]["stage.tp"]))
         self.check_waiting(stages, failed)
+        self.forget_failures()
         self.write_set(stages, found)
+        self.clear_pictures(found)
         if not self.from_kept:
             self.keep_sources(files, bool(failed))
         self.report.update(result="partial" if failed else "ok", folder=self.new, stages={
@@ -424,6 +435,34 @@ class _Run:
             return version[0]
         return None
 
+    def read_listed(self, folder, file, size_and_sha1):
+        """A file of an older set as its manifest lists it. ValueError when it is not whole."""
+        data = self.read_older(folder, file)
+        if (len(data), hashlib.sha1(data).hexdigest()) != size_and_sha1:
+            raise ValueError("%s is damaged" % file)
+        return data
+
+    def older_upscaled(self, name, version_and_fingerprint, stage_tp):
+        """{file name: bytes}: the upscaled textures that the set that waits, or else the installed one, has for exactly this stage.
+        Nothing when neither has them whole; that ends no run. stage_tp: size and SHA-256 of its stage.tp, which another zlib may have
+        packed differently."""
+        original, upscaled = name + ".stage.tp.pak", name + UPSCALED
+        for folder in filter(None, (self.waiting, self.installed)):
+            try:
+                versions, listed = read_manifest(self.read_older(folder, MANIFEST))
+                files = listed.get(name, {})
+                if versions.get(name) != version_and_fingerprint or original not in files or upscaled not in files:
+                    continue
+                if _digest(pack.unpack(self.read_listed(folder, original, files[original]))) != stage_tp:
+                    continue
+                data = self.read_listed(folder, upscaled, files[upscaled])
+            except (ValueError, StagesRefused) as e:
+                self.say("the upscaled textures of %s are not taken over from %s: %s" % (name, folder, e))
+                continue
+            self.say("the upscaled textures of %s are taken over from %s" % (name, folder))
+            return {upscaled: data}
+        return {}
+
     def older_stage(self, folder, name):
         """((stages_version, fingerprint), {file name: bytes}) of a stage of an older set. ValueError when it is not whole."""
         versions, listed = read_manifest(self.read_older(folder, MANIFEST))
@@ -434,10 +473,7 @@ class _Run:
         whole = {}
         for file, size_and_sha1 in listed[name].items():
             try:
-                data = self.read_older(folder, file)
-                if (len(data), hashlib.sha1(data).hexdigest()) != size_and_sha1:
-                    raise ValueError("%s is damaged" % file)
-                whole[file] = data
+                whole[file] = self.read_listed(folder, file, size_and_sha1)
             except ValueError as e:
                 if file != name + UPSCALED:         # the stage works without that one
                     raise
@@ -495,6 +531,30 @@ class _Run:
                 reuse.remove_path(path)
             except OSError as e:        # the next run removes it
                 self.say("%s could not be removed (%s)" % (path, e))
+
+    def forget_failures(self):
+        """`upscale` tries every stage of a new set. Before the set is in line: a run that is killed in between costs one try more."""
+        try:
+            reuse.remove_path(os.path.join(self.work, NOT_UPSCALED))
+        except OSError as e:
+            self.note("%s could not be removed (%s)" % (NOT_UPSCALED, e))
+
+    def clear_pictures(self, files):
+        """What `upscale` left goes when every stage has its upscaled textures among the files of the set. It never raises: the set is in
+        line. What is not ours stays."""
+        if any(name + UPSCALED not in files for name in NAMES.values()):
+            return
+        store = os.path.join(self.work, "pictures")
+        try:
+            reuse.remove_path(os.path.join(self.work, "upscale"))
+            if os.path.isdir(store):
+                for name in filter(PICTURE_FILE.fullmatch, os.listdir(store)):
+                    if os.path.isfile(os.path.join(store, name)):
+                        os.remove(os.path.join(store, name))
+                if not os.listdir(store):
+                    os.rmdir(store)
+        except OSError as e:
+            self.say("the finished pictures could not all be removed (%s)" % e)
 
     def keep_sources(self, files, partial):
         """Puts the DOA2U files in stages_work/sources. It never raises: the stages are finished."""

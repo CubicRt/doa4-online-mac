@@ -1,4 +1,5 @@
-"""The command `upscale`: has the pictures of the three stages made four times as wide and high, checks them and keeps them.
+"""The command `upscale`: has the pictures of the three stages made four times as wide and high, checks them, and adds the stages'
+upscaled textures to the finished set.
 
     python -m doa2u_importer upscale --user-data D --game G --tool <realesrgan-ncnn-vulkan> [--from-game] [--progress]
 
@@ -10,8 +11,18 @@ of the upscaler package; its model lies beside it in models/.
   <ud>/stages_work/upscale/             the work folder of one start of the upscaler: in/ and out/, with the keys as names. The next run
                                         takes the right answers that a killed one left there; then it goes, and at the end again
   <ud>/stages_work/doa2u.lock           the lock of the command `stages`
-  <ud>/stages_work/doa2u-upscale-<stamp>.json   the report
-Sets, their markers and the kept files are never touched.
+  <ud>/stages_work/doa2u-upscale-<stamp>.json   the report; the newest five stay. (The game removes its own .log files beside them)
+  <ud>/stages_work/doa2u-upscale-failed.json    the stages that this importer could not make, so that no later run works on them for
+                                        nothing: {"importer": importer_id(), "stages": {name: [fingerprint in the set, reason]}}. It
+                                        holds until the next `stages`, for another importer or for another stage in the set
+
+The set. The newest whole one is taken, by the names and rules of run.py: the one that waits for the game's next start, else the
+installed one; without a whole one the whole stages of the newest. The new set is that one, the same bytes in every file, and
+<stage>.stage_hd.tp.pak for each stage that has none yet. It is written and put in line as `stages` does it, so a run that is killed
+leaves what was there. A stage gets the file only when it is the one that this importer makes: its three files are those of
+data/expected_stages.json, and what is built from the pictures has the fingerprint that the set names. The others stay as they are, and
+the report says why (`failed`). When the sets have changed by the time the new one is written, the run is refused (`locked`).
+When all three stages have the file, pictures/ and upscale/ go: the next `stages` takes the files over (run.py).
 
 The run can be killed at any moment. An answer is checked in the work folder and then renamed into pictures/, so only the picture that the
 upscaler was at is made again. Pictures from there are checked like new ones, since a PC that loses its power can leave broken files.
@@ -20,16 +31,19 @@ A picture whose answer is missing or wrong twice stays original. When the upscal
 finished are tried one by one, after all others: a failure at one picture alone counts as a wrong answer of it. The run is refused
 (codes in __init__.py) when more than a tenth of all stay original, when there is no graphics chip for the upscaler (no-gpu), when three
 starts in a row fail without one good picture, the last of them with one picture that was made before or is a small one
-(upscaler-failed), and when the disk is too full. What was finished stays for the next run.
+(upscaler-failed), and when the disk is too full. What was finished stays for the next run. It is also refused when there is no whole
+stage at all (missing-file) and when no stage can get its file (game-files): both need another import.
 
-Lines with --progress: `@phase pictures`, `@progress <finished pictures> <all>` after each start of the upscaler, then
-`@result pictures <report>` with exit 0, or `@refused <code> <text>` and `@result failed -` with exit 1.
+Lines with --progress: `@phase pictures`, `@progress <finished pictures> <all>` after each start of the upscaler, `@phase set` and
+further `@progress` lines that go on from there, with more in all, then with exit 0 `@result ready <report>`, or at once
+`@result current <report>` when every stage has the file already; or `@refused <code> <text>` and `@result failed -` with exit 1.
 --from-game changes nothing, as for `stages`.
 """
-import collections
+import collections.abc
 import contextlib
 import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -42,8 +56,9 @@ from typing import NamedTuple
 import numpy as np
 from PIL import Image
 
-from .. import importer, reuse
-from . import FAILED, LOCKED, NO_GPU, NO_SPACE, TOO_MANY_BAD, UPSCALER_FAILED, StagesRefused, convert, kept, run
+from .. import DATA_DIR, ImportRefused, importer, reuse
+from . import (FAILED, GAME_FILES, LOCKED, MISSING_FILE, NO_GPU, NO_SPACE, TOO_MANY_BAD, UPSCALER_FAILED, StagesRefused, convert, kept,
+               motion, pack, run)
 
 MODEL, SCALE = "realesrgan-x4plus", 4
 VERSION = "v0.2.5.0-20220424"           # the release that tools/doa2u_upscaler_asset.py packs
@@ -73,13 +88,31 @@ LONGEST_PATH = 259                      # letters: what a program for Windows ca
 LINK = "doa2u-upscaler-"                # the junctions in the temporary folder (_plain_name)
 LAST_CHUNK = bytes(4) + b"IEND" + bytes([0xAE, 0x42, 0x60, 0x82])       # the end of every PNG file
 CHIP = re.compile(r"^\[\d+ (.*)\]  queueC=", re.M)
-PICTURE_FILE = re.compile(r"([0-9a-f]{32})\.png")
+REPORT_FILE = re.compile(r"doa2u-upscale-\d{8}-\d{6}(-\d+)?\.json")
+KEPT_REPORTS = 5
+
+
+class Finished(collections.abc.Mapping):
+    """{name: Image} of finished pictures, which are held as the bytes of their files: each look opens the picture anew, so that a
+    whole stage's are never unpacked at once. files: {name: bytes}."""
+
+    def __init__(self, files):
+        self.files = files
+
+    def __getitem__(self, name):
+        return Image.open(io.BytesIO(self.files[name]))
+
+    def __iter__(self):
+        return iter(self.files)
+
+    def __len__(self):
+        return len(self.files)
 
 
 class UpscaleReport(NamedTuple):
-    """What upscale_pictures gives. done: {name: Image}, in memory, no file is open. kept_original: the names that stay original. gpu:
+    """What upscale_pictures gives. done: the pictures by their names, no file is open. kept_original: the names that stay original. gpu:
     the graphics chips that the upscaler listed, "" when it was not started. keys: of all the pictures, for remove_unused."""
-    done: dict
+    done: Finished
     kept_original: list
     gpu: str
     made: int
@@ -235,7 +268,8 @@ def _make_junction(folder):
                 _winapi.CreateJunction(folder, path)
             if os.path.isdir(os.path.join(path, "out")):
                 return path
-            _remove_junction(path)
+            with contextlib.suppress(OSError):      # the junction, or the empty folder that Windows leaves where it can make none
+                os.rmdir(path)
     return None
 
 
@@ -340,8 +374,8 @@ class _Upscaling:
                 with contextlib.suppress(StagesRefused, OSError):       # the next run clears it
                     self.clear_room()
         original = {name for key in self.original for name in self.names[key]}
-        done = {name: Image.open(io.BytesIO(self.finished[key])) for key in self.finished for name in self.names[key]}
-        return UpscaleReport({name: done[name] for name in self.order if name in done}, [name for name in self.order if name in original],
+        done = {name: data for key, data in self.finished.items() for name in self.names[key]}
+        return UpscaleReport(Finished({name: done[name] for name in self.order if name in done}), [name for name in self.order if name in original],
                              self.gpu, self.count(self.finished) - from_store, from_store, set(self.names))
 
     def check_path(self):
@@ -501,7 +535,7 @@ def remove_unused(work, keys, log):
     """Removes the finished pictures of other keys from the store. For the end of a run that knew all pictures."""
     store = os.path.join(work, "pictures")
     for name in os.listdir(store):
-        found, path = PICTURE_FILE.fullmatch(name), os.path.join(store, name)
+        found, path = run.PICTURE_FILE.fullmatch(name), os.path.join(store, name)
         if found and found[1] not in keys and os.path.isfile(path):
             try:
                 os.remove(path)
@@ -512,12 +546,24 @@ def remove_unused(work, keys, log):
 # ---- the command ----
 
 
+def importer_id(folder=os.path.dirname(os.path.abspath(__file__))):
+    """Another text for another importer: the SHA-256 of what makes the stages."""
+    found = hashlib.sha256()
+    for path in (*(os.path.join(folder, name) for name in sorted(os.listdir(folder)) if name.endswith(".py")),
+                 os.path.join(DATA_DIR, run.EXPECTED)):
+        found.update(hashlib.sha256(kept.read_file(path)).digest())
+    return found.hexdigest()
+
+
 class _Run(run._Run):
     REPORT = "doa2u-upscale-"
 
     def __init__(self, user_data, game, tool, from_game, progress, clock):
         super().__init__(user_data, game, None, True, from_game, None, progress, clock)
         self.tool = tool
+        self.stages, self.found = {}, {}        # of the new set: {name: (stages_version, fingerprint)}, {file name: bytes}
+        self.before = None                      # what sets_now gave before anything was read
+        self.failures = {}                      # {name: [fingerprint, reason]}, as in NOT_UPSCALED
         self.report["inputs"] = {"user_data": self.ud, "game": game, "tool": tool, "from_game": from_game}
 
     def clear_restored(self):
@@ -525,38 +571,209 @@ class _Run(run._Run):
 
     def steps(self):
         self.at("phase", "pictures")
+        self.report["step"] = "looking at the set"
+        self.clear_leftovers()
+        self.before = self.sets_now()
+        self.read_set()
+        without = [name for name in self.stages if name + run.UPSCALED not in self.found]
+        if not without and not self.report["failed"]:
+            self.clear_pictures(self.found)
+            self.report.update(result="current", pictures={"all": 0, "made": 0, "from_store": 0, "kept_original": []})
+            return
+        stages = self.stages_to_make(without)
+        self.check_space(len(stages))
         self.report["step"] = "reading the pictures"
         files = self.open_sources()
-        sent, failed = {}, []
-        for stage, name in run.NAMES.items():
+        sent = {}
+        for stage in stages:
             try:
                 sent[stage] = convert.pictures_to_upscale(stage, files, log=self.note)
             except Exception as e:
-                refusal = run._as_refusal(e)
-                if refusal.code not in run.ONE_STAGE or refusal.text == run.NO_MEMORY:
-                    raise
-                failed.append(refusal)
-                self.report["failed"].append({"stage": name, "code": refusal.code, "reason": refusal.text, **run._cause(e)})
-                self.say("the pictures of %s could not be read: %s" % (name, refusal.text))
+                self.give_up(run.NAMES[stage], e)
         if not sent:
-            raise failed[0]
+            self.refuse_all()
         self.report["step"] = "upscaling"
         names = {(stage, name): "%s/%s" % (run.NAMES[stage], name) for stage, one in sent.items() for name in one}
-        found = upscale_pictures({both: sent[stage][name] for (stage, name), both in names.items()}, self.tool, self.work,
-                                 progress=lambda done, total: self.at("progress", done, total), log=self.say)
-        self.report.update(graphics_chips=found.gpu, pictures={"all": len(found.done) + len(found.kept_original), "made": found.made,
-                                                               "from_store": found.from_store, "kept_original": found.kept_original})
-        self.say("%d pictures made, %d there already, %d stay original" % (found.made, found.from_store, len(found.kept_original)))
-        if not failed:
-            remove_unused(self.work, found.keys, self.note)
-        self.use_pictures(files, {stage: {name: found.done[names[stage, name]] for name in one if names[stage, name] in found.done}
-                                  for stage, one in sent.items()})
+        made = upscale_pictures({both: sent[stage][name] for (stage, name), both in names.items()}, self.tool, self.work,
+                                progress=lambda done, total: self.at("progress", done, total), log=self.say)
+        self.report.update(graphics_chips=made.gpu, pictures={"all": len(made.done) + len(made.kept_original), "made": made.made,
+                                                              "from_store": made.from_store, "kept_original": made.kept_original})
+        self.say("%d pictures made, %d there already, %d stay original" % (made.made, made.from_store, len(made.kept_original)))
+        if len(sent) == len(run.NAMES):
+            remove_unused(self.work, made.keys, self.note)
+        finished = {stage: Finished({name: made.done.files[names[stage, name]] for name in one if names[stage, name] in made.done})
+                    for stage, one in sent.items()}
+        del made, sent                          # so that use_pictures has the only ones
+        self.use_pictures(files, finished)
+
+    # ---- the set ----
+
+    def sets_now(self):
+        """The manifests and markers of all sets, to see whether another program changed one."""
+        found = []
+        for path in (os.path.join(self.new, run.MANIFEST), self.ready, os.path.join(self.finished, run.MANIFEST), self.finished_ready,
+                     os.path.join(self.installed, run.MANIFEST)):
+            with run._using(path):
+                found.append(kept.read_file(path) if os.path.isfile(path) else None)
+        return found
+
+    def read_set(self):
+        """Reads the newest set with every stage whole, else the whole stages of the newest that has one, as the game does at its start."""
+        aside = self.finished if self.waiting != self.finished and run._is_ready(self.finished, self.finished_ready) else None
+        found = []
+        for folder in filter(None, (self.waiting, aside, self.installed)):
+            try:
+                names = run.read_manifest(self.read_older(folder, run.MANIFEST))[0]
+            except ValueError:
+                continue
+            stages, damaged = {}, {}
+            for name in names:
+                try:
+                    stages[name] = self.older_stage(folder, name)
+                except ValueError as e:
+                    damaged[name] = str(e)
+            if stages:
+                found.append((folder, stages, damaged))
+        if not found:
+            raise StagesRefused(MISSING_FILE, "there is no whole stage")
+        folder, stages, damaged = next((one for one in found if not one[2]), found[0])
+        self.say("the set in %s is used" % folder)
+        for name, (version_and_fingerprint, files) in stages.items():
+            self.stages[name] = version_and_fingerprint
+            self.found.update(files)
+        for name, why in damaged.items():
+            self.leave(name, GAME_FILES, why)
+
+    def stages_to_make(self, names):
+        """Which of these can get their upscaled textures, by the converter's names. Refuses when none can."""
+        self.failures = self.known_failures()
+        for name in names:
+            if not self.is_ours(name):
+                self.leave(name, GAME_FILES, "%s is of another version" % name)
+            elif name in self.failures:
+                self.leave(name, GAME_FILES, self.failures[name][1])
+        failed = [one["stage"] for one in self.report["failed"]]
+        stages = [stage for stage, name in run.NAMES.items() if name in names and name not in failed]
+        if not stages:
+            self.refuse_all()
+        return stages
+
+    def is_ours(self, name):
+        """Whether the stage of the set is the one that this importer makes."""
+        expected = run.load_data(run.EXPECTED)["stages"].get(name)
+        if expected is None:
+            return False
+        try:
+            found = {file: pack.unpack(self.found["%s.%s.pak" % (name, file)]) for file in ("stage.tp", "stage_dat.bin")}
+        except ValueError:                      # another program packed it
+            return False
+        found["motion.bin"] = self.found[name + ".motion.bin"]
+        return (all(run._digest(data) == expected[file] for file, data in found.items())
+                and self.fingerprint(found["stage_dat.bin"], found["motion.bin"]) == self.stages[name][1])
+
+    @staticmethod
+    def fingerprint(stage_dat, tables):
+        return hashlib.sha256(stage_dat + tables).hexdigest()
+
+    def check_space(self, count):
+        """Refuses when the disk has no room for the new set, before anything is worked out for it. Each new file may be as large as the
+        game takes a stage: how large it is, is known only when it is there."""
+        needed = sum(map(len, self.found.values())) + count * convert.LARGEST_STAGE
+        free = shutil.disk_usage(self.work).free
+        if free < needed:
+            raise StagesRefused(NO_SPACE, "the upscaled stages need %d MB, %d MB are free" % (-(-needed // 10 ** 6), free // 10 ** 6))
 
     def use_pictures(self, files, finished):
-        """What becomes of the finished pictures: so far they only stay in the store. It sets the report's result, which is also the word
-        of the `@result` line. files: the convert.StageSources; finished: {stage: {name: Image}}, each as convert.build_stage takes them. A
-        stage whose pictures could not be read is not in it, nor is a picture that stays original."""
-        self.report.update(result="pictures")
+        """Builds the stages with the finished pictures, writes the new set and puts it in line. files: the convert.StageSources;
+        finished: {stage: Finished}, by the names that convert.build_stage takes, without the pictures that stay original. Each stage's go
+        when it is built."""
+        self.at("phase", "set")
+        done, new = self.report["pictures"]["all"], []
+        total = done + 2 * len(finished) + 1
+        for stage in list(finished):
+            name = run.NAMES[stage]
+            self.report["step"] = "making %s" % name
+            try:
+                self.found[name + run.UPSCALED] = self.build_upscaled(stage, files, finished.pop(stage), done + 1, total)
+                new.append(name)
+            except Exception as e:
+                self.give_up(name, e)
+            done += 2
+            self.at("progress", done, total)
+        if not new:
+            self.refuse_all()
+        self.write_set(self.stages, self.found)
+        self.clear_pictures(self.found)
+        self.report.update(result="ready", folder=self.new, stages={
+            name: {"version": version, "fingerprint": fingerprint, "upscaled": name + run.UPSCALED in self.found, "made": name in new}
+            for name, (version, fingerprint) in self.stages.items()})
+        self.at("progress", total, total)
+
+    def build_upscaled(self, stage, files, pictures, done, total):
+        """The packed stage.tp with these pictures. It may only stand beside the files of the set when it was built with the same floor and
+        tables."""
+        name = run.NAMES[stage]
+        stage_tp, stage_dat = convert.build_stage(stage, files, pictures, log=self.note)
+        self.at("progress", done, total)
+        if self.fingerprint(stage_dat, motion.write_motion(name, files.tables())) != self.stages[name][1]:
+            raise StagesRefused(FAILED, "%s came out different from the one of the set" % name)
+        return pack.pack(stage_tp, 1)           # one thread: the player is in the menus of the game
+
+    def put_in_line(self):
+        if self.sets_now() != self.before:
+            raise StagesRefused(LOCKED, "the stages were changed by another program")
+        super().put_in_line()
+
+    # ---- stages that stay without ----
+
+    def leave(self, name, code, reason, **more):
+        self.report["failed"].append({"stage": name, "code": code, "reason": reason, **more})
+        self.say("%s gets no upscaled textures: %s" % (name, reason))
+
+    def refuse_all(self):
+        """No stage can get them. Another import may help, which is what the game says of this code."""
+        raise StagesRefused(GAME_FILES, ", ".join(dict.fromkeys(one["reason"] for one in self.report["failed"])))
+
+    def give_up(self, name, e):
+        """For an `except`: raises what is about all stages. What is about this one is remembered, as it would come out the same at each
+        start of the game; only a fault of the disk may be gone by then."""
+        refusal = run._as_refusal(e)
+        if refusal.code not in run.ONE_STAGE or refusal.text == run.NO_MEMORY:
+            raise
+        self.leave(name, refusal.code, refusal.text, **run._cause(e))
+        if any(isinstance(x, OSError) for x in run._chain(e)):
+            return
+        self.failures[name] = [self.stages[name][1], refusal.text]
+        path = os.path.join(self.work, run.NOT_UPSCALED)
+        try:
+            reuse.remove_path(path)
+            importer._write_new(path, json.dumps({"importer": importer_id(), "stages": self.failures}).encode("ascii"))
+        except (OSError, ImportRefused) as e:
+            self.note("%s could not be written (%s)" % (run.NOT_UPSCALED, e))
+
+    def known_failures(self):
+        """Those of an earlier run that still hold."""
+        try:
+            data = json.loads(kept.read_file(os.path.join(self.work, run.NOT_UPSCALED)))
+            if data["importer"] == importer_id():
+                return {name: [fingerprint, reason] for name, (fingerprint, reason) in data["stages"].items()
+                        if name in self.stages and self.stages[name][1] == fingerprint}
+        except (OSError, ValueError, LookupError, TypeError, AttributeError):       # none, or a damaged one
+            pass
+        return {}
+
+    # ---- after ----
+
+    def write_report(self):
+        path = super().write_report()
+        try:
+            others = [os.path.join(self.work, name) for name in os.listdir(self.work) if REPORT_FILE.fullmatch(name)]
+            others = sorted((one for one in others if one != path), key=os.path.getmtime, reverse=True)
+            for one in others[KEPT_REPORTS - 1:]:
+                os.remove(one)
+        except OSError as e:                    # the next run removes them
+            importer.emit("old reports could not be removed: %s" % importer._one_line(e))
+        return path
 
 
 def run_upscale(user_data, *, game_dir, tool, from_game=False, progress=None, clock=None):

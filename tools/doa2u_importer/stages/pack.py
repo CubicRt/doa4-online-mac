@@ -48,12 +48,13 @@ def pack_block(b):
     return best
 
 
-def pack(data):
-    """The packed file. It is unpacked again and compared first; ValueError when that fails or there is nothing to pack."""
+def pack(data, threads=6):
+    """The packed file, the same for any number of threads. It is unpacked again and compared first; ValueError when that fails or there
+    is nothing to pack."""
     if not data:
         raise ValueError("nothing to pack")
     parts = [data[i:i + BLOCK] for i in range(0, len(data), BLOCK)]
-    with ThreadPoolExecutor(6) as x:
+    with ThreadPoolExecutor(threads) as x:
         done = list(x.map(pack_block, parts))
     table = b"".join(struct.pack("<III", len(z), zlib.crc32(p), i) for (z, i), p in zip(done, parts))
     head = struct.pack("<4sIIIQ", b"D2SP", 1, BLOCK, len(parts), len(data))
