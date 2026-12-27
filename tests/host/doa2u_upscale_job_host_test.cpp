@@ -1613,6 +1613,61 @@ static void TestImport() {
     w.job.reset();
     CHECK(flow.stop_upscaler(never));
   }
+  // The DOA3 import has no stopper of its own: it would meet our download of the same importer.
+  for (const std::string how : {"ends", "cancelled", "never_ends"}) {
+    g_row = "importer_after_the_upscaling_" + how;
+    World w;
+    w.Pins();
+    fs::remove_all(w.exe / "doa2u");
+    w.get_waits = true;
+    w.get_deaf = how != "ends";
+    if (how == "never_ends") w.stop_bound = milliseconds(50);
+    w.Start();
+    StopperSlot slot;
+    int gets = 0, running_then = -1;
+    const doa4::doa2u_import::GetImporterFn get =
+        StopUpscalingFirst(slot, [&](const fs::path& exe, const pkg::Pin& pin, const std::function<bool()>& cancelled, const auto& progress) {
+          ++gets;
+          running_then = w.get_cancels == 1 ? 0 : 1;
+          CHECK(exe == "exe" && pin.name == "a pin" && cancelled() == false);
+          progress({});
+          pkg::GetResult out;
+          out.outcome = pkg::GetResult::Outcome::kOk;
+          out.detail = "its answer";
+          return out;
+        });
+    int told = 0;
+    pkg::Pin pin;
+    pin.name = "a pin";
+    const auto call = [&](bool cancel) { return get("exe", pin, [=] { return cancel; }, [&](const pkg::GetProgress&) { ++told; }); };
+    CHECK(call(false).detail == "its answer" && gets == 1 && told == 1);  // no job yet
+    slot.Set(w.job->Stopper());
+    w.Tick();
+    w.Tick(10.0);
+    CHECK(Until([&] { return w.get_running == 1; }));
+    if (how == "ends") {
+      CHECK(call(false).outcome == pkg::GetResult::Outcome::kOk && gets == 2 && running_then == 0);
+    } else if (how == "cancelled") {
+      const auto t0 = std::chrono::steady_clock::now();
+      auto outcome = pkg::GetResult::Outcome::kOk;
+      try {
+        outcome = call(true).outcome;
+      } catch (const std::exception&) {  // it would be shown as a failure
+      }
+      CHECK(outcome == pkg::GetResult::Outcome::kCancelled && gets == 1);
+      CHECK(std::chrono::steady_clock::now() - t0 < milliseconds(3000));  // the player does not wait for the 5 s of the stopper
+    } else {
+      std::string what;
+      try {
+        call(false);
+      } catch (const std::exception& e) {
+        what = e.what();
+      }
+      CHECK_TEXT(what, std::string(doa4::doa2u_import::kStillUpscaling));  // the DOA3 flow shows it
+      CHECK(gets == 1);
+    }
+    w.get_go = true;
+  }
   g_row = "new_set_while_waiting";
   {
     World w;
@@ -1835,6 +1890,25 @@ static void TestUnread() {
     w.unread = false;
     w.Tick(1.0);  // at once when it opens: the 30 s are long over
     CHECK(w.reads == 2 && w.job->state() == State::kWaiting);
+  }
+  for (const Closed& closed : kEnding) {  // no file is read on the UI thread in a fight or online
+    g_row = std::string("look_waits_for_the_gate_") + closed.name;
+    World w;
+    w.Start();
+    for (int i = 0; i < 50; ++i) w.Tick(1.0, closed.gate);
+    CHECK(w.reads == 0);
+    const auto child = w.Run();  // at once when it opens, and the 10 s count from then
+    CHECK(w.reads == 1 && w.Children() == 1);
+    child->End(1);  // by itself, just as the gate closes
+    w.WorkerEnds();
+    for (int i = 0; i < 50; ++i) w.Tick(1.0, closed.gate);
+    CHECK(w.reads == 1);
+    w.job->Want(false);
+    w.job->Want(true);
+    w.Tick(1.0, closed.gate);
+    CHECK(w.reads == 1);
+    w.Tick(1.0);
+    CHECK(w.reads == 2);
   }
   g_row = "unread_after_a_child";  // nothing starts on a set that nobody has seen
   {

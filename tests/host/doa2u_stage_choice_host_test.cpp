@@ -4,9 +4,11 @@
 
 #include "../../src/doa4_doa2u_stage_choice.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #pragma comment(lib, "advapi32.lib")  // RegGetValueW
@@ -46,6 +48,7 @@ namespace fs = std::filesystem;
 static GateInput InTheMenus() {
   GateInput in;
   in.guest_ready = true;
+  in.scene = 3;
   return in;
 }
 static std::string Closed(const GateInput& in) {
@@ -55,13 +58,42 @@ static std::string Closed(const GateInput& in) {
 static void TestGate() {
   g_row = "gate";
   CHECK_TEXT(Closed(InTheMenus()), "");
-  CHECK_TEXT(Closed({}), "fight ");  // the game has not loaded: closed, whatever else is known
-  GateInput in = InTheMenus();
-  for (const int phase : {1, 2, 3, 6, 255}) {  // 2 also while Stage Select shows a stage
-    in.fight_phase = uint8_t(phase);
+  CHECK_TEXT(Closed({}), "fight ");
+  // As recorded through a whole session: the scene and the replay byte.
+  const auto at = [](int scene, int replay) {
+    GateInput in;
+    in.guest_ready = true;
+    in.scene = uint8_t(scene);
+    in.replay = uint8_t(replay);
+    return Closed(in);
+  };
+  g_row = "gate_title";
+  CHECK_TEXT(at(1, 0), "");
+  g_row = "gate_demo_fight_and_film";  // both begin on the title
+  CHECK_TEXT(at(1, 1), "fight ");
+  g_row = "gate_main_menu_and_selects";
+  CHECK_TEXT(at(3, 0), "");
+  g_row = "gate_loading_fight_result";
+  CHECK_TEXT(at(4, 0), "fight ");
+  CHECK_TEXT(at(4, 1), "fight ");  // a saved replay
+  g_row = "gate_any_other_scene";
+  int open = 0;
+  for (int scene = 0; scene < 256; ++scene) {
+    for (const int replay : {0, 1, 2, 128, 255}) {
+      const bool menus = (scene == 1 || scene == 3) && replay == 0;
+      CHECK_TEXT(at(scene, replay), menus ? "" : "fight ");
+      open += menus;
+    }
+  }
+  CHECK(open == 2);
+  g_row = "gate_not_loaded";  // whatever the bytes seem to be
+  for (const int scene : {1, 3}) {
+    GateInput in;
+    in.scene = uint8_t(scene);
     CHECK_TEXT(Closed(in), "fight ");
   }
-  in = InTheMenus();
+  g_row = "gate";
+  GateInput in = InTheMenus();
   in.online_word = 1;
   CHECK_TEXT(Closed(in), "online ");
   in.online_word = 0x01000000;
@@ -78,9 +110,67 @@ static void TestGate() {
   in = InTheMenus();
   in.doa3_import = true;
   CHECK_TEXT(Closed(in), "importing ");
-  in = InTheMenus();
-  in.lock_held = true;
-  CHECK_TEXT(Closed(in), "other");
+
+  g_row = "ask_for_the_lock";  // a file: not in a fight, online or beside an import, and only when a start waits for the answer
+  CHECK(AskForLock(State::kWaiting, {}));
+  for (const State state : {State::kOff, State::kDownloading, State::kRunning, State::kDone, State::kRefused}) CHECK(!AskForLock(state, {}));
+  CHECK(!AskForLock(State::kWaiting, {.fight = true}));
+  CHECK(!AskForLock(State::kWaiting, {.online = true}));
+  CHECK(!AskForLock(State::kWaiting, {.importing = true}));
+}
+
+// ---- Threads ------------------------------------------------------------------------------------------------------------------
+static void TestThreads() {
+  using std::chrono::milliseconds;
+  const auto since = [t = std::chrono::steady_clock::now()] { return std::chrono::steady_clock::now() - t; };
+  g_row = "start_after";  // a thread put over one that was not joined ends the program
+  {
+    std::thread worker;
+    std::atomic<int> ended{0};
+    int before_second = -1;
+    StartAfter(worker, [&] {
+      std::this_thread::sleep_for(milliseconds(60));
+      ++ended;
+    });
+    CHECK(worker.joinable());
+    StartAfter(worker, [&] { before_second = ended; });
+    worker.join();
+    CHECK(before_second == 1);
+  }
+  g_row = "run_there_and_wait";
+  {
+    std::thread there;
+    std::atomic<bool> ended{false};
+    std::thread::id ran_on;
+    const bool done = RunThereAndWait([&](std::function<void()> fn) { there = std::thread(std::move(fn)); },
+                                      [&] {
+                                        ran_on = std::this_thread::get_id();
+                                        std::this_thread::sleep_for(milliseconds(80));
+                                        ended = true;
+                                      },
+                                      [] { return false; }, milliseconds(20000));
+    CHECK(done && ended);  // it does not go on before the work is over
+    CHECK(there.joinable() && ran_on == there.get_id());
+    if (there.joinable()) there.join();
+  }
+  g_row = "run_there_bound";  // nobody runs it: the caller goes on at the bound, and work that comes late harms nothing
+  {
+    std::function<void()> late;
+    int runs = 0;
+    const auto t0 = since();
+    CHECK(!RunThereAndWait([&](std::function<void()> fn) { late = std::move(fn); }, [&] { ++runs; }, [] { return false; }, milliseconds(120)));
+    CHECK(since() - t0 >= milliseconds(120) && since() - t0 < milliseconds(5000));
+    CHECK(late && runs == 0);
+    if (late) late();
+    CHECK(runs == 1);
+  }
+  g_row = "run_there_given_up";  // the game closes
+  {
+    int asked = 0;
+    const auto t0 = since();
+    CHECK(!RunThereAndWait([](std::function<void()>) {}, [] {}, [&] { return ++asked > 2; }, milliseconds(20000)));
+    CHECK(asked == 3 && since() - t0 < milliseconds(5000));
+  }
 }
 
 // ---- The lock -----------------------------------------------------------------------------------------------------------------
@@ -132,17 +222,37 @@ static void TestLock() {
     return held;
   };
   LockWatch watch;
-  CHECK(!watch.Held(5.0, false, question) && asked == 0);  // not asked while nothing waits
-  CHECK(watch.Held(5.1, true, question) && asked == 1);    // at once when something does
+  double now = 0.0;
+  const auto clock = [&] { return now; };
+  const auto at = [&](double t, bool ask) {
+    now = t;
+    return watch.Held(clock, ask, question);
+  };
+  CHECK(!at(5.0, false) && asked == 0);  // not asked while nothing waits
+  CHECK(at(5.1, true) && asked == 1);    // at once when something does
   held = false;
-  CHECK(watch.Held(5.2, true, question) && watch.Held(6.0, true, question) && asked == 1);  // the last answer holds for a second
-  CHECK(!watch.Held(6.1, true, question) && asked == 2);
+  CHECK(at(5.2, true) && at(6.0, true) && asked == 1);  // the last answer holds for a second
+  CHECK(!at(6.1, true) && asked == 2);
   held = true;
-  CHECK(watch.Held(7.2, true, question) && asked == 3);
-  CHECK(!watch.Held(7.3, false, question) && asked == 3);
-  CHECK(watch.Held(7.4, true, question) && asked == 3);  // a short break does not make it ask more often
-  for (int i = 0; i < 1000; ++i) watch.Held(8.2 + i * 0.1, true, question);
+  CHECK(at(7.2, true) && asked == 3);
+  CHECK(!at(7.3, false) && asked == 3);
+  CHECK(at(7.4, true) && asked == 3);  // a short break does not make it ask more often
+  for (int i = 0; i < 1000; ++i) at(8.2 + i * 0.1, true);
   CHECK(asked >= 100 && asked <= 104);
+  g_row = "lock_watch_slow_answer";  // a drive that takes three seconds: the second counts from the answer
+  asked = 0;
+  LockWatch slow;
+  now = 100.0;
+  const auto slowly = [&] {
+    ++asked;
+    now += 3.0;
+    return true;
+  };
+  CHECK(slow.Held(clock, true, slowly) && asked == 1);
+  now = 103.9;
+  CHECK(slow.Held(clock, true, slowly) && asked == 1);
+  now = 104.1;
+  CHECK(slow.Held(clock, true, slowly) && asked == 2);
 }
 
 static void TestUpdate() {
@@ -237,7 +347,15 @@ static void TestSetting() {
     in.started_with = StageTextures::kUpscaled;
     CHECK_TEXT(DescribeChoice(in).next_start, upscaled ? "" : kNote);
     in.started_with = StageTextures::kOriginal;
+    CHECK_TEXT(DescribeChoice(in).next_start, "");  // there are no upscaled ones yet: the job's line says what comes
+    in.set = Set(true);
     CHECK_TEXT(DescribeChoice(in).next_start, upscaled ? kNote : "");
+    in.set.waits = true;  // made in this start: the job's line asks for the restart
+    CHECK_TEXT(DescribeChoice(in).next_start, "");
+    in.line.clear();
+    CHECK_TEXT(DescribeChoice(in).next_start, upscaled ? kNote : "");
+    in = Extras();
+    in.setting = text;
     in.started_with.reset();  // this start has no stages: nothing on the screen can differ from it
     CHECK_TEXT(DescribeChoice(in).next_start, "");
   }
@@ -276,6 +394,12 @@ static void TestTexts() {
     no.vulkan = true;
     no.upscaler = Need::kMissing;
     CHECK_TEXT(text(no), "sharper, but not possible here: the upscaler is missing from this game folder");
+    no.state = State::kRefused;  // the job's line gives the reason, on the one screen that shows it
+    no.line = "The upscaler is missing from this game folder.";
+    CHECK_TEXT(text(no), no.extras ? "sharper, but not possible here"
+                                   : "sharper, but not possible here: the upscaler is missing from this game folder");
+    no.line.clear();
+    CHECK_TEXT(text(no), "sharper, but not possible here: the upscaler is missing from this game folder");
   }
   g_row = "refused";  // the line says why; a failed download is still due
   in = Extras();
@@ -288,6 +412,23 @@ static void TestTexts() {
   in = Extras();
   in.save_error = "the file is read-only";
   CHECK_TEXT(DescribeChoice(in).error, "The choice could not be saved: the file is read-only");
+}
+
+static void TestSaveError() {
+  g_row = "save_error_kept";
+  SaveError error;
+  CHECK_TEXT(error.For("upscaled"), "");
+  error.Set("read-only", "upscaled");  // the change did not happen: the setting is what it was
+  CHECK_TEXT(error.For("upscaled"), "read-only");
+  CHECK_TEXT(error.For("upscaled"), "read-only");
+  g_row = "save_error_goes";  // the game's settings list changed it, and changed it back
+  CHECK_TEXT(error.For("original"), "");
+  CHECK_TEXT(error.For("upscaled"), "");
+  g_row = "save_error_after_a_good_save";
+  error.Set("read-only", "original");
+  error.Set("", "upscaled");
+  CHECK_TEXT(error.For("upscaled"), "");
+  CHECK_TEXT(error.For("original"), "");
 }
 
 static void TestJob() {
@@ -359,11 +500,13 @@ static void TestAdapters() {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   TestGate();
+  TestThreads();
   TestLock();
   TestUpdate();
   TestShown();
   TestSetting();
   TestTexts();
+  TestSaveError();
   TestJob();
   TestAdapters();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);

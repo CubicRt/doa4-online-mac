@@ -2,6 +2,10 @@
 
 #include "doa4_doa2u_stage_choice.h"
 
+#include <future>
+#include <memory>
+#include <utility>
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -23,10 +27,9 @@ using doa2u_stages::StageTextures;
 
 UpscaleGate GateOf(const GateInput& in) {
   UpscaleGate gate;
-  gate.fight = !in.guest_ready || in.fight_phase != 0;
+  gate.fight = !in.guest_ready || (in.scene != 1 && in.scene != 3) || in.replay != 0;
   gate.online = in.in_room || in.online_word != 0 || in.lobby_past_hosting;
   gate.importing = in.doa2u_import || in.doa3_import;
-  gate.other_copy = in.lock_held;
   return gate;
 }
 
@@ -50,13 +53,37 @@ bool StagesLockHeld(const std::filesystem::path& user_data) {
 #endif
 }
 
-bool LockWatch::Held(double now_s, bool ask, const std::function<bool()>& held) {
+bool AskForLock(UpscaleJob::State state, const UpscaleGate& gate) {
+  return state == UpscaleJob::State::kWaiting && !gate.fight && !gate.online && !gate.importing;
+}
+
+bool LockWatch::Held(const std::function<double()>& clock, bool ask, const std::function<bool()>& held) {
   if (!ask) return false;
-  if (!asked_ || now_s - *asked_ >= 1.0) {
-    asked_ = now_s;
+  if (!answered_ || clock() - *answered_ >= 1.0) {
     held_ = held();
+    answered_ = clock();
   }
   return held_;
+}
+
+void StartAfter(std::thread& worker, std::function<void()> work) {
+  if (worker.joinable()) worker.join();
+  worker = std::thread(std::move(work));
+}
+
+bool RunThereAndWait(const std::function<void(std::function<void()>)>& post, std::function<void()> work, const std::function<bool()>& give_up,
+                     std::chrono::milliseconds bound) {
+  const auto done = std::make_shared<std::promise<void>>();
+  const std::future<void> ended = done->get_future();
+  post([done, work = std::move(work)] {
+    work();
+    done->set_value();
+  });
+  const auto until = std::chrono::steady_clock::now() + bound;
+  while (ended.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
+    if (give_up() || std::chrono::steady_clock::now() >= until) return false;
+  }
+  return true;
 }
 
 ChoiceView DescribeChoice(const ChoiceInput& in) {
@@ -68,7 +95,6 @@ ChoiceView DescribeChoice(const ChoiceInput& in) {
   v.title = in.extras ? kTexturesTitleExtras : kTexturesTitle;
   const StageTextures chosen = doa2u_stages::StageTexturesOf(in.setting);
   v.upscaled = chosen == StageTextures::kUpscaled;
-  if (in.started_with && *in.started_with != chosen) v.next_start = kFromNextStart;
 
   const bool made = in.set.readable && in.set.upscaled;
   const bool possible = in.vulkan && in.upscaler != Need::kMissing;
@@ -77,7 +103,10 @@ ChoiceView DescribeChoice(const ChoiceInput& in) {
   if (!made && !in.vulkan) {
     v.upscaled_text += ", but not possible on this PC: its graphics driver has no Vulkan";
   } else if (!made && !possible) {
-    v.upscaled_text += ", but not possible here: the upscaler is missing from this game folder";
+    v.upscaled_text += ", but not possible here";
+    if (!in.extras || in.state != UpscaleJob::State::kRefused || in.line.empty()) {  // else the line says what is missing
+      v.upscaled_text += ": the upscaler is missing from this game folder";
+    }
   } else if (!made) {
     if (in.state != UpscaleJob::State::kRefused) {  // else the line says why not
       v.upscaled_text += "; made by your graphics chip";
@@ -96,8 +125,20 @@ ChoiceView DescribeChoice(const ChoiceInput& in) {
              in.state == UpscaleJob::State::kRunning;
     v.try_again = in.try_again;
   }
+  // Of upscaled textures that are not there yet, or not in their place, the line says what comes.
+  const bool line_says = v.upscaled && (!made || (in.set.waits && !v.line.empty()));
+  if (in.started_with && *in.started_with != chosen && !line_says) v.next_start = kFromNextStart;
   if (!in.save_error.empty()) v.error = "The choice could not be saved: " + in.save_error;
   return v;
+}
+
+void SaveError::Set(std::string error, std::string setting) {
+  error_ = std::move(error);
+  setting_ = std::move(setting);
+}
+const std::string& SaveError::For(std::string_view setting) {
+  if (setting != setting_) error_.clear();
+  return error_;
 }
 
 }  // namespace doa4::doa2u_upscale

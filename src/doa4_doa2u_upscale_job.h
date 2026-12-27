@@ -46,13 +46,13 @@ inline constexpr double kUnreadSeconds = 30.0;
 inline constexpr double kMostOpenSeconds = 300.0;
 
 struct UpscaleGate {
-  // The byte 0x82FCC952 is not 0. That is more and less than "in a fight": it is 2 while Stage Select shows a stage
-  // (doa4_stage_tiers_hooks.cpp), and 0 while a fight loads. So upscaling ends at Stage Select already, and that is wanted. Do not
-  // "correct" it.
+  // Anywhere but on the title and in the menus: false only while the scene byte 0x830AD1B2 is 1 or 3 and the replay byte 0x83036A30 is
+  // 0 (GateInput has the table). So also true while a fight loads, in its result, in the title's demo fights, and in any scene
+  // that nobody has seen. Not the byte 0x82FCC952: that is the camera's state, which is 2 in every menu too.
   bool fight = false;
   bool online = false;  // in a DOA ONLINE room, the game's own online word, or a PC netplay lobby past hosting
   // An import is queued or runs, DOA3's too: true from the moment it is queued until its result has been posted. What it brought is
-  // looked at when this ends.
+  // looked at when this ends and the two above are false: the look reads files on the UI thread.
   bool importing = false;
   // The lock file of the stages (stages_work/doa2u.lock) is held. Our own child holds it too for as long as it runs, so this only
   // keeps a start back and never ends anything. A second copy of the game that comes later is refused by the lock itself.
@@ -210,6 +210,11 @@ class StopperSlot {
   struct Place;
   std::shared_ptr<Place> place_;
 };
+
+// `get` for the DOA3 import, which has no stopper of its own and may need the importer that the job is just downloading: it asks the
+// slot first. When that gave up, the result is kCancelled, or it throws kStillUpscaling, which the flow shows. Holds a copy of the
+// slot and `get`, so it may outlive the app if `get` may.
+doa2u_import::GetImporterFn StopUpscalingFirst(StopperSlot slot, doa2u_import::GetImporterFn get);
 
 // The child's command line.
 doa2u_import::JobRequest BuildUpscaleRequest(const UpscaleSetup& setup, const std::filesystem::path& log);

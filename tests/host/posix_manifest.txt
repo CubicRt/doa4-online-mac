@@ -212,6 +212,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !doa2u_upscaler_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !doa2u_stage_pack | other: multi-step build (2 compile lines)
+!doa2u_stage_view | needs the SDK: ../rexglue-sdk/thirdparty/imgui/imgui.cpp, ../rexglue-sdk/thirdparty/imgui/imgui_draw.cpp, ../rexglue-sdk/thirdparty/imgui/imgui_tables.cpp, ../rexglue-sdk/thirdparty/imgui/imgui_widgets.cpp, ../rexglue-sdk/thirdparty/imgui
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dpps | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde
 !early_swap | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include

@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <stdexcept>
 #include <system_error>
 #include <utility>
 
@@ -713,8 +714,9 @@ void UpscaleJob::Tick(double now_s, const UpscaleGate& gate) {
     look_due_ = import_since_look_ = true;
   }
   const bool ends = gate.fight || gate.online || gate.importing;
-  if (unread_ && now_s >= look_again_ && !ends) look_due_ = true;
-  if (wanted_ && look_due_ && !gate.importing) Look(now_s);  // an import is still at the files until then
+  if (unread_ && now_s >= look_again_) look_due_ = true;
+  // An import is still at the files until its end, and in a fight or online the UI thread touches none.
+  if (wanted_ && look_due_ && !ends) Look(now_s);
 
   if (ends || stopper_called || (gate.other_copy && !attempt_)) {
     open_since_.reset();
@@ -865,6 +867,20 @@ bool StopperSlot::operator()(const std::function<bool()>& cancelled) const {
     stopper = place_->stopper;
   }
   return !stopper || stopper(cancelled);
+}
+
+doa2u_import::GetImporterFn StopUpscalingFirst(StopperSlot slot, doa2u_import::GetImporterFn get) {
+  return [slot = std::move(slot), get = std::move(get)](const std::filesystem::path& exe_folder, const doa2u_importer::Pin& pin,
+                                                        const std::function<bool()>& cancelled,
+                                                        const std::function<void(const doa2u_importer::GetProgress&)>& progress) {
+    if (!slot(cancelled)) {
+      if (!cancelled()) throw std::runtime_error(std::string(doa2u_import::kStillUpscaling));
+      doa2u_importer::GetResult out;
+      out.outcome = doa2u_importer::GetResult::Outcome::kCancelled;
+      return out;
+    }
+    return get(exe_folder, pin, cancelled, progress);
+  };
 }
 
 }  // namespace doa4::doa2u_upscale
