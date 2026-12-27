@@ -66,9 +66,10 @@ void Reset(State& s);
 // Selectable costume count for `character` inside a DOA ONLINE room's quick picker:
 // - Open characters (FixedOpen): catalog::TotalCountFor(own_cat, character, max.by_character[character]), clamped to
 //   [1, 255].
-// - Non-open characters (Alpha-152, unlisted, or out of range): min(1, max), at least 1 (custom entries ignored).
+// - Alpha-152: like an open character when include_alpha152 is true (a room created with Alpha-152: Yes).
+// - Non-open characters (Alpha-152 otherwise, unlisted, or out of range): min(1, max), at least 1 (custom entries ignored).
 uint32_t CostumeCountFor(uint8_t character, const rpo::gate::RetailSelect& s, const rpo::gate::RetailMax& max,
-                         const rpo::catalog::Catalog* own_cat);
+                         const rpo::catalog::Catalog* own_cat, bool include_alpha152 = false);
 
 // Selectable costume count including the appended RANDOM row (delegates to random_costume_slot::ListCountWithRandom).
 uint32_t PickerCountWithRandom(uint32_t actual_count);

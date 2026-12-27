@@ -1165,7 +1165,8 @@ void FinalizeEnterCostumeStep(PPCContext& ctx, uint8_t* base, QuickPickerEnterCo
   if (new_char >= doa4::rpo::catalog::kCharCount) return;
   const auto local_cat = LocalCatalogCopy();
   const uint32_t raw_actual =
-      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr);
+      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr,
+                          gate::RoomAlpha152());
   const uint32_t list_count = qp::PickerCountWithRandom(raw_actual);
   const uint32_t actual_count = rcs::ActualCountFromList(list_count);
   rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, list_count);

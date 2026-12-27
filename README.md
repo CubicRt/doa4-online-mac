@@ -221,7 +221,7 @@ Alpha-152 and Spartan-458 include extra colour variants and ten Christmas costum
 
 **Extra colours**
 
-- **Alpha-152** *(requires **Alpha-152 playable** in Extras; offline & private matches only, DOA ONLINE lobbies use her original costume)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
+- **Alpha-152** *(offline and in private matches with **Alpha-152 playable** in Extras; in DOA ONLINE in lobbies created with **Alpha-152: Yes**)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
 - **Spartan-458** *(works offline, in DOA ONLINE, and in private matches)*: COS. 8 Halo 3 pink, COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange, COS. 11 Halo 2 cyan.
 
 **Christmas costumes**
@@ -231,7 +231,7 @@ Alpha-152 and Spartan-458 include extra colour variants and ten Christmas costum
   - COS. 13 **Christmas Tree:** a star on her head. Her taunt switches the lights on instead of cloaking her, for as long as the cloak would last.
   - COS. 14 **Ugly Sweater**
   - COS. 15 **Nutcracker**
-- **Alpha-152** *(offline only; requires **Alpha-152 playable** in Extras)*, each with its own smoke and kick trail:
+- **Alpha-152** *(offline with **Alpha-152 playable** in Extras; in DOA ONLINE in lobbies created with **Alpha-152: Yes**)*, each with its own smoke and kick trail:
   - COS. 7 **Santa** (with a hat that swings)
   - COS. 8 **Candy Cane**
   - COS. 9 **Evergreen**
@@ -239,7 +239,7 @@ Alpha-152 and Spartan-458 include extra colour variants and ten Christmas costum
   - COS. 11 **Tree Lights:** she changes colour by herself, and her smoke and kick trail follow.
   - COS. 12 **Rudolph:** antlers, a red nose and brown bells.
 
-In a DOA ONLINE room, a player who is missing the costume's file sees Spartan-458's plain costume instead.
+In a DOA ONLINE room, a player who is missing the costume's file sees the character's plain costume instead.
 
 Turn off all non-retail custom costumes offline with **Esc -> Extras -> Vanilla DoA4 content only**. If you imported from several games, **Hide duplicate imported costumes** below it shows an outfit they share only once (DOA4 > DOAX2 > DOA2U > DOA3).
 
