@@ -6,6 +6,7 @@ Never include a player's game files, settings, saves, generated sources or logs.
 """
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,86 @@ def copy_file(source, destination):
 def sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def normalize_bundled_install_name(binary):
+    """Relocate a copied dylib's own LC_ID_DYLIB, not its dependencies.
+
+    Homebrew's MoltenVK (and sometimes the Vulkan loader) identifies itself
+    by an absolute path. otool -L includes that install ID as its first row,
+    even though it is not a load dependency. Set a portable ID on the
+    staged copy and re-sign it after modifying the Mach-O load command.
+    """
+    lines = run("otool", "-arch", "arm64", "-D", str(binary)).splitlines()
+    if len(lines) != 2:
+        raise ValueError(f"Unexpected install-name listing for {binary.name}: {lines}")
+    install_id = lines[1].strip()
+    if install_id.startswith(("@rpath/", "@loader_path/", "@executable_path/")):
+        return
+    if not install_id.startswith("/") or Path(install_id).name != binary.name:
+        raise ValueError(f"Unexpected install ID in {binary.name}: {install_id}")
+    subprocess.check_call(["install_name_tool", "-id", "@rpath/" + binary.name, str(binary)])
+    subprocess.check_call(["codesign", "--force", "--sign", "-", str(binary)])
+    subprocess.check_call(["codesign", "--verify", "--strict", str(binary)])
+
+
+def runtime_search_paths(binary):
+    listing = run("otool", "-arch", "arm64", "-l", str(binary))
+    return [p.strip('"') for p in re.findall(
+        r"cmd LC_RPATH\s+cmdsize \d+\s+path (.+?) \(offset \d+\)", listing)]
+
+
+def relocate_sdk_search_paths(binary):
+    # ReXGlue's build-tree rpaths refer to the SDK and tools on the runner.
+    # All their runtime dependencies are copied alongside the executable.
+    # Do not modify the Apple converter's own vendor-supplied search paths.
+    if not (binary.name.startswith("librex") or binary.name == "libdxilconv.dylib"):
+        return
+    paths = runtime_search_paths(binary)
+    absolute = [p for p in paths if p.startswith("/") and
+                not p.startswith(("/usr/lib/", "/System/Library/"))]
+    if not absolute:
+        return
+    edits = []
+    if "@loader_path" not in paths:
+        edits.extend(("-rpath", absolute.pop(0), "@loader_path"))
+    for path in absolute:
+        edits.extend(("-delete_rpath", path))
+    subprocess.check_call(["install_name_tool", *edits, str(binary)])
+    subprocess.check_call(["codesign", "--force", "--sign", "-", str(binary)])
+    subprocess.check_call(["codesign", "--verify", "--strict", str(binary)])
+
+
+def resolve_loader_path(path, binary, runtime):
+    for token, directory in (("@loader_path", binary.parent),
+                             ("@executable_path", runtime)):
+        if path == token:
+            return directory
+        if path.startswith(token + "/"):
+            return directory / path[len(token) + 1:]
+    return None
+
+
+def verify_dependencies(binary, runtime, executable_rpaths):
+    lines = run("otool", "-arch", "arm64", "-L", str(binary)).splitlines()[1:]
+    if binary.suffix == ".dylib":
+        # The first row is this dylib's own install ID, not a load command.
+        lines = lines[1:]
+    own_rpaths = runtime_search_paths(binary)
+    directories = [resolve_loader_path(p, binary, runtime) for p in own_rpaths]
+    directories += [resolve_loader_path(p, runtime / "dead_or_alive_4", runtime)
+                    for p in executable_rpaths]
+    for line in lines:
+        dep = line.strip().split(" (compatibility", 1)[0]
+        if dep.startswith(("/usr/lib/", "/System/Library/")):
+            continue
+        direct = resolve_loader_path(dep, binary, runtime)
+        candidates = [direct] if direct is not None else []
+        if dep.startswith("@rpath/"):
+            candidates += [d / dep[len("@rpath/"):] for d in directories if d is not None]
+        if not any(p.resolve().is_relative_to(runtime.resolve()) and p.is_file()
+                   for p in candidates):
+            raise ValueError(f"Unbundled dependency in {binary.name}: {dep}")
 
 
 def stage(build, out, tag, port_commit, sdk_commit):
@@ -87,19 +168,23 @@ def stage(build, out, tag, port_commit, sdk_commit):
         for name in ("LICENSE.txt", "Acknowledgements.rtf"):
             copy_file(converter / "include" / name, notices / "MetalShaderConverter" / name)
         # Verify architecture and dependencies before archiving. Use the
-        # existing loader paths, never distribute a dependency from the host.
+        # portable install IDs on copied libraries; continue rejecting any
+        # real unbundled dependency from the host.
         binaries = [runtime / "dead_or_alive_4", *sorted(runtime.rglob("*.dylib"))]
-        names = {p.name for p in binaries}
+        executable_rpaths = runtime_search_paths(runtime / "dead_or_alive_4")
         for binary in binaries:
             if "arm64" not in run("lipo", "-archs", str(binary)).split():
                 raise ValueError(f"Not an Apple Silicon binary: {binary.name}")
-            for line in run("otool", "-arch", "arm64", "-L", str(binary)).splitlines()[1:]:
-                dep = line.strip().split(" (compatibility", 1)[0]
-                if dep.startswith(("/usr/lib/", "/System/Library/")):
-                    continue
-                if dep.startswith(("@rpath/", "@loader_path/", "@executable_path/")) and Path(dep).name in names:
-                    continue
-                raise ValueError(f"Unbundled dependency in {binary.name}: {dep}")
+            if binary.suffix == ".dylib":
+                normalize_bundled_install_name(binary)
+                relocate_sdk_search_paths(binary)
+            verify_dependencies(binary, runtime, executable_rpaths)
+        # The SDK finds the local Vulkan folder relative to the executable.
+        # Verify its manifest points to our staged MoltenVK, not the runner.
+        manifest = runtime / icd
+        library = json.loads(manifest.read_text())["ICD"]["library_path"]
+        if (manifest.parent / library).resolve() != (runtime / "vulkan/lib/libMoltenVK.dylib").resolve():
+            raise ValueError(f"MoltenVK ICD manifest points outside staged library: {library}")
         (base / "README.txt").write_text(
             f"DOA4 Online {tag} (Apple Silicon / native Metal)\n"
             f"Port commit: {port_commit}\nSDK commit: {sdk_commit}\n\n"

@@ -6517,6 +6517,54 @@ def test_cloth_fast_reference(root):
     check(p.returncode == 1 and "is not what" in p.stderr, f"cloth_fast: a stale reference is refused: {p.returncode} {p.stderr}")
 
 
+def test_macos_install_names(root):
+    # otool -L lists LC_ID_DYLIB before the actual dependencies. A copied
+    # Homebrew dylib must get a portable ID, then a valid signature.
+    from pathlib import Path
+    from unittest.mock import patch, call
+    module = load("release_stage_macos")
+    binary = Path(root) / "libMoltenVK.dylib"
+    with patch.object(module, "run", return_value=f"{binary}:\n/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        module.normalize_bundled_install_name(binary)
+        check(commands.call_args_list == [
+            call(["install_name_tool", "-id", "@rpath/libMoltenVK.dylib", str(binary)]),
+            call(["codesign", "--force", "--sign", "-", str(binary)]),
+            call(["codesign", "--verify", "--strict", str(binary)])
+        ], "macOS: Homebrew install ID relocated and re-signed")
+    with patch.object(module, "run", return_value=f"{binary}:\n@rpath/libMoltenVK.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        module.normalize_bundled_install_name(binary)
+        check(not commands.called, "macOS: portable library left untouched")
+    with patch.object(module, "run", return_value=f"{binary}:\n/opt/homebrew/lib/unrelated.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        try:
+            module.normalize_bundled_install_name(binary)
+            check(False, "macOS: mismatched library ID must fail")
+        except ValueError:
+            check(not commands.called, "macOS: mismatched library ID rejected without modification")
+    runtime = Path(root) / "runtime"
+    runtime.mkdir()
+    exe = runtime / "dead_or_alive_4"
+    (runtime / "librexbase.dylib").touch()
+    with patch.object(module, "runtime_search_paths", return_value=["@executable_path"]):
+        with patch.object(module, "run", return_value=f"{exe}:\n@rpath/librexbase.dylib (compatibility version 1.0.0)"):
+            module.verify_dependencies(exe, runtime, ["@executable_path"])
+            check(True, "macOS: dependency resolves in packaged runtime")
+        with patch.object(module, "run", return_value=f"{exe}:\n@loader_path/not-present/librexbase.dylib (compatibility version 1.0.0)"):
+            try:
+                module.verify_dependencies(exe, runtime, ["@executable_path"])
+                check(False, "macOS: wrong relative path must fail despite matching basename")
+            except ValueError:
+                check(True, "macOS: incorrect actual path rejected")
+        with patch.object(module, "run", return_value=f"{exe}:\n/opt/homebrew/lib/librexbase.dylib (compatibility version 1.0.0)"):
+            try:
+                module.verify_dependencies(exe, runtime, ["@executable_path"])
+                check(False, "macOS: actual host load command must fail")
+            except ValueError:
+                check(True, "macOS: actual host dependency rejected")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     # RELEASE_TOOLS_ONLY=<prefix>[,<prefix>...] runs only the tests whose names start with one of them (mutation
