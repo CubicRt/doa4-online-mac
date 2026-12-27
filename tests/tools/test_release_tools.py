@@ -3969,7 +3969,7 @@ def test_generated_is_not_in_this_repository(root):
 
 
 def test_workflows_take_generated_from_the_pin(root):
-    for path, jobs in ((WORKFLOW, 2), (LINUX_WORKFLOW, 1)):
+    for path, jobs in ((WORKFLOW, 5), (LINUX_WORKFLOW, 1)):
         t = read(path).decode("utf-8").replace("\r\n", "\n")
         name = os.path.basename(path)
         steps = workflow_steps(t)
@@ -3984,7 +3984,7 @@ def test_workflows_take_generated_from_the_pin(root):
             check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1], f"{name}: the pin is read just before: {steps[i - 1]!r}")
         # the game's own checkout empties its folder, so in each job it comes first
         order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
-        check(re.fullmatch("ccGcGc*" if jobs == 2 else "cG", order) is not None, f"{name}: each building job checks out the game, then the generated code: {order}")
+        check(re.fullmatch("c(cG){5}c" if jobs == 5 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
         check(t.count("secrets.GENERATED_READ_KEY") == jobs, f"{name}: no other step sees the key")
         check(re.search(r"(?m)^\s*pull_request", t) is None, f"{name}: never runs for a pull request")
 

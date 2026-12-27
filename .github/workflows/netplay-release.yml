@@ -511,6 +511,22 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }
+      - name: Generated code pin
+        id: generated-pin
+        shell: bash
+        run: |
+          # generated_pin.txt names the commit of the private repository that holds generated/ (the recompiled game code)
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/generated_pin.txt | tr -d '[:space:]')
+          if [ -z "$commit" ]; then echo "generated_pin.txt: commit is empty"; exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Generated code at the pinned commit
+        uses: actions/checkout@v5
+        with:   # GENERATED_READ_KEY can read that one repository and nothing else; it is removed again after the checkout
+          repository: dwreckgg/doa4-generated
+          ref: ${{ steps.generated-pin.outputs.commit }}
+          ssh-key: ${{ secrets.GENERATED_READ_KEY }}
+          path: doa4-recomp/generated
+          persist-credentials: false
       - name: Defender exclusions
         shell: pwsh
         run: |
@@ -576,6 +592,22 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }
+      - name: Generated code pin
+        id: generated-pin
+        shell: bash
+        run: |
+          # generated_pin.txt names the commit of the private repository that holds generated/ (the recompiled game code)
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/generated_pin.txt | tr -d '[:space:]')
+          if [ -z "$commit" ]; then echo "generated_pin.txt: commit is empty"; exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Generated code at the pinned commit
+        uses: actions/checkout@v5
+        with:   # GENERATED_READ_KEY can read that one repository and nothing else; it is removed again after the checkout
+          repository: dwreckgg/doa4-generated
+          ref: ${{ steps.generated-pin.outputs.commit }}
+          ssh-key: ${{ secrets.GENERATED_READ_KEY }}
+          path: doa4-recomp/generated
+          persist-credentials: false
       - name: Defender exclusions
         shell: pwsh
         run: |
@@ -603,6 +635,22 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with: { path: doa4-recomp, persist-credentials: false }
+      - name: Generated code pin
+        id: generated-pin
+        shell: bash
+        run: |
+          # generated_pin.txt names the commit of the private repository that holds generated/ (the recompiled game code)
+          commit=$(sed -n 's/^commit=//p' doa4-recomp/generated_pin.txt | tr -d '[:space:]')
+          if [ -z "$commit" ]; then echo "generated_pin.txt: commit is empty"; exit 1; fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Generated code at the pinned commit
+        uses: actions/checkout@v5
+        with:   # GENERATED_READ_KEY can read that one repository and nothing else; it is removed again after the checkout
+          repository: dwreckgg/doa4-generated
+          ref: ${{ steps.generated-pin.outputs.commit }}
+          ssh-key: ${{ secrets.GENERATED_READ_KEY }}
+          path: doa4-recomp/generated
+          persist-credentials: false
       - name: Defender exclusions
         shell: pwsh
         run: |
