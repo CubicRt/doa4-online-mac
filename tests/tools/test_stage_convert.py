@@ -37,7 +37,7 @@ if HAS_NUMPY:
     import numpy as np
     from PIL import Image
     from doa2u_importer import sources as folders
-    from doa2u_importer.stages import StageError, convert, floor, hd_bc, pack, sounds
+    from doa2u_importer.stages import StageError, convert, doa2u_stage, doa4_stage, floor, hd_bc, pack, sounds
     from doa2u_importer.stages import tables as game_tables
     PEAKS, ISLAND, AQUARIUM = convert.STAGES
 
@@ -58,14 +58,19 @@ def archive(entries):
     return struct.pack("<4sI", b"AFS\0", len(entries)) + table + body + names
 
 
-def picture(number, kind=0x0C, side=16):
-    """(format, bytes) of a square picture that no other number gives; its first block of DXT1 has a hole."""
-    size = side * side * {0x0C: 1, 0x0E: 2, 0x0F: 2, 0x06: 8}[kind] // 2
+def level_bytes(kind, w, h):
+    if kind in (0x06, 0x07):
+        return 4 * w * h
+    return -(-w // 4) * -(-h // 4) * (8 if kind == 0x0C else 16)
+
+
+def picture(number, kind=0x0C, side=16, levels=1):
+    """(format, side, [bytes of a level]) of a square picture that no other number gives; its first block of DXT1 has a hole."""
     noise = random.Random(number * 7 + kind)
-    data = bytearray(noise.randbytes(size))
+    data = [bytearray(noise.randbytes(level_bytes(kind, side >> k, side >> k))) if side >> k else b"" for k in range(levels)]
     if kind == 0x0C:
-        data[:8] = struct.pack("<HHI", number, 0xFFFF, 0xFFFFFFFF)
-    return kind, side, bytes(data)
+        data[0][:8] = struct.pack("<HHI", number, 0xFFFF, 0xFFFFFFFF)
+    return kind, side, [bytes(level) for level in data]
 
 
 def model(parts, pictures):
@@ -83,9 +88,9 @@ def model(parts, pictures):
     first_picture = 0x14 + size
     head = (first_picture + 20 * len(pictures) + 4 + 0x7FF) & ~0x7FF
     data, places = bytearray(), []
-    for _, _, body in pictures:
+    for _, _, levels in pictures:
         places.append(len(data))
-        data += body
+        data += b"".join(levels)
     out = bytearray(size)
     struct.pack_into("<4s4I", out, 0, b"MDL\0", len(parts), len(pictures), 0, len(parts))
     struct.pack_into("<%dI" % len(parts), out, 0x14, *pointers)
@@ -105,10 +110,11 @@ def model(parts, pictures):
             struct.pack_into("<I4xI", out, at, 0x90, 0)
             struct.pack_into("<4f", out, at + 0x20, 1.0, 1.0, 1.0, 1.0)
             struct.pack_into("<I8xI", out, at + 0x60, 1, number)
+            out[at + 0x79] = 4                                      # LOD bias in steps of -0.5
             struct.pack_into("<5I", out, at + 0x90 - 0x14, buffer << 16, 0, count - 2, 1, 0)
         struct.pack_into("<I", out, pointer + 0x90 + 0x90 * len(draws), 0x12345678)
-    table = b"".join(struct.pack("<5I", 4 << 16 | 1, place, 0, kind << 8 | int(math.log2(side)) << 20 | int(math.log2(side)) << 24, 0)
-                     for place, (kind, side, _) in zip(places, pictures))
+    table = b"".join(struct.pack("<5I", 4 << 16 | 1, place, 0, kind << 8 | len(levels) << 16 | side.bit_length() - 1 << 20
+                                 | side.bit_length() - 1 << 24, 0) for place, (kind, side, levels) in zip(places, pictures))
     raw = struct.pack("<4s4I", b"XPR0", head + len(data), head, 0, size) + bytes(out) + table + b"\xff" * 4
     return raw.ljust(head, b"\0") + bytes(data)
 
@@ -122,11 +128,15 @@ def patch_of(part, count=8):
 SKY = [(math.cos(i) * 700, 80.0 * (i % 3), math.sin(i) * 700) for i in range(12)]
 
 
+def stage_picture(number):
+    """Every kind of picture with 1 to 5 levels, down to 1 x 1."""
+    return picture(number, (0x0C, 0x0C, 0x0F, 0x06, 0x0E)[number % 5], levels=1 + number // 5 % 5)
+
+
 def stage_model(parts, pictures, drawn_with, sky, many=()):
     """drawn_with: {part: [picture numbers]} where the converter looks for certain pictures; the others go around."""
-    kinds = (0x0C, 0x0C, 0x0F, 0x06, 0x0E)
     return model([(SKY if part == sky else patch_of(part, 100 if part in many else 8), drawn_with.get(part, [part % pictures]))
-                  for part in range(parts)], [picture(i, kinds[i % 5]) for i in range(pictures)])
+                  for part in range(parts)], [stage_picture(i) for i in range(pictures)])
 
 
 def sections(*parts):
@@ -315,6 +325,81 @@ def stage_file(data):
     return mark, size, [(kind, data[12 + at:12 + at + length]) for kind, at, length, _ in rows]
 
 
+def rounded(value, step):
+    return -(-value // step) * step
+
+
+def tiled_place(x, y, pitch, log2_size):
+    """Where the 360's GPU looks for a block of a picture (ReXGlue's GetTiledOffset2D)."""
+    outer = ((x >> 5) + (y >> 5) * (pitch >> 5)) << (log2_size + 7)
+    inner = ((x & 7) + ((y & 0xE) << 2)) << log2_size
+    place = outer + ((inner & ~0xF) << 1) + (inner & 0xF) + ((y & 1) << 4)
+    return (((place & ~0x1FF) << 3) + ((y & 16) << 7) + ((place & 0x1C0) << 2) + ((((y & 8) >> 2) + (x >> 3) & 3) << 6) + (place & 0x3F))
+
+
+def levels_as_drawn(stage):
+    """[[bytes of a level, rows from the top]] of a stage.tp's pictures, read by the rules the GPU code has for a picture without
+    packed levels (ReXGlue's GetGuestTextureLayout): each level in whole tiles of 32 x 32 blocks and whole pages of 4096."""
+    mark, _, resources = stage_file(stage)
+    pool, found = 12 + struct.unpack_from(">I", stage, 4)[0], []
+    for kind, head in resources:
+        if kind != b"TX2D":
+            continue
+        _, base, size, _, count, small = struct.unpack_from(">6I", head, 0x10)
+        assert not small & 0x800, "packed levels"
+        across, log2_size, swap = {0x52: (4, 3, 2), 0x53: (4, 4, 2), 0x54: (4, 4, 2), 0x86: (1, 2, 4)}[base & 0xFF]
+        w, h, last = (size & 0x1FFF) + 1, (size >> 13 & 0x1FFF) + 1, count >> 6 & 15
+        assert last or not small >> 12, "a place for small levels that are not there"
+        at, levels = pool + (base & 0xFFFFF000), []
+        for k in range(last + 1):
+            if k == 1:
+                at = pool + (small & 0xFFFFF000)
+            wide, high = rounded(max(1, w >> k), across) // across, rounded(max(1, h >> k), across) // across
+            pitch, one = rounded(wide, 32), 1 << log2_size
+            rows = bytearray()
+            for y in range(high):
+                for x in range(wide):
+                    place = at + tiled_place(x, y, pitch, log2_size)
+                    rows += stage[place:place + one]
+            for part in range(swap // 2):                       # the 360 is big-endian: pairs or fours of bytes stand turned round
+                a, b = rows[part::swap], rows[swap - 1 - part::swap]
+                rows[part::swap], rows[swap - 1 - part::swap] = b, a
+            levels.append(bytes(rows))
+            at += rounded(pitch * rounded(high, 32) * one, 4096)
+        found.append(levels)
+    return found
+
+
+def in_rows(kind, w, h, data):
+    """A level of DOA2U's file with its rows from the top: the Xbox keeps uncompressed points in Z order."""
+    if kind not in (0x06, 0x07):
+        return data
+    rows = bytearray(len(data))
+    for y in range(h):
+        for x in range(w):
+            place = bit = 0
+            for k in range(16):
+                for value, side in ((x, w), (y, h)):
+                    if side >> k > 1:
+                        place |= (value >> k & 1) << bit
+                        bit += 1
+            rows[4 * (y * w + x):4 * (y * w + x) + 4] = data[4 * place:4 * place + 4]
+    return bytes(rows)
+
+
+def lod_biases(stage):
+    """{(mark, picture): [LOD bias]} of the first layer of a stage.tp's materials; the hidden third part is left out."""
+    geometry, found = stage_file(stage)[2][1][1], {}
+    word = lambda at: struct.unpack_from(">I", geometry, at)[0]
+    for part in range(2):
+        part = word(word(0x20) + 4 * part)
+        for k in range(word(part + 0x14)):
+            at = part + word(part + word(part + 0x20) + 4 * k)
+            layer = at + word(at + 0x1C)
+            found.setdefault((word(at + 4), word(layer + 8)), []).append(struct.unpack_from(">f", geometry, layer + 0x24)[0])
+    return found
+
+
 # ---- the converter -------------------------------------------------------------------------------------------------
 
 
@@ -412,9 +497,12 @@ class MadeUpStages(Refusals):
                     # one answer less: that picture stays, and it is all that got smaller
                     key = next(key for key in sent if key.endswith("_a"))
                     less = {k: p for k, p in done.items() if k != key}
-                    self.assertLess(len(convert.build_stage(name, files.sources(), less)[0]), len(stage))
-                    # none at all is allowed too
-                    self.assertGreater(len(convert.build_stage(name, files.sources(), {})[0]), len(plain))
+                    without_one = convert.build_stage(name, files.sources(), less)[0]
+                    self.assertLess(len(without_one), len(stage))
+                    # none at all is allowed too; this is still not the set with DOA2U's own pictures
+                    without_any = convert.build_stage(name, files.sources(), {})[0]
+                    self.assertLess(len(without_any), len(without_one))
+                    self.assertFalse(without_any == plain)
                     # another colour is seen
                     done[key[:8] + "rgb"] = Image.new("RGB", done[key].size, (1, 2, 3))
                     self.assertFalse(convert.build_stage(name, files.sources(), done)[0] == stage)
@@ -446,7 +534,7 @@ class MadeUpStages(Refusals):
         size = struct.unpack_from("<I", good, 0x10)[0]
         last = 0x14 + size + 20 * 153
         head = struct.unpack_from("<I", good, 8)[0]
-        end_of_pictures = head + struct.unpack_from("<I", good, last + 4)[0] + len(picture(153, 0x06)[2])
+        end_of_pictures = head + struct.unpack_from("<I", good, last + 4)[0] + sum(map(len, stage_picture(153)[2]))
 
         def put(at, data):
             return good[:at] + data + good[at + len(data):]
@@ -590,6 +678,115 @@ class MadeUpStages(Refusals):
         for call in (convert.build_stage, convert.pictures_to_upscale, sounds.build_sounds):
             with self.assertRaises(ValueError):
                 call("04_elsewhere", None)
+
+
+@needs_numpy
+@mock.patch("sys.stdout", new_callable=io.StringIO)
+class DrawnFarAway(unittest.TestCase):
+    """The set with DOA2U's own pictures shows them from afar as DOA2U does."""
+
+    FILES = {"02_new_zack_island_bc": ("stage_BC.xpr", 165), "03_aquarium_sea": ("stage_SEA.xpr", 154)}
+
+    def built(self, name, upscaled=False, **changed_files):
+        lines = []
+        with Files(**changed_files) as files:
+            stage = convert.build_stage(name, files.sources(), {} if upscaled else None, lines.append)[0]
+        return stage, lines
+
+    @with_made_up_tables
+    def test_doa2us_small_levels_are_taken_over(self, _):
+        for name, count in ((PEAKS, 167), (ISLAND, 165), (AQUARIUM, 154)):
+            stage, _ = self.built(name)
+            drawn = levels_as_drawn(stage)
+            for number in range(count):
+                kind, side, levels = stage_picture(number)
+                with self.subTest(name, picture=number):
+                    self.assertTrue(drawn[number] == [in_rows(kind, side >> k, side >> k, level) for k, level in enumerate(levels)])
+            self.assertTrue(all(len(levels) == 1 for levels in drawn[count:]))          # none is made up
+
+    @with_made_up_tables
+    def test_a_picture_that_only_the_upper_level_of_frozen_peaks_has(self, _):
+        """It comes after the 163 of the lower level in the stage, so its number is not the one it has in the file."""
+        raw, number = game_files()["datadvd.afs"]["stage_GL2.xpr"], 22                          # DXT5 with 5 levels
+        head, size = struct.unpack_from("<I", raw, 8)[0], struct.unpack_from("<I", raw, 0x10)[0]
+        place = head + struct.unpack_from("<I", raw, 0x14 + size + 20 * number + 4)[0]
+        levels = stage_picture(number)[2]
+        other = changed(raw, place, "B", levels[0][0] ^ 255)
+        drawn = levels_as_drawn(self.built(PEAKS, stage_GL2__xpr=other)[0])
+        self.assertTrue(drawn[number] == levels)
+        self.assertTrue(drawn[163] == [bytes([levels[0][0] ^ 255]) + levels[0][1:], *levels[1:]])
+
+    def test_every_size_down_to_one_point(self, _):
+        """Also where a level is wider than one tile, and where one side is at 1 before the other."""
+        noise, textures, small, want = random.Random(5), [], {}, []
+        for kind in (0x06, 0x07, 0x0C, 0x0E, 0x0F):
+            for w, h in ((256, 256), (128, 16), (16, 256), (4, 64), (32, 32)):
+                sides = [(max(1, w >> k), max(1, h >> k)) for k in range(max(w, h).bit_length())]
+                levels = [noise.randbytes(level_bytes(kind, *side)) for side in sides]
+                small[len(textures)] = levels[1:]
+                textures.append((kind, w, h, levels[0]))
+                want.append([in_rows(kind, *side, level) for side, level in zip(sides, levels)])
+        made = convert.Made(textures, [], (), {}, None, small)
+        convert._far_as_in_doa2u(made)
+        stage, _ = doa4_stage.build_doa4_stage_tp(game_files()["stg.afs"]["stage_AQU.tp"], made.textures, [])
+        self.assertTrue(levels_as_drawn(stage) == want)
+
+    @with_made_up_tables
+    def test_a_picture_whose_small_levels_cannot_be_right_gets_one(self, _):
+        number = 23                                                 # 16 x 16 with 5 levels, DXT5's sizes
+        for name, (file, _) in self.FILES.items():
+            raw = game_files()["datahdd.afs"][file]
+            head, size = struct.unpack_from("<I", raw, 8)[0], struct.unpack_from("<I", raw, 0x10)[0]
+            entry = 0x14 + size + 20 * number
+            kind, side, levels = stage_picture(number)
+            self.assertEqual(len(levels), 5)
+            word = struct.unpack_from("<I", raw, entry + 12)[0] & ~0xF0000
+            end, whole, first = len(raw) - head, sum(map(len, levels)), len(levels[0])
+            for what, damaged, kept in (("no level at all", changed(raw, entry + 12, "<I", word), 1),
+                                        ("one level more than there can be", changed(raw, entry + 12, "<I", word | 6 << 16), 1),
+                                        ("15 levels", changed(raw, entry + 12, "<I", word | 15 << 16), 1),
+                                        ("the last level cut off", changed(raw, entry + 4, "<I", end - whole + 1), 1),
+                                        ("all small levels cut off", changed(raw, entry + 4, "<I", end - first), 1),
+                                        ("they end with the file", changed(raw, entry + 4, "<I", end - whole), 5)):
+                with self.subTest(name, what=what):
+                    stage, lines = self.built(name, **{file.replace(".", "__"): damaged})
+                    drawn = levels_as_drawn(stage)
+                    self.assertEqual(len(drawn[number]), kept)
+                    self.assertEqual([len(p) for p in drawn[:number]], [1 + i // 5 % 5 for i in range(number)])
+                    self.assertEqual(len([line for line in lines if "picture %d:" % number in line]), 1 if kept == 1 else 0)
+                    self.assertFalse([line for line in self.built(name, True, **{file.replace(".", "__"): damaged})[1] if "level" in line])
+
+    @with_made_up_tables
+    def test_the_lod_bias_is_doa2us(self, _):
+        def with_bias(raw, **parts):
+            for part, steps in parts.items():
+                at = 0x14 + struct.unpack_from("<I", raw, 0x14 + 0x14 + 4 * int(part[1:]))[0] + 0x90
+                for draw in (0, 1):
+                    raw = changed(raw, at + 0x90 * draw + 0x79, "B", steps)
+            return raw
+
+        for name in convert.STAGES:
+            self.assertEqual({bias for biases in lod_biases(self.built(name)[0]).values() for bias in biases}, {-2.0}, name)
+            self.assertEqual({bias for biases in lod_biases(self.built(name, True)[0]).values() for bias in biases}, {-1.5}, name)
+
+        file, _ = self.FILES[AQUARIUM]
+        raw = with_bias(game_files()["datahdd.afs"][file], p3=1, p13=3)
+        got = lod_biases(self.built(AQUARIUM, stage_SEA__xpr=raw)[0])
+        self.assertEqual((got.pop((0xD2F9003B, 3)), got.pop((0xD2F9003B, 13))), ([-0.5], [-1.5]))
+        self.assertEqual({bias for biases in got.values() for bias in biases}, {-2.0})
+        # two parts with one picture stay apart, and in the order of before
+        both = with_bias(changed(raw, 0x14 + struct.unpack_from("<I", raw, 0x28 + 4 * 13)[0] + 0x90 + 0x6C, "<I", 3), p3=1, p13=3)
+        self.assertEqual(lod_biases(self.built(AQUARIUM, stage_SEA__xpr=both)[0])[0xD2F9003B, 3], [-0.5, -1.5])
+
+        file, _ = self.FILES[ISLAND]
+        raw = with_bias(game_files()["datahdd.afs"][file], p279=8)
+        got = lod_biases(self.built(ISLAND, stage_BC__xpr=raw)[0])
+        self.assertEqual(got.pop((0xD2F90003, 279 % 165)), [-4.0])
+        self.assertEqual({bias for biases in got.values() for bias in biases}, {-2.0})
+        # the upscaled set never looks at it
+        self.assertTrue(self.built(ISLAND, True, stage_BC__xpr=raw)[0] == self.built(ISLAND, True)[0])
+        self.assertTrue(self.built(AQUARIUM, True, stage_SEA__xpr=both)[0]
+                        == self.built(AQUARIUM, True, stage_SEA__xpr=with_bias(both, p3=4, p13=4))[0])
 
 
 @needs_numpy

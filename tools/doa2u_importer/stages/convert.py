@@ -12,8 +12,8 @@ import struct
 from typing import NamedTuple
 
 from . import FAILED, GAME_FILES, LOCKED, MISSING_FILE, StageError, hd_bc, hd_gl, hd_sea
-from .doa2u_stage import _extract_floor_points, parse_doa2u_stage
-from .doa4_stage import build_doa4_stage_tp
+from .doa2u_stage import _extract_floor_points, parse_doa2u_stage, read_small_levels
+from .doa4_stage import _unswizzle_xbox1, build_doa4_stage_tp
 from .floor import build_doa4_coll_dat
 from .moving import (_build_dynamic_bc_cloud_refl, _build_dynamic_bc_foam_meshes, _build_dynamic_bc_gulls_mesh,
                      _build_dynamic_bc_instanced_prop, _build_dynamic_bc_palm_fronds, _build_dynamic_bc_sails,
@@ -25,6 +25,7 @@ from .tables import Xpr, read_tables
 
 STAGES = ("01_frozen_peaks", "02_new_zack_island_bc", "03_aquarium_sea")
 LARGEST_STAGE = 44564480        # the most bytes the game can load as this slot's stage.tp
+DOA2U_LOD_BIAS = -2.0           # what DOA2U draws nearly every picture of these stages with
 
 
 class StageSources:
@@ -102,29 +103,32 @@ class StageSources:
 
 class Made(NamedTuple):
     """A stage before it is written: pictures, meshes, Frozen Peaks' two lists from DOA2U's picture numbers to `textures`,
-    the game's number tables, and what makes stage_dat.bin."""
+    the game's number tables, what makes stage_dat.bin, and DOA2U's small levels of `textures` for the original set."""
     textures: list
     meshes: list
     maps: tuple
     tables: dict
     floor: object
+    small_levels: dict
 
 
 def _quiet(_):
     pass
 
 
-def _one_model(sources, code, sky, least_pictures, tables, log):
-    """(model file, its dat file, pictures, meshes) of a stage that is one model, with a smooth outer sky dome behind DOA2U's."""
+def _one_model(sources, code, sky, least_pictures, upscaled, tables, log):
+    """(model file, its dat file, pictures, their small levels, meshes) of a stage that is one model, with a smooth outer sky dome
+    behind DOA2U's."""
     raw2u, doa2u_dat = sources.doa2u(f'stage_{code}.xpr'), sources.doa2u(f's{code}_dat.bin')
-    textures, merged_meshes = parse_doa2u_stage(raw2u, stage_code=code, doa2u_dat_raw=doa2u_dat, tables=tables, log=log)
+    textures, merged_meshes = parse_doa2u_stage(raw2u, stage_code=code, doa2u_dat_raw=doa2u_dat, tables=tables, log=log,
+                                                own_bias=not upscaled)
     if len(textures) < least_pictures:
         raise ValueError(f"only {len(textures)} pictures")
     white_idx = len(textures)
     textures.append(_make_solid_white_tex())
     # Smooth outer backdrop dome (r=750m) behind DOA2U's real textured sky/clouds so no black gaps can appear
     merged_meshes.insert(0, _build_sky_dome(white_idx, sky_mode=sky, radius=750.0))
-    return raw2u, doa2u_dat, textures, merged_meshes
+    return raw2u, doa2u_dat, textures, {} if upscaled else read_small_levels(raw2u, log), merged_meshes
 
 
 def _one_floor(raw2u, doa2u_dat, code, tables, log):
@@ -140,8 +144,9 @@ def _snowman(raw):
 
 
 # ---- the three stages ----
+# `upscaled`: for upscaled pictures; otherwise the stage takes DOA2U's small levels and LOD bias over
 
-def _frozen_peaks(sources, smooth, log):
+def _frozen_peaks(sources, upscaled, log):
     """Both levels in one stage: the pictures of both without doubles, every material with its level (tier), and what moves."""
     tables = sources.tables()
     raw1 = sources.doa2u('stage_GL1.xpr')
@@ -149,8 +154,8 @@ def _frozen_peaks(sources, smooth, log):
     raw2 = sources.doa2u('stage_GL2.xpr')
     dat2 = sources.doa2u('sGL2_dat.bin')
 
-    tex1, meshes1 = parse_doa2u_stage(raw1, stage_code='GL1', doa2u_dat_raw=dat1, tables=tables, log=log)
-    tex2, meshes2 = parse_doa2u_stage(raw2, stage_code='GL2', doa2u_dat_raw=dat2, tables=tables, log=log)
+    tex1, meshes1 = parse_doa2u_stage(raw1, stage_code='GL1', doa2u_dat_raw=dat1, tables=tables, log=log, own_bias=not upscaled)
+    tex2, meshes2 = parse_doa2u_stage(raw2, stage_code='GL2', doa2u_dat_raw=dat2, tables=tables, log=log, own_bias=not upscaled)
 
     # Deduplicate textures across GL1 + GL2 + white backdrop so total stays compact
     dedup_tex = []
@@ -167,6 +172,10 @@ def _frozen_peaks(sources, smooth, log):
 
     map1 = [add_tex(t) for t in tex1]
     map2 = [add_tex(t) for t in tex2]
+    small = {}
+    for raw, numbers in () if upscaled else ((raw1, map1), (raw2, map2)):
+        for idx, levels in read_small_levels(raw, log).items():
+            small.setdefault(numbers[idx], levels)
     white_idx = add_tex(_make_solid_white_tex())
     snow_tex_idx = add_tex(_make_snowflake_tex())
     breath_tex_idx = add_tex(_make_breath_vapor_tex())
@@ -234,13 +243,13 @@ def _frozen_peaks(sources, smooth, log):
         log(f"  floor: {cs1}, lower level at {tier1_off}: {cs2}")
         return bytes(d1_aligned) + d2
 
-    return Made(dedup_tex, combined_meshes, (map1, map2), tables, floor)
+    return Made(dedup_tex, combined_meshes, (map1, map2), tables, floor, small)
 
 
-def _new_zack_island(sources, smooth, log):
-    """`smooth`: rounder coconuts and ducks, as the upscaled set has them."""
+def _new_zack_island(sources, upscaled, log):
+    """The upscaled set has rounder coconuts and ducks too."""
     tables = sources.tables()
-    raw2u, doa2u_dat, textures, merged_meshes = _one_model(sources, 'BC', 'tropical', 156, tables, log)
+    raw2u, doa2u_dat, textures, small, merged_meshes = _one_model(sources, 'BC', 'tropical', 156, upscaled, tables, log)
     refl_tex_idx = len(textures)
     textures.append(_make_reflection_tex())
     sandprint_tex_idx = len(textures)
@@ -250,17 +259,17 @@ def _new_zack_island(sources, smooth, log):
     # 2. Real-time tropical wind-swaying hero palm fronds (obj[236..243], tex 29/30, 0xD2F9000A/B)
     merged_meshes.extend(_build_dynamic_bc_palm_fronds(raw2u, tables=tables))
     # 3. 12 kickable rolling/bouncing beach coconuts (11 canopy-held on hero palms + 1 beach, obj[216], tex 156, 0xD2F90009)
-    merged_meshes.append(_build_dynamic_bc_instanced_prop(raw2u, 216, 156, 12, 0xD2F90009, scale=1.00, ambient_boost=0.58, subdivide=smooth))
+    merged_meshes.append(_build_dynamic_bc_instanced_prop(raw2u, 216, 156, 12, 0xD2F90009, scale=1.00, ambient_boost=0.58, subdivide=upscaled))
     # 4. 4 kickable & shoreline-bobbing Zack Island yellow rubber ducks (obj[0]: body/head tex 126 + eyes tex 127 + beak tex 128)
-    duck_body_mesh = _build_dynamic_bc_instanced_prop(raw2u, 0, 126, 4, 0xD2F9000D, scale=1.12, ambient_boost=0.68, subdivide=smooth)
+    duck_body_mesh = _build_dynamic_bc_instanced_prop(raw2u, 0, 126, 4, 0xD2F9000D, scale=1.12, ambient_boost=0.68, subdivide=upscaled)
     merged_meshes.append(duck_body_mesh)
     merged_meshes.append(_build_dynamic_bc_instanced_prop(raw2u, 0, 127, 4, 0xD2F9000E, scale=1.12, ambient_boost=0.68, subdivide=False, color_match_mesh=duck_body_mesh))
-    merged_meshes.append(_build_dynamic_bc_instanced_prop(raw2u, 0, 128, 4, 0xD2F9000F, scale=1.12, ambient_boost=0.68, subdivide=smooth))
+    merged_meshes.append(_build_dynamic_bc_instanced_prop(raw2u, 0, 128, 4, 0xD2F9000F, scale=1.12, ambient_boost=0.68, subdivide=upscaled))
     # 5. Dynamic scrolling + 3D multi-axis wave ocean shimmer layers (obj[279] tex 35 & obj[280] tex 6, 0xD2F90003/4)
     merged_meshes.append(_build_dynamic_bc_water_obj(raw2u, 279, extra_y=0.012, custom_tag=0xD2F90003,
-                                                     alpha_mode=3, vcolor_mult=1.35))
+                                                     alpha_mode=3, vcolor_mult=1.35, own_bias=not upscaled))
     merged_meshes.append(_build_dynamic_bc_water_obj(raw2u, 280, extra_y=0.026, custom_tag=0xD2F90004,
-                                                     alpha_mode=3, vcolor_mult=1.35))
+                                                     alpha_mode=3, vcolor_mult=1.35, own_bias=not upscaled))
     # 6. Drifting ocean sky/cloud reflection layer (tex 15 from obj[77,79,81], 0xD2F90016)
     merged_meshes.append(_build_dynamic_bc_cloud_refl(15, custom_tag=0xD2F90016))
     # 7. Dynamic lapping shoreline surf foam rings (obj[285,289,...,325] tex 7/8/9, 0xD2F90006/7/8)
@@ -280,12 +289,12 @@ def _new_zack_island(sources, smooth, log):
     merged_meshes.append(_build_dynamic_quad_mesh(26, 14, alpha_mode=3, custom_tag=0xD2F90035))
     # 13. Real-time wind-billowing catamaran sails (obj[265] at rec[138..139], DOA2U 0x167EC0 / 0x6EDD10, 0xD2F90033!)
     merged_meshes.append(_build_dynamic_bc_sails(raw2u, doa2u_dat, custom_tag=0xD2F90033))
-    return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'BC', tables, log))
+    return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'BC', tables, log), small)
 
 
-def _aquarium(sources, smooth, log):
+def _aquarium(sources, upscaled, log):
     tables = sources.tables()
-    raw2u, doa2u_dat, textures, merged_meshes = _one_model(sources, 'SEA', 'aquarium', 154, tables, log)
+    raw2u, doa2u_dat, textures, small, merged_meshes = _one_model(sources, 'SEA', 'aquarium', 154, upscaled, tables, log)
     # 1:1 DOA2U Aquarium (stage_SEA) parity:
     # - 63 hidden texture-anchor materials so C++ captures exact D3DBaseTexture* pointers for
     #   DOA2U's 32-frame caustic flipbook (0x77ECC0) & 31-frame water-surface flipbook (0x77ED00)!
@@ -343,7 +352,20 @@ def _aquarium(sources, smooth, log):
     merged_meshes.append(_build_dynamic_quad_mesh(32, 96, alpha_mode=3, custom_tag=0xD2F9002E))
     # 11. Interactive chain/arch hit spark & bubble burst particles (48 quads, tex 32, additive, DOA2U 0x371/0x372!)
     merged_meshes.append(_build_dynamic_quad_mesh(32, 48, alpha_mode=3, custom_tag=0xD2F90039))
-    return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'SEA', tables, log))
+    return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'SEA', tables, log), small)
+
+
+def _far_as_in_doa2u(made):
+    """What DOA2U draws of a picture that is far away: its own small levels, chosen with its LOD bias. (A picture drawn on so many
+    points of the screen then has the same level as in DOA2U: both games' GPUs add the bias to the level the size asks for.)"""
+    for idx, levels in made.small_levels.items():
+        fmt, w, h, first = made.textures[idx]
+        levels = [first, *levels]
+        if fmt in (0x06, 0x07):
+            levels = [_unswizzle_xbox1(data, max(1, w >> k), max(1, h >> k)) for k, data in enumerate(levels)]
+        made.textures[idx] = (fmt, w, h, levels)
+    for _, _, _, mat in made.meshes:
+        mat.setdefault('lod_bias', DOA2U_LOD_BIAS)
 
 
 # ---- what the rest of the importer calls ----
@@ -379,7 +401,9 @@ def build_stage(name, sources, pictures=None, log=None):
     log = log or _quiet
     with _named_errors(name, log):
         made = _ASSEMBLE[name](sources, pictures is not None, log)
-        if pictures is not None:
+        if pictures is None:
+            _far_as_in_doa2u(made)
+        else:
             _UPSCALED[name].remaster(made, pictures, log)
         stage, stats = build_doa4_stage_tp(sources.doa4('stage_AQU.tp'), made.textures, made.meshes)
         log(f"  {name}: {stats}")

@@ -180,8 +180,8 @@ def _fade_groups(table):
     return {part: (first, second) for part, first, second in table.tolist()}
 
 
-def read_pictures(raw, pos, hdr_sz, count):
-    """[(format, width, height, bytes)] of the pictures whose list starts at `pos` and ends with the head; `count` as the model says."""
+def _picture_list(raw, pos, hdr_sz):
+    """[(place, format, width, height, how many levels)] of the pictures whose list starts at `pos` and ends with the head"""
     tex_list = []
     while pos + 4 <= hdr_sz:
         w = struct.unpack_from('<I', raw, pos)[0]
@@ -195,22 +195,31 @@ def read_pictures(raw, pos, hdr_sz, count):
             d3dfmt = (fmt >> 8) & 0xFF
             tw = 1 << ((fmt >> 20) & 0xF)
             th = 1 << ((fmt >> 24) & 0xF)
-            tex_list.append((hdr_sz + doff, d3dfmt, tw, th))
+            tex_list.append((hdr_sz + doff, d3dfmt, tw, th, (fmt >> 16) & 0xF))
             pos += 20
         else:
             break
+    return tex_list
 
+
+def _level_size(d3dfmt, w, h):
+    """Bytes of one level of a picture; None for a format that no stage has"""
+    if d3dfmt in (0x06, 0x07):
+        return w * h * 4
+    if d3dfmt in (0x0C, 0x0E, 0x0F):
+        return max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * (8 if d3dfmt == 0x0C else 16)
+    return None
+
+
+def read_pictures(raw, pos, hdr_sz, count):
+    """[(format, width, height, bytes)] of the pictures whose list starts at `pos` and ends with the head; `count` as the model says."""
+    tex_list = _picture_list(raw, pos, hdr_sz)
     if len(tex_list) != count:
         raise ValueError(f"{len(tex_list)} of {count} pictures")
     textures = []
-    for idx, (fo, d3dfmt, tw, th) in enumerate(tex_list):
-        if d3dfmt == 0x0C:
-            nbytes = max(1, (tw + 3) // 4) * max(1, (th + 3) // 4) * 8
-        elif d3dfmt in (0x0E, 0x0F):
-            nbytes = max(1, (tw + 3) // 4) * max(1, (th + 3) // 4) * 16
-        elif d3dfmt in (0x06, 0x07):
-            nbytes = tw * th * 4
-        else:
+    for idx, (fo, d3dfmt, tw, th, _) in enumerate(tex_list):
+        nbytes = _level_size(d3dfmt, tw, th)
+        if nbytes is None:
             raise ValueError(f"Tex {idx}: unsupported fmt 0x{d3dfmt:02X}")
         if fo + nbytes > len(raw):
             raise ValueError(f"picture {idx} is cut off")
@@ -218,10 +227,40 @@ def read_pictures(raw, pos, hdr_sz, count):
     return textures
 
 
+def read_small_levels(raw, log):
+    """{picture: [level 1, level 2, ...]} of the pictures of a stage model that have small levels, as they stand in the file: each
+    half as wide and high as the one before, down to 1 point, and right behind it. A picture whose levels are not all there, or
+    whose number of levels its size does not allow, is left out with a line for `log`."""
+    hdr_sz, = struct.unpack_from('<I', raw, 8)
+    usz, = struct.unpack_from('<I', raw, 0x10)
+    found = {}
+    for idx, (fo, d3dfmt, w, h, count) in enumerate(_picture_list(raw, 0x14 + usz, hdr_sz)):
+        if not 1 <= count <= max(w, h).bit_length():
+            log(f"  picture {idx}: {count} levels for {w} x {h} points, so it gets one")
+            continue
+        at, levels = fo + _level_size(d3dfmt, w, h), []
+        for k in range(1, count):
+            size = _level_size(d3dfmt, max(1, w >> k), max(1, h >> k))
+            levels.append(raw[at:at + size])
+            at += size
+        if at > len(raw):
+            log(f"  picture {idx}: its small levels are cut off, so it gets one level")
+        elif levels:
+            found[idx] = levels
+    return found
+
+
+def _sharper(mdl, record):
+    """By how many half levels DOA2U draws a material's first picture sharper than its size asks for: its LOD bias is -0.5 times
+    this byte (DOA2.xbe 0x286D30)."""
+    return mdl[record + 0x79]
+
+
 def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                       skip_sky_domes=False, skip_slot1_lightmaps=True,
                       max_strip_indices=6000, max_strip_verts=3000, x_offset=0.0,
-                      stage_code='', doa2u_dat_raw=None, yaw_deg=0.0, *, tables, log):
+                      stage_code='', doa2u_dat_raw=None, yaw_deg=0.0, *, tables, log, own_bias=False):
+    """(pictures, meshes) of a stage model. `own_bias`: the materials get DOA2U's LOD bias, and those that differ in it stay apart."""
     stage_cy = math.cos(math.radians(yaw_deg))
     stage_sy = math.sin(math.radians(yaw_deg))
     has_yaw = abs(yaw_deg) > 1e-6
@@ -439,7 +478,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                           use_shader_20, rot_mat, tx, ty, tz, sx, sy, sz_s, obj_scale, clamp_r,
                           is_sky_obj, oi, fade_tag=(0, 0), extra_y=0.0, sort_override=None,
                           double_alpha=False, force_opaque_vcol=False, vcolor_mult=2.0, lit_tag=0,
-                          normal_push=0.0, custom_tag=0):
+                          normal_push=0.0, custom_tag=0, sharper=0):
         nonlocal total_submeshes
         remap = {old: new for new, old in enumerate(used)}
         new_idxs = [remap[x] for x in raw_idxs_list]
@@ -551,7 +590,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             sort_bucket = -2 if sub_mode == 0 else -1
         else:
             sort_bucket = sub_mode
-        groups.setdefault((sort_bucket, shader_id, tex0, sub_mode, cull_mode, fade_tag, lit_tag, custom_tag), []).append((bytes(vbuf), len(used), new_idxs))
+        groups.setdefault((sort_bucket, shader_id, tex0, sub_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper), []).append((bytes(vbuf), len(used), new_idxs))
         total_submeshes += 1
 
     def emit_object(oi, transform=None, obj_scale=1.0, clamp_r=0.0, is_sky_obj=False, force_cutout=False, fade_tag=None):
@@ -754,6 +793,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             tex0 = struct.unpack_from('<I', mdl, mpos + 0x6C)[0]
             if tex0 >= len(textures):
                 continue
+            sharper = _sharper(mdl, mpos) if own_bias else 0
             # Skip ONLY 16x16 dark solid DXT1 Slot 1 shadow/fog curtains (keeps ALL real 32x32..512x512 geometry!).
             # On SEA, TEX[77] is the dark teal-steel structural frame used on pillars/mullions -> keep it!
             if skip_slot1_lightmaps and sc_upper != 'SEA' and s_idx == 1 and tex0 in dark_dxt1_texs:
@@ -890,7 +930,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                                           use_shader_20, rot_mat, tx, ty, tz, sx, sy, sz_s, obj_scale, clamp_r,
                                           is_sky_obj, oi, fade_tag=(gi, 0), extra_y=extra_y,
                                           sort_override=sort_override, double_alpha=double_alpha,
-                                          force_opaque_vcol=force_opaque_vcol, vcolor_mult=vcolor_mult, lit_tag=lit_tag)
+                                          force_opaque_vcol=force_opaque_vcol, vcolor_mult=vcolor_mult, lit_tag=lit_tag, sharper=sharper)
                         if s_off + chunk_len >= len(strip):
                             break
                         s_off += max(2, (chunk_len - 2) & ~1)
@@ -916,7 +956,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                                   is_sky_obj, oi, fade_tag=fade_tag, extra_y=sub_extra_y,
                                   sort_override=sub_sort, double_alpha=double_alpha,
                                   force_opaque_vcol=force_opaque_vcol, vcolor_mult=vcolor_mult, lit_tag=sub_lit_tag,
-                                  normal_push=sub_normal_push, custom_tag=sub_custom_tag)
+                                  normal_push=sub_normal_push, custom_tag=sub_custom_tag, sharper=sharper)
                 if s_off + chunk_len >= len(raw_idxs):
                     break
                 step = max(2, (chunk_len - 2) & ~1)
@@ -1039,11 +1079,11 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                 emit_object(obj_id, transform=(ipos, irot, isc), force_cutout=fcut, fade_tag=ftag)
                 inst_count += 1
 
-    # Merge each (sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag) group
+    # Merge each (sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper) group
     # Draw order: sky (-1) -> opaque (0) -> cutout foliage (1) -> alpha blend/water (2,3) -> foam (4) -> sun halo (5)
     merged_meshes = []
     for key in sorted(groups.keys()):
-        sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag = key
+        sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper = key
         mat = {'tex0': tex0, 'alpha_mode': alpha_mode, 'shader': shader_id, 'cull': cull_mode, 'fade_tag': fade_tag}
         if sort_bucket < 0:
             # Sky domes (-2) & sky clouds (-1) draw first with Z-write OFF so distant terrain/lakes never slice through sky,
@@ -1051,6 +1091,8 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             mat['zwrite'] = False
         if custom_tag:
             mat['custom_tag'] = custom_tag
+        if own_bias:
+            mat['lod_bias'] = -0.5 * sharper
         is_dyn_snow_floor = (custom_tag in (0xD2F90019, 0xD2F90030))
         if is_dyn_snow_floor:
             mat['dedicated_vb'] = True

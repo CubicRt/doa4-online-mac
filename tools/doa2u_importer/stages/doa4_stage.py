@@ -496,6 +496,8 @@ def _subdivide_strip_loop(verts_xyz_n_uv, strip_idxs, smooth_strength=0.80):
 
 # ---- meshes, materials and the whole file ----
 
+LOD_BIAS = -1.5         # nearly every material of DOA4's own stages has this one
+
 
 def _pack_chunks(meshes, max_verts=30000, max_indices=60000):
     chunks = []
@@ -604,6 +606,7 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
     else:
         ntex = 1
     b = bytearray(0xC0 + ntex * 0x40)
+    lod_bias = mat.get('lod_bias', LOD_BIAS)
     alpha_mode = mat.get('alpha_mode', 2 if mat.get('alpha') else 0)
     cull_mode = mat.get('cull', 2)
     zwrite_override = mat.get('zwrite', None)
@@ -661,29 +664,29 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
         struct.pack_into('>f',  b, 0xB0, lit['shin'])
         if sh == 0x34:
             # Layer 0: Albedo (mapType=1, fmode=0)
-            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 1); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, -1.5)
+            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 1); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, lod_bias)
             # Layer 1: Subtle Cavity/AO Multiply (mapType=1, fmode=6)
-            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 1); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>I', b, 0x110, 6); struct.pack_into('>f', b, 0x124, -1.5)
+            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 1); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>I', b, 0x110, 6); struct.pack_into('>f', b, 0x124, lod_bias)
             # Layer 2: Tangent-Space Normal Map (mapType=6, ARGB8888)
-            struct.pack_into('>I', b, 0x140, 2); struct.pack_into('>I', b, 0x144, 6); struct.pack_into('>I', b, 0x148, mat['tex2']); struct.pack_into('>f', b, 0x164, -1.5)
+            struct.pack_into('>I', b, 0x140, 2); struct.pack_into('>I', b, 0x144, 6); struct.pack_into('>I', b, 0x148, mat['tex2']); struct.pack_into('>f', b, 0x164, lod_bias)
         elif sh == 0x22:
             # Layer 0: Albedo (mapType=0, fmode=0)
-            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 0); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, -1.5)
+            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 0); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, lod_bias)
             # Layer 1: Tiled Micro-Grain Detail Multiply (mapType=0, fmode=6)
-            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 0); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>I', b, 0x110, 6); struct.pack_into('>f', b, 0x124, -1.5)
+            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 0); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>I', b, 0x110, 6); struct.pack_into('>f', b, 0x124, lod_bias)
             # Layer 2: DOA4 Live Real-Time Fighter Shadow Map (idx=2, mapType=1, texId=0xFFFFFFFF)
             struct.pack_into('>I', b, 0x140, 2); struct.pack_into('>I', b, 0x144, 1); struct.pack_into('>I', b, 0x148, 0xFFFFFFFF); struct.pack_into('>f', b, 0x164, 0.0)
         elif sh == 0x0C:
             # Layer 0: Albedo (mapType=1)
-            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 1); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, -1.5)
+            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 1); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, lod_bias)
             # Layer 1: Sphere Environment Reflection Map (mapType=5)
-            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 5); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>f', b, 0x124, -1.5)
+            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 5); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>f', b, 0x124, lod_bias)
         else:
             # Layer 0 (+0xC0): Albedo diffuse map (mapType = 0)
             struct.pack_into('>I', b, 0xC0, 0)
             struct.pack_into('>I', b, 0xC4, 0)
             struct.pack_into('>I', b, 0xC8, mat['tex0'])
-            struct.pack_into('>f', b, 0xE4, -1.5)
+            struct.pack_into('>f', b, 0xE4, lod_bias)
             if sh == 0x20:
                 # Layer 1 (+0x100): DOA4 Live Real-Time Fighter Shadow Map (idx=1, mapType=1, texId=0xFFFFFFFF)
                 struct.pack_into('>I', b, 0x100, 1)
@@ -697,7 +700,7 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
         # Layer 0 (+0xC0): Unlit vertex-colored diffuse map (mapType = 2, matches stage_AQU ObjGeo[0])
         struct.pack_into('>I', b, 0xC4, 2)
         struct.pack_into('>I', b, 0xC8, mat['tex0'])
-        struct.pack_into('>f', b, 0xE4, -1.5)
+        struct.pack_into('>f', b, 0xE4, lod_bias)
     return bytes(b)
 
 
@@ -838,7 +841,8 @@ def build_doa4_stage_tp(aqu_template_raw, textures, merged_meshes):
     for d3d8_fmt, tw, th, raw_tex in textures:
         data_off = len(pool)
         if isinstance(raw_tex, list):
-            # Multi-mip HD texture ([mip0, mip1, ...], already linear BGRA for 0x06)
+            # A picture with small levels ([mip0, mip1, ...], already linear BGRA for 0x06). Each level has pages of its own: without
+            # the packed-levels bit neither the game's loader nor the GPU code has a smallest size, so 1 x 1 is fine too.
             tiled0, x360_fmt = tile_texture_360(raw_tex[0], d3d8_fmt, tw, th, already_linear=True)
             pool.extend(tiled0)
             max_mip = len(raw_tex) - 1

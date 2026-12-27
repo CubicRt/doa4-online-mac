@@ -7,7 +7,7 @@ import math
 import struct
 
 from .doa2u_stage import (_bake_lit_color, _boost_vcolor, _euler_yxz_matrix, _euler_zyx_matrix, _mat3_mul, _mat3_vec, hero_crowns,
-                          hero_palms, read_pictures)
+                          _sharper, hero_palms, read_pictures)
 from .doa4_stage import _clamp_f16, _subdivide_strip_loop
 from .tables import RABBIT_NODES, unscramble
 
@@ -476,9 +476,10 @@ def _build_dynamic_gl1_rabbit_mesh(xpr_raw, cat_raw, tex_idx_out, custom_tag=0xD
 
 
 def _build_dynamic_bc_water_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcolor_mult=1.35,
-                                x_offset=0.0, y_offset=0.0, z_offset=0.0, yaw_deg=0.0, clamp_r=740.0):
+                                x_offset=0.0, y_offset=0.0, z_offset=0.0, yaw_deg=0.0, clamp_r=740.0, own_bias=False):
     """Build a dedicated dynamic Slot-1 water mesh (e.g. BC obj[279]/obj[280]) with permanent
-    vertex-0 sentinel 0xD250CAFE so C++ scrolls UVs and ripples waves live every frame."""
+    vertex-0 sentinel 0xD250CAFE so C++ scrolls UVs and ripples waves live every frame.
+    `own_bias`: with DOA2U's LOD bias, which is another one for obj[279] than for the rest of the stage."""
     common0, usz = struct.unpack_from('<II', raw, 0x0C)
     mdl = raw[0x14:0x14 + usz]
     n_obj = struct.unpack_from('<I', mdl, 4)[0]
@@ -541,6 +542,8 @@ def _build_dynamic_bc_water_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcol
         'dedicated_vb': True,
         'custom_tag': custom_tag,
     }
+    if own_bias:
+        mat['lod_bias'] = -0.5 * _sharper(mdl, pos)
     return (bytes(vb), out_nv, idxs, mat)
 
 
