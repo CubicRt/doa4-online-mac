@@ -1716,9 +1716,15 @@ std::vector<std::pair<std::string, std::string>> GivenUp(const std::string& text
   const bool ok = json.Object([&](const std::string& key) {
     if (key != "stages" || json.Peek() != '{') return json.Skip();
     return json.Object([&](const std::string& stage) {
-      std::string& fingerprint = out.emplace_back(stage, std::string()).second;
+      std::string fingerprint;
       bool first = true;
-      return json.Array([&] { return std::exchange(first, false) && json.Peek() == '"' ? json.String(&fingerprint) : json.Skip(); });
+      const bool read = json.Array([&] {
+        const bool wanted = first && json.Peek() == '"';
+        first = false;
+        return wanted ? json.String(&fingerprint) : json.Skip();
+      });
+      out.emplace_back(stage, fingerprint);
+      return read;
     });
   });
   if (!ok) out.clear();
