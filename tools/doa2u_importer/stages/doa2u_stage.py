@@ -227,33 +227,42 @@ def read_pictures(raw, pos, hdr_sz, count):
     return textures
 
 
-def read_small_levels(raw, log):
+def read_small_levels(raw, file, log):
     """{picture: [level 1, level 2, ...]} of the pictures of a stage model that have small levels, as they stand in the file: each
-    half as wide and high as the one before, down to 1 point, and right behind it. A picture whose levels are not all there, or
-    whose number of levels its size does not allow, is left out with a line for `log`."""
+    half as wide and high as the one before, down to 1 point, and right behind it. A picture whose levels are not all there or run
+    into the next picture, or whose number of levels its size does not allow, is left out with a line for `log`; `file` is the
+    model's name for it."""
     hdr_sz, = struct.unpack_from('<I', raw, 8)
     usz, = struct.unpack_from('<I', raw, 0x10)
+    pictures = _picture_list(raw, 0x14 + usz, hdr_sz)
+    starts = sorted({fo for fo, *_ in pictures} | {len(raw)})
+    following = dict(zip(starts, starts[1:]))
     found = {}
-    for idx, (fo, d3dfmt, w, h, count) in enumerate(_picture_list(raw, 0x14 + usz, hdr_sz)):
+    for idx, (fo, d3dfmt, w, h, count) in enumerate(pictures):
         if not 1 <= count <= max(w, h).bit_length():
-            log(f"  picture {idx}: {count} levels for {w} x {h} points, so it gets one")
+            log(f"  {file}, picture {idx}: {count} levels for {w} x {h} points, so it gets one")
             continue
         at, levels = fo + _level_size(d3dfmt, w, h), []
         for k in range(1, count):
             size = _level_size(d3dfmt, max(1, w >> k), max(1, h >> k))
             levels.append(raw[at:at + size])
             at += size
-        if at > len(raw):
-            log(f"  picture {idx}: its small levels are cut off, so it gets one level")
+        if levels and at > following[fo]:
+            log(f"  {file}, picture {idx}: its small levels run into what comes next in the file, so it gets one level")
         elif levels:
             found[idx] = levels
     return found
 
 
-def _sharper(mdl, record):
+def _sharper(mdl, record, where, log):
     """By how many half levels DOA2U draws a material's first picture sharper than its size asks for: its LOD bias is -0.5 times
-    this byte (DOA2.xbe 0x286D30)."""
-    return mdl[record + 0x79]
+    this byte (DOA2.xbe 0x286D30). DOA4 keeps 32 times the bias in ten bits with a sign, so a byte over 32 can only be damage: the
+    material then gets the usual 4 and `log` a line; `where` names the material for it."""
+    steps = mdl[record + 0x79]
+    if steps > 32:
+        log(f"  {where}: a LOD bias of {-0.5 * steps}, which cannot be, so it gets -2")
+        return 4
+    return steps
 
 
 def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
@@ -593,6 +602,8 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
         groups.setdefault((sort_bucket, shader_id, tex0, sub_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper), []).append((bytes(vbuf), len(used), new_idxs))
         total_submeshes += 1
 
+    sharper_of = {}
+
     def emit_object(oi, transform=None, obj_scale=1.0, clamp_r=0.0, is_sky_obj=False, force_cutout=False, fade_tag=None):
         ptr = obj_ptrs[oi]
         nxt_ptr = (obj_ptrs[oi+1] - 0x14) if oi + 1 < n_obj else len(mdl)
@@ -793,7 +804,9 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             tex0 = struct.unpack_from('<I', mdl, mpos + 0x6C)[0]
             if tex0 >= len(textures):
                 continue
-            sharper = _sharper(mdl, mpos) if own_bias else 0
+            if own_bias and mpos not in sharper_of:                 # a part that stands in several places is emitted several times
+                sharper_of[mpos] = _sharper(mdl, mpos, f"stage_{stage_code}.xpr, part {oi}", log)
+            sharper = sharper_of.get(mpos, 0)
             # Skip ONLY 16x16 dark solid DXT1 Slot 1 shadow/fog curtains (keeps ALL real 32x32..512x512 geometry!).
             # On SEA, TEX[77] is the dark teal-steel structural frame used on pillars/mullions -> keep it!
             if skip_slot1_lightmaps and sc_upper != 'SEA' and s_idx == 1 and tex0 in dark_dxt1_texs:

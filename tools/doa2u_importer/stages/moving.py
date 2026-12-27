@@ -476,7 +476,7 @@ def _build_dynamic_gl1_rabbit_mesh(xpr_raw, cat_raw, tex_idx_out, custom_tag=0xD
 
 
 def _build_dynamic_bc_water_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcolor_mult=1.35,
-                                x_offset=0.0, y_offset=0.0, z_offset=0.0, yaw_deg=0.0, clamp_r=740.0, own_bias=False):
+                                x_offset=0.0, y_offset=0.0, z_offset=0.0, yaw_deg=0.0, clamp_r=740.0, *, own_bias, log):
     """Build a dedicated dynamic Slot-1 water mesh (e.g. BC obj[279]/obj[280]) with permanent
     vertex-0 sentinel 0xD250CAFE so C++ scrolls UVs and ripples waves live every frame.
     `own_bias`: with DOA2U's LOD bias, which is another one for obj[279] than for the rest of the stage."""
@@ -543,7 +543,7 @@ def _build_dynamic_bc_water_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcol
         'custom_tag': custom_tag,
     }
     if own_bias:
-        mat['lod_bias'] = -0.5 * _sharper(mdl, pos)
+        mat['lod_bias'] = -0.5 * _sharper(mdl, pos, f"stage_BC.xpr, part {oi}", log)
     return (bytes(vb), out_nv, idxs, mat)
 
 
@@ -1228,9 +1228,10 @@ def _build_dynamic_sea_godrays(raw, custom_tag=0xD2F90024):
     return (bytes(vb), out_nv, idxs, mat)
 
 
-def _build_dynamic_sea_uv_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcolor_mult=1.0):
+def _build_dynamic_sea_uv_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcolor_mult=1.0, *, own_bias, log):
     """Pack a single stage_SEA Slot-1 water/caustic mesh (obj[12] surface or obj[15] seafloor caustics)
-    into a dedicated dynamic VBUF with clean Y lift so C++ smoothly animates its UVs with zero Z-fighting."""
+    into a dedicated dynamic VBUF with clean Y lift so C++ smoothly animates its UVs with zero Z-fighting.
+    `own_bias`: with DOA2U's LOD bias, which is another one for obj[12] than for most of the stage."""
     common0, usz = struct.unpack_from('<II', raw, 0x0C)
     mdl = raw[0x14:0x14 + usz]
     n_obj = struct.unpack_from('<I', mdl, 4)[0]
@@ -1255,7 +1256,7 @@ def _build_dynamic_sea_uv_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcolor
         if t0 < 0 or icnt == 0 or istart + icnt + 2 > total_nidx:
             continue
         if tex0 < 0:
-            tex0 = t0
+            tex0, first = t0, pos - sz
         raw_i = struct.unpack_from(f'<{icnt + 2}H', raw, idx_off + istart * 2)
         used = sorted(set(raw_i))
         base_v = 1 + len(vlist)
@@ -1286,6 +1287,8 @@ def _build_dynamic_sea_uv_obj(raw, oi, extra_y, custom_tag, alpha_mode=3, vcolor
         'dedicated_vb': True,
         'custom_tag': custom_tag,
     }
+    if own_bias and tex0 >= 0:
+        mat['lod_bias'] = -0.5 * _sharper(mdl, first, f"stage_SEA.xpr, part {oi}", log)
     return (bytes(vb), out_nv, idxs, mat)
 
 

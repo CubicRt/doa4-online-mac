@@ -128,7 +128,7 @@ def _one_model(sources, code, sky, least_pictures, upscaled, tables, log):
     textures.append(_make_solid_white_tex())
     # Smooth outer backdrop dome (r=750m) behind DOA2U's real textured sky/clouds so no black gaps can appear
     merged_meshes.insert(0, _build_sky_dome(white_idx, sky_mode=sky, radius=750.0))
-    return raw2u, doa2u_dat, textures, {} if upscaled else read_small_levels(raw2u, log), merged_meshes
+    return raw2u, doa2u_dat, textures, {} if upscaled else read_small_levels(raw2u, f'stage_{code}.xpr', log), merged_meshes
 
 
 def _one_floor(raw2u, doa2u_dat, code, tables, log):
@@ -173,8 +173,8 @@ def _frozen_peaks(sources, upscaled, log):
     map1 = [add_tex(t) for t in tex1]
     map2 = [add_tex(t) for t in tex2]
     small = {}
-    for raw, numbers in () if upscaled else ((raw1, map1), (raw2, map2)):
-        for idx, levels in read_small_levels(raw, log).items():
+    for raw, file, numbers in () if upscaled else ((raw1, 'stage_GL1.xpr', map1), (raw2, 'stage_GL2.xpr', map2)):
+        for idx, levels in read_small_levels(raw, file, log).items():
             small.setdefault(numbers[idx], levels)
     white_idx = add_tex(_make_solid_white_tex())
     snow_tex_idx = add_tex(_make_snowflake_tex())
@@ -267,9 +267,9 @@ def _new_zack_island(sources, upscaled, log):
     merged_meshes.append(_build_dynamic_bc_instanced_prop(raw2u, 0, 128, 4, 0xD2F9000F, scale=1.12, ambient_boost=0.68, subdivide=upscaled))
     # 5. Dynamic scrolling + 3D multi-axis wave ocean shimmer layers (obj[279] tex 35 & obj[280] tex 6, 0xD2F90003/4)
     merged_meshes.append(_build_dynamic_bc_water_obj(raw2u, 279, extra_y=0.012, custom_tag=0xD2F90003,
-                                                     alpha_mode=3, vcolor_mult=1.35, own_bias=not upscaled))
+                                                     alpha_mode=3, vcolor_mult=1.35, own_bias=not upscaled, log=log))
     merged_meshes.append(_build_dynamic_bc_water_obj(raw2u, 280, extra_y=0.026, custom_tag=0xD2F90004,
-                                                     alpha_mode=3, vcolor_mult=1.35, own_bias=not upscaled))
+                                                     alpha_mode=3, vcolor_mult=1.35, own_bias=not upscaled, log=log))
     # 6. Drifting ocean sky/cloud reflection layer (tex 15 from obj[77,79,81], 0xD2F90016)
     merged_meshes.append(_build_dynamic_bc_cloud_refl(15, custom_tag=0xD2F90016))
     # 7. Dynamic lapping shoreline surf foam rings (obj[285,289,...,325] tex 7/8/9, 0xD2F90006/7/8)
@@ -321,9 +321,11 @@ def _aquarium(sources, upscaled, log):
     # 2. 8 UV-scrolling volumetric underwater god-ray curtains (obj[4..11], tex 33, additive)
     merged_meshes.append(_build_dynamic_sea_godrays(raw2u, custom_tag=0xD2F90024))
     # 3. Rippling overhead ocean water surface (obj[12], tex 34, additive)
-    merged_meshes.append(_build_dynamic_sea_uv_obj(raw2u, 12, extra_y=0.0, custom_tag=0xD2F90025, alpha_mode=3, vcolor_mult=0.95))
+    merged_meshes.append(_build_dynamic_sea_uv_obj(raw2u, 12, extra_y=0.0, custom_tag=0xD2F90025, alpha_mode=3, vcolor_mult=0.95,
+                                                   own_bias=not upscaled, log=log))
     # 4. 32-frame animated seafloor caustics (obj[15], tex 35 -> 30 Hz flipbook 0x77ECC0, lifted +0.012m)
-    merged_meshes.append(_build_dynamic_sea_uv_obj(raw2u, 15, extra_y=0.012, custom_tag=0xD2F90026, alpha_mode=3, vcolor_mult=0.95))
+    merged_meshes.append(_build_dynamic_sea_uv_obj(raw2u, 15, extra_y=0.012, custom_tag=0xD2F90026, alpha_mode=3, vcolor_mult=0.95,
+                                                   own_bias=not upscaled, log=log))
     # 5. 4 interactive hanging steel chains (obj[16] x 7 links x 4 chains = 28 links, exact DOA2U 0x7804E0)
     merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 16, 28, 0xD2F90027, scale=1.0, alpha_mode=0, vcolor_boost=1.10))
     # 6. ALL 4 Big Swimmers (5-pose APV morphs + sightline fade) + 4 Additive Projected Caustic Dorsal Overlays (32-frame 30Hz!):

@@ -2,14 +2,19 @@
 
   py -3 -B tests/tools/test_stage_convert.py -v        needs numpy and Pillow, so not -I with per-user packages
 
-Most tests use small made-up game files that are built here. The proof needs the games, and output of the converter as it was
-before it moved into the importer; a test whose folder is not given in the environment says "skipped" with the variable's name:
-  DOA2U_TEST_FOLDER       the folder that holds DOA2U's datahdd.afs, or the one above it
-  DOA4_TEST_FOLDER        the folder that holds DOA4's stg.afs
-  DOA2U_STAGES_REFERENCE  <stage>/original/ and <stage>/upscaled/ with stage.tp and stage_dat.bin, <stage>/pictures/ with the
-                          finished pictures as <name>.png, <stage>/sounds/ with the sound files
-  DOA2U_STAGES_OLD_TREE   the tree that still has the old converter
-Upscaled references hold only for the numpy and Pillow they were made with: make them with the importer's own Python.
+Most tests use small made-up game files that are built here. The rest needs the games and stage files made from them; a test whose
+folder is not given in the environment says "skipped" with the variable's name:
+  DOA2U_TEST_FOLDER        the folder that holds DOA2U's datahdd.afs, or the one above it
+  DOA4_TEST_FOLDER         the folder that holds DOA4's stg.afs
+  DOA2U_STAGES_REFERENCE   what THIS converter gave (class SameAsBefore): <stage>/original/ and <stage>/upscaled/ with stage.tp and
+                           stage_dat.bin, <stage>/sounds/ with the sound files, <stage>/pictures/ with the finished pictures as
+                           <name>.png. It holds since the commit after 7ff30020, which gave the Aquarium's water DOA2U's LOD bias.
+                           A change that alters the output on purpose needs a new one, made in a folder that has only the pictures:
+                             <the importer's python> tests/tools/test_stage_convert.py --make-reference <folder>
+                           The upscaled files hold only for the numpy and Pillow they were made with.
+  DOA2U_STAGES_OLD_OUTPUT  what the OLD converter gave, before it moved into the importer (class SameAsTheOldConverter): <stage>/
+                           original/ with stage.tp and stage_dat.bin. It cannot be made with this code.
+  DOA2U_STAGES_OLD_TREE    the tree that still has the old converter
 A failed check names files and lengths, never a value.
 """
 import ast
@@ -757,6 +762,58 @@ class DrawnFarAway(unittest.TestCase):
                     self.assertFalse([line for line in self.built(name, True, **{file.replace(".", "__"): damaged})[1] if "level" in line])
 
     @with_made_up_tables
+    def test_small_levels_never_reach_into_the_next_picture(self, _):
+        number = 23
+        for name, (file, _) in self.FILES.items():
+            raw = game_files()["datahdd.afs"][file]
+            entry = 0x14 + struct.unpack_from("<I", raw, 0x10)[0] + 20 * number
+            following = struct.unpack_from("<I", raw, entry + 20 + 4)[0]                # it starts right behind the last level
+            for by, kept in ((0, 5), (1, 1)):
+                damaged = changed(raw, entry + 20 + 4, "<I", following - by)
+                with self.subTest(name, by=by):
+                    stage, lines = self.built(name, **{file.replace(".", "__"): damaged})
+                    self.assertEqual(len(levels_as_drawn(stage)[number]), kept)
+                    self.assertEqual(len([line for line in lines if "picture %d:" % number in line]), 1 if kept == 1 else 0)
+            # the next picture of the list need not be the next one in the file
+            one, two = (struct.unpack_from("<I", raw, entry + 20 * k + 4)[0] for k in (1, 2))
+            swapped = changed(changed(raw, entry + 20 + 4, "<I", two), entry + 40 + 4, "<I", one - 1)
+            with self.subTest(name, by="the one after the next"):
+                self.assertEqual(len(levels_as_drawn(self.built(name, **{file.replace(".", "__"): swapped})[0])[number]), 1)
+
+    @with_made_up_tables
+    def test_the_log_names_the_file_of_a_picture(self, _):
+        """Frozen Peaks is made of two, and both count their pictures from 0."""
+        for archive_name, file in (("datahdd.afs", "stage_GL1.xpr"), ("datadvd.afs", "stage_GL2.xpr")):
+            raw = game_files()[archive_name][file]
+            entry = 0x14 + struct.unpack_from("<I", raw, 0x10)[0] + 20 * 7
+            lines = self.built(PEAKS, **{file.replace(".", "__"): changed(raw, entry + 14, "B", 0)})[1]
+            lines = [line for line in lines if "picture 7:" in line]
+            self.assertEqual((len(lines), [file in line for line in lines]), (1, [True]), file)
+
+    @with_made_up_tables
+    def test_a_lod_bias_the_game_cannot_hold_is_damage(self, _):
+        """DOA4 keeps 32 times the bias in ten bits with a sign: -16 fits, more does not."""
+        sea, island = game_files()["datahdd.afs"]["stage_SEA.xpr"], game_files()["datahdd.afs"]["stage_BC.xpr"]
+        for steps, bias in ((32, -16.0), (33, -2.0), (255, -2.0)):
+            for name, file, raw, part, mark in ((AQUARIUM, "stage_SEA.xpr", sea, 3, 0xD2F9003B), (AQUARIUM, "stage_SEA.xpr", sea, 12, 0xD2F90025),
+                                                (ISLAND, "stage_BC.xpr", island, 279, 0xD2F90003)):
+                with self.subTest(file, part=part, steps=steps):
+                    place = 0x14 + struct.unpack_from("<I", raw, 0x28 + 4 * part)[0] + 0x90
+                    damaged = changed(raw, place + 0x79, "B", steps)            # the first of the part's two materials
+                    stage, lines = self.built(name, **{file.replace(".", "__"): damaged})
+                    picture_of = struct.unpack_from("<I", raw, place + 0x6C)[0]
+                    self.assertIn(bias, lod_biases(stage)[mark, picture_of])
+                    self.assertEqual({b for biases in lod_biases(stage).values() for b in biases}, {bias, -2.0})
+                    lines = [line for line in lines if "LOD bias" in line]
+                    self.assertEqual([file in line and "part %d:" % part in line for line in lines], [True] * (steps > 32))
+                    self.assertFalse([line for line in self.built(name, True, **{file.replace(".", "__"): damaged})[1] if "LOD bias" in line])
+
+        # a palm that stands in several places is still one damaged place
+        place = 0x14 + struct.unpack_from("<I", island, 0x28 + 4 * 244)[0] + 0x90
+        lines = self.built(ISLAND, stage_BC__xpr=changed(island, place + 0x79, "B", 33))[1]
+        self.assertEqual(len([line for line in lines if "part 244:" in line]), 1)
+
+    @with_made_up_tables
     def test_the_lod_bias_is_doa2us(self, _):
         def with_bias(raw, **parts):
             for part, steps in parts.items():
@@ -774,6 +831,10 @@ class DrawnFarAway(unittest.TestCase):
         got = lod_biases(self.built(AQUARIUM, stage_SEA__xpr=raw)[0])
         self.assertEqual((got.pop((0xD2F9003B, 3)), got.pop((0xD2F9003B, 13))), ([-0.5], [-1.5]))
         self.assertEqual({bias for biases in got.values() for bias in biases}, {-2.0})
+        water = with_bias(game_files()["datahdd.afs"][file], p12=5)
+        got = lod_biases(self.built(AQUARIUM, stage_SEA__xpr=water)[0])
+        self.assertEqual([biases for (mark, _), biases in got.items() if mark == 0xD2F90025], [[-2.5]])
+        self.assertTrue(self.built(AQUARIUM, True, stage_SEA__xpr=water)[0] == self.built(AQUARIUM, True)[0])
         # two parts with one picture stay apart, and in the order of before
         both = with_bias(changed(raw, 0x14 + struct.unpack_from("<I", raw, 0x28 + 4 * 13)[0] + 0x90 + 0x6C, "<I", 3), p3=1, p13=3)
         self.assertEqual(lod_biases(self.built(AQUARIUM, stage_SEA__xpr=both)[0])[0xD2F9003B, 3], [-0.5, -1.5])
@@ -1092,22 +1153,44 @@ def digest_of(*path):
         return digest(f.read())
 
 
-@needs_numpy
-class Proof(unittest.TestCase):
-    """The converter gives what it gave before it moved, byte for byte."""
+MAKE_REFERENCE = "--make-reference"
 
+
+class WithTheGames(unittest.TestCase):
     def setUp(self):
         doa2u, doa4 = folder_of("DOA2U_TEST_FOLDER"), folder_of("DOA4_TEST_FOLDER")
         afs = folders.resolve_doa2u_folder(doa2u)
         self.sources = convert.StageSources(os.path.join(afs, "datahdd.afs"), os.path.join(afs, "datadvd.afs"),
                                             os.path.join(doa4, "stg.afs"), folders.find_xbe(afs))
 
+    def inside(self, variable, *parts):
+        """A file or folder in the folder that a variable names"""
+        path = os.path.join(folder_of(variable), *parts)
+        if not os.path.exists(path):
+            self.fail("%s names a folder without %s; the head of this file says what belongs there" % (variable, "/".join(parts)))
+        return path
+
+    def stage_files(self, variable, name, kind):
+        found = []
+        for file in ("stage.tp", "stage_dat.bin"):
+            with open(self.inside(variable, name, kind, file), "rb") as f:
+                found.append(f.read())
+        return found
+
+
+@needs_numpy
+class SameAsBefore(WithTheGames):
+    """The converter gives the bytes it gave when the reference was made: in every run, in any order of the stages, and until a change
+    alters them. The reference comes from this same code, so it does not show that those bytes are right. That is for others: small
+    levels and LOD bias for DrawnFarAway and SmallLevels, with made-up files; the rest for SameAsTheOldConverter."""
+
     def same(self, name, kind, got):
-        for file, data in zip(("stage.tp", "stage_dat.bin"), got):
-            self.assertTrue(digest(data) == digest_of(folder_of("DOA2U_STAGES_REFERENCE"), name, kind, file), "%s, %s %s" % (name, kind, file))
+        for file, data, want in zip(("stage.tp", "stage_dat.bin"), got, self.stage_files("DOA2U_STAGES_REFERENCE", name, kind)):
+            self.assertTrue(digest(data) == digest(want), "%s, %s %s is not what the reference has. After a change that is meant to "
+                            "alter it, make a new one (%s); an older reference fails here too" % (name, kind, file, MAKE_REFERENCE))
 
     def finished(self, name):
-        folder = os.path.join(folder_of("DOA2U_STAGES_REFERENCE"), name, "pictures")
+        folder = self.inside("DOA2U_STAGES_REFERENCE", name, "pictures")
         return {file[:-4]: Image.open(os.path.join(folder, file)) for file in os.listdir(folder)}
 
     def test_original_pictures_in_any_order(self):
@@ -1125,10 +1208,30 @@ class Proof(unittest.TestCase):
 
     def test_sounds(self):
         for name in convert.STAGES:
-            folder = os.path.join(folder_of("DOA2U_STAGES_REFERENCE"), name, "sounds")
+            folder = self.inside("DOA2U_STAGES_REFERENCE", name, "sounds")
             got = {file: digest(data) for file, data in sounds.build_sounds(name, self.sources).items()}
             self.assertEqual(sorted(got), sorted(os.listdir(folder)))
             self.assertEqual([file for file in got if got[file] != digest_of(folder, file)], [])
+
+
+@needs_numpy
+class SameAsTheOldConverter(WithTheGames):
+    """What the old converter gave, for the set with DOA2U's own pictures: every picture's level 0 and all of stage_dat.bin. It had no
+    small levels, and one LOD bias for everything, so it says nothing about those. The meshes are not compared here."""
+
+    def test_level_0_of_every_picture_and_the_floor(self):
+        folder_of("DOA2U_STAGES_OLD_OUTPUT")
+        for name in convert.STAGES:
+            with self.subTest(name):
+                stage, floor_file = self.stage_files("DOA2U_STAGES_OLD_OUTPUT", name, "original")
+                old = levels_as_drawn(stage)
+                self.assertTrue(all(len(levels) == 1 for levels in old),
+                                "DOA2U_STAGES_OLD_OUTPUT names newer files: the old converter gave every picture one level")
+                new_stage, new_floor = convert.build_stage(name, self.sources)
+                new = levels_as_drawn(new_stage)
+                self.assertEqual(len(new), len(old))
+                self.assertEqual([i for i, levels in enumerate(old) if new[i][0] != levels[0]], [], "pictures with another level 0")
+                self.assertTrue(new_floor == floor_file, "stage_dat.bin")
 
     def test_the_snowmans_place_is_the_old_one(self):
         with open(os.path.join(folder_of("DOA2U_STAGES_OLD_TREE"), "tools", "doa2u_stage_to_doa4.py"), encoding="utf-8") as f:
@@ -1136,5 +1239,28 @@ class Proof(unittest.TestCase):
         self.assertTrue(convert._snowman(self.sources.doa2u("stage_GL1.xpr")) == [float(v) for v in old.groups()])
 
 
+def make_reference(folder):
+    """What SameAsBefore compares with, out of the games and folder/<stage>/pictures/. Files that are there are never written over."""
+    games = WithTheGames()
+    games.setUp()
+    for name in convert.STAGES:
+        there = os.listdir(os.path.join(folder, name))
+        if there != ["pictures"]:
+            sys.exit("%s has %s; it may have only pictures" % (os.path.join(folder, name), sorted(there)))
+    for name in convert.STAGES:
+        pictures = os.path.join(folder, name, "pictures")
+        done = {file[:-4]: Image.open(os.path.join(pictures, file)) for file in os.listdir(pictures)}
+        files = {("sounds", file): data for file, data in sounds.build_sounds(name, games.sources).items()}
+        for kind, given in (("original", None), ("upscaled", done)):
+            files[kind, "stage.tp"], files[kind, "stage_dat.bin"] = convert.build_stage(name, games.sources, given)
+        for (kind, file), data in files.items():
+            os.makedirs(os.path.join(folder, name, kind), exist_ok=True)
+            with open(os.path.join(folder, name, kind, file), "xb") as f:
+                f.write(data)
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == [MAKE_REFERENCE] and len(sys.argv) == 3:
+        make_reference(sys.argv[2])
+    else:
+        unittest.main()
