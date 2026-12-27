@@ -52,6 +52,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool GetGpuTimingStats(rex::pace_stats::GpuTimingStats* out) const override;
 
  private:
+  void ReleaseSurfaceResources();
+
   SDL_GPUDevice* device_ = nullptr;
   SDL_Window* window_ = nullptr;
   SDL_GPUCommandBuffer* cmd_ = nullptr;

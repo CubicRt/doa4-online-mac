@@ -39,7 +39,8 @@ constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept 
     case ShaderFormatKind::kSpirv:
       return SDL_GPU_SHADERFORMAT_SPIRV;
     case ShaderFormatKind::kMsl:
-      return SDL_GPU_SHADERFORMAT_MSL;
+      // imgui_impl_sdlgpu3 loads precompiled METALLIB shaders on macOS Metal.
+      return SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB;
   }
   return SDL_GPU_SHADERFORMAT_DXBC;
 }
@@ -87,6 +88,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
                     "doa4_native requires an SDL window handle (NativeWindow::sdl is null)");
   }
 
+  // Tear down any previously claimed surface/device before creating a replacement.
+  if (device_ || window_ || cmd_ || imgui_initialized_) {
+    ReleaseSurfaceResources();
+  }
+
   const SDL_GPUShaderFormat format = ToSdlShaderFormat(DefaultShaderFormat(CurrentPlatform()));
   const char* dbg_env = std::getenv("DOA4_NATIVE_GPU_DEBUG");
   const bool debug_mode = dbg_env != nullptr && dbg_env[0] == '1';
@@ -101,6 +107,8 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   if (!SDL_ClaimWindowForGPUDevice(device, sdl_window)) {
     const std::string err = std::format("SDL_ClaimWindowForGPUDevice failed: {}", SDL_GetError());
     SDL_DestroyGPUDevice(device);
+    window_ = nullptr;
+    device_ = nullptr;
     return rex::Err(rex::ErrorCategory::kPlatform, err);
   }
 
@@ -190,7 +198,8 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
   // UISystem::DrawOverlays calls RenderOverlays, so fall back to IUISystem's IO context pointer.
   ImGuiContext* ctx = ImGui::GetCurrentContext();
   if (!ctx) {
-    if (auto* ui = REX_INTERFACE(rex::ui::IUISystem)) {
+    if (auto* ui = REX_INTERFACE(rex::ui::IUISystem);
+        ui && !ui->IsHeadless() && ui->HasWindow()) {
       ctx = ui->GetImGuiIO().Ctx;
     }
   }
@@ -247,10 +256,7 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   present_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Doa4NativeGraphicsDriver::Shutdown() {
-  Doa4NativeGraphicsDriver* expected = this;
-  g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-
+void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   if (cmd_) {
     SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
@@ -263,10 +269,13 @@ void Doa4NativeGraphicsDriver::Shutdown() {
     SDL_WaitForGPUIdle(device_);
   }
 
-  // Review Focus #2 guard: shut down ImGui_ImplSDLGPU3 only when both initialized and its ImGui
-  // context is still recorded, scoping the context and restoring the caller's context afterward.
+  // Review Focus #2 guard: shut down ImGui_ImplSDLGPU3 only when initialized, IUISystem is still
+  // alive with an open window, and its live ImGuiContext matches imgui_ctx_.
   if (ShouldShutdownImGuiBackend(imgui_initialized_, imgui_ctx_ != nullptr)) {
-    {
+    auto* ui = REX_INTERFACE(rex::ui::IUISystem);
+    const bool ctx_alive =
+        ui && !ui->IsHeadless() && ui->HasWindow() && ui->GetImGuiIO().Ctx == imgui_ctx_;
+    if (ctx_alive) {
       ScopedImGuiContext scope(imgui_ctx_);
       ImGui_ImplSDLGPU3_Shutdown();
     }
@@ -286,6 +295,13 @@ void Doa4NativeGraphicsDriver::Shutdown() {
 
   surface_w_ = 0;
   surface_h_ = 0;
+  logged_backend_ = false;
+}
+
+void Doa4NativeGraphicsDriver::Shutdown() {
+  Doa4NativeGraphicsDriver* expected = this;
+  g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+  ReleaseSurfaceResources();
 }
 
 rex::u64 Doa4NativeGraphicsDriver::GetSwapCount() const {
