@@ -524,7 +524,6 @@ static void CopyOf_sub_82528190(PPCContext& __restrict ctx, uint8_t* base, Windo
 	ctx.lr = 0x82528198;
 	__savegprlr_22(ctx, base);
 	// stfd f30,-104(r1)
-	ctx.fpscr.DisableFlushMode();
 	REX_STACK_STORE_U64(ctx.r1.u32 + -104, ctx.f30.u64);
 	// stfd f31,-96(r1)
 	REX_STACK_STORE_U64(ctx.r1.u32 + -96, ctx.f31.u64);
@@ -785,11 +784,11 @@ loc_82528340:
 	// stw r11,100(r1)
 	REX_STACK_STORE_U32(ctx.r1.u32 + 100, ctx.r11.u32);
 	// lfd f0,80(r1)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f0.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + 80);
 	// lfd f13,88(r1)
 	ctx.f13.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + 88);
 	// fcfid f12,f0
+	ctx.fpscr.DisableFlushMode();
 	ctx.f12.f64 = f64(ctx.f0.s64);
 	// fcfid f11,f13
 	ctx.f11.f64 = f64(ctx.f13.s64);
@@ -857,7 +856,6 @@ loc_825283B8:
 	// addi r1,r1,240
 	ctx.r1.s64 = ctx.r1.s64 + 240;
 	// lfd f30,-104(r1)
-	ctx.fpscr.DisableFlushMode();
 	ctx.f30.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -104);
 	// lfd f31,-96(r1)
 	ctx.f31.u64 = REX_STACK_LOAD_U64(ctx.r1.u32 + -96);

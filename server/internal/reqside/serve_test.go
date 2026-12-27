@@ -2969,7 +2969,7 @@ func TestMatchAttestationAndForfeitEndToEnd(t *testing.T) {
 	}
 	settledB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
 	if err != nil || settledB.MatchSeq != 200 || settledB.Status != wire.MatchStatusSettled ||
-		settledB.NewGp != 9900 || settledB.GpDelta != -100 || settledB.NewCash != 10000 || settledB.CashDelta != 0 {
+		settledB.NewGp != 9900 || settledB.GpDelta != -100 || settledB.NewCash != 10100 || settledB.CashDelta != 100 {
 		t.Fatalf("B MATCH_SETTLED = (%+v, %v)", settledB, err)
 	}
 
@@ -4585,8 +4585,8 @@ func TestMatchStartExAlpha152RoomAndRefusal(t *testing.T) {
 	if rA, err := wire.UnmarshalMatchSettled(a.expect(wire.TypeMatchSettled).Body); err != nil || rA.GpDelta != 100 || rA.CashDelta != 200 {
 		t.Fatalf("A ranked MATCH_START_EX(Flags=0) = (%+v, %v), want GpDelta=100 CashDelta=200", rA, err)
 	}
-	if rB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body); err != nil || rB.GpDelta != -100 || rB.CashDelta != 0 {
-		t.Fatalf("B ranked MATCH_START_EX(Flags=0) = (%+v, %v), want GpDelta=-100 CashDelta=0", rB, err)
+	if rB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body); err != nil || rB.GpDelta != -100 || rB.CashDelta != 100 {
+		t.Fatalf("B ranked MATCH_START_EX(Flags=0) = (%+v, %v), want GpDelta=-100 CashDelta=100", rB, err)
 	}
 
 	// Clean up sidNorm.
@@ -4597,8 +4597,9 @@ func TestMatchStartExAlpha152RoomAndRefusal(t *testing.T) {
 	ack(t, a.next(), seq)
 
 	// 3. Alpha-152 room accepts TypeMatchStartEx(MatchStartFlagUnrankedAlpha) and settles GpDelta=0, CashDelta>0.
-	// Note: A currently has 10100 GP, streak 1, cash 10200; B has 9900 GP, streak 0, cash 10000.
+	// Note: A currently has 10100 GP, streak 1, cash 10200; B has 9900 GP, streak 0, cash 10100.
 	// Win delta for A vs B (10100 vs 9900, 2 rounds, streak 1) = 100 base + 0 upset + 10 streak = 110 -> 200% cash = 220.
+	// Win delta for B vs A (9900 vs 10100, 2 rounds, streak 0) = 100 base + 8 upset = 108 -> loss base 54 -> 200% cash = 108.
 	sidAlpha := [8]byte{'A', 'L', 'P', 'H', 'A', 1, 5, 2}
 	seq = a.send(wire.TypeRoomCreate, wire.RoomCreate{
 		Sid: sidAlpha, PublicSlots: 4, PrivateSlots: 0,
@@ -4635,8 +4636,8 @@ func TestMatchStartExAlpha152RoomAndRefusal(t *testing.T) {
 		t.Fatalf("A alpha MATCH_SETTLED = (%+v, %v), want GP=10100 GpDelta=0 CashDelta=220 NewCash=10420", settledA, err)
 	}
 	settledB, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
-	if err != nil || settledB.Status != wire.MatchStatusSettled || settledB.NewGp != 9900 || settledB.GpDelta != 0 || settledB.CashDelta != 0 || settledB.NewCash != 10000 {
-		t.Fatalf("B alpha MATCH_SETTLED = (%+v, %v), want GP=9900 GpDelta=0 CashDelta=0 NewCash=10000", settledB, err)
+	if err != nil || settledB.Status != wire.MatchStatusSettled || settledB.NewGp != 9900 || settledB.GpDelta != 0 || settledB.CashDelta != 108 || settledB.NewCash != 10208 {
+		t.Fatalf("B alpha MATCH_SETTLED = (%+v, %v), want GP=9900 GpDelta=0 CashDelta=108 NewCash=10208", settledB, err)
 	}
 	inspA, err := se.st.InspectPlayer(a.w.Number)
 	if err != nil || inspA.Gp0f != 10100 || inspA.WinStreak0f != 1 || inspA.ZackCash != 10420 {
@@ -4667,7 +4668,7 @@ func TestMatchStartExAlpha152RoomAndRefusal(t *testing.T) {
 		t.Fatalf("A sticky-OR MATCH_SETTLED = (%+v, %v)", settledA2, err)
 	}
 	settledB2, err := wire.UnmarshalMatchSettled(b.expect(wire.TypeMatchSettled).Body)
-	if err != nil || settledB2.GpDelta != 0 || settledB2.CashDelta != 0 {
+	if err != nil || settledB2.GpDelta != 0 || settledB2.CashDelta != 108 || settledB2.NewCash != 10316 {
 		t.Fatalf("B sticky-OR MATCH_SETTLED = (%+v, %v)", settledB2, err)
 	}
 }

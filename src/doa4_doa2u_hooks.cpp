@@ -48,6 +48,10 @@
 #include "doa4_acc_camera.h"
 #include "doa4_acc_camera_bridge.h"
 #include "doa4_acc_overlay.h"
+#include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 #include "doa4_acc_runtime.h"
 #include "doa4_acc_select.h"
 #include "doa4_costume_filter.h"
@@ -201,6 +205,12 @@ REX_HOOK_RAW(sub_82374858) {
 // After a move APPLY calls the game's fill sub_823538E0 again (fix 4b A3) and leaves every register as it was; RESTORE's
 // wrapper reads and writes none.
 REX_HOOK_RAW(sub_82354DB0) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kFighterUpdate, discard);
   if (!doa4::doa2u::Active()) return __imp__sub_82354DB0(ctx, base);
   if (doa4::source_neck_apply_hook) doa4::source_neck_apply_hook(ctx, base);
   __imp__sub_82354DB0(ctx, base);
@@ -210,6 +220,12 @@ REX_HOOK_RAW(sub_82354DB0) {
 // join, before the next loop pass's np frame hook), putting the saved head rows back (plan P4 shape B).
 // Also invokes the strictly read-only Frame Data 60 Hz sim-tick tap when enabled (even when doa2u::Active() is false).
 REX_HOOK_RAW(sub_824F4878) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kFrameTotal, discard);
   __imp__sub_824F4878(ctx, base);
   if (doa4::doa2u::Active() && doa4::source_neck_restore_hook) {
     doa4::source_neck_restore_hook(ctx, base);

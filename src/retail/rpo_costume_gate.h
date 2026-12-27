@@ -169,18 +169,18 @@ void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMa
 bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
 
 // ---- Room select parity with per-player custom costume catalogs (Task 5) ----
-// Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]); Alpha-152 gets max.by_character[16]
-// (retail costumes only, custom excluded) when include_alpha152 is true; non-open characters stay at FixedCount.
+// Open characters get catalog::TotalCountFor(cat, c, max.by_character[c]), Alpha-152 among them when include_alpha152 is
+// true (a room created with Alpha-152: Yes); non-open characters stay at FixedCount, whatever the catalog holds for them.
 // Empty/null catalog produces retail unlock parity identically to WriteFixedRow.
 void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
                   bool include_alpha152 = false);
 // Shared-select remote count row (sub_82523C18): for open characters, uses catalog::TotalCountFor(cat, c, max[c]) when
 // `cat` is available; otherwise preserves std::max(row[c], max[c]) so remote custom counts are never clamped down to
-// retail while low saves are still raised to retail parity. Alpha-152 gets max[16] when include_alpha152 is true.
+// retail while low saves are still raised to retail parity. Alpha-152 is open when include_alpha152 is true.
 void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max,
                         const catalog::Catalog* cat, bool include_alpha152 = false);
 // Outgoing room unlock snapshot (sub_82523A38): [2 + i] = catalog::TotalCountFor(own_cat, c, max[c]) when open
-// (or max[16] for Alpha-152 when include_alpha152 is true), else 0; [25] = [26] = 1; other bytes untouched.
+// (Alpha-152: when include_alpha152 is true), else 0; [25] = [26] = 1; other bytes untouched.
 // Returns false unless snap.size() == kSnapshotBytes.
 bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max,
                        const catalog::Catalog* own_cat, bool include_alpha152 = false);
@@ -194,8 +194,9 @@ int SelectSlotForMember(int member, int active_members, bool swap, bool team1_tw
 int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players, bool team1_two_players);
 
 // Pure local catalog builder from startup retail maxima, currently active Extras costume boxes, and startup applied
-// custom costume items (colour slots, DOA2U outfits, DOAX2 swimsuits, format 1 library costumes). Excludes Alpha-152
-// (kAlpha152Char) and computes shifted costume_index values whenever Extras boxes toggle.
+// custom costume items (colour slots, DOA2U outfits, DOAX2 swimsuits, format 1 library costumes). Computes shifted
+// costume_index values whenever Extras boxes toggle. Alpha-152's are in it too, in every room: the catalog says what this PC
+// has, and the counts (include_alpha152) decide whether she can be picked.
 struct LocalAppliedItem {
   uint8_t character = 0;
   uint32_t costume = 0;  // used directly for replaced entries; appended entries compute live index

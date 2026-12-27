@@ -114,6 +114,7 @@ struct LoadedSlot {
   const SlotDef* def = nullptr;
   std::shared_ptr<const afs::Source> tpr;  // the slot's file, or what stands in for it; null only when !usable
   bool stand_in = false;                   // not its own file: its stand-in entry, or another slot's file
+  bool in_memory = false;                  // its own bytes, made at this start and not read from the folder (MakeInMemory)
 };
 struct Status {
   // Every slot has bytes, as many as its size: its own file, its stand-in, or a file lent by another slot of its character.

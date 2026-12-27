@@ -98,6 +98,12 @@ constexpr uint32_t kCashPendingFlagAddr = 0x831A5FA0u;   // DAT_831a5fa0
 constexpr uint32_t kOnlinePointsNewAddr = 0x833FDC28u;   // DAT_833fdc28 (NEVER modified)
 constexpr uint32_t kOnlinePointsOldAddr = 0x830AD1D0u;   // DAT_830ad1d0
 constexpr uint32_t kCashEarnedDisplayAddr = 0x8303DB44u; // DAT_8303db44
+constexpr uint32_t kRatingRecordPtrAddr = 0x830AD1CCu;   // g_fight_RatingRecordPtr
+constexpr uint32_t kRatingRecordFallbackAddr = 0x8303DB5Cu;
+constexpr uint32_t kMatchParticipantDropMaskAddr = 0x830C1B70u;
+constexpr uint32_t kMatchRemoteAbortAddr = 0x831A5F98u;
+constexpr uint32_t kMatchWinnerSideAddr = 0x830366A5u;
+constexpr uint32_t kSlotToPadAddr = 0x830B8C80u;
 
 // DOA Online entry pop-up (sub_824A6BC8).
 constexpr uint32_t kOnlinePhaseAddr = 0x833FDB40u;       // DAT_833fdb40
@@ -197,7 +203,8 @@ void ClearActivePresentPromo() {
 }  // namespace doa4::rpo::promos
 
 // 1. Online Zack Cash scaling (sub_823EA018).
-// Shows predicted boosted cash delta on KO frame while letting authoritative MATCH_SETTLED commit cash & GP.
+// Shows predicted boosted cash delta on KO frame (full winDelta on win, 0.5x winDelta on completed loss)
+// while letting authoritative MATCH_SETTLED commit cash & GP.
 REX_HOOK_RAW(sub_823EA018) {
   if (!doa4::rpo::live::Online()) {
     __imp__sub_823EA018(ctx, base);
@@ -211,9 +218,34 @@ REX_HOOK_RAW(sub_823EA018) {
   const int32_t base_delta = static_cast<int32_t>(static_cast<uint32_t>(new_pts - old_pts));
   StoreU32(base, kCashPendingFlagAddr, 0u);
 
+  uint8_t local_team = 0xFFu;
+  for (uint8_t s = 0; s < 4u; ++s) {
+    if (LoadU8(base, kSlotToPadAddr + s) != 0xFFu) {
+      local_team = s & 1u;
+      break;
+    }
+  }
+  const uint32_t drop_mask = LoadU32(base, kMatchParticipantDropMaskAddr);
+  const uint32_t remote_abort = LoadU32(base, kMatchRemoteAbortAddr);
+  const uint8_t winner_side = LoadU8(base, kMatchWinnerSideAddr);
+  const bool completed_loss =
+      (drop_mask & 1u) == 0u && remote_abort == 0u && winner_side < 2u && local_team <= 1u &&
+      winner_side != local_team;
+
+  uint32_t rating_rec = LoadU32(base, kRatingRecordPtrAddr);
+  if (rating_rec == 0u) {
+    rating_rec = kRatingRecordFallbackAddr;
+  }
+  const int32_t win_base = static_cast<int32_t>(LoadU32(base, rating_rec + 0x1Cu));
+  const int32_t win_handicap = static_cast<int32_t>(LoadU32(base, rating_rec + 0x20u));
+  const int32_t win_streak = static_cast<int32_t>(LoadU32(base, rating_rec + 0x24u));
+  const int32_t win_delta = win_base + win_handicap + win_streak;
+
+  const int32_t cash_base =
+      doa4::rpo::economy::ComputePredictedPostMatchCashBase(base_delta, win_delta, completed_loss);
   const uint16_t pct = doa4::rpo::live::ZackCashPct();
-  const uint32_t boosted = doa4::rpo::promos::ScaleOnlineCash(base_delta, pct);
-  const int32_t display_delta = (base_delta > 0) ? static_cast<int32_t>(boosted) : base_delta;
+  const uint32_t boosted = doa4::rpo::promos::ScaleOnlineCash(cash_base, pct);
+  const int32_t display_delta = (cash_base > 0) ? static_cast<int32_t>(boosted) : 0;
   StoreU32(base, kCashEarnedDisplayAddr, static_cast<uint32_t>(display_delta));
 }
 

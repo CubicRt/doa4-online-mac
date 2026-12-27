@@ -439,6 +439,8 @@ if(DOA4_UNIFIED_ROLLBACK)
         src/rollback/rb_rung2_glue.cpp
         src/rollback/rb_owner_table.cpp
         src/rollback/rb_host_ring.cpp
+        src/rollback/rb_render_skip.cpp
+        src/rollback/rb_render_skip_hooks.cpp
         src/rollback/rb_sfx.cpp)
 
     # Pre-create dead_or_alive_4_recompiled from the patched sources so rexglue_setup_target links it directly.
@@ -493,7 +495,7 @@ set(DOA4_RELEASE_REPO "dwreckgg/doa4-online" CACHE STRING "GitHub repository of 
 set(DOA4_RELEASE_CHANNEL "alpha" CACHE STRING "Release channel (the tag prefix)")
 set(DOA4_RELEASE_PORT_COMMIT "" CACHE STRING "Port git commit SHA for official CI release cross-play build ID")
 set(DOA4_RELEASE_SDK_COMMIT "" CACHE STRING "SDK git commit SHA for official CI release cross-play build ID")
-set(DOA4_NETPLAY_VERSION "0.4.47" CACHE STRING "major.minor.patch of the next release, set by hand")
+set(DOA4_NETPLAY_VERSION "0.4.48" CACHE STRING "major.minor.patch of the next release, set by hand")
 target_compile_definitions(dead_or_alive_4 PRIVATE
     DOA4_RELEASE_TAG="${DOA4_RELEASE_TAG}"
     DOA4_RELEASE_REPO="${DOA4_RELEASE_REPO}"

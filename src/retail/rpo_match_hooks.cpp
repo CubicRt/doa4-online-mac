@@ -63,17 +63,23 @@
 #include <rex/ppc/hook.h>
 
 #include "../doa4_sdk.h"
+#include "../doa4_unlocked_fps.h"
 
 #include "../net/np_digest.h"
 #include "rp_hash.h"
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
 #include "rpo_costume_gate.h"
+#include "rpo_fight_conn_hud.h"
 #include "rpo_live.h"
 #include "rpo_match.h"
 #include "rpo_rollback_runtime.h"
 #include "rpo_match_hooks.h"
 #include "rollback/rb_announce.h"
+#include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 // The game's recvfrom thunk and its datagram handler, by their public names, so a hook on either still runs (none is
 // hooked today). Called by MwTake as the game's own receive loop calls them (sub_82449EA8, generated/default/
@@ -798,6 +804,12 @@ REX_HOOK_RAW(sub_824395E0) {
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kFiberTasks, discard);
   const auto fiber_pass = doa4::freecam::runtime::BeginFiberSchedulerPass(base);
   __imp__sub_824F31E8(ctx, base);
   doa4::freecam::runtime::EndFiberSchedulerPass(base, fiber_pass);
@@ -1037,6 +1049,7 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   }
   if (const std::optional<std::string> line = f.guard_line.Due(live::NonmemberInputs(), MwNowUs())) MwLog(*line);
   if (!in_room) {
+    doa4::rpo::fight_conn_hud::Clear();
     {
       std::lock_guard<std::mutex> l(g_latch_mu);
       g_latch.TakeForFrame(0);  // clears it
@@ -1072,6 +1085,25 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   Carrier* const carrier = live::MatchCarrier();  // nullptr only if the carrier stopped since InRoom: no wait then
   // (3) the view, the local id
   const int64_t now = MwNowUs();
+  {
+    // Sync fight conn-type HUD liveness on every frame head: clear immediately when leaving kSceneFight, opening
+    // the online pause menu (0x83033A7B), or entering a replay; otherwise keep the live snapshot timestamp fresh
+    // across lag/slowdown frames so icons never blink out on stalls.
+    namespace uf = doa4::unlocked_fps;
+    constexpr uint32_t kFightPauseMenuStateAddr = 0x83033A7Bu;
+    const bool hud_online = live::Online() && MwLoad32(base, uf::kRetailOnlineFlagAddr) != 0u;
+    const bool hud_fight = base[uf::kSceneStateAddr] == uf::kSceneFight;
+    const bool hud_pause_menu = base[kFightPauseMenuStateAddr] != 0u;
+    const bool hud_replay = base[uf::kReplayFlagAddr] != 0u;
+    if (!hud_online || !hud_fight || hud_pause_menu || hud_replay) {
+      doa4::rpo::fight_conn_hud::Clear();
+    } else {
+      const uint64_t steady_ms = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+              .count());
+      doa4::rpo::fight_conn_hud::Touch(steady_ms);
+    }
+  }
   const NetmatchView v = ReadNetmatch(base + kMwNetmatch);
   {
     std::optional<SceneGenSummary> finished_scene_gen;

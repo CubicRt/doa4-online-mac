@@ -4618,6 +4618,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const auto made = MakeColourFiles(colour_dir, game_root, !colour_override.empty());
     doa4::colour_costumes::Status colours =
         doa4::colour_costumes::Load(colour_dir, game_root, guest_, made ? &*made : nullptr);
+    // A slot still without its file (the folder cannot be written, or this process makes no files) is made in memory: a
+    // stand-in would show Alpha-152's own teal smoke round a recoloured body.
+    doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
+                                        doa4::colour_costumes::MakeSlotFile,
+                                        (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())), &colours);
     REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
     for (const std::string& note : colours.notes) REXLOG_WARN("[doa4][COLOURS] {}", note);
     colour->load_notes = colours.notes;

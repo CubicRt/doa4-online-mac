@@ -4208,6 +4208,57 @@ int main() {
     CHECK(!r.car.RecvForGame(&d, &from));
     r.car.Stop();
   }
+  {
+    // SendFromGameBothPaths: while on kRelay sends a single RELAY; once on kDirect duplicates over BOTH DIRECT and RELAY.
+    Lines* log = OwnLog();
+    Rig r;
+    Fake peer;
+    CHECK(peer.u.Open() && r.Up(true, false, log) && r.Hello());
+    const wire::Token tok = Tok(0xB4);
+    const uint32_t c = 2000000;
+    r.clock = c;
+    r.car.SetRoom(RoomEp(tok, {{kMe, r.Ep()}, {2, peer.u.Ep()}}));
+    // Still on kRelay: SendFromGameBothPaths emits one RELAY copy only.
+    const Bytes req1 = {0, 23, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x80, 0, 0, 7};
+    CHECK(r.car.SendFromGameBothPaths(2, req1));
+    const auto rel1 = TakeRelayTo(r, 2);
+    const auto dec1 = rel1 ? wire::DecodeRelay(*rel1) : std::nullopt;
+    CHECK(dec1 && dec1->payload == req1);
+    peer.Pump(40);
+    bool got_direct_on_relay = false;
+    for (const Bytes& b : peer.got) {
+      auto x = wire::DecodeDirect(b);
+      if (x && x->chan == 0) got_direct_on_relay = true;
+    }
+    CHECK(!got_direct_on_relay);
+    // Promote member 2 to kDirect via 3 direct probes + answers.
+    for (uint32_t x : {0u, 250u, 500u}) {
+      if (x > 0) r.Set(c + x);
+      auto p = TakeProbe(peer, tok, 2, c + x);
+      CHECK(p && Answer(r, peer, tok, 2, *p));
+    }
+    CHECK(r.car.counters().switches == 1);
+    const uint32_t dir_before = r.car.counters().direct_sent;
+    const uint32_t rel_before = r.car.counters().relays_queued;
+    const Bytes req2 = {0, 23, 9, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 0x80, 0, 0, 8};
+    CHECK(r.car.SendFromGameBothPaths(2, req2));
+    // Relay copy arrives at server AND direct copy arrives at peer!
+    const auto rel2 = TakeRelayTo(r, 2);
+    const auto dec2 = rel2 ? wire::DecodeRelay(*rel2) : std::nullopt;
+    CHECK(dec2 && dec2->payload == req2);
+    CHECK(W([&] {
+      peer.Pump(20);
+      for (const Bytes& b : peer.got) {
+        auto x = wire::DecodeDirect(b);
+        if (x && x->chan == 0 && x->payload == req2) return true;
+      }
+      return false;
+    }));
+    CHECK(r.car.counters().direct_sent == dir_before + 1);
+    CHECK(r.car.counters().relays_queued == rel_before + 1);
+    r.car.Stop();
+    g_log_checks.push_back({log, {54321, r.fake.u.port, peer.u.port}, "send both paths"});
+  }
   PreJoinProbeGroup();
   // a session whose fake port is known, for the grep (the HELLO_OK port 54321 is in every Rig's answers)
   std::vector<uint16_t> ports = {54321};

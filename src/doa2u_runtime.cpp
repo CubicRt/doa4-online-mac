@@ -4,6 +4,7 @@
 #include "net/np_session.h"
 #include "retail/rpo_rollback_runtime.h"
 #include "rollback/rb_announce.h"
+#include "rollback/rb_render_skip_hooks.h"
 #include "doa2u_bridge.h"
 #include "doa2u_surface.h"
 #include "doa2u_arm_roll.h"
@@ -1572,6 +1573,7 @@ constexpr std::array<uint32_t,4> kCameraGroups={168,184,400,528},kCameraGroupWor
 bool portrait_in_box(uint8_t* base,uint32_t p) { return REX_LOAD_U32(kBoxRecords)!=0 && REX_LOAD_U8(kBoxEnable+p)!=0; }
 void neck_apply(PPCContext& ctx,uint8_t* base) {
   if(neck_off && arms_off)return;
+  if(doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kDoa2uNeckArms))return;
 #ifdef DOA4_DOA2U_EYE_COUNTERS
   // the owner log (test builds only) in its own try: a throw there writes nothing, never escapes the hook and never
   // skips the apply below

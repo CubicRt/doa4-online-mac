@@ -293,9 +293,7 @@ void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax
       row[i] = 0;
       continue;
     }
-    if (c == kAlpha152Char) {
-      row[i] = include_alpha152 ? max.by_character[c] : std::min<uint8_t>(max.by_character[c], 1);
-    } else if (FixedOpen(c, s, false)) {
+    if (FixedOpen(c, s, include_alpha152)) {
       row[i] = catalog::TotalCountFor(cat, c, max.by_character[c]);
     } else {
       row[i] = std::min<uint8_t>(max.by_character[c], 1);
@@ -315,9 +313,7 @@ void WriteSharedRoomRow(std::span<uint8_t> row, const RetailSelect& s, const Ret
       row[i] = 0;
       continue;
     }
-    if (c == kAlpha152Char) {
-      row[i] = include_alpha152 ? max.by_character[c] : std::min<uint8_t>(max.by_character[c], 1);
-    } else if (FixedOpen(c, s, false)) {
+    if (FixedOpen(c, s, include_alpha152)) {
       row[i] = cat ? catalog::TotalCountFor(cat, c, max.by_character[c])
                    : std::max<uint8_t>(row[i], max.by_character[c]);
     } else {
@@ -331,9 +327,7 @@ bool WriteRoomSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const Ret
   if (snap.size() != kSnapshotBytes) return false;
   for (size_t i = 0; i < kProfileChars; ++i) {
     const uint8_t c = s.profile_char[i];
-    if (c == kAlpha152Char) {
-      snap[2 + i] = (include_alpha152 && c < max.count && c < kMaxCharacters) ? max.by_character[c] : uint8_t(0);
-    } else if (FixedOpen(c, s, false) && c < max.count && c < kMaxCharacters) {
+    if (FixedOpen(c, s, include_alpha152) && c < max.count && c < kMaxCharacters) {
       snap[2 + i] = catalog::TotalCountFor(own_cat, c, max.by_character[c]);
     } else {
       snap[2 + i] = 0;
@@ -396,8 +390,6 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
   catalog::Catalog out;
   const uint8_t limit = std::min<uint8_t>(retail_max.count, catalog::kCharCount);
   for (uint8_t c = 0; c < limit; ++c) {
-    if (c == kAlpha152Char) continue;
-
     // 1. Replacing custom entries keep their original retail slot index.
     for (const LocalAppliedItem& item : applied) {
       if (item.character != c || !item.replaced) continue;

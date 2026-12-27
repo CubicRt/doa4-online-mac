@@ -1290,12 +1290,13 @@ func (t *Table) settleNormalLocked(m *activeMatch, outcome uint8) Settlement {
 			ps := m.snaps[x]
 			baseGP := nonNeg(ps.Gp)
 			var survRound uint32
-			if won && m.mode == ModeSurvival {
+			if m.mode == ModeSurvival {
 				survRound = run.survivalWins[x] + 1
 			}
 			winDelta, lossPenalty := computeDeltas(m.rounds, m.mode, ownTeamGP, oppTeamGP, ps.Streak, survRound)
+			lossCashBase := winDelta / 2
 			if m.unrankedAlpha {
-				var cashBase int64
+				cashBase := lossCashBase
 				if won {
 					cashBase = winDelta
 				}
@@ -1314,18 +1315,21 @@ func (t *Table) settleNormalLocked(m *activeMatch, outcome uint8) Settlement {
 			}
 			var newGP int64
 			var newStreak uint32
+			var cashBase int64
 			if won {
 				newGP = baseGP + winDelta
 				newStreak = ps.Streak + 1
 			} else {
 				newGP = nonNeg(baseGP - lossPenalty)
 				newStreak = 0
+				cashBase = lossCashBase
 			}
 			changes = append(changes, PlayerChange{
 				Xuid:      x,
 				OldGP:     ps.Gp,
 				NewGP:     newGP,
 				GpDelta:   newGP - ps.Gp,
+				CashBase:  cashBase,
 				NewStreak: newStreak,
 				Won:       won,
 				MatchSeq:  m.seqFor(x),

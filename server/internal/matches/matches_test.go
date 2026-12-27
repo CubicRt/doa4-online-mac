@@ -1061,7 +1061,7 @@ func TestUnrankedAlphaMatchSettlementAndStickyOR(t *testing.T) {
 		b: {Xuid: b, Gp: 10_000, Streak: 5},
 	}
 
-	// 1. Both peers attest unrankedAlpha=true -> GpDelta=0, KeepStreak=true, winner CashBase==winDelta (130), loser CashBase==0.
+	// 1. Both peers attest unrankedAlpha=true -> GpDelta=0, KeepStreak=true, winner CashBase==winDelta (130), loser CashBase==winDelta/2 (75).
 	if ok, err := tbl.StartWithFlags(sid, 1, a, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, true, members, snaps.snap); err != nil || ok {
 		t.Fatalf("first StartWithFlags = (%v, %v), want (false, nil)", ok, err)
 	}
@@ -1080,8 +1080,8 @@ func TestUnrankedAlphaMatchSettlementAndStickyOR(t *testing.T) {
 	if ca.OldGP != 10_000 || ca.NewGP != 10_000 || ca.GpDelta != 0 || ca.CashBase != 130 || ca.NewStreak != 3 || !ca.KeepStreak || !ca.Won {
 		t.Fatalf("winner ca = %+v, want GpDelta=0 CashBase=130 KeepStreak=true Won=true NewStreak=3", ca)
 	}
-	if cb.OldGP != 10_000 || cb.NewGP != 10_000 || cb.GpDelta != 0 || cb.CashBase != 0 || cb.NewStreak != 5 || !cb.KeepStreak || cb.Won {
-		t.Fatalf("loser cb = %+v, want GpDelta=0 CashBase=0 KeepStreak=true Won=false NewStreak=5", cb)
+	if cb.OldGP != 10_000 || cb.NewGP != 10_000 || cb.GpDelta != 0 || cb.CashBase != 75 || cb.NewStreak != 5 || !cb.KeepStreak || cb.Won {
+		t.Fatalf("loser cb = %+v, want GpDelta=0 CashBase=75 KeepStreak=true Won=false NewStreak=5", cb)
 	}
 
 	// 2. Sticky-OR anti-spoof: peer A sends false, peer B sends true -> unranked.
@@ -1101,7 +1101,7 @@ func TestUnrankedAlphaMatchSettlementAndStickyOR(t *testing.T) {
 	if c := findChange(t, s, a); c.GpDelta != 0 || c.CashBase != 130 || !c.KeepStreak || !c.Won {
 		t.Fatalf("sticky-OR B=true winner = %+v", c)
 	}
-	if c := findChange(t, s, b); c.GpDelta != 0 || c.CashBase != 0 || !c.KeepStreak || c.Won {
+	if c := findChange(t, s, b); c.GpDelta != 0 || c.CashBase != 75 || !c.KeepStreak || c.Won {
 		t.Fatalf("sticky-OR B=true loser = %+v", c)
 	}
 
@@ -1122,11 +1122,11 @@ func TestUnrankedAlphaMatchSettlementAndStickyOR(t *testing.T) {
 	if c := findChange(t, s, b); c.GpDelta != 0 || c.CashBase != 150 || !c.KeepStreak || !c.Won {
 		t.Fatalf("sticky-OR A=true winner B = %+v, want CashBase=150 (100+5*10)", c)
 	}
-	if c := findChange(t, s, a); c.GpDelta != 0 || c.CashBase != 0 || !c.KeepStreak || c.Won {
+	if c := findChange(t, s, a); c.GpDelta != 0 || c.CashBase != 65 || !c.KeepStreak || c.Won {
 		t.Fatalf("sticky-OR A=true loser A = %+v", c)
 	}
 
-	// 4. Normal ranked match in the SAME room -> normal GP + streak, CashBase==0.
+	// 4. Normal ranked match in the SAME room -> normal GP + streak; winner CashBase==0 (uses GpDelta), loser CashBase==winDelta/2 (75).
 	if _, err := tbl.Start(sid, 4, a, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, members, snaps.snap); err != nil {
 		t.Fatal(err)
 	}
@@ -1143,7 +1143,7 @@ func TestUnrankedAlphaMatchSettlementAndStickyOR(t *testing.T) {
 	if c := findChange(t, s, a); c.GpDelta != 130 || c.CashBase != 0 || c.KeepStreak || c.NewStreak != 4 {
 		t.Fatalf("ranked winner = %+v", c)
 	}
-	if c := findChange(t, s, b); c.GpDelta != -100 || c.CashBase != 0 || c.KeepStreak || c.NewStreak != 0 {
+	if c := findChange(t, s, b); c.GpDelta != -100 || c.CashBase != 75 || c.KeepStreak || c.NewStreak != 0 {
 		t.Fatalf("ranked loser = %+v", c)
 	}
 

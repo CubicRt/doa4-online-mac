@@ -276,20 +276,26 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
   CHECK(us == 16000);
 
-  // +1 frame ahead at 44 ms RTT (remote_max=100 -> raw_ahead=+0.68, ema>=0.60): MUST brake gently above 16667 us!
-  ema = 0.68f;
-  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);
-  CHECK(us > 16667 && us <= 18167);
-
-  // +2 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): brakes harder so peer never locks at +1.75!
+  // +1.68 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): still inside wide deadband (-0.75, +2.50)
+  // so normal Tag variance never slows the 60 Hz clock!
   ema = 1.68f;
-  const int us2 = ComputeFramePaceUs(100, 99, 2, 44, &ema);
-  CHECK(us2 > us && us2 <= 18167);
+  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us == 16667);
 
-  // Large opponent hitch (+5.2f ahead): capped at 18167 us (16667 + 1500).
-  ema = 5.0f;
-  us = ComputeFramePaceUs(105, 100, 2, 60, &ema);
-  CHECK(us == 18167);
+  // +3.0 frames ahead (ema >= 2.50): gentle braking above 16667 us, capped at +500 us (17167 us, >= 58.25 Hz).
+  ema = 3.0f;
+  us = ComputeFramePaceUs(100, 98, 2, 33, &ema);  // raw_ahead = 100 - 96 - 1.0 = 3.0
+  CHECK(us > 16667 && us < 17167);
+
+  // +4.0 frames ahead: brakes harder than +3.0f, still <= 17167 us.
+  ema = 4.0f;
+  const int us2 = ComputeFramePaceUs(100, 97, 2, 33, &ema);  // raw_ahead = 4.0
+  CHECK(us2 > us && us2 <= 17167);
+
+  // Large opponent hitch (+6.0f ahead): capped at 17167 us (16667 + 500, never 55 FPS).
+  ema = 6.0f;
+  us = ComputeFramePaceUs(106, 99, 2, 33, &ema);
+  CHECK(us == 17167);
 
   // Unknown RTT (e.g. 3s probe window after relay<->direct switch): hold exact 16667 us without corrupting EMA.
   ema = -0.25f;
@@ -336,10 +342,17 @@ void TestPhaseLockedPaceDeadline() {
   CHECK(AdvancePaceDeadlineUs(1250001, 16667, &deadline) == 0);
   CHECK(deadline == 1250001 - 16667);
 
-  // When braking (target_us > 16667): no catch-up credit (deadline clamps >= now_us).
+  // When braking (target_us > 16667): still preserves up to 1 frame (16667 us) of catch-up so single-frame resim
+  // hiccups recover instead of permanently losing ticks during gentle braking.
   deadline = 2000000;
-  CHECK(AdvancePaceDeadlineUs(2050000, 17500, &deadline) == 0);
-  CHECK(deadline == 2050000);
+  CHECK(AdvancePaceDeadlineUs(2050000, 17167, &deadline) == 0);
+  CHECK(deadline == 2050000 - 16667);
+  // Small overrun while braking (5 ms late) keeps exact phase and recovers on the next fast frame.
+  deadline = 3000000;
+  CHECK(AdvancePaceDeadlineUs(3022167, 17167, &deadline) == 0);
+  CHECK(deadline == 3017167);
+  CHECK(AdvancePaceDeadlineUs(3025000, 17167, &deadline) == 9334);
+  CHECK(deadline == 3034334);
 
   // target_us <= 0 resets deadline so next round re-anchors cleanly.
   CHECK(AdvancePaceDeadlineUs(2060000, 0, &deadline) == 0);
@@ -1498,6 +1511,106 @@ void TestLeadModelPlaysTheSameInputs() {
   CHECK(unprotected_differ >= 120);
 }
 
+void TestPerPeerFramePaceMixedPingTag() {
+  // 4-player Tag scenario from log 229: peer A has 57 ms RTT (1.71f one-way) and is lagging 3.5 frames behind
+  // (est_remote = 94.8 -> max_remote_frame = 100 at delay=5 -> raw_ahead_A = 100 - 95 - 1.71 = +3.29).
+  // Peer B has 195 ms RTT (5.85f one-way) and is synced (max_remote_frame = 99 -> raw_ahead_B = 100 - 94 - 5.85 = +0.15).
+  // Old code combined min_remote_frame(99) with max_rtt(195) -> raw_ahead=+0.15, hiding peer A's +3.29f lag!
+  // Per-peer ComputeFramePaceUs takes max_i(ahead_i) = +3.29 and detects peer A's lag accurately.
+  const std::array<PeerPaceSample, 2> peers = {{
+      {100u, 57u},
+      {99u, 195u},
+  }};
+  float ema = 3.29f;
+  const int us = ComputeFramePaceUs(100u, peers, 5u, &ema);
+  CHECK(us > 16667 && us <= 17167);
+  CHECK(ema > 3.0f);
+
+  // Unknown RTT on ANY peer holds exact 16667 us without corrupting EMA.
+  const std::array<PeerPaceSample, 2> missing_rtt = {{
+      {100u, 57u},
+      {99u, std::nullopt},
+  }};
+  const float saved_ema = ema;
+  CHECK(ComputeFramePaceUs(100u, missing_rtt, 5u, &ema) == 16667);
+  CHECK(ema == saved_ema);
+
+  // Any peer with max_remote_frame == 0 returns 0 (no pacing yet).
+  const std::array<PeerPaceSample, 2> unstarted = {{
+      {100u, 57u},
+      {0u, 195u},
+  }};
+  CHECK(ComputeFramePaceUs(100u, unstarted, 5u, &ema) == 0);
+}
+
+void TestStallResendRangeCooldownAndDiag() {
+  // Stall cooldown is 0.75 * RTT clamped to [50 ms, 90 ms].
+  CHECK(StallResendCooldownUs(0) == 50000);
+  CHECK(StallResendCooldownUs(40) == 50000);
+  CHECK(StallResendCooldownUs(80) == 60000);
+  CHECK(StallResendCooldownUs(100) == 75000);
+  CHECK(StallResendCooldownUs(200) == 90000);
+
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0x3333u, 0};
+  eng.SyncMatch(0xBB01u, 3u, 3u, xuids, 0u, /*delay=*/2u, /*window=*/8u);
+  for (uint32_t t = 1; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 1; t <= 5; ++t) {
+    eng.OnRemoteInput(0xBB01u, 0x2222u, t, MakeInput(2));
+    eng.OnRemoteInput(0xBB01u, 0x3333u, t, MakeInput(3));
+  }
+  // Peer 2 (0x3333) keeps sending up to tick 13; Peer 1 (0x2222) drops ticks 6, 7, 9 while tick 8 and 10 arrive (gap!).
+  for (uint32_t t = 6; t <= 13; ++t) eng.OnRemoteInput(0xBB01u, 0x3333u, t, MakeInput(3));
+  eng.OnRemoteInput(0xBB01u, 0x2222u, 8u, MakeInput(2));
+  eng.OnRemoteInput(0xBB01u, 0x2222u, 10u, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 5u);
+  CHECK(eng.ParticipantMaxRemoteFrame(1u) == 10u);
+  CHECK(eng.ParticipantMaxRemoteFrame(2u) == 13u);
+
+  const auto diag = eng.DiagnoseWindowStall(13u);
+  CHECK(diag.has_value());
+  if (diag) {
+    CHECK(diag->participant_idx == 1u);
+    CHECK(diag->earliest_missing_tick == 6u);
+    CHECK(diag->is_gap == true);
+  }
+
+  // CollectMissingTicksForStall returns earliest kMaxStallBurst (4) missing ticks in [6..13] for peer 1 (6, 7, 9, 11),
+  // skipping already-received ticks 8 & 10, keeping stall relay load below d4ro's 240/s UDP rate limit.
+  std::array<StallResendReq, kMaxWindow> reqs{};
+  bool any_gap = false;
+  const size_t n1 = eng.CollectMissingTicksForStall(13u, 1000000, 50000, reqs, &any_gap);
+  CHECK(any_gap == true);
+  CHECK(n1 == kMaxStallBurst);
+  CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 6u);
+  CHECK(reqs[1].tick == 7u && reqs[2].tick == 9u && reqs[3].tick == 11u);
+  CHECK(eng.Summary().proactive_resends == kMaxStallBurst);
+
+  // Within cooldown (40 ms < 50 ms): suppressed.
+  CHECK(eng.CollectMissingTicksForStall(13u, 1040000, 50000, reqs, &any_gap) == 0u);
+  // After cooldown (55 ms >= 50 ms): fires again.
+  CHECK(eng.CollectMissingTicksForStall(13u, 1055000, 50000, reqs, &any_gap) == kMaxStallBurst);
+
+  // Post-wait re-check semantics: PrepareTickInputs with count_stall=false returns kWaitWindow without incrementing
+  // window_stalls; once missing tick 6 arrives (matching prediction), re-check advances with 0 window_stalls!
+  std::array<InputBytes, kMaxParticipants> out{};
+  bool used_pred = false;
+  for (uint32_t t = 6; t <= 13; ++t) {
+    CHECK(eng.PrepareTickInputs(t, true, out, &used_pred) == StepDecision::kAdvancePredicted ||
+          eng.PrepareTickInputs(t, true, out, &used_pred) == StepDecision::kAdvanceReal);
+  }
+  CHECK(eng.Summary().window_stalls == 0u);
+  CHECK(eng.PrepareTickInputs(14u, true, out, &used_pred, /*count_stall=*/false) == StepDecision::kWaitWindow);
+  CHECK(eng.Summary().window_stalls == 0u);
+  // Missing tick 6 arrives during the 8 ms wait -> confirmed advances to 6 -> re-check for tick 14 advances!
+  eng.OnRemoteInput(0xBB01u, 0x2222u, 6u, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 6u);
+  CHECK(!eng.HasPendingMisprediction());
+  const StepDecision recheck = eng.PrepareTickInputs(14u, true, out, &used_pred, /*count_stall=*/false);
+  CHECK(recheck == StepDecision::kAdvancePredicted);
+  CHECK(eng.Summary().window_stalls == 0u);
+}
+
 void TestLeadModelSpeed() {
   // 1 frame for the fight at 1.5 frames one way: the intro waits on every step. With a lead of 2 it does not.
   LeadModel slow(1), fast(1), one_sided(1);
@@ -1547,6 +1660,8 @@ int main() {
   TestSentInputsReachAResetEngine();
   TestLeadModelPlaysTheSameInputs();
   TestLeadModelSpeed();
+  TestPerPeerFramePaceMixedPingTag();
+  TestStallResendRangeCooldownAndDiag();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,
