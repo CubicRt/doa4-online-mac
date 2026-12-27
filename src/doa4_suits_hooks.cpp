@@ -100,6 +100,9 @@
 
 #include "doa4_suits_hooks.h"
 #include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 #include <xmmintrin.h>
 
@@ -3303,6 +3306,10 @@ int AgeWanted() {
 
 REX_HOOK_RAW(sub_82373E50) {
   const uint32_t state = ctx.r3.u32;
+#if defined(DOA4_ROLLBACK)
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerMorph,
+                                                 rex::savestate::IsGpuDiscardActive());
+#endif
   if (doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kWorkerMeshGroup)) {
     // Preserve the exact 1-bit parity clear at *(state + 0x50) so the mesh-group object stays clean
     // for the next live frame while skipping bust-age + vertex morph / draw-list submission.

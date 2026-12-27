@@ -70,6 +70,23 @@ enum class Phase : size_t {
   kPostProcess,
   kHudDraw,
   kFramePresent,
+  // Outside game_UpdateFrame's own thread: summed over the worker threads of a frame, so these can add up to more than
+  // the main thread's worker_wait (two lanes and five cloth workers run beside each other).
+  kLaneA,             // busy time of lane 0's workers (np_lanes_pure.h kLane), without the mid event's wait
+  kLaneB,             // lane 1's
+  kFreeWorkers,       // the five cloth workers
+  kWorkerMorph,       // sub_82373E50 (morphed meshes)
+  kWorkerModelStep,   // sub_82349E50 (chains, sheets, springs: physics, with the parts below inside it)
+  kWorkerNormals,     // sub_8233A0B8 (normals of the bent meshes)
+  kWorkerVertexCopy,  // sub_82344940 (vertex positions copied between meshes)
+  kWorkerClothWrite,  // sub_8235A3E8 (cloth into vertex buffers)
+  // Outside game_UpdateFrame: the driver's cut before the frame.
+  kCut,
+  kCutPark,
+  kCutThreadSets,
+  kCutBoundary,
+  kCutHostSnap,
+  kCutBlock,
   kCount,
 };
 

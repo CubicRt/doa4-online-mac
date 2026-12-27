@@ -674,7 +674,9 @@ void Driver::Cut(void* ctx, size_t ctx_bytes, bool fight, int64_t np_frame) {
     spare_.pop_back();
   }
   uint64_t nv_us = 0;
+  const uint64_t t_block = ops_.now_us();
   const uint32_t reason = BuildBlock(&block, ctx, ctx_bytes, park, np_frame, &nv_us);
+  const uint64_t block_us = ops_.now_us() - t_block;
   const uint32_t n = block.frame;
   const uint32_t sealed = open_;
   // T15g fix 1 F1 (c): the take BEFORE Boundary(n) (after ParkOthers and the host block): a change that landed before
@@ -729,6 +731,7 @@ void Driver::Cut(void* ctx, size_t ctx_bytes, bool fight, int64_t np_frame) {
   line.park_us = stats.waited_us;
   line.boundary_us = boundary_us;
   line.nv_us = nv_us;  // T15f fix 2 (Y5)
+  line.block_us = block_us;
   line.ctx_bytes = block.ctx.size();
   line.stack_bytes = block.StackBytes();
   line.record_bytes = block.record_bytes.size();

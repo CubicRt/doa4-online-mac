@@ -30,6 +30,7 @@
 #include "rollback/rb_host_ring.h"
 #include "rollback/rb_judge_glue.h"
 #include "rollback/rb_judge_point.h"
+#include "rollback/rb_judge_walk_win.h"
 #include "rollback/rb_list.h"
 #include "rollback/rb_render_skip_hooks.h"
 #include "rollback/rb_rewind.h"
@@ -57,8 +58,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#else
-#include "rollback/rb_judge_walk_win.h"
 #endif
 
 #include <rex/kernel/object/kernel_thread.h>
@@ -236,45 +235,10 @@ void FightStopOp(const FightTotals& totals) {
 }
 
 // R216: every page of the range committed in the save view. A save-view page no guest view has committed is reserved
-// there and a read faults (savestate.h, SavePtr). The SDK's query is rex::memory::QueryProtect (rex/memory/utils.h:115,
-// a VirtualQuery: an uncommitted page answers kNoAccess); this calls VirtualQuery itself, as doa4_alpha_select_hooks.cpp's
-// Committed does, so the exe takes no new SDK import. One call a page (a record spans one or two).
+// there and a read faults (savestate.h, SavePtr). One system call a range in the usual case (rb_judge_walk_win.h
+// RangeCommitted): a cut asks for every fiber record and stack slice, on every live and re-simulated frame.
 bool SaveViewCommitted(uint32_t address, uint32_t n) {
-  if (!rex::savestate::Enabled() || n == 0) return false;
-  const uint32_t last = address + n - 1;
-  const uint32_t last_page = last & ~(kPage - 1);
-  for (uint32_t page = address & ~(kPage - 1);;) {
-    const uint8_t* const p = rex::savestate::SavePtr(page < address ? address : page);
-#if defined(_WIN32)
-    MEMORY_BASIC_INFORMATION info{};
-    if (p == nullptr || VirtualQuery(p, &info, sizeof info) == 0 || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 || info.Protect == 0) {
-      return false;
-    }
-    if (page >= last_page) break;
-    // Advance across the entire contiguous committed host region covered by this VirtualQuery,
-    // clamped to the 4 KB page grid so SavePtr view-boundary transitions are never skipped unsafely.
-    const uintptr_t p_addr = reinterpret_cast<uintptr_t>(p);
-    const uintptr_t region_end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-    const size_t avail = (region_end > p_addr) ? (region_end - p_addr) : kPage;
-    // Note: SavePtr maps 4 KB guest pages contiguously inside each 64 KB virtual block (and guest
-    // physical/virtual views can differ across 64 KB allocation boundaries), so cap the step to the
-    // remainder of the current 64 KB guest block (still up to 16x fewer VirtualQuery syscalls).
-    constexpr uint32_t kBlock = 0x10000u;
-    const uint32_t block_rem = kBlock - (page & (kBlock - 1));
-    const uint32_t region_pages = static_cast<uint32_t>(std::min<size_t>(avail, block_rem)) & ~(kPage - 1);
-    const uint32_t step = region_pages >= kPage ? region_pages : kPage;
-    if (last_page - page < step) break;
-    page += step;
-#else
-    if (p == nullptr || !doa4::rb::judge::PageCommitted(p)) {
-      return false;
-    }
-    if (page >= last_page) break;
-    page += kPage;
-#endif
-  }
-  return true;
+  return rex::savestate::Enabled() && judge::RangeCommitted(&rex::savestate::SavePtr, address, n);
 }
 
 // T15g fix 1 F3 (review C-M1): the memcpy puts back the cached MXCSR (fpscr.csr) but not the register; the generated
@@ -414,8 +378,16 @@ bool RbVerboseLog() {
 }
 
 void FrameLineOp(const FrameLine& l) {
+  const bool discard = rex::savestate::IsGpuDiscardActive();
   if (l.np_frame >= 0 && l.reason == 0) {
+    render_skip::hooks::ScopedPhase prof(render_skip::Phase::kCutHostSnap, discard);
     CaptureHostSnap(l.n, l.np_frame);
+  }
+  if (render_skip::hooks::ProfileEnabled()) {
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutPark, discard, l.park_us);
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutThreadSets, discard, l.nv_us);
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutBlock, discard, l.block_us);
+    render_skip::hooks::RecordPhase(render_skip::Phase::kCutBoundary, discard, l.boundary_us);
   }
   if (!RbVerboseLog() && l.reason == 0 && l.log.overflow == 0 && l.log.det_count == 0) {
     return;
@@ -615,6 +587,7 @@ void DriverCut(::PPCContext& ctx, uint8_t* base) {
   prev_csr = csr;
   have_prev = true;
   if (inst.judge != nullptr) judge::JudgeAtDriverCut(base);  // T16e (Z35): the guest base before Cut; watched_max while a judge was made
+  render_skip::hooks::ScopedPhase prof(render_skip::Phase::kCut, rex::savestate::IsGpuDiscardActive());
   inst.driver->Cut(&ctx, sizeof ctx, fight, np_frame);
 }
 
