@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -740,6 +741,25 @@ static void TestWant() {
     w.Tick();
     CHECK(w.job->state() == State::kWaiting);
   }
+  g_row = "stop_before_the_worker_begins";  // nothing to download: only the look before the child can see it
+  {
+    World w;
+    auto fx = w.Effects();
+    const auto real = fx.run_async;
+    std::function<void()> held;
+    fx.run_async = [&held](std::function<void()> work) { held = std::move(work); };
+    w.job = std::make_unique<UpscaleJob>(w.setup, std::move(fx));
+    w.job->Want(true);
+    w.Tick();
+    w.Tick(10.0);
+    CHECK(held && w.job->state() == State::kRunning);
+    w.job->Stop();
+    if (held) real(std::move(held));
+    w.WorkerEnds();
+    w.Tick();
+    CHECK(w.Children() == 0 && w.Gets() == 0);
+    CHECK(w.job->state() == State::kOff && w.job->try_again_offered());
+  }
   g_row = "stop_without_work";
   {
     World w;
@@ -1067,6 +1087,24 @@ static void TestSavedRefusal() {
     CHECK(tried(w));
     w.Finish(w.Last(), "@refused upscaler-failed text\n@result failed -\n", 1);
     CHECK(!tried(w));
+  }
+  g_row = "saved_same_folder_spelled_otherwise";
+  {
+    World w;
+    refuse(w, "@refused upscaler-failed text\n@result failed -\n");
+    const std::string plain = doa4::Utf8Generic(w.ud);
+    std::vector<std::string> same = {plain + "/", plain + "//", plain + "/.", plain + "/x/.."};
+#if defined(_WIN32)
+    std::string back = plain, upper = plain;
+    std::replace(back.begin(), back.end(), '/', char(92));
+    std::transform(upper.begin(), upper.end(), upper.begin(), [](unsigned char c) { return char(std::toupper(c)); });
+    CHECK(back != plain && upper != plain);
+    same.insert(same.end(), {back, back + char(92), upper});
+#endif
+    for (const std::string& other : same) {
+      w.setup.user_data = doa4::PathFromUtf8(other);
+      CHECK(!tried(w));
+    }
   }
   g_row = "saved_damaged";
   {
@@ -1757,6 +1795,19 @@ static void TestUnread() {
     w.Tick(30.0);
     CHECK(w.job->state() == State::kRunning);
   }
+  for (const UpscaleGate& closed : {UpscaleGate{.fight = true}, UpscaleGate{.online = true}, UpscaleGate{.importing = true}}) {
+    g_row = std::string("unread_and_closed_") + (closed.fight ? "fight" : closed.online ? "online" : "importing");
+    World w;
+    w.unread = true;
+    w.Start();
+    w.Tick();
+    CHECK(w.reads == 1);
+    for (int i = 0; i < 600; ++i) w.Tick(1.0, closed);
+    CHECK(w.reads == 1);
+    w.unread = false;
+    w.Tick(1.0);  // at once when it opens: the 30 s are long over
+    CHECK(w.reads == 2 && w.job->state() == State::kWaiting);
+  }
   g_row = "unread_after_a_child";  // nothing starts on a set that nobody has seen
   {
     World w;
@@ -1836,8 +1887,11 @@ static void TestUnread() {
     const fs::path file = w.ud / name;
     if (!fs::exists(file)) PutWaitingSet(w.ud, {});
     CHECK(!ReadNewestSet(w.ud).unread);
-    const HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    CHECK(held != INVALID_HANDLE_VALUE);
+    HANDLE held = INVALID_HANDLE_VALUE;
+    CHECK(Until([&] {  // a virus scanner can have the new file for a moment
+      held = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+      return held != INVALID_HANDLE_VALUE;
+    }));
     const NewestSet set = ReadNewestSet(w.ud);
     CHECK(set.unread && !set.readable && set.id.empty());
     CloseHandle(held);
@@ -1998,6 +2052,91 @@ static void TestDownloadsWait() {
     w.job->Want(true);
     w.Tick();
     CHECK(starts_after(w, 10.0));
+  }
+  for (const std::string how : {"stop", "setting"}) {  // the same, taken back before the download's thread has ended
+    g_row = "download_wait_player_changes_his_mind_" + how;
+    World w;
+    w.get_deaf = true;
+    prepare(w);
+    CHECK(starts_after(w, 10.0));
+    CHECK(Until([&] { return w.get_running == 1; }));
+    if (how == "stop") {
+      w.job->Stop();
+      w.job->TryAgain();
+    } else {
+      w.job->Want(false);
+      w.job->Want(true);
+    }
+    w.Tick(0.1);
+    w.get_results["upscaler"].outcome = pkg::GetResult::Outcome::kCancelled;
+    w.get_go = true;
+    w.WorkerEnds();
+    w.Tick(0.1, {.fight = true});
+    w.get_go = false;
+    w.get_deaf = false;
+    w.Tick();
+    CHECK(starts_after(w, 10.0));
+    cut(w);  // the next one, which a gate cuts off, counts again
+    CHECK(starts_after(w, 20.0));
+  }
+  g_row = "download_wait_again_after_a_gate";  // the gate cut it off, and "try again" forgets that too
+  {
+    World w;
+    w.get_deaf = true;
+    prepare(w);
+    CHECK(starts_after(w, 10.0));
+    CHECK(Until([&] { return w.get_running == 1; }));
+    w.Tick(0.1, {.fight = true});
+    w.job->TryAgain();
+    w.get_results["upscaler"].outcome = pkg::GetResult::Outcome::kCancelled;
+    w.get_go = true;
+    w.WorkerEnds();
+    w.Tick(0.1, {.fight = true});
+    w.get_go = false;
+    w.Tick();
+    CHECK(starts_after(w, 10.0));
+  }
+  g_row = "download_wait_again_while_it_runs";  // "try again" beside a running download changes nothing for it
+  {
+    World w;
+    prepare(w);
+    CHECK(starts_after(w, 10.0));
+    w.job->TryAgain();
+    cut(w);
+    CHECK(starts_after(w, 20.0));
+  }
+  g_row = "download_wait_after_resume";  // it stays as long as it was, and begins anew
+  {
+    World w;
+    cut_three(w);
+    w.Tick(75.0);
+    w.job->Shutdown(milliseconds(0));
+    w.job->Resume();
+    w.Tick();
+    CHECK(starts_after(w, 80.0));
+  }
+  g_row = "download_wait_offers_try_again";
+  {
+    World w;
+    prepare(w);
+    CHECK(!w.job->try_again_offered());
+    CHECK(starts_after(w, 10.0));
+    CHECK(!w.job->try_again_offered());
+    cut(w);
+    CHECK(!w.job->try_again_offered());  // the 10 s that every start needs
+    w.Tick(9.9);
+    CHECK(!w.job->try_again_offered());
+    w.Tick(0.2);
+    CHECK(w.job->state() == State::kWaiting && w.job->try_again_offered());
+    w.Tick(0.1, {.fight = true});
+    CHECK(!w.job->try_again_offered());  // pressing it would not start anything
+    w.Tick();
+    w.Tick(10.0);
+    CHECK(w.job->try_again_offered());
+    w.job->TryAgain();
+    CHECK(!w.job->try_again_offered() && w.job->state() == State::kWaiting);
+    w.Tick();
+    CHECK(w.job->state() == State::kDownloading && Until([&] { return w.Gets() == 2; }));
   }
   g_row = "download_wait_hour";
   {
@@ -2187,6 +2326,44 @@ static void TestResume() {
     v.job->Resume();
     CHECK(v.Quiet());
     CHECK(v.job->state() == State::kOff && v.job->try_again_offered());
+  }
+  g_row = "want_while_shut_down";  // Resume goes by the setting as it is then
+  {
+    World w;
+    w.Start();
+    const auto child = w.Run();
+    CHECK(w.job->Shutdown(milliseconds(5000)));
+    w.job->Want(false);
+    CHECK(w.job->state() == State::kOff);
+    w.job->Resume();
+    CHECK(w.Quiet());
+    CHECK(w.Children() == 1 && w.job->state() == State::kOff);
+    CHECK_TEXT(w.job->Line(), "");
+    World v;
+    v.job = std::make_unique<UpscaleJob>(v.setup, v.Effects());
+    v.job->Shutdown(milliseconds(0));
+    v.job->Want(true);
+    CHECK(v.job->state() == State::kOff && v.Quiet());  // nothing starts before the Resume
+    CHECK(v.reads == 0);
+    v.job->Resume();
+    v.Tick();
+    CHECK(v.job->state() == State::kWaiting);
+    v.Tick(10.0);
+    CHECK(Until([&] { return v.Children() == 1; }));
+  }
+  g_row = "resume_waits_anew";  // the 10 s begin again, however long the gate was open before
+  {
+    World w;
+    w.Start();
+    w.Tick();
+    w.Tick(9.0);
+    w.job->Shutdown(milliseconds(0));
+    w.job->Resume();
+    w.Tick(5.0);
+    w.Tick(9.9);
+    CHECK(w.Children() == 0 && w.worker_ended);
+    w.Tick(0.2);
+    CHECK(Until([&] { return w.Children() == 1; }));
   }
 }
 

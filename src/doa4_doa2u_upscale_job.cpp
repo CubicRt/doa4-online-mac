@@ -12,6 +12,16 @@
 #include <system_error>
 #include <utility>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include "doa4_doa2u_import_runner.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_stage_library.h"
@@ -124,6 +134,20 @@ std::string PackageId(const Package& package, const fs::path& exe_folder, const 
   if (pin) return pin->content_id;
   const auto marker = doa2u_importer::ReadMarker(package, exe_folder / std::string(package.folder));
   return marker ? marker->content_id : "self-built";
+}
+
+// One text for a folder, however its path is spelled: slashes, "." and "..", and on Windows large and small letters.
+std::string FolderText(const fs::path& folder) {
+  fs::path normal = folder.lexically_normal();
+#if defined(_WIN32)
+  std::wstring text = normal.wstring(), lower(text.size(), 0);
+  const int n = text.empty() ? 0 : LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, text.data(), int(text.size()), lower.data(),
+                                                 int(lower.size()), nullptr, nullptr, 0);
+  if (n == int(text.size())) normal = lower;
+#endif
+  std::string out = Utf8Generic(normal);
+  while (out.size() > 1 && out.back() == '/') out.pop_back();
+  return out;
 }
 
 enum class EndKind {
@@ -463,11 +487,13 @@ void UpscaleJob::FlushLog() {
 }
 
 void UpscaleJob::Want(bool upscaled) {
-  if (shut_down_ || upscaled == wanted_) return;
+  if (upscaled == wanted_) return;
   wanted_ = upscaled;
+  if (shut_down_) return;  // Resume goes by it
   if (wanted_) {
     look_due_ = true;
   } else {
+    cut_counts_ = false;
     std::lock_guard<std::mutex> lock(shared_->m);
     Ask(*shared_);
   }
@@ -487,7 +513,8 @@ void UpscaleJob::Stop() {
 
 bool UpscaleJob::try_again_offered() const {
   return !shut_down_ && wanted_ &&
-         ((state_ == State::kRefused && refused_ && refused_->why != Refusal::kNeedsImport) || (state_ == State::kOff && stopped_));
+         ((state_ == State::kRefused && refused_ && refused_->why != Refusal::kNeedsImport) || (state_ == State::kOff && stopped_) ||
+          (state_ == State::kWaiting && open_needed_ > kOpenSeconds));
 }
 
 void UpscaleJob::TryAgain() {
@@ -495,6 +522,7 @@ void UpscaleJob::TryAgain() {
   stopped_ = false;
   not_before_ = 0.0;
   cut_downloads_ = 0;
+  if (attempt_ && attempt_->stop) cut_counts_ = false;  // it was cut off before this, by a Stop or a gate
   open_needed_ = kOpenSeconds;
   if (refused_ && refused_->why != Refusal::kNeedsImport) {
     if (refused_->why == Refusal::kSaved) ForgetSaved();
@@ -527,7 +555,7 @@ fs::path UpscaleJob::StateFile() const { return setup_.user_data / "stages_work"
 // The whole text of the file for this refusal, here and now. It is compared as a whole, so that a damaged file, one of a later
 // version and one of another chip or program are the same thing: none.
 std::string UpscaleJob::StateText(std::string_view code) const {
-  const std::string folder = Utf8(setup_.user_data);  // only its hash is written: a path can hold the player's name
+  const std::string folder = FolderText(setup_.user_data);  // only its hash is written: a path can hold the player's name
   std::string importer = PackageId(doa2u_importer::kImporterPackage, setup_.exe_folder, setup_.importer_pin);
   if (!setup_.importer_pin) {  // a self-built importer changes without another marker
     const doa2u_import::NextVersions v = doa2u_import::VersionsOfNextImport(setup_.exe_folder, std::nullopt);
@@ -593,7 +621,7 @@ void UpscaleJob::Collect(double now_s) {
   }
   // the worker has ended: nothing of A changes any more
   if (A.got_one) cut_downloads_ = 0;
-  if (A.cut && wanted_ && !stopped_) ++cut_downloads_;  // not by the player
+  if (A.cut && cut_counts_) ++cut_downloads_;
   switch (A.end) {
     case EndKind::kStopped:
       break;
@@ -685,10 +713,10 @@ void UpscaleJob::Tick(double now_s, const UpscaleGate& gate) {
     importing_ = false;
     look_due_ = import_since_look_ = true;
   }
-  if (unread_ && now_s >= look_again_) look_due_ = true;
+  const bool ends = gate.fight || gate.online || gate.importing;
+  if (unread_ && now_s >= look_again_ && !ends) look_due_ = true;
   if (wanted_ && look_due_ && !gate.importing) Look(now_s);  // an import is still at the files until then
 
-  const bool ends = gate.fight || gate.online || gate.importing;
   if (ends || stopper_called || (gate.other_copy && !attempt_)) {
     open_since_.reset();
     open_needed_ = kOpenSeconds;
@@ -763,6 +791,7 @@ void UpscaleJob::Begin(double open) {
     shared_->attempt = attempt;
   }
   attempt_ = attempt;
+  cut_counts_ = true;
   first_.reset();
   last_.reset();
   total_ = percent_ = 0;

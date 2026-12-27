@@ -8,14 +8,15 @@
 // after Want and TryAgain.
 // Start: once the gate has been open for kOpenSeconds without a break. First the packages that are due (the importer and the upscaler,
 // each by its own pin), then the child. A download that a closed gate cut off waits longer the next time: 20 s, then twice as long after
-// each further one, kMostOpenSeconds at most. A finished download, TryAgain and a new start of the game end that. The child needs
-// 10 s, always.
+// each further one, kMostOpenSeconds at most. A finished download, TryAgain and a new start of the game end that. What the player
+// ended with Stop or the setting does not count. The child needs 10 s, always.
 // Stop: a gate that closes ends the child, with everything it started, and a running download in that same Tick. The download has to
 // start from its beginning the next time, since GetPackage cannot go on where it was. So be it: the fight comes first. A new start
 // comes only when the old child is really gone.
 // Never again and again: whatever a child or a download came to is final until TryAgain, a changed set after an import, or the next
 // start of the game. Only two things go on by themselves: what this job ended itself (after the gate was open again), and `locked`
-// (after kLockedSeconds). A set that cannot be read right now is not an answer either: it is looked at again every kUnreadSeconds.
+// (after kLockedSeconds). A set that cannot be read right now is not an answer either: it is looked at again every kUnreadSeconds,
+// while the gate is open.
 //
 // Threads: every method of UpscaleJob runs on the UI thread. One worker at a time (UpscaleEffects::run_async) makes the downloads,
 // starts the child, reads its log and judges it. It holds copies of the effects and a shared block, never the job, so it may outlive
@@ -112,12 +113,13 @@ class UpscaleJob {
   UpscaleJob(const UpscaleJob&) = delete;
   UpscaleJob& operator=(const UpscaleJob&) = delete;
 
-  void Want(bool upscaled);  // the setting doa4_doa2u_stage_textures; false until the first call
+  // The setting doa4_doa2u_stage_textures; false until the first call. Between Shutdown and Resume it is kept for the Resume.
+  void Want(bool upscaled);
   // Every UI tick. It never waits: it asks for an end and looks for it at later ticks.
   void Tick(double now_s, const UpscaleGate& gate);
   void Stop();      // the player's. It holds until TryAgain or the next start of the game
   void TryAgain();  // forgets a refusal (a saved one too) and a Stop. Nothing when only another import can help
-  bool try_again_offered() const;
+  bool try_again_offered() const;  // also while a download waits longer than the 10 s: TryAgain makes it wait 10 s only
 
   State state() const { return state_; }
   std::string Line() const;  // for the player, one line; "" when there is nothing to say
@@ -127,7 +129,8 @@ class UpscaleJob {
   // it touches nothing of the app, which may detach it. Final, but for Resume.
   bool Shutdown(std::chrono::milliseconds bound);
   // Takes a Shutdown back, when the relaunch or the update was called off. Then the gate has to be open for kOpenSeconds anew, and an old
-  // child that Shutdown could not end has to be gone. A refusal and a Stop stay. Not after a worker's thread was detached.
+  // child that Shutdown could not end has to be gone. A refusal and a Stop stay, and so does the longer wait of a download, which begins
+  // anew as well. Not after a worker's thread was detached.
   void Resume();
 
   // For doa2u_import::Effects::stop_upscaler. The function ends the child and any download and waits until they are gone (true), for
@@ -183,6 +186,7 @@ class UpscaleJob {
   std::optional<double> open_since_;
   double open_needed_ = kOpenSeconds;  // more when a download has to wait
   int cut_downloads_ = 0;       // in a row, by a closed gate
+  bool cut_counts_ = true;      // of the running attempt: false once the player ended it, or asked anew after it was cut off
   double not_before_ = 0.0;     // `locked`
   // of the running attempt
   std::optional<doa2u_import::EtaSample> first_, last_;
