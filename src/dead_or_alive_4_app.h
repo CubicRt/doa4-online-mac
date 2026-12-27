@@ -38,6 +38,7 @@
 #include <rex/filesystem/file_open.h>
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/xdbf.h>
+#include <rex/gpu/graphics_system.h>
 #include <rex/gpu/unlocked/scene.h>
 #include <rex/gpu/xenos_title_control.h>
 #include <rex/hid/input_system.h>
@@ -118,6 +119,8 @@
 #include "doa4_durable.h"
 #include "doa4_update_notice.h"
 #include "doa4_launcher.h"
+#include "render/doa4_native_config.h"
+#include "render/doa4_native_provider.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
 #include "doa4_portable_dialog.h"
@@ -982,6 +985,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
  protected:
   // ---- ReXGlue v0.13 TitleApp lifecycle hooks ------------------------------------------------------------------------
 
+  rex::AppSysRequirements GetRequirements() const override {
+    rex::AppSysRequirements needs = TitleApp::GetRequirements();
+    needs.graphics_family = rex::GraphicsFamily::kAny;
+    return needs;
+  }
+
+  void OnRegisterModules(std::vector<rex::IModule*>& modules) override {
+    TitleApp::OnRegisterModules(modules);
+    modules.push_back(&native_graphics_provider_);
+  }
+
   rex::Result<void> OnConfigure(rex::SettingsRegistry& settings) override {
     // Wait for the previous instance after "Restart now" before reading config or touching update files.
     doa4_wait_for_previous_instance();
@@ -1107,6 +1121,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return base;
     }
     active_app_ = this;
+
+    if (doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName())) {
+      REXLOG_INFO("[doa4][NATIVE] native graphics driver active");
+      const int32_t configured_fps = rex::cvar::Query<int32_t>("unlocked_frame_rate");
+      if (doa4::native_render::ShouldStanddownUnlockedFps(true, configured_fps)) {
+        REXLOG_INFO("[doa4][NATIVE] standing down Xenos-only unlocked_frame_rate={} to 60",
+                    configured_fps);
+      }
+    }
 
     // Ensure audio soft limiter matches apu.limiter (DOA4 default true).
     if (auto* audio = REX_INTERFACE(rex::netplay::IAudioTitleControl)) {
@@ -1252,7 +1275,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartTestLobbyWatch();
     {
       auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
-      doa4_idle_waits_attach(xenos);
+      const bool native_gfx = doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName());
+      doa4_idle_waits_attach(native_gfx ? nullptr : xenos);
       doa4_cloth_native_log();
       doa4_worker_native_log();
       if (rex::cvar::HasNonDefaultValue("readback_resolve")) {
@@ -1260,7 +1284,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][GPU] readback_resolve={} (user override; on-demand toggle off)",
                     rex::cvar::Query<std::string>("readback_resolve"));
       } else {
-        doa4::photo::InstallReadbackCommandProcessor(xenos, xenos != nullptr);
+        doa4::photo::InstallReadbackCommandProcessor(native_gfx ? nullptr : xenos,
+                                                     !native_gfx && xenos != nullptr);
         REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
       }
     }
@@ -3085,8 +3110,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
-    running_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
-    saved_frame_rate_ = running_frame_rate_;
+    saved_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
+    const bool native_gfx = doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName());
+    running_frame_rate_ =
+        doa4::native_render::ShouldStanddownUnlockedFps(native_gfx, saved_frame_rate_)
+            ? 60
+            : saved_frame_rate_;
     running_force_1x_msaa_ = rex::cvar::Query<bool>("force_1x_msaa");
     saved_force_1x_msaa_ = running_force_1x_msaa_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
@@ -4431,6 +4460,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   int saved_scale_ = 1;  // what the menu last saved for the next start
   int running_frame_rate_ = 60;
   int saved_frame_rate_ = 60;
+  doa4::native_render::Doa4NativeGraphicsProvider native_graphics_provider_;
   bool running_force_1x_msaa_ = false;
   bool saved_force_1x_msaa_ = false;
   std::string running_speakers_ = "auto";  // audio_speakers at start (read once by the driver)

@@ -1,0 +1,79 @@
+// DOA4 native SDL_GPU graphics driver (Phase 0 skeleton + ImGui overlay backend).
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <string_view>
+
+#include <rex/gpu/graphics_driver.h>
+#include <rex/result.h>
+#include <rex/types.h>
+
+struct ImGuiContext;
+struct SDL_GPUCommandBuffer;
+struct SDL_GPUDevice;
+struct SDL_GPUTexture;
+struct SDL_Window;
+
+namespace doa4::native_render {
+
+class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
+ public:
+  Doa4NativeGraphicsDriver() = default;
+  ~Doa4NativeGraphicsDriver() override;
+
+  Doa4NativeGraphicsDriver(const Doa4NativeGraphicsDriver&) = delete;
+  Doa4NativeGraphicsDriver& operator=(const Doa4NativeGraphicsDriver&) = delete;
+
+  // rex::IDriver
+  std::string_view GetName() const override;
+  [[nodiscard]] rex::Result<void> Initialize(rex::IDriverContext& context) override;
+  void Shutdown() override;
+
+  // rex::gpu::IGraphicsDriver
+  rex::gpu::IXenosGraphicsDriver* AsXenos() override { return nullptr; }
+  bool RequiresMainThreadPresent() const override { return true; }
+  [[nodiscard]] rex::Result<void> SetSurface(const rex::NativeWindow& window) override;
+  rex::gpu::FrameStatus WaitForFrame(rex::u32 timeout_ms) override;
+  void ResizeSurface(rex::u32 width, rex::u32 height) override;
+  [[nodiscard]] bool BeginPresent() override;
+  void RenderOverlays(ImDrawData& draw_data) override;
+  void EndPresent() override;
+
+  // Title-control / telemetry overrides
+  rex::u64 GetSwapCount() const override;
+  rex::u32 GetLastGuestSwap(rex::i64* qpc_out) const override;
+  rex::savestate::GpuDrain DrainGpu(rex::u32 timeout_ms) override;
+  void BeginGpuDiscard() override;
+  void EndGpuDiscard() override;
+  void ResetGpuDiscard() override;
+  rex::savestate::GpuDiscardStats GetGpuDiscardStats() const override;
+  bool CaptureGuestOutput(rex::gpu::CapturedFrame& out) override;
+  bool GetGpuTimingStats(rex::pace_stats::GpuTimingStats* out) const override;
+
+ private:
+  SDL_GPUDevice* device_ = nullptr;
+  SDL_Window* window_ = nullptr;
+  SDL_GPUCommandBuffer* cmd_ = nullptr;
+  SDL_GPUTexture* swapchain_tex_ = nullptr;
+  rex::u32 swap_w_ = 0;
+  rex::u32 swap_h_ = 0;
+  rex::u32 surface_w_ = 0;
+  rex::u32 surface_h_ = 0;
+
+  ImGuiContext* imgui_ctx_ = nullptr;
+  bool imgui_initialized_ = false;
+  bool logged_backend_ = false;
+
+  std::atomic<bool> frame_ready_{false};
+  std::atomic<bool> gpu_discard_active_{false};
+  std::atomic<rex::u64> swap_count_{0};
+  std::atomic<rex::u64> present_count_{0};
+  std::atomic<rex::i64> last_swap_qpc_{0};
+  std::atomic<rex::u32> last_swap_ordinal_{0};
+};
+
+std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();
+Doa4NativeGraphicsDriver* ActiveNativeDriver() noexcept;
+
+}  // namespace doa4::native_render

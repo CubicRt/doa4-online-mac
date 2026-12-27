@@ -278,6 +278,8 @@ src/doa4_texture_guard_hooks.cpp
     src/retail/rpo_lobby_rules_hooks.cpp
     src/retail/rpo_max_ping.cpp
     src/retail/rpo_max_ping_hooks.cpp
+    src/render/doa4_native_driver.cpp
+    src/render/doa4_native_provider.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
@@ -727,13 +729,18 @@ if(TARGET imgui)
     target_include_directories(dead_or_alive_4 PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
     target_include_directories(dead_or_alive_4_common PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
 endif()
-if(NOT WIN32 AND TARGET SDL3::SDL3)
+if(TARGET SDL3::SDL3)
     target_link_libraries(dead_or_alive_4 PRIVATE SDL3::SDL3)
     target_link_libraries(dead_or_alive_4_common PRIVATE SDL3::SDL3)
 endif()
 if(REXSDK_DIR)
-    target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
-    target_include_directories(dead_or_alive_4_common PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
+    set(DOA4_IMGUI_SDLGPU3_SRC "${REXSDK_DIR}/thirdparty/imgui/backends/imgui_impl_sdlgpu3.cpp")
+    target_sources(dead_or_alive_4_common PRIVATE "${DOA4_IMGUI_SDLGPU3_SRC}")
+    set_source_files_properties("${DOA4_IMGUI_SDLGPU3_SRC}" src/render/doa4_native_driver.cpp
+        PROPERTIES COMPILE_DEFINITIONS "IMGUI_IMPL_API=")
+    set_source_files_properties("${DOA4_IMGUI_SDLGPU3_SRC}" PROPERTIES COMPILE_OPTIONS "-w")
+    target_include_directories(dead_or_alive_4 PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/imgui/backends ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
+    target_include_directories(dead_or_alive_4_common PRIVATE ${CMAKE_BINARY_DIR}/rexglue-sdk/include ${REXSDK_DIR}/thirdparty/imgui ${REXSDK_DIR}/thirdparty/imgui/backends ${REXSDK_DIR}/thirdparty/tomlplusplus/include ${REXSDK_DIR}/thirdparty/xxHash)
 else()
     set(DOA4_SDK_THIRDPARTY "" CACHE PATH "Path to rexglue-sdk thirdparty headers (tomlplusplus, xxHash)")
     if(DOA4_SDK_THIRDPARTY)
