@@ -5,8 +5,9 @@ import tempfile
 
 sdk = Path(__file__).resolve().parents[2] / "out/sdk-source/rexglue-sdk"
 source = (sdk / "src/gpu/xenos/metal/metal_render_target_cache.mm").read_text()
-helper = source[source.index("template <typename TileReader>\nstatic uint32_t UniformDepthPrefixEnd"):
-                source.index("bool MetalRenderTargetCache::EncodeCanonicalDepthMaterialize(")]
+start = source.index("template <typename TileReader>\nstatic uint32_t UniformDepthPrefixEnd")
+# Stop at the helper's closing brace; later definitions may use Metal types.
+helper = source[start:source.index("\n}\n", start) + 2]
 code = r"""
 #include <cassert>
 #include <cstdint>

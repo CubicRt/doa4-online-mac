@@ -5,9 +5,17 @@ import tempfile
 
 sdk = Path(__file__).resolve().parents[2] / "out/sdk-source/rexglue-sdk"
 src = (sdk / "src/gpu/xenos/metal/metal_command_processor.mm").read_text()
-start = src.index("bool Doa4EffectMap(")
-end = src.index("}  // namespace", start)
-code = "#include <cstdint>\n#include <cassert>\n" + src[start:end] + """
+def extract(start, stop):
+    i = src.index(start)
+    return src[i:src.index(stop, i)]
+
+
+# Compile the actual pure submission predicates, not the unrelated
+# environment policy helpers inserted between them.
+code = "#include <cstdint>\n#include <cassert>\n" + \
+    extract("bool Doa4EffectMap(", "bool Doa4ProvenSecondStripEnabled(") + \
+    extract("uint32_t Doa4RightTarget(", "bool Doa4PostLeftPairEnabled(") + \
+    extract("bool Doa4CompactStrip(", "}  // namespace") + """
 int main() {
   for (unsigned mask=0;mask<4;++mask)
     for (unsigned late : {0u,1u,128u,129u,255u})

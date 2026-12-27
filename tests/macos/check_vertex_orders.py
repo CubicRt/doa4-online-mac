@@ -6,13 +6,27 @@ import tempfile
 root = Path(__file__).resolve().parents[2] / "out/sdk-source/rexglue-sdk/src/gpu/xenos"
 command = (root / "metal/metal_command_processor.mm").read_text()
 fetch = (root / "pipeline/shader/dxbc_translator_fetch.cpp").read_text()
-key = command[command.index("template <typename Bindings, typename Registers>\nuint32_t Doa4VertexByteOrders"):
-              command.index("bool Doa4MapBatchEnabled()")]
-decode = fetch[fetch.index("    if (orders & (1u << 16))"):fetch.index("  if (fixed_order >= 0)")].rstrip()[:-1]
-# Extract the legacy exact byte-swap branch, not the closing brace of
-# the new optional simple-swap alternative.
-ops_start = fetch.index("        if (fixed_order == 1 || fixed_order == 2)")
-ops = fetch[ops_start:fetch.index("\n      }\n      PopSystemTemp();", ops_start)]
+def braced_block(text, start):
+    """Extract exactly the requested C++ function/statement including its closing brace."""
+    first = text.index(start)
+    depth = 0
+    for i in range(text.index("{", first), len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[first:i + 1]
+    raise ValueError(f"Unclosed C++ block: {start}")
+
+
+key = braced_block(command, "template <typename Bindings, typename Registers>\nuint32_t Doa4VertexByteOrders")
+decode = braced_block(fetch, "    if (orders & (1u << 16))")
+# Extract the two complete legacy exact byte-swap branches, without pulling
+# in the independent simple-swap alternative or future surrounding helpers.
+ops = "\n".join(braced_block(fetch, start) for start in (
+    "        if (fixed_order == 1 || fixed_order == 2)",
+    "        if (fixed_order >= 2)"))
 source = """
 #include <cassert>
 #include <cstdint>

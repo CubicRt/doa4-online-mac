@@ -7,7 +7,7 @@ tracker=auth[auth.index("class MetalEdramAuthorityTracker {"):auth.index("}  // 
 rt=(sdk/"src/gpu/xenos/metal/metal_render_target_cache.mm").read_text()
 pack=rt[rt.index("static constexpr bool CanonicalPackCoversWholeTiles("):rt.index("bool MetalRenderTargetCache::EncodeCanonicalAuthorityOperation(")]
 for clause in ("operations.size() == 2u && materialize_first == 1u", "TryDirectCanonicalColorHandoff(cb, operations[0],operations[1])", "materialize_first+1u!=operations.size()", "op.start_tiles<previous", "largest<128u", "MetalSelectTwoSourceIntersections(two_source_records_,dk.key,mat.start_tiles,mat.end_tiles)", "i!=selected&&!EncodeCanonicalAuthorityOperation", "canonical_authority_.MarkAttachment(mat.attachment,first,end", "remainder(mat.start_tiles,first,pre_uniform)"):
-    assert clause in rt,clause
+    assert "".join(clause.split()) in "".join(rt.split()),clause
 code=r'''
 #include <algorithm>
 #include <array>

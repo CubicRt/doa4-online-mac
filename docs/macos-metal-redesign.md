@@ -252,3 +252,21 @@ Additional flags: `XE_METAL_DOA4_SMALL_MAP_HANDOFF=1`,
 All remain off unless explicitly enabled. Production shader test
 `tests/macos/check_vertex_bool_actual.py` takes a local completed benchmark's
 shader and pipeline cache paths; do not distribute those caches.
+
+The next lock version uses bounded 32-frame regression windows to avoid
+false release on momentary pacing, permits the 11-map seed to learn across
+a bounded heavy-scene entry ramp, and retains all hard correctness guards.
+A separate ready-translation fast path avoids disturbing the ordinary vertex
+shader MRU or locking a shader already published translated. Early gamma is
+also included in the current experiment. `DOA4_MAC_TILE_AUTHORITY_PERF=1`
+enables the tested group with individual overrides, but does not change the
+normal launcher defaults, resolution or MSAA.
+
+At the opposite Kyoto night end, radius 19.91–21.23, 45.4s with 83 continuous
+checkpoints and a clean shutdown, median 60.0 FPS, minimum 58.6 FPS. 20/21
+windows reached 60. The sole dip occurred when the existing game low-latency
+sync blindly retried its 1-slot mode after 3600 swaps, then stood down again
+within 270ms. Seed stayed engaged with 11.00 commits/frame. Still not a strict
+60 pass. GPU busy ~14.9ms in the dip, no GPU faults. The 25-second lower Beach
+Sparring visual regression test held median 60.0 / minimum 59.4 FPS; ocean
+animation and sparkling ripples appear correct, no black bands or faults.

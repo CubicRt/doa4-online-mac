@@ -12,6 +12,8 @@ def extract(start, stop):
     return src[i:src.index(stop, i)]
 
 
+# Keep the real pure predicate blocks; skip unrelated environment policy
+# helpers inserted between them.
 code = """
 #include <cassert>
 #include <cstdint>
@@ -20,7 +22,9 @@ bool Doa4Use4K(uint32_t x, uint32_t y, bool enabled = true) {
 """ + extract("return enabled && x == 3", "// Only combine short effect") + """
 bool Doa4MapBatchEnabled() { return true; }
 bool AsyncSubmissionEnabled() { return true; }
-""" + extract("bool Doa4StartScene(", "}  // namespace") + """
+""" + extract("bool Doa4StartScene(", "bool Doa4ProvenSecondStripEnabled(") + \
+    extract("uint32_t Doa4RightTarget(", "bool Doa4PostLeftPairEnabled(") + \
+    extract("bool Doa4CompactStrip(", "}  // namespace") + """
 int main() {
   for(unsigned prior : {799u,800u,859u,895u,896u})
     for(unsigned draws : {191u,192u,193u})
@@ -159,7 +163,8 @@ int main() {
     for (unsigned flags=0; flags<32; ++flags) {
       bool doa4_scene_started_=flags&1, doa4_maps_pending_=flags&2;
       bool prefer_boundary=flags&4, query=flags&8, pass=flags&16;
-""" + extract("const bool boundary_only = prefer_boundary", "  static const bool overlap_strip") + """
+""" + extract("const bool boundary_only = prefer_boundary", "  const bool proven_second") + \
+    extract("const bool allow_kickoff = doa4_maps_pending_", "  static const bool overlap_strip") + """
       for (unsigned draws : {0u,1u,64u,191u,192u,512u}) {
         bool expected = (scale==3 && prefer_boundary)
             ? (doa4_maps_pending_ && draws && !pass)

@@ -5,8 +5,9 @@ sdk=Path(__file__).resolve().parents[2]/"out/sdk-source/rexglue-sdk"
 rt=(sdk/"src/gpu/xenos/metal/metal_render_target_cache.mm").read_text()
 pack=rt[rt.index("static constexpr bool CanonicalPackCoversWholeTiles("):
         rt.index("bool MetalRenderTargetCache::EncodeCanonicalAuthorityOperation(")]
-prefix=rt[rt.index("template <typename TileReader>\nstatic uint32_t UniformDepthPrefixEnd"):
-          rt.index("bool MetalRenderTargetCache::EncodeCanonicalDepthMaterialize(")]
+prefix_start=rt.index("template <typename TileReader>\nstatic uint32_t UniformDepthPrefixEnd")
+# Extract just the device-free helper, not subsequent Objective-C++ methods.
+prefix=rt[prefix_start:rt.index("\n}\n",prefix_start)+2]
 seam=rt[rt.index("bool MetalRenderTargetCache::EncodeCanonicalDepthMsaaMaterialize("):
         rt.index("bool MetalRenderTargetCache::EncodeCanonicalDepthMsaaPack(")]
 for clause in ("MsaaNativeDepthPrefixEnabled()", "depth_format == 1u && two_source.empty()",

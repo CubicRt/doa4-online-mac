@@ -10,9 +10,18 @@ setter=rt[rt.index("void MetalRenderTargetCache::SetTileClear("):rt.index("bool 
 classifier=rt[rt.index("bool MetalRenderTargetCache::HasDeferredSceneColorClear("):rt.index("// Native clear is exact only")]
 planner=rt[rt.index("template <typename TileReader>\nstatic std::pair<uint32_t,uint32_t> NextDeferredClearRun"):rt.index("bool MetalRenderTargetCache::FlushDeferredCanonicalClears(")]
 pack=rt[rt.index("static constexpr bool CanonicalPackCoversWholeTiles("):rt.index("bool MetalRenderTargetCache::EncodeCanonicalAuthorityOperation(")]
-native=rt[rt.index("bool MetalRenderTargetCache::TryMaterializeDeferredSceneColor("):rt.index("// Next coalescible physical clear run")]
-for term in ("start_tiles != 0u", "end_tiles != 720u", "key.GetPitchTiles() != 16u", "texture.width != 3840u", "texture.height != 2160u", "tc.deferred != 2u", "tc.lo != clear || tc.hi != clear", "if (!encoder) return false;"):
-    assert term in native,term
+shape_start=rt.index("bool MetalRenderTargetCache::GetDeferredSceneColorClearValue(")
+native_start=rt.index("bool MetalRenderTargetCache::TryMaterializeDeferredSceneColor(",shape_start)
+shape=rt[shape_start:native_start]
+native=rt[native_start:rt.index("// Next coalescible physical clear run",native_start)]
+for term in ("start_tiles != 0u", "end_tiles != 720u", "key.GetPitchTiles() != 16u", "texture.width != 3840u", "texture.height != 2160u", "tc.deferred != 2u", "tc.lo != clear || tc.hi != clear"):
+    assert term in shape,term
+# Both the standalone materializer and fused descriptor share this same
+# shape/word proof. Check linkage and the materializer's encoder failure gate.
+assert "GetDeferredSceneColorClearValue(render_target, start_tiles, end_tiles," in native
+assert "if (!encoder) return false;" in native
+prepare=rt[rt.index("bool MetalRenderTargetCache::PrepareCurrentRasterViews("):rt.index("bool MetalRenderTargetCache::PrepareCanonicalEdramForReadback(")]
+assert "GetDeferredSceneColorClearValue(render_target, start_tiles," in prepare
 for term in ("second_scene_column && padded_scene", "clear_lo == clear_hi", "rows * span_pitch == 720u", "tile_clear_[tile].deferred = 2u", "HasDeferredSceneColorClear(start_tiles, end_tiles)"):
     assert term in rt,term
 assert "resolve_info.copy_dest_base - 0x14000u, 640u" in cp

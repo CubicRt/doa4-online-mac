@@ -76934,10 +76934,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8b0cc34aa96a2ae3f4503c5a189ce696cbf6229
+index 0000000000000000000000000000000000000000..c724d54a55c8b9c944d71220dc692c8611d2a8da
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,28350 @@
+@@ -0,0 +1,28371 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -93524,9 +93524,25 @@ index 0000000000000000000000000000000000000000..b8b0cc34aa96a2ae3f4503c5a189ce69
 +          }
 +        }
 +        if (admitted) {
-+          auto* specialized=static_cast<MetalShader::MetalTranslation*>(
-+              vertex_shader->GetOrCreateTranslation(mod.value));
-+          if (pipeline_cache_->TranslateShader(*specialized)) {
++          static const bool vertex_bool_fast = metal::ParseMetalEnvironmentFlag(
++              std::getenv("XE_METAL_DOA4_VERTEX_BOOL_FAST"),false);
++          // Ordinary VS and auxiliary specialization alternate on each
++          // draw. Do not replace ordinary GetOrCreateTranslation's MRU
++          // with the already-existing auxiliary map entry. A miss takes
++          // exactly the incumbent creation path on the same CP thread.
++          auto* specialized=vertex_bool_fast ?
++              static_cast<MetalShader::MetalTranslation*>(vertex_shader->GetTranslation(mod.value)) : nullptr;
++          if (!specialized)
++            specialized=static_cast<MetalShader::MetalTranslation*>(
++                vertex_shader->GetOrCreateTranslation(mod.value));
++          // The Metal completion flag is a release/acquire publication
++          // AFTER all stages (not the earlier DXBC IsTranslated flag).
++          // Avoid the translation mutex only if all immutable published
++          // results already exist. Same validity check and fallback.
++          const bool ready=vertex_bool_fast && specialized->is_metal_translated() ?
++              specialized->IsValid() && specialized->has_metal_function() :
++              pipeline_cache_->TranslateShader(*specialized);
++          if (ready) {
 +            if (void* state=pipeline_cache_->GetOrCreateRenderPipelineState(
 +                    specialized,ps_translation,color_pixel_formats,pipeline_depth_format,
 +                    pipeline_raster_state.pipeline_key(),blend_controls,normalized_color_mask)) {
@@ -103296,9 +103312,14 @@ index 0000000000000000000000000000000000000000..b8b0cc34aa96a2ae3f4503c5a189ce69
 +    const bool seed_enabled=second_proof_enabled && Doa4SeedHeavySecondEnabled();
 +    if (seed_enabled || doa4_seeded_heavy_second_.active()) {
 +      const bool was_seeded=doa4_seeded_heavy_second_.active();
++      const uint32_t seed_old_anchor=doa4_seeded_heavy_second_.anchor;
 +      const bool seeded_still=doa4_seeded_heavy_second_.Observe(current_draws,
 +          doa4_seed_packed565_this_swap_,current_ms,doa4_seeded_right_committed_,
 +          seed_enabled && !frame_gpu_fault_count_);
++      if (was_seeded && seeded_still && seed_old_anchor!=doa4_seeded_heavy_second_.anchor) {
++        REXLOG_INFO("MetalSecondSeed relearn swap={} prior-anchor={} anchor={} count={}",
++            count,seed_old_anchor,doa4_seeded_heavy_second_.anchor,doa4_seeded_heavy_second_.relearns);
++      }
 +      if (was_seeded && !seeded_still) {
 +        doa4_second_trial_=StripTrial{};
 +        REXLOG_INFO("MetalSecondSeed released swap={} draws={} packed565={} ms={:.3f}",
@@ -143650,14 +143671,37 @@ index 0000000000000000000000000000000000000000..ae6aa26922ad4a01528b30173ea42400
 +#endif
 diff --git a/include/rex/graphics/metal/metal_proven_second_strip.h b/include/rex/graphics/metal/metal_proven_second_strip.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..d6d66cf4bf0a513bf270d515bf4af8cc37dccf6b
+index 0000000000000000000000000000000000000000..8b642ee5be8044e2b904f53ea82beb1a9c046382
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_proven_second_strip.h
-@@ -0,0 +1,43 @@
+@@ -0,0 +1,66 @@
 +#pragma once
 +#include <cmath>
 +#include <cstdint>
 +namespace rex::graphics::metal {
++// Independent 32-sample means avoid deliberately abandoning the faster
++// schedule for a brief guest/OS pacing disturbance. Two elevated windows
++// prove sustained loss; genuinely severe drops take the faster exit.
++// Callers still enforce hard faults, workload shape, pauses and expiry.
++struct SecondStripRegression {
++  uint32_t samples=0, bad_windows=0, severe_samples=0;
++  double sum=0.0;
++  bool Stable(double ms,double baseline) {
++    if(ms>=30.0 || ms>baseline+6.0) ++severe_samples;
++    else severe_samples=0;
++    if(severe_samples>=4) return false;
++    sum+=ms;
++    if(++samples==32) {
++      const double mean=sum/32.0;
++      samples=0;sum=0.0;
++      if(mean>baseline+4.0) return false;
++      if(mean>baseline+1.5) ++bad_windows;
++      else bad_windows=0;
++      if(bad_windows>=2) return false;
++    }
++    return true;
++  }
++};
 +// A timing policy, never a hazard/visibility permission. A strong paired
 +// right-strip result remains useful when its own speedup clears the global
 +// 17.5ms lag flag. Do not deliberately re-run the slower arm in the same
@@ -143665,8 +143709,9 @@ index 0000000000000000000000000000000000000000..d6d66cf4bf0a513bf270d515bf4af8cc
 +// a pause/fault/shape change, or a sustained regression. Caller still applies
 +// every incumbent render pass, queue depth, and visibility predicate.
 +struct ProvenSecondStrip {
-+  uint32_t draw_anchor=0, frames_left=0, regressions=0;
++  uint32_t draw_anchor=0, frames_left=0;
 +  double split_mean=0.0;
++  SecondStripRegression regression;
 +
 +  bool active() const { return frames_left!=0; }
 +  bool Matches(uint32_t draws) const {
@@ -143682,7 +143727,7 @@ index 0000000000000000000000000000000000000000..d6d66cf4bf0a513bf270d515bf4af8cc
 +        !fault_free || !std::isfinite(split_sum) || !std::isfinite(joined_sum) ||
 +        split_sum<=0 || split_sum/pairs<10.0 || joined_sum/pairs>=30.0 ||
 +        split_sum+pairs*0.5>=joined_sum) return false;
-+    draw_anchor=draws;frames_left=4096;regressions=0;split_mean=split_sum/pairs;
++    draw_anchor=draws;frames_left=4096;regression={};split_mean=split_sum/pairs;
 +    return true;
 +  }
 +  void Reset() { *this={}; }
@@ -143691,8 +143736,7 @@ index 0000000000000000000000000000000000000000..d6d66cf4bf0a513bf270d515bf4af8cc
 +    if (!Matches(draws) || !fault_free || !std::isfinite(ms) || ms<10 || ms>=50) {
 +      Reset();return false;
 +    }
-+    if (ms>split_mean+1.5) ++regressions; else regressions=0;
-+    if (regressions>=12 || !--frames_left) { Reset();return false; }
++    if (!regression.Stable(ms,split_mean) || !--frames_left) { Reset();return false; }
 +    return true;
 +  }
 +};
@@ -143739,13 +143783,14 @@ index 0000000000000000000000000000000000000000..49958f7b3a4a8f7aa348cc558989bf82
 +} // namespace rex::graphics::metal
 diff --git a/include/rex/graphics/metal/metal_seeded_heavy_second.h b/include/rex/graphics/metal/metal_seeded_heavy_second.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b67425323c9cd48409742b38d8ea0c0470d1d3e
+index 0000000000000000000000000000000000000000..6baa0a7f94bd3fc8a823cf6f72840e8a40b09f6a
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_seeded_heavy_second.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,82 @@
 +#pragma once
 +#include <cmath>
 +#include <cstdint>
++#include "rex/graphics/metal/metal_proven_second_strip.h"
 +namespace rex::graphics::metal {
 +// Separate opt-in seed for the empirically confirmed 11 packed-565-map
 +// heavy frame family. Only invoked by the exact right-strip permission,
@@ -143755,7 +143800,8 @@ index 0000000000000000000000000000000000000000..7b67425323c9cd48409742b38d8ea0c0
 +// 11-map count at swap. Seeds performance advice,
 +// not a proof of GPU access or permission to skip any renderer work.
 +struct SeededHeavySecond {
-+  uint32_t anchor=0, frames_left=0, warm_samples=0, misses=0, regressions=0;
++  uint32_t anchor=0, frames_left=0, warm_samples=0, misses=0, relearns=0;
++  SecondStripRegression regression;
 +  uint32_t outside_frames=0;
 +  double warm_sum=0.0;
 +  bool blocked=false;
@@ -143764,8 +143810,10 @@ index 0000000000000000000000000000000000000000..7b67425323c9cd48409742b38d8ea0c0
 +  }
 +  bool active() const { return frames_left!=0; }
 +  bool Matches(uint32_t draws,uint32_t packed565) const {
-+    return active() && Shape(draws,packed565) &&
-+      (draws>anchor ? draws-anchor : anchor-draws)<=384;
++    // The complete map count plus heavy draw band defines the seed family.
++    // During stage entry draws can move from 1501 to 1895 in 28 frames;
++    // the learning anchor is for comparable timing, not admission.
++    return active() && Shape(draws,packed565);
 +  }
 +  static bool Prefix(uint32_t prior,uint32_t previous565,uint32_t current_prefix565) {
 +    return Shape(prior,previous565) && current_prefix565==0;
@@ -143774,7 +143822,8 @@ index 0000000000000000000000000000000000000000..7b67425323c9cd48409742b38d8ea0c0
 +             bool exact_shape) {
 +    if(active() || blocked || !exact_shape || !Prefix(prior,previous565,current_prefix565))
 +      return false;
-+    anchor=prior;frames_left=4096;warm_samples=misses=regressions=0;
++    anchor=prior;frames_left=4096;warm_samples=misses=relearns=0;
++    regression={};
 +    warm_sum=0.0;outside_frames=0;
 +    return true;
 +  }
@@ -143800,15 +143849,21 @@ index 0000000000000000000000000000000000000000..7b67425323c9cd48409742b38d8ea0c0
 +      return true;
 +    }
 +    misses=0;
-+    // Learn the achieved split-only performance of this exact family, not
-+    // the intentionally slower joined frames. A 16-frame baseline bounds
-+    // adaptation; later regression falls back to ordinary paired tests.
++    // Learn split-only performance at comparable draw counts. A genuine
++    // stage-entry ramp or later workload shift resets the timing window,
++    // while the exact 11-map shape and all right-strip guards stay fixed.
++    // Bound relearning and the total lease; never adapt away a sustained
++    // slower result at the same load.
++    const uint32_t delta=draws>anchor ? draws-anchor : anchor-draws;
++    if(delta>(warm_samples<16 ? 128u : 192u)) {
++      if(++relearns>8) { Release();return false; }
++      anchor=draws;warm_samples=0;warm_sum=0.0;regression={};
++    }
 +    if(warm_samples<16) {
 +      if(ms>=30.0) { Release();return false; }
 +      warm_sum+=ms;++warm_samples;
-+    } else {
-+      if(ms>warm_sum/16.0+1.5) ++regressions;else regressions=0;
-+      if(regressions>=12) { Release();return false; }
++    } else if(!regression.Stable(ms,warm_sum/16.0)) {
++      Release();return false;
 +    }
 +    return true;
 +  }
