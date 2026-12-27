@@ -28,7 +28,7 @@ void Notes(const DrawHooks& hooks) {
   }
 }
 
-void Section(Flow& flow, const DrawHooks& hooks) {
+void Choice(Flow& flow, const DrawHooks& hooks) {
   Wrapped(std::string(kSectionTitle));
   // P11: the download note, right under the title, when a download is due (a release exe without its importer). A copy
   // per frame: DownloadNote() returns a reference into a cache that the next Finish resets (T3-m4).
@@ -61,7 +61,7 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
   const ImVec4 red(1.0f, 0.45f, 0.4f, 1.0f), green(0.55f, 0.9f, 0.55f, 1.0f);
   switch (flow.stage()) {
     case Stage::kChoose:
-      Section(flow, hooks);
+      Choice(flow, hooks);
       if (hooks.start_import) {
         ImGui::BeginDisabled(!hooks.enabled || flow.source().empty());
         const std::string label = (hooks.import_label.empty() ? std::string("Import") : hooks.import_label) + "##doa2u";

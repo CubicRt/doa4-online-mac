@@ -75,10 +75,12 @@ struct SwapGame;  // doa4_doa2u_import_swap.h: costumes or stages
 
 // ---- Fixed copy (constraints.md "Exact player texts"; tests pin each) -------------------------------------------------
 inline constexpr std::string_view kSectionTitle =
-    "DOA2U (NTSC) costumes (optional): needs your own NTSC copy of Dead or Alive 2 Ultimate";
+    "DOA2U (NTSC) costumes and stages (optional): needs your own NTSC copy of Dead or Alive 2 Ultimate";
 inline constexpr std::string_view kReadyLine =
     "The DOA2U costumes are ready. They are put in place when the game next starts.";
 inline constexpr std::string_view kRestartLine = "Restart the game to use them.";
+// When this import made nothing that waits, but an earlier one did.
+inline constexpr std::string_view kRestartEarlierLine = "An earlier import is finished and waits. Restart the game to use it.";
 inline constexpr std::string_view kCancelledLine = "Import cancelled. Nothing was changed.";
 inline constexpr std::string_view kWrongDoa2uLine =
     "This folder or disc is not a DOA2U copy the costumes can be built from. Nothing was changed.";
@@ -95,9 +97,23 @@ inline constexpr std::string_view kBusyText = "Wait for the DOA2U import to fini
 inline constexpr std::string_view kAsciiLimitLine =
     "The DOA2U import cannot use a folder whose name has letters outside English yet.";
 // The start-up offer's two buttons (spec 4.6; drawn by the setup dialog in 5b).
-inline constexpr std::string_view kOfferAgainButton = "Import the DOA2U costumes again";
-inline constexpr std::string_view kOfferSkipButton = "Start without DOA2U costumes";
-inline constexpr std::string_view kChosenPrefix = "DOA2U costumes from: ";
+inline constexpr std::string_view kOfferAgainButton = "Import the DOA2U costumes and stages again";
+inline constexpr std::string_view kOfferSkipButton = "Start without importing";
+// It does not say that the copy is used: what is up to date is not made again from another one.
+inline constexpr std::string_view kChosenPrefix = "Your DOA2U copy: ";
+// What the player already has, so that it was not made again.
+inline constexpr std::string_view kCostumesCurrentLine = "Your DOA2U costumes are up to date.";
+inline constexpr std::string_view kStagesCurrentLine = "Your DOA2U stages are up to date.";
+inline constexpr std::string_view kStagesReadyLine =
+    "The three DOA2U stages are ready. They will be in the offline stage list.";
+inline constexpr std::string_view kNothingChanged = "Nothing was changed.";
+// The stages. Costumes are there and stages are not (design D2):
+inline constexpr std::string_view kNewStagesLine =
+    "New: three DOA2U stages. Import again to add them. Your costumes stay.";
+inline constexpr std::string_view kUpdateStagesButton = "Update the DOA2U stages";
+// In place of the chosen line while a stage update runs.
+inline constexpr std::string_view kUpdatingLine =
+    "The DOA2U stages are made again from the files of your last import. No disc is needed.";
 
 // ---- Free space (G8) ------------------------------------------------------------------------------------------------
 // Measured (Task 7 Run 1, ledger 2026-11-29 06:09; final review A m-1, OP-SDD39), sampling costumes_work and the new
@@ -297,6 +313,7 @@ struct Effects {
   std::filesystem::path exe_folder;
 };
 
+struct ResultLine;
 struct Token;  // the guard a posted callback checks
 struct Run;    // what the worker holds (flow.cpp)
 struct FlowBridge;
@@ -347,6 +364,9 @@ class Flow {
   const std::optional<Result>& result() const { return result_; }
   const std::string& refusal() const { return refusal_; }  // the last refused Start's text, "" after an accepted one
   std::vector<std::string> ResultLines() const;           // kResult only
+  std::vector<ResultLine> ResultScreen() const;           // the same lines, with their colour
+  bool update() const { return update_; }  // the last Start was a stage update, which does not use source()
+  int results() const { return results_; }  // how many runs have ended: what was read about the user data before is old
   bool can_retry() const;  // kResult, a part of it did not end well, and not kUnsupported / kMissingImporter
                            // (kDownloadFailed and kUnpackFailed: true, the import can be started again)
   // The view's "Choose another..." (X2's rule, suits_import_view.cpp: can_retry() or nothing to restart): kResult, unless
@@ -379,6 +399,7 @@ class Flow {
   std::filesystem::path source_, last_dir_, game_root_, user_data_, exe_folder_;
   bool image_ = false;
   bool update_ = false;                             // a stage update
+  int results_ = 0;
   bool costumes_due_ = false, stages_due_ = false;  // FindDue's
   std::string costumes_unread_, stages_unread_;     // Current::unread
   uint64_t disc_bytes_ = 0;  // what the extract of the image writes (0: a folder source); set by Start
@@ -418,13 +439,23 @@ StageResult JudgeStages(const ChildLines& lines, int exit_code, bool cancel_requ
 bool ReadStageFailures(const std::filesystem::path& report, StageResult& out);
 // wrong-doa2u, doa4-files-differ, no-space, no-write, read-error -> their outcome; every other code -> kFailed.
 Outcome OutcomeForRefusal(std::string_view code);
-// The result screen's lines for the costumes of `r` (kNotRun: none; Result::stages is not in them), `user_data` naming the
+// The result screen's lines for `r`: the costumes, then the stages, then the restart. A line of a part that is ready or up to date
+// is `good` (green), any other one is not (red). A run that ended before the stages has the costumes' texts alone. "Nothing was
+// changed." stands there at most once, and only when neither part has anything new. kRestartLine is there when this run made
+// something that waits, kRestartEarlierLine when only an earlier one did (Result::restart_needed; when a check in Start ended the
+// run nobody has looked, and no line says that nothing waits).
+// The costumes: kNotRun has a line when they are current or `kept_unread`, none in a stage update. `user_data` names the
 // folder in kReady and in kNoSpace (kNoSpace names r.space_folder instead when it is set, P7). kReady ends with kRestartLine in every place (plan-check N12: no restart
 // latch, spec 11.1); kFailed ends with "Log: <path>" when a log exists. kDownloadFailed and kUnpackFailed are spec
 // 4.4's texts with the detail (and the asset) filled in; kDownloadFailed's advice sentence follows r.cause (text fix
 // T1: kNone and any non-download cause get kUnexpected's), and kUnpackFailed with kPathTooLong ends with where to move
 // the game folder instead of "Nothing was changed." (T2).
-std::vector<std::string> ResultLinesFor(const Result& r, const std::filesystem::path& user_data);
+struct ResultLine {
+  std::string text;
+  bool good = true;
+};
+std::vector<ResultLine> ResultScreenFor(const Result& r, const std::filesystem::path& user_data);
+std::vector<std::string> ResultLinesFor(const Result& r, const std::filesystem::path& user_data);  // the texts alone
 std::string ProgressText(const Progress& p);   // "Converting: 37 of 512 jobs done" and the others (flow.cpp);
                                                // with eta_s >= 0: "Converting: 37 of 512 jobs done (about 8 minutes left)";
                                                // kDownload "Downloading the DOA2U importer: <a> of <FormatMB(get_total)>"
@@ -531,6 +562,33 @@ struct Current {
 };
 Current CostumesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
 Current StagesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
+
+// What the Extras tab says beside the choice: what the swaps at start could not do, and what another import or a stage update
+// would bring.
+struct Section {
+  enum class Stages {
+    kFine,        // nothing to say: current, not known, or this importer cannot make them
+    kNone,        // there are none
+    kIncomplete,  // one or two are missing
+    kOlder,       // an older version than the next import makes
+    kDamaged      // a file of the set was missing, damaged or in use when the game read it at its start
+  };
+  std::string swap_problem, stages_swap_problem;  // CompleteSwapAtStart's texts
+  std::string reimport_note;                      // ReimportNote, "" while finished costumes wait for the next start
+  Stages stages = Stages::kFine;
+  bool costumes = false;    // installed, or finished and waiting
+  bool kept_files = false;  // the DOA2U files of an earlier import are there, so a stage update needs no disc
+  bool waits = false;       // finished costumes or stages wait for the next start
+};
+// Reads the user data for a Section, all but the two swap problems. It opens the markers, manifests and version files only, never
+// the files that a manifest names, so it takes a few ms. Not for each frame all the same: the app calls it once after the swaps
+// at start, and once after each run (Flow::results). `stages_damaged`: what the game saw when it read the set at its start.
+// `custom_stages`: a self-built game uses its own stage folders, so nothing is said about the set.
+Section ReadSection(const std::filesystem::path& user_data, const std::filesystem::path& exe_folder,
+                    const std::optional<doa2u_importer::Pin>& pin, bool stages_damaged, bool custom_stages);
+// The lines under the choice; with a `result` only those that it does not answer.
+std::vector<std::string> SectionNotes(const Section& section, const Result* result);
+bool UpdateOffered(const Section& section);  // the button kUpdateStagesButton
 
 struct StartupDoa2u {
   bool offer;

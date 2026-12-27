@@ -917,24 +917,155 @@ std::string FailedText(const ImportFailures& f) {
   return who + " could not be converted";
 }
 
-std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_data) {
+namespace {
+
+// What the player calls a stage of doa2u_stages::kStageNames.
+std::string StageTitle(const std::string& name) {
+  if (name == "frozen_peaks") return "Frozen Peaks";
+  if (name == "new_zack_island") return "New Zack Island";
+  if (name == "aquarium") return "The Aquarium";
+  return name;
+}
+// "A", "A and B", "A, B and C"
+std::string StageTitles(const std::vector<std::string>& names) {
+  std::string out;
+  for (size_t i = 0; i < names.size(); ++i) {
+    if (i) out += i + 1 == names.size() ? " and " : ", ";
+    out += StageTitle(names[i]);
+  }
+  return out;
+}
+
+// " (a, b)" when the detail of a refusal is file names, else "": it may also be a sentence, or a name of the importer's own.
+std::string FilesText(std::string_view detail) {
+  constexpr std::string_view kInUse = " is in use";
+  std::string names(detail);
+  if (detail.ends_with(kInUse)) {
+    names = Utf8(PathFromUtf8(std::string(detail.substr(0, detail.size() - kInUse.size()))).filename());
+  }
+  for (size_t at = 0; at <= names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string_view name = std::string_view(names).substr(at, end - at);
+    if (name.find('.') == name.npos || name.find(' ') != name.npos) return {};
+    at = end + 2;
+  }
+  return " (" + names + ")";
+}
+
+// Why the stages of a kRefused or kFailed result were not made. `again`: "import again" or "update again". *log: the text says
+// nothing that a player could act on, so the log is named.
+std::string WhyNoStages(const StageResult& s, const fs::path& user_data, const std::string& again, bool* log) {
+  const std::string& code = s.code;
+  const auto says = [&](std::string_view words) { return s.detail.find(words) != std::string::npos; };
+  const std::string files = FilesText(s.detail);
+  const bool doa4 = IsDoa4File(s.detail);
+  if (s.needs_disc) {
+    return "the DOA2U files of your last import are missing or damaged. Choose your DOA2U disc image or folder and import again.";
+  }
+  if (code == "old-importer") return "a newer version of the game is needed for them.";
+  if (code == "no-space") {
+    return "there is not enough free space in " + Utf8(user_data) + ". They need " + FormatMB(kStagePeakBytes) + ". Make room, then " +
+           again + ".";
+  }
+  if (code == "locked") {
+    if (says("import is running")) {
+      return "another copy of the game is importing right now. Wait until it has finished, then " + again + ".";
+    }
+    return "another program is using a file they need" + files + ". Close that program, then " + again + ".";
+  }
+  if ((code == "missing-file" || code == "other-version") && doa4 && s.detail != "stg.afs") {  // an entry of stg.afs
+    return "your DOA4 game files are not a version they can be made from.";
+  }
+  if (code == "missing-file") {
+    if (doa4) return "a file is missing from your DOA4 game files" + files + ".";
+    return "a file is missing from your DOA2U disc or folder" + files + ". Choose a complete copy, then " + again + ".";
+  }
+  if (code == "other-version") {
+    if (doa4) return "your DOA4 game files are not a version they can be made from.";
+    return std::string(files.empty() ? "your DOA2U copy or your DOA4 game files are" : "your DOA2U copy is") +
+           " not a version they can be made from.";
+  }
+  if (code == "game-files" && doa4) return "one of your DOA4 game files is damaged" + files + ".";
+  if (code == "game-files" && !files.empty()) {
+    return "a file of your DOA2U copy is damaged" + files + ". Check the disc image or folder, then " + again + ".";
+  }
+  if (code == "failed" && says("not enough memory")) return "there is not enough memory. Close other programs, then " + again + ".";
+  if (s.log.empty()) return "the importer could not be started. Please " + again + ".";
+  *log = true;
+  if (code == "game-files") return "the files they are made from could not be used.";  // or a fault of ours
+  return "the importer stopped with an error.";
+}
+
+std::string UnreadText(const std::string& file, const char* what, const std::string& again) {
+  return "This file could not be read: " + file + ". So it is not known whether your DOA2U " + what +
+         " are up to date, and they stay as they are. Close the program that uses the file, then " + again + ".";
+}
+
+// `nothing_new`: the end of the line that says what became of the stages that were there, or "".
+void AddStageLines(const StageResult& s, const fs::path& user_data, const std::string& again, const std::string& nothing_new,
+                   std::vector<ResultLine>& lines) {
+  using State = StageResult::State;
+  bool log = false;
+  switch (s.state) {
+    case State::kOk:
+      lines.push_back({std::string(kStagesReadyLine)});
+      break;
+    case State::kPartial: {
+      if (s.failed.empty() || s.failed.size() >= doa2u_stages::kStageNames.size()) {
+        lines.push_back({"Some of the three DOA2U stages are ready."});
+        lines.push_back({"The others could not be made. The log says which.", false});
+      } else {
+        lines.push_back({s.failed.size() == 1 ? "Two of the three DOA2U stages are ready." : "One of the three DOA2U stages is ready."});
+        std::string text = StageTitles(s.failed) + " could not be made.";
+        if (s.kept.size() > 1) {
+          text += " The earlier versions you have stay.";
+        } else if (s.kept.size() == 1) {
+          text += " The earlier version " + (s.failed.size() > 1 ? "of " + StageTitle(s.kept[0]) + " " : std::string()) + "you have stays.";
+        }
+        lines.push_back({std::move(text), false});
+      }
+      log = true;
+      break;
+    }
+    case State::kRefused:
+      if (s.code == "other-version" && s.detail.find("newer version") != std::string::npos) {
+        lines.push_back({"Newer DOA2U stages than this game can make already wait for the next start." + nothing_new, false});
+        break;
+      }
+      [[fallthrough]];
+    case State::kFailed:
+      lines.push_back({"The DOA2U stages could not be made: " + WhyNoStages(s, user_data, again, &log) + nothing_new, false});
+      break;
+    case State::kCancelled:
+      lines.push_back({"The import was cancelled before the DOA2U stages were ready." + nothing_new, false});
+      break;
+    case State::kCurrent:
+      lines.push_back({std::string(kStagesCurrentLine)});
+      break;
+    case State::kNotRun:
+      lines.push_back({UnreadText(s.kept_unread, "stages", again), false});
+      break;
+  }
+  if (log && !s.log.empty()) lines.push_back({"Log: " + Utf8(s.log), false});
+}
+
+// What became of the costumes, without the restart. Unchanged since before there were stages, but for a run that goes on to them.
+std::vector<std::string> CostumeLines(const Result& r, const fs::path& user_data) {
   std::vector<std::string> lines;
   const auto with_detail = [&](const std::string& head) {
     return r.detail.empty() ? head + ". Nothing was changed." : head + " (" + r.detail + "). Nothing was changed.";
   };
   switch (r.outcome) {
     case Outcome::kRunning:
+      break;
     case Outcome::kNotRun:
+      if (r.costumes_current) lines.emplace_back(kCostumesCurrentLine);
+      if (!r.kept_unread.empty()) lines.push_back(UnreadText(r.kept_unread, "costumes", "import again"));
       break;
     case Outcome::kReady:
       lines.emplace_back(kReadyLine);
       if (r.failures.any()) {
         lines.push_back(FailedText(r.failures) + ". Importing again after the restart may fix it.");
-      }
-      lines.emplace_back(kRestartLine);
-      if (r.old_folders > 0) {
-        lines.push_back("Earlier DOA2U costume copies in " + Utf8(user_data / "costumes_old") + " take " +
-                        FormatMB(r.old_bytes) + ".");
       }
       break;
     case Outcome::kKeptInstalled:
@@ -965,6 +1096,7 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
                         FormatMB(r.bytes_free) + " free. Nothing was changed.");
       } else {
         lines.push_back(with_detail("Not enough free space in " + Utf8(folder)));
+        if (r.stages) lines.push_back("The costumes need " + FormatMB(kImportPeakBytes) + ". Make room, then import again.");
       }
       break;
     }
@@ -984,7 +1116,7 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
       lines.emplace_back(kAsciiLimitLine);
       break;
     case Outcome::kFailed:
-      lines.push_back(with_detail("The DOA2U import failed"));
+      lines.push_back(with_detail(r.stages ? "The DOA2U costumes could not be made" : "The DOA2U import failed"));
       if (!r.log.empty()) lines.push_back("Log: " + Utf8(r.log));
       break;
     case Outcome::kDownloadFailed: {  // spec 4.4; the parenthesis only when there is a reason
@@ -1031,6 +1163,41 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
       }
       break;
   }
+  return lines;
+}
+
+}  // namespace
+
+std::vector<ResultLine> ResultScreenFor(const Result& r, const fs::path& user_data) {
+  std::vector<ResultLine> out;
+  const bool stages_new = r.stages && Waits(*r.stages), changed = r.outcome == Outcome::kReady || stages_new;
+  const bool update = r.outcome == Outcome::kNotRun && !r.costumes_current && r.kept_unread.empty();
+  bool said = false;  // that nothing was changed
+  for (std::string& line : CostumeLines(r, user_data)) {
+    if (line.ends_with(kNothingChanged)) {
+      said = !stages_new;
+      if (stages_new) line.replace(line.size() - kNothingChanged.size(), kNothingChanged.size(), "Costumes you already have stay.");
+    }
+    out.push_back({std::move(line), r.outcome == Outcome::kReady || r.costumes_current});
+  }
+  if (r.stages) {
+    const std::string nothing_new = changed ? " Stages you already have stay." : said ? "" : " " + std::string(kNothingChanged);
+    AddStageLines(*r.stages, user_data, update ? "update again" : "import again", nothing_new, out);
+  }
+  if (changed) {
+    out.push_back({std::string(kRestartLine)});
+  } else if (r.restart_needed) {
+    out.push_back({std::string(kRestartEarlierLine)});
+  }
+  if (r.outcome == Outcome::kReady && r.old_folders > 0) {
+    out.push_back({"Earlier DOA2U costume copies in " + Utf8(user_data / "costumes_old") + " take " + FormatMB(r.old_bytes) + "."});
+  }
+  return out;
+}
+
+std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_data) {
+  std::vector<std::string> lines;
+  for (ResultLine& line : ResultScreenFor(r, user_data)) lines.push_back(std::move(line.text));
   return lines;
 }
 
@@ -1437,6 +1604,76 @@ Current StagesCurrent(const fs::path& user_data, const NextVersions& next) {
   return {unread.empty(), unread};
 }
 
+Section ReadSection(const fs::path& user_data, const fs::path& exe_folder, const std::optional<doa2u_importer::Pin>& pin,
+                    bool stages_damaged, bool custom_stages) {
+  Section out;
+  const NextVersions next = VersionsOfNextImport(exe_folder, pin);
+  const InUse costumes = FindInUse(kSwapGame, user_data), stages = FindInUse(kStageSwap, user_data);
+  out.waits = costumes.waits || stages.waits;
+  out.costumes = costumes.waits || FileThere(costumes.folder / "manifest.txt") != LibraryState::kDamaged;
+  out.kept_files = FileThere(user_data / "stages_work" / "sources" / "sources.txt") != LibraryState::kDamaged;
+  if (!costumes.waits) {
+    out.reimport_note = ReimportNote(user_data, exe_folder, pin ? std::optional(pin->library_version) : std::nullopt,
+                                     PinConversionVersion(exe_folder, pin));
+  }
+  if (custom_stages || !next.stages) return out;
+  if (StagesCurrent(user_data, next).due()) {
+    const FileText text = ReadNow(stages.folder / "manifest.txt", uint64_t(1) << 20);
+    const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text.bytes);
+    if (text.state == LibraryState::kDamaged) {
+      out.stages = Section::Stages::kNone;
+    } else if (!manifest.problems.empty()) {
+      out.stages = Section::Stages::kDamaged;
+    } else if (manifest.stages.size() < doa2u_stages::kStageNames.size()) {
+      out.stages = Section::Stages::kIncomplete;
+    } else {
+      out.stages = manifest.stages_version < *next.stages ? Section::Stages::kOlder : Section::Stages::kDamaged;
+    }
+  } else if (stages_damaged && !stages.waits) {
+    out.stages = Section::Stages::kDamaged;
+  }
+  return out;
+}
+
+bool UpdateOffered(const Section& section) { return section.stages != Section::Stages::kFine && section.kept_files; }
+
+std::vector<std::string> SectionNotes(const Section& section, const Result* result) {
+  using Stages = Section::Stages;
+  std::vector<std::string> notes;
+  for (const std::string& problem : {section.swap_problem, section.stages_swap_problem}) {
+    if (!problem.empty()) notes.push_back(problem);
+  }
+  if (!section.reimport_note.empty() && !(result && result->restart_needed)) notes.push_back(section.reimport_note);
+  if (result) return notes;
+  // what is wrong with the stages, and what another import does about it when the button is not there
+  const auto stages = [&](const char* what, const char* import_again) {
+    notes.push_back(what + std::string(UpdateOffered(section) ? " They can be made again without the disc." : import_again));
+  };
+  switch (section.stages) {
+    case Stages::kFine:
+      break;
+    case Stages::kNone:
+      if (section.kept_files) {
+        stages("The DOA2U stages are missing.", "");
+      } else if (section.costumes) {
+        notes.emplace_back(kNewStagesLine);
+      }
+      break;
+    case Stages::kIncomplete:
+      stages("Not all three DOA2U stages are there.", " Import again to get them all.");
+      break;
+    case Stages::kOlder:
+      stages("There is a newer version of the DOA2U stages.", " Import again to get it.");
+      break;
+    case Stages::kDamaged:
+      stages("A file of the DOA2U stages is damaged or missing.", " Import again to repair them.");
+      break;
+  }
+  // a swap problem says itself that something waits
+  if (section.waits && section.swap_problem.empty() && section.stages_swap_problem.empty()) notes.emplace_back(kRestartEarlierLine);
+  return notes;
+}
+
 StartupDoa2u DecideStartup(bool lobby, bool pending, bool first_run_shown) {
   return {lobby && pending && !first_run_shown};
 }
@@ -1508,6 +1745,7 @@ void Flow::Finish(Result r) {
   }
   result_ = std::move(r);
   stage_ = Stage::kResult;
+  ++results_;
   download_note_.reset();  // P11: the note is read again (a download that ended kReady makes it "")
 }
 
@@ -1743,6 +1981,11 @@ void Flow::OnResult(const Run* run, Result r) {
 std::vector<std::string> Flow::ResultLines() const {
   if (stage_ != Stage::kResult || !result_) return {};
   return ResultLinesFor(*result_, user_data_);
+}
+
+std::vector<ResultLine> Flow::ResultScreen() const {
+  if (stage_ != Stage::kResult || !result_) return {};
+  return ResultScreenFor(*result_, user_data_);
 }
 
 const std::string& Flow::DownloadNote() {
