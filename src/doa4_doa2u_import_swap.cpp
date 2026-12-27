@@ -66,7 +66,8 @@ std::optional<std::string> Sha1HexOfFile(const fs::path& path, uint64_t size = 0
   return hash.HexDigest();
 }
 
-// A manifest's `file <name> <size> <sha1>` line, as doa4_library.cpp's FileLine takes it; nullopt for any other line.
+}  // namespace
+
 std::optional<LibraryFile> ReadFileLine(const std::string& line) {
   static constexpr std::string_view kName = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
   std::istringstream words(line);  // splits at the CR of a CRLF line too
@@ -79,6 +80,8 @@ std::optional<LibraryFile> ReadFileLine(const std::string& line) {
   if (out.sha1.size() != 40 || out.sha1.find_first_not_of("0123456789abcdef") != std::string::npos) return std::nullopt;
   return out;
 }
+
+namespace {
 
 // The looks of an `outfit <char> <label> <underwear> <rows>` line, underwear 1 to 4 and the rows separated by commas
 // (doa4_library.cpp's OutfitLine); 0 when it is not one, since the game then does not load it.

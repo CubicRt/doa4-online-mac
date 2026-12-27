@@ -48,6 +48,7 @@ struct Run {
   bool image = false;
   bool update = false;                   // a stage update: no costumes, no source
   bool costumes = false, stages = false; // due by FindDue
+  bool for_upscaling = false;            // stages without what the upscaling needs are due too
   std::string costumes_unread, stages_unread;
   std::weak_ptr<Token> token;
 
@@ -142,6 +143,8 @@ bool KeptFilesBad(const StageResult& s) {
 
 constexpr double kCostumeShare = 0.95;  // of the bar, when stages follow
 
+constexpr std::string_view kForUpscaling = "the stages are made again: the upscaling needs the DOA2U files or another try at a stage";
+
 bool SameProgress(const Progress& a, const Progress& b) {
   return a.step == b.step && a.phase == b.phase && a.done == b.done && a.total == b.total &&
          a.disc_done == b.disc_done && a.disc_total == b.disc_total && a.get_done == b.get_done &&
@@ -192,6 +195,12 @@ Seen SeeMarker(const fs::path& m) {
   const fs::file_time_type time = fs::last_write_time(m, ec);
   if (ec) return {LibraryState::kUnread};
   return {text.state, std::move(text.bytes), time};
+}
+
+// StagesCurrent's answer with ReadyToUpscale's.
+Current With(Current stages, Current ready) {
+  if (stages.due() || ready.due()) return {};
+  return stages ? std::move(ready) : std::move(stages);
 }
 
 // ChildJob behind Job.
@@ -265,6 +274,12 @@ struct FlowBridge {
     Current costumes, stages;
     if (!R.update && !R.costumes) costumes = CheckFiles(run, kSwapGame, R.costumes_unread);
     if (!R.stages) stages = CheckFiles(run, kStageSwap, R.stages_unread);
+    if (R.for_upscaling && !stages.due() && !R.cancel.load()) {
+      const bool known = stages;
+      stages = With(std::move(stages), ReadyToUpscale(R.user_data, true, [&R] { return R.cancel.load(); }));
+      if (stages.due() && !R.cancel.load()) PostLog(run, std::string(kForUpscaling));
+      if (known && !stages.unread.empty()) PostKept(run, kStageSwap, stages.unread);
+    }
     const bool make_costumes = !R.update && costumes.due(), make_stages = stages.due();
     if (R.cancel.load()) return Make(Outcome::kCancelled);
     if ((make_costumes || make_stages) && R.stop_upscaler && !R.stop_upscaler([&R] { return R.cancel.load(); })) {
@@ -311,8 +326,11 @@ struct FlowBridge {
     }
     if (unread.empty() && !file.empty()) unread = Utf8(folder / PathFromUtf8(file));
     if (unread.empty()) return {true, {}};
-    PostLog(run, unread + " cannot be read right now: the " + game.noun + " stay as they are in this run");
+    PostKept(run, game, unread);
     return {false, std::move(unread)};
+  }
+  static void PostKept(const std::shared_ptr<Run>& run, const SwapGame& game, const std::string& unread) {
+    PostLog(run, unread + " cannot be read right now: the " + game.noun + " stay as they are in this run");
   }
 
   // The DOA2U folder, `doa2u`, for an image its extract. A value: the run ends with it.
@@ -1651,6 +1669,82 @@ Current StagesCurrent(const fs::path& user_data, const NextVersions& next) {
   return {unread.empty(), unread};
 }
 
+namespace {
+
+// Whether an import kept its DOA2U files in this folder and they are as it wrote them (ReadyToUpscale).
+Current KeptWhole(const fs::path& folder, bool contents, const std::function<bool()>& cancelled) {
+  // kept.py's ENTRIES and XBE, which takes no other list
+  static const std::set<std::string> kNames = {"DOA2.xbe",      "env_BC.wva",   "env_GL.wva",    "env_SEA.wva",  "pdg01.cat",
+                                               "pdg01.xpr",     "sBC_dat.bin",  "sGL1_dat.bin",  "sGL2_dat.bin", "sSEA_dat.bin",
+                                               "stage_BC.xpr",  "stage_GL1.xpr", "stage_GL2.xpr", "stage_SEA.xpr"};
+  const fs::path path = folder / "sources.txt";
+  const FileText list = ReadNow(path, uint64_t(1) << 20);  // a real one has less than 1000 bytes
+  if (list.state == LibraryState::kDamaged) return {};
+  if (list.state == LibraryState::kUnread) return {false, Utf8(path)};
+  std::vector<LibraryFile> files;
+  std::set<std::string> names;
+  std::istringstream lines(list.bytes);
+  for (std::string line; std::getline(lines, line);) {
+    std::optional<LibraryFile> file = ReadFileLine(line);
+    if (!file || lines.eof()) return {};  // eof: a last line without its line feed
+    if (line != "file " + file->name + " " + std::to_string(file->size) + " " + file->sha1) return {};  // kept.py is as strict
+    names.insert(file->name);
+    files.push_back(std::move(*file));
+  }
+  if (files.size() != kNames.size() || names != kNames) return {};
+  std::string unread;
+  for (const auto problem_of : {SizeProblem, ContentProblem}) {
+    if (problem_of == ContentProblem && !contents) break;
+    for (const LibraryFile& file : files) {
+      if (cancelled && cancelled()) return {};
+      LibraryState state = LibraryState::kWhole;
+      problem_of(folder, file, &state);
+      if (state == LibraryState::kDamaged) return {};
+      if (state == LibraryState::kUnread) Note(unread, Utf8(folder / file.name));
+    }
+  }
+  return {unread.empty(), unread};
+}
+
+// {stage: its fingerprint} of upscale.py's list. Empty when it is damaged, which upscale.py takes for none too.
+std::vector<std::pair<std::string, std::string>> GivenUp(const std::string& text) {
+  std::vector<std::pair<std::string, std::string>> out;
+  JsonReader json(text);
+  const bool ok = json.Object([&](const std::string& key) {
+    if (key != "stages" || json.Peek() != '{') return json.Skip();
+    return json.Object([&](const std::string& stage) {
+      std::string& fingerprint = out.emplace_back(stage, std::string()).second;
+      bool first = true;
+      return json.Array([&] { return std::exchange(first, false) && json.Peek() == '"' ? json.String(&fingerprint) : json.Skip(); });
+    });
+  });
+  if (!ok) out.clear();
+  return out;
+}
+
+}  // namespace
+
+Current ReadyToUpscale(const fs::path& user_data, bool contents, const std::function<bool()>& cancelled) {
+  const FileText text = ReadNow(FindInUse(kStageSwap, user_data).folder / "manifest.txt", uint64_t(1) << 20);
+  const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text.bytes);
+  std::set<std::pair<std::string, std::string>> without;  // the stages without upscaled textures, with their fingerprints
+  for (const doa2u_stages::StageManifest::Stage& stage : manifest.stages) {
+    const std::string upscaled = stage.name + "." + std::string(doa2u_stages::kUpscaledTextures);
+    if (std::none_of(stage.files.begin(), stage.files.end(), [&](const LibraryFile& f) { return f.name == upscaled; })) {
+      without.emplace(stage.name, stage.fingerprint);
+    }
+  }
+  if (without.empty()) return {true, {}};
+  const fs::path work = user_data / "stages_work", list = work / "doa2u-upscale-failed.json";
+  const FileText failed = ReadNow(list, uint64_t(1) << 20);
+  for (const auto& stage : GivenUp(failed.bytes)) {
+    if (without.contains(stage)) return {};
+  }
+  Current kept = KeptWhole(work / "sources", contents, cancelled);
+  if (kept && failed.state == LibraryState::kUnread) return {false, Utf8(list)};
+  return kept;
+}
+
 Section ReadSection(const fs::path& user_data, const fs::path& exe_folder, const std::optional<doa2u_importer::Pin>& pin,
                     const AtStart& at_start, const Answered& answered) {
   Section out;
@@ -1926,6 +2020,11 @@ void Flow::FindDue() {
   const NextVersions next = VersionsOfNextImport(exe_folder_, fx_.pin);
   Current costumes, stages = StagesCurrent(user_data_, next);
   if (!update_) costumes = CostumesCurrent(user_data_, next);
+  for_upscaling_ = !update_ && !stages.due() && (!fx_.wants_upscaled || fx_.wants_upscaled());
+  if (for_upscaling_) {
+    stages = With(std::move(stages), ReadyToUpscale(user_data_, false));
+    if (stages.due()) Log(std::string(kForUpscaling));
+  }
   costumes_due_ = !update_ && costumes.due();
   stages_due_ = stages.due();
   costumes_unread_ = std::move(costumes.unread);
@@ -1988,6 +2087,7 @@ void Flow::Launch() {
   run->update = update_;
   run->costumes = costumes_due_;
   run->stages = stages_due_;
+  run->for_upscaling = for_upscaling_;
   run->costumes_unread = costumes_unread_;
   run->stages_unread = stages_unread_;
   run->token = token_;

@@ -593,6 +593,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     fx.exe_folder = ExeFolder();
     fx.stop_upscaler = upscale_stopper_;  // the upscaling may begin later than this flow
+    fx.wants_upscaled = [this] { return UpscalingWanted(); };
     doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
     return doa2u_flow_.get();
   }

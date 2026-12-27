@@ -14,7 +14,8 @@
 // One import makes the costumes and then the stages, each only when due (FindDue: CostumesCurrent, StagesCurrent). What is not
 // due by its markers and versions is read whole first of all (LibraryProblem) and made after all when a file is damaged. What
 // cannot be read right now is no reason to make anything: when nothing else shows that it is due, that part stays as it is for
-// this run, but it does not count as current (Result::kept_unread, StageResult::kept_unread). With nothing due nothing else
+// this run, but it does not count as current (Result::kept_unread, StageResult::kept_unread). Current stages whose upscaling waits
+// for an import from the disc (ReadyToUpscale) are due as well, but not in a stage update. With nothing due nothing else
 // happens, not even a due download. A stage update (StartStageUpdate) is the stage step alone, from
 // the files that an earlier run kept, so it has no source and leaves the costumes, the disc folder and the settings alone.
 //
@@ -325,6 +326,9 @@ struct Effects {
   // `cancelled` says so. False: the import ends there (kFailed, kStillUpscaling), nothing was started. It captures nothing of the
   // app, as start_job. Empty: nothing to stop.
   std::function<bool(const std::function<bool()>& cancelled)> stop_upscaler;
+  // UI thread, asked by Start (and Tick for a queued one): whether the player chose the upscaled textures and this PC can make them.
+  // If not, nothing uses the files that ReadyToUpscale is about, and nobody waits for them. Empty: yes.
+  std::function<bool()> wants_upscaled;
 };
 
 struct ResultLine;
@@ -422,6 +426,7 @@ class Flow {
   int results_ = 0;
   Answered answered_;
   bool costumes_due_ = false, stages_due_ = false;  // FindDue's
+  bool for_upscaling_ = false;                      // FindDue asked ReadyToUpscale too
   std::string costumes_unread_, stages_unread_;     // Current::unread
   uint64_t disc_bytes_ = 0;  // what the extract of the image writes (0: a folder source); set by Start
   doa2u_importer::Need need_ = doa2u_importer::Need::kUse;  // Start's Decide (P15); the worker acts on it
@@ -588,6 +593,15 @@ struct Current {
 };
 Current CostumesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
 Current StagesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
+// For the set of FindInUse: whether the upscaling has what it needs of an import from the disc. `current` when every stage has its
+// upscaled textures, or else when both of these hold:
+//   - The DOA2U files that an import kept (<ud>/stages_work/sources, tools/doa2u_importer/stages/kept.py) are all there and, with
+//     `contents`, whole by their sources.txt. Without it only their sizes are looked at, which takes no time.
+//   - No stage without those textures is one that the upscaling gave up (<ud>/stages_work/doa2u-upscale-failed.json, upscale.py), in
+//     this version of it. Only the next making of the stages forgets that list. Whether it is of the importer that is here is not
+//     looked at; one of another importer costs one import that was not needed.
+// A file that cannot be read now is `unread`, as above. `cancelled`, when given, is asked before each kept file: true ends it.
+Current ReadyToUpscale(const std::filesystem::path& user_data, bool contents, const std::function<bool()>& cancelled = {});
 
 // What the Extras tab says beside the choice: what the swaps at start could not do, and what another import or a stage update
 // would bring.

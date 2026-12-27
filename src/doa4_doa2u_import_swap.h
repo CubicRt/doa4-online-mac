@@ -159,6 +159,8 @@ struct LibraryFile {
   std::string name, sha1;
   uint64_t size = 0;
 };
+// A manifest's `file <name> <size> <sha1>` line, as doa4_library.cpp's FileLine takes it; nullopt for any other line.
+std::optional<LibraryFile> ReadFileLine(const std::string& line);
 std::string SizeProblem(const std::filesystem::path& folder, const LibraryFile& file, LibraryState* state = nullptr);
 std::string ContentProblem(const std::filesystem::path& folder, const LibraryFile& file, LibraryState* state = nullptr);
 

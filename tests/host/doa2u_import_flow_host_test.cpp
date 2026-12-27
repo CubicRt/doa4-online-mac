@@ -254,6 +254,7 @@ struct Fake {
   // Effects::stop_upscaler. Contract (UpscaleJob::Stopper): on the worker; true when the upscaling is gone, false after its bound or
   // once `cancelled` says so.
   std::function<bool(const std::function<bool()>&)> stop;
+  bool upscaled = false;  // Effects::wants_upscaled. false: the rows about anything else need no kept files
 
   ~Fake() {
     job->release = true;
@@ -263,6 +264,7 @@ struct Fake {
 
   Effects Make() {
     Effects e;
+    e.wants_upscaled = [this] { return upscaled; };
     e.pick_iso = [this](const fs::path& start) {
       dialog_starts.push_back(start);
       if (isos.empty()) return std::optional<fs::path>();
@@ -3450,6 +3452,22 @@ static void PutCostumes(const Env& e, const fs::path& folder, const char* stamp 
   MadeCostumes{.stamp = stamp}.Write(e.ud, folder);
 }
 static fs::path StageWork(const Env& e) { return e.ud / "stages_work"; }
+// The DOA2U files that an import keeps, as stages/kept.py lists them.
+static const Lines kKeptNames = {"DOA2.xbe",      "env_BC.wva",   "env_GL.wva",    "env_SEA.wva",  "pdg01.cat",
+                                 "pdg01.xpr",     "sBC_dat.bin",  "sGL1_dat.bin",  "sGL2_dat.bin", "sSEA_dat.bin",
+                                 "stage_BC.xpr",  "stage_GL1.xpr", "stage_GL2.xpr", "stage_SEA.xpr"};
+static std::string KeptLine(const std::string& name) {
+  const std::string bytes = "the bytes of " + name;
+  return "file " + name + " " + std::to_string(bytes.size()) + " " + Sha1Of(bytes) + "\n";
+}
+static void PutKept(const Env& e) {
+  std::string list;
+  for (const std::string& name : kKeptNames) {
+    WriteFile(StageWork(e) / "sources" / name, "the bytes of " + name);
+    list += KeptLine(name);
+  }
+  WriteFile(StageWork(e) / "sources" / "sources.txt", list);
+}
 // The child wrote a new set and its marker, as run.py does before its @result line.
 static void StageChildWrites(const Env& e, int version = 3) {
   PutStages(StageWork(e) / "doa2u.new", version);
@@ -4123,6 +4141,154 @@ static void TestUnreadIsKept() {
     flow.SetSource(e.src);
     CHECK(flow.Start(e.game, e.ud, e.exe));
     CHECK_LINES(f.order, (Lines{"start", "stages"}));
+  }
+}
+
+// A current set whose upscaling waits for an import from the disc: that import makes the stages again. Everything else stays as it
+// is, above all for a player whose upscaling needs nothing.
+static void TestImportForUpscaling() {
+  const std::string fingerprint(64, 'a');  // PutStages'
+  const auto failed = [](const Env& e, const std::string& text) { WriteFile(StageWork(e) / "doa2u-upscale-failed.json", text); };
+  const auto entry = [](const std::string& stage, const std::string& mark) {
+    return "{\"importer\": \"" + std::string(64, 'c') + "\", \"stages\": {\"" + stage + "\": [\"" + mark + "\", \"a \\\"reason\\\"\"]}}";
+  };
+  const auto list = [](const Env& e, const std::function<void(std::string&)>& change) {
+    const fs::path file = StageWork(e) / "sources" / "sources.txt";
+    std::string text = ReadText(file);
+    change(text);
+    WriteFile(file, text);
+  };
+  struct Case {
+    std::string row;
+    std::function<void(const Env&)> change;
+    bool due;
+    bool seen_at_start = true;  // else only reading the files shows it
+    bool wanted = true;
+    int upscaled = 0;           // 1: all stages but one, 2: all
+  };
+  const auto nothing = [](const Env&) {};
+  const auto no_folder = [](const Env& e) { fs::remove_all(StageWork(e) / "sources"); };
+  const auto kept = [](const char* name) { return fs::path("sources") / name; };
+  std::vector<Case> cases = {
+      {"kept_whole", nothing, false},
+      {"kept_no_folder", no_folder, true},
+      {"kept_no_list", [&](const Env& e) { fs::remove(StageWork(e) / kept("sources.txt")); }, true},
+      {"kept_no_file", [&](const Env& e) { fs::remove(StageWork(e) / kept("sGL2_dat.bin")); }, true},
+      {"kept_no_xbe", [&](const Env& e) { fs::remove(StageWork(e) / kept("DOA2.xbe")); }, true},
+      {"kept_short_file", [&](const Env& e) { WriteFile(StageWork(e) / kept("pdg01.cat"), "the"); }, true},
+      {"kept_zeros", [&](const Env& e) { WriteFile(StageWork(e) / kept("pdg01.cat"), std::string(22, char(0))); }, true, false},
+      {"kept_empty_list", [&](const Env& e) { list(e, [](std::string& t) { t.clear(); }); }, true},
+      {"kept_list_without_a_file", [&](const Env& e) { list(e, [](std::string& t) { t.erase(0, t.find('\n') + 1); }); }, true},
+      {"kept_list_with_one_twice", [&](const Env& e) { list(e, [](std::string& t) { t += KeptLine("DOA2.xbe"); }); }, true},
+      {"kept_list_with_one_twice_for_another",
+       [&](const Env& e) { list(e, [](std::string& t) { t.erase(0, t.find('\n') + 1); t += KeptLine("pdg01.cat"); }); }, true},
+      {"kept_list_cut_off", [&](const Env& e) { list(e, [](std::string& t) { t.pop_back(); }); }, true},
+      {"kept_list_of_zeros", [&](const Env& e) { list(e, [](std::string& t) { t.assign(t.size(), char(0)); }); }, true},
+      {"kept_list_with_another_line", [&](const Env& e) { list(e, [](std::string& t) { t += "note\n"; }); }, true},
+      {"kept_list_with_two_blanks", [&](const Env& e) { list(e, [](std::string& t) { t.insert(4, " "); }); }, true},
+      {"failed_list", [&](const Env& e) { failed(e, entry("aquarium", fingerprint)); }, true},
+      {"failed_list_of_an_older_stage", [&](const Env& e) { failed(e, entry("aquarium", std::string(64, 'b'))); }, false},  // it holds no more
+      {"failed_list_without_a_stage", [&](const Env& e) { failed(e, "{\"importer\": \"x\", \"stages\": {}}"); }, false},
+      {"failed_list_damaged", [&](const Env& e) { failed(e, entry("aquarium", fingerprint).substr(0, 40)); }, false},  // for `upscale` too
+      {"no_folder_original", no_folder, false, true, false},
+      {"failed_list_original", [&](const Env& e) { failed(e, entry("aquarium", fingerprint)); }, false, true, false},
+      {"no_folder_upscaled", no_folder, false, true, true, 2},
+      {"failed_list_upscaled", [&](const Env& e) { failed(e, entry("aquarium", fingerprint)); }, false, true, true, 2},
+      {"no_folder_upscaled_but_one", no_folder, true, true, true, 1},
+      {"failed_list_upscaled_but_one", [&](const Env& e) { failed(e, entry("aquarium", fingerprint)); }, true, true, true, 1},
+      {"failed_list_of_an_upscaled_one", [&](const Env& e) { failed(e, entry("frozen_peaks", fingerprint)); }, false, true, true, 1},
+  };
+  const Lines all = {"frozen_peaks", "new_zack_island", "aquarium"};
+  for (const Case& c : cases) {
+    for (const bool update : {false, true}) {
+      const std::string row = c.row + (update ? "_in_an_update" : "");
+      g_row = row.c_str();
+      Env e = MakeStageEnv(row);
+      PutCostumes(e, e.ud / "costumes" / "doa2u");
+      PutStages(e.ud / "stages" / "doa2u", 3, all, c.upscaled == 1 ? "aquarium.stage_hd.tp.pak" : "", c.upscaled > 0);
+      PutKept(e);
+      c.change(e);
+      const bool due = c.due && !update;  // an update has no disc, and would come to the same set
+      Fake f;
+      f.upscaled = c.wanted;
+      f.stage_writes = [&] { StageChildWrites(e); };
+      Flow flow(f.Make());
+      flow.SetSource(e.src);
+      if (due) {  // the room is asked for before anything begins, where a look at the names and sizes shows it
+        f.free = kStagePeakBytes - 1;
+        CHECK(flow.Start(e.game, e.ud, e.exe));
+        CHECK(flow.result() && (flow.result()->outcome == Outcome::kNoSpace) == c.seen_at_start);
+        if (!c.seen_at_start) {
+          CHECK_LINES(f.order, Lines{"stages"});
+          continue;
+        }
+        f.free.reset();
+      }
+      CHECK(update ? flow.StartStageUpdate(e.game, e.ud, e.exe) : flow.Start(e.game, e.ud, e.exe));
+      CHECK_LINES(f.order, due ? Lines{"stages"} : Lines{});
+      CHECK(StateIs(flow, due ? State::kOk : State::kCurrent));
+      CHECK(AnyHas(f.logs, "the upscaling needs") == due);
+      if (due) {
+        CHECK(flow.result()->costumes_current && f.pending_calls == (std::vector<bool>{true, false}));
+        CHECK_LINES(flow.ResultLines(), (Lines{S(kCostumesCurrentLine), S(kStagesReadyLine), S(kRestartLine)}));
+        CHECK(f.stage_requests.size() == 1 && f.stage_requests[0].args[12] == L"--doa2u");
+      }
+    }
+  }
+
+  for (const char* name : {"DOA2.xbe", "sources.txt"}) {
+    g_row = "kept_unread";  // in use: nothing says that it is damaged
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    PutStages(e.ud / "stages" / "doa2u");
+    PutKept(e);
+    const fs::path file = StageWork(e) / kept(name);
+    Held held(file);
+    if (!held.ok()) continue;
+    Fake f;
+    f.upscaled = true;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, Lines{});
+    CHECK(StateIs(flow, State::kNotRun) && doa4::PathFromUtf8(flow.result()->stages->kept_unread) == file);
+    CHECK(Count(f.logs, "cannot be read right now") == 1);
+    if (name == std::string("sources.txt")) continue;
+    WriteFile(StageWork(e) / kept("pdg01.cat"), std::string(22, 'x'));  // what is certain counts all the same
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, Lines{"stages"});
+    f.upscaled = false;
+    f.order.clear();
+    CHECK(flow.Start(e.game, e.ud, e.exe) && f.order.empty() && StateIs(flow, State::kCurrent));
+  }
+
+  g_row = "kept_cancel_while_read";
+  {
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    PutStages(e.ud / "stages" / "doa2u");
+    PutKept(e);
+    WriteFile(StageWork(e) / kept("pdg01.cat"), std::string(22, 'x'));
+    Fake f;
+    f.upscaled = true;
+    Flow flow(f.Make());
+    f.after_post = [&] { flow.Cancel(); };
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled && f.order.empty());
+  }
+  g_row = "kept_wanted_by_default";  // an app that does not say it
+  {
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    PutStages(e.ud / "stages" / "doa2u");
+    Fake f;
+    Effects fx = f.Make();
+    fx.wants_upscaled = nullptr;
+    Flow flow(std::move(fx));
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, Lines{"stages"});
   }
 }
 
@@ -5459,6 +5625,7 @@ int main() {
   TestStageCancel();
   TestStageUpdate();
   TestUnreadIsKept();
+  TestImportForUpscaling();
   TestUnreadHidesNothing();
   TestUnreadForGood();
   TestUnreadReport();
