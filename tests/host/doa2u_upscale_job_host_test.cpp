@@ -1585,6 +1585,34 @@ static void TestImport() {
     w.job.reset();
     CHECK(stop(never) && stop({}));
   }
+  g_row = "stopper_slot";  // the import's flow is made before the job, and may outlive it
+  {
+    const auto never = [] { return false; };
+    StopperSlot slot;
+    const doa4::doa2u_import::Effects flow = [&] {
+      doa4::doa2u_import::Effects fx;
+      fx.stop_upscaler = slot;  // a copy
+      return fx;
+    }();
+    CHECK(flow.stop_upscaler(never));  // no job yet: nothing to stop
+    World w;
+    w.Start();
+    slot.Set(w.job->Stopper());
+    const auto child = w.Run();
+    CHECK(flow.stop_upscaler(never) && child->kills >= 1 && !child->tree);
+    w.WorkerEnds();
+    w.stubborn = true;
+    const auto second = [&] {
+      w.Tick(1.0);
+      return w.Run();
+    }();
+    int asked = 0;
+    CHECK(!flow.stop_upscaler([&] { return ++asked > 0; }) && asked > 0);  // `cancelled` reaches it
+    second->End(1);
+    w.WorkerEnds();
+    w.job.reset();
+    CHECK(flow.stop_upscaler(never));
+  }
   g_row = "new_set_while_waiting";
   {
     World w;

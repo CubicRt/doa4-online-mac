@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -139,6 +140,9 @@
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
+#include "doa4_doa2u_stage_choice.h"
+#include "doa4_doa2u_upscale_job.h"
+#include "doa4_gpu_info.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa3_import_disc.h"
 #include "doa4_doa3_import_flow.h"
@@ -218,8 +222,11 @@ extern "C" void doa4_set_fiber_beat_enabled(bool on);                         //
 class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListener {
  public:
   DeadOrAlive4App() : TitleApp("dead_or_alive_4", kPPCImageConfig) {}
-  // An exception that leaves the main loop skips OnStop; the stages' sounds must not outlive the app even then.
-  ~DeadOrAlive4App() override { doa4::doa2u_stages::StopSounds(); }
+  // An exception that leaves the main loop skips OnStop; the stages' sounds and their upscaling must not outlive the app even then.
+  ~DeadOrAlive4App() override {
+    EndUpscaling(kDoa2uShutdownBound);
+    doa4::doa2u_stages::StopSounds();
+  }
 
   // True while first-run setup or a start-up import offer is open before LaunchTitle().
   bool NeedsSetup() const { return needs_setup_; }
@@ -586,6 +593,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(doa4::doa2u_importer::kImporterPackage), c, p);
     };
     fx.exe_folder = ExeFolder();
+    fx.stop_upscaler = upscale_stopper_;  // the upscaling may begin later than this flow
     doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
     return doa2u_flow_.get();
   }
@@ -647,22 +655,184 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // Game exit (plan-check S10; OnStop, after EndMenuSuits).
   static constexpr std::chrono::milliseconds kDoa2uShutdownBound{1500};
-  void EndDoa2uImport() {
+  void EndDoa2uImport(std::chrono::steady_clock::duration left) {
+    const auto bound = std::chrono::duration_cast<std::chrono::milliseconds>(left);
     if (!doa2u_flow_) return;
     const bool busy = doa2u_flow_->busy();
     if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import busy at shutdown: cancelling");
-    const bool ended = doa2u_flow_->Shutdown(kDoa2uShutdownBound);
+    const bool ended = doa2u_flow_->Shutdown(bound);
     if (doa2u_worker_.joinable()) {
       if (ended) {
         doa2u_worker_.join();
       } else {  // blocked in a read: it posts nothing more (Shutdown marked its run abandoned); the Job Object ends the child
         doa2u_worker_.detach();
-        REXLOG_WARN("[doa4][DOA2U-IMPORT] the import's worker did not end within {} ms: detached",
-                    kDoa2uShutdownBound.count());
+        REXLOG_WARN("[doa4][DOA2U-IMPORT] the import's worker did not end within {} ms: detached", bound.count());
       }
     }
     doa2u_flow_.reset();
     if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import stopped at shutdown (pending stays set: the next start offers it)");
+  }
+
+  // ---- The background upscaling of the DOA2U stages (doa4_doa2u_upscale_job.h; when, and what is shown: doa4_doa2u_stage_choice.h) ----
+  // One job, in a lobby process, made at the first UiTick at which the game's memory can be read and both swaps at start have run.
+  // Everything here is the UI thread's. The upscaling ends for whatever comes: nothing that locks a button or asks a question knows
+  // of it (Doa2uImportBusy, QuitConfirmLines, updater::Busy).
+  static bool UpscalingPossible() {
+    static const bool vulkan = doa4::gpu_info::HasVulkan();
+    return vulkan;
+  }
+  // The setting as it stands, however it was changed: on a screen of ours, in the game's settings list or in the file.
+  bool UpscalingWanted() const {
+    return doa4::doa2u_stages::StageTexturesOf(rex::cvar::Query<std::string>("doa4_doa2u_stage_textures")) ==
+               doa4::doa2u_stages::StageTextures::kUpscaled &&
+           UpscalingPossible();
+  }
+  bool StartUpscaling() {
+    if (!doa4::doa2u_import::kWindows || !guest_ready_ || !Doa2uSwapsDone() || !Doa2uLobby()) return false;
+    doa4::doa2u_upscale::UpscaleSetup setup;
+    setup.exe_folder = ExeFolder();
+    setup.user_data = user_data_;
+    setup.game_root = SuitsGameRoot();
+    setup.adapter = doa4::gpu_info::AdapterText(doa4::gpu_info::Read());
+    setup.importer_pin = doa4::doa2u_importer::GameReleasePin();
+    setup.upscaler_pin = doa4::doa2u_importer::UpscalerPin();
+    doa4::doa2u_upscale::UpscaleEffects fx;
+    // The worker may run on after this app: the first two capture nothing.
+    fx.start_job = doa4::doa2u_import::StartChildJob;
+    fx.get_package = [](const auto& package, const auto& exe, const auto& pin, const auto& c, const auto& p) {
+      return doa4::doa2u_importer::GetPackage(package, exe, pin, doa4::doa2u_importer::GameDeps(package), c, p);
+    };
+    fx.run_async = [this](std::function<void()> work) {
+      if (upscale_worker_.joinable()) upscale_worker_.join();  // it has ended (UpscaleEffects)
+      upscale_worker_ = std::thread(std::move(work));
+    };
+    fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U_STAGES] {}", line); };
+    REXLOG_INFO("[doa4][DOA2U_STAGES] doa2u stages: textures '{}', graphics {}, Vulkan {}",
+                rex::cvar::Query<std::string>("doa4_doa2u_stage_textures"), setup.adapter, UpscalingPossible() ? "yes" : "no");
+    upscale_job_ = std::make_unique<doa4::doa2u_upscale::UpscaleJob>(std::move(setup), std::move(fx));
+    upscale_stopper_.Set(upscale_job_->Stopper());
+    return true;
+  }
+  void TickUpscaling() {
+    if (update_ended_upscaling_) {
+      if (!doa4::doa2u_upscale::UpdateCalledOff(doa4::updater::Busy(), doa4::updater::RestartPending())) return;
+      update_ended_upscaling_ = false;
+      if (upscale_job_) upscale_job_->Resume();
+    }
+    if (!upscale_job_ && !StartUpscaling()) return;
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    // Not doa2u_stages::StagesAllowed, which answers another question: where the stages may be listed.
+    doa4::doa2u_upscale::GateInput in;
+    in.guest_ready = guest_ready_;
+    if (guest_ready_) {
+      in.fight_phase = guest_.Read(doa4::frame_data::kFightPhaseAddr);
+      in.online_word = guest_.ReadBe32(doa4::easy_mode::kOnlineFlagAddr);
+    }
+    in.in_room = doa4::rpo::gate::InRoom();
+    in.lobby_past_hosting = lobby_ && doa4::online_view::LobbyPastHosting(lobby_->status().state);
+    // The DOAX2 swimsuit import neither uses the graphics chip nor these folders, so it may run beside this.
+    in.doa2u_import = Doa2uImportBusy();
+    in.doa3_import = Doa3ImportBusy();
+    in.lock_held = upscale_lock_.Held(
+        now, upscale_job_->state() == doa4::doa2u_upscale::UpscaleJob::State::kWaiting && !in.doa2u_import && !in.doa3_import,
+        [this] { return doa4::doa2u_upscale::StagesLockHeld(user_data_); });
+    upscale_job_->Want(UpscalingWanted());
+    upscale_job_->Tick(now, doa4::doa2u_upscale::GateOf(in));
+  }
+
+  // Before this game starts itself anew (RelaunchGame, the Esc menu's Restart), and when that failed.
+  void EndUpscalingForRelaunch() {
+    if (upscale_job_) upscale_job_->Shutdown(kDoa2uShutdownBound);
+  }
+  void RelaunchCalledOff() {
+    if (upscale_job_ && !update_ended_upscaling_) upscale_job_->Resume();
+  }
+  // On the updater's thread, just before it puts the new files in place: the importer and the upscaler are among the game's, and a
+  // running one keeps its files from being replaced. It goes on in any case, at once when the game closes, whose OnStop waits for
+  // it. TickUpscaling takes this back when the update failed.
+  void EndUpscalingForUpdate() {
+    const auto done = std::make_shared<std::promise<void>>();
+    std::future<void> ended = done->get_future();
+    PostToUI([this, done] {
+      update_ended_upscaling_ = true;
+      if (upscale_job_) upscale_job_->Shutdown(kDoa2uShutdownBound);
+      done->set_value();
+    });
+    const auto until = std::chrono::steady_clock::now() + kDoa2uShutdownBound + std::chrono::milliseconds(500);
+    while (!doa4::updater::Cancelling() && std::chrono::steady_clock::now() < until &&
+           ended.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
+    }
+  }
+  // The end of the game. The import's flow may outlive the job: its Stopper then finds nothing to stop.
+  void EndUpscaling(std::chrono::milliseconds bound) {
+    if (!upscale_job_) return;
+    const bool ended = upscale_job_->Shutdown(bound);
+    if (upscale_worker_.joinable()) {
+      if (ended) {
+        upscale_worker_.join();
+      } else {
+        upscale_worker_.detach();
+        REXLOG_WARN("[doa4][DOA2U_STAGES] doa2u stages: the upscaling's worker did not end within {} ms: detached", bound.count());
+      }
+    }
+    upscale_job_.reset();
+  }
+
+  // The choice of the stages' textures, for the start-up screens and Extras (doa2u_import::DrawStageTextures).
+  doa4::doa2u_upscale::ChoiceHooks StageTextures(bool extras) {
+    doa4::doa2u_upscale::ChoiceHooks hooks;
+    hooks.view = [this, extras](bool can_import) { return StageTexturesView(extras, can_import); };
+    hooks.choose = [this](bool upscaled) { SaveStageTextures(upscaled); };
+    hooks.stop = [this] {
+      if (upscale_job_) upscale_job_->Stop();
+    };
+    hooks.try_again = [this] {
+      if (upscale_job_) upscale_job_->TryAgain();
+    };
+    return hooks;
+  }
+  doa4::doa2u_upscale::ChoiceView StageTexturesView(bool extras, bool can_import) {
+    doa4::doa2u_upscale::ChoiceInput in;
+    in.extras = extras;
+    in.supported = doa4::doa2u_import::kWindows;
+    in.vulkan = UpscalingPossible();
+    in.config_locked = session_.has_value();
+    in.can_import = can_import;
+    in.importing = Doa2uImportBusy();
+    in.setting = rex::cvar::Query<std::string>("doa4_doa2u_stage_textures");
+    in.started_with = Doa2uSwapsDone() ? stages_textures_ : std::nullopt;
+    if (upscale_job_) {
+      in.state = upscale_job_->state();
+      in.line = upscale_job_->Line();
+      in.try_again = upscale_job_->try_again_offered();
+    }
+    in.save_error = textures_save_error_;
+    // This is asked each frame, so the files are read only when they may have changed; once a second when a look could not read them.
+    const std::array<int, 4> key{doa2u_flow_ ? doa2u_flow_->results() : 0, int(in.importing), int(in.state), int(Doa2uSwapsDone())};
+    const auto now = std::chrono::steady_clock::now();
+    if (key != textures_read_for_ || (textures_read_.set.unread && now - textures_read_at_ >= std::chrono::seconds(1))) {
+      textures_read_for_ = key;
+      textures_read_at_ = now;
+      const auto pin = doa4::doa2u_importer::UpscalerPin();
+      textures_read_.set = doa4::doa2u_upscale::ReadNewestSet(UserData());
+      textures_read_.upscaler = doa4::doa2u_importer::Decide(doa4::doa2u_importer::kUpscalerPackage, ExeFolder(), pin);
+      textures_read_.upscaler_bytes = pin ? pin->zip_bytes : 0;
+    }
+    in.set = textures_read_.set;
+    in.upscaler = textures_read_.upscaler;
+    in.upscaler_bytes = textures_read_.upscaler_bytes;
+    return doa4::doa2u_upscale::DescribeChoice(in);
+  }
+  void SaveStageTextures(bool upscaled) {
+    const std::string value = upscaled ? "upscaled" : "original";
+    textures_save_error_ = doa4::SaveTomlKey(ConfigPath(), "doa4_doa2u_stage_textures", doa4::TomlString(value));
+    if (textures_save_error_.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa2u_stage_textures", value);
+      REXLOG_INFO("[doa4][DOA2U_STAGES] saved doa4_doa2u_stage_textures = {}", value);
+    } else {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] could not save doa4_doa2u_stage_textures ({})", textures_save_error_);
+    }
+    if (upscale_job_) upscale_job_->Want(UpscalingWanted());
   }
 
   // Both swaps at start have run, the costumes' and the stages': what a DOA2U Start waits for, and what the Extras notes read.
@@ -878,6 +1048,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {
       host.doa2u = EnsureDoa2uFlow();  // the DOA2U section or offer (the app's one flow, borrowed)
+      host.stage_textures = StageTextures(false);
       host.doa2u_again = [this] {  // "Import the DOA2U costumes and stages again": the saved source, in the background
         if (doa2u_flow_ && doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
           doa2u_flow_->Start(game_files_, UserData(), ExeFolder());
@@ -1329,6 +1500,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #endif
     doa4::lagtrace::Stop();
     doa4_file_readers_log("exit");
+    if (upscale_job_) upscale_job_->Shutdown(std::chrono::milliseconds(0));  // only asks; EndUpscaling below waits
     doa4::updater::Shutdown(1000);
     menu_tick_stop_.store(true, std::memory_order_release);
     if (menu_tick_.joinable()) menu_tick_.join();
@@ -1371,7 +1543,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     net_overlay_.Reset();
     menu_.Reset();
     EndMenuSuits();
-    EndDoa2uImport();
+    // One bound for both. The import gets what is left, which is nearly all: the two do not run beside each other.
+    const auto until = std::chrono::steady_clock::now() + kDoa2uShutdownBound;
+    EndUpscaling(kDoa2uShutdownBound);
+    EndDoa2uImport(std::max(until - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero()));
     EndDoa3Import();
     diag_overlay_.Reset();
     hitbox_overlay_.Reset();
@@ -2223,13 +2398,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // before the swap the updater asks again whether this game is still offline (fix round I-1). The question runs on the
   // updater's thread: it reads the lobby through lobby_live_ (set once, when the lobby is created) and its thread-safe
   // status(); OnShutdown stops the updater first, so the question is never asked after the lobby is gone.
+  bool OfflineForUpdate() const {
+    if (InOnlineSession()) return false;
+    const doa4::np::online::Lobby* l = lobby_live_.load(std::memory_order_acquire);
+    return !l || l->status().state == doa4::np::online::State::kOffline;
+  }
   doa4::updater::Request UpdateRequest(bool confirm) {
     doa4::updater::Request r;
     r.log = [](const std::string& line) { REXLOG_INFO("{}", line); };
     r.may_swap = [this] {
-      if (InOnlineSession()) return false;
-      const doa4::np::online::Lobby* l = lobby_live_.load(std::memory_order_acquire);
-      return !l || l->status().state == doa4::np::online::State::kOffline;
+      if (!OfflineForUpdate()) return false;
+      EndUpscalingForUpdate();
+      return OfflineForUpdate();  // that took a moment
     };
     r.confirm = confirm;
     // Task 15: the button's answer refreshes the start-up notice's memory (UI thread, PollUpdateNotice)
@@ -2766,6 +2946,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     LatchSuitsRestart();
     if (doa2u_flow_) doa2u_flow_->Tick();
     if (doa3_flow_) doa3_flow_->Tick();
+    TickUpscaling();
     PollExtrasRequest();
     SaveLanguageChoice();
     SaveAgeChoice();
@@ -3693,6 +3874,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa2u_import = EnsureDoa2uFlow();
     host.doa2u_lobby = Doa2uLobby();
     host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };
+    host.stage_textures = StageTextures(true);
+    host.before_relaunch = [this] { EndUpscalingForRelaunch(); };
+    host.relaunch_called_off = [this] { RelaunchCalledOff(); };
     host.doa3_import = EnsureDoa3Flow();
     host.doa3_lobby = Doa2uLobby();
     host.doa3_import_info = [this] { return Doa3MenuInfo(); };
@@ -4308,8 +4492,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   bool RelaunchGame(const std::filesystem::path* handoff, bool after_session, std::string* error) {
     ClearTestInject("relaunch");
+    EndUpscalingForRelaunch();
     if (session_ || guest_touched_) CheckConfigUnchanged();
-    return doa4::np::restart::Relaunch(handoff, after_session, error);
+    if (doa4::np::restart::Relaunch(handoff, after_session, error)) return true;
+    RelaunchCalledOff();
+    return false;
   }
 
  private:
@@ -4378,6 +4565,22 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::optional<int> doa2u_section_for_;  // the Flow::results() that doa2u_info_.section was read for
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
   std::vector<std::string> doa2u_cleanup_notes_;
+  // The background upscaling, UI thread only.
+  doa4::doa2u_upscale::StopperSlot upscale_stopper_;
+  std::unique_ptr<doa4::doa2u_upscale::UpscaleJob> upscale_job_;
+  std::thread upscale_worker_;
+  doa4::doa2u_upscale::LockWatch upscale_lock_;
+  bool update_ended_upscaling_ = false;
+  // What StageTexturesView last read, and when and for what.
+  struct TexturesRead {
+    doa4::doa2u_upscale::NewestSet set;
+    doa4::doa2u_importer::Need upscaler = doa4::doa2u_importer::Need::kUse;
+    uint64_t upscaler_bytes = 0;
+  };
+  TexturesRead textures_read_;
+  std::optional<std::array<int, 4>> textures_read_for_;
+  std::chrono::steady_clock::time_point textures_read_at_{};
+  std::string textures_save_error_;
   std::unique_ptr<doa4::doa3_import::Flow> doa3_flow_;
   std::thread doa3_worker_;
   bool doa3_notes_ready_ = false;
@@ -4528,6 +4731,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const auto start = std::chrono::steady_clock::now();
     doa4::doa2u_stages::StageSet set = doa4::doa2u_stages::LoadStageSet(UserData(), textures);
     stages_damaged_ = !set.problems.empty();
+    if (!set.stages.empty()) stages_textures_ = textures;
     if (!set.stages.empty()) {
       REXLOG_INFO("[doa4][DOA2U_STAGES] Installed set, version {}: {} stage(s), {} with upscaled textures, checked in {} ms",
                   set.stages_version, set.stages.size(),
@@ -4545,6 +4749,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // For the Extras tab, which reads these only after stages_swap_done_ (set after Install).
   std::string stages_swap_problem_;
   bool stages_damaged_ = false;  // a file of the installed set could not be used
+  std::optional<doa4::doa2u_stages::StageTextures> stages_textures_;  // the setting that the installed set was read with
   doa4::doa2u_stages::ListedStages stages_listed_;
   std::atomic<bool> stages_swap_done_{false};
   std::string suits_checksum_;

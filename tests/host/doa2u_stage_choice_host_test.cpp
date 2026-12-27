@@ -1,0 +1,371 @@
+// Host test for src/doa4_doa2u_stage_choice.cpp and src/doa4_gpu_info.h: when the background upscaling may work, the question for the
+// stages' lock, and what the screens show of the setting doa4_doa2u_stage_textures. Built and run by run_doa2u_stage_choice_test.bat.
+// Last line: "PASSED: N checks, 0 failures" or "FAILED: N checks, M failures".
+
+#include "../../src/doa4_doa2u_stage_choice.h"
+
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <vector>
+#if defined(_WIN32)
+#pragma comment(lib, "advapi32.lib")  // RegGetValueW
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
+
+#include "../../src/doa4_gpu_info.h"
+
+static int g_failures = 0, g_checks = 0;
+static std::string g_row;
+#define CHECK(cond)                                                           \
+  do {                                                                        \
+    ++g_checks;                                                               \
+    if (!(cond)) {                                                            \
+      std::printf("FAIL [%s] line %d: %s\n", g_row.c_str(), __LINE__, #cond); \
+      ++g_failures;                                                           \
+    }                                                                         \
+  } while (0)
+static void CheckTextAt(int line, const std::string& actual, const std::string& expected) {
+  ++g_checks;
+  if (actual == expected) return;
+  ++g_failures;
+  std::printf("FAIL [%s] line %d:\n  actual   [%s]\n  expected [%s]\n", g_row.c_str(), line, actual.c_str(), expected.c_str());
+}
+#define CHECK_TEXT(actual, expected) CheckTextAt(__LINE__, (actual), (expected))
+
+using namespace doa4::doa2u_upscale;
+using doa4::doa2u_importer::Need;
+using doa4::doa2u_stages::StageTextures;
+using State = UpscaleJob::State;
+namespace fs = std::filesystem;
+
+// ---- The gate ------------------------------------------------------------------------------------------------------------------
+static GateInput InTheMenus() {
+  GateInput in;
+  in.guest_ready = true;
+  return in;
+}
+static std::string Closed(const GateInput& in) {
+  const UpscaleGate g = GateOf(in);
+  return std::string(g.fight ? "fight " : "") + (g.online ? "online " : "") + (g.importing ? "importing " : "") + (g.other_copy ? "other" : "");
+}
+static void TestGate() {
+  g_row = "gate";
+  CHECK_TEXT(Closed(InTheMenus()), "");
+  CHECK_TEXT(Closed({}), "fight ");  // the game has not loaded: closed, whatever else is known
+  GateInput in = InTheMenus();
+  for (const int phase : {1, 2, 3, 6, 255}) {  // 2 also while Stage Select shows a stage
+    in.fight_phase = uint8_t(phase);
+    CHECK_TEXT(Closed(in), "fight ");
+  }
+  in = InTheMenus();
+  in.online_word = 1;
+  CHECK_TEXT(Closed(in), "online ");
+  in.online_word = 0x01000000;
+  CHECK_TEXT(Closed(in), "online ");
+  in = InTheMenus();
+  in.in_room = true;
+  CHECK_TEXT(Closed(in), "online ");
+  in = InTheMenus();
+  in.lobby_past_hosting = true;
+  CHECK_TEXT(Closed(in), "online ");
+  in = InTheMenus();
+  in.doa2u_import = true;
+  CHECK_TEXT(Closed(in), "importing ");
+  in = InTheMenus();
+  in.doa3_import = true;
+  CHECK_TEXT(Closed(in), "importing ");
+  in = InTheMenus();
+  in.lock_held = true;
+  CHECK_TEXT(Closed(in), "other");
+}
+
+// ---- The lock -----------------------------------------------------------------------------------------------------------------
+// As tools/doa2u_importer/importer.py takes it (class _Lock): msvcrt.locking of one byte at 0, or flock. The file stays empty.
+struct Holder {
+#if defined(_WIN32)
+  HANDLE file;
+  explicit Holder(const fs::path& path)
+      : file(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr)) {}
+  bool Take() { return LockFile(file, 0, 0, 1, 0) != 0; }
+  ~Holder() { CloseHandle(file); }
+#else
+  int file;
+  explicit Holder(const fs::path& path) : file(::open(path.c_str(), O_RDWR | O_CREAT, 0600)) {}
+  bool Take() { return ::flock(file, LOCK_EX | LOCK_NB) == 0; }
+  ~Holder() { ::close(file); }
+#endif
+};
+static void TestLock() {
+  const fs::path root =
+      fs::temp_directory_path() / ("d2u_stage_choice_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  g_row = "lock";
+  CHECK(!StagesLockHeld(root));  // no folder at all, and none is made
+  CHECK(!fs::exists(root));
+  const fs::path lock = root / "stages_work" / "doa2u.lock";
+  fs::create_directories(lock.parent_path());
+  CHECK(!StagesLockHeld(root) && !fs::exists(lock));
+  {
+    Holder holder(lock);
+    CHECK(!StagesLockHeld(root));  // open is not held
+    CHECK(holder.Take());
+    CHECK(StagesLockHeld(root) && StagesLockHeld(root));
+  }
+  CHECK(!StagesLockHeld(root));
+  {
+    Holder holder(lock);
+    CHECK(!StagesLockHeld(root));
+    CHECK(holder.Take());  // the question left nothing behind
+  }
+  CHECK(fs::file_size(lock) == 0);
+  std::error_code ec;
+  fs::remove_all(root, ec);
+
+  g_row = "lock_watch";
+  int asked = 0;
+  bool held = true;
+  const auto question = [&] {
+    ++asked;
+    return held;
+  };
+  LockWatch watch;
+  CHECK(!watch.Held(5.0, false, question) && asked == 0);  // not asked while nothing waits
+  CHECK(watch.Held(5.1, true, question) && asked == 1);    // at once when something does
+  held = false;
+  CHECK(watch.Held(5.2, true, question) && watch.Held(6.0, true, question) && asked == 1);  // the last answer holds for a second
+  CHECK(!watch.Held(6.1, true, question) && asked == 2);
+  held = true;
+  CHECK(watch.Held(7.2, true, question) && asked == 3);
+  CHECK(!watch.Held(7.3, false, question) && asked == 3);
+  CHECK(watch.Held(7.4, true, question) && asked == 3);  // a short break does not make it ask more often
+  for (int i = 0; i < 1000; ++i) watch.Held(8.2 + i * 0.1, true, question);
+  CHECK(asked >= 100 && asked <= 104);
+}
+
+static void TestUpdate() {
+  g_row = "update_called_off";
+  CHECK(!UpdateCalledOff(true, false));  // it still checks, loads or puts files in place
+  CHECK(!UpdateCalledOff(false, true));  // the new files are there: only a restart
+  CHECK(!UpdateCalledOff(true, true));
+  CHECK(UpdateCalledOff(false, false));
+}
+
+// ---- The choice ----------------------------------------------------------------------------------------------------------------
+static const std::string kNote = "The game uses this choice from the next start.";
+static const std::string kNeedsDisc = "Upscaling needs the DOA2U stages to be imported from the disc again.";
+
+static NewestSet Set(bool upscaled, bool sources = true) {
+  NewestSet set;
+  set.readable = true;
+  set.upscaled = upscaled;
+  set.sources = sources;
+  set.id = "x";
+  return set;
+}
+static ChoiceInput Setup() {  // the first-run screen, nothing installed, a release that has to download
+  ChoiceInput in;
+  in.setting = "upscaled";
+  in.upscaler = Need::kDownload;
+  in.upscaler_bytes = 33202737;
+  return in;
+}
+static ChoiceInput Extras() {  // the three stages are there, nothing to download
+  ChoiceInput in;
+  in.extras = true;
+  in.can_import = true;
+  in.setting = "upscaled";
+  in.started_with = StageTextures::kUpscaled;
+  in.set = Set(false);
+  in.state = State::kWaiting;
+  in.line = "a line";
+  return in;
+}
+
+static void TestShown() {
+  g_row = "setup";
+  ChoiceView v = DescribeChoice(Setup());
+  CHECK(v.shown && v.enabled && v.upscaled && !v.stop && !v.try_again);
+  CHECK_TEXT(v.title, "Stage textures:");
+  CHECK_TEXT(v.upscaled_text, "sharper; made by your graphics chip after the import (33 MB download)");
+  CHECK_TEXT(v.original_text, "as on the disc");
+  CHECK_TEXT(v.next_start + v.line + v.error, "");
+
+  g_row = "extras";
+  v = DescribeChoice(Extras());
+  CHECK(v.shown && v.enabled && v.upscaled && v.stop && !v.try_again);
+  CHECK_TEXT(v.title, "DOA2U stage textures:");
+  CHECK_TEXT(v.upscaled_text, "sharper; made by your graphics chip");
+  CHECK_TEXT(v.original_text, "as on the disc");
+  CHECK_TEXT(v.line, "a line");
+  CHECK_TEXT(v.next_start + v.error, "");
+
+  g_row = "no_import_on_this_system";
+  for (ChoiceInput in : {Setup(), Extras()}) {
+    in.supported = false;
+    CHECK(!DescribeChoice(in).shown);
+  }
+  g_row = "extras_shown";  // stages (or some that cannot be read right now), an import that runs, or one that can be started
+  ChoiceInput in = Extras();
+  in.set = {};
+  in.can_import = false;
+  CHECK(!DescribeChoice(in).shown);
+  in.importing = true;
+  CHECK(DescribeChoice(in).shown);
+  in.importing = false;
+  in.can_import = true;
+  CHECK(DescribeChoice(in).shown);
+  in.can_import = false;
+  in.set.unread = true;
+  CHECK(DescribeChoice(in).shown);
+  in.set = Set(true);
+  CHECK(DescribeChoice(in).shown && DescribeChoice(in).enabled);
+  g_row = "session";  // its settings file is put back at its end
+  in.config_locked = true;
+  CHECK(DescribeChoice(in).shown && !DescribeChoice(in).enabled);
+}
+
+static void TestSetting() {
+  for (const auto& [text, upscaled] : std::vector<std::pair<std::string, bool>>{
+           {"upscaled", true}, {"original", false}, {"", true}, {"Original", true}, {"sharp", true}}) {
+    g_row = "setting_" + text;  // as at the start of the game: what is neither counts as upscaled
+    ChoiceInput in = Extras();
+    in.setting = text;
+    CHECK(DescribeChoice(in).upscaled == upscaled);
+    in.started_with = StageTextures::kUpscaled;
+    CHECK_TEXT(DescribeChoice(in).next_start, upscaled ? "" : kNote);
+    in.started_with = StageTextures::kOriginal;
+    CHECK_TEXT(DescribeChoice(in).next_start, upscaled ? kNote : "");
+    in.started_with.reset();  // this start has no stages: nothing on the screen can differ from it
+    CHECK_TEXT(DescribeChoice(in).next_start, "");
+  }
+}
+
+static void TestTexts() {
+  const auto text = [](const ChoiceInput& in) { return DescribeChoice(in).upscaled_text; };
+  g_row = "download";
+  ChoiceInput in = Extras();
+  in.upscaler = Need::kDownload;
+  in.upscaler_bytes = 33202737;
+  CHECK_TEXT(text(in), "sharper; made by your graphics chip (33 MB download)");
+  in.set = {};
+  CHECK_TEXT(text(in), "sharper; made by your graphics chip after the import (33 MB download)");
+  in.upscaler_bytes = 33500000;
+  CHECK_TEXT(text(in), "sharper; made by your graphics chip after the import (34 MB download)");
+  in = Setup();
+  in.upscaler = Need::kUse;
+  CHECK_TEXT(text(in), "sharper; made by your graphics chip after the import");
+  g_row = "nothing_left_to_make";  // so nothing is downloaded either
+  in = Extras();
+  in.set = Set(true);
+  for (const Need need : {Need::kUse, Need::kDownload, Need::kMissing}) {
+    in.upscaler = need;
+    in.upscaler_bytes = need == Need::kDownload ? 33202737 : 0;
+    CHECK_TEXT(text(in), "sharper");
+  }
+  in.vulkan = false;
+  CHECK_TEXT(text(in), "sharper");
+  g_row = "not_possible";  // no promise, and no download
+  for (ChoiceInput no : {Setup(), Extras()}) {
+    no.upscaler = Need::kDownload;
+    no.upscaler_bytes = 33202737;
+    no.vulkan = false;
+    CHECK_TEXT(text(no), "sharper, but not possible on this PC: its graphics driver has no Vulkan");
+    no.vulkan = true;
+    no.upscaler = Need::kMissing;
+    CHECK_TEXT(text(no), "sharper, but not possible here: the upscaler is missing from this game folder");
+  }
+  g_row = "refused";  // the line says why; a failed download is still due
+  in = Extras();
+  in.state = State::kRefused;
+  CHECK_TEXT(text(in), "sharper");
+  in.upscaler = Need::kDownload;
+  in.upscaler_bytes = 33202737;
+  CHECK_TEXT(text(in), "sharper (33 MB download)");
+  g_row = "save_error";
+  in = Extras();
+  in.save_error = "the file is read-only";
+  CHECK_TEXT(DescribeChoice(in).error, "The choice could not be saved: the file is read-only");
+}
+
+static void TestJob() {
+  g_row = "buttons";
+  ChoiceInput in = Extras();
+  for (const State state : {State::kOff, State::kWaiting, State::kDownloading, State::kRunning, State::kDone, State::kRefused}) {
+    in.state = state;
+    in.try_again = false;
+    ChoiceView v = DescribeChoice(in);
+    CHECK(v.stop == (state == State::kWaiting || state == State::kDownloading || state == State::kRunning) && !v.try_again);
+    CHECK_TEXT(v.line, "a line");
+    in.try_again = true;
+    CHECK(DescribeChoice(in).try_again);
+  }
+  g_row = "setup_has_no_job_line";  // the buttons of that screen are about its import
+  in = Extras();
+  in.extras = false;
+  in.try_again = true;
+  CHECK_TEXT(DescribeChoice(in).line, "");
+  CHECK(!DescribeChoice(in).stop && !DescribeChoice(in).try_again);
+
+  g_row = "needs_the_disc";  // nothing will happen by itself: the kept files are gone
+  in = Extras();
+  in.state = State::kOff;
+  in.line.clear();
+  in.set = Set(false, false);
+  CHECK_TEXT(DescribeChoice(in).line, kNeedsDisc);
+  CHECK(!DescribeChoice(in).stop && !DescribeChoice(in).try_again);
+  in.line = "what the job says";
+  CHECK_TEXT(DescribeChoice(in).line, "what the job says");
+  in.line.clear();
+  ChoiceInput other = in;
+  other.setting = "original";
+  CHECK_TEXT(DescribeChoice(other).line, "");
+  other = in;
+  other.importing = true;
+  CHECK_TEXT(DescribeChoice(other).line, "");
+  other = in;
+  other.set = Set(true, false);
+  CHECK_TEXT(DescribeChoice(other).line, "");
+  other = in;
+  other.set = Set(false, true);
+  CHECK_TEXT(DescribeChoice(other).line, "");
+  other = in;
+  other.set = {};
+  CHECK_TEXT(DescribeChoice(other).line, "");
+  other = in;
+  other.vulkan = false;  // the disc would not help
+  CHECK_TEXT(DescribeChoice(other).line, "");
+  other = in;
+  other.upscaler = Need::kMissing;
+  CHECK_TEXT(DescribeChoice(other).line, "");
+}
+
+// ---- The graphics chips -------------------------------------------------------------------------------------------------------
+static void TestAdapters() {
+  using doa4::gpu_info::AdapterText;
+  g_row = "adapters";
+  CHECK_TEXT(AdapterText({}), "unknown");
+  CHECK_TEXT(AdapterText({{"Chip B", "31.0.2"}, {"Chip A", "30.1"}}), "Chip A 30.1; Chip B 31.0.2");
+  CHECK_TEXT(AdapterText({{"Chip A", "30.1"}, {"Chip B", "31.0.2"}}), "Chip A 30.1; Chip B 31.0.2");
+  CHECK_TEXT(AdapterText({{"Chip A", ""}, {"", ""}, {"", "2"}}), "Chip A unknown; unknown 2");
+  CHECK_TEXT(AdapterText({{"Chip\nA", "1"}}), "Chip A 1");
+  const std::string here = AdapterText(doa4::gpu_info::Read());
+  std::printf("this PC: %s; Vulkan: %d\n", here.c_str(), int(doa4::gpu_info::HasVulkan()));
+  CHECK(here == AdapterText(doa4::gpu_info::Read()) && here.find('\n') == here.npos);
+}
+
+int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  TestGate();
+  TestLock();
+  TestUpdate();
+  TestShown();
+  TestSetting();
+  TestTexts();
+  TestJob();
+  TestAdapters();
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}

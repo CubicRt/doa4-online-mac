@@ -2776,6 +2776,7 @@ void MenuDialog::DrawDoa2uImport() {
   if (doa2u_import::UpdateOffered(info.section)) hooks.update_stages = [this] { StartDoa2uImport(true); };
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa2uImportEnabled(&hooks.disabled_text);
+  hooks.textures = host_.stage_textures;
   hooks.notes = doa2u_import::SectionNotes(info.section, flow.result() ? &*flow.result() : nullptr);
   ImGui::Spacing();
   doa2u_import::DrawDoa2uImport(flow, hooks);
@@ -4043,17 +4044,7 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
   }
 }
 
-void MenuDialog::Restart(online_view::Control control) {
-  if (online_view::Refuse(control, SessionLocked(), "restart", &status_,
-                          [](const std::string& line) { REXLOG_INFO("{}", line); })) {
-    return;
-  }
-  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end a running import.
-  if (online_view::RefuseRelaunch(host_.doa2u_import && host_.doa2u_import->busy(), "restart", &status_,
-                                  [](const std::string& line) { REXLOG_INFO("{}", line); },
-                                  host_.doa3_import && host_.doa3_import->busy())) {
-    return;
-  }
+bool MenuDialog::StartGameAgain() {
 #if !defined(_WIN32)
   // np::restart::Relaunch without a handoff: the new instance waits for this one to exit
   // (DeadOrAlive4App::OnPreSetup) before it opens the save data and the shader cache.
@@ -4061,7 +4052,7 @@ void MenuDialog::Restart(online_view::Control control) {
   if (!doa4::np::restart::Relaunch(nullptr, false, &error)) {
     status_ = "Restart failed (" + error + ").";
     REXLOG_ERROR("[doa4][menu] restart: {}", error);
-    return;
+    return false;
   }
   REXLOG_INFO("[doa4][menu] restarting");
 #else
@@ -4069,7 +4060,7 @@ void MenuDialog::Restart(online_view::Control control) {
   DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
   if (length == 0 || length == MAX_PATH) {
     status_ = "Restart failed: cannot find the game's executable.";
-    return;
+    return false;
   }
   std::wstring command_line = GetCommandLineW();
   STARTUPINFOW startup_info{};
@@ -4092,12 +4083,31 @@ void MenuDialog::Restart(online_view::Control control) {
   if (!created) {
     status_ = fmt::format("Restart failed (Windows error {}).", error);
     REXLOG_ERROR("[doa4][menu] restart: CreateProcessW failed, error {}", error);
-    return;
+    return false;
   }
   REXLOG_INFO("[doa4][menu] restarting: new process {}", process.dwProcessId);
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
 #endif
+  return true;
+}
+
+void MenuDialog::Restart(online_view::Control control) {
+  if (online_view::Refuse(control, SessionLocked(), "restart", &status_,
+                          [](const std::string& line) { REXLOG_INFO("{}", line); })) {
+    return;
+  }
+  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end a running import.
+  if (online_view::RefuseRelaunch(host_.doa2u_import && host_.doa2u_import->busy(), "restart", &status_,
+                                  [](const std::string& line) { REXLOG_INFO("{}", line); },
+                                  host_.doa3_import && host_.doa3_import->busy())) {
+    return;
+  }
+  if (host_.before_relaunch) host_.before_relaunch();
+  if (!StartGameAgain()) {
+    if (host_.relaunch_called_off) host_.relaunch_called_off();
+    return;
+  }
   if (host_.request_close) {
     host_.defer(host_.request_close);
   } else {

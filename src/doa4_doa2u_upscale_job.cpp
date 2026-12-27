@@ -63,7 +63,6 @@ constexpr std::string_view kChipText = "Upscaling does not work on this graphics
 constexpr std::string_view kPcText = "Upscaling does not work on this PC.";
 constexpr std::string_view kStuckText = "The upscaling of the DOA2U stages cannot be ended. Please restart the game.";
 constexpr std::string_view kErrorText = "Upscaling the DOA2U stages stopped with an error.";
-constexpr std::string_view kImportText = "Upscaling needs the DOA2U stages to be imported from the disc again.";
 constexpr std::string_view kNoSpaceText = "There is not enough free space to upscale the DOA2U stages.";
 
 // upscaler-failed: a chip that it does not work on, but also a program that is blocked or damaged, or a folder it cannot work in.
@@ -644,7 +643,7 @@ void UpscaleJob::Collect(double now_s) {
       Refuse(Refusal::kNoSpace, A.line);
       break;
     case EndKind::kNeedsImport:
-      Refuse(Refusal::kNeedsImport, std::string(kImportText));
+      Refuse(Refusal::kNeedsImport, std::string(kNeedsImportText));
       break;
     case EndKind::kFailed:
       Refuse(Refusal::kFailed, std::string(kErrorText));
@@ -848,6 +847,24 @@ std::string UpscaleJob::Line() const {
       return stuck_ ? std::string(kStuckText) : refused_->line;
   }
   return {};
+}
+
+struct StopperSlot::Place {
+  std::mutex m;
+  Fn stopper;
+};
+StopperSlot::StopperSlot() : place_(std::make_shared<Place>()) {}
+void StopperSlot::Set(Fn stopper) {
+  std::lock_guard<std::mutex> lock(place_->m);
+  place_->stopper = std::move(stopper);
+}
+bool StopperSlot::operator()(const std::function<bool()>& cancelled) const {
+  Fn stopper;
+  {
+    std::lock_guard<std::mutex> lock(place_->m);
+    stopper = place_->stopper;
+  }
+  return !stopper || stopper(cancelled);
 }
 
 }  // namespace doa4::doa2u_upscale

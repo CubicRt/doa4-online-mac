@@ -47,7 +47,7 @@ void Choice(Flow& flow, const DrawHooks& hooks) {
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear##doa2u")) flow.Clear();
   }
-  // The choice of the stage textures (doa4_doa2u_stage_textures) belongs here, for the first-run screen and Extras alike.
+  DrawStageTextures(hooks.textures, hooks.enabled, hooks.defer);
   Notes(hooks);
 }
 
@@ -56,6 +56,39 @@ void Choice(Flow& flow, const DrawHooks& hooks) {
 void DrawDoa2uChosenLine(const Flow& flow) {
   if (flow.source().empty()) return;
   Wrapped(std::string(kChosenPrefix) + Utf8(flow.source()));
+}
+
+void DrawStageTextures(const doa2u_upscale::ChoiceHooks& hooks, bool can_import, const std::function<void(std::function<void()>)>& defer) {
+  if (!hooks.view) return;
+  const doa2u_upscale::ChoiceView v = hooks.view(can_import);
+  if (!v.shown) return;
+  const ImVec4 red(1.0f, 0.45f, 0.4f, 1.0f), yellow(1.0f, 0.85f, 0.4f, 1.0f);
+  ImGui::PushID("stage_textures");
+  Wrapped(v.title);
+  ImGui::BeginDisabled(!v.enabled);
+  const auto option = [&](std::string_view label, bool upscaled, const std::string& text) {
+    if (ImGui::RadioButton(std::string(label).c_str(), v.upscaled == upscaled) && v.upscaled != upscaled) {
+      defer([choose = hooks.choose, upscaled] { choose(upscaled); });
+    }
+    ImGui::SameLine();
+    Wrapped("- " + text);
+  };
+  option(doa2u_upscale::kUpscaledLabel, true, v.upscaled_text);
+  option(doa2u_upscale::kOriginalLabel, false, v.original_text);
+  ImGui::EndDisabled();
+  if (!v.error.empty()) Wrapped(v.error, &red);
+  if (!v.next_start.empty()) Wrapped(v.next_start, &yellow);
+  // In front of the line, whose length changes all the time, and with one id, so that a gamepad's highlight stays on it.
+  if (v.stop && ImGui::Button("Stop###upscaling")) defer(hooks.stop);
+  if (!v.stop && v.try_again && ImGui::Button("Try again###upscaling")) defer(hooks.try_again);
+  if (!v.line.empty()) {
+    if (v.stop || v.try_again) {
+      ImGui::SameLine();
+      ImGui::AlignTextToFramePadding();
+    }
+    Wrapped(v.line);
+  }
+  ImGui::PopID();
 }
 
 void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
@@ -88,6 +121,7 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       ImGui::ProgressBar(float(ProgressFraction(p)), ImVec2(-1.0f, 0.0f));
       Wrapped(ProgressText(p));
       if (ImGui::Button("Cancel##doa2u")) flow.Cancel();
+      DrawStageTextures(hooks.textures, hooks.enabled, hooks.defer);
       break;
     }
     case Stage::kResult: {
@@ -97,6 +131,7 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       const bool restart = flow.result() && flow.result()->restart_needed;
       if (restart && hooks.restart && ImGui::Button("Restart now##doa2u")) hooks.restart();
       if (flow.back_offered() && ImGui::Button(flow.update() ? "Back##doa2u" : "Choose another...##doa2u")) flow.Back();  // X2's gate
+      DrawStageTextures(hooks.textures, hooks.enabled, hooks.defer);
       break;
     }
   }

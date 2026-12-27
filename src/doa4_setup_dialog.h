@@ -27,6 +27,7 @@
 #include <thread>
 
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa2u_stage_choice.h"
 #include "doa4_doa3_import_flow.h"
 #include "doa4_sdk.h"
 #include "doa4_setup_flow.h"
@@ -52,6 +53,8 @@ struct SetupHost {
   // does nothing to it: one-pick spec 11c). kFirstRun draws its section under the DOAX2 one; the app starts it once the
   // DOA4 files are saved, and it never holds the start (N12). Null: no DOA2U section (kChange, kSuitsOffer).
   doa2u_import::Flow* doa2u = nullptr;
+  // The choice of the stages' textures, in kFirstRun and in kDoa2uOffer.
+  doa2u_upscale::ChoiceHooks stage_textures;
   // kDoa2uOffer's two buttons, UI thread, deferred: "Import the DOA2U costumes and stages again" (Start from the saved source,
   // then resume the start) and "Start without importing" (clear the pending flag, then resume the start).
   std::function<void()> doa2u_again, doa2u_skip;

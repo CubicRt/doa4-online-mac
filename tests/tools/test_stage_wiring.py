@@ -11,6 +11,7 @@
   gate     every hook, and every function that another file's hook calls, asks first whether the stages may act here
   disc     what is copied from a disc image is what the importer keeps for later
   way back every place that puts Tatami back, and the replay rule after a fight
+  upscale  the background upscaling: where it is made, everything it ends for, and that nothing waits for it
 
 Run: py -3 -I tests/tools/test_stage_wiring.py
 """
@@ -267,7 +268,7 @@ class StageWiring(unittest.TestCase):
         # last of the app's own work, so that a sound device that hangs costs nothing else; and after an exception
         self.assertEqual(app.count("StopSounds("), 2)
         self.assertEqual(app.count("doa4::doa2u_stages::StopSounds(); TitleApp::OnStop(); }"), 1)
-        self.assertIn("~DeadOrAlive4App() override { doa4::doa2u_stages::StopSounds(); }", app)
+        self.assertRegex(app, r"~DeadOrAlive4App\(\) override \{ [^{}]*doa4::doa2u_stages::StopSounds\(\); \}")
         stop = app[app.index("void OnStop() override {"):]      # the watchdog is declared at the top of the file as well
         self.assertLess(stop.index("doa4_arm_shutdown_watchdog();"), stop.index("StopSounds(); TitleApp::OnStop();"))
 
@@ -471,6 +472,180 @@ class StageWiring(unittest.TestCase):
         self.assertGreaterEqual(len(asked), 7)
         for args in asked:
             self.assertRegex(args, r"\bec$|_ec$")
+
+
+def body(text, head):
+    """From `head` to the brace that ends its block."""
+    start = text.index(head)
+    assert text.count(head) == 1, head
+    depth = 0
+    for i in range(text.index("{", start + len(head) - 1), len(text)):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        if depth == 0:
+            return text[start:i + 1]
+    raise AssertionError(head)
+
+
+class UpscaleWiring(unittest.TestCase):
+    """The background upscaling (doa4_doa2u_upscale_job.h) in the app."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app, cls.menu = code("dead_or_alive_4_app.h"), code("doa4_menu.cpp")
+
+    def order(self, text, *parts):
+        at = -1
+        for part in parts:
+            self.assertEqual(text.count(part), 1, part)
+            self.assertGreater(text.index(part), at, part)
+            at = text.index(part)
+
+    def test_only_a_lobby_process_makes_the_job(self):
+        app = self.app
+        start = body(app, "bool StartUpscaling() {")
+        self.assertIn("{ if (!doa4::doa2u_import::kWindows || !guest_ready_ || !Doa2uSwapsDone() || !Doa2uLobby()) return false; ", start)
+        self.assertEqual(app.count("std::make_unique<doa4::doa2u_upscale::UpscaleJob>("), 1)
+        self.assertEqual(app.count("StartUpscaling()"), 2)
+        self.order(start, "return false;", "make_unique<doa4::doa2u_upscale::UpscaleJob>(", "upscale_stopper_.Set(upscale_job_->Stopper());")
+        for part in ("setup.exe_folder = ExeFolder();", "setup.user_data = user_data_;", "setup.game_root = SuitsGameRoot();",
+                     "setup.adapter = doa4::gpu_info::AdapterText(doa4::gpu_info::Read());",
+                     "setup.importer_pin = doa4::doa2u_importer::GameReleasePin();", "setup.upscaler_pin = doa4::doa2u_importer::UpscalerPin();"):
+            self.assertIn(part, start)
+
+    def test_what_may_outlive_the_app_holds_nothing_of_it(self):
+        start = body(self.app, "bool StartUpscaling() {")
+        self.assertIn("fx.start_job = doa4::doa2u_import::StartChildJob;", start)
+        self.assertRegex(start, r"fx\.get_package = \[\]\(")
+        self.assertIn("fx.log = [](", start)
+        self.assertEqual(self.app.count("fx.stop_upscaler = upscale_stopper_;"), 1)
+        self.assertIn("fx.stop_upscaler = upscale_stopper_;", body(self.app, "doa4::doa2u_import::Flow* EnsureDoa2uFlow() {"))
+
+    def test_the_tick(self):
+        tick = body(self.app, "void TickUpscaling() {")
+        self.assertEqual(self.app.count("TickUpscaling();"), 1)
+        self.order(body(self.app, "void UiTick() {"), "if (net_closing_.load(std::memory_order_acquire)) return;",
+                   "if (doa2u_flow_) doa2u_flow_->Tick();", "if (doa3_flow_) doa3_flow_->Tick();", "TickUpscaling();")
+        self.order(tick, "if (update_ended_upscaling_) {", "if (!upscale_job_ && !StartUpscaling()) return;", "in.lock_held = ",
+                   "upscale_job_->Want(UpscalingWanted());", "upscale_job_->Tick(now, doa4::doa2u_upscale::GateOf(in));")
+        for part in ("in.guest_ready = guest_ready_;", "in.fight_phase = guest_.Read(doa4::frame_data::kFightPhaseAddr);",
+                     "in.online_word = guest_.ReadBe32(doa4::easy_mode::kOnlineFlagAddr);", "in.in_room = doa4::rpo::gate::InRoom();",
+                     "in.lobby_past_hosting = lobby_ && doa4::online_view::LobbyPastHosting(lobby_->status().state);",
+                     "in.doa2u_import = Doa2uImportBusy();", "in.doa3_import = Doa3ImportBusy();"):
+            self.assertIn(part, tick)
+        # our own child never meets a lock that the question holds
+        self.assertRegex(tick, r"in\.lock_held = upscale_lock_\.Held\( ?now, upscale_job_->state\(\) == "
+                         r"doa4::doa2u_upscale::UpscaleJob::State::kWaiting && !in\.doa2u_import && !in\.doa3_import, "
+                         r"\[this\] \{ return doa4::doa2u_upscale::StagesLockHeld\(user_data_\); \}\);")
+        self.assertEqual(self.app.count("StagesLockHeld("), 1)
+        wanted = body(self.app, "bool UpscalingWanted() const {")
+        self.assertIn('StageTexturesOf(rex::cvar::Query<std::string>("doa4_doa2u_stage_textures"))', wanted)
+        self.assertIn("== doa4::doa2u_stages::StageTextures::kUpscaled && UpscalingPossible();", wanted)
+
+    def test_every_way_to_start_the_game_anew_ends_it_first(self):
+        """np::restart::Relaunch and the Esc menu's own start: nothing else starts the game."""
+        found = {}
+        for path in glob.glob(os.path.join(SRC, "**", "*.*"), recursive=True):
+            name = os.path.relpath(path, SRC).replace(os.sep, "/")
+            if not name.endswith((".h", ".cpp")) or name.startswith("net/np_restart."):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = re.sub(r"\s+", " ", re.sub(r"//[^\n]*", "", f.read()))
+            n = text.count("restart::Relaunch(") + text.count('SetEnvironmentVariableW(L"DOA4_WAIT_PID", std::to_wstring(')
+            if n:
+                found[name] = n
+        self.assertEqual(found, {"dead_or_alive_4_app.h": 2, "doa4_menu.cpp": 2})
+        # before OnConfigure has ended: there is no job yet
+        self.assertIn("restart::Relaunch(", body(self.app, "void StartAgainAfterRepair() {"))
+        relaunch = body(self.app, "bool RelaunchGame(const std::filesystem::path* handoff, bool after_session, std::string* error) {")
+        self.order(relaunch, "EndUpscalingForRelaunch();",
+                   "if (doa4::np::restart::Relaunch(handoff, after_session, error)) return true; RelaunchCalledOff(); return false;")
+        spawn = body(self.menu, "bool MenuDialog::StartGameAgain() {")
+        self.assertIn("restart::Relaunch(", spawn)
+        self.assertIn("CreateProcessW(", spawn)
+        self.assertEqual(self.menu.count("StartGameAgain()"), 2)
+        self.assertTrue(spawn.endswith("return true; }"))
+        self.order(body(self.menu, "void MenuDialog::Restart(online_view::Control control) {"), "if (online_view::RefuseRelaunch(",
+                   "if (host_.before_relaunch) host_.before_relaunch(); if (!StartGameAgain()) { "
+                   "if (host_.relaunch_called_off) host_.relaunch_called_off(); return; }", "RequestShutdown(0)")
+        self.assertIn("host.before_relaunch = [this] { EndUpscalingForRelaunch(); };", self.app)
+        self.assertIn("host.relaunch_called_off = [this] { RelaunchCalledOff(); };", self.app)
+        self.assertIn("if (upscale_job_) upscale_job_->Shutdown(kDoa2uShutdownBound);", body(self.app, "void EndUpscalingForRelaunch() {"))
+        # files of an update that are in place keep it off
+        self.assertIn("if (upscale_job_ && !update_ended_upscaling_) upscale_job_->Resume();", body(self.app, "void RelaunchCalledOff() {"))
+
+    def test_an_update_ends_it_before_new_files_are_put_in_place(self):
+        request = body(self.app, "doa4::updater::Request UpdateRequest(bool confirm) {")
+        self.assertEqual(self.app.count("doa4::updater::Request r;"), 1)
+        self.assertIn("r.may_swap = [this] { if (!OfflineForUpdate()) return false; EndUpscalingForUpdate(); return OfflineForUpdate(); };", request)
+        offline = body(self.app, "bool OfflineForUpdate() const {")
+        self.assertIn("if (InOnlineSession()) return false;", offline)
+        self.assertIn("return !l || l->status().state == doa4::np::online::State::kOffline;", offline)
+        end = body(self.app, "void EndUpscalingForUpdate() {")
+        posted = body(end, "PostToUI([this, done] {")
+        self.order(posted, "update_ended_upscaling_ = true;", "if (upscale_job_) upscale_job_->Shutdown(kDoa2uShutdownBound);", "done->set_value();")
+        self.assertNotIn("upscale_job_", end.replace(posted, ""))  # the job is the UI thread's
+        self.assertIn("!doa4::updater::Cancelling()", end)  # OnStop waits for this thread
+        tick = body(self.app, "void TickUpscaling() {")
+        self.assertIn("{ if (update_ended_upscaling_) { if (!doa4::doa2u_upscale::UpdateCalledOff(doa4::updater::Busy(), "
+                      "doa4::updater::RestartPending())) return; update_ended_upscaling_ = false; if (upscale_job_) upscale_job_->Resume(); }", tick)
+        self.assertEqual(self.app.count("->Resume()"), 2)
+
+    def test_the_end_of_the_game(self):
+        stop = body(self.app, "void OnStop() override {")
+        self.order(stop, "doa4_arm_shutdown_watchdog();", "if (upscale_job_) upscale_job_->Shutdown(std::chrono::milliseconds(0));",
+                   "doa4::updater::Shutdown(1000);", "ui_tick_.join();", "net_closing_.store(true", "CloseSetup();", "menu_.Reset();",
+                   "const auto until = std::chrono::steady_clock::now() + kDoa2uShutdownBound;", "EndUpscaling(kDoa2uShutdownBound);",
+                   "EndDoa2uImport(std::max(until - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero()));",
+                   "EndDoa3Import();", "TitleApp::OnStop();")
+        end = body(self.app, "void EndUpscaling(std::chrono::milliseconds bound) {")
+        self.order(end, "if (!upscale_job_) return;", "const bool ended = upscale_job_->Shutdown(bound);", "if (ended) { upscale_worker_.join();",
+                   "upscale_worker_.detach();", "upscale_job_.reset();")
+        self.assertIn("~DeadOrAlive4App() override { EndUpscaling(kDoa2uShutdownBound); doa4::doa2u_stages::StopSounds(); }", self.app)
+        self.assertEqual(self.app.count("EndUpscaling("), 3)
+
+    def test_nothing_waits_or_asks_because_of_it(self):
+        """The upscaling ends for whatever comes. So nothing that locks a button or asks a question may know of it."""
+        self.assertIn("bool Doa2uImportBusy() const { return doa2u_flow_ && doa2u_flow_->busy(); }", self.app)
+        self.assertIn("bool Doa3ImportBusy() const { return doa3_flow_ && doa3_flow_->busy(); }", self.app)
+        users = {m for m in re.findall(r"(\w+)\([^(){};]*\)(?: const| override)* \{(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\})*?upscale_job_", self.app)}
+        self.assertTrue(users <= {"StartUpscaling", "TickUpscaling", "EndUpscaling", "EndUpscalingForRelaunch", "RelaunchCalledOff",
+                                  "EndUpscalingForUpdate", "OnStop", "StageTexturesView", "StageTextures", "SaveStageTextures", "if", "while"}, users)
+        self.assertNotIn("upscale_job_", self.menu + code("doa4_setup_dialog.cpp"))
+        for name in ("doa4_online_view.cpp", "doa4_updater.cpp", "doa4_doa2u_import_flow.cpp", "net/np_online.cpp"):
+            self.assertNotIn("UpscaleJob", code(name), name)
+        self.assertNotRegex(self.menu, r"(?i)upscal")
+        self.assertRegex(self.menu, r"QuitConfirmLines\( ?SessionLocked\(\), host_\.doa2u_import && host_\.doa2u_import->busy\(\), "
+                         r"host_\.suits_import && host_\.suits_import->busy\(\), host_\.doa3_import && host_\.doa3_import->busy\(\)\)")
+
+    def test_the_choice_is_one_piece_on_both_screens(self):
+        view, setup = code("doa4_doa2u_import_view.cpp"), code("doa4_setup_dialog.cpp")
+        draw = body(view, "void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {")
+        self.assertEqual(view.count("DrawStageTextures("), 4)
+        self.assertEqual(draw.count("DrawStageTextures(hooks.textures, hooks.enabled, hooks.defer);"), 2)
+        choice = body(view, "void Choice(Flow& flow, const DrawHooks& hooks) {")
+        self.order(choice, "DrawDoa2uChosenLine(flow);", "DrawStageTextures(hooks.textures, hooks.enabled, hooks.defer);", "Notes(hooks);")
+        self.assertEqual((setup + self.menu).count("RadioButton(kUpscaled") + view.count("DescribeChoice("), 0)
+        self.assertIn("hooks.textures = host_.stage_textures;", body(setup, "void SetupDialog::DrawDoa2uSection() {"))
+        self.assertIn("doa2u_import::DrawStageTextures(host_.stage_textures, true, GuardedDefer());", body(setup, "void SetupDialog::DrawDoa2uOffer() {"))
+        self.assertIn("hooks.textures = host_.stage_textures;", body(self.menu, "void MenuDialog::DrawDoa2uImport() {"))
+        self.assertEqual(self.app.count("host.stage_textures = StageTextures(false);"), 1)
+        self.assertEqual(self.app.count("host.stage_textures = StageTextures(true);"), 1)
+        self.assertIn("host.stage_textures = StageTextures(false);", body(self.app, "if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {"))
+
+    def test_the_choice_is_saved_at_once(self):
+        save = body(self.app, "void SaveStageTextures(bool upscaled) {")
+        self.order(save, 'SaveTomlKey(ConfigPath(), "doa4_doa2u_stage_textures", doa4::TomlString(value));', "if (textures_save_error_.empty()) {",
+                   'rex::cvar::SetFlagByName("doa4_doa2u_stage_textures", value);', "if (upscale_job_) upscale_job_->Want(UpscalingWanted());")
+        self.assertIn("hooks.choose = [this](bool upscaled) { SaveStageTextures(upscaled); };", self.app)
+
+    def test_the_screens_read_files_only_after_a_change(self):
+        view = body(self.app, "doa4::doa2u_upscale::ChoiceView StageTexturesView(bool extras, bool can_import) {")
+        self.order(view, "if (key != textures_read_for_ ||", "ReadNewestSet(UserData());", "doa4::doa2u_importer::Decide(")
+        block = body(view, "if (key != textures_read_for_ ||")
+        for slow in ("ReadNewestSet(", "doa2u_importer::Decide("):
+            self.assertEqual(self.app.count(slow), block.count(slow), slow)
+        self.assertIn("in.started_with = Doa2uSwapsDone() ? stages_textures_ : std::nullopt;", view)
+        self.assertIn("if (!set.stages.empty()) stages_textures_ = textures;", body(self.app, "doa4::doa2u_stages::StageSet InstalledStages() {"))
 
 
 if __name__ == "__main__":

@@ -185,6 +185,7 @@ void SetupDialog::DrawDoa2uSection() {
   ImGui::Separator();
   doa2u_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
+  hooks.textures = host_.stage_textures;
   doa2u_import::DrawDoa2uImport(*host_.doa2u, hooks);
 }
 
@@ -197,6 +198,8 @@ void SetupDialog::DrawDoa2uOffer() {
   // reference into a cache that the next Finish resets (T3-m4).
   const std::string note = host_.doa2u->DownloadNote();
   if (!note.empty()) Wrapped(nullptr, note);
+  ImGui::Spacing();
+  doa2u_import::DrawStageTextures(host_.stage_textures, true, GuardedDefer());
   ImGui::Spacing();
   ImGui::BeginDisabled(host_.doa2u->source().empty());  // no saved source: only the second button
   if (ImGui::Button(std::string(doa2u_import::kOfferAgainButton).c_str())) FinishDoa2uOffer(false);

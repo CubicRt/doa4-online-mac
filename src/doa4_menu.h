@@ -33,6 +33,7 @@
 #include "doa4_achievements.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa2u_stage_choice.h"
 #include "doa4_doa3_import_flow.h"
 #include "doa4_frame_data.h"
 #include "doa4_extras.h"
@@ -159,6 +160,10 @@ struct MenuHost {
     doa2u_import::Section section;
   };
   std::function<Doa2uImportInfo()> doa2u_import_info;
+  // In that section: the choice of the stages' textures.
+  doa2u_upscale::ChoiceHooks stage_textures;
+  // Around Restart's start of the new game: the app ends what must not run on beside it, and takes that back when the start failed.
+  std::function<void()> before_relaunch, relaunch_called_off;
   // The DOA3 one-pick import: the app's one flow, shared with the start-up offer; borrowed as doa2u_import is (the app
   // shuts it down after this menu). Null: no DOA3 section.
   doa3_import::Flow* doa3_import = nullptr;
@@ -345,6 +350,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void ApplyOutcome(const hotkeys::Outcome& outcome);
   // `control` is the button's own (kVideoRestart / kAudioRestart / kUpdateRestart): refused in an online session.
   void Restart(online_view::Control control);
+  bool StartGameAgain();  // Restart's new process; false: status_ says why there is none
   // The Extras tab's wipe: a button, then a confirmation with the second press.
   void DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked);
   void WipeNow(uint32_t profile);

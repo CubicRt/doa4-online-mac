@@ -59,6 +59,9 @@ struct UpscaleGate {
   bool other_copy = false;
 };
 
+// Also where nothing is started because the kept files are gone (doa4_doa2u_stage_choice.cpp).
+inline constexpr std::string_view kNeedsImportText = "Upscaling needs the DOA2U stages to be imported from the disc again.";
+
 // The newest set of stages, as far as this job needs to know.
 struct NewestSet {
   bool unread = false;        // there may be one, and it cannot be read right now: nothing else here counts
@@ -192,6 +195,20 @@ class UpscaleJob {
   std::optional<doa2u_import::EtaSample> first_, last_;
   int total_ = 0, percent_ = 0;
   bool downloading_ = false, unpacking_ = false, for_importer_ = false, stuck_ = false;
+};
+
+// Effects::stop_upscaler of an import flow, which can be made before the job is and may run on after it. Copies share one place, and
+// any thread may call one; without a Stopper there is nothing to stop.
+class StopperSlot {
+ public:
+  using Fn = std::function<bool(const std::function<bool()>& cancelled)>;
+  StopperSlot();
+  void Set(Fn stopper);
+  bool operator()(const std::function<bool()>& cancelled) const;
+
+ private:
+  struct Place;
+  std::shared_ptr<Place> place_;
 };
 
 // The child's command line.

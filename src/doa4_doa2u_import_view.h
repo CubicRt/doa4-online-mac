@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa2u_stage_choice.h"
 
 namespace doa4::doa2u_import {
 
@@ -30,6 +31,8 @@ struct DrawHooks {
   std::string disabled_text;
   // Lines shown under the section in kChoose and kResult (SectionNotes).
   std::vector<std::string> notes;
+  // The choice of the stages' textures, shown at every stage. It does not go by `enabled`.
+  doa2u_upscale::ChoiceHooks textures;
 };
 
 // kChoose: the title, the two choose buttons, the chosen line (with Clear), the notes, the update button and, with
@@ -37,6 +40,10 @@ struct DrawHooks {
 // Cancel. kResult: the result lines, each green or red by itself (ResultScreen), the notes, "Restart now", "Choose another..."
 // (after a stage update "Back"; both are Flow::Back).
 void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks);
+
+// The choice of the stages' textures (doa2u_upscale::DescribeChoice) with what the upscaling does: the one piece of code for the
+// first-run screen, the start-up offer and Extras.
+void DrawStageTextures(const doa2u_upscale::ChoiceHooks& hooks, bool can_import, const std::function<void(std::function<void()>)>& defer);
 
 // Only the "Your DOA2U copy: ..." line, for the stages where nothing can be changed.
 void DrawDoa2uChosenLine(const Flow& flow);

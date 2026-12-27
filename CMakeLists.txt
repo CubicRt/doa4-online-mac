@@ -196,6 +196,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa2u_import_flow.cpp
     # The background upscaling of the stages' textures (doa4_doa2u_upscale_job.h).
     src/doa4_doa2u_upscale_job.cpp
+    src/doa4_doa2u_stage_choice.cpp
     src/doa4_doa2u_import_view.cpp
     # The DOA3 one-pick import: disc extract, swap at start, screen logic, and ImGui view.
     src/doa4_doa3_import_disc.cpp
