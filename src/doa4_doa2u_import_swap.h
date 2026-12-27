@@ -4,6 +4,10 @@
 // and its leftover rule for M; this module shares no code with the Python, so the host test pins each row.
 //
 // The DOA3 import's swap (doa4_doa3_import_swap.h) is this code with "doa3" for "doa2u" in every name.
+// The DOA2U stages' (kStageSwap; tools/doa2u_importer/stages/run.py makes the set) is this code with "stages" for
+// "costumes" in every name and text, before doa2u_stages::Install opens the set. After a good swap it also removes every
+// set of its own from stages_old but one: the set that was in use until then, or without one the newest. CountCostumes,
+// CountInstalled and LibrarySize are about the lines of a costume library and mean nothing for a set of stages.
 //
 // Names (importer.py's docstring, step 3 and step 10), under <ud> = user_data:
 //   N = <ud>/costumes_work/doa2u.new        the finished library, not yet in place
@@ -47,6 +51,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <ctime>
 #include <filesystem>
 #include <functional>
@@ -58,12 +63,17 @@ namespace doa4::doa2u_import {
 // A rename that never replaces: false and *why (an OS error text) when `to` exists or the move fails.
 using RenameFn = std::function<bool(const std::filesystem::path& from, const std::filesystem::path& to, std::string* why)>;
 
-// Whose costumes: the folder names' first part, and the name in the texts.
+// Whose costumes or stages: the folder names' first part, and the name in the texts.
 struct SwapGame {
   const char* id;
   const char* title;
+  const char* root = "costumes";  // the folders: <root>, <root>_work and <root>_old
+  const char* noun = "costumes";  // what the texts call them
+  const char* unfinished = "moves it to costumes_old";  // what the next import does with an unfinished library
+  bool keep_one_old = false;      // a good swap removes all but one of its own libraries from <root>_old
 };
 inline constexpr SwapGame kSwapGame = {"doa2u", "DOA2U"};
+inline constexpr SwapGame kStageSwap = {"doa2u", "DOA2U", "stages", "stages", "removes it", true};
 
 struct SwapSeams {
   RenameFn rename;                     // empty: RenameNoReplace
@@ -115,6 +125,15 @@ enum class LibraryState {
 // not understand are not checked, so a manifest without `file` lines (format 1) passes. *checked, when given: the
 // number of files checked. *state, when given: what kind of problem it is.
 std::string LibraryProblem(const std::filesystem::path& folder, int* checked = nullptr, LibraryState* state = nullptr);
+
+// One file of a library against its `file` line. SizeProblem only asks for its size, ContentProblem reads it. "" or what is
+// wrong, and *state then what kind of problem it is, as LibraryProblem has them.
+struct LibraryFile {
+  std::string name, sha1;
+  uint64_t size = 0;
+};
+std::string SizeProblem(const std::filesystem::path& folder, const LibraryFile& file, LibraryState* state = nullptr);
+std::string ContentProblem(const std::filesystem::path& folder, const LibraryFile& file, LibraryState* state = nullptr);
 
 // importer.py's M check (leftovers, step 3): see above.
 bool MarkerMatches(const std::filesystem::path& marker, const std::filesystem::path& new_folder);

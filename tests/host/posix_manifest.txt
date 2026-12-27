@@ -75,6 +75,7 @@ doa2u_stage_guards | tests/host/doa2u_stage_guards_host_test.cpp | -D_GLIBCXX_AS
 doa2u_stage_motion | tests/host/doa2u_stage_motion_host_test.cpp src/doa4_doa2u_stage_motion.cpp src/doa4_sha256.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_tables | tests/host/doa2u_stage_tables_host_test.cpp src/doa4_doa2u_stage_tables.cpp src/doa4_doa2u_stage_motion.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_restore | tests/host/doa2u_stage_restore_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_stage_swap | tests/host/doa2u_stage_swap_host_test.cpp src/doa4_doa3_import_swap.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_vbuf_ring | tests/host/doa2u_vbuf_ring_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_disc | tests/host/doa3_import_disc_host_test.cpp src/doa4_doa3_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_flow | tests/host/doa3_import_flow_host_test.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
