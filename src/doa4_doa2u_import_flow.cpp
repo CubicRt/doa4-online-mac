@@ -43,8 +43,10 @@ struct Run {
   bool download = false;    // Start's Decide said kDownload (P15: the worker never reads the folder again)
   doa2u_importer::Pin pin;  // download only: the release pin
   int poll_ms = 250;
-  fs::path exe_folder, user_data, game_root, source, log;
+  fs::path exe_folder, user_data, game_root, source, log, stage_log;
   bool image = false;
+  bool update = false;                   // a stage update: no costumes, no source
+  bool costumes = false, stages = false; // due by FindDue
   std::weak_ptr<Token> token;
 
   std::atomic<bool> cancel{false};
@@ -95,9 +97,26 @@ std::string Clip(std::string_view text, size_t max) {
   return std::string(text.substr(0, n));
 }
 
-bool RemovesDisc(Outcome o) {
-  return o == Outcome::kReady || o == Outcome::kWrongDoa2u || o == Outcome::kGameFilesDiffer;
+// Without `stages` the run ended before them.
+bool RemovesDisc(const Result& r) {
+  const Outcome o = r.outcome;
+  return (o == Outcome::kReady || o == Outcome::kWrongDoa2u || o == Outcome::kGameFilesDiffer || o == Outcome::kNotRun) &&
+         (!r.stages || StageSettled(*r.stages));
 }
+
+bool Waits(const StageResult& s) { return s.state == StageResult::State::kOk || s.state == StageResult::State::kPartial; }
+
+// No part of the result asks for another try.
+bool EndedWell(const Result& r) {
+  using State = StageResult::State;
+  return (r.outcome == Outcome::kReady || r.outcome == Outcome::kNotRun) &&
+         (!r.stages || r.stages->state == State::kOk || r.stages->state == State::kCurrent);
+}
+
+// What the refusals of `stages` call DOA4's file and the entries it is asked for (convert.py); any other name is one of DOA2U's.
+bool IsDoa4File(std::string_view name) { return name == "stg.afs" || name == "stage_AQU.tp" || name == "sBRI_dat.bin"; }
+
+constexpr double kCostumeShare = 0.95;  // of the bar, when stages follow
 
 bool SameProgress(const Progress& a, const Progress& b) {
   return a.step == b.step && a.phase == b.phase && a.done == b.done && a.total == b.total &&
@@ -131,14 +150,16 @@ void SumOld(const fs::path& user_data, Result& r) {
   }
 }
 
-// The ready marker M = <ud>/costumes_work/doa2u.ready (swap.h) as one Seen: its bytes and write time; nullopt when it
+// The ready marker M = <ud>/<costumes or stages>_work/doa2u.ready (swap.h) as one Seen: its bytes and write time; nullopt when it
 // is absent or cannot be read.
 struct Seen {
   std::string bytes;
   fs::file_time_type time;
   bool operator==(const Seen&) const = default;
 };
-fs::path ReadyMarker(const fs::path& user_data) { return user_data / "costumes_work" / "doa2u.ready"; }
+fs::path ReadyMarker(const SwapGame& game, const fs::path& user_data) {
+  return user_data / (std::string(game.root) + "_work") / (std::string(game.id) + ".ready");
+}
 std::optional<Seen> SeeMarker(const fs::path& m) {
   std::error_code ec;
   Seen s;
@@ -195,7 +216,7 @@ struct FlowBridge {
   // The function given to run_async.
   static void Work(const std::shared_ptr<Run>& run) {
     Result r = Body(run);
-    if (RemovesDisc(r.outcome)) {
+    if (!run->update && RemovesDisc(r)) {
       std::error_code ec;
       const fs::path disc = DiscFolder(run->user_data);
       fs::remove_all(disc, ec);
@@ -212,11 +233,42 @@ struct FlowBridge {
 
   static Result Body(const std::shared_ptr<Run>& run) {
     Run& R = *run;
+    const InUse costumes = FindInUse(kSwapGame, R.user_data), stages = FindInUse(kStageSwap, R.user_data);
+    const bool costumes_current = !R.update && !R.costumes && FilesWhole(run, costumes);
+    const bool make_costumes = !R.update && !costumes_current, make_stages = R.stages || !FilesWhole(run, stages);
+    fs::path doa2u;  // empty: a stage update
+    if (make_costumes || make_stages) {
+      if (std::optional<Result> stop = Fetch(run, doa2u)) return std::move(*stop);
+    }
+    Result r = make_costumes ? Costumes(run, doa2u, make_stages ? kCostumeShare : 1.0) : Make(Outcome::kNotRun);
+    r.costumes_current = costumes_current;
+    if (r.outcome == Outcome::kCancelled) return r;
+    r.stages = make_stages ? Stages(run, doa2u, make_costumes ? kCostumeShare : 0.0)
+                           : StageResult{.state = StageResult::State::kCurrent};
+    r.restart_needed = r.outcome == Outcome::kReady || (costumes_current && costumes.waits) || Waits(*r.stages) ||
+                       (!make_stages && stages.waits);
+    return r;
+  }
+
+  // Reads every file of a library or set that is current by its markers.
+  static bool FilesWhole(const std::shared_ptr<Run>& run, const InUse& have) {
+    Progress p;
+    p.step = Progress::Step::kVerify;
+    PostProgress(run, p);
+    const std::string problem = LibraryProblem(have.folder);
+    if (!problem.empty()) PostLog(run, Utf8(have.folder) + " is made again: " + problem);
+    return problem.empty();
+  }
+
+  // What both steps need: the importer (a due download) and the DOA2U folder, `doa2u`, for an image its extract. A value: the
+  // run ends with it.
+  static std::optional<Result> Fetch(const std::shared_ptr<Run>& run, fs::path& doa2u) {
+    Run& R = *run;
     if (R.download) {
       std::optional<Result> stop = Download(run);
-      if (stop) return std::move(*stop);
+      if (stop) return stop;
     }
-    fs::path doa2u = R.source;
+    doa2u = R.source;
     if (R.image) {
       Progress p;
       p.step = Progress::Step::kDisc;
@@ -253,43 +305,53 @@ struct FlowBridge {
       doa2u = DiscFolder(R.user_data) / "DOA2";
     }
     if (R.cancel.load()) return Make(Outcome::kCancelled);
+    return std::nullopt;
+  }
 
+  static void PostStarting(const std::shared_ptr<Run>& run, double from, double to) {
     Progress starting;
     starting.step = Progress::Step::kStarting;
+    starting.from = from;
+    starting.to = to;
     PostProgress(run, starting);
+  }
+
+  // One command of the importer from its start to its end; `from` to `to`: its part of the bar.
+  struct Child {
+    std::string error;  // it could not be started; the rest is then empty
+    fs::path log;
+    ChildLines lines;
+    int exit_code = 0;
+  };
+  static Child RunChild(const std::shared_ptr<Run>& run, const std::function<JobRequest()>& request, double from, double to) {
+    Run& R = *run;
+    Child child;
     std::shared_ptr<Job> job;
-    std::string error;
-    const fs::path marker = ReadyMarker(R.user_data);
-    // 0.4.46 review B5: a library an earlier import finished and no start has put in place yet: the importer would move
-    // it to costumes_old first of all, and a cancel or failure of this run would then cost it.
-    const std::string aside =
-        SetFinishedAside(kSwapGame, R.user_data, [&run](const std::string& line) { PostLog(run, line); });
-    if (!aside.empty()) PostLog(run, aside + ": the importer moves that finished import to costumes_old");
-    const std::optional<Seen> marker_before = SeeMarker(marker);  // DropMarker's "not this run's" reference
     if (R.start_job) {
       try {  // ChildJob::Start can throw on a path that is not valid UTF-16 (Task 3 review M5)
-        job = R.start_job(BuildRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.log), &error);
+        job = R.start_job(request(), &child.error);
       } catch (const std::exception& e) {
         job.reset();
-        error = e.what();
+        child.error = e.what();
       } catch (...) {
         job.reset();
-        error = "an unknown error";
+        child.error = "an unknown error";
       }
     }
     if (!job) {
-      return Make(Outcome::kFailed,
-                  "the importer could not be started" + (error.empty() ? std::string() : ": " + error));
+      child.error = "the importer could not be started" + (child.error.empty() ? std::string() : ": " + child.error);
+      return child;
     }
+    child.error.clear();
+    child.log = job->log_path();  // the name the job created, never the requested one
     {
       std::lock_guard<std::mutex> lock(R.m);
       R.job = job;
     }
-    PostLog(run, "importer started, log " + Utf8(job->log_path()));
+    PostLog(run, "importer started, log " + Utf8(child.log));
 
-    LogTail tail(job->log_path());  // the name the job created, never the requested one
-    ChildLines lines;
-    Progress shown = starting;
+    LogTail tail(child.log);
+    Progress shown;
     bool killed = false;
     for (;;) {
       if (R.cancel.load() && !killed) {
@@ -297,28 +359,70 @@ struct FlowBridge {
         job->Kill();  // once; Shutdown kills again while it waits
       }
       const bool still = job->running();
-      for (const std::string& line : tail.ReadNewLines()) lines.Add(line);  // whole lines only
-      if (lines.progress.step == Progress::Step::kImporter && !SameProgress(lines.progress, shown)) {
-        shown = lines.progress;
+      for (const std::string& line : tail.ReadNewLines()) child.lines.Add(line);  // whole lines only
+      if (child.lines.progress.step == Progress::Step::kImporter && !SameProgress(child.lines.progress, shown)) {
+        shown = child.lines.progress;
+        shown.from = from;
+        shown.to = to;
         PostProgress(run, shown);
       }
       if (!still) break;  // the read after the end saw every whole line
       std::this_thread::sleep_for(std::chrono::milliseconds(R.poll_ms));
     }
-    Result r = JudgeChild(lines, job->exit_code(), R.cancel.load());
-    r.log = job->log_path();
+    child.exit_code = job->exit_code();
+    std::lock_guard<std::mutex> lock(R.m);
+    R.job.reset();
+    return child;
+  }
+
+  static Result Costumes(const std::shared_ptr<Run>& run, const fs::path& doa2u, double share) {
+    Run& R = *run;
+    PostStarting(run, 0.0, share);
+    // 0.4.46 review B5: a library an earlier import finished and no start has put in place yet: the importer would move
+    // it to costumes_old first of all, and a cancel or failure of this run would then cost it.
+    const std::string aside =
+        SetFinishedAside(kSwapGame, R.user_data, [&run](const std::string& line) { PostLog(run, line); });
+    if (!aside.empty()) PostLog(run, aside + ": the importer moves that finished import to costumes_old");
+    // DropMarker's "not this run's" reference
+    const std::optional<Seen> marker_before = SeeMarker(ReadyMarker(kSwapGame, R.user_data));
+    const Child child = RunChild(
+        run, [&] { return BuildRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.log); }, 0.0, share);
+    if (!child.error.empty()) return Make(Outcome::kFailed, child.error);
+    Result r = JudgeChild(child.lines, child.exit_code, R.cancel.load());
+    r.log = child.log;
     if (r.outcome == Outcome::kReady) CheckFailures(run, r);
     if (r.outcome == Outcome::kKeptInstalled) {
       // The marker stays when it cannot be removed: the next start then installs the new library, as kReady says.
-      if (!DropMarker(run, marker, marker_before, "the installed costumes are kept")) r.outcome = Outcome::kReady;
+      if (!DropMarker(run, kSwapGame, marker_before, "the installed costumes are kept")) r.outcome = Outcome::kReady;
     } else if (r.outcome != Outcome::kReady) {
-      DropMarker(run, marker, marker_before, "the import did not end ready");
-    }
-    {
-      std::lock_guard<std::mutex> lock(R.m);
-      R.job.reset();
+      DropMarker(run, kSwapGame, marker_before, "the import did not end ready");
     }
     return r;
+  }
+
+  // doa2u empty: from the kept files.
+  static StageResult Stages(const std::shared_ptr<Run>& run, const fs::path& doa2u, double from) {
+    using State = StageResult::State;
+    Run& R = *run;
+    if (R.cancel.load()) return {.state = State::kCancelled};
+    PostStarting(run, from, 1.0);
+    // A set that waits counts even when this run is cancelled or refused. The importer sees to that too, but not to a kill
+    // while it is between two renames with a damaged set (run.py's docstring).
+    const std::string aside =
+        SetFinishedAside(kStageSwap, R.user_data, [&run](const std::string& line) { PostLog(run, line); });
+    if (!aside.empty()) PostLog(run, aside + ": the importer sees to that finished set");
+    const std::optional<Seen> marker_before = SeeMarker(ReadyMarker(kStageSwap, R.user_data));
+    const Child child = RunChild(
+        run, [&] { return BuildStageRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.stage_log); }, from, 1.0);
+    if (!child.error.empty()) return {.state = State::kFailed, .detail = child.error};
+    StageResult s = JudgeStages(child.lines, child.exit_code, R.cancel.load());
+    s.log = child.log;
+    s.needs_disc = doa2u.empty() && s.state == State::kRefused && s.code == "missing-file" && !IsDoa4File(s.detail);
+    if (s.state == State::kPartial && !ReadStageFailures(s.report, s)) {
+      PostLog(run, "the stage report " + Utf8(s.report) + " could not be read: which stages failed is not known");
+    }
+    if (!Waits(s)) DropMarker(run, kStageSwap, marker_before, "the stages did not end ready");
+    return s;
   }
 
   // The importer download (spec 4.3 steps 1-5), first of all on the worker: before the disc extract, so a failed
@@ -415,15 +519,16 @@ struct FlowBridge {
   // removes M when it gets here, inside this process's life only: it dies with the process. Not covered: the process
   // ending before the worker gets here (the detach case); then M stays and the next start installs the N it names.
   // `why` goes to the log. True when no M is left.
-  static bool DropMarker(const std::shared_ptr<Run>& run, const fs::path& marker, const std::optional<Seen>& before,
+  static bool DropMarker(const std::shared_ptr<Run>& run, const SwapGame& game, const std::optional<Seen>& before,
                          const std::string& why) {
+    const fs::path marker = ReadyMarker(game, run->user_data);
     std::error_code ec;
     if (!fs::exists(marker, ec)) return true;
     const std::optional<Seen> now = SeeMarker(marker);
     if (before && now && *before == *now) return false;
     if (!fs::remove(marker, ec) || ec) {
       PostLog(run, "could not remove " + Utf8(marker) + " (" + (ec ? ec.message() : std::string("not removed")) +
-                       "): the next start may put this import's costumes in place");
+                       "): the next start may put this import's " + game.noun + " in place");
       return false;
     }
     PostLog(run, Utf8(marker) + " removed (" + why + "; the new doa2u.new is left alone at the next start)");
@@ -459,6 +564,15 @@ void ChildLines::Add(std::string_view line) {
       refused_text = at->b;
       break;
     case AtLine::kOther:
+      // `@result ok|partial <report>`: only the command `stages` ends with these words, and ParseAtLine does not know them
+      if (at->a == "result") {
+        for (const std::string_view word : {"ok", "partial"}) {
+          if (at->b.size() > word.size() + 1 && at->b.starts_with(word) && at->b[word.size()] == ' ') {
+            stage_word = word;
+            stage_report = at->b.substr(word.size() + 1);
+          }
+        }
+      }
       break;
   }
 }
@@ -493,6 +607,59 @@ Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested)
     }
   }
   return r;
+}
+
+StageResult JudgeStages(const ChildLines& lines, int exit_code, bool cancel_requested) {
+  using State = StageResult::State;
+  StageResult s;
+  if (const std::string& report = lines.stage_word.empty() ? lines.report : lines.stage_report; !report.empty()) {
+    s.report = PathFromUtf8(report);
+  }
+  if (!lines.stage_word.empty() && exit_code == 0) {
+    s.state = lines.stage_word == "ok" ? State::kOk : State::kPartial;
+  } else if (cancel_requested) {
+    s.state = State::kCancelled;
+  } else if (lines.refused) {
+    s.state = State::kRefused;
+    s.code = lines.refused_code;
+    s.detail = lines.refused_text;
+  } else {
+    s.detail = JudgeChild(lines, exit_code, false).detail;
+  }
+  return s;
+}
+
+bool StageSettled(const StageResult& stages) {
+  switch (stages.state) {
+    case StageResult::State::kOk:
+    case StageResult::State::kPartial:
+    case StageResult::State::kCurrent:
+      return true;
+    case StageResult::State::kRefused:
+      return stages.code == "other-version" || stages.code == "missing-file" || stages.code == "game-files";
+    case StageResult::State::kFailed:
+    case StageResult::State::kCancelled:
+      break;
+  }
+  return false;
+}
+
+std::string_view StageStateName(StageResult::State state) {
+  switch (state) {
+    case StageResult::State::kOk:
+      return "kOk";
+    case StageResult::State::kPartial:
+      return "kPartial";
+    case StageResult::State::kRefused:
+      return "kRefused";
+    case StageResult::State::kFailed:
+      return "kFailed";
+    case StageResult::State::kCancelled:
+      return "kCancelled";
+    case StageResult::State::kCurrent:
+      return "kCurrent";
+  }
+  return "kUnknown";
 }
 
 Outcome OutcomeForRefusal(std::string_view code) {
@@ -650,6 +817,34 @@ std::optional<ImportFailures> ReadFailures(const fs::path& path) {
   return report ? std::optional(report->failures) : std::nullopt;
 }
 
+bool ReadStageFailures(const fs::path& path, StageResult& out) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return false;
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::vector<std::string> failed, kept;
+  JsonReader json(text);
+  const bool ok = json.Object([&](const std::string& key) {
+    if (key != "failed") return json.Skip();
+    return json.Array([&] {
+      std::string stage;
+      bool older = false;
+      const bool read = json.Object([&](const std::string& field) {
+        if (field == "stage" && json.Peek() == '"') return json.String(&stage);
+        if (field == "kept_version") older = json.Peek() != 'n';  // null: neither set has it
+        return json.Skip();
+      });
+      if (!read || stage.empty()) return false;
+      failed.push_back(stage);
+      if (older) kept.push_back(stage);
+      return true;
+    });
+  });
+  if (!ok) return false;
+  out.failed = std::move(failed);
+  out.kept = std::move(kept);
+  return true;
+}
+
 std::string FailedText(const ImportFailures& f) {
   const std::string characters = Count(f.characters, "character");
   std::string who;
@@ -670,6 +865,7 @@ std::vector<std::string> ResultLinesFor(const Result& r, const fs::path& user_da
   };
   switch (r.outcome) {
     case Outcome::kRunning:
+    case Outcome::kNotRun:
       break;
     case Outcome::kReady:
       lines.emplace_back(kReadyLine);
@@ -787,6 +983,8 @@ std::string ProgressText(const Progress& p) {
       return "Copying the DOA2U files from the disc image";
     case Progress::Step::kStarting:
       return "Starting the importer";
+    case Progress::Step::kVerify:
+      return "Checking what is already there";
     case Progress::Step::kDownload: {
       // R-PF8: the bytes done floor, the total ceils (FormatMB); at the end the two figures are the same
       const std::string total = FormatMB(p.get_total);
@@ -811,6 +1009,7 @@ std::string ProgressText(const Progress& p) {
   if (p.phase == "planning") return "Planning the outfits";
   if (p.phase == "writing") return "Writing the costumes";
   if (p.phase == "ready") return "Finishing";
+  if (p.phase == "stages") return "Making the stages";
   return "Working";
 }
 
@@ -842,7 +1041,7 @@ std::string EtaText(int seconds) {
   return "about " + std::to_string(minutes) + (minutes == 1 ? " minute left" : " minutes left");
 }
 
-double ProgressFraction(const Progress& p) {
+static double StepFraction(const Progress& p) {
   switch (p.step) {
     case Progress::Step::kDisc:
       return p.disc_total ? std::min(1.0, double(p.disc_done) / double(p.disc_total)) : 0.0;
@@ -850,13 +1049,17 @@ double ProgressFraction(const Progress& p) {
     case Progress::Step::kUnpack:
       return p.get_total ? std::min(1.0, double(p.get_done) / double(p.get_total)) : 0.0;
     case Progress::Step::kImporter:
-      if (p.phase == "converting") return p.total > 0 ? std::min(1.0, double(p.done) / double(p.total)) : 0.0;
+      if (p.phase == "converting" || p.phase == "stages") {
+        return p.total > 0 ? std::min(1.0, double(p.done) / double(p.total)) : 0.0;
+      }
       if (p.phase == "planning" || p.phase == "writing" || p.phase == "ready") return 1.0;
       return 0.0;
     default:
       return 0.0;
   }
 }
+
+double ProgressFraction(const Progress& p) { return p.from + (p.to - p.from) * StepFraction(p); }
 
 std::string FormatMB(uint64_t bytes) {
   const uint64_t mb = (bytes >> 20) + ((bytes & ((uint64_t(1) << 20) - 1)) ? 1 : 0);
@@ -895,6 +1098,8 @@ std::string_view OutcomeName(Outcome outcome) {
       return "kUnpackFailed";
     case Outcome::kKeptInstalled:
       return "kKeptInstalled";
+    case Outcome::kNotRun:
+      return "kNotRun";
   }
   return "kUnknown";
 }
@@ -920,6 +1125,23 @@ JobRequest BuildRequest(const fs::path& exe_folder, const fs::path& user_data, c
             L"--doa2u",     doa2u_folder.wstring(),
             L"--probe-exe", probe_exe.wstring(),
             L"--from-game", L"--progress"};
+  return r;
+}
+
+JobRequest BuildStageRequest(const fs::path& exe_folder, const fs::path& user_data, const fs::path& game_root,
+                             const fs::path& doa2u_folder, const fs::path& log) {
+  JobRequest r;
+  r.exe = PythonExe(exe_folder);
+  r.cwd = exe_folder / "doa2u" / "importer";
+  r.log = log;
+  r.args = {L"-X", L"utf8", L"-E", L"-s", L"-B", L"-m", L"doa2u_importer", L"stages",
+            L"--user-data", user_data.wstring(), L"--game", game_root.wstring()};
+  if (doa2u_folder.empty()) {
+    r.args.push_back(L"--from-kept");
+  } else {
+    r.args.insert(r.args.end(), {L"--doa2u", doa2u_folder.wstring()});
+  }
+  r.args.insert(r.args.end(), {L"--from-game", L"--progress"});
   return r;
 }
 
@@ -1134,17 +1356,36 @@ void Flow::Back() {
 }
 
 void Flow::Finish(Result r) {
-  if (r.outcome == Outcome::kReady && fx_.save_pending) {
+  const bool settled = (r.outcome == Outcome::kReady || r.costumes_current) && r.stages && StageSettled(*r.stages);
+  if (settled && fx_.save_pending) {
     const std::string err = fx_.save_pending(false);
     if (!err.empty()) Log("could not clear the pending flag: " + err);
   }
   Log("result " + std::string(OutcomeName(r.outcome)) + (r.detail.empty() ? std::string() : ": " + r.detail));
+  if (r.costumes_current) Log("the costumes are current: they were not made again");
+  if (r.stages) {
+    std::string line = "stages " + std::string(StageStateName(r.stages->state));
+    if (!r.stages->code.empty()) line += " " + r.stages->code;
+    if (!r.stages->detail.empty()) line += ": " + r.stages->detail;
+    for (const std::string& name : r.stages->failed) line += ", " + name + " failed";
+    Log(line);
+  }
   result_ = std::move(r);
   stage_ = Stage::kResult;
   download_note_.reset();  // P11: the note is read again (a download that ended kReady makes it "")
 }
 
 bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
+  if (!busy()) update_ = false;
+  return Begin(game_root, user_data, exe_folder);
+}
+
+bool Flow::StartStageUpdate(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
+  if (!busy()) update_ = true;
+  return Begin(game_root, user_data, exe_folder);
+}
+
+bool Flow::Begin(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
   const auto refuse = [&](std::string text) {
     Log("start refused: " + text);
     refusal_ = std::move(text);
@@ -1152,7 +1393,7 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
   };
   if (busy()) return refuse(std::string(kBusyText));
   if (shut_down_) return refuse("the game is closing");
-  if (source_.empty()) return refuse("no DOA2U folder or disc image chosen");
+  if (!update_ && source_.empty()) return refuse("no DOA2U folder or disc image chosen");
   refusal_.clear();
   result_.reset();
   progress_ = {};
@@ -1163,8 +1404,10 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
   user_data_ = user_data;
   exe_folder_ = exe_folder;
   std::error_code ec;
-  image_ = !fs::is_directory(source_, ec);
-  Log("start " + Utf8(source_) + (image_ ? " (disc image)" : " (folder)") + " -> " + Utf8(user_data));
+  image_ = !update_ && !fs::is_directory(source_, ec);
+  Log("start " + (update_ ? std::string("the stages again from the kept files")
+                          : Utf8(source_) + (image_ ? " (disc image)" : " (folder)")) +
+      " -> " + Utf8(user_data));
 
   if (!fx_.windows) {
     Finish(Make(Outcome::kUnsupported));
@@ -1177,7 +1420,10 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
     Finish(Make(Outcome::kMissingImporter, Utf8(PythonExe(exe_folder))));
     return true;
   }
-  if (need_ == doa2u_importer::Need::kDownload) {
+  FindDue();
+  if (!costumes_due_ && !stages_due_) {
+    Log("nothing is due by the versions");
+  } else if (need_ == doa2u_importer::Need::kDownload) {
     Log("the importer is downloaded first: " + fx_.pin->name);
     const fs::path download = exe_folder / doa2u_importer::kDownloadFolder;
     std::error_code ec_dl, ec_is;
@@ -1205,11 +1451,11 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
   }
   if (!SpaceOk()) return true;
 
-  if (fx_.save_pending) {
+  if (!update_ && fx_.save_pending) {
     const std::string err = fx_.save_pending(true);
     if (!err.empty()) Log("could not save the pending flag (starting anyway): " + err);
   }
-  if (fx_.save_source) {
+  if (!update_ && fx_.save_source) {
     const std::string err = fx_.save_source(source_);
     if (!err.empty()) Log("could not save the source: " + err);
   }
@@ -1225,12 +1471,20 @@ bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs:
 void Flow::Tick() {
   if (stage_ != Stage::kQueued || shut_down_) return;
   if (fx_.swap_done && !fx_.swap_done()) return;
+  FindDue();               // the swap at start has moved what waited
   if (!SpaceOk()) return;  // checked again: the queue may have waited while X2 wrote (OP6); pending stays set
   Launch();
 }
 
+void Flow::FindDue() {
+  const NextVersions next = VersionsOfNextImport(exe_folder_, fx_.pin);
+  costumes_due_ = !update_ && !CostumesCurrent(user_data_, next);
+  stages_due_ = !StagesCurrent(user_data_, next);
+}
+
 bool Flow::SpaceOk() {
-  uint64_t need = kImportPeakBytes + disc_bytes_;
+  if (!costumes_due_ && !stages_due_) return true;
+  uint64_t need = (costumes_due_ ? kImportPeakBytes : 0) + (stages_due_ ? kStagePeakBytes : 0) + disc_bytes_;
   uint64_t game_need = 0;  // the importer download on the game folder's drive (spec 4.4)
   if (need_ == doa2u_importer::Need::kDownload && fx_.pin) game_need = fx_.pin->zip_bytes + fx_.pin->unpacked_bytes;
   const bool same_drive = game_need > 0 && doa2u_importer::SameDrive(user_data_, exe_folder_);
@@ -1278,11 +1532,15 @@ void Flow::Launch() {
   run->exe_folder = exe_folder_;
   run->user_data = user_data_;
   run->game_root = game_root_;
-  run->source = source_;
+  if (!update_) run->source = source_;
   run->image = image_;
+  run->update = update_;
+  run->costumes = costumes_due_;
+  run->stages = stages_due_;
   run->token = token_;
   const std::string stamp = fx_.stamp ? fx_.stamp() : LocalStampNow();
   run->log = user_data_ / "costumes_work" / ("doa2u-import-" + stamp + ".log");
+  run->stage_log = user_data_ / "costumes_work" / ("doa2u-stages-" + stamp + ".log");
   run_ = run;
   stage_ = Stage::kRunning;  // before run_async: an inline run_async finishes the whole import in there
   progress_ = {};
@@ -1352,18 +1610,17 @@ const std::string& Flow::DownloadNote() {
 }
 
 bool Flow::back_offered() const {
-  return stage_ == Stage::kResult && result_ && result_->outcome != Outcome::kReady;
+  return stage_ == Stage::kResult && result_ && !(EndedWell(*result_) && result_->restart_needed);
 }
 
 bool Flow::can_retry() const {
   if (stage_ != Stage::kResult || !result_) return false;
   switch (result_->outcome) {
-    case Outcome::kReady:
     case Outcome::kUnsupported:
     case Outcome::kMissingImporter:
       return false;
     default:
-      return true;
+      return !EndedWell(*result_);
   }
 }
 

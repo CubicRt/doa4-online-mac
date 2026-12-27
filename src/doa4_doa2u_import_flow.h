@@ -11,6 +11,11 @@
 // atomic cancel flag, the job under a mutex) and `post`s progress and the final result. Each posted callback checks the
 // guard token (gone after ~Flow) and that its Run is still the Flow's current one, so a late post does nothing.
 //
+// One import makes the costumes and then the stages, each only when due (FindDue: CostumesCurrent, StagesCurrent). What is not
+// due by its markers and versions is read whole first of all (LibraryProblem) and made after all when a file is damaged. With
+// nothing due nothing else happens, not even a due download. A stage update (StartStageUpdate) is the stage step alone, from
+// the files that an earlier run kept, so it has no source and leaves the costumes, the disc folder and the settings alone.
+//
 // The worker, in order: (0) a download due (Start's Decide): get_importer, whose non-kOk result ends the run (kCancelled,
 // kDownloadFailed, kUnpackFailed; a throw or an empty get_importer is kFailed); (1) an image source: ExtractFn into <ud>/costumes_work/doa2u-disc (its DOA2 folder is then the
 // importer's --doa2u); (2) a finished library still waiting for the next start is set aside (SetFinishedAside), then
@@ -21,10 +26,15 @@
 // failed and the new library has fewer costumes or fewer looks (LibrarySize) than the one of the next start
 // (CountInstalled), the ready marker is removed, so the next start leaves the new library alone in
 // costumes_work/doa2u.new (the next import moves it to costumes_old), and the result is kKeptInstalled. A smaller library
-// without failures (another source, picked on purpose) is put in place as always. (4) The disc folder
-// <ud>/costumes_work/doa2u-disc is removed at kReady,
-// kWrongDoa2u and kGameFilesDiffer (whatever the source; plan-check S8 and the Task 4 carry), kept otherwise; at kReady
-// the bytes under <ud>/costumes_old/doa2u* are summed for the result screen (spec 11.4). (5) The result is posted.
+// without failures (another source, picked on purpose) is put in place as always. (4) Whatever the costumes came to, unless
+// (0) or (1) ended the run or it was cancelled: a finished set of stages that waits is set aside, then the importer's command
+// `stages` runs in the same way (JudgeStages; its lines and codes: tools/doa2u_importer/stages/run.py). A cancel from here on
+// is the stages' alone: finished costumes stay finished. When a child that did not end well leaves the ready marker of a new
+// set, the marker goes too, so that the next start puts in place what it would have without this run. (5) The disc folder
+// <ud>/costumes_work/doa2u-disc is removed once both steps have ended in a way that a second try cannot mend: the costumes
+// kReady, kWrongDoa2u, kGameFilesDiffer or not due (whatever the source; plan-check S8 and the Task 4 carry), and the stages
+// StageSettled; at kReady the bytes under <ud>/costumes_old/doa2u* are summed for the result screen (spec 11.4). (6) The
+// result is posted.
 //
 // The importer itself (importer download spec 4.3-4.5, plan Task 3): Start asks doa2u_importer::Decide once (P15) with
 // Effects::pin. A release exe (pin set) whose <exe>/doa2u has no marker naming the pin's content_id downloads it: the
@@ -32,8 +42,8 @@
 // folder that was there, P14). A self-built exe (no pin) never downloads: no python.exe is kMissingImporter.
 //
 // Pending flag (doa4_doa2u_import_pending): set by an accepted Start (after its checks, before any run or queue), with
-// the source saved as doa4_doa2u_source; cleared only at kReady. Any other ending leaves it set, so the next start
-// offers the import again (DecideStartup).
+// the source saved as doa4_doa2u_source; cleared only when the costumes are kReady or current and the stages are StageSettled.
+// Any other ending leaves it set, so the next start offers the import again (DecideStartup). A stage update does not touch it.
 //
 // Swap first (plan-check S3): a Start while swap_done() reads false is queued (Stage::kQueued, busy); the first Tick()
 // that sees swap_done() true launches it. The app sets the flag once per process, after CompleteSwapAtStart or on
@@ -94,6 +104,9 @@ inline constexpr std::string_view kChosenPrefix = "DOA2U costumes from: ";
 // on a disc whose tables read, kDiscExtractBytes (the four files whole: 4,184 MB) when that is not known.
 inline constexpr uint64_t kImportPeakBytes = uint64_t(3) << 30;
 inline constexpr uint64_t kDiscExtractBytes = uint64_t(4184) << 20;
+// The stages: the set (12.8 MB), the DOA2U files that are kept (32.6 MB, twice while they replace others) and a restored
+// DOA2.xbe (8.2 MB) are 86.2 MB.
+inline constexpr uint64_t kStagePeakBytes = uint64_t(96) << 20;
 
 enum class Outcome {
   kRunning,
@@ -110,7 +123,8 @@ enum class Outcome {
   kFailed,
   kDownloadFailed,  // the importer download (GetResult kDownloadFailed): detail = the reason, asset = the pin's name
   kUnpackFailed,    // the importer download's unpack or swap (GetResult kUnpackFailed): detail = the entry or reason
-  kKeptInstalled    // the import ended ready, but some costumes failed and the library in use has more: that one stays
+  kKeptInstalled,   // the import ended ready, but some costumes failed and the library in use has more: that one stays
+  kNotRun           // no costumes were to be made: they are current (Result::costumes_current), or it was a stage update
 };
 enum class Stage { kChoose, kQueued, kRunning, kResult };
 
@@ -129,8 +143,34 @@ std::optional<ImportFailures> ReadFailures(const std::filesystem::path& report);
 // those of 1 character could not be converted".
 std::string FailedText(const ImportFailures& failures);
 
+// How the stage step ended.
+struct StageResult {
+  enum class State {
+    kOk,         // all three were made and wait for the next start
+    kPartial,    // `failed` could not be made. The others wait for the next start, with an earlier version of those in `kept`
+    kRefused,    // none was made, `code` and `detail` say why. The stages that were there stay
+    kFailed,     // the importer did not end as it should (`detail`, `log`). The stages that were there stay
+    kCancelled,  // the stages that were there stay
+    kCurrent     // nothing was run: the stages there are the ones this import would make
+  };
+  State state = State::kFailed;
+  std::vector<std::string> failed, kept;  // names of doa2u_stages::kStageNames; both empty when the report cannot be read
+  std::string code;                       // kRefused: a code of tools/doa2u_importer/stages/__init__.py
+  std::string detail;                     // UTF-8: kRefused: mostly the file it is about; kFailed: what happened
+  bool needs_disc = false;                // kRefused in a stage update: the kept files are missing or damaged
+  std::filesystem::path log, report;      // as Result's
+};
+std::string_view StageStateName(StageResult::State state);  // "kOk"
+// A second try with the same files would come to the same: kOk, kPartial, kCurrent, and a refusal over the files themselves
+// (other-version, missing-file, game-files).
+bool StageSettled(const StageResult& stages);
+
+// outcome is about the costumes alone, or says why the run ended before the stages were due: then `stages` has no value.
 struct Result {
   Outcome outcome = Outcome::kRunning;
+  bool costumes_current = false;      // kNotRun: those there are the ones this import would make
+  std::optional<StageResult> stages;
+  bool restart_needed = false;        // finished costumes or stages wait for the next start, made by this run or found current
   std::string detail;                     // UTF-8: the importer's refusal text, a file name, an exit code
   std::filesystem::path log;              // the child's log (log_path()), when a child was started
   std::filesystem::path report;           // the @result line's report path ("-" or none: empty)
@@ -150,11 +190,13 @@ struct Result {
 // (`done` / `total` count conversion JOBS, editor + pivot: never a costume count). kDownload / kUnpack carry the
 // importer download's GetProgress in get_done / get_total (bytes of the zip; zip entries).
 struct Progress {
-  enum class Step { kWaiting, kDisc, kStarting, kImporter, kDownload, kUnpack } step = Step::kWaiting;
+  // kVerify: the files of current costumes or stages are read. (DOA3's flow counts on the order of the others.)
+  enum class Step { kWaiting, kDisc, kStarting, kImporter, kDownload, kUnpack, kVerify } step = Step::kWaiting;
   std::string phase;
   int done = 0, total = 0;
   uint64_t disc_done = 0, disc_total = 0;
   uint64_t get_done = 0, get_total = 0;
+  double from = 0.0, to = 1.0;  // the part of the bar that this step fills
   // Converting only: the Flow's estimate of the seconds left (EtaFromSamples); -1 = none shown. The worker never sets
   // it, and SameProgress ignores it.
   int eta_s = -1;
@@ -268,6 +310,11 @@ class Flow {
   // anything else is a disc image.
   bool Start(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
              const std::filesystem::path& exe_folder);
+  // Makes the stages again from the DOA2U files that an earlier run kept: Start without a source, with the same checks and the
+  // same importer download, and no costumes. Result::outcome is then kNotRun, unless a check, the download or a cancel before
+  // the stages ended it. Stages that are current are not made again (their upscaled textures would be lost).
+  bool StartStageUpdate(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
+                        const std::filesystem::path& exe_folder);
   // UI thread, every frame / UiTick: launches a queued Start once swap_done() reads true, after checking the free
   // space again (X2 may have written GBs meanwhile, OP6): a shortage then ends in kNoSpace, pending kept set.
   void Tick();
@@ -288,10 +335,10 @@ class Flow {
   const std::optional<Result>& result() const { return result_; }
   const std::string& refusal() const { return refusal_; }  // the last refused Start's text, "" after an accepted one
   std::vector<std::string> ResultLines() const;           // kResult only
-  bool can_retry() const;  // kResult, and not kReady / kUnsupported / kMissingImporter (kDownloadFailed and
-                           // kUnpackFailed: true, the import can be started again)
-  // The view's "Choose another..." (X2's rule, suits_import_view.cpp: can_retry() or nothing to restart): kResult and
-  // not kReady. After kReady the restart line is the way on.
+  bool can_retry() const;  // kResult, a part of it did not end well, and not kUnsupported / kMissingImporter
+                           // (kDownloadFailed and kUnpackFailed: true, the import can be started again)
+  // The view's "Choose another..." (X2's rule, suits_import_view.cpp: can_retry() or nothing to restart): kResult, unless
+  // all of it ended well and the restart is the way on.
   bool back_offered() const;
   // P11: doa2u_importer::DownloadNote(Effects::exe_folder, Effects::pin), computed at the first call and cached until
   // the next Finish (a download that ended kReady put the marker in place, so the note then goes); "" when no download
@@ -302,8 +349,12 @@ class Flow {
   friend struct FlowBridge;
   void Log(const std::string& line) const;
   void Launch();
-  // The G8 check (Start, and Tick's re-check): the user data's drive needs kImportPeakBytes (+ disc_bytes_ for an
-  // image); with a download due, the game folder's drive needs pin zip_bytes + unpacked_bytes (spec 4.4): on the same
+  bool Begin(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
+             const std::filesystem::path& exe_folder);  // Start and StartStageUpdate, by update_
+  void FindDue();
+  // The G8 check (Start, and Tick's re-check, each with a new FindDue): the user data's drive needs kImportPeakBytes when
+  // costumes are due, kStagePeakBytes when stages are, and disc_bytes_ for an image. With nothing due nothing is asked. With a
+  // download due, the game folder's drive needs pin zip_bytes + unpacked_bytes (spec 4.4): on the same
   // drive (SameDrive) the two add up in one check, else a second check on the exe folder (space_folder = it). False
   // after Finish(kNoSpace). A free size that is unknown skips that check (logged).
   bool SpaceOk();
@@ -315,6 +366,8 @@ class Flow {
   Stage stage_ = Stage::kChoose;
   std::filesystem::path source_, last_dir_, game_root_, user_data_, exe_folder_;
   bool image_ = false;
+  bool update_ = false;                             // a stage update
+  bool costumes_due_ = false, stages_due_ = false;  // FindDue's
   uint64_t disc_bytes_ = 0;  // what the extract of the image writes (0: a folder source); set by Start
   doa2u_importer::Need need_ = doa2u_importer::Need::kUse;  // Start's Decide (P15); the worker acts on it
   std::optional<std::string> download_note_;               // DownloadNote's cache; reset by Finish
@@ -332,6 +385,7 @@ class Flow {
 struct ChildLines {
   bool result_seen = false;
   std::string result_word, report;       // the last @result
+  std::string stage_word, stage_report;  // the last `@result ok|partial <report>` of the command `stages`
   bool refused = false;
   std::string refused_code, refused_text;  // the last @refused
   std::string last_plain;                // the last plain (non-@) line, at most 300 bytes
@@ -344,10 +398,15 @@ struct ChildLines {
 // with no @result, "the importer ended without a result" for exit 0, "the importer ended with exit code <n>[: <last
 // plain line>]" otherwise. (A "ready" line with an exit other than 0 is the exit-code text.)
 Result JudgeChild(const ChildLines& lines, int exit_code, bool cancel_requested);
+// The same for the command `stages`: kOk and kPartial only for their @result AND exit 0. Then a cancel asked -> kCancelled;
+// then @refused -> kRefused; else kFailed with JudgeChild's texts.
+StageResult JudgeStages(const ChildLines& lines, int exit_code, bool cancel_requested);
+// `failed` and `kept` of a kPartial result, from the report of stages/run.py. False when it cannot be read.
+bool ReadStageFailures(const std::filesystem::path& report, StageResult& out);
 // wrong-doa2u, doa4-files-differ, no-space, no-write, read-error -> their outcome; every other code -> kFailed.
 Outcome OutcomeForRefusal(std::string_view code);
-// The result screen's lines for `r`, `user_data` naming the folder in kReady and in kNoSpace (kNoSpace names
-// r.space_folder instead when it is set, P7). kReady ends with kRestartLine in every place (plan-check N12: no restart
+// The result screen's lines for the costumes of `r` (kNotRun: none; Result::stages is not in them), `user_data` naming the
+// folder in kReady and in kNoSpace (kNoSpace names r.space_folder instead when it is set, P7). kReady ends with kRestartLine in every place (plan-check N12: no restart
 // latch, spec 11.1); kFailed ends with "Log: <path>" when a log exists. kDownloadFailed and kUnpackFailed are spec
 // 4.4's texts with the detail (and the asset) filled in; kDownloadFailed's advice sentence follows r.cause (text fix
 // T1: kNone and any non-download cause get kUnexpected's), and kUnpackFailed with kPathTooLong ends with where to move
@@ -377,7 +436,7 @@ double SteadySeconds();  // std::chrono::steady_clock now, in seconds (> 0): now
 // "less than a minute left" below 60 s; "more than 90 minutes left" at kEtaMaxS (the cap); else "about N minute(s)
 // left", N = seconds / 60 rounded to the nearest (>= 1).
 std::string EtaText(int seconds);
-double ProgressFraction(const Progress& p);    // 0..1 for the bar
+double ProgressFraction(const Progress& p);    // from..to for the bar. An import with both: costumes to 0.95, then the stages
 std::string FormatMB(uint64_t bytes);          // suits_import::FormatMB's rule: ceil(bytes / 2^20), "<n> MB"
 std::string_view OutcomeName(Outcome outcome);  // "kReady"
 
@@ -385,6 +444,10 @@ std::string_view OutcomeName(Outcome outcome);  // "kReady"
 JobRequest BuildRequest(const std::filesystem::path& exe_folder, const std::filesystem::path& user_data,
                         const std::filesystem::path& game_root, const std::filesystem::path& doa2u_folder,
                         const std::filesystem::path& log);
+// The same for `stages`; an empty doa2u_folder: --from-kept.
+JobRequest BuildStageRequest(const std::filesystem::path& exe_folder, const std::filesystem::path& user_data,
+                             const std::filesystem::path& game_root, const std::filesystem::path& doa2u_folder,
+                             const std::filesystem::path& log);
 // <exe>/doa2u/engine/_internal/python/python.exe, built from doa2u_importer::kFolder and kPythonRel (R-PF3), so Decide
 // and the flow test the same file.
 std::filesystem::path PythonExe(const std::filesystem::path& exe_folder);

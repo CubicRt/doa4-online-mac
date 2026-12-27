@@ -295,9 +295,9 @@ class StageWiring(unittest.TestCase):
                 if "doa2u_stages" in raw:
                     for fn in re.findall(r"doa2u_stages::(\w+)\(", re.sub(r"//[^\n]*", "", raw)):
                         used.setdefault(fn, set()).add(name)
-        # start-up, the volume, which only a sound of ours hears, and the end of the program
+        # start-up and the import, the volume, which only a sound of ours hears, and the end of the program
         free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "SetHostSeVolume", "StopSounds",
-                "LoadStageSet", "StageTexturesOf"}
+                "LoadStageSet", "ReadStageManifest", "StageTexturesOf"}
         gated = set(used) - free
         self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "RestoreTatami", "SetHostSeVolume", "StopSounds"})
