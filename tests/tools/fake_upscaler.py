@@ -60,8 +60,8 @@ def missing_library():
 
 
 def fits_the_code_page(folder):
-    """The real program for Windows dies when it writes its first picture in a folder whose whole path does not fit the PC's ANSI code
-    page."""
+    """The real program for Windows dies when it writes its first picture and the whole path of the output does not fit the PC's ANSI
+    code page. Where it lies itself, and where the originals lie, does not matter. A junction counts by its own name."""
     try:
         folder.encode("mbcs" if os.name == "nt" else "utf-8", "strict")
         return True
@@ -82,6 +82,10 @@ def write_answer(picture, what, path):
     big.save(path)
     if what in ("cut", "empty"):
         os.truncate(path, os.path.getsize(path) // 2 if what == "cut" else 0)
+    if what == "damaged":                       # the last bytes never came to the disk; its points can still be read
+        with open(path, "rb+") as f:
+            f.seek(-14, os.SEEK_END)
+            f.write(bytes(14))
 
 
 def main():
@@ -131,11 +135,15 @@ def main():
                 time.sleep(100)
             end(0xC0000005)
         say("0.00%\n")
-        if not fits_the_code_page(os.getcwd()):
+        if not fits_the_code_page(os.path.abspath(given["-o"])):
             end(0xC0000409)
         answers = orders.get("pictures", {}).get(keys[file]) or orders.get("every", ["good"])
         tried = sum(keys[file] in one["pictures"] for one in before)
-        write_answer(pictures[file], answers[min(tried, len(answers) - 1)], os.path.join(given["-o"], file))
+        answer = answers[min(tried, len(answers) - 1)]
+        if answer == "fatal":                   # the program dies at this picture, wherever it comes
+            with open(os.path.join(given["-o"], file), "wb"):
+                end(0xC0000005)
+        write_answer(pictures[file], answer, os.path.join(given["-o"], file))
 
 
 if __name__ == "__main__":

@@ -997,7 +997,8 @@ class Sources(Refusals):
                         if module in ("sys", "pickle", "subprocess", "tempfile", "shutil", "pathlib"):
                             found.add((name, module))
         self.assertEqual(found, {("convert.py", "open"), ("run.py", "open"), ("kept.py", "open"), ("upscale.py", "open"),
-                                 ("upscale.py", "save"), ("upscale.py", "shutil"), ("upscale.py", "subprocess")})
+                                 ("upscale.py", "save"), ("upscale.py", "shutil"), ("upscale.py", "subprocess"),
+                                 ("upscale.py", "tempfile")})
 
 
 @needs_numpy

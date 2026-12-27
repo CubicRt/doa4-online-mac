@@ -7,16 +7,19 @@ of the upscaler package; its model lies beside it in models/.
 
   <ud>/stages_work/pictures/<key>.png   the finished pictures. The key is made from the picture that was sent, the model, the program's
                                         version and the tile size (key_of), so a picture of something else never counts
-  <ud>/stages_work/upscale/             the work folder of one start of the upscaler: in/ and out/. It goes at the start and the end
+  <ud>/stages_work/upscale/             the work folder of one start of the upscaler: in/ and out/, with the keys as names. The next run
+                                        takes the right answers that a killed one left there; then it goes, and at the end again
   <ud>/stages_work/doa2u.lock           the lock of the command `stages`
   <ud>/stages_work/doa2u-upscale-<stamp>.json   the report
 Sets, their markers and the kept files are never touched.
 
-The run can be killed at any moment. An answer is checked in the work folder and then renamed into pictures/, so at most the pictures of
-one start are made again. Pictures from there are checked like new ones, since a PC that loses its power can leave broken files.
+The run can be killed at any moment. An answer is checked in the work folder and then renamed into pictures/, so only the picture that the
+upscaler was at is made again. Pictures from there are checked like new ones, since a PC that loses its power can leave broken files.
 
-A picture whose answer is missing or wrong twice stays original. The run is refused (codes in __init__.py) when that happens to more
-than a tenth of all, when there is no graphics chip for the upscaler (no-gpu), when two starts in a row fail without one good picture
+A picture whose answer is missing or wrong twice stays original. When the upscaler fails, the pictures of that start that are not
+finished are tried one by one, after all others: a failure at one picture alone counts as a wrong answer of it. The run is refused
+(codes in __init__.py) when more than a tenth of all stay original, when there is no graphics chip for the upscaler (no-gpu), when three
+starts in a row fail without one good picture, the last of them with one picture that was made before or is a small one
 (upscaler-failed), and when the disk is too full. What was finished stays for the next run.
 
 Lines with --progress: `@phase pictures`, `@progress <finished pictures> <all>` after each start of the upscaler, then
@@ -30,14 +33,17 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
+import tempfile
+import time
 from typing import NamedTuple
 
 import numpy as np
 from PIL import Image
 
 from .. import importer, reuse
-from . import FAILED, NO_GPU, NO_SPACE, TOO_MANY_BAD, UPSCALER_FAILED, StagesRefused, convert, kept, run
+from . import FAILED, LOCKED, NO_GPU, NO_SPACE, TOO_MANY_BAD, UPSCALER_FAILED, StagesRefused, convert, kept, run
 
 MODEL, SCALE = "realesrgan-x4plus", 4
 VERSION = "v0.2.5.0-20220424"           # the release that tools/doa2u_upscaler_asset.py packs
@@ -63,8 +69,11 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 BELOW_NORMAL = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
 NO_MESSAGE_BOXES = 1 | 2                # SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX
 LIBRARY_MISSING = 0xC0000135            # Windows found no vulkan-1.dll; the upscaler brings its other library itself
+LONGEST_PATH = 259                      # letters: what a program for Windows can open
+LINK = "doa2u-upscaler-"                # the junctions in the temporary folder (_plain_name)
+LAST_CHUNK = bytes(4) + b"IEND" + bytes([0xAE, 0x42, 0x60, 0x82])       # the end of every PNG file
 CHIP = re.compile(r"^\[\d+ (.*)\]  queueC=", re.M)
-PICTURE_FILE = re.compile(r"([0-9a-f]{64})\.png")
+PICTURE_FILE = re.compile(r"([0-9a-f]{32})\.png")
 
 
 class UpscaleReport(NamedTuple):
@@ -82,9 +91,9 @@ class UpscaleReport(NamedTuple):
 
 
 def key_of(picture, tile=TILE):
-    """The name of the finished picture in the store."""
+    """The name of the finished picture in the store. 32 letters, because Windows limits the length of a whole path."""
     head = "%d %d\n%s\n%s\n%d\n" % (*picture.size, MODEL, VERSION, tile)
-    return hashlib.sha256(head.encode("ascii") + picture.convert("RGB").tobytes()).hexdigest()
+    return hashlib.sha256(head.encode("ascii") + picture.convert("RGB").tobytes()).hexdigest()[:32]
 
 
 def _blocks(picture):
@@ -97,10 +106,15 @@ def _blocks(picture):
 def fault(picture, data):
     """What is wrong with a finished picture, or None. data: the bytes of its file.
 
+    The file must be whole: Pillow gives the points of a file with a damaged end without a word, so its checksums are looked at first.
     Shrunk back it must look like the original. The upscaler makes some pictures lighter or darker as a whole and takes grain away,
     so two things are measured on blocks of points: how far the three mean colours are off, and how far the rest is off against the
     original's contrast. An original of nearly one colour has only the first."""
     try:
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as answer:
+            answer.verify()             # not the last chunk, nor what follows it
+        if data.find(LAST_CHUNK) != len(data) - len(LAST_CHUNK):
+            return "is not whole"
         with Image.open(io.BytesIO(data), formats=("PNG",)) as answer:
             size = picture.width * SCALE, picture.height * SCALE
             if answer.size != size:
@@ -118,6 +132,26 @@ def fault(picture, data):
     if likeness > LIKENESS or colour > COLOUR:
         return "does not look like the original (%.2f of %.2f, colour %.0f of %d)" % (likeness, LIKENESS, colour, COLOUR)
     return None
+
+
+def _patiently(action, path):
+    """action(path) for one of our files. Another program can hold it for a moment, for example a virus scanner; when that lasts, the run
+    is refused. That says nothing about the picture, so nobody may take the file for a wrong one."""
+    for attempt in range(reuse.RENAME_TRIES):
+        try:
+            return action(path)
+        except PermissionError as e:
+            if not os.path.isfile(path):        # Windows gives this error for a folder too
+                raise
+            if os.name != "nt" or attempt == reuse.RENAME_TRIES - 1:
+                raise StagesRefused(LOCKED, "%s is in use" % path) from e
+            time.sleep(reuse.RENAME_WAIT)
+
+
+def _flush(path):
+    """Has the system write a file to the disk now."""
+    with open(path, "rb+") as f:
+        os.fsync(f.fileno())
 
 
 # ---- the program ----
@@ -157,16 +191,73 @@ def _short_name(path):
     return found.value if 0 < ctypes.WinDLL("kernel32").GetShortPathNameW(ctypes.c_wchar_p(path), found, 1024) < 1024 else path
 
 
-def _nameable(folder):
-    """The folder by a name that the upscaler can work with. On Windows it dies when it writes a picture and the whole path of its
-    working folder has a letter outside the PC's ANSI code page, for example a Japanese user data folder on an English Windows."""
-    if os.name != "nt":
-        return folder
-    for path in (lambda: folder, lambda: _short_name(folder)):
-        with contextlib.suppress(UnicodeEncodeError):
-            path().encode("mbcs", "strict")
-            return path()
-    raise StagesRefused(UPSCALER_FAILED, "the upscaler cannot work in a folder with these letters: %s" % folder)
+def _plain(path):
+    """Whether every letter of the path is in the PC's ANSI code page."""
+    try:
+        path.encode("mbcs", "strict")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _is_junction(path):
+    try:
+        return os.lstat(path).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+    except OSError:
+        return False
+
+
+def _remove_junction(path):
+    """Removes a junction and nothing of what it leads to. Anything else at this path stays."""
+    if _is_junction(path):
+        with contextlib.suppress(OSError):      # the next run removes it
+            os.rmdir(path)
+
+
+def _remove_old_junctions(folder):
+    """Those that killed runs left. Only the ones that lead to this folder: another copy of the game may be using its own."""
+    def real(path):
+        return os.path.normcase(os.path.realpath(path))
+    temporary = tempfile.gettempdir()
+    for name in os.listdir(temporary):
+        path = os.path.join(temporary, name)
+        if name.startswith(LINK) and _is_junction(path) and real(path) == real(folder):
+            _remove_junction(path)
+
+
+def _make_junction(folder):
+    """A junction to the folder with a name of its own in the temporary folder, or None."""
+    import _winapi
+    for parent in (tempfile.gettempdir(), _short_name(tempfile.gettempdir())):
+        if _plain(parent):
+            path = os.path.join(parent, LINK + os.urandom(8).hex())
+            with contextlib.suppress(OSError):
+                _winapi.CreateJunction(folder, path)
+            if os.path.isdir(os.path.join(path, "out")):
+                return path
+            _remove_junction(path)
+    return None
+
+
+@contextlib.contextmanager
+def _plain_name(folder):
+    """The folder by a name that the upscaler can work with. On Windows it dies when it writes a picture and the whole path of the output
+    has a letter outside the PC's ANSI code page, for example a Japanese user data folder on an English Windows. Then it gets the short
+    name, and on a drive without short names a junction in the temporary folder, which is removed after the start."""
+    if os.name != "nt" or _plain(folder):
+        yield folder
+        return
+    short = _short_name(folder)
+    if _plain(short):
+        yield short
+        return
+    junction = _make_junction(folder)
+    if junction is None:
+        raise StagesRefused(UPSCALER_FAILED, "the upscaler cannot work in a folder with these letters: %s" % folder)
+    try:
+        yield junction
+    finally:
+        _remove_junction(junction)
 
 
 def _start(command, folder):
@@ -208,8 +299,11 @@ class _Upscaling:
             self.sent[key] = picture.convert("RGB")
         self.order, self.total = list(pictures), len(pictures)
         self.finished = {}                      # by key: the bytes of the file
+        self.waiting = collections.deque()      # the keys still to be made
+        self.alone = collections.deque()        # those that are tried one by one, after the others, since the upscaler failed at a batch
         self.wrong = collections.Counter()      # by key: wrong or missing answers
-        self.original, self.gpu, self.failed_starts = [], "", 0
+        self.original, self.gpu = [], ""
+        self.failed_starts, self.failure = 0, ""                # in a row, without a good picture; the last one
 
     def path(self, key):
         return os.path.join(self.store, key + ".png")
@@ -217,39 +311,62 @@ class _Upscaling:
     def count(self, keys):
         return sum(len(self.names[key]) for key in keys)
 
+    def area(self, key):
+        return self.sent[key].width * self.sent[key].height
+
     def run(self):
-        self.clear_room()
+        self.check_path()
         os.makedirs(self.store, exist_ok=True)
-        waiting = collections.deque(key for key in self.names if not self.from_store(key))
+        for key in self.names:
+            if not self.from_store(key) and not self.from_room(key):
+                self.waiting.append(key)
+        self.clear_room()
+        if os.name == "nt":
+            with contextlib.suppress(OSError):              # they are in nobody's way
+                _remove_old_junctions(self.room)
         from_store = self.count(self.finished)
         self.progress(from_store, self.total)
-        self.check_space(waiting)
+        self.check_space()
+        keep_room = False
         try:
-            while waiting:
-                self.one_start(waiting)
+            while self.waiting or self.alone or self.failed_starts == 2:
+                self.one_start()
                 self.progress(self.count(self.finished) + self.count(self.original), self.total)
+        except StagesRefused as e:
+            keep_room = e.code == LOCKED                    # good answers may lie there that could not be read
+            raise
         finally:
-            with contextlib.suppress(StagesRefused):        # the next run clears it
-                self.clear_room()
+            if not keep_room:
+                with contextlib.suppress(StagesRefused, OSError):       # the next run clears it
+                    self.clear_room()
         original = {name for key in self.original for name in self.names[key]}
         done = {name: Image.open(io.BytesIO(self.finished[key])) for key in self.finished for name in self.names[key]}
         return UpscaleReport({name: done[name] for name in self.order if name in done}, [name for name in self.order if name in original],
                              self.gpu, self.count(self.finished) - from_store, from_store, set(self.names))
 
+    def check_path(self):
+        """The longest path of a run is that of an answer in the work folder. The upscaler and most programs cannot open a longer one."""
+        longest = os.path.join(self.room, "out", "0" * 32 + ".png")
+        if os.name == "nt" and len(longest) > LONGEST_PATH:
+            raise StagesRefused(FAILED, "the path of this folder is %d letters too long for Windows; move the game to a folder with a "
+                                        "shorter path: %s" % (len(longest) - LONGEST_PATH, self.work))
+
     def clear_room(self):
-        with run._using(self.room):
+        try:
             reuse.remove_path(self.room)
+        except PermissionError as e:
+            raise StagesRefused(LOCKED, "%s is in use, perhaps by the upscaler of a run that was ended; try again in a few minutes"
+                                % self.room) from e
 
     def from_store(self, key):
-        """Takes a finished picture from the store; one that is not right goes."""
+        """Takes a finished picture from the store. One that could be read and is not right goes."""
         path = self.path(key)
         if not os.path.lexists(path):
             return False
-        try:
-            data = kept.read_file(path)
-            what = fault(self.sent[key], data)
-        except OSError as e:
-            what = "cannot be read (%s)" % e
+        if not os.path.isfile(path):
+            raise StagesRefused(FAILED, "%s is not a file; move it away and run again" % path)
+        data = _patiently(kept.read_file, path)
+        what = fault(self.sent[key], data)
         if what is None:
             self.finished[key] = data
             return True
@@ -258,9 +375,16 @@ class _Upscaling:
             reuse.remove_path(path)
         return False
 
-    def check_space(self, keys):
-        """Refuses when the disk has no room for the finished pictures of these and for one batch."""
-        points = [self.sent[key].width * self.sent[key].height for key in keys]
+    def from_room(self, key):
+        """Takes an answer that a killed run did not come to."""
+        what = self.take(key)
+        if what not in (None, NOT_MADE):
+            self.log("%s from a run that was ended %s" % (self.names[key][0], what))
+        return what is None
+
+    def check_space(self):
+        """Refuses when the disk has no room for the finished pictures of those that are left and for one batch."""
+        points = [self.area(key) for key in (*self.waiting, *self.alone)]
         if not points:
             return
         needed = sum(points) * FINISHED_BYTES + min(sum(points), max(BATCH_POINTS, *points)) * WORK_BYTES
@@ -268,56 +392,79 @@ class _Upscaling:
         if free < needed:
             raise StagesRefused(NO_SPACE, "the upscaled pictures need %d MB, %d MB are free" % (-(-needed // 10 ** 6), free // 10 ** 6))
 
-    def next_batch(self, waiting):
+    def next_batch(self):
+        """The keys of the next start."""
+        if self.failed_starts == 2:
+            return [self.one_that_should_work()]
+        if not self.waiting:
+            return [self.alone.popleft()]
         found, points = [], 0
-        while waiting and len(found) < self.batch:
-            picture = self.sent[waiting[0]]
-            points += picture.width * picture.height
+        while self.waiting and len(found) < self.batch:
+            points += self.area(self.waiting[0])
             if found and points > BATCH_POINTS:
                 break
-            found.append(waiting.popleft())
+            found.append(self.waiting.popleft())
         return found
 
-    def one_start(self, waiting):
-        """One start of the upscaler with the next pictures. Those that need another try come back to the front, so that a chip that makes
-        only wrong pictures is found after a few starts."""
-        batch = self.next_batch(waiting)
+    def one_that_should_work(self):
+        """Two starts failed: is it the pictures or the upscaler? A picture that was made before tells, or else a small one that had no
+        start alone yet."""
+        if self.finished:
+            return min(self.finished, key=self.area)
+        left = self.waiting or self.alone
+        if not left:
+            raise StagesRefused(UPSCALER_FAILED, self.failure)
+        key = min(left, key=self.area)
+        left.remove(key)
+        return key
+
+    def one_start(self):
+        """One start of the upscaler. Pictures with a wrong answer come back to the front, so that a chip that makes only wrong pictures is
+        found after a few starts. When the upscaler fails, the rest of its pictures is tried one by one at the end.
+
+        That ends: a picture is in one batch that fails at most, and then has its two tries alone; one start more for two that failed."""
+        batch = self.next_batch()
         self.clear_room()
         os.makedirs(os.path.join(self.room, "in"))
         os.mkdir(os.path.join(self.room, "out"))
-        for n, key in enumerate(batch):
-            self.sent[key].save(os.path.join(self.room, "in", "%03d.png" % n))
-        code, said = _start([*program(self.tool), "-i", "in", "-o", "out", "-n", MODEL, "-s", str(SCALE), "-t", str(self.tile)],
-                            _nameable(self.room))
+        for key in batch:
+            self.sent[key].save(os.path.join(self.room, "in", key + ".png"))
+        with _plain_name(self.room) as folder:
+            code, said = _start([*program(self.tool), "-i", "in", "-o", "out", "-n", MODEL, "-s", str(SCALE), "-t", str(self.tile)], folder)
         self.name_chips(said)
-        faults = {key: self.take(key, os.path.join(self.room, "out", "%03d.png" % n)) for n, key in enumerate(batch)}
-        left = [key for key in batch if faults[key]]
-        tried = left if code == 0 else [key for key in left if faults[key] != NOT_MADE]     # it did not come to the others
+        faults = {key: self.take(key) for key in batch}
+        any_good = None in faults.values()
         if code != 0:
-            self.look_at_failure(code, said, any_good=len(left) < len(batch))
-        if code != 0 and len(left) == len(batch):
-            waiting.extendleft(reversed(left))              # the program failed, not the pictures
-            return
-        self.failed_starts = 0
-        for key in tried:
-            self.wrong[key] += 1
-            self.log("%s %s%s" % (self.names[key][0], faults[key], "; it stays original" if self.wrong[key] == 2 else ""))
-        again = [key for key in left if self.wrong[key] < 2]
+            self.look_at_failure(code, said, any_good)
+        if code == 0 or any_good:
+            self.failed_starts = 0
+        left = [key for key in batch if faults[key] and key not in self.finished]
+        for key in left:
+            if code == 0 or len(batch) == 1:            # what a failed start says of several pictures is worth little
+                self.wrong[key] += 1
+                self.log("%s %s%s" % (self.names[key][0], faults[key], "; it stays original" if self.wrong[key] == 2 else ""))
         self.original += [key for key in left if self.wrong[key] == 2]
-        waiting.extendleft(reversed(again))
+        again = [key for key in left if self.wrong[key] < 2]
+        if code == 0:
+            self.waiting.extendleft(reversed(again))
+        else:
+            self.alone.extend(again)
         if left:
-            self.check_space(waiting)           # a full disk gives wrong pictures too
-        if self.count(self.original) * 10 > self.total:
+            self.clear_room()
+            self.check_space()                  # a full disk gives wrong pictures too
+        if self.failed_starts < 2 and self.count(self.original) * 10 > self.total:          # else the upscaler may be what is wrong
             raise StagesRefused(TOO_MANY_BAD, "%d of %d pictures came out wrong" % (self.count(self.original), self.total))
 
-    def take(self, key, path):
-        """Puts an answer into the store, or says what is wrong with it."""
+    def take(self, key):
+        """Puts an answer from the work folder into the store, or says what is wrong with it."""
+        path = os.path.join(self.room, "out", key + ".png")
         try:
-            data = kept.read_file(path)
+            data = _patiently(kept.read_file, path)
         except OSError:
             return NOT_MADE
         what = fault(self.sent[key], data)
-        if what is None:
+        if what is None and key not in self.finished:
+            _patiently(_flush, path)
             with run._using(path):
                 importer._rename(path, self.path(key))
             self.finished[key] = data
@@ -331,17 +478,17 @@ class _Upscaling:
 
     def look_at_failure(self, code, said, any_good):
         last = [line for line in said.splitlines() if line.strip()][-3:]
-        how = "the upscaler did not run to its end"
+        self.failure = "the upscaler did not run to its end"
         if code is not None:
-            how = "the upscaler ended with the code %d (0x%08x)" % (code, code & 0xFFFFFFFF)
-        self.log("%s: %s" % (how, " / ".join(last) or "it said nothing"))
+            self.failure = "the upscaler ended with the code %d (0x%08x)" % (code, code & 0xFFFFFFFF)
+        self.log("%s: %s" % (self.failure, " / ".join(last) or "it said nothing"))
         if any_good:
             return
         if "invalid gpu device" in said or code == LIBRARY_MISSING or "libvulkan" in said:
             raise StagesRefused(NO_GPU, "the upscaler found no graphics chip with Vulkan")
         self.failed_starts += 1
-        if self.failed_starts == 2:
-            raise StagesRefused(UPSCALER_FAILED, how)
+        if self.failed_starts == 3:
+            raise StagesRefused(UPSCALER_FAILED, self.failure)
 
 
 def upscale_pictures(pictures, tool, work, *, tile=TILE, batch=BATCH, progress=None, log=None):

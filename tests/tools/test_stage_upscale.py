@@ -5,9 +5,11 @@
 The upscaler is fake_upscaler.py, started as a program of its own; pictures and game files are made up. Class WithTheGames needs the games
 and says "skipped" with the variable's name without them: DOA2U_TEST_FOLDER, DOA4_TEST_FOLDER.
 """
+import collections
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import shutil
@@ -35,12 +37,14 @@ read, write, tree, sha1, sha256 = stage_run.read, stage_run.write, stage_run.tre
 if made_up.HAS_NUMPY:
     import numpy as np
     from PIL import Image
-    from doa2u_importer import cli, importer
+    from doa2u_importer import cli, importer, reuse
     from doa2u_importer.stages import StagesRefused, convert, kept, upscale
 
 FAKE = os.path.join(HERE, "fake_upscaler.py")
 REPORT = "stages_work/doa2u-upscale-20261226-203001.json"
-NEVER = 10 ** 15            # free bytes
+NEVER = 10 ** 15            # free bytes, or tries
+if os.name == "nt":
+    import _winapi
 
 # Runs upscale_pictures in a program of its own, which a test can kill: the folder with the pictures, the work folder, the fake
 KILLED = """import os, sys
@@ -125,6 +129,28 @@ class WithTheFake(unittest.TestCase):
     def stored(self):
         return tree(self.store) if os.path.isdir(self.store) else {}
 
+    def name(self, one):
+        return upscale.key_of(one) + ".png"
+
+    @contextlib.contextmanager
+    def no_waiting(self):
+        with mock.patch("doa2u_importer.reuse.RENAME_WAIT", 0):
+            yield
+
+    @contextlib.contextmanager
+    def held(self, part, times):
+        """The files whose path has the part cannot be read so many times, as when a scanner has them open."""
+        real, left = kept.read_file, collections.Counter()
+
+        def read_file(path):
+            if part in path:
+                left[path] += 1
+                if left[path] <= times:
+                    raise PermissionError(13, "held", path)
+            return real(path)
+        with self.no_waiting(), mock.patch.object(kept, "read_file", read_file):
+            yield left
+
     def right(self, report, pictures):
         """Every picture has its own answer"""
         self.assertEqual(sorted(report.done), sorted(pictures))
@@ -171,19 +197,6 @@ class Made(WithTheFake):
         else:
             self.assertGreater(one["priority"], os.getpriority(os.PRIO_PROCESS, 0))
 
-    @unittest.skipUnless(os.name == "nt", "only the program for Windows has this fault")
-    def test_a_folder_that_the_program_cannot_name(self):
-        """Its short name is used, or the refusal says why. A folder that fits the code page keeps its name."""
-        with contextlib.suppress(UnicodeEncodeError):
-            self.work.encode("mbcs", "strict")
-            self.skipTest("every letter fits this PC's code page")
-        fits, asked = tempfile.gettempdir(), []
-        with mock.patch.object(upscale, "_short_name", lambda path: asked.append(path) or path):
-            self.assertEqual((upscale._nameable(fits), asked), (fits, []))
-            with self.refused("upscaler-failed", "letters", os.path.join(self.work, "upscale")):
-                self.upscale(some(3))
-        self.assertEqual((self.starts(), len(asked), os.listdir(self.work)), ([], 1, ["pictures"]))
-
     def test_the_program_itself_is_started_by_its_whole_path(self):
         """The upscaler runs in another folder, where a relative path leads nowhere."""
         mock.patch.stopall()
@@ -223,7 +236,7 @@ class Made(WithTheFake):
         self.assertEqual(os.listdir(self.work), ["pictures"])
         self.assertEqual(len(self.stored()), 3)
         for name in self.stored():
-            self.assertRegex(name, r"^[0-9a-f]{64}\.png$")
+            self.assertRegex(name, r"^[0-9a-f]{32}\.png$")
 
     def test_finished_pictures_hold_no_file_open(self):
         pictures = some(3)
@@ -233,6 +246,106 @@ class Made(WithTheFake):
             shutil.rmtree(self.store + "x")
             self.right(report, pictures)
             self.upscale(pictures)
+
+
+@unittest.skipUnless(os.name == "nt", "only the program for Windows has this fault")
+class ForeignLetters(WithTheFake):
+    """The program dies when the path of its output has letters that the PC's ANSI code page does not have."""
+
+    def setUp(self):
+        super().setUp()
+        with contextlib.suppress(UnicodeEncodeError):
+            self.work.encode("mbcs", "strict")
+            self.skipTest("every letter fits this PC's code page")
+        self.room, self.root = os.path.join(self.work, "upscale"), os.path.dirname(self.home)
+        self.temp = os.path.join(self.root, "temp")
+        os.makedirs(self.temp)
+        self.patch(tempfile, "gettempdir", lambda: self.temp)
+
+    def patch(self, *what):
+        patched = mock.patch.object(*what)
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    def no_short_names(self):
+        self.patch(upscale, "_short_name", lambda path: path)
+
+    def test_a_folder_that_fits_keeps_its_name(self):
+        self.work = os.path.join(self.root, "Spiel \u00e9")
+        os.makedirs(self.work)
+        self.right(self.upscale(some(3)), some(3))
+        self.assertEqual([one["cwd"] for one in self.starts()], [os.path.join(self.work, "upscale")])
+
+    def test_the_short_name(self):
+        if not upscale._plain(upscale._short_name(self.work)):
+            self.skipTest("this drive has no short names")
+        self.right(self.upscale(some(3)), some(3))
+        one, = self.starts()
+        self.assertEqual(os.path.dirname(one["cwd"]), upscale._short_name(self.work))
+        self.assertEqual(os.listdir(self.temp), [])
+
+    def test_a_junction_where_there_are_no_short_names(self):
+        self.no_short_names()
+        self.right(self.upscale(some(10)), some(10))
+        folders = [one["cwd"] for one in self.starts()]
+        self.assertEqual([os.path.dirname(one) for one in folders], [self.temp] * 2)
+        self.assertEqual((os.listdir(self.temp), len(self.stored()), os.listdir(self.work)), ([], 10, ["pictures"]))
+        self.orders(starts=["no driver"])
+        with self.refused("no-gpu"):
+            self.upscale(some(12))
+        self.assertEqual((os.listdir(self.temp), len(self.stored())), ([], 10))
+
+    def test_the_removal_leaves_what_the_junction_leads_to(self):
+        folder, link = os.path.join(self.root, "folder"), os.path.join(self.temp, "link")
+        write(b"x", folder, "deep/file")
+        _winapi.CreateJunction(folder, link)
+        self.assertEqual(read(link, "deep/file"), b"x")
+        with mock.patch.object(shutil, "rmtree", side_effect=AssertionError), mock.patch.object(os, "remove", side_effect=AssertionError):
+            upscale._remove_junction(link)
+        self.assertFalse(os.path.lexists(link))
+        self.assertEqual(read(folder, "deep/file"), b"x")
+
+    def test_only_a_junction_is_removed(self):
+        os.makedirs(os.path.join(self.temp, "empty"))
+        write(b"x", self.temp, "file")
+        for name in ("empty", "file", "nothing"):
+            upscale._remove_junction(os.path.join(self.temp, name))
+        self.assertEqual(sorted(os.listdir(self.temp)), ["empty", "file"])
+
+    def test_a_junction_that_a_killed_run_left(self):
+        """Only one that leads to this work folder: another copy of the game may be at work with its own."""
+        other = os.path.join(self.root, "other")
+        write(b"x", other, "upscale/out/file")
+        write(b"x", self.room, "out/file")
+        names = [upscale.LINK + letter * 16 for letter in "abcd"]
+        _winapi.CreateJunction(self.room, os.path.join(self.temp, names[0]))
+        _winapi.CreateJunction(os.path.join(other, "upscale"), os.path.join(self.temp, names[1]))
+        os.makedirs(os.path.join(self.temp, names[2]))
+        _winapi.CreateJunction(self.room, os.path.join(self.temp, "somebody's"))
+        self.no_short_names()
+        self.right(self.upscale(some(3)), some(3))
+        self.assertEqual(sorted(os.listdir(self.temp)), sorted([names[1], names[2], "somebody's"]))
+        self.assertEqual(read(other, "upscale/out/file"), b"x")
+
+    def test_a_temporary_folder_with_such_letters_too(self):
+        self.temp = os.path.join(self.root, "temp \u30b2")
+        os.makedirs(self.temp)
+        real = upscale._short_name
+        if not upscale._plain(real(self.temp)):
+            self.skipTest("this drive has no short names")
+        self.patch(upscale, "_short_name", lambda path: real(path) if path == self.temp else path)
+        self.right(self.upscale(some(3)), some(3))
+        self.assertEqual((len(self.starts()), os.listdir(self.temp)), (1, []))
+
+    def test_no_way_is_left(self):
+        self.no_short_names()
+        with mock.patch.object(_winapi, "CreateJunction", side_effect=OSError(1, "no")), self.refused("upscaler-failed", "letters", self.room):
+            self.upscale(some(3))
+        self.temp = os.path.join(self.root, "temp \u30b2")
+        os.makedirs(self.temp)
+        with self.refused("upscaler-failed", "letters", self.room):
+            self.upscale(some(3))
+        self.assertEqual((self.starts(), os.listdir(self.work), os.listdir(self.temp)), ([], ["pictures"], []))
 
 
 class Store(WithTheFake):
@@ -259,19 +372,65 @@ class Store(WithTheFake):
         pictures = some(7)
         self.upscale(pictures)
         whole = self.stored()
-        names = [upscale.key_of(one) + ".png" for one in pictures.values()]
-        good = read(self.store, names[0])
+        names = [self.name(one) for one in pictures.values()]
+        good, other = read(self.store, names[0]), read(self.store, names[5])
         for name, data in zip(names, (good[:len(good) // 2], b"", as_png(Image.new("RGB", (64, 64))),
                                       as_png(four_times(picture(1)).resize((32, 32))),
-                                      b"something else")):
+                                      b"something else", other[:-14] + bytes(14))):
             write(data, self.store, name)
-        os.remove(os.path.join(self.store, names[5]))
-        os.makedirs(os.path.join(self.store, names[5]))
         self.starts()
         report = self.upscale(pictures)
         self.right(report, pictures)
         self.assertEqual([len(one["files"]) for one in self.starts()], [6])
         self.assertEqual(self.stored(), whole)
+
+    def test_a_folder_in_the_place_of_a_picture_stays(self):
+        """It is not ours, so nothing of it is removed."""
+        path = os.path.join(self.store, self.name(picture(0)))
+        write(b"x", path, "mine.txt")
+        with self.no_waiting(), self.refused("failed", "is not a file", path):
+            self.upscale(some(2))
+        self.assertEqual((read(path, "mine.txt"), self.starts()), (b"x", []))
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to open a file that another program has open")
+    def test_a_picture_that_another_program_holds(self):
+        """It is never removed for that, and made again only when it could be read and is not right."""
+        pictures = some(3)
+        self.upscale(pictures)
+        before = self.stored()
+        self.starts()
+        with self.held(self.name(pictures["p001"]), 3):
+            self.right(self.upscale(pictures), pictures)
+        with self.held(self.name(pictures["p001"]), NEVER) as tries, self.refused("locked", self.name(pictures["p001"])):
+            self.upscale(pictures)
+        self.assertGreater(sum(tries.values()), 10, "that is some seconds")
+        self.assertEqual((self.starts(), self.stored()), ([], before))
+
+    def test_a_picture_is_on_the_disk_before_it_gets_its_name(self):
+        done, sync, rename = [], os.fsync, importer._rename
+        with mock.patch.object(os, "fsync", lambda file: (done.append("sync"), sync(file))), \
+                mock.patch.object(importer, "_rename", lambda a, b: (done.append("rename"), rename(a, b))):
+            self.upscale(some(3))
+        self.assertEqual(done, ["sync", "rename"] * 3)
+
+    @unittest.skipUnless(os.name == "nt", "a limit of Windows")
+    def test_the_longest_path(self):
+        """259 letters are the most that a program for Windows can open."""
+        root = os.path.dirname(self.home)
+        for letters, fits in ((259, True), (260, False)):
+            tail = os.path.join("upscale", "out", "0" * 32 + ".png")
+            self.work = os.path.join(root, "x" * (letters - len(root) - len(tail) - 2))
+            self.store = os.path.join(self.work, "pictures")
+            os.makedirs(self.work)
+            self.assertEqual(len(os.path.join(self.work, tail)), letters)
+            with self.subTest(letters):
+                if fits:
+                    self.right(self.upscale(some(2)), some(2))
+                else:
+                    self.starts()
+                    with self.refused("failed", "shorter", self.work):
+                        self.upscale(some(2))
+                    self.assertEqual((self.starts(), os.listdir(self.work)), ([], []))
 
     def test_a_damaged_picture_goes_even_when_no_better_one_comes(self):
         pictures = some(12)
@@ -305,12 +464,12 @@ class Store(WithTheFake):
         pictures = some(5)
         report = self.upscale(pictures)
         used = self.stored()
-        old, others = "0123456789abcdef" * 4 + ".png", ["notes.txt", "A" * 64 + ".png", "a" * 63 + ".png", "a" * 64 + ".png.bak"]
+        old, others = "0123456789abcdef" * 2 + ".png", ["notes.txt", "A" * 32 + ".png", "a" * 31 + ".png", "a" * 32 + ".png.bak"]
         for name in [old, *others]:
             write(b"x", self.store, name)
-        os.makedirs(os.path.join(self.store, "b" * 64 + ".png"))
+        os.makedirs(os.path.join(self.store, "b" * 32 + ".png"))
         upscale.remove_unused(self.work, report.keys, self.lines.append)
-        self.assertEqual(sorted(self.stored()), sorted([*used, *others, "b" * 64 + ".png"]))
+        self.assertEqual(sorted(self.stored()), sorted([*used, *others, "b" * 32 + ".png"]))
         self.assertEqual([line for line in self.lines if "removed" in line], [])
 
 
@@ -349,6 +508,24 @@ class Check(WithTheFake):
             self.assertIn("is %d x %d, not 64 x 64" % size, self.fault(one, four_times(one).resize(size)))
         for broken in (b"", data[:20], data[:len(data) // 2], b"GIF89a" + data, data[:60] + bytes([data[60] ^ 255]) + data[61:]):
             self.assertIn("cannot be read", self.fault(one, broken) or "")
+
+    def test_a_file_that_is_not_whole(self):
+        """A PC that lost its power leaves zeros where the last bytes should be. Most of the points can still be read then."""
+        coarse = self.squares(80, 160, 128, 128)
+        big = np.asarray(four_times(coarse)).astype(int) + np.random.default_rng(5).integers(-20, 21, (512, 512, 3))
+        data = as_png(Image.fromarray(big.astype(np.uint8)))
+        n = len(data)
+        self.assertGreater(n, 10 ** 5)
+        self.assertIsNone(self.fault(coarse, data))
+        damaged = {"zeros for the last %d" % lost: data[:-lost] + bytes(lost) for lost in (1, 4, 12, 16, 500, 4096, 10000, n // 2)}
+        damaged.update({"zeros in a block, %d from the end" % at: data[:-at] + bytes(4096) + data[4096 - at:] for at in (4200, 8192, 60000)})
+        damaged.update({"one byte at %d" % at: data[:at] + bytes([data[at] ^ 1]) + data[at + 1:] for at in (n // 2, n // 3, n - 5000, n - 15)})
+        damaged.update({"no last chunk": data[:-12], "one byte short": data[:-1], "one byte more": data + b"x",
+                        "zeros after it": data + bytes(512), "twice": data + data})
+        for what, bad in damaged.items():
+            with self.subTest(what):
+                self.assertNotEqual(bad, data)
+                self.assertIsNotNone(self.fault(coarse, bad))
 
     def test_grain_may_be_lost_or_made(self):
         """The upscaler does both, and it says nothing against the picture."""
@@ -392,7 +569,7 @@ class Check(WithTheFake):
 
 class WrongAnswers(WithTheFake):
     def test_tried_once_more_and_taken(self):
-        for what in ("black", "one colour", "small", "cut", "empty", "none"):
+        for what in ("black", "one colour", "small", "cut", "empty", "damaged", "none"):
             with self.subTest(what):
                 shutil.rmtree(self.store, ignore_errors=True)
                 pictures = some(9)
@@ -403,6 +580,31 @@ class WrongAnswers(WithTheFake):
                 self.assertEqual([len(one["files"]) for one in self.starts()], [8, 2])
                 self.assertEqual(self.counts, [(0, 9), (7, 9), (9, 9)])
                 self.assertTrue([line for line in self.lines if "p002" in line])
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to open a file that another program has open")
+    def test_an_answer_that_another_program_holds(self):
+        """That is no wrong answer. When it lasts, the next run still finds it."""
+        pictures = some(8)
+        with self.held(os.path.join("upscale", "out"), 3):
+            self.right(self.upscale(pictures), pictures)
+        self.assertEqual([len(one["files"]) for one in self.starts()], [8])
+        shutil.rmtree(self.store)
+        refused, real = iter([True, True]), upscale._flush         # held after it was read
+
+        def flush(path):
+            if next(refused, False):
+                raise PermissionError(13, "held", path)
+            real(path)
+        with self.no_waiting(), mock.patch.object(upscale, "_flush", flush):
+            self.right(self.upscale(pictures), pictures)
+        self.assertEqual([len(one["files"]) for one in self.starts()], [8])
+        shutil.rmtree(self.store)
+        with self.held(os.path.join("out", self.name(pictures["p004"])), NEVER), self.refused("locked", self.name(pictures["p004"])):
+            self.upscale(pictures)
+        self.starts()
+        report = self.upscale(pictures)
+        self.right(report, pictures)
+        self.assertEqual((self.starts(), report.made, report.from_store), ([], 0, 8))
 
     def test_wrong_twice_the_original_stays(self):
         pictures = some(20)
@@ -454,26 +656,228 @@ class Starts(WithTheFake):
                 self.assertEqual(len(self.starts()), 1)
                 self.assertEqual(os.listdir(self.work), ["pictures"])
 
-    def test_two_failed_starts_in_a_row(self):
+    def test_nothing_works_at_all(self):
+        """Three starts say so, each with other pictures, the last with a small one alone."""
+        pictures = {**some(20, w=32, h=32), "small": picture(99)}
         for start, last in (("no models", "unknown model dir type"), ("cut model", "layer load_model 272 Conv_319 failed"),
                             ("crash after 0", "Fake(TM) Graphics")):
             with self.subTest(start):
                 self.orders(starts=[start])
                 with self.refused("upscaler-failed"):
-                    self.upscale(some(20))
-                self.assertEqual(len(self.starts()), 2)
+                    self.upscale(pictures)
+                given = [one["pictures"] for one in self.starts()]
+                self.assertEqual([len(one) for one in given], [8, 8, 1])
+                self.assertEqual(len(set().union(*given)), 17)
+                self.assertEqual(given[2], [sha256(points(picture(99)))])
                 self.assertTrue([line for line in self.lines if last in line], self.lines)
+                self.assertEqual(self.stored(), {})
 
-    def test_one_failed_start_is_forgiven(self):
+    def test_the_small_picture_that_tells_is_made_once(self):
+        pictures = {**some(20, w=32, h=32), "small": picture(99)}
+        ends = iter([1, 1])
+        given, report = self.simulated(pictures, lambda batch: (1, [], []) if next(ends, 0) else (0, batch, []))
+        self.right(report, pictures)
+        self.assertEqual((given[2], sum("small" in batch for batch in given)), (["small"], 1))
+
+    def test_a_program_that_makes_its_pictures_and_then_fails(self):
+        """Good answers count, also those of the picture that tells whether it works."""
+        pictures, ends = some(40), iter([1, 1])
+        given, report = self.simulated(pictures, lambda batch: (1, [] if next(ends, 0) else batch, []))
+        self.right(report, pictures)
+        self.assertLess(len(given), 25)
+
+    def test_the_picture_that_tells_comes_out_wrong(self):
+        """The program ran to its end, so it works; the picture that was made before stays and is not made again."""
         pictures = some(20)
-        self.orders(starts=["crash after 0", "good", "crash after 0", "good"])
-        self.right(self.upscale(pictures), pictures)
-        self.assertEqual(len(self.starts()), 5)
+        self.upscale(some(1))
+        before = self.stored()
+        for later in ("good", "wrong"):
+            with self.subTest(later):
+                ends = iter([1, 1])
+
+                def does(batch):
+                    if next(ends, 0):
+                        return 1, [], []
+                    return (0, [], batch) if batch == ["p000"] or later == "wrong" else (0, batch, [])
+                given, end = self.simulated(pictures, does)
+                self.assertEqual(sum("p000" in batch for batch in given), 1)
+                if later == "good":
+                    self.right(end, pictures)
+                    shutil.rmtree(self.store)
+                    self.upscale(some(1))
+                else:
+                    self.assertEqual((end.code, self.stored()), ("too-many-bad", before))
+
+    def test_nothing_works_any_more(self):
+        """The last start has a picture that the program made before, so it is not the picture."""
+        self.orders(starts=["good", "cut model"])
+        with self.refused("upscaler-failed"):
+            self.upscale(some(40))
+        given = [set(one["pictures"]) for one in self.starts()]
+        self.assertEqual([len(one) for one in given], [8, 8, 8, 1])
+        self.assertLess(given[3], given[0])
+        self.assertEqual(len(self.stored()), 8)
+
+    def nothing_works_for_the_last(self, left, finished):
+        """How many pictures each start gets when the upscaler no longer works and so many are finished."""
+        shutil.rmtree(self.store, ignore_errors=True)
+        self.orders()
+        self.upscale(some(finished))
+        self.starts()
+        self.orders(starts=["cut model"])
+        with self.refused("upscaler-failed"):
+            self.upscale(some(finished + left))
+        self.assertEqual(len(self.stored()), finished)
+        return [len(one["files"]) for one in self.starts()]
+
+    def test_nothing_works_and_only_a_few_are_left(self):
+        """They do not stay original for that, however few they are."""
+        self.assertEqual(self.nothing_works_for_the_last(2, finished=18), [2, 1, 1])
+        self.assertEqual(self.nothing_works_for_the_last(1, finished=19), [1, 1, 1])
+        self.assertEqual(self.nothing_works_for_the_last(2, finished=0), [2, 1, 1])
+        self.assertEqual(self.nothing_works_for_the_last(1, finished=0), [1, 1])
+
+    def test_failed_starts_now_and_then(self):
+        pictures = some(40)
+        kept_original = 0
+        for seed in range(20):                  # one start in ten dies at once
+            shutil.rmtree(self.store, ignore_errors=True)
+            random = np.random.default_rng(seed)
+            given, report = self.simulated(pictures, lambda batch: (1, [], []) if random.random() < 0.1 else (0, batch, []))
+            self.assertEqual(len(report.done) + len(report.kept_original), 40)
+            kept_original += len(report.kept_original)
+        self.assertLessEqual(kept_original, 2)
         shutil.rmtree(self.store)
-        self.orders(starts=["crash after 0", "crash after 3", "crash after 0", "good"])         # the second made something
+        self.orders(starts=["crash after 0", "good", "crash after 1", "good"])
         self.right(self.upscale(pictures), pictures)
 
-    def test_a_failed_start_is_no_try_of_its_pictures(self):
+    def first_ones(self, pictures, *batches):
+        """The names of the pictures that the upscaler comes to first in these batches: nothing is finished before them."""
+        names = list(pictures)
+        return [min(names[8 * n:8 * n + 8], key=lambda name: self.name(pictures[name])) for n in batches]
+
+    def test_a_picture_at_which_the_program_always_dies(self):
+        pictures = some(40)
+        for fatal in (self.first_ones(pictures, 0), self.first_ones(pictures, 0, 1)):
+            with self.subTest(fatal):
+                shutil.rmtree(self.store, ignore_errors=True)
+                self.orders([(pictures[name], ["fatal"]) for name in fatal])
+                report = self.upscale(pictures)
+                self.assertEqual((report.kept_original, len(report.done), len(self.stored())), (sorted(fatal), 40 - len(fatal), 40 - len(fatal)))
+                self.right(report, {name: one for name, one in pictures.items() if name not in fatal})
+                self.assertEqual(self.counts[-1], (40, 40))
+                given = collections.Counter(key for one in self.starts() for key in one["pictures"])
+                self.assertEqual({given[sha256(points(pictures[name]))] for name in fatal}, {3}, "with the others, and twice alone")
+
+    def test_fatal_pictures_anywhere(self):
+        pictures = some(40)
+        for fatal in (self.first_ones(pictures, 4), ["p013"], self.first_ones(pictures, 1, 4), ["p000", "p001"], ["p010", "p039"],
+                      ["p032", "p033", "p034", "p039"]):
+            with self.subTest(fatal):
+                shutil.rmtree(self.store, ignore_errors=True)
+                given, report = self.simulated(pictures, self.dies_at(fatal))
+                self.assertEqual((report.kept_original, len(report.done), len(self.stored())), (sorted(fatal), 40 - len(fatal), 40 - len(fatal)))
+                self.assertLess(len(given), 5 + 4 * (8 + 3))
+
+    def test_the_pictures_after_a_fatal_one_come_first(self):
+        """A run that is stopped again and again gets further each time."""
+        pictures = some(24)
+        fatal, = self.first_ones(pictures, 0)
+        self.orders([(pictures[fatal], ["fatal"])])
+        self.upscale(pictures)
+        self.assertEqual([len(one["files"]) for one in self.starts()][:4], [8, 8, 8, 1])
+
+    def test_fatal_pictures_and_a_store_that_has_the_others(self):
+        pictures = some(40)
+        for fatal in (["p000"], ["p000", "p009"], ["p000", "p009", "p017", "p039"]):
+            with self.subTest(fatal):
+                shutil.rmtree(self.store, ignore_errors=True)
+                self.simulated({name: one for name, one in pictures.items() if name not in fatal}, self.dies_at(()))
+                before = self.stored()
+                given, report = self.simulated(pictures, self.dies_at(fatal))
+                self.assertEqual((report.kept_original, report.made, report.from_store), (fatal, 0, 40 - len(fatal)))
+                self.assertEqual(self.stored(), before)
+
+    def test_every_picture_is_fatal(self):
+        self.orders(every=["fatal"])
+        with self.refused("upscaler-failed"):
+            self.upscale(some(221))
+        self.assertEqual(len(self.starts()), 3)
+
+    def test_more_than_a_tenth_are_fatal(self):
+        pictures = some(40)
+        given, refusal = self.simulated(pictures, self.dies_at(["p%03d" % n for n in (3, 11, 19, 27, 35)]))
+        self.assertEqual((refusal.code, refusal.text), ("too-many-bad", "5 of 40 pictures came out wrong"))
+        self.assertGreater(len(self.stored()), 30)
+
+    def dies_at(self, fatal):
+        """For simulated: the program dies at these pictures, and what it had made before stays."""
+        def does(batch):
+            made = list(itertools.takewhile(lambda name: name not in fatal, batch))
+            return int(made != batch), made, []
+        return does
+
+    def simulated(self, pictures, does):
+        """A run without the program: does(names, alone) gives the exit code, and the names whose answers are good and wrong."""
+        names = {self.name(one): name for name, one in pictures.items()}
+        given = []
+
+        def start(command, folder):
+            batch = [names[file] for file in sorted(os.listdir(os.path.join(folder, "in")))]
+            given.append(batch)
+            self.assertLess(len(given), 700, "it does not end")
+            code, good, wrong = does(batch)
+            for name in good + wrong:
+                size = pictures[name].width * 4, pictures[name].height * 4
+                write(as_png(four_times(pictures[name]) if name in good else Image.new("RGB", size)), folder, "out", self.name(pictures[name]))
+            return code, ""
+        with mock.patch.object(upscale, "_start", start):
+            try:
+                return given, self.upscale(pictures)
+            except StagesRefused as e:
+                return given, e
+
+    def test_the_run_ends_whatever_the_program_does(self):
+        pictures = some(12)
+        ends = collections.Counter()
+        for seed in range(150):
+            shutil.rmtree(self.store, ignore_errors=True)
+            random = np.random.default_rng(seed)
+            likely = random.random(3) * (1, 0.6, 0.4)
+
+            def does(batch):
+                kinds = random.random(len(batch))
+                good = [name for name, kind in zip(batch, kinds) if kind >= likely[1]]
+                wrong = [name for name, kind in zip(batch, kinds) if kind < likely[1] * likely[2]]
+                return int(random.random() < likely[0] or len(good) + len(wrong) < len(batch) and random.random() < 0.5), good, wrong
+            given, end = self.simulated(pictures, does)
+            self.assertLessEqual(len(given), 3 * len(pictures) * 3 // 2 + 1)
+            if isinstance(end, StagesRefused):
+                ends[end.code] += 1
+                self.assertIn(end.code, ("too-many-bad", "upscaler-failed"))
+            else:
+                ends[len(end.kept_original)] += 1
+                self.assertEqual(sorted([*end.done, *end.kept_original]), sorted(pictures))
+                self.assertEqual(len(self.stored()), len(end.done))
+        self.assertEqual(set(ends), {0, 1, "too-many-bad", "upscaler-failed"})
+
+    def test_the_largest_number_of_starts(self):
+        """Every batch dies at once, and every picture alone at its first try. Only a picture from the store still works."""
+        pictures = some(221)
+        self.upscale({"p220": pictures["p220"]})
+        tried = set()
+
+        def does(batch):
+            if batch == ["p220"] or len(batch) == 1 and batch[0] in tried:
+                return 0, batch, []
+            tried.update(batch if len(batch) == 1 else ())
+            return 1, [], []
+        given, end = self.simulated(pictures, does)
+        self.assertEqual((len(end.done), end.kept_original), (221, []))
+        batches = sum(len(one) > 1 for one in given)
+        self.assertEqual((batches, len(given)), (28, 28 + 2 * 220 + (28 + 220) // 2))
+
+    def test_a_failed_start_is_no_try_of_all_its_pictures(self):
         pictures = some(8)
         self.orders([(pictures["p003"], ["good", "black", "good"])], starts=["cut model", "good"])
         self.right(self.upscale(pictures), pictures)
@@ -482,19 +886,21 @@ class Starts(WithTheFake):
         pictures = some(16)
         self.orders(starts=["crash after 3", "crash after 2", "crash after 1", "good"])
         self.right(self.upscale(pictures), pictures)            # the pictures it did not come to have not used up a try
-        self.assertEqual(self.counts, [(0, 16), (3, 16), (5, 16), (6, 16), (14, 16), (16, 16)])
+        self.assertEqual(self.counts, [(0, 16), (3, 16), *((n, 16) for n in range(5, 17))])
+        self.assertEqual([len(one["files"]) for one in self.starts()], [8, 8, *[1] * 11])
 
-    def test_a_wrong_answer_before_a_crash_is_a_try(self):
+    def test_a_wrong_answer_before_a_crash_is_no_try(self):
+        """The start failed, so what it made says little; the picture has its two tries alone."""
         pictures = some(20)
         self.orders([(pictures["p001"], ["black"])], starts=["crash after 3", "good"])
         self.assertEqual(self.upscale(pictures).kept_original, ["p001"])
-        self.assertEqual(sum(sha256(points(pictures["p001"])) in one["pictures"] for one in self.starts()), 2)
+        self.assertEqual(sum(sha256(points(pictures["p001"])) in one["pictures"] for one in self.starts()), 3)
 
     def test_what_was_finished_stays_after_a_refusal(self):
         self.orders(starts=["good", "crash after 3", "cut model"])
         with self.refused("upscaler-failed"):
             self.upscale(some(30))
-        self.assertEqual((len(self.starts()), len(self.stored())), (4, 11))
+        self.assertEqual((len(self.starts()), len(self.stored())), (5, 11))
 
     def test_the_program_ends_well_but_gives_nothing(self):
         """That is not a failed start: each picture has its two tries."""
@@ -556,8 +962,24 @@ class Space(WithTheFake):
         self.assertEqual(len(self.starts()), 1)
 
 
+    def test_those_that_are_tried_alone_need_room_too(self):
+        self.orders(starts=["crash after 0", "good"])
+        with self.free(NEVER, 1000), self.refused("no-space"):
+            self.upscale(some(8))
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_what_lies_in_the_work_folder_is_not_counted_twice(self):
+        """The free space after a bad batch is looked at when its files are gone."""
+        pictures = some(9)
+        self.orders([(pictures["p002"], ["black", "good"])])
+        room = os.path.join(self.work, "upscale")
+        with mock.patch.object(upscale.shutil, "disk_usage", lambda path: mock.Mock(free=1000 if os.path.exists(room) else NEVER)):
+            self.right(self.upscale(pictures), pictures)
+        self.assertEqual(len(self.starts()), 2)
+
+
 class Killed(WithTheFake):
-    def test_at_most_one_batch_is_made_again(self):
+    def test_only_what_was_not_finished_is_made_again(self):
         pictures = some(40)
         folder = os.path.join(self.home, "pictures")
         os.makedirs(folder)
@@ -577,11 +999,52 @@ class Killed(WithTheFake):
         self.assertEqual(([len(one) for one in first], len(before)), ([8, 8, 8], 16))
         self.assertIn("upscale", os.listdir(self.work))
         self.orders()
-        self.right(self.upscale(pictures), pictures)
+        report = self.upscale(pictures)
+        self.right(report, pictures)
         again = set().union(*(one["pictures"] for one in self.starts()))
-        self.assertEqual(again & set().union(*first), first[2])
+        self.assertEqual(len(again & set().union(*first)), 3, "five of the eight answers were finished")
+        self.assertLess(again & set().union(*first), first[2])
+        self.assertEqual((report.made, report.from_store, self.counts[0]), (19, 21, (21, 40)))
         self.assertEqual({name: data for name, data in self.stored().items() if name in before}, before)
         self.assertEqual(os.listdir(self.work), ["pictures"])
+
+    def test_only_right_answers_are_taken_from_the_work_folder(self):
+        pictures = some(6)
+        good = [as_png(four_times(one)) for one in pictures.values()]
+        for one, data in zip(pictures.values(), (good[0], good[1][:-14] + bytes(14), good[3], b"", good[4][:-30])):
+            write(data, self.work, "upscale", "out", self.name(one))
+        write(good[5], self.work, "upscale", "in", self.name(pictures["p005"]))
+        write(good[5], self.work, "upscale", "out", "000.png")
+        write(good[5], self.work, "upscale", "out", self.name(picture(99)))
+        report = self.upscale(pictures)
+        self.right(report, pictures)
+        self.assertEqual((report.made, report.from_store), (5, 1))
+        self.assertEqual([len(one["files"]) for one in self.starts()], [5])
+        self.assertEqual(sorted(self.stored()), sorted(map(self.name, pictures.values())))
+
+    def test_a_finished_picture_is_not_replaced_from_the_work_folder(self):
+        pictures = some(2)
+        self.upscale(pictures)
+        before = self.stored()
+        write(as_png(four_times(picture(0)).point(lambda v: v ^ 1)), self.work, "upscale", "out", self.name(picture(0)))
+        self.right(self.upscale(pictures), pictures)
+        self.assertEqual(self.stored(), before)
+
+    def test_the_last_clearing_changes_no_result(self):
+        real, pictures = reuse.remove_path, some(3)
+
+        def remove_path(path):
+            if os.path.basename(path) == "upscale" and os.path.exists(os.path.join(self.home, "starts.jsonl")):
+                raise error(5, "no", path)
+            real(path)
+        for error in (OSError, PermissionError):
+            shutil.rmtree(self.store, ignore_errors=True)
+            with mock.patch.object(reuse, "remove_path", remove_path):
+                self.right(self.upscale(pictures), pictures)
+            self.starts()
+        self.orders(starts=["no driver"])
+        with mock.patch.object(reuse, "remove_path", remove_path), self.refused("no-gpu"):
+            self.upscale(some(5))
 
     def test_leftovers_go_also_when_nothing_is_to_be_made(self):
         self.upscale(some(3))
@@ -593,7 +1056,7 @@ class Killed(WithTheFake):
     def test_leftovers_that_are_in_use(self):
         write(b"half", self.work, "upscale/out/00.png")
         with open(os.path.join(self.work, "upscale", "out", "00.png"), "rb"), mock.patch("doa2u_importer.reuse.RENAME_WAIT", 0), \
-                self.refused("locked", "upscale"):
+                self.refused("locked", os.path.join(self.work, "upscale"), "try again in a few minutes"):
             self.upscale(some(3))
 
 
