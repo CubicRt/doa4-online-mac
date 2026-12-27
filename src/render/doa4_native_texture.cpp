@@ -348,15 +348,27 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
     return false;
   }
 
+  // Mip 0 is absent when mip_min_level > 0 (e.g., mip-only fetch with base_address == 0).
+  if (parsed.fetch.mip_min_level > 0u) {
+    return false;
+  }
+
   const uint64_t bpb = parsed.bytes_per_block;
   const uint64_t w_blk = parsed.visible_width_blocks;
   const uint64_t h_blk = parsed.visible_height_blocks;
   const uint64_t guest_pitch_blk = parsed.tex_info.extent.block_pitch_h;
+  const rex::xenos::Endian endian = parsed.tex_info.endianness;
 
   uint64_t needed_bytes = 0u;
   uint64_t guest_row_bytes = 0u;
   uint64_t visible_row_bytes = 0u;
   if (parsed.tex_info.is_tiled) {
+    // Untile invokes SwapBytes per block, so reject sub-word endian swaps wider than a block.
+    if ((endian == rex::xenos::Endian::k8in16 && bpb < 2u) ||
+        ((endian == rex::xenos::Endian::k8in32 || endian == rex::xenos::Endian::k16in32) &&
+         bpb < 4u)) {
+      return false;
+    }
     if (w_blk > std::numeric_limits<uint32_t>::max() ||
         h_blk > std::numeric_limits<uint32_t>::max()) {
       return false;
@@ -392,7 +404,6 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
   }
 
   const uint8_t* src_base = phys_mem + parsed.info.phys_base;
-  const rex::xenos::Endian endian = parsed.tex_info.endianness;
 
   TextureUploadCmd result;
   result.key = parsed.info.key;

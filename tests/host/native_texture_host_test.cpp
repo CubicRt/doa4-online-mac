@@ -505,6 +505,56 @@ void TestDecodeInvalidAndOutOfBounds() {
     CHECK(upload.pixels[12] == 0x33u && upload.pixels[13] == 0x34u &&
           upload.pixels[14] == 0x31u && upload.pixels[15] == 0x32u);
   }
+
+  // Mip-only descriptor (mip_min_level > 0, base_address == 0, mip_address != 0) must not decode
+  // phys_mem + 0 as mip 0.
+  {
+    auto f = valid_linear;
+    f.mip_min_level = 1u;
+    f.mip_max_level = 1u;
+    f.base_address = 0u;
+    f.mip_address = 2u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    CHECK(!DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload, &info));
+  }
+
+  // Incompatible tiled sub-word endian modes must fail cleanly instead of copying unswapped bytes.
+  {
+    struct BadTiledEndian {
+      rex::xenos::TextureFormat fmt;
+      rex::xenos::Endian endian;
+    };
+    const BadTiledEndian bad_cases[] = {
+        {rex::xenos::TextureFormat::k_8, rex::xenos::Endian::k8in16},
+        {rex::xenos::TextureFormat::k_8, rex::xenos::Endian::k8in32},
+        {rex::xenos::TextureFormat::k_8, rex::xenos::Endian::k16in32},
+        {rex::xenos::TextureFormat::k_8_8, rex::xenos::Endian::k8in32},
+        {rex::xenos::TextureFormat::k_5_6_5, rex::xenos::Endian::k16in32},
+    };
+    for (const BadTiledEndian& bc : bad_cases) {
+      auto f = MakeBase2DFetch(bc.fmt, 32u, 32u, 1u, true, bc.endian, 0u);
+      uint32_t d[6]{};
+      PackFetch(f, d);
+      CHECK(!DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload, &info));
+    }
+
+    // Compatible tiled endian modes still succeed.
+    {
+      auto f = MakeBase2DFetch(rex::xenos::TextureFormat::k_8, 32u, 32u, 1u, true,
+                               rex::xenos::Endian::kNone, 0u);
+      uint32_t d[6]{};
+      PackFetch(f, d);
+      CHECK(DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload, &info));
+    }
+    {
+      auto f = MakeBase2DFetch(rex::xenos::TextureFormat::k_5_6_5, 32u, 32u, 1u, true,
+                               rex::xenos::Endian::k8in16, 0u);
+      uint32_t d[6]{};
+      PackFetch(f, d);
+      CHECK(DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload, &info));
+    }
+  }
 }
 
 }  // namespace
