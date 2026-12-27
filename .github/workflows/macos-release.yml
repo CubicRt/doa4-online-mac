@@ -1,0 +1,91 @@
+name: macOS ARM64 release
+# Build a new Mac release only when the version/revision changes. The cloud
+# build needs the same authorized generated-source deploy key as upstream.
+on:
+  push:
+    branches: [macos-arm64-metal]
+    paths:
+      - CMakeLists.txt
+      - macos_release_revision.txt
+      - .github/workflows/macos-release.yml
+      - .github/workflows/macos-build.yml
+      - tools/build_macos_release.sh
+      - tools/release_stage_macos.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: macos-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: github.repository == 'CubicRt/doa4-online-mac' && github.ref == 'refs/heads/macos-arm64-metal'
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check version, authorized source and existing release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GENERATED_READ_KEY: ${{ secrets.GENERATED_READ_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^set\(DOA4_NETPLAY_VERSION "([0-9]+\.[0-9]+\.[0-9]+)".*/\1/p' CMakeLists.txt)
+          revision=$(tr -d '[:space:]' < macos_release_revision.txt)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$revision" =~ ^[0-9]+$ ]]
+          tag="macos-alpha-v$version-mac$revision"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ -z "$GENERATED_READ_KEY" ]]; then
+            echo "::error::Add an authorized read-only GENERATED_READ_KEY for dwreckgg/doa4-generated in this fork's Actions secrets. No generated game source is uploaded by this workflow."
+            exit 1
+          fi
+          if output=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" 2>&1); then
+            echo "Release $tag already exists; bump macos_release_revision.txt to publish another build."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          elif grep -qi 'release not found' <<< "$output"; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$output" >&2
+            exit 1
+          fi
+
+  build:
+    needs: preflight
+    if: needs.preflight.outputs.build == 'true'
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+    secrets:
+      GENERATED_READ_KEY: ${{ secrets.GENERATED_READ_KEY }}
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-staging-macos
+          path: release-macos
+      - name: Verify and publish Mac prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd release-macos
+          sha256sum --check SHA256SUMS-macos.txt
+          gh release create "$TAG" "DOA4-$TAG-macOS-arm64.tar.gz" SHA256SUMS-macos.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "DOA4 Online $TAG (Apple Silicon)" \
+            --notes "Experimental native Metal build for Apple Silicon. Extract and launch Play DOA4 macOS.command. Supply your own matching DOA4 Rev 1 game data. Cross-play is not certified. Not notarized."

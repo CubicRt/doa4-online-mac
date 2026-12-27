@@ -66,6 +66,72 @@ are staged beside it. The headless build environment loaded the Metal module,
 but lacked an SDL display/audio device, so interactive rendering and gameplay
 require validation in a normal macOS login session.
 
+## Automated Mac releases
+
+`.github/workflows/macos-build.yml` is a reusable, read-only Apple Silicon
+build job. It fetches the pinned generated-code checkout using the same
+`GENERATED_READ_KEY` Actions secret as upstream, checks out the pinned
+SDK, applies the native Metal patch, builds the shader converter
+dependencies and the `mac-arm64-metal` preset, then uploads
+`release-staging-macos`. The archive contains the normal command launcher,
+executable, runtime libraries (including Metal and diagnostic Vulkan),
+license notices and a checksum. It never includes game data, generated
+sources, personal settings, saves or logs.
+
+For the CubicRt fork, `.github/workflows/macos-release.yml` calls that job
+and publishes a separate Mac prerelease. Increment
+`macos_release_revision.txt` to publish another build of the same netplay
+version, or raise `DOA4_NETPLAY_VERSION` for a new game version. A manual
+Actions run checks the same version and never overwrites an existing release.
+GitHub-hosted ARM64 runners require an authorized read-only deploy key for
+the private `dwreckgg/doa4-generated` repository. Add that key as
+`GENERATED_READ_KEY` in the fork's Actions secrets; do not commit it or
+upload regenerated game sources. No self-hosted runner on a personal Mac
+is required.
+
+### Integrating with the upstream release
+
+The original developer can use their existing secret and tag instead of
+the fork-specific release wrapper. Copy the reusable workflow, build
+script, and staging script along with the Mac port and its dependency
+patch. Add the following job to `.github/workflows/netplay-release.yml`:
+
+```yaml
+  build-macos:
+    needs: preflight
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+    secrets:
+      GENERATED_READ_KEY: ${{ secrets.GENERATED_READ_KEY }}
+```
+
+Add `build-macos` to the existing publish job's `needs` list. Before
+publishing, download its staged archive and checksum:
+
+```yaml
+      - name: Download staged macOS release
+        uses: actions/download-artifact@v4
+        with:
+          name: release-staging-macos
+          path: staging-macos
+```
+
+Append the Mac files to the existing PowerShell `$assets` list:
+
+```powershell
+$assets += @(Get-ChildItem staging-macos | ForEach-Object { $_.FullName })
+```
+
+This keeps Windows and Linux build jobs unchanged, and uses the existing
+publisher to include the Mac archive in the same release. Add an
+experimental Apple Silicon download note to the release description.
+The Mac build intentionally does not claim upstream cross-play
+compatibility until that has been tested. The package is not notarized.
+The local archive and its dynamic-library dependencies can be verified
+without access to the private generated-source repository; the actual
+hosted build needs that secret and has not yet been verified.
+
 ## Rebuild the existing checkout
 
 Make sure the LunarG SDK environment is set up (use the path of your installed
