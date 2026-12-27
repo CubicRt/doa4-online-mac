@@ -4220,6 +4220,11 @@ def test_pgo_paths_list_agrees(root):
     # src/doa4_costume_art_data.cpp compiles the pack in (#embed), so a new pack is a new game
     check("assets/costume_art/**" in listed and "costume art" in publish_rule(workflow_text()),
           f"paths agree: a new costume art pack starts a release run, and the PUBLISH RULE names it: {listed}")
+    # CMakeLists.txt compiles its stages_version in, by which the game offers the stages again
+    stages = "tools/doa2u_importer/data/expected_stages.json"
+    check(stages in listed and stages in ids.ID_PATHS and "stages" in publish_rule(workflow_text())
+          and stages in read(os.path.join(REPO, "CMakeLists.txt")).decode("utf-8"),
+          f"paths agree: a new list of the DOA2U stages starts a release run, and the PUBLISH RULE names it: {listed}")
     check(sorted(ids.ID_PATHS) == want, f"paths agree: pgo_source_id.ID_PATHS {sorted(ids.ID_PATHS)} == the workflow's {want}")
     for p in ids.ID_PATHS:
         check(os.path.exists(os.path.join(REPO, p)), f"paths agree: {p} exists in this repository")

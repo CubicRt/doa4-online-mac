@@ -1,10 +1,12 @@
 """Content guard for the DOA2U stage work: no number table, picture or sound of the games may enter a commit.
 
 The converted stages are the player's own game content. Our code reads them from the player's files, so what looks like
-their data is a mistake until somebody says otherwise in ALLOWED, with its size and a reason. Two rules look for it in the
-added lines of every commit of a range (a table that was added and removed again stays in the history):
+their data is a mistake until somebody says otherwise in ALLOWED, with its size, a reason and the hash of its text. Three rules
+look for it in the added lines of every commit of a range (a table that was added and removed again stays in the history):
 
   arrays   more than 16 numbers in one array, under the watched names; judged as the array stands at that commit
+  calls    more than 16 numbers in the calls of one function that follow each other, under the watched names: a table can be
+           written as joint(3, 0.5f, ...); joint(4, ...); up to 3 other statements between two calls do not end it
   blocks   added lines that are mostly numbers, hex or base64, however they are written, in every text file
 
 Binary files and absolute paths of somebody's own PC are reported in every file as well.
@@ -21,6 +23,7 @@ import base64
 import collections
 import contextlib
 import fnmatch
+import hashlib
 import io
 import os
 import re
@@ -32,66 +35,227 @@ from unittest import mock
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-# (path in the repository, name of the hit) -> {count: why it is ours, ...}. A hit of another count is reported again. The
-# name is the table's, or "(numbers)" for a block, "(binary)" for a file (count: bytes), "(path)" (count: lines with one).
+# (path in the repository, name of the hit) -> {count: (why it is ours, hashes), ...}. A hit of another count, or with another
+# text, is reported again; its line ends with the hash that belongs here, once somebody has looked at it. Several hashes are of
+# several commits. The name is the table's, the function's for calls, or "(numbers)" for a block, "(binary)" for a file (count:
+# bytes), "(path)" (count: lines with one).
 # In parts, because no list in this file may hold more than 16 numbers either.
 ALLOWED_TESTS = {
-    ("tests/tools/test_stage_content.py", "(path)"): {2: "made-up paths in the tests of the first version, e50aa9cc"},
-    ("tests/tools/test_stage_tables.py", "SAMPLE"): {20: "types and sizes of the made-up motion file"},
-    ("tests/tools/test_stage_tables.py", "BAD_FILES"): {98: "types, sizes and offsets of damaged made-up motion files",
-                                                         106: "the same, with two files that are too wide"},
-    ("tests/tools/test_stage_tables.py", "places"): {58: "addresses and offsets where the test changes a byte, no values",
-                                                      80: "the same, for seven more tables"},
-    ("tests/tools/test_stage_convert.py", "made_up"): {35: "shapes and simple rules of made-up tables, no value of the game"},
-    ("tests/tools/test_stage_convert.py", "made_up_files"): {36: "how many parts and pictures the made-up stages have"},
-    ("tests/tools/test_stage_convert.py", "island"): {22: "which picture a made-up part has, where the converter looks for certain ones"},
-    ("tests/tools/test_stage_convert.py", "rabbit_damage"): {23: "places of the damage in a made-up model, and sizes"},
-    ("tests/tools/test_stage_convert.py", "wrong"): {30: "sizes of damaged packed files"},
+    ("tests/tools/test_stage_content.py", "(path)"): {
+        2: ("made-up paths in the tests of the first version, e50aa9cc",
+             "e2719cc1828b"),
+    },
+    ("tests/tools/test_stage_tables.py", "SAMPLE"): {
+        20: ("types and sizes of the made-up motion file",
+             "77dee6713b7e"),
+    },
+    ("tests/tools/test_stage_tables.py", "BAD_FILES"): {
+        98: ("types, sizes and offsets of damaged made-up motion files",
+             "8e58dc37750b"),
+        106: ("the same, with two files that are too wide",
+             "d9cd9d3dface"),
+    },
+    ("tests/tools/test_stage_tables.py", "places"): {
+        58: ("addresses and offsets where the test changes a byte, no values",
+             "7fa21637e975"),
+        80: ("the same, for seven more tables",
+             "1dac35e7f3bc"),
+    },
+    ("tests/tools/test_stage_convert.py", "made_up"): {
+        35: ("shapes and simple rules of made-up tables, no value of the game",
+             "82cf16ccfed2"),
+    },
+    ("tests/tools/test_stage_convert.py", "made_up_files"): {
+        36: ("how many parts and pictures the made-up stages have",
+             "c3ed1efb92e2"),
+    },
+    ("tests/tools/test_stage_convert.py", "island"): {
+        22: ("which picture a made-up part has, where the converter looks for certain ones",
+             "0eddf2679117"),
+    },
+    ("tests/tools/test_stage_convert.py", "rabbit_damage"): {
+        23: ("places of the damage in a made-up model, and sizes",
+             "05f3e89eb050"),
+    },
+    ("tests/tools/test_stage_convert.py", "wrong"): {
+        30: ("sizes of damaged packed files",
+             "0c069d7f26b8"),
+    },
+}
+ALLOWED_CALLS = {
+    ("tests/host/doa2u_stage_motion_host_test.cpp", "push_back"): {
+        20: ("types and sizes of the tables of a made-up motion file",
+             "f7ef58b4243b"),
+    },
+    ("tests/host/doa2u_stage_motion_host_test.cpp", "PutEntry"): {
+        30: ("types, sizes and offsets of damaged made-up motion files",
+             "bb723db76b95"),
+    },
+    ("tests/host/doa2u_stage_pack_host_test.cpp", "CHECK"): {
+        21: ("sizes of made-up packed files that must not open",
+             "2d6ccafa9658"),
+    },
+    ("tests/host/doa2u_stage_tables_host_test.cpp", "AddShorts"): {
+        27: ("how many poses and points the made-up animals have, no value of the game",
+             "efb7726711df"),
+    },
+    ("tests/tools/test_stage_convert.py", "assertEqual"): {
+        26: ("made-up samples of a sound, before and after",
+             "80f4175e7dee"),
+    },
+    ("tests/tools/test_stage_convert.py", "check_alphas"): {
+        26: ("numbers of made-up pictures and which rule each one needs",
+             "53542f7d0799"),
+    },
+    ("tests/tools/test_stage_upscale.py", "assertEqual"): {
+        52: ("sizes of made-up pictures, and how many go into one batch",
+             "4ca59af7e851"),
+        19: ("sizes of batches of made-up pictures",
+             "5e22e904219a"),
+    },
+    ("tools/doa2u_importer/stages/convert.py", "append"): {
+        34: ("which part and picture becomes which moving mesh of ours, Frozen Peaks: part numbers, our own marks, scale and light",
+             "933c392a1f10"),
+        56: ("the same, New Zack Island",
+             "f237c1c4852b 4b388d8bbebc 9af44b36350e"),
+        133: ("the same, the Aquarium",
+             "fa579ef88eeb 51cbcfc5a104"),
+    },
+    ("tools/doa2u_importer/stages/doa2u_stage.py", "update"): {
+        23: ("part numbers chosen by us: which parts fade with which wall",
+             "41045cc4dfcd"),
+    },
+    ("tools/doa2u_importer/stages/doa4_stage.py", "extend"): {
+        28: ("layout of the points of our meshes: offsets and format codes",
+             "c67a349367c4"),
+    },
 }
 ALLOWED_GAME = {
-    ("src/doa4_doa2u_stage_pack.h", "kLayouts"): {20: "column widths of the five layouts of our own packed file"},
-    ("src/doa4_doa2u_stages.cpp", "kOrbits"): {180: "circles of the 20 gulls, made by us; the game has two flocks and other radii"},
-    ("src/doa4_doa2u_stages.cpp", "kSeaSpecs"): {26: "our own list: which buffer a moving animal has and how many copies"},
+    ("src/doa4_doa2u_stage_pack.h", "kLayouts"): {
+        20: ("column widths of the five layouts of our own packed file",
+             "c0b34c523e39"),
+    },
+    ("src/doa4_doa2u_stages.cpp", "kOrbits"): {
+        180: ("circles of the 20 gulls, made by us; the game has two flocks and other radii",
+             "5d46695c5ebe"),
+    },
+    ("src/doa4_doa2u_stages.cpp", "kSeaSpecs"): {
+        26: ("our own list: which buffer a moving animal has and how many copies",
+             "1c06d16e31c0"),
+    },
     ("src/doa4_doa2u_stages.cpp", "(numbers)"): {
-        86: "declarations of buffer addresses, all set to 0",
-        195: "the function that sets those and the other buffers back to 0",
-        53: "the same function, after a declaration in between",
-        205: "the code that finds each particle buffer, by our own tags and sizes",
-        50: "kSeaSpecs again, as a block"},
+        86: ("declarations of buffer addresses, all set to 0",
+             "7f9ca7f42b07"),
+        195: ("the function that sets those and the other buffers back to 0",
+             "858cc5b5a075"),
+        53: ("the same function, after a declaration in between",
+             "9cf92518b815"),
+        205: ("the code that finds each particle buffer, by our own tags and sizes",
+             "fe1fbee9753e"),
+        50: ("kSeaSpecs again, as a block",
+             "08dedd271a55"),
+    },
 }
 ALLOWED_CONVERTER = {
-    ("tools/doa2u_importer/stages/sounds.py", "SOUNDS"): {48: "which wave is which sound of ours, with loudness and fade chosen by us"},
-    ("tools/doa2u_importer/stages/sounds.py", "IMA_STEP"): {89: "step sizes of IMA ADPCM, a published constant of the format"},
-    ("tools/doa2u_importer/stages/sounds.py", "(numbers)"): {92: "IMA_STEP again, as a block"},
-    ("tools/doa2u_importer/stages/doa2u_stage.py", "bc_instanced_templates"): {32: "part numbers chosen by us (which parts of the stage are left out or drawn elsewhere)",
-        35: "the same, Frozen Peaks above",
-        30: "the same, the Aquarium"},
-    ("tools/doa2u_importer/stages/doa2u_stage.py", "STAGE_LIT_PARAMS"): {40: "light of our materials, chosen by eye"},
-    ("tools/doa2u_importer/stages/doa4_stage.py", "bumpy"): {20: "layout of the points of our normal-mapped meshes: offsets and format codes"},
-    ("tools/doa2u_importer/stages/doa4_stage.py", "(numbers)"): {167: "the function that writes a material, field by field"},
-    ("tools/doa2u_importer/stages/floor.py", "faces"): {36: "corner numbers of the 12 triangles of a box"},
-    ("tools/doa2u_importer/stages/moving.py", "(numbers)"): {59: "the function that unpacks DXT1"},
-    ("tools/doa2u_importer/data/expected_stages.json", "(whole file)"): {32: "the sizes of the files we make, and the version"},
-    ("tools/doa2u_importer/data/expected_stages.json", "(numbers)"): {229: "the same sizes, and SHA-256 values in hex"},
+    ("tools/doa2u_importer/stages/sounds.py", "SOUNDS"): {
+        48: ("which wave is which sound of ours, with loudness and fade chosen by us",
+             "58f332842c5b"),
+    },
+    ("tools/doa2u_importer/stages/sounds.py", "IMA_STEP"): {
+        89: ("step sizes of IMA ADPCM, a published constant of the format",
+             "a18b1fd18445"),
+    },
+    ("tools/doa2u_importer/stages/sounds.py", "(numbers)"): {
+        92: ("IMA_STEP again, as a block",
+             "d556eace53a3"),
+    },
+    ("tools/doa2u_importer/stages/doa2u_stage.py", "bc_instanced_templates"): {
+        32: ("part numbers chosen by us (which parts of the stage are left out or drawn elsewhere)",
+             "e1bd54caed76"),
+        35: ("the same, Frozen Peaks above",
+             "5f049f19ee70 38a534ffa406"),
+        30: ("the same, the Aquarium",
+             "3143d7266050"),
+    },
+    ("tools/doa2u_importer/stages/doa2u_stage.py", "STAGE_LIT_PARAMS"): {
+        40: ("light of our materials, chosen by eye",
+             "f881f6efc944"),
+    },
+    ("tools/doa2u_importer/stages/doa4_stage.py", "bumpy"): {
+        20: ("layout of the points of our normal-mapped meshes: offsets and format codes",
+             "8ebcc405ca50"),
+    },
+    ("tools/doa2u_importer/stages/doa4_stage.py", "(numbers)"): {
+        167: ("the function that writes a material, field by field",
+             "3775dcc6c552"),
+    },
+    ("tools/doa2u_importer/stages/floor.py", "faces"): {
+        36: ("corner numbers of the 12 triangles of a box",
+             "1ab35950b563"),
+    },
+    ("tools/doa2u_importer/stages/moving.py", "(numbers)"): {
+        59: ("the function that unpacks DXT1",
+             "13d2d8892235"),
+    },
+    ("tools/doa2u_importer/data/expected_stages.json", "(whole file)"): {
+        32: ("the sizes of the files we make, and the version",
+             "3dad6d4295b0 42b8979a03f2"),
+    },
+    ("tools/doa2u_importer/data/expected_stages.json", "(numbers)"): {
+        229: ("the same sizes, and SHA-256 values in hex",
+             "4c03345a293d 836bd5552c87"),
+    },
 }
 ALLOWED_UPSCALED = {
-    ("tools/doa2u_importer/stages/hd_bc.py", "TILING_TIDS"): {25: "picture numbers chosen by us: they repeat"},
-    ("tools/doa2u_importer/stages/hd_bc.py", "NORMAL_MAP_SPECS"): {35: "picture numbers chosen by us, with the size and strength of the normal maps we make"},
-    ("tools/doa2u_importer/stages/hd_bc.py", "dyn_tids"): {19: "picture numbers chosen by us: they are on moving parts"},
-    ("tools/doa2u_importer/stages/hd_bc.py", "nmat"): {20: "light of our own material, chosen by eye",
-        17: "the same, for normal-mapped parts"},
-    ("tools/doa2u_importer/stages/hd_bc.py", "(numbers)"): {190: "the functions that unpack and pack DXT1 to DXT5"},
-    ("tools/doa2u_importer/stages/hd_gl.py", "GL1_TILING"): {22: "picture numbers chosen by us: they repeat"},
-    ("tools/doa2u_importer/stages/hd_gl.py", "GL2_TILING"): {21: "picture numbers chosen by us: they repeat"},
-    ("tools/doa2u_importer/stages/hd_gl.py", "GL1_NORMAL_SPECS"): {52: "picture numbers chosen by us, with the strength and size of the normal maps we make"},
-    ("tools/doa2u_importer/stages/hd_gl.py", "GL2_NORMAL_SPECS"): {56: "the same, for the lower level"},
-    ("tools/doa2u_importer/stages/hd_sea.py", "SEA_TILING"): {21: "picture numbers chosen by us: they repeat"},
+    ("tools/doa2u_importer/stages/hd_bc.py", "TILING_TIDS"): {
+        25: ("picture numbers chosen by us: they repeat",
+             "cfb35510107d"),
+    },
+    ("tools/doa2u_importer/stages/hd_bc.py", "NORMAL_MAP_SPECS"): {
+        35: ("picture numbers chosen by us, with the size and strength of the normal maps we make",
+             "8e2d05a52726"),
+    },
+    ("tools/doa2u_importer/stages/hd_bc.py", "dyn_tids"): {
+        19: ("picture numbers chosen by us: they are on moving parts",
+             "992dc589aca9"),
+    },
+    ("tools/doa2u_importer/stages/hd_bc.py", "nmat"): {
+        20: ("light of our own material, chosen by eye",
+             "b42359ed3152"),
+        17: ("the same, for normal-mapped parts",
+             "a534669a6615"),
+    },
+    ("tools/doa2u_importer/stages/hd_bc.py", "(numbers)"): {
+        190: ("the functions that unpack and pack DXT1 to DXT5",
+             "02aacc8cb0ff"),
+    },
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL1_TILING"): {
+        22: ("picture numbers chosen by us: they repeat",
+             "2e8b57e2c742"),
+    },
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL2_TILING"): {
+        21: ("picture numbers chosen by us: they repeat",
+             "d290eaeeae6a"),
+    },
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL1_NORMAL_SPECS"): {
+        52: ("picture numbers chosen by us, with the strength and size of the normal maps we make",
+             "dcd749afdd7c"),
+    },
+    ("tools/doa2u_importer/stages/hd_gl.py", "GL2_NORMAL_SPECS"): {
+        56: ("the same, for the lower level",
+             "76ef10ff7f80"),
+    },
+    ("tools/doa2u_importer/stages/hd_sea.py", "SEA_TILING"): {
+        21: ("picture numbers chosen by us: they repeat",
+             "2618c45c3661"),
+    },
 }
-ALLOWED = {**ALLOWED_TESTS, **ALLOWED_GAME, **ALLOWED_CONVERTER, **ALLOWED_UPSCALED}
+ALLOWED = {**ALLOWED_TESTS, **ALLOWED_CALLS, **ALLOWED_GAME, **ALLOWED_CONVERTER, **ALLOWED_UPSCALED}
 
 # Arrays are looked for here; everything else in every file.
 WATCHED = ("*stage*", "*sea_*", "*bunny*", "*host_sfx*", "*upscale*", "*_hd_assets*", "*doa2u*")
 MAX_NUMBERS = 16
+CALLS_APART = 3  # so many other statements may stand between two calls of a table
 # A block is a hit when it has more than this many values between at most that many different words. 4 characters of hex or
 # base64 are one value. Measured on 300 commits of ordinary work: made-up tables need 0 to 3 words for 50 values,
 # or a name of its own for each row of three; the limits stand where ordinary code gives few hits.
@@ -274,7 +438,7 @@ REGEX_MARKS = ("|", "?", "^", "$", chr(92))
 class Hit:
     def __init__(self, line, end, name, count, reason):
         self.line, self.end, self.name, self.count, self.reason = line, end, name, count, reason
-        self.commit = self.path = None
+        self.commit = self.path = self.digest = None
 
 
 def callee_start(items, i):
@@ -393,6 +557,37 @@ class Scanner:
                 self.string(token, self.name(items, i, outer))
         if runs:
             self.runs(items, outer)
+            self.calls(items)
+
+    def calls(self, items):
+        """A table written as calls of one function: the numbers of the calls that follow each other, of all together."""
+        open_runs = {}  # name: [first line, last line, numbers, calls, the last call's place among the statements]
+        for place, statement in enumerate(self.statements(items) + [None]):
+            for name in [n for n, run in open_runs.items() if statement is None or place - run[4] > CALLS_APART + 1]:
+                line, end, count, calls, _ = open_runs.pop(name)
+                if count > MAX_NUMBERS and calls > 1:
+                    self.hits.append(Hit(line, end, name, count, f"holds {count} numbers in {calls} calls of {name} (limit {MAX_NUMBERS})"))
+            if not statement or statement[-1].kind != "grp" or statement[-1].text != "(" or statement[-1].code:
+                continue
+            if callee_start(statement, len(statement) - 1) is None:
+                continue
+            count, constant = group_numbers(statement[-1], self.mode)
+            # as in an array: put(table, 3, 7) sets something, joint(parent, 1, 2, 3) and point(1, 2) are rows
+            if (constant or count > 2) and 0 < count <= MAX_NUMBERS:  # more are an array's
+                run = open_runs.setdefault(statement[-2].text, [statement[0].line, 0, 0, 0, 0])
+                run[1:] = statement[-1].end, run[2] + count, run[3] + 1, place
+
+    def statements(self, items):
+        """What stands between two ; or line ends, or behind a block of statements. Empty ones are left out."""
+        parts = [[]]
+        for token in items:
+            if token.kind == "nl" or is_op(token, ";"):
+                parts.append([])
+            elif token.kind == "grp" and token.code:
+                parts += [[token], []]
+            else:
+                parts[-1].append(token)
+        return [part for part in parts if part]
 
     def runs(self, items, outer):
         run, count = [], 0
@@ -574,7 +769,7 @@ def scan_blob(path, data, added=None):
     except UnicodeDecodeError:
         text = None
     if text is None:
-        return [Hit(1, 1, "(binary)", len(data), f"file of {len(data)} bytes")]
+        return [hashed(Hit(1, 1, "(binary)", len(data), f"file of {len(data)} bytes"), data)]
     rows = list(enumerate(text.split("\n"), 1))
     new = {n for n, _ in rows if added is None or n in added}
     arrays = scan_text(path, text) if watched(path) else []
@@ -588,9 +783,18 @@ def scan_blob(path, data, added=None):
         for block in block_hits(items, range(first, end + 1)):
             if block.count > sum(h.count for h in arrays if h.line <= block.end and block.line <= h.end):
                 found.append(block)
-    found += [Hit(n, n, "(path)", len(paths), f"absolute local path ({len(paths)} line(s) with one)")
+    lines = [line.rstrip("\r") for _, line in rows]
+    for hit in found:
+        hashed(hit, "\n".join(lines[hit.line - 1:hit.end]).encode("utf-8"))
+    with_path = "\n".join(lines[n - 1] for n in paths).encode("utf-8")
+    found += [hashed(Hit(n, n, "(path)", len(paths), f"absolute local path ({len(paths)} line(s) with one)"), with_path)
               for n in paths if n in new]
     return sorted(found, key=lambda h: h.line)
+
+
+def hashed(hit, text):
+    hit.digest = hashlib.sha256(text).hexdigest()[:12]
+    return hit
 
 
 # ---- the commits of a range --------------------------------------------------------------------------------------
@@ -656,7 +860,8 @@ def commit_hits(repo, commit, parents):
 
 
 def is_listed(hit, allowed):
-    return bool(hit.name) and bool(allowed.get((hit.path, hit.name), {}).get(hit.count, "").strip())
+    why, hashes = allowed.get((hit.path, hit.name), {}).get(hit.count, ("", ""))
+    return bool(hit.name) and bool(why.strip()) and hit.digest in hashes.split()
 
 
 def run_guard(repo, commit_range, exclude=(), allowed=None):
@@ -685,7 +890,7 @@ def run_guard(repo, commit_range, exclude=(), allowed=None):
 
 
 def describe(hit):
-    return f"{hit.commit[:12]} {hit.path}:{hit.line}: {hit.name or 'a table without a name'} {hit.reason}"
+    return f"{hit.commit[:12]} {hit.path}:{hit.line}: {hit.name or 'a table without a name'} {hit.reason} [{hit.digest}]"
 
 
 def guard_main(argv):
@@ -751,6 +956,43 @@ class Scan(unittest.TestCase):
         hits = scan(path, text)
         self.assertEqual(len(hits), 1, [h.reason for h in hits])
         return int(re.search(r"(\d+) numbers", hits[0].reason).group(1))
+
+    def joints(self, count, between=2, call="child_pos({0}, bm[{0}], {1}.25f, +0.5f, -{0}.125f, {1});"):
+        """The rows of a table as calls, with other statements between them. Made-up numbers."""
+        rows = []
+        for i in range(count):
+            rows.append(call.format(i, i + 1))
+            rows += [f"bm[{i + 1}] = mm(bm[{i}], sample_bone({i + 1}));"] * between
+        return "".join("      " + row + "\n" for row in rows)
+
+    def test_a_table_written_as_calls(self):
+        head = "void Rabbit() {\n  // Torso\n"
+        (hit,) = [h for h in scan("src/x_stage.cpp", head + self.joints(14) + "}\n") if h.name != "(numbers)"]
+        self.assertEqual((hit.line, hit.end, hit.name, hit.count), (3, 3 + 13 * 3, "child_pos", 70))
+        self.assertIn("70 numbers in 14 calls of child_pos", hit.reason)
+        self.assertEqual(self.names("src/x_stage.cpp", head + self.joints(4) + "}\n"), ["child_pos"])  # 20 numbers
+        self.assertEqual(self.names("src/x_stage.cpp", head + self.joints(3) + "}\n"), [])            # 15
+        for between, found in ((3, ["child_pos"]), (4, [])):
+            self.assertEqual(self.names("src/x_stage.cpp", head + self.joints(4, between) + "}\n"), found, between)
+        # each in its own block, or in two functions
+        self.assertEqual(scan("src/x_stage.cpp", head + "".join("if (a) {\n" + self.joints(1) + "}\n" for _ in range(14)) + "}\n"), [])
+        self.assertEqual(scan("src/x_stage.cpp", (head + self.joints(3) + "}\n") * 3), [])
+        # not a watched name
+        self.assertEqual(self.names("src/plain.cpp", head + self.joints(7) + "}\n"), [])
+
+    def test_other_forms_of_such_calls(self):
+        for path, row in (("src/x_stage.cpp", "const auto p{0} = Point({0}.5f, {1}.5f, 2.5f);"), ("src/x_stage.cpp", "rows.push_back({{{0}, {1}, 3}});"),
+                          ("src/x_stage.cpp", "if (all) set({0}, {1}, 0.5f);"), ("tools/x_stage.py", "rows.append(({0}, {1}, 3))"),
+                          ("tools/x_stage.py", "p{0} = point({0}, {1}, 3)")):
+            with self.subTest(row=row):
+                for count, found in ((5, 0), (6, 1)):  # 15 and 18 numbers
+                    self.assertEqual(len(scan(path, self.joints(count, 0, row).replace("      ", ""))), found)
+
+    def test_calls_that_are_no_table(self):
+        for row in ("put(base + {0}, v[{0}], v[{1}]);", "check(a[{0}] == {0}, b != {1}, c);", "scale({0}.5f * s, {1}.5f * s, t);", "step();",
+                    "set(table, {0}, {1});"):
+            with self.subTest(row=row):
+                self.assertEqual(scan("src/x_stage.cpp", "void f() {\n" + self.joints(20, 0, row) + "}\n"), [])
 
     def test_array_of_17_numbers_is_reported(self):
         hits = scan("src/x_stage.h", "// ours\n\n" + c_array("kName", 17))
@@ -1111,9 +1353,56 @@ class Guard(unittest.TestCase):
         self.repo = Repo(self)
         self.base = self.repo.commit({"src/other.h": "int a;\n"})
 
+    def guard(self, commit_range=None, allowed=None, **options):
+        """run_guard with the hash of whatever is found put beside each count, so that a test says only {count: why}."""
+        commit_range = commit_range or f"{self.base}..HEAD"
+        found = run_guard(self.repo.dir, commit_range, allowed={}, **options).hits
+        allowed = {key: {count: (why, " ".join(h.digest for h in found if (h.path, h.name, h.count) == (*key, count)))
+                         for count, why in counts.items()} for key, counts in (allowed or {}).items()}
+        return run_guard(self.repo.dir, commit_range, allowed=allowed, **options).hits
+
     def hits(self, commit_range=None, **options):
-        result = run_guard(self.repo.dir, commit_range or f"{self.base}..HEAD", **options)
-        return [(h.commit, h.path, h.line) for h in result.hits]
+        return [(h.commit, h.path, h.line) for h in self.guard(commit_range, **options)]
+
+    def test_an_entry_is_for_one_text(self):
+        path, key = "src/x_stage.h", ("src/x_stage.h", "kName")
+        commit = self.repo.commit({path: "int a;\n" + c_array("kName", 17)})
+        (hit,) = self.guard()
+        self.assertRegex(hit.digest, r"^[0-9a-f]{12}$")
+        self.assertIn(hit.digest, describe(hit))  # what whoever lists it has to write down
+        changed = self.repo.commit({path: "int a;\n" + c_array("kName", 17, start=2)})  # as many numbers, others
+
+        def left(entry):
+            return [h.commit for h in run_guard(self.repo.dir, f"{self.base}..HEAD", allowed={key: {17: entry}}).hits]
+        (_, other) = self.guard()
+        self.assertEqual(left(("ours", hit.digest)), [changed])
+        self.assertEqual(left(("ours", hit.digest + " " + other.digest)), [])
+        for entry in (("ours", ""), ("ours", hit.digest[:-1]), ("ours", "0" * 12), (" ", hit.digest)):
+            self.assertEqual(left(entry), [commit, changed], entry)
+        # the same text further down in the file, or with other line ends, is the same
+        before = self.repo.git("rev-parse", "HEAD")
+        self.repo.commit({path: ("int a;\nint b;\n" + c_array("kName", 17)).replace("\n", "\r\n").encode()})
+        self.assertEqual(run_guard(self.repo.dir, f"{before}..HEAD", allowed={key: {17: ("ours", hit.digest)}}).hits, [])
+
+    def test_every_kind_of_hit_has_its_own_hash(self):
+        bad = "// C:/" + "Users/%s\n"
+        rows = "".join(f"v {i}.5 2.5 3.5\n" for i in range(40))
+        for path, first, second in (("src/a.bin", b"\0\1\2", b"\0\1\3"), ("src/a.h", bad % "me", bad % "you"),
+                                    ("assets/a.obj", rows, rows.replace("5 ", "25 ")),
+                                    ("tools/a_stage.json", "[" + nums(17) + "]\n", "[" + nums(17, 2) + "]\n")):
+            with self.subTest(path=path):
+                digests = []
+                for data in (first, second):
+                    before = self.repo.git("rev-parse", "HEAD")
+                    self.repo.commit({path: data})
+                    (hit,) = self.guard(f"{before}..HEAD")
+                    digests.append(hit.digest)
+                self.assertEqual(len(set(digests)), 2)
+
+    def test_the_real_list_has_a_reason_and_hashes(self):
+        for key, counts in ALLOWED.items():
+            for count, (why, hashes) in counts.items():
+                self.assertTrue(why.strip() and re.fullmatch(r"[0-9a-f]{12}( [0-9a-f]{12})*", hashes), (key, count))
 
     def test_listed_array_with_reason_passes(self):
         path = "src/x_stage.h"
@@ -1153,14 +1442,14 @@ class Guard(unittest.TestCase):
             with self.subTest(label=label):
                 before = self.repo.git("rev-parse", "HEAD")
                 self.repo.commit({path: "T = [" + nums(17) + ",\n" + rows + "]\n"})
-                hits = run_guard(self.repo.dir, f"{before}..HEAD", allowed=listed).hits
+                hits = self.guard(f"{before}..HEAD", allowed=listed)
                 self.assertEqual([h.name for h in hits], ["(numbers)"])
                 self.assertGreater(hits[0].count, 50)
         # a few rows that come later hide behind a big count no better
         big = "T = [\n" + "".join(f"{i}.5,\n" for i in range(400))
         before = self.repo.commit({path: big + "]\n"})
         self.repo.commit({path: big + "".join(f'"{data[i * 60:][:60]}",\n' for i in range(4)) + "]\n"})
-        hits = run_guard(self.repo.dir, f"{before}..HEAD", allowed={(path, "T"): {400: "ours"}}).hits
+        hits = self.guard(f"{before}..HEAD", allowed={(path, "T"): {400: "ours"}})
         self.assertEqual([(h.name, h.count) for h in hits], [("(numbers)", 460)])
         self.assertEqual(self.hits(f"{before}..HEAD", allowed={(path, "T"): {400: "ours"}, (path, "(numbers)"): {460: "ours"}}), [])
         # what the array rule has read is not told twice, also for two arrays that share a line
@@ -1323,7 +1612,8 @@ class CommandLine(unittest.TestCase):
 
     def test_hit_line(self):
         code, out, _ = self.run_main("--range", f"{self.base}..{self.bad}")
-        self.assertEqual((code, out), (1, f"{self.bad[:12]} src/x_stage.h:2: kName holds 17 numbers (limit 16)\n"))
+        text = hashlib.sha256(c_array("kName", 17).strip().encode()).hexdigest()[:12]
+        self.assertEqual((code, out), (1, f"{self.bad[:12]} src/x_stage.h:2: kName holds 17 numbers (limit 16) [{text}]\n"))
 
     def test_a_check_that_could_not_be_made_is_not_clean(self):
         good = f"{self.base}..{self.clean}"

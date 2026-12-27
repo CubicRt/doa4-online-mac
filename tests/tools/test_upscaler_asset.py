@@ -1,5 +1,6 @@
 """tools/doa2u_upscaler_asset.py over made-up archives, and what ties the upscaler package to the game: the names both sides
 use, the pins, the start-up clean-up, the release workflow and the notices. No program and no model is needed.
+Also here: two steps of the release checklist, the look into the packages and the call of the stage tests.
 
 Run: py -3 -I tests/tools/test_upscaler_asset.py
 """
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 sys.dont_write_bytecode = True
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -22,6 +24,8 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 import doa2u_asset  # noqa: E402
 import doa2u_upscaler_asset as upscaler  # noqa: E402
 import release_assets_check  # noqa: E402
+sys.path.insert(0, os.path.join(REPO, "tests", "tools"))
+import run_stage_tests  # noqa: E402
 
 
 def sha(data):
@@ -194,25 +198,145 @@ class Asset(Case):
 
 
 class ReleaseAssets(unittest.TestCase):
-    """tools/release_assets_check.py: the files of a draft release against the four pins of this repository."""
+    """tools/release_assets_check.py: the files of a draft release against the four pins of this repository, and the importer in
+    the two importer packages against the files git tracks here. The packages are made here; the pins of the test are theirs."""
+
+    PACKAGES = ("doa2u_importer_pin.txt", "doa2u_importer_pin_linux.txt")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tree = {}
+        for name in ("doa2u_importer", "doa3_importer"):
+            folder = os.path.join(REPO, "tools", name)
+            listed = subprocess.run(["git", "-C", folder, "ls-files", "-z"], capture_output=True, check=True).stdout.decode()
+            for rel in filter(None, listed.split("\0")):
+                with open(os.path.join(folder, *rel.split("/")), "rb") as f:
+                    cls.tree[f"doa2u/importer/{name}/{rel}"] = f.read()
 
     def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="release_assets_")
+        self.addCleanup(folder.cleanup)
+        self.root = folder.name
         self.assets = [{"name": "SHA256SUMS", "size": 3, "digest": "sha256:" + "0" * 64}]
+        self.pins, self.files = {}, {}
+        patched = mock.patch.object(release_assets_check, "pin_values", self.pins.__getitem__)
+        patched.start()
+        self.addCleanup(patched.stop)
         for pin in release_assets_check.PINS:
-            values = dict(line.split("=", 1) for line in read(pin).split())
-            self.assets.append({"name": values["name"], "size": int(values["zip_bytes"]), "digest": "sha256:" + values["sha256"]})
+            self.put(pin, self.tree if pin in self.PACKAGES else {"doa2u/upscaler": b"a program"})
 
-    def run_it(self, assets, returncode=0, text=None):
+    def put(self, pin, files, more=()):
+        """The release holds this package, and the pin is of it."""
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, content in {"doa2u/_internal/python/python.exe": b"MZ", **files}.items():
+                z.writestr(name, content)
+        data, name = data.getvalue(), pin.replace(".txt", ".zip")
+        self.files[name] = data
+        self.pins[pin] = {"name": name, "zip_bytes": str(len(data)), "sha256": sha(data)}
+        self.assets = [a for a in self.assets if a["name"] != name] + [{"name": name, "size": len(data), "digest": "sha256:" + sha(data)}]
+
+    def run_it(self, assets, returncode=0, text=None, download=None):
         asked = []
 
         def gh(command, **how):
-            asked.append(command)
-            return subprocess.CompletedProcess(command, returncode, json.dumps({"assets": assets}) if text is None else text, "no such release")
+            self.assertEqual(command[:2] + command[3:6], ["gh", "release", "alpha-v0.4.49", "--repo", "Dwreckgg/doa4-online"])
+            asked.append(command[2])
+            if command[2] == "view":
+                self.assertEqual(command[6:], ["--json", "assets"])
+                return subprocess.CompletedProcess(command, returncode, json.dumps({"assets": assets}) if text is None else text,
+                                                   "no such release")
+            self.assertEqual((command[2], command[6], command[8], len(command)), ("download", "--pattern", "--dir", 10))
+            if download is None:
+                with open(os.path.join(command[9], command[7]), "wb") as f:
+                    f.write(self.files[command[7]])
+                return subprocess.CompletedProcess(command, 0, "", "")
+            return download(command)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = release_assets_check.main(["alpha-v0.4.49"], run=gh)
-        self.assertEqual(asked, [["gh", "release", "view", "alpha-v0.4.49", "--repo", "Dwreckgg/doa4-online", "--json", "assets"]])
+        self.assertEqual(asked[:1], ["view"])
+        self.assertLessEqual(asked.count("download"), 2)  # only the importer's, and only when it is the one of the pin
         return code, out.getvalue()
+
+    def old(self, files, *said, pin=PACKAGES[0]):
+        self.put(pin, files)
+        code, out = self.run_it(self.assets)
+        self.assertEqual((code, out.count(": ok")), (1, 3), out)
+        (line,) = [line for line in out.splitlines() if ": ok" not in line]
+        for words in (self.pins[pin]["name"], "tools/doa2u_stage.py", "docs/RELEASE_CHECKLIST.md", *said):
+            self.assertIn(words, line)
+        return line
+
+    def test_an_importer_without_the_stages(self):
+        without = {n: d for n, d in self.tree.items() if "/doa2u_importer/stages/" not in n}
+        self.assertGreater(len(self.tree) - len(without), 9)
+        for pin in self.PACKAGES:
+            self.assertIn("not there: doa2u_importer/stages/", self.old(without, pin=pin))
+            self.put(pin, self.tree)
+
+    def test_an_old_file_of_the_importer(self):
+        for name in ("doa2u/importer/doa2u_importer/stages/run.py", "doa2u/importer/doa2u_importer/data/expected_stages.json",
+                     "doa2u/importer/doa3_importer/__main__.py"):
+            data = self.tree[name]
+            for other in (data + b"#", data[:-2], data.replace(b"i", b"j", 1), b"", b"\0" + data):
+                self.old({**self.tree, name: other}, "not the same: " + name.split("/", 2)[2])
+            self.old({n: d for n, d in self.tree.items() if n != name}, "not there: " + name.split("/", 2)[2])
+
+    def test_a_file_too_many(self):
+        self.old({**self.tree, "doa2u/importer/doa2u_importer/stages/numpy.py": b"#"}, "not in this tree: doa2u_importer/stages/numpy.py")
+
+    def test_line_ends_do_not_count(self):
+        # the packager takes the files as they lie on its PC, where git may have given them other line ends
+        for end in (b"\n", b"\r\n"):
+            self.put(self.PACKAGES[0], {n: d if b"\0" in d else d.replace(b"\r\n", b"\n").replace(b"\n", end) for n, d in self.tree.items()})
+            self.assertEqual(self.run_it(self.assets)[0], 0)
+        self.assertTrue(any(b"\n" in d and b"\0" not in d for d in self.tree.values()))
+
+    def test_a_package_that_cannot_be_read(self):
+        name = self.pins[self.PACKAGES[0]]["name"]
+        failed = lambda command: subprocess.CompletedProcess(command, 1, "", "no network")  # noqa: E731
+        code, out = self.run_it(self.assets, download=failed)
+        self.assertEqual((code, out.count(": ok"), out.count("no network")), (1, 2, 2), out)
+
+        def cut(command):
+            with open(os.path.join(command[9], command[7]), "wb") as f:
+                f.write(self.files[command[7]][:-9])
+            return subprocess.CompletedProcess(command, 0, "", "")
+        self.assertEqual(self.run_it(self.assets, download=cut)[0], 1)
+        self.files[name] = b"no zip"
+        pin = self.pins[self.PACKAGES[0]]
+        pin.update(zip_bytes="6", sha256=sha(b"no zip"))
+        assets = [{**a, "size": 6, "digest": "sha256:" + sha(b"no zip")} if a["name"] == name else a for a in self.assets]
+        code, out = self.run_it(assets)
+        self.assertEqual((code, out.count(": ok")), (1, 3), out)
+
+    def test_packages_on_this_pc(self):
+        """--packages: the same look at the two importer packages before anything is uploaded; nothing is asked of GitHub."""
+        def gh(command, **how):
+            self.fail("gh was started")
+
+        def run_local(*folders):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = release_assets_check.main(["--packages", *folders], run=gh)
+            return code, out.getvalue()
+        folders = [os.path.join(self.root, "win"), os.path.join(self.root, "linux")]
+        for folder, pin in zip(folders, self.PACKAGES):
+            os.mkdir(folder)
+            with open(os.path.join(folder, self.pins[pin]["name"]), "wb") as f:
+                f.write(self.files[self.pins[pin]["name"]])
+        code, out = run_local(*folders)
+        self.assertEqual((code, out.count(": ok")), (0, 2), out)
+        code, out = run_local(folders[0])
+        self.assertEqual((code, out.count(": ok"), out.count("is not in")), (1, 1, 1), out)
+        self.put(self.PACKAGES[0], {})  # another pin than the file's
+        code, out = run_local(*folders)
+        self.assertEqual((code, out.count(": ok"), out.count("SHA-256")), (1, 1, 1), out)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for wrong in ([], ["alpha-v0.4.49", "--packages", folders[0]]):
+                with self.assertRaises(SystemExit):
+                    release_assets_check.main(wrong, run=gh)
 
     def test_four_pins(self):
         self.assertEqual(sorted(release_assets_check.PINS), sorted(n for n in os.listdir(REPO) if re.fullmatch(r"doa2u_.*_pin.*\.txt", n)))
@@ -243,7 +367,82 @@ class ReleaseAssets(unittest.TestCase):
         text = read("docs", "RELEASE_CHECKLIST.md")
         command, publish = text.find("tools/release_assets_check.py alpha-v<x.y.z>"), text.find("--draft=false")
         self.assertTrue(0 < text.rfind("gh release upload") < command < publish)
-        self.assertIn("the release's own commit", text[command - 400:command])
+        self.assertIn("the release's own commit", text[command - 600:command])
+        before = text.find("tools/release_assets_check.py --packages")
+        self.assertTrue(text.find("### Validate & commit pins") < before < text.find("### Upscaler assets"))
+
+
+class StageTestRunner(unittest.TestCase):
+    """tests/tools/run_stage_tests.py, the release's call of the stage tests: a test that had no games to look at is no pass."""
+
+    HEAD = "import os, unittest\nclass T(unittest.TestCase):\n"
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="stage_tests_")
+        self.addCleanup(folder.cleanup)
+        self.root = folder.name
+        self.games = [os.path.join(self.root, name) for name in ("doa2u", "doa4")]
+        for game in self.games:
+            os.mkdir(game)
+
+    def run_it(self, suites, *more, games=None, folder=None):
+        folder = folder or tempfile.mkdtemp(dir=self.root)
+        for name, body in suites.items():
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                f.write(self.HEAD + body + "if __name__ == '__main__': unittest.main()\n")
+        doa2u, doa4 = games or self.games
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = run_stage_tests.main(["--doa2u", doa2u, "--doa4", doa4, *more], folder=folder, needed=("json",))
+        return code, out.getvalue()
+
+    GOOD = "    def test_a(self): self.assertTrue(os.path.isdir(os.environ['DOA2U_TEST_FOLDER']) and os.path.isdir(os.environ['DOA4_TEST_FOLDER']))\n"
+    SKIP = "    @unittest.skip(%r)\n    def test_%s(self): pass\n"
+
+    def test_a_pass(self):
+        log = os.path.join(self.root, "log.txt")
+        code, out = self.run_it({"test_stage_a.py": self.GOOD, "test_stage_b.py": self.GOOD + self.SKIP % ("only on Linux", "b"),
+                                 "test_other.py": "    def test_a(self): self.fail('not a stage test')\n"}, "--log", log)
+        self.assertEqual(code, 0, out)
+        self.assertIn("test_stage_b.py: ok, 2 tests, 1 skipped (only on Linux)", out)
+        self.assertNotIn("test_other", out)
+        with open(log, encoding="utf-8") as f:
+            self.assertEqual(f.read().count("Ran "), 2)
+
+    def test_no_pass(self):
+        for name, body, said in (
+                ("every test skipped", self.SKIP % ("only on Linux", "a") + self.SKIP % ("only on Linux", "b"), "every test was skipped"),
+                ("no DOA2U", self.GOOD + self.SKIP % ("DOA2U_TEST_FOLDER is not set", "b"), "DOA2U_TEST_FOLDER is not set"),
+                ("no DOA4", self.GOOD + self.SKIP % ("DOA4_TEST_FOLDER is not set", "b"), "DOA4_TEST_FOLDER is not set"),
+                ("no numpy", self.GOOD + self.SKIP % ("numpy is not installed for this Python", "b"), "numpy is not installed"),
+                ("no test", "    pass\n", "no test"),
+                ("a failure", self.GOOD + "    def test_b(self): self.fail('here')\n", "here"),
+                ("no suite", "    nothing\n", "nothing")):
+            with self.subTest(name=name):
+                code, out = self.run_it({"test_stage_a.py": body, "test_stage_b.py": self.GOOD})
+                self.assertEqual(code, 1, out)
+                self.assertIn(said, out)
+                self.assertIn("test_stage_b.py: ok", out)  # the others run all the same
+
+    def test_a_skipped_class(self):
+        code, out = self.run_it({"test_stage_a.py": "    @classmethod\n    def setUpClass(cls): raise unittest.SkipTest('DOA4_TEST_FOLDER is not set')\n"
+                                                    + self.GOOD})
+        self.assertEqual(code, 1, out)
+
+    def test_what_it_needs(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            for games in ((self.games[0], os.path.join(self.root, "none")), (os.path.join(self.root, "none"), self.games[1])):
+                with self.assertRaises(SystemExit):
+                    self.run_it({"test_stage_a.py": self.GOOD}, games=games)
+            with self.assertRaises(SystemExit):
+                self.run_it({})
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                run_stage_tests.main(["--doa2u", self.games[0], "--doa4", self.games[1]], folder=self.root, needed=("no_such_module",))
+
+    def test_the_checklist_has_it(self):
+        text = read("docs", "RELEASE_CHECKLIST.md")
+        self.assertTrue(text.find("## 1. ") < text.find("tests/tools/run_stage_tests.py --doa2u ") < text.find("## 2. "))
+        self.assertEqual(run_stage_tests.NEEDED, ("numpy", "PIL"))
 
 
 class Repository(unittest.TestCase):
