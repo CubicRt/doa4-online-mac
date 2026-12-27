@@ -7,7 +7,7 @@ static void proof_arm(ProvenSecondStrip& p) {
   assert(p.Admit(2000,32,31,16.257*32,17.880*32,true,true));
 }
 static void seed_arm(SeededHeavySecond& p) {
-  assert(p.Admit(1501,11,0,true)); 
+  assert(p.Admit(1501,11,0,true));
   // Actual observed entry ramp 1501 -> 1895 in 28 frames, then full heavy.
   for(unsigned i=0;i<28;++i) assert(p.Observe(1501+14*i,11,16.7+0.012*i,true,true));
   assert(p.Observe(1895,11,17.1,true,true));assert(p.active());
