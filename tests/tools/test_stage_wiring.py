@@ -103,10 +103,10 @@ class StageWiring(unittest.TestCase):
         info = info[:info.index("return info;")]
         self.assertIn("if (Doa2uSwapsDone() && doa2u_section_for_ != flow.results()) {", info)
         inside, after = info.split("doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;")
-        self.assertRegex(inside, r"doa2u_section_for_ = flow\.results\(\); doa2u_info_\.section = doa4::doa2u_import::ReadSection\(user_data_, "
-                         r"ExeFolder\(\), doa4::doa2u_importer::GameReleasePin\(\), stages_damaged_, stages_listed_\.custom\); "
-                         r"doa2u_info_\.section\.swap_problem = doa2u_swap_problem_; "
-                         r"doa2u_info_\.section\.stages_swap_problem = stages_swap_problem_; \}")
+        self.assertIn("doa2u_section_for_ = flow.results(); doa2u_info_.section = doa4::doa2u_import::ReadSection( user_data_, "
+                      "ExeFolder(), doa4::doa2u_importer::GameReleasePin(), {.swap_problem = doa2u_swap_problem_, "
+                      ".stages_swap_problem = stages_swap_problem_, .stages_damaged = stages_damaged_, "
+                      ".custom_stages = stages_listed_.custom}, flow.answered()); }", inside)
         self.assertEqual(app.count("ReadSection("), 1)
         self.assertNotRegex(after, "ReadSection|ReimportNote|StagesCurrent|exists")  # every frame
         # the copy of the last import is filled in only once and never over one the player picked

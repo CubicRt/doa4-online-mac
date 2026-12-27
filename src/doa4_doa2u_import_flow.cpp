@@ -118,6 +118,28 @@ bool EndedWell(const Result& r) {
 // What the refusals of `stages` call DOA4's file and the entries it is asked for (convert.py); any other name is one of DOA2U's.
 bool IsDoa4File(std::string_view name) { return name == "stg.afs" || name == "stage_AQU.tp" || name == "sBRI_dat.bin"; }
 
+// " (a, b)" when the detail of a refusal is file names, else "": it may also be a sentence, or a name of the importer's own.
+std::string FilesText(std::string_view detail) {
+  constexpr std::string_view kInUse = " is in use";
+  std::string names(detail);
+  if (detail.ends_with(kInUse)) {
+    names = Utf8(PathFromUtf8(std::string(detail.substr(0, detail.size() - kInUse.size()))).filename());
+  }
+  for (size_t at = 0; at <= names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string_view name = std::string_view(names).substr(at, end - at);
+    if (name.find('.') == name.npos || name.find(' ') != name.npos) return {};
+    at = end + 2;
+  }
+  return " (" + names + ")";
+}
+
+// Of a stage update: the DOA2U files that an earlier import kept are missing or damaged, so it cannot succeed without the disc.
+bool KeptFilesBad(const StageResult& s) {
+  if (s.state != StageResult::State::kRefused || IsDoa4File(s.detail)) return false;
+  return s.code == "missing-file" || (s.code == "game-files" && !FilesText(s.detail).empty());
+}
+
 // The bytes of a file, at most `most`. kDamaged: it is not there. kUnread: it is there and cannot be read right now.
 struct FileText {
   LibraryState state = LibraryState::kDamaged;
@@ -462,7 +484,7 @@ struct FlowBridge {
     if (!child.error.empty()) return {.state = State::kFailed, .detail = child.error};
     StageResult s = JudgeStages(child.lines, child.exit_code, R.cancel.load());
     s.log = child.log;
-    s.needs_disc = doa2u.empty() && s.state == State::kRefused && s.code == "missing-file" && !IsDoa4File(s.detail);
+    s.needs_disc = doa2u.empty() && KeptFilesBad(s);
     if (s.state == State::kPartial && !ReadStageFailures(s.report, s)) {
       PostLog(run, "the stage report " + Utf8(s.report) + " could not be read: which stages failed is not known");
     }
@@ -936,30 +958,24 @@ std::string StageTitles(const std::vector<std::string>& names) {
   return out;
 }
 
-// " (a, b)" when the detail of a refusal is file names, else "": it may also be a sentence, or a name of the importer's own.
-std::string FilesText(std::string_view detail) {
-  constexpr std::string_view kInUse = " is in use";
-  std::string names(detail);
-  if (detail.ends_with(kInUse)) {
-    names = Utf8(PathFromUtf8(std::string(detail.substr(0, detail.size() - kInUse.size()))).filename());
+// The reasons that stop either part in the same way: their sentence, or "" for another one. `error`: the detail of the result.
+std::string CommonReason(const std::string& error, const std::string& again) {
+  if (error.starts_with("the importer could not be started")) return "the importer could not be started. Please " + again + ".";
+  if (error.find("import is running") != std::string::npos) {
+    return "another copy of the game is importing right now. Wait until it has finished, then " + again + ".";
   }
-  for (size_t at = 0; at <= names.size();) {
-    const size_t end = std::min(names.find(", ", at), names.size());
-    const std::string_view name = std::string_view(names).substr(at, end - at);
-    if (name.find('.') == name.npos || name.find(' ') != name.npos) return {};
-    at = end + 2;
-  }
-  return " (" + names + ")";
+  return {};
 }
 
-// Why the stages of a kRefused or kFailed result were not made. `again`: "import again" or "update again". *log: the text says
-// nothing that a player could act on, so the log is named.
-std::string WhyNoStages(const StageResult& s, const fs::path& user_data, const std::string& again, bool* log) {
+// Why the stages of a kRefused or kFailed result were not made. *log: the text says nothing that a player could act on, so the
+// log is named.
+std::string WhyNoStages(const StageResult& s, const fs::path& user_data, bool update, bool* log) {
+  const std::string again = update ? "update again" : "import again";
   const std::string& code = s.code;
   const auto says = [&](std::string_view words) { return s.detail.find(words) != std::string::npos; };
   const std::string files = FilesText(s.detail);
   const bool doa4 = IsDoa4File(s.detail);
-  if (s.needs_disc) {
+  if (s.needs_disc || (update && KeptFilesBad(s))) {
     return "the DOA2U files of your last import are missing or damaged. Choose your DOA2U disc image or folder and import again.";
   }
   if (code == "old-importer") return "a newer version of the game is needed for them.";
@@ -967,10 +983,8 @@ std::string WhyNoStages(const StageResult& s, const fs::path& user_data, const s
     return "there is not enough free space in " + Utf8(user_data) + ". They need " + FormatMB(kStagePeakBytes) + ". Make room, then " +
            again + ".";
   }
+  if (const std::string common = CommonReason(s.detail, again); !common.empty()) return common;
   if (code == "locked") {
-    if (says("import is running")) {
-      return "another copy of the game is importing right now. Wait until it has finished, then " + again + ".";
-    }
     return "another program is using a file they need" + files + ". Close that program, then " + again + ".";
   }
   if ((code == "missing-file" || code == "other-version") && doa4 && s.detail != "stg.afs") {  // an entry of stg.afs
@@ -978,7 +992,7 @@ std::string WhyNoStages(const StageResult& s, const fs::path& user_data, const s
   }
   if (code == "missing-file") {
     if (doa4) return "a file is missing from your DOA4 game files" + files + ".";
-    return "a file is missing from your DOA2U disc or folder" + files + ". Choose a complete copy, then " + again + ".";
+    return "a file is missing from your DOA2U disc or folder" + files + ". Choose a complete copy, then import again.";
   }
   if (code == "other-version") {
     if (doa4) return "your DOA4 game files are not a version they can be made from.";
@@ -987,10 +1001,9 @@ std::string WhyNoStages(const StageResult& s, const fs::path& user_data, const s
   }
   if (code == "game-files" && doa4) return "one of your DOA4 game files is damaged" + files + ".";
   if (code == "game-files" && !files.empty()) {
-    return "a file of your DOA2U copy is damaged" + files + ". Check the disc image or folder, then " + again + ".";
+    return "a file of your DOA2U copy is damaged" + files + ". Check the disc image or folder, then import again.";
   }
   if (code == "failed" && says("not enough memory")) return "there is not enough memory. Close other programs, then " + again + ".";
-  if (s.log.empty()) return "the importer could not be started. Please " + again + ".";
   *log = true;
   if (code == "game-files") return "the files they are made from could not be used.";  // or a fault of ours
   return "the importer stopped with an error.";
@@ -1002,7 +1015,7 @@ std::string UnreadText(const std::string& file, const char* what, const std::str
 }
 
 // `nothing_new`: the end of the line that says what became of the stages that were there, or "".
-void AddStageLines(const StageResult& s, const fs::path& user_data, const std::string& again, const std::string& nothing_new,
+void AddStageLines(const StageResult& s, const fs::path& user_data, bool update, const std::string& nothing_new,
                    std::vector<ResultLine>& lines) {
   using State = StageResult::State;
   bool log = false;
@@ -1034,7 +1047,7 @@ void AddStageLines(const StageResult& s, const fs::path& user_data, const std::s
       }
       [[fallthrough]];
     case State::kFailed:
-      lines.push_back({"The DOA2U stages could not be made: " + WhyNoStages(s, user_data, again, &log) + nothing_new, false});
+      lines.push_back({"The DOA2U stages could not be made: " + WhyNoStages(s, user_data, update, &log) + nothing_new, false});
       break;
     case State::kCancelled:
       lines.push_back({"The import was cancelled before the DOA2U stages were ready." + nothing_new, false});
@@ -1043,16 +1056,22 @@ void AddStageLines(const StageResult& s, const fs::path& user_data, const std::s
       lines.push_back({std::string(kStagesCurrentLine)});
       break;
     case State::kNotRun:
-      lines.push_back({UnreadText(s.kept_unread, "stages", again), false});
+      lines.push_back({UnreadText(s.kept_unread, "stages", update ? "update again" : "import again"), false});
       break;
   }
   if (log && !s.log.empty()) lines.push_back({"Log: " + Utf8(s.log), false});
 }
 
-// What became of the costumes, without the restart. Unchanged since before there were stages, but for a run that goes on to them.
+// What became of the costumes, without the restart. Without a stage step in the words of before there were stages, details and
+// all; beside one in plain words: the details are in the log then.
 std::vector<std::string> CostumeLines(const Result& r, const fs::path& user_data) {
   std::vector<std::string> lines;
   const auto with_detail = [&](const std::string& head) {
+    // beside a stage step a refusal's "<path>: <why>" gives the file's name alone
+    if (r.stages) {
+      const std::string path = r.detail.substr(0, r.detail.find(": "));
+      return head + FilesText(Utf8(PathFromUtf8(path).filename())) + ". Nothing was changed.";
+    }
     return r.detail.empty() ? head + ". Nothing was changed." : head + " (" + r.detail + "). Nothing was changed.";
   };
   switch (r.outcome) {
@@ -1095,16 +1114,24 @@ std::vector<std::string> CostumeLines(const Result& r, const fs::path& user_data
         lines.push_back("Needs " + FormatMB(r.bytes_needed) + " free in " + Utf8(folder) + "; " +
                         FormatMB(r.bytes_free) + " free. Nothing was changed.");
       } else {
-        lines.push_back(with_detail("Not enough free space in " + Utf8(folder)));
-        if (r.stages) lines.push_back("The costumes need " + FormatMB(kImportPeakBytes) + ". Make room, then import again.");
+        if (r.stages) {
+          lines.push_back("Not enough free space in " + Utf8(folder) + ". Nothing was changed.");
+          lines.push_back("The costumes need " + FormatMB(kImportPeakBytes) + ". Make room, then import again.");
+        } else {
+          lines.push_back(with_detail("Not enough free space in " + Utf8(folder)));
+        }
       }
       break;
     }
     case Outcome::kNoWriteAccess:
       lines.push_back(with_detail("A file the import needs cannot be written"));
+      if (r.stages && !r.log.empty()) lines.push_back("Log: " + Utf8(r.log));
       break;
     case Outcome::kReadError:
       lines.push_back(with_detail("The DOA2U files could not be read"));
+      if (r.stages) {
+        lines[0].insert(lines[0].size() - kNothingChanged.size(), "Check the disc image or folder, then import again. ");
+      }
       break;
     case Outcome::kMissingImporter:
       lines.emplace_back(kMissingImporterLine);
@@ -1116,7 +1143,14 @@ std::vector<std::string> CostumeLines(const Result& r, const fs::path& user_data
       lines.emplace_back(kAsciiLimitLine);
       break;
     case Outcome::kFailed:
-      lines.push_back(with_detail(r.stages ? "The DOA2U costumes could not be made" : "The DOA2U import failed"));
+      if (r.stages) {
+        const std::string common = CommonReason(r.detail, "import again");
+        lines.push_back("The DOA2U costumes could not be made: " +
+                        (common.empty() ? "the importer stopped with an error." : common) + " Nothing was changed.");
+        if (!common.empty()) break;
+      } else {
+        lines.push_back(with_detail("The DOA2U import failed"));
+      }
       if (!r.log.empty()) lines.push_back("Log: " + Utf8(r.log));
       break;
     case Outcome::kDownloadFailed: {  // spec 4.4; the parenthesis only when there is a reason
@@ -1172,6 +1206,14 @@ std::vector<ResultLine> ResultScreenFor(const Result& r, const fs::path& user_da
   std::vector<ResultLine> out;
   const bool stages_new = r.stages && Waits(*r.stages), changed = r.outcome == Outcome::kReady || stages_new;
   const bool update = r.outcome == Outcome::kNotRun && !r.costumes_current && r.kept_unread.empty();
+  if (r.outcome == Outcome::kFailed && r.stages && !stages_new) {  // both parts for one reason: one sentence
+    const std::string why = CommonReason(r.detail, "import again");
+    if (!why.empty() && why == CommonReason(r.stages->detail, "import again")) {
+      out.push_back({"The DOA2U costumes and stages could not be made: " + why + " " + std::string(kNothingChanged), false});
+      if (r.restart_needed) out.push_back({std::string(kRestartEarlierLine)});
+      return out;
+    }
+  }
   bool said = false;  // that nothing was changed
   for (std::string& line : CostumeLines(r, user_data)) {
     if (line.ends_with(kNothingChanged)) {
@@ -1182,7 +1224,7 @@ std::vector<ResultLine> ResultScreenFor(const Result& r, const fs::path& user_da
   }
   if (r.stages) {
     const std::string nothing_new = changed ? " Stages you already have stay." : said ? "" : " " + std::string(kNothingChanged);
-    AddStageLines(*r.stages, user_data, update ? "update again" : "import again", nothing_new, out);
+    AddStageLines(*r.stages, user_data, update, nothing_new, out);
   }
   if (changed) {
     out.push_back({std::string(kRestartLine)});
@@ -1605,18 +1647,23 @@ Current StagesCurrent(const fs::path& user_data, const NextVersions& next) {
 }
 
 Section ReadSection(const fs::path& user_data, const fs::path& exe_folder, const std::optional<doa2u_importer::Pin>& pin,
-                    bool stages_damaged, bool custom_stages) {
+                    const AtStart& at_start, const Answered& answered) {
   Section out;
+  // what a run has made or found whole since is not what the game saw at its start
+  if (!answered.costumes) out.swap_problem = at_start.swap_problem;
+  if (!answered.stages) out.stages_swap_problem = at_start.stages_swap_problem;
+  out.needs_disc = answered.needs_disc;
   const NextVersions next = VersionsOfNextImport(exe_folder, pin);
   const InUse costumes = FindInUse(kSwapGame, user_data), stages = FindInUse(kStageSwap, user_data);
-  out.waits = costumes.waits || stages.waits;
+  out.costumes_wait = costumes.waits;
+  out.stages_wait = stages.waits;
   out.costumes = costumes.waits || FileThere(costumes.folder / "manifest.txt") != LibraryState::kDamaged;
   out.kept_files = FileThere(user_data / "stages_work" / "sources" / "sources.txt") != LibraryState::kDamaged;
   if (!costumes.waits) {
     out.reimport_note = ReimportNote(user_data, exe_folder, pin ? std::optional(pin->library_version) : std::nullopt,
                                      PinConversionVersion(exe_folder, pin));
   }
-  if (custom_stages || !next.stages) return out;
+  if (at_start.custom_stages || !next.stages) return out;
   if (StagesCurrent(user_data, next).due()) {
     const FileText text = ReadNow(stages.folder / "manifest.txt", uint64_t(1) << 20);
     const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text.bytes);
@@ -1629,13 +1676,15 @@ Section ReadSection(const fs::path& user_data, const fs::path& exe_folder, const
     } else {
       out.stages = manifest.stages_version < *next.stages ? Section::Stages::kOlder : Section::Stages::kDamaged;
     }
-  } else if (stages_damaged && !stages.waits) {
-    out.stages = Section::Stages::kDamaged;
+  } else if (at_start.stages_damaged && !answered.stages && !stages.waits) {
+    out.stages = Section::Stages::kNotUsable;
   }
   return out;
 }
 
-bool UpdateOffered(const Section& section) { return section.stages != Section::Stages::kFine && section.kept_files; }
+bool UpdateOffered(const Section& section) {
+  return section.stages != Section::Stages::kFine && section.kept_files && !section.needs_disc;
+}
 
 std::vector<std::string> SectionNotes(const Section& section, const Result* result) {
   using Stages = Section::Stages;
@@ -1645,32 +1694,41 @@ std::vector<std::string> SectionNotes(const Section& section, const Result* resu
   }
   if (!section.reimport_note.empty() && !(result && result->restart_needed)) notes.push_back(section.reimport_note);
   if (result) return notes;
-  // what is wrong with the stages, and what another import does about it when the button is not there
-  const auto stages = [&](const char* what, const char* import_again) {
-    notes.push_back(what + std::string(UpdateOffered(section) ? " They can be made again without the disc." : import_again));
+  // What is wrong with the stages, and what helps. The kept files may be damaged, or those of an incomplete copy, so nothing says
+  // that the update will do: another import is named beside it.
+  const auto stages = [&](const std::string& what, const char* import_again, const char* from = "") {
+    notes.push_back(what + (UpdateOffered(section) ? " Update them, or import again" + std::string(from) + "." : import_again));
   };
   switch (section.stages) {
     case Stages::kFine:
       break;
     case Stages::kNone:
       if (section.kept_files) {
-        stages("The DOA2U stages are missing.", "");
+        stages("The DOA2U stages are missing.", " Import again to add them.");
       } else if (section.costumes) {
-        notes.emplace_back(kNewStagesLine);
+        // kReimportLine asks for the costumes to be made again, so no word that they stay
+        notes.emplace_back(section.reimport_note.empty() ? kNewStagesLine : kNewStagesOlderLine);
       }
       break;
     case Stages::kIncomplete:
-      stages("Not all three DOA2U stages are there.", " Import again to get them all.");
+      stages("Not all three DOA2U stages are there.", " Import again from a complete DOA2U copy to get them all.",
+             " from a complete DOA2U copy");
       break;
     case Stages::kOlder:
       stages("There is a newer version of the DOA2U stages.", " Import again to get it.");
       break;
     case Stages::kDamaged:
-      stages("A file of the DOA2U stages is damaged or missing.", " Import again to repair them.");
+    case Stages::kNotUsable:
+      if (!section.stages_swap_problem.empty()) break;  // it is about the same files
+      stages(section.stages == Stages::kDamaged ? "A file of the DOA2U stages is damaged."
+                                                : "A file of the DOA2U stages could not be read, or is damaged.",
+             " Import again to repair them.");
       break;
   }
-  // a swap problem says itself that something waits
-  if (section.waits && section.swap_problem.empty() && section.stages_swap_problem.empty()) notes.emplace_back(kRestartEarlierLine);
+  // a swap problem says itself why its own kind waits
+  if ((section.costumes_wait && section.swap_problem.empty()) || (section.stages_wait && section.stages_swap_problem.empty())) {
+    notes.emplace_back(kRestartEarlierLine);
+  }
   return notes;
 }
 
@@ -1742,6 +1800,15 @@ void Flow::Finish(Result r) {
     if (!r.stages->detail.empty()) line += ": " + r.stages->detail;
     for (const std::string& name : r.stages->failed) line += ", " + name + " failed";
     Log(line);
+  }
+  if (r.outcome == Outcome::kReady || r.costumes_current) answered_.costumes = true;
+  if (r.stages) {
+    using State = StageResult::State;
+    const State state = r.stages->state;
+    if (Waits(*r.stages) || state == State::kCurrent) answered_.stages = true;
+    if (r.stages->needs_disc) answered_.needs_disc = true;
+    // not after kPartial: the files that failed may still be the kept ones
+    if (state == State::kOk || state == State::kCurrent) answered_.needs_disc = false;
   }
   result_ = std::move(r);
   stage_ = Stage::kResult;

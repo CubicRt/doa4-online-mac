@@ -61,7 +61,7 @@ No building required — just download, extract, and point the game at your disc
 
    - **DOA4 files:** Pick your *Dead or Alive 4* `.iso` (extracted to `game/` beside the executable by default) or an already extracted folder.
    - **Optional — DOAX2 swimsuits:** Pick your **USA** *DOAX2* `.iso` or folder to build all 367 swimsuits locally (~240 MB in `user/doax2_suits` on Windows, ~560 MB on Linux), or skip and import later from **Esc -> Extras**.
-   - **Optional — DOA2U costumes (Windows):** Pick your **NTSC** *DOA2U* `.iso` or folder to import in the background (~1–2 minutes on a fast PC), or skip and import later from **Esc -> Extras**.
+   - **Optional — DOA2U costumes and stages (Windows):** Pick your **NTSC** *DOA2U* `.iso` or folder to import the costumes and three stages in the background (~1–2 minutes on a fast PC), or skip and import later from **Esc -> Extras**.
    - **Optional — DOA3 costumes (Windows):** Pick your **Japan edition** *Dead or Alive 3* `.iso` or folder to import in the background (~3 minutes on a fast PC), or skip and import later from **Esc -> Extras**.
 4. **Play online.** Select **DOA ONLINE** from the in-game **MODE SELECT** menu to join or create a public lobby — no Xbox account or port forwarding needed. Set your gamertag anytime in **Esc -> Online**.
 
@@ -200,7 +200,7 @@ Build **367 swimsuits** (grouped into 113 colour-variant slots) from *Dead or Al
 Build the costumes of *Dead or Alive 2 Ultimate* (including hairstyles, underwear variants, and accessories) locally from your own disc. They work both **offline** and in **DOA ONLINE** rooms.
 
 - **Required disc & platform:** Your own **NTSC** *DOA2U* `.iso` or extracted folder (PAL is not supported; folder path must use ASCII letters). **Windows only** for now.
-- **How to import:** Offered during first-run setup or anytime via **Esc -> Extras -> Import DOA2U (NTSC) costumes...**. Runs in the background while you play; click **Restart now** when finished.
+- **How to import:** Offered during first-run setup or anytime via **Esc -> Extras -> Import DOA2U (NTSC) costumes and stages...**. The same import makes three stages for offline fights: Frozen Peaks, New Zack Island and Aquarium. Runs in the background while you play; click **Restart now** when finished.
 - **One-time importer download:** The first DOA2U or DOA3 import automatically downloads and SHA-256-verifies the shared `DOA2U-importer-<id>.zip` (~31 MB download on Windows, ~55 MB on Linux, unpacked into `doa2u/` beside the exe) from GitHub Releases. If the download fails, you can retry or manually extract `doa2u/` from the release page beside `dead_or_alive_4.exe`.
 - **Time & space:** Cold import takes **~1 min 40 sec** on a fast PC (longer on slower CPUs); warm re-imports take **~6 seconds**. Needs ~3 GB free in `user/` while working (+~4.2 GB temporarily if extracting from an `.iso`). Output goes to `user/costumes/doa2u`.
 - **Thanks to cambion0685 (Discord)**, whose DOA2U model editor and conversion engine powers this feature (see [Credits](#credits)).

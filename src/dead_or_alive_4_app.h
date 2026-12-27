@@ -681,10 +681,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }
       doa2u_section_for_ = flow.results();
       // P10: a release exe compares with its pin's versions, a self-built one with those of the importer beside it.
-      doa2u_info_.section = doa4::doa2u_import::ReadSection(user_data_, ExeFolder(), doa4::doa2u_importer::GameReleasePin(),
-                                                            stages_damaged_, stages_listed_.custom);
-      doa2u_info_.section.swap_problem = doa2u_swap_problem_;
-      doa2u_info_.section.stages_swap_problem = stages_swap_problem_;
+      doa2u_info_.section = doa4::doa2u_import::ReadSection(
+          user_data_, ExeFolder(), doa4::doa2u_importer::GameReleasePin(),
+          {.swap_problem = doa2u_swap_problem_, .stages_swap_problem = stages_swap_problem_, .stages_damaged = stages_damaged_,
+           .custom_stages = stages_listed_.custom},
+          flow.answered());
     }
     doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
     info.game_root = SuitsGameRoot();

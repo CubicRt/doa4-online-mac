@@ -110,6 +110,8 @@ inline constexpr std::string_view kNothingChanged = "Nothing was changed.";
 // The stages. Costumes are there and stages are not (design D2):
 inline constexpr std::string_view kNewStagesLine =
     "New: three DOA2U stages. Import again to add them. Your costumes stay.";
+// The same beside kReimportLine.
+inline constexpr std::string_view kNewStagesOlderLine = "New: three DOA2U stages. Import again to add them.";
 inline constexpr std::string_view kUpdateStagesButton = "Update the DOA2U stages";
 // In place of the chosen line while a stage update runs.
 inline constexpr std::string_view kUpdatingLine =
@@ -314,6 +316,11 @@ struct Effects {
 };
 
 struct ResultLine;
+// Flow::answered: what the runs of this process have settled of what the game found at its start (AtStart).
+struct Answered {
+  bool costumes = false, stages = false;  // made, or read through and found current
+  bool needs_disc = false;                // a stage update found the kept files missing or damaged, and no run has made all the stages since
+};
 struct Token;  // the guard a posted callback checks
 struct Run;    // what the worker holds (flow.cpp)
 struct FlowBridge;
@@ -366,6 +373,7 @@ class Flow {
   std::vector<std::string> ResultLines() const;           // kResult only
   std::vector<ResultLine> ResultScreen() const;           // the same lines, with their colour
   bool update() const { return update_; }  // the last Start was a stage update, which does not use source()
+  const Answered& answered() const { return answered_; }
   int results() const { return results_; }  // how many runs have ended: what was read about the user data before is old
   bool can_retry() const;  // kResult, a part of it did not end well, and not kUnsupported / kMissingImporter
                            // (kDownloadFailed and kUnpackFailed: true, the import can be started again)
@@ -400,6 +408,7 @@ class Flow {
   bool image_ = false;
   bool update_ = false;                             // a stage update
   int results_ = 0;
+  Answered answered_;
   bool costumes_due_ = false, stages_due_ = false;  // FindDue's
   std::string costumes_unread_, stages_unread_;     // Current::unread
   uint64_t disc_bytes_ = 0;  // what the extract of the image writes (0: a folder source); set by Start
@@ -571,21 +580,28 @@ struct Section {
     kNone,        // there are none
     kIncomplete,  // one or two are missing
     kOlder,       // an older version than the next import makes
-    kDamaged      // a file of the set was missing, damaged or in use when the game read it at its start
+    kDamaged,     // the manifest of the set is damaged, or names too few files
+    kNotUsable    // a file could not be used when the game read the set at its start: damaged, missing or only in use then
   };
-  std::string swap_problem, stages_swap_problem;  // CompleteSwapAtStart's texts
+  std::string swap_problem, stages_swap_problem;  // AtStart's, "" once a run has answered them
   std::string reimport_note;                      // ReimportNote, "" while finished costumes wait for the next start
   Stages stages = Stages::kFine;
   bool costumes = false;    // installed, or finished and waiting
-  bool kept_files = false;  // the DOA2U files of an earlier import are there, so a stage update needs no disc
-  bool waits = false;       // finished costumes or stages wait for the next start
+  bool kept_files = false;  // there is a list of DOA2U files that an earlier import kept; whether they are whole is not known
+  bool needs_disc = false;  // Answered::needs_disc
+  bool costumes_wait = false, stages_wait = false;  // finished, for the next start
 };
-// Reads the user data for a Section, all but the two swap problems. It opens the markers, manifests and version files only, never
-// the files that a manifest names, so it takes a few ms. Not for each frame all the same: the app calls it once after the swaps
-// at start, and once after each run (Flow::results). `stages_damaged`: what the game saw when it read the set at its start.
-// `custom_stages`: a self-built game uses its own stage folders, so nothing is said about the set.
+// What the game found at its start: CompleteSwapAtStart's texts, whether a file of the installed stages could not be used, and
+// whether a self-built game uses stage folders of its own (then nothing is said about the set).
+struct AtStart {
+  std::string swap_problem, stages_swap_problem;
+  bool stages_damaged = false, custom_stages = false;
+};
+// Reads the user data for a Section. It opens the markers, manifests and version files only, never the files that a manifest
+// names, so it takes a few ms. Not for each frame all the same: the app calls it once after the swaps at start, and once after
+// each run (Flow::results).
 Section ReadSection(const std::filesystem::path& user_data, const std::filesystem::path& exe_folder,
-                    const std::optional<doa2u_importer::Pin>& pin, bool stages_damaged, bool custom_stages);
+                    const std::optional<doa2u_importer::Pin>& pin, const AtStart& at_start, const Answered& answered);
 // The lines under the choice; with a `result` only those that it does not answer.
 std::vector<std::string> SectionNotes(const Section& section, const Result* result);
 bool UpdateOffered(const Section& section);  // the button kUpdateStagesButton
