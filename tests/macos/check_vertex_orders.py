@@ -9,8 +9,10 @@ fetch = (root / "pipeline/shader/dxbc_translator_fetch.cpp").read_text()
 key = command[command.index("template <typename Bindings, typename Registers>\nuint32_t Doa4VertexByteOrders"):
               command.index("bool Doa4MapBatchEnabled()")]
 decode = fetch[fetch.index("    if (orders & (1u << 16))"):fetch.index("  if (fixed_order >= 0)")].rstrip()[:-1]
-ops = fetch[fetch.index("      if (fixed_order == 1 || fixed_order == 2)"):
-            fetch.index("      PopSystemTemp();", fetch.index("      if (fixed_order == 1 || fixed_order == 2)"))]
+# Extract the legacy exact byte-swap branch, not the closing brace of
+# the new optional simple-swap alternative.
+ops_start = fetch.index("        if (fixed_order == 1 || fixed_order == 2)")
+ops = fetch[ops_start:fetch.index("\n      }\n      PopSystemTemp();", ops_start)]
 source = """
 #include <cassert>
 #include <cstdint>

@@ -763,3 +763,106 @@ output channels even when surround routing is unsuitable. Set
 `DOA4_MAC_SPEAKERS=auto` or `DOA4_MAC_SPEAKERS=surround` for a suitable
 external audio device. Confirm effects and voices in a match; this is an
 audio-routing hypothesis rather than a verified sound fix.
+
+### Offline native-4K regression tests
+
+The optional local controller driver uses a temporary copy of the configured
+offline save (Alpha-152 must already be unlocked). It does not change the
+normal save, enter an online session, or persist test display settings. It
+checks the actual selected stage, captures the starting and ending image,
+and, for Kyoto, reads the two fighters' height and active-round state. Nassau also verifies
+the active-round state. The strict Kyoto result excludes the first aggregate after entering combat
+and aborts a lower-tier fall, a replay/KO, or a stage change. A short upper
+run is not a sustained 60 FPS pass.
+
+```sh
+cmake --build --preset mac-arm64-metal
+python3 tools/macos_offline_benchmark.py --stage kyoto-day --scale 3 \
+  --fullscreen --exclusive-resolution 3840x2160 --seconds 75
+```
+
+Omit `--exclusive-resolution` to use the normal display mode. Add `--msaa`
+to separately measure enabled MSAA, and `--pass-timing` for Metal pass-stage
+timestamps. `--stage heliport` is the original Alpha mirror regression;
+`--stage nassau` selects Nassau Station. Ordinary CPU combat is the default;
+add `--teleports` explicitly for the original teleport stress fixture, and
+`--long-match` for the disposable save's maximum life/no-limit settings.
+The test prints the isolated
+output directory. Repeat runs may use `--warm-cache-from <completed-test>/user/cache`
+to reuse only generated shader caches.
+
+The following exact optimizations are enabled in the Mac launcher, with
+environment overrides for regressions:
+
+- `XE_METAL_CACHED_TILED_PUBLISH`: cache and coalesce byte-exact tiled
+  GPU-current guest publication spans; keep the existing mirror-backed
+  memory and all padding.
+- `XE_METAL_DOA4_CPU_INDEX`: use the existing CPU-normalized index
+  upload where it avoids repeating the GPU byte swap.
+- `XE_METAL_DOA4_VERTEX_RANGE`: specialize only the index range
+  operations proven to be no-ops in the current draw.
+- `XE_METAL_DOA4_POT_FETCH_OFFSETS`: specialize exact power-of-two
+  texture-coordinate offsets.
+- `XE_METAL_DOA4_565_DIRECT_LOAD`: direct native single-level B5G6R5
+  loads (all 65,536 packed values verified on the GPU).
+- `XE_METAL_DOA4_NATIVE_DEPTH_MATERIALIZE`: exact hardware materialization
+  of proven uniform native-depth prefixes.
+- `XE_METAL_DOA4_1X_SAVE_PADDING`: preserve independent padding in
+  native RGBA8 saves.
+
+On the tested Mac, a 75-second native 4K, no-MSAA Tritower Heliport
+Alpha-152 mirror run with those three optimizations and
+`XE_METAL_ENCODER_STATUS=0` measured 55.8 FPS median, 54.0 FPS minimum
+across heavy combat windows, and no windows below 30 FPS. This is a
+verified improvement against the previous persistent collapse, **not**
+a claim that native 4K is locked to 60 FPS. The strict Kyoto upper-area
+target remains unfinished. The dual-controller fixture verified 60.1 seconds
+on the upper bridge (both Alpha-152, no time limit, predominantly guarding):
+48.8 FPS median, 46.7 FPS minimum, 22 complete windows and none below 30.
+The later structured-control-flow/direct-565 build completed 58.9 seconds
+of active upper combat with 56.3 FPS median and 54.0 minimum, followed by a
+KO. The revised fixture completed 75.3 seconds of active upper combat
+with 56.0 FPS median, 53.0 minimum, and no windows below 30 FPS. The
+60-FPS target remains pending. An ordinary 6.4-second stage-selection
+dwell naturally produced an upper-area end spawn in one run: 30.1 seconds
+of valid active combat, 56.9 FPS median, 53.7 minimum (heavier view around
+1,950 draws/frame). Spawn varies, so repeat and inspect the initial XYZ
+and screenshot rather than assuming a dwell guarantees one location.
+Use `--dual-pad --dual-motion endpoint --endpoint-radius 3.0` to measure
+only an upper bridge end, excluding the walking setup, or
+`--spawn-wait` to vary ordinary stage-confirm timing. Location summaries
+report each swap window's observed fighter coordinates and displacement.
+
+Nassau Station (the Halo stage) was tested against the CPU at the same
+native 3840x2160, MSAA-off, MetalFX-off settings. The regular-attack
+test with the established 4K profile verified 23.9 seconds of active
+combat before the KO, nine complete windows, 57.8 FPS median and 56.6
+FPS minimum, with no windows below 30 FPS. The optional half-snapshot
+comparison reached 56.8 FPS median, 54.9 minimum over 19.4 seconds;
+it is not enabled in the established profile. Neither result is a
+strict 60 FPS pass. MSAA-on remains a separate unverified stress case.
+
+For local performance development, prefix the normal launcher or the
+benchmark with `DOA4_MAC_4K_PERF=1` to enable the exact, proof-gated
+experimental renderer profile evaluated in these runs. The profile does
+not set a resolution or alter MSAA or visual settings. Leave it unset for
+the existing default renderer while the remaining regression tests run.
+
+The additional fused color/depth aliases, specialized tile packing, and
+dead-load and neutral-output experiments are opt-in until both timing and
+rendering correctness are established. The alias and tile pack GPU conformance
+tests check bit-exact outputs and unchanged padding; they do not prove
+a frame-rate win. In particular, the standalone tile pack and fused
+aliases did not materially improve Kyoto in the first comparisons.
+The optional `XE_METAL_DOA4_HALF_RGBA8_SNAPSHOT=1` path passed a
+76,228,480-byte GPU comparison (no mismatches), but did not improve
+Nassau in its first run and remains disabled by default.
+Do not enable zero-copy shared memory as a performance workaround:
+the in-flight CPU write observer detected real write hazards.
+
+CPU-only focused tests include `tests/macos/check_strip_load.py`,
+`check_uniform_depth_prefix.py`, `check_vertex_index_range.py`, and
+`check_deferred_depth_clear.py`. Metal hardware conformance sources
+`tests/macos/uniform_depth_gpu.mm` and
+`tests/macos/fast_tile_pack_gpu.mm` can be compiled with Clang,
+Foundation and Metal; the latter also needs the SDK include directory.

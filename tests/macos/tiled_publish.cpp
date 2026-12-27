@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
+#include <random>
+#include <bit>
 
 using rex::graphics::metal::PublishTiled32;
 using rex::graphics::texture_address::Tiled2D;
@@ -83,7 +85,40 @@ static void CheckSceneCopies() {
   puts("Parallel and serial tiles, padding, bounds and copy selection passed");
 }
 
+static void CheckCachedSpans() {
+  using namespace rex::graphics::metal;
+  TiledPublishPlanCache cache;
+  std::mt19937 rng(91);
+  for (unsigned bpp : {1u, 2u, 4u, 8u, 16u}) {
+    const unsigned log2 = std::countr_zero(bpp);
+    for (unsigned trial = 0; trial < 300; ++trial) {
+      const unsigned pitch = 128;
+      const unsigned x = rng() % 64, y = rng() % 32;
+      const unsigned w = 1 + rng() % (pitch - x), h = 1 + rng() % 100;
+      const unsigned extent = pitch * ((y + h + 31) & ~31u) * bpp * 4;
+      std::vector<unsigned char> expected(extent), actual(extent);
+      for (unsigned row = y; row < y + h; ++row) {
+        for (unsigned col = x; col < x + w; ++col) {
+          const unsigned off = Tiled2D(col, row, pitch, log2);
+          for (unsigned k = 0; k < bpp; ++k) ++expected.at(off + k);
+        }
+      }
+      auto addr = [&](unsigned a, unsigned b) { return unsigned(Tiled2D(a, b, pitch, log2)); };
+      const TiledPublishLayout layout{x, y, w, h, pitch, extent, bpp};
+      const auto* spans = cache.Get(layout, addr);
+      if (!spans || spans != cache.Get(layout, addr)) std::abort();
+      for (auto span : *spans) {
+        for (unsigned k = 0; k < span.length; ++k) ++actual.at(span.offset + k);
+      }
+      if (actual != expected) std::abort();
+      if (cache.Get({x, y, w, h, pitch, 1, bpp}, addr)) std::abort();
+    }
+  }
+  puts("1,500 cached exact tiled-span layouts and clipped-extent fallbacks passed");
+}
+
 int main() {
+  CheckCachedSpans();
   CheckSceneCopies();
   using rex::graphics::metal::SceneStripCoverage;
   constexpr auto left = SceneStripCoverage(1280, 0, false, true);

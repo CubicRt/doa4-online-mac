@@ -21,6 +21,7 @@ code = """
 #include <cstdint>
 #include <vector>
 using u32 = uint32_t;
+using u16 = uint16_t;
 using u8 = uint8_t;
 namespace xenos { enum class TextureSign { kUnsigned, kSigned, kUnsignedBiased, kGamma }; }
 namespace xenos {

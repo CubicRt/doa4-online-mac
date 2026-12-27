@@ -73,7 +73,7 @@ int main() {
       if(!i || !(mask & (1u<<(i-1)))) ++runs;
     }
     unsigned first,end;
-    assert(ScenePaddingRun(tr,attachment,first,end)==(runs==1));
+    assert(ScenePaddingRun(tr,attachment,2,first,end)==(runs==1));
     if(runs!=1) continue;
     assert(first>=720 && end<=736 && end-first==owned);
     assert(!ScenePaddingBacked(tr,attachment,2));
@@ -89,9 +89,38 @@ int main() {
     tr.MarkAttachment(attachment,720,t,1);
     tr.MarkAttachment(attachment,t+1,736,1);
     unsigned first,end;
-    assert(!ScenePaddingRun(tr,attachment,first,end));
+    assert(!ScenePaddingRun(tr,attachment,2,first,end));
     tr.MarkCanonical(t,t+1,2);
-    assert(ScenePaddingRun(tr,attachment,first,end)==(t==720 || t==735));
+    assert(ScenePaddingRun(tr,attachment,2,first,end)==(t==720 || t==735));
+  }
+  // The 1x scene has eight padding tiles. Exhaustively test runs and
+  // unknown ownership without touching its 360 useful tiles or neighbors.
+  for (unsigned mask=0;mask<256;++mask) {
+    T tr;
+    tr.MarkAttachment(2,359,369,1);
+    unsigned runs=0, owned=0;
+    for(unsigned i=0;i<8;++i) if(mask & (1u<<i)) {
+      tr.MarkAttachment(attachment,360+i,361+i,2);
+      ++owned;
+      if(!i || !(mask & (1u<<(i-1)))) ++runs;
+    }
+    unsigned first,end;
+    assert(ScenePaddingRun(tr,attachment,1,first,end)==(runs==1));
+    if(runs!=1) continue;
+    assert(first>=360 && end<=368 && end-first==owned);
+    auto ops=tr.SynchronizeCanonical(first,end,3);
+    assert(ops.size()==1 && ops[0].attachment==attachment);
+    assert(ScenePaddingBacked(tr,attachment,1));
+    assert(tr.tile(359).authority_attachment==2 && tr.tile(368).authority_attachment==2);
+  }
+  for(unsigned hole=360;hole<368;++hole) {
+    T tr;
+    tr.MarkAttachment(attachment,360,hole,1);
+    tr.MarkAttachment(attachment,hole+1,368,1);
+    unsigned first,end;
+    assert(!ScenePaddingRun(tr,attachment,1,first,end));
+    tr.MarkCanonical(hole,hole+1,2);
+    assert(ScenePaddingRun(tr,attachment,1,first,end)==(hole==360 || hole==367));
   }
   // Compare batched updates with row-at-a-time updates, including neighbors.
   for(unsigned pitch : {8u,16u}) {

@@ -117,6 +117,12 @@ export XE_METAL_DOA4_ZERO_LOD_BIAS="${XE_METAL_DOA4_ZERO_LOD_BIAS:-1}"
 export XE_METAL_DOA4_VERTEX_SRV="${XE_METAL_DOA4_VERTEX_SRV:-1}"
 # Bake the actual vertex stream byte orders into 3x shader variants.
 export XE_METAL_DOA4_VERTEX_ORDERS="${XE_METAL_DOA4_VERTEX_ORDERS:-1}"
+# Publish exact GPU-current tiled spans through a bounded layout cache.
+export XE_METAL_CACHED_TILED_PUBLISH="${XE_METAL_CACHED_TILED_PUBLISH:-1}"
+# Prove neutral vertex-index range operations per draw, and use the existing
+# CPU-normalized index upload where the shader previously repeated byte swaps.
+export XE_METAL_DOA4_VERTEX_RANGE="${XE_METAL_DOA4_VERTEX_RANGE:-1}"
+export XE_METAL_DOA4_CPU_INDEX="${XE_METAL_DOA4_CPU_INDEX:-1}"
 # Replace the two per-vertex index byte order switches on Apple GPUs.
 export XE_METAL_DOA4_INDEX_SELECT="${XE_METAL_DOA4_INDEX_SELECT:-1}"
 # Select vertex byte order without switch blocks in each fetch.
@@ -146,6 +152,30 @@ export XE_METAL_DOA4_4K_TUNE_STRIP="${XE_METAL_DOA4_4K_TUNE_STRIP:-0}"
 export XE_METAL_DOA4_BATCH_MAPS="${XE_METAL_DOA4_BATCH_MAPS:-1}"
 export XE_METAL_RESOLVE_COMMIT_MIN_BYTES="${XE_METAL_RESOLVE_COMMIT_MIN_BYTES:-262144}"
 export XE_METAL_RESOLVE_COMMIT_MIN_DRAWS="${XE_METAL_RESOLVE_COMMIT_MIN_DRAWS:-128}"
+# Bake proven power-of-two texture offsets without divisions.
+export XE_METAL_DOA4_POT_FETCH_OFFSETS="${XE_METAL_DOA4_POT_FETCH_OFFSETS:-1}"
+# Directly load native single-level GPU-written B5G6R5 textures.
+export XE_METAL_DOA4_565_DIRECT_LOAD="${XE_METAL_DOA4_565_DIRECT_LOAD:-1}"
+# Materialize exact uniform native-depth prefixes in hardware.
+export XE_METAL_DOA4_NATIVE_DEPTH_MATERIALIZE="${XE_METAL_DOA4_NATIVE_DEPTH_MATERIALIZE:-1}"
+# Keep independent tile padding in native RGBA8 saves.
+export XE_METAL_DOA4_1X_SAVE_PADDING="${XE_METAL_DOA4_1X_SAVE_PADDING:-1}"
+# Optional development profile for reproducing the native-4K performance
+# experiments. These do not change render resolution, MSAA, or game settings.
+# Individual XE_* overrides remain available. Keep off until full stage and
+# cross-renderer visual regression has been completed.
+if [[ "${DOA4_MAC_4K_PERF:-0}" == 1 ]]; then
+  export XE_METAL_DOA4_STRUCTURED_CF="${XE_METAL_DOA4_STRUCTURED_CF:-1}"
+  export XE_METAL_DOA4_SCALED_RESOLVE_FORWARD="${XE_METAL_DOA4_SCALED_RESOLVE_FORWARD:-1}"
+  export XE_METAL_DOA4_565_RESOLVE_FORWARD="${XE_METAL_DOA4_565_RESOLVE_FORWARD:-1}"
+  export XE_METAL_DOA4_DEFER_DEPTH_CLEAR="${XE_METAL_DOA4_DEFER_DEPTH_CLEAR:-1}"
+  export XE_METAL_DOA4_SNAPSHOT_INIT="${XE_METAL_DOA4_SNAPSHOT_INIT:-1}"
+  export XE_METAL_DOA4_IDENTITY_OUTPUT="${XE_METAL_DOA4_IDENTITY_OUTPUT:-1}"
+  export XE_METAL_DOA4_SKIP_DEAD_ATTACHMENT_LOAD="${XE_METAL_DOA4_SKIP_DEAD_ATTACHMENT_LOAD:-1}"
+  export XE_METAL_DOA4_DEAD_LOAD_DONTCARE="${XE_METAL_DOA4_DEAD_LOAD_DONTCARE:-1}"
+  export XE_METAL_DOA4_EFFECT_COMPRESS="${XE_METAL_DOA4_EFFECT_COMPRESS:-1}"
+  export XE_METAL_PRESENT_1TO1="${XE_METAL_PRESENT_1TO1:-1}"
+fi
 mkdir -p "$user_data"
 cd "$build"
 # On Apple Silicon, CoreAudio may report a six-channel built-in speaker
@@ -154,5 +184,22 @@ cd "$build"
 args=(--gpu.driver=metal "--apu.speakers=${DOA4_MAC_SPEAKERS:-stereo}" "--user_data_root=$user_data")
 if [[ -f "$game/default.xex" ]]; then
   args+=("--game_data_root=$game")
+fi
+# Optional local app packaging lets Launch Services identify the process as
+# a game. This leaves the bare executable workflow unchanged.
+if [[ -n "${DOA4_MAC_APP_BUNDLE_DIR:-}" ]]; then
+  bundle="$DOA4_MAC_APP_BUNDLE_DIR"
+  python3 "$root/tools/macos_app_bundle.py" --build "$build" --bundle "$bundle"
+  launch_env=()
+  while IFS= read -r line; do
+    case "$line" in
+      XE_*=*|DOA4_*=*|SDL_*=*) launch_env+=(--env "$line");;
+    esac
+  done < <(env)
+  output_args=()
+  if [[ -n "${DOA4_MAC_APP_LOG:-}" ]]; then
+    output_args+=(--stdout "$DOA4_MAC_APP_LOG" --stderr "$DOA4_MAC_APP_LOG.stderr")
+  fi
+  exec /usr/bin/open -n -W -a "$bundle" "${launch_env[@]}" "${output_args[@]}" --args "${args[@]}" "$@"
 fi
 exec ./dead_or_alive_4 "${args[@]}" "$@"

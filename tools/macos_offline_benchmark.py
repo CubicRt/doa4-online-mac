@@ -1,0 +1,808 @@
+#!/usr/bin/env python3
+"""Run the local Alpha-152 mirror-match regression on a selected stage.
+
+Uses a disposable copy of local saves. No network, real controller, or changes
+to the user's game configuration. The game must previously be set up with
+Alpha-152 unlocked. Check the produced stage/fight screenshots before accepting
+a benchmark result; game menus can change between releases.
+"""
+import argparse
+from collections import deque
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--window", default="2560x1440")
+    ap.add_argument("--stage", choices=("heliport", "kyoto-day", "kyoto-night", "nassau"), default="heliport")
+    ap.add_argument("--seconds", type=int, default=75)
+    ap.add_argument("--msaa", action="store_true")
+    ap.add_argument("--dual-pad", action="store_true",
+                    help="Use two isolated guest pads in offline Single Battle (no CPU opponent); "
+                         "set No Limit and largest life gauge in disposable save only")
+    ap.add_argument("--long-match", action="store_true",
+                    help="Set No Limit and largest life gauge in the disposable offline save only "
+                         "(also usable with the original single-pad CPU opponent)")
+    ap.add_argument("--dual-motion", choices=("active", "guard", "sweep", "endpoint"), default="active",
+                    help="Dual-pad drills: active, guard, alternating sweep, or endpoint-only Kyoto timing")
+    ap.add_argument("--endpoint-radius", type=float, default=3.0,
+                    help="Minimum absolute Kyoto midpoint distance from bridge center (0,0) in guest units")
+    ap.add_argument("--endpoint-side", choices=("left", "right"), default="right",
+                    help="Which screen direction to walk from a central spawn in endpoint mode; "
+                         "a natural end spawn is measured without repositioning")
+    ap.add_argument("--sweep-radius", type=float, default=3.5,
+                    help="Sweep target horizontal displacement from the initial fight midpoint in guest units; "
+                         "increase only after verifying stage bounds")
+    ap.add_argument("--spawn-wait", type=float, default=0,
+                    help="Additional normal menu dwell in seconds before stage confirmation, "
+                         "to sample naturally varying spawn positions without changing game rules")
+    ap.add_argument("--scale", type=int, choices=(1, 2, 3), default=3)
+    ap.add_argument("--metalfx", action="store_true")
+    ap.add_argument("--pass-timing", action="store_true")
+    ap.add_argument("--teleports", action=argparse.BooleanOptionalAction, default=False,
+                    help="Alternate L2 + directional Alpha teleports with normal attacks")
+    ap.add_argument("--fullscreen", action="store_true")
+    ap.add_argument("--app-bundle", action="store_true", help="Launch a proper macOS game bundle with Game Mode metadata")
+    ap.add_argument("--late-fullscreen", action="store_true", help="Enter fullscreen only after the title screen is visible")
+    ap.add_argument("--exclusive-resolution", help="Temporary exclusive display mode, e.g. 3840x2160")
+    ap.add_argument("--fullscreen-inset", type=int, default=0)
+    ap.add_argument("--composited-fullscreen", action="store_true",
+                    help="Use the ordinary compositor with a borderless screen-sized window")
+    ap.add_argument("--native-spaces", action=argparse.BooleanOptionalAction, default=False,
+                    help="Use native macOS fullscreen Spaces instead of SDL borderless fullscreen")
+    ap.add_argument("--source-save", type=Path, default=ROOT / "out/macos-user-data")
+    ap.add_argument("--warm-cache-from", type=Path,
+                    help="Reuse only generated shader caches from a completed benchmark's user/cache")
+    ap.add_argument("--stop-on-cliff", action=argparse.BooleanOptionalAction, default=True,
+                    help="Stop early on two consecutive heavy combat samples below 30 FPS")
+    ap.add_argument("--recover-windowed", action="store_true",
+                    help="On two heavy <30 FPS windows, switch to windowed without restarting")
+    ap.add_argument("--present-limit", type=int, default=0,
+                    help="Limit presentation pixels, retaining the internal render resolution (0=unlimited)")
+    args = ap.parse_args()
+    if args.dual_motion in ("sweep", "endpoint") and not args.dual_pad:
+        ap.error("--dual-motion sweep/endpoint requires --dual-pad")
+    if args.dual_motion == "endpoint" and not args.stage.startswith("kyoto"):
+        ap.error("--dual-motion endpoint requires Kyoto")
+    if not math.isfinite(args.endpoint_radius) or not 2.0 <= args.endpoint_radius <= 4.0:
+        ap.error("--endpoint-radius must be between 2 and 4 guest units")
+    if args.dual_motion == "endpoint" and args.recover_windowed:
+        ap.error("Endpoint timing must use one presentation mode; omit --recover-windowed")
+    if not math.isfinite(args.sweep_radius) or not 0.5 <= args.sweep_radius <= 12:
+        ap.error("--sweep-radius must be between 0.5 and 12 guest units")
+    if not math.isfinite(args.spawn_wait) or not 0 <= args.spawn_wait <= 30:
+        ap.error("--spawn-wait must be between 0 and 30 seconds")
+    width, height = map(int, args.window.split("x"))
+    stage_id = {"heliport": 0x25, "kyoto-day": 0x15, "kyoto-night": 0x1f, "nassau": 0x13}[args.stage]
+    work = Path(tempfile.mkdtemp(prefix="doa4-benchmark-"))
+    data = work / "user"
+    shutil.copytree(args.source_save, data, ignore=shutil.ignore_patterns("online", "doa4_save_backups"))
+    if args.dual_pad or args.long_match:
+        # Same verified profile offsets used by the project's netplay start
+        # rules (src/net/np_start_rules.h), but only this disposable copy.
+        record = data / "B13EBABEBABEBABE/544307D1/00000001/ups.dat/ups.dat"
+        contents = bytearray(record.read_bytes())
+        if len(contents) < 0x7981 or contents[0x797F] > 4 or contents[0x7980] > 5:
+            raise RuntimeError("Unsupported copied profile layout; not changing match rules")
+        contents[0x797F] = 4  # Largest life gauge
+        contents[0x7980] = 5  # No Limit (Single Battle)
+        record.write_bytes(contents)
+    if args.warm_cache_from:
+        for cache_name in ("metal", "shaders"):
+            source_cache = args.warm_cache_from / cache_name
+            if source_cache.is_dir():
+                shutil.copytree(source_cache, data / "cache" / cache_name, dirs_exist_ok=True)
+    control = work / "control"
+    log = work / "game.log"
+    env = dict(os.environ, DOA4_USER_DATA=str(data), DOA4_MAC_TEST_CONTROL=str(control),
+               XE_METAL_PRESENT_MAX_PIXELS=str(args.present_limit),
+               XE_METAL_PRESENT_METALFX="1" if args.metalfx else "0",
+               XE_METAL_PASS_TIMING="1" if args.pass_timing else "0",
+               SDL_VIDEO_MAC_FULLSCREEN_SPACES="1" if args.native_spaces else "0",
+               XE_MAC_COMPOSITED_FULLSCREEN="1" if args.composited_fullscreen else "0",
+               XE_MAC_COMPOSITED_FULLSCREEN_INSET=str(args.fullscreen_inset))
+    # Do not inherit dual mode accidentally when running the original harness.
+    env.pop("DOA4_MAC_TEST_DUAL_PAD", None)
+    if args.dual_pad:
+        env["DOA4_MAC_TEST_DUAL_PAD"] = "1"
+    if args.app_bundle:
+        env.update(DOA4_MAC_APP_BUNDLE_DIR=str(work / "DOA4 Regression.app"), DOA4_MAC_APP_LOG=str(log))
+    print(f"Test directory: {work} (scale={args.scale}, MetalFX={args.metalfx}, native Spaces={args.native_spaces}, cap={args.present_limit})", flush=True)
+    argv = [str(ROOT / "tools/run_macos.sh"), "--offline", "--apu.mute=true",
+            "--gpu.xenos.force_1x_msaa=" + ("false" if args.msaa else "true"),
+            f"--gpu.resolution_scale_x={args.scale}", f"--gpu.resolution_scale_y={args.scale}",
+            f"--ui.fullscreen={str(args.fullscreen and not args.late_fullscreen).lower()}",
+            f"--ui.window_width={width}", f"--ui.window_height={height}"]
+    if args.dual_pad:
+        # Stock local two-player entry test needs the sign-in dialog's default
+        # answer; this kernel setting is independent of video/headless display.
+        argv.append("--kernel.headless=true")
+    if args.exclusive_resolution:
+        argv.extend(["--ui.fullscreen_exclusive=true", f"--ui.resolution={args.exclusive_resolution}"])
+    seq = 0
+    phase_start = 0
+    phase_end = None
+    stop_reason = None
+    valid_seconds = 0.0
+    strict_upper = args.stage.startswith("kyoto")
+    strict_active = strict_upper or args.dual_pad or args.stage == "nassau"
+    endpoint_mode = args.dual_pad and args.dual_motion == "endpoint"
+    endpoint_axis = None
+    endpoint_radii = []
+    last_valid_wall = 0.0
+    # Read-only telemetry. Match the same prefix as the original heights check.
+    number = r"([-+\deE.]+)"
+    xyz_pattern = (rf"fight position seq=(\d+) phase=(\d+) heights=\({number}, {number}\) "
+                   rf"x=\({number}, {number}\) z=\({number}, {number}\)")
+    def xyz_from_match(m):
+        if not m:
+            return None
+        y0, y1, x0, x1, z0, z1 = map(float, m.groups()[2:])
+        if not all(map(math.isfinite, (x0, y0, z0, x1, y1, z1))):
+            return None
+        return ((x0, y0, z0), (x1, y1, z1))
+    def midpoint(pair):
+        return ((pair[0][0] + pair[1][0]) / 2, (pair[0][2] + pair[1][2]) / 2)
+    def distance(a, b):
+        return math.hypot(a[0] - b[0], a[1] - b[1])
+    def endpoint_radius(pair):
+        return distance(midpoint(pair), (0.0, 0.0))
+    def endpoint_ok(pair):
+        if not pair or endpoint_axis is None:
+            return False
+        x, z = midpoint(pair)
+        # Absolute (not spawn-relative) radius, and remain on the original
+        # end's side of the bridge instead of counting a trip to the other end.
+        return (endpoint_radius(pair) >= args.endpoint_radius and
+                x * endpoint_axis[0] + z * endpoint_axis[1] >= args.endpoint_radius * .8 and
+                min(p[1] for p in pair) > -1.0)
+
+    def command(mask=0, hold=140, delay=.65, photo=False, p2=0):
+        nonlocal seq
+        seq += 1
+        temp = control.with_suffix(".tmp")
+        suffix = f" {p2}" if args.dual_pad else ""
+        temp.write_text(f"{seq} {mask} {hold} {int(photo)}{suffix}\n")
+        temp.replace(control)
+        time.sleep(delay)
+        if photo == 1:
+            screenshot = Path(f"{control}.{seq}.ppm")
+            until = time.monotonic() + 8
+            while not screenshot.exists() and time.monotonic() < until:
+                time.sleep(.1)
+            print(f"Screenshot: {screenshot} exists={screenshot.exists()}", flush=True)
+
+    def stage_status():
+        command(photo=4, delay=.18)
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            m = re.search(rf"stage status seq={seq} selected=(\d+) cursor=(\d+) exit=(\d+) active=(\d+)",
+                          log.read_text(errors="replace"))
+            if m:
+                return tuple(map(int, m.groups()))
+            time.sleep(.12)
+        raise RuntimeError("game did not acknowledge stage-status request")
+
+    def select_status():
+        # Read all four slots in the same snapshot, without unverified RAM writes.
+        stage_status()
+        pattern = (rf"select status seq={seq} columns=(\d+) rows=(\d+) slot=(\d+) "
+                   r"human=(\d+) pad=(\d+) state=(\d+) cell=(\d+) char=(\d+)")
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            matches = [tuple(map(int, m)) for m in re.findall(pattern, log.read_text(errors="replace"))]
+            if len(matches) == 4:
+                return matches
+            time.sleep(.1)
+        return []
+
+    def select_pad(status, pad):
+        # Player ENTRY may put physical pads on different fighter slots.
+        matches = [s for s in status if s[3] == 1 and s[4] == pad and s[5] in (1, 2)]
+        return matches[0] if len(matches) == 1 else None
+
+    def select_alpha(pad, snapshot):
+        # Discover the actual wrapping/locked-cell movement graph through input,
+        # prioritizing directions approaching the verified retail Alpha cell 22.
+        # This tolerates different starting cursors and skips locked cells.
+        target = 22
+        edges = {}
+        directions = {1: (0, -1), 2: (0, 1), 4: (-1, 0), 8: (1, 0)}
+        for _ in range(56):
+            s = select_pad(snapshot, pad)
+            if not s or s[5] != 1:
+                raise RuntimeError(f"P{pad+1} is not on the character grid: {snapshot}")
+            cols, rows, _, _, _, _, cell, char = s
+            if char == 16 and cell == target:
+                return snapshot
+            if not 1 <= cols <= 16 or not 1 <= rows <= 16 or cell >= cols * rows or target >= cols * rows:
+                raise RuntimeError(f"Unexpected character grid: {s}")
+            def distance(c, d):
+                dx, dy = abs(c % cols - d % cols), abs(c // cols - d // cols)
+                return min(dx, cols - dx) + min(dy, rows - dy)
+            # BFS over observed edges. Find an unexplored edge from the nearest
+            # reachable cell, with an admissible target-distance preference.
+            queue = deque([(cell, ())])
+            visited = {cell}
+            candidates = []
+            while queue:
+                c, path = queue.popleft()
+                for button, (dx, dy) in directions.items():
+                    edge = (c, button)
+                    predicted = ((c // cols + dy) % rows) * cols + (c % cols + dx) % cols
+                    if edge not in edges:
+                        candidates.append((len(path) + distance(predicted, target), len(path),
+                                           distance(predicted, target), path + (button,)))
+                    else:
+                        there = edges[edge]
+                        if there == target:
+                            candidates.append((len(path), 0, 0, path + (button,)))
+                        if there not in visited:
+                            visited.add(there)
+                            queue.append((there, path + (button,)))
+            if not candidates:
+                raise RuntimeError(f"Alpha cell unreachable for P{pad+1}")
+            button = min(candidates)[-1][0]
+            command(button if pad == 0 else 0, p2=button if pad == 1 else 0)
+            next_snapshot = select_status()
+            new = select_pad(next_snapshot, pad)
+            if not new or new[5] != 1:
+                raise RuntimeError(f"P{pad+1} left the character grid: {next_snapshot}")
+            if new[6] == cell:
+                # A shader/menu hitch can swallow a short pulse. Retry once
+                # before treating that direction as an actual blocked edge.
+                command(button if pad == 0 else 0, p2=button if pad == 1 else 0)
+                next_snapshot = select_status()
+                new = select_pad(next_snapshot, pad)
+                if not new or new[5] != 1:
+                    raise RuntimeError(f"P{pad+1} left the character grid: {next_snapshot}")
+            edges[(cell, button)] = new[6]
+            snapshot = next_snapshot
+        raise RuntimeError(f"Could not select Alpha-152 for P{pad+1}")
+
+    def dual_select():
+        # tools/np_scripts/single.txt: P1 enters left, P2 joins right.
+        command(p2=8)
+        command(p2=0x1000, delay=6)
+        until = time.monotonic() + 30
+        while time.monotonic() < until:
+            snapshot = select_status()
+            if all(select_pad(snapshot, pad) and select_pad(snapshot, pad)[5] == 1 for pad in (0, 1)):
+                break
+            time.sleep(.4)
+        else:
+            command(photo=True)
+            raise RuntimeError("Both human players did not enter character select")
+        snapshot = select_alpha(0, snapshot)
+        snapshot = select_alpha(1, snapshot)
+        print("Both human players selected Alpha-152", flush=True)
+        command(0x1000, p2=0x1000, delay=1.5)
+        # Choose a different costume for player 2 in the mirror match.
+        snapshot = select_status()
+        if not all(select_pad(snapshot, pad) and select_pad(snapshot, pad)[5] == 2 and
+                   select_pad(snapshot, pad)[7] == 16 for pad in (0, 1)):
+            command(photo=True)
+            raise RuntimeError(f"Expected both Alpha costume lists: {snapshot}")
+        command(p2=2)
+        command(0x1000, p2=0x1000, delay=8)
+
+    with log.open("w") as stream:
+        game = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        try:
+            # Title screen: the existing intro-skip setting is respected.
+            deadline = time.monotonic() + (150 if args.app_bundle else 45)
+            while time.monotonic() < deadline:
+                if game.poll() is not None:
+                    raise RuntimeError("game exited during startup")
+                if "MetalFrameStats swap#256:" in log.read_text(errors="replace"):
+                    break
+                time.sleep(.5)
+            else:
+                raise RuntimeError("title screen did not become ready")
+            time.sleep(2)
+            if args.fullscreen and args.late_fullscreen:
+                command(photo=3, delay=3)
+            command(0x10, delay=2)
+            for _ in range(4):
+                command(8)
+            command(0x1000, delay=1.5)
+            command(0x1000, delay=2)
+            if args.dual_pad:
+                dual_select()
+            else:
+                for mask in (1, 4, 4, 0x1000, 0x1000, 0x1000):
+                    command(mask)
+                command(0x1000, delay=10)
+            # Shader compilation can delay stage-select animation and swallow
+            # menu inputs. Read the existing guest stage-selection state and
+            # advance the actual cursor, rather than assuming five presses.
+            until = time.monotonic() + 30
+            while time.monotonic() < until:
+                selected, cursor, exit_reason, active = stage_status()
+                if exit_reason == 0xffffffff:
+                    break
+                time.sleep(.5)
+            else:
+                raise RuntimeError("stage selection never became active")
+            for _ in range(20):
+                if selected == stage_id:
+                    break
+                command(8)
+                selected, cursor, exit_reason, active = stage_status()
+                if exit_reason != 0xffffffff:
+                    raise RuntimeError("unexpected stage selection exit")
+            else:
+                raise RuntimeError(f"could not select {args.stage}")
+            command(photo=True, delay=.6)
+            if args.spawn_wait:
+                print(f"Stage selected; holding normal menu for {args.spawn_wait:g}s before confirmation", flush=True)
+                time.sleep(args.spawn_wait)
+            command(0x1000, delay=7)
+            command(photo=True)
+            selected, cursor, exit_reason, active = stage_status()
+            if active != stage_id:
+                raise RuntimeError(f"Expected {args.stage}, game reports stage {active:#x}")
+            def fight_position():
+                m = re.search(rf"fight position seq={seq} phase=(\d+) heights=\(([-+\deE.]+), ([-+\deE.]+)\)",
+                              log.read_text(errors="replace"))
+                return (int(m[1]), float(m[2]), float(m[3])) if m else None
+            def fight_xyz():
+                # Parse the exact acknowledged checkpoint, not an earlier scene.
+                m = re.search(xyz_pattern.replace(r"(\d+)", f"({seq})", 1),
+                              log.read_text(errors="replace"))
+                return xyz_from_match(m) if m and int(m[2]) == 2 else None
+            def dual_match():
+                m = re.search(rf"fight fighters seq={seq} chars=\((\d+), (\d+)\) "
+                              r"human=\((\d+), (\d+)\) time=(\d+) tag=(\d+)",
+                              log.read_text(errors="replace"))
+                return tuple(map(int, m.groups())) if m else None
+            if args.dual_pad:
+                until = time.monotonic() + 12
+                while time.monotonic() < until:
+                    pair = dual_match()
+                    if pair == (16, 16, 1, 1, 255, 0):
+                        break
+                    stage_status()
+                else:
+                    raise RuntimeError(f"Expected human/human Alpha mirror, no time limit, Single: {pair}")
+            if strict_active:
+                until = time.monotonic() + 12
+                while time.monotonic() < until:
+                    pos = fight_position()
+                    if (pos and pos[0] == 2 and (not strict_upper or min(pos[1:]) > -1.0) and
+                            (not args.dual_pad or dual_match() == (16, 16, 1, 1, 255, 0))):
+                        break
+                    stage_status()
+                else:
+                    raise RuntimeError("Could not verify active fight" + (" on upper Kyoto" if strict_upper else ""))
+            last_xyz = fight_xyz()
+            if args.dual_pad and args.dual_motion in ("sweep", "endpoint"):
+                if not last_xyz:
+                    stage_status()
+                    last_xyz = fight_xyz()
+                if not last_xyz:
+                    raise RuntimeError("Sweep/endpoint requires current XYZ telemetry; rebuild the game first")
+            origin = midpoint(last_xyz) if last_xyz else None
+            if last_xyz:
+                one, two = last_xyz
+                print(f"Initial active spawn XYZ: P1=({one[0]:.3f}, {one[1]:.3f}, {one[2]:.3f}), "
+                      f"P2=({two[0]:.3f}, {two[1]:.3f}, {two[2]:.3f}); "
+                      f"midpoint x,z=({origin[0]:.3f}, {origin[1]:.3f}); "
+                      f"extra stage dwell={args.spawn_wait:g}s", flush=True)
+            # For endpoint-only timing all walks from a central spawn are
+            # setup, excluded from the FPS log slice and measured wall time.
+            endpoint_outward = 8 if args.endpoint_side == "right" else 4
+            endpoint_started_at_spawn = False
+            if endpoint_mode:
+                endpoint_setup_started = time.monotonic()
+                def checked_endpoint_position():
+                    _, _, _, active_id = stage_status()
+                    pair = fight_xyz()
+                    if (active_id != stage_id or dual_match() != (16, 16, 1, 1, 255, 0) or
+                            not pair or min(y for _, y, _ in pair) <= -1.0):
+                        raise RuntimeError("Endpoint setup left active upper Kyoto; no benchmark measured")
+                    return pair
+                spawn_radius = endpoint_radius(last_xyz)
+                endpoint_started_at_spawn = spawn_radius >= args.endpoint_radius
+                if not endpoint_started_at_spawn:
+                    print(f"Central spawn radius={spawn_radius:.2f}; walking to endpoint before any timing", flush=True)
+                    # Close the initial fighter gap first so paired walks
+                    # translate both together instead of leaving them far apart.
+                    for _ in range(4):
+                        command(8, p2=4, hold=240, delay=.31)
+                        last_xyz = checked_endpoint_position()
+                    # Allow a small buffer before the required threshold, but
+                    # do not keep walking towards a slope/edge deliberately.
+                    target_radius = args.endpoint_radius + .20
+                    for _ in range(48):
+                        radius = endpoint_radius(last_xyz)
+                        if radius >= target_radius or (radius >= args.endpoint_radius and
+                                                       min(p[1] for p in last_xyz) < .25):
+                            break
+                        if min(p[1] for p in last_xyz) < .20:
+                            raise RuntimeError("Endpoint approach encountered a low edge before qualifying")
+                        command(endpoint_outward, p2=endpoint_outward, hold=220, delay=.29)
+                        last_xyz = checked_endpoint_position()
+                    if endpoint_radius(last_xyz) < args.endpoint_radius:
+                        raise RuntimeError("Could not reach the requested absolute endpoint radius; no timing measured")
+                center = midpoint(last_xyz)
+                radius = endpoint_radius(last_xyz)
+                endpoint_axis = (center[0] / radius, center[1] / radius)
+                if endpoint_started_at_spawn:
+                    # Initial screen-right world direction is approximately
+                    # the P1->P2 vector; estimate the outward tap for later drift.
+                    dx = last_xyz[1][0] - last_xyz[0][0]
+                    dz = last_xyz[1][2] - last_xyz[0][2]
+                    endpoint_outward = 8 if dx * endpoint_axis[0] + dz * endpoint_axis[1] >= 0 else 4
+                endpoint_radii.append(radius)
+                if not endpoint_ok(last_xyz):
+                    raise RuntimeError("Could not verify endpoint zone; no timing measured")
+                print(f"Endpoint verified: midpoint=({center[0]:.2f}, {center[1]:.2f}) "
+                      f"absolute radius={radius:.2f}, "
+                      f"{'natural endpoint spawn' if endpoint_started_at_spawn else 'walked from center'}; "
+                      f"setup {time.monotonic() - endpoint_setup_started:.1f}s excluded", flush=True)
+            phase_start = log.stat().st_size
+            print("Combat phase started" + (" (endpoint-only)" if endpoint_mode else ""), flush=True)
+            start_wall = time.monotonic()
+            last_valid_wall = start_wall
+            deadline = start_wall + args.seconds
+            attacks = ((0x0804, 0x4000, 0x0808, 0x8000, 0x0804, 0x1000)
+                       if args.teleports else (0x4008, 0x4000, 0x8000, 0x2004, 0x4000, 0x1000))
+            if args.stage.startswith("kyoto"):
+                # Neutral short attacks and guard: avoid deliberately pushing
+                # the opponent off the bridge with repeated directional throws.
+                attacks = (0x4000, 0x4000, 0x8000, 0x2000, 0x4000, 0x1000)
+            # Retail Type A: X=Free/Hold (guard), Y=punch, B=kick, LT=P+K.
+            # Keep the original guard drill byte-for-byte repeatable for A/B.
+            guard, punch, kick = 0x4000, 0x8000, 0x2000
+            left, right, lt = 4, 8, 0x0800
+            dual_guard = ((guard, guard), (punch, guard), (guard, guard),
+                          (guard, guard), (guard, punch), (guard, guard))
+            # Close the initial gap with short simultaneous inward steps. No
+            # repeated long walks or throws: avoid pushing a fighter off Kyoto.
+            dual_approach = [(right, left, 240, .31)] * 4
+            dual_exchange = [
+                (punch, guard, 140, .32),
+                (punch, guard, 140, .32),
+                (guard, punch, 140, .36),
+                (guard, punch, 140, .36),
+                (kick, guard, 160, .46),
+                (guard, kick, 160, .46),
+                # Let a few neutral strikes connect to exercise real hit effects.
+                (punch, 0, 120, .38),
+                (guard, guard, 220, .35),
+                (0, punch, 120, .38),
+                (guard, guard, 220, .35),
+                (right, left, 160, .24),
+                (punch, punch, 140, .42),
+                (guard, guard, 220, .35),
+            ]
+            if args.teleports:
+                # User's Alpha trigger: L2 + left/right. Alternate directions
+                # and mirror pads so neither is deliberately marched to an edge.
+                dual_exchange.extend([
+                    (lt | right, lt | left, 160, .60),
+                    (guard, guard, 220, .35),
+                    (lt | left, lt | right, 160, .60),
+                    (guard, guard, 220, .35),
+                ])
+            dual_exchange.extend([
+                (left, right, 160, .24),
+                (right, left, 160, .24),
+                (punch, guard, 140, .32),
+                (guard, punch, 140, .32),
+            ])
+            if args.dual_pad:
+                print(f"Dual-pad combat drill: {args.dual_motion} "
+                      f"(teleports={args.teleports if args.dual_motion in ('active', 'sweep') else False})", flush=True)
+            sweep_axis = None
+            sweep_side = 1
+            sweep_walks = 0
+            sweep_fights = 0
+            sweep_leg_start = None
+            sweep_stage = "walk"
+            sweep_floor = min(p[1] for p in last_xyz) if last_xyz else 0.0
+            sweep_half_gap = distance((last_xyz[0][0], last_xyz[0][2]),
+                                      (last_xyz[1][0], last_xyz[1][2])) / 2 if last_xyz else 0.0
+            sweep_exchange = [(punch, guard), (guard, punch), (kick, guard), (guard, kick),
+                              (punch, guard), (guard, guard), (guard, punch), (guard, guard)]
+            if args.dual_pad and args.dual_motion == "sweep":
+                print(f"Sweep starting midpoint x,z={origin}; target radius={args.sweep_radius:g}", flush=True)
+            endpoint_exchange = [(punch, guard), (punch, guard), (guard, punch), (guard, punch),
+                                 (kick, guard), (guard, kick), (guard, guard),
+                                 (punch, guard), (guard, punch), (guard, guard)]
+            endpoint_previous_correction = None
+            attack_step = 0
+            recovered = False
+            next_stage_check = time.monotonic() + (1 if strict_active else 5)
+            while time.monotonic() < deadline:
+                if time.monotonic() >= next_stage_check:
+                    selected, cursor, exit_reason, active = stage_status()
+                    if active != stage_id:
+                        stop_reason = f"Stage changed to {active:#x}"
+                        print(stop_reason, flush=True)
+                        break
+                    if args.dual_pad:
+                        if dual_match() != (16, 16, 1, 1, 255, 0):
+                            stop_reason = "Human/human Alpha mirror or no-limit match ended"
+                            print(stop_reason, flush=True)
+                            break
+                        pos = fight_position()
+                        if not pos or pos[0] != 2:
+                            stop_reason = "Active two-human fight ended (KO/replay/menu)"
+                            print(stop_reason, flush=True)
+                            break
+                    if strict_active:
+                        pos = fight_position()
+                        if not pos or pos[0] != 2:
+                            stop_reason = "Active fight ended (KO/replay/menu)"
+                            print(stop_reason, flush=True)
+                            break
+                        if strict_upper and min(pos[1:]) <= -1.0:
+                            stop_reason = "Fighter dropped below upper Kyoto area"
+                            print(stop_reason, flush=True)
+                            break
+                    latest_xyz = fight_xyz()
+                    if latest_xyz:
+                        last_xyz = latest_xyz
+                    elif args.dual_pad and args.dual_motion in ("sweep", "endpoint"):
+                        stop_reason = "Sweep/endpoint lost current fighter XYZ telemetry"
+                        print(stop_reason, flush=True)
+                        break
+                    if endpoint_mode:
+                        if not endpoint_ok(last_xyz):
+                            stop_reason = ("Endpoint left qualifying zone: "
+                                           f"midpoint={midpoint(last_xyz)} radius={endpoint_radius(last_xyz):.2f}")
+                            print(stop_reason, flush=True)
+                            break
+                        endpoint_radii.append(endpoint_radius(last_xyz))
+                    last_valid_wall = time.monotonic()
+                    next_stage_check = time.monotonic() + (1 if strict_active else 5)
+                if game.poll() is not None:
+                    raise RuntimeError("game exited during combat")
+                if (args.stop_on_cliff or args.recover_windowed) and not recovered and seq % 6 == 0:
+                    recent = re.findall(r"MetalFrameStats swap#\d+: ([\d.]+) fps, [\d.]+ commits/frame, (\d+) draws/frame",
+                                        log.read_bytes()[phase_start:].decode(errors="replace"))
+                    if strict_active:
+                        # The first aggregate can contain unmeasured setup or
+                        # intro frames; don't let it trigger a false cliff.
+                        recent = recent[1:]
+                    if len(recent) >= 2 and all(float(fps) < 30 and int(draws) >= 1200 for fps, draws in recent[-2:]):
+                        if args.recover_windowed:
+                            print("Collapse reproduced, switching to windowed in-process", flush=True)
+                            command(photo=2, delay=2)
+                            recovered = True
+                            deadline = max(deadline, time.monotonic() + 25)
+                        else:
+                            stop_reason = "FPS collapse reproduced"
+                            print(stop_reason, flush=True)
+                            break
+                if args.dual_pad:
+                    if args.dual_motion == "guard":
+                        p1, p2 = dual_guard[attack_step % len(dual_guard)]
+                        hold, delay = 280, .36
+                    elif endpoint_mode:
+                        # End-only active exchanges. No teleports (they can
+                        # jump both fighters to center) or throws. Correct a
+                        # small inward drift *before* it crosses the threshold;
+                        # crossing the threshold invalidates the continuous run.
+                        radius = endpoint_radius(last_xyz)
+                        if endpoint_previous_correction is not None:
+                            if radius < endpoint_previous_correction - .025:
+                                endpoint_outward = 4 if endpoint_outward == 8 else 8
+                            endpoint_previous_correction = None
+                        if (radius < args.endpoint_radius + .22 and
+                                min(p[1] for p in last_xyz) > .25):
+                            p1 = p2 = endpoint_outward
+                            hold, delay = 100, .23
+                            endpoint_previous_correction = radius
+                        elif (endpoint_started_at_spawn and attack_step < 4 and
+                                min(p[1] for p in last_xyz) > .20):
+                            # Symmetric short close-in steps at a natural spawn.
+                            p1, p2, hold, delay = right, left, 180, .27
+                        else:
+                            p1, p2 = endpoint_exchange[attack_step % len(endpoint_exchange)]
+                            hold, delay = 300, .36
+                            if p1 == guard and p2 == guard:
+                                hold = 240
+                    elif attack_step < len(dual_approach):
+                        p1, p2, hold, delay = dual_approach[attack_step]
+                    elif args.dual_motion == "sweep":
+                        # Same screen-direction inputs move both humans rather
+                        # than repeatedly hitting one toward the railing. Learn
+                        # the actual world-axis from observed midpoint motion.
+                        center = midpoint(last_xyz)
+                        if sweep_leg_start is None:
+                            sweep_leg_start = center
+                        if sweep_axis is None and sweep_walks:
+                            dx, dz = center[0] - sweep_leg_start[0], center[1] - sweep_leg_start[1]
+                            length = math.hypot(dx, dz)
+                            if length >= 0.20:
+                                sweep_axis = (sweep_side * dx / length, sweep_side * dz / length)
+                        projection = ((center[0] - origin[0]) * sweep_axis[0] +
+                                      (center[1] - origin[1]) * sweep_axis[1]) if sweep_axis else 0.0
+                        away = max(distance((x, z), origin) for x, _, z in last_xyz)
+                        near_boundary = away >= args.sweep_radius + sweep_half_gap + .55
+                        # A fighter airborne or below the upper floor is not
+                        # deliberately steered farther. The strict tier/KO
+                        # gates above still invalidate any actual lower-area run.
+                        on_floor = all(abs(y - sweep_floor) <= .25 for _, y, _ in last_xyz)
+                        reached = (sweep_axis is not None and
+                                   projection * sweep_side >= args.sweep_radius)
+                        if sweep_stage == "walk" and (reached or sweep_walks >= 18 or
+                                (near_boundary and (sweep_axis is None or projection * sweep_side >= 0))):
+                            sweep_stage = "fight"
+                            sweep_fights = 0
+                            print(f"Sweep end side={sweep_side:+d} midpoint=({center[0]:.2f}, {center[1]:.2f}) "
+                                  f"axis displacement={projection:.2f} radius={away:.2f} "
+                                  f"walk pulses={sweep_walks}; local exchanges", flush=True)
+                        if not on_floor:
+                            # Don't push a fighter still landing or hit-stunned.
+                            p1 = p2 = guard
+                            hold, delay = 240, .31
+                        elif sweep_stage == "walk":
+                            p1 = p2 = right if sweep_side > 0 else left
+                            hold, delay = 220, .29
+                            sweep_walks += 1
+                        else:
+                            p1, p2 = sweep_exchange[sweep_fights % len(sweep_exchange)]
+                            hold, delay = 300, .36
+                            # Teleports exercise Alpha effects, but only away
+                            # from the measured outer bound and between attacks.
+                            if (args.teleports and sweep_fights in (6, 12) and
+                                    distance(center, origin) < args.sweep_radius * .8 and not near_boundary):
+                                p1, p2 = (lt | right, lt | left) if sweep_fights == 6 else (lt | left, lt | right)
+                                hold, delay = 160, .60
+                            sweep_fights += 1
+                            if sweep_fights >= 13:
+                                sweep_side = -sweep_side
+                                sweep_stage = "walk"
+                                sweep_walks = 0
+                                sweep_leg_start = center
+                        # Verify every sweep pulse before choosing the next:
+                        # faster position checks while moving, including landings.
+                        next_stage_check = time.monotonic()
+                    else:
+                        exchange_step = attack_step - len(dual_approach)
+                        p1, p2, hold, delay = dual_exchange[exchange_step % len(dual_exchange)]
+                        # Keep the deliberately active drill alive long enough
+                        # to exercise sustained GPU load. Every other cycle,
+                        # block the unguarded trade; retain movement, kicks,
+                        # punch animations and both directional teleports.
+                        if args.seconds >= 60 and (exchange_step // len(dual_exchange)) % 2:
+                            if p1 in (punch,kick) and p2 in (0,punch,kick):
+                                p2 = guard
+                            elif p2 in (punch,kick) and p1 == 0:
+                                p1 = guard
+                        if (p1 == guard and p2 in (punch,kick)) or (p2 == guard and p1 in (punch,kick)):
+                            hold = max(hold, int(delay * 1000))
+                    command(p1, p2=p2, hold=hold, delay=delay)
+                    if args.dual_motion in ("sweep", "endpoint"):
+                        next_stage_check = time.monotonic()
+                    attack_step += 1
+                else:
+                    command(attacks[seq % len(attacks)], hold=120, delay=.32)
+            valid_seconds = time.monotonic() - start_wall
+            if strict_active and not stop_reason:
+                # Verify the final pulse before accepting a continuous active
+                # sample. Nassau has the same phase/mirror gate but no Kyoto Y limit.
+                _, _, _, active = stage_status()
+                final_pos = fight_position()
+                final_xyz = fight_xyz()
+                if (active != stage_id or not final_pos or final_pos[0] != 2 or
+                        (args.dual_pad and dual_match() != (16, 16, 1, 1, 255, 0)) or
+                        (strict_upper and min(final_pos[1:]) <= -1.0) or
+                        (endpoint_mode and not endpoint_ok(final_xyz))):
+                    stop_reason = "Final checkpoint failed stage/fight/height/endpoint validation"
+                    print(stop_reason, flush=True)
+                elif endpoint_mode:
+                    endpoint_radii.append(endpoint_radius(final_xyz))
+            if strict_active and stop_reason:
+                # A failed match/position check only proves continuity up to
+                # the previous successful checkpoint, not its failure's time.
+                valid_seconds = max(0.0, last_valid_wall - start_wall)
+            phase_end = log.stat().st_size
+            command(photo=True)
+        finally:
+            if game.poll() is None:
+                if args.app_bundle:
+                    command(photo=5, delay=.2)
+                    try:
+                        game.wait(timeout=12)
+                    except subprocess.TimeoutExpired:
+                        # Only terminate the exact disposable bundle created for this run.
+                        import signal
+                        executable = str((work / "DOA4 Regression.app/Contents/MacOS/dead_or_alive_4").resolve())
+                        for line in subprocess.run(["/usr/bin/pgrep", "-f", "^" + re.escape(executable)],
+                                                   capture_output=True, text=True).stdout.splitlines():
+                            try:
+                                os.kill(int(line), signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                if game.poll() is None:
+                    game.terminate()
+                    try:
+                        game.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        game.kill()
+                        game.wait()
+    combat = log.read_bytes()[phase_start:phase_end].decode(errors="replace")
+    all_points = [(float(fps), int(draws)) for fps, draws in re.findall(
+        r"MetalFrameStats swap#\d+: ([\d.]+) fps, [\d.]+ commits/frame, (\d+) draws/frame", combat)]
+    # Associate the measured FPS windows with the actual fighter checkpoints
+    # that occurred within them. These are sampled positions, not per-draw
+    # coordinates, and do not invent locations for unobserved windows.
+    location_windows = []
+    window_positions = []
+    for line in combat.splitlines():
+        position = re.search(xyz_pattern, line)
+        if position and int(position[2]) == 2:
+            pair = xyz_from_match(position)
+            if pair:
+                window_positions.append(pair)
+        fps_match = re.search(r"MetalFrameStats swap#(\d+): ([\d.]+) fps, [\d.]+ commits/frame, (\d+) draws/frame", line)
+        if fps_match:
+            location_windows.append((*map(float, fps_match.groups()), window_positions))
+            window_positions = []
+    if strict_active:
+        location_windows = location_windows[1:-1] if stop_reason else location_windows[1:]
+    location_groups = {"near": [], "mid": [], "far": []}
+    for swap, fps, draws, poses in location_windows:
+        if not poses:
+            continue
+        flat = [p for pair in poses for p in pair]
+        radii = [distance(midpoint(pair), origin) for pair in poses] if origin else []
+        print(f"Location window swap#{int(swap)} {fps:.1f} FPS, {int(draws)} draws; "
+              f"fighter x=[{min(p[0] for p in flat):.2f},{max(p[0] for p in flat):.2f}] "
+              f"z=[{min(p[2] for p in flat):.2f},{max(p[2] for p in flat):.2f}]"
+              + (f" absolute midpoint radius=[{min(endpoint_radius(p) for p in poses):.2f},"
+                 f"{max(endpoint_radius(p) for p in poses):.2f}]" if endpoint_mode else
+                 f" midpoint travel=[{min(radii):.2f},{max(radii):.2f}]" if radii else ""), flush=True)
+        if radii and not endpoint_mode:
+            radius = statistics.median(radii)
+            zone = "near" if radius < args.sweep_radius / 3 else "far" if radius >= args.sweep_radius * .75 else "mid"
+            location_groups[zone].append(fps)
+    for zone, group in location_groups.items():
+        if group:
+            print(f"Location {zone}: {len(group)} windows, median {statistics.median(group):.1f}, "
+                  f"minimum {min(group):.1f} FPS (relative to initial midpoint)", flush=True)
+    if strict_active:
+        # The first aggregate may straddle the verified active/end boundary.
+        # A final failing checkpoint may fall within the last aggregate.
+        all_points = all_points[1:-1] if stop_reason else all_points[1:]
+        label = "Endpoint-only active" if endpoint_mode else "Upper-area active" if strict_upper else "Active fight"
+        print(f"{label} test: {valid_seconds:.1f}s of {args.seconds}s requested; "
+              f"{stop_reason or 'completed'}", flush=True)
+        if endpoint_mode:
+            print(f"Continuous endpoint checkpoints: {len(endpoint_radii)}, absolute midpoint radius "
+                  f"{min(endpoint_radii):.2f}–{max(endpoint_radii):.2f} "
+                  f"(required >= {args.endpoint_radius:g}); setup/middle windows excluded", flush=True)
+        if all_points:
+            whole = [fps for fps, _ in all_points]
+            zone = "endpoint" if endpoint_mode else "upper" if strict_upper else "active"
+            print(f"All {zone} combat windows: {len(whole)}, median {statistics.median(whole):.1f}, "
+                  f"minimum {min(whole):.1f} FPS; strict 60 FPS pass: "
+                  f"{not stop_reason and valid_seconds >= args.seconds and min(whole) >= 59.0}", flush=True)
+        else:
+            print("No wholly active combat windows; strict 60 FPS pass: False", flush=True)
+    points = [point for point in all_points if point[1] >= 1200]
+    if points:
+        fps = [p[0] for p in points]
+        print(f"Heavy combat windows: {len(fps)}, median {statistics.median(fps):.1f} FPS, "
+              f"minimum {min(fps):.1f} FPS, <30 FPS: {sum(x < 30 for x in fps)}", flush=True)
+    else:
+        print("No heavy combat samples; check screenshots and log.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
