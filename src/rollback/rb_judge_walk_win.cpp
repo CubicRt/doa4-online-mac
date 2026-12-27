@@ -187,25 +187,21 @@ size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_
   return queries;
 }
 
-bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow) {
+bool RangesCommitted(uint8_t* (*page_ptr)(uint32_t), const CommittedRange* ranges, size_t count, uint32_t* slow) {
   uint32_t queries = 0;
   if (slow != nullptr) *slow = 0;
-  const uint64_t end = uint64_t(address) + n;
-  if (n == 0 || end > 0x100000000ull) return false;
+  if (count == 0) return true;
+  if (ranges == nullptr) return false;
 #if defined(_WIN32)
-  constexpr size_t kBatch = 32;
+  constexpr size_t kBatch = 64;
+  PSAPI_WORKING_SET_EX_INFORMATION pages[kBatch];
+  size_t batch = 0;
   uintptr_t lo = 0, hi = 0;  // the last region VirtualQuery answered readable
-  for (uint64_t at = address & ~uint64_t(kPageBytes - 1); at < end;) {
-    PSAPI_WORKING_SET_EX_INFORMATION pages[kBatch];
-    size_t count = 0;
-    for (; count < kBatch && at < end; at += kPageBytes, ++count) {
-      uint8_t* const p = page_ptr(uint32_t(at));
-      if (p == nullptr) return false;
-      pages[count].VirtualAddress = p;
-      pages[count].VirtualAttributes.Flags = 0;
-    }
-    const bool answered = K32QueryWorkingSetEx(GetCurrentProcess(), pages, DWORD(count * sizeof pages[0])) != 0;
-    for (size_t i = 0; i < count; ++i) {
+  const HANDLE proc = GetCurrentProcess();
+  auto flush = [&]() -> bool {
+    if (batch == 0) return true;
+    const bool answered = K32QueryWorkingSetEx(proc, pages, DWORD(batch * sizeof pages[0])) != 0;
+    for (size_t i = 0; i < batch; ++i) {
       if (answered && pages[i].VirtualAttributes.Valid) continue;
       const uintptr_t p = reinterpret_cast<uintptr_t>(pages[i].VirtualAddress);
       if (p >= lo && p < hi) continue;
@@ -216,14 +212,37 @@ bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n
       lo = reinterpret_cast<uintptr_t>(info.BaseAddress);
       hi = lo + info.RegionSize;
     }
+    batch = 0;
+    return true;
+  };
+  for (size_t r = 0; r < count; ++r) {
+    const uint64_t end = uint64_t(ranges[r].address) + ranges[r].size;
+    if (ranges[r].size == 0 || end > 0x100000000ull) return false;
+    for (uint64_t at = ranges[r].address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+      uint8_t* const p = page_ptr(uint32_t(at));
+      if (p == nullptr) return false;
+      pages[batch].VirtualAddress = p;
+      pages[batch].VirtualAttributes.Flags = 0;
+      if (++batch == kBatch && !flush()) return false;
+    }
   }
+  return flush();
 #else
   (void)queries;
-  for (uint64_t at = address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
-    if (!PageCommitted(page_ptr(uint32_t(at)))) return false;
+  for (size_t r = 0; r < count; ++r) {
+    const uint64_t end = uint64_t(ranges[r].address) + ranges[r].size;
+    if (ranges[r].size == 0 || end > 0x100000000ull) return false;
+    for (uint64_t at = ranges[r].address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+      if (!PageCommitted(page_ptr(uint32_t(at)))) return false;
+    }
   }
-#endif
   return true;
+#endif
+}
+
+bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow) {
+  const CommittedRange r{address, n};
+  return RangesCommitted(page_ptr, &r, 1, slow);
 }
 
 uint32_t CommitRunOver(uint8_t* (*page_ptr)(uint32_t), uint32_t key, uint32_t end, bool* committed) {

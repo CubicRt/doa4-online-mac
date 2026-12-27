@@ -1611,6 +1611,37 @@ void TestStallResendRangeCooldownAndDiag() {
   CHECK(eng.Summary().window_stalls == 0u);
 }
 
+void TestProactiveResendDoesNotStarveStallBurst() {
+  // Regression for dead_or_alive_4_237.log Match 5 (L8876: wstall frames=10 resends=0):
+  // 1) Even if NeedsProactiveResend fired 10 ms earlier on tick 15 (before hitting window edge),
+  //    CollectMissingTicksForStall on tick 16 MUST NOT be suppressed by NeedsProactiveResend's cooldown.
+  // 2) Once at the window edge (current_tick - confirmed_tick_ >= window_), NeedsProactiveResend yields
+  //    so OnFrameHead does not send a redundant single-path request ahead of OnMatchStepPre's both-paths burst.
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xBB02u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  for (uint32_t t = 1; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 1; t <= 8; ++t) eng.OnRemoteInput(0xBB02u, 0x2222u, t, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 8u);
+
+  uint32_t p_idx = 99u, req_t = 0u;
+  // Tick 15 (7 ticks past confirmed=8 < window 8): proactive resend fires at t=1000000 us.
+  CHECK(eng.NeedsProactiveResend(15u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+
+  // 16 ms later, tick 16 hits the window edge (16 - 8 == 8 >= window):
+  // NeedsProactiveResend yields (returns false), and CollectMissingTicksForStall fires immediately!
+  CHECK(!eng.NeedsProactiveResend(16u, 2u, 1016000, 60000, &p_idx, &req_t, 6u));
+  std::array<StallResendReq, kMaxWindow> reqs{};
+  bool any_gap = false;
+  const size_t n = eng.CollectMissingTicksForStall(16u, 1016000, 50000, reqs, &any_gap);
+  CHECK(n == kMaxStallBurst);
+  CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 9u);
+  // Stall cooldown still throttles back-to-back stall bursts within 50 ms.
+  CHECK(eng.CollectMissingTicksForStall(16u, 1032000, 50000, reqs, &any_gap) == 0u);
+  CHECK(eng.CollectMissingTicksForStall(16u, 1070000, 50000, reqs, &any_gap) == kMaxStallBurst);
+}
+
 void TestLeadModelSpeed() {
   // 1 frame for the fight at 1.5 frames one way: the intro waits on every step. With a lead of 2 it does not.
   LeadModel slow(1), fast(1), one_sided(1);
@@ -1662,6 +1693,7 @@ int main() {
   TestLeadModelSpeed();
   TestPerPeerFramePaceMixedPingTag();
   TestStallResendRangeCooldownAndDiag();
+  TestProactiveResendDoesNotStarveStallBurst();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

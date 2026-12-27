@@ -103,6 +103,7 @@ struct RuntimeState {
   int64_t resim_start_us = 0;
   float ahead_ema = 0.0f;
   int last_pace_us = 0;
+  uint32_t last_paced_tick = 0;
   uint32_t last_known_rtt_ms = 0;
   uint32_t last_fight_state = 0;
   uint64_t no_pred_async = 0;
@@ -596,6 +597,10 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     active_now = s.eng.Active();
     if (!active_now || finished_summary.has_value()) {
       stall_end_line = TakeStallLogLocked(s, now_us, /*answered=*/false, /*clear=*/true);
+      s.ahead_ema = 0.0f;
+      s.last_pace_us = 0;
+      s.last_paced_tick = 0;
+      s.pace_deadline_us = 0;
     }
     if (!active_now) {
       EndGpuDiscardLocked(s);
@@ -605,6 +610,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         s.buffering_armed = false;
       }
       s.ahead_ema = 0.0f;
+      s.last_pace_us = 0;
+      s.last_paced_tick = 0;
       s.pace_deadline_us = 0;
       s.last_meter_us = 0;
       s.last_known_rtt_ms = 0;
@@ -803,9 +810,16 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       std::optional<uint32_t> max_rtt_opt;
       const size_t peer_count = CollectPeerPaceSamples(v, me.index, s.eng, &peer_samples, &max_rtt_opt);
       if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
-      pace_us = rb_core::ComputeFramePaceUs(
-          current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
-          &s.ahead_ema);
+      if (!s.stall_active && current_tick > s.last_paced_tick) {
+        pace_us = rb_core::ComputeFramePaceUs(
+            current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
+            &s.ahead_ema);
+        s.last_paced_tick = current_tick;
+      } else {
+        // Hold exact 60 Hz during stalls or non-advancing ticks without feeding duplicate stalled samples into
+        // ahead_ema (avoids EMA poisoning and post-stall braking).
+        pace_us = (s.last_pace_us > 0) ? 16667 : 0;
+      }
       s.last_pace_us = pace_us;
       const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
       const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
@@ -815,6 +829,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
           s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
     } else {
       s.last_pace_us = 0;
+      s.last_paced_tick = 0;
       s.ahead_ema = 0.0f;
       s.pace_deadline_us = 0;
     }
@@ -1146,9 +1161,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
       } else if (!fallback) {
         const int64_t cur_cut = rb_core::MakeCutKey(epoch, v.tick);
         const int64_t old_cut = rb_core::MakeCutKey(epoch, confirmed);
-        const bool cur_ok = doa4::rb::CanRollbackToRpoCut(cur_cut);
-        const bool old_ok = (old_cut >= cur_cut) || doa4::rb::CanRollbackToRpoCut(old_cut);
-        allow_predict = cur_ok && old_ok;
+        allow_predict = doa4::rb::CanRollbackToRpoCuts(cur_cut, old_cut);
         if (!allow_predict) {
           std::lock_guard<std::mutex> lk(s.mu);
           ++s.no_pred_cut;

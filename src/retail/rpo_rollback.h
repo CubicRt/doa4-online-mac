@@ -352,6 +352,8 @@ class RollbackEngine {
     uint32_t max_remote_frame = 0;
     uint32_t last_resend_tick = 0;
     int64_t last_resend_us = 0;
+    uint32_t last_stall_resend_tick = 0;
+    int64_t last_stall_resend_us = 0;
   };
 
   void AdvanceConfirmedTick();

@@ -555,6 +555,9 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
                                           int64_t cooldown_us, uint32_t* out_participant_idx, uint32_t* out_tick,
                                           uint32_t stall_min_age_ticks) {
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_) return false;
+  // At the rollback window edge, yield to CollectMissingTicksForStall (OnMatchStepPre) so it issues a
+  // multi-tick both-paths burst instead of OnFrameHead sending a single-tick single-path request first.
+  if (window_ > 0 && (current_tick - confirmed_tick_) >= window_) return false;
   const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
   if (current_tick < first_unconfirmed + min_age_ticks) return false;
   const uint32_t effective_stall_age = stall_min_age_ticks > min_age_ticks ? stall_min_age_ticks : min_age_ticks;
@@ -605,7 +608,8 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
     }
     if (earliest_missing == 0) continue;
     if (out_any_gap && p.max_remote_frame > earliest_missing) *out_any_gap = true;
-    if (p.last_resend_tick == earliest_missing && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
+    if (p.last_stall_resend_tick == earliest_missing && p.last_stall_resend_us > 0 &&
+        (now_us - p.last_stall_resend_us) < cooldown_us) {
       continue;
     }
     size_t peer_emitted = 0;
@@ -617,8 +621,8 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
       ++peer_emitted;
     }
     if (peer_emitted > 0) {
-      p.last_resend_tick = earliest_missing;
-      p.last_resend_us = now_us;
+      p.last_stall_resend_tick = earliest_missing;
+      p.last_stall_resend_us = now_us;
     }
   }
   return count;

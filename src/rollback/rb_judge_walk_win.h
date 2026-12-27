@@ -49,6 +49,16 @@ size_t CommittedKeys(uint8_t* (*page_ptr)(uint32_t), const uint32_t* keys, size_
 // VirtualQuery, one call a region. page_ptr takes the page's guest address. n = 0, a range past 4 GB or a null page_ptr:
 // false. *slow (may be null) = the VirtualQuery calls made. Elsewhere than on Windows: the per-page loop.
 bool RangeCommitted(uint8_t* (*page_ptr)(uint32_t), uint32_t address, uint32_t n, uint32_t* slow = nullptr);
+// Batched equivalent of RangeCommitted across multiple [address, address + size) ranges: shares the working-set
+// batch buffer (up to 64 pages per K32QueryWorkingSetEx syscall) and the VirtualQuery region cache across all ranges.
+// Returns true for count == 0; returns false if any range has size == 0, overflows 4 GB, yields a null page_ptr, or
+// contains an uncommitted/unreadable page.
+struct CommittedRange {
+  uint32_t address = 0;
+  uint32_t size = 0;
+};
+bool RangesCommitted(uint8_t* (*page_ptr)(uint32_t), const CommittedRange* ranges, size_t count,
+                     uint32_t* slow = nullptr);
 // Z21's commit_run over any page_ptr: r >= 1 keys from key, key + r <= end, all with page key's commit state
 // (*committed = that state, PageCommitted's test). r ends at the first key whose page_ptr is not page_ptr(key) +
 // (i << 12) (the save view is linear inside one run, never assumed across heaps), at the end of VirtualQuery's region

@@ -321,6 +321,43 @@ void TestRangeCommitted() {
   Check("range: a page closed after it was read: false", !RangeCommitted(ptr, 0, kPages << 12));
   Check("range: the pages before it: true", RangeCommitted(ptr, 0, 40 << 12));
   Check("range: the pages after it: true", RangeCommitted(ptr, 41 << 12, (kPages - 41) << 12));
+
+  // Batched RangesCommitted over multiple disjoint ranges.
+  Check("ranges: empty count=0 true", RangesCommitted(&AddrPtr, nullptr, 0));
+  {
+    const CommittedRange good[] = {{0u << 12, 4u << 12}, {6u << 12, 1u << 12}, {9u << 12, 7u << 12}};
+    Check("ranges: disjoint committed ranges (0..3, 6, 9..15) true", RangesCommitted(&AddrPtr, good, 3));
+  }
+  {
+    const CommittedRange bad_reserved[] = {{0u << 12, 4u << 12}, {4u << 12, 1u << 12}, {9u << 12, 7u << 12}};
+    Check("ranges: includes reserved page 4 -> false", !RangesCommitted(&AddrPtr, bad_reserved, 3));
+  }
+  {
+    const CommittedRange bad_noaccess[] = {{0u << 12, 2u << 12}, {7u << 12, 1u << 12}};
+    Check("ranges: includes NOACCESS page 7 -> false", !RangesCommitted(&AddrPtr, bad_noaccess, 2));
+  }
+  {
+    const CommittedRange bad_guard[] = {{0u << 12, 2u << 12}, {8u << 12, 1u << 12}};
+    Check("ranges: includes GUARD page 8 -> false", !RangesCommitted(&AddrPtr, bad_guard, 2));
+    Check("fixture: page 8 still guarded after RangesCommitted", Guarded8());
+  }
+  {
+    const CommittedRange bad_zero[] = {{0u << 12, 1u << 12}, {1u << 12, 0u}};
+    Check("ranges: zero-size entry -> false", !RangesCommitted(&AddrPtr, bad_zero, 2));
+  }
+  {
+    const CommittedRange bad_overflow[] = {{0u << 12, 1u << 12}, {0xFFFFFFFCu, 8u}};
+    Check("ranges: past 4 GB entry -> false", !RangesCommitted([](uint32_t) { return Page(0); }, bad_overflow, 2));
+  }
+  {
+    // Two disjoint slices of the save view around closed page 40: both before and after -> true, 0 slow queries.
+    const CommittedRange split_ok[] = {{0u << 12, 40u << 12}, {41u << 12, (kPages - 41u) << 12}};
+    slow = 99;
+    Check("ranges: save view before+after closed page 40 -> true", RangesCommitted(ptr, split_ok, 2, &slow));
+    CheckEq("ranges: touched save view ranges -> 0 slow queries", slow, 0u);
+    const CommittedRange split_bad[] = {{0u << 12, 40u << 12}, {40u << 12, 2u << 12}};
+    Check("ranges: save view touching closed page 40 -> false", !RangesCommitted(ptr, split_bad, 2));
+  }
 }
 
 void TestReadOnlySum() {
