@@ -18980,10 +18980,10 @@ index 00000000..67ff7af2
 +#endif  // XENIA_GPU_METAL_METAL_PWL_GAMMA_H_
 diff --git a/include/rex/graphics/metal/metal_render_target_cache.h b/include/rex/graphics/metal/metal_render_target_cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..a60ce35444c39dabf1ca5550ab4382cd3eb4c129
+index 0000000000000000000000000000000000000000..691b7f3ff12eae9e80062de92d26931e5f4ae758
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_render_target_cache.h
-@@ -0,0 +1,1445 @@
+@@ -0,0 +1,1455 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -19005,6 +19005,8 @@ index 0000000000000000000000000000000000000000..a60ce35444c39dabf1ca5550ab4382cd
 +#include "rex/graphics/metal/metal_d2c_classifier.h"
 +#include "rex/graphics/metal/metal_depth_semantics_flags.h"
 +#include "rex/graphics/metal/metal_edram_authority.h"
++#include "rex/graphics/metal/doa4_dead_565_census.h"
++#include "rex/graphics/metal/doa4_native565_snapshot_proof.h"
 +#include "rex/graphics/metal/metal_host_depth_reconcile.h"
 +#include "rex/graphics/metal/metal_pipeline_storage.h"
 +#include "rex/graphics/render_target_cache.h"
@@ -19429,7 +19431,14 @@ index 0000000000000000000000000000000000000000..a60ce35444c39dabf1ca5550ab4382cd
 +  // snapshots. `base` is the destination's x = 0 base; width is its pitch.
 +  void* EnsureAssemblySnapshot(uint32_t base, uint32_t width, uint32_t height,
 +                               uint64_t pixel_format);
-+  void* GetResolveSnapshot(uint32_t dest_base) const;
++  // Strict native 565 snapshots contain no valid guest-format sampling
++  // representation; their authoritative data is the packed writeback.
++  bool CanOmitNative565Snapshot(uint32_t base, void** old) const;
++  void MarkNative565SnapshotRamExact(uint32_t base, void* texture);
++  void InvalidateNative565SnapshotProof(void* texture);
++  void RetireNative565Snapshot(uint32_t base, void* texture);
++  void* GetResolveSnapshot(uint32_t dest_base,
++      DeadSnapshotUse purpose = DeadSnapshotUse::kUnknown) const;
 +  void* GetColorAssemblyForStats(uint32_t base) const {
 +    const auto it = resolve_snapshots_.find(kAssemblySnapshotKeyFlag | (uint64_t(base) << 1));
 +    return it == resolve_snapshots_.end() ? nullptr : it->second.texture;
@@ -20367,6 +20376,7 @@ index 0000000000000000000000000000000000000000..a60ce35444c39dabf1ca5550ab4382cd
 +    uint32_t width;
 +    uint32_t height;
 +    uint64_t pixel_format;
++    bool native565_ram_exact = false;
 +  };
 +  // Keyed by (dest_base << 1) | is_r32f — color and depth snapshots at the
 +  // same guest base coexist (JC2 resolves both to one base). Assembly
@@ -24502,10 +24512,10 @@ index 00000000..1fbf020c
 +#endif  // XENIA_GPU_METAL_METAL_TESSELLATION_FLAGS_H_
 diff --git a/include/rex/graphics/metal/metal_texture_cache.h b/include/rex/graphics/metal/metal_texture_cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..87d5ea1a976dad3252244d54b054c52c3a569899
+index 0000000000000000000000000000000000000000..e7302d4473a0660080d375abb89f801f2d147f74
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_texture_cache.h
-@@ -0,0 +1,888 @@
+@@ -0,0 +1,889 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -24602,6 +24612,7 @@ index 0000000000000000000000000000000000000000..87d5ea1a976dad3252244d54b054c52c
 +  // Stage 3 hybrid: a resolve at `base` enqueued a guest-RAM writeback, so
 +  // RAM is authoritative for fetches of this base (the bridge snapshot is a
 +  // fallback for dests the writer can't encode — e.g. 64bpp HDR).
++  bool CanOmitNative565Snapshot(uint32_t base, void* old) const;
 +  void MarkResolvedTargetRamBacked(uint32_t base, uint32_t wb_width,
 +                                   uint32_t wb_height, bool full_rect_geometry,
 +                                   uint32_t wb_endian);
@@ -76517,10 +76528,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1dfcb7c083c
+index 0000000000000000000000000000000000000000..55af781b9eff20e57a45fdb736209a2ee7c4d030
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,26329 @@
+@@ -0,0 +1,26523 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -76542,6 +76553,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +#include "rex/graphics/metal/metal_publication_components.h"
 +#include "rex/graphics/metal/doa4_map_lease_census.h"
 +#include "rex/graphics/metal/doa4_bounded_scene_pass.h"
++#include "rex/graphics/metal/doa4_dead_565_census.h"
 +#include "rex/graphics/metal/metal_fxaa_shader.h"
 +#include "rex/graphics/metal/metal_gamma_ramp_shader.h"
 +#include "rex/graphics/metal/metal_pwl_gamma.h"
@@ -77971,7 +77983,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +      return v ? uint32_t(strtoul(v, nullptr, 16)) : 0u;
 +    }();
 +    void* snap = s_dump_snapshot_at
-+                     ? render_target_cache_->GetResolveSnapshot(s_dump_snapshot_at)
++                     ? render_target_cache_->GetResolveSnapshot(s_dump_snapshot_at,metal::DeadSnapshotUse::kReadback)
 +                     : nullptr;
 +    if (snap) {
 +      @autoreleasepool {
@@ -86591,7 +86603,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +        uint32_t fetch_base = f.base_address << 12;
 +        REXLOG_INFO("MetalLightProducer:   fc={} base={:08X}{} fmt={} {}x{}",
 +               binding.fetch_constant, fetch_base,
-+               render_target_cache_->GetResolveSnapshot(fetch_base)
++               render_target_cache_->GetResolveSnapshot(fetch_base,metal::DeadSnapshotUse::kMetadata)
 +                   ? " [SNAPSHOT]"
 +                   : "",
 +               uint32_t(f.format), f.size_2d.width + 1, f.size_2d.height + 1);
@@ -86608,7 +86620,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +    for (const auto& binding :
 +         pixel_shader->GetTextureBindingsAfterTranslation()) {
 +      auto f = regs.GetTextureFetch(binding.fetch_constant);
-+      if (render_target_cache_->GetResolveSnapshot(f.base_address << 12)) {
++      if (render_target_cache_->GetResolveSnapshot(f.base_address << 12,metal::DeadSnapshotUse::kMetadata)) {
 +        samples_snapshot = true;
 +        break;
 +      }
@@ -86634,7 +86646,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          auto f = regs.GetTextureFetch(binding.fetch_constant);
 +          uint32_t fetch_base = f.base_address << 12;
 +          bool is_snap =
-+              render_target_cache_->GetResolveSnapshot(fetch_base) != nullptr;
++              render_target_cache_->GetResolveSnapshot(fetch_base,metal::DeadSnapshotUse::kMetadata) != nullptr;
 +          REXLOG_INFO(
 +              "MetalRTConsumer:   fc={} base={:08X}{} fmt={} {}x{} "
 +              "swz={:03X} signs={:02X}",
@@ -90238,7 +90250,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          REXLOG_WARN("MetalVP   fetch fc={} base={:08X}{} fmt={} {}x{} swz={:03X} "
 +                 "endian={} tiled={} pitch={}",
 +                 binding.fetch_constant, fetch_base,
-+                 render_target_cache_->GetResolveSnapshot(fetch_base)
++                 render_target_cache_->GetResolveSnapshot(fetch_base,metal::DeadSnapshotUse::kMetadata)
 +                     ? " [SNAP]"
 +                     : "",
 +                 uint32_t(f.format), f.size_2d.width + 1, f.size_2d.height + 1,
@@ -93340,7 +93352,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +      dest->start(),MTLPixelFormatRGBA8Unorm,&parent_y);
 +  if (parent && parent.width==kHost &&
 +      uint64_t(parent_y)*3u+kHost<=parent.height) return note(kSnapshot);
-+  id<MTLTexture> snap=(__bridge id<MTLTexture>)render_target_cache_->GetResolveSnapshot(dest->start());
++  id<MTLTexture> snap=(__bridge id<MTLTexture>)render_target_cache_->GetResolveSnapshot(dest->start(),metal::DeadSnapshotUse::kMetadata);
 +  if (!snap || snap==source || snap.textureType!=MTLTextureType2DArray ||
 +      snap.arrayLength!=1 || snap.mipmapLevelCount!=1 || snap.sampleCount!=1 ||
 +      snap.pixelFormat!=MTLPixelFormatRGBA8Unorm || snap.width!=kHost ||
@@ -93412,7 +93424,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +    return note(kResidency);
 +  // A watch can retire the snapshot without closing the encoder. A strong
 +  // local reference keeps it alive, not discoverable by the guest registry.
-+  if (render_target_cache_->GetResolveSnapshot(dest->start())!=(__bridge void*)snap)
++  if (render_target_cache_->GetResolveSnapshot(dest->start(),metal::DeadSnapshotUse::kMetadata)!=(__bridge void*)snap)
 +    return note(kSnapshot);
 +  // RequestRange can run watches (texture liveness) even without a transfer.
 +  MetalSharedTextureCache::ResolveForwardTarget rechecked;
@@ -93513,6 +93525,9 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +  last_color_resolve_start_=dest->start();
 +  last_color_resolve_length_=kBytes;
 +  ++resolve_snapshot_generation_[dest->start()];
++  if (metal::Doa4DeadSnapshotCensusEnabled())
++    metal::Dead565Census().NewGeneration(dest->start(),(__bridge void*)snap,
++        4u,kSize,kSize,kBytes,resolve_snapshot_generation_[dest->start()],true);
 +  texture_cache_->RegisterResolvedTarget(dest->start(),(__bridge void*)snap,
 +      kSize,kSize,false,true,dest->start(),kBytes);
 +  pending_writebacks_.push_back(PendingWriteback{
@@ -93525,6 +93540,8 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +  ram_color_layouts_[dest->start()]=RamColorLayout{
 +      shape.dest_endian,1u,resolve_snapshot_generation_[dest->start()]};
 +  texture_cache_->MarkResolvedTargetRamBacked(dest->start(),kSize,kSize,true,shape.dest_endian);
++  if (metal::Doa4DeadSnapshotCensusEnabled())
++    metal::Dead565Census().Writeback(dest->start(),(__bridge void*)snap,true,true);
 +  // Same census/logical draw count as the guest resolve; packet is not a
 +  // guest draw and does not increment guest draw_count_ or query samples.
 +  return note(kEncoded);
@@ -94055,6 +94072,14 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +            strip_y_offset = 0;
 +          }
 +        }
++        static const bool dead565_enabled = metal::ParseMetalEnvironmentFlag(
++            std::getenv("XE_METAL_DOA4_OMIT_565_SNAPSHOT"), false);
++        if (parent_snap) {
++          if (metal::Doa4DeadSnapshotCensusEnabled())
++            metal::Dead565Census().UseTexture(parent_snap,metal::DeadSnapshotUse::kParentAccepted);
++          if (dead565_enabled)
++            render_target_cache_->InvalidateNative565SnapshotProof(parent_snap);
++        }
 +        void* snap = parent_snap;
 +        bool is_new_snapshot = false;
 +        // Colour snapshots are only read by presentation (the frontbuffer),
@@ -94114,6 +94139,46 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +            !resolve_info.copy_dest_info.copy_dest_layer &&
 +            !resolve_info.copy_dest_coordinate_info.offset_x_div_8 &&
 +            !resolve_info.copy_dest_coordinate_info.offset_y_div_8;
++        const auto& dead565_coord = resolve_info.copy_dest_coordinate_info;
++        const auto& dead565_info = resolve_info.copy_dest_info;
++        const bool native565_shape = dead565_enabled && canonical_resolve &&
++            draw_resolution_scale_x_ == 3 && draw_resolution_scale_y_ == 3 &&
++            rw == 512 && rh == 512 && dead565_coord.pitch_aligned_div_32 == 16 &&
++            !dead565_coord.offset_x_div_8 && !dead565_coord.offset_y_div_8 &&
++            !uint32_t(dead565_coord.copy_sample_select) && !dead565_info.copy_dest_layer &&
++            !dead565_info.copy_dest_array && dead565_info.copy_dest_format == xenos::ColorFormat::k_5_6_5 &&
++            dead565_info.copy_dest_swap && uint32_t(dead565_info.copy_dest_endian) <= 1u &&
++            !dead565_info.copy_dest_exp_bias && !uint32_t(dead565_info.copy_dest_number) &&
++            !resolve_info.IsColorRawCopySafe() &&
++            !uint32_t(resolve_info.color_edram_info.format) &&
++            !resolve_info.color_edram_info.format_is_64bpp &&
++            !uint32_t(resolve_info.color_edram_info.msaa_samples) &&
++            !resolve_info.coordinate_info.edram_offset_x_div_8 &&
++            !resolve_info.coordinate_info.edram_offset_y_div_8 &&
++            resolve_info.copy_dest_extent_start == resolve_info.copy_dest_base &&
++            resolve_info.copy_dest_extent_length == 512u * 512u * 2u &&
++            dest_pixel_format == MTLPixelFormatRGBA8Unorm && !parent_snap &&
++            !ResolveOverlapsRecentFrontbuffer(resolve_info.copy_dest_extent_start,
++                                              resolve_info.copy_dest_extent_length);
++        void* native565_old_snapshot = nullptr;
++        const bool native565_deferred = native565_shape && last_frontbuffer_bytes_ &&
++            s_snapshot_writeback && !ResolveSnapshotsForAllEnabled() &&
++            !std::getenv("XE_METAL_COLOR_BRIDGE") &&
++            !std::getenv("XE_METAL_DIRECT_COLOR_VERIFY") &&
++            !std::getenv("XE_METAL_RESOLVE_NULL_CB_LEGACY") &&
++            render_target_cache_->CanOmitNative565Snapshot(resolve_info.copy_dest_base,
++                                                          &native565_old_snapshot) &&
++            texture_cache_->CanOmitNative565Snapshot(resolve_info.copy_dest_base,
++                                                     native565_old_snapshot);
++        if (native565_shape) {
++          static uint64_t shape_count=0, deferred_count=0, old_count=0;
++          ++shape_count;
++          deferred_count += native565_deferred;
++          old_count += native565_deferred && native565_old_snapshot;
++          if (((shape_count-1u)&1023u)==0u)
++            REXLOG_INFO("MetalOmit565Gate: shapes={} admitted={} existing={}",
++                        shape_count,deferred_count,old_count);
++        }
 +        const bool skip_snapshot =
 +            !retain_map && !snap && last_frontbuffer_bytes_ && !ResolveSnapshotsForAllEnabled() &&
 +            canonical_resolve &&
@@ -94123,7 +94188,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +                resolve_info.copy_dest_extent_start,
 +                resolve_info.copy_dest_extent_length) &&
 +            !render_target_cache_->GetResolveSnapshot(
-+                resolve_info.copy_dest_base);
++                resolve_info.copy_dest_base,metal::DeadSnapshotUse::kMetadata);
 +        if (skip_snapshot) {
 +          static uint64_t s_snapshots_skipped = 0;
 +          ++s_snapshots_skipped;
@@ -94133,7 +94198,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +                   s_snapshots_skipped, resolve_info.copy_dest_base, rw, rh);
 +          }
 +        }
-+        if (!snap && !skip_snapshot) {
++        if (!snap && !skip_snapshot && !native565_deferred) {
 +          snap = render_target_cache_->EnsureResolveSnapshot(
 +              resolve_info.copy_dest_base, rw, rh, dest_pixel_format,
 +              /*defer_initial_clear=*/canonical_resolve);
@@ -94374,6 +94439,11 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +        ScatterPreflight fused_preflight;
 +        MetalRenderTargetCache::FusedSnapshotScatter fused_snapshot_scatter;
 +        uint64_t fused_scatter_submission = 0;
++        ScatterPreflight native565_preflight;
++        MetalSharedTextureCache::ResolveForwardTarget native565_target;
++        MetalRenderTargetCache::ResolveForward native565_forward;
++        bool native565_packed = false, native565_omitted = false;
++        uint64_t native565_submission = 0;
 +        // Draw resolution scaling: a column of a destination wider than the
 +        // resolve (no offset, dest pitch > width, not a vertical strip) also
 +        // renders into the destination's column assembly at its x offset, so
@@ -94434,7 +94504,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          // Tomb Raider's colour LUT: every slice the stale magenta tile).
 +          // Resolves without a snapshot (Lever 3) take it too: the guest
 +          // write-back reads the attachment the same way.
-+          const bool direct_color =
++          bool direct_color =
 +              !shared_resolve_route &&
 +              render_target_cache_->BeginDirectColorResolve(
 +                  uint32_t(resolve_info.color_edram_info.base_tiles),
@@ -94455,6 +94525,93 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +              direct_color ||
 +              render_target_cache_->PrepareCanonicalEdramForResolve(
 +                  span_base, span_row_length, span_rows, span_pitch);
++          if (native565_deferred) {
++            // Early exact transaction: use the same packed scatter and forwarding
++            // implementation as the incumbent. The independent non-forward flag
++            // admits a genuine lookup miss only when RAM/shared route remains
++            // eligible after removing the registry entry.
++            static const bool native565_widen = metal::ParseMetalEnvironmentFlag(
++                std::getenv("XE_METAL_DOA4_OMIT_565_NO_FORWARD"), false);
++            bool native565_packed_only = false;
++            if (direct_color && !shared_resolve_route && !s_no_writeback &&
++                uint64_t(rw) * rh * wb_bpp <= wb_cap && shared_texture_cache_) {
++              native565_preflight = preflight_scatter(true, false);
++              PrepareTransferCommandBuffer(uint32_t(metal::MetalTransferSite::kResolve));
++              void* rechecked_old = nullptr;
++              if (native565_preflight.eligible && frame_command_buffer_ &&
++                  render_target_cache_->IsDirectColorResolveActive() &&
++                  render_target_cache_->CanOmitNative565Snapshot(resolve_info.copy_dest_base,
++                                                                 &rechecked_old) &&
++                  rechecked_old == native565_old_snapshot &&
++                  texture_cache_->CanOmitNative565Snapshot(resolve_info.copy_dest_base,
++                                                           rechecked_old)) {
++                const bool lookup_found = shared_texture_cache_->FindResolveForward(
++                      scatter_dest.dest_base, scatter_dest.dest_pitch_aligned,
++                      wb_bpp_log2, scatter_dest.dest_offset_x, scatter_dest.dest_offset_y,
++                      rw, rh, scatter_dest.dest_extent_bytes, &native565_target);
++                const bool exact_forward = lookup_found &&
++                  native565_target.kind == 4u && native565_target.packed_565_exact_range &&
++                  native565_target.guest_base == scatter_dest.dest_base &&
++                  native565_target.guest_size == scatter_dest.dest_extent_bytes &&
++                  native565_target.width == rw && native565_target.height == rh &&
++                  !native565_target.origin_y && native565_target.endian <= 1u;
++                native565_packed_only = metal::Native565CanUsePackedOnly(
++                    native565_widen,lookup_found,
++                    native565_widen && RouteServiceOk(ResolvedFetchService::kNotResolveBacked,
++                                                    scatter_dest.dest_base,true));
++                if (exact_forward || native565_packed_only) {
++                  native565_forward.texture = native565_target.mtl_texture;
++                  native565_forward.kind = native565_target.kind;
++                  native565_forward.endian = native565_target.endian;
++                  native565_forward.width = native565_target.width;
++                  native565_forward.height = native565_target.height;
++                  native565_forward.origin_y = native565_target.origin_y;
++                  native565_packed = render_target_cache_->ResolveCanonicalColorToBuffer(
++                      frame_command_buffer_, uint32_t(resolve_info.color_edram_info.base_tiles),
++                      uint32_t(resolve_info.color_edram_info.pitch_tiles), 0u,
++                      resolve_info.color_edram_info.format, false, 0u, 0u, 0u,
++                      true, exp_bias_scale, dest_format, wb_bpp_log2,
++                      uint32_t(dead565_info.copy_dest_endian), false,
++                      (__bridge void*)native565_preflight.buffer, rw, rh, &scatter_dest,
++                      0u, exact_forward ? &native565_forward : nullptr);
++                  if (native565_packed) native565_submission = CurrentEncodingSubmission();
++                  if (metal::Native565CanOmitAfterEncode(native565_packed,native565_forward.encoded,
++                                                         native565_packed_only)) {
++                    texture_cache_->RetireResolvedTargetsNaming(native565_old_snapshot);
++                    render_target_cache_->RetireNative565Snapshot(resolve_info.copy_dest_base,
++                                                                  native565_old_snapshot);
++                    native565_omitted = true;
++                  }
++                }
++              }
++            }
++            static uint64_t omit_attempts=0, omit_success=0, omit_retired=0, omit_no_forward=0;
++            ++omit_attempts;
++            omit_success += native565_omitted;
++            omit_retired += native565_omitted && native565_old_snapshot;
++            omit_no_forward += native565_omitted && native565_packed_only;
++            if (((omit_attempts-1u)&1023u)==0u)
++              REXLOG_INFO("MetalOmit565: attempts={} omitted={} retired={} no_forward={}",
++                         omit_attempts,omit_success,omit_retired,omit_no_forward);
++            if (!native565_omitted) {
++              snap = render_target_cache_->EnsureResolveSnapshot(
++                  resolve_info.copy_dest_base,rw,rh,dest_pixel_format,
++                  /*defer_initial_clear=*/canonical_resolve);
++              is_new_snapshot = snap != nullptr;
++              // Restore the original proof with the actual fallback texture.
++              // A null direct destination did not require its ShaderWrite usage.
++              direct_color = !shared_resolve_route &&
++                  render_target_cache_->BeginDirectColorResolve(
++                      uint32_t(resolve_info.color_edram_info.base_tiles),
++                      uint32_t(resolve_info.color_edram_info.pitch_tiles), 0u,
++                      resolve_info.color_edram_info.format,false,
++                      span_base,span_row_length,span_rows,span_pitch,
++                      0u,0u,rw,rh,0u,snap);
++              canonical_prepared = direct_color ||
++                  render_target_cache_->PrepareCanonicalEdramForResolve(
++                      span_base,span_row_length,span_rows,span_pitch);
++            }
++          }
 +          if (snap && canonical_prepared) {
 +            const bool assemble = !parent_snap &&
 +                (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
@@ -94490,7 +94647,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +            static const bool fused_snapshot_scatter_enabled =
 +                metal::ParseMetalEnvironmentFlag(
 +                    std::getenv("XE_METAL_DOA4_FUSED_SNAPSHOT_SCATTER"), false);
-+            if (fused_snapshot_scatter_enabled && direct_color &&
++            if (!native565_packed && fused_snapshot_scatter_enabled && direct_color &&
 +                !shared_resolve_route && !array_dest && !s_no_writeback &&
 +                uint64_t(rw) * rh * wb_bpp <= wb_cap &&
 +                !std::getenv("XE_METAL_DIRECT_COLOR_VERIFY") &&
@@ -94612,6 +94769,8 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          assembly_snap = nullptr;
 +        }
 +        if (resolved && assembly_snap) {
++          if (metal::Doa4DeadSnapshotCensusEnabled())
++            metal::Dead565Census().UseTexture(snap,metal::DeadSnapshotUse::kAssembly);
 +          scaled_assembly_pitches_[assembly_base] = dest_pitch;
 +          assembly_pitch = dest_pitch;
 +          // Copy the already resolved pixels, including the guest
@@ -94666,7 +94825,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +            assembly_snap = nullptr;
 +          }
 +        }
-+        if (resolved) {
++        if (resolved || native565_omitted) {
 +          // Advance provenance for every successful resolve, including a
 +          // coalesced parent-strip update. Only an encoded color writeback
 +          // below stamps its layout with this generation; skipped or failed
@@ -94681,6 +94840,27 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          // for the composite's full-height temporal read. Parent-strip joins
 +          // must NOT register: the strip base would alias the parent texture
 +          // without its y-offset.
++          if (metal::Doa4DeadSnapshotCensusEnabled()) {
++            const bool strict565=dest_format==4u && rw==512 && rh==512 &&
++                wb_bpp_log2==1u && dest_pitch==512 &&
++                !dc_pre.offset_x_div_8 && !dc_pre.offset_y_div_8 &&
++                resolve_info.copy_dest_extent_start==resolve_info.copy_dest_base &&
++                resolve_info.copy_dest_extent_length==512u*512u*2u &&
++                !array_dest && !assembly_snap && !strip_y_offset &&
++                render_target_cache_->IsDirectColorResolveActive() &&
++                uint32_t(resolve_info.color_edram_info.msaa_samples)==0u &&
++                uint32_t(resolve_info.color_edram_info.format)==0u &&
++                !resolve_info.coordinate_info.edram_offset_x_div_8 &&
++                !resolve_info.coordinate_info.edram_offset_y_div_8 &&
++                !canonical_raw_copy && !dest_int_bits && exp_bias_scale==1.0f &&
++                resolve_info.copy_dest_info.copy_dest_swap &&
++                uint32_t(resolve_info.copy_dest_info.copy_dest_endian)<=1u &&
++                !ResolveOverlapsRecentFrontbuffer(resolve_info.copy_dest_extent_start,
++                    resolve_info.copy_dest_extent_length);
++            metal::Dead565Census().NewGeneration(resolve_info.copy_dest_base,
++                snap,dest_format,rw,rh,resolve_info.copy_dest_extent_length,
++                resolve_snapshot_generation_[resolve_info.copy_dest_base],strict565);
++          }
 +          texture_cache_->RegisterResolvedTarget(resolve_info.copy_dest_base,
 +                                                 snap, rw, rh,
 +                                                 /*is_depth=*/false,
@@ -94743,7 +94923,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +              parent_snap != nullptr,
 +              resolved && is_new_snapshot ? "registered" : "NOT registered");
 +        }
-+        const bool canonical_packed = canonical_resolve && canonical_prepared;
++        const bool canonical_packed = native565_packed || (canonical_resolve && canonical_prepared);
 +        const bool legacy_blit_format =
 +            dest_pixel_format == MetalRenderTargetCache::kColorFormat ||
 +            dest_pixel_format == uint64_t(MTLPixelFormatR32Float) ||
@@ -94840,9 +95020,9 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          // Reuse the exact Stage B preflight only when the early combined
 +          // dispatch actually encoded. All fallback paths run it at the
 +          // original point, after snapshot registration, as before.
-+          const ScatterPreflight scatter_preflight = fused_snapshot_scatter.written
-+              ? fused_preflight
-+              : preflight_scatter(canonical_packed, shared_resolve_dispatched);
++          const ScatterPreflight scatter_preflight = native565_packed
++              ? native565_preflight : fused_snapshot_scatter.written
++              ? fused_preflight : preflight_scatter(canonical_packed, shared_resolve_dispatched);
 +          const bool scatter_eligible = scatter_preflight.eligible;
 +          id<MTLBuffer> shared_scatter_buffer = scatter_preflight.buffer;
 +          // The shared route already wrote the destination; like the bespoke
@@ -94866,7 +95046,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          // XE_METAL_RESOLVE_NULL_CB_LEGACY=1 restores the old behavior.
 +          static const bool s_null_cb_legacy =
 +              std::getenv("XE_METAL_RESOLVE_NULL_CB_LEGACY") != nullptr;
-+          if (!s_null_cb_legacy && !fused_snapshot_scatter.written) {
++          if (!s_null_cb_legacy && !fused_snapshot_scatter.written && !native565_packed) {
 +            PrepareTransferCommandBuffer(uint32_t(metal::MetalTransferSite::kResolve));
 +          }
 +          // Diagnostic (XE_METAL_DIRECT_COLOR_VERIFY=1, never for play): for
@@ -94989,7 +95169,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          MetalSharedTextureCache::ResolveForwardTarget forward_target;
 +          MetalRenderTargetCache::ResolveForward forward;
 +          const bool forwarding =
-+              !fused_snapshot_scatter.written && scatter_eligible &&
++              !native565_packed && !fused_snapshot_scatter.written && scatter_eligible &&
 +              canonical_packed && shared_texture_cache_ &&
 +              true &&
 +              shared_texture_cache_->FindResolveForward(
@@ -95007,7 +95187,10 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +                     shared_resolve_dispatched ? 1 : 0);
 +            }
 +          }
-+          if (forwarding) {
++          if (native565_packed) {
++            forward_target = native565_target;
++            forward = native565_forward;
++          } else if (forwarding) {
 +            forward.texture = forward_target.mtl_texture;
 +            forward.kind = forward_target.kind;
 +            forward.endian = forward_target.endian;
@@ -95017,7 +95200,9 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          }
 +          if (staging || gpu_resident_resolve) {
 +            bool writeback_encoded = false;
-+            if (fused_snapshot_scatter.written) {
++            if (native565_packed) {
++              writeback_encoded = true;
++            } else if (fused_snapshot_scatter.written) {
 +              // The combined dispatch wrote these same Stage B guest bytes.
 +              // Do not scatter again, but run the unchanged record,
 +              // resident publication, range watches and layout bookkeeping.
@@ -95124,7 +95309,8 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +                  wb_swap_rb,
 +                  uint32_t(resolve_info.copy_dest_info.copy_dest_swap),
 +                  uint32_t(canonical_packed),
-+                  S7TagsOff() ? 0 : (fused_snapshot_scatter.written
++                  S7TagsOff() ? 0 : (native565_packed ? native565_submission
++                      : fused_snapshot_scatter.written
 +                      ? fused_scatter_submission : CurrentEncodingSubmission()),
 +                  dest_format,
 +                  uint32_t(trace_draw_index_),
@@ -95168,7 +95354,26 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +            // reader prove snapshot/RAM value equivalence for equal-extent
 +            // fetches.
 +            if (writeback_encoded && texture_cache_) {
-+              texture_cache_->MarkResolvedTargetRamBacked(
++              if (metal::Doa4DeadSnapshotCensusEnabled()) {
++                auto& c=metal::Dead565Census();
++                c.Writeback(resolve_info.copy_dest_base,snap,gpu_resident_resolve,forward.encoded);
++                if (metal_swap_count_-c.last_report_swap>=128u) {
++                  c.last_report_swap=metal_swap_count_;
++                  REXLOG_INFO("MetalDead565 swap#{}: produced={} strict={} writeback={} gpu={} forwards={} retired={} retired_native={} retired_unused={} retired_used={} live={} ram565={} ram_other={} alias_base={} snapshot_possible={} bridge={} exact={} scaled={} fit={} parent={} parent_accepted={} strip={} assembly={} present={} readback={} unknown={} meta={} registry_retire={} dropped={}",
++                      metal_swap_count_,c.produced,c.strict,c.written,c.gpu,c.forward,
++                      c.retired,c.retired_native,c.retired_unused_native,c.retired_used_native,
++                      c.live.size(),c.raw_565,c.raw_other,c.alias_base,c.possible_snapshot,
++                      c.bridge,c.exact,c.scaled,c.fit,c.parent,c.parent_accepted,c.strip_continue,c.assembly,
++                      c.present,c.readback,c.unknown,c.metadata,c.registry_retire,c.dropped_records);
++                }
++              }
++              if (native565_shape && resolved && snap && !parent_snap &&
++                  !assembly_snap && gpu_resident_resolve && canonical_packed &&
++                  render_target_cache_->IsDirectColorResolveActive())
++                render_target_cache_->MarkNative565SnapshotRamExact(
++                    resolve_info.copy_dest_base,snap);
++              if (!native565_omitted)
++                texture_cache_->MarkResolvedTargetRamBacked(
 +                  resolve_info.copy_dest_base, rw, rh,
 +                  dc.offset_x_div_8 == 0 && dc.offset_y_div_8 == 0 &&
 +                      (uint32_t(dc.pitch_aligned_div_32) << 5) == rw,
@@ -100571,7 +100776,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +    if (generation == resolve_snapshot_generation_.end() ||
 +        layout == ram_color_layouts_.end()) return key;
 +    id<MTLTexture> source = (__bridge id<MTLTexture>)
-+        render_target_cache_->GetResolveSnapshot(frontbuffer_ptr);
++        render_target_cache_->GetResolveSnapshot(frontbuffer_ptr,metal::DeadSnapshotUse::kPresent);
 +    if (!source) return key;
 +    auto fetch = register_file_->GetTextureFetch(0);
 +    const bool matching_fetch = IsTextureFetchConstantServable(
@@ -101354,7 +101559,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +    const uint32_t address = std::exchange(water_probe_base_, 0u);
 +    ++water_probe_count_;
 +    id<MTLTexture> map = (__bridge id<MTLTexture>)
-+        render_target_cache_->GetResolveSnapshot(address);
++        render_target_cache_->GetResolveSnapshot(address,metal::DeadSnapshotUse::kReadback);
 +    auto* provider = static_cast<rex::ui::metal::MetalProvider*>(
 +        GetGraphicsDriver().GetProvider());
 +    if (map && map.width == 256 && map.height == 256 &&
@@ -101418,7 +101623,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +    return v ? uint32_t(strtoul(v, nullptr, 16)) : 0u;
 +  }();
 +  if (s_dump_snapshot && render_target_cache_) {
-+    void* snap = render_target_cache_->GetResolveSnapshot(s_dump_snapshot);
++    void* snap = render_target_cache_->GetResolveSnapshot(s_dump_snapshot,metal::DeadSnapshotUse::kReadback);
 +    if (snap) {
 +      static uint32_t s_snap_n = 0;
 +      id<MTLTexture> st = (__bridge id<MTLTexture>)snap;
@@ -101491,7 +101696,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +  // it's the guaranteed final image (the live shared RT may have been re-cleared
 +  // by a HUD pass drawn after the composite resolve).
 +  void* fb_snapshot = render_target_cache_
-+                          ? render_target_cache_->GetResolveSnapshot(frontbuffer_ptr)
++                          ? render_target_cache_->GetResolveSnapshot(frontbuffer_ptr,metal::DeadSnapshotUse::kPresent)
 +                          : nullptr;
 +  // Some games assemble the frontbuffer with adjacent column resolves. The
 +  // per-base snapshot only contains the first column (F.E.A.R.: 768x720),
@@ -101570,7 +101775,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +  if (const char* dbg_base = std::getenv("XE_METAL_PRESENT_BASE")) {
 +    uint32_t base = uint32_t(std::strtoul(dbg_base, nullptr, 16));
 +    void* snap = render_target_cache_
-+                     ? render_target_cache_->GetResolveSnapshot(base)
++                     ? render_target_cache_->GetResolveSnapshot(base,metal::DeadSnapshotUse::kPresent)
 +                     : nullptr;
 +    if (snap) {
 +      source_rt = (__bridge id<MTLTexture>)snap;
@@ -101956,7 +102161,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +        id<MTLBlitCommandEncoder> cbl = [ccb blitCommandEncoder];
 +        cbl.label = @"cp:chain-trace";
 +        for (size_t i = 0; i < s_chain_bases.size(); ++i) {
-+          void* snap = render_target_cache_->GetResolveSnapshot(s_chain_bases[i]);
++          void* snap = render_target_cache_->GetResolveSnapshot(s_chain_bases[i],metal::DeadSnapshotUse::kReadback);
 +          if (!snap) {
 +            continue;
 +          }
@@ -102153,7 +102358,7 @@ index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1df
 +          scene_then = (__bridge id<MTLTexture>)
 +              render_target_cache_->GetColorAssemblyForStats(prior_fb);
 +          prior = (__bridge id<MTLTexture>)
-+              render_target_cache_->GetResolveSnapshot(prior_fb);
++              render_target_cache_->GetResolveSnapshot(prior_fb,metal::DeadSnapshotUse::kPresent);
 +          auto matches = [&](id<MTLTexture> t) {
 +            return t && t.textureType == MTLTextureType2DArray &&
 +                t.width == present_width && t.height == present_height &&
@@ -110291,10 +110496,10 @@ index 00000000..5fdd76fd
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_render_target_cache.mm b/src/gpu/xenos/metal/metal_render_target_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576ac7f9272
+index 0000000000000000000000000000000000000000..8003c4b4bf0d0031baace67cb7167593b31d5e5b
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_render_target_cache.mm
-@@ -0,0 +1,11236 @@
+@@ -0,0 +1,11300 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -119856,6 +120061,8 @@ index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576
 +      continue;
 +    }
 +    const uint32_t full_height = uint32_t(row) + height;
++    if (Doa4DeadSnapshotCensusEnabled())
++      Dead565Census().Use(snap_base,snap.texture,DeadSnapshotUse::kStripContinuation);
 +    if (full_height > 2048) {
 +      return;
 +    }
@@ -120197,6 +120404,7 @@ index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576
 +      std::swap(it->second, other->second);
 +    }
 +  }
++  if (it != resolve_snapshots_.end()) it->second.native565_ram_exact = false;
 +  // EXACT-size reuse (2026-09-17, DOA5). The snapshot is served to fetches
 +  // that sample it with NORMALIZED coordinates, so its texture dimensions
 +  // are part of what the consumer sees: a 1024x608 resolve reusing a
@@ -120228,6 +120436,8 @@ index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576
 +            ? 0
 +            : command_processor_.CurrentEncodingSubmission(),
 +        it->second.texture);
++    if (Doa4DeadSnapshotCensusEnabled())
++      Dead565Census().RetireTexture(it->second.texture);
 +    it->second.texture = nullptr;
 +  }
 +  id<MTLDevice> device = (__bridge id<MTLDevice>)device_;
@@ -120402,6 +120612,8 @@ index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576
 +  std::sort(keys.begin(), keys.end());
 +  for (uint64_t key : keys) {
 +    const Snapshot& snap = resolve_snapshots_[key];
++    if (Doa4DeadSnapshotCensusEnabled())
++      Dead565Census().Use(uint32_t(key>>1),snap.texture,DeadSnapshotUse::kReadback);
 +    id<MTLTexture> texture = (__bridge id<MTLTexture>)snap.texture;
 +    uint32_t bytes_per_pixel = 0;
 +    switch (texture.pixelFormat) {
@@ -120519,13 +120731,68 @@ index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576
 +  ::rex::gpu::RenderTargetCache::ClearCache();
 +}
 +
-+void* MetalRenderTargetCache::GetResolveSnapshot(uint32_t dest_base) const {
++bool MetalRenderTargetCache::CanOmitNative565Snapshot(uint32_t base, void** old) const {
++  constexpr uint64_t kBytes = 512u * 512u * 2u;
++  *old = nullptr;
++  for (const auto& [key,snap] : resolve_snapshots_) {
++    if (!snap.texture) continue;
++    const uint32_t begin = uint32_t(key >> 1);
++    const uint64_t extent = uint64_t(snap.width) * snap.height *
++        (snap.native565_ram_exact ? 2u : SnapshotGuestBytesPerTexel(snap.pixel_format));
++    if (key == (uint64_t(base) << 1)) {
++      if (!snap.native565_ram_exact || snap.texture == pending_snapshot_clear_ ||
++          snap.width != 512 || snap.height != 512 ||
++          snap.pixel_format != MTLPixelFormatRGBA8Unorm ||
++          snapshot_strip_heights_.count(key)) return false;
++      *old = snap.texture;
++      continue;
++    }
++    if (Native565RangesOverlap(base,kBytes,begin,extent))
++      return false;
++  }
++  return true;
++}
++
++void MetalRenderTargetCache::MarkNative565SnapshotRamExact(uint32_t base, void* texture) {
++  auto it = resolve_snapshots_.find(uint64_t(base) << 1);
++  if (it != resolve_snapshots_.end() && it->second.texture == texture &&
++      texture && texture != pending_snapshot_clear_ &&
++      it->second.width == 512 && it->second.height == 512 &&
++      it->second.pixel_format == MTLPixelFormatRGBA8Unorm)
++    it->second.native565_ram_exact = true;
++}
++
++void MetalRenderTargetCache::InvalidateNative565SnapshotProof(void* texture) {
++  if (!texture) return;
++  for (auto& [key,snap] : resolve_snapshots_)
++    if (snap.texture == texture) snap.native565_ram_exact = false;
++}
++
++void MetalRenderTargetCache::RetireNative565Snapshot(uint32_t base, void* texture) {
++  if (!texture) return;
++  auto it = resolve_snapshots_.find(uint64_t(base) << 1);
++  if (it == resolve_snapshots_.end() || it->second.texture != texture ||
++      !it->second.native565_ram_exact) return;
++  // Prior encoded draws may still have the old bindless texture. Retire it
++  // at the existing submission watermark, never immediately free it.
++  deferred_texture_releases_.emplace_back(
++      MetalCommandProcessor::S7TagsOff() ? 0 : command_processor_.CurrentEncodingSubmission(),
++      texture);
++  if (Doa4DeadSnapshotCensusEnabled()) Dead565Census().RetireTexture(texture);
++  resolve_snapshots_.erase(it);
++}
++
++void* MetalRenderTargetCache::GetResolveSnapshot(uint32_t dest_base,
++                                                 DeadSnapshotUse purpose) const {
 +  // Composite key: base<<1 | is_r32f. Callers (present, RT-as-texture
 +  // bridge) want the COLOR snapshot; fall back to depth only if that's all
 +  // there is.
 +  auto it = resolve_snapshots_.find(uint64_t(dest_base) << 1);
 +  if (it != resolve_snapshots_.end() && it->second.texture) {
-+    return it->second.texture == pending_snapshot_clear_ ? nullptr : it->second.texture;
++    void* texture=it->second.texture == pending_snapshot_clear_ ? nullptr : it->second.texture;
++    if (Doa4DeadSnapshotCensusEnabled() && texture)
++      Dead565Census().Use(dest_base,texture,purpose);
++    return texture;
 +  }
 +  it = resolve_snapshots_.find((uint64_t(dest_base) << 1) | 1);
 +  return it != resolve_snapshots_.end() ? it->second.texture : nullptr;
@@ -120562,6 +120829,8 @@ index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576
 +      if (y_offset_out) {
 +        *y_offset_out = offset / row_bytes;
 +      }
++      if (Doa4DeadSnapshotCensusEnabled())
++        Dead565Census().Use(snap_base,snap.texture,DeadSnapshotUse::kParent);
 +      return snap.texture;
 +    }
 +  }
@@ -126454,10 +126723,10 @@ index 0000000000000000000000000000000000000000..56e91bf16312e9b0052d0603ae962e91
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_texture_cache.mm b/src/gpu/xenos/metal/metal_texture_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd73081c2b0
+index 0000000000000000000000000000000000000000..e2115d90a9af74c9e39210fc648beaab5357c459
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_texture_cache.mm
-@@ -0,0 +1,4288 @@
+@@ -0,0 +1,4329 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -126468,6 +126737,8 @@ index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd7
 + */
 +
 +#include "rex/graphics/metal/metal_texture_cache.h"
++#include "rex/graphics/metal/doa4_dead_565_census.h"
++#include "rex/graphics/metal/doa4_native565_snapshot_proof.h"
 +#include "rex/graphics/metal/metal_edram_authority.h"
 +#include "rex/graphics/metal/metal_exact_cover_predicate.h"
 +#include "rex/graphics/metal/metal_settings.h"  // depth_float24_* settings
@@ -127089,6 +127360,26 @@ index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd7
 +    RetireScaledAssembly(pair.second);
 +  }
 +  scaled_assemblies_.clear();
++}
++
++bool MetalTextureCache::CanOmitNative565Snapshot(uint32_t base, void* old) const {
++  constexpr uint32_t bytes = 512u * 512u * 2u;
++  auto overlaps = [&](uint32_t start, uint32_t length) {
++    return Native565RangesOverlap(base,bytes,start,length);
++  };
++  for (const auto& [key,rt] : resolved_targets_) {
++    if (!rt.texture) continue;
++    if (old && key == base && rt.texture == old && !rt.is_depth &&
++        rt.generation_ram_backed && rt.width == 512 && rt.height == 512 &&
++        rt.guest_extent_start == base && rt.guest_extent_length == bytes)
++      continue;
++    if ((old && rt.texture == old) || key == base ||
++        overlaps(rt.guest_extent_start, rt.guest_extent_length)) return false;
++  }
++  for (const auto& [key,assembly] : scaled_assemblies_)
++    if (assembly.texture && ((old && assembly.texture == old) || key == base ||
++        overlaps(assembly.extent_start, assembly.extent_length))) return false;
++  return true;
 +}
 +
 +bool MetalTextureCache::RetireResolvedTargetsNaming(void* texture) {
@@ -127960,6 +128251,8 @@ index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd7
 +  if (!SnapshotFitApplies(rit->second, fetch_w, fetch_h, in.covered_r32f)) {
 +    return;
 +  }
++  if (Doa4DeadSnapshotCensusEnabled())
++    Dead565Census().Use(fetch.base_address<<12,rit->second.texture,DeadSnapshotUse::kFit);
 +  EnsureFittedSnapshot(rit->second, fetch_w, fetch_h);
 +}
 +
@@ -128012,6 +128305,8 @@ index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd7
 +    DrainPendingInvalidations();
 +  }
 +  EnforceSlotHeadroom();
++  if (Doa4DeadSnapshotCensusEnabled())
++    Dead565Census().AliasBase(fetch.base_address<<12);
 +  // Diagnostic: log why a fetch resolves to the null (gray) texture. The
 +  // gameplay gray screen is a composite pass sampling slot 0; this shows the
 +  // fetch (base/format/dimension) so we know whether it's an unsupported format,
@@ -128154,6 +128449,19 @@ index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd7
 +      ResolvedFetchServiceInputs service_in;
 +      BuildResolvedServiceInputs(fetch, is_signed, &service_in);
 +      ResolvedFetchService service = ClassifyResolvedFetch(service_in);
++      if (Doa4DeadSnapshotCensusEnabled()) {
++        uint32_t route=service==ResolvedFetchService::kBridgeSnapshot?1u:
++            service==ResolvedFetchService::kExactCoverSnapshot?2u:
++            service==ResolvedFetchService::kScaledCoverSnapshot?3u:0u;
++        if (Dead565Census().Fetch(fetch.base_address<<12,rt.texture,
++                                  uint32_t(fetch.format),route)) {
++          static uint32_t reported=0;
++          if(reported++<32)
++            REXLOG_INFO("MetalDead565Consumer base={:08X} generation={} format={} {}x{} pitch={} signed={} service={}",
++              fetch.base_address<<12,rt.generation,uint32_t(fetch.format),
++              fetch_w,fetch_h,uint32_t(fetch.pitch)<<5,is_signed,route);
++        }
++      }
 +      if (service == ResolvedFetchService::kRamContent && xe_lineage_base() &&
 +          (fetch.base_address << 12) == xe_lineage_base() &&
 +          service_in.scaled.scaled_session) {
@@ -130204,6 +130512,8 @@ index 0000000000000000000000000000000000000000..5a332f969eb0786810f0a743a4d4bfd7
 +}
 +
 +void MetalTextureCache::RetireResolvedTarget(ResolvedTarget& target) {
++  if (Doa4DeadSnapshotCensusEnabled())
++    Dead565Census().UseTexture(target.texture,DeadSnapshotUse::kRegistryRetire);
 +  uint64_t retire_submission = RetireSubmission();
 +  if (target.slot) {
 +    RetireSlot(retire_submission, target.slot);
@@ -139281,3 +139591,154 @@ index 0000000000000000000000000000000000000000..ca7fad01872d2386be49421e81f3b105
 +};
 +} // namespace rex::graphics::metal
 +#endif
+diff --git a/include/rex/graphics/metal/doa4_dead_565_census.h b/include/rex/graphics/metal/doa4_dead_565_census.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ed1ec887024c9eb69902bad4eeedfc0bf7ae11ac
+--- /dev/null
++++ b/include/rex/graphics/metal/doa4_dead_565_census.h
+@@ -0,0 +1,119 @@
++#pragma once
++// Proof-only inventory of actual snapshot generation consumers. Executed
++// on the command-processor thread; no snapshots, routing or ownership change.
++#include <cstdint>
++#include <cstdlib>
++#include <map>
++namespace rex::graphics::metal {
++enum class DeadSnapshotUse : uint8_t {
++  kMetadata,kPresent,kReadback,kUnknown,kParent,kFit,kSnapshotService,
++  kStripContinuation,kAssembly,kRegistryRetire,kParentAccepted
++};
++inline bool Doa4DeadSnapshotCensusEnabled() {
++  static const bool on=[] {
++    const char* v=std::getenv("XE_METAL_DOA4_DEAD_565_CENSUS");
++    return v&&v[0]=='1'&&!v[1];
++  }();
++  return on;
++}
++struct Doa4Dead565Census {
++  struct Generation {
++    void* texture=nullptr;
++    uint32_t extent=0;
++    uint64_t generation=0;
++    bool strict_shape=false, gpu_writeback=false, native_writeback=false, forward=false;
++    uint64_t data_uses=0;
++  };
++  std::map<uint32_t,Generation> live;
++  uint64_t produced=0,strict=0,written=0, gpu=0,forward=0,retired=0,
++      retired_native=0,retired_unused_native=0, retired_used_native=0,
++      raw_fetches=0, raw_565=0, raw_other=0, alias_base=0,
++      bridge=0, exact=0, scaled=0, possible_snapshot=0,
++      metadata=0, parent=0, parent_accepted=0, fit=0, present=0, readback=0, unknown=0,
++      strip_continue=0, assembly=0, registry_retire=0, dropped_records=0;
++  uint64_t last_report_swap=0;
++  void Retire(uint32_t base) {
++    auto it=live.find(base);if(it==live.end())return;
++    auto& g=it->second;
++    ++retired;
++    if(g.native_writeback&&g.gpu_writeback&&g.strict_shape) {
++      ++retired_native;
++      if(g.data_uses)++retired_used_native;
++      else ++retired_unused_native;
++    }
++    live.erase(it);
++  }
++  void NewGeneration(uint32_t base, void* texture, uint32_t dest_format,
++                     uint32_t width,uint32_t height,uint32_t extent,
++                     uint64_t generation,bool full_strict_shape) {
++    Retire(base);
++    if(dest_format!=4u||width!=512u||height!=512u||!texture)return;
++    if(live.size()>=64u){++dropped_records;return;}
++    live[base]={texture,extent,generation,full_strict_shape};
++    ++produced;strict+=full_strict_shape;
++  }
++  void Writeback(uint32_t base,void* texture,bool gpu_current,bool forwarded) {
++    auto it=live.find(base);
++    if(it==live.end()||it->second.texture!=texture)return;
++    auto& g=it->second;
++    g.native_writeback=true;g.gpu_writeback=gpu_current;g.forward=forwarded;
++    ++written;gpu+=gpu_current;forward+=forwarded;
++  }
++  void UseOne(Generation& g,DeadSnapshotUse kind) {
++    switch(kind) {
++      case DeadSnapshotUse::kMetadata:++metadata;return;
++      case DeadSnapshotUse::kRegistryRetire:++registry_retire;return;
++      case DeadSnapshotUse::kPresent:++present;break;
++      case DeadSnapshotUse::kReadback:++readback;break;
++      case DeadSnapshotUse::kUnknown:++unknown;break;
++      case DeadSnapshotUse::kParent:++parent;return; // lookup alone
++      case DeadSnapshotUse::kParentAccepted:++parent_accepted;break;
++      case DeadSnapshotUse::kFit:++fit;break;
++      case DeadSnapshotUse::kSnapshotService:++possible_snapshot;break;
++      case DeadSnapshotUse::kStripContinuation:++strip_continue;break;
++      case DeadSnapshotUse::kAssembly:++assembly;break;
++    }
++    ++g.data_uses;
++  }
++  void Use(uint32_t base,void* texture,DeadSnapshotUse kind) {
++    auto it=live.find(base);
++    if(it!=live.end()&&it->second.texture==texture)UseOne(it->second,kind);
++  }
++  void UseTexture(void* texture,DeadSnapshotUse kind) {
++    if(!texture)return;
++    for(auto& [base,g]:live)if(g.texture==texture)UseOne(g,kind);
++  }
++  void RetireTexture(void* texture) {
++    if(!texture)return;
++    for(auto it=live.begin();it!=live.end();) {
++      if(it->second.texture==texture){const auto b=it->first;++it;Retire(b);}
++      else ++it;
++    }
++  }
++  // Count *possible* snapshot selection, before descriptor/view allocation.
++  // Even a later RAM fallback conservatively disqualifies the generation.
++  bool Fetch(uint32_t base,void* texture,uint32_t format,uint32_t route) {
++    auto it=live.find(base);
++    if(it==live.end()||it->second.texture!=texture)return false;
++    // route 0 = raw RAM; 1 bridge; 2 exact; 3 scaled.
++    if(route==0u) {
++      ++raw_fetches;
++      if(format==4u)++raw_565;else ++raw_other;
++      return false;
++    }
++    if(route==1u)++bridge;
++    else if(route==2u)++exact;
++    else if(route==3u)++scaled;
++    UseOne(it->second,DeadSnapshotUse::kSnapshotService);
++    return true;
++  }
++  void AliasBase(uint32_t base) {
++    for(const auto& [b,g]:live)
++      if(base>b&&uint64_t(base)<uint64_t(b)+g.extent)++alias_base;
++  }
++};
++inline Doa4Dead565Census& Dead565Census() {
++  static Doa4Dead565Census c;
++  return c;
++}
++}
+diff --git a/include/rex/graphics/metal/doa4_native565_snapshot_proof.h b/include/rex/graphics/metal/doa4_native565_snapshot_proof.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b8a57dc7bd2b4c92704f051e185b62f62cf8768a
+--- /dev/null
++++ b/include/rex/graphics/metal/doa4_native565_snapshot_proof.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include <cstdint>
++namespace rex::graphics::metal {
++// Half-open guest byte ranges, using widened lengths. Zero length owns nothing.
++constexpr bool Native565RangesOverlap(uint64_t a,uint64_t an,uint64_t b,uint64_t bn) {
++  if (!an || !bn) return false;
++  return a <= b ? b-a < an : a-b < bn;
++}
++// An absent forward key may use the original native RAM loader; a found
++// but incompatible key is not the same thing. Keep its incumbent fallback.
++constexpr bool Native565CanUsePackedOnly(bool widen, bool forward_found, bool route_ok) {
++  return widen && !forward_found && route_ok;
++}
++// No snapshot retirement after a mere eligibility or failed forward. In
++// packed-only mode the exact writeback is the actual source for RAM loads.
++constexpr bool Native565CanOmitAfterEncode(bool packed, bool forwarded,
++                                          bool packed_only_proven = false) {
++  return packed && (forwarded || packed_only_proven);
++}
++}

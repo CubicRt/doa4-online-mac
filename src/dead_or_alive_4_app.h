@@ -3370,6 +3370,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         const uint8_t c0 = guest_.Read(ac::kPlayers + ac::kPlayerCharacter);
         const uint8_t c1 = guest_.Read(ac::kPlayers + ac::kPlayerSize + ac::kPlayerCharacter);
         const uint8_t tag = guest_.Read(sr::kTagFlag);
+        // The menu/rules mode distinguishes actual Watch Single/Tag
+        // (0x0F/0x10; see doa4_move_guard.h) from Versus. Watch can keep
+        // pad0's selection/camera ownership flag set, despite all fighters
+        // actually being AI-controlled. Read only, under test action4.
+        REXLOG_INFO("[doa4][MAC-TEST] fight mode seq={} menu={} active={}",
+                    seq, guest_.Read(0x82FCC93Bu), guest_.Read(0x83035CC0u));
         REXLOG_INFO("[doa4][MAC-TEST] fight fighters seq={} chars=({}, {}) human=({}, {}) time={} tag={}",
                     seq, c0, c1, guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
                     guest_.Read(sr::kTimeSeconds), tag);
