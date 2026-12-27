@@ -21,7 +21,8 @@ LIST = "sources.txt"
 LINE = re.compile(rb"file ([A-Za-z0-9_]+\.[a-z]+) ([0-9]{1,10}) ([0-9a-f]{40})")
 
 
-def _read_file(path):
+def read_file(path):
+    """Every file of the user data folder that the command reads (a test makes it fail)."""
     with open(path, "rb") as f:
         return f.read()
 
@@ -29,7 +30,7 @@ def _read_file(path):
 def _get(folder, name):
     path = os.path.join(folder, name)
     try:
-        return _read_file(path)
+        return read_file(path)
     except OSError as e:
         in_use = isinstance(e, PermissionError) and os.path.isfile(path)
         raise StagesRefused(LOCKED if in_use else MISSING_FILE, name) from e
@@ -41,7 +42,8 @@ def write_list(files):
 
 
 def read(folder):
-    """{name: bytes} of the kept files. `missing-file` with the name of one that is missing or not as it was."""
+    """{name: bytes} of the kept files. `missing-file` with the name of one that is missing or not as it was; `locked` with the name
+    of one that is in use, which says nothing about whether they are whole."""
     if not os.path.isdir(folder):
         raise StagesRefused(MISSING_FILE, "no DOA2U files were kept")
     lines = _get(folder, LIST).split(b"\n")

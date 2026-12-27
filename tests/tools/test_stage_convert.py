@@ -947,6 +947,18 @@ class Sources(Refusals):
                 with mock.patch("builtins.open", side_effect=error), self.refused(code, "datahdd.afs"):
                     files.sources().doa2u("env_SEA.wva")
 
+    def test_an_entry_is_read_once(self):
+        """The kept DOA2U files are asked for after the stages are made, and must be the ones they were made from."""
+        with Files() as files:
+            sources, right = files.sources(), {name: data for file in ("datahdd.afs", "datadvd.afs") for name, data in game_files()[file].items()}
+            for again in (False, True):
+                self.assertEqual({name: sources.doa2u(name) for name in right}, right)
+                self.assertEqual(sources.xbe(), b"program")
+                for name in ("datahdd.afs", "datadvd.afs", "DOA2.xbe"):
+                    files.write(name, b"another")
+            with self.refused("game-files", "datahdd.afs"):
+                files.sources().doa2u("env_SEA.wva")
+
     def test_a_missing_entry_is_named(self):
         for name, file in ((PEAKS, "pdg01.cat"), (AQUARIUM, "sSEA_dat.bin"), (ISLAND, "stage_BC.xpr"), (AQUARIUM, "stage_AQU.tp")):
             with self.subTest(file), Files(**{file.replace(".", "__"): None}) as files, self.refused("missing-file", file), \

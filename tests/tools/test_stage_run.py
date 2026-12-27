@@ -513,33 +513,33 @@ class OneStageWrong(Command):
 
     def test_an_older_file_in_use_is_not_lost(self):
         self.installed()
-        real = run._read_file
+        real = kept.read_file
 
         def in_use(path):
             if path.endswith("aquarium.motion.bin"):
                 raise PermissionError(errno.EACCES, "in use", path)
             return real(path)
-        with self.fails_for("aquarium", ValueError("wrong")), mock.patch.object(run, "_read_file", in_use):
+        with self.fails_for("aquarium", ValueError("wrong")), mock.patch.object(kept, "read_file", in_use):
             self.refused("locked", "aquarium.motion.bin")
 
     def test_an_older_file_that_cannot_be_read_costs_that_stage(self):
         self.installed(upscaled=("aquarium",))
-        real, folder = run._read_file, os.path.join(self.ud, "stages", "doa2u")
+        real, folder = kept.read_file, os.path.join(self.ud, "stages", "doa2u")
 
         def broken(path):
             if path.endswith("aquarium.motion.bin"):
                 raise OSError(errno.EIO, "broken disk", path)
             return real(path)
-        with mock.patch.object(run, "_read_file", broken):
+        with mock.patch.object(kept, "read_file", broken):
             self.left_out()
         shutil.rmtree(os.path.join(self.ud, "stages_work"))
-        for file, kept in (("aquarium.stage_hd.tp.pak", 4), ("aquarium.motion.bin", 0), ("manifest.txt", 0)):
+        for file, count in (("aquarium.stage_hd.tp.pak", 4), ("aquarium.motion.bin", 0), ("manifest.txt", 0)):
             with self.subTest(file):
                 os.remove(os.path.join(folder, file))
                 os.mkdir(os.path.join(folder, file))            # opening a folder is a PermissionError on Windows
                 with self.fails_for("aquarium", ValueError("wrong")):
                     self.assertEqual(self.command()[0], 0)
-                self.assertEqual(len([name for name in self.new_set()[1] if name.startswith("aquarium.")]), kept)
+                self.assertEqual(len([name for name in self.new_set()[1] if name.startswith("aquarium.")]), count)
                 shutil.rmtree(os.path.join(self.ud, "stages_work"))
 
     def test_the_set_that_waits_comes_before_the_installed_one(self):
@@ -561,20 +561,35 @@ class OneStageWrong(Command):
                     shutil.rmtree(os.path.join(self.ud, "stages_work"))
 
     def test_a_set_with_fewer_stages_does_not_replace_the_one_that_waits(self):
-        """It can only have more when it is of a newer importer, which has a stage that this one does not know."""
+        """A whole stage that this importer does not know is never given up, however many the new set has."""
         error, newer = convert.StageError("game-files", "stage_SEA.xpr"), (*STAGES, "harbour")
         for set_aside in (False, True):
             folder = os.path.join(self.ud, "stages_work", "doa2u.finished" if set_aside else "doa2u.new")
-            for what, fails, damaged, refusal in (
-                    ("no stage fails", None, None, ("other-version", NEWER)), ("one is taken over", error, None, ("other-version", NEWER)),
-                    ("one is lost", error, "aquarium.motion.bin", ("game-files", "stage_SEA.xpr"))):
+            for what, stages, fails, damaged in (
+                    ("no stage fails", newer, None, None), ("one is taken over", newer, error, None),
+                    ("one fails and is damaged there", newer, error, "aquarium.motion.bin"), ("it has fewer", ("aquarium", "harbour"), None, None),
+                    ("it has that one alone", ("harbour",), None, None)):
+                shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
                 with self.subTest(what, set_aside=set_aside), self.fails_for("aquarium" if fails else "none", fails):
-                    self.waits(stages=newer, set_aside=set_aside)
+                    self.waits(stages=stages, set_aside=set_aside)
                     if damaged:
                         write(b"other", folder, damaged)
-                    self.refused(*refusal)
+                    self.refused("other-version", NEWER)
                     self.assertEqual([failed["stage"] for failed in self.report()["failed"]], ["aquarium"] * bool(fails))
-                    shutil.rmtree(os.path.join(self.ud, "stages_work"))
+
+    def test_a_waiting_stage_that_could_not_be_read_once(self):
+        """The stage is not taken over then; the set that has it is not replaced by one with fewer."""
+        self.waits()
+        real, failed = kept.read_file, []
+
+        def hiccup(path):
+            if path.endswith("aquarium.motion.bin") and not failed:
+                failed.append(path)
+                raise OSError(errno.EIO, "bad disk", path)
+            return real(path)
+        with self.fails_for("aquarium", convert.StageError("game-files", "stage_SEA.xpr")), mock.patch.object(kept, "read_file", hiccup):
+            self.refused("game-files", "stage_SEA.xpr")
+        self.assertEqual(len(failed), 1)
 
     def test_only_whole_stages_of_the_set_that_waits_count(self):
         """The game would not list a damaged one, so it is no loss."""
@@ -1108,14 +1123,47 @@ class Kept(Command):
 
     def test_a_kept_file_in_use(self):
         self.keep()
-        real = kept._read_file
+        with self.in_use("sBC_dat.bin"):
+            self.spoiled("sBC_dat.bin", code="locked")
 
-        def in_use(path):
-            if path.endswith("sBC_dat.bin"):
+    @staticmethod
+    def in_use(name):
+        real = kept.read_file
+
+        def refuses(path):
+            if path.endswith(name):
                 raise PermissionError(errno.EACCES, "in use", path)
             return real(path)
-        with mock.patch.object(kept, "_read_file", in_use):
-            self.spoiled("sBC_dat.bin", code="locked")
+        return mock.patch.object(kept, "read_file", refuses)
+
+    def test_kept_files_in_use_are_not_replaced(self):
+        """Whether they are whole cannot be told then, whatever the new run made."""
+        self.keep()
+        first = self.on_disk()
+        self.another_disc()
+        for fails, result in (("frozen_peaks", "partial"), ("none", "ok")):
+            with self.subTest(result):
+                with self.in_use("sBC_dat.bin"), self.fails_for(fails, convert.StageError("game-files", "stage_GL1.xpr")):
+                    code, lines = self.command()
+                self.assertIn("@result %s " % result, lines[-1])
+                self.assertEqual(self.on_disk(), first)
+                self.assertEqual(self.report()["sources"], "the ones of an earlier run stay: sBC_dat.bin is in use")
+                self.assertFalse([line for line in lines if "disc" in line])
+                self.no_set()
+                self.no_report()
+
+    def test_the_bytes_that_made_the_stages_are_kept(self):
+        """The player's folder is another one by the time they are written."""
+        self.patch(convert, "build_stage", REAL_BUILD)
+        real = run.write_manifest
+
+        def another_game_now(*arguments):
+            self.put_games(**{name.replace(".", "__"): data[:-1] + bytes([data[-1] ^ 1]) for name, data in self.disc.items() if name in ENTRIES})
+            write(b"Program", self.doa2u, "DOA2.xbe")
+            return real(*arguments)
+        self.patch(run, "write_manifest", another_game_now)
+        self.assertIn("@result ok ", self.command()[1][-1])
+        self.assertEqual(self.on_disk(), {**self.disc, "sources.txt": self.listing(self.disc)})
 
     def test_doa4s_file_still_comes_from_the_game(self):
         self.keep()
@@ -1232,6 +1280,7 @@ class Kept(Command):
             self.assertTrue(self.report()["sources"].startswith("not kept: "), self.report()["sources"])
             line, = [line for line in lines if line.startswith("the DOA2U files could not be kept")]
             self.assertIn(line, self.report()["log"])
+            self.assertTrue(line.endswith("; those of an earlier run stay" if self.older else "; making the stages again will need the disc"), line)
             self.assertEqual(names, {"sources"} if self.older else set())
             self.no_report()
             self.no_set()
@@ -1244,6 +1293,78 @@ class Kept(Command):
         self.assertEqual(self.each_step(None, full, after), 14 + 1 + 1)         # the files, their list, the rename
         self.older = older
         self.assertEqual(self.each_step(older, full, after), 14 + 1 + 2 + 1)    # the older ones move away first and go at the end
+
+    def test_what_is_told_when_they_cannot_be_kept(self):
+        """The disc is needed again only if no whole files of an earlier run are there."""
+        need, stay = "; making the stages again will need the disc", "; those of an earlier run stay"
+        real = run._write_file
+
+        def full(path, data):
+            if "sources.new" in path:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(path, data)
+        for what, spoil, end in (("whole", None, stay), ("damaged", "env_BC.wva", need), ("no list", "sources.txt", need)):
+            shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
+            with self.subTest(what):
+                self.keep()
+                self.another_disc()
+                if spoil:
+                    write(b"other", self.sources, spoil)
+                before = self.on_disk()
+                with mock.patch.object(run, "_write_file", full):
+                    lines = self.command()[1]
+                self.assertIn("the DOA2U files could not be kept (the disk is full)" + end, lines)
+                self.assertEqual(self.on_disk(), before)
+
+    def test_the_players_program_where_the_restored_one_goes(self):
+        """The picked folder, or the program that was found, is in stages_work/doa2u-xbe: nothing is removed there."""
+        copy, away = os.path.join(self.ud, "stages_work", "doa2u-xbe"), os.path.join(self.root, "away")
+        archives = ("datadvd.afs", "datahdd.afs", "datahdd2.afs")
+        self.patch(sources, "check_doa2u", REAL_CHECK)
+
+        def link(path, to):
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(to, path)
+            else:
+                os.symlink(to, path)
+        picks = [("the folder itself", "", copy), ("a folder in it", "disc", os.path.join(copy, "disc")),
+                 ("without archives", None, copy), ("through a link", "", os.path.join(away, "link")),
+                 ("only the program is in it", "", os.path.join(away, "pick"))]
+        if os.name == "nt":
+            picks.append(("in other letters", "", copy.upper()))
+        def clear():
+            for path in (os.path.join(away, "link"), os.path.join(away, "pick", "DOA2")):
+                if os.path.lexists(path):
+                    os.rmdir(path) if os.name == "nt" else os.remove(path)      # the link, not what it leads to
+            for folder in (away, os.path.join(self.ud, "stages_work")):
+                shutil.rmtree(folder, ignore_errors=True)
+        for what, place, pick in picks:
+            clear()
+            with self.subTest(what):
+                write(b"the player's own", copy, "DOA2.xbe")
+                for name in archives if place is not None else ():
+                    write(read(self.doa2u, name), copy, place, name)
+                os.makedirs(away)
+                if what == "through a link":
+                    link(pick, copy)
+                elif what == "only the program is in it":
+                    os.mkdir(pick)
+                    link(os.path.join(pick, "DOA2"), copy)
+                before = tree(copy)
+                arguments = self.arguments()
+                arguments[arguments.index("--doa2u") + 1] = pick
+                self.assertEqual(self.command(*arguments)[0], 1)
+                self.assertEqual(tree(copy), before)
+        clear()
+        # A folder beside it whose name starts the same is another folder.
+        pick = copy + "2"
+        for name in (*archives, "DOA2.xbe"):
+            write(read(self.doa2u, name), pick, name)
+        write(b"restored", copy, "DOA2.xbe")
+        arguments[arguments.index("--doa2u") + 1] = pick
+        self.command(*arguments)
+        self.assertEqual((os.path.exists(copy), os.path.exists(os.path.join(pick, "DOA2.xbe"))), (False, True))
 
     def on_disk_or_none(self):
         return self.on_disk() if os.path.isdir(self.sources) else None

@@ -11,7 +11,7 @@ import os
 import struct
 from typing import NamedTuple
 
-from . import FAILED, GAME_FILES, LOCKED, MISSING_FILE, StageError, hd_bc, hd_gl, hd_sea
+from . import FAILED, GAME_FILES, LOCKED, MISSING_FILE, StageError, hd_bc, hd_gl, hd_sea, kept
 from .doa2u_stage import _extract_floor_points, parse_doa2u_stage, read_small_levels
 from .doa4_stage import _unswizzle_xbox1, build_doa4_stage_tp
 from .floor import build_doa4_coll_dat
@@ -30,13 +30,14 @@ DOA2U_LOD_BIAS = -2.0           # what DOA2U draws nearly every picture of these
 
 class StageSources:
     """The player's files that the stages are made from; the only place that knows their paths. The converter asks for entries with
-    doa2u and doa4, and for the number tables.
+    doa2u and doa4, and for the number tables. Each file of DOA2U is read once and held (32 MB in all): what is kept afterwards is
+    what the stages were made from, whatever has happened to the folder.
 
     datahdd, datadvd: DOA2U's archives; stg: DOA4's stg.afs; xbe: DOA2U's DOA2.xbe, restored to the original."""
 
     def __init__(self, datahdd, datadvd, stg, xbe):
         self._doa2u, self._doa4, self._xbe = (datahdd, datadvd), (stg,), xbe
-        self._lists, self._tables = {}, None
+        self._files, self._lists, self._tables = {}, {}, None
 
     @staticmethod
     @contextlib.contextmanager
@@ -84,7 +85,9 @@ class StageSources:
 
     def doa2u(self, name):
         """An entry of DOA2U's archives."""
-        return self._entry(self._doa2u, name)
+        if name not in self._files:
+            self._files[name] = self._entry(self._doa2u, name)
+        return self._files[name]
 
     def doa4(self, name):
         """An entry of DOA4's stg.afs."""
@@ -92,8 +95,10 @@ class StageSources:
 
     def xbe(self):
         """DOA2U's program."""
-        with self._open(self._xbe) as f:
-            return f.read()
+        if kept.XBE not in self._files:
+            with self._open(self._xbe) as f:
+                self._files[kept.XBE] = f.read()
+        return self._files[kept.XBE]
 
     def tables(self):
         """tables.read_tables of these files, read once."""
@@ -118,7 +123,7 @@ class KeptSources(StageSources):
         return self._files[name]
 
     def xbe(self):
-        return self._files["DOA2.xbe"]
+        return self._files[kept.XBE]
 
 
 class Made(NamedTuple):

@@ -34,7 +34,8 @@ manifest.txt:
 A stage counts only when every file has the size and SHA-256 of data/expected_stages.json. That list is about the files before
 they are packed: another zlib may pack them differently. A stage that fails is taken over from the set that waits or else from the
 installed one, or left out, and the result is `partial`. The run is refused when no stage can be made, when the set that waits has
-more stages, and when a file is missing, in use or of another version, or the disk or the memory is full.
+more stages or one that this importer does not know, and when a file is missing, in use or of another version, or the disk or the
+memory is full.
 
 Lines with --progress: `@phase stages`, `@progress <n> <total>`, then `@result ok|partial <report>` with exit 0, or
 `@refused <code> <text>` and `@result failed -` with exit 1. The codes are those of stages/__init__.py.
@@ -81,15 +82,10 @@ def _write_file(path, data):
         f.write(data)
 
 
-def _read_file(path):
-    with open(path, "rb") as f:
-        return f.read()
-
-
 def _is_ready(folder, marker):
     """Whether the marker belongs to the set in the folder, as the game sees it."""
     manifest = os.path.join(folder, MANIFEST)
-    return os.path.isfile(marker) and os.path.isfile(manifest) and _read_file(marker) == _marker(_read_file(manifest))
+    return os.path.isfile(marker) and os.path.isfile(manifest) and kept.read_file(marker) == _marker(kept.read_file(manifest))
 
 
 def _marker(manifest):
@@ -103,6 +99,12 @@ def _moving(path):
         yield
     except PermissionError as e:
         raise StagesRefused(LOCKED, "%s is in use" % path) from e
+
+
+def _lies_in(path, folder):
+    """Whether the path is the folder or in it, with links followed and letter case as the system has it."""
+    path, folder = (os.path.normcase(os.path.realpath(p)) for p in (path, folder))
+    return path == folder or path.startswith(os.path.join(folder, ""))
 
 
 def _chain(e):
@@ -174,6 +176,7 @@ class _Run:
         self.part, self.part_ready = os.path.join(self.work, "doa2u.part"), os.path.join(self.work, "doa2u.part.ready")
         self.finished, self.finished_ready = os.path.join(self.work, "doa2u.finished"), os.path.join(self.work, "doa2u.finished.ready")
         self.kept, self.restored = os.path.join(self.work, "sources"), os.path.join(self.work, "doa2u-xbe")
+        self.program = None         # the DOA2U program that was found in the player's folder
         self.waiting = None         # the folder of the set that the next start would put in place now
         self.stamp = (clock or datetime.datetime.now)().strftime("%Y%m%d-%H%M%S")
         self.started, self.total = time.monotonic(), len(NAMES) * PACKED + WRITTEN
@@ -245,9 +248,7 @@ class _Run:
         found = {file: data for _, one in made.values() for file, data in one.items()}
         for entry in self.report["failed"]:
             entry["kept_version"] = self.take_over(entry["stage"], stages, found)
-        if self.more_wait(len(stages)):
-            raise next((e for name, e in failed.items() if name not in stages),
-                       StagesRefused(OTHER_VERSION, "the finished stages that wait are of a newer version"))
+        self.check_waiting(stages, failed)
         self.write_set(stages, found)
         if not self.from_kept:
             self.keep_sources(files, bool(failed))
@@ -287,8 +288,11 @@ class _Run:
             self.waiting = self.finished
 
     def clear_restored(self):
-        """At the end of every run: the restored DOA2.xbe goes, also one of a killed run. What else is in its folder is not ours."""
+        """At the end of every run: the restored DOA2.xbe goes, also one of a killed run. What else is in its folder is not ours,
+        and nothing is when the player's own files are there."""
         try:
+            if any(_lies_in(path, self.restored) for path in (self.doa2u, self.program) if path):
+                return
             for name in filter(RESTORED_XBE.fullmatch, os.listdir(self.restored) if os.path.isdir(self.restored) else ()):
                 reuse.remove_path(os.path.join(self.restored, name))
             if os.path.isdir(self.restored) and not os.listdir(self.restored):
@@ -320,7 +324,7 @@ class _Run:
         except ImportRefused as e:
             raise StagesRefused(MISSING_FILE, os.path.basename(e.path)) from e
         try:
-            sources.find_xbe(folder)
+            self.program = sources.find_xbe(folder)
         except ImportRefused as e:
             raise StagesRefused(MISSING_FILE, "DOA2.xbe") from e
         xbe = sources.check_doa2u(self.doa2u, self.restored)
@@ -362,22 +366,26 @@ class _Run:
         """A file of an older set. ValueError when it cannot be read, but `locked` when it is only in use: it may be whole."""
         path = os.path.join(folder, file)
         try:
-            return _read_file(path)
+            return kept.read_file(path)
         except OSError as e:
             if isinstance(e, PermissionError) and os.path.isfile(path):
                 raise StagesRefused(LOCKED, file) from e
             raise ValueError("%s: %s" % (file, e.strerror)) from e
 
-    def more_wait(self, count):
-        """Whether the set that waits has more whole stages than that. A damaged one is no loss: the game would not list it."""
-        whole = 0
+    def check_waiting(self, stages, failed):
+        """Refuses when the set that waits has a whole stage that this importer does not know, or more whole stages than the new set. A
+        damaged one is no loss: the game would not list it."""
+        names, whole = (), []
         with contextlib.suppress(ValueError):
             names = read_manifest(self.read_older(self.waiting, MANIFEST))[0] if self.waiting else ()
-            for name in names if len(names) > count else ():
-                with contextlib.suppress(ValueError):
-                    self.older_stage(self.waiting, name)
-                    whole += 1
-        return whole > count
+        for name in names if set(names) - set(stages) else ():
+            with contextlib.suppress(ValueError):
+                self.older_stage(self.waiting, name)
+                whole.append(name)
+        if set(whole) - set(NAMES.values()):
+            raise StagesRefused(OTHER_VERSION, "the finished stages that wait are of a newer version")
+        if len(whole) > len(stages):        # one was not taken over because it could not be read at that moment
+            raise next(e for name, e in failed.items() if name not in stages)
 
     def take_over(self, name, stages, found):
         """Puts a stage of the set that waits, or else of the installed one, into `stages` and `found`. Its version, or None when
@@ -447,7 +455,7 @@ class _Run:
                     move(self.finished, importer.free_name(self.old, "doa2u.new-" + self.stamp))
                     if os.path.isfile(self.finished_ready):
                         move(self.finished_ready, self.finished_ready + ".before")
-                importer._write_new(self.finished_ready, _read_file(self.ready))
+                importer._write_new(self.finished_ready, kept.read_file(self.ready))
                 undo.append(lambda: reuse.remove_path(self.finished_ready))
                 move(self.new, self.finished)
                 move(self.ready, self.ready + ".before")
@@ -469,14 +477,17 @@ class _Run:
     def keep_sources(self, files, partial):
         """Puts the DOA2U files in stages_work/sources. It never raises: the stages are finished."""
         self.report["step"] = "keeping the DOA2U files"
-        new = self.kept + ".new"
+        new, before, end = self.kept + ".new", None, "those of an earlier run stay"
         try:
-            found = {name: files.doa2u(name) for name in kept.ENTRIES}
-            found[kept.XBE] = files.xbe()
             try:
                 before = kept.read(self.kept)
-            except StagesRefused:
-                before = None
+            except StagesRefused as e:
+                if e.code == LOCKED:            # they may be whole
+                    self.report["sources"] = "the ones of an earlier run stay: %s is in use" % e.text
+                    return
+                end = "making the stages again will need the disc"
+            found = {name: files.doa2u(name) for name in kept.ENTRIES}
+            found[kept.XBE] = files.xbe()
             if before == found:
                 self.report["sources"] = "kept"
                 return
@@ -493,7 +504,7 @@ class _Run:
             self.report["sources"] = "kept"
         except Exception as e:
             self.report["sources"] = "not kept: %s" % _as_refusal(e)
-            self.say("the DOA2U files could not be kept (%s); making the stages again will need the disc" % _as_refusal(e).text)
+            self.say("the DOA2U files could not be kept (%s); %s" % (_as_refusal(e).text, end))
         self.clear_kept()
 
     def write_list(self, files):
@@ -503,7 +514,7 @@ class _Run:
             for number, (stage, name) in enumerate(NAMES.items())}}
         version = 1
         if os.path.exists(self.write_expected):
-            old = json.loads(_read_file(self.write_expected))
+            old = json.loads(kept.read_file(self.write_expected))
             version = old.pop("stages_version")
             version += old != found
         text = json.dumps({"stages_version": version, **found}, indent=1) + "\n"
