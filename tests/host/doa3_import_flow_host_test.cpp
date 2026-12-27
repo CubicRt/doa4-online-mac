@@ -1116,6 +1116,19 @@ static void TestReadyMarkerAndShutdown() {
     CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
     CHECK(ReadAll(MarkerOf(e)) == kFakeMarker);
   }
+  g_row = "flow_marker_is_a_folder";  // like a marker that cannot be read: a failed import removes it
+  {
+    Env e = MakeEnv("marker_folder");
+    fs::create_directories(MarkerOf(e));
+    Fake f;
+    f.chunks = {"@phase checking\n"};
+    f.exit = 1;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed);
+    CHECK(!fs::exists(MarkerOf(e)));
+  }
   g_row = "flow_marker_before_kept";
   {
     Env e = MakeEnv("marker_before");

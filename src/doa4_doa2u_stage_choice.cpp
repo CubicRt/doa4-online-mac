@@ -15,6 +15,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -47,7 +48,7 @@ bool StagesLockHeld(const std::filesystem::path& user_data) {
 #else
   const int file = ::open(lock.c_str(), O_RDONLY | O_CLOEXEC);
   if (file < 0) return false;
-  const bool held = ::flock(file, LOCK_SH | LOCK_NB) != 0;
+  const bool held = ::flock(file, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;  // else this drive has no locks: the importer says so
   ::close(file);  // lets go of it
   return held;
 #endif

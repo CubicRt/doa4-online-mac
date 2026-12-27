@@ -13,9 +13,19 @@
 #if defined(_WIN32)
 #pragma comment(lib, "advapi32.lib")  // RegGetValueW
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+// The lock question's own call comes through here. Not 0: a drive that knows no locks answers with this error.
+static int g_flock_error = 0;
+extern "C" int flock(int file, int what) noexcept {
+  if (g_flock_error == 0) return int(::syscall(SYS_flock, file, what));
+  errno = g_flock_error;
+  return -1;
+}
 #endif
 
 #include "../../src/doa4_gpu_info.h"
@@ -227,6 +237,13 @@ static void TestLock() {
     CHECK(!StagesLockHeld(root));
     CHECK(holder.Take());  // the question left nothing behind
   }
+#if !defined(_WIN32)
+  for (const int error : {ENOLCK, EOPNOTSUPP}) {  // else the upscaling would wait for ever
+    g_flock_error = error;
+    CHECK(!StagesLockHeld(root));
+  }
+  g_flock_error = 0;
+#endif
   CHECK(fs::file_size(lock) == 0);
   std::error_code ec;
   fs::remove_all(root, ec);

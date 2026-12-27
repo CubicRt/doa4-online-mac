@@ -289,6 +289,44 @@ void TestLibraryProblem() {
   }
 }
 
+void TestFolderForAFile() {
+  Group("a folder in a file's place is as if there were no file; a file that fails while it is read is there and cannot be read");
+  using State = imp::LibraryState;
+  const fs::path lib = Row("folder_for_file");
+  CHECK(imp::ReadNow(lib / "none").state == State::kDamaged);
+  fs::create_directories(lib / "manifest.txt");
+  CHECK(imp::ReadNow(lib / "manifest.txt").state == State::kDamaged && imp::ReadNow(lib / "manifest.txt").bytes.empty());
+  State state = State::kWhole;
+  CHECK(imp::LibraryProblem(lib, nullptr, &state) == "manifest.txt is missing");
+  CHECK(state == State::kDamaged);
+  CHECK(!imp::CountCostumes(lib));
+  WriteAll(lib / "marker", kAbcHex + "\n");
+  CHECK(!imp::MarkerMatches(lib / "marker", lib));
+  const fs::path good = Row("folder_for_marker");
+  WriteAll(good / "manifest.txt", "abc");
+  CHECK(!imp::MarkerMatches(lib / "manifest.txt", good));
+
+  const std::string zero(1, char(0));
+  for (const std::string& bytes : {std::string(), std::string("a\r\nb") + zero + "c", kMillion}) {
+    WriteAll(lib / "file", bytes);
+    const imp::FileText all = imp::ReadNow(lib / "file"), some = imp::ReadNow(lib / "file", 4);
+    CHECK(all.state == State::kWhole && all.bytes == bytes);
+    CHECK(some.state == State::kWhole && some.bytes == bytes.substr(0, 4));
+  }
+#if !defined(_WIN32)
+  // the first page of a process's own memory: it opens, and each read fails
+  const fs::path faulty = Row("faulty");
+  fs::create_symlink("/proc/self/mem", faulty / "manifest.txt");
+  CHECK(imp::ReadNow(faulty / "manifest.txt").state == State::kUnread);
+  state = State::kWhole;
+  std::string unread;
+  CHECK(imp::LibraryProblem(faulty, nullptr, &state, {}, &unread) == "manifest.txt cannot be read right now");
+  CHECK(state == State::kUnread && unread == "manifest.txt");
+  CHECK(!imp::CountCostumes(faulty));
+  CHECK(!imp::MarkerMatches(lib / "marker", faulty));
+#endif
+}
+
 void TestDamagedLibrary() {
   Group("a finished library with a damaged file is not put in place");
   {
@@ -1484,6 +1522,7 @@ int main() {
   TestMarkerTable();
   TestCountCostumes();
   TestLibraryProblem();
+  TestFolderForAFile();
   TestDamagedLibrary();
   TestSetAside();
   TestFinishedAtStart();

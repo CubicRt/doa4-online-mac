@@ -11,7 +11,6 @@
 #include <cstdio>
 #include <ctime>
 #include <exception>
-#include <fstream>
 #include <iterator>
 #include <mutex>
 #include <set>
@@ -139,29 +138,6 @@ std::string FilesText(std::string_view detail) {
 bool KeptFilesBad(const StageResult& s) {
   if (s.state != StageResult::State::kRefused || IsDoa4File(s.detail)) return false;
   return s.code == "missing-file" || (s.code == "game-files" && !FilesText(s.detail).empty());
-}
-
-// The bytes of a file, at most `most`. kDamaged: it is not there. kUnread: it is there and cannot be read right now.
-struct FileText {
-  LibraryState state = LibraryState::kDamaged;
-  std::string bytes;
-};
-FileText ReadNow(const fs::path& path, uint64_t most = UINT64_MAX) {
-  FileText out;
-  std::ifstream in(path, std::ios::binary);
-  if (!in) {
-    if (FileThere(path) != LibraryState::kDamaged) out.state = LibraryState::kUnread;
-    return out;
-  }
-  std::error_code ec;
-  const uint64_t size = std::min(uint64_t(fs::file_size(path, ec)), most);
-  if (!ec) {
-    out.bytes.resize(size_t(size));
-    in.read(out.bytes.data(), std::streamsize(size));
-    out.bytes.resize(size_t(in.gcount()));
-  }
-  out.state = !ec && out.bytes.size() == size ? LibraryState::kWhole : LibraryState::kUnread;
-  return out;
 }
 
 constexpr double kCostumeShare = 0.95;  // of the bar, when stages follow
@@ -907,11 +883,10 @@ std::optional<ImportFailures> ReadFailures(const fs::path& path) {
 }
 
 bool ReadStageFailures(const fs::path& path, StageResult& out) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return false;
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const FileText text = ReadNow(path);
+  if (text.state != LibraryState::kWhole) return false;
   std::vector<std::string> failed, kept;
-  JsonReader json(text);
+  JsonReader json(text.bytes);
   const bool ok = json.Object([&](const std::string& key) {
     if (key != "failed") return json.Skip();
     return json.Array([&] {

@@ -57,6 +57,7 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <string>
@@ -132,6 +133,16 @@ enum class LibraryState {
 // Whether `path` is there as a file: kDamaged only when the system says that it is not, kUnread when it cannot tell. kWhole
 // does not say that it can be read.
 LibraryState FileThere(const std::filesystem::path& path);
+// The file, open for reading. A folder is not open: Linux would open one, and then every read of it fails, that of an
+// istreambuf_iterator with an exception.
+std::ifstream OpenFile(const std::filesystem::path& path);
+// The bytes of a file, at most `most`. kDamaged: it is not there. kUnread: it is there and cannot be read right now. For a
+// small file that can be anything: a read error in the middle is kUnread too, and never an exception.
+struct FileText {
+  LibraryState state = LibraryState::kDamaged;
+  std::string bytes;
+};
+FileText ReadNow(const std::filesystem::path& path, uint64_t most = UINT64_MAX);
 // A library folder against its own manifest.txt: every file a `file <name> <size> <sha1>` line names is there at that
 // size (all sizes first), then has that SHA-1. "" when they do, else the first file that does not and why. Lines it does
 // not understand are not checked, so a manifest without `file` lines (format 1) passes. *checked, when given: the

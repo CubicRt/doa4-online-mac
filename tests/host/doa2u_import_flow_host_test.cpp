@@ -3587,6 +3587,7 @@ static void TestStageParts() {
   StageResult t;
   CHECK(!ReadStageFailures(report, t) && t.failed.empty() && t.kept.empty());
   CHECK(!ReadStageFailures(report.parent_path() / "none.json", t));
+  CHECK(!ReadStageFailures(report.parent_path(), t));  // a folder
 
   g_row = "stage_request";
   const JobRequest r = BuildStageRequest("/g", "/ud", "/doa4", "/DOA2", "/l.log");

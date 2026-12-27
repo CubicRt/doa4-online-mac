@@ -7,8 +7,6 @@
 #include <condition_variable>
 #include <cstdio>
 #include <exception>
-#include <fstream>
-#include <iterator>
 #include <mutex>
 #include <system_error>
 #include <thread>
@@ -115,9 +113,9 @@ std::optional<Seen> SeeMarker(const fs::path& m) {
   Seen s;
   s.time = fs::last_write_time(m, ec);
   if (ec) return std::nullopt;
-  std::ifstream in(m, std::ios::binary);
-  if (!in) return std::nullopt;
-  s.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  doa2u_import::FileText text = doa2u_import::ReadNow(m);
+  if (text.state != doa2u_import::LibraryState::kWhole) return std::nullopt;
+  s.bytes = std::move(text.bytes);
   return s;
 }
 

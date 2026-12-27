@@ -137,9 +137,20 @@ std::string PackageId(const Package& package, const fs::path& exe_folder, const 
   return marker ? marker->content_id : "self-built";
 }
 
-// One text for a folder, however its path is spelled: slashes, "." and "..", and on Windows large and small letters.
+// The folder as the system finds it. Windows takes "x/.." out of a path before it looks at the disk. Elsewhere x must be there, and
+// can be a link.
+fs::path FolderOf(const fs::path& folder) {
+#if !defined(_WIN32)
+  std::error_code ec;
+  const fs::path real = fs::weakly_canonical(folder, ec);
+  if (!ec) return real;
+#endif
+  return folder;
+}
+
+// One text for a folder, however its path is spelled: slashes, "." and "..", on Windows large and small letters, elsewhere links.
 std::string FolderText(const fs::path& folder) {
-  fs::path normal = folder.lexically_normal();
+  fs::path normal = FolderOf(folder).lexically_normal();
 #if defined(_WIN32)
   std::wstring text = normal.wstring(), lower(text.size(), 0);
   const int n = text.empty() ? 0 : LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, text.data(), int(text.size()), lower.data(),
@@ -169,14 +180,11 @@ NewestSet ReadNewestSet(const fs::path& user_data) {
   const doa2u_import::InUse set = doa2u_import::FindInUse(doa2u_import::kStageSwap, user_data);
   NewestSet out;
   out.sources = doa2u_import::FileThere(user_data / "stages_work" / "sources" / "sources.txt") != doa2u_import::LibraryState::kDamaged;
-  const fs::path file = set.folder / "manifest.txt";
-  std::ifstream in(file, std::ios::binary);
-  out.unread = !set.unread.empty() || (!in && doa2u_import::FileThere(file) != doa2u_import::LibraryState::kDamaged);
-  if (out.unread || !in) return out;
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text);
-  out.unread = in.bad();
-  if (out.unread || manifest.stages.empty()) return out;
+  const doa2u_import::FileText text = doa2u_import::ReadNow(set.folder / "manifest.txt");
+  out.unread = !set.unread.empty() || text.state == doa2u_import::LibraryState::kUnread;
+  if (out.unread || text.state != doa2u_import::LibraryState::kWhole) return out;
+  const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text.bytes);
+  if (manifest.stages.empty()) return out;
   out.readable = true;
   out.waits = set.waits;
   out.upscaled = std::all_of(manifest.stages.begin(), manifest.stages.end(), [](const doa2u_stages::StageManifest::Stage& stage) {
@@ -184,7 +192,7 @@ NewestSet ReadNewestSet(const fs::path& user_data) {
       return file.name == stage.name + "." + std::string(doa2u_stages::kUpscaledTextures);
     });
   });
-  out.id = gamefiles::Sha1Hex(text.data(), text.size());
+  out.id = gamefiles::Sha1Hex(text.bytes.data(), text.bytes.size());
   return out;
 }
 
@@ -553,7 +561,7 @@ void UpscaleJob::Resume() {
   Update();
 }
 
-fs::path UpscaleJob::StateFile() const { return setup_.user_data / "stages_work" / "upscale_state.txt"; }
+fs::path UpscaleJob::StateFile() const { return FolderOf(setup_.user_data) / "stages_work" / "upscale_state.txt"; }
 
 // The whole text of the file for this refusal, here and now. It is compared as a whole, so that a damaged file, one of a later
 // version and one of another chip or program are the same thing: none.
@@ -684,8 +692,8 @@ void UpscaleJob::Look(double now_s) {
   if (!set_.readable || set_.upscaled || !set_.sources) return;  // not due: no more files are read
   if (!saved_read_) {
     saved_read_ = true;
-    std::ifstream in(StateFile(), std::ios::binary);
-    if (in) saved_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    doa2u_import::FileText text = doa2u_import::ReadNow(StateFile());
+    if (text.state == doa2u_import::LibraryState::kWhole) saved_ = std::move(text.bytes);
   }
   if (refused_ && refused_->why != Refusal::kSaved) return;
   refused_.reset();

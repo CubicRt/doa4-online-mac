@@ -26,6 +26,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <process.h>  // _spawnl
+#else
+#include <cerrno>
+#include <signal.h>
+#include <sys/resource.h>
 #endif
 
 #include "../../src/doa4_doa2u_import_runner.h"
@@ -790,8 +794,8 @@ static void TestRealChild() {
   request.exe = g_self;  // the programs of Windows have Control Flow Guard, which StartChildJob refuses
   request.args = {L"starter"};
 #else
-  request.exe = "/bin/sleep";
-  request.args = {L"30"};
+  request.exe = "/bin/sh";
+  request.args = {L"-c", L"nice; sleep 30 & echo $!; wait"};
 #endif
   request.cwd = dir;
   request.log = dir / "child.log";
@@ -804,10 +808,23 @@ static void TestRealChild() {
   CHECK(Until([&] { return !job->running(); }));
   imp::LogTail tail(job->log_path());
   CHECK(tail.ReadNewLines() == Lines{"low"});
+#else
+  imp::LogTail tail(job->log_path());
+  Lines said;
+  CHECK(Until([&] {
+    for (const std::string& line : tail.ReadNewLines()) said.push_back(line);
+    return said.size() >= 2;
+  }));
+  CHECK(said.size() == 2 && said[0] == std::to_string(std::min(19, ::getpriority(PRIO_PROCESS, 0) + 10)));
+  const pid_t sleeper = said.size() == 2 ? std::atoi(said[1].c_str()) : 0;
+  CHECK(sleeper > 0 && ::kill(sleeper, 0) == 0);
 #endif
   CHECK(!job->gone());
   job->Kill();
   CHECK(Until([&] { return job->gone() && !job->running(); }));
+#if !defined(_WIN32)
+  CHECK(sleeper > 0 && Until([&] { return ::kill(sleeper, 0) != 0 && errno == ESRCH; }));  // who adopted it buries it
+#endif
 }
 
 // ---- What the child's end means ------------------------------------------------------------------------------------------------
@@ -1106,6 +1123,23 @@ static void TestSavedRefusal() {
       CHECK(!tried(w));
     }
   }
+#if !defined(_WIN32)
+  g_row = "saved_folder_behind_a_link";
+  {
+    World w;
+    refuse(w, "@refused upscaler-failed text\n@result failed -\n");
+    const fs::path inside = w.ud / "sub";
+    fs::create_directory(inside);
+    fs::create_directory_symlink(w.ud, w.root / "link");
+    fs::create_directory_symlink(inside, w.root / "to sub");
+    for (const fs::path& same : {w.root / "link", w.root / "link" / "", w.root / "to sub" / ".."}) {
+      w.setup.user_data = same;
+      CHECK(!tried(w));
+    }
+    w.setup.adapter = "Chip B";
+    CHECK(tried(w));  // the control
+  }
+#endif
   g_row = "saved_damaged";
   {
     World w;
@@ -1126,6 +1160,12 @@ static void TestSavedRefusal() {
     fs::remove(w.StateFile());
     fs::create_directory(w.StateFile());  // cannot be read
     CHECK(tried(w));
+#if !defined(_WIN32)
+    w.job->Shutdown(milliseconds(5000));
+    fs::remove(w.StateFile());
+    fs::create_symlink("/proc/self/mem", w.StateFile());  // opens, and reading it fails
+    CHECK(tried(w));
+#endif
   }
   g_row = "saved_adapter_with_a_line_break";
   {
@@ -2028,6 +2068,30 @@ static void TestUnread() {
     const NewestSet set = ReadNewestSet(w.ud);
     CHECK(set.unread && !set.readable && set.id.empty());
     CloseHandle(held);
+    CHECK(ReadNewestSet(w.ud).readable);
+  }
+#endif
+  for (const char* name : {"stages/doa2u/manifest.txt", "stages_work/doa2u.new/manifest.txt"}) {
+    g_row = std::string("read_newest_set_folder ") + name;  // a folder in the place of the manifest: it is not there
+    World w;
+    const fs::path file = w.ud / name;
+    if (!fs::exists(file)) PutWaitingSet(w.ud, {});
+    fs::remove(file);
+    fs::create_directory(file);
+    const NewestSet set = ReadNewestSet(w.ud);
+    CHECK(!set.unread && set.readable == (std::string(name) != "stages/doa2u/manifest.txt"));  // else the installed one
+  }
+#if !defined(_WIN32)
+  for (const char* name : {"stages/doa2u/manifest.txt", "stages_work/doa2u.new/manifest.txt", "stages_work/doa2u.ready"}) {
+    g_row = std::string("read_newest_set_fault ") + name;  // it opens, and reading it fails
+    World w;
+    const fs::path file = w.ud / name;
+    if (!fs::exists(file)) PutWaitingSet(w.ud, {});
+    fs::rename(file, w.root / "whole");
+    fs::create_symlink("/proc/self/mem", file);
+    const NewestSet set = ReadNewestSet(w.ud);
+    CHECK(set.unread && !set.readable && set.id.empty());
+    fs::rename(w.root / "whole", file);
     CHECK(ReadNewestSet(w.ud).readable);
   }
 #endif

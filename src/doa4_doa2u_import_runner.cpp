@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <signal.h>
+#include <sstream>
 #include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -401,6 +402,33 @@ std::string WideToUtf8(const std::wstring& w) {
   return out;
 }
 
+// Whether a process of the group still has anything. One that has ended and was not reaped by who adopted it has not, but it can stay
+// for ever in a container whose first process reaps nobody. It is a zombie with one thread: with more, only its first one has ended.
+bool GroupLeft(pid_t group) {
+  if (::kill(-group, 0) != 0) return false;
+  std::error_code ec;
+  std::filesystem::directory_iterator it("/proc", ec);
+  if (ec) return true;
+  for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
+    const std::string name = it->path().filename().string();
+    if (name.find_first_not_of("0123456789") != name.npos) continue;
+    std::ifstream in(it->path() / "stat", std::ios::binary);
+    std::string text(1024, 0);
+    in.read(text.data(), std::streamsize(text.size()));
+    text.resize(size_t(in.gcount()));
+    // "<pid> (<name>) <state> <parent> <group> ...", the number of threads is the 20th field; the name can hold anything
+    const size_t close = text.rfind(')');
+    if (close == text.npos) continue;  // it has just ended
+    std::istringstream fields(text.substr(close + 1));
+    std::string state, skipped;
+    long parent = 0, of_group = 0, threads = 0;
+    fields >> state >> parent >> of_group;
+    for (int i = 6; i < 20; ++i) fields >> skipped;
+    if (fields >> threads && of_group == group && !((state == "Z" && threads <= 1) || state == "X")) return true;
+  }
+  return bool(ec);  // the list broke off: not known, so not gone
+}
+
 }  // namespace
 
 std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, const std::vector<std::wstring>& args,
@@ -489,33 +517,37 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
     return nullptr;
   }
   job->pid_ = static_cast<int>(pid);
-  job->reaped_ = false;
-  job->exit_code_ = -1;
   return job;
 }
 
 ChildJob::~ChildJob() {
-  if (pid_ > 0 && !reaped_) {
-    Kill();
-    int status = 0;
-    while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {}
-    reaped_ = true;
-  }
+  if (!running()) return;
+  Kill();
+  int status = 0;
+  while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {}
 }
 
 bool ChildJob::running() const {
+  std::lock_guard<std::mutex> lock(m_);
+  return Look();
+}
+
+bool ChildJob::Look() const {
   if (pid_ <= 0 || reaped_) return false;
-  int status = 0;
-  pid_t r = 0;
+  siginfo_t info{};
+  int r = 0;
   do {
-    r = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
+    r = ::waitid(P_PID, static_cast<id_t>(pid_), &info, WEXITED | WNOHANG | WNOWAIT);
   } while (r < 0 && errno == EINTR);
-  if (r == 0) return true;
+  if (r == 0 && info.si_pid == 0) return true;
   if (r < 0 && errno != ECHILD) return true;
-  // Kill any remaining grandchildren in our process group BEFORE reaping allows pid reuse.
+  // It has ended. Until it is reaped the number is its own, so what it left in its group is ended first. None of them can start
+  // another process any more once the signal is sent. (ECHILD: SIGCHLD is ignored, and the system has reaped it.)
   (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  int status = 0;
+  const pid_t reaped = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
   reaped_ = true;
-  if (r > 0) {
+  if (reaped > 0) {
     if (WIFEXITED(status)) {
       exit_code_ = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
@@ -528,20 +560,26 @@ bool ChildJob::running() const {
 }
 
 int ChildJob::exit_code() const {
-  if (running()) return -1;
-  return exit_code_;
+  std::lock_guard<std::mutex> lock(m_);
+  return Look() ? -1 : exit_code_;
 }
 
 void ChildJob::Kill() {
-  if (pid_ > 0 && !reaped_) {
-    (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
-    (void)::kill(static_cast<pid_t>(pid_), SIGKILL);
-  }
+  std::lock_guard<std::mutex> lock(m_);
+  if (!Look()) return;  // the signal was sent to all of them when its end was seen
+  (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  (void)::kill(static_cast<pid_t>(pid_), SIGKILL);
 }
 
 int ChildJob::active_processes() const {
-  if (pid_ <= 0 || reaped_) return 0;
-  if (running()) return 1;
+  {
+    std::lock_guard<std::mutex> lock(m_);
+    if (Look()) return 1;
+    if (pid_ <= 0 || empty_) return 0;
+  }
+  if (GroupLeft(static_cast<pid_t>(pid_))) return 1;  // without the lock: it looks at every process of the PC
+  std::lock_guard<std::mutex> lock(m_);
+  empty_ = true;  // for good: another program's group can get the number
   return 0;
 }
 

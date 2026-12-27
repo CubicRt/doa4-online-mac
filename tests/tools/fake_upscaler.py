@@ -52,9 +52,9 @@ def about_the_start():
     return found
 
 
-def missing_library():
+def missing_library(name="libvulkan.so.1"):
     if os.name != "nt":
-        say("upscaler: error while loading shared libraries: libvulkan.so.1: cannot open shared object file: No such file or directory\n")
+        say("%s: error while loading shared libraries: %s: cannot open shared object file: No such file or directory\n" % (sys.argv[0], name))
         end(127)
     end(0xC0000135)             # Windows says nothing here
 
@@ -110,6 +110,8 @@ def main():
     start = starts[min(len(before), len(starts) - 1)]
     if start == "missing library":
         missing_library()
+    if start == "no libgomp":
+        missing_library("libgomp.so.1")
     if start == "no driver":
         say("vkCreateInstance failed -9\n" * 3 + "invalid gpu device\n")
         end(0xFFFFFFFF)

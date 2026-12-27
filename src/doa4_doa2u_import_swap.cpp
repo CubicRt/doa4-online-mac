@@ -52,7 +52,7 @@ bool LExists(const fs::path& p) {
 // nullopt when the file cannot be opened or read, or ends before `size` bytes: Windows' streams report a refused read as
 // the end of the file.
 std::optional<std::string> Sha1HexOfFile(const fs::path& path, uint64_t size = 0) {
-  std::ifstream in(path, std::ios::binary);
+  std::ifstream in = OpenFile(path);
   if (!in) return std::nullopt;
   gamefiles::Sha1 hash;
   std::vector<char> buf(1 << 20);
@@ -218,6 +218,38 @@ LibraryState FileThere(const fs::path& path) {
   return LibraryState::kDamaged;
 }
 
+std::ifstream OpenFile(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+#if !defined(_WIN32)
+  std::error_code ec;
+  if (in && fs::is_directory(path, ec)) {
+    in.close();
+    in.setstate(std::ios::failbit);
+  }
+#endif
+  return in;
+}
+
+FileText ReadNow(const fs::path& path, uint64_t most) {
+  FileText out;
+  std::ifstream in = OpenFile(path);
+  if (!in) {
+    if (FileThere(path) != LibraryState::kDamaged) out.state = LibraryState::kUnread;
+    return out;
+  }
+  in.seekg(0, std::ios::end);  // of the file that is open: another one can have its name by now
+  const std::streamoff end = in.tellg();
+  in.seekg(0);
+  const uint64_t size = in && end >= 0 ? std::min(uint64_t(end), most) : 0;
+  if (in && end >= 0) {
+    out.bytes.resize(size_t(size));
+    in.read(out.bytes.data(), std::streamsize(size));
+    out.bytes.resize(size_t(in.gcount()));
+  }
+  out.state = in && out.bytes.size() == size ? LibraryState::kWhole : LibraryState::kUnread;
+  return out;
+}
+
 bool MarkerMatches(const fs::path& marker, const fs::path& new_folder) {
   // importer.py, leftovers:
   //   with open(self.M, "rb") as f:
@@ -225,7 +257,7 @@ bool MarkerMatches(const fs::path& marker, const fs::path& new_folder) {
   //   matches = os.path.isfile(manifest) and first == _sha1_file(manifest)
   // The hex digest is ASCII, so comparing the raw bytes gives the same answer as comparing after the ASCII decode
   // (a byte above 127 becomes U+FFFD there and never equals a hex digit).
-  std::ifstream in(marker, std::ios::binary);
+  std::ifstream in = OpenFile(marker);
   if (!in) return false;
   std::string head(200, '\0');
   in.read(head.data(), std::streamsize(head.size()));
@@ -242,13 +274,13 @@ bool MarkerMatches(const fs::path& marker, const fs::path& new_folder) {
 // they cannot be compared. kDamaged: they do not match.
 static LibraryState MarkerState(const fs::path& marker, const fs::path& folder) {
   for (const fs::path& p : {marker, folder / "manifest.txt"}) {
-    if (!std::ifstream(p, std::ios::binary) && FileThere(p) != LibraryState::kDamaged) return LibraryState::kUnread;
+    if (!OpenFile(p) && FileThere(p) != LibraryState::kDamaged) return LibraryState::kUnread;
   }
   return MarkerMatches(marker, folder) ? LibraryState::kWhole : LibraryState::kDamaged;
 }
 
 std::optional<LibrarySize> CountCostumes(const fs::path& folder) {
-  std::ifstream in(folder / "manifest.txt", std::ios::binary);
+  std::ifstream in = OpenFile(folder / "manifest.txt");
   if (!in) return std::nullopt;
   LibrarySize size;
   for (std::string line; std::getline(in, line);) {
@@ -354,7 +386,7 @@ std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* s
     if (unread) *unread = name;
     return name + " cannot be read right now";
   };
-  std::ifstream in(folder / "manifest.txt", std::ios::binary);
+  std::ifstream in = OpenFile(folder / "manifest.txt");
   if (!in) {
     if (FileThere(folder / "manifest.txt") == LibraryState::kDamaged) return "manifest.txt is missing";
     return unreadable("manifest.txt");

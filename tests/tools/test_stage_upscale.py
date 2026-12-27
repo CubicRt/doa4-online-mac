@@ -197,7 +197,7 @@ class Made(WithTheFake):
             self.assertEqual((one["priority"], one["window"]), (0x4000, 0))       # below normal
             self.assertEqual(upscale.error_mode(), 0, "the importer's own setting is as before")
         else:
-            self.assertGreater(one["priority"], os.getpriority(os.PRIO_PROCESS, 0))
+            self.assertEqual(one["priority"], min(19, os.getpriority(os.PRIO_PROCESS, 0) + 10))
 
     def test_the_program_itself_is_started_by_its_whole_path(self):
         """The upscaler runs in another folder, where a relative path leads nowhere."""
@@ -661,6 +661,14 @@ class Starts(WithTheFake):
                     self.upscale(some(20))
                 self.assertEqual(len(self.starts()), 1)
                 self.assertEqual(os.listdir(self.work), ["pictures"])
+
+    @unittest.skipIf(os.name == "nt", "the package for Windows brings its other library itself")
+    def test_another_library_is_missing(self):
+        """Not the graphics chip's fault, and no other picture helps. The text names the library, since the player can install it."""
+        self.orders(starts=["no libgomp"])
+        with self.refused("upscaler-failed", "libgomp.so.1"):
+            self.upscale(some(20))
+        self.assertEqual(len(self.starts()), 1)
 
     def test_nothing_works_at_all(self):
         """Three starts say so, each with other pictures, the last with a small one alone."""
