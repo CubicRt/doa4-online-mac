@@ -44,6 +44,7 @@ struct Shader {
 struct Translator {
   bool pixel=true,structured=true;
   u32 metal_static_bool_mask_=0,metal_static_bool_value_=0;
+  mutable u32 metal_static_bool_conditions_=0;
   bool IsPixelShader()const{return pixel;}
   bool StructuredControlFlowUsed()const{return structured;}
 """+cond+r"""
@@ -72,6 +73,8 @@ int main(){
       x.structured=true;
       x.pixel=false;
       assert(!x.GetMetalStaticBoolCondition(j+128,value));
+      assert(x.GetMetalStaticBoolCondition(j,value)==bool(mask&(1u<<j)));
+      if(mask&(1u<<j))assert(value==bool(raw&(1u<<j)));
       x.pixel=true;
     }
   }

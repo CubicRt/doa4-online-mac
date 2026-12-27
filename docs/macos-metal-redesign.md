@@ -224,3 +224,31 @@ The color clear test compares 99.5M packed pixels; depth prefix compares
 scheduling lock have independent CPU tests. The rejected static-gradient
 optimization is not present. A read-only full-scene dirty-region census
 showed full scissor and viewport; no unsafe partial updates are made.
+
+### Further exact candidates and latest endpoint checks
+
+Added small-map EDRAM cross-layout transfer (direct authority or fused canonical
+fallback), exact 8-bit gamma LUT, and guarded cached vertex shader boolean
+specialization. The latter was compiled against 32 real cached VS/mod/value
+pairs: 440 exact literal branch substitutions, identical other DXBC instruction
+tokens and signatures. It remains opt-in pending broader visual and timing
+validation. The actual GPU LUT test checked 262144 pixels with no differences;
+small-map transfer tested both routes, directions, and padded guard words. The
+previous 2x scene fusion parity test is against the actual production kernel.
+
+| Fully integrated opt-in route | Location | Active duration | Median/minimum FPS | Shutdown |
+| --- | --- | --- | --- | --- |
+| Additional map/gamma/vertex candidates, widened proof lock | +20.04–21.32 | 45.3s | 57.9/55.8 | Clean |
+| Above, corrected seed gate (previous full 11 maps, current pre-right prefix 0) | +17.64–18.30 | 45.1s | 60.0/58.3 | Clean |
+
+Latest z18 run measured 19/20 windows at exactly 60 FPS, with one 58.3 window
+around a proof-release/retraining transition. Still fails the pre-existing
+strict threshold (all windows >=59). No quality settings changed; zero GPU
+faults. The harder +20 side remains below target early in the fight.
+
+Additional flags: `XE_METAL_DOA4_SMALL_MAP_HANDOFF=1`,
+`XE_METAL_DOA4_SMALL_MAP_FUSED=1`, `XE_METAL_DOA4_GAMMA_LUT8=1`,
+`XE_METAL_DOA4_VERTEX_BOOL=1`, `XE_METAL_DOA4_4K_SEED_HEAVY_SECOND=1`.
+All remain off unless explicitly enabled. Production shader test
+`tests/macos/check_vertex_bool_actual.py` takes a local completed benchmark's
+shader and pipeline cache paths; do not distribute those caches.

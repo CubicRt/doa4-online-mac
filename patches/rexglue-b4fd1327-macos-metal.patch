@@ -618,7 +618,7 @@ index b90f3ac4..6bb279ab 100644
     * Render targets of the last successful update or earlier ones, unless a different or new one
     * was bound or surface info changed, to avoid needless switching (undesirable on tile based
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.h b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
-index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d11f27c45b 100644
+index 59f354ae624264267d55434f7e1fc905a0154d75..47a4e08f11b8503f6159c4dabbcae718afd8a22f 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator.h
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.h
 @@ -20,6 +20,7 @@
@@ -682,7 +682,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
  
     private:
      friend class DXBCShaderTranslator;
-@@ -584,12 +610,73 @@ class DXBCShaderTranslator : public ShaderTranslator {
+@@ -584,12 +610,80 @@ class DXBCShaderTranslator : public ShaderTranslator {
                                             u32 temp_or_target_component, u32 temp_non_target,
                                             u32 temp_non_target_component);
  
@@ -707,15 +707,21 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
 +  void SetMetalStaticBoolWord(u32 mask, u32 value) {
 +    metal_static_bool_mask_ = mask;
 +    metal_static_bool_value_ = value & mask;
++    metal_static_bool_conditions_ = 0;
 +  }
 +  bool GetMetalStaticBoolCondition(u32 index, bool& value) const {
-+    if (!IsPixelShader() || !StructuredControlFlowUsed() ||
-+        index < 128 || index >= 160) return false;
-+    const u32 bit = 1u << (index - 128u);
++    // The translator is reset before each translation. The Metal worker
++    // supplies word 4 for an admitted PS pattern, or word 0 for the exact
++    // two-binding VS proof. No proof mask means all booleans stay dynamic.
++    const u32 base = IsPixelShader() ? 128u : 0u;
++    if (!StructuredControlFlowUsed() || index < base || index-base >= 32u) return false;
++    const u32 bit = 1u << (index-base);
 +    if (!(metal_static_bool_mask_ & bit)) return false;
 +    value = (metal_static_bool_value_ & bit) != 0;
++    ++metal_static_bool_conditions_;
 +    return true;
 +  }
++  u32 MetalStaticBoolConditionCount() const { return metal_static_bool_conditions_; }
 +  u32 MetalDirectGradientCount() const { return metal_direct_gradients_; }
 +  u32 MetalStaticUnscaledOffsetCount() const { return metal_static_unscaled_offsets_; }
 +  u32 MetalStaticCoordinateOffsetCount() const {
@@ -725,6 +731,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
 + private:
 +  u32 metal_static_bool_mask_ = 0;
 +  u32 metal_static_bool_value_ = 0;
++  inline static thread_local u32 metal_static_bool_conditions_ = 0;
 +  u32 metal_direct_gradients_ = 0;
 +  u32 metal_static_coordinate_offsets_ = 0;
 +  u32 metal_static_unscaled_offsets_ = 0;
@@ -756,7 +763,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
    std::vector<u8> CompleteTranslation() override;
    void PostTranslation() override;
  
-@@ -602,6 +689,11 @@ class DXBCShaderTranslator : public ShaderTranslator {
+@@ -602,6 +696,11 @@ class DXBCShaderTranslator : public ShaderTranslator {
    void ProcessJumpInstruction(const ParsedJumpInstruction& instr) override;
    void ProcessAllocInstruction(const ParsedAllocInstruction& instr, u8 export_em) override;
  
@@ -768,7 +775,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
    void ProcessVertexFetchInstruction(const ParsedVertexFetchInstruction& instr) override;
    void ProcessTextureFetchInstruction(const ParsedTextureFetchInstruction& instr) override;
    void ProcessALUInstruction(const ParsedALUInstruction& instr,
-@@ -658,6 +750,8 @@ class DXBCShaderTranslator : public ShaderTranslator {
+@@ -658,6 +757,8 @@ class DXBCShaderTranslator : public ShaderTranslator {
                                     GetDXBCShaderModification().vertex.host_vertex_shader_type);
    }
  
@@ -777,7 +784,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
    bool IsForceEarlyDepthStencilGlobalFlagEnabled() const {
      return IsPixelShader() &&
             GetDXBCShaderModification().pixel.depth_stencil_mode ==
-@@ -672,6 +766,10 @@ class DXBCShaderTranslator : public ShaderTranslator {
+@@ -672,6 +773,10 @@ class DXBCShaderTranslator : public ShaderTranslator {
    }
  
    bool IsSwitchControlFlowUsed() const;
@@ -788,7 +795,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
  
    /**
     * Allocates consecutive internal r# registers.
-@@ -849,6 +947,7 @@ class DXBCShaderTranslator : public ShaderTranslator {
+@@ -849,6 +954,7 @@ class DXBCShaderTranslator : public ShaderTranslator {
     * because alpha can be exponent biased.
     */
    void CompletePixelShaderAlphaToMask();
@@ -796,7 +803,7 @@ index 59f354ae624264267d55434f7e1fc905a0154d75..5d83eb42f7613f1c7cbbdea700cfb0d1
    void CompletePixelShaderApplyMinMaxSrcAlpha(u32 rt_index);
    void CompletePixelShaderWriteToRTVs();
    void CompletePixelShaderDSVDepthTo24Bit();
-@@ -1153,6 +1252,13 @@ class DXBCShaderTranslator : public ShaderTranslator {
+@@ -1153,6 +1259,13 @@ class DXBCShaderTranslator : public ShaderTranslator {
     * Bool constant index of the processed exec condition, or kCfExecBoolConstantNone when
     * unchecked.
     */
@@ -2690,10 +2697,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..0f3be124b077ad86a940662dd4ea3b58b7f5382a
+index 0000000000000000000000000000000000000000..d1b17f0f3e85bb131e637cb1899de56073338ecf
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,2112 @@
+@@ -0,0 +1,2117 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2735,6 +2742,7 @@ index 0000000000000000000000000000000000000000..0f3be124b077ad86a940662dd4ea3b58
 +#include "rex/graphics/metal/metal_publication_components.h"
 +#include "rex/graphics/metal/metal_post_left_pair.h"
 +#include "rex/graphics/metal/metal_proven_second_strip.h"
++#include "rex/graphics/metal/metal_seeded_heavy_second.h"
 +#include "rex/graphics/metal/metal_depth_repeat_census.h"
 +#include "rex/graphics/metal/metal_need_wait_classify.h"
 +#include "rex/graphics/metal/metal_resolve_shader_pipelines.h"
@@ -4653,6 +4661,10 @@ index 0000000000000000000000000000000000000000..0f3be124b077ad86a940662dd4ea3b58
 +  // Shorter passes start joined until the comparison justifies a split.
 +  StripTrial doa4_second_trial_;
 +  metal::ProvenSecondStrip doa4_proven_second_strip_;
++  metal::SeededHeavySecond doa4_seeded_heavy_second_;
++  uint32_t doa4_seed_packed565_this_swap_ = 0;
++  uint32_t doa4_seed_packed565_previous_ = 0;
++  bool doa4_seeded_right_committed_ = false;
 +  StripTrial doa4_regular_second_trial_{{false}};
 +  bool doa4_wait_left_ = false;
 +  bool doa4_right_pending_ = false;
@@ -6404,10 +6416,10 @@ index 00000000..2597fde0
 +#endif  // XENIA_GPU_METAL_METAL_EDRAM_AUTHORITY_H_
 diff --git a/include/rex/graphics/metal/metal_edram_msl.h b/include/rex/graphics/metal/metal_edram_msl.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..79d9056908309b2c718ce3b626f9750a366f69a2
+index 0000000000000000000000000000000000000000..9366d46d41aaea5dee201c154878ec2b18f826db
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_edram_msl.h
-@@ -0,0 +1,2985 @@
+@@ -0,0 +1,3039 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -9209,6 +9221,60 @@ index 0000000000000000000000000000000000000000..79d9056908309b2c718ce3b626f9750a
 +  return uint2((local & ((1u << shift) - 1u)) * XE_EDRAM_TILE_WIDTH_SAMPLES + xy.x,
 +               (local >> shift) * XE_EDRAM_TILE_HEIGHT_SAMPLES + xy.y);
 +}
++// 1x exact pitch4/7 small-map color alias. Coordinates are physical
++// EDRAM tiles in source and destination views. The raw canonical variant
++// performs both original stores; the handoff-only variant intentionally
++// leaves canonical stale for the tracker to resolve at a later true consumer.
++struct SmallMapAliasParams {uint source_base,source_pitch,dest_base,dest_pitch,first,end;};
++inline uint2 small_map_alias_pixel(uint tile,uint2 xy,uint base,uint pitch) {
++  uint local=tile-base;
++  uint row=pitch==4u?(local>>2u):(local/7u);
++  return uint2((local-row*pitch)*240u+xy.x,row*48u+xy.y);
++}
++inline uint small_map_raw_word(half4 c) {
++  ushort4 b=ushort4(c*255.0h+0.5h);
++  return uint(b.r)|(uint(b.g)<<8u)|(uint(b.b)<<16u)|(uint(b.a)<<24u);
++}
++kernel void small_map_handoff_cs(texture2d<half,access::read> src [[texture(0)]],
++    texture2d<half,access::write> dst [[texture(1)]],
++    constant SmallMapAliasParams& p [[buffer(1)]],
++    uint3 gid [[thread_position_in_grid]]) {
++  uint tile=p.first+gid.z;
++  half4 color=src.read(small_map_alias_pixel(tile,gid.xy,p.source_base,p.source_pitch));
++  dst.write(color,small_map_alias_pixel(tile,gid.xy,p.dest_base,p.dest_pitch));
++}
++kernel void small_map_fused_cs(texture2d<half,access::read> src [[texture(0)]],
++    texture2d<half,access::write> dst [[texture(1)]],
++    device uint* canonical [[buffer(0)]],
++    constant SmallMapAliasParams& p [[buffer(1)]],
++    uint3 gid [[thread_position_in_grid]]) {
++  uint tile=p.first+gid.z;
++  half4 color=src.read(small_map_alias_pixel(tile,gid.xy,p.source_base,p.source_pitch));
++  canonical[(tile*48u+gid.y)*240u+gid.x]=small_map_raw_word(color);
++  dst.write(color,small_map_alias_pixel(tile,gid.xy,p.dest_base,p.dest_pitch));
++}
++fragment half4 small_map_handoff_fs(ColorVOut in [[stage_in]],
++    texture2d<half,access::read> src [[texture(0)]],
++    constant SmallMapAliasParams& p [[buffer(1)]]) {
++  uint2 pixel=uint2(in.pos.xy);
++  uint tile=p.dest_base+(pixel.y/48u)*p.dest_pitch+pixel.x/240u;
++  if(tile<p.first||tile>=p.end){discard_fragment();return half4(0);}
++  uint2 xy=pixel%uint2(240u,48u);
++  return src.read(small_map_alias_pixel(tile,xy,p.source_base,p.source_pitch));
++}
++fragment half4 small_map_fused_fs(ColorVOut in [[stage_in]],
++    texture2d<half,access::read> src [[texture(0)]],
++    device uint* canonical [[buffer(0)]],
++    constant SmallMapAliasParams& p [[buffer(1)]]) {
++  uint2 pixel=uint2(in.pos.xy);
++  uint tile=p.dest_base+(pixel.y/48u)*p.dest_pitch+pixel.x/240u;
++  if(tile<p.first||tile>=p.end){discard_fragment();return half4(0);}
++  uint2 xy=pixel%uint2(240u,48u);
++  half4 color=src.read(small_map_alias_pixel(tile,xy,p.source_base,p.source_pitch));
++  canonical[(tile*48u+xy.y)*240u+xy.x]=small_map_raw_word(color);
++  return color;
++}
++
 +kernel void fused_rgba8_alias(
 +    texture2d<float,access::read> source [[texture(0)]],
 +    texture2d<float,access::write> target [[texture(1)]],
@@ -9997,10 +10063,10 @@ index 00000000..8662ecc9
 +#endif  // XENIA_GPU_METAL_METAL_FETCH_OVERLAP_H_
 diff --git a/include/rex/graphics/metal/metal_fetch_static_info.h b/include/rex/graphics/metal/metal_fetch_static_info.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..be87c2bf6cb70d8c1c588b32599d6673b3991880
+index 0000000000000000000000000000000000000000..88c76b3bbd293f1b70fe5fa310a292a6de6e789e
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_fetch_static_info.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,144 @@
 +/**
 + * The Metal backend's fetch-pattern analysis result.
 + *
@@ -10079,6 +10145,59 @@ index 0000000000000000000000000000000000000000..be87c2bf6cb70d8c1c588b32599d6673
 +  return bitmap[4];
 +}
 +inline constexpr uint16_t kMetalFetchBoolWordTag = 1u << 11;
++
++// Actual heavy-scene VS programs observed in the 2x Kyoto pipeline cache.
++// They each have a two analyzed vertex bindings and zero texture fetches. Require
++// the entire analyzed bool bitmap to match rather than inferring from a hash
++// alone. b11, b12 and b23 remain dynamic: only b0..10 fit in the existing spare key bits.
++inline constexpr uint32_t Doa4VertexBoolExpected(uint64_t vs) {
++  switch(vs) {
++    case 0x3162B3C74069B17Cull: case 0x0BA0696DC3414364ull: return 0x0080000Fu;
++    case 0xDFA00DACD3B85296ull: case 0x942C202206F2CFD8ull: return 0x00801FFFu;
++    default: return 0u;
++  }
++}
++inline constexpr bool Doa4VertexBoolPair(uint64_t vs, uint64_t ps) {
++  switch(vs) {
++    case 0x3162B3C74069B17Cull: return ps==0x630203E9EBA7B619ull;
++    case 0x0BA0696DC3414364ull: return ps==0x8E57005DE6EA28EDull;
++    case 0xDFA00DACD3B85296ull: case 0x942C202206F2CFD8ull:
++      return ps==0x5F7313312A912C24ull;
++    default: return false;
++  }
++}
++inline constexpr uint32_t kMetalVertexBoolTag = 1u << 15;
++inline constexpr uint32_t kMetalVertexBoolValueBits = 0x7FFu << 4;
++inline constexpr uint32_t kMetalTwoVertexOrderBits = (1u << 16) | 15u;
++inline constexpr uint32_t Doa4VertexBoolMask(uint64_t vs, uint32_t bindings,
++                                            const uint32_t* bitmap) {
++  const uint32_t expected=Doa4VertexBoolExpected(vs);
++  if (!expected || bindings!=2u || !bitmap || bitmap[0]!=expected) return 0u;
++  for (uint32_t i=1;i<8;++i) if (bitmap[i]) return 0u;
++  return expected & 0x7FFu;
++}
++inline constexpr uint32_t EncodeDoa4VertexBoolOrderKey(uint32_t orders,
++    uint32_t mask, uint32_t word) {
++  // Never change the four real byte-order bits or their legacy proof tag.
++  // For two analyzed bindings, bits [15:4] were previously zero. Clear
++  // fallback if the original order proof is absent or uses any of them.
++  if (!mask || (mask & ~0x7FFu) || !(orders & (1u<<16)) ||
++      (orders & ~kMetalTwoVertexOrderBits)) return 0u;
++  return orders | kMetalVertexBoolTag | ((word & mask)<<4);
++}
++inline constexpr bool DecodeDoa4VertexBoolOrderKey(uint32_t orders,uint32_t mask,
++                                                   uint32_t& value) {
++  value=0;
++  if (!mask || (mask & ~0x7FFu) || !(orders & (1u<<16)) ||
++      !(orders & kMetalVertexBoolTag) || (orders & ~0x1FFFFu)) return false;
++  const uint32_t proposed=(orders & kMetalVertexBoolValueBits)>>4;
++  if (proposed & ~mask) return false;
++  value=proposed;
++  return true;
++}
++inline constexpr uint32_t StripDoa4VertexBoolOrderKey(uint32_t orders) {
++  return orders & kMetalTwoVertexOrderBits;
++}
 +// Late per-draw proof: the actual bound map view is single-level and the
 +// original sampler is exactly indistinguishable for implicit vs LOD0.
 +inline constexpr uint16_t kMetalFetchMapLod0 = 1u << 12;
@@ -19147,10 +19266,10 @@ index 00000000..67ff7af2
 +#endif  // XENIA_GPU_METAL_METAL_PWL_GAMMA_H_
 diff --git a/include/rex/graphics/metal/metal_render_target_cache.h b/include/rex/graphics/metal/metal_render_target_cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..98aff8f5573becc2ffaecddb3f6f517ed9fc409f
+index 0000000000000000000000000000000000000000..8189434ad3117f4c283730b9a70ae87b6ae37297
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_render_target_cache.h
-@@ -0,0 +1,1503 @@
+@@ -0,0 +1,1507 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -20114,6 +20233,10 @@ index 0000000000000000000000000000000000000000..98aff8f5573becc2ffaecddb3f6f517e
 +      const void* command_buffer,
 +      const std::vector<MetalEdramAuthorityTracker::SyncOperation>& operations,
 +      size_t materialize_first);
++  bool TrySmallMapColorAlias(const void* command_buffer,
++      const MetalEdramAuthorityTracker::SyncOperation& pack,
++      const MetalEdramAuthorityTracker::SyncOperation& materialize,
++      bool write_canonical);
 +  bool TryDirectCanonicalColorHandoff(const void* command_buffer,
 +      const MetalEdramAuthorityTracker::SyncOperation& pack,
 +      const MetalEdramAuthorityTracker::SyncOperation& materialize);
@@ -76811,10 +76934,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a651aa48eb7
+index 0000000000000000000000000000000000000000..b8b0cc34aa96a2ae3f4503c5a189ce696cbf6229
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,28165 @@
+@@ -0,0 +1,28350 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -76843,6 +76966,7 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +#include "rex/graphics/metal/doa4_beach_projection.h"
 +#include "rex/graphics/metal/metal_fxaa_shader.h"
 +#include "rex/graphics/metal/metal_gamma_ramp_shader.h"
++#include "rex/graphics/metal/metal_direct_gamma_lut8.h"
 +#include "rex/graphics/metal/metal_pwl_gamma.h"
 +#include "rex/graphics/metal/metal_present_convert_shader.h"
 +#include "rex/graphics/metal/metal_present_swizzle_shader.h"
@@ -82585,6 +82709,9 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +}
 +
 +void MetalCommandProcessor::ClearCaches() {
++  doa4_seeded_heavy_second_.Reset();
++  doa4_seed_packed565_this_swap_=doa4_seed_packed565_previous_=0;
++  doa4_seeded_right_committed_=false;
 +  if (doa4_proven_second_strip_.active()) {
 +    doa4_proven_second_strip_.Reset();
 +    doa4_second_trial_=StripTrial{};
@@ -84165,6 +84292,9 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +// metal_swap_count_ does not advance on suppressed frames.
 +void MetalCommandProcessor::FinalizeSwapFrame() {
 +  doa4_previous_draws_ = draw_count_ - doa4_swap_draw_base_;
++  doa4_seed_packed565_previous_ = frame_gpu_fault_count_ ? 0 : doa4_seed_packed565_this_swap_;
++  doa4_seed_packed565_this_swap_ = 0;
++  doa4_seeded_right_committed_ = false;
 +  doa4_swap_draw_base_ = draw_count_;
 +  doa4_unmapped_lead_sent_ = false;
 +  doa4_first_strip_pending_ = false;
@@ -85249,6 +85379,11 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +      !std::getenv("XE_METAL_COMMIT_EVERY_DRAWS");
 +  return on;
 +}
++bool Doa4SeedHeavySecondEnabled() {
++  static const bool on=Doa4ProvenSecondStripEnabled() && metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_SEED_HEAVY_SECOND"),false);
++  return on;
++}
 +uint32_t Doa4RightTarget(uint32_t prior) {
 +  return prior >= 1440 ? 320u : 288u;
 +}
@@ -85525,7 +85660,11 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +  // Preserve the measured scene-overlap policy through its own improvement
 +  // of wall frame time. Do not alter the global lag signal used by maps,
 +  // color/depth transfer paths, or unrelated diagnostics.
-+  const bool scene_lag = doa4_sustained_lag_ || proven_second;
++  const bool seed_active=Doa4SeedHeavySecondEnabled() && boundary_only &&
++      !frame_gpu_fault_count_ && doa4_seeded_heavy_second_.Matches(
++          doa4_previous_draws_,doa4_seed_packed565_previous_);
++  const bool stable_second=proven_second || seed_active;
++  const bool scene_lag = doa4_sustained_lag_ || stable_second;
 +  const bool allow_kickoff = doa4_maps_pending_ ||
 +      (!boundary_only && !doa4_scene_started_ &&
 +       Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
@@ -85627,7 +85766,7 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +        // the same queued-scene admission without weakening its pass/query,
 +        // size, and exactly-one-outstanding-queue-buffer guards.
 +        Doa4QueueScene(submission_counter_, completed,
-+                       proven_second ? uint8_t(doa4_late_swaps_ | 3u) : doa4_late_swaps_,
++                       stable_second ? uint8_t(doa4_late_swaps_ | 3u) : doa4_late_swaps_,
 +                       doa4_previous_draws_, draws_since_commit_, pitch,
 +                       zpd_query_open_, frame_open_, doa4_strip_target_));
 +    bool split = compact || late_start || queued || Doa4SubmitFirstStrip(doa4_previous_draws_, draws_since_commit_,
@@ -85698,7 +85837,34 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +      // Proven policy only suppresses the slower trial arm. Queue depth,
 +      // active-query, shape and frame-open guards above still decide whether
 +      // this exact split may run. A missed gate cannot be overridden.
-+      if (proven_second || (doa4_padding_trial_.sampled ? trial.enabled : trial.Choose())) {
++      const bool seed_candidate=Doa4SeedHeavySecondEnabled() && !proven_second &&
++          doa4_previous_draws_>=1440 && doa4_previous_draws_<=2304;
++      // The observed Kyoto eleven-map family resolves all packed565 maps
++      // AFTER the right-strip scene boundary. The current count is a
++      // prefix here, never the completed swap total. Observe still compares
++      // the current complete count against 11 before retaining the seed.
++      const bool seed_shape=seed_candidate &&
++          doa4_scene_started_ && !frame_gpu_fault_count_ &&
++          register_file_->Get<reg::RB_SURFACE_INFO>().msaa_samples==xenos::MSAASamples::k2X &&
++          metal::SeededHeavySecond::Prefix(doa4_previous_draws_,
++              doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_);
++      if (seed_candidate && (!seed_shape || doa4_seeded_heavy_second_.blocked)) {
++        static uint64_t seed_rejects=0;
++        const auto n=++seed_rejects;
++        if(n<=8 || (n&127u)==0u)
++          REXLOG_INFO("MetalSecondSeed reject={} swap={} prior={} prev565={} prefix565={} msaa={} scene={} fault={} blocked={}",
++              n,metal_swap_count_,doa4_previous_draws_,doa4_seed_packed565_previous_,
++              doa4_seed_packed565_this_swap_,
++              uint32_t(register_file_->Get<reg::RB_SURFACE_INFO>().msaa_samples),
++              doa4_scene_started_,frame_gpu_fault_count_,doa4_seeded_heavy_second_.blocked);
++      }
++      if (seed_shape && doa4_seeded_heavy_second_.Admit(doa4_previous_draws_,
++          doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_,true))
++        REXLOG_INFO("MetalSecondSeed engaged swap={} prior={} prev565={} prefix565={}",
++            metal_swap_count_,doa4_previous_draws_,doa4_seed_packed565_previous_,doa4_seed_packed565_this_swap_);
++      const bool seeded=seed_shape && doa4_seeded_heavy_second_.Matches(
++          doa4_previous_draws_,doa4_seed_packed565_previous_);
++      if (proven_second || seeded || (doa4_padding_trial_.sampled ? trial.enabled : trial.Choose())) {
 +        if (proven_second) {
 +          static uint64_t pinned_commits=0;
 +          if ((++pinned_commits&127u)==1u)
@@ -85707,7 +85873,16 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +                doa4_proven_second_strip_.frames_left);
 +        }
 +        if (SubmissionGapTimingEnabled()) diagnostic_next_gap_site=GapSite::kRightStrip;
++        const uint64_t submission_before=submission_counter_;
 +        EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++        if (seeded && submission_counter_==submission_before+1) {
++          doa4_seeded_right_committed_=true;
++          static uint64_t seeded_commits=0;
++          if ((++seeded_commits&127u)==1u)
++            REXLOG_INFO("MetalSecondSeed commit={} swap={} prior={} remaining={}",
++                seeded_commits,metal_swap_count_,doa4_previous_draws_,
++                doa4_seeded_heavy_second_.frames_left);
++        }
 +      }
 +    }
 +  }
@@ -93290,6 +93465,91 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +    }
 +  }
 +
++  // Exact vertex-boolean branch specialization on actual frequently used
++  // Kyoto scene shaders. The ordinary pipeline and complete original
++  // argument buffer already exist; no resource layout, math or sampling
++  // changes. A failed proof or new PSO falls back to that exact pipeline.
++  static const bool vertex_bool_enabled = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_VERTEX_BOOL"),false) &&
++      metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_STRUCTURED_CF"),false) &&
++      !std::getenv("XE_METAL_FORCE_BOOL");
++  static const bool vertex_bool_census = vertex_bool_enabled || metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_VERTEX_BOOL_CENSUS"),false);
++  if (vertex_bool_census && pixel_shader && vertex_shader && raster_sample_count==2u &&
++      Doa4Use4K(draw_resolution_scale_x_,draw_resolution_scale_y_) &&
++      metal::Doa4VertexBoolPair(vertex_shader->GetUcodeDataHash(),pixel_shader->GetUcodeDataHash()) &&
++      !use_geometry_emulation && !use_tessellation_emulation && !kDebugSolidFragment &&
++      !memexport_uav_bound && !pixel_export_only && !vertex_shader->GetMemExportEMWritten() &&
++      vertex_shader->GetTextureBindings().empty() &&
++      vs_mod_decoded.vertex.host_vertex_shader_type==::rex::gpu::Shader::HostVertexShaderType::kVertex) {
++    const uint64_t hash=vertex_shader->GetUcodeDataHash();
++    const uint32_t mask=metal::Doa4VertexBoolMask(hash,uint32_t(vertex_shader->GetVertexBindings().size()),
++        vertex_shader->GetConstantRegisterMap().bool_bitmap);
++    // Same register word as the verbatim immutable b2 upload above; the
++    // only debug override disables this candidate. Never read the upload
++    // arena or re-evaluate a later guest value on the translation worker.
++    const uint32_t word=regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031] & mask;
++    const uint32_t packed=metal::EncodeDoa4VertexBoolOrderKey(
++        vs_mod_decoded.vertex.metal_vertex_byte_orders,mask,word);
++    struct VertexBoolCensus {
++      uint64_t draws=0, eligible=0, used=0;
++      std::map<uint32_t,uint64_t> words;
++      std::map<uint64_t,uint32_t> hot;
++      std::array<uint64_t,4> admitted{};
++      uint32_t admitted_count=0;
++    };
++    static std::map<uint64_t,VertexBoolCensus> counts;
++    auto& c=counts[hash];++c.draws;
++    if (packed) {
++      ++c.eligible;++c.words[word];
++      if (vertex_bool_enabled && pipeline && !deferred_pipeline &&
++          vs_translation && vs_translation->has_metal_function() &&
++          ps_translation && ps_translation->has_metal_function() &&
++          vs_translation->GetModification()==vs_mod && ps_translation->GetModification()==ps_mod_value) {
++        ::rex::gpu::DXBCShaderTranslator::Modification mod(vs_mod);
++        mod.vertex.metal_vertex_byte_orders=packed;
++        // Avoid compiling a stream of uncommon/title-time combinations.
++        // Track at most 64 candidates and admit four complete modification
++        // keys per VS only after 128 observed draws. Original PSO remains.
++        bool admitted=false;
++        for (uint32_t i=0;i<c.admitted_count;++i) admitted |= c.admitted[i]==mod.value;
++        if (!admitted && c.admitted_count<c.admitted.size()) {
++          auto it=c.hot.find(mod.value);
++          if (it!=c.hot.end() || c.hot.size()<64u) {
++            uint32_t& n=c.hot[mod.value];
++            if (++n>=128u) {
++              c.admitted[c.admitted_count++]=mod.value;
++              admitted=true;
++            }
++          }
++        }
++        if (admitted) {
++          auto* specialized=static_cast<MetalShader::MetalTranslation*>(
++              vertex_shader->GetOrCreateTranslation(mod.value));
++          if (pipeline_cache_->TranslateShader(*specialized)) {
++            if (void* state=pipeline_cache_->GetOrCreateRenderPipelineState(
++                    specialized,ps_translation,color_pixel_formats,pipeline_depth_format,
++                    pipeline_raster_state.pipeline_key(),blend_controls,normalized_color_mask)) {
++              pipeline=state;
++              ++c.used;
++            }
++          }
++        }
++      }
++    }
++    if (c.draws==1 || !(c.draws&65535u)) {
++      std::string words;
++      // Bound census output (exact observed masks have few ordinary words).
++      uint32_t emitted=0;
++      for (auto [value,n]:c.words) {
++        if (++emitted>16u) break;
++        words+=std::format(" {:08X}:{}",value,n);
++      }
++      REXLOG_INFO("MetalVertexBool vs={:016X} ps={:016X} draws={} eligible={} used={} mask={:08X} variants={} words={}{}",
++          hash,pixel_shader->GetUcodeDataHash(),c.draws,c.eligible,c.used,mask,c.admitted_count,c.words.size(),words);
++    }
++  }
++
 +  // --- Bind. ---
 +  if (!state_dedupe || encoder_fixed_state_.pipeline != pipeline) {
 +    if (deferred_pipeline) {
@@ -96043,6 +96303,7 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +                  if (native565_packed) {
 +                    native565_submission = CurrentEncodingSubmission();
 +                    if (SubmissionGapTimingEnabled()) ++diagnostic_packed565_since_commit_;
++                    if (Doa4SeedHeavySecondEnabled()) ++doa4_seed_packed565_this_swap_;
 +                  }
 +                  if (metal::Native565CanOmitAfterEncode(native565_packed,native565_forward.encoded,
 +                                                         native565_packed_only)) {
@@ -102316,10 +102577,14 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +                                 id<MTLTexture> mailbox, id<MTLTexture> source_rt,
 +                                 bool direct_4k, bool ordinary) -> bool {
 +      static id<MTLRenderPipelineState> direct_pipeline = nil;
++      static id<MTLRenderPipelineState> lut8_pipeline = nil;
++      static const bool enable_lut8 = metal::ParseMetalEnvironmentFlag(
++          std::getenv("XE_METAL_DOA4_GAMMA_LUT8"),false);
 +      static id<MTLDevice> attempted_device = nil;
 +      if (attempted_device != mailbox.device) {
 +        attempted_device = mailbox.device;
 +        direct_pipeline = nil;
++        lut8_pipeline = nil;
 +        // The source and the omitted intermediate are both RGBA8Unorm.
 +        // A channel permutation preserves every code point exactly.
 +        NSString* direct_shader = @R"MSL(
@@ -102344,6 +102609,23 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +          desc.colorAttachments[0].pixelFormat = mailbox.pixelFormat;
 +          direct_pipeline = [mailbox.device newRenderPipelineStateWithDescriptor:desc error:&error];
 +        }
++        if (enable_lut8 && direct_pipeline && mailbox.pixelFormat==MTLPixelFormatRGBA8Unorm) {
++          // Compile the experiment independently so a compiler rejection
++          // cannot disable the original direct gamma pipeline.
++          NSError* lut_error=nil;
++          id<MTLLibrary> lut_lib=[mailbox.device newLibraryWithSource:
++              [kMetalPresentSwizzleShader stringByAppendingString:metal::kDirectGammaLut8Shader]
++              options:nil error:&lut_error];
++          if (lut_lib) {
++            MTLRenderPipelineDescriptor* desc=[[MTLRenderPipelineDescriptor alloc] init];
++            desc.vertexFunction=[lut_lib newFunctionWithName:@"xe_swz_vs"];
++            desc.fragmentFunction=[lut_lib newFunctionWithName:@"doa4_direct_gamma_lut8"];
++            desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
++            lut8_pipeline=[mailbox.device newRenderPipelineStateWithDescriptor:desc error:&lut_error];
++          }
++          if (!lut8_pipeline) REXLOG_WARN("MetalGammaLut8 unavailable: {}",
++              lut_error?lut_error.localizedDescription.UTF8String:"unknown");
++        }
 +        if (direct_pipeline) {
 +          REXLOG_INFO("MetalPresent: direct DOA4 gamma ready");
 +        } else {
@@ -102359,9 +102641,22 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +        id<MTLRenderCommandEncoder> enc = [command_buffer renderCommandEncoderWithDescriptor:
 +            metal::MetalApplyXenosSamplePositions(pass)];
 +        if (enc) {
-+          [enc setRenderPipelineState:direct_pipeline];
++          const bool lut8_exact=lut8_pipeline &&
++              source_rt.textureType==MTLTextureType2DArray && source_rt.sampleCount==1 &&
++              source_rt.pixelFormat==MTLPixelFormatRGBA8Unorm &&
++              mailbox.pixelFormat==MTLPixelFormatRGBA8Unorm && mailbox.sampleCount==1;
++          [enc setRenderPipelineState:lut8_exact ? lut8_pipeline : direct_pipeline];
 +          [enc setFragmentTexture:source_rt atIndex:0];
-+          [enc setFragmentBytes:GetGammaRamp256EntryTable() length:kGammaRampTableBytes atIndex:0];
++          if (lut8_exact) {
++            const auto lut=metal::BuildDirectGammaLut8(GetGammaRamp256EntryTable());
++            [enc setFragmentBytes:lut.data() length:sizeof(lut) atIndex:0];
++            static uint64_t gamma_lut8_count=0;
++            if ((++gamma_lut8_count&1023u)==1u)
++              REXLOG_INFO("MetalGammaLut8: exact RGBA8 direct gamma count={} swap={}",
++                  gamma_lut8_count,metal_swap_count_);
++          } else {
++            [enc setFragmentBytes:GetGammaRamp256EntryTable() length:kGammaRampTableBytes atIndex:0];
++          }
 +          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 +          [enc endEncoding];
 +          ++gamma_ramp_applications_;
@@ -102998,6 +103293,18 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +      doa4_second_trial_=StripTrial{};
 +      REXLOG_INFO("MetalSecondProof released swap={} draws={} ms={:.3f}",count,current_draws,current_ms);
 +    }
++    const bool seed_enabled=second_proof_enabled && Doa4SeedHeavySecondEnabled();
++    if (seed_enabled || doa4_seeded_heavy_second_.active()) {
++      const bool was_seeded=doa4_seeded_heavy_second_.active();
++      const bool seeded_still=doa4_seeded_heavy_second_.Observe(current_draws,
++          doa4_seed_packed565_this_swap_,current_ms,doa4_seeded_right_committed_,
++          seed_enabled && !frame_gpu_fault_count_);
++      if (was_seeded && !seeded_still) {
++        doa4_second_trial_=StripTrial{};
++        REXLOG_INFO("MetalSecondSeed released swap={} draws={} packed565={} ms={:.3f}",
++            count,current_draws,doa4_seed_packed565_this_swap_,current_ms);
++      }
++    }
 +    auto finish_strip = [&](StripTrial& trial, bool heavy, const char* label,
 +                            bool compact = false) {
 +      if (!trial.Complete(draw_count_ - doa4_swap_draw_base_,
@@ -103022,7 +103329,7 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +    };
 +    finish_strip(doa4_compact_trial_, false, "MetalStripTrial", true);
 +    finish_strip(doa4_regular_second_trial_, false, "MetalSecondTrial");
-+    if (!doa4_proven_second_strip_.active())
++    if (!doa4_proven_second_strip_.active() && !doa4_seeded_heavy_second_.active())
 +      finish_strip(doa4_second_trial_, true, "MetalSecondTrial");
 +    finish_strip(doa4_regular_strip_trial_, false, "MetalStripTrial");
 +    finish_strip(doa4_strip_trial_, true, "MetalStripTrial");
@@ -103045,7 +103352,8 @@ index 0000000000000000000000000000000000000000..241205da5bb8df790604965180e95a65
 +    static const bool balance = metal::ParseMetalEnvironmentFlag(
 +        std::getenv("XE_METAL_DOA4_4K_BALANCE"), false);
 +    doa4_strip_target_ = balance && GpuBusyTimingEnabled() &&
-+        (doa4_sustained_lag_ || (second_proof_enabled && doa4_proven_second_strip_.Matches(current_draws)))
++        (doa4_sustained_lag_ || (second_proof_enabled && doa4_proven_second_strip_.Matches(current_draws)) ||
++         (seed_enabled && doa4_seeded_heavy_second_.Matches(current_draws,doa4_seed_packed565_this_swap_)))
 +        ? doa4_next_target_.load(std::memory_order_relaxed) : 128u;
 +    // A target learned in heavy combat must never suppress shorter scenes.
 +    if (draw_count_ - doa4_swap_draw_base_ < 1440 && doa4_strip_target_ > 288)
@@ -108330,10 +108638,10 @@ index 00000000..d1cba551
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_pipeline_cache.mm b/src/gpu/xenos/metal/metal_pipeline_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..adebdd5ebcdb962751c60c263fa39e79d89d2aa5
+index 0000000000000000000000000000000000000000..87d456a464dbca661e340fe23a8d159cf21b9522
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_pipeline_cache.mm
-@@ -0,0 +1,2962 @@
+@@ -0,0 +1,2996 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -109253,6 +109561,24 @@ index 0000000000000000000000000000000000000000..adebdd5ebcdb962751c60c263fa39e79
 +      }
 +    }
 +  }
++  // Optional exact per-draw two-binding VS boolean specialization. The key
++  // itself carries all selected values, so async translation never reads
++  // the mutable register file. A stale or malformed proof stays dynamic.
++  const bool vertex_bool = shader.GetType() == xenos::ShaderType::kVertex &&
++      Doa4VertexBoolExpected(shader.GetUcodeDataHash()) &&
++      UseDoa4StructuredCF() && !std::getenv("XE_METAL_FORCE_BOOL") &&
++      !shader.GetMemExportEMWritten() && shader.GetTextureBindings().empty();
++  if (vertex_bool) {
++    const ::rex::gpu::DXBCShaderTranslator::Modification mod(translation.GetModification());
++    const uint32_t mask=Doa4VertexBoolMask(shader.GetUcodeDataHash(),
++        uint32_t(shader.GetVertexBindings().size()),shader.GetConstantRegisterMap().bool_bitmap);
++    uint32_t value=0;
++    if (mod.vertex.host_vertex_shader_type==::rex::gpu::Shader::HostVertexShaderType::kVertex &&
++        DecodeDoa4VertexBoolOrderKey(mod.vertex.metal_vertex_byte_orders,mask,value)) {
++      static_bool_mask=mask;
++      static_bool_value=value;
++    }
++  }
 +  if (unit_scale || zero_exp) {
 +    static const bool reported = [] {
 +      REXLOG_INFO("MetalFetch: identity scale and exponent specialization active");
@@ -109283,6 +109609,11 @@ index 0000000000000000000000000000000000000000..adebdd5ebcdb962751c60c263fa39e79
 +        return true;
 +      }();
 +      (void)reported;
++    }
++    if (vertex_bool && static_bool_mask) {
++      REXLOG_INFO("MetalVertexBoolCompile vs={:016X} mask={:08X} value={:08X} literal_branches={} structured={}",
++          shader.GetUcodeDataHash(),static_bool_mask,static_bool_value,
++          translator.MetalStaticBoolConditionCount(),translator.StructuredControlFlowUsed());
 +    }
 +    if (translator.StructuredControlFlowUsed()) {
 +      static std::atomic<bool> reported[4] = {};
@@ -110527,6 +110858,11 @@ index 0000000000000000000000000000000000000000..adebdd5ebcdb962751c60c263fa39e79
 +  auto& vertex_shader = static_cast<MetalShader&>(vertex->GetShader());
 +  description.vertex_shader_hash = vertex_shader.GetUcodeDataHash();
 +  description.vertex_shader_modification = vertex->GetModification();
++  // Bound this late actual-register proof to the live draw, not prewarm.
++  if (Doa4VertexBoolExpected(description.vertex_shader_hash) &&
++      vertex_shader.GetVertexBindings().size()==2u &&
++      (::rex::gpu::DXBCShaderTranslator::Modification(description.vertex_shader_modification)
++          .vertex.metal_vertex_byte_orders & kMetalVertexBoolTag)) return;
 +  MetalShader* pixel_shader = nullptr;
 +  if (pixel) {
 +    pixel_shader = &static_cast<MetalShader&>(pixel->GetShader());
@@ -110660,9 +110996,15 @@ index 0000000000000000000000000000000000000000..adebdd5ebcdb962751c60c263fa39e79
 +      ++missing_shader;
 +      continue;
 +    }
++    ::rex::gpu::DXBCShaderTranslator::Modification vertex_mod(description.vertex_shader_modification);
++    if (Doa4VertexBoolExpected(vertex_shader->GetUcodeDataHash()) &&
++        vertex_shader->GetVertexBindings().size()==2u &&
++        (vertex_mod.vertex.metal_vertex_byte_orders & kMetalVertexBoolTag)) {
++      vertex_mod.vertex.metal_vertex_byte_orders =
++          StripDoa4VertexBoolOrderKey(vertex_mod.vertex.metal_vertex_byte_orders);
++    }
 +    auto* vertex = static_cast<MetalShader::MetalTranslation*>(
-+        vertex_shader->GetOrCreateTranslation(
-+            description.vertex_shader_modification));
++        vertex_shader->GetOrCreateTranslation(vertex_mod.value));
 +    queue_translation(vertex);
 +    MetalShader::MetalTranslation* pixel = nullptr;
 +    if (pixel_shader) {
@@ -112448,10 +112790,10 @@ index 00000000..5fdd76fd
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_render_target_cache.mm b/src/gpu/xenos/metal/metal_render_target_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62fa08d185b
+index 0000000000000000000000000000000000000000..f9f598ef7c2dc75376263c283a94d7b9a5e611d1
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_render_target_cache.mm
-@@ -0,0 +1,11795 @@
+@@ -0,0 +1,11951 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -114202,6 +114544,16 @@ index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62f
 +      "XE_METAL_DOA4_DIRECT_DEPTH_AUTHORITY_HANDOFF");
 +  return enabled;
 +}
++static bool SmallMapAuthorityHandoffEnabled() {
++  static const bool enabled=IsMetalEnvironmentFlagEnabled(
++      "XE_METAL_DOA4_SMALL_MAP_HANDOFF");
++  return enabled;
++}
++static bool SmallMapFusedAliasEnabled() {
++  static const bool enabled=IsMetalEnvironmentFlagEnabled(
++      "XE_METAL_DOA4_SMALL_MAP_FUSED");
++  return enabled;
++}
 +static bool DirectColorAuthorityHandoffEnabled() {
 +  static const bool enabled = IsMetalEnvironmentFlagEnabled(
 +      "XE_METAL_DOA4_DIRECT_COLOR_AUTHORITY_HANDOFF");
@@ -114624,7 +114976,9 @@ index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62f
 +    // transfer. The canonical buffer intentionally remains stale; every
 +    // later real canonical reader will pack that owner in the normal path.
 +    // Mixed owners and planned full overwrite retain the incumbent encoding.
-+    if (slot != 0 && DirectColorAuthorityHandoffEnabled() && !overwrite &&
++    if (slot != 0 &&
++        (DirectColorAuthorityHandoffEnabled() || SmallMapAuthorityHandoffEnabled()) &&
++        !overwrite &&
 +        operations.size() == 2u && materialize_first == 1u &&
 +        operations[0].start_tiles == operations[1].start_tiles &&
 +        operations[0].end_tiles == operations[1].end_tiles) {
@@ -114632,7 +114986,10 @@ index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62f
 +        command_buffer = (__bridge id<MTLCommandBuffer>)
 +            command_processor_.PrepareTransferCommandBuffer(uint32_t(MetalTransferSite::kRasterViews));
 +      const void* cb = (__bridge const void*)command_buffer;
-+      if (cb && TryDirectCanonicalColorHandoff(cb, operations[0],operations[1])) {
++      if (cb && ((SmallMapAuthorityHandoffEnabled() &&
++                  TrySmallMapColorAlias(cb,operations[0],operations[1],false)) ||
++                 (DirectColorAuthorityHandoffEnabled() &&
++                  TryDirectCanonicalColorHandoff(cb,operations[0],operations[1])))) {
 +        canonical_authority_.MarkAttachment(attachment,
 +            operations[1].start_tiles, operations[1].end_tiles,
 +            ++canonical_authority_order_);
@@ -114677,7 +115034,9 @@ index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62f
 +        std::getenv("XE_METAL_DOA4_FUSED_DEPTH_ALIAS"), false);
 +    const bool fuse_msaa2_depth = slot == 0 && FusedMsaa2DepthAliasEnabled() &&
 +        render_target->GetKey().msaa_samples == xenos::MSAASamples::k2X;
-+    if ((slot == 0 ? (fuse_depth_alias || fuse_msaa2_depth) : fuse_alias) &&
++    const bool fuse_small_map = slot!=0 && !overwrite && SmallMapFusedAliasEnabled();
++    if ((slot == 0 ? (fuse_depth_alias || fuse_msaa2_depth) :
++                      (fuse_alias || fuse_small_map)) &&
 +        clear_load_format && materialize_first && materialize_first < operations.size()) {
 +      std::vector<uint8_t> fused(operations.size(), 0);
 +      std::vector<uint8_t> complete_materialize(operations.size(), 0);
@@ -114722,7 +115081,10 @@ index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62f
 +                command_processor_.PrepareTransferCommandBuffer(uint32_t(MetalTransferSite::kRasterViews));
 +          const void* cb = (__bridge const void*)command_buffer;
 +          if (command_buffer && (slot == 0 ? TryFusedCanonicalDepthSync(cb,pack,mat)
-+                                          : TryFusedCanonicalColorSync(cb,pack,mat))) {
++                                          : ((fuse_small_map &&
++                                              TrySmallMapColorAlias(cb,pack,mat,true)) ||
++                                             (fuse_alias &&
++                                              TryFusedCanonicalColorSync(cb,pack,mat))))) {
 +            fused[i] = 1;
 +            if (partial) complete_materialize[j] = 1;
 +            any_fused = true;
@@ -117595,6 +117957,142 @@ index 0000000000000000000000000000000000000000..563de3007f776bff400cabcba3cdf62f
 +  if (((++counts[rs]-1u)&255u)==0u)
 +    REXLOG_INFO("MetalAuthorityHandoff: color {}x->{}x count={} tiles={} route={}",
 +                src_ms?2:1,dst_ms?2:1,counts[rs],end-first,use_compute?"compute":"render");
++  return true;
++}
++
++// Exact 1x same-format direct handoff (or canonical-preserving fused
++// subset) for the physical maps that alternate base1472/pitch7 and
++// base1440/pitch4. The planner already picked source authority and marks
++// the destination optimistic canonical+clean. A direct success is marked
++// attachment-authoritative by the existing caller; a fused success writes
++// physical canonical words and leaves the planner's state unchanged.
++bool MetalRenderTargetCache::TrySmallMapColorAlias(
++    const void* command_buffer,
++    const MetalEdramAuthorityTracker::SyncOperation& pack,
++    const MetalEdramAuthorityTracker::SyncOperation& mat,
++    bool write_canonical) {
++  using Kind=MetalEdramAuthorityTracker::SyncKind;
++  using Location=MetalEdramAuthorityTracker::Location;
++  if (!command_buffer||!sample_edram_raster_enabled_||
++      GetDrawResolutionScaleX()!=3u||GetDrawResolutionScaleY()!=3u||
++      (write_canonical && MetalCommandProcessor::PassCensusEnabled())||
++      pack.kind!=Kind::kPackToCanonical||mat.kind!=Kind::kMaterializeFromCanonical||
++      pack.attachment==mat.attachment||pack.start_tiles!=mat.start_tiles||
++      pack.end_tiles!=mat.end_tiles||pack.consumer_order!=mat.consumer_order||
++      pack.producer_order>pack.consumer_order) return false;
++  auto* sr=FindCanonicalAttachment(pack.attachment);
++  auto* dr=FindCanonicalAttachment(mat.attachment);
++  if (!sr||!dr) return false;
++  const auto& sk=sr->GetKey();const auto& dk=dr->GetKey();
++  const uint32_t first=pack.start_tiles,end=pack.end_tiles;
++  auto known=[](const RenderTargetKey& k) {
++    return !k.is_depth&&!k.Is64bpp()&&
++        k.msaa_samples==xenos::MSAASamples::k1X&&
++        k.GetColorFormat()==xenos::ColorRenderTargetFormat::k_8_8_8_8&&
++        ((k.base_tiles==1472u&&k.GetPitchTiles()==7u)||
++         (k.base_tiles==1440u&&k.GetPitchTiles()==4u));
++  };
++  if (!known(sk)||!known(dk)||sk.base_tiles==dk.base_tiles||first>=end||
++      end>::rex::xenos::kEDRAMTileCount) return false;
++  auto decline=[&](const char* why) {
++    static uint64_t n=0;
++    if ((++n&1023u)==1u)
++      REXLOG_INFO("MetalSmallMapAlias decline={} count={} write-canonical={} base={}->{} tiles={}:{}",
++          why,n,write_canonical,sk.base_tiles,dk.base_tiles,first,end);
++    return false;
++  };
++  for(uint32_t t=first;t<end;++t) {
++    const auto& s=canonical_authority_.tile(t);
++    if(s.location!=Location::kCanonical||s.clean_attachment!=mat.attachment||
++        s.submission_order!=mat.consumer_order) return decline("authority");
++  }
++  id<MTLTexture> src=(__bridge id<MTLTexture>)static_cast<MetalRenderTarget*>(sr)->texture();
++  id<MTLTexture> dst=(__bridge id<MTLTexture>)static_cast<MetalRenderTarget*>(dr)->texture();
++  id<MTLBuffer> canonical=(__bridge id<MTLBuffer>)canonical_edram_;
++  if(!src||!dst||src==dst||src.device!=dst.device||
++      src.pixelFormat!=MTLPixelFormatRGBA8Unorm||dst.pixelFormat!=MTLPixelFormatRGBA8Unorm||
++      src.textureType!=MTLTextureType2D||dst.textureType!=MTLTextureType2D||
++      src.sampleCount!=1u||dst.sampleCount!=1u||
++      src.mipmapLevelCount!=1u||dst.mipmapLevelCount!=1u||
++      !(src.usage&MTLTextureUsageShaderRead)||
++      !CanonicalPackCoversWholeTiles(sk.base_tiles,sk.GetPitchTiles(),first,end,
++                                    src.width,src.height,240u,48u)||
++      !CanonicalPackCoversWholeTiles(dk.base_tiles,dk.GetPitchTiles(),first,end,
++                                    dst.width,dst.height,240u,48u)||
++      (write_canonical&&(!canonical||canonical.device!=src.device||
++          uint64_t(end)*240u*48u*4u>canonical.length||
++          uint64_t(end)*240u*48u*4u>canonical_edram_size()))||
++      !EnsureCanonicalMaterializePipeline()) return decline("texture/coverage");
++  static id<MTLDevice> device=nil;
++  static id<MTLComputePipelineState> compute[2]={};
++  static id<MTLRenderPipelineState> raster[2]={};
++  static bool tried_c[2]={},tried_r[2]={};
++  if(device!=src.device) {
++    device=src.device;
++    for(unsigned i=0;i<2;++i){compute[i]=nil;raster[i]=nil;tried_c[i]=false;tried_r[i]=false;}
++  }
++  const unsigned mode=write_canonical?1u:0u;
++  const bool cs=(dst.usage&MTLTextureUsageShaderWrite)!=0;
++  id<MTLLibrary> lib=(__bridge id<MTLLibrary>)canonical_materialize_library_;
++  if(cs&&!tried_c[mode]) {
++    tried_c[mode]=true;
++    id<MTLFunction> fn=[lib newFunctionWithName:mode?@"small_map_fused_cs":@"small_map_handoff_cs"];
++    if(fn)compute[mode]=[device newComputePipelineStateWithFunction:fn error:nil];
++  }
++  const bool use_compute=cs&&compute[mode];
++  if(!use_compute&&!tried_r[mode]) {
++    tried_r[mode]=true;
++    auto* desc=[MTLRenderPipelineDescriptor new];
++    desc.vertexFunction=[lib newFunctionWithName:@"xe_color_vs"];
++    desc.fragmentFunction=[lib newFunctionWithName:mode?@"small_map_fused_fs":@"small_map_handoff_fs"];
++    desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
++    if(desc.vertexFunction&&desc.fragmentFunction)
++      raster[mode]=[device newRenderPipelineStateWithDescriptor:desc error:nil];
++  }
++  if(!use_compute&&(!raster[mode]||!(dst.usage&MTLTextureUsageRenderTarget)))
++    return decline("pipeline/usage");
++  const uint32_t params[6]={sk.base_tiles,sk.GetPitchTiles(),dk.base_tiles,
++                            dk.GetPitchTiles(),first,end};
++  id<MTLCommandBuffer> command=(__bridge id<MTLCommandBuffer>)command_buffer;
++  if(use_compute) {
++    id<MTLComputeCommandEncoder> enc=TimedTransferCompute(command,
++        mode?"small-map-alias-fused-compute":"small-map-alias-direct-compute");
++    if(!enc)return decline("encoder");
++    enc.label=mode?@"rtcache:small-map-alias-fused-compute":@"rtcache:small-map-alias-direct-compute";
++    [enc setComputePipelineState:compute[mode]];
++    [enc setTexture:src atIndex:0];[enc setTexture:dst atIndex:1];
++    [enc setBytes:params length:sizeof(params) atIndex:1];
++    if(mode)[enc setBuffer:canonical offset:0 atIndex:0];
++    [enc dispatchThreadgroups:MTLSizeMake(15,6,end-first)
++        threadsPerThreadgroup:MTLSizeMake(16,8,1)];
++    [enc endEncoding];
++  }else{
++    auto* pass=[MTLRenderPassDescriptor renderPassDescriptor];
++    pass.colorAttachments[0].texture=dst;
++    const uint32_t pitch=dk.GetPitchTiles();
++    const bool full=first==dk.base_tiles&&end==dk.base_tiles+dst.height/48u*pitch;
++    pass.colorAttachments[0].loadAction=full?MTLLoadActionDontCare:MTLLoadActionLoad;
++    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc=TimedTransferRender(command,pass,
++        mode?"small-map-alias-fused-render":"small-map-alias-direct-render");
++    if(!enc)return decline("encoder");
++    enc.label=mode?@"rtcache:small-map-alias-fused-render":@"rtcache:small-map-alias-direct-render";
++    const NSUInteger top=(first-dk.base_tiles)/pitch*48u;
++    const NSUInteger bottom=((end-dk.base_tiles+pitch-1u)/pitch)*48u;
++    [enc setScissorRect:MTLScissorRect{0,top,dst.width,bottom-top}];
++    [enc setRenderPipelineState:raster[mode]];
++    [enc setFragmentTexture:src atIndex:0];
++    [enc setFragmentBytes:params length:sizeof(params) atIndex:1];
++    if(mode)[enc setFragmentBuffer:canonical offset:0 atIndex:0];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++    [enc endEncoding];
++  }
++  if (write_canonical) SetTileClear(first,end,false,0,0);
++  static uint64_t counts[2][2]={};
++  const unsigned direction=sk.GetPitchTiles()==4u?0u:1u;
++  if(((++counts[mode][direction]-1u)&1023u)==0u)
++    REXLOG_INFO("MetalSmallMapAlias: write-canonical={} compute={} count={} {}->{} tiles={} interval=[{},{})",
++        write_canonical,use_compute,counts[mode][direction],sk.base_tiles,dk.base_tiles,end-first,first,end);
 +  return true;
 +}
 +
@@ -139546,7 +140044,7 @@ index 00000000..482980e6
 +
 +}  // namespace rex::graphics::metal
 diff --git a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
-index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677a8f0d395 100644
+index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..e78d81939dce7e542bf76225edbca533d28b51c5 100644
 --- a/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
 +++ b/src/gpu/xenos/pipeline/shader/dxbc_translator.cpp
 @@ -17,6 +17,11 @@
@@ -140023,13 +140521,18 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    dxbc::Dest dest(dxbc::Dest::Null());
    bool is_clamped = result.is_clamped;
    switch (result.storage_target) {
-@@ -1276,6 +1587,13 @@ void DXBCShaderTranslator::UpdateExecConditionalsAndEmitDisassembly(
+@@ -1276,6 +1587,18 @@ void DXBCShaderTranslator::UpdateExecConditionalsAndEmitDisassembly(
    EmitInstructionDisassembly();
  
    if (type == ParsedExecInstruction::Type::kConditional) {
 +#if defined(__APPLE__)
 +    bool static_value;
 +    if (GetMetalStaticBoolCondition(bool_constant_index, static_value)) {
++      // Keep the original bool cbuffer declaration order for newly tagged
++      // vertex variants, even if every selected boolean is constant. This
++      // keeps all unrelated SM5.1 operand IDs and declarations unchanged.
++      if (!IsPixelShader() && cbuffer_index_bool_loop_constants_ == kBindingIndexUnallocated)
++        cbuffer_index_bool_loop_constants_ = cbuffer_count_++;
 +      a_.OpIf(condition, dxbc::Src::LU(static_value ? UINT32_MAX : 0u));
 +    } else
 +#endif
@@ -140037,7 +140540,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
      u32 bool_constant_test_temp = PushSystemTemp();
      if (cbuffer_index_bool_loop_constants_ == kBindingIndexUnallocated) {
        cbuffer_index_bool_loop_constants_ = cbuffer_count_++;
-@@ -1288,6 +1606,7 @@ void DXBCShaderTranslator::UpdateExecConditionalsAndEmitDisassembly(
+@@ -1288,6 +1611,7 @@ void DXBCShaderTranslator::UpdateExecConditionalsAndEmitDisassembly(
               dxbc::Src::LU(static_cast<u32>(1) << (bool_constant_index & 31)));
      a_.OpIf(condition, dxbc::Src::R(bool_constant_test_temp, dxbc::Src::kXXXX));
      PopSystemTemp();
@@ -140045,7 +140548,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
      cf_exec_bool_constant_ = bool_constant_index;
      cf_exec_bool_constant_condition_ = condition;
    } else if (type == ParsedExecInstruction::Type::kPredicated) {
-@@ -1309,6 +1628,7 @@ void DXBCShaderTranslator::CloseExecConditionals() {
+@@ -1309,6 +1633,7 @@ void DXBCShaderTranslator::CloseExecConditionals() {
  
  void DXBCShaderTranslator::UpdateInstructionPredicationAndEmitDisassembly(bool predicated,
                                                                            bool condition) {
@@ -140053,7 +140556,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    if (!predicated) {
      CloseInstructionPredication();
      EmitInstructionDisassembly();
-@@ -1343,11 +1663,13 @@ void DXBCShaderTranslator::CloseInstructionPredication() {
+@@ -1343,11 +1668,13 @@ void DXBCShaderTranslator::CloseInstructionPredication() {
  }
  
  void DXBCShaderTranslator::JumpToLabel(u32 address) {
@@ -140067,7 +140570,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    if (cf_index == 0) {
      return;
    }
-@@ -1368,6 +1690,8 @@ void DXBCShaderTranslator::ProcessLabel(u32 cf_index) {
+@@ -1368,6 +1695,8 @@ void DXBCShaderTranslator::ProcessLabel(u32 cf_index) {
  }
  
  void DXBCShaderTranslator::ProcessExecInstructionBegin(const ParsedExecInstruction& instr) {
@@ -140076,7 +140579,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    if (emit_source_map_) {
      instruction_disassembly_buffer_.Reset();
      instr.Disassemble(&instruction_disassembly_buffer_);
-@@ -1377,6 +1701,10 @@ void DXBCShaderTranslator::ProcessExecInstructionBegin(const ParsedExecInstructi
+@@ -1377,6 +1706,10 @@ void DXBCShaderTranslator::ProcessExecInstructionBegin(const ParsedExecInstructi
  
  void DXBCShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstruction& instr) {
    if (instr.is_end) {
@@ -140087,7 +140590,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
      CloseInstructionPredication();
      if (IsSwitchControlFlowUsed()) {
        a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0010), dxbc::Src::LU(UINT32_MAX));
-@@ -1388,6 +1716,7 @@ void DXBCShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstruction
+@@ -1388,6 +1721,7 @@ void DXBCShaderTranslator::ProcessExecInstructionEnd(const ParsedExecInstruction
  }
  
  void DXBCShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartInstruction& instr) {
@@ -140095,7 +140598,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    CloseExecConditionals();
  
    if (emit_source_map_) {
-@@ -1430,6 +1759,7 @@ void DXBCShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartInst
+@@ -1430,6 +1764,7 @@ void DXBCShaderTranslator::ProcessLoopStartInstruction(const ParsedLoopStartInst
  }
  
  void DXBCShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruction& instr) {
@@ -140103,7 +140606,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    CloseExecConditionals();
  
    if (emit_source_map_) {
-@@ -1486,6 +1816,7 @@ void DXBCShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruct
+@@ -1486,6 +1821,7 @@ void DXBCShaderTranslator::ProcessLoopEndInstruction(const ParsedLoopEndInstruct
  }
  
  void DXBCShaderTranslator::ProcessJumpInstruction(const ParsedJumpInstruction& instr) {
@@ -140111,7 +140614,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
    if (emit_source_map_) {
      instruction_disassembly_buffer_.Reset();
      instr.Disassemble(&instruction_disassembly_buffer_);
-@@ -2543,7 +2874,8 @@ void DXBCShaderTranslator::WriteOutputSignature() {
+@@ -2543,7 +2879,8 @@ void DXBCShaderTranslator::WriteOutputSignature() {
        }
  
        size_t coverage_position = SIZE_MAX;
@@ -140121,7 +140624,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
          coverage_position = shader_object_.size();
          shader_object_.resize(shader_object_.size() + kParameterDwords);
          ++parameter_count;
-@@ -2840,11 +3172,22 @@ void DXBCShaderTranslator::WriteShaderCode() {
+@@ -2840,11 +3177,22 @@ void DXBCShaderTranslator::WriteShaderCode() {
        if (interpolator_index >= GetRegisterCount()) {
          break;
        }
@@ -140149,7 +140652,7 @@ index 42e1fe583b6350bc481b1d763be839aac1a4bc4e..ccb4483cefb101fbf93573848f9da677
        ++interpolator_register_index;
      }
      if (in_reg_ps_point_coordinates_ != UINT32_MAX) {
-@@ -2879,7 +3222,8 @@ void DXBCShaderTranslator::WriteShaderCode() {
+@@ -2879,7 +3227,8 @@ void DXBCShaderTranslator::WriteShaderCode() {
            ao_.OpDclOutput(dxbc::Dest::O(i));
          }
        }
@@ -143147,10 +143650,10 @@ index 0000000000000000000000000000000000000000..ae6aa26922ad4a01528b30173ea42400
 +#endif
 diff --git a/include/rex/graphics/metal/metal_proven_second_strip.h b/include/rex/graphics/metal/metal_proven_second_strip.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..f0dda39671e3959265b20abba050827ce9808ec1
+index 0000000000000000000000000000000000000000..d6d66cf4bf0a513bf270d515bf4af8cc37dccf6b
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_proven_second_strip.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,43 @@
 +#pragma once
 +#include <cmath>
 +#include <cstdint>
@@ -143168,7 +143671,10 @@ index 0000000000000000000000000000000000000000..f0dda39671e3959265b20abba050827c
 +  bool active() const { return frames_left!=0; }
 +  bool Matches(uint32_t draws) const {
 +    return active() && draws>=1440 && draw_anchor>=1440 &&
-+        (draws>draw_anchor ? draws-draw_anchor : draw_anchor-draws)<=192;
++        // Actual matched far-end combat moves from ~1966 to ~1591 draws
++        // without a scene-policy change. Keep that workload family pinned;
++        // safety remains the exact split predicates and regression expiry.
++        (draws>draw_anchor ? draws-draw_anchor : draw_anchor-draws)<=384;
 +  }
 +  bool Admit(uint32_t draws, uint32_t pairs, int votes, double split_sum,
 +             double joined_sum, bool selected_split, bool fault_free) {
@@ -143187,6 +143693,123 @@ index 0000000000000000000000000000000000000000..f0dda39671e3959265b20abba050827c
 +    }
 +    if (ms>split_mean+1.5) ++regressions; else regressions=0;
 +    if (regressions>=12 || !--frames_left) { Reset();return false; }
++    return true;
++  }
++};
++} // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_direct_gamma_lut8.h b/include/rex/graphics/metal/metal_direct_gamma_lut8.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..49958f7b3a4a8f7aa348cc558989bf8281c2d0cc
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_direct_gamma_lut8.h
+@@ -0,0 +1,34 @@
++#pragma once
++#include <array>
++#include "rex/graphics/metal/metal_gamma_ramp_apply.h"
++#ifdef __OBJC__
++#import <Foundation/Foundation.h>
++#endif
++namespace rex::graphics::metal {
++// Only RGBA8Unorm source -> RGBA8Unorm destination, direct A0A 256-entry
++// lookup. Quantization is already inherent in the incumbent mailbox. Store
++// each exact resulting byte's normalized half representation; no 10-bit
++// precision is lost beyond that existing RGBA8 store. All 256 source codes
++// retain their exact index under half read and round-to-nearest conversion.
++using DirectGammaLut8=std::array<_Float16,768>;
++static_assert(sizeof(_Float16)==2);
++inline DirectGammaLut8 BuildDirectGammaLut8(const reg::DC_LUT_30_COLOR* ramp) {
++  DirectGammaLut8 out;
++  for (unsigned c=0;c<3;++c) for(unsigned i=0;i<256;++i) {
++    const auto byte=GammaRampQuantize8(GammaRampLookup10(ramp,i,c));
++    out[c*256+i]=_Float16(float(byte)/255.0f);
++  }
++  return out;
++}
++#ifdef __OBJC__
++static NSString* const kDirectGammaLut8Shader=@R"MSL(
++fragment half4 doa4_direct_gamma_lut8(XeSwzVOut in [[stage_in]],
++                                      texture2d_array<half> src [[texture(0)]],
++                                      constant half* ramp [[buffer(0)]]) {
++  half3 c = src.read(uint2(in.pos.xy), 0, 0).bgr;
++  uint3 idx = uint3(c * half(255.0) + half(0.5));
++  return half4(ramp[idx.r], ramp[256u+idx.g], ramp[512u+idx.b], half(1.0));
++}
++)MSL";
++#endif
++} // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_seeded_heavy_second.h b/include/rex/graphics/metal/metal_seeded_heavy_second.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b67425323c9cd48409742b38d8ea0c0470d1d3e
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_seeded_heavy_second.h
+@@ -0,0 +1,71 @@
++#pragma once
++#include <cmath>
++#include <cstdint>
++namespace rex::graphics::metal {
++// Separate opt-in seed for the empirically confirmed 11 packed-565-map
++// heavy frame family. Only invoked by the exact right-strip permission,
++// including 3x scale, 2x MSAA, previous completed 11-map count, current
++// zero packed-map prefix, and all original pass/pitch/query/queue conditions.
++// The maps follow the right-strip point; Observe validates the full current
++// 11-map count at swap. Seeds performance advice,
++// not a proof of GPU access or permission to skip any renderer work.
++struct SeededHeavySecond {
++  uint32_t anchor=0, frames_left=0, warm_samples=0, misses=0, regressions=0;
++  uint32_t outside_frames=0;
++  double warm_sum=0.0;
++  bool blocked=false;
++  static bool Shape(uint32_t draws,uint32_t packed565) {
++    return draws>=1440 && draws<=2304 && packed565==11;
++  }
++  bool active() const { return frames_left!=0; }
++  bool Matches(uint32_t draws,uint32_t packed565) const {
++    return active() && Shape(draws,packed565) &&
++      (draws>anchor ? draws-anchor : anchor-draws)<=384;
++  }
++  static bool Prefix(uint32_t prior,uint32_t previous565,uint32_t current_prefix565) {
++    return Shape(prior,previous565) && current_prefix565==0;
++  }
++  bool Admit(uint32_t prior,uint32_t previous565,uint32_t current_prefix565,
++             bool exact_shape) {
++    if(active() || blocked || !exact_shape || !Prefix(prior,previous565,current_prefix565))
++      return false;
++    anchor=prior;frames_left=4096;warm_samples=misses=regressions=0;
++    warm_sum=0.0;outside_frames=0;
++    return true;
++  }
++  void Reset() { *this={}; }
++  void Release() {
++    // Refuse immediate re-seed after a miss or regression. A different
++    // workload must run for eight frames before this prior can be used again.
++    *this={};blocked=true;
++  }
++  bool Observe(uint32_t draws,uint32_t current565,double ms,bool split,bool fault_free) {
++    if(!active()) {
++      if(blocked) {
++        if(!Shape(draws,current565)) { if(++outside_frames>=8) blocked=false; }
++        else outside_frames=0;
++      }
++      return false;
++    }
++    if(!Matches(draws,current565)||!fault_free||!std::isfinite(ms)||ms<10||ms>=50 || !--frames_left) {
++      Release();return false;
++    }
++    if(!split) {
++      if(++misses>=8) { Release();return false; }
++      return true;
++    }
++    misses=0;
++    // Learn the achieved split-only performance of this exact family, not
++    // the intentionally slower joined frames. A 16-frame baseline bounds
++    // adaptation; later regression falls back to ordinary paired tests.
++    if(warm_samples<16) {
++      if(ms>=30.0) { Release();return false; }
++      warm_sum+=ms;++warm_samples;
++    } else {
++      if(ms>warm_sum/16.0+1.5) ++regressions;else regressions=0;
++      if(regressions>=12) { Release();return false; }
++    }
 +    return true;
 +  }
 +};
