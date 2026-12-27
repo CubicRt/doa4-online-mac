@@ -42,7 +42,7 @@ if HAS_NUMPY:
     import numpy as np
     from PIL import Image
     from doa2u_importer import sources as folders
-    from doa2u_importer.stages import StageError, convert, doa2u_stage, doa4_stage, floor, hd_bc, pack, sounds
+    from doa2u_importer.stages import StageError, convert, doa2u_stage, doa4_stage, floor, hd_bc, hd_gl, pack, sounds
     from doa2u_importer.stages import tables as game_tables
     PEAKS, ISLAND, AQUARIUM = convert.STAGES
 
@@ -918,6 +918,48 @@ def in_points(rgba, side=4):
     return rgba.astype(float).reshape(h // side, side, w // side, side, -1).mean((1, 3))
 
 
+def ball(columns=8, rows=5, middle=(3.0, 2.0, -1.0)):
+    """(points, strip) of a ball as DOA2U has it: 20 bytes a point, with corners. Across the picture 0 to 0.5, down 0.6 to 0.9."""
+    points, strip = b"", []
+    for i in range(rows + 1):
+        for j in range(columns + 1):
+            down, around = math.pi * i / rows, 2 * math.pi * (j % columns) / columns
+            out = (math.sin(down) * math.cos(around), math.cos(down), math.sin(down) * math.sin(around)) if 0 < i < rows else (0, math.cos(down), 0)
+            points += struct.pack(">3fI2e", *(m + x for m, x in zip(middle, out)), doa4_stage._pack_hend3n_vec(*out),
+                                  0.5 * j / columns, 0.6 + 0.3 * i / rows)
+    for i in range(rows):
+        row = [(i + k) * (columns + 1) + j for j in range(columns + 1) for k in (1, 0)]
+        strip += ([strip[-1], row[0]] if strip else []) + row
+    return points, strip
+
+
+def middles_of_edges(mesh, middle=(3.0, 2.0, -1.0)):
+    """The middles of the ball's edges, from its middle; without the strip's jumps from row to row."""
+    places = unpacked(mesh)[0] - np.array(middle)
+    return [(places[a] + places[b]) / 2 for a, b in zip(mesh[2], mesh[2][1:]) if 1e-6 < np.linalg.norm(places[a] - places[b]) < 1.1]
+
+
+def unpacked(mesh):
+    """(places, normals, places in the picture) of a mesh whose points have normals."""
+    points = np.array(doa4_stage._unpack_sh20_verts(mesh[0], mesh[1]))
+    return points[:, :3], points[:, 3:6], points[:, 6:]
+
+
+def wrong_in_a_rounded_part(new, old):
+    """What is wrong inside `new`, the rounder shape of `old`; "" if nothing."""
+    (at, normals, uv), (old_at, old_normals, old_uv) = unpacked(new), unpacked(old)
+    if (uv.min(0) < old_uv.min(0) - 0.002).any() or (uv.max(0) > old_uv.max(0) + 0.002).any():
+        return "places outside the original's part of the picture"
+    if old[3]["shader"] != 0x20:                    # colours in place of the normals, from convert.py
+        return ""
+    if abs(uv[:len(old_uv)] - old_uv).max() > 0.002:                        # the old points come first
+        return "other places in the picture"
+    # points in one place get one normal, so thin shapes and sharp edges may differ much; most points must not
+    if np.median((normals[:len(old_at)] * old_normals).sum(1)) < 0.6:
+        return "normals that point another way"
+    return ""
+
+
 @needs_numpy
 class UpscaledMeshes(unittest.TestCase):
     """The upscaled set is the original set with other pictures: meshes, materials and light are the same."""
@@ -950,14 +992,43 @@ class UpscaledMeshes(unittest.TestCase):
                     pictures, new, _ = self.made(name, files.sources(), True)
                     self.assertEqual(len(pictures), len(old_pictures), "a picture that the original set does not have")
                     self.assertEqual([self.material(m) for m in new], [self.material(m) for m in old])
+                    # the made-up snowman has one part with normals and two with colours in their place; only the first gets rounder
                     other = [m[3].get("custom_tag") for m, o in zip(new, old) if m[:3] != o[:3]]
-                    self.assertEqual(list(dict.fromkeys(mark for mark in other if mark != self.EYES)), self.ROUNDER[name])
+                    self.assertEqual([mark for mark in other if mark != self.EYES], self.ROUNDER[name])
                     for m, o in zip(new, old):
                         mark = m[3].get("custom_tag")
-                        if mark in self.ROUNDER[name]:
+                        if mark in self.ROUNDER[name] and m[:3] != o[:3]:
                             self.assertGreater(m[1], o[1], hex(mark))
+                            self.assertEqual(m[3]["shader"], 0x20 if name == PEAKS else 0x04, hex(mark))
                         elif mark == self.EYES:
                             self.assertEqual(m[1:3], o[1:3])
+
+    def test_only_the_snowmans_parts_with_normals_are_rounder(self):
+        points, strip = ball()
+        many, long_strip = ball(50, 29)
+        snowman = {"tex0": 0, "shader": 0x20, "custom_tag": 0xD2F80001}
+        other = {"colours in place of the normals": (points, len(points) // 20, strip, {**snowman, "shader": 0x04}),
+                 "a part that the game moves": (points, len(points) // 20, strip, {**snowman, "dedicated_vb": True}),
+                 "not the snowman": (points, len(points) // 20, strip, {**snowman, "custom_tag": 0xD2F90019}),
+                 "round already": (many, len(many) // 20, long_strip, snowman)}
+        self.assertGreaterEqual(len(many) // 20, 1500)
+        body = (points, len(points) // 20, strip, snowman)
+        white = (0x0C, 16, 16, struct.pack("<2HI", 0xFFFF, 0xFFFF, 0) * 16)
+        made = convert.Made([white] * 170, [body, *other.values()], (list(range(170)),) * 2, {}, None, {})
+        hd_gl.remaster(made, {}, lambda _: None)
+        for (what, mesh), got in zip(other.items(), made.meshes[1:]):
+            with self.subTest(what):
+                self.assertTrue(got == mesh)
+        got = made.meshes[0]
+        self.assertEqual(got[3], snowman)
+        self.assertEqual(wrong_in_a_rounded_part(got, body), "")
+        # rounder: the points between the old ones come out of the flat sides, the old corners go in
+        places, normals, _ = unpacked(got)
+        out = places - np.array((3.0, 2.0, -1.0))
+        far = np.linalg.norm(out, axis=1)
+        self.assertGreater((out * normals).sum(1).min(), 0.6)
+        flat = [np.linalg.norm(corner) for corner in middles_of_edges(body)]
+        self.assertLess(np.ptp(far), 0.75 * (1 - min(flat)))
 
     @with_made_up_tables
     def test_only_materials_and_points_that_the_original_set_has(self):
@@ -968,6 +1039,7 @@ class UpscaledMeshes(unittest.TestCase):
             word = lambda at: struct.unpack_from(">I", geometry, at)[0]
             shaders, sizes = [], set()
             for part in range(3):
+                shaders.append("object")
                 part = word(word(0x20) + 4 * part)
                 for k in range(word(part + 0x14)):
                     shaders.append(word(part + word(part + word(part + 0x20) + 4 * k) + 0x30))
@@ -983,7 +1055,9 @@ class UpscaledMeshes(unittest.TestCase):
                     shaders, sizes = kinds(self.made(name, files.sources(), True)[2])
                     self.assertEqual(sizes, {20})
                     self.assertEqual((shaders, sizes), kinds(self.made(name, files.sources(), False)[2]))
-                    self.assertIn(0x20, shaders)
+                    second, third = (at for at, shader in enumerate(shaders) if shader == "object" and at)
+                    self.assertNotIn(0x20, shaders[:second])
+                    self.assertEqual(set(shaders[second + 1:third]), {0x20})        # what takes shadows is the second object
 
 
 @needs_numpy
@@ -994,14 +1068,18 @@ class UpscaledPictures(unittest.TestCase):
     COUNT, REPEATS = 170, {"hd_gl": 140, "hd_bc": 20, "hd_sea": 40}
 
     def finish(self, module, pictures, answers):
-        """{number: finished points}. pictures: {number: (points, [alpha modes of its materials])}; answers: {number: points}."""
+        """{number: finished points}. pictures: {number: (points or a picture of the stage, [alpha modes of its materials])};
+        answers: {number: points}."""
         white = (0x0C, 16, 16, struct.pack("<2HI", 0xFFFF, 0xFFFF, 0) * 16)
         textures = [white] * self.COUNT
         point = struct.pack(">3fI2e", 0.0, 0.0, 0.0, 0xFFFFFFFF, 0.0, 0.0)
         meshes = []
         for number, (points, modes) in pictures.items():
-            h, w = points.shape[:2]
-            textures[number] = (0x0F, w, h, hd_bc.encode_dxt5_blocks(points))
+            if isinstance(points, tuple):
+                textures[number] = points
+            else:
+                h, w = points.shape[:2]
+                textures[number] = (0x0F, w, h, hd_bc.encode_dxt5_blocks(points))
             meshes += [(point * 3, 3, [0, 1, 2], {"tex0": number, "alpha_mode": mode, "shader": 0x04}) for mode in modes]
         nothing = np.zeros(0, int)
         made = convert.Made(textures, meshes, (list(range(self.COUNT)),) * 2, {"CausticSeq1": nothing, "CausticSeq2": nothing}, None, {})
@@ -1037,8 +1115,55 @@ class UpscaledPictures(unittest.TestCase):
             with self.subTest(module):
                 got = self.finish(module, {12: (original, [0])}, {12: answer})[12]
                 self.assertEqual(got.shape, (256, 256, 4))
-                self.assertLess(abs(in_points(got, 16) - in_points(original))[:, :, :3].max(), 4)       # DXT keeps 5 or 6 bits
+                self.assertLess(abs(in_points(got, 16) - in_points(original))[:, :, :3].max(), 5)       # DXT keeps 5 or 6 bits, twice
                 self.assertGreater(abs(in_points(answer, 16) - in_points(original))[:, :, :3].min(), 8)
+
+    def test_what_lies_under_clear_points_does_not_count(self):
+        """DOA2U's pictures have any colour there; the upscaler gets the colour of the rim instead."""
+        seen = np.tile(np.arange(64) < 32, (64, 1))
+        original = self.with_alpha(np.where(seen, 255, 0), np.where(seen[:, :, None], (90, 140, 200), (255, 0, 0)))
+        for module in self.MODULES:
+            with self.subTest(module):
+                got = self.finish(module, {12: (original, [1])}, {})[12].astype(int)
+                self.assertLess(abs(got[:, :124, :3] - (90, 140, 200)).max(), 10)
+
+    def test_grain_that_the_upscaler_lost_comes_back(self):
+        grain = np.random.default_rng(3).normal(0, 9, (64, 64, 1))
+        original = self.with_alpha(np.full((64, 64), 255), (120 + grain).round().astype(int))
+        flat = np.full((256, 256, 4), (120, 120, 120, 255), np.uint8)
+        for module, number in self.REPEATS.items():
+            with self.subTest(module):
+                got = self.finish(module, {number: (original, [0]), 12: (original, [0])}, {number: flat, 12: flat})
+                for points in got.values():
+                    kept = in_points(points)[:, :, 1]
+                    self.assertGreater(np.corrcoef(kept.ravel(), original[:, :, 1].ravel())[0, 1], 0.9)       # DXT twice
+                    self.assertGreater(kept.std(), 0.85 * original[:, :, 1].std())
+
+    def test_a_picture_has_the_size_that_the_stage_allows(self):
+        original = self.with_alpha(np.full((64, 512), 255))
+        original[:, 256:, 0] = 200
+        for module, size in (("hd_gl", (256, 512)), ("hd_bc", (256, 1024)), ("hd_sea", (256, 512))):
+            with self.subTest(module):
+                got = self.finish(module, {12: (original, [0])}, {})[12].astype(int)
+                self.assertEqual(got.shape[:2], size)
+                self.assertLess(abs(got[:, :size[1] // 2 - 16, 0] - 90).max(), 8)
+                self.assertLess(abs(got[:, size[1] // 2 + 16:, 0] - 200).max(), 8)
+
+    def test_the_aquariums_cut_outs_stay_cut_out(self):
+        """Coral and fish are DXT1 with clear points."""
+        clear, grey = struct.pack("<2HI", 0, 0xFFFF, 0xFFFFFFFF), struct.pack("<2HI", 0, 0xFFFF, 0xAAAAAAAA)
+        got = self.finish("hd_sea", {12: ((0x0C, 64, 64, (clear * 8 + grey * 8) * 16), [1])}, {})[12]
+        self.assertLess(got[:, :120, 3].max(), 8)
+        self.assertGreater(got[:, 136:, 3].min(), 247)
+
+    def test_the_eyes_of_the_gull_and_the_duck_are_painted(self):
+        y, x = np.mgrid[0:64, 0:64] - 31.5
+        eye = np.where((np.hypot(x, y) < 20)[:, :, None], 20, (240, 186, 44))
+        got = self.finish("hd_bc", {21: (self.with_alpha(np.full((128, 128), 255), 250), [0]), 127: (self.with_alpha(np.full((64, 64), 255), eye), [0])}, {})
+        self.assertLess(got[21][466:474, 50:58, :3].max(), 90)
+        self.assertGreater(got[21][:400].min(), 240)
+        self.assertEqual({tuple(point) for point in got[127][::255, ::255, :3].reshape(-1, 3).tolist()}, {(255, 198, 32)})     # the body's colour
+        self.assertLess(got[127][128, 128, :3].max(), 40)
 
     def test_a_picture_that_repeats_is_put_right_over_its_rim(self):
         """It is sent with a rim of itself around it, which goes away again; what is wrong at one side counts at the other."""
@@ -1104,6 +1229,13 @@ class UpscaledPictures(unittest.TestCase):
             with self.subTest(what):
                 self.assertIs(hd_bc.is_soft(alpha.round().astype(np.uint8)), soft)
 
+    def test_the_limit_between_an_outline_and_a_soft_course(self):
+        """A whole step over three and over four points: 2.8 and 3.8 as is_soft counts, like the softest outline and the hardest soft
+        course of the three stages."""
+        for soft, row in ((False, (0, 100, 200, 255)), (True, (0, 80, 150, 210, 255))):
+            with self.subTest(row):
+                self.assertIs(hd_bc.is_soft(np.tile(np.pad(np.array(row, np.uint8), 30, mode="edge"), (64, 1))), soft)
+
 
 @needs_numpy
 class Colour(unittest.TestCase):
@@ -1128,15 +1260,74 @@ class Colour(unittest.TestCase):
         got = hd_bc.in_the_originals_colour(self.points(120 + course, (256, 256)), original, True)
         self.assertLessEqual(abs(got.astype(int) - 120).max(), 3)
 
-    def test_the_grain_of_the_original_does_not_come_back(self):
-        """Grain from point to point and from block to block, as DXT1 leaves it."""
-        noise = np.random.default_rng(5)
-        grain = noise.normal(0, 8, (128, 128, 1)) + noise.normal(0, 8, (32, 32, 1)).repeat(4, 0).repeat(4, 1)
-        original, answer = self.points(120 + grain, (128, 128)), self.points(100, (512, 512))
-        got = hd_bc.in_the_originals_colour(answer, original, True).astype(float)
+    @staticmethod
+    def grain(seed, side=128):
+        """From point to point and from block to block, as DXT1 leaves it."""
+        noise = np.random.default_rng(seed)
+        return noise.normal(0, 8, (side, side, 1)) + noise.normal(0, 8, (side // 4, side // 4, 1)).repeat(4, 0).repeat(4, 1)
+
+    @staticmethod
+    def detail(points):
+        """Without the mean of the 9 x 9 points around; for a picture that repeats."""
+        points = points.astype(float)
+        return points - sum(np.roll(points, (i, j), (0, 1)) for i in range(-4, 5) for j in range(-4, 5)) / 81
+
+    def share(self, got, original):
+        """How much of the original's detail there is, at the original's size."""
+        return abs(self.detail(in_points(got))).mean() / abs(self.detail(original)).mean()
+
+    def test_an_answer_with_detail_of_its_own_does_not_get_the_originals(self):
+        original = self.points(120 + self.grain(5), (128, 128))
+        answer = self.points(100 + self.grain(6), (128, 128)).repeat(4, 0).repeat(4, 1)
+        change = hd_bc.in_the_originals_colour(answer, original, True).astype(float) - answer
+        self.assertLess(abs(change.mean() - (original.mean() - answer.mean())), 0.1)
+        self.assertLess(change.std(), 0.3 * original.std())
+        self.assertLess(abs(np.diff(change, axis=1)).max(), 1.5)
+
+    def test_detail_that_the_answer_lost_comes_back(self):
+        original = self.points(120 + self.grain(5), (128, 128))
+        got = hd_bc.in_the_originals_colour(self.points(100, (512, 512)), original, True)
         self.assertLess(abs(got.mean() - original.mean()), 0.5)
-        self.assertLess(got.std(), 0.25 * original.std())
-        self.assertLess(abs(np.diff(got, axis=1)).max(), 1.5)
+        self.assertGreater(self.share(got, original), 0.9)
+        self.assertLessEqual(self.share(got, original), 1)
+        self.assertGreater(np.corrcoef(self.detail(in_points(got)).ravel(), self.detail(original).ravel())[0, 1], 0.97)
+        steps = [abs(np.diff(points.astype(float), axis=1)).max() for points in (got, original)]
+        self.assertLess(steps[0], 0.6 * steps[1])                                   # enlarged smoothly, no squares
+
+    def test_how_much_comes_back_grows_with_what_is_missing(self):
+        """Two pictures that lie beside each other and lost about the same look about the same."""
+        original = self.points(120 + self.grain(5), (128, 128))
+        after = {}
+        for left in (130, 100, 95, 92, 89, 86, 83, 80, 77, 72, 50, 20):
+            answer = self.points(120 + self.grain(5) * left / 100, (128, 128)).repeat(4, 0).repeat(4, 1)
+            got = hd_bc.in_the_originals_colour(answer, original, True)
+            after[left] = self.share(got, original)
+            if left > 90:
+                self.assertAlmostEqual(after[left], self.share(answer, original), delta=0.01, msg=left)
+            else:
+                self.assertGreater(after[left], 0.87, left)
+                self.assertLessEqual(after[left], 1, left)
+        self.assertLess(after[89], 0.92)
+        self.assertGreater(min(after[72], after[50], after[20]), 0.93)
+
+    def test_bright_sand_does_not_get_darker_with_its_grain(self):
+        """What the grain would lift beyond white is lost; the picture as a whole must not change by that."""
+        original = self.points(np.clip(250 + self.grain(5), 0, 255), (128, 128))
+        got = hd_bc.in_the_originals_colour(self.points(250, (512, 512)), original, True)
+        self.assertGreater(self.share(got, original), 0.85)
+        self.assertLess(abs(got.mean((0, 1)) - original.mean((0, 1))).max(), 0.15)
+
+    def test_what_comes_back_goes_on_over_the_rim(self):
+        original, flat = self.points(120 + self.grain(5, 32), (32, 32)), self.points(120, (128, 128))
+        got = hd_bc.in_the_originals_colour(flat, original, True)
+        moved = hd_bc.in_the_originals_colour(flat, np.roll(original, 16, axis=(0, 1)), True)
+        self.assertLessEqual(abs(np.roll(got, 64, axis=(0, 1)).astype(int) - moved).max(), 1)
+
+    def test_an_original_without_detail(self):
+        with np.errstate(all="raise"):
+            for answer in (self.points(100, (512, 512)), self.points(100 + self.grain(6), (128, 128)).repeat(4, 0).repeat(4, 1)):
+                got = hd_bc.in_the_originals_colour(answer, self.points(120, (128, 128)), True)
+                self.assertLess((got.astype(float) - answer).std(), 3)
 
     def test_every_size(self):
         for h, w in ((1, 1), (2, 3), (4, 4), (10, 7), (16, 64), (5, 130)):
@@ -1530,6 +1721,22 @@ class UpscaledMeshesOfTheGames(WithTheGames):
                 self.assertTrue([m for m, _ in new] == [m for m, _ in old], "the materials differ")
                 other = dict.fromkeys(m.get("custom_tag") for (m, points), (_, before) in zip(new, old) if points != before)
                 self.assertEqual([mark for mark in other if mark != UpscaledMeshes.EYES], UpscaledMeshes.ROUNDER[name])
+
+    def test_inside_the_rounder_parts(self):
+        for name in convert.STAGES[:2]:
+            old = convert._ASSEMBLE[name](self.sources, False, lambda _: None).meshes
+            made = convert._ASSEMBLE[name](self.sources, True, lambda _: None)
+            convert._UPSCALED[name].remaster(made, {}, lambda _: None)
+            marks = UpscaledMeshes.ROUNDER[name]
+            old, new = ([m for m in meshes if m[3].get("custom_tag") in marks] for meshes in (old, made.meshes))
+            self.assertEqual(len(old), len(new))
+            for m, o in zip(new, old):
+                with self.subTest(name, mark=hex(m[3]["custom_tag"]), picture=m[3]["tex0"]):
+                    if name == ISLAND or o[3]["shader"] == 0x20:
+                        self.assertGreater(m[1], o[1])
+                        self.assertEqual(wrong_in_a_rounded_part(m, o), "")
+                    else:
+                        self.assertTrue(m[:3] == o[:3])
 
 
 @needs_numpy

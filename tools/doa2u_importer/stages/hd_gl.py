@@ -115,7 +115,9 @@ def remaster(made, pictures, log):
     new = _pack(plan(made), pictures, log)
     for tid, picture in new.items():
         made.textures[tid] = picture
-    snowman = [i for i, (_, nv, _, mat) in enumerate(made.meshes) if mat.get('custom_tag') == 0xD2F80001 and nv < 1500]
+    # its parts with other shaders have a colour where _rounder reads a normal
+    snowman = [i for i, (_, nv, _, mat) in enumerate(made.meshes) if mat.get('custom_tag') == 0xD2F80001 and mat.get('shader') == 0x20
+               and nv < 1500 and not mat.get('dedicated_vb')]
     for i in snowman:
         made.meshes[i] = _rounder(made.meshes[i])
     log(f"  [GL] {len(new)} upscaled pictures, {len(snowman)} parts of the snowman rounder")

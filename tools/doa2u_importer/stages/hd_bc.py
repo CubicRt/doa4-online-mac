@@ -29,9 +29,13 @@ SKIP_ESRGAN_TIDS = {2, 3, 4, 5, 13, 28, 126, 139, 160, 161, 162, 163, 164}
 LANCZOS_GLOW_TIDS = {26, 36, 101, 104}
 
 
-# in_the_originals_colour evens the difference out over this many points of the original: the side of a block of DXT1, whose
-# grain stays out that way
+# What is smooth and what is detail for in_the_originals_colour: evened out over this many points of the original, the side of a block
+# of DXT1.
 SMOOTH = 4
+# The share of the original's detail that an answer must have to be left alone, and the share from which on all that is missing comes back.
+# In between, a part of it does, so that two pictures beside each other that lost about the same look alike.
+ENOUGH = 0.9
+LOST = 0.75
 # is_soft: the points of the original that a whole step takes. In the three stages the outlines of shapes have 1.0 to 2.8, the soft
 # courses 3.8 and more.
 SOFT = 3.3
@@ -383,28 +387,59 @@ def finished_picture(pictures, sent, tid, log):
     return found
 
 
-def in_the_originals_colour(answer, original, repeats):
-    """The upscaler's answer, (4h, 4w, 3), with the colour of the original, (h, w, 3): it makes some pictures lighter, darker or of
-    another shade. Only the smooth part of the difference is put right, so that edges stay as they are and the original's grain does
-    not come back. `repeats`: the picture goes on at its other side."""
-    h, w = original.shape[:2]
-    off = original - answer.reshape(h, 4, w, 4, 3).mean((1, 3))
+def _evened(points, repeats):
+    """The smooth part of points, (h, w, 3), with a rim of one point: (h + 2, w + 2, 3)."""
     reach = 3 * SMOOTH
     weights = np.exp(-0.5 * (np.arange(-reach, reach + 1) / SMOOTH) ** 2)
     weights /= weights.sum()
-    rim = (reach + 1, reach + 1)                                    # as far as the weights reach, and a point for the enlarging
-    off = np.pad(off, (rim, rim, (0, 0)), mode='wrap' if repeats else 'edge')
+    rim = (reach + 1, reach + 1)
+    points = np.pad(points, (rim, rim, (0, 0)), mode='wrap' if repeats else 'edge')
     for _ in range(2):                                              # down, then across
-        off = sum(weight * off[i:len(off) - 2 * reach + i] for i, weight in enumerate(weights)).swapaxes(0, 1)
-    size = (4 * w + 8, 4 * h + 8)
-    off = np.dstack([np.asarray(Image.fromarray(off[:, :, c].astype(np.float32)).resize(size, Image.Resampling.BILINEAR))
-                     for c in range(3)])[4:-4, 4:-4]
-    return np.clip(np.round(answer + off), 0, 255).astype(np.uint8)
+        points = sum(weight * points[i:len(points) - 2 * reach + i] for i, weight in enumerate(weights)).swapaxes(0, 1)
+    return points
+
+
+def _enlarged(points, rim, how):
+    """Four times as wide and high, without the rim that the enlarging needs."""
+    size = (4 * points.shape[1], 4 * points.shape[0])
+    return np.dstack([np.asarray(Image.fromarray(points[:, :, c].astype(np.float32)).resize(size, how))
+                      for c in range(3)])[4 * rim:-4 * rim, 4 * rim:-4 * rim]
+
+
+def _shrunk(points):
+    h, w = points.shape[:2]
+    return points.reshape(h // 4, 4, w // 4, 4, 3).mean((1, 3))
+
+
+def in_the_originals_colour(answer, original, repeats):
+    """The upscaler's answer, (4h, 4w, 3), with the colour of the original, (h, w, 3): it makes some pictures lighter, darker or of
+    another shade. The smooth part of the difference is put right, so that edges stay as they are. What the original has beyond that,
+    grain above all, comes back only as far as the answer has clearly less detail than the original: the upscaler takes the grain of
+    sand and snow for noise. `repeats`: the picture goes on at its other side."""
+    def coloured(answer):
+        return answer + _enlarged(_evened(original - _shrunk(answer), repeats), 1, Image.Resampling.BILINEAR)
+
+    def detail(points):
+        return points - _evened(points, repeats)[1:-1, 1:-1]
+
+    def enlarged(points):
+        return _enlarged(np.pad(points, ((3, 3), (3, 3), (0, 0)), mode='wrap' if repeats else 'edge'), 3, Image.Resampling.BICUBIC)
+
+    result = coloured(answer)
+    there, left = detail(original), detail(_shrunk(result))
+    most = abs(there).mean()
+    amount = min((ENOUGH - abs(left).mean() / most) / (ENOUGH - LOST), 1) if most else 0
+    if amount > 0:
+        missing = amount * (there - left)
+        result = result + enlarged(2 * missing - _shrunk(enlarged(missing)))        # enlarging takes a part of it away: once more
+        result = coloured(np.clip(result, 0, 255))                                  # what goes beyond black and white is lost
+    return np.clip(np.round(result), 0, 255).astype(np.uint8)
 
 
 def is_soft(alpha):
     """Whether an alpha is a course (snow that runs out over rock, clouds, foam) and not the outline of a shape. What counts is how
-    many points a whole step from clear to solid takes, on the average over all steps by their height."""
+    many points a whole step from clear to solid takes, on the average over all steps by their height. Its limits: an outline whose
+    alpha changes by less than about 80 of 255 counts as soft, and so may one with grain in the alpha beside it."""
     steps = np.concatenate([abs(np.diff(alpha.astype(float), axis=axis)).ravel() for axis in (0, 1)])
     return bool(255 * steps.sum() >= SOFT * (steps ** 2).sum())
 

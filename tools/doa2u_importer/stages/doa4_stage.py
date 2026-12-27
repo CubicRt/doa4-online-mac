@@ -190,7 +190,7 @@ def make_tx2d_desc(x360_fmt, w, h, data_off, max_mip=0, mip_off=0):
     )
 
 
-# ---- points: half floats, packed normals, tangents, rounder meshes ----
+# ---- points: half floats, packed normals, rounder meshes ----
 
 
 def _clamp_f16(v):
