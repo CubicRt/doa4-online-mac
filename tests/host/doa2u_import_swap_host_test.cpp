@@ -721,6 +721,34 @@ std::string StartWhileBusy(const Paths& p, const fs::path& file, int* renames, B
 
 void TestBusyFile() {
   Group("a file that is there and cannot be read now is not damage: the library waits for the next start");
+  {  // asked for by its last argument, the check goes on behind such a file
+    const fs::path lib = Row("busy_goes_on");
+    WriteAll(lib / "a.tpr", "abc");
+    WriteAll(lib / "b.cat", "abc");
+    WriteAll(lib / "c.cat", "abd");
+    const std::string head = "doa4-costumes 2\nfile a.tpr 3 " + kAbcHex + "\nfile b.cat 3 " + kAbcHex + "\n";
+    const Busy a(lib / "a.tpr"), b(lib / "b.cat");
+    int checked = -1;
+    imp::LibraryState state = imp::LibraryState::kWhole;
+    std::string unread = "x";
+    WriteAll(lib / "manifest.txt", head + "file c.cat 3 " + kAbcHex + "\n");
+    CHECK(imp::LibraryProblem(lib, &checked, &state) == "a.tpr cannot be read right now");
+    CHECK(state == imp::LibraryState::kUnread);
+    CHECK(imp::LibraryProblem(lib, &checked, &state, {}, &unread) == "c.cat does not hold what the import wrote");
+    CHECK(state == imp::LibraryState::kDamaged);
+    WriteAll(lib / "manifest.txt", head);
+    CHECK(imp::LibraryProblem(lib, &checked, &state, {}, &unread) == "a.tpr cannot be read right now");
+    CHECK(state == imp::LibraryState::kUnread && unread == "a.tpr" && checked == 0);  // the first one is named
+    int asked = 0;  // a cancel behind it still ends the check, and names no file
+    CHECK(imp::LibraryProblem(lib, &checked, &state, [&] { return ++asked == 4; }, &unread) == "the check was stopped");
+    CHECK(state == imp::LibraryState::kUnread && unread.empty());
+    WriteAll(lib / "manifest.txt", "doa4-costumes 2\n");
+    CHECK(imp::LibraryProblem(lib, &checked, &state, {}, &unread).empty() && state == imp::LibraryState::kWhole);
+    CHECK(unread.empty());
+    const Busy manifest(lib / "manifest.txt");
+    CHECK(!imp::LibraryProblem(lib, &checked, &state, {}, &unread).empty() && state == imp::LibraryState::kUnread);
+    CHECK(unread == "manifest.txt");
+  }
   const auto start = [](const Paths& p) { return imp::CompleteSwapAtStart(p.ud, nullptr, Fixed()); };
   const std::string marker = doa4::gamefiles::Sha1Hex(GoodManifest().data(), GoodManifest().size()) + "\n";
   int renames = 0;

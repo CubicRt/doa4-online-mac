@@ -137,8 +137,10 @@ LibraryState FileThere(const std::filesystem::path& path);
 // not understand are not checked, so a manifest without `file` lines (format 1) passes. *checked, when given: the
 // number of files checked. *state, when given: what kind of problem it is.
 // `cancelled`, when given, is asked before each file: true ends the check with "the check was stopped" and kUnread.
+// `unread`, when given: a file that cannot be read now does not end the check, so that a damaged one after it is found. With
+// no damaged one the answer is about the first unreadable one, and *unread is its name (else "").
 std::string LibraryProblem(const std::filesystem::path& folder, int* checked = nullptr, LibraryState* state = nullptr,
-                           const std::function<bool()>& cancelled = {});
+                           const std::function<bool()>& cancelled = {}, std::string* unread = nullptr);
 
 // One file of a library against its `file` line. SizeProblem only asks for its size, ContentProblem reads it. "" or what is
 // wrong, and *state then what kind of problem it is, as LibraryProblem has them.

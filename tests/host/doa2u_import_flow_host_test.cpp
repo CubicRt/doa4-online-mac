@@ -3976,8 +3976,12 @@ static void TestUnreadIsKept() {
     flow.SetSource(e.src);
     CHECK(flow.Start(e.game, e.ud, e.exe));
     CHECK_LINES(f.order, Lines{});
-    CHECK(flow.result() && flow.result()->outcome == Outcome::kNotRun && flow.result()->costumes_current);
-    CHECK(StateIs(flow, State::kCurrent));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNotRun && flow.result()->costumes_current == !c.costumes);
+    CHECK(StateIs(flow, c.costumes ? State::kCurrent : State::kNotRun));
+    CHECK(flow.result() && flow.result()->stages &&
+          doa4::PathFromUtf8(c.costumes ? flow.result()->kept_unread : flow.result()->stages->kept_unread) == path &&
+          (c.costumes ? flow.result()->stages->kept_unread : flow.result()->kept_unread).empty());
+    CHECK(f.pending_calls == std::vector<bool>{true});
     CHECK(flow.result() && flow.result()->restart_needed == c.waits);
     CHECK(Count(f.logs, "cannot be read right now") == 1);  // one line, which names it
     CHECK(AnyHas(f.logs, doa4::Utf8(path.filename()) + " cannot be read right now"));
@@ -4008,16 +4012,16 @@ static void TestUnreadIsKept() {
     MadeCostumes{.stamp = "1"}.Write(ud, ud / "costumes" / "doa2u");
     MadeCostumes{.failed = true, .stamp = "2"}.Write(ud, Fresh("elsewhere"));
     Held held(report);
-    CHECK(!CostumesCurrent(ud, next));  // the other report has a failed costume
+    CHECK(CostumesCurrent(ud, next).due());  // the other report has a failed costume
     held.Let();
     WriteFile(ud / "costumes" / "doa2u" / "doa2u-import.json", "{\"conversion_version\": 2, \"library_version\": 4}");
     Held again(report);
-    CHECK(!CostumesCurrent(ud, next));  // older
+    CHECK(CostumesCurrent(ud, next).due());  // older
   }
   g_row = "unread_and_nothing_there";  // there is nothing to keep
   {
     const fs::path empty = Fresh(g_row);
-    CHECK(!CostumesCurrent(empty, {5, 2, 3, "version.json", {}}) && !StagesCurrent(empty, {5, 2, 3, {}, "expected_stages.json"}));
+    CHECK(CostumesCurrent(empty, {5, 2, 3, "version.json", {}}).due() && StagesCurrent(empty, {5, 2, 3, {}, "expected_stages.json"}).due());
   }
   {
     Env e = MakeStageEnv(g_row);
@@ -4029,6 +4033,236 @@ static void TestUnreadIsKept() {
     CHECK(flow.Start(e.game, e.ud, e.exe));
     CHECK_LINES(f.order, (Lines{"start", "stages"}));
   }
+}
+
+// What was kept only because a file could not be read: this file, and never "current".
+static bool KeptCostumes(const Flow& flow, const fs::path& file) {
+  return flow.result() && flow.result()->outcome == Outcome::kNotRun && !flow.result()->costumes_current &&
+         doa4::PathFromUtf8(flow.result()->kept_unread) == file;
+}
+static bool KeptStages(const Flow& flow, const fs::path& file) {
+  return StateIs(flow, State::kNotRun) && doa4::PathFromUtf8(flow.result()->stages->kept_unread) == file;
+}
+static bool AllCurrent(const Flow& flow) {
+  return StateIs(flow, State::kCurrent) && flow.result()->costumes_current && flow.result()->kept_unread.empty() &&
+         flow.result()->stages->kept_unread.empty();
+}
+
+// Certain damage wins over what cannot be read.
+static void TestUnreadHidesNothing() {
+  for (const bool costumes : {true, false}) {
+    for (const bool missing : {false, true}) {
+      g_row = costumes ? "unread_and_damaged_costumes" : "unread_and_damaged_stages";
+      Env e = MakeStageEnv(g_row);
+      const fs::path library = e.ud / "costumes" / "doa2u", set = e.ud / "stages" / "doa2u";
+      MadeCostumes{.names = "\"outfit.tpr\": \"x\", \"z.tpr\": \"x\"", .more = "file z.tpr 3 " + Sha1Of("abc") + "\n"}.Write(e.ud, library);
+      WriteFile(library / "z.tpr", "abc");
+      PutStages(set);
+      const fs::path damaged = costumes ? library / "z.tpr" : set / "aquarium.motion.bin";
+      std::string bytes = ReadText(damaged);
+      bytes[0] = 'x';  // the same size
+      missing ? void(fs::remove(damaged)) : WriteFile(damaged, bytes);
+      Held held(costumes ? library / "outfit.tpr" : set / "frozen_peaks.stage.tp.pak");  // the first file
+      Fake f;
+      f.chunks = kReadyChunks;
+      Flow flow(f.Make());
+      flow.SetSource(e.src);
+      CHECK(flow.Start(e.game, e.ud, e.exe));
+      CHECK_LINES(f.order, Lines{costumes ? "start" : "stages"});
+      CHECK(AnyHas(f.logs, "is made again: " + doa4::Utf8(damaged.filename())));
+      CHECK(Count(f.logs, "cannot be read right now") == 0);
+      CHECK(flow.result() && flow.result()->kept_unread.empty() && flow.result()->stages && flow.result()->stages->kept_unread.empty());
+    }
+  }
+  // the same for what is asked before the files are read
+  const NextVersions next{5, 2, 3};
+  const auto fresh = [](const char* row) {
+    g_row = row;
+    const fs::path ud = Fresh(row);
+    MadeCostumes{}.Write(ud, ud / "costumes" / "doa2u");
+    PutStages(ud / "stages" / "doa2u");
+    CHECK(CostumesCurrent(ud, {5, 2, 3}) && StagesCurrent(ud, {5, 2, 3}));
+    return ud;
+  };
+  {
+    const fs::path ud = fresh("unread_importer_and_due");  // the versions are not known, the damage is
+    const NextVersions unread{5, std::nullopt, std::nullopt, "version.json", "expected_stages.json"};
+    const Current costumes = CostumesCurrent(ud, unread), stages = StagesCurrent(ud, unread);
+    CHECK(!costumes && !costumes.due() && costumes.unread == "version.json");
+    CHECK(!stages && !stages.due() && stages.unread == "expected_stages.json");
+    CHECK(CostumesCurrent(ud, {6, std::nullopt, 3, "version.json", {}}).due());  // the pin's number is known
+    const std::string version = ReadText(ud / "costumes" / "doa2u" / "doa2u-import.json");
+    fs::remove(ud / "costumes" / "doa2u" / "doa2u-import.json");
+    CHECK(CostumesCurrent(ud, unread).due());
+    WriteFile(ud / "costumes" / "doa2u" / "doa2u-import.json", "{}");
+    CHECK(CostumesCurrent(ud, unread).due());
+    WriteFile(ud / "costumes" / "doa2u" / "doa2u-import.json", version);
+    MadeCostumes{.failed = true}.Write(ud, Fresh("elsewhere"));
+    CHECK(CostumesCurrent(ud, unread).due());
+    PutStages(ud / "stages" / "doa2u", 3, {"aquarium"});
+    CHECK(StagesCurrent(ud, unread).due());
+  }
+  {
+    const fs::path ud = fresh("unread_version_and_due");
+    MadeCostumes{.failed = true}.Write(ud, Fresh("elsewhere"));
+    Held held(ud / "costumes" / "doa2u" / "doa2u-import.json");
+    CHECK(CostumesCurrent(ud, next).due());
+  }
+  {
+    const fs::path ud = fresh("unread_marker_and_due"), work = ud / "costumes_work", stage_work = ud / "stages_work";
+    MadeCostumes{.library = 4, .costumes = 3, .stamp = "2"}.Write(ud, work / "doa2u.new");
+    PutMarker(work / "doa2u.new", work / "doa2u.ready");
+    PutStages(stage_work / "doa2u.new", 2);
+    PutMarker(stage_work / "doa2u.new", stage_work / "doa2u.ready");
+    Held held(work / "doa2u.ready"), stage_held(stage_work / "doa2u.ready");
+    CHECK(CostumesCurrent(ud, next).due() && StagesCurrent(ud, next).due());
+  }
+  {
+    const fs::path ud = fresh("unread_or_missing_manifest"), file = ud / "costumes" / "doa2u" / "manifest.txt";
+    {
+      Held held(file);
+      const Current got = CostumesCurrent(ud, next);
+      CHECK(!held.ok() || (!got && !got.due() && doa4::PathFromUtf8(got.unread) == file));
+    }
+    fs::remove(file);
+    CHECK(CostumesCurrent(ud, next).due());
+  }
+  {
+    const fs::path ud = fresh("unread_manifest_and_due");  // the version next to it is older
+    MadeCostumes{.library = 4}.Write(ud, ud / "costumes" / "doa2u");
+    Held held(ud / "costumes" / "doa2u" / "manifest.txt");
+    CHECK(CostumesCurrent(ud, next).due());
+  }
+}
+
+// A file that can never be read: no import calls its part current, and each asks for another try.
+static void TestUnreadForGood() {
+  for (const bool costumes : {true, false}) {
+    g_row = costumes ? "unread_three_times_costumes" : "unread_three_times_stages";
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    PutStages(e.ud / "stages" / "doa2u");
+    const fs::path file = costumes ? e.ud / "costumes" / "doa2u" / "outfit.tpr" : e.ud / "stages" / "doa2u" / "aquarium.motion.bin";
+    WriteFile(DiscFolder(e.ud) / "DOA2" / "datadvd.afs", "afs");
+    Held held(file);
+    if (!held.ok()) continue;
+    Fake f;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    for (int i = 1; i <= 3; ++i) {
+      CHECK(flow.Start(e.game, e.ud, e.exe));
+      CHECK(costumes ? KeptCostumes(flow, file) && StateIs(flow, State::kCurrent)
+                     : KeptStages(flow, file) && flow.result()->costumes_current && flow.result()->kept_unread.empty());
+      CHECK(f.order.empty() && f.pending_calls == std::vector<bool>(size_t(i), true) && fs::exists(DiscFolder(e.ud)));
+      CHECK(flow.can_retry() && flow.back_offered());
+      CHECK(Count(f.logs, "the costumes are current") == (costumes ? 0 : i));
+    }
+    if (!costumes) {
+      CHECK(flow.StartStageUpdate(e.game, e.ud, e.exe));
+      CHECK(KeptStages(flow, file) && f.order.empty() && f.pending_calls.size() == 3);
+    }
+    held.Let();
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(AllCurrent(flow) && f.order.empty() && !f.pending_calls.back() && !fs::exists(DiscFolder(e.ud)) && !flow.can_retry());
+  }
+  g_row = "unread_costumes_and_stages_made";  // one part is kept, the other is made
+  {
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    WriteFile(DiscFolder(e.ud) / "DOA2" / "datadvd.afs", "afs");
+    const fs::path file = e.ud / "costumes" / "doa2u" / "outfit.tpr";
+    Held held(file);
+    if (held.ok()) {
+      Fake f;
+      Flow flow(f.Make());
+      flow.SetSource(e.src);
+      CHECK(flow.Start(e.game, e.ud, e.exe));
+      CHECK_LINES(f.order, Lines{"stages"});
+      CHECK(KeptCostumes(flow, file) && StateIs(flow, State::kOk) && flow.can_retry());
+      CHECK(f.pending_calls == std::vector<bool>{true} && fs::exists(DiscFolder(e.ud)));
+    }
+  }
+  g_row = "unread_not_settled";
+  {
+    StageResult s;
+    s.state = State::kNotRun;
+    CHECK(!StageSettled(s) && StageStateName(s.state) == "kNotRun");
+  }
+}
+
+static void TestUnreadReport() {
+  const NextVersions next{5, 2, 3};
+  g_row = "unread_report_alone";  // it may be the one: kept, not current. The readable one is of another library
+  {
+    const fs::path ud = Fresh(g_row), report = ud / "costumes_work" / "doa2u-import-1.json";
+    MadeCostumes{.costumes = 3, .stamp = "2"}.Write(ud, Fresh("elsewhere"));
+    MadeCostumes{.stamp = "1"}.Write(ud, ud / "costumes" / "doa2u");
+    Held held(report);
+    if (held.ok()) {
+      const Current got = CostumesCurrent(ud, next);
+      CHECK(!got && !got.due() && doa4::PathFromUtf8(got.unread) == report);
+    }
+  }
+  for (const char* other : {"0", "9"}) {  // read before the matching one and after it
+    g_row = "unread_report_of_another";
+    Env e = MakeStageEnv(g_row);
+    PutStages(e.ud / "stages" / "doa2u");
+    MadeCostumes{.costumes = 3, .stamp = other}.Write(e.ud, Fresh("elsewhere"));
+    PutCostumes(e, e.ud / "costumes" / "doa2u", "5");
+    Held held(e.ud / "costumes_work" / ("doa2u-import-" + std::string(other) + ".json"));
+    if (!held.ok()) continue;
+    Fake f;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(AllCurrent(flow) && f.order.empty() && !f.pending_calls.back());
+    CHECK(Count(f.logs, "cannot be read right now") == 0);
+  }
+}
+
+// After "@result ready" the marker is this run's, whatever could be read of the one before.
+static void TestReadyMarkerIsOurs() {
+  enum class Hold { kNo, kBefore, kBeforeAndCut };
+  for (const Hold hold : {Hold::kNo, Hold::kBefore, Hold::kBeforeAndCut}) {
+    g_row = hold == Hold::kNo ? "smaller_not_held" : hold == Hold::kBefore ? "smaller_held_before" : "ready_then_exit_held_before";
+    Env e = MakeStageEnv(g_row);
+    WriteFile(e.root / "d.iso", "x");
+    PutStages(e.ud / "stages" / "doa2u");
+    const fs::path installed = e.ud / "costumes" / "doa2u", N = e.ud / "costumes_work" / "doa2u.new", marker = MarkerOf(e);
+    MadeCostumes{.library = 4, .costumes = 5, .stamp = "1"}.Write(e.ud, installed);
+    MadeCostumes{.library = 4, .costumes = 5, .stamp = "2"}.Write(e.ud, N);
+    PutMarker(N, marker);
+    const fs::path report = e.ud / "costumes_work" / "doa2u-import-3.json";
+    std::unique_ptr<Held> held;
+    Fake f;
+    if (hold != Hold::kNo) f.on_extract = [&] { held = std::make_unique<Held>(marker); };
+    f.chunks = {"@phase ready\n@result ready " + doa4::Utf8Generic(report) + "\n"};
+    if (hold == Hold::kBeforeAndCut) f.exit = 3;
+    f.writes = [&] {
+      held.reset();
+      WriteFile(N / "manifest.txt", ManifestOf(3));
+      PutMarker(N, marker);
+      WriteFile(report, ReportText(true, false));
+    };
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"extract", "start"}));
+    CHECK(flow.result() && flow.result()->outcome == (hold == Hold::kBeforeAndCut ? Outcome::kFailed : Outcome::kKeptInstalled));
+    CHECK(!fs::exists(marker));
+    CompleteSwapAtStart(e.ud, nullptr);
+    CHECK(ReadText(installed / "manifest.txt") == ManifestOf(5));  // not the 3 of this run
+  }
+#if defined(_WIN32)
+  g_row = "smaller_held_after";  // it cannot be removed then: the new library is what the next start puts in place
+  {
+    FailedRun x("smaller_held_after", 4, 5, ReportText(true, false));
+    x.busy = x.M;
+    x.Go();
+    CHECK(x.Is(Outcome::kReady) && fs::exists(x.M));
+    CHECK(AnyHas(x.f.logs, "could not remove " + doa4::Utf8(x.M)));
+  }
+#endif
 }
 
 // A finished set waits, and its marker cannot be read when the child is started. Nothing says then whose the marker is that is
@@ -4242,7 +4476,8 @@ static void TestCancelWhileChecking() {
     f.after_post = [&] {
       if (flow.busy() && flow.progress().step == Progress::Step::kVerify && ++checks == at) flow.Cancel();
     };
-    flow.SetSource(e.src);
+    WriteFile(e.root / "d.iso", "x");
+    flow.SetSource(row <= 2 ? e.src : e.root / "d.iso");  // an image: its extract is not started either
     CHECK(flow.Start(e.game, e.ud, e.exe));
     CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled && !flow.result()->stages);
     CHECK(f.order.empty() && f.pending_calls == std::vector<bool>{true});
@@ -4380,6 +4615,10 @@ int main() {
   TestStageCancel();
   TestStageUpdate();
   TestUnreadIsKept();
+  TestUnreadHidesNothing();
+  TestUnreadForGood();
+  TestUnreadReport();
+  TestReadyMarkerIsOurs();
   TestUnreadMarkerStays();
   TestOldImporter();
   TestRestartForEarlier();

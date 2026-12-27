@@ -344,34 +344,47 @@ std::optional<LibrarySize> CountInstalled(const SwapGame& game, const fs::path& 
   return size_of(C);
 }
 
-std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* state, const std::function<bool()>& cancelled) {
+std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* state, const std::function<bool()>& cancelled,
+                           std::string* unread) {
   if (checked) *checked = 0;
   if (state) *state = LibraryState::kDamaged;
-  const auto unread = [state](const std::string& name) {
+  if (unread) unread->clear();
+  const auto unreadable = [state, unread](const std::string& name) {
     if (state) *state = LibraryState::kUnread;
+    if (unread) *unread = name;
     return name + " cannot be read right now";
   };
   std::ifstream in(folder / "manifest.txt", std::ios::binary);
   if (!in) {
     if (FileThere(folder / "manifest.txt") == LibraryState::kDamaged) return "manifest.txt is missing";
-    return unread("manifest.txt");
+    return unreadable("manifest.txt");
   }
   std::vector<LibraryFile> files;
   for (std::string line; std::getline(in, line);) {
     if (std::optional<LibraryFile> file = ReadFileLine(line)) files.push_back(std::move(*file));
   }
-  if (in.bad()) return unread("manifest.txt");
+  if (in.bad()) return unreadable("manifest.txt");
   const auto stopped = [&] {
     if (!cancelled || !cancelled()) return false;
     if (state) *state = LibraryState::kUnread;
     return true;
   };
+  std::string first_unread;
   for (const auto problem_of : {SizeProblem, ContentProblem}) {
     for (const LibraryFile& f : files) {
       if (stopped()) return "the check was stopped";
-      if (const std::string problem = problem_of(folder, f, state); !problem.empty()) return problem;
+      LibraryState kind = LibraryState::kDamaged;
+      const std::string problem = problem_of(folder, f, &kind);
+      if (problem.empty()) continue;
+      if (unread && kind == LibraryState::kUnread) {
+        if (first_unread.empty()) first_unread = f.name;
+        continue;
+      }
+      if (state) *state = kind;
+      return problem;
     }
   }
+  if (!first_unread.empty()) return unreadable(first_unread);
   if (state) *state = LibraryState::kWhole;
   if (checked) *checked = int(files.size());
   return std::string();
