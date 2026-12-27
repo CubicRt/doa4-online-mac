@@ -28,6 +28,7 @@
 #include "doa4_photo_watch.h"
 #include "doa4_sdk.h"
 #include "net/np_det.h"
+#include "render/doa4_native_capture.h"
 #include "render/doa4_native_driver.h"
 #include "render/doa4_native_sync.h"
 
@@ -70,9 +71,9 @@ REX_HOOK_RAW(sub_8275AEE0) {
   doa4::intro_skip::CountSwap();  // the movie log's swap clock (doa4_intro_skip.h), host-only
   if (doa4::lagtrace::On()) doa4::lagtrace::OnSwapReturn();
   if (auto* watcher = g_watcher.load(std::memory_order_acquire)) watcher->OnSwap(state);
-  if (auto* native_drv = doa4::native_render::ActiveNativeDriver()) {
+  if (doa4::native_render::ActiveNativeDriver() != nullptr) {
     if (!doa4::native_render::IsKeepAliveSwapLr(lr)) {
-      native_drv->OnGuestSwap(rex::savestate::IsGpuDiscardActive());
+      doa4::native_render::CaptureSubmitSwap(base, rex::savestate::IsGpuDiscardActive());
     }
   }
 }

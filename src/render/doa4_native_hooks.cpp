@@ -9,6 +9,7 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "render/doa4_native_capture.h"
 #include "render/doa4_native_driver.h"
 #include "render/doa4_native_sync.h"
 #include "rollback/rb_announce.h"
@@ -17,6 +18,14 @@ extern "C" {
 REX_EXTERN(__imp__sub_82759CE8);
 REX_EXTERN(__imp__sub_82759980);
 REX_EXTERN(__imp__sub_8275BFB0);
+REX_EXTERN(__imp__sub_8274F0C0);
+REX_EXTERN(__imp__sub_82758A48);
+REX_EXTERN(__imp__sub_82750AC8);
+REX_EXTERN(__imp__sub_8274FDD8);
+REX_EXTERN(__imp__sub_8274C840);
+#if !defined(DOA4_ROLLBACK)
+REX_EXTERN(__imp__sub_824F0F78);
+#endif
 }
 
 // gfx_EmitSegmentPointerMemWrites: preserve ring/fence counter bookkeeping in
@@ -88,3 +97,73 @@ REX_HOOK_RAW(sub_8275BFB0) {
       (*flags_ptr & ~doa4::native_render::kDevCommandFlagSkipReplayBit) |
       (saved & doa4::native_render::kDevCommandFlagSkipReplayBit));
 }
+
+// D3DDevice_ClearF(dev=r3, flags=r4, pRect=r5, pColor=r6, Z=f1, Stencil=r8).
+REX_HOOK_RAW(sub_8274F0C0) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8274F0C0(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureClearF(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                     static_cast<float>(ctx.f1.f64), ctx.r8.u32);
+  __imp__sub_8274F0C0(ctx, base);
+}
+
+// D3DDevice_SetRenderTargetSlot(dev=r3, slot=r4, pRenderTarget=r5).
+REX_HOOK_RAW(sub_82758A48) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82758A48(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureSetRenderTargetSlot(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+  __imp__sub_82758A48(ctx, base);
+}
+
+// D3DDevice_BeginVertices(dev=r3, primType=r4, vertexCount=r5, stride=r6) -> vertexPtr in r3.
+REX_HOOK_RAW(sub_82750AC8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82750AC8(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t prim_type = ctx.r4.u32;
+  const uint32_t vertex_count = ctx.r5.u32;
+  const uint32_t stride = ctx.r6.u32;
+  doa4::native_render::CaptureBeginVerticesBefore(base, dev);
+  __imp__sub_82750AC8(ctx, base);
+  doa4::native_render::CaptureBeginVerticesAfter(base, dev, prim_type, vertex_count, stride,
+                                                 ctx.r3.u32);
+}
+
+// D3DDevice_Resolve(dev=r3, flags=r4, pSourceRect=r5, pDestTexture=r6, ...).
+REX_HOOK_RAW(sub_8274FDD8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8274FDD8(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureResolve(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+  __imp__sub_8274FDD8(ctx, base);
+}
+
+// D3DBaseTexture_Unlock(pTexture=r3, ...).
+REX_HOOK_RAW(sub_8274C840) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8274C840(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureTextureUnlock(base, ctx.r3.u32);
+  __imp__sub_8274C840(ctx, base);
+}
+
+#if !defined(DOA4_ROLLBACK)
+// gfx_BeginFrameTargets fallback when DOA4_ROLLBACK is disabled (rollback builds chain inside
+// src/rollback/rb_render_skip_hooks.cpp).
+REX_HOOK_RAW(sub_824F0F78) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_824F0F78(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureBeginFrame(base);
+  __imp__sub_824F0F78(ctx, base);
+}
+#endif
