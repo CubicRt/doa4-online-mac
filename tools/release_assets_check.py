@@ -4,9 +4,10 @@ and Linux. The game asks its own release for exactly these files, so none may be
     py -3 -I tools/release_assets_check.py alpha-v<x.y.z>
     py -3 -I tools/release_assets_check.py --packages <folder> [<folder>]
 
-It also opens the two importer packages: the importer in them must be the one of this tree, every file git tracks under
-tools/doa2u_importer and tools/doa3_importer and no other. A pin does not say that, as an old package has an old pin. Line ends do
-not count: tools/doa2u_stage.py takes the files as they lie on its PC, where git may have given them other ones.
+It also opens the two importer packages: the importer in them must be the one of this commit (HEAD), every file under
+tools/doa2u_importer and tools/doa3_importer and no other. A pin does not say that, as an old package has an old pin. A change that
+is not committed does not count here, so a package that holds one is refused. Line ends do not count: tools/doa2u_stage.py takes the
+files as they lie on its PC, where git may have given them other ones.
 
 With a tag it only asks GitHub, through `gh release view` and `gh release download` (into a temporary folder), and changes nothing.
 With --packages it looks for the two importer packages in these folders and asks nobody: for right after they are made, since a new
@@ -14,13 +15,16 @@ importer pin costs new PGO profiles. One line for each pin; exit 0 when all of t
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 
+sys.dont_write_bytecode = True  # the import below must not leave tools/__pycache__ in the tree
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's folder off the path
 import doa2u_stage  # noqa: E402
 
@@ -53,12 +57,17 @@ def problem(pin, assets):
 
 
 def tree_files():
-    """{path under importer/: its bytes} of this tree's two importers."""
+    """{path under importer/: its bytes} of the two importers as HEAD has them, whatever lies in their folders now."""
     files = {}
     for name, folder in IMPORTERS.items():
-        for rel in doa2u_stage.tracked_files(folder):
-            with open(os.path.join(folder, *rel.split("/")), "rb") as f:
-                files[f"{name}/{rel}"] = f.read()
+        try:
+            answer = subprocess.run(["git", "-C", folder, "archive", "--format=tar", "HEAD"], capture_output=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise doa2u_stage.Refused(f"{folder}: git cannot give the files of this commit ({e})")
+        if answer.returncode:
+            raise doa2u_stage.Refused(f"{folder}: git cannot give the files of this commit: {answer.stderr.decode('utf-8', 'replace').strip()}")
+        with tarfile.open(fileobj=io.BytesIO(answer.stdout)) as t:
+            files.update({f"{name}/{m.name}": t.extractfile(m).read() for m in t if m.isfile()})
     return files
 
 
@@ -68,7 +77,7 @@ def plain(data):
 
 
 def package_problem(path, pin, tree):
-    """None, or what is wrong with an importer package: it is not the pin's file, or the importer in it is not the tree's."""
+    """None, or what is wrong with an importer package: it is not the pin's file, or the importer in it is not the commit's."""
     try:
         with open(path, "rb") as f:
             found = hashlib.sha256(f.read()).hexdigest()
@@ -79,12 +88,12 @@ def package_problem(path, pin, tree):
     except (OSError, zipfile.BadZipFile) as e:
         return f"cannot be read: {e}"
     faults = []
-    for what, names in (("not there", tree.keys() - inside.keys()), ("not in this tree", inside.keys() - tree.keys()),
+    for what, names in (("not there", tree.keys() - inside.keys()), ("not in this commit", inside.keys() - tree.keys()),
                         ("not the same", {n for n in tree.keys() & inside.keys() if plain(tree[n]) != plain(inside[n])})):
         if names:
             more = f" and {len(names) - SHOWN} more" if len(names) > SHOWN else ""
             faults.append(f"{what}: " + ", ".join(sorted(names)[:SHOWN]) + more)
-    return f"the importer in it is not this tree's ({'; '.join(faults)}); {WHAT_TO_DO}" if faults else None
+    return f"the importer in it is not this commit's ({'; '.join(faults)}); {WHAT_TO_DO}" if faults else None
 
 
 def download_problem(tag, pin, tree, run):
@@ -143,7 +152,7 @@ def check_release(tag, tree, run):
 
 def main(argv=None, run=subprocess.run):
     ap = argparse.ArgumentParser(description="Compares a release's files with the four importer and upscaler pins, and the importer in "
-                                             "the two importer packages with this tree's.")
+                                             "the two importer packages with this commit's.")
     what = ap.add_mutually_exclusive_group(required=True)
     what.add_argument("tag", nargs="?", help="alpha-v<x.y.z>")
     what.add_argument("--packages", nargs="+", metavar="FOLDER", help="where the two importer packages lie; GitHub is not asked")

@@ -4,8 +4,9 @@
 
 Called by themselves, the stage tests skip what needs the games, numpy or Pillow, so a green run can mean that nothing was looked
 at. Here that is a failure: a suite whose tests were all skipped, a suite without tests, and any test skipped for one of these.
-Other reasons (the other system, a folder with an older result) are named and allowed. The importer's Python is the one of the
-DOA2U importer that lies beside the game, doa2u/_internal/python; it has numpy and Pillow.
+Other reasons (the other system, a folder with an older result) are named and allowed; a skipped test whose reason is not found in
+the output is a failure, as it may be one of these. The importer's Python is the one of the DOA2U importer that lies beside the game,
+doa2u/_internal/python; it has numpy and Pillow.
 
 One line for each suite; the whole output of a suite that is no pass, and with --log that of all. Exit 0 when all passed.
 """
@@ -25,8 +26,8 @@ NOT_ALLOWED = re.compile("|".join(FOLDERS.values()) + "|not installed")
 
 def verdict(code, output):
     """(True, "2 tests, ...") or (False, why)."""
-    reasons = re.findall(r"\.\.\. skipped (?:'([^'\n]*)'|\"([^\"\n]*)\")", output)
-    reasons = sorted({a or b for a, b in reasons})
+    found = re.findall(r"\.\.\. skipped (?:'([^'\n]*)'|\"([^\"\n]*)\")", output)
+    reasons = sorted({a or b for a, b in found})
     ran = re.search(r"^Ran (\d+) tests? in ", output, re.M)
     if ran is None or (code and ran.group(1) != "0"):
         return False, f"failed, exit {code}"
@@ -39,6 +40,8 @@ def verdict(code, output):
         return False, "no test ran"
     if skipped >= count:
         return False, "not a pass, every test was skipped: " + "; ".join(reasons)
+    if len(found) < skipped:  # words of the test's own stand between its name and the reason
+        return False, f"not a pass, the reason of {skipped - len(found)} of {skipped} skipped tests was not found"
     return True, f"{count} tests" + (f", {skipped} skipped ({'; '.join(reasons)})" if skipped else "")
 
 

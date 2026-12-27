@@ -549,6 +549,15 @@ class UpscaleWiring(unittest.TestCase):
                          r"fx\.get_importer = doa4::doa2u_upscale::StopUpscalingFirst\( ?upscale_stopper_, \[\]\(")
         self.assertIn("fx.stop_upscaler = upscale_stopper_;", body(self.app, "doa4::doa2u_import::Flow* EnsureDoa2uFlow() {"))
 
+    def test_what_an_import_and_the_menu_are_told(self):
+        """Without the first line an import takes "upscaled" for the player's choice, without the second no update is offered in words."""
+        self.order(body(self.app, "doa4::doa2u_import::Flow* EnsureDoa2uFlow() {"),
+                   "fx.wants_upscaled = [this] { return UpscalingWanted(); };", "std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));")
+        self.assertEqual(self.app.count("wants_upscaled"), 1)
+        self.order(body(self.app, "doa4::doa2u_upscale::ChoiceView StageTexturesView(bool extras, bool can_import) {"),
+                   "in.update_offered = doa4::doa2u_import::UpdateOffered(doa2u_info_.section);", "return doa4::doa2u_upscale::DescribeChoice(in);")
+        self.assertEqual(self.app.count("update_offered"), 1)
+
     def test_the_tick(self):
         tick = body(self.app, "void TickUpscaling() {")
         self.assertEqual(self.app.count("TickUpscaling();"), 1)

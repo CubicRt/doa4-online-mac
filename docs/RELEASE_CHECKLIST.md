@@ -150,7 +150,7 @@ Run these steps **in order** for every release (`0.4.x`). Order matters because 
   - `DOA2U-importer-linux-<12hex>.zip` (matches `doa2u_importer_pin_linux.txt`)
   - `DOA2U-upscaler-<12hex>.zip` (matches `doa2u_upscaler_pin.txt`)
   - `DOA2U-upscaler-linux-<12hex>.zip` (matches `doa2u_upscaler_pin_linux.txt`)
-- [ ] Compare the four importer and upscaler files of the draft with their pins (names, sizes, SHA-256), and the importer in the two importer files with this tree's. It only reads (it downloads those two); it must print `ok` four times. Run it on the release's own commit, since it compares with the files checked out:
+- [ ] Compare the four importer and upscaler files of the draft with their pins (names, sizes, SHA-256), and the importer in the two importer files with this commit's. It only reads (it downloads those two); it must print `ok` four times. Run it on the release's own commit, since it compares with the commit checked out, not with changes beside it:
   ```powershell
   py -3 -I tools/release_assets_check.py alpha-v<x.y.z>
   ```

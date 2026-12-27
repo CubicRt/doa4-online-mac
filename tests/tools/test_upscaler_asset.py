@@ -199,7 +199,7 @@ class Asset(Case):
 
 class ReleaseAssets(unittest.TestCase):
     """tools/release_assets_check.py: the files of a draft release against the four pins of this repository, and the importer in
-    the two importer packages against the files git tracks here. The packages are made here; the pins of the test are theirs."""
+    the two importer packages against the files of the commit here. The packages are made here; the pins of the test are theirs."""
 
     PACKAGES = ("doa2u_importer_pin.txt", "doa2u_importer_pin_linux.txt")
 
@@ -207,11 +207,11 @@ class ReleaseAssets(unittest.TestCase):
     def setUpClass(cls):
         cls.tree = {}
         for name in ("doa2u_importer", "doa3_importer"):
-            folder = os.path.join(REPO, "tools", name)
-            listed = subprocess.run(["git", "-C", folder, "ls-files", "-z"], capture_output=True, check=True).stdout.decode()
+            git = ["git", "-C", os.path.join(REPO, "tools", name)]
+            listed = subprocess.run([*git, "ls-tree", "-r", "-z", "--name-only", "HEAD"], capture_output=True, check=True).stdout.decode()
             for rel in filter(None, listed.split("\0")):
-                with open(os.path.join(folder, *rel.split("/")), "rb") as f:
-                    cls.tree[f"doa2u/importer/{name}/{rel}"] = f.read()
+                shown = subprocess.run([*git, "show", f"HEAD:./{rel}"], capture_output=True, check=True)
+                cls.tree[f"doa2u/importer/{name}/{rel}"] = shown.stdout
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="release_assets_")
@@ -284,7 +284,7 @@ class ReleaseAssets(unittest.TestCase):
             self.old({n: d for n, d in self.tree.items() if n != name}, "not there: " + name.split("/", 2)[2])
 
     def test_a_file_too_many(self):
-        self.old({**self.tree, "doa2u/importer/doa2u_importer/stages/numpy.py": b"#"}, "not in this tree: doa2u_importer/stages/numpy.py")
+        self.old({**self.tree, "doa2u/importer/doa2u_importer/stages/numpy.py": b"#"}, "not in this commit: doa2u_importer/stages/numpy.py")
 
     def test_line_ends_do_not_count(self):
         # the packager takes the files as they lie on its PC, where git may have given them other line ends
@@ -292,6 +292,55 @@ class ReleaseAssets(unittest.TestCase):
             self.put(self.PACKAGES[0], {n: d if b"\0" in d else d.replace(b"\r\n", b"\n").replace(b"\n", end) for n, d in self.tree.items()})
             self.assertEqual(self.run_it(self.assets)[0], 0)
         self.assertTrue(any(b"\n" in d and b"\0" not in d for d in self.tree.values()))
+
+    def test_a_change_that_is_not_committed(self):
+        """The package must be the commit's: a change that was packaged and not committed is named, one that only lies there is none."""
+        folders = {}
+
+        def git(*command):
+            subprocess.run(["git", "-C", self.root, "-c", "user.name=a", "-c", "user.email=a@example.com", "-c", "commit.gpgsign=false", *command],
+                           check=True, capture_output=True)
+
+        def change(rel, data):
+            with open(os.path.join(self.root, *rel.split("/")), "wb") as f:
+                f.write(data)
+
+        def look(files):
+            self.put(self.PACKAGES[0], {"doa2u/importer/" + n: d for n, d in files.items()})
+            self.put(self.PACKAGES[1], {"doa2u/importer/" + n: d for n, d in files.items()})
+            with mock.patch.object(release_assets_check, "IMPORTERS", folders):
+                return self.run_it(self.assets)
+        git("init", "-q")
+        committed = {"doa2u_importer/a.py": b"a = 1\n", "doa2u_importer/sub/b.bin": b"\0\r\n", "doa3_importer/c d.py": b"c = 1\r\n"}
+        for rel, data in committed.items():
+            folders[rel.split("/")[0]] = os.path.join(self.root, rel.split("/")[0])
+            os.makedirs(os.path.dirname(os.path.join(self.root, rel)), exist_ok=True)
+            change(rel, data)
+        git("add", ".")
+        git("commit", "-q", "-m", "first")
+        self.assertEqual(look(committed)[0], 0)
+        change("doa2u_importer/a.py", b"a = 2\n")
+        change("doa3_importer/new.py", b"new\n")
+        for add in (False, True):  # added to the index it is still in no commit
+            if add:
+                git("add", ".")
+            with self.subTest(add=add):
+                code, out = look({**committed, "doa2u_importer/a.py": b"a = 2\n", "doa3_importer/new.py": b"new\n"})
+                self.assertEqual((code, out.count(": ok")), (1, 2), out)
+                self.assertEqual(out.count("not in this commit: doa3_importer/new.py; not the same: doa2u_importer/a.py"), 2, out)
+                self.assertEqual(look(committed)[0], 0)
+        git("commit", "-q", "-m", "second")
+        self.assertEqual(look(committed)[0], 1)
+
+    def test_no_commit_to_compare_with(self):
+        """Without an answer from git there is nothing to compare with, so nothing is ok."""
+        with tempfile.TemporaryDirectory(prefix="release_assets_") as folder, \
+                mock.patch.object(release_assets_check, "IMPORTERS", {"doa2u_importer": folder}), \
+                mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": os.path.dirname(folder)}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(release_assets_check.main(["alpha-v0.4.49"], run=None), 1)
+        self.assertIn("git", out.getvalue())
+        self.assertNotIn(": ok", out.getvalue())
 
     def test_a_package_that_cannot_be_read(self):
         name = self.pins[self.PACKAGES[0]]["name"]
@@ -337,6 +386,13 @@ class ReleaseAssets(unittest.TestCase):
             for wrong in ([], ["alpha-v0.4.49", "--packages", folders[0]]):
                 with self.assertRaises(SystemExit):
                     release_assets_check.main(wrong, run=gh)
+
+    def test_it_leaves_no_byte_code(self):
+        """tools/__pycache__ in the tree fails tests/tools/test_release_tools.py, which comes later in the checklist."""
+        kept = os.path.join(self.root, "pyc")
+        subprocess.run([sys.executable, "-I", "-X", "pycache_prefix=" + kept, os.path.join(REPO, "tools", "release_assets_check.py"),
+                        "--packages", self.root], capture_output=True, check=False)
+        self.assertEqual([name for _, _, names in os.walk(kept) for name in names if name.startswith("doa2u_stage")], [])
 
     def test_four_pins(self):
         self.assertEqual(sorted(release_assets_check.PINS), sorted(n for n in os.listdir(REPO) if re.fullmatch(r"doa2u_.*_pin.*\.txt", n)))
@@ -399,6 +455,14 @@ class StageTestRunner(unittest.TestCase):
     GOOD = "    def test_a(self): self.assertTrue(os.path.isdir(os.environ['DOA2U_TEST_FOLDER']) and os.path.isdir(os.environ['DOA4_TEST_FOLDER']))\n"
     SKIP = "    @unittest.skip(%r)\n    def test_%s(self): pass\n"
 
+    # its words come between the test's name and the reason
+    WORDS_FIRST = "    def test_z(self):\n        os.write(2, b'%s\\n')\n        self.skipTest(%r)\n"
+
+    def test_the_same_reason_twice(self):
+        code, out = self.run_it({"test_stage_a.py": self.GOOD + self.SKIP % ("only on Linux", "b") + self.SKIP % ("only on Linux", "c")})
+        self.assertEqual(code, 0, out)
+        self.assertIn("test_stage_a.py: ok, 3 tests, 2 skipped (only on Linux)", out)
+
     def test_a_pass(self):
         log = os.path.join(self.root, "log.txt")
         code, out = self.run_it({"test_stage_a.py": self.GOOD, "test_stage_b.py": self.GOOD + self.SKIP % ("only on Linux", "b"),
@@ -415,6 +479,8 @@ class StageTestRunner(unittest.TestCase):
                 ("no DOA2U", self.GOOD + self.SKIP % ("DOA2U_TEST_FOLDER is not set", "b"), "DOA2U_TEST_FOLDER is not set"),
                 ("no DOA4", self.GOOD + self.SKIP % ("DOA4_TEST_FOLDER is not set", "b"), "DOA4_TEST_FOLDER is not set"),
                 ("no numpy", self.GOOD + self.SKIP % ("numpy is not installed for this Python", "b"), "numpy is not installed"),
+                ("a lost reason", self.GOOD + self.WORDS_FIRST % ("made ready", "DOA2U_TEST_FOLDER is not set"), "1 of 1 "),
+                ("one lost reason of two", self.GOOD + self.SKIP % ("only on Linux", "b") + self.WORDS_FIRST % ("made ready", "only on Linux"), "1 of 2 "),
                 ("no test", "    pass\n", "no test"),
                 ("a failure", self.GOOD + "    def test_b(self): self.fail('here')\n", "here"),
                 ("no suite", "    nothing\n", "nothing")):
