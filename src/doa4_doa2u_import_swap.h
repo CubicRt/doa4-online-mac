@@ -80,10 +80,12 @@ struct SwapGame {
   const char* whole = "library";  // what the texts call one finished import
   // Whether a file of this name can be in one. When given, a good swap removes all but one old one from <root>_old.
   bool (*old_file)(std::string_view name) = nullptr;
+  // CompleteSwapAtStartFor's text names a folder without where it is, and the log gets the whole text.
+  bool short_names = false;
 };
 inline constexpr SwapGame kSwapGame = {"doa2u", "DOA2U"};
 inline constexpr SwapGame kStageSwap = {"doa2u", "DOA2U", "stages", "stages", "removes it", "set of stages",
-                                        doa2u_stages::IsSetFile};
+                                        doa2u_stages::IsSetFile, true};
 
 struct SwapSeams {
   RenameFn rename;                     // empty: RenameNoReplace
@@ -136,13 +138,15 @@ LibraryState FileThere(const std::filesystem::path& path);
 // The file, open for reading. A folder is not open: Linux would open one, and then every read of it fails, that of an
 // istreambuf_iterator with an exception.
 std::ifstream OpenFile(const std::filesystem::path& path);
-// The bytes of a file, at most `most`. kDamaged: it is not there. kUnread: it is there and cannot be read right now. For a
-// small file that can be anything: a read error in the middle is kUnread too, and never an exception.
+// The bytes of a file, at most `most`: a longer file is cut off there, and kWhole all the same. kDamaged: it is not there. kUnread:
+// it is there and cannot be read right now; so is one with a read error in the middle. A file is read whatever it is by now, so
+// without `most` it is this much, far above any manifest, report or marker, and a few hundred times less than a PC's memory.
+inline constexpr uint64_t kReadNowMost = uint64_t(64) << 20;
 struct FileText {
   LibraryState state = LibraryState::kDamaged;
   std::string bytes;
 };
-FileText ReadNow(const std::filesystem::path& path, uint64_t most = UINT64_MAX);
+FileText ReadNow(const std::filesystem::path& path, uint64_t most = kReadNowMost);
 // A library folder against its own manifest.txt: every file a `file <name> <size> <sha1>` line names is there at that
 // size (all sizes first), then has that SHA-1. "" when they do, else the first file that does not and why. Lines it does
 // not understand are not checked, so a manifest without `file` lines (format 1) passes. *checked, when given: the

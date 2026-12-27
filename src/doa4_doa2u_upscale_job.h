@@ -62,6 +62,8 @@ struct UpscaleGate {
 
 // Also where nothing is started because the kept files are gone (doa4_doa2u_stage_choice.cpp).
 inline constexpr std::string_view kNeedsImportText = "Upscaling needs the DOA2U stages to be imported from the disc again.";
+// Instead of it where an update without the disc is offered. DescribeChoice decides that, for the job's line too.
+inline constexpr std::string_view kNeedsUpdateText = "Upscaling needs the DOA2U stages to be updated or imported again.";
 
 // The newest set of stages, as far as this job needs to know.
 struct NewestSet {

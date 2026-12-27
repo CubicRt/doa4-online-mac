@@ -1202,6 +1202,18 @@ class OneWaits(Command):
         self.assertEqual(moves[:5], ["doa2u.finished.ready", "doa2u.finished", "doa2u.ready.before", "doa2u.new", "doa2u.ready"])
         self.assertEqual(sum("doa2u.part" in path for path in self.done), 3 * 3 + 21 + 2)
 
+    def test_the_marker_of_the_replaced_set_is_on_the_disk_before_the_set_moves(self):
+        """A power cut could leave it empty otherwise, and a set without its marker does not count."""
+        self.put("new")
+        work, flushed, real = os.path.join(self.ud, "stages_work"), {}, run._flush
+
+        def flush(path):
+            real(path)
+            flushed[os.path.basename(path)] = (read(path), os.path.isdir(os.path.join(work, "doa2u.finished")))
+        with mock.patch.object(run, "_flush", flush):
+            self.assertEqual(self.command()[0], 0)
+        self.assertEqual(flushed.get("doa2u.finished.ready"), (read(work, "doa2u.finished.ready"), False))
+
 
 class Kept(Command):
     """The DOA2U files that a run keeps in stages_work/sources, and the run that uses them instead of the disc."""

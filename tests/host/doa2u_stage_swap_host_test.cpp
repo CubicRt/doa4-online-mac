@@ -245,7 +245,18 @@ Outcome Start(const imp::SwapGame& game, const fs::path& ud, const State& s, boo
   for (int start = 0; start < 2; ++start) {
     stamp = start == 0 ? "20261128-130000" : "20261128-140000";
     const std::string before = ReadAll(p.C / "manifest.txt");
-    out.said.push_back(imp::CompleteSwapAtStartFor(game, ud, log.Fn(), seams));
+    std::string text = imp::CompleteSwapAtStartFor(game, ud, log.Fn(), seams);
+    if (game.short_names && !text.empty()) {  // the log's last line is the same text with its folders. From here on it stands for it
+      CHECK(!Has(text, doa4::Utf8(ud)) && !log.lines.empty());
+      if (!log.lines.empty()) {
+        std::string names = log.lines.back();
+        for (const fs::path& folder : {p.old, p.N.parent_path(), p.C.parent_path(), ud}) names = Replaced(names, doa4::Utf8(folder / ""), "");
+        CHECK(names == text);
+        text = log.lines.back();
+        log.lines.pop_back();
+      }
+    }
+    out.said.push_back(text);
     const std::string after = ReadAll(p.C / "manifest.txt");
     const std::set<std::string> now = OldNames(p);
     for (const std::string& name : now) {
@@ -381,7 +392,11 @@ void TestTexts() {
   {
     const Places p(Row("no folder"), "stages");
     Make(p, {New::kFile, Mark::kNone, Set::kNone, Mark::kNone, Used::kNone});
-    CHECK(Swap(p) == doa4::Utf8(p.N) + " is not a folder; the DOA2U stages were not put in place (move it away and start again)");
+    // on the screen the folder's name, in the log where it is
+    const std::string text = " is not a folder; the DOA2U stages were not put in place (move it away and start again)";
+    Log log;
+    CHECK(Swap(p, &log) == "doa2u.new" + text);
+    CHECK(log.lines == std::vector<std::string>{doa4::Utf8(p.N) + text});
   }
   {
     const Places p(Row("unfinished"), "stages");
@@ -402,10 +417,23 @@ void TestTexts() {
     };
     const std::string archive = doa4::Utf8(p.old / ("doa2u-" + kStamp));
     CHECK(imp::CompleteSwapAtStartFor(imp::kStageSwap, p.ud, log.Fn(), seams) ==
-          doa4::Utf8(p.N) + " could not be renamed to " + doa4::Utf8(p.C) + " (held); and the previous DOA2U set of stages could not be "
-          "moved back (held): it is now in " + archive + ". The game tries again at its next start");
+          "doa2u.new could not be renamed to doa2u (held); and the previous DOA2U set of stages could not be moved back (held): it is now "
+          "in doa2u-" + kStamp + ". The game tries again at its next start");
+    CHECK(log.Any(doa4::Utf8(p.N) + " could not be renamed to " + doa4::Utf8(p.C) + " (held); and the previous DOA2U set of stages could "
+                  "not be moved back (held): it is now in " + archive));
     CHECK(log.Any(doa4::Utf8(p.C) + " moved to " + archive + " (the previous DOA2U set of stages)"));
   }
+}
+
+void TestNoFolderOnTheScreen() {
+  std::printf("group a folder that cannot be made\n");
+  const Places p(Row("no old folder"), "stages");
+  Make(p, {New::kWhole, Mark::kGood, Set::kNone, Mark::kNone, Used::kFolder});
+  fs::remove_all(p.old);
+  WriteAll(p.old, "a file in its place");
+  Log log;
+  CHECK(Swap(p, &log) == "stages_old could not be made; the DOA2U stages were not put in place");
+  CHECK(log.Any(doa4::Utf8(p.old) + " could not be made"));
 }
 
 // Found open in the review of Task 4c: the newest set is damaged behind a good marker, and an earlier finished one waits.
@@ -728,6 +756,7 @@ int main() {
   g_data = fs::temp_directory_path() / "doa4_doa2u_swap_kinds_test" / ("data-" + std::to_string(now));
   fs::create_directories(g_data);
   TestTexts();
+  TestNoFolderOnTheScreen();
   TestDamagedNewBesideFinished();
   TestOneOldSet();
   TestWhatIsAnOldSet();

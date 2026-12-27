@@ -1005,8 +1005,8 @@ static void TestReport() {
   };
   g_row = "kept_original";
   ready("{\"failed\": [], \"pictures\": {\"all\": 221, \"made\": 200, \"from_store\": 18, \"kept_original\": [\"a/b\", \"a/c\", \"d\"]}}",
-        kReadyLine + " 3 of 221 pictures keep their original texture.");
-  ready("{\"pictures\": {\"kept_original\": [\"a\"], \"all\": 221}}", kReadyLine + " 1 of 221 pictures keeps its original texture.");
+        kReadyLine + " 3 of 221 textures stay original.");
+  ready("{\"pictures\": {\"kept_original\": [\"a\"], \"all\": 221}}", kReadyLine + " 1 of 221 textures stays original.");
   ready("{\"pictures\": {\"all\": 221, \"kept_original\": []}}", kReadyLine);
   g_row = "report_cannot_be_read";  // it costs that text only
   ready("{\"pictures\": {\"all\": 221, \"kept_original\": [\"a\"", kReadyLine);
@@ -1018,7 +1018,7 @@ static void TestReport() {
     World w;
     w.Start();
     w.Finish(w.Run(), "@result current " + report(w, "{\"pictures\": {\"all\": 221, \"kept_original\": [\"a\", \"b\"]}}") + "\n", 0);
-    CHECK_TEXT(w.job->Line(), kNothingLine + " 2 of 221 pictures keep their original texture.");
+    CHECK_TEXT(w.job->Line(), kNothingLine + " 2 of 221 textures stay original.");
   }
 }
 
@@ -1817,7 +1817,7 @@ static void TestImport() {
     const fs::path path = w.ud / "stages_work" / "r.json";
     WriteFile(path, "{\"pictures\": {\"all\": 221, \"kept_original\": [\"a\", \"b\", \"c\"]}}");
     w.Finish(child, "@result ready " + doa4::Utf8(path) + "\n", 0);
-    CHECK_TEXT(w.job->Line(), kReadyLine + " 3 of 221 pictures keep their original texture.");
+    CHECK_TEXT(w.job->Line(), kReadyLine + " 3 of 221 textures stay original.");
     fs::remove_all(w.ud / "stages_work" / "doa2u.new");
     fs::remove(w.ud / "stages_work" / "doa2u.ready");
     w.Tick(1.0, {.importing = true});
@@ -2667,15 +2667,15 @@ static void TestProgress() {
     const std::string head = "Upscaling the DOA2U stages: ";
     // 44 were there from an earlier start. 40 in 60 s: 137 more in 205.5 s
     CHECK_TEXT(line(1.0, "@phase pictures\n"), kStartingLine);
-    CHECK_TEXT(line(1.0, "@progress 44 221\n"), head + "44 of 221 pictures");
+    CHECK_TEXT(line(1.0, "@progress 44 221\n"), head + "44 of 221 textures");
     w.Tick(30.0);
-    CHECK_TEXT(w.job->Line(), head + "44 of 221 pictures");
-    CHECK_TEXT(line(1.0, "@progress 48 221\n"), head + "48 of 221 pictures");  // four are too few to go by
-    CHECK_TEXT(line(29.0, "@progress 84 221\n"), head + "84 of 221 pictures (about 3 minutes left)");
+    CHECK_TEXT(w.job->Line(), head + "44 of 221 textures");
+    CHECK_TEXT(line(1.0, "@progress 48 221\n"), head + "48 of 221 textures");  // four are too few to go by
+    CHECK_TEXT(line(29.0, "@progress 84 221\n"), head + "84 of 221 textures (about 3 minutes left)");
     w.Tick(20.0);  // between two lines it stays
-    CHECK_TEXT(w.job->Line(), head + "84 of 221 pictures (about 3 minutes left)");
-    CHECK_TEXT(line(60.0, "@progress 220 221\n"), head + "220 of 221 pictures (less than a minute left)");
-    CHECK_TEXT(line(1.0, "@progress 221 221\n"), head + "221 of 221 pictures");
+    CHECK_TEXT(w.job->Line(), head + "84 of 221 textures (about 3 minutes left)");
+    CHECK_TEXT(line(60.0, "@progress 220 221\n"), head + "220 of 221 textures (less than a minute left)");
+    CHECK_TEXT(line(1.0, "@progress 221 221\n"), head + "221 of 221 textures");
     CHECK(w.job->state() == State::kRunning);
   }
   g_row = "the_set";  // the pictures are there, the stages are being built: no count, and no time that is left
@@ -2691,7 +2691,7 @@ static void TestProgress() {
     const std::string set = "Upscaling the DOA2U stages: putting the textures together";
     line(1.0, "@phase pictures\n@progress 0 221\n");
     line(60.0, "@progress 100 221\n");
-    CHECK_TEXT(line(60.0, "@progress 221 221\n"), "Upscaling the DOA2U stages: 221 of 221 pictures");
+    CHECK_TEXT(line(60.0, "@progress 221 221\n"), "Upscaling the DOA2U stages: 221 of 221 textures");
     CHECK_TEXT(line(1.0, "@phase set\n"), set);
     CHECK_TEXT(line(20.0, "@progress 223 228\n"), set);
     CHECK(w.job->state() == State::kRunning);
@@ -2731,7 +2731,7 @@ static void TestProgress() {
     CHECK_TEXT(w.job->Line(), kStartingLine);
     next->Say("@progress 100 221\n");
     w.Tick(20.0);
-    CHECK_TEXT(w.job->Line(), "Upscaling the DOA2U stages: 100 of 221 pictures");
+    CHECK_TEXT(w.job->Line(), "Upscaling the DOA2U stages: 100 of 221 textures");
   }
 }
 

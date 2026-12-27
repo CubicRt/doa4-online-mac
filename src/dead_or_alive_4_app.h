@@ -797,6 +797,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     in.config_locked = session_.has_value();
     in.can_import = can_import;
     in.importing = Doa2uImportBusy();
+    in.update_offered = doa4::doa2u_import::UpdateOffered(doa2u_info_.section);
     in.setting = rex::cvar::Query<std::string>("doa4_doa2u_stage_textures");
     in.started_with = Doa2uSwapsDone() ? stages_textures_ : std::nullopt;
     if (upscale_job_) {

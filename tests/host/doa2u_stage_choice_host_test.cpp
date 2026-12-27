@@ -289,6 +289,27 @@ static void TestLock() {
   CHECK(slow.Held(clock, true, slowly) && asked == 2);
 }
 
+static ChoiceInput Extras();
+static NewestSet Set(bool upscaled, bool sources = true);
+static void TestWhatHelps() {  // the button that updates the stages without the disc is there: then the line names it
+  const std::string disc = "Upscaling needs the DOA2U stages to be imported from the disc again.";
+  const std::string any = "Upscaling needs the DOA2U stages to be updated or imported again.", more = " Stages keep the original ones.";
+  for (const bool update : {false, true}) {
+    g_row = update ? "needs_update" : "needs_disc";
+    ChoiceInput in = Extras();
+    in.set = Set(false, false);
+    in.update_offered = update;
+    in.line.clear();
+    CHECK(DescribeChoice(in).line == (update ? any : disc));
+    in.set = Set(false, true);
+    in.state = UpscaleJob::State::kRefused;
+    in.line = disc + more;  // the job's own
+    CHECK(DescribeChoice(in).line == (update ? any : disc) + more);
+    in.line = "Another line. " + disc;
+    CHECK(DescribeChoice(in).line == in.line);
+  }
+}
+
 static void TestUpdate() {
   g_row = "update_called_off";
   CHECK(!UpdateCalledOff(true, false));  // it still checks, loads or puts files in place
@@ -301,7 +322,7 @@ static void TestUpdate() {
 static const std::string kNote = "The game uses this choice from the next start.";
 static const std::string kNeedsDisc = "Upscaling needs the DOA2U stages to be imported from the disc again.";
 
-static NewestSet Set(bool upscaled, bool sources = true) {
+static NewestSet Set(bool upscaled, bool sources) {
   NewestSet set;
   set.readable = true;
   set.upscaled = upscaled;
@@ -544,6 +565,7 @@ int main() {
   TestThreads();
   TestLock();
   TestUpdate();
+  TestWhatHelps();
   TestShown();
   TestSetting();
   TestTexts();

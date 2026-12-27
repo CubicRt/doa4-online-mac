@@ -86,6 +86,7 @@ struct ChoiceInput {
   bool config_locked = false;      // a session process, which saves no setting of this kind
   bool can_import = false;         // Extras: its import button works now
   bool importing = false;          // the DOA2U import is queued or runs
+  bool update_offered = false;     // the button that updates the stages without the disc is there (doa2u_import::UpdateOffered)
   std::string setting;             // doa4_doa2u_stage_textures as it stands, whatever was written there
   std::optional<doa2u_stages::StageTextures> started_with;  // the setting that this start read its stages with; none: it has no stages
   NewestSet set;                   // ReadNewestSet

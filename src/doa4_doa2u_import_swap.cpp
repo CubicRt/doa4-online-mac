@@ -522,8 +522,27 @@ std::string CompleteSwapAtStart(const fs::path& user_data, std::function<void(co
   return CompleteSwapAtStartFor(kSwapGame, user_data, std::move(log), seams);
 }
 
+static std::string CompleteSwap(const SwapGame& game, const fs::path& user_data, const std::function<void(const std::string&)>& log,
+                                const SwapSeams& seams);
+
 std::string CompleteSwapAtStartFor(const SwapGame& game, const fs::path& user_data,
                                    std::function<void(const std::string&)> log, const SwapSeams& seams) {
+  std::string text = CompleteSwap(game, user_data, log, seams);
+  if (text.empty() || !game.short_names) return text;
+  try {
+    if (log) log(text);
+  } catch (...) {
+  }
+  const Folders folders(game, user_data);
+  for (const fs::path& folder : {folders.work, folders.root, folders.old, user_data}) {
+    const std::string where = Utf8(folder / "");
+    for (size_t at = 0; (at = text.find(where, at)) != text.npos;) text.erase(at, where.size());
+  }
+  return text;
+}
+
+static std::string CompleteSwap(const SwapGame& game, const fs::path& user_data, const std::function<void(const std::string&)>& log,
+                                const SwapSeams& seams) {
   const std::string id = game.id, title = game.title, what = title + " " + game.noun;
   const auto say = [&](const std::string& line) {
     try {

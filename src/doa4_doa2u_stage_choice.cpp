@@ -126,6 +126,7 @@ ChoiceView DescribeChoice(const ChoiceInput& in) {
     if (v.line.empty() && v.upscaled && possible && !made && in.set.readable && !in.set.sources && !in.importing) {
       v.line = kNeedsImportText;
     }
+    if (in.update_offered && v.line.starts_with(kNeedsImportText)) v.line.replace(0, kNeedsImportText.size(), kNeedsUpdateText);
     // The job has no line between an import and its next look at the files: then no button either.
     v.stop = !in.line.empty() && (in.state == UpscaleJob::State::kWaiting || in.state == UpscaleJob::State::kDownloading ||
                                   in.state == UpscaleJob::State::kRunning);

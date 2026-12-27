@@ -131,9 +131,9 @@ inline constexpr std::string_view kUpdatingLine =
 // on a disc whose tables read, kDiscExtractBytes (the four files whole: 4,184 MB) when that is not known.
 inline constexpr uint64_t kImportPeakBytes = uint64_t(3) << 30;
 inline constexpr uint64_t kDiscExtractBytes = uint64_t(4184) << 20;
-// The stages: the set (12.8 MB), the DOA2U files that are kept (32.6 MB, twice while they replace others) and a restored
-// DOA2.xbe (8.2 MB) are 86.2 MB.
-inline constexpr uint64_t kStagePeakBytes = uint64_t(96) << 20;
+// The stages: the set with the upscaled textures that it takes over from an older one (49.4 MB, 12.8 MB without them), the DOA2U
+// files that are kept (32.6 MB, twice while they replace others) and a restored DOA2.xbe (8.2 MB) are 122.8 MB.
+inline constexpr uint64_t kStagePeakBytes = uint64_t(136) << 20;
 
 enum class Outcome {
   kRunning,

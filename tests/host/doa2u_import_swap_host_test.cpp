@@ -313,6 +313,9 @@ void TestFolderForAFile() {
     CHECK(all.state == State::kWhole && all.bytes == bytes);
     CHECK(some.state == State::kWhole && some.bytes == bytes.substr(0, 4));
   }
+  fs::resize_file(lib / "file", imp::kReadNowMost + 5);  // what no caller's file can be: nobody asks for so much memory
+  CHECK(imp::ReadNow(lib / "file").bytes.size() == imp::kReadNowMost);
+  WriteAll(lib / "file", "");
 #if !defined(_WIN32)
   // the first page of a process's own memory: it opens, and each read fails
   const fs::path faulty = Row("faulty");

@@ -99,8 +99,7 @@ std::string DownloadText(bool importer, FailCause cause) {
 }
 std::string KeptText(int kept, int all) {
   if (kept <= 0) return {};
-  return " " + std::to_string(kept) + " of " + std::to_string(all) +
-         (kept == 1 ? " pictures keeps its original texture." : " pictures keep their original texture.");
+  return " " + std::to_string(kept) + " of " + std::to_string(all) + (kept == 1 ? " textures stays original." : " textures stay original.");
 }
 
 // ---- Small parts --------------------------------------------------------------------------------------------------------------
@@ -855,7 +854,7 @@ std::string UpscaleJob::Line() const {
     case State::kRunning: {
       if (building_set_) return std::string(kRunningText) + std::string(kSetText);
       if (!last_) return std::string(kRunningText) + "starting";
-      std::string text = std::string(kRunningText) + std::to_string(last_->done) + " of " + std::to_string(total_) + " pictures";
+      std::string text = std::string(kRunningText) + std::to_string(last_->done) + " of " + std::to_string(total_) + " textures";
       const int left = doa2u_import::EtaSeconds(last_->done - first_->done, last_->t - first_->t, total_ - last_->done);
       return left < 0 ? text : text + " (" + doa2u_import::EtaText(left) + ")";
     }

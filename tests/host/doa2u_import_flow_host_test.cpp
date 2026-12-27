@@ -1442,7 +1442,7 @@ static void TestStartChecks() {
     CHECK(flow.result() && flow.result()->bytes_needed == kBothPeaks);
     CHECK(flow.result() && flow.result()->bytes_free == kBothPeaks - 1);
     CHECK_LINES(flow.ResultLines(),
-                Lines{"Needs 3168 MB free in " + doa4::Utf8(e.ud) + "; 3168 MB free. Nothing was changed."});
+                Lines{"Needs 3208 MB free in " + doa4::Utf8(e.ud) + "; 3208 MB free. Nothing was changed."});
     CHECK(f.pending_calls.empty() && f.run_asyncs == 0);
     // exactly the peak is enough
     f.free = kBothPeaks;
@@ -1879,7 +1879,7 @@ static void TestQueuedEdges() {
     CHECK(f.run_asyncs == 0 && f.requests.empty());
     CHECK(flow.result() && flow.result()->outcome == Outcome::kNoSpace);
     CHECK_LINES(flow.ResultLines(),
-                Lines{"Needs 3168 MB free in " + doa4::Utf8(e.ud) + "; 3168 MB free. Nothing was changed."});
+                Lines{"Needs 3208 MB free in " + doa4::Utf8(e.ud) + "; 3208 MB free. Nothing was changed."});
     CHECK(f.pending_calls == std::vector<bool>{true});  // kept set
     CHECK(f.free_paths == (std::vector<fs::path>{e.ud, e.ud}));
   }
@@ -3632,7 +3632,7 @@ static void TestStageParts() {
   CHECK(ProgressFraction(p) == 0.5);
   p.step = Progress::Step::kVerify;
   CHECK(ProgressText(p) == "Checking what is already there");
-  CHECK(kStagePeakBytes == 100663296ull);
+  CHECK(kStagePeakBytes == 142606336ull);
 }
 
 // Every way the costumes can end, each followed by the stages, but not after a cancel.
@@ -5027,7 +5027,7 @@ static void TestStageLines() {
        {head + "the files they are made from could not be used." + stay, log}},
       // D8 "Not enough space": how much
       {"stage_text_space", StageOf(State::kRefused, "no-space", "the disk is full"),
-       {head + "there is not enough free space in ud. They need 96 MB. Make room, then import again." + stay}},
+       {head + "there is not enough free space in ud. They need 136 MB. Make room, then import again." + stay}},
       {"stage_text_locked", StageOf(State::kRefused, "locked", "ud/some where/stages_work/doa2u.ready is in use"),
        {head + "another program is using a file they need (doa2u.ready). Close that program, then import again." + stay}},
       {"stage_text_locked_name", StageOf(State::kRefused, "locked", "stg.afs"),

@@ -533,6 +533,7 @@ class _Run:
                         move(self.finished_ready, self.finished_ready + ".before")
                 importer._write_new(self.finished_ready, kept.read_file(self.ready))
                 undo.append(lambda: reuse.remove_path(self.finished_ready))
+                _flush(self.finished_ready)
                 move(self.new, self.finished)
                 move(self.ready, self.ready + ".before")
             move(self.part, self.new)
