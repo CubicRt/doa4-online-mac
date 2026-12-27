@@ -122,7 +122,7 @@ index a552e0fe..e7335364 100644
      savestate/savestate_miss.cpp
      PROPERTIES SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "/clang:-mno-vzeroupper"
 diff --git a/src/base/savestate/savestate_log.cpp b/src/base/savestate/savestate_log.cpp
-index 6f412cdb..10f73d23 100644
+index c6aa9baa..00d1d6f5 100644
 --- a/src/base/savestate/savestate_log.cpp
 +++ b/src/base/savestate/savestate_log.cpp
 @@ -33,7 +33,9 @@
@@ -152,7 +152,7 @@ index 6f412cdb..10f73d23 100644
  constexpr uint32_t kPageSize = 4096;
  constexpr uint32_t kPageCount = 1u << 20;              // the guest's 4 GB in pages
  constexpr uint32_t kWords = kPageCount / 64;           // a page set: one bit a page
-@@ -157,7 +169,7 @@ uint32_t* KeysOf(uint8_t* chunk) {
+@@ -158,7 +170,7 @@ uint32_t* KeysOf(uint8_t* chunk) {
  
  void PoolLock() {
    while (g_pool_busy.test_and_set(std::memory_order_acquire)) {
@@ -161,7 +161,7 @@ index 6f412cdb..10f73d23 100644
    }
  }
  
-@@ -190,10 +202,14 @@ uint8_t* TakeChunk() {
+@@ -191,10 +203,14 @@ uint8_t* TakeChunk() {
    // rep stosq (8 bytes/iter, 1024-byte key table is 4 KB-aligned), no VEX code (ruling L12) and 8x fewer iterations
    // than rep stosb on CPUs without ERMS (e.g. AMD FX / Zen 1-2).
    static_assert((kChunkPages * sizeof(uint32_t)) % 8 == 0);
@@ -176,7 +176,7 @@ index 6f412cdb..10f73d23 100644
    return chunk;
  }
  
-@@ -259,7 +275,7 @@ void Retire(Frame& frame) {
+@@ -260,7 +276,7 @@ void Retire(Frame& frame) {
  
  void DetectorLock(Frame& frame) {
    while (frame.detector_busy.test_and_set(std::memory_order_acquire)) {
@@ -185,7 +185,7 @@ index 6f412cdb..10f73d23 100644
    }
  }
  
-@@ -386,8 +402,12 @@ bool RangeOk(uint32_t first_page, uint32_t page_count) {
+@@ -387,8 +403,12 @@ bool RangeOk(uint32_t first_page, uint32_t page_count) {
  // Bridge) while remaining fast-string accelerated on ERMS CPUs.
  void CopyPage(uint8_t* to, const uint8_t* from) {
    static_assert(kPageSize % 8 == 0);
@@ -198,7 +198,7 @@ index 6f412cdb..10f73d23 100644
  }
  
  // A miss on a page the log keeps: claim on the key byte, copy, clear the other aliases, release the key (L4).
-@@ -424,7 +444,7 @@ void ClaimAndCopy(uint8_t* map, uint32_t key) {
+@@ -425,7 +445,7 @@ void ClaimAndCopy(uint8_t* map, uint32_t key) {
        state.store(kQuiet, std::memory_order_release);
        return;
      }
@@ -2439,10 +2439,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 00000000..2be63389
+index 00000000..ee377080
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,1983 @@
+@@ -0,0 +1,2065 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -4223,8 +4223,8 @@ index 00000000..2be63389
 +
 +    // A missing or dissimilar neighbor invalidates the pair. Exclude
 +    // pauses and sustained stalls from the steady-state cost estimate.
-+    bool Finish(uint32_t draws, double ms) {
-+      const bool eligible = sampled && draws >= 1440 && ms >= 10 && ms < 30;
++    bool Finish(uint32_t draws, double ms, uint32_t minimum = 1440) {
++      const bool eligible = sampled && draws >= minimum && ms >= 10 && ms < 30;
 +      sampled = false;
 +      if (!eligible) {
 +        first = false;
@@ -4273,8 +4273,90 @@ index 00000000..2be63389
 +      return true;
 +    }
 +  } doa4_map_trial_;
-+  MapLeadTrial doa4_strip_trial_;
-+  MapLeadTrial doa4_second_trial_{false};
++  // Compare the extra padding pack against a scissored clear once per
++  // renderer. Match adjacent frames with the same number of eligible columns.
++  struct PaddingTrial : MapLeadTrial {
++    unsigned columns = 0, previous_columns = 0, attempts = 0;
++    // Require four comparable swaps before spending the bounded trial
++    // budget. Startup can alternate expensive and cheap frames for seconds.
++    unsigned stable = 0;
++    unsigned missed = 0, timing = 0, workload = 0, shape = 0;
++    uint32_t previous_draws = 0;
++    bool candidate = false;
++    PaddingTrial() { enabled = false; }
++    bool Save(bool eligible) {
++      if (hold) return enabled;
++      if (!columns) {
++        candidate = eligible;
++        sampled = candidate && stable >= 4;
++      }
++      ++columns;
++      return sampled && UseLead();
++    }
++    bool Complete(uint32_t draws, double ms) {
++      if (hold) return false;
++      if (sampled) ++attempts;
++      const bool valid = candidate && draws >= 1180 && ms >= 10 && ms < 30;
++      const auto delta = draws > previous_draws ? draws - previous_draws
++                                                : previous_draws - draws;
++      const bool comparable = valid && columns == previous_columns && delta <= 48;
++      if (first && !comparable) {
++        if (!candidate) ++missed;
++        else if (ms < 10 || ms >= 30) ++timing;
++        else if (columns != previous_columns) ++shape;
++        else ++workload;
++      }
++      if (!valid) stable = 0;
++      else if (!comparable) stable = 1;
++      else if (stable < 4) ++stable;
++      previous_draws = draws;
++      candidate = false;
++      if (!comparable) sampled = false;
++      previous_columns = columns;
++      columns = 0;
++      if (Finish(draws, ms, 1180)) return true;
++      // Don't block second-strip scheduling indefinitely in mixed scenes.
++      if (attempts >= 192) {
++        hold = 1;
++        enabled = sampled = first = false;
++        return true;
++      }
++      return false;
++    }
++  } doa4_padding_trial_;
++  // A split can hide CPU work but also forces a tile store and reload.
++  // Measure regular and heavy scenes separately. Bound failed comparisons
++  // so intermittent eligibility cannot starve the second-strip scheduler.
++  struct StripTrial : MapLeadTrial {
++    unsigned attempts = 0;
++    bool Choose() {
++      sampled = true;
++      return UseLead();
++    }
++    bool Measuring() const { return sampled && !hold; }
++    bool Complete(uint32_t draws, double ms, bool heavy, bool compact = false) {
++      if (Measuring()) ++attempts;
++      if (compact ? draws >= 896 : (draws >= 1440) != heavy)
++        draws = 0;
++      if (Finish(draws, ms, compact ? 800 : 1180)) {
++        attempts = 0;
++        return true;
++      }
++      if (attempts >= 192) {
++        first = reversal = false;
++        attempts = 0;
++        hold = 600;
++        return true;
++      }
++      return false;
++    }
++  };
++  StripTrial doa4_strip_trial_, doa4_regular_strip_trial_;
++  StripTrial doa4_compact_trial_{{false}};
++  // Long right strips benefit from splitting in the 4K combat traces.
++  // Shorter passes start joined until the comparison justifies a split.
++  StripTrial doa4_second_trial_;
++  StripTrial doa4_regular_second_trial_{{false}};
 +  bool doa4_wait_left_ = false;
 +  bool doa4_right_pending_ = false;
 +  bool doa4_map_lead_sent_ = false;
@@ -6024,10 +6106,10 @@ index 00000000..2597fde0
 +#endif  // XENIA_GPU_METAL_METAL_EDRAM_AUTHORITY_H_
 diff --git a/include/rex/graphics/metal/metal_edram_msl.h b/include/rex/graphics/metal/metal_edram_msl.h
 new file mode 100644
-index 00000000..a1185da5
+index 00000000..596140df
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_edram_msl.h
-@@ -0,0 +1,2344 @@
+@@ -0,0 +1,2495 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -8049,6 +8131,24 @@ index 00000000..a1185da5
 +      stencil.read(source).r);
 +  xe_store_depth_raw(destination, p, gid, word);
 +}
++kernel void resolve_attachment_depth_raw_2x(
++    depth2d_ms<float, access::read> depth [[texture(0)]],
++    texture2d_ms<uint, access::read> stencil [[texture(1)]],
++    device uint* destination [[buffer(1)]],
++    constant CanonicalResolveParams& p [[buffer(2)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) {
++    return;
++  }
++  uint2 source =
++      xe_resolve_host_pixel(uint2(p.source_x + gid.x, p.source_y + gid.y));
++  // Guest sample zero maps to Metal sample one for 2x D24S8.
++  const uint ms = xe_metal_sample_to_guest(1u, 0u);
++  uint word = xe_pack_depth_stencil(
++      xe_host_to_depth_d24(depth.read(source, ms), p.surface.is_depth),
++      (stencil.read(source, ms).r & 255u));
++  xe_store_depth_raw(destination, p, gid, word);
++}
 +inline void xe_store_depth_raw_fwd(texture2d<uint, access::write> forward, constant XeResolveForward& f, device uint* destination,
 +    constant CanonicalResolveParams& p, uint2 gid, uint word) {
 +  uint2 texel = uint2(p.dest_offset_x + gid.x, p.dest_offset_y + gid.y);
@@ -8098,6 +8198,26 @@ index 00000000..a1185da5
 +  uint word = xe_pack_depth_stencil(
 +      xe_host_to_depth_d24(depth.read(source), p.surface.is_depth),
 +      stencil.read(source).r);
++  xe_store_depth_raw_fwd(forward, f, destination, p, gid, word);
++}
++kernel void resolve_attachment_depth_raw_fwd_2x(
++    depth2d_ms<float, access::read> depth [[texture(0)]],
++    texture2d_ms<uint, access::read> stencil [[texture(1)]],
++    device uint* destination [[buffer(1)]],
++    constant CanonicalResolveParams& p [[buffer(2)]],
++    constant XeResolveForward& f [[buffer(5)]],
++    texture2d<uint, access::write> forward [[texture(2)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) {
++    return;
++  }
++  uint2 source =
++      xe_resolve_host_pixel(uint2(p.source_x + gid.x, p.source_y + gid.y));
++  // Guest sample zero maps to Metal sample one for 2x D24S8.
++  const uint ms = xe_metal_sample_to_guest(1u, 0u);
++  uint word = xe_pack_depth_stencil(
++      xe_host_to_depth_d24(depth.read(source, ms), p.surface.is_depth),
++      (stencil.read(source, ms).r & 255u));
 +  xe_store_depth_raw_fwd(forward, f, destination, p, gid, word);
 +}
 +#define XE_COMMA ,
@@ -8155,6 +8275,119 @@ index 00000000..a1185da5
 +  dst.write(color, origins.zw + gid, 0u);
 +  scene.write(color, uint2(scene_x, 0u) + gid, 0u);
 +}
++// Select 4 averages both guest samples at the same scaled pixel.
++// Their Metal order is reversed, which leaves the sum unchanged. Retain
++// Xenos byte expansion and truncation rather than a hardware float resolve.
++// RGBA8 UNORM inputs. Both expanded 10-bit values sum to at most 2046.
++// Dividing once by eight is identical to truncating the mean then /4.
++inline ushort4 xe_pair_bytes(float4 a, float4 b) {
++  ushort4 x = ushort4(a * 255.0f + 0.5f);
++  ushort4 y = ushort4(b * 255.0f + 0.5f);
++  return (((x + y) << 2) + (x >> 6) + (y >> 6)) >> 3;
++}
++inline float4 xe_rgba8_pair(texture2d_ms<float, access::read> src, uint2 px) {
++  float4 a = src.read(px, 0u), b = src.read(px, 1u);
++#if XE_RESOLVE_AVERAGE_FLOAT
++  return ((a + b) * 0.5f).bgra;
++#else
++  return float4(xe_pair_bytes(a, b).bgra) / 255.0f;
++#endif
++}
++// Guest writeback uses the representative pixel, not the full 3x grid.
++// The host verifies select 4, RGBA8, swap, zero bias and native byte order.
++inline uint xe_pair_word(float4 a, float4 b) {
++#if XE_RESOLVE_AVERAGE_FLOAT
++  return xe_resolve_pack_8888(((a + b) * 0.5f).bgra, 0u);
++#else
++  ushort4 v = xe_pair_bytes(a, b);
++  return uint(v.b) | (uint(v.g) << 8) | (uint(v.r) << 16) | (uint(v.a) << 24);
++#endif
++}
++#if XE_PAIR_HALF && !XE_RESOLVE_AVERAGE_FLOAT
++// Keep both UNORM reads, byte expansion and both stores in 16-bit lanes.
++// Half represents the rounded 0..255 codes exactly. The largest sum is 2046.
++inline half4 xe_pair_half(texture2d_ms<half, access::read> src, uint2 px) {
++  ushort4 x = ushort4(src.read(px, 0u) * 255.0h + 0.5h);
++  ushort4 y = ushort4(src.read(px, 1u) * 255.0h + 0.5h);
++  ushort4 v = (((x + y) << 2) + (x >> 6) + (y >> 6)) >> 3;
++  return half4(v.bgra) * (1.0h / 255.0h);
++}
++#define XE_PAIR_SCALAR half
++#define XE_PAIR_COLOR half4
++#define XE_PAIR_READ xe_pair_half
++#else
++#define XE_PAIR_SCALAR float
++#define XE_PAIR_COLOR float4
++#define XE_PAIR_READ xe_rgba8_pair
++#endif
++kernel void resolve_rgba8_strip_2x(texture2d_ms<XE_PAIR_SCALAR, access::read> src [[texture(1)]],
++                               texture2d_array<XE_PAIR_SCALAR, access::write> dst [[texture(0)]],
++                               constant uint4& origins [[buffer(0)]],
++                               uint2 gid [[thread_position_in_grid]]) {
++  dst.write(XE_PAIR_READ(src, origins.xy + gid), origins.zw + gid, 0u);
++}
++// Same RGBA8 conversion as resolve_rgba8_strip_2x, with a second output
++// for the complete scene. The host verifies both extents before dispatch.
++kernel void resolve_rgba8_scene_2x(texture2d_ms<XE_PAIR_SCALAR, access::read> src [[texture(1)]],
++                               texture2d_array<XE_PAIR_SCALAR, access::write> dst [[texture(0)]],
++                               texture2d_array<XE_PAIR_SCALAR, access::write> scene [[texture(2)]],
++                               constant uint4& origins [[buffer(0)]],
++                               constant uint& scene_x [[buffer(1)]],
++                               uint2 gid [[thread_position_in_grid]]) {
++  XE_PAIR_COLOR color = XE_PAIR_READ(src, origins.xy + gid);
++  dst.write(color, origins.zw + gid, 0u);
++  scene.write(color, uint2(scene_x, 0u) + gid, 0u);
++}
++#undef XE_PAIR_SCALAR
++#undef XE_PAIR_COLOR
++#undef XE_PAIR_READ
++// A strip contains swapped RGBA8 bytes at 3x. Fetch only the center
++// pixel of each guest block. Half precision recovers all 256 UNORM codes.
++inline uint xe_strip_word(half4 color) {
++  ushort4 v = ushort4(color * 255.0h + 0.5h);
++  return uint(v.r) | (uint(v.g) << 8) | (uint(v.b) << 16) | (uint(v.a) << 24);
++}
++kernel void resolve_strip_packed(
++    texture2d_array<half, access::read> src [[texture(0)]],
++    device uchar* destination [[buffer(1)]],
++    constant CanonicalResolveParams& p [[buffer(2)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) return;
++  uint2 texel = uint2(p.dest_offset_x, p.dest_offset_y) + gid;
++  uint off = xe_tiled2d_offset(texel.x, texel.y, p.dest_pitch_aligned, 2u);
++  if (p.dest_extent_bytes && off + 4u > p.dest_extent_bytes) return;
++  uint word = xe_strip_word(src.read(xe_resolve_host_pixel(gid), 0u));
++  *reinterpret_cast<device uint*>(destination + p.dest_base + off) = word;
++}
++kernel void resolve_pair_packed_fwd(
++    texture2d_ms<float, access::read> src [[texture(0)]],
++    device uchar* destination [[buffer(1)]],
++    constant CanonicalResolveParams& p [[buffer(2)]],
++    constant XeResolveForward& f [[buffer(5)]],
++    texture2d<uint, access::write> forward [[texture(2)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) return;
++  uint2 texel = uint2(p.dest_offset_x, p.dest_offset_y) + gid;
++  uint off = xe_tiled2d_offset(texel.x, texel.y, p.dest_pitch_aligned, 2u);
++  if (p.dest_extent_bytes && off + 4u > p.dest_extent_bytes) return;
++  uint2 px = xe_resolve_host_pixel(uint2(p.source_x, p.source_y) + gid);
++  uint word = xe_pair_word(src.read(px, 0u), src.read(px, 1u));
++  *reinterpret_cast<device uint*>(destination + p.dest_base + off) = word;
++  xe_resolve_forward_store(forward, f, texel, uint2(word, 0u));
++ }
++kernel void resolve_pair_packed(
++    texture2d_ms<float, access::read> src [[texture(0)]],
++    device uchar* destination [[buffer(1)]],
++    constant CanonicalResolveParams& p [[buffer(2)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  if (gid.x >= p.width || gid.y >= p.height) return;
++  uint2 texel = uint2(p.dest_offset_x, p.dest_offset_y) + gid;
++  uint off = xe_tiled2d_offset(texel.x, texel.y, p.dest_pitch_aligned, 2u);
++  if (p.dest_extent_bytes && off + 4u > p.dest_extent_bytes) return;
++  uint2 px = xe_resolve_host_pixel(uint2(p.source_x, p.source_y) + gid);
++  uint word = xe_pair_word(src.read(px, 0u), src.read(px, 1u));
++  *reinterpret_cast<device uint*>(destination + p.dest_base + off) = word;
++ }
 +#define XE_DIRECT_COLOR_KERNELS(SUFFIX, TEX_T)                                 \
 +  inline float4 xe_direct_read_color_##SUFFIX(                                 \
 +      TEX_T t, constant CanonicalResolveParams& p, uint rt_format,             \
@@ -18055,10 +18288,10 @@ index 00000000..67ff7af2
 +#endif  // XENIA_GPU_METAL_METAL_PWL_GAMMA_H_
 diff --git a/include/rex/graphics/metal/metal_render_target_cache.h b/include/rex/graphics/metal/metal_render_target_cache.h
 new file mode 100644
-index 00000000..ceea3ce4
+index 00000000..12987b52
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_render_target_cache.h
-@@ -0,0 +1,1359 @@
+@@ -0,0 +1,1364 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -18400,7 +18633,7 @@ index 00000000..ceea3ce4
 +      const CanonicalScatterDest* scatter = nullptr,
 +      ResolveForward* forward = nullptr,
 +      void* direct_depth = nullptr, void* direct_stencil = nullptr);
-+  void* TryDirectSceneDepth(uint32_t base);
++  void* TryDirectSceneDepth(uint32_t base, bool ms);
 +  // Stage B (implement-metal-gpu-visible-resolve-authority): when supplied,
 +  // the packed resolve dispatch writes GUEST-TILED into `destination_buffer`
 +  // (which must then be the shared-memory buffer, whose offset is the guest
@@ -18429,7 +18662,8 @@ index 00000000..ceea3ce4
 +      const CanonicalScatterDest* scatter = nullptr,
 +      // RB_COPY_DEST_INFO copy_dest_number: fixed-point destinations pack
 +      // as unsigned/signed fraction or integer accordingly.
-+      uint32_t dest_number = 0, ResolveForward* forward = nullptr);
++      uint32_t dest_number = 0, ResolveForward* forward = nullptr,
++      const void* resolved_strip = nullptr);
 +  bool PerformCanonicalResolveClear(
 +      const void* command_buffer, uint32_t span_base,
 +      uint32_t row_length_used, uint32_t rows, uint32_t span_pitch,
@@ -19248,8 +19482,8 @@ index 00000000..ceea3ce4
 +  std::unordered_map<uint64_t, void*> attachment_clear_pipelines_;
 +  // Its compute form for single-sample attachments (one generic kernel).
 +  void* attachment_clear_cs_pipeline_ = nullptr;
-+  void* direct_scene_depth_pipeline_ = nullptr;
-+  void* direct_scene_depth_fwd_pipeline_ = nullptr;
++  void* direct_scene_depth_pipeline_[2] = {};
++  void* direct_scene_depth_fwd_pipeline_[2] = {};
 +  void* canonical_depth_raw_resolve_pipeline_ = nullptr;
 +  // XE_METAL_SNAPSHOT_COMPUTE: compute twins of the snapshot resolve passes.
 +  void* canonical_color_snapshot_cs_pipeline_ = nullptr;
@@ -19261,10 +19495,14 @@ index 00000000..ceea3ce4
 +  bool direct_color_ms_ = false;
 +  uint32_t direct_color_rt_format_ = 0;
 +  void* direct_color_cs_pipelines_[2] = {};
-+  void* rgba8_strip_pipeline_ = nullptr;
-+  bool rgba8_strip_failed_ = false;
-+  void* rgba8_scene_pipeline_ = nullptr;
-+  bool rgba8_scene_failed_ = false;
++  void* pair_packed_[2] = {};
++  void* resolved_strip_pack_ = nullptr;
++  bool resolved_strip_failed_ = false;
++  bool pair_failed_[2] = {};
++  void* rgba8_strip_pipeline_[2] = {};
++  bool rgba8_strip_failed_[2] = {};
++  void* rgba8_scene_pipeline_[2] = {};
++  bool rgba8_scene_failed_[2] = {};
 +  void* direct_color_packed_pipelines_[2] = {};
 +  void* canonical_color_packed_resolve_pipeline_ = nullptr;
 +  // Resolve forwarding variants of the scatter kernels.
@@ -75281,10 +75519,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 00000000..b88349be
+index 00000000..2c2e7051
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,24498 @@
+@@ -0,0 +1,24577 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -82162,7 +82400,11 @@ index 00000000..b88349be
 +  // Also reset an incomplete trial on a suppressed presentation.
 +  if (doa4_map_trial_.sampled) doa4_map_trial_.Finish(0, 0);
 +  if (doa4_strip_trial_.sampled) doa4_strip_trial_.Finish(0, 0);
++  if (doa4_compact_trial_.sampled) doa4_compact_trial_.Finish(0, 0);
++  if (doa4_regular_strip_trial_.sampled) doa4_regular_strip_trial_.Finish(0, 0);
 +  if (doa4_second_trial_.sampled) doa4_second_trial_.Finish(0, 0);
++  if (doa4_regular_second_trial_.sampled) doa4_regular_second_trial_.Finish(0, 0);
++  if (doa4_padding_trial_.columns) doa4_padding_trial_.Complete(0, 0);
 +  doa4_wait_left_ = doa4_right_pending_ = false;
 +  doa4_map_lead_sent_ = false;
 +  doa4_lead_submission_ = 0;
@@ -82894,9 +83136,23 @@ index 00000000..b88349be
 +
 +// After a left-column resolve, allow one additional submission during
 +// the next long 640-wide pass. Avoid short post passes and deep queues.
++uint32_t Doa4RightTarget(uint32_t prior) {
++  return prior >= 1440 ? 320u : 288u;
++}
++
++// Low draw counts can still saturate the GPU with 4K multisampling.
++// Only probe a single boundary in an already identified scene pass.
++bool Doa4CompactStrip(uint32_t prior, uint32_t draws, uint32_t pitch,
++                      uint32_t msaa, bool query, bool pass, uint8_t late,
++                      uint64_t submitted, uint64_t done) {
++  return prior >= 800 && prior < 896 && draws == 192 && pitch == 640 &&
++         msaa == 1 && !query && pass && __builtin_popcount(unsigned(late)) >= 6 &&
++         done <= submitted && submitted - done <= 1;
++}
++
 +bool Doa4SecondStrip(uint32_t prior, uint32_t draws, uint32_t pitch,
 +                     bool query, bool pass, uint64_t submitted, uint64_t done) {
-+  return prior >= 1440 && draws == 320 && pitch == 640 && !query && pass &&
++  return prior >= 1180 && draws == Doa4RightTarget(prior) && pitch == 640 && !query && pass &&
 +         done <= submitted && submitted - done <= 1;
 +}
 +
@@ -83140,11 +83396,18 @@ index 00000000..b88349be
 +        Doa4QueueBehindMapPair(submission_counter_, completed, doa4_lead_submission_,
 +                              doa4_previous_draws_, draws_since_commit_, pitch,
 +                              zpd_query_open_, frame_open_, doa4_strip_target_);
-+    const bool queued = (late_start && completed < submission_counter_) || behind_pair || (can_queue &&
++    static const bool compact_enabled = metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_COMPACT_STRIP"), false);
++    const bool compact = compact_enabled && can_queue && doa4_sustained_lag_ &&
++        draws_since_commit_ == 192 && !doa4_map_lead_sent_ &&
++        Doa4CompactStrip(doa4_previous_draws_, draws_since_commit_, pitch,
++            uint32_t(register_file_->Get<reg::RB_SURFACE_INFO>().msaa_samples),
++            zpd_query_open_, frame_open_, doa4_late_swaps_, submission_counter_, completed);
++    const bool queued = ((compact || late_start) && completed < submission_counter_) || behind_pair || (can_queue &&
 +        Doa4QueueScene(submission_counter_, completed, doa4_late_swaps_,
 +                       doa4_previous_draws_, draws_since_commit_, pitch,
 +                       zpd_query_open_, frame_open_, doa4_strip_target_));
-+    bool split = late_start || queued || Doa4SubmitFirstStrip(doa4_previous_draws_, draws_since_commit_,
++    bool split = compact || late_start || queued || Doa4SubmitFirstStrip(doa4_previous_draws_, draws_since_commit_,
 +          pitch, zpd_query_open_, completed >= submission_counter_,
 +          doa4_sustained_lag_, doa4_strip_target_);
 +    // Only vary an optional submission after the map decision has settled.
@@ -83152,12 +83415,22 @@ index 00000000..b88349be
 +    // resolve commits still run in their original order.
 +    static const bool tune_strip = metal::ParseMetalEnvironmentFlag(
 +        std::getenv("XE_METAL_DOA4_4K_TUNE_STRIP"), false);
-+    if (split && tune_strip && frame_open_ && doa4_sustained_lag_ &&
-+        doa4_previous_draws_ >= 1440 && doa4_map_trial_.sampled &&
-+        !doa4_map_trial_.enabled && !doa4_map_trial_.reversal &&
-+        doa4_map_trial_.hold && doa4_map_trial_.hold <= 536) {
-+      doa4_strip_trial_.sampled = true;
-+      split = doa4_strip_trial_.UseLead();
++    // With map leads off the map policy is already fixed. Give the
++    // one-time padding comparison priority when scene clears are present.
++    const bool maps_fixed = !doa4_map_lead_sent_ &&
++        (!doa4_map_trial_.sampled || (!doa4_map_trial_.enabled &&
++         !doa4_map_trial_.reversal && doa4_map_trial_.hold &&
++         doa4_map_trial_.hold <= 536));
++    const bool padding_busy = !doa4_padding_trial_.hold &&
++        (doa4_padding_trial_.previous_columns || doa4_padding_trial_.sampled);
++    if (compact) {
++      split = doa4_compact_trial_.Choose();
++      if (!split) doa4_first_strip_pending_ = false;
++    } else if (split && tune_strip && frame_open_ && doa4_sustained_lag_ &&
++        doa4_previous_draws_ >= 1180 && maps_fixed && !padding_busy) {
++      auto& trial = doa4_previous_draws_ >= 1440 ? doa4_strip_trial_
++                                                : doa4_regular_strip_trial_;
++      split = trial.Choose();
 +      if (!split) doa4_first_strip_pending_ = false;
 +    }
 +    if (split) {
@@ -83176,25 +83449,29 @@ index 00000000..b88349be
 +      doa4_strip_draws_ += draws_since_commit_;
 +      // Measure both submission paths so a queued batch can also
 +      // move the threshold back down if the GPU starts waiting for it.
-+      doa4_timing_strip_ = doa4_sustained_lag_ && (!queued || Doa4WideBalance());
++      doa4_timing_strip_ = !compact && doa4_sustained_lag_ && (!queued || Doa4WideBalance());
 +      EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
 +      static const bool second = metal::ParseMetalEnvironmentFlag(
 +          std::getenv("XE_METAL_DOA4_4K_SECOND_STRIP"), false);
 +      doa4_wait_left_ = second && boundary_only && overlap_strip && doa4_sustained_lag_ &&
-+          doa4_previous_draws_ >= 1440 && !doa4_map_trial_.sampled &&
-+          !doa4_strip_trial_.sampled && AsyncSubmissionEnabled();
++          doa4_previous_draws_ >= 1180 && !doa4_map_trial_.sampled &&
++          !doa4_strip_trial_.Measuring() && !doa4_regular_strip_trial_.Measuring() &&
++          AsyncSubmissionEnabled();
 +      doa4_timing_strip_ = false;
 +    }
 +  }
-+  if (doa4_right_pending_ && draws_since_commit_ >= 320) {
++  if (doa4_right_pending_ &&
++      draws_since_commit_ >= Doa4RightTarget(doa4_previous_draws_)) {
 +    doa4_right_pending_ = false;
 +    if (boundary_only && frame_command_buffer_ && doa4_sustained_lag_ &&
 +        Doa4SecondStrip(doa4_previous_draws_, draws_since_commit_,
 +            (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu,
 +            zpd_query_open_, frame_open_, submission_counter_,
 +            completed_submission_.load(std::memory_order_acquire))) {
-+      doa4_second_trial_.sampled = true;
-+      if (doa4_second_trial_.UseLead())
++      // Keep the second submission policy fixed during padding comparisons.
++      auto& trial = doa4_previous_draws_ >= 1440 ? doa4_second_trial_
++                                                : doa4_regular_second_trial_;
++      if (doa4_padding_trial_.sampled ? trial.enabled : trial.Choose())
 +        EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
 +    }
 +  }
@@ -91412,7 +91689,8 @@ index 00000000..b88349be
 +        resolve_info.height_div_8 == 90 && dst.pitch_aligned_div_32 == 40 &&
 +        !dst.offset_x_div_8 && !dst.offset_y_div_8 && resolve_info.copy_dest_extent_length;
 +    doa4_right_pending_ = left;
-+    if (left || draws_since_commit_ >= 320) doa4_wait_left_ = false;
++    if (left || draws_since_commit_ >= Doa4RightTarget(doa4_previous_draws_))
++      doa4_wait_left_ = false;
 +  }
 +  const bool draw_limit = s_resolve_commit_min_draws &&
 +                          draws_since_commit_ >= s_resolve_commit_min_draws;
@@ -91896,13 +92174,16 @@ index 00000000..b88349be
 +            static const bool fuse_4k = metal::ParseMetalEnvironmentFlag(
 +                std::getenv("XE_METAL_DOA4_4K_FUSE_SCENE"), false);
 +            const auto& coord = resolve_info.coordinate_info;
++            static const bool fuse_msaa = metal::ParseMetalEnvironmentFlag(
++                std::getenv("XE_METAL_DOA4_4K_MSAA_RESOLVE"), false);
++            const auto samples = uint32_t(resolve_info.color_edram_info.msaa_samples);
++            const auto select = uint32_t(resolve_info.copy_dest_coordinate_info.copy_sample_select);
 +            const bool candidate = fuse_4k &&
 +                Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
 +                resolve_info.copy_dest_info.copy_dest_swap &&
 +                !coord.edram_offset_x_div_8 && !coord.edram_offset_y_div_8 &&
-+                !uint32_t(resolve_info.copy_dest_coordinate_info.copy_sample_select) &&
++                ((!samples && !select) || (fuse_msaa && samples == 1 && select == 4)) &&
 +                !resolve_info.copy_dest_info.copy_dest_layer &&
-+                !uint32_t(resolve_info.color_edram_info.msaa_samples) &&
 +                !dest_int_bits && exp_bias_scale == 1.0f &&
 +                (Doa4FuseSceneColumn(resolve_info.copy_dest_base, 0, resolve_info.copy_dest_base) ||
 +                 Doa4FuseSceneColumn(resolve_info.copy_dest_base - 0x14000, 640,
@@ -92556,7 +92837,8 @@ index 00000000..b88349be
 +                          ? uint32_t(
 +                                resolve_info.copy_dest_info.copy_dest_number)
 +                          : 0u,
-+                      forwarding ? &forward : nullptr);
++                      forwarding ? &forward : nullptr,
++                      scene_written && resolved ? snap : nullptr);
 +            } else {
 +              id<MTLCommandBuffer> wb_cb =
 +                  (__bridge id<MTLCommandBuffer>)frame_command_buffer_;
@@ -92919,12 +93201,16 @@ index 00000000..b88349be
 +      }();
 +      const auto& depth = resolve_info.depth_edram_info;
 +      const auto& dest = resolve_info.copy_dest_coordinate_info;
++      static const bool allow_ms_depth = metal::ParseMetalEnvironmentFlag(
++          std::getenv("XE_METAL_DOA4_4K_MSAA_DEPTH"), false);
++      const bool ms_depth = depth.msaa_samples == xenos::MSAASamples::k2X;
 +      const bool packed_only = packed_scene && snap &&
 +          Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
 +          render_target_cache_->sample_edram_raster_enabled() &&
 +          rw == 640 && rh == 720 && span_base == depth.base_tiles &&
-+          span_pitch == 8 && span_row_length == 8 && span_rows == 45 &&
-+          depth.pitch_tiles == 8 && depth.msaa_samples == xenos::MSAASamples::k1X && !is_float24 &&
++          span_pitch == 8 && span_row_length == 8 && depth.pitch_tiles == 8 && !is_float24 &&
++          ((depth.msaa_samples == xenos::MSAASamples::k1X && span_rows == 45) ||
++           (allow_ms_depth && ms_depth && span_rows == 90)) &&
 +          !resolve_info.coordinate_info.edram_offset_x_div_8 &&
 +          !resolve_info.coordinate_info.edram_offset_y_div_8 &&
 +          !uint32_t(dest.copy_sample_select) && dest.pitch_aligned_div_32 == 40 &&
@@ -92933,7 +93219,7 @@ index 00000000..b88349be
 +          !resolve_info.copy_dest_info.copy_dest_layer &&
 +          uint32_t(resolve_info.copy_dest_info.copy_dest_format) == 22;
 +      id<MTLTexture> direct_depth = packed_only
-+          ? (__bridge id<MTLTexture>)render_target_cache_->TryDirectSceneDepth(span_base)
++          ? (__bridge id<MTLTexture>)render_target_cache_->TryDirectSceneDepth(span_base, ms_depth)
 +          : nil;
 +      id<MTLTexture> direct_stencil =
 +          [direct_depth newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
@@ -93173,8 +93459,8 @@ index 00000000..b88349be
 +            if (direct_depth) ++direct;
 +            else ++fallback;
 +            if (((direct + fallback - 1) & 255) == 0)
-+              REXLOG_INFO("MetalSceneDepth: direct={} canonical={} skipped-r32f={}",
-+                          direct, fallback, direct + fallback);
++              REXLOG_INFO("MetalSceneDepth: direct={} canonical={} skipped-r32f={} latest={}x",
++                          direct, fallback, direct + fallback, ms_depth ? 2 : 1);
 +          }
 +          if (writeback_encoded && !depth_scatter &&
 +              IssueCopyGpuResolveLog()) {
@@ -97851,20 +98137,38 @@ index 00000000..b88349be
 +      intervals[(count - 1) & 127] =
 +          std::chrono::duration<double, std::milli>(now - previous_swap).count();
 +    }
-+    if (doa4_second_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
-+                                 count ? intervals[(count - 1) & 127] : 0.0)) {
-+      const auto& trial = doa4_second_trial_;
-+      REXLOG_INFO("MetalSecondTrial swap#{}: {} matched pairs, split={:.3f} joined={:.3f} ms, "
++    if (doa4_padding_trial_.Complete(draw_count_ - doa4_swap_draw_base_,
++                                     count ? intervals[(count - 1) & 127] : 0.0)) {
++      const auto& trial = doa4_padding_trial_;
++      if (trial.pairs < 32) {
++        REXLOG_INFO("MetalPaddingTrial swap#{}: {} matched pairs in {} attempts, keeping scissored "
++                    "(missed={} timing={} draws={} columns={})",
++                    count, trial.pairs, trial.attempts, trial.missed, trial.timing,
++                    trial.workload, trial.shape);
++      } else REXLOG_INFO("MetalPaddingTrial swap#{}: {} matched pairs, native={:.3f} scissored={:.3f} ms, "
 +                  "vote={} selected={}", count, trial.pairs, trial.lead_ms / trial.pairs,
-+                  trial.batch_ms / trial.pairs, trial.votes, trial.enabled ? "split" : "joined");
++                  trial.batch_ms / trial.pairs, trial.votes, trial.enabled ? "native" : "scissored");
 +    }
-+    if (doa4_strip_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
-+                                 count ? intervals[(count - 1) & 127] : 0.0)) {
-+      const auto& trial = doa4_strip_trial_;
-+      REXLOG_INFO("MetalStripTrial swap#{}: {} matched pairs, split={:.3f} joined={:.3f} ms, "
-+                  "vote={} selected={}", count, trial.pairs, trial.lead_ms / trial.pairs,
-+                  trial.batch_ms / trial.pairs, trial.votes, trial.enabled ? "split" : "joined");
-+    }
++    auto finish_strip = [&](StripTrial& trial, bool heavy, const char* label,
++                            bool compact = false) {
++      if (!trial.Complete(draw_count_ - doa4_swap_draw_base_,
++                          count ? intervals[(count - 1) & 127] : 0.0, heavy, compact)) return;
++      const char* band = compact ? "compact" : heavy ? "heavy" : "regular";
++      const char* choice = trial.enabled ? "split" : "joined";
++      if (trial.pairs < 32) {
++        REXLOG_INFO("{} swap#{}: {} {} pairs in 192 attempts, keeping {}",
++                    label, count, band, trial.pairs, choice);
++        return;
++      }
++      REXLOG_INFO("{} swap#{}: {} {} matched pairs, split={:.3f} joined={:.3f} ms, "
++                  "vote={} selected={}", label, count, band, trial.pairs, trial.lead_ms / trial.pairs,
++                  trial.batch_ms / trial.pairs, trial.votes, choice);
++    };
++    finish_strip(doa4_compact_trial_, false, "MetalStripTrial", true);
++    finish_strip(doa4_regular_second_trial_, false, "MetalSecondTrial");
++    finish_strip(doa4_second_trial_, true, "MetalSecondTrial");
++    finish_strip(doa4_regular_strip_trial_, false, "MetalStripTrial");
++    finish_strip(doa4_strip_trial_, true, "MetalStripTrial");
 +    if (doa4_map_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
 +                               count ? intervals[(count - 1) & 127] : 0.0)) {
 +      const auto& trial = doa4_map_trial_;
@@ -97992,6 +98296,19 @@ index 00000000..b88349be
 +          texture_cache_ ? texture_cache_->slots_free() : 0,
 +          texture_cache_ ? texture_cache_->slots_stale() : 0, gpu_alloc_mb,
 +          cb_error_count_);
++      // Sample the OS thermal state alongside frame timings; never override
++      // the GPU governor or introduce a GPU fence to collect this diagnostic.
++      NSProcessInfo* process_info = [NSProcessInfo processInfo];
++      const char* thermal_state = "unknown";
++      switch (process_info.thermalState) {
++        case NSProcessInfoThermalStateNominal: thermal_state = "nominal"; break;
++        case NSProcessInfoThermalStateFair: thermal_state = "fair"; break;
++        case NSProcessInfoThermalStateSerious: thermal_state = "serious"; break;
++        case NSProcessInfoThermalStateCritical: thermal_state = "critical"; break;
++        default: break;
++      }
++      REXLOG_INFO("MetalPowerState swap#{}: thermal={} low-power-mode={}",
++                  count, thermal_state, bool([process_info isLowPowerModeEnabled]));
 +      if (discrete_mirror_) {
 +        REXLOG_INFO(
 +            "MetalDiscreteMirror swap#{}: uploads {:.1f}/frame {:.1f} KB/frame, "
@@ -107091,10 +107408,10 @@ index 00000000..5fdd76fd
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_render_target_cache.mm b/src/gpu/xenos/metal/metal_render_target_cache.mm
 new file mode 100644
-index 00000000..7420c1e8
+index 00000000..625154d0
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_render_target_cache.mm
-@@ -0,0 +1,9033 @@
+@@ -0,0 +1,9156 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -107267,6 +107584,8 @@ index 00000000..7420c1e8
 +    @"XE_EDRAM_TILE_HEIGHT_SAMPLES" :
 +        [NSString stringWithFormat:@"%uu", tile_height_samples],
 +    @"XE_RESOLVE_AVERAGE_FLOAT" : average_float ? @"1" : @"0",
++    @"XE_PAIR_HALF" : ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_HALF_PAIR"), false) ? @"1" : @"0",
 +  };
 +  return options;
 +}
@@ -107659,16 +107978,24 @@ index 00000000..7420c1e8
 +  }
 +  attachment_clear_pipelines_.clear();
 +  release_compute_pipeline(attachment_clear_cs_pipeline_);
-+  release_compute_pipeline(direct_scene_depth_pipeline_);
-+  release_compute_pipeline(direct_scene_depth_fwd_pipeline_);
++  for (unsigned i = 0; i < 2; ++i) {
++    release_compute_pipeline(direct_scene_depth_pipeline_[i]);
++    release_compute_pipeline(direct_scene_depth_fwd_pipeline_[i]);
++  }
 +  release_compute_pipeline(canonical_depth_raw_resolve_pipeline_);
 +  release_compute_pipeline(canonical_color_packed_resolve_pipeline_);
 +  release_compute_pipeline(canonical_depth_raw_fwd_pipeline_);
 +  release_compute_pipeline(canonical_color_packed_fwd_pipeline_);
-+  release_compute_pipeline(rgba8_strip_pipeline_);
-+  rgba8_strip_failed_ = false;
-+  release_compute_pipeline(rgba8_scene_pipeline_);
-+  rgba8_scene_failed_ = false;
++  release_compute_pipeline(resolved_strip_pack_);
++  resolved_strip_failed_ = false;
++  for (unsigned i = 0; i < 2; ++i) {
++    release_compute_pipeline(pair_packed_[i]);
++    pair_failed_[i] = false;
++    release_compute_pipeline(rgba8_strip_pipeline_[i]);
++    rgba8_strip_failed_[i] = false;
++    release_compute_pipeline(rgba8_scene_pipeline_[i]);
++    rgba8_scene_failed_[i] = false;
++  }
 +  release_compute_pipeline(direct_color_packed_fwd_pipelines_[0]);
 +  release_compute_pipeline(direct_color_packed_fwd_pipelines_[1]);
 +  release_compute_pipeline(canonical_resolve_clear_pipeline_);
@@ -113060,36 +113387,41 @@ index 00000000..7420c1e8
 +    // generic path also packs, unpacks and interprets all guest formats.
 +    static const bool strip_enabled = ParseMetalEnvironmentFlag(
 +        std::getenv("XE_METAL_RGBA8_STRIP"), false);
-+    if (strip_enabled && !rgba8_strip_failed_ && sx >= 2 && !is_depth &&
-+        direct_color_source_ && !direct_color_ms_ && !msaa_samples &&
-+        !sample_select && dest_swap && !is_64bpp && !dest_int_bits &&
++    static const bool pair_enabled = ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_MSAA_RESOLVE"), false);
++    const bool pair = pair_enabled && sx == 3 && sy == 3 && direct_color_ms_ &&
++        msaa_samples == 1 && sample_select == 4 && width == 640 && height == 720;
++    if (strip_enabled && !rgba8_strip_failed_[pair] && sx >= 2 && !is_depth &&
++        direct_color_source_ && (pair || (!direct_color_ms_ && !msaa_samples && !sample_select)) &&
++        dest_swap && !is_64bpp && !dest_int_bits &&
 +        exp_bias_scale == 1.0f && direct_color_rt_format_ == 0u &&
 +        storage_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
 +        destination.pixelFormat == MTLPixelFormatRGBA8Unorm) {
 +      id<MTLTexture> src = (__bridge id<MTLTexture>)direct_color_texture_;
 +      if (src.pixelFormat == MTLPixelFormatRGBA8Unorm &&
++          (!pair || (src.sampleCount == 2 && src.textureType == MTLTextureType2DMultisample)) &&
 +          (uint64_t(source_x) + clipped_width) * sx <= src.width &&
 +          (uint64_t(source_y) + clipped_height) * sy <= src.height) {
-+        if (!rgba8_strip_pipeline_) {
++        if (!rgba8_strip_pipeline_[pair]) {
 +          id<MTLLibrary> lib = (__bridge id<MTLLibrary>)canonical_materialize_library_;
-+          id<MTLFunction> fn = [lib newFunctionWithName:@"resolve_rgba8_strip"];
++          id<MTLFunction> fn = [lib newFunctionWithName:(pair ? @"resolve_rgba8_strip_2x" : @"resolve_rgba8_strip")];
 +          NSError* error = nil;
 +          id<MTLComputePipelineState> ps = fn ?
 +              [device newComputePipelineStateWithFunction:fn error:&error] : nil;
 +          if (ps) {
-+            rgba8_strip_pipeline_ = (__bridge_retained void*)ps;
-+            REXLOG_INFO("MetalResolve: direct RGBA8 strip path active");
++            rgba8_strip_pipeline_[pair] = (__bridge_retained void*)ps;
++            REXLOG_INFO("MetalResolve: direct RGBA8 strip path active ({}x MSAA)", pair ? 2 : 1);
 +          } else {
-+            rgba8_strip_failed_ = true;
++            rgba8_strip_failed_[pair] = true;
 +            REXLOG_WARN("MetalResolve: using generic RGBA8 resolve");
 +          }
 +        }
-+        if (rgba8_strip_pipeline_) {
++        if (rgba8_strip_pipeline_[pair]) {
 +          id<MTLComputePipelineState> ps =
-+              (__bridge id<MTLComputePipelineState>)rgba8_strip_pipeline_;
++              (__bridge id<MTLComputePipelineState>)rgba8_strip_pipeline_[pair];
 +          id<MTLTexture> scene = (__bridge id<MTLTexture>)scene_output;
 +          const uint32_t scaled_x = scene_x * sx;
-+          bool write_scene = scene && scene_written && !rgba8_scene_failed_ &&
++          bool write_scene = scene && scene_written && !rgba8_scene_failed_[pair] &&
 +              scene != destination && scene != src && scene.device == device &&
 +              scene.textureType == MTLTextureType2DArray &&
 +              scene.pixelFormat == destination.pixelFormat &&
@@ -113097,23 +113429,23 @@ index 00000000..7420c1e8
 +              !dest_x_offset && !dest_y_offset && (scene_x == 0 || scene_x == width) &&
 +              destination.width == width * sx && destination.height == height * sy &&
 +              scene.width == destination.width * 2 && scene.height == destination.height;
-+          if (write_scene && !rgba8_scene_pipeline_) {
++          if (write_scene && !rgba8_scene_pipeline_[pair]) {
 +            id<MTLLibrary> lib = (__bridge id<MTLLibrary>)canonical_materialize_library_;
-+            id<MTLFunction> fn = [lib newFunctionWithName:@"resolve_rgba8_scene"];
++            id<MTLFunction> fn = [lib newFunctionWithName:(pair ? @"resolve_rgba8_scene_2x" : @"resolve_rgba8_scene")];
 +            NSError* error = nil;
 +            id<MTLComputePipelineState> dual = fn ?
 +                [device newComputePipelineStateWithFunction:fn error:&error] : nil;
 +            if (dual) {
-+              rgba8_scene_pipeline_ = (__bridge_retained void*)dual;
++              rgba8_scene_pipeline_[pair] = (__bridge_retained void*)dual;
 +              REXLOG_INFO("MetalScene: dual output ready {}x{}", scene.width, scene.height);
 +            } else {
-+              rgba8_scene_failed_ = true;
++              rgba8_scene_failed_[pair] = true;
 +              write_scene = false;
 +              REXLOG_WARN("MetalScene: falling back to strip copy: {}",
 +                          error ? error.localizedDescription.UTF8String : "kernel unavailable");
 +            }
 +          }
-+          if (write_scene) ps = (__bridge id<MTLComputePipelineState>)rgba8_scene_pipeline_;
++          if (write_scene) ps = (__bridge id<MTLComputePipelineState>)rgba8_scene_pipeline_[pair];
 +          id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
 +          if (encoder) {
 +            const uint32_t origins[] = {source_x * sx, source_y * sy,
@@ -113265,9 +113597,9 @@ index 00000000..7420c1e8
 +
 +// Read only the center sample of each 3x3 block. Leave the attachment
 +// authoritative so later non-resolve consumers still synchronize normally.
-+void* MetalRenderTargetCache::TryDirectSceneDepth(uint32_t base) {
++void* MetalRenderTargetCache::TryDirectSceneDepth(uint32_t base, bool ms) {
 +  using Location = MetalEdramAuthorityTracker::Location;
-+  constexpr uint32_t count = 8 * 45;
++  const uint32_t count = 8 * (ms ? 90u : 45u);
 +  if (base > ::rex::xenos::kEDRAMTileCount - count ||
 +      GetDrawResolutionScaleX() != 3 || GetDrawResolutionScaleY() != 3 ||
 +      !sample_edram_raster_enabled_ || !canonical_edram_) return nullptr;
@@ -113276,7 +113608,7 @@ index 00000000..7420c1e8
 +  if (!target) return nullptr;
 +  const auto& key = target->GetKey();
 +  if (!key.is_depth || key.base_tiles != base || key.GetPitchTiles() != 8 ||
-+      key.msaa_samples != xenos::MSAASamples::k1X ||
++      key.msaa_samples != (ms ? xenos::MSAASamples::k2X : xenos::MSAASamples::k1X) ||
 +      key.GetDepthFormat() != xenos::DepthRenderTargetFormat::kD24S8)
 +    return nullptr;
 +  for (uint32_t t = base; t < base + count; ++t) {
@@ -113284,17 +113616,20 @@ index 00000000..7420c1e8
 +    if (tile.location != Location::kAttachment ||
 +        tile.authority_attachment != owner) return nullptr;
 +  }
-+  id<MTLTexture> tex = (__bridge id<MTLTexture>)target->texture();
++  void* attachment = ms ? target->msaa_texture() : target->texture();
++  id<MTLTexture> tex = (__bridge id<MTLTexture>)attachment;
 +  if (!tex || tex.width < 1920 || tex.height < 2160 ||
 +      tex.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 ||
-+      tex.textureType != MTLTextureType2D ||
++      tex.textureType != (ms ? MTLTextureType2DMultisample : MTLTextureType2D) ||
++      tex.sampleCount != (ms ? 2u : 1u) ||
++      (ms && MsaaStencilExtract(tex.device)) ||
 +      !EnsureCanonicalMaterializePipeline() ||
-+      !EnsureResolveForwardPipeline(direct_scene_depth_pipeline_,
-+                                    "resolve_attachment_depth_raw") ||
-+      !EnsureResolveForwardPipeline(direct_scene_depth_fwd_pipeline_,
-+                                    "resolve_attachment_depth_raw_fwd"))
++      !EnsureResolveForwardPipeline(direct_scene_depth_pipeline_[ms],
++                                    ms ? "resolve_attachment_depth_raw_2x" : "resolve_attachment_depth_raw") ||
++      !EnsureResolveForwardPipeline(direct_scene_depth_fwd_pipeline_[ms],
++                                    ms ? "resolve_attachment_depth_raw_fwd_2x" : "resolve_attachment_depth_raw_fwd"))
 +    return nullptr;
-+  return target->texture();
++  return attachment;
 +}
 +
 +bool MetalRenderTargetCache::ResolveCanonicalDepthToBuffer(
@@ -113378,7 +113713,8 @@ index 00000000..7420c1e8
 +    encoder.label = @"rtcache:direct-scene-depth";
 +    const bool fwd = scatter && forward;
 +    [encoder setComputePipelineState:(__bridge id<MTLComputePipelineState>)(
-+        fwd ? direct_scene_depth_fwd_pipeline_ : direct_scene_depth_pipeline_)];
++        fwd ? direct_scene_depth_fwd_pipeline_[msaa_samples == 1]
++            : direct_scene_depth_pipeline_[msaa_samples == 1])];
 +    if (fwd) BindResolveForward((__bridge void*)encoder, *forward);
 +    [encoder setTexture:(__bridge id<MTLTexture>)direct_depth atIndex:0];
 +    [encoder setTexture:(__bridge id<MTLTexture>)direct_stencil atIndex:1];
@@ -113419,7 +113755,7 @@ index 00000000..7420c1e8
 +    uint32_t dest_bpp_log2, uint32_t dest_endian, bool raw_copy,
 +    void* destination_buffer, uint32_t width, uint32_t height,
 +    const CanonicalScatterDest* scatter, uint32_t dest_number,
-+    ResolveForward* forward) {
++    ResolveForward* forward, const void* resolved_strip) {
 +  xenos::ColorRenderTargetFormat storage_format =
 +      xenos::GetStorageColorFormat(xenos::ColorRenderTargetFormat(format));
 +  if (storage_format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA) {
@@ -113517,10 +113853,57 @@ index 00000000..7420c1e8
 +      BindResolveForward((__bridge void*)encoder, *forward);
 +    }
 +  }
++  // Specialize only the verified 2x scene scatter. Reuse the generic
++  // forwarding bindings and fall back if either pipeline is unavailable.
++  id<MTLTexture> packed_source =
++      direct ? (__bridge id<MTLTexture>)direct_color_texture_ : nil;
++  static const bool fast_pair = ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_PAIR_PACK"), false);
++  if (fast_pair && direct && direct_color_ms_ && scatter && !raw_copy &&
++      GetDrawResolutionScaleX() == 3 && GetDrawResolutionScaleY() == 3 &&
++      width == 640 && height == 720 && msaa_samples == 1 && sample_select == 4 &&
++      !direct_color_rt_format_ && !uint32_t(storage_format) && !is_64bpp &&
++      dest_swap && exp_bias_scale == 1.0f && dest_format == 6 && dest_bpp_log2 == 2 &&
++      !dest_number && !dest_endian && !(scatter->dest_base & 3)) {
++    id<MTLTexture> tex = (__bridge id<MTLTexture>)direct_color_texture_;
++    const bool fwd = forward && forward->encoded;
++    // The fused dispatch already performed the guest's exact integer
++    // average and channel swap. Reuse its local strip, never a cached
++    // assembly or another frame. Float averaging rounds differently.
++    static const bool reuse = ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_REUSE_STRIP"), false) &&
++        !std::getenv("XE_METAL_RESOLVE_AVERAGE_FLOAT");
++    id<MTLTexture> strip = (__bridge id<MTLTexture>)resolved_strip;
++    if (reuse && !resolved_strip_failed_ && !fwd && !source_x && !source_y &&
++        strip && strip.textureType == MTLTextureType2DArray &&
++        strip.width == 1920 && strip.height == 2160 &&
++        strip.pixelFormat == MTLPixelFormatRGBA8Unorm &&
++        (strip.usage & MTLTextureUsageShaderRead)) {
++      const bool first = !resolved_strip_pack_;
++      if (EnsureResolveForwardPipeline(resolved_strip_pack_, "resolve_strip_packed")) {
++        pipeline = (__bridge id<MTLComputePipelineState>)resolved_strip_pack_;
++        packed_source = strip;
++        if (first) REXLOG_INFO("MetalPairPack: reusing resolved 4K strip for guest scatter");
++      } else {
++        resolved_strip_failed_ = true;
++      }
++    }
++    if (packed_source == tex && !pair_failed_[fwd] && tex.sampleCount == 2 &&
++        tex.pixelFormat == MTLPixelFormatRGBA8Unorm &&
++        tex.textureType == MTLTextureType2DMultisample) {
++      const bool first = !pair_packed_[fwd];
++      if (EnsureResolveForwardPipeline(pair_packed_[fwd],
++              fwd ? "resolve_pair_packed_fwd" : "resolve_pair_packed")) {
++        pipeline = (__bridge id<MTLComputePipelineState>)pair_packed_[fwd];
++        if (first) REXLOG_INFO("MetalPairPack: 2x scene scatter active, forwarding={}", fwd);
++      } else {
++        pair_failed_[fwd] = true;
++      }
++    }
++  }
 +  [encoder setComputePipelineState:pipeline];
 +  if (direct) {
-+    [encoder setTexture:(__bridge id<MTLTexture>)direct_color_texture_
-+                atIndex:0];
++    [encoder setTexture:packed_source atIndex:0];
 +    [encoder setBytes:&direct_color_rt_format_
 +               length:sizeof(direct_color_rt_format_)
 +              atIndex:3];
@@ -113540,6 +113923,12 @@ index 00000000..7420c1e8
 +  return true;
 +}
 +
++static bool SceneMsaaClearEnabled() {
++  static const bool enabled = ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_MSAA_CLEAR"), false);
++  return enabled;
++}
++
 +// Stricter than the load-action hint below: no padding, partial tile,
 +// sample selection or wrap may depend on the old attachment contents.
 +static bool WholeSceneClear(uint32_t sx, uint32_t sy, uint32_t span_base,
@@ -113547,9 +113936,11 @@ index 00000000..7420c1e8
 +                            uint32_t base, uint32_t surface_pitch, uint32_t msaa,
 +                            bool wide, uint32_t x, uint32_t y, uint32_t width,
 +                            uint32_t height, uint32_t tile_count) {
-+  return sx == 3 && sy == 3 && !msaa && !wide && !x && !y &&
++  // 2x doubles the number of sample rows, not the tile pitch.
++  if (msaa > 1 || (msaa == 1 && width != 640)) return false;
++  return sx == 3 && sy == 3 && !wide && !x && !y &&
 +         (width == 640 || width == 1280) && height == 720 &&
-+         row_length == width / 80 && rows == height / 16 &&
++         row_length == width / 80 && rows == (msaa ? 90u : 45u) &&
 +         pitch == row_length && surface_pitch == pitch && span_base == base &&
 +         uint64_t(base) + uint64_t(rows) * pitch <= tile_count;
 +}
@@ -113588,7 +113979,7 @@ index 00000000..7420c1e8
 +      std::getenv("XE_METAL_DOA4_4K_CLEAR"), false);
 +  id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)command_buffer;
 +  bool encoded = false;
-+  if (fast_clear && !whole_scene_clear_failed_ &&
++  if (fast_clear && !whole_scene_clear_failed_ && (!msaa_samples || SceneMsaaClearEnabled()) &&
 +      WholeSceneClear(GetDrawResolutionScaleX(), GetDrawResolutionScaleY(),
 +                      span_base, row_length_used, rows, span_pitch, base_tiles,
 +                      surface_pitch_tiles, msaa_samples, is_64bpp, source_x,
@@ -113624,8 +114015,8 @@ index 00000000..7420c1e8
 +          if (is_depth) ++scene_depth_clears_;
 +          else ++scene_color_clears_;
 +          if (((scene_depth_clears_ + scene_color_clears_ - 1) & 511) == 0)
-+            REXLOG_INFO("MetalSceneClear: whole depth={} color={}",
-+                        scene_depth_clears_, scene_color_clears_);
++            REXLOG_INFO("MetalSceneClear: whole depth={} color={} latest={}x",
++                        scene_depth_clears_, scene_color_clears_, 1u << msaa_samples);
 +        }
 +      }
 +    }
@@ -113969,15 +114360,37 @@ index 00000000..7420c1e8
 +// The padded row is outside the guest clear. Only discard it if every
 +// tile has an independent source. Unknown tiles cannot be recovered.
 +static bool ScenePaddingBacked(const MetalEdramAuthorityTracker& tracker,
-+                               MetalEdramAuthorityTracker::AttachmentId attachment) {
++                               MetalEdramAuthorityTracker::AttachmentId attachment,
++                               uint32_t samples) {
 +  using Location = MetalEdramAuthorityTracker::Location;
-+  for (uint32_t t = 360; t < 368; ++t) {
++  if (samples != 1 && samples != 2) return false;
++  for (uint32_t t = 360 * samples; t < 368 * samples; ++t) {
 +    const auto& tile = tracker.tile(t);
 +    if (tile.location == Location::kCanonical) continue;
 +    if (tile.location != Location::kAttachment || !tile.authority_attachment ||
 +        tile.authority_attachment == attachment) return false;
 +  }
 +  return true;
++}
++
++// Only save a contiguous run owned by this 2x color attachment. Never
++// pack a different attachment, an unknown tile or a partial scene row.
++static bool ScenePaddingRun(const MetalEdramAuthorityTracker& tracker,
++                            MetalEdramAuthorityTracker::AttachmentId attachment,
++                            uint32_t& first, uint32_t& end) {
++  using Location = MetalEdramAuthorityTracker::Location;
++  first = end = 0;
++  for (uint32_t t = 720; t < 736; ++t) {
++    const auto& tile = tracker.tile(t);
++    if (tile.location == Location::kCanonical) continue;
++    if (tile.location != Location::kAttachment || !tile.authority_attachment)
++      return false;
++    if (tile.authority_attachment != attachment) continue;
++    if (end && end != t) return false;
++    if (!end) first = t;
++    end = t + 1;
++  }
++  return end != 0;
 +}
 +
 +bool MetalRenderTargetCache::PerformAttachmentColorResolveClear(
@@ -114067,7 +114480,10 @@ index 00000000..7420c1e8
 +  static const bool strip_load = ParseMetalEnvironmentFlag(
 +      std::getenv("XE_METAL_DOA4_4K"), false) && ParseMetalEnvironmentFlag(
 +      std::getenv("XE_METAL_DOA4_4K_STRIP_LOAD"), false);
++  const uint32_t samples = ms ? 2u : 1u;
 +  const bool padded_scene = strip_load && base_tiles == 0 && width == 640 &&
++      (!ms || (SceneMsaaClearEnabled() && msaa_samples == 1)) &&
++      texture.sampleCount == samples &&
 +      texture.width == 1920 && texture.height == 2208 &&
 +      texture.pixelFormat == MTLPixelFormatRGBA8Unorm &&
 +      color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
@@ -114076,8 +114492,32 @@ index 00000000..7420c1e8
 +                      span_base, row_length_used, rows, span_pitch, base_tiles,
 +                      surface_pitch_tiles, msaa_samples, is_64bpp, source_x,
 +                      source_y, width, height, ::rex::xenos::kEDRAMTileCount);
-+  const bool discard_padding = padded_scene &&
-+      ScenePaddingBacked(canonical_authority_, attachment);
++  bool discard_padding = padded_scene &&
++      ScenePaddingBacked(canonical_authority_, attachment, samples);
++  static const bool save_padding = ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_SAVE_PADDING"), false);
++  if (save_padding && padded_scene && ms) {
++    uint32_t first, end;
++    static const bool tune = ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_TUNE_PADDING"), false);
++    auto& cp = command_processor_;
++    const bool eligible = cp.doa4_sustained_lag_ && cp.doa4_previous_draws_ >= 1180 &&
++        !cp.doa4_map_trial_.sampled && !cp.doa4_strip_trial_.Measuring() &&
++        !cp.doa4_regular_strip_trial_.Measuring() &&
++        !cp.doa4_second_trial_.sampled && !cp.doa4_regular_second_trial_.sampled;
++    // Count scene columns before checking ownership. A successful save
++    // can leave the next column backed, which must not invalidate its pair.
++    const bool save = !tune || cp.doa4_padding_trial_.Save(eligible);
++    if (save && !discard_padding &&
++        ScenePaddingRun(canonical_authority_, attachment, first, end)) {
++      // Save at most 48 host rows before the load action clears all 2208.
++      // Recheck authority after the pack. Its clean copy is invalidated
++      // below only if the clear encoder succeeds.
++      if (!PrepareCanonicalEdramForResolve(first, end - first, 1, end - first))
++        return false;
++      discard_padding = ScenePaddingBacked(canonical_authority_, attachment, samples);
++    }
++  }
 +  bool used_native_clear = false;
 +  auto mark_cleared = [&]() {
 +    if (MetalCommandProcessor::PassCensusEnabled()) {
@@ -114089,7 +114529,7 @@ index 00000000..7420c1e8
 +      if (used_native_clear) {
 +        // The canonical words did not change. Drop only this texture's
 +        // clean copies so a later read materializes the original padding.
-+        for (uint32_t t = 360; t < 368; ++t) {
++        for (uint32_t t = 360 * samples; t < 368 * samples; ++t) {
 +          const auto& tile = canonical_authority_.tile(t);
 +          if (tile.location == MetalEdramAuthorityTracker::Location::kCanonical &&
 +              tile.clean_attachment == attachment) {
@@ -114101,8 +114541,8 @@ index 00000000..7420c1e8
 +        ++strip_scissor_clears_;
 +      }
 +      if (((strip_native_clears_ + strip_scissor_clears_ - 1) & 511) == 0)
-+        REXLOG_INFO("MetalStripLoad: native={} scissored={}",
-+                    strip_native_clears_, strip_scissor_clears_);
++        REXLOG_INFO("MetalStripLoad: native={} scissored={} latest={}x",
++                    strip_native_clears_, strip_scissor_clears_, samples);
 +    } else {
 +      for (uint32_t row = 0; row < rows; ++row) {
 +        const uint32_t start = span_base + row * span_pitch;
@@ -114122,7 +114562,7 @@ index 00000000..7420c1e8
 +  // A full RGBA8 clear can discard the previous contents entirely.
 +  // Compare actual dimensions: 640x720 strips can have padded tile rows,
 +  // which require the scissored path unless independently backed.
-+  if (!ms && !(texture.usage & MTLTextureUsageShaderWrite) &&
++  if ((!ms || discard_padding) && !(texture.usage & MTLTextureUsageShaderWrite) &&
 +      color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
 +      !x0 && !y0 && w == texture.width && (h == texture.height || discard_padding)) {
 +    PendingClearLoad value{};
@@ -131339,7 +131779,7 @@ index 99669dc1..45b66f43 100644
      if (views_.all_views[n]) {
        size_t length = kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1;
 diff --git a/src/kernel/savestate_glue.cpp b/src/kernel/savestate_glue.cpp
-index db56dc6f..d10313fa 100644
+index 4a381ac5..5546a779 100644
 --- a/src/kernel/savestate_glue.cpp
 +++ b/src/kernel/savestate_glue.cpp
 @@ -93,8 +93,10 @@ bool EnableFor(rex::kernel::TitleRuntime& runtime) {
@@ -131355,3 +131795,24 @@ index db56dc6f..d10313fa 100644
    if (!Enable(setup)) {
      return false;
    }
+diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
+index 8c988aaf..f95d761d 100644
+--- a/src/gpu/xenos/xenos_settings.h
++++ b/src/gpu/xenos/xenos_settings.h
+@@ -12,6 +12,7 @@
+ 
+ #include <string>
+ 
++#include <rex/platform.h>
+ #include <rex/setting.h>
+ #include <rex/types.h>
+ 
+@@ -95,7 +96,7 @@ class XenosSettings : public SettingOwner {
+       "stutter but may cause brief visual artifacts while pipelines are being prepared");
+   REX_SETTING(bool, native_2x_msaa, true, "Enable native 2x MSAA");
+   REX_SETTING(
+-      bool, force_1x_msaa, false,
++      bool, force_1x_msaa, bool(REX_PLATFORM_MAC),
+       "Draw guest 2x MSAA render targets as 1x (faster on lower-end GPUs; rougher 3D edges)",
+       kRequiresRestart);
+   REX_SETTING(bool, depth_float24_round, false, "Round float24 depth values");

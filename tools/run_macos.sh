@@ -20,6 +20,12 @@ if [[ ! -x "$build/dead_or_alive_4" ]]; then
   exit 1
 fi
 # Assemble both scaled scene strips from the current swap.
+# Average both samples and assemble the scene in the same compute pass.
+export XE_METAL_DOA4_4K_MSAA_RESOLVE="${XE_METAL_DOA4_4K_MSAA_RESOLVE:-1}"
+# Pack the selected 2x scene color directly into tiled guest memory.
+export XE_METAL_DOA4_4K_HALF_PAIR="${XE_METAL_DOA4_4K_HALF_PAIR:-1}"
+export XE_METAL_DOA4_4K_REUSE_STRIP="${XE_METAL_DOA4_4K_REUSE_STRIP:-1}"
+export XE_METAL_DOA4_4K_PAIR_PACK="${XE_METAL_DOA4_4K_PAIR_PACK:-1}"
 # Only fuse known ordinary 3x columns. Keep the high pair on separate blits.
 export XE_METAL_DOA4_4K_FUSE_SCENE="${XE_METAL_DOA4_4K_FUSE_SCENE:-1}"
 export XE_METAL_DOA4_DUAL_SCENE="${XE_METAL_DOA4_DUAL_SCENE:-0}"
@@ -73,8 +79,16 @@ export XE_METAL_WATER_PREVIEW="${XE_METAL_WATER_PREVIEW-$build/water-reflection.
 export XE_METAL_DOA4_4K_STRIP_LOAD="${XE_METAL_DOA4_4K_STRIP_LOAD:-1}"
 # Overwrite complete 3x tile spans without first copying discarded pixels.
 export XE_METAL_DOA4_4K_CLEAR="${XE_METAL_DOA4_4K_CLEAR:-1}"
+# Full 2x strips cover 720 tiles. Preserve all 16 padding tiles separately.
+export XE_METAL_DOA4_4K_MSAA_CLEAR="${XE_METAL_DOA4_4K_MSAA_CLEAR:-1}"
+# Save only the 2x color padding when it prevents a native full clear.
+export XE_METAL_DOA4_4K_SAVE_PADDING="${XE_METAL_DOA4_4K_SAVE_PADDING:-1}"
+# Keep the extra copy only when matched combat frames benefit from it.
+export XE_METAL_DOA4_4K_TUNE_PADDING="${XE_METAL_DOA4_4K_TUNE_PADDING:-1}"
 # Pack 3x scene depth directly from its verified owner when the bridge is off.
 export XE_METAL_DOA4_4K_DIRECT_DEPTH="${XE_METAL_DOA4_4K_DIRECT_DEPTH:-1}"
+# Read the selected guest sample directly from eligible 2x depth strips.
+export XE_METAL_DOA4_4K_MSAA_DEPTH="${XE_METAL_DOA4_4K_MSAA_DEPTH:-1}"
 # Decode the tiled guest depth buffer, including both 640-wide strips.
 export XE_METAL_DEPTH_BRIDGE="${XE_METAL_DEPTH_BRIDGE:-0}"
 # Record aggregate GPU timings alongside the existing 128-frame stats.
@@ -119,6 +133,7 @@ export XE_METAL_DOA4_BATCH_POST="${XE_METAL_DOA4_BATCH_POST:-1}"
 export XE_METAL_DOA4_VBLANK_SLEEP="${XE_METAL_DOA4_VBLANK_SLEEP:-1}"
 # Heavy combat consistently favored batching and a separate scene strip.
 # Compare a second scene submission only on sustained heavy frames.
+export XE_METAL_DOA4_4K_COMPACT_STRIP="${XE_METAL_DOA4_4K_COMPACT_STRIP:-1}"
 export XE_METAL_DOA4_4K_SECOND_STRIP="${XE_METAL_DOA4_4K_SECOND_STRIP:-1}"
 # Allow the timing feedback to move the split beyond 288 draws.
 export XE_METAL_DOA4_4K_LONG_STRIP="${XE_METAL_DOA4_4K_LONG_STRIP:-1}"

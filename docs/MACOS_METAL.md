@@ -1,7 +1,7 @@
 # Experimental macOS ARM64 native Metal build
 
-This is a development build of DOA4 Online 0.4.47, not an upstream supported release.
-It uses the fork from `netplay_sdk.txt` (7610efeb39d46c36de49eb125efc9c3f4d4f6fc5)
+This is a development build of DOA4 Online 0.4.48, not an upstream supported release.
+It uses the fork from `netplay_sdk.txt` (cb548b425295c05136df35b371e8cf78413f97fe)
 with a native Metal driver adapted from ReXGlue pull request #634
 (`f5a34069d3f0daeb2c7fa5a075a1e0a361ede149`), itself derived from macXenos.
 The driver and shader/header source notices remain intact. The Windows and Linux
@@ -84,13 +84,35 @@ The preset expects the SDK and shader converter dependencies under
 `out/sdk-source`. It uses the local native build of DXIL conversion. The
 game's executable and library modules are under `out/build/mac-arm64-metal`.
 
+## Recover generated sources after an upstream pull
+
+Since 0.4.48, upstream no longer tracks `generated/` in the public
+repository. Generate it from your own extracted game (see
+`docs/BUILDING.md`, section 8). The manifest expects the game under
+`../xex/DOA4`; if you already extracted it to `out/game-data/DOA4`,
+a symlink at the expected location is sufficient.
+
+The rollback patch tool checks the number of generated translation units
+and instruction counts. Existing checkouts can reuse the previous
+partition map from local history if it was removed by the pull. For
+example, find the last pre-removal revision with
+`git log --all -- generated/default/codegen.partition.json`, then
+restore only that partition map locally and regenerate. Do not commit
+or publish the regenerated files.
+
+```sh
+out/sdk-source/rexglue-sdk/out/mac-arm64/rexglue codegen dead_or_alive_4_manifest.toml --ignore-stamp --threads 4
+cmake --preset mac-arm64-metal -U DOA4_NETPLAY_VERSION
+cmake --build --preset mac-arm64-metal -j 4
+```
+
 ## Source recovery if the SDK build folder is removed
 
 Clone the pinned SDK into `out/sdk-source/rexglue-sdk` and check out the
 commit from `netplay_sdk.txt`; initialize all its submodules recursively.
 Apply `patches/rexglue-b4fd1327-macos-metal.patch` from that SDK checkout,
 exactly once. The filename identifies the original SDK base. The patch also
-applies cleanly to `7610efeb` and includes
+applies cleanly to `cb548b42` and includes
 the recovered BSD-licensed Metal reference driver and local adaptations,
 so downloading the removed fork again is not necessary.
 
@@ -170,11 +192,15 @@ Run `python3 tests/macos/check_whole_clear.py` for CPU address and boundary test
 ### Direct scene depth at 3×
 
 With the depth bridge off, the launcher skips the unused R32F conversion for
-aligned single-sample 640×720 D24S8 scene columns at 3×. The snapshot stays
-registered for alias tracking. When all 360 tiles belong to one matching
+aligned 640×720 D24S8 scene columns at 3×. The snapshot stays registered
+for alias tracking. When all tiles (360 at 1× or 720 at 2×) belong to one matching
 depth attachment, the raw resolve reads the center of each 3×3 block and
 packs depth and stencil straight into the existing guest writeback path.
-Mixed ownership or an unavailable stencil view retains canonical packing.
+At 2× MSAA the game selects guest sample zero, which is Metal sample one.
+Mixed ownership, bit-plane stencil extraction or an unavailable stencil
+view retains canonical packing. Check `MetalSceneDepth` for direct and
+fallback counts. To disable just the 2× depth optimization, run
+`XE_METAL_DOA4_4K_MSAA_DEPTH=0 ./tools/run_macos.sh`.
 The optimization leaves clear operations and framebuffer pairing unchanged.
 
 Compare the same stage with `XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`
@@ -271,8 +297,36 @@ render scale, run the following from the project root.
 XE_METAL_SCENE_STRIPS=0 XE_METAL_RGBA8_STRIP=0 ./tools/run_macos.sh
 ```
 
-Set render scale to 2× in Graphics and restart for 2560×1440. The “Disable
-2x MSAA” checkbox reduces sampling cost independently of the render scale.
+Set render scale to 2× in Graphics and restart for 2560×1440. Fresh Mac
+installations default to single sampling. To enable 2× MSAA, uncheck
+“Disable 2x MSAA” in Game → Video → Anti-aliasing and restart. Saved
+choices take precedence over this default.
+
+At 3× with 2× MSAA enabled, the Mac launcher sets
+`XE_METAL_DOA4_4K_MSAA_RESOLVE=1`. Eligible 640×720 RGBA8 columns use both
+samples with the same Xenos averaging as the generic path. For known scene
+buffers the same dispatch writes both the column and its part of the full
+scene. Look for `direct RGBA8 strip path active (2x MSAA)` and
+`fused 4K columns` in the log. Compare with
+`XE_METAL_DOA4_4K_MSAA_RESOLVE=0 ./tools/run_macos.sh` to use the generic
+2× resolve without changing antialiasing or resolution.
+
+For 3× rendering with 2× MSAA, the scene shader expands each normalized
+byte to ten bits and averages the two samples using 16-bit integers.
+The `MetalPairPack` log confirms the specialized tiled writeback is active
+for swapped RGBA8 scene columns. It retains the original guest addresses,
+extent checks and optional texture forwarding. To isolate the writeback
+change, run `XE_METAL_DOA4_4K_PAIR_PACK=0 ./tools/run_macos.sh`.
+
+The Mac launcher enables two further 3× MSAA optimizations. Set
+`XE_METAL_DOA4_4K_HALF_PAIR=0` to restore float texture reads and writes.
+The default half path retains integer averaging. The optional float
+averaging mode always uses float reads and writes.
+With `XE_METAL_DOA4_4K_REUSE_STRIP=1`, eligible guest writes read the
+center pixel of each 3×3 block from the strip just resolved in the same
+operation. Look for `MetalPairPack: reusing resolved 4K strip`. Forwarded
+writes and incompatible formats retain the original source. Set the flag
+to zero to compare against reading both MSAA samples again.
 
 At 3× (3840×2160), the launcher sets `XE_METAL_DOA4_4K=1`. With
 `XE_METAL_DOA4_4K_BOUNDARY=1`, pending effect maps can submit just before
@@ -328,6 +382,14 @@ reports the subset of strip submissions that used the lower thresholds.
 For a same-stage comparison with the original thresholds, run
 `XE_METAL_DOA4_4K_ADAPTIVE=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
 
+For 3× with 2× MSAA the launcher also tests an early submission at 192
+draws when the previous frame had 800–895 draws. This requires six late
+intervals in the last eight, an open 640-wide scene pass after batched maps,
+no active visibility query and at most one outstanding submission.
+`MetalStripTrial` reports this group as `compact`. It starts joined and
+uses the same paired comparison as other strips, independently of their
+timing history. Disable with `XE_METAL_DOA4_4K_COMPACT_STRIP=0`.
+
 At 3× the launcher batches effect maps by default. Set
 `XE_METAL_DOA4_4K_MAP_LEAD=1` to try early submission. During sustained
 lag after at least 896 draws in the preceding frame, one batch of 16 to 64
@@ -346,20 +408,27 @@ before measuring again. Reversing an established winner requires two
 consecutive wins, with a shorter wait of 96 eligible frames between them. Set
 `XE_METAL_DOA4_4K_TUNE_MAPS=0` to keep the existing map lead setting.
 
-With both options above and `XE_METAL_DOA4_4K_TUNE_STRIP=1`, a batching win starts a wait of 64 eligible frames before the renderer compares
-an early submission of the first scene strip with keeping that pass open.
-`MetalStripTrial` uses the same paired timing rules and pauses during map
-comparisons. It leaves resolution, draw order and required synchronization
-unchanged. Set `XE_METAL_DOA4_4K_TUNE_STRIP=0` to keep the original split policy.
+At 3× the launcher keeps the early first submission when eligible.
+Set `XE_METAL_DOA4_4K_TUNE_STRIP=1` to benchmark it again. With map
+leads disabled, Metal can compare submitting the first scene strip early
+with keeping the render pass open. When map tuning is active, a batching
+win must settle for 64 eligible frames first. The padding comparison takes
+priority. `MetalStripTrial` tracks regular (1,180–1,439 draws) and heavy
+(1,440 or more) frames separately. Each comparison needs 32 matched pairs.
+After 192 unsuccessful attempts the current policy stays in place for
+600 eligible frames. Second-strip tuning can proceed during a hold if
+the first strip still splits. Required synchronization and draw order
+are unchanged. Set `XE_METAL_DOA4_4K_TUNE_STRIP=0` for the original policy.
 
 At 3× the launcher also enables `XE_METAL_DOA4_4K_SECOND_STRIP=1`.
 After an early first split and a left 640×720 resolve into a 1280-wide
-image, the next long 640-wide pass can submit at 320 draws. This requires
-sustained lag, at least 1,440 prior draws, an open pass, no open visibility
-query and at most one outstanding submission. The renderer compares
-32 similar frame pairs using the rules above. `MetalSecondTrial` reports
-the measured swap intervals. An inconclusive initial result keeps the
-pass joined. Disable this experiment with
+image, the next 640-wide pass can submit at 288 draws for regular
+workloads or 320 for heavy workloads. This requires sustained lag, at
+least 1,180 prior draws, an open pass, no open visibility query and at
+most one outstanding submission. `MetalSecondTrial` measures each workload
+separately using the same 32-pair comparison and attempt limit. Regular
+frames start joined and heavy frames start split. Inconclusive results
+keep the current choice. Disable this experiment with
 `XE_METAL_DOA4_4K_SECOND_STRIP=0 ./tools/run_macos.sh`.
 
 `MetalGpuGaps` groups gaps between completed Metal command buffers by
@@ -404,11 +473,34 @@ for the single-sample RGBA8 scene at tile zero. `MetalScene: compressible
 4K strip` confirms the allocation mode.
 
 With `XE_METAL_DOA4_4K_STRIP_LOAD=1`, a full 1920×2160 scene clear on
-the 1920×2208 attachment can use a native Metal clear if all eight extra
-tiles have independent backing. The renderer invalidates any clean copies
-of those tiles held by this attachment. Unknown tiles and tiles owned by
-this attachment keep the scissored path. The guest clear still covers
-exactly 360 tiles. Whole contiguous clear spans update ownership once.
+the 1920×2208 attachment can use a native Metal clear if all padding
+tiles have independent backing (eight at 1× or sixteen at 2× MSAA).
+At 2×, if the current attachment owns a single contiguous run in tiles
+720–735, the renderer first copies that run to canonical EDRAM and
+rechecks ownership. Unknown or fragmented padding keeps the scissored
+clear. Use `XE_METAL_DOA4_4K_SAVE_PADDING=0 ./tools/run_macos.sh` to
+disable this copy and compare `MetalStripLoad` counts and GPU time.
+The launcher compares native and scissored clears once per renderer during
+sustained lag. Sampling starts after four consecutive eligible frames with
+equal scene column counts, 10 to under 30 ms per swap and at most 48 draws of
+change between neighbors. This keeps alternating startup workloads from
+using up the comparison budget. Count columns before checking whether a
+previous clear already saved the padding. Each pair needs equal column counts and at
+least 1,180 draws per frame. After 192 attempts without enough matching
+pairs, the renderer keeps scissored clears and resumes second-strip tuning. `MetalPaddingTrial` reports 32 adjacent pairs
+within 48 draws. Saving padding requires a mean gain above 0.2 ms and a net
+eight wins by more than 0.15 ms. Otherwise the renderer keeps scissored
+clears. Set `XE_METAL_DOA4_4K_TUNE_PADDING=0` to always save eligible padding
+when `XE_METAL_DOA4_4K_SAVE_PADDING=1`.
+
+After a native clear, the renderer invalidates clean copies of padding
+held by this attachment. The guest clear still covers
+exactly 360 tiles at 1× or 720 at 2× MSAA. For a complete 2× column,
+both samples are overwritten, so the renderer can also fill the contiguous
+EDRAM range without first packing the old attachment. Partial, wrapped
+and 4× MSAA clears keep the general path. Compare with
+`XE_METAL_DOA4_4K_MSAA_CLEAR=0 ./tools/run_macos.sh`. Check
+`MetalSceneClear` for whole fills and `MetalStripLoad` for color clears.
 Check `MetalStripLoad` for native and scissored counts. Compare the same
 stage with `XE_METAL_DOA4_4K_STRIP_LOAD=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
 Run `python3 tests/macos/check_strip_load.py` for CPU ownership tests.
@@ -484,6 +576,22 @@ previous behavior, run
 `XE_METAL_GUEST_REDUCTIONS=0 ./tools/run_macos.sh --gpu.xenos.draw_resolution_scale_threshold=320`.
 
 ## Diagnostics
+
+`MetalPowerState` reports macOS system thermal pressure (nominal, fair,
+serious or critical) and Low Power Mode alongside every 128-swap stats
+window. It is read-only; it does not change frequencies, resolution,
+MSAA, or frame scheduling. To correlate a sustained FPS drop with GPU
+frequency and power, run the following in a separate Terminal during
+a match, then stop it with Control-C:
+
+```bash
+sudo powermetrics --samplers gpu_power,cpu_power,thermal -i 1000 > ~/Desktop/doa4-gpu-power.txt
+```
+
+Compare timestamps with `MetalPowerState`, `MetalGpuBusy`, and
+`MetalFrameStats`. A downclock without a thermal-state change still
+requires investigation; do not assume it is a graphics regression or
+override the system's protective power controls.
 
 The launcher sets `XE_METAL_PRESENT_TIMING=1`. Compare `MetalCadence`
 (display intervals over 25 ms and dropped drawables) with `MetalFrameStats`

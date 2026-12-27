@@ -22,41 +22,76 @@ namespace xenos { constexpr uint32_t kEDRAMTileCount = 2048; }
 int main() {
   using T = MetalEdramAuthorityTracker;
   constexpr uint64_t attachment = 1;
-  for (unsigned t=360;t<368;++t) {
-    T tr;
-    tr.MarkCanonical(360,t,1);
-    tr.MarkCanonical(t+1,368,1);
-    assert(!ScenePaddingBacked(tr,attachment));
-    tr.MarkAttachment(attachment,t,t+1,2);
-    assert(!ScenePaddingBacked(tr,attachment));
-    tr.MarkAttachment(2,t,t+1,3);
-    assert(ScenePaddingBacked(tr,attachment));
+  for (unsigned samples : {1u,2u}) {
+    const unsigned first=360*samples, end=368*samples, padding=end-first;
+    for (unsigned t=first;t<end;++t) {
+      T tr;
+      tr.MarkCanonical(first,t,1);
+      tr.MarkCanonical(t+1,end,1);
+      assert(!ScenePaddingBacked(tr,attachment,samples));
+      tr.MarkAttachment(attachment,t,t+1,2);
+      assert(!ScenePaddingBacked(tr,attachment,samples));
+      tr.MarkAttachment(2,t,t+1,3);
+      assert(ScenePaddingBacked(tr,attachment,samples));
+    }
+    // All combinations of canonical copies and another texture's dirty tiles.
+    for (unsigned mask=0;mask<(1u<<padding);++mask) {
+      T canonical_authority_;
+      auto& tr=canonical_authority_;
+      uint64_t canonical_authority_order_=10;
+      tr.MarkCanonical(first,end+1,1);
+      tr.SynchronizeAttachment(attachment,first,end+1,2);
+      for(unsigned i=0;i<padding;++i)
+        if(mask & (1u<<i)) tr.MarkAttachment(2,first+i,first+i+1,3);
+      assert(ScenePaddingBacked(tr,attachment,samples));
+      tr.MarkAttachment(attachment,0,first,4);
+  """ + invalidate + """
+      assert(tr.tile(end).clean_attachment==attachment);
+      assert(tr.tile(first-1).authority_attachment==attachment);
+      for(unsigned i=0;i<padding;++i){
+        auto& state=tr.tile(i+first);
+        assert(state.clean_attachment!=attachment);
+        assert(state.authority_attachment==((mask & (1u<<i)) ? 2 : 0));
+      }
+      unsigned restored=0;
+      for(auto op:tr.SynchronizeAttachment(attachment,first,end,100)){
+        if(op.kind==T::SyncKind::kMaterializeFromCanonical)
+          restored+=op.end_tiles-op.start_tiles;
+      }
+      assert(restored==padding);
+    }
   }
-  // All combinations of canonical copies and another texture's dirty tiles.
-  for (unsigned mask=0;mask<256;++mask) {
-    T canonical_authority_;
-    auto& tr=canonical_authority_;
-    uint64_t canonical_authority_order_=10;
-    tr.MarkCanonical(360,369,1);
-    tr.SynchronizeAttachment(attachment,360,369,2);
-    for(unsigned i=0;i<8;++i)
-      if(mask & (1u<<i)) tr.MarkAttachment(2,360+i,361+i,3);
-    assert(ScenePaddingBacked(tr,attachment));
-    tr.MarkAttachment(attachment,0,360,4);
-""" + invalidate + """
-    assert(tr.tile(368).clean_attachment==attachment);
-    assert(tr.tile(359).authority_attachment==attachment);
-    for(unsigned i=0;i<8;++i){
-      auto& state=tr.tile(i+360);
-      assert(state.clean_attachment!=attachment);
-      assert(state.authority_attachment==((mask & (1u<<i)) ? 2 : 0));
+  // Exercise every subset of the sixteen MSAA padding tiles. Only a
+  // single run can be packed without touching unrelated owners.
+  for (unsigned mask=0;mask<65536;++mask) {
+    T tr;
+    tr.MarkAttachment(2,719,737,1);
+    unsigned runs=0, owned=0;
+    for(unsigned i=0;i<16;++i) if(mask & (1u<<i)) {
+      tr.MarkAttachment(attachment,720+i,721+i,2);
+      ++owned;
+      if(!i || !(mask & (1u<<(i-1)))) ++runs;
     }
-    unsigned restored=0;
-    for(auto op:tr.SynchronizeAttachment(attachment,360,368,100)){
-      if(op.kind==T::SyncKind::kMaterializeFromCanonical)
-        restored+=op.end_tiles-op.start_tiles;
-    }
-    assert(restored==8);
+    unsigned first,end;
+    assert(ScenePaddingRun(tr,attachment,first,end)==(runs==1));
+    if(runs!=1) continue;
+    assert(first>=720 && end<=736 && end-first==owned);
+    assert(!ScenePaddingBacked(tr,attachment,2));
+    auto ops=tr.SynchronizeCanonical(first,end,3);
+    assert(ops.size()==1 && ops[0].attachment==attachment);
+    assert(ops[0].start_tiles==first && ops[0].end_tiles==end);
+    assert(ScenePaddingBacked(tr,attachment,2));
+    for(unsigned t=719;t<=736;++t)
+      if(t<first || t>=end) assert(tr.tile(t).authority_attachment==2);
+  }
+  for(unsigned t=720;t<736;++t) {
+    T tr;
+    tr.MarkAttachment(attachment,720,t,1);
+    tr.MarkAttachment(attachment,t+1,736,1);
+    unsigned first,end;
+    assert(!ScenePaddingRun(tr,attachment,first,end));
+    tr.MarkCanonical(t,t+1,2);
+    assert(ScenePaddingRun(tr,attachment,first,end)==(t==720 || t==735));
   }
   // Compare batched updates with row-at-a-time updates, including neighbors.
   for(unsigned pitch : {8u,16u}) {

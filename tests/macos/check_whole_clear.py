@@ -22,10 +22,12 @@ void fill_word(uint4* tiles, uint value, uint i) {
 """ + fill + """
 }
 int main() {
-  for (uint pitch : {8u,16u}) {
-    const uint width=pitch*80, rows=45, count=rows*pitch;
+  assert(!WholeSceneClear(3,3,0,16,90,16,0,16,1,false,0,0,1280,720,2048));
+  for (uint samples : {1u,2u}) for (uint pitch : {8u,16u}) {
+    if (pitch==16 && samples==2) continue;
+    const uint width=pitch*80, rows=45*samples, count=rows*pitch;
     for (uint base : {0u,736u,2048u-count}) {
-      uint args[]={3,3,base,pitch,rows,pitch,base,pitch,0,0,0,0,width,720,2048};
+      uint args[]={3,3,base,pitch,rows,pitch,base,pitch,samples-1,0,0,0,width,720,2048};
       auto accept=[&] {
         auto& [sx,sy,span,len,r,p,b,sp,m,w,x,y,dx,dy,total]=args;
         return WholeSceneClear(sx,sy,span,len,r,p,b,sp,m,w,x,y,dx,dy,total);
@@ -49,7 +51,7 @@ int main() {
       std::vector<uint4> fast(words/4+2,uint4(0));
       std::vector<uint> reference(words);
       for(uint i=0;i<words/4;++i) fill_word(fast.data()+1,value,i);
-      for(uint y=0;y<2160;++y) for(uint x=0;x<3*width;++x) {
+      for(uint y=0;y<2160*samples;++y) for(uint x=0;x<3*width;++x) {
         uint t=(y/48)*pitch + x/240;
         uint col=depth ? xe_edram_depth_swap_x(x%240,240) : x%240;
         uint idx=t*tile_words + y%48*240 + col;
