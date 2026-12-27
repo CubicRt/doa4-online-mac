@@ -31,6 +31,8 @@ enum class TextureFilter { kBaseMap, kLinear };
 struct Test {
   struct FetchPattern { u32 fetch_mask; struct { u8 swizzled_signs; } info[32]; };
   std::vector<FetchPattern> fetch_patterns_{1};
+  bool IsPixelShader() const { return true; }
+  bool StructuredControlFlowUsed() const { return false; }
 """ + section(shader, "  uint32_t GetFetchPlainPattern(", "  bool GetFetchStaticInfo(") + """
 """ + section(translator, "  void SetMetalPlainFetchSigns(", "#endif") + """
  public:

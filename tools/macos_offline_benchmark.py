@@ -21,11 +21,34 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def tag_fight_ok(check, expected_tag, *, initial=False):
+    """Validate immutable selected teams against read-only live Tag telemetry."""
+    if not check or len(check) != 10 or not expected_tag or len(expected_tag) != 4:
+        return False
+    a0, a1, m0, m1 = check[:4]
+    if check[4:8] != (1, 0, 0, 0) or check[8] != 99 or check[9] != 1:
+        return False
+    if initial:
+        # Before measuring, prove that both leading Alphas and both selected
+        # partners really loaded. Subsequent tag-ins must be roster members.
+        return (a0, m0, a1, m1) == expected_tag and (a0, a1) == (16, 16)
+    # The live inactive records can temporarily retain the incoming fighter
+    # during a tag (e.g. active=20, inactive=20). The selected roster was
+    # independently proved at character select AND first fight entry.
+    # Stage, phase, controller ownership, time rule and active team membership
+    # are still validated continuously; the inactive records are diagnostic.
+    return a0 in expected_tag[:2] and a1 in expected_tag[2:]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--window", default="2560x1440")
-    ap.add_argument("--stage", choices=("heliport", "kyoto-day", "kyoto-night", "nassau"), default="heliport")
+    ap.add_argument("--stage", choices=("heliport", "kyoto-day", "kyoto-night", "nassau", "crash-club"), default="heliport")
+    ap.add_argument("--cpu-tag", action="store_true",
+                    help="Enter offline Tag Battle with one human and CPU, selecting Alpha-152 as both starting fighters")
     ap.add_argument("--seconds", type=int, default=75)
+    ap.add_argument("--tag-select-seconds", type=int, default=0,
+                    help="Measure the four-character CPU Tag costume screen before the final confirmation, then exit")
     ap.add_argument("--msaa", action="store_true")
     ap.add_argument("--dual-pad", action="store_true",
                     help="Use two isolated guest pads in offline Single Battle (no CPU opponent); "
@@ -69,6 +92,10 @@ def main():
     ap.add_argument("--present-limit", type=int, default=0,
                     help="Limit presentation pixels, retaining the internal render resolution (0=unlimited)")
     args = ap.parse_args()
+    if args.tag_select_seconds and (not args.cpu_tag or not 5 <= args.tag_select_seconds <= 90):
+        ap.error("--tag-select-seconds requires CPU Tag and 5–90 seconds")
+    if args.cpu_tag and args.dual_pad:
+        ap.error("--cpu-tag requires the CPU opponent, not --dual-pad")
     if args.dual_motion in ("sweep", "endpoint") and not args.dual_pad:
         ap.error("--dual-motion sweep/endpoint requires --dual-pad")
     if args.dual_motion == "endpoint" and not args.stage.startswith("kyoto"):
@@ -82,7 +109,8 @@ def main():
     if not math.isfinite(args.spawn_wait) or not 0 <= args.spawn_wait <= 30:
         ap.error("--spawn-wait must be between 0 and 30 seconds")
     width, height = map(int, args.window.split("x"))
-    stage_id = {"heliport": 0x25, "kyoto-day": 0x15, "kyoto-night": 0x1f, "nassau": 0x13}[args.stage]
+    stage_id = {"heliport": 0x25, "kyoto-day": 0x15, "kyoto-night": 0x1f,
+                "nassau": 0x13, "crash-club": 0x24}[args.stage]
     work = Path(tempfile.mkdtemp(prefix="doa4-benchmark-"))
     data = work / "user"
     shutil.copytree(args.source_save, data, ignore=shutil.ignore_patterns("online", "doa4_save_backups"))
@@ -120,7 +148,7 @@ def main():
             f"--gpu.resolution_scale_x={args.scale}", f"--gpu.resolution_scale_y={args.scale}",
             f"--ui.fullscreen={str(args.fullscreen and not args.late_fullscreen).lower()}",
             f"--ui.window_width={width}", f"--ui.window_height={height}"]
-    if args.dual_pad:
+    if args.dual_pad or args.cpu_tag:
         # Stock local two-player entry test needs the sign-in dialog's default
         # answer; this kernel setting is independent of video/headless display.
         argv.append("--kernel.headless=true")
@@ -132,7 +160,7 @@ def main():
     stop_reason = None
     valid_seconds = 0.0
     strict_upper = args.stage.startswith("kyoto")
-    strict_active = strict_upper or args.dual_pad or args.stage == "nassau"
+    strict_active = strict_upper or args.dual_pad or args.cpu_tag or args.stage == "nassau"
     endpoint_mode = args.dual_pad and args.dual_motion == "endpoint"
     endpoint_axis = None
     endpoint_radii = []
@@ -293,6 +321,137 @@ def main():
         command(p2=2)
         command(0x1000, p2=0x1000, delay=8)
 
+    def tag_roster():
+        pattern = (rf"select roster seq={seq} counts=\((\d+), (\d+)\) "
+                   r"chars=\((\d+), (\d+), (\d+), (\d+)\) "
+                   r"costumes=\((\d+), (\d+), (\d+), (\d+)\)")
+        m = re.search(pattern, log.read_text(errors="replace"))
+        return tuple(map(int, m.groups())) if m else None
+
+    def tag_cursor():
+        snapshot = select_status()
+        extra = (rf"select status seq={seq} columns=\d+ rows=\d+ slot=(\d+) "
+                 r"human=\d+ pad=\d+ state=\d+ cell=\d+ char=\d+ committed=(\d+) limit=(\d+)")
+        counts = {int(slot): (int(count), int(limit)) for slot, count, limit in
+                  re.findall(extra, log.read_text(errors="replace"))}
+        if len(snapshot) != 4:
+            return snapshot, None, None
+        # During the entry fade no select struct may be ready yet. Once
+        # there is a usable grid/costume state, insist on one human on left.
+        if not any(s[3] == 1 and s[5] in (1, 2) for s in snapshot):
+            return snapshot, None, None
+        if [s[3] for s in sorted(snapshot, key=lambda s: s[2])] != [1, 0, 0, 0]:
+            raise RuntimeError(f"Expected exactly one human on left in CPU Tag: {snapshot}")
+        player = select_pad(snapshot, 0)
+        return snapshot, player, counts.get(player[2]) if player else None
+
+    def wait_tag_cursor(count, state):
+        until = time.monotonic() + 18
+        while time.monotonic() < until:
+            snapshot, player, progress = tag_cursor()
+            if player and player[5] == state and progress == (count, 4):
+                return snapshot, player
+            time.sleep(.25)
+        command(photo=True)
+        raise RuntimeError(f"CPU Tag expected commitment {count}/4 select state {state}; "
+                           f"last player={player}, progress={progress}")
+
+    def verify_tag_commit(index, expected):
+        # Once a costume is locked the game increments the struct's commit
+        # counter and returns to character select, unless this is the fourth
+        # commitment (then stage select). Read committed character/costume
+        # bytes for the exact team/member, not the current hover preview.
+        if index < 3:
+            wait_tag_cursor(index + 1, 1)
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            roster = tag_roster()
+            if roster and roster[:2] == (2, 2) and roster[2 + index] == expected and roster[6 + index] != 255:
+                return roster
+            stage_status()
+            time.sleep(.2)
+        command(photo=True)
+        raise RuntimeError(f"CPU Tag character/costume commitment {index} failed: {roster}")
+
+    def cpu_tag_select():
+        # One connected human chooses own two fighters, then the CPU's two.
+        # sub_82525848 commits in team-major order; +32 counts costume confirms.
+        chosen = []
+        for index in range(4):
+            snapshot, player = wait_tag_cursor(index, 1)
+            if index in (0, 2):
+                snapshot = select_alpha(0, snapshot)
+                player = select_pad(snapshot, 0)
+                if not player or player[7] != 16:
+                    raise RuntimeError("Alpha cursor steering failed in Tag")
+            else:
+                # Accept the game's ordinary next teammate, but not a locked
+                # cell, RANDOM, or another Alpha on the same team.
+                for move in (4, 1, 8, 2, 4, 1, 8, 2):
+                    if 0 <= player[7] < 25 and player[7] != 16:
+                        break
+                    command(move)
+                    snapshot, player = wait_tag_cursor(index, 1)
+                if not (0 <= player[7] < 25 and player[7] != 16):
+                    raise RuntimeError("Could not choose a non-Alpha Tag teammate")
+            character = player[7]
+            command(0x1000, delay=1.1)
+            _, costume_player = wait_tag_cursor(index, 2)
+            if costume_player[7] != character:
+                raise RuntimeError(f"CPU Tag wrong costume character: {costume_player}")
+            if index == 2:
+                command(2)  # CPU Alpha chooses a different costume.
+            if index == 3 and args.tag_select_seconds:
+                # The fourth fighter is picked but the final costume is not
+                # confirmed. This keeps all four fully rendered characters
+                # in the same selection scene for a controlled comparison.
+                time.sleep(3)
+                command(photo=True)
+                wait_tag_cursor(3, 2)
+                offset = log.stat().st_size
+                start = time.monotonic()
+                print("Four-character Tag select measurement started", flush=True)
+                while time.monotonic() - start < args.tag_select_seconds:
+                    time.sleep(1)
+                    snapshot, player, progress = tag_cursor()
+                    if not player or player[5] != 2 or progress != (3, 4):
+                        raise RuntimeError(f"Four-character select state changed: {snapshot}")
+                end = log.stat().st_size
+                command(photo=True)
+                text = log.read_bytes()[offset:end].decode(errors="replace")
+                points = [(float(fps), int(draws)) for fps, draws in re.findall(
+                    r"MetalFrameStats swap#\d+: ([\d.]+) fps, [\d.]+ commits/frame, (\d+) draws/frame", text)]
+                points = points[1:]  # first aggregate can include setup
+                print(f"Four-character select: {len(points)} windows; median "
+                      f"{statistics.median(f for f, _ in points):.1f} FPS; "
+                      f"minimum {min(f for f, _ in points):.1f}; "
+                      f"median draws/frame {statistics.median(d for _, d in points):.0f}"
+                      if points else "No valid complete selection windows", flush=True)
+                return None
+            command(0x1000, delay=1.5)
+            roster = verify_tag_commit(index, character)
+            chosen.append(character)
+            print(f"CPU Tag committed team{index//2} member{index%2}: "
+                  f"char={character} costume={roster[6+index]}", flush=True)
+        if tuple(chosen) != (roster[2], roster[3], roster[4], roster[5]):
+            raise RuntimeError(f"Unexpected final Tag roster: {roster}")
+        command(photo=True)
+        # Tag stage carousel ignores confirm during its longer fade in.
+        time.sleep(7)
+        return tuple(chosen)
+
+    def tag_fight_status():
+        pattern = (rf"fight tag roster seq={seq} active=\((\d+), (\d+)\) "
+                   r"mates=\((\d+), (\d+)\) human=\((\d+), (\d+), (\d+), (\d+)\) "
+                   r"time=(\d+) tag=(\d+)")
+        m = re.search(pattern, log.read_text(errors="replace"))
+        return tuple(map(int, m.groups())) if m else None
+
+    expected_tag = None
+    tag_samples = tag_alpha_samples = 0
+    last_tag_pair = (16, 16)
+    last_tag_mates_stale = False
+
     with log.open("w") as stream:
         game = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT)
         try:
@@ -313,8 +472,14 @@ def main():
             for _ in range(4):
                 command(8)
             command(0x1000, delay=1.5)
+            if args.cpu_tag:
+                command(8)  # Versus list: RIGHT from Single to Tag Battle.
             command(0x1000, delay=2)
-            if args.dual_pad:
+            if args.cpu_tag:
+                expected_tag = cpu_tag_select()
+                if args.tag_select_seconds:
+                    return
+            elif args.dual_pad:
                 dual_select()
             else:
                 for mask in (1, 4, 4, 0x1000, 0x1000, 0x1000):
@@ -344,7 +509,24 @@ def main():
             if args.spawn_wait:
                 print(f"Stage selected; holding normal menu for {args.spawn_wait:g}s before confirmation", flush=True)
                 time.sleep(args.spawn_wait)
-            command(0x1000, delay=7)
+            if args.cpu_tag:
+                # Observe the initial Alpha pair before CPU can tag out.
+                # Stage loading can be long; no gameplay inputs while waiting.
+                command(0x1000, delay=.45)
+                until = time.monotonic() + 40
+                while time.monotonic() < until:
+                    selected, cursor, exit_reason, active = stage_status()
+                    tag = tag_fight_status()
+                    if active == stage_id and tag_fight_ok(tag, expected_tag, initial=True):
+                        print(f"Verified initial CPU Tag Alpha mirror, teams {expected_tag}; "
+                              f"stage={active:#x}, tag clock={tag[8]}s", flush=True)
+                        break
+                    time.sleep(.25)
+                else:
+                    command(photo=True)
+                    raise RuntimeError(f"Did not verify CPU Tag roster/stage: {tag}")
+            else:
+                command(0x1000, delay=7)
             command(photo=True)
             selected, cursor, exit_reason, active = stage_status()
             if active != stage_id:
@@ -377,7 +559,8 @@ def main():
                 while time.monotonic() < until:
                     pos = fight_position()
                     if (pos and pos[0] == 2 and (not strict_upper or min(pos[1:]) > -1.0) and
-                            (not args.dual_pad or dual_match() == (16, 16, 1, 1, 255, 0))):
+                            (not args.dual_pad or dual_match() == (16, 16, 1, 1, 255, 0)) and
+                            (not args.cpu_tag or tag_fight_ok(tag_fight_status(), expected_tag))):
                         break
                     stage_status()
                 else:
@@ -459,6 +642,11 @@ def main():
                 # Neutral short attacks and guard: avoid deliberately pushing
                 # the opponent off the bridge with repeated directional throws.
                 attacks = (0x4000, 0x4000, 0x8000, 0x2000, 0x4000, 0x1000)
+            if args.cpu_tag:
+                # Tag drill: neutral holds, punch and kick only. In particular
+                # never inject A (which can tag), or a tag-related chord.
+                attacks = (0x4000, 0x8000, 0x4000, 0x2000, 0x8000, 0x4000)
+                print("CPU Tag combat drill: guard, punch, kick; no voluntary Tag input", flush=True)
             # Retail Type A: X=Free/Hold (guard), Y=punch, B=kick, LT=P+K.
             # Keep the original guard drill byte-for-byte repeatable for A/B.
             guard, punch, kick = 0x4000, 0x8000, 0x2000
@@ -549,6 +737,25 @@ def main():
                             stop_reason = "Fighter dropped below upper Kyoto area"
                             print(stop_reason, flush=True)
                             break
+                    if args.cpu_tag:
+                        tag = tag_fight_status()
+                        if not tag_fight_ok(tag, expected_tag):
+                            stop_reason = f"CPU Tag active roster/mode became invalid: {tag}"
+                            print(stop_reason, flush=True)
+                            break
+                        # Report genuine tag transitions or stale inactive-row
+                        # changes, without equating a live bookkeeping change
+                        # to an ended match. Active membership remains strict.
+                        stale_mates = (sorted((tag[0], tag[2])) != sorted(expected_tag[:2]) or
+                                       sorted((tag[1], tag[3])) != sorted(expected_tag[2:]))
+                        if tag[:2] != last_tag_pair or stale_mates != last_tag_mates_stale:
+                            print(f"CPU Tag transition: active={tag[:2]}, reported mates={tag[2:4]}, "
+                                  f"inactive telemetry {'stale (using committed roster)' if stale_mates else 'consistent'}",
+                                  flush=True)
+                            last_tag_pair = tag[:2]
+                            last_tag_mates_stale = stale_mates
+                        tag_samples += 1
+                        tag_alpha_samples += int(tag[:2] == (16, 16))
                     latest_xyz = fight_xyz()
                     if latest_xyz:
                         last_xyz = latest_xyz
@@ -688,7 +895,11 @@ def main():
                         next_stage_check = time.monotonic()
                     attack_step += 1
                 else:
-                    command(attacks[seq % len(attacks)], hold=120, delay=.32)
+                    # Don't let periodic telemetry commands perturb the Tag
+                    # input cycle; its actions should be reproducible.
+                    command(attacks[(attack_step if args.cpu_tag else seq) % len(attacks)], hold=120, delay=.32)
+                    if args.cpu_tag:
+                        attack_step += 1
             valid_seconds = time.monotonic() - start_wall
             if strict_active and not stop_reason:
                 # Verify the final pulse before accepting a continuous active
@@ -698,6 +909,7 @@ def main():
                 final_xyz = fight_xyz()
                 if (active != stage_id or not final_pos or final_pos[0] != 2 or
                         (args.dual_pad and dual_match() != (16, 16, 1, 1, 255, 0)) or
+                        (args.cpu_tag and not tag_fight_ok(tag_fight_status(), expected_tag)) or
                         (strict_upper and min(final_pos[1:]) <= -1.0) or
                         (endpoint_mode and not endpoint_ok(final_xyz))):
                     stop_reason = "Final checkpoint failed stage/fight/height/endpoint validation"
@@ -765,6 +977,9 @@ def main():
         label = "Endpoint-only active" if endpoint_mode else "Upper-area active" if strict_upper else "Active fight"
         print(f"{label} test: {valid_seconds:.1f}s of {args.seconds}s requested; "
               f"{stop_reason or 'completed'}", flush=True)
+        if args.cpu_tag:
+            print(f"CPU Tag roster {expected_tag}; {tag_alpha_samples}/{tag_samples} active checkpoints "
+                  "had both Alphas on field (legitimate tag transitions allowed)", flush=True)
         if endpoint_mode:
             print(f"Continuous endpoint checkpoints: {len(endpoint_radii)}, absolute midpoint radius "
                   f"{min(endpoint_radii):.2f}–{max(endpoint_radii):.2f} "

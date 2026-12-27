@@ -3320,7 +3320,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                   seq, stage, cursor, exit_reason, active);
       namespace fd = doa4::frame_data;
       const uint8_t scene = guest_.Read(fd::kSceneStateAddr);
-      if (dual_enabled && scene == 3u) {
+      // Read-only offline test telemetry works for the original single-pad
+      // CPU fixture as well as dual-pad; no normal gameplay path reads this.
+      if (scene == 3u) {
         namespace sel = doa4::doa2u_select;
         const uint32_t columns = guest_.ReadBe32(0x831030A4u);
         const uint32_t rows = guest_.ReadBe32(0x831030A0u);
@@ -3332,10 +3334,24 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           const bool mapped = ptr >= 0x82E76354u && ptr <= 0x82E7636Cu &&
                               (ptr - 0x82E76354u) % 8u == 0u;
           const uint8_t pad = mapped ? guest_.Read(ptr) : 0xffu;
-          REXLOG_INFO("[doa4][MAC-TEST] select status seq={} columns={} rows={} slot={} human={} pad={} state={} cell={} char={}",
+          // sub_82525848 increments +32 after a costume commitment; +36
+          // is the number of selections this human must complete.
+          REXLOG_INFO("[doa4][MAC-TEST] select status seq={} columns={} rows={} slot={} human={} pad={} state={} cell={} char={} committed={} limit={}",
                       seq, columns, rows, i, guest_.Read(0x830B8C84u + i), pad,
-                      guest_.ReadBe32(s), guest_.Read(s + 28u), guest_.Read(s + sel::kCharacterOffset));
+                      guest_.ReadBe32(s), guest_.Read(s + 28u), guest_.Read(s + sel::kCharacterOffset),
+                      guest_.ReadBe32(s + 32u), guest_.ReadBe32(s + 36u));
         }
+      }
+      // The select roster uses two teams of 15 slots (doa4_suits_hooks.cpp).
+      // Read only the first two entries per team, including after the final
+      // costume commit has transitioned to stage select.
+      {
+        REXLOG_INFO("[doa4][MAC-TEST] select roster seq={} counts=({}, {}) chars=({}, {}, {}, {}) costumes=({}, {}, {}, {})",
+                    seq, guest_.Read(0x83103064u), guest_.Read(0x83103065u),
+                    guest_.Read(0x83103074u), guest_.Read(0x83103075u),
+                    guest_.Read(0x83103074u + 15u), guest_.Read(0x83103075u + 15u),
+                    guest_.Read(0x831030BCu), guest_.Read(0x831030BDu),
+                    guest_.Read(0x831030BCu + 15u), guest_.Read(0x831030BDu + 15u));
       }
       if (scene == fd::kSceneFight) {
         const auto fighter_pos = [&](uint32_t fighter, uint32_t offset) {
@@ -3349,14 +3365,25 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                     seq, guest_.Read(fd::kFightStateAddr), y0, y1,
                     fighter_pos(0, fd::kFighterPosXOffset), fighter_pos(1, fd::kFighterPosXOffset),
                     fighter_pos(0, fd::kFighterPosZOffset), fighter_pos(1, fd::kFighterPosZOffset));
-        if (dual_enabled) {
-          namespace ac = doa4::alpha_colours;
-          namespace sr = doa4::np::start_rules;
-          REXLOG_INFO("[doa4][MAC-TEST] fight fighters seq={} chars=({}, {}) human=({}, {}) time={} tag={}",
-                      seq, guest_.Read(ac::kPlayers + ac::kPlayerCharacter),
-                      guest_.Read(ac::kPlayers + ac::kPlayerSize + ac::kPlayerCharacter),
+        namespace ac = doa4::alpha_colours;
+        namespace sr = doa4::np::start_rules;
+        const uint8_t c0 = guest_.Read(ac::kPlayers + ac::kPlayerCharacter);
+        const uint8_t c1 = guest_.Read(ac::kPlayers + ac::kPlayerSize + ac::kPlayerCharacter);
+        const uint8_t tag = guest_.Read(sr::kTagFlag);
+        REXLOG_INFO("[doa4][MAC-TEST] fight fighters seq={} chars=({}, {}) human=({}, {}) time={} tag={}",
+                    seq, c0, c1, guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
+                    guest_.Read(sr::kTimeSeconds), tag);
+        if (tag) {
+          // Active fighter records change on legitimate tag-outs. The even
+          // and odd inactive partner records let a CPU Tag benchmark verify
+          // both teams without incorrectly requiring the same active fighter.
+          REXLOG_INFO("[doa4][MAC-TEST] fight tag roster seq={} active=({}, {}) mates=({}, {}) human=({}, {}, {}, {}) time={} tag={}",
+                      seq, c0, c1,
+                      guest_.Read(ac::kTagEven + ac::kTagCharacter),
+                      guest_.Read(ac::kTagOdd + ac::kTagCharacter),
                       guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
-                      guest_.Read(sr::kTimeSeconds), guest_.Read(sr::kTagFlag));
+                      guest_.Read(0x830B8C86u), guest_.Read(0x830B8C87u),
+                      guest_.Read(sr::kTimeSeconds), tag);
         }
       }
     }

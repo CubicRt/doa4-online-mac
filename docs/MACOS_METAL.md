@@ -914,6 +914,82 @@ experimental renderer profile evaluated in these runs. The profile does
 not set a resolution or alter MSAA or visual settings. Leave it unset for
 the existing default renderer while the remaining regression tests run.
 
+#### Crash Club CPU Tag Battle (native 4K, real 2x MSAA)
+
+Use the dedicated Tag fixture to confirm the four character/costume
+commitments, human/CPU ownership, stage 0x24 (The Crash Club), and the
+initial Alpha-152 mirror. The test accepts legitimate tag-ins only from
+the verified two-character rosters, stops on KO/replay/menu, and never
+counts menu frames as combat. It does not edit the normal save.
+
+```sh
+DOA4_MAC_4K_PERF=1 DOA4_MAC_TAG_PERF=1 XE_METAL_ENCODER_STATUS=0 \
+  python3 tools/macos_tag_benchmark.py --msaa --scale 3 --fullscreen \
+  --exclusive-resolution 3840x2160 --seconds 60 --long-match
+```
+
+The additional Tag profile is opt-in and does not change the selected
+render scale, anti-aliasing, or display settings. It adds proven full-key
+RGBA8 superset forwards, format-specific exact 565 address coverage,
+uniform 2x depth materialization and deferred depth clear, guarded
+fixed alpha/no-mask specialization, ordered vector dot products, and
+the descriptor-route predicate short circuit, and static unscaled texture
+coordinates. Keep unproven scheduling
+and classification memo experiments disabled by default. Each option
+can be overridden separately. Real gameplay is still a necessary
+visual regression check.
+
+With the existing 4K profile the initial instrumented active run
+measured 56.4 FPS median and 50.9 minimum (24 measured windows).
+With the new optimizations, a 34-second initial Alpha mirror run
+measured 57.3 FPS median and 51.8 minimum. A later CPU Tag run with
+the shorter 96-draw early submission and threaded-encoder pacing
+experiment measured 57.5 FPS median and 55.1 minimum over 13 complete
+active windows, with legitimate tag-ins during the run. The tests
+did not reproduce the earlier severe sustained collapse, but do not
+establish a locked 60 FPS result. The 565 correction eliminated
+10 redundant 565 loads per heavy combat frame. The 2x depth test
+compared every sample in its cleared and untouched rows for six
+depth/stencil cases with zero mismatches. The complete focused CPU
+suite passed all 39 checks. The optional descriptor-table memo had
+zero lease hits in live combat and was removed. A bounded native
+MSAA load clear was rejected because it changed padding samples.
+
+The additional guarded lazy right-column color clear and static-unscaled
+normalized 2D fetch specialization were tested together with the 96-draw
+lead and threaded-encoder pacing experiment (set
+`XE_METAL_DOA4_DEFER_SCENE_COLOR_CLEAR=1`,
+`XE_METAL_DOA4_4K_UNMAPPED_LEAD_DRAWS=96`,
+`XE_METAL_ENCODE_SPINS=16384` and `XE_METAL_ENCODE_PUBLISH_BYTES=1024`
+in addition to the Tag profile). The best 44.7-second active
+Tag run measured 59.7 FPS median and 55.0 minimum, and sustained about
+60 FPS after the first legitimate tag. A repeat with both Alphas active
+throughout measured 57.4 FPS median, 54.1 minimum over 26.8 seconds.
+These are not strict 60-FPS passes. The isolated GPU depth alias and
+lazy-color sample/padding parity checks and source-derived CPU tests
+passed; the new paths remain separately opt-in pending wider validation.
+
+To measure the four-character costume selection screen before the last
+confirmation, use the same Tag benchmark with `--tag-select-seconds 25`.
+It verifies the fourth costume cursor, captures screenshots and reports
+only complete windows after all four characters are rendered. The
+instrumented baseline was 53.0 FPS median, 51.7 minimum, 1,494 draws/frame
+and 31 command-buffer submissions/frame. Bounded RGB565 submission
+batching reduced those submissions to about 20 but measured 51.6 FPS
+median and 50.9 minimum, so it remains disabled.
+The exact mixed uniform-prefix/depth-stencil suffix fusion passed six
+GPU parity cases including the actual two observed address intervals.
+It engaged once per menu frame, but a combined test with static boolean
+shader specialization measured 52.5 FPS median, 51.5 minimum. The
+dimension-independent two-variant boolean specialization increased
+admission of the current uniform values but produced 51.7 median
+and 50.9 minimum in isolation. Neither is promoted to the Tag
+profile. The menu remains GPU-bound; the four-character scene's
+instrumented heavy frame had about 16–18 ms of actual GPU work plus
+additional command/presentation gaps. A more substantial pass/attachment
+architecture change would be required to make further progress without
+lowering the actual render scale or disabling MSAA.
+
 The additional fused color/depth aliases, specialized tile packing, and
 dead-load and neutral-output experiments are opt-in until both timing and
 rendering correctness are established. The alias and tile pack GPU conformance

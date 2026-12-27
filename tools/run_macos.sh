@@ -176,6 +176,19 @@ if [[ "${DOA4_MAC_4K_PERF:-0}" == 1 ]]; then
   export XE_METAL_DOA4_EFFECT_COMPRESS="${XE_METAL_DOA4_EFFECT_COMPRESS:-1}"
   export XE_METAL_PRESENT_1TO1="${XE_METAL_PRESENT_1TO1:-1}"
 fi
+# Experimental native-4K MSAA tag profile. These proof-gated optimizations
+# were exercised in the Crash Club CPU Alpha mirror; no graphics settings
+# are changed. Enable together with DOA4_MAC_4K_PERF=1.
+if [[ "${DOA4_MAC_4K_PERF:-0}" == 1 && "${DOA4_MAC_TAG_PERF:-0}" == 1 ]]; then
+  export XE_METAL_DOA4_SCALED_RESOLVE_SUPERSET="${XE_METAL_DOA4_SCALED_RESOLVE_SUPERSET:-1}"
+  export XE_METAL_DOA4_565_FORWARD_EXACT_RANGE="${XE_METAL_DOA4_565_FORWARD_EXACT_RANGE:-1}"
+  export XE_METAL_DOA4_MSAA_NATIVE_DEPTH_MATERIALIZE="${XE_METAL_DOA4_MSAA_NATIVE_DEPTH_MATERIALIZE:-1}"
+  export XE_METAL_DOA4_DEFER_MSAA_DEPTH_CLEAR="${XE_METAL_DOA4_DEFER_MSAA_DEPTH_CLEAR:-1}"
+  export XE_METAL_DOA4_STATIC_ALPHA_NOMASK="${XE_METAL_DOA4_STATIC_ALPHA_NOMASK:-1}"
+  export XE_METAL_DOA4_VECTOR_DOT="${XE_METAL_DOA4_VECTOR_DOT:-1}"
+  export XE_METAL_DOA4_CHEAP_ROUTE="${XE_METAL_DOA4_CHEAP_ROUTE:-1}"
+  export XE_METAL_DOA4_STATIC_UNSCALED_FETCH="${XE_METAL_DOA4_STATIC_UNSCALED_FETCH:-1}"
+fi
 mkdir -p "$user_data"
 cd "$build"
 # On Apple Silicon, CoreAudio may report a six-channel built-in speaker
