@@ -813,6 +813,12 @@ class Refused(Command):
         self.held_by_another_process(os.path.join(self.ud, "stages_work", "doa2u.lock"))
         self.refused("locked", "another DOA2U import is running for this user data", report=False)
 
+    def test_a_drive_without_locks(self):
+        self.installed()
+        write(b"", self.ud, "stages_work/doa2u.lock")
+        with mock.patch("msvcrt.locking" if os.name == "nt" else "fcntl.flock", side_effect=OSError(errno.ENOLCK, "No locks available")):
+            self.refused("no-lock", "this file cannot be locked (No locks available), so a second import could not be kept out", report=False)
+
     def test_the_costume_import_does_not_lock_the_stages(self):
         self.held_by_another_process(os.path.join(self.ud, "costumes_work", "doa2u.lock"))
         self.assertEqual(self.command()[0], 0)

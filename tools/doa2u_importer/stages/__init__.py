@@ -9,11 +9,12 @@ them.
 """
 
 # The codes of the `@refused <code> <text>` line of the commands `stages` and `upscale`.
-OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED = (
-    "other-version", "missing-file", "game-files", "no-space", "locked", "failed")
+# LOCKED: another run holds the lock, or a file is in use. NO_LOCK: there can be no lock where the user data is, so waiting does not help.
+OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, NO_LOCK, FAILED = (
+    "other-version", "missing-file", "game-files", "no-space", "locked", "no-lock", "failed")
 # Only of `upscale`: no graphics chip that the upscaler can use, more than a tenth of the pictures wrong, the upscaler does not work.
 NO_GPU, TOO_MANY_BAD, UPSCALER_FAILED = "no-gpu", "too-many-bad", "upscaler-failed"
-REFUSAL_CODES = (OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED, NO_GPU, TOO_MANY_BAD, UPSCALER_FAILED)
+REFUSAL_CODES = (OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, NO_LOCK, FAILED, NO_GPU, TOO_MANY_BAD, UPSCALER_FAILED)
 
 
 class StagesRefused(Exception):

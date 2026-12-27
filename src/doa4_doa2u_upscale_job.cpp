@@ -54,6 +54,7 @@ constexpr std::string_view kLogName = "doa2u-upscale-";
 // One line each, without a path or a technical word: those go to the log.
 constexpr std::string_view kOriginals = " Stages without upscaled textures keep the original ones.";
 constexpr std::string_view kSeeLog = " The game's log says more.";
+constexpr std::string_view kNoLockText = "The DOA2U stages cannot be upscaled: their folder cannot be locked. Its drive may have no file locks.";
 constexpr std::string_view kStoppedText = "Upscaling the DOA2U stages is stopped.";
 constexpr std::string_view kWaitingText = "Upscaling the DOA2U stages: waiting. It goes on by itself while you are in the menus.";
 constexpr std::string_view kRunningText = "Upscaling the DOA2U stages: ";
@@ -443,6 +444,8 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
         end = EndKind::kChip;
       } else if (code == "locked") {
         end = EndKind::kLocked;
+      } else if (code == "no-lock") {
+        line = kNoLockText;  // kFailed: not saved, since the player can move the folder
       } else if (code == "no-space") {
         end = EndKind::kNoSpace;
         line = SpaceText(NeededSpace(lines.refused_text));
@@ -659,7 +662,7 @@ void UpscaleJob::Collect(double now_s) {
       Refuse(Refusal::kNeedsImport, std::string(kNeedsImportText));
       break;
     case EndKind::kFailed:
-      Refuse(Refusal::kFailed, std::string(kErrorText));
+      Refuse(Refusal::kFailed, A.line.empty() ? std::string(kErrorText) : A.line);
       break;
     case EndKind::kDownload:
       Refuse(Refusal::kDownload, A.line);

@@ -571,6 +571,7 @@ static void TestOutcomeForRefusal() {
   CHECK(OutcomeForRefusal("no-write") == Outcome::kNoWriteAccess);
   CHECK(OutcomeForRefusal("read-error") == Outcome::kReadError);
   CHECK(OutcomeForRefusal("locked") == Outcome::kFailed);
+  CHECK(OutcomeForRefusal("no-lock") == Outcome::kFailed);
   CHECK(OutcomeForRefusal("other") == Outcome::kFailed);
   CHECK(OutcomeForRefusal("ascii-limit") == Outcome::kFailed);  // not a code today
   CHECK(OutcomeForRefusal("") == Outcome::kFailed);
@@ -5033,6 +5034,9 @@ static void TestStageLines() {
        {head + "another program is using a file they need (stg.afs). Close that program, then import again." + stay}},
       {"stage_text_locked_other", StageOf(State::kRefused, "locked", "another DOA2U import is running for this user data"),
        {head + "another copy of the game is importing right now. Wait until it has finished, then import again." + stay}},
+      {"stage_text_no_lock",
+       StageOf(State::kRefused, "no-lock", "this file cannot be locked (No locks available), so a second import could not be kept out"),
+       {head + "the user data folder cannot be locked against a second import. Its drive may have no file locks." + stay}},
       {"stage_text_memory", StageOf(State::kRefused, "failed", "not enough memory"),
        {head + "there is not enough memory. Close other programs, then import again." + stay}},
       {"stage_text_refused_failed", StageOf(State::kRefused, "failed", "aquarium came out different: stage.tp"),
@@ -5133,6 +5137,10 @@ static void TestCostumeLinesBesideStages() {
                       why_running = "another copy of the game is importing right now. Wait until it has finished, then import again.";
     CHECK_LINES(lines(Outcome::kFailed, start, no_start), Lines{both + why_start + nothing});
     CHECK_LINES(lines(Outcome::kFailed, running, runs, true), (Lines{both + why_running + nothing, S(kRestartEarlierLine)}));
+    const std::string no_lock = "this file cannot be locked (No locks available), so a second import could not be kept out";
+    CHECK_LINES(lines(Outcome::kFailed, "ud/costumes_work/doa2u.lock: " + no_lock, StageOf(State::kRefused, "no-lock", no_lock)),
+                Lines{both + "the user data folder cannot be locked against a second import. Its drive may have "
+                             "no file locks." + nothing});
     CHECK_LINES(lines(Outcome::kFailed, start, runs), (Lines{one + why_start + nothing, stages + why_running}));
     CHECK_LINES(lines(Outcome::kFailed, running, no_start), (Lines{one + why_running + nothing, stages + why_start}));
     CHECK_LINES(lines(Outcome::kFailed, running, ok, true), (Lines{one + why_running + stay, S(kStagesReadyLine), S(kRestartLine)}));

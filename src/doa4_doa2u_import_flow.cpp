@@ -987,6 +987,9 @@ std::string CommonReason(const std::string& error, const std::string& again) {
   if (error.find("import is running") != std::string::npos) {
     return "another copy of the game is importing right now. Wait until it has finished, then " + again + ".";
   }
+  if (error.find("this file cannot be locked") != std::string::npos) {  // `no-lock`
+    return "the user data folder cannot be locked against a second import. Its drive may have no file locks.";
+  }
   return {};
 }
 

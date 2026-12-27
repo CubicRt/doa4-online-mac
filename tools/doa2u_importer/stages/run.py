@@ -61,8 +61,9 @@ import time
 import traceback
 
 from .. import LOCKED as LOCKED_IMPORT
+from .. import NO_LOCK as NO_LOCK_IMPORT
 from .. import READ_ERROR, WRONG_DOA2U, ImportRefused, importer, load_data, reuse, sources
-from . import FAILED, GAME_FILES, LOCKED, MISSING_FILE, NO_SPACE, OTHER_VERSION, StagesRefused, convert, kept, motion, pack, sounds
+from . import FAILED, GAME_FILES, LOCKED, MISSING_FILE, NO_LOCK, NO_SPACE, OTHER_VERSION, StagesRefused, convert, kept, motion, pack, sounds
 
 NAMES = {"01_frozen_peaks": "frozen_peaks", "02_new_zack_island_bc": "new_zack_island", "03_aquarium_sea": "aquarium"}
 EXPECTED = "expected_stages.json"
@@ -157,6 +158,8 @@ def _as_refusal(e):
     if isinstance(e, ImportRefused):
         if e.code == LOCKED_IMPORT:
             return StagesRefused(LOCKED, e.reason)
+        if e.code == NO_LOCK_IMPORT:
+            return StagesRefused(NO_LOCK, e.reason)
         if e.code == WRONG_DOA2U:
             return StagesRefused(OTHER_VERSION, os.path.basename(e.path))
         if e.code == READ_ERROR and any(isinstance(x, PermissionError) for x in chain):

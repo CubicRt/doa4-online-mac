@@ -850,6 +850,9 @@ static void TestEnds() {
        "There is not enough free space to upscale the DOA2U stages." + kOriginals, false, true},
       {"missing_file", "@refused missing-file no DOA2U files were kept\n" + failed, State::kRefused, kImportLine, false, false},
       {"game_files", "@refused game-files stg.afs\n" + failed, State::kRefused, kImportLine, false, false},
+      {"no_lock", "@refused no-lock this file cannot be locked (No locks available), so a second import could not be kept out\n" + failed,
+       State::kRefused, "The DOA2U stages cannot be upscaled: their folder cannot be locked. Its drive may have no file locks." +
+       kOriginals + " The game's log says more.", false, true},
       {"failed", "@refused failed /ud/x is odd\n" + failed, State::kRefused, kErrorLine, false, true},
       {"other_code", "@refused some-new-code text\n" + failed, State::kRefused, kErrorLine, false, true},
       {"todays_word", "@progress 221 221\n@result pictures -\n", State::kRefused, kErrorLine, false, true, 0},

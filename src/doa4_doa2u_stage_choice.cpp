@@ -48,7 +48,7 @@ bool StagesLockHeld(const std::filesystem::path& user_data) {
 #else
   const int file = ::open(lock.c_str(), O_RDONLY | O_CLOEXEC);
   if (file < 0) return false;
-  const bool held = ::flock(file, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;  // else this drive has no locks: the importer says so
+  const bool held = ::flock(file, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;  // any other error: not held, and the importer refuses with `no-lock`
   ::close(file);  // lets go of it
   return held;
 #endif

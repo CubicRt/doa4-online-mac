@@ -7,6 +7,7 @@ and says "skipped" with the variable's name without them: DOA2U_TEST_FOLDER, DOA
 """
 import collections
 import contextlib
+import errno
 import gc
 import importlib.util
 import io
@@ -1296,6 +1297,12 @@ class Commands(Command):
     def test_the_lock_is_the_one_of_the_command_stages(self):
         with importer._Lock(os.path.join(self.ud, "stages_work", "doa2u.lock")):
             self.result("locked", "another DOA2U import is running")
+        self.assertEqual((self.starts(), os.path.exists(os.path.join(self.ud, *REPORT.split("/")))), ([], False))
+
+    def test_a_drive_without_locks(self):
+        """Another word than `locked`: the game would wait for ever, and start the command every five minutes."""
+        with mock.patch("msvcrt.locking" if os.name == "nt" else "fcntl.flock", side_effect=OSError(errno.ENOLCK, "No locks available")):
+            self.result("no-lock", "this file cannot be locked (No locks available)")
         self.assertEqual((self.starts(), os.path.exists(os.path.join(self.ud, *REPORT.split("/")))), ([], False))
 
     def test_a_fault_that_is_about_all_stages_ends_the_run(self):
