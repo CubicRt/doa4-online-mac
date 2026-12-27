@@ -3,6 +3,11 @@
 The game reads it with src/doa4_doa2u_stage_motion.cpp, whose header describes the format; tests/host and tests/tools hold
 the SHA-256 of one made-up file, so both sides keep to it. The same tables always give the same bytes, because the stage's
 fingerprint covers them: entries in ascending order of their names, and every unused byte is 0.
+
+A change of what the game reads (another table here, another layout of stage_dat.bin) goes with a new expected_stages.json,
+whose stages_version is then one higher. The import page offers the stages again to whoever has a set with a lower one; until
+then the game leaves out the old set's stages, with a line in its log for each. The list is made with `--write-expected`
+over the old one: that is what raises the version. A list written to a new place starts at 1 again.
 """
 import re
 import struct

@@ -1,4 +1,8 @@
-"""DOA4's stage_dat.bin of a DOA2U stage: walls, floor, and the shapes that decide which walls fade in front of the camera."""
+"""DOA4's stage_dat.bin of a DOA2U stage: walls, floor, and the shapes that decide which walls fade in front of the camera.
+
+The game checks every offset and count of the file before it lists the stage (src/doa4_doa2u_stage_data.h, which has the
+layout). Whoever changes the layout changes that check as well, and the set's stages_version rises: see motion.py.
+"""
 import math
 import struct
 

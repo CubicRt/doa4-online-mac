@@ -37,6 +37,7 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "doa4_afs_overlay.h"
 #include "doa4_afs_vfs.h"
+#include "doa4_doa2u_stage_data.h"
 #include "doa4_doa2u_stage_files.h"
 #include "doa4_doa2u_stage_gate.h"
 #include "doa4_doa2u_stage_guards.h"
@@ -6210,11 +6211,21 @@ std::shared_ptr<const doa4::afs::Source> OpenStageFile(const fs::path& path) {
   return src;
 }
 
-// The word at +0x38 of a stage's data (1 Frozen Peaks, 2 New Zack Island, 3 Aquarium), or 0 when it is no DOA2U stage.
-uint32_t StageKindOf(const doa4::afs::Source& dat) {
-  uint8_t head[0x3C] = {};
-  if (!dat.Read(0, head, sizeof(head)) || LoadBe32(head, 0x04u) != guards::kD2ucMagic) return 0u;
-  return LoadBe32(head, 0x38u);
+// The word at +0x38 of a stage's data: 1 Frozen Peaks, 2 New Zack Island, 3 Aquarium. False when anything in the file
+// points out of it (StageDataProblem).
+bool ReadStageKind(const doa4::afs::Source& dat, uint32_t* kind, std::string* why) {
+  constexpr uint64_t kMostBytes = 64u << 20;  // the largest one the import makes has less than 1 MB
+  *why = "stage_dat.bin cannot be read";
+  if (dat.size() > kMostBytes) return false;
+  std::vector<uint8_t> bytes(static_cast<size_t>(dat.size()));
+  if (!dat.Read(0, bytes.data(), bytes.size())) return false;
+  *why = StageDataProblem(bytes);
+  if (!why->empty()) {
+    *why = "stage_dat.bin: " + *why;
+    return false;
+  }
+  *kind = guards::ReadBe32(bytes.data(), 0x38u);
+  return true;
 }
 
 struct OpenStage {
@@ -6232,7 +6243,8 @@ std::vector<OpenStage> OpenStages(StageSet set) {
     auto tp = OpenStageFile(stage.tp), dat = OpenStageFile(stage.dat);
     if (!tp || !dat) continue;
     std::string why;
-    if (!g_tables.Load(stage.motion, StageKindOf(*dat), &why)) {
+    uint32_t kind = 0u;
+    if (!ReadStageKind(*dat, &kind, &why) || !g_tables.Load(stage.motion, kind, &why)) {
       REXLOG_WARN("[doa4][DOA2U_STAGES] The stage '{}' is not listed: {}", stage.name, why);
       continue;
     }

@@ -49,7 +49,8 @@ class StageWiring(unittest.TestCase):
                          r"for \(const std::string& problem : set\.problems\) REXLOG_WARN\([^;]*problem\); std::vector<OpenStage> out; "
                          r"for \(StageFiles& stage : set\.stages\) \{ "
                          r"auto tp = OpenStageFile\(stage\.tp\), dat = OpenStageFile\(stage\.dat\); if \(!tp \|\| !dat\) continue; std::string why; "
-                         r"if \(!g_tables\.Load\(stage\.motion, StageKindOf\(\*dat\), &why\)\) \{ REXLOG_WARN\([^;]*stage\.name, why\); continue; \} "
+                         r"uint32_t kind = 0u; "
+                         r"if \(!ReadStageKind\(\*dat, &kind, &why\) \|\| !g_tables\.Load\(stage\.motion, kind, &why\)\) \{ REXLOG_WARN\([^;]*stage\.name, why\); continue; \} "
                          r"out\.push_back\(\{std::move\(stage\), std::move\(tp\), std::move\(dat\)\}\); \} return out; \}")
         install = text[text.index("ListedStages Install("):text.index("void OnStageListInit(")]
         loop = install[install.index("for (const OpenStage& stage : stages) {"):]
@@ -60,6 +61,9 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(re.findall(r"\bstages = ([^;]*);", install),
                          ['OpenStages(FolderStageSet(custom_dir / "slots", kSoundNames))', "OpenStages(installed_set())"])
         self.assertEqual(text.count("g_tables.Load("), 1)
+        # the kind of stage is told only when the whole of its data file is right
+        self.assertRegex(text, r"\*why = StageDataProblem\(bytes\); if \(!why->empty\(\)\) \{ [^{}]*return false; \} "
+                         r"\*kind = guards::ReadBe32\(bytes\.data\(\), 0x38u\); return true; \}")
 
     def test_only_stage_folders_are_read(self):
         text = code("doa4_doa2u_stages.cpp")
