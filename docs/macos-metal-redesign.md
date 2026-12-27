@@ -322,3 +322,11 @@ also suppresses the new profile unless it is explicitly enabled. Individual
 flags remain overridable. The measured native timing and low-latency guard
 fixes remain active independently; the prior branch/commit is available
 for exact pre-redesign comparisons. No resolution or MSAA settings changed.
+
+After fast-forwarding to the Mac branch and rebuilding, the normal launcher
+(no profile environment variables) activated fused RGB8/MSAA/RGB565 and gamma
+routes automatically during a 30.1s Tritower Heliport Watch Single Alpha
+mirror. Median 59.6 FPS, minimum 57.9 FPS, no severe collapse, no GPU faults,
+clean shutdown. This is an improvement over the earlier 59.0/56.9 Heliport
+checkpoint but not a strict locked-60 result. The strict Kyoto night, Nassau
+and Crash Club results above are not claims for all stages.
