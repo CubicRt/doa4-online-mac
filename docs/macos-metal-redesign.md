@@ -1,5 +1,7 @@
 # Native 4K Metal renderer redesign experiments
 
+**Merge note:** The tested combined redesign profile is now the default on the Mac launcher, with `DOA4_MAC_REDESIGN_PERF=0` retaining the previous profile for comparison. The records below describe the original opt-in experiments and their historical baseline; rejected routes remain disabled. No resolution or MSAA settings are changed.
+
 Experimental branch only; pushed baseline `830c7263` remains unchanged. All measurements use the actual native 3840×2160 renderer (scale 3), 2× guest MSAA, no MetalFX, offline CPU Tag on The Crash Club, Alpha-152 on both teams and Christie as partners. The benchmark isolates save/cache files, verifies character roster and stage, and reports windows from active combat only. Live fights are not deterministic and legitimate CPU tag transitions reduce load; comparisons of different fights are not exact A/B proof.
 
 ## Verified and rejected candidates

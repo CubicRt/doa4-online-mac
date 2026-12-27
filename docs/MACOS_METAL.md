@@ -18,6 +18,13 @@ the project root.
 ./tools/run_macos.sh
 ```
 
+The tested Metal pass redesign and its exact depth-repeat optimization are
+enabled by default in the Mac launcher and packaged release launcher.
+Render resolution, MSAA, and game settings are unchanged. To compare the
+previous renderer, use `DOA4_MAC_REDESIGN_PERF=0 ./tools/run_macos.sh`.
+The exact Beach water correction is independent and remains enabled.
+Unproven diagnostic and rejected experiment flags still default to off.
+
 The game attempts public sign-in at startup. Choose a local mode for
 single-player or couch play, **DOA ONLINE** for public rooms, or the
 **Online** tab for private sessions. To skip public sign-in, run

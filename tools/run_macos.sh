@@ -161,9 +161,10 @@ export XE_METAL_DOA4_565_DIRECT_LOAD="${XE_METAL_DOA4_565_DIRECT_LOAD:-1}"
 export XE_METAL_DOA4_NATIVE_DEPTH_MATERIALIZE="${XE_METAL_DOA4_NATIVE_DEPTH_MATERIALIZE:-1}"
 # Keep independent tile padding in native RGBA8 saves.
 export XE_METAL_DOA4_1X_SAVE_PADDING="${XE_METAL_DOA4_1X_SAVE_PADDING:-1}"
-# Experimental redesign profile, still opt-in. Preserve the normal renderer
-# defaults and allow every exact-route flag to be overridden individually.
-if [[ "${DOA4_MAC_REDESIGN_PERF:-0}" == 1 ]]; then
+# Tested Metal redesign profile, enabled by default for the Mac launcher.
+# Set DOA4_MAC_REDESIGN_PERF=0 to compare the previous renderer; individual
+# exact-route flags may still be overridden. Rejected experiments stay off.
+if [[ "${DOA4_MAC_REDESIGN_PERF:-1}" == 1 ]]; then
   export DOA4_MAC_4K_PERF="${DOA4_MAC_4K_PERF:-1}"
   export DOA4_MAC_TAG_PERF="${DOA4_MAC_TAG_PERF:-1}"
   export XE_METAL_ENCODER_STATUS="${XE_METAL_ENCODER_STATUS:-0}"
@@ -184,8 +185,8 @@ if [[ "${DOA4_MAC_REDESIGN_PERF:-0}" == 1 ]]; then
 fi
 # Optional development profile for reproducing the native-4K performance
 # experiments. These do not change render resolution, MSAA, or game settings.
-# Individual XE_* overrides remain available. Keep off until full stage and
-# cross-renderer visual regression has been completed.
+# Individual XE_* overrides remain available. The default redesign profile
+# above enables this established 4K profile unless explicitly overridden.
 if [[ "${DOA4_MAC_4K_PERF:-0}" == 1 ]]; then
   export XE_METAL_DOA4_STRUCTURED_CF="${XE_METAL_DOA4_STRUCTURED_CF:-1}"
   export XE_METAL_DOA4_SCALED_RESOLVE_FORWARD="${XE_METAL_DOA4_SCALED_RESOLVE_FORWARD:-1}"
