@@ -8,7 +8,7 @@ folder is not given in the environment says "skipped" with the variable's name:
   DOA4_TEST_FOLDER         the folder that holds DOA4's stg.afs
   DOA2U_STAGES_REFERENCE   what THIS converter gave (class SameAsBefore): <stage>/original/ and <stage>/upscaled/ with stage.tp and
                            stage_dat.bin, <stage>/sounds/ with the sound files, <stage>/pictures/ with the finished pictures as
-                           <name>.png. It holds since the commit after 7ff30020, which gave the Aquarium's water DOA2U's LOD bias.
+                           <name>.png. It holds since New Zack Island's pictures 162 to 164, which we draw, are not upscaled.
                            A change that alters the output on purpose needs a new one, made in a folder that has only the pictures:
                              <the importer's python> tests/tools/test_stage_convert.py --make-reference <folder>
                            The upscaled files hold only for the numpy and Pillow they were made with.

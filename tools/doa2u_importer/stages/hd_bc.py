@@ -22,8 +22,9 @@ TILING_TIDS = {
 }
 
 
-# Textures to keep clean/smooth without heavy hallucination (solid colors, silhouettes, pure gradients)
-SKIP_ESRGAN_TIDS = {2, 3, 4, 5, 13, 28, 126, 139, 160, 161}
+# Textures to keep clean/smooth without heavy hallucination (solid colors, silhouettes, pure gradients). 162 to 164 are the
+# white, reflection and footprint pictures that _new_zack_island in convert.py draws itself.
+SKIP_ESRGAN_TIDS = {2, 3, 4, 5, 13, 28, 126, 139, 160, 161, 162, 163, 164}
 
 
 # Soft radial glows / glints / ripples: smooth Lanczos upscale keeps them artifact-free
