@@ -6228,6 +6228,8 @@ std::vector<OpenStage> OpenStages(StageSet set) {
   for (const std::string& problem : set.problems) REXLOG_WARN("[doa4][DOA2U_STAGES] {}", problem);
   std::vector<OpenStage> out;
   for (StageFiles& stage : set.stages) {
+    // LoadStageSet read these files a moment ago to check them. One that changes in between is not found out by its SHA-1:
+    // accepted, since each part of a .pak has its own CRC and motion.bin is checked where it is read.
     auto tp = OpenStageFile(stage.tp), dat = OpenStageFile(stage.dat);
     if (!tp || !dat) continue;
     std::string why;
@@ -6240,44 +6242,46 @@ std::vector<OpenStage> OpenStages(StageSet set) {
   return out;
 }
 
-void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base,
-             const std::function<StageSet()>& installed_set) {
-  if (!g_stage_process) return;
+ListedStages Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base,
+                     const std::function<StageSet()>& installed_set) {
+  if (!g_stage_process) return {};
+  ListedStages listed;
   std::vector<OpenStage> stages;
   std::error_code ec;
   if (const fs::path custom_dir = GetCustomStagesDir(); !custom_dir.empty() && fs::is_directory(custom_dir, ec)) {
     const std::string unread = ForEachEntry(custom_dir, [](const fs::directory_entry& entry) {
       std::error_code file_ec;
-      const std::string ext = ToLowerAscii(doa4::Utf8(entry.path().extension()));
+      const std::string ext = ToLowerAscii(doa4::TryUtf8(entry.path().extension()).value_or(""));
       if (!entry.is_regular_file(file_ec) || (ext != ".tp" && ext != ".bin")) return true;
       REXLOG_WARN("[doa4][DOA2U_STAGES] {} is not used: a stage needs its own folder in custom_stages/slots, with its motion.bin",
-                  doa4::Utf8(entry.path().filename()));
+                  doa4::TryUtf8(entry.path().filename()).value_or("A file in custom_stages"));
       return false;
     });
     if (!unread.empty()) {
       REXLOG_WARN("[doa4][DOA2U_STAGES] {} could not be read to its end: {}", doa4::Utf8(custom_dir), unread);
     }
     stages = OpenStages(FolderStageSet(custom_dir / "slots", kSoundNames));
-    if (!stages.empty()) {
+    listed.custom = !stages.empty();
+    if (listed.custom) {
       REXLOG_INFO("[doa4][DOA2U_STAGES] The {} stage(s) of {} are used, and no installed set", stages.size(),
                   doa4::Utf8(custom_dir / "slots"));
     }
   }
   if (stages.empty()) stages = OpenStages(installed_set());
-  if (stages.empty()) return;
+  if (stages.empty()) return listed;
 
   const fs::path stg_path = game_root / "stg.afs";
   auto orig = doa4::afs::FileSource::Open(stg_path);
   if (!orig) {
     REXLOG_WARN("[doa4][DOA2U_STAGES] Could not open {}", doa4::Utf8(stg_path));
-    return;
+    return listed;
   }
 
   std::string err;
   auto toc = doa4::afs::ReadToc(*orig, &err);
   if (!toc) {
     REXLOG_WARN("[doa4][DOA2U_STAGES] Failed reading stg.afs TOC: {}", err);
-    return;
+    return listed;
   }
   std::vector<doa4::afs::Replacement> replacements;
   std::map<uint32_t, std::string> labels;
@@ -6335,7 +6339,7 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
   }
 
   if (replacements.empty()) {
-    return;
+    return listed;
   }
 
   auto overlay = doa4::afs::Overlay::Build(orig, std::move(replacements), &err);
@@ -6343,12 +6347,14 @@ void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8
   if (!overlay || !err.empty()) {
     g_slots.clear();
     REXLOG_WARN("[doa4][DOA2U_STAGES] No stage is listed: their files cannot be put into stg.afs: {}", err);
-    return;
+    return listed;
   }
 
   REXLOG_INFO("[doa4][DOA2U_STAGES] Installed stg.afs overlay ({} entries, {} dedicated Stage Select slot(s), saf_env={:#04x})",
               labels.size(), g_slots.size(), unsigned(g_saf_stage_id));
   if (!NoStages()) HoldSounds();
+  for (const auto& slot : g_slots) listed.names.push_back(slot.name);
+  return listed;
 }
 
 namespace {

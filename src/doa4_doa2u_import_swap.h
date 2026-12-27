@@ -6,8 +6,11 @@
 // The DOA3 import's swap (doa4_doa3_import_swap.h) is this code with "doa3" for "doa2u" in every name.
 // The DOA2U stages' (kStageSwap; tools/doa2u_importer/stages/run.py makes the set) is this code with "stages" for
 // "costumes" in every name and text, before doa2u_stages::Install opens the set. After a good swap it also removes every
-// set of its own from stages_old but one: the set that was in use until then, or without one the newest. CountCostumes,
-// CountInstalled and LibrarySize are about the lines of a costume library and mean nothing for a set of stages.
+// old set from stages_old but one: the set that was in use until then, or without one the newest. An old set is a folder
+// with a name that the swap or the importer gives and with nothing in it but files that a set can have, so one that is
+// half removed still counts, and a folder that holds anything else of the player's stays whole. Nothing is removed through
+// a link. CountCostumes, CountInstalled and LibrarySize are about the lines of a costume library and mean nothing for a
+// set of stages.
 //
 // Names (importer.py's docstring, step 3 and step 10), under <ud> = user_data:
 //   N = <ud>/costumes_work/doa2u.new        the finished library, not yet in place
@@ -57,6 +60,9 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
+
+#include "doa4_doa2u_stage_names.h"
 
 namespace doa4::doa2u_import {
 
@@ -70,10 +76,13 @@ struct SwapGame {
   const char* root = "costumes";  // the folders: <root>, <root>_work and <root>_old
   const char* noun = "costumes";  // what the texts call them
   const char* unfinished = "moves it to costumes_old";  // what the next import does with an unfinished library
-  bool keep_one_old = false;      // a good swap removes all but one of its own libraries from <root>_old
+  const char* whole = "library";  // what the texts call one finished import
+  // Whether a file of this name can be in one. When given, a good swap removes all but one old one from <root>_old.
+  bool (*old_file)(std::string_view name) = nullptr;
 };
 inline constexpr SwapGame kSwapGame = {"doa2u", "DOA2U"};
-inline constexpr SwapGame kStageSwap = {"doa2u", "DOA2U", "stages", "stages", "removes it", true};
+inline constexpr SwapGame kStageSwap = {"doa2u", "DOA2U", "stages", "stages", "removes it", "set of stages",
+                                        doa2u_stages::IsSetFile};
 
 struct SwapSeams {
   RenameFn rename;                     // empty: RenameNoReplace

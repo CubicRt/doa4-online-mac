@@ -13,7 +13,6 @@
 // one of the three stages, so no line can lead out of the folder.
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <span>
@@ -22,11 +21,9 @@
 #include <vector>
 
 #include "doa4_doa2u_import_swap.h"
+#include "doa4_doa2u_stage_names.h"
 
 namespace doa4::doa2u_stages {
-
-// In the order of the stage list.
-inline constexpr std::array<std::string_view, 3> kStageNames = {"frozen_peaks", "new_zack_island", "aquarium"};
 
 enum class StageTextures { kUpscaled, kOriginal };
 // The setting doa4_doa2u_stage_textures. Anything but "upscaled" and "original" counts as upscaled, with *known false.
@@ -44,8 +41,14 @@ struct StageFiles {
 struct StageSet {
   std::vector<StageFiles> stages;     // in the order of the stage list
   std::vector<std::string> problems;  // UTF-8, one line each
-  std::vector<std::string> missing;   // the stages of kStageNames that a player cannot choose from this set
   int stages_version = 0;             // of the set, 0 without one
+};
+
+// What Install (doa4_doa2u_stages.h) really put into the stage list.
+struct ListedStages {
+  std::vector<std::string> Missing() const;  // the stages of kStageNames that are not in names
+  std::vector<std::string> names;            // in the order of the stage list
+  bool custom = false;  // the folders of custom_stages/slots were used, not the set; names are then the folders' names
 };
 
 struct StageManifest {
@@ -67,7 +70,7 @@ StageManifest ReadStageManifest(std::string_view text);
 StageSet LoadStageSet(const std::filesystem::path& user_data, StageTextures want);
 
 // The folders of custom_stages/slots with both stage files, in the order of their names. Nothing is checked here.
-// `sounds`: the names of the sounds that the game knows.
+// A folder whose name is no valid text is not used and gives a problem. `sounds`: the names of the sounds that the game knows.
 StageSet FolderStageSet(const std::filesystem::path& slots, std::span<const char* const> sounds);
 
 // The stage's file for a sound of the game (sfx_....wav), or null.

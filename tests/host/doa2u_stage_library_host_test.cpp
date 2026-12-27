@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -116,6 +117,7 @@ Lines Names(const StageSet& set) {
   for (const StageFiles& s : set.stages) out.push_back(s.name);
   return out;
 }
+Lines Missing(const StageSet& set) { return ListedStages{Names(set)}.Missing(); }
 Lines Files(const std::vector<fs::path>& paths) {
   Lines out;
   for (const fs::path& p : paths) out.push_back(doa4::Utf8(p.filename()));
@@ -276,7 +278,7 @@ void TestWholeSet() {
       const StageSet set = LoadStageSet(ud, want);
       SAME(set.problems, {});
       CHECK(Names(set) == kAll);
-      CHECK(set.missing.empty());
+      CHECK(Missing(set).empty());
       CHECK(set.stages_version == 4);
       const bool upscaled = has_upscaled && want == StageTextures::kUpscaled;
       for (const StageFiles& s : set.stages) {
@@ -302,7 +304,7 @@ void TestUpscaledTextures() {
     if (harm.change) harm.change(made.files[hd]); else made.files.erase(hd);
     const fs::path ud = made.Write();
     const StageSet set = LoadStageSet(ud, StageTextures::kUpscaled);
-    CHECK(Names(set) == kAll && set.missing.empty());
+    CHECK(Names(set) == kAll && Missing(set).empty());
     SAME(set.problems, {"The stage frozen_peaks has its original textures: " + harm.says});
     if (set.stages.size() != 3) continue;
     CHECK(!set.stages[0].upscaled && doa4::Utf8(set.stages[0].tp.filename()) == "frozen_peaks.stage.tp.pak");
@@ -336,7 +338,7 @@ void TestDamagedStage() {
         if (harm.change) harm.change(made.files[file]); else made.files.erase(file);
         const StageSet set = LoadStageSet(made.Write(), StageTextures::kUpscaled);
         CHECK(Names(set) == others);
-        SAME(set.missing, {stage});
+        SAME(Missing(set), {stage});
         SAME(set.problems, {"The stage " + stage + " is left out: " + harm.says});
         CHECK(set.stages_version == 4);
       }
@@ -361,7 +363,7 @@ void TestDamagedStage() {
       SAME(set.problems, {"A file of the stage aquarium that is not in use now is damaged: " + harm.says});
     }
     const StageSet original = LoadStageSet(ud, StageTextures::kOriginal);
-    SAME(original.missing, {"aquarium"});
+    SAME(Missing(original), {"aquarium"});
     SAME(original.problems, {"The stage aquarium is left out: " + harm.says});
   }
 }
@@ -373,7 +375,7 @@ void TestDamagedSound() {
     MadeSet made;
     if (harm.change) harm.change(made.files[file]); else made.files.erase(file);
     const StageSet set = LoadStageSet(made.Write(), StageTextures::kUpscaled);
-    CHECK(Names(set) == kAll && set.missing.empty());
+    CHECK(Names(set) == kAll && Missing(set).empty());
     SAME(set.problems, {"A sound of the stage new_zack_island is left out: " + harm.says});
     if (set.stages.size() != 3) continue;
     SAME(Files(set.stages[1].sfx), {"new_zack_island.sfx_two.wav"});
@@ -384,7 +386,7 @@ void TestDamagedSound() {
 void TestNoSet() {
   std::printf("group no set, and one without a manifest that can be used\n");
   const fs::path none = g_data / "nothing here";
-  const auto empty = [](const StageSet& set) { return set.stages.empty() && set.stages_version == 0 && set.missing == kAll; };
+  const auto empty = [](const StageSet& set) { return set.stages.empty() && set.stages_version == 0; };
   StageSet set = LoadStageSet(none, StageTextures::kUpscaled);
   CHECK(empty(set) && set.problems.empty());
   CHECK(!fs::exists(none));  // and nothing is made
@@ -424,7 +426,7 @@ void TestNoSet() {
   });
   held(ud / "stages" / "doa2u" / "aquarium.motion.bin", [&] {
     set = LoadStageSet(ud, StageTextures::kUpscaled);
-    SAME(set.missing, {"aquarium"});
+    SAME(Missing(set), {"aquarium"});
     SAME(set.problems, {"The stage aquarium is left out: aquarium.motion.bin cannot be read right now"});
   });
   CHECK(Names(LoadStageSet(ud, StageTextures::kUpscaled)) == kAll);  // the next start has them again
@@ -443,7 +445,7 @@ void TestPartOfASet() {
   made.text = text;
   StageSet set = LoadStageSet(made.Write(), StageTextures::kUpscaled);
   CHECK((Names(set) == Lines{"frozen_peaks", "aquarium"}));
-  SAME(set.missing, {"new_zack_island"});
+  SAME(Missing(set), {"new_zack_island"});
   SAME(set.problems, {});
 
   made = MadeSet();
@@ -499,7 +501,7 @@ void TestFolders() {
   WriteAll(slots / "00_file", "a file");
   const StageSet set = FolderStageSet(slots, kSounds);
   SAME(set.problems, {});
-  CHECK(set.missing.empty() && set.stages_version == 0);
+  CHECK(set.stages_version == 0);
   CHECK((Names(set) == Lines{"01_frozen_peaks", "02_new_zack_island_bc", "03_aquarium_sea"}));
   if (set.stages.size() != 3) return;
   const StageFiles &a = set.stages[0], &b = set.stages[1], &c = set.stages[2];
@@ -511,6 +513,39 @@ void TestFolders() {
   CHECK(b.sfx.empty());
   SAME(Files(c.sfx), {"sfx_b.wav"});
   CHECK(!a.upscaled && a.stages_version == 0 && a.fingerprint.empty());
+}
+
+#if defined(_WIN32)
+// NTFS takes names with half of a pair, which are no valid text.
+void TestOddFolderName() {
+  std::printf("group a folder name in custom_stages/slots that is no valid text\n");
+  const fs::path slots = g_data / "odd slots", odd = slots / (std::wstring(L"x") + wchar_t(0xD800));
+  const auto read = [&] {
+    try {
+      return FolderStageSet(slots, {});
+    } catch (const std::exception&) {
+      return StageSet{.problems = {"it threw"}};
+    }
+  };
+  WriteAll(slots / "good" / "stage.tp", "x");
+  WriteAll(slots / "good" / "stage_dat.bin", "x");
+  CHECK(fs::create_directory(odd));
+  SAME(read().problems, {});  // no stage in it, so it is not looked at
+  SAME(Names(read()), {"good"});
+  WriteAll(odd / "stage.tp", "x");
+  SAME(read().problems, {});
+  WriteAll(odd / "stage_dat.bin", "x");
+  SAME(read().problems, {"A folder in " + doa4::Utf8(slots) + " is not used: its name cannot be read as text"});
+  SAME(Names(read()), {"good"});
+}
+#endif
+
+void TestListed() {
+  std::printf("group what is listed, and what is missing\n");
+  SAME(ListedStages{}.Missing(), {"frozen_peaks", "new_zack_island", "aquarium"});
+  SAME((ListedStages{{"new_zack_island"}}.Missing()), {"frozen_peaks", "aquarium"});
+  SAME((ListedStages{{"aquarium", "frozen_peaks", "new_zack_island"}}.Missing()), {});
+  CHECK(!ListedStages{}.custom);
 }
 
 void TestSettingAndSounds() {
@@ -565,6 +600,10 @@ int main() {
   TestPartOfASet();
   TestAfterTheSwap();
   TestFolders();
+#if defined(_WIN32)
+  TestOddFolderName();
+#endif
+  TestListed();
   TestSettingAndSounds();
   std::error_code ec;
   if (g_failures == 0) fs::remove_all(g_data, ec);

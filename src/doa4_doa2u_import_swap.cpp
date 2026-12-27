@@ -138,13 +138,14 @@ struct OldLibrary {
   std::string stamp;
   bool was_in_use = false;  // <id>-<stamp>; else <id>.new-<stamp>, which only waited
   int number = 0;           // of a name clash
+  std::vector<fs::path> files;
 };
 
 // <id>-<stamp>[-n] or <id>.new-<stamp>[-n]; nullopt for any other name.
 std::optional<OldLibrary> ReadOldName(const fs::path& path, const std::string& id) {
-  const std::string name = Utf8(path.filename());
-  std::string_view rest = name;
-  if (!rest.starts_with(id)) return std::nullopt;
+  const std::optional<std::string> name = TryUtf8(path.filename());
+  if (!name || !name->starts_with(id)) return std::nullopt;
+  std::string_view rest = *name;
   rest.remove_prefix(id.size());
   OldLibrary out{path};
   out.was_in_use = !rest.starts_with(".new");
@@ -164,26 +165,54 @@ std::optional<OldLibrary> ReadOldName(const fs::path& path, const std::string& i
   return out;
 }
 
-// Removes every library of this import from `old` but `keep` or, when that is empty, the newest. A link is not followed
-// and not removed.
-void KeepOneOld(const fs::path& old, const std::string& id, const fs::path& keep,
-                const std::function<void(const std::string&)>& say) {
-  std::vector<OldLibrary> found;
+// The files in `folder`; nullopt when there is anything but files that old_file knows (a folder and a link are not files), or
+// when it cannot be read to its end.
+std::optional<std::vector<fs::path>> OldFiles(const fs::path& folder, bool (*old_file)(std::string_view)) {
+  std::vector<fs::path> files;
   std::error_code ec;
+  fs::directory_iterator it(folder, ec);
+  for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
+    std::error_code type_ec;
+    const std::optional<std::string> name = TryUtf8(it->path().filename());
+    if (it->symlink_status(type_ec).type() != fs::file_type::regular || !name || !old_file(*name)) return std::nullopt;
+    files.push_back(it->path());
+  }
+  if (ec) return std::nullopt;
+  return files;
+}
+
+// Removes every old library of this import from `old` but `keep` or, when that is none of them, the newest. The name alone
+// proves nothing, since the costumes' old libraries have the same ones: all folders are looked into before anything is
+// removed, and then only the files found there go, and the folder when that leaves it empty.
+void KeepOneOld(const SwapGame& game, const fs::path& old, const fs::path& keep, const std::function<void(const std::string&)>& say) {
+  std::error_code ec;
+  if (fs::symlink_status(old, ec).type() != fs::file_type::directory) return;  // a link may lead to the costumes' folder
+  std::vector<OldLibrary> found;
   fs::directory_iterator it(old, ec);
   for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
     std::error_code type_ec;
     if (it->symlink_status(type_ec).type() != fs::file_type::directory) continue;
-    if (std::optional<OldLibrary> library = ReadOldName(it->path(), id)) found.push_back(std::move(*library));
+    std::optional<OldLibrary> library = ReadOldName(it->path(), game.id);
+    if (!library) continue;
+    if (std::optional<std::vector<fs::path>> files = OldFiles(library->path, game.old_file)) {
+      library->files = std::move(*files);
+      found.push_back(std::move(*library));
+    } else {
+      say(Utf8(library->path) + " left alone (it holds more than an old " + game.whole + ", or cannot be read)");
+    }
   }
   if (found.empty()) return;
-  const fs::path kept = !keep.empty() ? keep : std::max_element(found.begin(), found.end(), [](const auto& a, const auto& b) {
-    return a.Order() < b.Order();
-  })->path;
+  auto kept = std::find_if(found.begin(), found.end(), [&](const OldLibrary& l) { return l.path == keep; });
+  if (kept == found.end()) {
+    kept = std::max_element(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.Order() < b.Order(); });
+  }
+  found.erase(kept);
   for (const OldLibrary& library : found) {
-    if (library.path == kept) continue;
     std::error_code rm;
-    fs::remove_all(library.path, rm);
+    for (const fs::path& file : library.files) {
+      if (fs::remove(file, rm); rm) break;
+    }
+    if (!rm) fs::remove(library.path, rm);
     say(Utf8(library.path) + (rm ? " could not be removed (" + rm.message() + ")" : " removed (only the newest earlier set is kept)"));
   }
 }
@@ -535,7 +564,7 @@ std::string CompleteSwapAtStartFor(const SwapGame& game, const fs::path& user_da
                " were not put in place and the previous ones stay in use. Close every program that shows "
                "files in that folder and start the game again";
       }
-      say(Utf8(C) + " moved to " + Utf8(archive) + " (the previous " + title + " library)");
+      say(Utf8(C) + " moved to " + Utf8(archive) + " (the previous " + title + " " + game.whole + ")");
     }
     std::string why;
     if (!rename(from, C, &why)) {
@@ -546,7 +575,7 @@ std::string CompleteSwapAtStartFor(const SwapGame& game, const fs::path& user_da
           say(Utf8(archive) + " moved back to " + Utf8(C));
           text += "; the previous " + what + " stay in use";
         } else {
-          text += "; and the previous " + title + " library could not be moved back (" + back_why +
+          text += "; and the previous " + title + " " + game.whole + " could not be moved back (" + back_why +
                   "): it is now in " + Utf8(archive);
         }
       }
@@ -567,7 +596,7 @@ std::string CompleteSwapAtStartFor(const SwapGame& game, const fs::path& user_da
     const std::string why = place(from, marker);
     if (!why.empty()) return why;
     if (made.state == LibraryState::kWhole) {
-      if (game.keep_one_old) KeepOneOld(old, id, archive, say);
+      if (game.old_file) KeepOneOld(game, old, archive, say);
       return why;
     }
     if (made.state == LibraryState::kUnread) {
@@ -629,7 +658,7 @@ std::string CompleteSwapAtStartFor(const SwapGame& game, const fs::path& user_da
   } else if (LExists(FM)) {
     std::error_code rm;
     const bool removed = fs::remove(FM, rm);
-    say(Utf8(FM) + (removed ? " removed" : " could not be removed") + " (no library beside it)");
+    say(Utf8(FM) + (removed ? " removed" : " could not be removed") + " (no " + game.whole + " beside it)");
   }
   return text;
 }

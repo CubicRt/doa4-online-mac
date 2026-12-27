@@ -50,7 +50,7 @@ class StageWiring(unittest.TestCase):
                          r"auto tp = OpenStageFile\(stage\.tp\), dat = OpenStageFile\(stage\.dat\); if \(!tp \|\| !dat\) continue; std::string why; "
                          r"if \(!g_tables\.Load\(stage\.motion, StageKindOf\(\*dat\), &why\)\) \{ REXLOG_WARN\([^;]*stage\.name, why\); continue; \} "
                          r"out\.push_back\(\{std::move\(stage\), std::move\(tp\), std::move\(dat\)\}\); \} return out; \}")
-        install = text[text.index("void Install("):text.index("void OnStageListInit(")]
+        install = text[text.index("ListedStages Install("):text.index("void OnStageListInit(")]
         loop = install[install.index("for (const OpenStage& stage : stages) {"):]
         for taken in ("free_pairs[pair_cursor++]", "replacements.push_back", "g_slots.push_back", "LoadStageSounds(stage.files)"):
             self.assertIn(taken, loop)
@@ -62,7 +62,7 @@ class StageWiring(unittest.TestCase):
 
     def test_only_stage_folders_are_read(self):
         text = code("doa4_doa2u_stages.cpp")
-        install = text[text.index("void Install("):text.index("void OnStageListInit(")]
+        install = text[text.index("ListedStages Install("):text.index("void OnStageListInit(")]
         self.assertEqual(install.count("replacements.push_back"), 2)
         self.assertGreater(install.index("replacements.push_back"), install.index("for (const OpenStage& stage : stages) {"))
         loose = install[install.index("ForEachEntry(custom_dir, "):install.index('custom_dir / "slots"')]
@@ -74,9 +74,10 @@ class StageWiring(unittest.TestCase):
     def test_a_finished_import_is_put_in_place_first(self):
         app = code("dead_or_alive_4_app.h")
         setup = app[app.index("OnPostSetup: runtime ready"):]
-        self.assertIn("SetUpTitleWord(title); SetUpStageProcess(); CompleteStageSwap(); doa4::doa2u_stages::Install(title.GetFileSystem(), "
-                      "std::filesystem::absolute(title.GetTitlePaths().game_root.Get()), title.GetMembase().TranslateVirtual<uint8_t*>(0), "
-                      "[this] { return InstalledStages(); });", setup)
+        # and what was listed is kept, before the flag that others wait for
+        self.assertIn("SetUpTitleWord(title); SetUpStageProcess(); CompleteStageSwap(); stages_listed_ = doa4::doa2u_stages::Install( "
+                      "title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()), "
+                      "title.GetMembase().TranslateVirtual<uint8_t*>(0), [this] { return InstalledStages(); }); stages_swap_done_ = true;", setup)
         self.assertEqual(app.count("CompleteStageSwap()"), 2)
         self.assertEqual(app.count("kStageSwap"), 1)
         # the player's own game only: no session, and no DOA4_NP, so no recording and no replay either
@@ -84,7 +85,7 @@ class StageWiring(unittest.TestCase):
                          r"if \(!session_\.has_value\(\) && kind_ == doa4::colour_costumes::ProcessKind::kLobby\) \{ "
                          r"stages_swap_problem_ = doa4::doa2u_import::CompleteSwapAtStartFor\( doa4::doa2u_import::kStageSwap, UserData\(\), "
                          r"\[\]\(const std::string& line\) \{ REXLOG_INFO\([^;]*, line\); \}, \{\}\); "
-                         r"if \(!stages_swap_problem_\.empty\(\)\) \{ REXLOG_WARN\([^;]*stages_swap_problem_\); \} \} stages_swap_done_ = true; \}")
+                         r"if \(!stages_swap_problem_\.empty\(\)\) \{ REXLOG_WARN\([^;]*stages_swap_problem_\); \} \} \}")
         self.assertEqual(app.count("stages_swap_done_ = true;"), 1)
 
     def test_the_installed_set_is_read_only_when_it_is_needed(self):
@@ -96,8 +97,20 @@ class StageWiring(unittest.TestCase):
         self.assertIn('"doa4_doa2u_stage_textures", "upscaled", "DOA4"', code("doa4_cvars.cpp").replace("(doa4_doa2u_stage_textures,", '("doa4_doa2u_stage_textures",'))
         # after the first line of Install, which test_the_gate_is_one_place pins; the folders of a self-built game come first
         self.assertEqual(text.count("installed_set"), 2)
-        self.assertRegex(text, r"if \(!stages\.empty\(\)\) \{ REXLOG_INFO\([^;]*\); \} \} if \(stages\.empty\(\)\) stages = OpenStages\(installed_set\(\)\); "
-                         r"if \(stages\.empty\(\)\) return; const fs::path stg_path")
+        self.assertRegex(text, r"if \(listed\.custom\) \{ REXLOG_INFO\([^;]*\); \} \} if \(stages\.empty\(\)\) stages = OpenStages\(installed_set\(\)\); "
+                         r"if \(stages\.empty\(\)\) return listed; const fs::path stg_path")
+
+    def test_what_was_listed_is_answered(self):
+        text = code("doa4_doa2u_stages.cpp")
+        install = text[text.index("ListedStages Install("):text.index("namespace { void ShowOurCards(")]
+        after = install[install.index("ListedStages listed;"):]
+        self.assertEqual(after.count("listed.names"), 1)
+        # the stages that have a place, which a failure takes away again: that path and every other early one name none
+        self.assertTrue(after.rstrip().endswith("for (const auto& slot : g_slots) listed.names.push_back(slot.name); return listed; }"))
+        self.assertGreaterEqual(after.count("return listed;"), 6)
+        self.assertNotRegex(after, r"return(?: \{\})?;")
+        self.assertEqual(re.findall(r"listed\.custom = ([^;]*);", after), ["!stages.empty()"])
+        self.assertLess(after.index("listed.custom = "), after.index("installed_set()"))
 
     def test_an_imported_stage_looks_like_the_folder_it_replaces(self):
         """Card, label, tiers and preview go by parts of the stage's name: each such condition must answer the same for both names."""
@@ -118,7 +131,7 @@ class StageWiring(unittest.TestCase):
         def answers(name):
             return [eval(c, {"name": name}) for c in conditions]
         pairs = {"frozen_peaks": "01_frozen_peaks", "new_zack_island": "02_new_zack_island_bc", "aquarium": "03_aquarium_sea"}
-        names = re.search(r"kStageNames = \{([^}]*)\};", code("doa4_doa2u_stage_library.h"))[1]
+        names = re.search(r"kStageNames = \{([^}]*)\};", code("doa4_doa2u_stage_names.h"))[1]
         self.assertEqual(re.findall(r'"(\w+)"', names), list(pairs))  # and this is their order in the list
         for new, old in pairs.items():
             self.assertEqual(answers(new), answers(old), new)
@@ -130,8 +143,17 @@ class StageWiring(unittest.TestCase):
         self.assertGreaterEqual(len(files), 10)
         for name in files:
             self.assertNotRegex(code(name), r"[.>](generic_)?string\(\)|\bstring<char>|\bfopen|CreateFileA", name)
-        self.assertGreaterEqual(code("doa4_doa2u_stages.cpp").count("doa4::Utf8("), 7)
+        self.assertGreaterEqual(code("doa4_doa2u_stages.cpp").count("doa4::Utf8("), 5)
         self.assertGreaterEqual(code("doa4_doa2u_stage_library.cpp").count("Utf8("), 4)
+
+    def test_a_name_that_is_no_text_does_not_stop_the_start(self):
+        """Utf8 throws for a name with half a surrogate pair, so a name that a folder's listing gave goes through TryUtf8."""
+        for name, listed in (("doa4_doa2u_stages.cpp", 2), ("doa4_doa2u_stage_library.cpp", 1), ("doa4_doa2u_import_swap.cpp", 2)):
+            text = code(name)
+            self.assertEqual(text.count("TryUtf8("), listed, name)
+            for start in (m.start() for m in re.finditer(r"(?<!Try)Utf8\([^;,]{0,40}\.(?:filename|extension|stem)\(\)", text)):
+                # SoundFile's names are from FolderStageSet's list of sounds or from a manifest, so they are plain letters
+                self.assertIn("SoundFile(", text[start - 200:start], text[start:start + 60])
 
     def test_no_hook_acts_without_a_stage(self):
         text = code("doa4_doa2u_stages.cpp")
@@ -145,20 +167,20 @@ class StageWiring(unittest.TestCase):
         self.assertIn("bool IsCustomStageActiveInAqu(const uint8_t* base) { if (NoStages()) return false;", text)
         self.assertRegex(text, r"void ApplyCustomFightCamera\([^)]*\) \{ if \(base == nullptr \|\| NoStages\(\) \|\| ")
         # the list is made and dropped at the start only
-        install = slice(text.index("void Install("), text.index("void OnStageListInit("))
+        install = slice(text.index("ListedStages Install("), text.index("void OnStageListInit("))
         change = r"g_slots\.(?!empty\(\)|size\(\))\w+|g_slots = "
         self.assertEqual(re.findall(change, text), re.findall(change, text[install]))
         self.assertEqual(re.findall(change, text), ["g_slots.push_back", "g_slots.clear"])
 
     def test_no_stage_is_listed_when_its_files_cannot_be_served(self):
         text = code("doa4_doa2u_stages.cpp")
-        install = text[text.index("void Install("):text.index("namespace { void ShowOurCards(")]
+        install = text[text.index("ListedStages Install("):text.index("namespace { void ShowOurCards(")]
         end = install[install.index("Overlay::Build("):]
         self.assertRegex(end, r"^Overlay::Build\(orig, std::move\(replacements\), &err\); "
                               r"if \(overlay\) err = doa4::afs::InstallOverlays\([^;]*; "
-                              r"if \(!overlay \|\| !err\.empty\(\)\) \{ g_slots\.clear\(\); REXLOG_WARN\([^;]*err\); return; \}")
+                              r"if \(!overlay \|\| !err\.empty\(\)\) \{ g_slots\.clear\(\); REXLOG_WARN\([^;]*err\); return listed; \}")
         self.assertEqual(end.count("REXLOG_WARN"), 1)
-        self.assertEqual(end.count("return;"), 1)
+        self.assertEqual(end.count("return listed;"), 2)
 
     def test_the_active_kind_has_its_tables(self):
         text = code("doa4_doa2u_stages.cpp")
@@ -195,8 +217,8 @@ class StageWiring(unittest.TestCase):
     def test_the_sounds_end_before_the_games_audio(self):
         text, app = code("doa4_doa2u_stages.cpp"), code("dead_or_alive_4_app.h")
         self.assertEqual(text.count("HoldSfxAudio("), 2)
-        install = text[text.index("void Install("):text.index("namespace { void ShowOurCards(")]
-        self.assertRegex(install, r"if \(!NoStages\(\)\) HoldSounds\(\); \}\s*$")
+        install = text[text.index("ListedStages Install("):text.index("namespace { void ShowOurCards(")]
+        self.assertRegex(install, r"if \(!NoStages\(\)\) HoldSounds\(\); for \([^;]*; return listed; \}\s*$")
         self.assertRegex(text, r"void HoldSounds\(\) \{ const std::string why = doa4::host_sfx::HoldSfxAudio\(true\); "
                                r"if \(why\.empty\(\)\) return; SfxMixerThread\(\)\.Stop\(\); REXLOG_WARN\([^;]*why\); \}")
         self.assertIn("void StopSounds() { SfxMixerThread().Stop(); doa4::host_sfx::HoldSfxAudio(false); }", text)
@@ -304,14 +326,14 @@ class StageWiring(unittest.TestCase):
         self.assertNotRegex(whole, r"np::Active|RetailOnly|getenv\(\"DOA4_(NP|RP|STAGES)")
         self.assertIn("kOnlineWordAddr = 0x8310B784u;", whole)
         self.assertEqual(re.findall(r"g_stage_process(?: = \w+|\{\w+\})", whole), ["g_stage_process{false}", "g_stage_process = stage_process"])
-        install = whole[whole.index("void Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base, "
+        install = whole[whole.index("ListedStages Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base, "
                                     "const std::function<StageSet()>& installed_set) {"):]
-        self.assertRegex(install, r"^[^{]*\{ if \(!g_stage_process\) return; ")
+        self.assertRegex(install, r"^[^{]*\{ if \(!g_stage_process\) return \{\}; ")
 
     def test_who_may_list_stages(self):
         app = code("dead_or_alive_4_app.h")
         self.assertEqual(app.count("doa2u_stages::Install("), 1)
-        self.assertEqual(app.count("SetUpStageProcess(); CompleteStageSwap(); doa4::doa2u_stages::Install("), 1)
+        self.assertEqual(app.count("SetUpStageProcess(); CompleteStageSwap(); stages_listed_ = doa4::doa2u_stages::Install("), 1)
         self.assertEqual(app.count("SetStageProcess("), 1)
         self.assertLess(app.index("kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode"), app.index("SetUpStageProcess();"))
         self.assertLess(app.index("StartNetplaySession(title);"), app.index("SetUpStageProcess();"))

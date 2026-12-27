@@ -19,8 +19,6 @@ using doa2u_import::LibraryFile;
 
 namespace {
 
-constexpr std::string_view kTextures = "stage.tp.pak", kUpscaledTextures = "stage_hd.tp.pak", kData = "stage_dat.bin.pak",
-                           kMotion = "motion.bin";
 constexpr uint64_t kMostManifestBytes = 1u << 20;  // a real one has less than 3000
 constexpr size_t kMostLineProblems = 5;            // so that a file of anything else does not fill the log
 
@@ -40,22 +38,6 @@ bool ReadNumber(std::string_view word, size_t most_digits, T& out) {
 
 bool IsHex(std::string_view word, size_t digits) {
   return word.size() == digits && word.find_first_not_of("0123456789abcdef") == word.npos;
-}
-
-// The place of <stage> in the list for "<stage>.<a file of a stage>".
-std::optional<size_t> StageOfFile(std::string_view name) {
-  constexpr std::string_view kSoundName = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
-  const size_t dot = name.find('.');
-  if (dot == name.npos) return std::nullopt;
-  const auto stage = std::find(kStageNames.begin(), kStageNames.end(), name.substr(0, dot));
-  if (stage == kStageNames.end()) return std::nullopt;
-  std::string_view file = name.substr(dot + 1);
-  if (file != kTextures && file != kUpscaledTextures && file != kData && file != kMotion) {
-    if (!file.starts_with("sfx_") || !file.ends_with(".wav") || file.size() <= 8) return std::nullopt;
-    file = file.substr(4, file.size() - 8);
-    if (file.find_first_not_of(kSoundName) != file.npos) return std::nullopt;
-  }
-  return size_t(stage - kStageNames.begin());
 }
 
 const LibraryFile* FileOf(const StageManifest::Stage& stage, std::string_view file) {
@@ -115,6 +97,14 @@ std::optional<StageFiles> CheckStage(const fs::path& dir, const StageManifest::S
 }
 
 }  // namespace
+
+std::vector<std::string> ListedStages::Missing() const {
+  std::vector<std::string> out;
+  for (const std::string_view name : kStageNames) {
+    if (std::find(names.begin(), names.end(), name) == names.end()) out.emplace_back(name);
+  }
+  return out;
+}
 
 StageTextures StageTexturesOf(std::string_view setting, bool* known) {
   if (known) *known = setting == "upscaled" || setting == "original";
@@ -186,7 +176,6 @@ StageManifest ReadStageManifest(std::string_view text) {
 
 StageSet LoadStageSet(const fs::path& user_data, StageTextures want) {
   StageSet out;
-  out.missing.assign(kStageNames.begin(), kStageNames.end());
   const fs::path dir = user_data / "stages" / "doa2u", path = dir / "manifest.txt";
   std::error_code ec;
   if (fs::status(dir, ec).type() == fs::file_type::not_found) return out;
@@ -207,7 +196,6 @@ StageSet LoadStageSet(const fs::path& user_data, StageTextures want) {
   out.stages_version = manifest.stages_version;
   for (const StageManifest::Stage& stage : manifest.stages) {
     if (std::optional<StageFiles> files = CheckStage(dir, stage, want, out.problems)) {
-      std::erase(out.missing, files->name);
       out.stages.push_back(std::move(*files));
     }
   }
@@ -234,11 +222,16 @@ StageSet FolderStageSet(const fs::path& slots, std::span<const char* const> soun
       }
       return fs::path();
     };
-    StageFiles stage{.name = Utf8(dir.filename()),
-                     .tp = first_of({"stage.tp", "stage_AQU.tp", "stage.tp.pak"}),
+    StageFiles stage{.tp = first_of({"stage.tp", "stage_AQU.tp", "stage.tp.pak"}),
                      .dat = first_of({"stage_dat.bin", "sAQU_dat.bin", "stage_dat.bin.pak"}),
                      .motion = dir / "motion.bin"};
     if (stage.tp.empty() || stage.dat.empty()) continue;
+    std::optional<std::string> name = TryUtf8(dir.filename());
+    if (!name) {
+      out.problems.push_back("A folder in " + Utf8(slots) + " is not used: its name cannot be read as text");
+      continue;
+    }
+    stage.name = std::move(*name);
     for (const char* sound : sounds) {
       if (fs::is_regular_file(dir / sound, ec)) stage.sfx.push_back(dir / sound);
     }

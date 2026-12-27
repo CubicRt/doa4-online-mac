@@ -3,8 +3,8 @@
 // What the swap does in each state is pinned for the costumes by doa2u_import_swap_host_test.cpp. Here every state is
 // started twice, once as costumes and once as stages, and the two must end the same but for the names: folders, texts, log
 // lines, and what a second start does. Then what only the stages have: their exact texts, a damaged new set beside a whole
-// finished one, and the one old set that a good swap keeps. In every row the other kind has finished imports waiting in its
-// own folders, and those stay as they are.
+// finished one, the one old set that a good swap keeps, and what counts as an old set. In every row the other kind has
+// finished imports waiting in its own folders, and those stay as they are.
 //
 // Each row's user data is its own folder below %TEMP%\doa4_doa2u_swap_kinds_test. Prints "PASSED: N checks, 0 failures"
 // (or FAILED) as its last line.
@@ -17,6 +17,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -25,6 +27,16 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -288,7 +300,8 @@ void TestEveryState() {
             // the costumes' outcome in the stages' words
             std::vector<std::string> want;
             for (const std::string& line : a.said) {
-              want.push_back(Replaced(Replaced(line, "moves it to costumes_old", "removes it"), "costumes", "stages"));
+              want.push_back(Replaced(Replaced(Replaced(line, "moves it to costumes_old", "removes it"), "costumes", "stages"),
+                                      "library", "set of stages"));
             }
             Tree tree;
             for (const auto& [name, bytes] : a.tree) tree[Replaced(name, "costumes", "stages")] = bytes;
@@ -321,7 +334,7 @@ void TestEveryState() {
             }
             bool named = true;
             for (const std::string& line : b.said) {
-              named = named && !Has(line, "ostume") && (line.empty() || Has(line, "stages"));
+              named = named && !Has(line, "ostume") && !Has(line, "library") && (line.empty() || Has(line, "stages"));
               if (!line.empty() && !line.starts_with("log: ")) ++texts[line];
             }
             CHECK(named);
@@ -377,6 +390,21 @@ void TestTexts() {
     CHECK(Swap(p, &log).empty());
     CHECK(log.lines == std::vector<std::string>{doa4::Utf8(p.N) + " left alone: it has no marker (an unfinished import; the next "
                                                                   "DOA2U import removes it)"});
+  }
+  {
+    const Places p(Row("not back"), "stages");  // neither the new set nor the one that was in use can be moved to its place
+    Make(p, {New::kWhole, Mark::kGood, Set::kNone, Mark::kNone, Used::kFolder});
+    Log log;
+    imp::SwapSeams seams = Fixed();
+    seams.rename = [&](const fs::path& from, const fs::path& to, std::string* why) {
+      *why = "held";
+      return from == p.C && imp::RenameNoReplace(from, to, why);
+    };
+    const std::string archive = doa4::Utf8(p.old / ("doa2u-" + kStamp));
+    CHECK(imp::CompleteSwapAtStartFor(imp::kStageSwap, p.ud, log.Fn(), seams) ==
+          doa4::Utf8(p.N) + " could not be renamed to " + doa4::Utf8(p.C) + " (held); and the previous DOA2U set of stages could not be "
+          "moved back (held): it is now in " + archive + ". The game tries again at its next start");
+    CHECK(log.Any(doa4::Utf8(p.C) + " moved to " + archive + " (the previous DOA2U set of stages)"));
   }
 }
 
@@ -504,6 +532,182 @@ void TestOneOldSet() {
   }
 }
 
+// ---- what counts as an old set -----------------------------------------------------------------------------------
+
+bool LinkFolder(const fs::path& link, const fs::path& target) {
+  std::error_code ec;
+  fs::create_directories(link.parent_path(), ec);
+#if defined(_WIN32)
+  _wsystem((L"cmd /d /c mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul").c_str());
+#else
+  fs::create_directory_symlink(target, link, ec);
+#endif
+  const fs::file_type type = fs::symlink_status(link, ec).type();
+  return !ec && type != fs::file_type::directory && type != fs::file_type::not_found && fs::equivalent(link, target, ec);
+}
+
+// A name that the file system takes and that is no valid text.
+fs::path OddName(const std::string& start) {
+#if defined(_WIN32)
+  return std::wstring(start.begin(), start.end()) + wchar_t(0xD800);
+#else
+  return start + "\xFF";
+#endif
+}
+
+void TestWhatIsAnOldSet() {
+  std::printf("group what counts as an old set\n");
+  using V = std::vector<std::string>;
+  const State fresh{New::kWhole, Mark::kGood, Set::kNone, Mark::kNone, Used::kNone};
+  const State again{New::kWhole, Mark::kGood, Set::kNone, Mark::kNone, Used::kFolder};
+  const std::string name = "doa2u-20250101-000000", used = "doa2u-" + kStamp;
+  // Starts with one folder in stages_old that `make` fills. Whether all of it is still there; the answer is one or the other.
+  const auto stays = [&](const char* row, const std::function<void(const fs::path&)>& make) {
+    const Places p(Row(row), "stages");
+    Make(p, again);
+    fs::create_directories(p.old / name);
+    make(p.old / name);
+    const Tree before = Snap(p.old / name);
+    Log log;
+    CHECK(Swap(p, &log).empty());
+    CHECK(ReadAll(p.C / "manifest.txt") == SetManifest("new"));
+    CHECK(fs::exists(p.old / used / "manifest.txt"));
+    const bool there = fs::exists(p.old / name);
+    CHECK(Snap(p.old / name) == (there ? before : Tree()));
+    CHECK(log.Any(name + " left alone (") == there);
+    CHECK(log.Any(name + kPruned) != there);
+    return there;
+  };
+  // what an earlier removal did not finish is still one of ours
+  CHECK(!stays("a set", [](const fs::path& f) { MakeSet(f, "old"); }));
+  CHECK(!stays("half a set", [](const fs::path& f) { WriteAll(f / "aquarium.stage_dat.bin.pak", "x"); }));
+  CHECK(!stays("a manifest", [](const fs::path& f) { WriteAll(f / "manifest.txt", "x"); }));
+  CHECK(!stays("an empty folder", [](const fs::path&) {}));
+  CHECK(!stays("every form", [](const fs::path& f) {
+    for (const char* file : {"frozen_peaks.stage_hd.tp.pak", "new_zack_island.sfx_bc_gull1.wav", "aquarium.motion.bin"}) WriteAll(f / file, "x");
+  }));
+  // and nothing else is
+  CHECK(stays("costumes", [](const fs::path& f) {
+    WriteAll(f / "manifest.txt", "version 2\noutfit\n");
+    WriteAll(f / "doa2u_kasumi_01.tpk", "a costume");
+  }));
+  for (const char* file : {"0 my notes.txt", "zz my notes.txt", "aquarium.notes.txt", "stage.tp.pak", "old.stage.tp.pak", "manifest.txt.bak"}) {
+    CHECK(stays("one more file", [&](const fs::path& f) {
+      MakeSet(f, "old");
+      WriteAll(f / file, "mine");
+    }));
+  }
+  for (const char* folder : {"my folder", "frozen_peaks.motion.bin"}) {
+    CHECK(stays("a folder in it", [&](const fs::path& f) {
+      MakeSet(f, "old");
+      fs::create_directory(f / folder);
+    }));
+  }
+  {
+    const fs::path outside = Row("outside");
+    WriteAll(outside / "manifest.txt", "mine");
+    CHECK(stays("a link in it", [&](const fs::path& f) {
+      MakeSet(f, "old");
+      CHECK(LinkFolder(f / "frozen_peaks.motion.bin", outside));
+    }));
+    const Places p(Row("a link"), "stages");  // as an old set
+    Make(p, again);
+    CHECK(LinkFolder(p.old / name, outside));
+    CHECK(Swap(p).empty());
+    CHECK((Names(p.old) == V{name, used}));
+    CHECK(ReadAll(outside / "manifest.txt") == "mine");
+  }
+  {
+    const Places p(Row("the old folder is a link"), "stages");
+    const fs::path outside = Row("the costumes' old folder");
+    for (const char* set : {"doa2u-20250101-000000", "doa2u-20250102-000000"}) MakeSet(outside / set, set);
+    Make(p, again);
+    CHECK(LinkFolder(p.old, outside));
+    CHECK(Swap(p).empty());
+    CHECK((Names(outside) == V{"doa2u-20250101-000000", "doa2u-20250102-000000", used}));
+  }
+  // what does not count is not kept instead of a set
+  {
+    const Places p(Row("newest is not ours"), "stages");
+    Make(p, fresh);
+    MakeOld(p, {"doa2u-20250101-000000", "doa2u-20250102-000000", "doa2u-20250303-000000"});
+    WriteAll(p.old / "doa2u-20250303-000000" / "mine.txt", "mine");
+    CHECK(Swap(p).empty());
+    CHECK((Names(p.old) == V{"doa2u-20250102-000000", "doa2u-20250303-000000"}));
+  }
+  {
+    const Places p(Row("used is not ours"), "stages");
+    Make(p, again);
+    WriteAll(p.C / "mine.txt", "mine");
+    MakeOld(p, {"doa2u-20250101-000000", "doa2u-20250102-000000"});
+    CHECK(Swap(p).empty());
+    CHECK((Names(p.old) == V{"doa2u-20250102-000000", used}));
+    CHECK(ReadAll(p.old / used / "mine.txt") == "mine");
+  }
+  // names that are no valid text
+  {
+    const Places p(Row("odd names"), "stages");
+    Make(p, again);
+    MakeOld(p, {name.c_str(), "doa2u-20250102-000000"});
+    const fs::path odd = p.old / OddName(name), inside = p.old / name / OddName("mine");
+    fs::create_directories(odd);
+    WriteAll(inside, "mine");
+    bool threw = false;
+    std::string text;
+    try {
+      text = Swap(p);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    CHECK(!threw && text.empty());
+    CHECK(fs::exists(odd) && fs::exists(inside) && fs::exists(p.old / name / "manifest.txt"));
+    CHECK(!fs::exists(p.old / "doa2u-20250102-000000"));
+  }
+  // a file that comes while the sets are being removed
+  {
+    const Places p(Row("a late file"), "stages");
+    Make(p, again);
+    MakeOld(p, {"doa2u-20250101-000000", "doa2u-20250102-000000"});
+    fs::path late;
+    std::vector<std::string> lines;
+    CHECK(imp::CompleteSwapAtStartFor(imp::kStageSwap, p.ud, [&](const std::string& line) {
+      lines.push_back(line);
+      if (!line.ends_with(kPruned) || !late.empty()) return;
+      for (const char* set : {"doa2u-20250101-000000", "doa2u-20250102-000000"}) {
+        if (fs::exists(p.old / set)) late = p.old / set / "mine.txt";
+      }
+      CHECK(!late.empty());
+      WriteAll(late, "mine");
+    }, Fixed()).empty());
+    CHECK(!late.empty() && ReadAll(late) == "mine");
+    CHECK(!lines.empty() && Has(lines.back(), doa4::Utf8(late.parent_path()) + " could not be removed ("));
+  }
+#if defined(_WIN32)
+  // a file that another program holds: the rest goes at a later swap
+  {
+    const Places p(Row("half way"), "stages");
+    Make(p, again);
+    MakeOld(p, {name.c_str()});
+    Log log;
+    {
+      std::ifstream open(p.old / name / "aquarium.stage_dat.bin.pak", std::ios::binary);
+      CHECK(bool(open));
+      CHECK(Swap(p, &log).empty());
+    }
+    // the held file's own reason, not that the folder is not empty
+    CHECK(log.Any(name + " could not be removed (" + std::system_category().message(ERROR_SHARING_VIOLATION) + ")"));
+    CHECK((Names(p.old / name) == V{"aquarium.stage_dat.bin.pak", "manifest.txt"} ||
+           Names(p.old / name) == V{"aquarium.stage_dat.bin.pak"}));
+    MakeSet(p.N, "newer");
+    MakeMarker(p.M, "newer");
+    imp::SwapSeams later;
+    later.stamp = [] { return std::string("20261129-130000"); };
+    CHECK(imp::CompleteSwapAtStartFor(imp::kStageSwap, p.ud, nullptr, later).empty());
+    CHECK((Names(p.old) == V{"doa2u-20261129-130000"}));
+  }
+#endif
+}
+
 // A folder name with blanks and letters that no code page holds together.
 void TestFolderNames() {
   std::printf("group user data below a folder with blanks and other letters\n");
@@ -526,6 +730,7 @@ int main() {
   TestTexts();
   TestDamagedNewBesideFinished();
   TestOneOldSet();
+  TestWhatIsAnOldSet();
   TestFolderNames();
   TestEveryState();
   std::error_code ec;

@@ -1244,8 +1244,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SetUpTitleWord(title);
     SetUpStageProcess();
     CompleteStageSwap();  // before Install, which keeps the stages' files open for the whole run
-    doa4::doa2u_stages::Install(title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
-                                title.GetMembase().TranslateVirtual<uint8_t*>(0), [this] { return InstalledStages(); });
+    stages_listed_ = doa4::doa2u_stages::Install(
+        title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
+        title.GetMembase().TranslateVirtual<uint8_t*>(0), [this] { return InstalledStages(); });
+    stages_swap_done_ = true;  // whatever the outcome
     SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();
@@ -4499,7 +4501,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_WARN("[doa4][DOA2U_STAGES] the finished import: {}", stages_swap_problem_);
       }
     }
-    stages_swap_done_ = true;  // whatever the outcome
   }
   // For Install, which asks only in a process that may list stages.
   doa4::doa2u_stages::StageSet InstalledStages() {
@@ -4525,7 +4526,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> doa2u_swap_done_{false};
   std::string doa3_swap_problem_;
   std::atomic<bool> doa3_swap_done_{false};
-  std::string stages_swap_problem_;  // for the Extras tab; read only after stages_swap_done_
+  // For the Extras tab, which reads both only after stages_swap_done_ (set after Install).
+  std::string stages_swap_problem_;
+  doa4::doa2u_stages::ListedStages stages_listed_;
   std::atomic<bool> stages_swap_done_{false};
   std::string suits_checksum_;
   // spr.afs as the title word and the button prompts serve it (SetUpLabels goes on top)
