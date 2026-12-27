@@ -22,6 +22,7 @@
 #include "doa4_doa2u_import_runner.h"
 #include "doa4_doa2u_import_swap.h"
 #include "doa4_doa2u_stage_library.h"
+#include "doa4_gamefiles.h"  // Sha1Hex
 #include "doa4_utf8.h"
 
 namespace doa4::doa2u_import {
@@ -47,6 +48,7 @@ struct Run {
   bool image = false;
   bool update = false;                   // a stage update: no costumes, no source
   bool costumes = false, stages = false; // due by FindDue
+  std::string costumes_unread, stages_unread;
   std::weak_ptr<Token> token;
 
   std::atomic<bool> cancel{false};
@@ -116,6 +118,29 @@ bool EndedWell(const Result& r) {
 // What the refusals of `stages` call DOA4's file and the entries it is asked for (convert.py); any other name is one of DOA2U's.
 bool IsDoa4File(std::string_view name) { return name == "stg.afs" || name == "stage_AQU.tp" || name == "sBRI_dat.bin"; }
 
+// The bytes of a file, at most `most`. kDamaged: it is not there. kUnread: it is there and cannot be read right now.
+struct FileText {
+  LibraryState state = LibraryState::kDamaged;
+  std::string bytes;
+};
+FileText ReadNow(const fs::path& path, uint64_t most = UINT64_MAX) {
+  FileText out;
+  std::ifstream in(path, std::ios::binary);
+  if (!in) {
+    if (FileThere(path) != LibraryState::kDamaged) out.state = LibraryState::kUnread;
+    return out;
+  }
+  std::error_code ec;
+  const uint64_t size = std::min(uint64_t(fs::file_size(path, ec)), most);
+  if (!ec) {
+    out.bytes.resize(size_t(size));
+    in.read(out.bytes.data(), std::streamsize(size));
+    out.bytes.resize(size_t(in.gcount()));
+  }
+  out.state = !ec && out.bytes.size() == size ? LibraryState::kWhole : LibraryState::kUnread;
+  return out;
+}
+
 constexpr double kCostumeShare = 0.95;  // of the bar, when stages follow
 
 bool SameProgress(const Progress& a, const Progress& b) {
@@ -150,25 +175,24 @@ void SumOld(const fs::path& user_data, Result& r) {
   }
 }
 
-// The ready marker M = <ud>/<costumes or stages>_work/doa2u.ready (swap.h) as one Seen: its bytes and write time; nullopt when it
-// is absent or cannot be read.
+// The ready marker M = <ud>/<costumes or stages>_work/doa2u.ready (swap.h) as one Seen: whether it is there and can be read, its
+// bytes and its write time.
 struct Seen {
+  LibraryState state = LibraryState::kDamaged;  // as FileText's
   std::string bytes;
-  fs::file_time_type time;
+  fs::file_time_type time = {};
   bool operator==(const Seen&) const = default;
 };
 fs::path ReadyMarker(const SwapGame& game, const fs::path& user_data) {
   return user_data / (std::string(game.root) + "_work") / (std::string(game.id) + ".ready");
 }
-std::optional<Seen> SeeMarker(const fs::path& m) {
+Seen SeeMarker(const fs::path& m) {
+  FileText text = ReadNow(m);
+  if (text.state != LibraryState::kWhole) return {text.state};
   std::error_code ec;
-  Seen s;
-  s.time = fs::last_write_time(m, ec);
-  if (ec) return std::nullopt;
-  std::ifstream in(m, std::ios::binary);
-  if (!in) return std::nullopt;
-  s.bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  return s;
+  const fs::file_time_type time = fs::last_write_time(m, ec);
+  if (ec) return {LibraryState::kUnread};
+  return {text.state, std::move(text.bytes), time};
 }
 
 // ChildJob behind Job.
@@ -216,6 +240,8 @@ struct FlowBridge {
   // The function given to run_async.
   static void Work(const std::shared_ptr<Run>& run) {
     Result r = Body(run);
+    r.restart_needed = r.outcome == Outcome::kReady || (r.stages && Waits(*r.stages)) ||
+                       FindInUse(kSwapGame, run->user_data).waits || FindInUse(kStageSwap, run->user_data).waits;
     if (!run->update && RemovesDisc(r)) {
       std::error_code ec;
       const fs::path disc = DiscFolder(run->user_data);
@@ -233,41 +259,60 @@ struct FlowBridge {
 
   static Result Body(const std::shared_ptr<Run>& run) {
     Run& R = *run;
-    const InUse costumes = FindInUse(kSwapGame, R.user_data), stages = FindInUse(kStageSwap, R.user_data);
-    const bool costumes_current = !R.update && !R.costumes && FilesWhole(run, costumes);
-    const bool make_costumes = !R.update && !costumes_current, make_stages = R.stages || !FilesWhole(run, stages);
-    fs::path doa2u;  // empty: a stage update
-    if (make_costumes || make_stages) {
-      if (std::optional<Result> stop = Fetch(run, doa2u)) return std::move(*stop);
+    const bool costumes_current = !R.update && !R.costumes && StaysAsItIs(run, kSwapGame, R.costumes_unread);
+    const bool make_costumes = !R.update && !costumes_current;
+    const bool make_stages = R.stages || !StaysAsItIs(run, kStageSwap, R.stages_unread);
+    if (R.cancel.load()) return Make(Outcome::kCancelled);
+    if (R.download && (make_costumes || make_stages)) {
+      if (std::optional<Result> stop = Download(run)) return std::move(*stop);
     }
-    Result r = make_costumes ? Costumes(run, doa2u, make_stages ? kCostumeShare : 1.0) : Make(Outcome::kNotRun);
+    const bool old_importer = make_stages && FileThere(BundledStagesFile(R.exe_folder)) == LibraryState::kDamaged;
+    const bool run_stages = make_stages && !old_importer;
+    fs::path doa2u;  // empty: a stage update
+    if (make_costumes || run_stages) {
+      if (std::optional<Result> stop = FindDoa2u(run, doa2u)) return std::move(*stop);
+    }
+    Result r = make_costumes ? Costumes(run, doa2u, run_stages ? kCostumeShare : 1.0) : Make(Outcome::kNotRun);
     r.costumes_current = costumes_current;
     if (r.outcome == Outcome::kCancelled) return r;
-    r.stages = make_stages ? Stages(run, doa2u, make_costumes ? kCostumeShare : 0.0)
-                           : StageResult{.state = StageResult::State::kCurrent};
-    r.restart_needed = r.outcome == Outcome::kReady || (costumes_current && costumes.waits) || Waits(*r.stages) ||
-                       (!make_stages && stages.waits);
+    using State = StageResult::State;
+    if (run_stages) {
+      r.stages = Stages(run, doa2u, make_costumes ? kCostumeShare : 0.0);
+    } else if (old_importer) {
+      r.stages = StageResult{.state = State::kRefused, .code = "old-importer", .detail = Utf8(BundledStagesFile({}).filename())};
+    } else {
+      r.stages = StageResult{.state = State::kCurrent};
+    }
     return r;
   }
 
-  // Reads every file of a library or set that is current by its markers.
-  static bool FilesWhole(const std::shared_ptr<Run>& run, const InUse& have) {
+  // Reads every file of a library or set that is not due by FindDue. False: one of them is damaged, so it is due after all. What
+  // cannot be read right now (`unread`: FindDue's) changes nothing in this run. A cancel ends the reading; the caller asks for it.
+  static bool StaysAsItIs(const std::shared_ptr<Run>& run, const SwapGame& game, const std::string& unread) {
     Progress p;
     p.step = Progress::Step::kVerify;
     PostProgress(run, p);
-    const std::string problem = LibraryProblem(have.folder);
-    if (!problem.empty()) PostLog(run, Utf8(have.folder) + " is made again: " + problem);
-    return problem.empty();
+    const fs::path folder = FindInUse(game, run->user_data).folder;
+    LibraryState state;
+    const std::string problem = LibraryProblem(folder, nullptr, &state, [&run] { return run->cancel.load(); });
+    if (run->cancel.load()) return true;
+    if (state == LibraryState::kDamaged) {
+      PostLog(run, Utf8(folder) + " is made again: " + problem);
+      return false;
+    }
+    std::string why;
+    if (!unread.empty()) {
+      why = unread + " cannot be read right now";
+    } else if (!problem.empty()) {
+      why = Utf8(folder) + ": " + problem;
+    }
+    if (!why.empty()) PostLog(run, why + ": the " + game.noun + " stay as they are in this run");
+    return true;
   }
 
-  // What both steps need: the importer (a due download) and the DOA2U folder, `doa2u`, for an image its extract. A value: the
-  // run ends with it.
-  static std::optional<Result> Fetch(const std::shared_ptr<Run>& run, fs::path& doa2u) {
+  // The DOA2U folder, `doa2u`, for an image its extract. A value: the run ends with it.
+  static std::optional<Result> FindDoa2u(const std::shared_ptr<Run>& run, fs::path& doa2u) {
     Run& R = *run;
-    if (R.download) {
-      std::optional<Result> stop = Download(run);
-      if (stop) return stop;
-    }
     doa2u = R.source;
     if (R.image) {
       Progress p;
@@ -384,7 +429,7 @@ struct FlowBridge {
         SetFinishedAside(kSwapGame, R.user_data, [&run](const std::string& line) { PostLog(run, line); });
     if (!aside.empty()) PostLog(run, aside + ": the importer moves that finished import to costumes_old");
     // DropMarker's "not this run's" reference
-    const std::optional<Seen> marker_before = SeeMarker(ReadyMarker(kSwapGame, R.user_data));
+    const Seen marker_before = SeeMarker(ReadyMarker(kSwapGame, R.user_data));
     const Child child = RunChild(
         run, [&] { return BuildRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.log); }, 0.0, share);
     if (!child.error.empty()) return Make(Outcome::kFailed, child.error);
@@ -411,7 +456,7 @@ struct FlowBridge {
     const std::string aside =
         SetFinishedAside(kStageSwap, R.user_data, [&run](const std::string& line) { PostLog(run, line); });
     if (!aside.empty()) PostLog(run, aside + ": the importer sees to that finished set");
-    const std::optional<Seen> marker_before = SeeMarker(ReadyMarker(kStageSwap, R.user_data));
+    const Seen marker_before = SeeMarker(ReadyMarker(kStageSwap, R.user_data));
     const Child child = RunChild(
         run, [&] { return BuildStageRequest(R.exe_folder, R.user_data, R.game_root, doa2u, R.stage_log); }, from, 1.0);
     if (!child.error.empty()) return {.state = State::kFailed, .detail = child.error};
@@ -518,14 +563,20 @@ struct FlowBridge {
   // (refused until kResult, and for good after Shutdown) can overlap it. A worker Shutdown abandoned (detached) still
   // removes M when it gets here, inside this process's life only: it dies with the process. Not covered: the process
   // ending before the worker gets here (the detach case); then M stays and the next start installs the N it names.
+  // An M that could not be read before the child or cannot be read now may be an earlier import's: it stays too.
   // `why` goes to the log. True when no M is left.
-  static bool DropMarker(const std::shared_ptr<Run>& run, const SwapGame& game, const std::optional<Seen>& before,
-                         const std::string& why) {
+  static bool DropMarker(const std::shared_ptr<Run>& run, const SwapGame& game, const Seen& before, const std::string& why) {
     const fs::path marker = ReadyMarker(game, run->user_data);
     std::error_code ec;
-    if (!fs::exists(marker, ec)) return true;
-    const std::optional<Seen> now = SeeMarker(marker);
-    if (before && now && *before == *now) return false;
+    const Seen now = SeeMarker(marker);
+    if (now.state == LibraryState::kDamaged) return true;
+    if (before.state == LibraryState::kUnread || now.state == LibraryState::kUnread) {
+      PostLog(run, Utf8(marker) + " stays: it could not be read " +
+                       (before.state == LibraryState::kUnread ? "before this import" : "after this import") +
+                       ", so it may be an earlier one's");
+      return false;
+    }
+    if (before == now) return false;
     if (!fs::remove(marker, ec) || ec) {
       PostLog(run, "could not remove " + Utf8(marker) + " (" + (ec ? ec.message() : std::string("not removed")) +
                        "): the next start may put this import's " + game.noun + " in place");
@@ -636,7 +687,8 @@ bool StageSettled(const StageResult& stages) {
     case StageResult::State::kCurrent:
       return true;
     case StageResult::State::kRefused:
-      return stages.code == "other-version" || stages.code == "missing-file" || stages.code == "game-files";
+      return stages.code == "other-version" || stages.code == "missing-file" || stages.code == "game-files" ||
+             stages.code == "old-importer";
     case StageResult::State::kFailed:
     case StageResult::State::kCancelled:
       break;
@@ -763,17 +815,18 @@ struct ImportReport {
   ImportFailures failures;
   std::set<std::string> files;  // of the library
   uint64_t manifest_bytes = 0;  // the size of its manifest.txt
+  uint64_t outfits = 0, parts = 0, packages = 0;
 };
-std::optional<ImportReport> ReadReport(const fs::path& report) {
-  std::ifstream in(report, std::ios::binary);
-  if (!in) return std::nullopt;
-  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+std::optional<ImportReport> ReadReport(const std::string& text) {
   ImportReport out;
   std::set<std::string> assets;
   bool failed_seen = false;
   JsonReader json(text);
   const auto library = [&](const std::string& key) {
-    if (key == "manifest_bytes" && std::isdigit(static_cast<unsigned char>(json.Peek()))) return json.Number(&out.manifest_bytes);
+    for (const auto& [name, number] : {std::pair("manifest_bytes", &out.manifest_bytes), std::pair("outfits", &out.outfits),
+                                       std::pair("parts", &out.parts), std::pair("packages", &out.packages)}) {
+      if (key == name && std::isdigit(static_cast<unsigned char>(json.Peek()))) return json.Number(number);
+    }
     if (key != "names" || json.Peek() != '{') return json.Skip();
     return json.Object([&](const std::string& name) {
       out.files.insert(name);
@@ -813,7 +866,9 @@ std::string Count(int n, const char* what) { return std::to_string(n) + " " + wh
 }  // namespace
 
 std::optional<ImportFailures> ReadFailures(const fs::path& path) {
-  const std::optional<ImportReport> report = ReadReport(path);
+  const FileText text = ReadNow(path);
+  if (text.state != LibraryState::kWhole) return std::nullopt;
+  const std::optional<ImportReport> report = ReadReport(text.bytes);
   return report ? std::optional(report->failures) : std::nullopt;
 }
 
@@ -1155,13 +1210,11 @@ fs::path DiscFolder(const fs::path& user_data) { return user_data / "costumes_wo
 
 namespace {
 
-// `"<key>": <digits>` of a version file (plan-check B2); `key` with its quotes.
-std::optional<int> ReadVersionNumber(const fs::path& file, std::string_view key) {
-  std::ifstream in(file, std::ios::binary);
-  if (!in) return std::nullopt;
-  std::string text(4096, '\0');
-  in.read(text.data(), std::streamsize(text.size()));
-  text.resize(size_t(in.gcount()));
+constexpr uint64_t kVersionBytes = 4096;  // a version stands within these of its file
+constexpr std::string_view kLibraryKey = "\"library_version\"", kConversionKey = "\"conversion_version\"";
+
+// `"<key>": <digits>` of a version file's text (plan-check B2); `key` with its quotes.
+std::optional<int> VersionNumber(const std::string& text, std::string_view key) {
   size_t i = text.find(key);
   if (i == std::string::npos) return std::nullopt;
   i += key.size();
@@ -1181,10 +1234,12 @@ std::optional<int> ReadVersionNumber(const fs::path& file, std::string_view key)
 
 }  // namespace
 
-std::optional<int> ReadLibraryVersion(const fs::path& file) { return ReadVersionNumber(file, "\"library_version\""); }
+std::optional<int> ReadLibraryVersion(const fs::path& file) {
+  return VersionNumber(ReadNow(file, kVersionBytes).bytes, kLibraryKey);
+}
 
 std::optional<int> ReadConversionVersion(const fs::path& file) {
-  return ReadVersionNumber(file, "\"conversion_version\"");
+  return VersionNumber(ReadNow(file, kVersionBytes).bytes, kConversionKey);
 }
 
 fs::path InstalledVersionFile(const fs::path& user_data) {
@@ -1230,75 +1285,132 @@ NextVersions VersionsOfNextImport(const fs::path& exe_folder, const std::optiona
   if (doa2u_importer::Decide(exe_folder, pin) == doa2u_importer::Need::kDownload) {
     return {known(pin->library_version), known(pin->conversion_version), known(pin->stages_version)};
   }
-  const fs::path file = BundledVersionFile(exe_folder);
-  return {pin ? known(pin->library_version) : ReadLibraryVersion(file), ReadConversionVersion(file),
-          ReadVersionNumber(BundledStagesFile(exe_folder), "\"stages_version\"")};
+  const fs::path file = BundledVersionFile(exe_folder), stages_file = BundledStagesFile(exe_folder);
+  const FileText text = ReadNow(file, kVersionBytes), stages_text = ReadNow(stages_file, kVersionBytes);
+  return {pin ? known(pin->library_version) : VersionNumber(text.bytes, kLibraryKey), VersionNumber(text.bytes, kConversionKey),
+          VersionNumber(stages_text.bytes, "\"stages_version\""),
+          text.state == LibraryState::kUnread ? Utf8(file) : std::string(),
+          stages_text.state == LibraryState::kUnread ? Utf8(stages_file) : std::string()};
 }
 
 InUse FindInUse(const SwapGame& game, const fs::path& user_data) {
   const std::string id = game.id, root = game.root;
   const fs::path work = user_data / (root + "_work");
   for (const char* name : {"", ".finished"}) {
-    const fs::path folder = work / (id + (*name ? name : ".new"));
-    if (MarkerMatches(work / (id + name + ".ready"), folder)) return {folder, true};
+    const fs::path folder = work / (id + (*name ? name : ".new")), marker = work / (id + name + ".ready");
+    const FileText mark = ReadNow(marker, 200), manifest = ReadNow(folder / "manifest.txt");
+    if (mark.state == LibraryState::kDamaged || manifest.state == LibraryState::kDamaged) continue;
+    if (mark.state == LibraryState::kUnread) return {folder, true, Utf8(marker)};
+    if (manifest.state == LibraryState::kUnread) return {folder, true, Utf8(folder / "manifest.txt")};
+    // MarkerMatches, on the bytes just read
+    if (mark.bytes.substr(0, mark.bytes.find('\n')) == gamefiles::Sha1Hex(manifest.bytes.data(), manifest.bytes.size())) {
+      return {folder, true, {}};
+    }
   }
-  return {user_data / root / id, false};
+  return {user_data / root / id, false, {}};
 }
 
 namespace {
 
-// Whether the import that wrote this library left nothing out, by its report (CostumesCurrent).
-bool ImportedComplete(const fs::path& user_data, const fs::path& library) {
-  std::ifstream in(library / "manifest.txt", std::ios::binary);
-  if (!in) return false;
-  const std::string manifest((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+// What a costume manifest names, to compare with what its import's report says of it. nullopt: a damaged line.
+struct ManifestCounts {
   std::set<std::string> files;
+  uint64_t outfits = 0, parts = 0, packages = 0;
+};
+std::optional<ManifestCounts> CountManifest(const std::string& manifest) {
+  ManifestCounts out;
+  uint64_t bodies = 0, wanted = 0;
   std::istringstream lines(manifest);
   for (std::string line; std::getline(lines, line);) {
     std::istringstream words(line);
-    std::string kind, name;
-    if (words >> kind >> name && kind == "file") files.insert(name);
+    const std::vector<std::string> w{std::istream_iterator<std::string>(words), {}};
+    if (w.empty()) continue;
+    if (w[0] == "file") {
+      const bool good = w.size() == 4 && w[2].find_first_not_of("0123456789") == std::string::npos && w[3].size() == 40 &&
+                        w[3].find_first_not_of("0123456789abcdef") == std::string::npos;
+      if (!good) return std::nullopt;
+      out.files.insert(w[1]);
+    } else if (w[0] == "outfit") {  // outfit <character> <label> <bodies> <parts>
+      if (w.size() != 5 || w[3].size() != 1 || w[3][0] < '1' || w[3][0] > '4') return std::nullopt;
+      ++out.outfits;
+      wanted += uint64_t(w[3][0] - '0');
+    } else if (w[0] == "body") {
+      ++bodies;
+    } else if (w[0] == "part") {
+      ++out.parts;
+    } else if (w[0] == "package") {
+      ++out.packages;
+    }
   }
-  if (files.empty()) return false;
-  bool found = false;
+  if (bodies != wanted) return std::nullopt;
+  return out;
+}
+
+// Whether the import that wrote this library left nothing out, by its report (CostumesCurrent).
+Current ImportedComplete(const fs::path& user_data, const std::string& manifest) {
+  const std::optional<ManifestCounts> have = CountManifest(manifest);
+  if (!have || have->files.empty()) return {};
+  Current out;
   std::error_code ec;
-  fs::directory_iterator it(user_data / "costumes_work", ec);
+  const fs::path work = user_data / "costumes_work";
+  fs::directory_iterator it(work, ec);
+  if (ec == std::errc::no_such_file_or_directory) return {};
   for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
     const std::optional<std::string> name = TryUtf8(it->path().filename());
     if (!name || !name->starts_with("doa2u-import-") || !name->ends_with(".json")) continue;
-    const std::optional<ImportReport> report = ReadReport(it->path());
-    if (!report || report->result != "ready" || report->manifest_bytes != manifest.size() || report->files != files) continue;
-    if (report->failures.any()) return false;
-    found = true;
+    const FileText text = ReadNow(it->path());
+    if (text.state == LibraryState::kUnread) out = {true, Utf8(it->path())};
+    const std::optional<ImportReport> report = ReadReport(text.bytes);
+    if (!report || report->result != "ready" || report->manifest_bytes != manifest.size() || report->files != have->files ||
+        report->outfits != have->outfits || report->parts != have->parts || report->packages != have->packages) {
+      continue;
+    }
+    if (report->failures.any()) return {};
+    out.current = true;
   }
-  return found && !ec;
+  if (ec) out = {true, Utf8(work)};
+  return out;
 }
 
 }  // namespace
 
-bool CostumesCurrent(const fs::path& user_data, const NextVersions& next) {
-  const fs::path library = FindInUse(kSwapGame, user_data).folder, version = library / "doa2u-import.json";
-  if (!next.library || !next.conversion) return false;
-  return ReadLibraryVersion(version).value_or(-1) >= *next.library &&
-         ReadConversionVersion(version).value_or(-1) >= *next.conversion && ImportedComplete(user_data, library);
+Current CostumesCurrent(const fs::path& user_data, const NextVersions& next) {
+  const InUse library = FindInUse(kSwapGame, user_data);
+  if (!library.unread.empty()) return {true, library.unread};
+  const fs::path path = library.folder / "manifest.txt", version_path = library.folder / "doa2u-import.json";
+  const FileText manifest = ReadNow(path), version = ReadNow(version_path, kVersionBytes);
+  if (manifest.state == LibraryState::kDamaged) return {};
+  if (manifest.state == LibraryState::kUnread) return {true, Utf8(path)};
+  if (!next.costumes_unread.empty()) return {true, next.costumes_unread};
+  if (!next.library || !next.conversion) return {};
+  if (version.state == LibraryState::kUnread) return {true, Utf8(version_path)};
+  if (VersionNumber(version.bytes, kLibraryKey).value_or(-1) < *next.library ||
+      VersionNumber(version.bytes, kConversionKey).value_or(-1) < *next.conversion) {
+    return {};
+  }
+  return ImportedComplete(user_data, manifest.bytes);
 }
 
-bool StagesCurrent(const fs::path& user_data, const NextVersions& next) {
-  if (!next.stages) return false;
-  std::ifstream in(FindInUse(kStageSwap, user_data).folder / "manifest.txt", std::ios::binary);
-  if (!in) return false;
-  std::string text(size_t(1) << 20, '\0');  // a real one has less than 3000 bytes
-  in.read(text.data(), std::streamsize(text.size()));
-  text.resize(size_t(in.gcount()));
-  const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text);
-  if (manifest.stages_version < *next.stages || manifest.stages.size() != doa2u_stages::kStageNames.size()) return false;
-  return std::all_of(manifest.stages.begin(), manifest.stages.end(), [](const doa2u_stages::StageManifest::Stage& stage) {
+Current StagesCurrent(const fs::path& user_data, const NextVersions& next) {
+  const InUse set = FindInUse(kStageSwap, user_data);
+  if (!set.unread.empty()) return {true, set.unread};
+  const fs::path path = set.folder / "manifest.txt";
+  const FileText text = ReadNow(path, uint64_t(1) << 20);  // a real one has less than 3000 bytes
+  if (text.state == LibraryState::kDamaged) return {};
+  if (text.state == LibraryState::kUnread) return {true, Utf8(path)};
+  const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text.bytes);
+  if (!manifest.problems.empty() || manifest.stages.size() != doa2u_stages::kStageNames.size()) return {};
+  using Stage = doa2u_stages::StageManifest::Stage;
+  const bool complete = std::all_of(manifest.stages.begin(), manifest.stages.end(), [](const Stage& stage) {
     const auto listed = [&](std::string_view file) {
       return std::any_of(stage.files.begin(), stage.files.end(),
                          [&](const LibraryFile& f) { return f.name == stage.name + "." + std::string(file); });
     };
     return listed(doa2u_stages::kTextures) && listed(doa2u_stages::kData) && listed(doa2u_stages::kMotion);
   });
+  if (!complete) return {};
+  if (!next.stages_unread.empty()) return {true, next.stages_unread};
+  return {next.stages && manifest.stages_version >= *next.stages, {}};
 }
 
 StartupDoa2u DecideStartup(bool lobby, bool pending, bool first_run_shown) {
@@ -1478,8 +1590,12 @@ void Flow::Tick() {
 
 void Flow::FindDue() {
   const NextVersions next = VersionsOfNextImport(exe_folder_, fx_.pin);
-  costumes_due_ = !update_ && !CostumesCurrent(user_data_, next);
-  stages_due_ = !StagesCurrent(user_data_, next);
+  Current costumes, stages = StagesCurrent(user_data_, next);
+  if (!update_) costumes = CostumesCurrent(user_data_, next);
+  costumes_due_ = !update_ && !costumes;
+  stages_due_ = !stages;
+  costumes_unread_ = std::move(costumes.unread);
+  stages_unread_ = std::move(stages.unread);
 }
 
 bool Flow::SpaceOk() {
@@ -1537,6 +1653,8 @@ void Flow::Launch() {
   run->update = update_;
   run->costumes = costumes_due_;
   run->stages = stages_due_;
+  run->costumes_unread = costumes_unread_;
+  run->stages_unread = stages_unread_;
   run->token = token_;
   const std::string stamp = fx_.stamp ? fx_.stamp() : LocalStampNow();
   run->log = user_data_ / "costumes_work" / ("doa2u-import-" + stamp + ".log");

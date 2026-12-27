@@ -275,6 +275,18 @@ void TestLibraryProblem() {
   WriteAll(lib / "manifest.txt", "doa4-costumes 2\r\nfile a.tpr 3 " + kAbcHex + "\r\nfile b.cat 5 " + kAbcHex);
   CHECK(imp::LibraryProblem(lib, &checked) == "b.cat does not hold what the import wrote");
   CHECK(!imp::LibraryProblem(lib / "none").empty());  // no manifest.txt to read
+  // stopped between two files: the damaged one after that is not looked at any more
+  for (const int stop_at : {1, 2, 3, 4, 99}) {
+    int asked = 0;
+    checked = -1;
+    imp::LibraryState state = imp::LibraryState::kWhole;
+    const std::string why = imp::LibraryProblem(lib, &checked, &state, [&] { return ++asked >= stop_at; });
+    const bool stopped = stop_at <= 4;  // two files: two sizes, two contents
+    CHECK(asked == std::min(stop_at, 4));
+    CHECK(state == (stopped ? imp::LibraryState::kUnread : imp::LibraryState::kDamaged));
+    CHECK(why == (stopped ? "the check was stopped" : "b.cat does not hold what the import wrote"));
+    CHECK(checked == 0);
+  }
 }
 
 void TestDamagedLibrary() {

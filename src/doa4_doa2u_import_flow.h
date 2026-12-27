@@ -12,7 +12,8 @@
 // guard token (gone after ~Flow) and that its Run is still the Flow's current one, so a late post does nothing.
 //
 // One import makes the costumes and then the stages, each only when due (FindDue: CostumesCurrent, StagesCurrent). What is not
-// due by its markers and versions is read whole first of all (LibraryProblem) and made after all when a file is damaged. With
+// due by its markers and versions is read whole first of all (LibraryProblem) and made after all when a file is damaged. What
+// cannot be read right now is no reason to make anything: that part stays as it is for this run (Current::unread). With
 // nothing due nothing else happens, not even a due download. A stage update (StartStageUpdate) is the stage step alone, from
 // the files that an earlier run kept, so it has no source and leaves the costumes, the disc folder and the settings alone.
 //
@@ -26,12 +27,13 @@
 // failed and the new library has fewer costumes or fewer looks (LibrarySize) than the one of the next start
 // (CountInstalled), the ready marker is removed, so the next start leaves the new library alone in
 // costumes_work/doa2u.new (the next import moves it to costumes_old), and the result is kKeptInstalled. A smaller library
-// without failures (another source, picked on purpose) is put in place as always. (4) Whatever the costumes came to, unless
-// (0) or (1) ended the run or it was cancelled: a finished set of stages that waits is set aside, then the importer's command
+// without failures (another source) is put in place as always; but another source changes nothing while the costumes are
+// current, since they are not made then. (4) Whatever the costumes came to, unless (0) or (1) ended the run or it was cancelled: a finished set of stages that waits is set aside, then the importer's command
 // `stages` runs in the same way (JudgeStages; its lines and codes: tools/doa2u_importer/stages/run.py). A cancel from here on
 // is the stages' alone: finished costumes stay finished. When a child that did not end well leaves the ready marker of a new
-// set, the marker goes too, so that the next start puts in place what it would have without this run. (5) The disc folder
-// <ud>/costumes_work/doa2u-disc is removed once both steps have ended in a way that a second try cannot mend: the costumes
+// set, the marker goes too, so that the next start puts in place what it would have without this run; not when it cannot be
+// told from the one before (DropMarker). An importer without that command is not started: kRefused, "old-importer". (5) The
+// disc folder <ud>/costumes_work/doa2u-disc is removed once both steps have ended in a way that a second try cannot mend: the costumes
 // kReady, kWrongDoa2u, kGameFilesDiffer or not due (whatever the source; plan-check S8 and the Task 4 carry), and the stages
 // StageSettled; at kReady the bytes under <ud>/costumes_old/doa2u* are summed for the result screen (spec 11.4). (6) The
 // result is posted.
@@ -155,14 +157,15 @@ struct StageResult {
   };
   State state = State::kFailed;
   std::vector<std::string> failed, kept;  // names of doa2u_stages::kStageNames; both empty when the report cannot be read
-  std::string code;                       // kRefused: a code of tools/doa2u_importer/stages/__init__.py
+  // kRefused: a code of tools/doa2u_importer/stages/__init__.py, or "old-importer": the importer does not know the stages
+  std::string code;
   std::string detail;                     // UTF-8: kRefused: mostly the file it is about; kFailed: what happened
   bool needs_disc = false;                // kRefused in a stage update: the kept files are missing or damaged
   std::filesystem::path log, report;      // as Result's
 };
 std::string_view StageStateName(StageResult::State state);  // "kOk"
 // A second try with the same files would come to the same: kOk, kPartial, kCurrent, and a refusal over the files themselves
-// (other-version, missing-file, game-files).
+// (other-version, missing-file, game-files) or over the importer (old-importer).
 bool StageSettled(const StageResult& stages);
 
 // outcome is about the costumes alone, or says why the run ended before the stages were due: then `stages` has no value.
@@ -170,7 +173,7 @@ struct Result {
   Outcome outcome = Outcome::kRunning;
   bool costumes_current = false;      // kNotRun: those there are the ones this import would make
   std::optional<StageResult> stages;
-  bool restart_needed = false;        // finished costumes or stages wait for the next start, made by this run or found current
+  bool restart_needed = false;        // finished costumes or stages wait for the next start, made by this run or an earlier one
   std::string detail;                     // UTF-8: the importer's refusal text, a file name, an exit code
   std::filesystem::path log;              // the child's log (log_path()), when a child was started
   std::filesystem::path report;           // the @result line's report path ("-" or none: empty)
@@ -368,6 +371,7 @@ class Flow {
   bool image_ = false;
   bool update_ = false;                             // a stage update
   bool costumes_due_ = false, stages_due_ = false;  // FindDue's
+  std::string costumes_unread_, stages_unread_;     // Current::unread
   uint64_t disc_bytes_ = 0;  // what the extract of the image writes (0: a folder source); set by Start
   doa2u_importer::Need need_ = doa2u_importer::Need::kUse;  // Start's Decide (P15); the worker acts on it
   std::optional<std::string> download_note_;               // DownloadNote's cache; reset by Finish
@@ -482,6 +486,8 @@ std::optional<int> PinConversionVersion(const std::filesystem::path& exe_folder,
 // download is due; else those of the importer in place. nullopt: not known.
 struct NextVersions {
   std::optional<int> library, conversion, stages;
+  // The file of the importer that is there and cannot be read right now, so that the versions of that part are not known.
+  std::string costumes_unread, stages_unread;
 };
 NextVersions VersionsOfNextImport(const std::filesystem::path& exe_folder, const std::optional<doa2u_importer::Pin>& pin);
 std::filesystem::path BundledStagesFile(const std::filesystem::path& exe_folder);  // .../data/expected_stages.json
@@ -491,17 +497,29 @@ std::filesystem::path BundledStagesFile(const std::filesystem::path& exe_folder)
 struct InUse {
   std::filesystem::path folder;
   bool waits = false;  // it is put in place at the next start
+  // Its marker or manifest.txt is there and cannot be read right now: this file. Most likely it is what waits, so it counts.
+  std::string unread;
 };
 InUse FindInUse(const SwapGame& game, const std::filesystem::path& user_data);
 
 // Whether the costumes or the stages of FindInUse are what the next import would make. The files themselves are not read:
 // LibraryProblem does that, which takes a second or more for costumes. An unknown version is never current.
+// A file that is there and cannot be read right now (a virus scanner or another program holds it) says nothing: unless
+// something else shows that the part is due, it counts as current, and `unread` names the file.
 //   Costumes: not older than `next`, and complete. A library does not say what is missing from it, but the report of its import
 //   does (<ud>/costumes_work/doa2u-import-<stamp>.json): it is the one that names exactly the files of this manifest.txt and its
 //   size. Complete: there is such a report, and none of them has a failed costume. Without one the costumes are not current.
-//   Stages: not older than `next`, and all three with their data, movement and textures.
-bool CostumesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
-bool StagesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
+//   The report has no hash of the manifest, so a damaged one is known by what can be counted: its files, costumes, parts and
+//   packages are as many as the report says, and there are the bodies that its costumes ask for. A wrong byte inside a line
+//   that leaves its first word, and in a costume's line the number of bodies, as they are is not noticed.
+//   Stages: not older than `next`, all three with their data, movement and textures, and no line that cannot be used.
+struct Current {
+  operator bool() const { return current; }
+  bool current = false;
+  std::string unread;
+};
+Current CostumesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
+Current StagesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
 
 struct StartupDoa2u {
   bool offer;

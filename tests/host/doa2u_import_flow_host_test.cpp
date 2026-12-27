@@ -120,7 +120,9 @@ static std::string MarkerJson(const std::string& content_id, int library_version
   return "{\"content_id\": \"" + content_id + "\", \"library_version\": " + std::to_string(library_version) + "}\n";
 }
 // What a finished download leaves (SwapIn): <exe>/doa2u with the marker and python.exe.
-static void InstallImporter(const fs::path& exe, const std::string& content_id) {
+// An `old` one is from before the command `stages`.
+static void InstallImporter(const fs::path& exe, const std::string& content_id, bool old = false) {
+  if (!old && !fs::exists(BundledStagesFile(exe))) WriteFile(BundledStagesFile(exe), "{\"stages_version\": 1}\n");
   WriteFile(exe / "doa2u" / "importer.json", MarkerJson(content_id));
   WriteFile(PythonExe(exe), "MZ");
 }
@@ -201,6 +203,7 @@ struct Fake {
   std::shared_ptr<JobState> job = std::make_shared<JobState>();
   // the disc
   int extracts = 0;
+  std::function<void()> on_extract;
   fs::path extract_image, extract_target;
   DiscResult disc;
   bool extract_saw_cancel_fn = false;
@@ -245,7 +248,7 @@ struct Fake {
     r.downloaded = true;  // GetImporter's kOk after a real download (false: already in place, text fix N1a)
     return r;
   }();
-  bool get_throw = false, get_wait_cancel = false, get_install = false;
+  bool get_throw = false, get_wait_cancel = false, get_install = false, get_install_old = false;
   std::atomic<bool> get_started{false}, get_saw_cancel{false};
   std::map<fs::path, uint64_t> free_by;  // free_bytes by folder, before `free`
 
@@ -318,6 +321,7 @@ struct Fake {
         extract_target = target;
         extract_saw_cancel_fn = bool(cancelled);
       }
+      if (on_extract) on_extract();
       if (progress) progress(50, 100);
       if (extract_wait_cancel) {
         // the real extract asks cancelled() before each chunk (disc.h): poll it, with a 3 s safety end
@@ -414,7 +418,7 @@ struct Fake {
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
       }
-      if (get_install && get_result.outcome == GR::Outcome::kOk) InstallImporter(exe, p.content_id);
+      if (get_install && get_result.outcome == GR::Outcome::kOk) InstallImporter(exe, p.content_id, get_install_old);
       return get_result;
     };
     e.stamp = [] { return std::string("20261128-150000"); };
@@ -470,6 +474,7 @@ static Env MakeEnv(const std::string& what) {
   Env e;
   e.root = Fresh(what);
   e.exe = MakeExe(e.root);
+  WriteFile(BundledStagesFile(e.exe), "{}\n");  // the importer knows `stages`, its version is not known
   e.ud = e.root / "ud";
   fs::create_directories(e.ud);
   e.game = e.root / "game";
@@ -2167,7 +2172,9 @@ struct MadeCostumes {
   std::string result = "ready", names = "\"outfit.tpr\": \"kas04.tpr\"";
   int more_bytes = 0;
   std::string stamp = "20261127-180001";
-  std::string Manifest() const { return ManifestOf(costumes); }
+  std::string more = {};  // lines of its manifest
+  int parts = 0, packages = 0;
+  std::string Manifest() const { return ManifestOf(costumes) + more; }
   void Write(const fs::path& ud, const fs::path& folder) const {
     WriteFile(folder / "manifest.txt", Manifest());
     WriteFile(folder / "outfit.tpr", "abc");
@@ -2176,7 +2183,8 @@ struct MadeCostumes {
     if (!report) return;
     WriteFile(ud / "costumes_work" / ("doa2u-import-" + stamp + ".json"),
               kReportHead + (failed ? kReportFailed : kReportNoneFailed) + " \"library\": {\n  \"files\": 1,\n  \"manifest_bytes\": " +
-                  std::to_string(int(Manifest().size()) + more_bytes) + ",\n  \"names\": {" + names + "},\n  \"outfits\": 4\n },\n" +
+                  std::to_string(int(Manifest().size()) + more_bytes) + ",\n  \"names\": {" + names + "},\n  \"outfits\": " + std::to_string(costumes) +
+                  ",\n  \"packages\": " + std::to_string(packages) + ",\n  \"parts\": " + std::to_string(parts) + "\n },\n" +
                   (plan_failures ? kReportPlanFailures : kReportNoPlanFailures) + " \"result\": \"" + result + "\"\n}\n");
   }
 };
@@ -3418,14 +3426,7 @@ static Env MakeStageEnv(const std::string& what) {
   return e;
 }
 static void PutCostumes(const Env& e, const fs::path& folder, const char* stamp = "20261127-180001") {
-  const std::string bytes = "abc";
-  WriteFile(folder / "outfit.tpr", bytes);
-  WriteFile(folder / "doa2u-import.json", "{\"conversion_version\": 2, \"library_version\": 5}\n");
-  const std::string manifest = "version 2\nfile outfit.tpr 3 " + Sha1Of(bytes) + "\noutfit 1 0 0 outfit.tpr -\n";
-  WriteFile(folder / "manifest.txt", manifest);
-  WriteFile(e.ud / "costumes_work" / ("doa2u-import-" + std::string(stamp) + ".json"),
-            "{\"failed\": [], \"plan_failures\": [], \"library\": {\"names\": {\"outfit.tpr\": \"x\"}, \"manifest_bytes\": " +
-                std::to_string(manifest.size()) + "}, \"result\": \"ready\"}\n");
+  MadeCostumes{.stamp = stamp}.Write(e.ud, folder);
 }
 static fs::path StageWork(const Env& e) { return e.ud / "stages_work"; }
 // The child wrote a new set and its marker, as run.py does before its @result line.
@@ -3848,7 +3849,7 @@ static void TestStageCancel() {
     CHECK(f.PumpUntilResult(flow));
     if (f.thread.joinable()) f.thread.join();
     CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled && !flow.result()->stages);
-    CHECK(f.stage_requests.empty() && !flow.result()->restart_needed);
+    CHECK(f.stage_requests.empty() && flow.result()->restart_needed);  // the earlier stages
     // set aside only by a run that starts the stages
     CHECK(fs::exists(StageWork(e) / "doa2u.ready") && !fs::exists(StageWork(e) / "doa2u.finished"));
   }
@@ -3870,14 +3871,384 @@ static void TestStageCancel() {
     Env e = MakeStageEnv(g_row);
     PutCostumes(e, e.ud / "costumes_work" / "doa2u.new");
     PutMarker(e.ud / "costumes_work" / "doa2u.new", MarkerOf(e));
+    WriteFile(e.root / "d.iso", "x");
+    WriteFile(DiscFolder(e.ud) / "DOA2" / "datadvd.afs", "afs");
     Fake f;
     f.stage_chunks = {"KeyError: 3\n"};
     f.stage_exit = 1;
     Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"extract", "stages"}));
+    CHECK(StateIs(flow, State::kFailed) && flow.result()->restart_needed && flow.can_retry());
+    CHECK(fs::exists(DiscFolder(e.ud)));  // the stages can be tried again
+    CHECK(fs::exists(MarkerOf(e)) && !fs::exists(e.ud / "costumes_work" / "doa2u.finished"));
+  }
+}
+
+// ---- "Cannot be read right now" is neither "damaged" nor "not there" -------------------------------------------------------
+// Keeps a file from being read until Let() or the end: another program's handle, on POSIX its mode. ok(): it cannot be read
+// (as root, or when the PC's own scanner is in the way, it may still be).
+class Held {
+ public:
+  explicit Held(const fs::path& p) : path_(p) {
+#if defined(_WIN32)
+    for (int i = 0; i < 100 && !file_; ++i) {
+      if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      file_ = _wfsopen(p.c_str(), L"rb", _SH_DENYRW);
+    }
+#else
+    std::error_code ec;
+    fs::permissions(p, fs::perms::none, ec);
+#endif
+    ok_ = fs::exists(p) && !std::ifstream(p, std::ios::binary);
+#if defined(_WIN32)
+    CHECK(ok_);
+#endif
+  }
+  ~Held() { Let(); }
+  Held(const Held&) = delete;
+  Held& operator=(const Held&) = delete;
+  bool ok() const { return ok_; }
+  void Let() {
+#if defined(_WIN32)
+    if (file_) std::fclose(file_);
+    file_ = nullptr;
+#else
+    std::error_code ec;
+    fs::permissions(path_, fs::perms::owner_read | fs::perms::owner_write, ec);
+#endif
+  }
+
+ private:
+  fs::path path_;
+  bool ok_ = false;
+#if defined(_WIN32)
+  std::FILE* file_ = nullptr;
+#endif
+};
+static int Count(const Lines& lines, std::string_view needle) {
+  return int(std::count_if(lines.begin(), lines.end(), [&](const std::string& l) { return Has(l, needle); }));
+}
+
+static void TestUnreadIsKept() {
+  const auto put = [](const Env& e) {
+    PutCostumes(e, e.ud / "costumes" / "doa2u");
+    PutStages(e.ud / "stages" / "doa2u", 3, {"frozen_peaks", "new_zack_island", "aquarium"}, {}, true);
+  };
+  struct Case {
+    const char* row;
+    const char* file;    // below the user data, "exe:" below the exe folder
+    bool costumes;       // whose
+    bool waits = false;  // current ones wait, the installed ones are older
+  };
+  for (const Case& c :
+       {Case{"unread_stage_file", "stages/doa2u/aquarium.stage_hd.tp.pak", false},
+        Case{"unread_stage_manifest", "stages/doa2u/manifest.txt", false},
+        Case{"unread_waiting_stage_marker", "stages_work/doa2u.ready", false, true},
+        Case{"unread_waiting_stage_manifest", "stages_work/doa2u.new/manifest.txt", false, true},
+        Case{"unread_stages_version", "exe:doa2u/importer/doa2u_importer/data/expected_stages.json", false},
+        Case{"unread_costume_file", "costumes/doa2u/outfit.tpr", true},
+        Case{"unread_costume_manifest", "costumes/doa2u/manifest.txt", true},
+        Case{"unread_costume_version", "costumes/doa2u/doa2u-import.json", true},
+        Case{"unread_report", "costumes_work/doa2u-import-20261127-180001.json", true},
+        Case{"unread_waiting_costume_marker", "costumes_work/doa2u.ready", true, true},
+        Case{"unread_waiting_costume_manifest", "costumes_work/doa2u.new/manifest.txt", true, true},
+        Case{"unread_importer_version", "exe:doa2u/importer/doa2u_importer/data/version.json", true}}) {
+    g_row = c.row;
+    Env e = MakeStageEnv(c.row);
+    put(e);
+    if (c.waits && c.costumes) {
+      MadeCostumes{.library = 4, .stamp = "1"}.Write(e.ud, e.ud / "costumes" / "doa2u");
+      PutCostumes(e, e.ud / "costumes_work" / "doa2u.new");
+      PutMarker(e.ud / "costumes_work" / "doa2u.new", MarkerOf(e));
+    } else if (c.waits) {
+      PutStages(e.ud / "stages" / "doa2u", 2);
+      StageChildWrites(e);
+    }
+    const std::string file = c.file;
+    const fs::path path = file.starts_with("exe:") ? e.exe / file.substr(4) : e.ud / file;
+    Held held(path);
+    if (!held.ok()) continue;
+    Fake f;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
     flow.SetSource(e.src);
     CHECK(flow.Start(e.game, e.ud, e.exe));
-    CHECK(f.order == Lines{"stages"} && StateIs(flow, State::kFailed) && flow.result()->restart_needed && flow.can_retry());
-    CHECK(fs::exists(MarkerOf(e)) && !fs::exists(e.ud / "costumes_work" / "doa2u.finished"));
+    CHECK_LINES(f.order, Lines{});
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNotRun && flow.result()->costumes_current);
+    CHECK(StateIs(flow, State::kCurrent));
+    CHECK(flow.result() && flow.result()->restart_needed == c.waits);
+    CHECK(Count(f.logs, "cannot be read right now") == 1);  // one line, which names it
+    CHECK(AnyHas(f.logs, doa4::Utf8(path.filename()) + " cannot be read right now"));
+    CHECK(AnyHas(f.logs, c.costumes ? "the costumes stay as they are" : "the stages stay as they are"));
+  }
+  g_row = "unread_then_damaged";  // the next import looks again
+  {
+    Env e = MakeStageEnv(g_row);
+    put(e);
+    const fs::path file = e.ud / "stages" / "doa2u" / "aquarium.stage_hd.tp.pak";
+    Fake f;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    Held held(file);
+    if (held.ok()) {
+      CHECK(flow.Start(e.game, e.ud, e.exe) && f.order.empty());
+      held.Let();
+      WriteFile(file, "damaged");
+      CHECK(flow.Start(e.game, e.ud, e.exe));
+      CHECK_LINES(f.order, Lines{"stages"});
+    }
+  }
+  // What is known to be due stays due, whatever else cannot be read.
+  g_row = "unread_and_due";
+  {
+    const NextVersions next{5, 2, 3};
+    const fs::path ud = Fresh(g_row), report = ud / "costumes_work" / "doa2u-import-1.json";
+    MadeCostumes{.stamp = "1"}.Write(ud, ud / "costumes" / "doa2u");
+    MadeCostumes{.failed = true, .stamp = "2"}.Write(ud, Fresh("elsewhere"));
+    Held held(report);
+    CHECK(!CostumesCurrent(ud, next));  // the other report has a failed costume
+    held.Let();
+    WriteFile(ud / "costumes" / "doa2u" / "doa2u-import.json", "{\"conversion_version\": 2, \"library_version\": 4}");
+    Held again(report);
+    CHECK(!CostumesCurrent(ud, next));  // older
+  }
+  g_row = "unread_and_nothing_there";  // there is nothing to keep
+  {
+    const fs::path empty = Fresh(g_row);
+    CHECK(!CostumesCurrent(empty, {5, 2, 3, "version.json", {}}) && !StagesCurrent(empty, {5, 2, 3, {}, "expected_stages.json"}));
+  }
+  {
+    Env e = MakeStageEnv(g_row);
+    Held version(BundledVersionFile(e.exe)), stages(BundledStagesFile(e.exe));
+    Fake f;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"start", "stages"}));
+  }
+}
+
+// A finished set waits, and its marker cannot be read when the child is started. Nothing says then whose the marker is that is
+// there after the child, so it stays.
+static void TestUnreadMarkerStays() {
+  for (const bool costumes : {true, false}) {
+    g_row = costumes ? "unread_marker_costume_step" : "unread_marker_stage_step";
+    Env e = MakeStageEnv(g_row);
+    WriteFile(e.root / "d.iso", "x");
+    const fs::path marker = costumes ? MarkerOf(e) : StageWork(e) / "doa2u.ready";
+    if (costumes) {
+      MadeCostumes{.library = 4}.Write(e.ud, e.ud / "costumes_work" / "doa2u.new");
+      PutMarker(e.ud / "costumes_work" / "doa2u.new", marker);
+      PutStages(e.ud / "stages" / "doa2u");
+    } else {
+      PutCostumes(e, e.ud / "costumes" / "doa2u");
+      StageChildWrites(e, 2);
+    }
+    const std::string bytes = ReadText(marker);
+    std::unique_ptr<Held> held;
+    Fake f;
+    f.on_extract = [&] { held = std::make_unique<Held>(marker); };  // after what is due was found out
+    f.chunks = f.stage_chunks = {"@refused locked doa2u.ready is in use\n@result failed -\n"};
+    f.exit = f.stage_exit = 1;
+    f.writes = f.stage_writes = [&] { held.reset(); };
+    Flow flow(f.Make());
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"extract", costumes ? "start" : "stages"}));
+    CHECK(ReadText(marker) == bytes);
+    CHECK(FindInUse(costumes ? kSwapGame : kStageSwap, e.ud).waits && flow.result() && flow.result()->restart_needed);
+    CHECK(AnyHas(f.logs, "doa2u.ready stays: "));
+  }
+  for (const bool costumes : {true, false}) {  // the child wrote it, and it cannot be read after the child
+    g_row = costumes ? "unread_new_marker_costume_step" : "unread_new_marker_stage_step";
+    Env e = MakeStageEnv(g_row);
+    const fs::path marker = costumes ? MarkerOf(e) : StageWork(e) / "doa2u.ready";
+    if (costumes) {
+      PutStages(e.ud / "stages" / "doa2u");
+    } else {
+      PutCostumes(e, e.ud / "costumes" / "doa2u");
+    }
+    std::unique_ptr<Held> held;
+    Fake f;
+    f.chunks = f.stage_chunks = {"KeyError: 3\n"};
+    f.exit = f.stage_exit = 1;
+    f.writes = f.stage_writes = [&] {
+      WriteFile(marker, "a marker\n");
+      held = std::make_unique<Held>(marker);
+    };
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    if (held && held->ok()) {
+      CHECK(fs::exists(marker) && AnyHas(f.logs, "doa2u.ready stays: "));
+    }
+  }
+}
+
+// An importer from before the command `stages`: known by the file that its stages' version is in.
+static void TestOldImporter() {
+  const auto refused = [](const Flow& flow) {
+    return StateIs(flow, State::kRefused) && flow.result()->stages->code == "old-importer" && !flow.result()->stages->needs_disc &&
+           StageSettled(*flow.result()->stages);
+  };
+  for (const bool current : {true, false}) {
+    g_row = current ? "old_importer_costumes_current" : "old_importer";
+    Env e = MakeStageEnv(g_row);
+    fs::remove(BundledStagesFile(e.exe));
+    WriteFile(e.root / "d.iso", "x");
+    WriteFile(DiscFolder(e.ud) / "DOA2" / "datadvd.afs", "afs");
+    if (current) PutCostumes(e, e.ud / "costumes" / "doa2u");
+    Fake f;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    std::vector<double> bar;
+    f.after_post = [&] { bar.push_back(ProgressFraction(flow.progress())); };
+    flow.SetSource(e.root / "d.iso");
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (current ? Lines{} : Lines{"extract", "start"}));  // no 4 GB for nothing
+    CHECK(refused(flow) && flow.result()->outcome == (current ? Outcome::kNotRun : Outcome::kReady));
+    CHECK(f.pending_calls == (std::vector<bool>{true, false}) && !fs::exists(DiscFolder(e.ud)));
+    CHECK(current || std::find(bar.begin(), bar.end(), 1.0) != bar.end());
+  }
+  g_row = "old_importer_update";
+  {
+    Env e = MakeStageEnv(g_row);
+    fs::remove(BundledStagesFile(e.exe));
+    Fake f;
+    Flow flow(f.Make());
+    CHECK(flow.StartStageUpdate(e.game, e.ud, e.exe));
+    CHECK(f.order.empty() && refused(flow) && f.pending_calls.empty());
+  }
+  g_row = "old_importer_downloaded";
+  for (const bool old : {true, false}) {
+    Env e = MakeReleaseEnv(g_row, false, "", true);
+    Fake f;
+    f.pin = TestPin();
+    f.get_install = true;
+    f.get_install_old = old;
+    f.chunks = kReadyChunks;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (old ? Lines{"get", "start"} : Lines{"get", "start", "stages"}));
+    CHECK(old ? refused(flow) : StateIs(flow, State::kOk));
+  }
+}
+
+// What an earlier run finished still waits, whatever this one came to.
+static void TestRestartForEarlier() {
+  struct Case {
+    const char* row;
+    bool costumes_wait, stages_wait, costumes_fail, stages_fail, restart;
+  };
+  for (const Case& c : {Case{"restart_earlier_costumes", true, false, true, true, true},
+                        Case{"restart_earlier_stages", false, true, true, true, true},
+                        Case{"restart_none", false, false, true, true, false}}) {
+    g_row = c.row;
+    Env e = MakeStageEnv(c.row);
+    if (c.costumes_wait) {
+      MadeCostumes{.library = 4}.Write(e.ud, e.ud / "costumes_work" / "doa2u.new");
+      PutMarker(e.ud / "costumes_work" / "doa2u.new", MarkerOf(e));
+    }
+    if (c.stages_wait) StageChildWrites(e, 2);
+    Fake f;
+    f.chunks = {"KeyError: 3\n"};
+    f.exit = f.stage_exit = 1;
+    f.stage_chunks = {"@refused locked x\n@result failed -\n"};
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK_LINES(f.order, (Lines{"start", "stages"}));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kFailed && StateIs(flow, State::kRefused));
+    CHECK(flow.result() && flow.result()->restart_needed == c.restart && flow.can_retry());
+  }
+  g_row = "restart_after_update";  // costumes wait, and the update fails
+  {
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes_work" / "doa2u.new");
+    PutMarker(e.ud / "costumes_work" / "doa2u.new", MarkerOf(e));
+    Fake f;
+    f.stage_exit = 1;
+    f.stage_chunks = {"KeyError: 3\n"};
+    Flow flow(f.Make());
+    CHECK(flow.StartStageUpdate(e.game, e.ud, e.exe));
+    CHECK(StateIs(flow, State::kFailed) && flow.result()->restart_needed);
+  }
+}
+
+// A manifest with a damaged line: the files it still names are whole.
+static void TestDamagedManifest() {
+  const NextVersions next{5, 2, 3};
+  const auto damage = [](const fs::path& manifest, const std::string& line, size_t at = 1) {
+    std::string text = ReadText(manifest);
+    const size_t found = text.find("\n" + line);
+    CHECK(found != std::string::npos);
+    if (found != std::string::npos) text[found + 1 + at] = '\0';
+    WriteFile(manifest, text);
+  };
+  for (const char* line : {"file aquarium.sfx_a", "stages_version", "stage aquarium", "file aquarium.motion"}) {
+    g_row = "damaged_stage_manifest";
+    const fs::path ud = Fresh(g_row), set = ud / "stages" / "doa2u";
+    PutStages(set);
+    CHECK(StagesCurrent(ud, next));
+    damage(set / "manifest.txt", line);
+    CHECK(!StagesCurrent(ud, next));
+  }
+  struct Case {
+    const char* line;
+    size_t at;
+  };
+  for (const Case& c : {Case{"outfit 1 kas2", 1}, Case{"body outfit.tpr", 1}, Case{"part 1", 1}, Case{"package ", 1},
+                        Case{"file outfit.tpr", 1}, Case{"file outfit.tpr", 16}, Case{"file outfit.tpr", 20}}) {
+    g_row = "damaged_costume_manifest";
+    const fs::path ud = Fresh(g_row), library = ud / "costumes" / "doa2u";
+    MadeCostumes made{.more = "part 1 hat outfit.tpr outfit.tpr row\npackage outfit.tpr surface=outfit.tpr\n", .parts = 1, .packages = 1};
+    made.Write(ud, library);
+    CHECK(CostumesCurrent(ud, next));
+    damage(library / "manifest.txt", c.line, c.at);
+    CHECK(!CostumesCurrent(ud, next));
+  }
+  g_row = "damaged_costume_and_its_bodies";  // the bodies fit again: only the report's number of costumes tells
+  {
+    const fs::path ud = Fresh(g_row), library = ud / "costumes" / "doa2u";
+    MadeCostumes{}.Write(ud, library);
+    CHECK(CostumesCurrent(ud, next));
+    for (const char* line : {"outfit 1 kas2", "body outfit.tpr", "body default"}) damage(library / "manifest.txt", line);
+    CHECK(!CostumesCurrent(ud, next));
+  }
+}
+
+// A cancel while the files of current costumes and stages are read.
+static void TestCancelWhileChecking() {
+  for (const int row : {1, 2, 3, 4}) {  // during the costumes' check, during the stages'; 3 and 4 the same, all whole
+    const int at = (row - 1) % 2 + 1;
+    g_row = at == 1 ? "cancel_costume_check" : "cancel_stage_check";
+    Env e = MakeStageEnv(g_row);
+    PutCostumes(e, e.ud / "costumes_work" / "doa2u.new");
+    PutMarker(e.ud / "costumes_work" / "doa2u.new", MarkerOf(e));
+    StageChildWrites(e);
+    WriteFile(DiscFolder(e.ud) / "DOA2" / "datadvd.afs", "afs");
+    // this file is only found damaged when the check goes on after the cancel
+    if (row <= 2) {
+      WriteFile(at == 1 ? e.ud / "costumes_work" / "doa2u.new" / "outfit.tpr" : StageWork(e) / "doa2u.new" / "frozen_peaks.motion.bin",
+                "damaged");
+    }
+    Fake f;
+    Flow flow(f.Make());
+    int checks = 0;
+    f.after_post = [&] {
+      if (flow.busy() && flow.progress().step == Progress::Step::kVerify && ++checks == at) flow.Cancel();
+    };
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kCancelled && !flow.result()->stages);
+    CHECK(f.order.empty() && f.pending_calls == std::vector<bool>{true});
+    CHECK(fs::exists(MarkerOf(e)) && fs::exists(StageWork(e) / "doa2u.ready") && fs::exists(DiscFolder(e.ud)));
+    CHECK(flow.result() && flow.result()->restart_needed);
+    CHECK(!AnyHas(f.logs, "is made again") && !AnyHas(f.logs, "cannot be read right now"));
   }
 }
 
@@ -4008,6 +4379,12 @@ int main() {
   TestNothingDue();
   TestStageCancel();
   TestStageUpdate();
+  TestUnreadIsKept();
+  TestUnreadMarkerStays();
+  TestOldImporter();
+  TestRestartForEarlier();
+  TestDamagedManifest();
+  TestCancelWhileChecking();
   std::error_code ec;
   fs::remove_all(TempRoot(), ec);
   if (g_failures == 0) {

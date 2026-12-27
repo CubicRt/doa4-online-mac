@@ -66,15 +66,6 @@ std::optional<std::string> Sha1HexOfFile(const fs::path& path, uint64_t size = 0
   return hash.HexDigest();
 }
 
-// Whether `path` is there as a file: kDamaged only when the system says that it is not, kUnread when it cannot tell.
-LibraryState FileThere(const fs::path& path) {
-  std::error_code ec;
-  const fs::file_type type = fs::status(path, ec).type();
-  if (type == fs::file_type::regular) return LibraryState::kWhole;
-  if (type == fs::file_type::none || type == fs::file_type::unknown) return LibraryState::kUnread;
-  return LibraryState::kDamaged;
-}
-
 // A manifest's `file <name> <size> <sha1>` line, as doa4_library.cpp's FileLine takes it; nullopt for any other line.
 std::optional<LibraryFile> ReadFileLine(const std::string& line) {
   static constexpr std::string_view kName = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
@@ -219,6 +210,14 @@ void KeepOneOld(const SwapGame& game, const fs::path& old, const fs::path& keep,
 
 }  // namespace
 
+LibraryState FileThere(const fs::path& path) {
+  std::error_code ec;
+  const fs::file_type type = fs::status(path, ec).type();
+  if (type == fs::file_type::regular) return LibraryState::kWhole;
+  if (type == fs::file_type::none || type == fs::file_type::unknown) return LibraryState::kUnread;
+  return LibraryState::kDamaged;
+}
+
 bool MarkerMatches(const fs::path& marker, const fs::path& new_folder) {
   // importer.py, leftovers:
   //   with open(self.M, "rb") as f:
@@ -345,7 +344,7 @@ std::optional<LibrarySize> CountInstalled(const SwapGame& game, const fs::path& 
   return size_of(C);
 }
 
-std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* state) {
+std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* state, const std::function<bool()>& cancelled) {
   if (checked) *checked = 0;
   if (state) *state = LibraryState::kDamaged;
   const auto unread = [state](const std::string& name) {
@@ -362,11 +361,16 @@ std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* s
     if (std::optional<LibraryFile> file = ReadFileLine(line)) files.push_back(std::move(*file));
   }
   if (in.bad()) return unread("manifest.txt");
-  for (const LibraryFile& f : files) {
-    if (const std::string problem = SizeProblem(folder, f, state); !problem.empty()) return problem;
-  }
-  for (const LibraryFile& f : files) {
-    if (const std::string problem = ContentProblem(folder, f, state); !problem.empty()) return problem;
+  const auto stopped = [&] {
+    if (!cancelled || !cancelled()) return false;
+    if (state) *state = LibraryState::kUnread;
+    return true;
+  };
+  for (const auto problem_of : {SizeProblem, ContentProblem}) {
+    for (const LibraryFile& f : files) {
+      if (stopped()) return "the check was stopped";
+      if (const std::string problem = problem_of(folder, f, state); !problem.empty()) return problem;
+    }
   }
   if (state) *state = LibraryState::kWhole;
   if (checked) *checked = int(files.size());

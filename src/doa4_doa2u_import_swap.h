@@ -129,11 +129,16 @@ enum class LibraryState {
   kDamaged,  // a file is not there, or its size or content is wrong
   kUnread    // a file is there and cannot be opened or read now (a virus scanner or another program holds it)
 };
+// Whether `path` is there as a file: kDamaged only when the system says that it is not, kUnread when it cannot tell. kWhole
+// does not say that it can be read.
+LibraryState FileThere(const std::filesystem::path& path);
 // A library folder against its own manifest.txt: every file a `file <name> <size> <sha1>` line names is there at that
 // size (all sizes first), then has that SHA-1. "" when they do, else the first file that does not and why. Lines it does
 // not understand are not checked, so a manifest without `file` lines (format 1) passes. *checked, when given: the
 // number of files checked. *state, when given: what kind of problem it is.
-std::string LibraryProblem(const std::filesystem::path& folder, int* checked = nullptr, LibraryState* state = nullptr);
+// `cancelled`, when given, is asked before each file: true ends the check with "the check was stopped" and kUnread.
+std::string LibraryProblem(const std::filesystem::path& folder, int* checked = nullptr, LibraryState* state = nullptr,
+                           const std::function<bool()>& cancelled = {});
 
 // One file of a library against its `file` line. SizeProblem only asks for its size, ContentProblem reads it. "" or what is
 // wrong, and *state then what kind of problem it is, as LibraryProblem has them.
