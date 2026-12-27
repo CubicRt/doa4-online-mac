@@ -447,8 +447,12 @@ struct ResolveCmd {
   uint32_t dest_tex_addr = 0;
   uint32_t dest_w = 0;
   uint32_t dest_h = 0;
+  uint32_t src_rt_w = 1280u;
+  uint32_t src_rt_h = 720u;
   bool has_src_rect = false;
   int32_t src_rect[4] = {0, 0, 0, 0};
+  bool has_dest_point = false;
+  int32_t dest_point[2] = {0, 0};
 };
 
 struct Draw2DCmd {

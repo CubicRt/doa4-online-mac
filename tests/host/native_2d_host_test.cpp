@@ -235,6 +235,16 @@ void TestOffsets() {
   CHECK(kPrimRectList == 0x08u);
   CHECK(kPrimQuadList == 0x0Du);
 
+  const ResolveCmd default_res{};
+  CHECK(default_res.dest_tex_addr == 0u);
+  CHECK(default_res.dest_w == 0u);
+  CHECK(default_res.dest_h == 0u);
+  CHECK(default_res.src_rt_w == 1280u);
+  CHECK(default_res.src_rt_h == 720u);
+  CHECK(!default_res.has_src_rect);
+  CHECK(!default_res.has_dest_point);
+  CHECK(default_res.dest_point[0] == 0 && default_res.dest_point[1] == 0);
+
   NativeFrameCommands frame;
   CHECK(frame.Empty());
   frame.order.push_back(NativeCmdEntry{NativeCmdType::kClear, 0u});

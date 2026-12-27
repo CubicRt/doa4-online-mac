@@ -55,7 +55,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
-  void SubmitNativeFrame(NativeFrameCommands&& frame,
+  bool SubmitNativeFrame(NativeFrameCommands&& frame,
                          std::vector<TextureUploadCmd>&& uploads,
                          bool gpu_discard_active);
 
@@ -97,6 +97,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::u64> present_count_{0};
   std::atomic<rex::i64> last_swap_qpc_{0};
   std::atomic<rex::u32> last_swap_ordinal_{0};
+  std::atomic<rex::u64> detached_tex_failed_cap_{0};
 
   FramePacer60Hz swap_pacer_{};
   Doa4NativeBackend backend_{};

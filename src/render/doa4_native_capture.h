@@ -25,8 +25,11 @@ void CaptureResolve(uint8_t* base,
                     uint32_t dev,
                     uint32_t flags,
                     uint32_t src_rect_addr,
-                    uint32_t dest_tex_addr);
+                    uint32_t dest_tex_addr,
+                    uint32_t dest_point_addr);
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr);
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active);
+void CaptureReset();
+uint64_t CaptureGetTexFailedCount() noexcept;
 
 }  // namespace doa4::native_render

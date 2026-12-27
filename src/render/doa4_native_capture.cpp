@@ -1,5 +1,6 @@
 #include "render/doa4_native_capture.h"
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <vector>
 
 #include <rex/guest.h>
+#include <rex/logging/log_category.h>
+#include <rex/logging/logger.h>
 #include <rex/memory.h>
 #include <rex/savestate.h>
 
@@ -31,6 +34,21 @@ constexpr uint32_t kVsConstMvpStart = 21u;
 constexpr uint32_t kVsConstUvScale = 200u;
 constexpr uint32_t kVsConstStrideBytes = 16u;
 constexpr uint32_t kTextureFetchStrideBytes = 24u;
+constexpr uint32_t kMaxCaptureTexFailLogs = 5u;
+
+std::atomic<uint64_t> g_capture_tex_failed{0u};
+std::atomic<uint32_t> g_capture_tex_fail_logged{0u};
+
+void RecordCaptureTexFailure(const char* reason, uint32_t tex_addr, const uint32_t fetch[6]) {
+  g_capture_tex_failed.fetch_add(1u, std::memory_order_relaxed);
+  const uint32_t prev = g_capture_tex_fail_logged.fetch_add(1u, std::memory_order_relaxed);
+  if (prev < kMaxCaptureTexFailLogs) {
+    REXLOG_WARN(
+        "[doa4][NATIVE] texture capture failed ({}): tex_addr=0x{:08X} "
+        "fetch=[0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X}]",
+        reason, tex_addr, fetch[0], fetch[1], fetch[2], fetch[3], fetch[4], fetch[5]);
+  }
+}
 
 struct PendingImmediateDraw {
   bool active = false;
@@ -115,13 +133,14 @@ uint32_t SamplerCountForShader(NativeShaderKind kind) noexcept {
   switch (kind) {
     case NativeShaderKind::kBlitUntextured:
       return 0u;
-    case NativeShaderKind::kYuvVideo:
-      return 3u;
     case NativeShaderKind::kBlitTextured:
     case NativeShaderKind::kBlit8Bit:
+      return 1u;
     case NativeShaderKind::kBlit8BitScreen:
     case NativeShaderKind::kBlitPaletted:
       return 2u;
+    case NativeShaderKind::kYuvVideo:
+      return 3u;
     case NativeShaderKind::kUnknown:
     default:
       return 0u;
@@ -386,12 +405,16 @@ void CaptureBeginVerticesAfter(uint8_t* base,
                                          span.size(), &upload, nullptr)) {
                 UpsertPendingUpload(state.pending_uploads, std::move(upload));
                 state.uploaded_tex_keys.insert(info.key);
+              } else {
+                RecordCaptureTexFailure("decode", tex_addr, fetch);
               }
               state.dirty_tex_addrs.erase(tex_addr);
             }
           }
         }
         cmd.tex_keys[s] = info.key;
+      } else {
+        RecordCaptureTexFailure("describe", tex_addr, fetch);
       }
     }
   }
@@ -408,7 +431,8 @@ void CaptureResolve(uint8_t* base,
                     uint32_t dev,
                     uint32_t flags,
                     uint32_t src_rect_addr,
-                    uint32_t dest_tex_addr) {
+                    uint32_t dest_tex_addr,
+                    uint32_t dest_point_addr) {
   (void)dev;
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
@@ -419,6 +443,8 @@ void CaptureResolve(uint8_t* base,
   }
   ResolveCmd res{};
   res.dest_tex_addr = dest_tex_addr;
+  res.src_rt_w = state.current_rt_w;
+  res.src_rt_h = state.current_rt_h;
   ReadGuestTexDims(base, dest_tex_addr, res.dest_w, res.dest_h);
   if (src_rect_addr != 0u) {
     const uint8_t* rect_ptr = rex::memory::GuestPtr(base, src_rect_addr);
@@ -426,6 +452,12 @@ void CaptureResolve(uint8_t* base,
     for (uint32_t i = 0u; i < 4u; ++i) {
       res.src_rect[i] = LoadBeI32(rect_ptr + i * 4u);
     }
+  }
+  if (dest_point_addr != 0u) {
+    const uint8_t* pt_ptr = rex::memory::GuestPtr(base, dest_point_addr);
+    res.has_dest_point = true;
+    res.dest_point[0] = LoadBeI32(pt_ptr + 0u);
+    res.dest_point[1] = LoadBeI32(pt_ptr + 4u);
   }
   state.rt_alias_addrs.insert(dest_tex_addr);
   state.dirty_tex_addrs.erase(dest_tex_addr);
@@ -460,8 +492,34 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active) {
     }
   }
   if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
-    drv->SubmitNativeFrame(std::move(frame), std::move(uploads), gpu_discard_active);
+    const bool accepted =
+        drv->SubmitNativeFrame(std::move(frame), std::move(uploads), gpu_discard_active);
+    if (!accepted && !uploads.empty()) {
+      CaptureState& state = GetState();
+      std::lock_guard<std::mutex> lock(state.mutex);
+      CoalesceTextureUploads(uploads, std::move(state.pending_uploads));
+      state.pending_uploads = std::move(uploads);
+    }
   }
+}
+
+void CaptureReset() {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.current_frame.Clear();
+  state.pending_uploads.clear();
+  state.pending_draw.active = false;
+  state.uploaded_tex_keys.clear();
+  state.dirty_tex_addrs.clear();
+  state.rt_alias_addrs.clear();
+  state.current_rt_w = kDefaultRtWidth;
+  state.current_rt_h = kDefaultRtHeight;
+  g_capture_tex_failed.store(0u, std::memory_order_relaxed);
+  g_capture_tex_fail_logged.store(0u, std::memory_order_relaxed);
+}
+
+uint64_t CaptureGetTexFailedCount() noexcept {
+  return g_capture_tex_failed.load(std::memory_order_relaxed);
 }
 
 }  // namespace doa4::native_render

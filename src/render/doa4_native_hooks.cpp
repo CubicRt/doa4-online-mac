@@ -135,13 +135,14 @@ REX_HOOK_RAW(sub_82750AC8) {
                                                  ctx.r3.u32);
 }
 
-// D3DDevice_Resolve(dev=r3, flags=r4, pSourceRect=r5, pDestTexture=r6, ...).
+// D3DDevice_Resolve(dev=r3, flags=r4, pSourceRect=r5, pDestTexture=r6, pDestPoint=r7, ...).
 REX_HOOK_RAW(sub_8274FDD8) {
   if (doa4::native_render::ActiveNativeDriver() == nullptr) {
     __imp__sub_8274FDD8(ctx, base);
     return;
   }
-  doa4::native_render::CaptureResolve(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32);
+  doa4::native_render::CaptureResolve(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                      ctx.r7.u32);
   __imp__sub_8274FDD8(ctx, base);
 }
 

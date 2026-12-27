@@ -471,7 +471,11 @@ bool Doa4NativeBackend::HasExecutedFrame() const noexcept {
 }
 
 Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
-  return stats_;
+  Stats s = stats_;
+  s.textures_unique = texture_cache_.size();
+  s.rt_aliases = rt_aliases_.size();
+  s.offscreen_rts = offscreen_rts_.size();
+  return s;
 }
 
 SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& key) {
@@ -730,20 +734,24 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
     for (size_t idx = 0u; idx < uploads.size(); ++idx) {
       const TextureUploadCmd& u = uploads[idx];
       if (u.width == 0u || u.height == 0u || u.pixels.empty()) {
+        stats_.textures_failed += 1u;
         continue;
       }
       const TextureFormatLayout layout = GetTextureFormatLayout(u.format);
       if (layout.sdl_format == SDL_GPU_TEXTUREFORMAT_INVALID || layout.block_dim == 0u ||
           layout.bytes_per_block == 0u) {
+        stats_.textures_failed += 1u;
         continue;
       }
       if (u.width > kMaxTextureDim || u.height > kMaxTextureDim) {
+        stats_.textures_failed += 1u;
         continue;
       }
       const uint32_t block_dim = layout.block_dim;
       const uint32_t tex_w = (block_dim == 4u) ? AlignUpU32(u.width, 4u) : u.width;
       const uint32_t tex_h = (block_dim == 4u) ? AlignUpU32(u.height, 4u) : u.height;
       if (tex_w == 0u || tex_h == 0u || tex_w > kMaxTextureDim || tex_h > kMaxTextureDim) {
+        stats_.textures_failed += 1u;
         continue;
       }
 
@@ -751,10 +759,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       const uint32_t block_h = tex_h / block_dim;
       const uint32_t min_row_bytes = block_w * layout.bytes_per_block;
       if (block_h == 0u || u.row_pitch_bytes < min_row_bytes || u.pixels.size() < min_row_bytes) {
+        stats_.textures_failed += 1u;
         continue;
       }
       if (static_cast<uint64_t>(block_h - 1u) >
           (u.pixels.size() - min_row_bytes) / static_cast<size_t>(u.row_pitch_bytes)) {
+        stats_.textures_failed += 1u;
         continue;
       }
       // Repack tightly to min_row_bytes in the transfer buffer so SDL3 D3D12 never allocates a
@@ -762,6 +772,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       const uint64_t dst_bytes_64 =
           static_cast<uint64_t>(min_row_bytes) * static_cast<uint64_t>(block_h);
       if (dst_bytes_64 == 0u || dst_bytes_64 > std::numeric_limits<uint32_t>::max()) {
+        stats_.textures_failed += 1u;
         continue;
       }
       const uint32_t upload_bytes = static_cast<uint32_t>(dst_bytes_64);
@@ -786,6 +797,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
         dst_tex =
             CreateTexture2D(device_, layout.sdl_format, SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h);
         if (!dst_tex) {
+          stats_.textures_failed += 1u;
           continue;
         }
         is_new_tex = true;
@@ -898,6 +910,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
       uploads.clear();
     } else {
       for (const PlannedTexUpload& p : planned_tex) {
+        if (!p.is_white) {
+          stats_.textures_failed += 1u;
+        }
         if (p.is_new_tex && p.dst_tex) {
           SDL_ReleaseGPUTexture(device_, p.dst_tex);
         }
@@ -967,6 +982,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
             active_h = new_h;
             active_guest_w = std::clamp(rt.width, 1u, kMaxOffscreenRtDim);
             active_guest_h = std::clamp(rt.height, 1u, kMaxOffscreenRtDim);
+          } else {
+            active_rt = nullptr;
+            active_w = 0u;
+            active_h = 0u;
           }
         }
         break;
@@ -989,33 +1008,68 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
         if (!alias) {
           break;
         }
+        uint32_t src_x = 0u;
+        uint32_t src_y = 0u;
+        uint32_t src_w = active_w;
+        uint32_t src_h = active_h;
+        if (res.has_src_rect) {
+          const uint32_t src_guest_w = (res.src_rt_w > 0u) ? res.src_rt_w : active_guest_w;
+          const uint32_t src_guest_h = (res.src_rt_h > 0u) ? res.src_rt_h : active_guest_h;
+          const ScaledRect sr =
+              ScaleAndClampRect(res.src_rect, src_guest_w, src_guest_h, active_w, active_h);
+          src_x = static_cast<uint32_t>(sr.x);
+          src_y = static_cast<uint32_t>(sr.y);
+          src_w = static_cast<uint32_t>(sr.w);
+          src_h = static_cast<uint32_t>(sr.h);
+        }
+        uint32_t dst_x = 0u;
+        uint32_t dst_y = 0u;
+        uint32_t dst_w = alias_w;
+        uint32_t dst_h = alias_h;
+        if (res.has_src_rect || res.has_dest_point) {
+          const int64_t max_w = static_cast<int64_t>(alias_w);
+          const int64_t max_h = static_cast<int64_t>(alias_h);
+          const int64_t dx = std::clamp<int64_t>(
+              res.has_dest_point ? static_cast<int64_t>(res.dest_point[0]) : 0, 0, max_w);
+          const int64_t dy = std::clamp<int64_t>(
+              res.has_dest_point ? static_cast<int64_t>(res.dest_point[1]) : 0, 0, max_h);
+          const int64_t rem_w = max_w - dx;
+          const int64_t rem_h = max_h - dy;
+          int64_t dw = rem_w;
+          int64_t dh = rem_h;
+          if (res.has_src_rect) {
+            const int64_t src_rect_w =
+                static_cast<int64_t>(res.src_rect[2]) - static_cast<int64_t>(res.src_rect[0]);
+            const int64_t src_rect_h =
+                static_cast<int64_t>(res.src_rect[3]) - static_cast<int64_t>(res.src_rect[1]);
+            dw = std::clamp<int64_t>(src_rect_w, 0, rem_w);
+            dh = std::clamp<int64_t>(src_rect_h, 0, rem_h);
+          }
+          dst_x = static_cast<uint32_t>(dx);
+          dst_y = static_cast<uint32_t>(dy);
+          dst_w = static_cast<uint32_t>(dw);
+          dst_h = static_cast<uint32_t>(dh);
+        }
+        if (src_w == 0u || src_h == 0u || dst_w == 0u || dst_h == 0u) {
+          break;
+        }
+        const bool full_dst = (dst_x == 0u && dst_y == 0u && dst_w == alias_w && dst_h == alias_h);
         SDL_GPUBlitInfo blit{};
         blit.source.texture = active_rt;
-        if (res.has_src_rect) {
-          const ScaledRect sr =
-              ScaleAndClampRect(res.src_rect, active_guest_w, active_guest_h, active_w, active_h);
-          if (sr.w <= 0 || sr.h <= 0) {
-            break;
-          }
-          blit.source.x = static_cast<uint32_t>(sr.x);
-          blit.source.y = static_cast<uint32_t>(sr.y);
-          blit.source.w = static_cast<uint32_t>(sr.w);
-          blit.source.h = static_cast<uint32_t>(sr.h);
-        } else {
-          blit.source.x = 0u;
-          blit.source.y = 0u;
-          blit.source.w = active_w;
-          blit.source.h = active_h;
-        }
+        blit.source.x = src_x;
+        blit.source.y = src_y;
+        blit.source.w = src_w;
+        blit.source.h = src_h;
         blit.destination.texture = alias;
-        blit.destination.x = 0u;
-        blit.destination.y = 0u;
-        blit.destination.w = alias_w;
-        blit.destination.h = alias_h;
-        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        blit.destination.x = dst_x;
+        blit.destination.y = dst_y;
+        blit.destination.w = dst_w;
+        blit.destination.h = dst_h;
+        // SDL3 SDL_gpu.c:1813 forbids cycle = true with SDL_GPU_LOADOP_LOAD.
+        blit.load_op = full_dst ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
         blit.flip_mode = SDL_FLIP_NONE;
         blit.filter = SDL_GPU_FILTER_LINEAR;
-        blit.cycle = true;
+        blit.cycle = full_dst;
         SDL_BlitGPUTexture(cmd, &blit);
         stats_.resolves_executed += 1u;
         break;

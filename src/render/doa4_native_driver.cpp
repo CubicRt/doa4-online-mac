@@ -19,6 +19,7 @@
 #include <rex/savestate.h>
 
 #include "doa4_sdk.h"
+#include "render/doa4_native_capture.h"
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_sync.h"
 #include "rollback/rb_wait.h"
@@ -109,6 +110,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   present_count_.store(0, std::memory_order_release);
   last_swap_qpc_.store(0, std::memory_order_release);
   last_swap_ordinal_.store(0, std::memory_order_release);
+  detached_tex_failed_cap_.store(0, std::memory_order_release);
   logged_backend_ = false;
   g_active_driver.store(this, std::memory_order_release);
   return rex::Ok();
@@ -219,6 +221,8 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   vsync_thread_ = rex::ScopeGuard{};
   physical_memory_.store(nullptr, std::memory_order_release);
   guest_interrupts_ = nullptr;
+  detached_tex_failed_cap_.fetch_add(CaptureGetTexFailedCount(), std::memory_order_relaxed);
+  CaptureReset();
 }
 
 rex::gpu::FrameStatus Doa4NativeGraphicsDriver::WaitForFrame(rex::u32 timeout_ms) {
@@ -272,6 +276,11 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
   if (have_frame || !local_uploads.empty()) {
     backend_.ExecuteFrame(cmd_, local_frame, local_uploads);
+    if (!local_uploads.empty()) {
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      CoalesceTextureUploads(local_uploads, std::move(pending_uploads_));
+      pending_uploads_ = std::move(local_uploads);
+    }
   }
 
   const bool letterbox = rex::cvar::Query<bool>("present_letterbox");
@@ -432,7 +441,7 @@ rex::IPhysicalMemory* Doa4NativeGraphicsDriver::PhysicalMemory() const noexcept 
   return physical_memory_.load(std::memory_order_acquire);
 }
 
-void Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
+bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
                                                  std::vector<TextureUploadCmd>&& uploads,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
@@ -445,6 +454,7 @@ void Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
     has_latest_frame_ = true;
   }
   OnGuestSwap(gpu_discard_active);
+  return !discard;
 }
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
@@ -456,13 +466,19 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     swap_h_ = 0;
   }
 
+  const uint64_t tex_failed_cap =
+      detached_tex_failed_cap_.exchange(0u, std::memory_order_relaxed) +
+      CaptureGetTexFailedCount();
   if (device_) {
     SDL_WaitForGPUIdle(device_);
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
     REXLOG_INFO(
-        "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} textures={} resolves={} pipelines={}",
+        "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} textures={} "
+        "textures_unique={} tex_failed_cap={} tex_failed_gpu={} resolves={} rt_aliases={} "
+        "offscreen_rts={} pipelines={}",
         stats.frames_executed, stats.draws_executed, stats.yuv_draws_executed,
-        stats.textures_uploaded, stats.resolves_executed, stats.pipeline_count);
+        stats.textures_uploaded, stats.textures_unique, tex_failed_cap, stats.textures_failed,
+        stats.resolves_executed, stats.rt_aliases, stats.offscreen_rts, stats.pipeline_count);
     backend_.Shutdown();
     for (SDL_GPUTexture* tex : overlay_textures_) {
       SDL_ReleaseGPUTexture(device_, tex);
@@ -470,6 +486,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   } else {
     backend_.Shutdown();
   }
+  CaptureReset();
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     latest_frame_.Clear();

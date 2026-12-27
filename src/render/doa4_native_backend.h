@@ -26,7 +26,11 @@ class Doa4NativeBackend {
     uint64_t draws_executed = 0;
     uint64_t yuv_draws_executed = 0;
     uint64_t textures_uploaded = 0;
+    uint64_t textures_unique = 0;
+    uint64_t textures_failed = 0;
     uint64_t resolves_executed = 0;
+    uint64_t rt_aliases = 0;
+    uint64_t offscreen_rts = 0;
     uint64_t pipeline_count = 0;
   };
 
