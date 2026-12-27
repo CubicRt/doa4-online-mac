@@ -88,6 +88,48 @@ class StageWiring(unittest.TestCase):
                          r"if \(!stages_swap_problem_\.empty\(\)\) \{ REXLOG_WARN\([^;]*stages_swap_problem_\); \} \} \}")
         self.assertEqual(app.count("stages_swap_done_ = true;"), 1)
 
+    def test_a_doa2u_start_waits_for_both_swaps(self):
+        app = code("dead_or_alive_4_app.h")
+        self.assertIn("bool Doa2uSwapsDone() const { return doa2u_swap_done_.load() && stages_swap_done_.load(); }", app)
+        flow = app[app.index("Flow* EnsureDoa2uFlow() {"):app.index("bool Doa2uImportBusy() const")]
+        self.assertIn("fx.swap_done = [this] { return Doa2uSwapsDone(); };", flow)
+        # the setup screens and the menu's section are the only readers of the flags
+        self.assertEqual(app.count("doa2u_swap_done_.load()"), 1)
+        self.assertEqual(app.count("stages_swap_done_.load()"), 1)
+
+    def test_what_extras_says_is_read_once_after_each_run(self):
+        app = code("dead_or_alive_4_app.h")
+        info = app[app.index("Doa2uImportInfo Doa2uMenuInfo() {"):]
+        info = info[:info.index("return info;")]
+        self.assertIn("if (Doa2uSwapsDone() && doa2u_section_for_ != flow.results()) {", info)
+        inside, after = info.split("doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;")
+        self.assertRegex(inside, r"doa2u_section_for_ = flow\.results\(\); doa2u_info_\.section = doa4::doa2u_import::ReadSection\(user_data_, "
+                         r"ExeFolder\(\), doa4::doa2u_importer::GameReleasePin\(\), stages_damaged_, stages_listed_\.custom\); "
+                         r"doa2u_info_\.section\.swap_problem = doa2u_swap_problem_; "
+                         r"doa2u_info_\.section\.stages_swap_problem = stages_swap_problem_; \}")
+        self.assertEqual(app.count("ReadSection("), 1)
+        self.assertNotRegex(after, "ReadSection|ReimportNote|StagesCurrent|exists")  # every frame
+        # the copy of the last import is filled in only once and never over one the player picked
+        self.assertIn("if (!doa2u_section_for_ && flow.stage() == doa4::doa2u_import::Stage::kChoose && flow.source().empty()) {", inside)
+        self.assertEqual(app.count("stages_damaged_ = "), 2)
+        self.assertIn("LoadStageSet(UserData(), textures); stages_damaged_ = !set.problems.empty();", app)
+
+    def test_the_menu_offers_and_starts_the_stage_update(self):
+        menu, view = code("doa4_menu.cpp"), code("doa4_doa2u_import_view.cpp")
+        self.assertIn("if (doa2u_import::UpdateOffered(info.section)) hooks.update_stages = [this] { StartDoa2uImport(true); };", menu)
+        self.assertIn("hooks.start_import = [this] { StartDoa2uImport(false); };", menu)
+        self.assertIn("hooks.notes = doa2u_import::SectionNotes(info.section, flow.result() ? &*flow.result() : nullptr);", menu)
+        start = menu[menu.index("void MenuDialog::StartDoa2uImport(bool stage_update) {"):menu.index("void MenuDialog::DrawDoa3Import()")]
+        self.assertLess(start.index("if (!Doa2uImportEnabled(&why))"), start.index("if (stage_update) { host_.doa2u_import->StartStageUpdate("))
+        self.assertIn("} else { host_.doa2u_import->Start(", start)
+        # a restart is offered for whatever waits, and what an import came to is coloured line by line
+        self.assertNotIn("Outcome::kReady", view)
+        self.assertIn("if (restart && hooks.restart && ImGui::Button(", view)
+        self.assertIn("const bool restart = flow.result() && flow.result()->restart_needed;", view)
+        self.assertIn("for (const ResultLine& line : flow.ResultScreen()) Wrapped(line.text, line.good ? &green : &red);", view)
+        # a stage update does not use the chosen copy, so it is not shown while one runs
+        self.assertIn("if (flow.update()) { Wrapped(std::string(kUpdatingLine)); } else { DrawDoa2uChosenLine(flow); }", view)
+
     def test_the_installed_set_is_read_only_when_it_is_needed(self):
         app, text = code("dead_or_alive_4_app.h"), code("doa4_doa2u_stages.cpp")
         self.assertEqual(app.count("InstalledStages()"), 2)

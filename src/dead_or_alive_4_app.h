@@ -576,7 +576,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     fx.save_pending = [this](bool pending) { return SaveDoa2uImportPending(pending); };
     fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa2uSource(source); };
-    fx.swap_done = [this] { return doa2u_swap_done_.load(); };
+    fx.swap_done = [this] { return Doa2uSwapsDone(); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U-IMPORT] {}", line); };
     // The importer download (P2, P11). pin and get_importer are set together (T3-m2: a pin without get_importer would end
     // every Start in kFailed with the pending flag kept set). get_importer captures nothing (the worker may outlive the
@@ -613,7 +613,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
   void OpenDoa2uOffer(const std::filesystem::path& game_root) {
     REXLOG_INFO("[doa4][SETUP] setup screen: DOA2U offer");
-    // "Import the DOA2U costumes again" uses the saved source (doa4_doa2u_source); the screen shows it.
+    // "Import the DOA2U costumes and stages again" uses the saved source (doa4_doa2u_source); the screen shows it.
     EnsureDoa2uFlow()->SetSource(doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa2u_source")));
     setup_resume_ = [this, game_root] { FinishStartSetup(game_root); };
     needs_setup_ = true;
@@ -665,17 +665,26 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import stopped at shutdown (pending stays set: the next start offers it)");
   }
 
-  // The Extras notes (5a M8): computed once, at the first ask after the swap at start has run (ReimportNote reads two
-  // files), never per frame. Before the swap has run, none: doa2u_swap_problem_ is read only after doa2u_swap_done_.
+  // Both swaps at start have run, the costumes' and the stages': what a DOA2U Start waits for, and what the Extras notes read.
+  bool Doa2uSwapsDone() const { return doa2u_swap_done_.load() && stages_swap_done_.load(); }
+
+  // What Extras says beside the choice. ReadSection reads a few small files (its comment), so never per frame: once at the first
+  // ask after both swaps at start (the swap problems and stages_listed_ are read only then), and once after each run that ended.
   doa4::MenuHost::Doa2uImportInfo Doa2uMenuInfo() {
-    if (!doa2u_notes_ready_ && doa2u_swap_done_.load()) {
-      doa2u_notes_ready_ = true;
-      doa2u_info_.swap_problem = doa2u_swap_problem_;
-      // P10: a release exe compares with its pin's library_version, a self-built one with the bundled version.json.
-      const std::optional<doa4::doa2u_importer::Pin> pin = doa4::doa2u_importer::GameReleasePin();
-      doa2u_info_.reimport_note = doa4::doa2u_import::ReimportNote(
-          user_data_, ExeFolder(), pin ? std::optional<int>(pin->library_version) : std::nullopt,
-          doa4::doa2u_import::PinConversionVersion(ExeFolder(), pin));
+    doa4::doa2u_import::Flow& flow = *EnsureDoa2uFlow();
+    if (Doa2uSwapsDone() && doa2u_section_for_ != flow.results()) {
+      if (!doa2u_section_for_ && flow.stage() == doa4::doa2u_import::Stage::kChoose && flow.source().empty()) {
+        // The disc or folder of the last import is filled in, once, so that Clear stays cleared.
+        const std::string saved = rex::cvar::Query<std::string>("doa4_doa2u_source");
+        std::error_code ec;
+        if (!saved.empty() && std::filesystem::exists(doa4::PathFromUtf8(saved), ec)) flow.SetSource(doa4::PathFromUtf8(saved));
+      }
+      doa2u_section_for_ = flow.results();
+      // P10: a release exe compares with its pin's versions, a self-built one with those of the importer beside it.
+      doa2u_info_.section = doa4::doa2u_import::ReadSection(user_data_, ExeFolder(), doa4::doa2u_importer::GameReleasePin(),
+                                                            stages_damaged_, stages_listed_.custom);
+      doa2u_info_.section.swap_problem = doa2u_swap_problem_;
+      doa2u_info_.section.stages_swap_problem = stages_swap_problem_;
     }
     doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
     info.game_root = SuitsGameRoot();
@@ -868,13 +877,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {
       host.doa2u = EnsureDoa2uFlow();  // the DOA2U section or offer (the app's one flow, borrowed)
-      host.doa2u_again = [this] {  // "Import the DOA2U costumes again": the saved source, in the background
+      host.doa2u_again = [this] {  // "Import the DOA2U costumes and stages again": the saved source, in the background
         if (doa2u_flow_ && doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
           doa2u_flow_->Start(game_files_, UserData(), ExeFolder());
         }
         ResumeFromSetup();
       };
-      host.doa2u_skip = [this] {  // "Start without DOA2U costumes": pending cleared, not offered again
+      host.doa2u_skip = [this] {  // "Start without importing": pending cleared, not offered again
         SaveDoa2uImportPending(false);
         ResumeFromSetup();
       };
@@ -932,7 +941,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   // The DOA2U import's two settings (one-pick spec 4.6), saved like doa4_suits_import_pending: the Flow's save_pending and
-  // save_source effects, and the offer's "Start without DOA2U costumes". The source is saved with forward slashes, as
+  // save_source effects, and the offer's "Start without importing". The source is saved with forward slashes, as
   // doa4_game_files is (SaveGameFiles says why).
   std::string SaveDoa2uImportPending(bool pending) {
     const std::string error =
@@ -4360,7 +4369,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool suits_restart_pending_ = false;
   std::unique_ptr<doa4::doa2u_import::Flow> doa2u_flow_;
   std::thread doa2u_worker_;
-  bool doa2u_notes_ready_ = false;
+  std::optional<int> doa2u_section_for_;  // the Flow::results() that doa2u_info_.section was read for
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
   std::vector<std::string> doa2u_cleanup_notes_;
   std::unique_ptr<doa4::doa3_import::Flow> doa3_flow_;
@@ -4512,6 +4521,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     const auto start = std::chrono::steady_clock::now();
     doa4::doa2u_stages::StageSet set = doa4::doa2u_stages::LoadStageSet(UserData(), textures);
+    stages_damaged_ = !set.problems.empty();
     if (!set.stages.empty()) {
       REXLOG_INFO("[doa4][DOA2U_STAGES] Installed set, version {}: {} stage(s), {} with upscaled textures, checked in {} ms",
                   set.stages_version, set.stages.size(),
@@ -4526,8 +4536,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> doa2u_swap_done_{false};
   std::string doa3_swap_problem_;
   std::atomic<bool> doa3_swap_done_{false};
-  // For the Extras tab, which reads both only after stages_swap_done_ (set after Install).
+  // For the Extras tab, which reads these only after stages_swap_done_ (set after Install).
   std::string stages_swap_problem_;
+  bool stages_damaged_ = false;  // a file of the installed set could not be used
   doa4::doa2u_stages::ListedStages stages_listed_;
   std::atomic<bool> stages_swap_done_{false};
   std::string suits_checksum_;
@@ -4716,7 +4727,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U] {}", line); });
       if (!why.empty()) {
         REXLOG_WARN("[doa4][DOA2U] the finished import: {}", why);
-        doa2u_swap_problem_ = why;  // Task 5 shows it in the Extras note
+        doa2u_swap_problem_ = why;  // the Extras tab shows it
       }
       const std::string doa3_why = doa4::doa3_import::CompleteSwapAtStart(
           UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA3] {}", line); });

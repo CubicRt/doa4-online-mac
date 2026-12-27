@@ -2771,15 +2771,12 @@ void MenuDialog::DrawDoa2uImport() {
   const MenuHost::Doa2uImportInfo info = host_.doa2u_import_info ? host_.doa2u_import_info() : MenuHost::Doa2uImportInfo{};
   doa2u_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
-  hooks.start_import = [this] { StartDoa2uImport(); };
-  hooks.import_label = "Import DOA2U (NTSC) costumes...";
+  hooks.start_import = [this] { StartDoa2uImport(false); };
+  hooks.import_label = "Import DOA2U (NTSC) costumes and stages...";
+  if (doa2u_import::UpdateOffered(info.section)) hooks.update_stages = [this] { StartDoa2uImport(true); };
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa2uImportEnabled(&hooks.disabled_text);
-  if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
-  // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
-  const bool ready = flow.stage() == doa2u_import::Stage::kResult && flow.result() &&
-                     flow.result()->outcome == doa2u_import::Outcome::kReady;
-  if (!info.reimport_note.empty() && !ready) hooks.notes.push_back(info.reimport_note);
+  hooks.notes = doa2u_import::SectionNotes(info.section, flow.result() ? &*flow.result() : nullptr);
   ImGui::Spacing();
   doa2u_import::DrawDoa2uImport(flow, hooks);
 }
@@ -2804,7 +2801,7 @@ bool MenuDialog::Doa2uImportEnabled(std::string* why) const {
   return reason.empty();
 }
 
-void MenuDialog::StartDoa2uImport() {
+void MenuDialog::StartDoa2uImport(bool stage_update) {
   if (!host_.doa2u_import) return;
   std::string why;
   if (!Doa2uImportEnabled(&why)) {
@@ -2816,8 +2813,13 @@ void MenuDialog::StartDoa2uImport() {
     REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: the game files or the user data folder is not known yet");
     return;
   }
-  REXLOG_INFO("[doa4][DOA2U-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
-  host_.doa2u_import->Start(info.game_root, info.user_data, info.exe_folder);
+  REXLOG_INFO("[doa4][DOA2U-IMPORT] {}: game files {}, user data {}", stage_update ? "stage update" : "import", Utf8(info.game_root),
+              Utf8(info.user_data));
+  if (stage_update) {
+    host_.doa2u_import->StartStageUpdate(info.game_root, info.user_data, info.exe_folder);
+  } else {
+    host_.doa2u_import->Start(info.game_root, info.user_data, info.exe_folder);
+  }
 }
 
 void MenuDialog::DrawDoa3Import() {

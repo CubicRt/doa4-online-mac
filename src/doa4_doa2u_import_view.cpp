@@ -47,6 +47,7 @@ void Choice(Flow& flow, const DrawHooks& hooks) {
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear##doa2u")) flow.Clear();
   }
+  // The choice of the stage textures (doa4_doa2u_stage_textures) belongs here, for the first-run screen and Extras alike.
   Notes(hooks);
 }
 
@@ -62,6 +63,11 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
   switch (flow.stage()) {
     case Stage::kChoose:
       Choice(flow, hooks);
+      if (hooks.update_stages) {
+        ImGui::BeginDisabled(!hooks.enabled);
+        if (ImGui::Button((std::string(kUpdateStagesButton) + "##doa2u").c_str())) hooks.defer(hooks.update_stages);
+        ImGui::EndDisabled();
+      }
       if (hooks.start_import) {
         ImGui::BeginDisabled(!hooks.enabled || flow.source().empty());
         const std::string label = (hooks.import_label.empty() ? std::string("Import") : hooks.import_label) + "##doa2u";
@@ -73,7 +79,11 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
     case Stage::kQueued:
     case Stage::kRunning: {
       Wrapped(std::string(kSectionTitle));
-      DrawDoa2uChosenLine(flow);
+      if (flow.update()) {
+        Wrapped(std::string(kUpdatingLine));
+      } else {
+        DrawDoa2uChosenLine(flow);
+      }
       const Progress& p = flow.progress();
       ImGui::ProgressBar(float(ProgressFraction(p)), ImVec2(-1.0f, 0.0f));
       Wrapped(ProgressText(p));
@@ -82,11 +92,11 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
     }
     case Stage::kResult: {
       Wrapped(std::string(kSectionTitle));
-      const bool ready = flow.result() && flow.result()->outcome == Outcome::kReady;
-      for (const std::string& line : flow.ResultLines()) Wrapped(line, ready ? &green : &red);
+      for (const ResultLine& line : flow.ResultScreen()) Wrapped(line.text, line.good ? &green : &red);
       Notes(hooks);
-      if (ready && hooks.restart && ImGui::Button("Restart now##doa2u")) hooks.restart();
-      if (flow.back_offered() && ImGui::Button("Choose another...##doa2u")) flow.Back();  // X2's gate
+      const bool restart = flow.result() && flow.result()->restart_needed;
+      if (restart && hooks.restart && ImGui::Button("Restart now##doa2u")) hooks.restart();
+      if (flow.back_offered() && ImGui::Button(flow.update() ? "Back##doa2u" : "Choose another...##doa2u")) flow.Back();  // X2's gate
       break;
     }
   }
