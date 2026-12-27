@@ -69,10 +69,13 @@ static void TestGate() {
   };
   g_row = "gate_title";
   CHECK_TEXT(at(1, 0), "");
-  g_row = "gate_demo_fight_and_film";  // both begin on the title
-  CHECK_TEXT(at(1, 1), "fight ");
+  g_row = "gate_demo_fight_and_film";  // they follow the title without end, and nobody plays
+  CHECK_TEXT(at(1, 1), "");
+  CHECK_TEXT(at(1, 2), "");
   g_row = "gate_main_menu_and_selects";
   CHECK_TEXT(at(3, 0), "");
+  g_row = "gate_menus_with_a_replay";
+  CHECK_TEXT(at(3, 1), "fight ");
   g_row = "gate_loading_fight_result";
   CHECK_TEXT(at(4, 0), "fight ");
   CHECK_TEXT(at(4, 1), "fight ");  // a saved replay
@@ -80,12 +83,12 @@ static void TestGate() {
   int open = 0;
   for (int scene = 0; scene < 256; ++scene) {
     for (const int replay : {0, 1, 2, 128, 255}) {
-      const bool menus = (scene == 1 || scene == 3) && replay == 0;
+      const bool menus = scene == 1 || (scene == 3 && replay == 0);
       CHECK_TEXT(at(scene, replay), menus ? "" : "fight ");
       open += menus;
     }
   }
-  CHECK(open == 2);
+  CHECK(open == 6);
   g_row = "gate_not_loaded";  // whatever the bytes seem to be
   for (const int scene : {1, 3}) {
     GateInput in;
@@ -117,6 +120,20 @@ static void TestGate() {
   CHECK(!AskForLock(State::kWaiting, {.fight = true}));
   CHECK(!AskForLock(State::kWaiting, {.online = true}));
   CHECK(!AskForLock(State::kWaiting, {.importing = true}));
+}
+
+static void TestReadAgain() {
+  g_row = "read_again";  // the screen's look at files that could not be read
+  using std::chrono::milliseconds;
+  CHECK(ReadAgain(milliseconds(1000), true, {}));
+  CHECK(ReadAgain(milliseconds(60000), true, {}));
+  CHECK(!ReadAgain(milliseconds(999), true, {}));
+  CHECK(!ReadAgain(milliseconds(60000), true, {.fight = true}));
+  CHECK(!ReadAgain(milliseconds(60000), true, {.online = true}));
+  CHECK(ReadAgain(milliseconds(60000), true, {.importing = true}));  // it says itself what it does
+  g_row = "read_again_first_run";  // nothing can be played yet, and the gate counts as closed
+  CHECK(ReadAgain(milliseconds(1000), false, GateOf({})));
+  CHECK(!ReadAgain(milliseconds(999), false, GateOf({})));
 }
 
 // ---- Threads ------------------------------------------------------------------------------------------------------------------
@@ -500,6 +517,7 @@ static void TestAdapters() {
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   TestGate();
+  TestReadAgain();
   TestThreads();
   TestLock();
   TestUpdate();

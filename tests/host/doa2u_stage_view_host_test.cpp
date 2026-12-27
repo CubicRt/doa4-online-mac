@@ -79,14 +79,16 @@ static std::string ByMouse(const ChoiceView& view) {
   return Names(found);
 }
 
+static void Press(const ChoiceView& view, ImGuiKey key) {
+  ImGui::GetIO().AddKeyEvent(key, true);
+  for (int i = 0; i < 2; ++i) Frame(view);
+  ImGui::GetIO().AddKeyEvent(key, false);
+  for (int i = 0; i < 2; ++i) Frame(view);
+}
+
 static std::string ByPad(const ChoiceView& view) {
   Open(view, true);
-  const auto press = [&](ImGuiKey key) {
-    ImGui::GetIO().AddKeyEvent(key, true);
-    for (int i = 0; i < 2; ++i) Frame(view);
-    ImGui::GetIO().AddKeyEvent(key, false);
-    for (int i = 0; i < 2; ++i) Frame(view);
-  };
+  const auto press = [&](ImGuiKey key) { Press(view, key); };
   std::set<std::string> found;
   for (int row = 0; row < 6; ++row) {
     for (int column = 0; column < 3; ++column) {
@@ -113,6 +115,32 @@ static void Row(const char* row, const ChoiceInput& in, const std::string& expec
   }
 }
 
+// Presses `button` in `before` by gamepad; the screen then shows `after`, and A is pressed again without a move.
+static void Then(const char* row, const ChoiceInput& before, const std::string& button, const ChoiceInput& after, const std::string& expected) {
+  const ChoiceView first = DescribeChoice(before), second = DescribeChoice(after);
+  Open(first, true);
+  bool found = false;
+  for (int i = 0; i < 18 && !found; ++i) {  // rows of up to three buttons, from the top
+    g_pressed.clear();
+    Press(first, ImGuiKey_GamepadFaceDown);
+    found = g_pressed == button;
+    if (found) break;
+    Press(first, i % 3 == 2 ? ImGuiKey_GamepadDpadDown : ImGuiKey_GamepadDpadRight);
+    if (i % 3 == 2) {
+      for (int back = 0; back < 3; ++back) Press(first, ImGuiKey_GamepadDpadLeft);
+    }
+  }
+  g_pressed.clear();
+  for (int i = 0; i < 3; ++i) Frame(second);
+  Press(second, ImGuiKey_GamepadFaceDown);
+  ++g_checks;
+  if (!found || g_pressed != expected) {
+    ++g_failures;
+    std::printf("FAIL [%s] %s: [%s], expected [%s]\n", row, found ? "then A" : "the first button was not found", g_pressed.c_str(), expected.c_str());
+  }
+  ImGui::DestroyContext();
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   ChoiceInput in;
@@ -123,10 +151,16 @@ int main() {
   in.line = "a line";
   in.state = State::kWaiting;
   Row("waiting", in, "original stop ");
+  const ChoiceInput waiting = in;
   in.try_again = true;
   Row("waiting_longer", in, "again original stop ");  // the player can wait no more, or not wait any longer
+  const ChoiceInput longer = in;
   in.state = State::kOff;
   Row("stopped", in, "again original ");
+  const ChoiceInput stopped = in;
+  Then("stop_then_a", waiting, "stop ", stopped, "again ");
+  Then("again_then_a", stopped, "again ", waiting, "stop ");
+  Then("longer_stop_then_a", longer, "stop ", stopped, "again ");
   in.try_again = false;
   in.state = State::kDone;
   Row("done", in, "original ");

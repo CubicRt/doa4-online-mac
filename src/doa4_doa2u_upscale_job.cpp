@@ -827,6 +827,7 @@ void UpscaleJob::Update() {
 }
 
 std::string UpscaleJob::Line() const {
+  if (import_since_look_) return {};  // what is known is from before that import
   switch (state_) {
     case State::kOff:
       return stopped_ && wanted_ && !shut_down_ ? std::string(kStoppedText) + std::string(kOriginals) : std::string();

@@ -709,14 +709,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     upscale_stopper_.Set(upscale_job_->Stopper());
     return true;
   }
-  void TickUpscaling() {
-    if (update_ended_upscaling_) {
-      if (!doa4::doa2u_upscale::UpdateCalledOff(doa4::updater::Busy(), doa4::updater::RestartPending())) return;
-      update_ended_upscaling_ = false;
-      if (upscale_job_) upscale_job_->Resume();
-    }
-    if (!upscale_job_ && !StartUpscaling()) return;
-    const auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+  // All of the gate but other_copy.
+  doa4::doa2u_upscale::UpscaleGate UpscalingGate() {
     // Not doa2u_stages::StagesAllowed, which answers another question: where the stages may be listed.
     doa4::doa2u_upscale::GateInput in;
     in.guest_ready = guest_ready_;
@@ -730,7 +724,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // The DOAX2 swimsuit import neither uses the graphics chip nor these folders, so it may run beside this.
     in.doa2u_import = Doa2uImportBusy();
     in.doa3_import = Doa3ImportBusy();
-    doa4::doa2u_upscale::UpscaleGate gate = doa4::doa2u_upscale::GateOf(in);
+    return doa4::doa2u_upscale::GateOf(in);
+  }
+  void TickUpscaling() {
+    if (update_ended_upscaling_) {
+      if (!doa4::doa2u_upscale::UpdateCalledOff(doa4::updater::Busy(), doa4::updater::RestartPending())) return;
+      update_ended_upscaling_ = false;
+      if (upscale_job_) upscale_job_->Resume();
+    }
+    if (!upscale_job_ && !StartUpscaling()) return;
+    const auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    doa4::doa2u_upscale::UpscaleGate gate = UpscalingGate();
     gate.other_copy = upscale_lock_.Held(clock, doa4::doa2u_upscale::AskForLock(upscale_job_->state(), gate),
                                          [this] { return doa4::doa2u_upscale::StagesLockHeld(user_data_); });
     upscale_job_->Want(UpscalingWanted());
@@ -800,10 +804,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       in.try_again = upscale_job_->try_again_offered();
     }
     in.save_error = textures_save_error_.For(in.setting);
-    // This is asked each frame, so the files are read only when they may have changed; once a second when a look could not read them.
+    // This is asked each frame, so the files are read only when they may have changed, and again when a look could not read them.
     const std::array<int, 4> key{doa2u_flow_ ? doa2u_flow_->results() : 0, int(in.importing), int(in.state), int(Doa2uSwapsDone())};
     const auto now = std::chrono::steady_clock::now();
-    if (key != textures_read_for_ || (textures_read_.set.unread && now - textures_read_at_ >= std::chrono::seconds(1))) {
+    if (key != textures_read_for_ || (textures_read_.set.unread && doa4::doa2u_upscale::ReadAgain(now - textures_read_at_, guest_ready_, UpscalingGate()))) {
       textures_read_for_ = key;
       textures_read_at_ = now;
       const auto pin = doa4::doa2u_importer::UpscalerPin();

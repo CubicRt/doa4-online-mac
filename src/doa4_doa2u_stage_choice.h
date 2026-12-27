@@ -22,9 +22,9 @@ namespace doa4::doa2u_upscale {
 // ---- When it may work ---------------------------------------------------------------------------------------------------------
 struct GateInput {
   bool guest_ready = false;         // the game has loaded far enough that its memory can be read; false: closed
-  // `fight` is false only in scene 1 or 3 with replay 0, so that a scene nobody has seen counts as a fight. As recorded:
+  // `fight` is false only in scene 1, and in scene 3 with replay 0, so that a scene nobody has seen counts as a fight. As recorded:
   //   title                                    scene 1, replay 0   open
-  //   the title's demo fights and its film     scene 1, replay 1   closed
+  //   the title's film and demo fights         scene 1, replay 1   open: nobody plays, and they follow each other without end
   //   main menu, character and Stage Select    scene 3, replay 0   open
   //   NOW LOADING, a fight, its result         scene 4, replay 0   closed
   // Not the byte 0x82FCC952: that is the camera's state, 2 on the title and in every menu as well as in a fight, 0 while one loads.
@@ -56,6 +56,10 @@ class LockWatch {
   std::optional<double> answered_;
   bool held_ = false;
 };
+
+// Whether a screen reads the files anew that it could not read `since` ago: once a second, but not in a fight or online, where a slow
+// drive would hold the game up. Before the game has loaded there is neither, though the gate is closed.
+bool ReadAgain(std::chrono::steady_clock::duration since, bool guest_ready, const UpscaleGate& gate);
 
 // After an update took a Shutdown: true once the update has ended without new files in place. With new files nothing is upscaled until
 // the game was restarted.

@@ -27,7 +27,7 @@ using doa2u_stages::StageTextures;
 
 UpscaleGate GateOf(const GateInput& in) {
   UpscaleGate gate;
-  gate.fight = !in.guest_ready || (in.scene != 1 && in.scene != 3) || in.replay != 0;
+  gate.fight = !in.guest_ready || !(in.scene == 1 || (in.scene == 3 && in.replay == 0));
   gate.online = in.in_room || in.online_word != 0 || in.lobby_past_hosting;
   gate.importing = in.doa2u_import || in.doa3_import;
   return gate;
@@ -64,6 +64,10 @@ bool LockWatch::Held(const std::function<double()>& clock, bool ask, const std::
     answered_ = clock();
   }
   return held_;
+}
+
+bool ReadAgain(std::chrono::steady_clock::duration since, bool guest_ready, const UpscaleGate& gate) {
+  return since >= std::chrono::seconds(1) && (!guest_ready || (!gate.fight && !gate.online));
 }
 
 void StartAfter(std::thread& worker, std::function<void()> work) {

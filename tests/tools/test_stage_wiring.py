@@ -530,19 +530,21 @@ class UpscaleWiring(unittest.TestCase):
         self.assertEqual(self.app.count("TickUpscaling();"), 1)
         self.order(body(self.app, "void UiTick() {"), "if (net_closing_.load(std::memory_order_acquire)) return;",
                    "if (doa2u_flow_) doa2u_flow_->Tick();", "if (doa3_flow_) doa3_flow_->Tick();", "TickUpscaling();")
-        self.order(tick, "if (update_ended_upscaling_) {", "if (!upscale_job_ && !StartUpscaling()) return;", "in.guest_ready = guest_ready_;",
-                   "in.doa3_import = Doa3ImportBusy();", "doa4::doa2u_upscale::UpscaleGate gate = doa4::doa2u_upscale::GateOf(in);",
+        self.order(tick, "if (update_ended_upscaling_) {", "if (!upscale_job_ && !StartUpscaling()) return;",
+                   "doa4::doa2u_upscale::UpscaleGate gate = UpscalingGate();",
                    "gate.other_copy = upscale_lock_.Held(", "upscale_job_->Want(UpscalingWanted());", "upscale_job_->Tick(clock(), gate);")
         self.assertIn('constexpr uint32_t kSceneStateAddr = 0x830AD1B2u;', code("doa4_unlocked_fps.h"))
         self.assertIn('constexpr uint32_t kReplayFlagAddr = 0x83036A30u;', code("doa4_unlocked_fps.h"))
         # the camera's byte is also set on the title and in every menu (ruling R70)
-        for text in (tick, code("doa4_doa2u_stage_choice.h"), code("doa4_doa2u_stage_choice.cpp"), code("doa4_doa2u_upscale_job.cpp")):
+        gate = body(self.app, "doa4::doa2u_upscale::UpscaleGate UpscalingGate() {")
+        for text in (tick, gate, code("doa4_doa2u_stage_choice.h"), code("doa4_doa2u_stage_choice.cpp"), code("doa4_doa2u_upscale_job.cpp")):
             self.assertNotRegex(text, r"(?i)FightPhase|82FCC952")
-        for part in ("in.scene = guest_.Read(doa4::unlocked_fps::kSceneStateAddr);", "in.replay = guest_.Read(doa4::unlocked_fps::kReplayFlagAddr);",
+        for part in ("in.guest_ready = guest_ready_;",
+                     "in.scene = guest_.Read(doa4::unlocked_fps::kSceneStateAddr);", "in.replay = guest_.Read(doa4::unlocked_fps::kReplayFlagAddr);",
                      "in.online_word = guest_.ReadBe32(doa4::easy_mode::kOnlineFlagAddr);", "in.in_room = doa4::rpo::gate::InRoom();",
                      "in.lobby_past_hosting = lobby_ && doa4::online_view::LobbyPastHosting(lobby_->status().state);",
                      "in.doa2u_import = Doa2uImportBusy();", "in.doa3_import = Doa3ImportBusy();"):
-            self.assertIn(part, tick)
+            self.order(gate, part, "return doa4::doa2u_upscale::GateOf(in); }")  # what is read behind it counts for nothing
         # our own child never meets a lock that the question holds
         self.assertRegex(tick, r"gate\.other_copy = upscale_lock_\.Held\( ?clock, doa4::doa2u_upscale::AskForLock\(upscale_job_->state\(\), gate\), "
                          r"\[this\] \{ return doa4::doa2u_upscale::StagesLockHeld\(user_data_\); \}\);")
@@ -653,6 +655,8 @@ class UpscaleWiring(unittest.TestCase):
 
     def test_the_screens_read_files_only_after_a_change(self):
         view = body(self.app, "doa4::doa2u_upscale::ChoiceView StageTexturesView(bool extras, bool can_import) {")
+        self.assertRegex(view, r"if \(key != textures_read_for_ \|\| \(textures_read_\.set\.unread && "
+                               r"doa4::doa2u_upscale::ReadAgain\(now - textures_read_at_, guest_ready_, UpscalingGate\(\)\)\)\) \{")
         self.order(view, "if (key != textures_read_for_ ||", "ReadNewestSet(UserData());", "doa4::doa2u_importer::Decide(")
         block = body(view, "if (key != textures_read_for_ ||")
         for slow in ("ReadNewestSet(", "doa2u_importer::Decide("):

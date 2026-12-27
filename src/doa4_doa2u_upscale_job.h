@@ -46,9 +46,10 @@ inline constexpr double kUnreadSeconds = 30.0;
 inline constexpr double kMostOpenSeconds = 300.0;
 
 struct UpscaleGate {
-  // Anywhere but on the title and in the menus: false only while the scene byte 0x830AD1B2 is 1 or 3 and the replay byte 0x83036A30 is
-  // 0 (GateInput has the table). So also true while a fight loads, in its result, in the title's demo fights, and in any scene
-  // that nobody has seen. Not the byte 0x82FCC952: that is the camera's state, which is 2 in every menu too.
+  // Anywhere but on the title and in the menus: false only while the scene byte 0x830AD1B2 is 1, or is 3 with the replay byte
+  // 0x83036A30 at 0 (GateInput has the table). Scene 1 includes the title's film and demo fights, which nobody plays. True while a
+  // fight loads, in its result, and in any scene that nobody has seen. Not the byte 0x82FCC952: that is the camera's state, which is 2 in
+  // every menu too.
   bool fight = false;
   bool online = false;  // in a DOA ONLINE room, the game's own online word, or a PC netplay lobby past hosting
   // An import is queued or runs, DOA3's too: true from the moment it is queued until its result has been posted. What it brought is
@@ -125,7 +126,7 @@ class UpscaleJob {
   bool try_again_offered() const;  // also while a download waits longer than the 10 s: TryAgain makes it wait 10 s only
 
   State state() const { return state_; }
-  std::string Line() const;  // for the player, one line; "" when there is nothing to say
+  std::string Line() const;  // for the player, one line; "" when there is nothing to say, and until the look after an import
 
   // Before the game closes or starts itself anew, and before the updater. Ends the child and any download and waits up to `bound`:
   // true when all is gone. Nothing starts afterwards in this process, whatever is called. On false the worker is still in a call;

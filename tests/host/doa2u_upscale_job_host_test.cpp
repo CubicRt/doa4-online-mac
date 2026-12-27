@@ -1782,6 +1782,37 @@ static void TestImport() {
     w.Tick(1.0);
     CHECK_TEXT(w.job->Line(), kDoneLine);
   }
+  // The import ended in a room: the look waits for the gate, and what was said before it may be wrong by now.
+  for (const std::string old : {"ready", "needs_import"}) {
+    g_row = "old_line_after_an_import_" + old;
+    World w;
+    w.Start();
+    const auto child = w.Run();
+    if (old == "ready") {
+      PutWaitingSet(w.ud, kAllStages);
+      w.Finish(child, "@result ready none.json\n", 0);
+      CHECK_TEXT(w.job->Line(), kReadyLine);
+    } else {
+      w.Finish(child, "@refused missing-file x\n@result failed -\n", 1);
+      CHECK(w.job->Line().starts_with(kNeedsImportText));
+    }
+    const std::string line = w.job->Line();
+    w.Tick(1.0, {.online = true});
+    CHECK_TEXT(w.job->Line(), line);  // no import: it is as true as before
+    w.Tick(1.0, {.online = true, .importing = true});
+    CHECK_TEXT(w.job->Line(), line);
+    PutWaitingSet(w.ud, {}, 5);
+    for (int i = 0; i < 3; ++i) {
+      w.Tick(1.0, {.online = true});
+      CHECK_TEXT(w.job->Line(), "");
+    }
+    w.unread = true;  // that look says nothing about it
+    w.Tick(1.0);
+    CHECK_TEXT(w.job->Line(), "");
+    w.unread = false;
+    w.Tick(30.0);
+    CHECK_TEXT(w.job->Line(), kStartingLine);
+  }
   g_row = "import_and_a_saved_refusal";
   {
     World w;
