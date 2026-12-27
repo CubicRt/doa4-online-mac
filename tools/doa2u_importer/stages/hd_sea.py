@@ -137,7 +137,7 @@ def plan(made):
     return SimpleNamespace(sent=sent, decoded=decoded, pad_info=pad_info, flipbooks=flipbooks)
 
 
-def _pack(p, pictures):
+def _pack(p, pictures, log):
     """The stage's new pictures, its normal and cavity maps and its two made pictures, from a plan and the finished pictures."""
     sent, decoded, pad_info, flipbooks = p.sent, p.decoded, p.pad_info, p.flipbooks
     hd_tex_overrides = {}
@@ -159,7 +159,7 @@ def _pack(p, pictures):
             hd_tex_overrides[tid] = bhd.encode_rgba_mips(up, fmt, max_mips=2)
             continue
 
-        done = bhd.finished_picture(pictures, sent, tid)
+        done = bhd.finished_picture(pictures, sent, tid, log)
         if done is None:
             continue
         px, py, tw, th, has_alpha = pad_info[tid]
@@ -226,7 +226,7 @@ def remaster(made, pictures, log):
     5. Preserve all spotlight-baked sh=0x04 arena meshes (red carpet tex 84, tunnel glows) & exact vertex-count
        APV swimmer morph meshes (sharks, whale, octopus, chains)."""
     textures, merged_meshes = made.textures, made.meshes
-    pack = _pack(plan(made), pictures)
+    pack = _pack(plan(made), pictures, log)
 
     replaced = 0
     for tid, hd_tex in pack['hd_tex_overrides'].items():

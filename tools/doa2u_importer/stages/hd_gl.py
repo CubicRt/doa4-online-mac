@@ -220,7 +220,7 @@ def plan(made):
                            tiling_dedup=tiling_dedup, normal_dedup=normal_dedup)
 
 
-def _pack(p, pictures, cryst_tid):
+def _pack(p, pictures, cryst_tid, log):
     """The stage's new pictures, its normal and cavity maps and its three made pictures, from a plan and the finished
     pictures. `cryst_tid`: the picture of the big ice crystals."""
     sent, decoded, pad_info = p.sent, p.decoded, p.pad_info
@@ -236,7 +236,7 @@ def _pack(p, pictures, cryst_tid):
             hd_tex_overrides[tid] = bhd.encode_rgba_mips(up, fmt, max_mips=2)
             continue
 
-        done = bhd.finished_picture(pictures, sent, tid)
+        done = bhd.finished_picture(pictures, sent, tid, log)
         if done is None:
             continue
         px, py, tw, th, has_alpha = pad_info[tid]
@@ -284,7 +284,7 @@ def _pack(p, pictures, cryst_tid):
 
     # Generate crisp ice-facet normal map for GL2 tex 129 whose bump smoothly fades to flat (128,128,255)
     # across the snowy bottom 24% so the crystal base melts seamlessly into the tex 99 snow collar!
-    done = bhd.finished_picture(pictures, sent, cryst_tid)
+    done = bhd.finished_picture(pictures, sent, cryst_tid, log)
     if done is not None:
         rgb = np.array(done[0], dtype=np.uint8)
         src_rgba = np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
@@ -331,7 +331,7 @@ def remaster(made, pictures, log):
        (glossy glacial cavern/alpine sky sphere environment reflection map).
     5. Apply crease-preserving Loop subdivision to GL1's destructible snowman (obj[152], 0xD2F80001)."""
     dedup_tex, combined_meshes, (map1, map2) = made.textures, made.meshes, made.maps
-    pack = _pack(plan(made), pictures, map2[129])
+    pack = _pack(plan(made), pictures, map2[129], log)
 
     replaced = 0
     for tid, hd_tex in pack['hd_tex_overrides'].items():

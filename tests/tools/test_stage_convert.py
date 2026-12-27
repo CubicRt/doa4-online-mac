@@ -37,7 +37,7 @@ if HAS_NUMPY:
     import numpy as np
     from PIL import Image
     from doa2u_importer import sources as folders
-    from doa2u_importer.stages import StageError, convert, floor, pack, sounds
+    from doa2u_importer.stages import StageError, convert, floor, hd_bc, pack, sounds
     from doa2u_importer.stages import tables as game_tables
     PEAKS, ISLAND, AQUARIUM = convert.STAGES
 
@@ -544,8 +544,11 @@ class MadeUpStages(Refusals):
                     whole = file.getvalue()
                     middle = len(whole) // 2
                     for what, data in (("cut off", whole[:middle]), ("damaged", whole[:middle] + b"\xff" * 64 + whole[middle + 64:])):
-                        with self.subTest(name, key=key, what=what), self.refused("failed", key):
-                            convert.build_stage(name, files.sources(), {**done, key: Image.open(io.BytesIO(data))})
+                        lines = []
+                        with self.subTest(name, key=key, what=what):
+                            with self.refused("failed", key):
+                                convert.build_stage(name, files.sources(), {**done, key: Image.open(io.BytesIO(data))}, lines.append)
+                            self.assertTrue([line for line in lines if re.search(key + r".*(Error|Exception): .", line)], lines)
                     as_file = {**done, key: Image.open(io.BytesIO(whole))}
                     self.assertTrue(convert.build_stage(name, files.sources(), as_file) == convert.build_stage(name, files.sources(), done))
 
@@ -587,6 +590,54 @@ class MadeUpStages(Refusals):
         for call in (convert.build_stage, convert.pictures_to_upscale, sounds.build_sounds):
             with self.assertRaises(ValueError):
                 call("04_elsewhere", None)
+
+
+@needs_numpy
+class SmallLevels(unittest.TestCase):
+    """The small levels that are made for an upscaled picture."""
+
+    @staticmethod
+    def levels(rgba, kind):
+        """[picture] of all levels that encode_rgba_mips makes of an uncompressed or DXT5 one."""
+        kind, w, h, made = hd_bc.encode_rgba_mips(rgba, kind)
+        as_it_is = lambda data, *_: data                        # the made levels are in rows already
+        return [hd_bc.decode_doa2u_tex(kind, w >> k, h >> k, data, as_it_is) for k, data in enumerate(made)]
+
+    @staticmethod
+    def soft_dot(side=128):
+        """One colour in a dot with a soft edge; black where nothing is seen."""
+        y, x = np.mgrid[0:side, 0:side] - (side - 1) / 2
+        alpha = np.clip((side * 0.3 - np.hypot(x, y)) / (side * 0.15), 0, 1) * 255
+        dot = np.zeros((side, side, 4), np.uint8)
+        dot[:, :, 3] = alpha.round()
+        dot[dot[:, :, 3] > 0, :3] = 200, 120, 60
+        return dot
+
+    def test_a_soft_edge_keeps_its_alpha_and_its_colour(self):
+        dot = self.soft_dot()
+        for kind in (0x06, 0x0F):
+            levels = self.levels(dot, kind)
+            self.assertEqual([p.shape[:2] for p in levels], [(128, 128), (64, 64), (32, 32), (16, 16)])
+            for k, p in enumerate(levels):
+                with self.subTest(hex(kind), level=k):
+                    self.assertAlmostEqual(p[:, :, 3].mean(), dot[:, :, 3].mean(), delta=2.0)
+                    self.assertEqual(p[0, 0, 3], 0)                              # a corner stays empty
+                    seen = p[p[:, :, 3] > 4][:, :3].astype(int)
+                    self.assertLessEqual(abs(seen - (200, 120, 60)).max(), 12)   # DXT5 keeps 5 or 6 bits of a colour
+
+    def test_an_opaque_picture_stays_opaque(self):
+        rows = np.random.default_rng(3).integers(0, 256, (64, 64, 4), np.uint8)
+        rows[:, :, 3] = 255
+        for kind in (0x06, 0x07, 0x0F):
+            levels = self.levels(rows, kind)
+            self.assertEqual(len(levels), 3)
+            self.assertTrue(all((p[:, :, 3] == 255).all() for p in levels), hex(kind))
+
+    def test_a_pc_short_of_memory_is_not_a_broken_picture(self):
+        sent = {"tex_007_rgb": Image.new("RGB", (4, 4))}
+        done = {"tex_007_rgb": Image.new("RGB", (16, 16))}
+        with mock.patch.object(Image.Image, "convert", side_effect=MemoryError), self.assertRaises(MemoryError):
+            hd_bc.finished_picture(done, sent, 7, self.fail)
 
 
 @needs_numpy

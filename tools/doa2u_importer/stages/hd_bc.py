@@ -262,8 +262,8 @@ def encode_rgba_mips(rgba, d3d8_fmt, max_mips=4):
     """Encode an (H, W, 4) uint8 image + Lanczos mipmap chain into D3D8 linear mip byte arrays.
     Returns (d3d8_fmt, w, h, [mip0_bytes, mip1_bytes, ...])."""
     h, w, _ = rgba.shape
-    is_alpha = (d3d8_fmt in (0x0E, 0x0F))
-    out_fmt = 0x0F if is_alpha else (0x06 if d3d8_fmt in (0x06, 0x07) else 0x0C)
+    out_fmt = 0x0F if d3d8_fmt in (0x0E, 0x0F) else (0x06 if d3d8_fmt in (0x06, 0x07) else 0x0C)
+    keeps_alpha = out_fmt != 0x0C
 
     # Limit max_mips so every mip is >= 16px on min dimension (safe & compact)
     m_lim = 0
@@ -274,8 +274,8 @@ def encode_rgba_mips(rgba, d3d8_fmt, max_mips=4):
         m_lim += 1
 
     # Alpha-bleed RGB before mip downsampling so transparent borders never darken at distance
-    img_rgb = Image.fromarray(_inpaint_alpha_rgb(rgba) if is_alpha else rgba[:, :, :3], 'RGB')
-    img_a = Image.fromarray(rgba[:, :, 3], 'L') if is_alpha else None
+    img_rgb = Image.fromarray(_inpaint_alpha_rgb(rgba) if keeps_alpha else rgba[:, :, :3], 'RGB')
+    img_a = Image.fromarray(rgba[:, :, 3], 'L') if keeps_alpha else None
 
     mips = []
     for lvl in range(m_lim + 1):
@@ -285,7 +285,7 @@ def encode_rgba_mips(rgba, d3d8_fmt, max_mips=4):
             cur = rgba
         else:
             r_rgb = np.array(img_rgb.resize((mw, mh), Image.Resampling.LANCZOS), dtype=np.uint8)
-            if is_alpha:
+            if keeps_alpha:
                 r_a = np.array(img_a.resize((mw, mh), Image.Resampling.LANCZOS), dtype=np.uint8)
                 cur = np.dstack([r_rgb, r_a])
             else:
@@ -509,10 +509,10 @@ def clean_duck_eye_tex(rgba):
     return out
 
 
-def finished_picture(pictures, sent, tid):
+def finished_picture(pictures, sent, tid, log):
     """[colour, alpha or None]: the upscaler's answers for a picture, each four times as wide and high as what was sent, read to
     the end (Pillow puts that off until the points are used). None when one of them is missing: the picture then stays as DOA2U
-    has it."""
+    has it. `log` gets why a picture cannot be read."""
     found = [None, None]
     for i, name in enumerate((f'tex_{tid:03d}_rgb', f'tex_{tid:03d}_a')):
         if name not in sent:
@@ -524,7 +524,10 @@ def finished_picture(pictures, sent, tid):
             raise StageError(FAILED, "the upscaled picture %s is %d x %d, not %d x %d" % (name, *pictures[name].size, w * 4, h * 4))
         try:
             found[i] = pictures[name].convert('L' if i else 'RGB')
+        except MemoryError:
+            raise
         except Exception as e:              # Pillow's readers raise several kinds; all of them mean a broken picture file here
+            log(f"  {name}: {type(e).__name__}: {e}")
             raise StageError(FAILED, "the upscaled picture %s cannot be read" % name) from e
     return found
 
@@ -579,7 +582,7 @@ def plan(made):
     return SimpleNamespace(sent=sent, decoded=decoded, pad_info=pad_info, used_tids=used_tids)
 
 
-def _pack(p, pictures):
+def _pack(p, pictures, log):
     """The stage's new pictures, its normal and cavity maps and its two made pictures, from a plan and the finished pictures."""
     sent, decoded, pad_info, used_tids = p.sent, p.decoded, p.pad_info, p.used_tids
     # Assemble final upscaled RGBA arrays + encode DXT1/DXT5 + mipmaps!
@@ -598,7 +601,7 @@ def _pack(p, pictures):
             hd_tex_overrides[tid] = encode_rgba_mips(up, fmt, max_mips=2)
             continue
 
-        done = finished_picture(pictures, sent, tid)
+        done = finished_picture(pictures, sent, tid, log)
         if done is None:
             continue
         px, py, tw, th, has_alpha = pad_info[tid]
@@ -667,7 +670,7 @@ def remaster(made, pictures, log):
     4. Upgrade catamaran boat hulls (tex 141/139) to native DOA4 sh=0x0C (tropical sky/sun env reflection).
     5. Apply crease-preserving Loop subdivision to hero palm trunks (tex 157) & catamaran hulls (tex 141)."""
     textures, merged_meshes = made.textures, made.meshes
-    pack = _pack(plan(made), pictures)
+    pack = _pack(plan(made), pictures, log)
 
     # 1. Replace base textures with 4x Real-ESRGAN + mipmap chains
     replaced = 0
