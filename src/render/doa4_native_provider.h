@@ -14,6 +14,8 @@ namespace doa4::native_render {
 
 class Doa4NativeGraphicsProvider final : public rex::IModule, public rex::IDriverModule {
  public:
+  REX_MODULE_SERVES(::rex::IDriverModule)
+
   std::string_view GetName() const override;
   [[nodiscard]] rex::Result<void> Connect(rex::IInterfaceFactory& factory) override;
   void Disconnect() override;
