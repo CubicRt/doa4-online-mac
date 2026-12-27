@@ -186,6 +186,7 @@
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
 #include "retail/rpo_ready.h"
+#include "retail/rpo_ready_notify.h"
 #include "retail/rpo_rollback_runtime.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
@@ -2756,9 +2757,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
-    const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
+    const auto ready_hud = doa4::rpo::ready::PublishedHud(ReadyNowMs());
+    const bool ready_now = ready_hud.mode != doa4::rpo::ready::HudMode::kNone;
     const bool ready_changed = ready_now != ready_hud_active_;
     ready_hud_active_ = ready_now;
+    if (doa4::rpo::ready::TakeChallengerTurnNotification() &&
+        ready_hud.mode == doa4::rpo::ready::HudMode::kChallengerWait && HasUIWindow()) {
+      doa4::rpo::ready::NotifyChallengerTurn(OwnerWindow());
+      REXLOG_INFO("[doa4][RPO] ready: challenger turn notification pinged");
+    }
     const bool friend_toast_now = !doa4::rpo::live::CurrentFriendToast().empty();
     const bool friend_toast_changed = friend_toast_now != friend_toast_active_;
     friend_toast_active_ = friend_toast_now;

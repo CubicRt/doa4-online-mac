@@ -19,11 +19,12 @@ inline constexpr uint16_t kMagic = 0xFFB2;
 inline constexpr uint8_t kVersion = 1;
 inline constexpr size_t kPacketSize = 14;
 
-inline constexpr uint32_t kTimeoutMs = 15000;
+inline constexpr uint32_t kTimeoutMs = 20000;
 inline constexpr uint32_t kHeartbeatMs = 250;
 inline constexpr uint32_t kPeerStaleMs = 2000;
 inline constexpr uint32_t kHudStaleMs = 200;
 inline constexpr uint32_t kSessionGapMs = 1500;
+inline constexpr uint32_t kTurnChimeSampleRate = 44100;
 
 enum class Kind : uint8_t {
   kWait = 1,
@@ -80,6 +81,7 @@ struct TickOutput {
   bool trigger_back_out = false;
   bool gate_leader_continue = false;
   bool fire_leader_continue = false;
+  bool notify_challenger_turn = false;
   HudState hud;
 };
 
@@ -107,11 +109,20 @@ class State {
   bool local_ready_ = false;
   bool local_backing_out_ = false;
   bool leader_wants_continue_ = false;
+  bool challenger_notified_ = false;
   std::unordered_map<uint64_t, PeerEntry> peers_;
 };
 
 // Thread-safe HUD state published by the guest post-match hook and polled by NetOverlay.
 void PublishHud(const HudState& hud, uint64_t now_ms);
 HudState PublishedHud(uint64_t now_ms);
+
+// Thread-safe one-shot turn notification latch: raised by the guest hook when the local player
+// enters challenger ready-up wait, and consumed on the UI thread to play a ping + flash taskbar.
+void NoteChallengerTurn();
+bool TakeChallengerTurnNotification();
+
+// Builds an in-memory 44.1 kHz 16-bit mono PCM WAV two-note chime for challenger turn pings.
+std::vector<uint8_t> BuildTurnChimeWav();
 
 }  // namespace doa4::rpo::ready

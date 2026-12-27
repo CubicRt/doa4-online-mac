@@ -282,9 +282,9 @@ src/doa4_texture_guard_hooks.cpp
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
 if(WIN32)
-    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp src/retail/rpo_conn_type_win.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_win.cpp src/doa4_setup_win.cpp src/retail/rpo_conn_type_win.cpp src/retail/rpo_ready_notify_win.cpp)
 else()
-    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp src/retail/rpo_conn_type_posix.cpp)
+    list(APPEND DEADORALIVE4_HOST_SOURCES src/doa4_photo_posix.cpp src/doa4_setup_posix.cpp src/doa4_sdl_dialog.cpp src/retail/rpo_conn_type_posix.cpp src/retail/rpo_ready_notify_posix.cpp)
 endif()
 
 # Unified rollback executable: on Windows x64 and Linux x86_64, dead_or_alive_4 includes rollback netcode directly
@@ -710,8 +710,8 @@ target_link_libraries(dead_or_alive_4 PRIVATE doa4_miniz)
 target_link_libraries(dead_or_alive_4_common PRIVATE doa4_miniz)
 if(WIN32)
     target_link_libraries(miniupnpc PUBLIC ws2_32 iphlpapi)
-    target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt)
-    target_link_libraries(dead_or_alive_4_common PRIVATE ws2_32 iphlpapi winhttp bcrypt)
+    target_link_libraries(dead_or_alive_4 PRIVATE ws2_32 iphlpapi winhttp bcrypt winmm)
+    target_link_libraries(dead_or_alive_4_common PRIVATE ws2_32 iphlpapi winhttp bcrypt winmm)
 endif()
 # Real online: Monocypher 4.0.2 (CC0 or BSD-2, from monocypher.org; third_party/monocypher/VERSION.txt) for the request
 # side's handshake and frame macs (src/retail/rpo_crypto.cpp): RFC 8032 Ed25519 and HMAC-SHA-512 from its optional
