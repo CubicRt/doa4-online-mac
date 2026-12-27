@@ -1,0 +1,192 @@
+// Host test for src/render/doa4_native_sync.h (pure guest D3D9 sync policy, 60 Hz pacer, vblank gating).
+// Built and run by run_native_sync_test.bat (pure game-only, POSIX-compatible).
+
+#include "render/doa4_native_sync.h"
+
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using doa4::native_render::ComputeCompletedSegmentPos;
+using doa4::native_render::FramePacer60Hz;
+using doa4::native_render::IsKeepAliveSwapLr;
+using doa4::native_render::kDevCmdPtrOffset;
+using doa4::native_render::kDevCommandFlagsOffset;
+using doa4::native_render::kDevCommandFlagSkipReplayBit;
+using doa4::native_render::kDevCurrentFenceOffset;
+using doa4::native_render::kDevFenceBlockOffset;
+using doa4::native_render::kDevRingWrapCountOffset;
+using doa4::native_render::kFenceCompletedFenceOffset;
+using doa4::native_render::kFenceCompletedSegmentPosOffset;
+using doa4::native_render::kKeepAliveSubmitSwapLr;
+using doa4::native_render::ShouldPaceGuestSwap;
+using doa4::native_render::ShouldRaiseNativeVblank;
+using doa4::native_render::ShouldSignalNativeFrame;
+
+// Compile-time constexpr verification.
+static_assert(kDevCmdPtrOffset == 0x0000u);
+static_assert(kDevFenceBlockOffset == 0x2890u);
+static_assert(kDevCurrentFenceOffset == 0x289Cu);
+static_assert(kDevCommandFlagsOffset == 0x28C1u);
+static_assert(kDevCommandFlagSkipReplayBit == 0x04u);
+static_assert(kDevRingWrapCountOffset == 0x36B4u);
+static_assert(kFenceCompletedFenceOffset == 0x00u);
+static_assert(kFenceCompletedSegmentPosOffset == 0x04u);
+static_assert(kKeepAliveSubmitSwapLr == 0x8275BDACu);
+
+static_assert(ComputeCompletedSegmentPos(0u, 0xA0100000u) == 0xA0100000u);
+static_assert(ComputeCompletedSegmentPos(1u, 0xA0100004u) == 0xA0100005u);
+static_assert(ComputeCompletedSegmentPos(3u, 0xA0100008u) == 0xA010000Bu);
+static_assert(ComputeCompletedSegmentPos(4u, 0xA0100008u) == 0xA0100008u);
+static_assert(ComputeCompletedSegmentPos(7u, 0xA010000Fu) == 0xA010000Fu);
+
+static_assert(IsKeepAliveSwapLr(0x8275BDACu));
+static_assert(!IsKeepAliveSwapLr(0x82765C5Cu));
+static_assert(ShouldPaceGuestSwap(false, false));
+static_assert(!ShouldPaceGuestSwap(true, false));
+static_assert(!ShouldPaceGuestSwap(false, true));
+static_assert(!ShouldPaceGuestSwap(true, true));
+static_assert(ShouldSignalNativeFrame(false, false));
+static_assert(!ShouldSignalNativeFrame(true, false));
+static_assert(!ShouldSignalNativeFrame(false, true));
+static_assert(!ShouldSignalNativeFrame(true, true));
+
+static_assert(ShouldRaiseNativeVblank(true, false));
+static_assert(!ShouldRaiseNativeVblank(false, false));
+static_assert(!ShouldRaiseNativeVblank(true, true));
+static_assert(!ShouldRaiseNativeVblank(false, true));
+
+static_assert(FramePacer60Hz::kNsPerSecond == 1'000'000'000LL);
+static_assert(FramePacer60Hz::kTargetHz == 60LL);
+static_assert(FramePacer60Hz::kMaxCatchupFrames == 2LL);
+
+void TestOffsets() {
+  CHECK(kDevCmdPtrOffset == 0x0000u);
+  CHECK(kDevFenceBlockOffset == 0x2890u);
+  CHECK(kDevCurrentFenceOffset == 0x289Cu);
+  CHECK(kDevCommandFlagsOffset == 0x28C1u);
+  CHECK(kDevCommandFlagSkipReplayBit == 0x04u);
+  CHECK(kDevRingWrapCountOffset == 0x36B4u);
+  CHECK(kFenceCompletedFenceOffset == 0x00u);
+  CHECK(kFenceCompletedSegmentPosOffset == 0x04u);
+  CHECK(kKeepAliveSubmitSwapLr == 0x8275BDACu);
+}
+
+void TestComputeCompletedSegmentPos() {
+  CHECK(ComputeCompletedSegmentPos(0u, 0xA0100000u) == 0xA0100000u);
+  CHECK(ComputeCompletedSegmentPos(1u, 0xA0100004u) == 0xA0100005u);
+  CHECK(ComputeCompletedSegmentPos(3u, 0xA0100008u) == 0xA010000Bu);
+  CHECK(ComputeCompletedSegmentPos(4u, 0xA0100008u) == 0xA0100008u);
+  CHECK(ComputeCompletedSegmentPos(7u, 0xA010000Fu) == 0xA010000Fu);
+}
+
+void TestKeepAliveAndSwapPolicy() {
+  CHECK(IsKeepAliveSwapLr(0x8275BDACu) == true);
+  CHECK(IsKeepAliveSwapLr(0x82765C5Cu) == false);
+  CHECK(ShouldPaceGuestSwap(false, false) == true);
+  CHECK(ShouldPaceGuestSwap(true, false) == false);
+  CHECK(ShouldPaceGuestSwap(false, true) == false);
+  CHECK(ShouldPaceGuestSwap(true, true) == false);
+  CHECK(ShouldSignalNativeFrame(false, false) == true);
+  CHECK(ShouldSignalNativeFrame(true, false) == false);
+  CHECK(ShouldSignalNativeFrame(false, true) == false);
+  CHECK(ShouldSignalNativeFrame(true, true) == false);
+}
+
+void TestVblankTickAction() {
+  CHECK(ShouldRaiseNativeVblank(true, false) == true);
+  CHECK(ShouldRaiseNativeVblank(false, false) == false);
+  CHECK(ShouldRaiseNativeVblank(true, true) == false);
+  CHECK(ShouldRaiseNativeVblank(false, true) == false);
+}
+
+void TestFramePacer60Hz() {
+  // First call anchors origin and returns 0; immediate next frame requests 1/60 s.
+  {
+    FramePacer60Hz pacer;
+    CHECK(pacer.NextSleepNs(1'000'000'000LL) == 0LL);
+    CHECK(pacer.NextSleepNs(1'000'000'000LL) == 16'666'666LL);
+  }
+
+  // 60 frames starting at 0 accumulate to exactly 1'000'000'000 ns (zero cumulative drift),
+  // and 120 frames accumulate to 2'000'000'000 ns across the 1-second rebase boundary.
+  {
+    FramePacer60Hz pacer;
+    int64_t total_target = 0LL;
+    CHECK(pacer.NextSleepNs(total_target) == 0LL);
+    for (int i = 0; i < 60; ++i) {
+      total_target += pacer.NextSleepNs(total_target);
+    }
+    CHECK(total_target == 1'000'000'000LL);
+    for (int i = 0; i < 60; ++i) {
+      total_target += pacer.NextSleepNs(total_target);
+    }
+    CHECK(total_target == 2'000'000'000LL);
+  }
+
+  // 500 ms stall re-anchors without bursting catchup frames.
+  {
+    FramePacer60Hz pacer;
+    CHECK(pacer.NextSleepNs(10'000'000LL) == 0LL);
+    CHECK(pacer.NextSleepNs(510'000'000LL) == 0LL);
+    CHECK(pacer.NextSleepNs(510'000'000LL) == 16'666'666LL);
+  }
+
+  // Backwards clock jump returns 0 and re-anchors cleanly.
+  {
+    FramePacer60Hz pacer;
+    CHECK(pacer.NextSleepNs(100'000'000LL) == 0LL);
+    CHECK(pacer.NextSleepNs(50'000'000LL) == 0LL);
+    CHECK(pacer.NextSleepNs(50'000'000LL) == 16'666'666LL);
+  }
+
+  // Small 1-frame overrun (within kMaxCatchupFrames = 2) returns 0 without re-anchoring
+  // and catches up cleanly on the following frame.
+  {
+    FramePacer60Hz pacer;
+    CHECK(pacer.NextSleepNs(0LL) == 0LL);
+    // Frame 1 target is 16'666'666; arrive late at 20'000'000 (within 2 frames = 33'333'333).
+    CHECK(pacer.NextSleepNs(20'000'000LL) == 0LL);
+    // Frame 2 target is 33'333'333; arriving at 20'000'000 sleeps 13'333'333 (kept anchor).
+    CHECK(pacer.NextSleepNs(20'000'000LL) == 13'333'333LL);
+  }
+
+  // Reset clears anchor state cleanly.
+  {
+    FramePacer60Hz pacer;
+    CHECK(pacer.NextSleepNs(500'000'000LL) == 0LL);
+    pacer.Reset();
+    CHECK(pacer.NextSleepNs(500'000'000LL) == 0LL);
+    CHECK(pacer.NextSleepNs(500'000'000LL) == 16'666'666LL);
+  }
+}
+
+}  // namespace
+
+int main() {
+  TestOffsets();
+  TestComputeCompletedSegmentPos();
+  TestKeepAliveAndSwapPolicy();
+  TestVblankTickAction();
+  TestFramePacer60Hz();
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}

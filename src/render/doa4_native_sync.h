@@ -1,0 +1,103 @@
+// Pure guest D3D9 sync policy, 60 Hz frame pacer, and VBlank gating helpers.
+// Standalone C++23 header with zero SDL or SDK dependencies; POSIX-testable.
+#pragma once
+
+#include <cstdint>
+
+namespace doa4::native_render {
+
+// Verified DOA4 Xbox 360 D3dDevice & D3dGpuFenceBlock byte offsets (re/ Round 34).
+inline constexpr uint32_t kDevCmdPtrOffset = 0x0000u;              // D3dDevice::cmdPtr
+inline constexpr uint32_t kDevFenceBlockOffset = 0x2890u;          // D3dDevice::fenceBlock
+inline constexpr uint32_t kDevCurrentFenceOffset = 0x289Cu;        // D3dDevice::currentFence
+inline constexpr uint32_t kDevCommandFlagsOffset = 0x28C1u;        // D3dDevice::commandFlags
+inline constexpr uint8_t kDevCommandFlagSkipReplayBit = 0x04u;     // commandFlags bit 2
+inline constexpr uint32_t kDevRingWrapCountOffset = 0x36B4u;       // D3dDevice::ringWrapCount
+inline constexpr uint32_t kFenceCompletedFenceOffset = 0x00u;      // D3dGpuFenceBlock::completedFence
+inline constexpr uint32_t kFenceCompletedSegmentPosOffset = 0x04u; // D3dGpuFenceBlock::completedSegmentPos
+
+// gfx_SwapWorkerThreadLoop call site LR to gfx_SubmitVdSwap (keepalive swap).
+inline constexpr uint32_t kKeepAliveSubmitSwapLr = 0x8275BDACu;
+
+// Combines the low 2 bits of ringWrapCount with the 4-byte-aligned cmdPtr so
+// gfx_WaitFenceReached observes segment wrap modulo 4 across the 40 MB secondary ring.
+constexpr uint32_t ComputeCompletedSegmentPos(uint32_t ring_wrap_count,
+                                              uint32_t cmd_ptr) noexcept {
+  return (ring_wrap_count & 3u) | (cmd_ptr & ~3u);
+}
+
+// Returns true when the guest swap originated from the keepalive worker call site.
+constexpr bool IsKeepAliveSwapLr(uint32_t lr) noexcept {
+  return lr == kKeepAliveSubmitSwapLr;
+}
+
+// Returns true when OnGuestSwap should pace to 60 Hz (disabled during rollback GPU
+// discard or keepalive swaps).
+constexpr bool ShouldPaceGuestSwap(bool gpu_discard_active,
+                                   bool is_keepalive_swap) noexcept {
+  return !gpu_discard_active && !is_keepalive_swap;
+}
+
+// Returns true when OnGuestSwap should signal frame_ready_ to the native renderer.
+constexpr bool ShouldSignalNativeFrame(bool gpu_discard_active,
+                                       bool is_keepalive_swap) noexcept {
+  return !gpu_discard_active && !is_keepalive_swap;
+}
+
+// Returns true when the VBlank ticker should raise the guest VBlank interrupt.
+constexpr bool ShouldRaiseNativeVblank(bool has_interrupts,
+                                       bool stop_requested) noexcept {
+  return has_interrupts && !stop_requested;
+}
+
+// Drift-free 60 Hz pacer with stall re-anchoring and backwards clock-jump guard.
+class FramePacer60Hz {
+ public:
+  static constexpr int64_t kNsPerSecond = 1'000'000'000LL;
+  static constexpr int64_t kTargetHz = 60LL;
+  static constexpr int64_t kMaxCatchupFrames = 2LL;
+
+  void Reset() noexcept {
+    anchored_ = false;
+    anchor_ns_ = 0;
+    frame_index_ = 0;
+    last_now_ns_ = 0;
+  }
+
+  int64_t NextSleepNs(int64_t now_ns) noexcept {
+    if (!anchored_ || now_ns < last_now_ns_) {
+      anchored_ = true;
+      anchor_ns_ = now_ns;
+      frame_index_ = 0;
+      last_now_ns_ = now_ns;
+      return 0;
+    }
+
+    ++frame_index_;
+    if (frame_index_ >= kTargetHz) {
+      // Rebase anchor every second to prevent frame_index_ * kNsPerSecond overflow.
+      anchor_ns_ += kNsPerSecond;
+      frame_index_ -= kTargetHz;
+    }
+
+    const int64_t target_ns = anchor_ns_ + (frame_index_ * kNsPerSecond) / kTargetHz;
+    constexpr int64_t kMaxCatchupNs = (kMaxCatchupFrames * kNsPerSecond) / kTargetHz;
+    if (now_ns > target_ns + kMaxCatchupNs) {
+      anchor_ns_ = now_ns;
+      frame_index_ = 0;
+      last_now_ns_ = now_ns;
+      return 0;
+    }
+
+    last_now_ns_ = now_ns;
+    return target_ns > now_ns ? (target_ns - now_ns) : 0;
+  }
+
+ private:
+  bool anchored_ = false;
+  int64_t anchor_ns_ = 0;
+  int64_t frame_index_ = 0;
+  int64_t last_now_ns_ = 0;
+};
+
+}  // namespace doa4::native_render

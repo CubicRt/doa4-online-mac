@@ -31,6 +31,7 @@ using doa4::native_render::PresentRect;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShouldShutdownImGuiBackend;
 using doa4::native_render::ShouldStanddownUnlockedFps;
+using doa4::native_render::ShowUnlockedFpsRestartPrompt;
 
 constexpr bool RectEq(PresentRect a, PresentRect b) noexcept {
   return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
@@ -53,6 +54,14 @@ static_assert(ShouldStanddownUnlockedFps(true, 240));
 static_assert(ShouldStanddownUnlockedFps(true, 0));
 static_assert(!ShouldStanddownUnlockedFps(true, 60));
 static_assert(!ShouldStanddownUnlockedFps(false, 120));
+
+static_assert(!ShowUnlockedFpsRestartPrompt(true, 120, 60));
+static_assert(!ShowUnlockedFpsRestartPrompt(true, 240, 60));
+static_assert(!ShowUnlockedFpsRestartPrompt(true, 0, 60));
+static_assert(!ShowUnlockedFpsRestartPrompt(true, 60, 60));
+static_assert(ShowUnlockedFpsRestartPrompt(false, 120, 60));
+static_assert(ShowUnlockedFpsRestartPrompt(false, 60, 120));
+static_assert(!ShowUnlockedFpsRestartPrompt(false, 60, 60));
 
 static_assert(RectEq(ComputePresentRect(1920, 1080, 1280, 720, true), {0, 0, 1920, 1080}));
 static_assert(RectEq(ComputePresentRect(2560, 1080, 1280, 720, true), {320, 0, 1920, 1080}));
@@ -98,6 +107,16 @@ void TestShouldStanddownUnlockedFps() {
   CHECK(ShouldStanddownUnlockedFps(false, 60) == false);
 }
 
+void TestShowUnlockedFpsRestartPrompt() {
+  CHECK(ShowUnlockedFpsRestartPrompt(true, 120, 60) == false);
+  CHECK(ShowUnlockedFpsRestartPrompt(true, 240, 60) == false);
+  CHECK(ShowUnlockedFpsRestartPrompt(true, 0, 60) == false);
+  CHECK(ShowUnlockedFpsRestartPrompt(true, 60, 60) == false);
+  CHECK(ShowUnlockedFpsRestartPrompt(false, 120, 60) == true);
+  CHECK(ShowUnlockedFpsRestartPrompt(false, 60, 120) == true);
+  CHECK(ShowUnlockedFpsRestartPrompt(false, 60, 60) == false);
+}
+
 void TestComputePresentRect() {
   CHECK(RectEq(ComputePresentRect(1920, 1080, 1280, 720, true), {0, 0, 1920, 1080}));
   CHECK(RectEq(ComputePresentRect(2560, 1080, 1280, 720, true), {320, 0, 1920, 1080}));
@@ -137,6 +156,7 @@ int main() {
   TestIsNativeDriverName();
   TestDefaultShaderFormat();
   TestShouldStanddownUnlockedFps();
+  TestShowUnlockedFpsRestartPrompt();
   TestComputePresentRect();
   TestIsSwapchainDrawable();
   TestShouldShutdownImGuiBackend();

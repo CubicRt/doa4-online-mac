@@ -49,6 +49,15 @@ constexpr bool ShouldStanddownUnlockedFps(bool is_native_driver,
   return unlocked_fps_setting == 0 || unlocked_fps_setting > 60;
 }
 
+// Returns true when the menu should prompt the user to restart for an unlocked FPS
+// change; suppressed when the native driver stands down unlocked FPS.
+constexpr bool ShowUnlockedFpsRestartPrompt(bool is_native_driver,
+                                            int32_t saved_fps,
+                                            int32_t running_fps) noexcept {
+  if (ShouldStanddownUnlockedFps(is_native_driver, saved_fps)) return false;
+  return saved_fps != running_fps;
+}
+
 struct PresentRect {
   int32_t x, y, w, h;
 };
