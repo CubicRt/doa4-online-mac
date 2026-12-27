@@ -83,6 +83,12 @@ def main():
                          "(also usable with the original single-pad CPU opponent)")
     ap.add_argument("--dual-motion", choices=("active", "guard", "sweep", "endpoint"), default="active",
                     help="Dual-pad drills: active, guard, alternating sweep, or endpoint-only Kyoto timing")
+    ap.add_argument("--endpoint-closed-loop", action="store_true",
+                    help="Opt-in far Kyoto setup: normal short paired or one-pad direction pulses, measured XYZ feedback, strict side/height safety")
+    ap.add_argument("--endpoint-natural-only", action="store_true",
+                    help="Require a qualifying native far-end spawn; reject center immediately without walking or measurement")
+    ap.add_argument("--endpoint-setup-radius", type=float, default=None,
+                    help="Closed-loop setup target only (default endpoint radius +1.5); the continuous measurement threshold stays unchanged")
     ap.add_argument("--endpoint-radius", type=float, default=3.0,
                     help="Minimum absolute Kyoto midpoint distance from bridge center (0,0) in guest units")
     ap.add_argument("--endpoint-side", choices=("left", "right"), default="right",
@@ -131,8 +137,16 @@ def main():
         ap.error("--dual-motion sweep/endpoint requires --dual-pad")
     if args.dual_motion == "endpoint" and not args.stage.startswith("kyoto"):
         ap.error("--dual-motion endpoint requires Kyoto")
-    if not math.isfinite(args.endpoint_radius) or not 2.0 <= args.endpoint_radius <= 4.0:
-        ap.error("--endpoint-radius must be between 2 and 4 guest units")
+    if not math.isfinite(args.endpoint_radius) or not 2.0 <= args.endpoint_radius <= 24.0:
+        ap.error("--endpoint-radius must be between 2 and 24 guest units")
+    if args.endpoint_closed_loop and (args.dual_motion != "endpoint" or args.endpoint_radius <= 4.0):
+        ap.error("--endpoint-closed-loop requires --dual-pad --dual-motion endpoint and radius >4")
+    if args.endpoint_natural_only and not args.endpoint_closed_loop:
+        ap.error("--endpoint-natural-only requires --endpoint-closed-loop")
+    if args.endpoint_setup_radius is not None and (not args.endpoint_closed_loop or
+            not math.isfinite(args.endpoint_setup_radius) or
+            not args.endpoint_radius+1.3 <= args.endpoint_setup_radius <= 24.0):
+        ap.error("--endpoint-setup-radius requires closed-loop and must be at least endpoint radius +1.3, at most 24")
     if args.dual_motion == "endpoint" and args.recover_windowed:
         ap.error("Endpoint timing must use one presentation mode; omit --recover-windowed")
     if not math.isfinite(args.sweep_radius) or not 0.5 <= args.sweep_radius <= 12:
@@ -217,9 +231,16 @@ def main():
         if not pair or endpoint_axis is None:
             return False
         x, z = midpoint(pair)
+        if args.endpoint_closed_loop:
+            sign = 1 if endpoint_axis[1] >= 0 else -1
+            return (endpoint_radius(pair) >= args.endpoint_radius and
+                    all(sign*p[2] >= args.endpoint_radius*.85 for p in pair) and
+                    (endpoint_started_at_spawn or max(abs(p[0]) for p in pair) <= 2.5) and
+                    min(p[1] for p in pair) > -1.0)
         # Absolute (not spawn-relative) radius, and remain on the original
         # end's side of the bridge instead of counting a trip to the other end.
         return (endpoint_radius(pair) >= args.endpoint_radius and
+                (args.endpoint_radius <= 4.0 or abs(z) >= args.endpoint_radius * .85) and
                 x * endpoint_axis[0] + z * endpoint_axis[1] >= args.endpoint_radius * .8 and
                 min(p[1] for p in pair) > -1.0)
 
@@ -687,6 +708,7 @@ def main():
             # setup, excluded from the FPS log slice and measured wall time.
             endpoint_outward = 8 if args.endpoint_side == "right" else 4
             endpoint_started_at_spawn = False
+            endpoint_vertical_sign = 1
             if endpoint_mode:
                 endpoint_setup_started = time.monotonic()
                 def checked_endpoint_position():
@@ -698,7 +720,186 @@ def main():
                     return pair
                 spawn_radius = endpoint_radius(last_xyz)
                 endpoint_started_at_spawn = spawn_radius >= args.endpoint_radius
-                if not endpoint_started_at_spawn:
+                # A far-end test may use a natural spawn or normal controller
+                # movement along the bridge axis. Reject a center spawn whose
+                # fighter axis would instead lead sideways into the railing.
+                def closed_loop_walk(pair):
+                    # Native pad movement only: establish a target longitudinal
+                    # sign, infer camera right from the current fighter axis,
+                    # and probe perpendicular inputs while safely central.
+                    # Camera-relative axes may rotate, so re-evaluate after
+                    # every pulse instead of blindly holding LEFT/RIGHT.
+                    goal = 1 if args.endpoint_side == "right" else -1
+                    if abs(midpoint(pair)[1]) > 2.0:
+                        goal = 1 if midpoint(pair)[1] > 0 else -1
+                    elif abs(pair[1][2]-pair[0][2]) > 2*abs(pair[1][0]-pair[0][0]):
+                        goal = (1 if pair[1][2]>pair[0][2] else -1) * goal
+                    # The up/down orientation is only an estimate until a
+                    # real short pulse reveals its actual world displacement.
+                    vertical_sign = 1
+                    tried = set()
+                    stalled = 0
+                    def score(q):
+                        cx,cz=midpoint(q)
+                        lateral=max(abs(f[0]) for f in q)
+                        return goal*cz - .9*abs(cx) - .55*lateral
+                    target = args.endpoint_setup_radius or args.endpoint_radius+1.5
+                    def reached(q):
+                        return (endpoint_radius(q) >= target and
+                                all(goal*f[2]>=args.endpoint_radius*.85+1.0 for f in q) and
+                                max(abs(f[0]) for f in q)<=2.25 and
+                                min(f[1] for f in q)>-.45)
+                    def settle(q):
+                        # Let the last direction release and both fighters
+                        # settle under ordinary movement/collision. Require
+                        # the same buffer at *two* no-motion checkpoints
+                        # before accepting setup; no timer is started yet.
+                        for _ in range(2):
+                            command(0,p2=0,hold=0,delay=.30)
+                            q=checked_endpoint_position()
+                            if max(abs(f[0]) for f in q)>2.5 or min(f[1] for f in q)<=-.45:
+                                command(photo=True)
+                                raise RuntimeError("Closed-loop settling crossed safety margin")
+                            if not reached(q):
+                                break
+                        return q
+                    if reached(pair):
+                        pair=settle(pair)
+                        if reached(pair):
+                            pair=settle(pair)
+                            if reached(pair):
+                                return pair,goal,vertical_sign,vertical_sign
+                    for i in range(220):
+                        cx,cz=midpoint(pair)
+                        x_max=max(abs(f[0]) for f in pair)
+                        if x_max>2.5 or min(f[1] for f in pair)<=-.45:
+                            command(photo=True)
+                            raise RuntimeError("Closed-loop approach crossed safety margin; no endpoint benchmark")
+                        dx=pair[1][0]-pair[0][0]
+                        dz=pair[1][2]-pair[0][2]
+                        length=math.hypot(dx,dz)
+                        if length < .25:
+                            command(photo=True)
+                            raise RuntimeError("Closed-loop fighter axis undefined; no endpoint benchmark")
+                        rx,rz=dx/length,dz/length
+                        directions={8:(rx,rz),4:(-rx,-rz),
+                                    1:(-rz*vertical_sign,rx*vertical_sign),
+                                    2:(rz*vertical_sign,-rx*vertical_sign)}
+                        # Paired movement is preferred. One-pad steering is
+                        # fallback when paired vertical controls cancel or
+                        # when one fighter needs correction toward center.
+                        choices=[]
+                        # Shorten near rail or target. No teleport, throw,
+                        # diagonal, long unobserved run, or guest write.
+                        pulse=100 if x_max>1.65 else 180 if abs(cz)>target-1 else 300
+                        step=.12 if pulse==100 else .20 if pulse==180 else .34
+                        for key,(sx,sz) in directions.items():
+                            for p1,p2 in ((key,key),(key,0),(0,key)):
+                                if (p1,p2) in tried:
+                                    continue
+                                pred=tuple((x+sx*step*(1 if mask else 0),y,z+sz*step*(1 if mask else 0))
+                                           for (x,y,z),mask in zip(pair,(p1,p2)))
+                                # A conservative predicted margin before
+                                # entering the real observed guard. If the
+                                # camera estimate is wrong, the next observed
+                                # checkpoint still fails closed immediately.
+                                if max(abs(f[0]) for f in pred)>2.2:
+                                    continue
+                                gain=score(pred)-score(pair)
+                                if p1!=p2:
+                                    # Rotate relative axis longitudinally
+                                    # to make later paired left/right moves
+                                    # viable after a transverse spawn.
+                                    axis_gain=abs(dz)-abs(dx)
+                                    ndx=pred[1][0]-pred[0][0]
+                                    ndz=pred[1][2]-pred[0][2]
+                                    gain += .35*(abs(ndz)-abs(ndx)-axis_gain)
+                                choices.append((gain,int(p1==p2),-key,-p1,-p2,p1,p2))
+                        if not choices:
+                            command(photo=True)
+                            raise RuntimeError("Closed-loop movement exhausted safe candidates; no endpoint benchmark")
+                        _,_,_,_,_,p1,p2=max(choices)
+                        before=pair
+                        command(p1,p2=p2,hold=pulse,delay=pulse/1000+.10)
+                        pair=checked_endpoint_position()
+                        if max(abs(f[0]) for f in pair)>2.5 or min(f[1] for f in pair)<=-.45:
+                            command(photo=True)
+                            raise RuntimeError("Observed closed-loop movement reached lateral/height safety guard; no endpoint benchmark")
+                        bcx,bcz=midpoint(before)
+                        ncx,ncz=midpoint(pair)
+                        displacement=math.hypot(ncx-bcx,ncz-bcz)
+                        # Learn the actual up/down world orientation from a
+                        # paired or single fighter displacement, not from
+                        # assumed control semantics. No assumption is needed
+                        # when the pulse was blocked or opposite pads cancel.
+                        key=p1 or p2
+                        if key in (1,2):
+                            observed=[]
+                            for old,new,mask in zip(before,pair,(p1,p2)):
+                                if mask:
+                                    observed.append((new[0]-old[0],new[2]-old[2]))
+                            mx=sum(v[0] for v in observed)/len(observed)
+                            mz=sum(v[1] for v in observed)/len(observed)
+                            sx,sz=directions[key]
+                            if math.hypot(mx,mz)>.035 and mx*sx+mz*sz<-.025:
+                                vertical_sign=-vertical_sign
+                        gain=score(pair)-score(before)
+                        # Rejected/nonprogressing pulses are not repeatedly
+                        # replayed against a rail. Progress allows a new
+                        # local camera-axis estimate and fresh choices.
+                        if gain>.025:
+                            tried.clear()
+                            stalled=0
+                        else:
+                            tried.add((p1,p2))
+                            stalled+=1
+                        if i%8==0:
+                            print(f"Closed-loop endpoint setup pulse={i+1} pos=({ncx:.2f},{ncz:.2f}) "
+                                  f"lateral={max(abs(f[0]) for f in pair):.2f} action={p1}/{p2} "
+                                  f"gain={gain:.3f} displacement={displacement:.3f}",flush=True)
+                        if reached(pair):
+                            return pair,goal
+                        if stalled>=10:
+                            command(photo=True)
+                            raise RuntimeError("Closed-loop approach stalled or camera rotated unpredictably; no endpoint benchmark")
+                    command(photo=True)
+                    raise RuntimeError("Closed-loop far endpoint setup pulse budget exhausted")
+                goal_sign=None
+                if args.endpoint_closed_loop:
+                    # For a natural far spawn use its actual side; otherwise
+                    # the measured setup finishes only at a qualifying end.
+                    c=midpoint(last_xyz)
+                    spawn_sign=1 if c[1]>=0 else -1
+                    setup_target=args.endpoint_setup_radius or args.endpoint_radius+1.5
+                    endpoint_started_at_spawn=(spawn_radius>=setup_target and
+                        all(spawn_sign*f[2]>=args.endpoint_radius*.85+1.0 for f in last_xyz))
+                    if endpoint_started_at_spawn:
+                        goal_sign=spawn_sign
+                        if args.endpoint_natural_only:
+                            # Preserve the naturally sampled endpoint and
+                            # prove it survives the initial release/settle.
+                            for _ in range(2):
+                                command(0,p2=0,hold=0,delay=.30)
+                                last_xyz=checked_endpoint_position()
+                                if (endpoint_radius(last_xyz)<setup_target or
+                                    not all(spawn_sign*f[2]>=args.endpoint_radius*.85+1.0 for f in last_xyz)):
+                                    command(photo=True)
+                                    raise RuntimeError("Native endpoint failed buffer during settling; no benchmark measured")
+                    else:
+                        if args.endpoint_natural_only:
+                            command(photo=True)
+                            raise RuntimeError(f"Native endpoint not sampled: midpoint={c} radius={spawn_radius:.2f}; "
+                                               f"requires {setup_target:.2f} and both fighters same-sign Z; no benchmark measured")
+                        print("Opt-in closed-loop normal pad endpoint setup; excluded from timing",flush=True)
+                        last_xyz,goal_sign,endpoint_vertical_sign=closed_loop_walk(last_xyz)
+                if args.endpoint_radius > 4.0 and not endpoint_started_at_spawn and not args.endpoint_closed_loop:
+                    dx = last_xyz[1][0] - last_xyz[0][0]
+                    dz = last_xyz[1][2] - last_xyz[0][2]
+                    if abs(dz) < 2 * abs(dx):
+                        command(photo=True)
+                        raise RuntimeError(f"Center spawn is not aligned along bridge; requested far-end radius={args.endpoint_radius:g}, no measured fight")
+                    print("Aligned center spawn: normal paired walking setup, not benchmarked", flush=True)
+                if not endpoint_started_at_spawn and not args.endpoint_closed_loop:
                     print(f"Central spawn radius={spawn_radius:.2f}; walking to endpoint before any timing", flush=True)
                     # Close the initial fighter gap first so paired walks
                     # translate both together instead of leaving them far apart.
@@ -708,21 +909,30 @@ def main():
                     # Allow a small buffer before the required threshold, but
                     # do not keep walking towards a slope/edge deliberately.
                     target_radius = args.endpoint_radius + .20
-                    for _ in range(48):
+                    far_end = args.endpoint_radius > 4.0
+                    # The bridge slopes down to its upper-area approach; the
+                    # prior .20 cutoff is intended for lateral rail drills,
+                    # not a longitudinal path. Check each pulse and stay near
+                    # the bridge's Z axis with both fighters above the tier.
+                    for _ in range(100 if far_end else 48):
                         radius = endpoint_radius(last_xyz)
                         if radius >= target_radius or (radius >= args.endpoint_radius and
                                                        min(p[1] for p in last_xyz) < .25):
                             break
-                        if min(p[1] for p in last_xyz) < .20:
-                            raise RuntimeError("Endpoint approach encountered a low edge before qualifying")
-                        command(endpoint_outward, p2=endpoint_outward, hold=220, delay=.29)
+                        if (min(p[1] for p in last_xyz) < (-.45 if far_end else .20) or
+                                (far_end and max(abs(p[0]) for p in last_xyz) > 2.5)):
+                            command(photo=True)
+                            raise RuntimeError("Endpoint approach encountered a low edge or sideways drift before qualifying")
+                        pulse = 400 if far_end and radius < target_radius - 1.0 else 220
+                        command(endpoint_outward, p2=endpoint_outward, hold=pulse, delay=pulse / 1000 + .09)
                         last_xyz = checked_endpoint_position()
                     if endpoint_radius(last_xyz) < args.endpoint_radius:
                         raise RuntimeError("Could not reach the requested absolute endpoint radius; no timing measured")
                 center = midpoint(last_xyz)
                 radius = endpoint_radius(last_xyz)
-                endpoint_axis = (center[0] / radius, center[1] / radius)
-                if endpoint_started_at_spawn:
+                endpoint_axis = ((0.,float(goal_sign)) if args.endpoint_closed_loop
+                                 else (center[0] / radius, center[1] / radius))
+                if endpoint_started_at_spawn or args.endpoint_closed_loop:
                     # Initial screen-right world direction is approximately
                     # the P1->P2 vector; estimate the outward tap for later drift.
                     dx = last_xyz[1][0] - last_xyz[0][0]
@@ -922,7 +1132,41 @@ def main():
                             if radius < endpoint_previous_correction - .025:
                                 endpoint_outward = 4 if endpoint_outward == 8 else 8
                             endpoint_previous_correction = None
-                        if (radius < args.endpoint_radius + .22 and
+                        if (args.endpoint_closed_loop and
+                                (radius < args.endpoint_radius+1.05 or
+                                 min(p[2]*endpoint_axis[1] for p in last_xyz) < args.endpoint_radius*.85+.80) and
+                                min(p[1] for p in last_xyz)>-.45):
+                            # Correct earlier than the continuous threshold,
+                            # even on the actual flat end (Y≈0). Compute the
+                            # current pad axis, not the stale setup heading.
+                            # Do not risk directing either fighter into a
+                            # lateral rail, or use uncalibrated vertical input
+                            # from a natural spawn. Abort by the ordinary gate
+                            # rather than take an unsafe corrective step.
+                            dx=last_xyz[1][0]-last_xyz[0][0]
+                            dz=last_xyz[1][2]-last_xyz[0][2]
+                            length=math.hypot(dx,dz)
+                            choices=[]
+                            if length>=.25:
+                                rx,rz=dx/length,dz/length
+                                dirs={8:(rx,rz),4:(-rx,-rz)}
+                                if not endpoint_started_at_spawn:
+                                    dirs.update({1:(-rz*endpoint_vertical_sign,rx*endpoint_vertical_sign),
+                                                 2:(rz*endpoint_vertical_sign,-rx*endpoint_vertical_sign)})
+                                for key,(sx,sz) in dirs.items():
+                                    if sz*endpoint_axis[1] <= .25:
+                                        continue
+                                    predicted=max(abs(f[0]+.15*sx) for f in last_xyz)
+                                    if not endpoint_started_at_spawn and predicted>2.25:
+                                        continue
+                                    choices.append((sz*endpoint_axis[1]-.30*predicted,key))
+                            if not choices:
+                                p1=p2=guard
+                                hold,delay=120,.23
+                            else:
+                                p1=p2=max(choices)[1]
+                                hold,delay=100,.23
+                        elif (not args.endpoint_closed_loop and radius < args.endpoint_radius + .22 and
                                 min(p[1] for p in last_xyz) > .25):
                             p1 = p2 = endpoint_outward
                             hold, delay = 100, .23

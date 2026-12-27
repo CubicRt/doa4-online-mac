@@ -95,3 +95,88 @@ gamma, direct color, and mapped scheduling as separate experiments rather
 than promote them into the combined profile. Screenshot spot checks for
 Nassau and Kyoto showed the expected stage and both translucent Alpha
 models, but this is not a deterministic full-game visual comparison.
+
+## Follow-up: Kyoto in Bloom night and Seaside Market Beach
+
+The night variant (stage 0x1F) is materially heavier at the far bridge end
+than the earlier day-stage CPU Watch sweep. The new fixture verifies both
+fighters are continuously on the same longitudinal side and on the upper
+area. A CPU-controlled fight wandering through the middle is not a valid
+end test. Native stage spawn at the far end, normal pads, no guest position
+writes. The measured coordinates below are midpoint radii, not merely
+distance traveled from initial spawn.
+
+| Native 4K, 2x MSAA, Kyoto Night | Active | Median / minimum window FPS | Actual midpoint radius |
+| --- | ---: | --- | --- |
+| Combined redesign plus depth census, no dedup | 30.0s | 52.6 / 50.7 | 17.67–18.05 |
+| Exact direct-depth duplicate dispatch elision | 30.0s | 54.5 / 52.1 | 17.60–18.00 |
+
+Both natural end-spawn Alpha mirror runs used the verified two-pad drill and
+had 56 continuous position checkpoints. All measured windows had observed
+coordinates; no GPU faults. This is a matched-location benchmark, not
+deterministic frame-identical input or a strict 60 FPS pass. The depth
+repeat census found four redundant packed D24S8 scatter dispatches per
+frame (eight sampled frames: 32 strict candidates of 48 direct resolves).
+The opt-in `XE_METAL_DOA4_DEPTH_REPEAT_DEDUP=1` suppresses only redundant
+GPU dispatches under exact consecutive geometry/shape/source/command-buffer/
+pending-record/upload/clear/forward guards, preserving every logical
+writeback, ownership registration and clear. CPU guard and real-kernel anchor
+chain tests pass. The feature is not enabled by default.
+
+The lower Seaside Market Beach (stage 0x16, select parent stage 0x0E and
+press UP) was reproduced in Sparring with the isolated Alpha mirror fixture
+`tools/macos_beach_sparring.py`. Black horizontal ocean bands are present
+both on the preserved 830c7263 executable and the redesign, so they are not
+a regression from the redesign. Exact Beach material PS D4DE015921A6DBA5 /
+VS D966FD4407D6E14B samples animated signed RG8 at slot10 and a scaled
+256x256 guest reflection at slot11. The already-projected varying
+non-perspective correction was admitted but did not cure the bands.
+The diagnostic map showed the 768x768 actual reflected sky has a transparent
+black bottom region. The signed ripple RAM samples had X=64 and Y about
+37–89, centered around 63.5. Disabling just the UV displacement gains in a
+narrow exact-pair diagnostic eliminated the dark bands; specular and normal
+wave calculations remain active, but UV ripple displacement is lost. This
+is evidence, not a final visual fix.
+
+### Beach root cause and verified correction
+
+The producer used six-bit texture-scale lane metadata plus the normalized
+flag, whereas the active DXBC translator still interpreted five-bit lane
+fields. For the exact Beach normalized signed RG8 fetch, the published
+0x010005D7 was interpreted as multipliers 127 and 32767 even though the
+texture was already SNORM. The exact-pair UV probe before correction had
+red and blue channels saturated to 254; raw ripple bytes were sensible.
+The targeted dynamic-uniform fix clears the erroneous scale for that
+one proven normalized fetch only. The corrected probe has varying red
+92–147 and blue 69–132 at the same sample positions. No change to
+guest ripple gains, normal calculation, texture sampling, lighting,
+or general translator ABI. This exact Beach fix is enabled by default
+and can be disabled for comparison with
+`XE_METAL_DOA4_BEACH_SNORM=0`. All diagnostic/coverage/projection variants
+remain off by default.
+
+A 30-second SNORM-only Beach run at native 4K, 2x MSAA measured 60.0 FPS
+median and 59.1 minimum; screenshots at the start and end show clean blue
+water with sparkling ripple detail. 4097/4097 logged attempts were
+corrected, no fault. This resolves the reported black bands without
+disabling ripple distortion. The broader Metal-specific six-bit vs
+legacy five-bit publication mismatch deserves a separate audited change;
+the Vulkan/D3D12 shared publisher still uses the legacy ABI. Do not
+globally alter the shared DXBC consumer based on this stage test alone.
+
+### Rejected depth loader and color elimination candidates
+
+The opt-in `XE_METAL_DOA4_DEPTH22_DIRECT_LOAD=1` implements an exact 1280x720
+tiled depth texture load. Actual embedded family-loader versus direct MSL
+and independent CPU oracle had zero mismatches across all four DWORD
+endians and exhaustive 2^24 values. However, a natural far-night spawn
+at radius 20.03–21.00 (30s) measured 53.2 median /52.0 minimum vs a prior
+depth-dedup-only natural radius20.03–20.62 run (15.5s) at 54.8 /53.8.
+Leave direct loader disabled pending a better reproducible speedup.
+
+The read-only color census at the actual far night end showed 8/8 sampled
+full scene pairs have intervening real draws, despite identical address and
+memoized authority; strict repeat count 0. The 256x256 maps also had no
+strict duplicates. Never eliminate those transfers based only on address
+equality. Keep only the proven depth-repeat optimization in the combined
+opt-in redesign profile (`XE_METAL_DOA4_DEPTH_REPEAT_DEDUP=0` overrides it).
