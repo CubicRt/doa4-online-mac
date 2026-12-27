@@ -14,6 +14,10 @@ place). --progress prints the `@` lines of importer's docstring on stdout, UTF-8
     python -m doa2u_importer stages --user-data P --game P (--doa2u P | --from-kept) [--from-game] [--progress]
 
 makes the three DOA2U stages; stages/run.py describes it. The exit codes are the same. It needs numpy and Pillow.
+
+    python -m doa2u_importer upscale --user-data P --game P --tool P [--from-game] [--progress]
+
+has their pictures upscaled by an outside program; stages/upscale.py describes it. The same goes for it.
 """
 import argparse
 import os
@@ -29,7 +33,7 @@ def parser():
     p = argparse.ArgumentParser(prog="python -m doa2u_importer",
                                 description="Import every DOA2U costume into <user data>/costumes/doa2u, or make the "
                                             "DOA2U stages.")
-    sub = p.add_subparsers(dest="command", required=True, metavar="import|stages")
+    sub = p.add_subparsers(dest="command", required=True, metavar="import|stages|upscale")
     imp = sub.add_parser("import", help="convert, plan and write the DOA2U library (about 25 minutes)",
                          description="Convert every DOA2U recipe with the DOA4 Character Editor's engine, plan the "
                                      "outfits and swap the new library into <user data>/costumes/doa2u.")
@@ -60,24 +64,43 @@ def parser():
     stages.add_argument("--progress", action="store_true", help="print the machine-readable @ lines on stdout")
     stages.add_argument("--write-expected", metavar="FILE",
                         help="for developers: write the list of expected files to FILE instead of making the stages")
+    upscale = sub.add_parser("upscale", help="have the pictures of the stages upscaled (minutes, by the graphics chip)",
+                             description="Have an outside program make the pictures of the three stages four times as wide and "
+                                         "high, from the DOA2U files that the command stages kept, and keep them in "
+                                         "<user data>/stages_work/pictures. It goes on where an earlier run was stopped.")
+    upscale.add_argument("--user-data", required=True, help="the DOA4 user data folder (it must exist)")
+    upscale.add_argument("--game", required=True, help="the DOA4 folder holding stg.afs")
+    upscale.add_argument("--tool", required=True, help="the program realesrgan-ncnn-vulkan, with its models folder beside it")
+    upscale.add_argument("--from-game", action="store_true", help="run from DOA4 itself (changes nothing)")
+    upscale.add_argument("--progress", action="store_true", help="print the machine-readable @ lines on stdout")
     return p
 
 
-def make_stages(args) -> int:
+def _stages(args, progress):
+    from .stages import run
+    run.run_stages(args.user_data, game_dir=args.game, doa2u_dir=args.doa2u, from_kept=args.from_kept,
+                   from_game=args.from_game, write_expected=args.write_expected, progress=progress)
+
+
+def _upscale(args, progress):
+    from .stages import upscale
+    upscale.run_upscale(args.user_data, game_dir=args.game, tool=args.tool, from_game=args.from_game, progress=progress)
+
+
+def run_stage_command(args) -> int:
+    """The commands about the stages. Their code loads numpy and Pillow, which the costume import does without."""
+    command, refused = (_stages, "stages") if args.command == "stages" else (_upscale, "upscaling")
     try:
         try:
-            from .stages import run     # loads numpy and Pillow, which the costume import does without
+            command(args, importer.emit if args.progress else None)
         except ImportError as e:
             refusal = StagesRefused(FAILED, "the importer is not whole (%s)" % importer._one_line(e))
             if args.progress:
                 importer.emit("@refused %s %s" % (refusal.code, refusal.text))
                 importer.emit("@result failed -")
             raise refusal from e
-        run.run_stages(args.user_data, game_dir=args.game, doa2u_dir=args.doa2u, from_kept=args.from_kept,
-                       from_game=args.from_game, write_expected=args.write_expected,
-                       progress=importer.emit if args.progress else None)
     except StagesRefused as e:
-        print("stages refused: %s" % e, file=sys.stderr)
+        print("%s refused: %s" % (refused, e), file=sys.stderr)
         return 1
     return 0
 
@@ -88,8 +111,8 @@ def main(argv=None) -> int:
         args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
-    if args.command == "stages":
-        return make_stages(args)
+    if args.command != "import":
+        return run_stage_command(args)
     modes = {}   # without the flags run_import gets exactly today's keywords (spec 4.3)
     if args.from_game:
         modes["from_game"] = True

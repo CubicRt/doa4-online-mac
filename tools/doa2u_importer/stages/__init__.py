@@ -3,14 +3,17 @@
 Modules: tables (the number tables, read from the player's DOA2U and DOA4 files), motion (motion.bin, the tables the game
 needs while a stage runs), convert (stage.tp and stage_dat.bin of a stage; its parts are doa2u_stage, moving, floor,
 doa4_stage, and hd_gl, hd_bc, hd_sea for upscaled pictures), sounds (the sound files), pack (the packed form of the two
-stage files), kept (the form of the DOA2U files that are kept), run (the command that makes the finished set). They need numpy and
-Pillow, which the importer's own Python has; the costume import does not load them.
+stage files), kept (the form of the DOA2U files that are kept), run (the command that makes the finished set), upscale (the command
+that has the pictures upscaled). They need numpy and Pillow, which the importer's own Python has; the costume import does not load
+them.
 """
 
-# The codes of the stage import's `@refused <code> <text>` line.
+# The codes of the `@refused <code> <text>` line of the commands `stages` and `upscale`.
 OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED = (
     "other-version", "missing-file", "game-files", "no-space", "locked", "failed")
-REFUSAL_CODES = (OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED)
+# Only of `upscale`: no graphics chip that the upscaler can use, more than a tenth of the pictures wrong, the upscaler does not work.
+NO_GPU, TOO_MANY_BAD, UPSCALER_FAILED = "no-gpu", "too-many-bad", "upscaler-failed"
+REFUSAL_CODES = (OTHER_VERSION, MISSING_FILE, GAME_FILES, NO_SPACE, LOCKED, FAILED, NO_GPU, TOO_MANY_BAD, UPSCALER_FAILED)
 
 
 class StagesRefused(Exception):

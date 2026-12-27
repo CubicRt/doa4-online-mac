@@ -68,7 +68,7 @@ NO_MEMORY = "not enough memory"
 ONE_STAGE = (GAME_FILES, FAILED)        # a stage can fail with these alone; any other code is about all of them
 BUILT, HEARD, PACKED, WRITTEN = 60, 70, 100, 10      # progress: within a stage, and for writing the set; about its share of the time
 STAGE_LINE = re.compile(r"stage ([a-z_]+) ([1-9][0-9]{0,8}) ([0-9a-f]{64})")
-TEMPORARY = re.compile(r"doa2u(\.part|\.finished)?\.ready(\.tmp\d+|\.before)|doa2u\.part\.ready|doa2u-stages-.*\.json\.tmp\d+")
+TEMPORARY = re.compile(r"doa2u(\.part|\.finished)?\.ready(\.tmp\d+|\.before)|doa2u\.part\.ready|doa2u-(stages|upscale)-.*\.json\.tmp\d+")
 RESTORED_MARK = re.compile(r"(doa2u-xbe(-\d+)?)\.ours")
 RESTORED_XBE = re.compile(r"DOA2\.xbe(\.tmp\d+)?")
 FILE_LINE = re.compile(r"file (([a-z_]+)\.[A-Za-z0-9_][A-Za-z0-9_.]*) ([0-9]{1,12}) ([0-9a-f]{40})")
@@ -174,6 +174,8 @@ def read_manifest(data):
 
 
 class _Run:
+    REPORT = "doa2u-stages-"
+
     def __init__(self, user_data, game, doa2u, from_kept, from_game, write_expected, progress, clock):
         self.ud, self.game, self.doa2u, self.from_kept = os.path.abspath(user_data), game, doa2u, from_kept
         self.from_game, self.write_expected, self.progress = from_game, write_expected, progress
@@ -549,7 +551,7 @@ class _Run:
     def write_report(self):
         """The path of the report, or None."""
         self.report["seconds"] = round(time.monotonic() - self.started, 1)
-        path = importer.free_name(self.work, "doa2u-stages-" + self.stamp, ".json")
+        path = importer.free_name(self.work, self.REPORT + self.stamp, ".json")
         try:
             importer._write_new(path, (json.dumps(self.report, indent=1) + "\n").encode("ascii"))
         except ImportRefused as e:
