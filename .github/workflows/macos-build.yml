@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v5
@@ -46,15 +46,6 @@ jobs:
           ssh-key: ${{ secrets.GENERATED_READ_KEY }}
           path: generated
           persist-credentials: false
-      - name: Select Xcode 26.2
-        shell: bash
-        run: |
-          set -euo pipefail
-          developer_dir=/Applications/Xcode_26.2.app/Contents/Developer
-          test -d "$developer_dir"
-          echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$developer_dir" xcodebuild -version
-          DEVELOPER_DIR="$developer_dir" xcrun clang --version
       - name: Build pinned native Metal dependencies and game
         shell: bash
         run: |
