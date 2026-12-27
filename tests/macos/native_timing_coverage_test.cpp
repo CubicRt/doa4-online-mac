@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdio>
 #include <limits>
+#include <initializer_list>
 using namespace rex::graphics::metal;
 int main() {
  for(unsigned n : {125u,126u,127u,128u,129u,130u,131u}) {

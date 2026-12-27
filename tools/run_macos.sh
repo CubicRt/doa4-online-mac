@@ -183,9 +183,11 @@ if [[ "${DOA4_MAC_REDESIGN_PERF:-1}" == 1 ]]; then
   export XE_METAL_ENCODE_SPINS="${XE_METAL_ENCODE_SPINS:-16384}"
   export XE_METAL_ENCODE_PUBLISH_BYTES="${XE_METAL_ENCODE_PUBLISH_BYTES:-1024}"
 fi
-# Second-generation tile authority experiment: opt in as a group, without
-# changing graphics settings. Individual overrides remain available.
-if [[ "${DOA4_MAC_TILE_AUTHORITY_PERF:-0}" == 1 ]]; then
+# Tested second-generation tile authority profile is enabled by default on
+# Mac. Set DOA4_MAC_TILE_AUTHORITY_PERF=0 for the earlier redesign; the old
+# DOA4_MAC_REDESIGN_PERF=0 comparison also disables this group by default.
+# Individual overrides remain available; no graphics settings are changed.
+if [[ "${DOA4_MAC_TILE_AUTHORITY_PERF:-${DOA4_MAC_REDESIGN_PERF:-1}}" == 1 ]]; then
   export XE_METAL_DOA4_FUSE_NATIVE_SCENE_CLEAR_LOAD="${XE_METAL_DOA4_FUSE_NATIVE_SCENE_CLEAR_LOAD:-1}"
   export XE_METAL_DOA4_FUSED_RGBA8_FORWARD="${XE_METAL_DOA4_FUSED_RGBA8_FORWARD:-1}"
   export XE_METAL_DOA4_POST_LOD0_MIX_BIAS48="${XE_METAL_DOA4_POST_LOD0_MIX_BIAS48:-1}"

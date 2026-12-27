@@ -312,3 +312,13 @@ DOA4_MAC_TILE_AUTHORITY_PERF=1 ./tools/run_macos.sh --offline
 
 Keep the existing game settings at scale 3 and MSAA enabled to match the
 benchmark. Normal launch still uses the previously merged renderer defaults.
+
+### Merge note: default Mac profile
+
+The tested tile-authority profile is enabled by default on `macos-arm64-metal`
+with the ordinary launcher. `DOA4_MAC_TILE_AUTHORITY_PERF=0` disables the new
+profile for comparison with the previous redesign; `DOA4_MAC_REDESIGN_PERF=0`
+also suppresses the new profile unless it is explicitly enabled. Individual
+flags remain overridable. The measured native timing and low-latency guard
+fixes remain active independently; the prior branch/commit is available
+for exact pre-redesign comparisons. No resolution or MSAA settings changed.
