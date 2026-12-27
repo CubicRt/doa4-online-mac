@@ -7,7 +7,7 @@ import math
 import struct
 
 from .doa2u_stage import (_bake_lit_color, _boost_vcolor, _euler_yxz_matrix, _euler_zyx_matrix, _mat3_mul, _mat3_vec, hero_crowns,
-                          hero_palms)
+                          hero_palms, read_pictures)
 from .doa4_stage import _clamp_f16, _subdivide_strip_loop
 from .tables import RABBIT_NODES, unscramble
 
@@ -245,26 +245,12 @@ def _build_dynamic_gl1_rabbit_mesh(xpr_raw, cat_raw, tex_idx_out, custom_tag=0xD
     n_obj, n_tex, _, _ = struct.unpack_from('<4I', mdl, 4)
     obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
 
-    # Parse all 15 DXT1 rabbit textures and pack into one 512x512 BGRA32 atlas
-    pos = 0x14 + usz
+    # Unpack all 15 DXT1 rabbit textures and pack them into one 512x512 BGRA32 atlas
     raw_texs = []
-    while pos + 20 <= hsz:
-        w = struct.unpack_from('<I', xpr_raw, pos)[0]
-        if w in (0xFFFFFFFF, 0xADADADAD):
-            break
-        rtype = (w >> 16) & 7
-        if rtype == 0:
-            pos += 12
-        elif rtype == 4:
-            _, doff, _, fmt, _ = struct.unpack_from('<5I', xpr_raw, pos)
-            d3dfmt = (fmt >> 8) & 0xFF
-            tw = 1 << ((fmt >> 20) & 0xF)
-            th = 1 << ((fmt >> 24) & 0xF)
-            bgra = _decode_dxt1_rgba(xpr_raw[hsz + doff:], tw, th)
-            raw_texs.append((tw, th, bgra))
-            pos += 20
-        else:
-            break
+    for d3dfmt, tw, th, data in read_pictures(xpr_raw, 0x14 + usz, hsz, n_tex):
+        if d3dfmt != 0x0C:
+            raise ValueError("a picture of the rabbit is not DXT1")
+        raw_texs.append((tw, th, _decode_dxt1_rgba(data, tw, th)))
 
     atlas_w, atlas_h = 512, 512
     atlas = bytearray(atlas_w * atlas_h * 4)
@@ -281,9 +267,8 @@ def _build_dynamic_gl1_rabbit_mesh(xpr_raw, cat_raw, tex_idx_out, custom_tag=0xD
             sx = 0
             sy += shelf_h
             shelf_h = 0
-        if sy + th > atlas_h:
-            uv_rect[ti] = (0.0, 0.0, 0.5, 0.5)
-            continue
+        if tw > atlas_w or sy + th > atlas_h:
+            raise ValueError("the rabbit's pictures do not fit into 512 x 512")
         for py in range(th):
             dst = ((sy + py) * atlas_w + sx) * 4
             src = (py * tw) * 4
@@ -422,7 +407,7 @@ def _build_dynamic_gl1_rabbit_mesh(xpr_raw, cat_raw, tex_idx_out, custom_tag=0xD
             if icnt == 0 or istart + icnt + 2 > total_nidx:
                 continue
             sub = struct.unpack_from(f'<{icnt + 2}H', xpr_raw, idx_off + istart * 2)
-            u0, v0, u1, v1 = uv_rect.get(t0, (0.0, 0.0, 0.5, 0.5))
+            u0, v0, u1, v1 = uv_rect[t0]
             used = sorted(set(sub))
             base_v = 1 + len(vlist)
             remap = {}

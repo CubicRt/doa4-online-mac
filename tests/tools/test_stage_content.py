@@ -45,6 +45,7 @@ ALLOWED_TESTS = {
     ("tests/tools/test_stage_convert.py", "made_up"): {35: "shapes and simple rules of made-up tables, no value of the game"},
     ("tests/tools/test_stage_convert.py", "made_up_files"): {36: "how many parts and pictures the made-up stages have"},
     ("tests/tools/test_stage_convert.py", "island"): {22: "which picture a made-up part has, where the converter looks for certain ones"},
+    ("tests/tools/test_stage_convert.py", "rabbit_damage"): {23: "places of the damage in a made-up model, and sizes"},
     ("tests/tools/test_stage_convert.py", "wrong"): {30: "sizes of damaged packed files"},
 }
 ALLOWED_GAME = {

@@ -7,7 +7,8 @@ dummy, so that the game's 10 x 10 tiling loop draws nothing.
 import math
 import struct
 
-# ---- pictures: the Xbox 360's tiling (from DoA_TPR_Blender42_porting.py) ----
+# ---- pictures: the Xbox 360's tiling ----
+# From the Blender script for DOA4's models credited in THIRD_PARTY_NOTICES.md (sheikproject, XeNTaX).
 
 
 def _align(v, a=0x1000):
@@ -769,6 +770,8 @@ def _build_objinfo(n_mat):
 def build_doa4_stage_tp(aqu_template_raw, textures, merged_meshes):
     rtype3, roff3, rsz3, _ = struct.unpack_from('>4sIII', aqu_template_raw, 0x10 + 3*16)
     hie_bytes = aqu_template_raw[0x0C + roff3 : 0x0C + roff3 + rsz3]
+    if aqu_template_raw[:4] != b'XPR2' or rtype3 != b'USER' or not hie_bytes or len(hie_bytes) != rsz3:
+        raise ValueError("stage_AQU.tp is damaged")
 
     # Tiny degenerate dummy triangle far below the stage for unused Obj 1 and tiled Obj 2
     dummy_vb = struct.pack('>3fI2e', 0.0, -500.0, 0.0, 0xFFFFFFFF, 0.0, 0.0) * 3

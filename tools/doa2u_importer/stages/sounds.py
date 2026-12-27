@@ -49,6 +49,9 @@ IMA_STEP = [
 IMA_IDX = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8]
 
 
+LARGEST_RATE = 96000        # samples a second; the game's fastest wave has 32000
+
+
 def decode_xbox_adpcm(data, ch, align):
     """The samples of all whole blocks, channels in turn: a block starts with one sample of each channel, then has 4-bit steps
     in words that take turns by channel."""
@@ -117,7 +120,7 @@ def read_wave(wva, number):
         raise ValueError("no wave %d" % number)
     at = struct.unpack_from('<I', wva, 4 + 4 * number)[0]
     size, fmt, ch, rate, _, align, _ = struct.unpack_from('<IHHIIHH', wva, at)
-    if fmt != 0x69 or ch not in (1, 2) or align != 36 * ch or at + 0x20 + size > len(wva):
+    if fmt != 0x69 or ch not in (1, 2) or align != 36 * ch or not 0 < rate <= LARGEST_RATE or at + 0x20 + size > len(wva):
         raise ValueError("wave %d is damaged" % number)
     return decode_xbox_adpcm(wva[at + 0x20:at + 0x20 + size], ch, align), ch, rate
 

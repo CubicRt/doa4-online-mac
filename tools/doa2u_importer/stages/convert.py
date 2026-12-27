@@ -353,28 +353,31 @@ _UPSCALED = dict(zip(STAGES, (hd_gl, hd_bc, hd_sea)))
 
 
 @contextlib.contextmanager
-def _named_errors(name):
-    """What a damaged file does to the code that reads it comes out as one named error."""
+def _named_errors(name, log):
+    """What a damaged file does to the code that reads it comes out as one named error. `log` gets what it was, since a fault of
+    our own would look the same."""
     if name not in STAGES:
         raise ValueError("no stage %r" % (name,))
     try:
         yield
     except (struct.error, LookupError, ValueError, TypeError, ArithmeticError) as e:
+        log(f"  {name}: {type(e).__name__}: {e}")
         raise StageError(GAME_FILES, name) from e
 
 
-def pictures_to_upscale(name, sources):
+def pictures_to_upscale(name, sources, log=None):
     """{name: picture} for the upscaler, which must make each four times as wide and high. `tex_NNN_rgb` is the colour of
     picture NNN and `tex_NNN_a` its alpha, where it has one; a picture that repeats has a rim of itself around it."""
-    with _named_errors(name):
-        return _UPSCALED[name].plan(_ASSEMBLE[name](sources, True, _quiet)).sent
+    log = log or _quiet
+    with _named_errors(name, log):
+        return _UPSCALED[name].plan(_ASSEMBLE[name](sources, True, log)).sent
 
 
 def build_stage(name, sources, pictures=None, log=None):
     """(stage.tp, stage_dat.bin) of one of STAGES. Without `pictures` it has DOA2U's own; `pictures` are the finished ones of
     pictures_to_upscale, by the same names, and one that is missing stays as DOA2U has it. `log` gets lines of text."""
     log = log or _quiet
-    with _named_errors(name):
+    with _named_errors(name, log):
         made = _ASSEMBLE[name](sources, pictures is not None, log)
         if pictures is not None:
             _UPSCALED[name].remaster(made, pictures, log)

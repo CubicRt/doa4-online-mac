@@ -163,14 +163,14 @@ def _pack(p, pictures):
         if done is None:
             continue
         px, py, tw, th, has_alpha = pad_info[tid]
-        rgb_up = np.array(done[0].convert('RGB'), dtype=np.uint8)
+        rgb_up = np.array(done[0], dtype=np.uint8)
         if px or py:
             rgb_up = rgb_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
         if rgb_up.shape[1] != tw or rgb_up.shape[0] != th:
             rgb_up = np.array(Image.fromarray(rgb_up, 'RGB').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
 
         if has_alpha:
-            a_up = np.array(done[1].convert('L'), dtype=np.uint8)
+            a_up = np.array(done[1], dtype=np.uint8)
             if px or py:
                 a_up = a_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
             if a_up.shape[1] != tw or a_up.shape[0] != th:

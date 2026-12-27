@@ -10,6 +10,9 @@ from .doa2u_stage import _parse_sbc_instances, hero_palms
 # GL1: it lies about 10 cm below obj[165]'s snow; -0.040 gives boots about 14 cm deep in the snow, as in DOA2U's Frozen Peaks.
 FLOOR_HMAPS = {'BC': (0, 1, 0.082), 'GL1': (1, 0, -0.040), 'GL2': (2, 0, 0.005), 'SEA': (3, 0, 0.004)}
 
+# The most metres the walls' corners may lie apart. The widest stage has 144 (New Zack Island), the others less than 50.
+LARGEST_SPAN = 512.0
+
 
 def _find_doa2u_coll_section(doa2u_dat_raw):
     """Scan all sections of a DOA2U s*_dat.bin for the w0 == 0x18 collision section."""
@@ -66,7 +69,7 @@ def _sample_sloped_heights(floor_pts, x0, z0, cell, nx, nz):
     return grid_y
 
 
-def _sample_doa2u_heightmap(doa2u_dat_raw, stage_code, x0, z0, cell, nx, nz, x_offset=0.0, y_offset=0.0, z_offset=0.0, fallback_grid=None, yaw_deg=0.0, arena_edges=None, *, tables):
+def _sample_doa2u_heightmap(doa2u_dat_raw, stage_code, x0, z0, cell, nx, nz, x_offset=0.0, y_offset=0.0, z_offset=0.0, fallback_grid=None, arena_edges=None, *, tables):
     """Sample DOA2U's exact u16 12-bit floor heightmap (FUN_00146E90) onto the DOA4 (nx+1)x(nz+1) grid."""
     row, sec_idx, bias = FLOOR_HMAPS[stage_code.upper()]
     c_u, s_u, yb_u, xm_u, zm_u, h_nx, h_nz = tables['FloorHmaps'][row].tolist()
@@ -82,9 +85,6 @@ def _sample_doa2u_heightmap(doa2u_dat_raw, stage_code, x0, z0, cell, nx, nz, x_o
     if w1_rel - h_rel < h_nx * h_nz * 2 or (w1_rel - h_rel) > h_nx * h_nz * 2 + 16 or hm_off + h_nx * h_nz * 2 > len(doa2u_dat_raw):
         raise ValueError("the stage's height map is cut off")
 
-    cy = math.cos(math.radians(yaw_deg))
-    sy = math.sin(math.radians(yaw_deg))
-    has_yaw = abs(yaw_deg) > 1e-6
     sc_up = stage_code.upper()
     is_gl1 = (sc_up == 'GL1' and bool(arena_edges))
     is_gl2 = (sc_up == 'GL2')
@@ -122,13 +122,8 @@ def _sample_doa2u_heightmap(doa2u_dat_raw, stage_code, x0, z0, cell, nx, nz, x_o
         wx = x0 + ix * cell
         for iz in range(nz + 1):
             wz = z0 + iz * cell
-            if has_yaw:
-                sx = wx * cy - wz * sy
-                sz = wx * sy + wz * cy
-            else:
-                sx, sz = wx, wz
-            ux = sx - x_offset
-            uz = sz - z_offset
+            ux = wx - x_offset
+            uz = wz - z_offset
             fx = (ux - h_xmin) / h_cell
             hx = max(0, min(h_nx - 2, int(math.floor(fx))))
             tx = max(0.0, min(1.0, fx - hx))
@@ -238,6 +233,9 @@ def build_doa4_coll_dat(doa2u_dat_raw, y_offset=0.0, z_offset=0.0, floor_pts=Non
         if has_yaw:
             px, pz = px * cy + pz * sy, -px * sy + pz * cy
         overts.append((px, py, pz))
+    for axis in zip(*overts):
+        if not all(map(math.isfinite, axis)) or max(axis) - min(axis) > LARGEST_SPAN:
+            raise ValueError("the stage's walls are damaged")
     oedges = []
     fighter_xs, fighter_zs = [], []
     flipped_cnt = 0
@@ -351,7 +349,7 @@ def build_doa4_coll_dat(doa2u_dat_raw, y_offset=0.0, z_offset=0.0, floor_pts=Non
     vis_grid = _sample_sloped_heights(floor_pts, x0, z0, cell, nx, nz) if floor_pts else None
     grid_y, grid_a = _sample_doa2u_heightmap(doa2u_dat_raw, stage_code, x0, z0, cell, nx, nz,
                                              x_offset=x_offset, y_offset=y_offset, z_offset=z_offset,
-                                             fallback_grid=vis_grid, yaw_deg=yaw_deg, arena_edges=arena_edges, tables=tables)
+                                             fallback_grid=vis_grid, arena_edges=arena_edges, tables=tables)
 
     def _tri_surface_flag(va, vb, vc):
         # Encode DOA4 StageEdgeTriangle material byte (low 7 bits of fl, read by StageEdgeWorld::vtable[+0x40]):
@@ -360,36 +358,23 @@ def build_doa4_coll_dat(doa2u_dat_raw, y_offset=0.0, z_offset=0.0, floor_pts=Non
         #   0x0088 (mat=8 + bit 0x80) -> DOA4 native steep roll-down slope / stairs (sMK / sKYO)!
         #   0x000D (mat=13)-> DOA4 native cavern ice / wet rock SFX!
         if sc_up == 'BC':
-            if grid_a is not None:
-                ats = (grid_a[va[0]][va[1]], grid_a[vb[0]][vb[1]], grid_a[vc[0]][vc[1]])
-                ys_ = (grid_y[va[0]][va[1]], grid_y[vb[0]][vb[1]], grid_y[vc[0]][vc[1]])
-                avg_y = (ys_[0] + ys_[1] + ys_[2]) / 3.0
-                # DOA2U sBC_dat.bin marks shallow turquoise water pools with attr 6 and wet tide channels with attr 8
-                if sum(1 for a in ats if a in (6, 8)) >= 2:
-                    return 0x0603
+            ats = (grid_a[va[0]][va[1]], grid_a[vb[0]][vb[1]], grid_a[vc[0]][vc[1]])
+            # DOA2U sBC_dat.bin marks shallow turquoise water pools with attr 6 and wet tide channels with attr 8
+            if sum(1 for a in ats if a in (6, 8)) >= 2:
+                return 0x0603
             return 0x0008
         if sc_up == 'GL1':
             # Match DOA4 Seaside Market (sMK_dat.bin sec1 + sec0) using exact outside-rim polygon flags in grid_a:
             #   Inside upper snow arena (grid_a == 0): ALWAYS 0x0008 (never leaks 0x2188 drop-zone inside the rim!)
             #   Outside cliff rim (d_out >= 5.6m, grid_a == 7): 0x0788 -> triggers native Call 2 plunge into GL2!
             #   Outside cliff rim (0 < d_out < 5.6m, grid_a == 0x21): 0x2188 -> snowy slope bounce/roll & 0x0F drop!
-            if grid_a is not None:
-                ats = (grid_a[va[0]][va[1]], grid_a[vb[0]][vb[1]], grid_a[vc[0]][vc[1]])
-                if any(a == 7 for a in ats):
-                    return 0x0788
-                if any(a == 0x21 for a in ats):
-                    return 0x2188
-                return 0x0008
-            ys_ = (grid_y[va[0]][va[1]], grid_y[vb[0]][vb[1]], grid_y[vc[0]][vc[1]])
-            zs_ = (z0 + va[1] * cell, z0 + vb[1] * cell, z0 + vc[1] * cell)
-            if max(ys_) <= -4.10 and max(zs_) > 12.0:
+            ats = (grid_a[va[0]][va[1]], grid_a[vb[0]][vb[1]], grid_a[vc[0]][vc[1]])
+            if any(a == 7 for a in ats):
                 return 0x0788
-            if min(ys_) < -0.05 and max(zs_) > 5.4:
+            if any(a == 0x21 for a in ats):
                 return 0x2188
             return 0x0008
-        if sc_up in ('GL2', 'SEA'):
-            return 0x000D
-        return 0
+        return 0x000D
 
     fverts = []
     for ix in range(nx + 1):
@@ -499,7 +484,7 @@ def build_doa4_coll_dat(doa2u_dat_raw, y_offset=0.0, z_offset=0.0, floor_pts=Non
         pvx_list = []
         if s1_off and s1_off + 0x18 <= len(doa2u_dat_raw) and doa2u_dat_raw[s1_off:s1_off+4] == b'PVX\x00':
             pvx_cnt = struct.unpack_from('<I', doa2u_dat_raw, s1_off + 0x10)[0]
-            for pi in range(pvx_cnt):
+            for pi in range(min(pvx_cnt, 12)):
                 moff = struct.unpack_from('<I', doa2u_dat_raw, s1_off + 0x14 + pi * 4)[0]
                 m = s1_off + moff
                 voff, toff = struct.unpack_from('<2I', doa2u_dat_raw, m + 8)

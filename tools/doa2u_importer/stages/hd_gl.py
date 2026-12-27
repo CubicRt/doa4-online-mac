@@ -240,14 +240,14 @@ def _pack(p, pictures, cryst_tid):
         if done is None:
             continue
         px, py, tw, th, has_alpha = pad_info[tid]
-        rgb_up = np.array(done[0].convert('RGB'), dtype=np.uint8)
+        rgb_up = np.array(done[0], dtype=np.uint8)
         if px or py:
             rgb_up = rgb_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
         if rgb_up.shape[1] != tw or rgb_up.shape[0] != th:
             rgb_up = np.array(Image.fromarray(rgb_up, 'RGB').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
 
         if has_alpha:
-            a_up = np.array(done[1].convert('L'), dtype=np.uint8)
+            a_up = np.array(done[1], dtype=np.uint8)
             if px or py:
                 a_up = a_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
             if a_up.shape[1] != tw or a_up.shape[0] != th:
@@ -286,7 +286,7 @@ def _pack(p, pictures, cryst_tid):
     # across the snowy bottom 24% so the crystal base melts seamlessly into the tex 99 snow collar!
     done = bhd.finished_picture(pictures, sent, cryst_tid)
     if done is not None:
-        rgb = np.array(done[0].convert('RGB'), dtype=np.uint8)
+        rgb = np.array(done[0], dtype=np.uint8)
         src_rgba = np.dstack([rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)])
     else:
         src_rgba = decoded[cryst_tid][3]

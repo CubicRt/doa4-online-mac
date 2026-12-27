@@ -510,8 +510,9 @@ def clean_duck_eye_tex(rgba):
 
 
 def finished_picture(pictures, sent, tid):
-    """[colour, alpha or None]: the upscaler's answers for a picture, each four times as wide and high as what was sent.
-    None when one of them is missing: the picture then stays as DOA2U has it."""
+    """[colour, alpha or None]: the upscaler's answers for a picture, each four times as wide and high as what was sent, read to
+    the end (Pillow puts that off until the points are used). None when one of them is missing: the picture then stays as DOA2U
+    has it."""
     found = [None, None]
     for i, name in enumerate((f'tex_{tid:03d}_rgb', f'tex_{tid:03d}_a')):
         if name not in sent:
@@ -521,7 +522,10 @@ def finished_picture(pictures, sent, tid):
         w, h = sent[name].size
         if pictures[name].size != (w * 4, h * 4):
             raise StageError(FAILED, "the upscaled picture %s is %d x %d, not %d x %d" % (name, *pictures[name].size, w * 4, h * 4))
-        found[i] = pictures[name]
+        try:
+            found[i] = pictures[name].convert('L' if i else 'RGB')
+        except Exception as e:              # Pillow's readers raise several kinds; all of them mean a broken picture file here
+            raise StageError(FAILED, "the upscaled picture %s cannot be read" % name) from e
     return found
 
 
@@ -598,14 +602,14 @@ def _pack(p, pictures):
         if done is None:
             continue
         px, py, tw, th, has_alpha = pad_info[tid]
-        rgb_up = np.array(done[0].convert('RGB'), dtype=np.uint8)
+        rgb_up = np.array(done[0], dtype=np.uint8)
         if px or py:
             rgb_up = rgb_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
         if rgb_up.shape[1] != tw or rgb_up.shape[0] != th:
             rgb_up = np.array(Image.fromarray(rgb_up, 'RGB').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
 
         if has_alpha:
-            a_up = np.array(done[1].convert('L'), dtype=np.uint8)
+            a_up = np.array(done[1], dtype=np.uint8)
             if px or py:
                 a_up = a_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
             if a_up.shape[1] != tw or a_up.shape[0] != th:

@@ -37,7 +37,7 @@ if HAS_NUMPY:
     import numpy as np
     from PIL import Image
     from doa2u_importer import sources as folders
-    from doa2u_importer.stages import StageError, StagesRefused, convert, pack, sounds
+    from doa2u_importer.stages import StageError, convert, floor, pack, sounds
     from doa2u_importer.stages import tables as game_tables
     PEAKS, ISLAND, AQUARIUM = convert.STAGES
 
@@ -170,17 +170,28 @@ def palms_and_boats():
     return struct.pack("<16I", *head) + rows
 
 
+RABBIT_KEY = 0x1234
+
+
+def rabbit_model(pictures=3, side=16):
+    """The rabbit's model before it is scrambled: 29 parts."""
+    parts = [([(x / 10, y / 10, z / 10) for x, y, z in patch_of(i)], [i % pictures]) for i in range(29)]
+    return model(parts, [picture(500 + i, side=side) for i in range(pictures)])
+
+
+def rabbit_shape(raw):
+    shape = game_tables.unscramble(raw, 0x0C, len(raw) - 0x0C, RABBIT_KEY)
+    return struct.pack("<I", 0x30525058 ^ RABBIT_KEY) + shape[4:]
+
+
 def rabbit():
-    """The two scrambled files of the rabbit: 29 parts, 24 joints."""
-    key = 0x1234
-    parts = [([(x / 10, y / 10, z / 10) for x, y, z in patch_of(i)], [i % 3]) for i in range(29)]
-    raw = model(parts, [picture(500 + i) for i in range(3)])
-    shape = game_tables.unscramble(raw, 0x0C, len(raw) - 0x0C, key)
+    """The two scrambled files of the rabbit: its model and 24 joints."""
+    key = RABBIT_KEY
     joints = bytearray(0x13C + 24 * 16)
     struct.pack_into("<I", joints, 0x10, len(joints) - 0x14)
     for i in range(24):
         struct.pack_into("<3f", joints, 0x13C + 16 * i, 0.01 * i, 0.02, -0.01 * i)
-    return struct.pack("<I", 0x30525058 ^ key) + shape[4:], game_tables.unscramble(bytes(joints), 0x14, len(joints) - 0x14, key)
+    return rabbit_shape(rabbit_model()), game_tables.unscramble(bytes(joints), 0x14, len(joints) - 0x14, key)
 
 
 def bits(value):
@@ -283,6 +294,13 @@ class Files:
 
     def __exit__(self, *_):
         self.folder.cleanup()
+
+
+def changed(data, at, form, *values):
+    """The data with other values at one place."""
+    data = bytearray(data)
+    struct.pack_into(form, data, at, *values)
+    return bytes(data)
 
 
 def with_made_up_tables(test):
@@ -430,12 +448,12 @@ class MadeUpStages(Refusals):
         head = struct.unpack_from("<I", good, 8)[0]
         end_of_pictures = head + struct.unpack_from("<I", good, last + 4)[0] + len(picture(153, 0x06)[2])
 
-        def changed(at, data):
+        def put(at, data):
             return good[:at] + data + good[at + len(data):]
-        cases = {"empty": b"", "another mark": changed(0, b"XPR2"), "no list of parts": changed(0x14, b"XXXX"),
+        cases = {"empty": b"", "another mark": put(0, b"XPR2"), "no list of parts": put(0x14, b"XXXX"),
                  "half": good[:len(good) // 2], "cut in the last picture": good[:end_of_pictures - 1],
-                 "a picture of an unknown format": changed(last + 13, b"\x33"), "a picture less": changed(last, b"\xff" * 4),
-                 "too many parts": changed(0x18, b"\xff\xff\xff\x7f"), "a part outside": changed(0x28, b"\xff\xff\xff\x7f")}
+                 "a picture of an unknown format": put(last + 13, b"\x33"), "a picture less": put(last, b"\xff" * 4),
+                 "too many parts": put(0x18, b"\xff\xff\xff\x7f"), "a part outside": put(0x28, b"\xff\xff\xff\x7f")}
         for what, data in cases.items():
             with self.subTest(what), Files(stage_SEA__xpr=data) as files:
                 for call in (convert.build_stage, convert.pictures_to_upscale):
@@ -444,6 +462,92 @@ class MadeUpStages(Refusals):
                     self.assertEqual((e.exception.code, e.exception.text), ("game-files", AQUARIUM))
                     if what == "cut in the last picture":
                         self.assertIn("cut off", str(e.exception.__cause__))
+
+    def refused_because(self, name, reason, **files):
+        """The stage is refused as damaged, and for this reason, not by accident further on."""
+        with Files(**files) as made_up, self.assertRaises(StageError) as e:
+            convert.build_stage(name, made_up.sources())
+        self.assertEqual((e.exception.code, e.exception.text), ("game-files", name))
+        self.assertIn(reason, str(e.exception.__cause__))
+
+    @with_made_up_tables
+    def test_walls_that_no_stage_has_are_refused(self, _):
+        """The floor's cells grow until they fit between the walls."""
+        good = game_files()["datahdd.afs"]["sBC_dat.bin"]
+        corner = struct.unpack_from("<I", good, 8)[0] + 0x18
+        for value in (1e30, -1e30, 1e5, math.nan, math.inf):
+            for axis in (0, 2):
+                with self.subTest(value=value, axis=axis):
+                    self.refused_because(ISLAND, "walls", sBC_dat__bin=changed(good, corner + 4 * axis, "<f", value))
+        with Files() as files:                                          # the made-up walls are 18 wide
+            with mock.patch.object(floor, "LARGEST_SPAN", 18.0):
+                convert.build_stage(ISLAND, files.sources())
+            with mock.patch.object(floor, "LARGEST_SPAN", 17.9), self.refused("game-files", ISLAND):
+                convert.build_stage(ISLAND, files.sources())
+
+    @with_made_up_tables
+    def test_a_damaged_picture_of_the_rabbit_is_refused(self, _):
+        good = rabbit_model()
+        entry = 0x14 + struct.unpack_from("<I", good, 0x10)[0]
+        first_piece = 0x14 + struct.unpack_from("<I", good, 0x28)[0] + 0x90
+        rabbit_damage = (
+            ("larger than the file", "cut off", changed(good, entry + 12, "<I", 0x0C << 8 | 8 << 20 | 8 << 24)),
+            ("outside the file", "cut off", changed(good, entry + 4, "<I", len(good))),
+            ("no list", "pictures", changed(good, entry, "<I", 0xFFFFFFFF)),
+            ("one less", "pictures", changed(good, entry + 40, "<I", 0xFFFFFFFF)),
+            ("not DXT1", "DXT1", changed(good, entry + 12, "<I", 0x0E << 8 | 2 << 20 | 2 << 24)),
+            ("a part with a picture that is not there", "7", changed(good, first_piece + 0x6C, "<I", 7)),
+            ("wider than all together may be", "512", changed(good, entry + 12, "<I", 0x0C << 8 | 10 << 20 | 2 << 24)),
+            ("more than fit into one", "512", rabbit_model(5, 256)))
+        for what, reason, data in rabbit_damage:
+            with self.subTest(what):
+                self.refused_because(PEAKS, reason, pdg01__xpr=rabbit_shape(data))
+        with Files(pdg01__xpr=rabbit_shape(rabbit_model(4, 256))) as files:
+            convert.build_stage(PEAKS, files.sources())                 # these just fit
+
+    @with_made_up_tables
+    def test_a_list_of_pictures_that_ends_early_is_refused(self, _):
+        for name, file in ((PEAKS, "stage_GL1.xpr"), (PEAKS, "stage_GL2.xpr"), (AQUARIUM, "stage_SEA.xpr")):
+            good = {**game_files()["datahdd.afs"], **game_files()["datadvd.afs"]}[file]
+            count = struct.unpack_from("<I", good, 0x1C)[0]
+            last = 0x14 + struct.unpack_from("<I", good, 0x10)[0] + 20 * (count - 1)
+            with self.subTest(file):
+                self.refused_because(name, "%d of %d pictures" % (count - 1, count), **{file.replace(".", "__"): changed(good, last, "<I", 0xFFFFFFFF)})
+
+    @with_made_up_tables
+    def test_an_unknown_list_of_palms_is_refused(self, _):
+        good = game_files()["datahdd.afs"]["sBC_dat.bin"]
+        head = struct.unpack_from("<I", good, 0)[0]
+        for word in (0, 5, 8, 11):
+            with self.subTest(word):
+                self.refused_because(ISLAND, "palms", sBC_dat__bin=changed(good, head + 4 * word, "<I", 4))
+
+    @with_made_up_tables
+    def test_the_part_from_doa4s_own_stage_is_whole(self, _):
+        good = game_files()["stg.afs"]["stage_AQU.tp"]
+        for what, data in (("another mark", b"XPR0" + good[4:]), ("cut", good[:-1]), ("empty", changed(good, 0x48, ">I", 0)),
+                           ("another kind", changed(good, 0x40, "4s", b"TX2D"))):
+            with self.subTest(what):
+                self.refused_because(AQUARIUM, "stage_AQU.tp", stage_AQU__tp=data)
+
+    @with_made_up_tables
+    def test_a_broken_upscaled_picture_is_refused_by_its_name(self, _):
+        """It is the upscaler's fault, not a damaged game file."""
+        with Files() as files:
+            for name in convert.STAGES:
+                sent = convert.pictures_to_upscale(name, files.sources())
+                done = {key: p.resize((p.width * 4, p.height * 4)) for key, p in sent.items()}
+                alpha = next(key for key in sorted(done) if key.endswith("_a"))
+                for key in (alpha, alpha[:8] + "rgb"):
+                    file = io.BytesIO()
+                    done[key].save(file, "PNG")
+                    whole = file.getvalue()
+                    middle = len(whole) // 2
+                    for what, data in (("cut off", whole[:middle]), ("damaged", whole[:middle] + b"\xff" * 64 + whole[middle + 64:])):
+                        with self.subTest(name, key=key, what=what), self.refused("failed", key):
+                            convert.build_stage(name, files.sources(), {**done, key: Image.open(io.BytesIO(data))})
+                    as_file = {**done, key: Image.open(io.BytesIO(whole))}
+                    self.assertTrue(convert.build_stage(name, files.sources(), as_file) == convert.build_stage(name, files.sources(), done))
 
     @with_made_up_tables
     def test_a_strip_of_length_0_does_not_run_forever(self, _):
@@ -471,8 +575,13 @@ class MadeUpStages(Refusals):
             def broken(*_):
                 raise error("inside")
             for call in (convert.build_stage, convert.pictures_to_upscale):
-                with self.subTest(error.__name__), mock.patch.dict(convert._ASSEMBLE, {PEAKS: broken}), self.refused("game-files", PEAKS):
-                    call(PEAKS, None)
+                lines = []
+                with self.subTest(error.__name__), mock.patch.dict(convert._ASSEMBLE, {PEAKS: broken}):
+                    with self.refused("game-files", PEAKS):
+                        call(PEAKS, None, log=lines.append)
+                    self.assertEqual(len(lines), 1)                     # so that a fault of ours can be told from damage
+                    self.assertIn(error.__name__, lines[0])
+                    self.assertIn("inside", lines[0])
 
     def test_an_unknown_stage_is_the_callers_fault(self, _):
         for call in (convert.build_stage, convert.pictures_to_upscale, sounds.build_sounds):
@@ -613,6 +722,7 @@ class Sounds(Refusals):
         at = struct.unpack_from("<I", good, 8)[0]
         cases = {"empty": b"", "two waves": struct.pack("<I", 2) + good[4:], "cut": good[:-1],
                  "a wave outside": good[:8] + b"\xff\xff\xff\x7f" + good[12:], "PCM": good[:at + 4] + b"\x01" + good[at + 5:],
+                 "rate 0": changed(good, at + 8, "<I", 0), "a huge rate": changed(good, at + 8, "<I", 0xFFFFFFFF),
                  "three channels": good[:at + 6] + b"\x03" + good[at + 7:], "no block size": good[:at + 16] + b"\0\0" + good[at + 18:]}
         for what, data in cases.items():
             with self.subTest(what), Files(env_SEA__wva=data) as files, self.refused("game-files", "env_SEA.wva"):

@@ -138,24 +138,23 @@ def _parse_sbc_instances(doa2u_dat_raw, tables):
     """Extract (obj_idx, pos, rot_rad, scale) instances from sBC_dat.bin sec[0] + DOA2.xbe hero palms."""
     instances = []
     palm_kinds = tables['ShorePalmKinds'].tolist()
-    if doa2u_dat_raw and len(doa2u_dat_raw) >= 0x50:
-        p0 = struct.unpack_from('<I', doa2u_dat_raw, 0)[0]
-        if p0 + 0x40 <= len(doa2u_dat_raw):
-            hdr = struct.unpack_from('<16I', doa2u_dat_raw, p0)
-            if hdr[0] == 3 and hdr[5] == 69 and hdr[8] == 69 and hdr[11] == 2:
-                # 69 upright shoreline palm trees (rec[0..68]) — exact DOA2U FUN_002657c0 ZYX rotation order!
-                for ri in range(69):
-                    ro = p0 + 0x40 + ri * 0x40
-                    px, py, pz, rx, ry, rz, sx, sy, sz = struct.unpack_from('<9f', doa2u_dat_raw, ro)
-                    obj_id = _BC_PALM69_OBJS[palm_kinds[ri]]
-                    rmat = _euler_zyx_matrix(math.radians(rx), math.radians(ry), math.radians(rz))
-                    instances.append((obj_id, (px, py, pz), rmat, (sx, sy, sz), True))
-                # 2 beach catamaran sailboats (rec[138..139] -> obj[62] hull; obj[265] sails built dynamically below!)
-                for ri in (138, 139):
-                    ro = p0 + 0x40 + ri * 0x40
-                    px, py, pz, rx, ry, rz, sx, sy, sz = struct.unpack_from('<9f', doa2u_dat_raw, ro)
-                    rmat = _euler_zyx_matrix(math.radians(rx), math.radians(ry), math.radians(rz))
-                    instances.append((62, (px, py, pz), rmat, (sx, sy, sz), False))
+    p0 = struct.unpack_from('<I', doa2u_dat_raw, 0)[0]
+    hdr = struct.unpack_from('<16I', doa2u_dat_raw, p0)
+    if (hdr[0], hdr[5], hdr[8], hdr[11]) != (3, 69, 69, 2):
+        raise ValueError("another list of palms and boats")
+    # 69 upright shoreline palm trees (rec[0..68]) — exact DOA2U FUN_002657c0 ZYX rotation order!
+    for ri in range(69):
+        ro = p0 + 0x40 + ri * 0x40
+        px, py, pz, rx, ry, rz, sx, sy, sz = struct.unpack_from('<9f', doa2u_dat_raw, ro)
+        obj_id = _BC_PALM69_OBJS[palm_kinds[ri]]
+        rmat = _euler_zyx_matrix(math.radians(rx), math.radians(ry), math.radians(rz))
+        instances.append((obj_id, (px, py, pz), rmat, (sx, sy, sz), True))
+    # 2 beach catamaran sailboats (rec[138..139] -> obj[62] hull; obj[265] sails built dynamically below!)
+    for ri in (138, 139):
+        ro = p0 + 0x40 + ri * 0x40
+        px, py, pz, rx, ry, rz, sx, sy, sz = struct.unpack_from('<9f', doa2u_dat_raw, ro)
+        rmat = _euler_zyx_matrix(math.radians(rx), math.radians(ry), math.radians(rz))
+        instances.append((62, (px, py, pz), rmat, (sx, sy, sz), False))
 
     # 6 hero beach palm trees + their 12-frond crowns (from DOA2.xbe)
     crowns, ring = hero_crowns(tables)
@@ -181,25 +180,8 @@ def _fade_groups(table):
     return {part: (first, second) for part, first, second in table.tolist()}
 
 
-def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
-                      skip_sky_domes=False, skip_slot1_lightmaps=True,
-                      max_strip_indices=6000, max_strip_verts=3000, x_offset=0.0,
-                      stage_code='', doa2u_dat_raw=None, yaw_deg=0.0, *, tables, log):
-    stage_cy = math.cos(math.radians(yaw_deg))
-    stage_sy = math.sin(math.radians(yaw_deg))
-    has_yaw = abs(yaw_deg) > 1e-6
-    magic, total_sz, hdr_sz = struct.unpack_from('<4sII', raw, 0)
-    if magic != b'XPR0':
-        raise ValueError("not a stage model")
-    common0, usz = struct.unpack_from('<II', raw, 0x0C)
-    mdl = raw[0x14:0x14+usz]
-    if mdl[:4] != b'MDL\x00':
-        raise ValueError("a stage model without its list of parts")
-    n_obj, n_tex, w3, n_vb = struct.unpack_from('<4I', mdl, 4)
-    obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
-
-    # Parse XPR0 textures
-    pos = 0x14 + usz
+def read_pictures(raw, pos, hdr_sz, count):
+    """[(format, width, height, bytes)] of the pictures whose list starts at `pos` and ends with the head; `count` as the model says."""
     tex_list = []
     while pos + 4 <= hdr_sz:
         w = struct.unpack_from('<I', raw, pos)[0]
@@ -218,6 +200,8 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
         else:
             break
 
+    if len(tex_list) != count:
+        raise ValueError(f"{len(tex_list)} of {count} pictures")
     textures = []
     for idx, (fo, d3dfmt, tw, th) in enumerate(tex_list):
         if d3dfmt == 0x0C:
@@ -231,7 +215,27 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
         if fo + nbytes > len(raw):
             raise ValueError(f"picture {idx} is cut off")
         textures.append((d3dfmt, tw, th, raw[fo:fo+nbytes]))
+    return textures
 
+
+def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
+                      skip_sky_domes=False, skip_slot1_lightmaps=True,
+                      max_strip_indices=6000, max_strip_verts=3000, x_offset=0.0,
+                      stage_code='', doa2u_dat_raw=None, yaw_deg=0.0, *, tables, log):
+    stage_cy = math.cos(math.radians(yaw_deg))
+    stage_sy = math.sin(math.radians(yaw_deg))
+    has_yaw = abs(yaw_deg) > 1e-6
+    magic, total_sz, hdr_sz = struct.unpack_from('<4sII', raw, 0)
+    if magic != b'XPR0':
+        raise ValueError("not a stage model")
+    common0, usz = struct.unpack_from('<II', raw, 0x0C)
+    mdl = raw[0x14:0x14+usz]
+    if mdl[:4] != b'MDL\x00':
+        raise ValueError("a stage model without its list of parts")
+    n_obj, n_tex, w3, n_vb = struct.unpack_from('<4I', mdl, 4)
+    obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
+
+    textures = read_pictures(raw, 0x14 + usz, hdr_sz, n_tex)
     dark_dxt1_texs = {i for i, t in enumerate(textures) if _tex_is_dark_solid_dxt1(t)}
     alpha_texs = {i for i, t in enumerate(textures) if _tex_has_real_alpha(t)}
     # Foliage / coral / kelp cutout textures (crisp alpha-tested leaves/coral/kelp with Z-write ON)
