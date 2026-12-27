@@ -8,6 +8,7 @@
   names    no path is turned into text in the Windows code page, which throws for a name that the code page does not hold
   idle     while no stage is listed, every hook does the game's own work and nothing else
   gate     every hook, and every function that another file's hook calls, asks first whether the stages may act here
+  disc     what is copied from a disc image is what the importer keeps for later
   way back every place that puts Tatami back, and the replay rule after a fight
 
 Run: py -3 -I tests/tools/test_stage_wiring.py
@@ -15,7 +16,12 @@ Run: py -3 -I tests/tools/test_stage_wiring.py
 import glob
 import os
 import re
+import sys
 import unittest
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "tools")))
+from doa2u_importer.stages import kept  # noqa: E402  (it needs no numpy)
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "src"))
 
@@ -309,6 +315,12 @@ class StageWiring(unittest.TestCase):
         self.assertIn("const bool ours = g_swap.OurStageLoaded(base, IsGuestRwMapped);", body)
         self.assertIn("WithoutReplayOffer(base, kReplayRuleAddr, ours, [&] { __imp__sub_823F74C8(ctx, base); });", body)
         self.assertIn("kReplayRuleAddr = 0x82FCCC3Eu;", code("doa4_doa2u_stages.cpp"))
+
+    def test_a_disc_gives_what_the_importer_keeps(self):
+        text = code("doa4_doa2u_import_disc.cpp")
+        names = re.search(r"bool IsDoa2uStageAsset\(.*?kNames\[\] = \{(.*?)\};", text)[1]
+        self.assertEqual(sorted(re.findall(r'"([^"]+)"', names)), sorted(kept.ENTRIES))
+        self.assertEqual(len(set(kept.ENTRIES)), 13)
 
     def test_no_hook_is_taken_twice(self):
         ours = set(self.hooks())
