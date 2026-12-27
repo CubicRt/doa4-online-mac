@@ -29,6 +29,7 @@
 
 #include "generated/default/dead_or_alive_4_funcs.h"
 #include "rpo_addr.h"
+#include "rpo_chat_hooks.h"
 #include "rpo_live.h"
 #include "rpo_ready.h"
 
@@ -159,6 +160,7 @@ void RunPostMatchHook(PPCContext& ctx, uint8_t* base, void (*orig)(PPCContext&, 
     return;
   }
 
+  doa4::rpo::chat::NoteReadyScreenFrame();
   doa4::rpo::ready::InstallSink();
 
   const uint64_t now = NowMs();

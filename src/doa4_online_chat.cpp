@@ -628,8 +628,9 @@ ChatLayout ComputeChatLayout(float vp_x, float vp_y, float vp_w, float vp_h, Cha
   return l;
 }
 
-bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight) {
-  return in_room && !in_lobby_scene && is_fighter && !in_active_fight;
+bool ShouldMaskGuestBackButton(bool in_room, bool in_lobby_scene, bool is_fighter, bool in_active_fight,
+                               bool in_ready_screen) {
+  return in_room && !in_active_fight && ((!in_lobby_scene && is_fighter) || in_ready_screen);
 }
 
 bool CanSubmitNativeChat(bool has_outgoing, uint32_t pending_flag, uint32_t verify_op_ptr) {

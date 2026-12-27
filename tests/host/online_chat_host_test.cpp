@@ -597,12 +597,16 @@ void TestCharacterSelectAutoHideLobbyTypingAndArrowScroll() {
   CHECK(out.top_left);
   CHECK_NEAR(out.alpha, 1.0f, 0.001f);
 
-  // 2b. Guest Back button masking on online Character/Stage Select only (prevents Back acting as Kick/B).
-  CHECK(oc::ShouldMaskGuestBackButton(true, false, true, false));    // online char/stage select -> MASK
-  CHECK(!oc::ShouldMaskGuestBackButton(true, true, false, false));   // 3D avatar lobby -> do not mask
-  CHECK(!oc::ShouldMaskGuestBackButton(true, false, true, true));    // active fight -> do not mask
-  CHECK(!oc::ShouldMaskGuestBackButton(true, false, false, false));  // spectator -> do not mask
-  CHECK(!oc::ShouldMaskGuestBackButton(false, false, true, false));  // offline -> do not mask
+  // 2b. Guest Back button masking on online Character/Stage Select and Ready-Up screens (prevents Back acting as Kick/B).
+  CHECK(oc::ShouldMaskGuestBackButton(true, false, true, false));          // online char/stage select -> MASK
+  CHECK(oc::ShouldMaskGuestBackButton(true, false, false, false, true));   // online ready-up screen -> MASK
+  CHECK(oc::ShouldMaskGuestBackButton(true, true, false, false, true));    // ready-up even if lobby frame recent -> MASK
+  CHECK(!oc::ShouldMaskGuestBackButton(true, true, false, false));         // 3D avatar lobby -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(true, false, true, true));          // active fight -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(true, false, true, true, true));    // active fight overrides ready flag -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(true, false, false, false));        // spectator -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(false, false, true, false));        // offline -> do not mask
+  CHECK(!oc::ShouldMaskGuestBackButton(false, false, false, false, true)); // offline ready flag -> do not mask
 
   // 3. Spectator scroll activity refreshes idle hold so chat doesn't fade while scrolling.
   oc::ChatVisibilityState spec;
