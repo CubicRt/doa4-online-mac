@@ -1086,23 +1086,24 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
   // (3) the view, the local id
   const int64_t now = MwNowUs();
   {
-    // Sync fight conn-type HUD liveness on every frame head: clear immediately when leaving kSceneFight, opening
-    // the online pause menu (0x83033A7B), or entering a replay; otherwise keep the live snapshot timestamp fresh
-    // across lag/slowdown frames so icons never blink out on stalls.
+    // Sync fight conn-type HUD liveness on every live frame head: clear immediately when leaving kSceneFight,
+    // leaving fight HUD mode (0x830318FB != 4, the gate in recomp.60.cpp:2456 for sub_823C6078), opening the
+    // online pause menu (0x83033A7B), or entering a replay. Otherwise refresh TTL only when DOA4's live gamertag
+    // drawer actually drew visible nameplates on the previous frame; if the previous live frame skipped it (e.g.
+    // victory/outro scene), let the snapshot hide instead of refreshing stale icons indefinitely.
     namespace uf = doa4::unlocked_fps;
     constexpr uint32_t kFightPauseMenuStateAddr = 0x83033A7Bu;
+    constexpr uint32_t kHudModeSceneAddr = 0x830318FBu;  // == 4 when recomp.60.cpp:2470 calls sub_823C6078
     const bool hud_online = live::Online() && MwLoad32(base, uf::kRetailOnlineFlagAddr) != 0u;
     const bool hud_fight = base[uf::kSceneStateAddr] == uf::kSceneFight;
+    const bool hud_mode_fight = base[kHudModeSceneAddr] == uf::kSceneFight;
     const bool hud_pause_menu = base[kFightPauseMenuStateAddr] != 0u;
     const bool hud_replay = base[uf::kReplayFlagAddr] != 0u;
-    if (!hud_online || !hud_fight || hud_pause_menu || hud_replay) {
-      doa4::rpo::fight_conn_hud::Clear();
-    } else {
-      const uint64_t steady_ms = static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-              .count());
-      doa4::rpo::fight_conn_hud::Touch(steady_ms);
-    }
+    const uint64_t steady_ms = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    doa4::rpo::fight_conn_hud::OnLiveFrameTop(
+        hud_online && hud_fight && hud_mode_fight && !hud_pause_menu && !hud_replay, steady_ms);
   }
   const NetmatchView v = ReadNetmatch(base + kMwNetmatch);
   {
