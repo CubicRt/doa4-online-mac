@@ -8,7 +8,7 @@ folder is not given in the environment says "skipped" with the variable's name:
   DOA4_TEST_FOLDER         the folder that holds DOA4's stg.afs
   DOA2U_STAGES_REFERENCE   what THIS converter gave (class SameAsBefore): <stage>/original/ and <stage>/upscaled/ with stage.tp and
                            stage_dat.bin, <stage>/sounds/ with the sound files, <stage>/pictures/ with the finished pictures as
-                           <name>.png. It holds since New Zack Island's pictures 162 to 164, which we draw, are not upscaled.
+                           <name>.png. It holds since the upscaled set has the original set's meshes, materials, colours and soft edges.
                            A change that alters the output on purpose needs a new one, made in a folder that has only the pictures:
                              <the importer's python> tests/tools/test_stage_convert.py --make-reference <folder>
                            The upscaled files hold only for the numpy and Pillow they were made with.
@@ -503,7 +503,9 @@ class MadeUpStages(Refusals):
                     done = {key: p.resize((p.width * 4, p.height * 4)) for key, p in sent.items()}
                     plain, floor = convert.build_stage(name, files.sources())
                     stage, new_floor = convert.build_stage(name, files.sources(), done)
-                    self.assertGreater(len(stage), len(plain))
+                    before, after = formats_and_sizes(plain), formats_and_sizes(stage)
+                    for number in {int(key[4:7]) for key in sent}:
+                        self.assertTrue(all(new >= 4 * old for new, old in zip(after[number][1:], before[number][1:])), number)
                     self.assertTrue(new_floor == floor)
                     # one answer less: that picture stays, and it is all that got smaller
                     key = next(key for key in sent if key.endswith("_a"))
@@ -904,6 +906,241 @@ class SmallLevels(unittest.TestCase):
             hd_bc.finished_picture(done, sent, 7, self.fail)
 
 
+def level_0(texture):
+    """The points of a picture as the converter hands it over: with its small levels, rows from the top."""
+    kind, w, h, levels = texture
+    return hd_bc.decode_doa2u_tex(kind, w, h, levels[0], lambda data, *_: data)
+
+
+def in_points(rgba, side=4):
+    """The mean of each `side` x `side` points."""
+    h, w = rgba.shape[:2]
+    return rgba.astype(float).reshape(h // side, side, w // side, side, -1).mean((1, 3))
+
+
+@needs_numpy
+class UpscaledMeshes(unittest.TestCase):
+    """The upscaled set is the original set with other pictures: meshes, materials and light are the same."""
+
+    # the marks of the parts that are rounder: snowman; coconuts, body, eyes and beak of the ducks (the eyes only follow the body's colours)
+    ROUNDER = {PEAKS: [0xD2F80001], ISLAND: [0xD2F90009, 0xD2F9000D, 0xD2F9000F], AQUARIUM: []} if HAS_NUMPY else {}
+    EYES = 0xD2F9000E
+
+    def made(self, name, sources, upscaled):
+        """(pictures, meshes, stage.tp) of a stage as it is written."""
+        with mock.patch.object(convert, "build_doa4_stage_tp", side_effect=doa4_stage.build_doa4_stage_tp) as build:
+            pictures = None
+            if upscaled:
+                pictures = {key: p.resize((p.width * 4, p.height * 4)) for key, p in convert.pictures_to_upscale(name, sources).items()}
+            stage = convert.build_stage(name, sources, pictures)[0]
+        _, textures, meshes = build.call_args.args
+        return textures, meshes, stage
+
+    @staticmethod
+    def material(mesh):
+        """Without the LOD bias, which belongs to the pictures."""
+        return {key: value for key, value in mesh[3].items() if key != "lod_bias"}
+
+    @with_made_up_tables
+    def test_meshes_and_materials_are_the_original_sets(self):
+        with Files() as files:
+            for name in convert.STAGES:
+                with self.subTest(name):
+                    old_pictures, old, _ = self.made(name, files.sources(), False)
+                    pictures, new, _ = self.made(name, files.sources(), True)
+                    self.assertEqual(len(pictures), len(old_pictures), "a picture that the original set does not have")
+                    self.assertEqual([self.material(m) for m in new], [self.material(m) for m in old])
+                    other = [m[3].get("custom_tag") for m, o in zip(new, old) if m[:3] != o[:3]]
+                    self.assertEqual(list(dict.fromkeys(mark for mark in other if mark != self.EYES)), self.ROUNDER[name])
+                    for m, o in zip(new, old):
+                        mark = m[3].get("custom_tag")
+                        if mark in self.ROUNDER[name]:
+                            self.assertGreater(m[1], o[1], hex(mark))
+                        elif mark == self.EYES:
+                            self.assertEqual(m[1:3], o[1:3])
+
+    @with_made_up_tables
+    def test_only_materials_and_points_that_the_original_set_has(self):
+        """In the finished file: the game's stage code writes points of 20 bytes, and only shader 0x20 takes the fighters' shadows."""
+        def kinds(stage):
+            resources = stage_file(stage)[2]
+            geometry = resources[1][1]
+            word = lambda at: struct.unpack_from(">I", geometry, at)[0]
+            shaders, sizes = [], set()
+            for part in range(3):
+                part = word(word(0x20) + 4 * part)
+                for k in range(word(part + 0x14)):
+                    shaders.append(word(part + word(part + word(part + 0x20) + 4 * k) + 0x30))
+                shapes = part + word(part + 0x28)
+                for k in range(word(shapes + 0x14)):
+                    shape = shapes + word(shapes + word(shapes + 0x20) + 4 * k)
+                    sizes.add(word(shape + word(shape) + 4))
+            return shaders, sizes
+
+        with Files() as files:
+            for name in convert.STAGES:
+                with self.subTest(name):
+                    shaders, sizes = kinds(self.made(name, files.sources(), True)[2])
+                    self.assertEqual(sizes, {20})
+                    self.assertEqual((shaders, sizes), kinds(self.made(name, files.sources(), False)[2]))
+                    self.assertIn(0x20, shaders)
+
+
+@needs_numpy
+class UpscaledPictures(unittest.TestCase):
+    """What is made of the upscaler's answers. The stages here have one made-up picture under each number that is used."""
+
+    # numbers that all three stages upscale, each four times as wide and high; the last one repeats
+    COUNT, PLAIN, REPEATS = 170, (12, 14, 16, 17, 18, 19), {"hd_gl": 140, "hd_bc": 20, "hd_sea": 40}
+
+    def finish(self, module, pictures, answers):
+        """{number: finished points}. pictures: {number: (points, [alpha modes of its materials])}; answers: {number: points}."""
+        white = (0x0C, 16, 16, struct.pack("<2HI", 0xFFFF, 0xFFFF, 0) * 16)
+        textures = [white] * self.COUNT
+        point = struct.pack(">3fI2e", 0.0, 0.0, 0.0, 0xFFFFFFFF, 0.0, 0.0)
+        meshes = []
+        for number, (points, modes) in pictures.items():
+            h, w = points.shape[:2]
+            textures[number] = (0x0F, w, h, hd_bc.encode_dxt5_blocks(points))
+            meshes += [(point * 3, 3, [0, 1, 2], {"tex0": number, "alpha_mode": mode, "shader": 0x04}) for mode in modes]
+        nothing = np.zeros(0, int)
+        made = convert.Made(textures, meshes, (list(range(self.COUNT)),) * 2, {"CausticSeq1": nothing, "CausticSeq2": nothing}, None, {})
+        same = list(meshes)
+        module = getattr(convert, module)
+        done = {}
+        for key, sent in module.plan(made).sent.items():
+            number, part = int(key[4:7]), key[8:]
+            done[key] = sent.resize((sent.width * 4, sent.height * 4), Image.Resampling.BICUBIC)
+            if number in answers:
+                points = answers[number][:, :, :3] if part == "rgb" else answers[number][:, :, 3]
+                rim_x, rim_y = (sent.width * 4 - points.shape[1]) // 2, (sent.height * 4 - points.shape[0]) // 2
+                done[key] = Image.fromarray(np.pad(points, ((rim_y,) * 2, (rim_x,) * 2, (0, 0))[:points.ndim], mode="wrap"))
+        module.remaster(made, done, lambda _: None)
+        self.assertEqual((len(made.textures), made.meshes), (self.COUNT, same))
+        return {number: level_0(made.textures[number]) for number in pictures}
+
+    @staticmethod
+    def with_alpha(alpha, colour=(90, 140, 200)):
+        points = np.empty((*alpha.shape, 4), np.uint8)
+        points[:, :, :3] = colour
+        points[:, :, 3] = alpha
+        return points
+
+    MODULES = ("hd_gl", "hd_bc", "hd_sea")
+
+    def test_a_darker_answer_gets_the_originals_colour(self):
+        across = np.linspace(60, 180, 64)[None, :, None]
+        original = self.with_alpha(np.full((64, 64), 255), np.broadcast_to(across, (64, 64, 3)) + (0, 20, 40))
+        answer = np.asarray(Image.fromarray(original).resize((256, 256), Image.Resampling.BICUBIC)).copy()
+        answer[:, :, :3] -= np.array((25, 20, 10), np.uint8)
+        for module in self.MODULES:
+            with self.subTest(module):
+                got = self.finish(module, {12: (original, [0])}, {12: answer})[12]
+                self.assertEqual(got.shape, (256, 256, 4))
+                self.assertLess(abs(in_points(got, 16) - in_points(original))[:, :, :3].max(), 4)       # DXT keeps 5 or 6 bits
+                self.assertGreater(abs(in_points(answer, 16) - in_points(original))[:, :, :3].min(), 8)
+
+    def test_a_soft_course_stays_and_a_cut_out_stays_sharp(self):
+        ramp = np.tile(np.clip((np.arange(64) - 20) * 10.0, 0, 255), (64, 1))
+        edge = np.where(np.arange(64) < 32, 0, 255) * np.ones((64, 1))
+        hard = np.where(np.arange(256) < 130, 0, 255) * np.ones((256, 1))
+        pictures = {12: (ramp, [2]), 14: (ramp, [3]), 16: (ramp, [1]), 17: (ramp, [0]), 18: (edge, [2]), 19: (ramp, [0, 2])}
+        for module in self.MODULES:
+            got = self.finish(module, {n: (self.with_alpha(alpha), modes) for n, (alpha, modes) in pictures.items()},
+                              dict.fromkeys(pictures, self.with_alpha(hard)))
+            for number, (alpha, modes) in pictures.items():
+                with self.subTest(module, number=number, modes=modes):
+                    now = got[number][:, :, 3].astype(int)
+                    if number in (12, 14, 19):
+                        self.assertLess(abs(in_points(now[:, :, None])[:, :, 0] - alpha).max(), 6)
+                        self.assertLess(np.diff(now, axis=1).max(), 8)
+                    else:
+                        self.assertLess(abs(now - hard).max(), 2)
+
+    def test_a_soft_course_goes_on_over_the_rim_of_a_picture_that_repeats(self):
+        saw = np.tile(np.linspace(0, 255, 64), (64, 1))
+        for module, number in self.REPEATS.items():
+            with self.subTest(module):
+                hard = self.with_alpha(np.where(np.arange(256) < 128, 0, 255) * np.ones((256, 1)))
+                got = self.finish(module, {number: (self.with_alpha(saw), [2]), 12: (self.with_alpha(saw), [2])},
+                                  {number: hard, 12: hard})
+                self.assertGreater(got[number][:, 0, 3].min(), 80)      # half way from the other side
+                self.assertLess(got[12][:, 0, 3].max(), 10)
+
+    def test_which_alpha_is_soft(self):
+        y, x = np.mgrid[0:64, 0:64] - 31.5
+        away = np.hypot(x, y)
+        patch = np.full((64, 64), 255.0)
+        patch[20:30, 20:30] = 72
+        cases = (("ramp", np.clip(128 + x * 12, 0, 255), True), ("faint cloud", np.clip(60 - away * 2, 0, 60), True),
+                 ("outline", np.where(away < 20, 255, 0), False), ("outline, one point soft", np.clip((20 - away) * 255, 0, 255), False),
+                 ("a patch that lets some through", patch, False), ("ramp down one side", np.clip(128 + y * 12, 0, 255), True),
+                 ("all the same", np.full((64, 64), 200), True), ("one point", np.full((1, 1), 7), True))
+        for what, alpha, soft in cases:
+            with self.subTest(what):
+                self.assertIs(hd_bc.is_soft(alpha.round().astype(np.uint8)), soft)
+
+
+@needs_numpy
+class Colour(unittest.TestCase):
+    """hd_bc.in_the_originals_colour"""
+
+    @staticmethod
+    def points(values, shape=(64, 64)):
+        return np.broadcast_to(np.asarray(values, float), (*shape, 3)).round().astype(np.uint8).copy()
+
+    def test_an_edge_stays_sharp_and_gets_no_halo(self):
+        for what, wrong in (("darker", (-20, -20, -20)), ("another colour", (15, 0, -15)), ("right", (0, 0, 0))):
+            with self.subTest(what):
+                original = self.points(np.where(np.arange(64) < 30, 60, 190)[:, None])
+                answer = original.repeat(4, 0).repeat(4, 1)
+                got = hd_bc.in_the_originals_colour((answer + np.array(wrong)).astype(np.uint8), original, False)
+                self.assertEqual(got.dtype, np.uint8)
+                self.assertLessEqual(abs(got.astype(int) - answer).max(), 1)
+
+    def test_a_change_from_place_to_place_is_followed(self):
+        original = self.points(120)
+        course = np.sin(np.arange(256) / 256 * 2 * np.pi)[:, None] * (20, 10, -20)
+        got = hd_bc.in_the_originals_colour(self.points(120 + course, (256, 256)), original, True)
+        self.assertLessEqual(abs(got.astype(int) - 120).max(), 3)
+
+    def test_the_grain_of_the_original_does_not_come_back(self):
+        """Grain from point to point and from block to block, as DXT1 leaves it."""
+        noise = np.random.default_rng(5)
+        grain = noise.normal(0, 8, (128, 128, 1)) + noise.normal(0, 8, (32, 32, 1)).repeat(4, 0).repeat(4, 1)
+        original, answer = self.points(120 + grain, (128, 128)), self.points(100, (512, 512))
+        got = hd_bc.in_the_originals_colour(answer, original, True).astype(float)
+        self.assertLess(abs(got.mean() - original.mean()), 0.5)
+        self.assertLess(got.std(), 0.25 * original.std())
+        self.assertLess(abs(np.diff(got, axis=1)).max(), 1.5)
+
+    def test_every_size(self):
+        for h, w in ((1, 1), (2, 3), (4, 4), (10, 7), (16, 64), (5, 130)):
+            for repeats in (False, True):
+                with self.subTest(h=h, w=w, repeats=repeats):
+                    original = self.points((200, 150, 30), (h, w))
+                    got = hd_bc.in_the_originals_colour(self.points((180, 160, 35), (4 * h, 4 * w)), original, repeats)
+                    self.assertEqual(got.shape, (4 * h, 4 * w, 3))
+                    self.assertTrue((got == (200, 150, 30)).all())
+
+    def test_a_picture_that_repeats_keeps_doing_so(self):
+        original = self.points(100)
+        answer = self.points(100, (256, 256))
+        answer[:, :48] = 80                                             # only the left rim is wrong
+        middle = np.roll(answer, 128, axis=1)
+        self.assertTrue((np.roll(hd_bc.in_the_originals_colour(answer, original, True), 128, axis=1)
+                         == hd_bc.in_the_originals_colour(middle, original, True)).all())
+        self.assertGreater(hd_bc.in_the_originals_colour(answer, original, True)[:, -1].min(), 103)
+        self.assertTrue((hd_bc.in_the_originals_colour(answer, original, False)[:, -48:] == 100).all())
+
+    def test_black_and_white_do_not_turn_over(self):
+        original = self.points(np.where(np.arange(64) < 32, 0, 255)[:, None, None])
+        answer = self.points(np.where(np.arange(256) < 128, 30, 225)[:, None, None], (256, 256))
+        got = hd_bc.in_the_originals_colour(answer, original, False).astype(int)
+        self.assertLess(got[:100].max(), 6)
+        self.assertGreater(got[-100:].min(), 249)
+
+
 @needs_numpy
 class Sources(Refusals):
     def test_entries_come_from_the_right_archive(self):
@@ -1203,8 +1440,9 @@ class WithTheGames(unittest.TestCase):
 class SameAsBefore(WithTheGames):
     """The converter gives the bytes it gave when the reference was made: in every run, in any order of the stages, and until a change
     alters them. The reference comes from this same code, so it does not show that those bytes are right. That is for others: small
-    levels and LOD bias for DrawnFarAway and SmallLevels, with made-up files; level 0 and the floor for SameAsTheOldConverter. Meshes,
-    sounds and the upscaled set were compared with the old converter when it moved here (93e01173) and are only held still by this."""
+    levels and LOD bias for DrawnFarAway and SmallLevels, with made-up files; level 0 and the floor for SameAsTheOldConverter; the upscaled
+    set for UpscaledMeshes, UpscaledPictures and Colour. The original set's meshes and the sounds were compared with the old converter
+    when it moved here (93e01173) and are only held still by this."""
 
     def same(self, name, kind, got):
         for file, data, want in zip(("stage.tp", "stage_dat.bin"), got, self.stage_files("DOA2U_STAGES_REFERENCE", name, kind)):
@@ -1234,6 +1472,33 @@ class SameAsBefore(WithTheGames):
             got = {file: digest(data) for file, data in sounds.build_sounds(name, self.sources).items()}
             self.assertEqual(sorted(got), sorted(os.listdir(folder)))
             self.assertEqual([file for file in got if got[file] != digest_of(folder, file)], [])
+
+
+@needs_numpy
+class UpscaledMeshesOfTheGames(WithTheGames):
+    @staticmethod
+    def joined(meshes):
+        """[(material, its points in order of size)]. Neighbours that differ in the LOD bias alone are one here: the original set keeps
+        them apart, since it takes DOA2U's bias over."""
+        found = []
+        for mesh in meshes:
+            material, points = UpscaledMeshes.material(mesh), [mesh[0][i:i + 20] for i in range(0, len(mesh[0]), 20)]
+            if found and found[-1][0] == material and "dedicated_vb" not in material:
+                found[-1][1].extend(points)
+            else:
+                found.append((material, points))
+        return [(material, sorted(points)) for material, points in found]
+
+    def test_only_the_named_parts_are_other_ones(self):
+        for name in convert.STAGES:
+            with self.subTest(name):
+                old = self.joined(convert._ASSEMBLE[name](self.sources, False, lambda _: None).meshes)
+                made = convert._ASSEMBLE[name](self.sources, True, lambda _: None)
+                convert._UPSCALED[name].remaster(made, {}, lambda _: None)
+                new = self.joined(made.meshes)
+                self.assertTrue([m for m, _ in new] == [m for m, _ in old], "the materials differ")
+                other = dict.fromkeys(m.get("custom_tag") for (m, points), (_, before) in zip(new, old) if points != before)
+                self.assertEqual([mark for mark in other if mark != UpscaledMeshes.EYES], UpscaledMeshes.ROUNDER[name])
 
 
 @needs_numpy

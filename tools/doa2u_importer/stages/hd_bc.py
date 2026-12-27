@@ -1,17 +1,15 @@
 """New Zack Island with upscaled pictures: what the upscaler gets, and what is made of its answers. Also the picture tools that
-the other two stages use: DXT1/DXT5 in numpy, small levels, normal and cavity maps.
+the other two stages use: DXT1/DXT5 in numpy, small levels, the original's colour and soft edges for an answer.
 
 The upscaler itself is not started here.
 """
-import struct
 from types import SimpleNamespace
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image
 
 from . import FAILED, StageError
-from .doa4_stage import (_clamp_f16, _compute_orthonormal_tangents, _pack_hend3n_vec, _subdivide_strip_loop, _unpack_sh20_verts,
-                         _unswizzle_xbox1)
+from .doa4_stage import _unswizzle_xbox1
 
 
 # Seamless tiling textures (wrap-padded before Real-ESRGAN so zero tiling seams ever appear)
@@ -31,17 +29,12 @@ SKIP_ESRGAN_TIDS = {2, 3, 4, 5, 13, 28, 126, 139, 160, 161, 162, 163, 164}
 LANCZOS_GLOW_TIDS = {26, 36, 101, 104}
 
 
-# Textures that get tangent-space normal maps (+ subtle cavity AO map) for DOA4 sh=0x34:
-#   tex_id -> (norm_w, norm_h, bump_strength, cavity_strength)
-NORMAL_MAP_SPECS = {
-    31:  (256, 256, 2.6, 0.14),   # distant rock spires
-    137: (512, 512, 3.4, 0.18),   # hero arch rock & coastal rocks
-    140: (512, 128, 2.2, 0.12),   # catamaran deck ribbing
-    142: (256, 128, 1.6, 0.08),   # brushed aluminum mast
-    143: (256, 128, 2.8, 0.16),   # metal bolts & plates
-    157: (256, 1024, 3.8, 0.20),  # palm tree bark rings!
-    159: (512, 512, 3.2, 0.16),   # hero grey shoreline cliffs
-}
+# in_the_originals_colour evens the difference out over this many points of the original: the side of a block of DXT1, whose
+# grain stays out that way
+SMOOTH = 4
+# is_soft: the points of the original that a whole step takes. In the three stages the outlines of shapes have 1.0 to 2.8, the soft
+# courses 3.8 and more.
+SOFT = 3.3
 
 
 def decode_doa2u_tex(fmt, w, h, data, unswizzle_fn):
@@ -303,149 +296,6 @@ def encode_rgba_mips(rgba, d3d8_fmt, max_mips=4):
     return (out_fmt, w, h, mips)
 
 
-def generate_normal_and_cavity_maps(rgba, out_w, out_h, bump_strength=3.0, cavity_strength=0.16, tile=True):
-    """Generate a crisp multi-scale tangent-space normal map (R=Nx, G=Ny, B=Nz, A=255)
-    AND a subtle cavity/AO multiply map (bright [1-cav..1+cav*0.35]) from an upscaled RGBA texture."""
-    img = Image.fromarray(rgba[:, :, :3], 'RGB')
-    if img.size != (out_w, out_h):
-        img = img.resize((out_w, out_h), Image.Resampling.LANCZOS)
-    rgb = np.array(img, dtype=np.float32) / 255.0
-    # Perceptual luminance height field
-    lum = 0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]
-
-    def sobel_grad(hmap):
-        if tile:
-            p = np.pad(hmap, 1, mode='wrap')
-        else:
-            p = np.pad(hmap, 1, mode='edge')
-        # Scharr operator (rotational symmetry, crisp detail)
-        gx = (
-            3.0 * p[:-2, 2:] + 10.0 * p[1:-1, 2:] + 3.0 * p[2:, 2:]
-            - 3.0 * p[:-2, :-2] - 10.0 * p[1:-1, :-2] - 3.0 * p[2:, :-2]
-        ) / 32.0
-        gy = (
-            3.0 * p[2:, :-2] + 10.0 * p[2:, 1:-1] + 3.0 * p[2:, 2:]
-            - 3.0 * p[:-2, :-2] - 10.0 * p[:-2, 1:-1] - 3.0 * p[:-2, 2:]
-        ) / 32.0
-        return gx, gy
-
-    # Multi-scale frequency blend: fine micro-detail + medium structural relief + broad form
-    def blur(arr, radius):
-        im = Image.fromarray(np.clip(arr * 255.0, 0, 255).astype(np.uint8), 'L')
-        return np.array(im.filter(ImageFilter.GaussianBlur(radius=radius)), dtype=np.float32) / 255.0
-
-    gx1, gy1 = sobel_grad(lum)
-    gx2, gy2 = sobel_grad(blur(lum, 1.8))
-    gx3, gy3 = sobel_grad(blur(lum, 4.5))
-    gx = (0.45 * gx1 + 0.35 * gx2 + 0.20 * gx3) * bump_strength
-    gy = (0.45 * gy1 + 0.35 * gy2 + 0.20 * gy3) * bump_strength
-
-    # Tangent-space normal: X = -gx, Y = +gy (matching DOA4 stage_HEL sh=0x34), Z = 1.0
-    nx = -gx
-    ny = gy
-    nz = np.ones_like(nx)
-    nlen = np.sqrt(nx * nx + ny * ny + nz * nz) + 1e-6
-    nx /= nlen
-    ny /= nlen
-    nz /= nlen
-
-    norm_rgba = np.empty((out_h, out_w, 4), dtype=np.uint8)
-    norm_rgba[:, :, 0] = np.clip(np.round((nx * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
-    norm_rgba[:, :, 1] = np.clip(np.round((ny * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
-    norm_rgba[:, :, 2] = np.clip(np.round((nz * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
-    norm_rgba[:, :, 3] = 255
-
-    # Subtle cavity/AO multiply map (keeps average brightness ~0.97 so surfaces stay vibrant sunlit!)
-    broad = blur(lum, 6.0)
-    detail = np.clip(lum - broad, -0.35, 0.35)
-    cav = np.clip(0.98 + detail * (cavity_strength * 2.2), 1.0 - cavity_strength, 1.0)
-    cav_u8 = np.clip(np.round(cav * 255.0), 0, 255).astype(np.uint8)
-    cav_rgba = np.stack([cav_u8, cav_u8, cav_u8, np.full_like(cav_u8, 255)], axis=-1)
-    return norm_rgba, cav_rgba
-
-
-def make_sand_micrograin_detail(size=512):
-    """Generate a seamless high-frequency beach-sand micro-grain & subtle shell-sparkle detail map
-    for DOA4 sh=0x22 layer[1] (fmode=6 multiply). Centered near ~0.96 so sand stays bright and warm."""
-    rng = np.random.default_rng(20261222)
-    # Multi-octave tileable sand grain noise via FFT frequency synthesis (100% seamless!)
-    fy = np.fft.fftfreq(size)[:, None]
-    fx = np.fft.fftfreq(size)[None, :]
-    fr = np.sqrt(fx * fx + fy * fy)
-
-    def band(f_lo, f_hi, seed_offset):
-        r = np.random.default_rng(1000 + seed_offset)
-        phase = np.exp(2j * np.pi * r.random((size, size)))
-        w = np.exp(-0.5 * ((fr - 0.5 * (f_lo + f_hi)) / max(1e-4, 0.35 * (f_hi - f_lo))) ** 2)
-        w[0, 0] = 0.0
-        v = np.fft.ifft2(phase * w).real
-        v = v / (np.std(v) + 1e-6)
-        return v
-
-    # Fine individual sand grains + subtle wind-blown micro-ripples
-    fine = band(0.14, 0.42, 1)
-    med = band(0.04, 0.14, 2)
-    # Slight directional wind ripple (horizontal across beach)
-    ripple_w = np.exp(-0.5 * ((fx / 0.015) ** 2 + ((np.abs(fy) - 0.035) / 0.018) ** 2))
-    ripple_w[0, 0] = 0.0
-    rip = np.fft.ifft2(np.exp(2j * np.pi * rng.random((size, size))) * ripple_w).real
-    rip = rip / (np.std(rip) + 1e-6)
-
-    # Subtle bright quartz/shell glints on ~1.5% of sand grains
-    sparkles = (rng.random((size, size)) > 0.985).astype(np.float32) * 0.06
-
-    val = 0.965 + 0.042 * fine + 0.024 * med + 0.018 * rip + sparkles
-    # Slight warm golden tint on bright grains, cool soft shadow in micro-pits
-    r = np.clip(val * 1.005, 0.80, 1.0)
-    g = np.clip(val * 0.998, 0.79, 1.0)
-    b = np.clip(val * 0.985, 0.77, 1.0)
-    out = np.empty((size, size, 4), dtype=np.uint8)
-    out[:, :, 0] = np.round(r * 255.0).astype(np.uint8)
-    out[:, :, 1] = np.round(g * 255.0).astype(np.uint8)
-    out[:, :, 2] = np.round(b * 255.0).astype(np.uint8)
-    out[:, :, 3] = 255
-    return out
-
-
-def make_tropical_env_map(size=256):
-    """Generate a bright New Zack Island tropical sky/sun/lagoon sphere environment reflection map
-    (matching DOA4 stage_MK2.tp Seaside Market sh=0x0C layer[1] mapType=5) for glossy boat hulls."""
-    y = np.linspace(0.0, 1.0, size, dtype=np.float32)[:, None]
-    x = np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
-    # Upper hemisphere: deep azure -> bright cyan sky -> fluffy white clouds + warm sun highlight
-    # Lower hemisphere: bright turquoise lagoon + warm sandy bounce
-    sky_r = 0.45 + 0.42 * np.clip(y * 1.8, 0.0, 1.0)
-    sky_g = 0.68 + 0.25 * np.clip(y * 1.6, 0.0, 1.0)
-    sky_b = 0.95 - 0.05 * np.clip(y * 1.2, 0.0, 1.0)
-
-    # Horizon & lagoon bounce (y > 0.52)
-    sea_t = np.clip((y - 0.48) / 0.16, 0.0, 1.0)
-    r = sky_r * (1.0 - sea_t) + (0.76 + 0.14 * (y - 0.5)) * sea_t
-    g = sky_g * (1.0 - sea_t) + (0.86 + 0.08 * (y - 0.5)) * sea_t
-    b = sky_b * (1.0 - sea_t) + (0.84 + 0.06 * (y - 0.5)) * sea_t
-
-    # Sun specular hotspot in upper-left sky
-    d2 = (x - 0.38) ** 2 + (y - 0.30) ** 2
-    sun = np.exp(-d2 / 0.008) * 0.45 + np.exp(-d2 / 0.05) * 0.15
-    # Soft cumulus cloud bands across upper sky
-    cloud = (
-        np.exp(-((y - 0.28) / 0.11) ** 2)
-        * (0.5 + 0.5 * np.sin(x * 6.28318 * 2.0 + 0.8) * np.cos(x * 6.28318 * 3.0))
-        * 0.22
-    )
-    r = np.clip(r + sun + cloud, 0.0, 1.0)
-    g = np.clip(g + sun * 0.96 + cloud, 0.0, 1.0)
-    b = np.clip(b + sun * 0.88 + cloud, 0.0, 1.0)
-    # Alpha controls reflection blend weight in DOA4 sh=0x0C (~95/255 like Seaside Market tex#294!)
-    a = np.full((size, size), 92, dtype=np.uint8)
-    out = np.empty((size, size, 4), dtype=np.uint8)
-    out[:, :, 0] = np.round(r * 255.0).astype(np.uint8)
-    out[:, :, 1] = np.round(g * 255.0).astype(np.uint8)
-    out[:, :, 2] = np.round(b * 255.0).astype(np.uint8)
-    out[:, :, 3] = a
-    return out
-
-
 def paint_gull_eyes(rgba):
     """Paint a crisp circular glossy dark gull eye swatch (dark iris + tiny sunlit catchlight) in the
     completely unused pure-white bottom-left corner of 512x512 HD tex 21 (centered at px (48, 464), r=24px).
@@ -533,6 +383,66 @@ def finished_picture(pictures, sent, tid, log):
     return found
 
 
+def in_the_originals_colour(answer, original, repeats):
+    """The upscaler's answer, (4h, 4w, 3), with the colour of the original, (h, w, 3): it makes some pictures lighter, darker or of
+    another shade. Only the smooth part of the difference is put right, so that edges stay as they are and the original's grain does
+    not come back. `repeats`: the picture goes on at its other side."""
+    h, w = original.shape[:2]
+    off = original - answer.reshape(h, 4, w, 4, 3).mean((1, 3))
+    reach = 3 * SMOOTH
+    weights = np.exp(-0.5 * (np.arange(-reach, reach + 1) / SMOOTH) ** 2)
+    weights /= weights.sum()
+    rim = (reach + 1, reach + 1)                                    # as far as the weights reach, and a point for the enlarging
+    off = np.pad(off, (rim, rim, (0, 0)), mode='wrap' if repeats else 'edge')
+    for _ in range(2):                                              # down, then across
+        off = sum(weight * off[i:len(off) - 2 * reach + i] for i, weight in enumerate(weights)).swapaxes(0, 1)
+    size = (4 * w + 8, 4 * h + 8)
+    off = np.dstack([np.asarray(Image.fromarray(off[:, :, c].astype(np.float32)).resize(size, Image.Resampling.BILINEAR))
+                     for c in range(3)])[4:-4, 4:-4]
+    return np.clip(np.round(answer + off), 0, 255).astype(np.uint8)
+
+
+def is_soft(alpha):
+    """Whether an alpha is a course (snow that runs out over rock, clouds, foam) and not the outline of a shape. What counts is how
+    many points a whole step from clear to solid takes, on the average over all steps by their height."""
+    steps = np.concatenate([abs(np.diff(alpha.astype(float), axis=axis)).ravel() for axis in (0, 1)])
+    return bool(255 * steps.sum() >= SOFT * (steps ** 2).sum())
+
+
+def blended_numbers(meshes):
+    """The pictures whose alpha only blends or adds: no material cuts a shape out with it."""
+    modes = {}
+    for _, _, _, mat in meshes:
+        modes.setdefault(mat['tex0'], set()).add(mat.get('alpha_mode', 0))
+    return {tid for tid, used in modes.items() if used & {2, 3} and 1 not in used}
+
+
+def finished_points(p, pictures, tid, log):
+    """The points of picture `tid` for the stage, out of a plan and the upscaler's answers: in the original's colour, and with the
+    original's own alpha, enlarged as the game's GPU would draw it, where that is a soft course that blends. The upscaler makes such
+    an edge harder. None when an answer is missing."""
+    done = finished_picture(pictures, p.sent, tid, log)
+    if done is None:
+        return None
+    _, w, h, rgba = p.decoded[tid]
+    px, py, tw, th, has_alpha = p.pad_info[tid]
+
+    def inside(picture, times):
+        return np.asarray(picture)[py * times:(py + h) * times, px * times:(px + w) * times]
+
+    colour = in_the_originals_colour(inside(done[0], 4), inside(p.sent[f'tex_{tid:03d}_rgb'], 1), px > 0)
+    alpha = np.full((4 * h, 4 * w), 255, dtype=np.uint8)
+    if has_alpha:
+        if tid in p.blended and is_soft(rgba[:, :, 3]):
+            sent = p.sent[f'tex_{tid:03d}_a'].convert('L')
+            done[1] = sent.resize((sent.width * 4, sent.height * 4), Image.Resampling.BILINEAR)
+        alpha = inside(done[1], 4)
+    if (tw, th) != (4 * w, 4 * h):
+        colour = np.asarray(Image.fromarray(colour, 'RGB').resize((tw, th), Image.Resampling.LANCZOS))
+        alpha = np.asarray(Image.fromarray(alpha.copy(), 'L').resize((tw, th), Image.Resampling.LANCZOS))
+    return np.dstack([colour, alpha])
+
+
 # ---- the stage ----
 
 
@@ -580,211 +490,41 @@ def plan(made):
                 a_pad = a_ch
             sent[f'tex_{tid:03d}_a'] = Image.fromarray(np.stack([a_pad, a_pad, a_pad], axis=-1), 'RGB')
         pad_info[tid] = (px, py, tw, th, has_alpha)
-    return SimpleNamespace(sent=sent, decoded=decoded, pad_info=pad_info, used_tids=used_tids)
+    return SimpleNamespace(sent=sent, decoded=decoded, pad_info=pad_info, blended=blended_numbers(made.meshes))
 
 
 def _pack(p, pictures, log):
-    """The stage's new pictures, its normal and cavity maps and its two made pictures, from a plan and the finished pictures."""
-    sent, decoded, pad_info, used_tids = p.sent, p.decoded, p.pad_info, p.used_tids
-    # Assemble final upscaled RGBA arrays + encode DXT1/DXT5 + mipmaps!
-    hd_tex_overrides = {}   # tid -> (d3d8_fmt, w, h, [mip_bytes...])
-    hd_rgba_map = {}
-    for tid in used_tids:
-        fmt, w, h, rgba = decoded[tid]
+    """{number: new picture} from a plan and the finished pictures."""
+    new = {}
+    for tid, (fmt, w, h, rgba) in p.decoded.items():
         if tid in SKIP_ESRGAN_TIDS:
             if tid == 160:  # Smooth sky vertical gradient: 16x128 -> 16x512 smooth ARGB
                 sm = np.array(Image.fromarray(rgba, 'RGBA').resize((16, 512), Image.Resampling.LANCZOS), dtype=np.uint8)
-                hd_tex_overrides[tid] = encode_rgba_mips(sm, 0x06, max_mips=0)
+                new[tid] = encode_rgba_mips(sm, 0x06, max_mips=0)
             continue
         if tid in LANCZOS_GLOW_TIDS:
             tw, th = min(512, w * 2), min(512, h * 2)
             up = np.array(Image.fromarray(rgba, 'RGBA').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
-            hd_tex_overrides[tid] = encode_rgba_mips(up, fmt, max_mips=2)
+            new[tid] = encode_rgba_mips(up, fmt, max_mips=2)
             continue
 
-        done = finished_picture(pictures, sent, tid, log)
-        if done is None:
+        points = finished_points(p, pictures, tid, log)
+        if points is None:
             continue
-        px, py, tw, th, has_alpha = pad_info[tid]
-        rgb_up = np.array(done[0], dtype=np.uint8)
-        if px or py:
-            rgb_up = rgb_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
-        if rgb_up.shape[1] != tw or rgb_up.shape[0] != th:
-            rgb_up = np.array(Image.fromarray(rgb_up, 'RGB').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
-
-        if has_alpha:
-            a_up = np.array(done[1], dtype=np.uint8)
-            if px or py:
-                a_up = a_up[py * 4 : py * 4 + h * 4, px * 4 : px * 4 + w * 4]
-            if a_up.shape[1] != tw or a_up.shape[0] != th:
-                a_up = np.array(Image.fromarray(a_up, 'L').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
-            final_rgba = np.dstack([rgb_up, a_up])
-        else:
-            final_rgba = np.dstack([rgb_up, np.full((th, tw), 255, dtype=np.uint8)])
-
         if tid == 21:
-            final_rgba = paint_gull_eyes(final_rgba)
+            points = paint_gull_eyes(points)
         elif tid == 127:
-            final_rgba = clean_duck_eye_tex(final_rgba)
-        hd_rgba_map[tid] = final_rgba
+            points = clean_duck_eye_tex(points)
         # Full mip chain (up to 4 mips) eliminates shimmering on all upscaled surfaces!
         # Encode duck eye tex 127 as lossless ARGB8888 (0x06) so yellow surround matches tex 126 bit-for-bit!
-        enc_fmt = 0x06 if tid == 127 else fmt
-        hd_tex_overrides[tid] = encode_rgba_mips(final_rgba, enc_fmt, max_mips=4)
-
-    # Generate PBR Normal Maps + Cavity Maps for sh=0x34 materials
-    normal_maps = {}  # tid -> (norm_tex_tuple, cav_tex_tuple)
-    for tid, (nw, nh, bstr, cstr) in NORMAL_MAP_SPECS.items():
-        if tid in hd_rgba_map:
-            src_rgba = hd_rgba_map[tid]
-        else:
-            src_rgba = decoded[tid][3]
-        norm_rgba, cav_rgba = generate_normal_and_cavity_maps(
-            src_rgba, nw, nh, bump_strength=bstr, cavity_strength=cstr, tile=(tid in TILING_TIDS)
-        )
-        # DOA4 sh=0x34 uses ARGB8888 (fmt=0x06 -> X360 0x86) for zero-artifact normal maps + DXT1 for cavity!
-        norm_tex = encode_rgba_mips(norm_rgba, 0x06, max_mips=3)
-        cav_tex = encode_rgba_mips(cav_rgba, 0x0C, max_mips=3)
-        normal_maps[tid] = (norm_tex, cav_tex)
-
-    # Seamless beach-sand micro-grain detail map (sh=0x22 layer[1])
-    sand_detail_rgba = make_sand_micrograin_detail(512)
-    sand_detail_tex = encode_rgba_mips(sand_detail_rgba, 0x0C, max_mips=4)
-
-    # Tropical sky/sun/lagoon sphere environment reflection map (sh=0x0C layer[1] mapType=5)
-    env_rgba = make_tropical_env_map(256)
-    tropical_env_tex = encode_rgba_mips(env_rgba, 0x0F, max_mips=2)
-    return {
-        'hd_tex_overrides': hd_tex_overrides,
-        'normal_maps': normal_maps,
-        'sand_detail_tex': sand_detail_tex,
-        'tropical_env_tex': tropical_env_tex,
-    }
+        new[tid] = encode_rgba_mips(points, 0x06 if tid == 127 else fmt, max_mips=4)
+    return new
 
 
 def remaster(made, pictures, log):
-    """Upgrade New Zack Island (stage_BC) to DOA4 Xbox 360 HD quality:
-    1. Replace all 49 used textures with GPU 4x Real-ESRGAN upscaled + full Xbox 360 mipmap chains.
-    2. Upgrade beach sand (tex 153/150) to native DOA4 sh=0x22 (2-layer micro-grain detail + live shadows).
-    3. Upgrade hero rocks, cliffs, palm bark, & boat metal (tex 31/137/140/142/143/157/159) to native DOA4
-       sh=0x34 (tangent-space ARGB8888 normal maps + subtle cavity AO + specular + orthonormal TANG0).
-    4. Upgrade catamaran boat hulls (tex 141/139) to native DOA4 sh=0x0C (tropical sky/sun env reflection).
-    5. Apply crease-preserving Loop subdivision to hero palm trunks (tex 157) & catamaran hulls (tex 141)."""
-    textures, merged_meshes = made.textures, made.meshes
-    pack = _pack(plan(made), pictures, log)
-
-    # 1. Replace base textures with 4x Real-ESRGAN + mipmap chains
-    replaced = 0
-    for tid, hd_tex in pack['hd_tex_overrides'].items():
-        if tid < len(textures):
-            textures[tid] = hd_tex
-            replaced += 1
-
-    # 2. Append PBR normal maps, cavity maps, sand micro-grain detail map, & tropical env map
-    norm_tex_ids = {}  # base_tid -> (norm_tid, cav_tid)
-    for base_tid, (norm_tex, cav_tex) in sorted(pack['normal_maps'].items()):
-        n_id = len(textures); textures.append(norm_tex)
-        c_id = len(textures); textures.append(cav_tex)
-        norm_tex_ids[base_tid] = (n_id, c_id)
-
-    sand_detail_tid = len(textures)
-    textures.append(pack['sand_detail_tex'])
-    tropical_env_tid = len(textures)
-    textures.append(pack['tropical_env_tex'])
-
-    upgraded_22 = upgraded_34 = upgraded_0c = subdivided_static = 0
-    new_meshes = []
-    for vb, nv, idxs, mat in merged_meshes:
-        sh = mat.get('shader', 0x04)
-        t0 = mat.get('tex0', -1)
-
-        # A. Beach sand (tex 153 & 150, sh=0x20) -> DOA4 sh=0x22 (4x sand + 6x tiled micro-grain detail + LIVE SHADOWS!)
-        if sh == 0x20 and t0 in (153, 150):
-            has_sentinel = (mat.get('custom_tag') == 0xD2F90030)
-            vb24 = bytearray(nv * 24)
-            detail_scale = 6.0 if t0 == 153 else 5.0
-            for vi in range(nv):
-                x, y, z, npk, u, v = struct.unpack_from('>3fI2e', vb, vi * 20)
-                if vi == 0 and has_sentinel:
-                    struct.pack_into('>3fI4e', vb24, 0, x, y, z, npk, 0.0, 0.0, 0.0, 0.0)
-                else:
-                    u0, v0 = float(u), float(v)
-                    struct.pack_into('>3fI4e', vb24, vi * 24, x, y, z, npk,
-                                     _clamp_f16(u0), _clamp_f16(v0),
-                                     _clamp_f16(u0 * detail_scale), _clamp_f16(v0 * detail_scale))
-            nmat = dict(mat)
-            nmat['shader'] = 0x22
-            nmat['tex1'] = sand_detail_tid
-            nmat['lit'] = {
-                'diff': (1.08, 1.06, 1.02) if t0 == 153 else (1.02, 1.02, 1.02),
-                'spec': (0.48, 0.45, 0.38) if t0 == 153 else (0.60, 0.58, 0.54),
-                'amb':  (1.15, 1.12, 1.06) if t0 == 153 else (0.98, 0.96, 0.96),
-                'shin': 22.0 if t0 == 153 else 38.0,
-            }
-            new_meshes.append((bytes(vb24), nv, idxs, nmat))
-            upgraded_22 += 1
-            continue
-
-        # B. Hero rocks, cliffs, palm bark, boat metal (sh=0x20, non-dynamic) -> DOA4 sh=0x34 Tangent-Space Normal Map!
-        if sh == 0x20 and t0 in norm_tex_ids and not mat.get('dedicated_vb'):
-            verts = _unpack_sh20_verts(vb, nv)
-            cur_idxs = idxs
-            # Crease-preserving 1x Loop subdivision on curved palm trunks (tex 157)
-            if t0 == 157 and nv < 6000:
-                verts, cur_idxs = _subdivide_strip_loop(verts, cur_idxs, smooth_strength=0.72)
-                subdivided_static += 1
-            nv_new = len(verts)
-            tangs = _compute_orthonormal_tangents(verts, cur_idxs)
-            vb32 = bytearray(nv_new * 32)
-            for vi, (x, y, z, nx, ny, nz, u, v) in enumerate(verts):
-                npk = _pack_hend3n_vec(nx, ny, nz)
-                uf, vf = _clamp_f16(u), _clamp_f16(v)
-                struct.pack_into('>3fI6eI', vb32, vi * 32, x, y, z, npk, uf, vf, uf, vf, uf, vf, tangs[vi])
-            n_tid, c_tid = norm_tex_ids[t0]
-            nmat = dict(mat)
-            nmat['shader'] = 0x34
-            nmat['tex1'] = c_tid
-            nmat['tex2'] = n_tid
-            is_metal = (t0 in (140, 142, 143))
-            nmat['lit'] = {
-                'diff': (1.0, 1.0, 1.0),
-                'spec': (0.75, 0.75, 0.78) if is_metal else (0.42, 0.41, 0.38),
-                'amb':  (0.74, 0.76, 0.80) if is_metal else (0.80, 0.80, 0.82),
-                'shin': 52.0 if is_metal else 32.0,
-            }
-            new_meshes.append((bytes(vb32), nv_new, cur_idxs, nmat))
-            upgraded_34 += 1
-            continue
-
-        # C. Catamaran fiberglass hulls (tex 141, 139, sh=0x20) -> DOA4 sh=0x0C Tropical Environment Reflection!
-        if sh == 0x20 and t0 in (141, 139) and not mat.get('dedicated_vb'):
-            verts = _unpack_sh20_verts(vb, nv)
-            cur_idxs = idxs
-            if t0 == 141 and nv < 6000:
-                verts, cur_idxs = _subdivide_strip_loop(verts, cur_idxs, smooth_strength=0.75)
-                subdivided_static += 1
-            nv_new = len(verts)
-            vb24 = bytearray(nv_new * 24)
-            for vi, (x, y, z, nx, ny, nz, u, v) in enumerate(verts):
-                npk = _pack_hend3n_vec(nx, ny, nz)
-                uf, vf = _clamp_f16(u), _clamp_f16(v)
-                struct.pack_into('>3fI4e', vb24, vi * 24, x, y, z, npk, uf, vf, uf, vf)
-            nmat = dict(mat)
-            nmat['shader'] = 0x0C
-            nmat['tex1'] = tropical_env_tid
-            nmat['lit'] = {
-                'diff': (1.0, 1.0, 1.0),
-                'spec': (0.68, 0.68, 0.72),
-                'amb':  (0.82, 0.84, 0.88),
-                'shin': 46.0,
-            }
-            new_meshes.append((bytes(vb24), nv_new, cur_idxs, nmat))
-            upgraded_0c += 1
-            continue
-
-        new_meshes.append((vb, nv, idxs, mat))
-
-    merged_meshes[:] = new_meshes
-    log(f"  [BC HD Remaster] {replaced} 4x Real-ESRGAN textures (+mips), +{len(norm_tex_ids)*2+2} PBR maps; "
-          f"sh=0x22 sand={upgraded_22}, sh=0x34 normal={upgraded_34}, sh=0x0C env={upgraded_0c}, "
-          f"subdivided_static={subdivided_static}")
+    """Puts New Zack Island's upscaled pictures in. The meshes and materials stay the original set's; what is rounder here, the
+    coconuts and the ducks, convert.py has made so."""
+    new = _pack(plan(made), pictures, log)
+    for tid, picture in new.items():
+        made.textures[tid] = picture
+    log(f"  [BC] {len(new)} upscaled pictures")

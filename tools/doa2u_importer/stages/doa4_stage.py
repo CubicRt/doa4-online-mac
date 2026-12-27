@@ -232,95 +232,6 @@ def _unpack_sh20_verts(vb, nv):
     return out
 
 
-def _compute_orthonormal_tangents(verts_xyz_n_uv, idxs):
-    nv = len(verts_xyz_n_uv)
-    tx = [0.0] * nv; ty = [0.0] * nv; tz = [0.0] * nv
-    for k in range(len(idxs) - 2):
-        a, b, c = idxs[k], idxs[k + 1], idxs[k + 2]
-        if a == b or b == c or a == c:
-            continue
-        if k & 1:
-            b, c = c, b
-        p0, p1, p2 = verts_xyz_n_uv[a], verts_xyz_n_uv[b], verts_xyz_n_uv[c]
-        e1x, e1y, e1z = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-        e2x, e2y, e2z = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-        du1, dv1 = p1[6] - p0[6], p1[7] - p0[7]
-        du2, dv2 = p2[6] - p0[6], p2[7] - p0[7]
-        det = du1 * dv2 - du2 * dv1
-        if abs(det) < 1e-8:
-            continue
-        inv = 1.0 / det
-        tux = (e1x * dv2 - e2x * dv1) * inv
-        tuy = (e1y * dv2 - e2y * dv1) * inv
-        tuz = (e1z * dv2 - e2z * dv1) * inv
-        for vi in (a, b, c):
-            tx[vi] += tux; ty[vi] += tuy; tz[vi] += tuz
-    tang_pk = []
-    for vi, (_, _, _, nx, ny, nz, _, _) in enumerate(verts_xyz_n_uv):
-        # Gram-Schmidt orthonormalize T against N (dot(N, T) == 0, matching DOA4 sh=0x34!)
-        dot_nt = tx[vi] * nx + ty[vi] * ny + tz[vi] * nz
-        ox = tx[vi] - nx * dot_nt
-        oy = ty[vi] - ny * dot_nt
-        oz = tz[vi] - nz * dot_nt
-        ol = math.sqrt(ox * ox + oy * oy + oz * oz)
-        if ol < 1e-6:
-            ax, ay, az = (0.0, 1.0, 0.0) if abs(ny) < 0.9 else (1.0, 0.0, 0.0)
-            ox = ay * nz - az * ny
-            oy = az * nx - ax * nz
-            oz = ax * ny - ay * nx
-        tang_pk.append(_pack_hend3n_vec(ox, oy, oz))
-    return tang_pk
-
-
-def _compute_smooth_normals_from_sh04(vb, nv, idxs):
-    """Unpack sh=0x04 (>3fI2e) vertices and compute smooth area-weighted vertex normals
-    welded by quantized XYZ position so uniform-lit meshes can be promoted to sh=0x22 / sh=0x34."""
-    pts = []
-    uvs = []
-    for vi in range(nv):
-        x, y, z, _col, u, v = struct.unpack_from('>3fI2e', vb, vi * 20)
-        pts.append((x, y, z))
-        uvs.append((float(u), float(v)))
-    acc = {}
-    for k in range(len(idxs) - 2):
-        a, b, c = idxs[k], idxs[k + 1], idxs[k + 2]
-        if a == b or b == c or a == c:
-            continue
-        if k & 1:
-            b, c = c, b
-        p0, p1, p2 = pts[a], pts[b], pts[c]
-        e1x, e1y, e1z = p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]
-        e2x, e2y, e2z = p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]
-        fnx = e1y * e2z - e1z * e2y
-        fny = e1z * e2x - e1x * e2z
-        fnz = e1x * e2y - e1y * e2x
-        if fnx * fnx + fny * fny + fnz * fnz < 1e-12:
-            continue
-        for vi in (a, b, c):
-            px, py, pz = pts[vi]
-            key = (int(round(px * 1000.0)), int(round(py * 1000.0)), int(round(pz * 1000.0)))
-            cur = acc.get(key)
-            if cur is None:
-                acc[key] = [fnx, fny, fnz]
-            else:
-                cur[0] += fnx; cur[1] += fny; cur[2] += fnz
-    out = []
-    for vi in range(nv):
-        px, py, pz = pts[vi]
-        key = (int(round(px * 1000.0)), int(round(py * 1000.0)), int(round(pz * 1000.0)))
-        n = acc.get(key)
-        if n is not None:
-            nl = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
-            if nl > 1e-8:
-                nx, ny, nz = n[0] / nl, n[1] / nl, n[2] / nl
-            else:
-                nx, ny, nz = 0.0, 1.0, 0.0
-        else:
-            nx, ny, nz = 0.0, 1.0, 0.0
-        out.append((px, py, pz, nx, ny, nz, uvs[vi][0], uvs[vi][1]))
-    return out
-
-
 def _subdivide_strip_loop(verts_xyz_n_uv, strip_idxs, smooth_strength=0.80):
     """Crease-preserving 1-level Loop subdivision on a triangle strip.
     - Spatial adjacency is welded by quantized (x, y, z) so UV seams stay watertight & smoothly shaded!
@@ -555,26 +466,7 @@ def _build_geodecl(chunks, vbuf_start_idx, ibuf_start_idx):
         struct.pack_into('>I', buf, 0x30 + k * 4, so)
         struct.pack_into('>7I', buf, so, stride_off, 1, ibuf_start_idx + k, ni, 4, nv, 1)
         elems = [(0x00, 0x002A23B9, 0, 0)]  # POS0 (FLOAT3)
-        if sh == 0x34:
-            # DOA4 Native Tangent-Space Normal Map + Specular (32-byte stride, matches stage_HEL/MK2 sh=0x34!)
-            bumpy = [
-                (0x0C, 0x002A2190, 3, 0),  # NORM0 (HEND3N)
-                (0x10, 0x002C235F, 5, 0),  # TEX0 (FLOAT16_2)
-                (0x14, 0x002C235F, 5, 1),  # TEX1 (FLOAT16_2)
-                (0x18, 0x002C235F, 5, 2),  # TEX2 (FLOAT16_2)
-                (0x1C, 0x002A2190, 6, 0),  # TANG0 (HEND3N)
-            ]
-            elems.extend(bumpy)
-            vstride = 0x20
-        elif sh in (0x22, 0x0C):
-            # DOA4 2-Layer Lit+Detail+Shadow (0x22) or Lit+EnvMap (0x0C) (24-byte stride!)
-            elems.extend([
-                (0x0C, 0x002A2190, 3, 0),  # NORM0 (HEND3N)
-                (0x10, 0x002C235F, 5, 0),  # TEX0 (FLOAT16_2)
-                (0x14, 0x002C235F, 5, 1),  # TEX1 (FLOAT16_2)
-            ])
-            vstride = 0x18
-        elif sh in (0x20, 0x01):
+        if sh in (0x20, 0x01):
             elems.extend([
                 (0x0C, 0x002A2190, 3, 0),  # NORM0 (HEND3N)
                 (0x10, 0x002C235F, 5, 0),  # TEX0 (FLOAT16_2)
@@ -596,15 +488,9 @@ def _build_geodecl(chunks, vbuf_start_idx, ibuf_start_idx):
 
 
 def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
-    """Exact DOA4 Xbox 360 material block: supports 0x04, 0x01, 0x20, 0x22 (2-layer detail + live shadows),
-    0x0C (lit + sphere env reflection), and 0x34 (tangent-space normal map + cavity + specular)."""
+    """Exact DOA4 Xbox 360 material block: supports 0x04, 0x01 and 0x20 (lit + live shadows)."""
     sh = mat.get('shader', 0x04)
-    if sh in (0x22, 0x34):
-        ntex = 3
-    elif sh in (0x20, 0x0C):
-        ntex = 2
-    else:
-        ntex = 1
+    ntex = 2 if sh == 0x20 else 1
     b = bytearray(0xC0 + ntex * 0x40)
     lod_bias = mat.get('lod_bias', LOD_BIAS)
     alpha_mode = mat.get('alpha_mode', 2 if mat.get('alpha') else 0)
@@ -628,7 +514,7 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
     struct.pack_into('>I', b, 0x20, 0x80)      # color block offset
     struct.pack_into('>I', b, 0x30, sh)
     struct.pack_into('>I', b, 0x34, 1)
-    struct.pack_into('>I', b, 0x3C, 1 if sh == 0x0C else 0xFFFFFFFF)
+    struct.pack_into('>I', b, 0x3C, 0xFFFFFFFF)
     # Render states (+0x50 blend, +0x54 src, +0x58 dst, +0x60 atest, +0x64 aref, +0x68 zwrite, +0x70 cull)
     if alpha_mode == 1:  # Cutout foliage (palm fronds): alpha test ON + Z-write ON
         struct.pack_into('>I', b, 0x50, 1)
@@ -656,43 +542,23 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
         struct.pack_into('>I', b, 0x58, 7)
         struct.pack_into('>I', b, 0x68, 0 if zwrite_override is False else 1)
     struct.pack_into('>I', b, 0x70, cull_mode)
-    if sh in (0x20, 0x01, 0x22, 0x0C, 0x34):
+    if sh in (0x20, 0x01):
         lit = mat.get('lit', {'diff': (1.0, 1.0, 1.0), 'spec': (0.25, 0.25, 0.25), 'amb': (0.72, 0.74, 0.78), 'shin': 6.0})
         struct.pack_into('>3f', b, 0x80, *lit['diff'])
         struct.pack_into('>3f', b, 0x90, *lit['spec'])
         struct.pack_into('>3f', b, 0xA0, *lit['amb'])
         struct.pack_into('>f',  b, 0xB0, lit['shin'])
-        if sh == 0x34:
-            # Layer 0: Albedo (mapType=1, fmode=0)
-            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 1); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, lod_bias)
-            # Layer 1: Subtle Cavity/AO Multiply (mapType=1, fmode=6)
-            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 1); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>I', b, 0x110, 6); struct.pack_into('>f', b, 0x124, lod_bias)
-            # Layer 2: Tangent-Space Normal Map (mapType=6, ARGB8888)
-            struct.pack_into('>I', b, 0x140, 2); struct.pack_into('>I', b, 0x144, 6); struct.pack_into('>I', b, 0x148, mat['tex2']); struct.pack_into('>f', b, 0x164, lod_bias)
-        elif sh == 0x22:
-            # Layer 0: Albedo (mapType=0, fmode=0)
-            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 0); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, lod_bias)
-            # Layer 1: Tiled Micro-Grain Detail Multiply (mapType=0, fmode=6)
-            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 0); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>I', b, 0x110, 6); struct.pack_into('>f', b, 0x124, lod_bias)
-            # Layer 2: DOA4 Live Real-Time Fighter Shadow Map (idx=2, mapType=1, texId=0xFFFFFFFF)
-            struct.pack_into('>I', b, 0x140, 2); struct.pack_into('>I', b, 0x144, 1); struct.pack_into('>I', b, 0x148, 0xFFFFFFFF); struct.pack_into('>f', b, 0x164, 0.0)
-        elif sh == 0x0C:
-            # Layer 0: Albedo (mapType=1)
-            struct.pack_into('>I', b, 0xC0, 0); struct.pack_into('>I', b, 0xC4, 1); struct.pack_into('>I', b, 0xC8, mat['tex0']); struct.pack_into('>f', b, 0xE4, lod_bias)
-            # Layer 1: Sphere Environment Reflection Map (mapType=5)
-            struct.pack_into('>I', b, 0x100, 1); struct.pack_into('>I', b, 0x104, 5); struct.pack_into('>I', b, 0x108, mat['tex1']); struct.pack_into('>f', b, 0x124, lod_bias)
-        else:
-            # Layer 0 (+0xC0): Albedo diffuse map (mapType = 0)
-            struct.pack_into('>I', b, 0xC0, 0)
-            struct.pack_into('>I', b, 0xC4, 0)
-            struct.pack_into('>I', b, 0xC8, mat['tex0'])
-            struct.pack_into('>f', b, 0xE4, lod_bias)
-            if sh == 0x20:
-                # Layer 1 (+0x100): DOA4 Live Real-Time Fighter Shadow Map (idx=1, mapType=1, texId=0xFFFFFFFF)
-                struct.pack_into('>I', b, 0x100, 1)
-                struct.pack_into('>I', b, 0x104, 1)
-                struct.pack_into('>I', b, 0x108, 0xFFFFFFFF)
-                struct.pack_into('>f', b, 0x124, 0.0)
+        # Layer 0 (+0xC0): Albedo diffuse map (mapType = 0)
+        struct.pack_into('>I', b, 0xC0, 0)
+        struct.pack_into('>I', b, 0xC4, 0)
+        struct.pack_into('>I', b, 0xC8, mat['tex0'])
+        struct.pack_into('>f', b, 0xE4, lod_bias)
+        if sh == 0x20:
+            # Layer 1 (+0x100): DOA4 Live Real-Time Fighter Shadow Map (idx=1, mapType=1, texId=0xFFFFFFFF)
+            struct.pack_into('>I', b, 0x100, 1)
+            struct.pack_into('>I', b, 0x104, 1)
+            struct.pack_into('>I', b, 0x108, 0xFFFFFFFF)
+            struct.pack_into('>f', b, 0x124, 0.0)
     else:
         struct.pack_into('>3f', b, 0x80, 1.0, 1.0, 1.0)
         struct.pack_into('>3f', b, 0x90, 1.0, 1.0, 1.0)
@@ -781,10 +647,10 @@ def build_doa4_stage_tp(aqu_template_raw, textures, merged_meshes):
     dummy_mat = {'tex0': 0, 'alpha': False}
     dummy_list = [(dummy_vb, 3, [0, 0, 0], dummy_mat)]
 
-    # Split meshes: ObjGeo[0] = shader 0x04 / 0x34 (normal-mapped) / 0x0C (env-mapped) / 0x01;
-    # ObjGeo[1] = shader 0x20 / 0x22 (opaque lit arena floor/walls/props with LIVE FIGHTER SHADOWS via 0x8229BB10!).
-    obj0_meshes = [m for m in merged_meshes if m[3].get('shader', 0x04) not in (0x20, 0x22)] or dummy_list
-    obj1_meshes = [m for m in merged_meshes if m[3].get('shader', 0x04) in (0x20, 0x22)] or dummy_list
+    # Split meshes: ObjGeo[0] = shader 0x04 / 0x01;
+    # ObjGeo[1] = shader 0x20 (opaque lit arena floor/walls/props with LIVE FIGHTER SHADOWS via 0x8229BB10!).
+    obj0_meshes = [m for m in merged_meshes if m[3].get('shader', 0x04) != 0x20] or dummy_list
+    obj1_meshes = [m for m in merged_meshes if m[3].get('shader', 0x04) == 0x20] or dummy_list
 
     chunks0 = _pack_chunks(obj0_meshes)    # Obj 0: sky + alpha + cutout + Slot 1
     chunks1 = _pack_chunks(obj1_meshes)    # Obj 1: opaque lit arena geometry + LIVE SHADOWS!
