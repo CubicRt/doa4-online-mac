@@ -1,15 +1,5 @@
 #include "doa4_doa2u_stages.h"
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,6 +20,7 @@
 #include <rex/kernel/heap.h>
 #include <rex/logging/logger.h>
 #include <rex/memory.h>
+#include <rex/platform/file.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 #include <rex/ui/ui_system.h>
@@ -180,10 +171,6 @@ constexpr uint32_t kMatCloudReflTag    = 0xD2F90016u;  // Dynamic BC drifting oc
 constexpr uint32_t kMatBreathTag       = 0xD2F90018u;  // Dynamic GL1+GL2 fighter cold-breath vapor puffs (64 quads)
 constexpr uint32_t kMatGl1SnowFloorTag = 0xD2F90019u;  // Dynamic GL1 real-time 3D deformable deep-snow floor (obj[165])
 constexpr uint32_t kMatGl1RabbitTag    = 0xD2F9001Au;  // Dynamic GL1 authentic DOA2U white-furred snow rabbit (pdg01)
-constexpr uint32_t kMatSeaFishATag     = 0xD2F90020u;  // Dynamic SEA fish school A (obj[28] x 24)
-constexpr uint32_t kMatSeaFishBTag     = 0xD2F90021u;  // Dynamic SEA fish school B (obj[30] x 24)
-constexpr uint32_t kMatSeaFishCTag     = 0xD2F90022u;  // Dynamic SEA fish school C (obj[31] x 20)
-constexpr uint32_t kMatSeaAngelTag     = 0xD2F90023u;  // Dynamic SEA angelfish school (obj[52] x 12)
 constexpr uint32_t kMatSeaGodraysTag   = 0xD2F90024u;  // Dynamic SEA 8 scrolling volumetric god-rays (obj[4..11])
 constexpr uint32_t kMatSeaSurfaceTag   = 0xD2F90025u;  // Dynamic SEA rippling overhead ocean surface (obj[12])
 constexpr uint32_t kMatSeaCausticsTag  = 0xD2F90026u;  // Dynamic SEA shimmering seafloor caustics (obj[15])
@@ -197,7 +184,7 @@ constexpr uint32_t kMatSeaSpecialTag   = 0xD2F9002Du;  // Dynamic SEA special sw
 constexpr uint32_t kMatSeaBubblesTag   = 0xD2F9002Eu;  // Dynamic SEA rising underwater air bubbles (96 quads)
 constexpr uint32_t kMatSeaJellyTentTag = 0xD2F9002Fu;  // Dynamic SEA 10 pulsing jellyfish outer bell (obj[40] tex 47)
 constexpr uint32_t kMatSeaJellyArmsTag = 0xD2F90092u;  // Dynamic SEA 10 pulsing jellyfish trailing tentacles (obj[40] tex 48)
-constexpr uint32_t kMatSeaSparksTag    = 0xD2F90039u;  // Dynamic SEA chain/arch hit spark & bubble bursts (48 quads)
+constexpr uint32_t kMatSeaSparksTag    = 0xD2F90039u;  // SEA, 48 quads that are not used
 constexpr uint32_t kMatSeaShark2Tag    = 0xD2F9003Au;  // Dynamic SEA big swimmer C (obj[38] x 1)
 constexpr uint32_t kMatSeaWaterDomeTag = 0xD2F9003Bu;  // Dynamic SEA overhead water dome (obj[3,13], 31-frame 0x77ED00!)
 constexpr uint32_t kMatSeaCaust0Tag    = 0xD2F9003Cu;  // Dynamic SEA projected caustic overlay shark 0 (obj[113])
@@ -221,7 +208,6 @@ uint8_t  g_active_tier = 0u;
 uint8_t  g_active_stage_kind = 0u;  // 1 = Frozen Peaks Dual, 2 = New Zack Island BC, 3 = Aquarium SEA
 StageTables g_tables;  // filled by Install, before the game runs. While a kind above is active, its tables are there.
 uint32_t g_active_dat_ptr = 0u;
-uint32_t g_active_tier1_off = 0u;
 bool     g_cliff_transition_in_progress = false;
 bool     g_gl1_entering_slope_displacement = false;
 bool     g_gl1_on_cliff_slope = false;
@@ -271,7 +257,6 @@ uint32_t g_breath_mat_ptr = 0u;
 uint32_t g_breath_vb_addr = 0u;
 uint32_t g_particle_frame = 0u;
 uint32_t g_round_active_frames = 0u;
-uint16_t g_snap_stage_tpr_fid = 0xFFFFu;
 
 struct DynWaterVert {
   float x, y, z;
@@ -298,8 +283,6 @@ DynWaterSlot g_gl2_waterfall{};
 std::array<DynWaterSlot, 4> g_sea_env{};
 uint32_t g_sea_bubbles_mat_ptr = 0u;
 uint32_t g_sea_bubbles_vb_addr = 0u;
-uint32_t g_sea_sparks_mat_ptr = 0u;
-uint32_t g_sea_sparks_vb_addr = 0u;
 std::array<uint32_t, 32> g_sea_caustic1_tex{};
 std::array<uint32_t, 31> g_sea_caustic2_tex{};
 
@@ -359,16 +342,6 @@ struct SeaSpecialState {
 };
 SeaSpecialState g_sea_special{};
 
-struct SeaSparkParticle {
-  bool active = false;
-  float x = 0.0f, y = -500.0f, z = 0.0f;
-  float vx = 0.0f, vy = 0.0f, vz = 0.0f;
-  float size = 0.08f, age = 0.0f, life = 0.65f;
-  uint32_t rgb = 0x00FFE89Au;
-};
-constexpr uint32_t kSeaSparkMax = 47u;
-std::array<SeaSparkParticle, kSeaSparkMax> g_sea_sparks{};
-uint32_t g_sea_spark_cursor = 0u;
 std::array<float, 2> g_sea_wall_sfx_cd{0.0f, 0.0f};
 
 struct SeaChainState {
@@ -573,6 +546,10 @@ enum class CustomSfxId : uint32_t {
   kCount          = 21u,
 };
 void PlayCustomStageSfx(CustomSfxId id, float vol_scale = 1.0f);
+// One log line per stage for what goes on all the time: a bit for each sound, and for each fighter's breath.
+static_assert(static_cast<uint32_t>(CustomSfxId::kCount) <= 32u);
+std::atomic<uint32_t> g_sfx_logged{0u}, g_breath_logged{0u};
+bool FirstOnThisStage(std::atomic<uint32_t>& seen, uint32_t which) { return ((seen.fetch_or(1u << which) >> which) & 1u) == 0u; }
 void SetAmbientLoopSfx(CustomSfxId id, float vol_scale);
 void StopAmbientLoopSfx();
 void SetStageSfxPaused(bool paused);
@@ -832,8 +809,6 @@ struct CustomStageSlot {
   std::string name;
   uint16_t tpr_file_id = 0;
   uint16_t dat_file_id = 0;
-  uint16_t tpr_afs_idx = 0;
-  uint16_t dat_afs_idx = 0;
 };
 
 std::vector<CustomStageSlot> g_slots;
@@ -854,16 +829,7 @@ SnowmanDice g_snowman_dice(true, 0u);      // SetStageProcess
 bool g_ours_ran = false;          // one of our stages was shown since the last RestoreTatami
 bool g_replay_line_due = true;    // one log line about the replay offer per fight
 
-fs::path GetCustomStagesDir() {
-#if defined(_WIN32)
-  wchar_t exe_buf[MAX_PATH] = {};
-  DWORD len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
-  if (len == 0 || len >= MAX_PATH) return {};
-  return fs::path(exe_buf).parent_path() / L"custom_stages";
-#else
-  return fs::current_path() / "custom_stages";
-#endif
-}
+fs::path GetCustomStagesDir() { return rex::platform::GetExecutableFolder() / "custom_stages"; }
 
 std::string ToLowerAscii(std::string s) {
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -902,7 +868,7 @@ int32_t HoveredEntry(const uint8_t* base) {
   return -1;
 }
 
-void ClearDynamicParticles(bool drop_snapshots = false);
+void ClearDynamicParticles();
 
 void ApplyAquFilesForEntry(uint8_t* base, int32_t entry_idx, bool for_preview) {
   if (!g_swap.valid || g_slots.empty() || entry_idx < 0) return;
@@ -930,7 +896,7 @@ void ApplyAquFilesForEntry(uint8_t* base, int32_t entry_idx, bool for_preview) {
       base[kPreviewStageAddr] = 0xFFu;
     }
     g_last_preview_entry = entry_idx;
-    ClearDynamicParticles(false);
+    ClearDynamicParticles();
   }
 }
 
@@ -1683,12 +1649,12 @@ void CheckGl2CrystalWallStun(uint8_t* base) {
   }
 }
 
-void ResetRoundStageState(uint8_t* base = nullptr) {
+void ResetRoundStageState(uint8_t* base) {
   g_round_active_frames = 0u;
   // As DOA2U does it (0x1A9720): the GL1 snowman stands there in 1 of 16 rounds, never in Story and Sparring. Its mesh and
   // its 6 collision edges go together.
   constexpr uint32_t kGameModeAddr = 0x83035CC0u;
-  g_gl1_snowman_present = g_snowman_dice.NextRound(base != nullptr ? base[kGameModeAddr] : uint8_t(0));
+  g_gl1_snowman_present = g_snowman_dice.NextRound(base[kGameModeAddr]);
   g_gl1_snowman_broken = false;
   g_gl2_crystal_broken = {false, false, false, false, false};
   g_gl2_shard_next_bank = 0u;
@@ -1705,16 +1671,14 @@ void ResetRoundStageState(uint8_t* base = nullptr) {
   g_gl2_landing_cam_frames = 0u;
   g_gl2_landing_burst_done = false;
   g_gl1_rabbit.inited = false;
-  if (base != nullptr) {
-    g_swap.SlopeOff(base);
-    SetGl1CliffRimWallsEnabled(base, true);
-    SetPropWallEnabled(base, g_walls.snowman, g_gl1_snowman_present);
-    for (uint32_t ci = 0; ci < 5u; ++ci) {
-      SetPropWallEnabled(base, g_walls.crystals[ci], true);
-    }
-    ResetGl1SnowFloorMesh(base);
-    ResetBcSandFloorMesh(base);
+  g_swap.SlopeOff(base);
+  SetGl1CliffRimWallsEnabled(base, true);
+  SetPropWallEnabled(base, g_walls.snowman, g_gl1_snowman_present);
+  for (uint32_t ci = 0; ci < 5u; ++ci) {
+    SetPropWallEnabled(base, g_walls.crystals[ci], true);
   }
+  ResetGl1SnowFloorMesh(base);
+  ResetBcSandFloorMesh(base);
   for (auto& b : g_gl1_snow_chunks.bodies) b.active = false;
   g_gl1_snow_chunks.dirty_park = true;
   for (auto& b : g_gl1_snow_hat.bodies) b.active = false;
@@ -1740,8 +1704,6 @@ void ResetRoundStageState(uint8_t* base = nullptr) {
   InitBcCoconuts();
   InitBcCrabs();
   for (auto& ch : g_sea_chains) ch = SeaChainState{};
-  for (auto& sp : g_sea_sparks) sp.active = false;
-  g_sea_spark_cursor = 0u;
   g_sea_wall_sfx_cd = {0.0f, 0.0f};
   g_sea_school_alpha.fill(1.0f);
   for (auto& bs : g_sea_big_state) bs.inited = false;
@@ -1920,28 +1882,6 @@ bool SeaSightlineBlocked(const float eye[3], const float fpos[2][3], const bool 
   return false;
 }
 
-void SpawnSeaSparkBurst(float ox, float oy, float oz, uint32_t count, bool golden_sparks) {
-  for (uint32_t k = 0; k < count; ++k) {
-    auto& sp = g_sea_sparks[g_sea_spark_cursor];
-    g_sea_spark_cursor = (g_sea_spark_cursor + 1u) % kSeaSparkMax;
-    const float ang = static_cast<float>(k) * (6.2831853f / static_cast<float>(std::max(1u, count))) +
-                      static_cast<float>(g_particle_frame) * 0.37f;
-    const float h = static_cast<float>((k * 17u + g_particle_frame * 13u) & 255u) / 255.0f;
-    const float spd = 1.25f + 2.10f * h;
-    sp.active = true;
-    sp.x = ox + std::cos(ang) * 0.14f;
-    sp.y = oy + (h - 0.5f) * 0.16f;
-    sp.z = oz + std::sin(ang) * 0.14f;
-    sp.vx = std::cos(ang) * spd;
-    sp.vy = 1.30f + 2.25f * h;
-    sp.vz = std::sin(ang) * spd * 0.85f + 0.45f;
-    sp.size = golden_sparks ? (0.055f + 0.055f * h) : (0.048f + 0.052f * h);
-    sp.age = 0.0f;
-    sp.life = 0.42f + 0.36f * h;
-    sp.rgb = golden_sparks ? ((k & 1u) ? 0x00FFF2B0u : 0x00FFD268u) : ((k & 1u) ? 0x00E4FAFFu : 0x009CE8FFu);
-  }
-}
-
 void EvalClosedCatmullRom(const Point* pts, int n_pts, float u_norm, float out_pos[3], float out_tan[3]) {
   float u = u_norm - std::floor(u_norm);
   const float s = u * static_cast<float>(n_pts);
@@ -2094,7 +2034,6 @@ void UpdateDynamicParticles(uint8_t* base) {
   //                   (+ sparkling burst around a freshly shattered crystal!).
   if (g_snow_vb_addr != 0u && IsGuestRwMapped(g_snow_vb_addr, 260u * 4u * 20u)) {
     const bool is_blizzard = (g_active_tier == 0u && !g_gl1_clear_weather);
-    const bool is_clear_gl1 = (g_active_tier == 0u && g_gl1_clear_weather);
     const bool is_gl2_cave = (g_active_tier == 1u);
     if (g_gl2_shatter_burst_frames > 0u && !sim_frozen) --g_gl2_shatter_burst_frames;
 
@@ -2336,7 +2275,7 @@ void UpdateDynamicParticles(uint8_t* base) {
                 mz = hz + dfz * 0.13f;
               }
             }
-            if (g_round_active_frames < 80u && bs.exhale_left == 24) {
+            if (g_round_active_frames < 80u && bs.exhale_left == 24 && FirstOnThisStage(g_breath_logged, p)) {
               REXLOG_INFO("[doa4][DOA2U_STAGES] Cold breath P{} mouth=({:.2f},{:.2f},{:.2f}) fpos=({:.2f},{:.2f},{:.2f}) head_ok={} eyes={}",
                           p, mx, my, mz, fpos[p][0], fpos[p][1], fpos[p][2], head_ok ? 1 : 0, used_eyes ? 1 : 0);
             }
@@ -4977,35 +4916,6 @@ void UpdateDynamicParticles(uint8_t* base) {
       }
     }
 
-    // 12h2. Interactive Chain / Tunnel Arch Hit Spark & Bubble Burst Particles (48 quads, 0xD2F90039)
-    if (g_sea_sparks_vb_addr != 0u && IsGuestRwMapped(g_sea_sparks_vb_addr, 48u * 4u * 20u)) {
-      for (uint32_t i = 0; i < kSeaSparkMax; ++i) {
-        auto& sp = g_sea_sparks[i];
-        if (!sp.active) {
-          WriteParticleQuad(base, g_sea_sparks_vb_addr, i + 1u, 0.0f, -500.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u);
-          continue;
-        }
-        if (!sim_paused) {
-          sp.age += dt;
-          sp.vy -= 5.8f * dt;
-          sp.x += sp.vx * dt;
-          sp.y += sp.vy * dt;
-          sp.z += sp.vz * dt;
-        }
-        if (sp.age >= sp.life) {
-          sp.active = false;
-          WriteParticleQuad(base, g_sea_sparks_vb_addr, i + 1u, 0.0f, -500.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u);
-          continue;
-        }
-        const float frac = sp.age / sp.life;
-        const float sz = sp.size * (1.0f - 0.55f * frac);
-        const uint32_t a8 = static_cast<uint32_t>(std::clamp((1.0f - frac) * 255.0f, 0.0f, 255.0f));
-        WriteParticleQuad(base, g_sea_sparks_vb_addr, i + 1u, sp.x, sp.y, sp.z,
-                          rx * sz, ry * sz, rz * sz,
-                          ux * sz, uy * sz, uz * sz, (a8 << 24) | sp.rgb);
-      }
-    }
-
     // 12i. 96 Rising Underwater Air Bubbles around the outer glass tank (tex 32, additive)
     if (g_sea_bubbles_vb_addr != 0u && IsGuestRwMapped(g_sea_bubbles_vb_addr, 96u * 4u * 20u)) {
       float rx_c = tgt[0] - eye[0], rz_c = tgt[2] - eye[2];
@@ -5052,7 +4962,7 @@ void UpdateDynamicParticles(uint8_t* base) {
   }
 }
 
-void ClearDynamicParticles(bool drop_snapshots) {
+void ClearDynamicParticles() {
   g_snow_mat_ptr = 0u;
   g_snow_vb_addr = 0u;
   g_glint_mat_ptr = 0u;
@@ -5075,24 +4985,14 @@ void ClearDynamicParticles(bool drop_snapshots) {
   g_gl2_csparks_vb_addr = 0u;
   StopAmbientLoopSfx();
   LeaveStageSfx();
+  g_sfx_logged = 0u;
+  g_breath_logged = 0u;
   for (auto& sf : g_bc_sand_floor) {
     sf.mat_ptr = 0u;
     sf.vb_addr = 0u;
-    if (drop_snapshots) {
-      sf.n_verts = 0u;
-      sf.verts.clear();
-    }
-  }
-  if (drop_snapshots) {
-    g_bc_sand_floor_count = 0u;
   }
   g_bc_sails.mat_ptr = 0u;
   g_bc_sails.vb_addr = 0u;
-  if (drop_snapshots) {
-    g_bc_sails.n_verts = 0u;
-    g_bc_sails.snap_vb_addr = 0u;
-    g_bc_sails.base_verts.clear();
-  }
   g_footprints_mat_ptr = 0u;
   g_footprints_vb_addr = 0u;
   g_fighter_refl_mat_ptr = 0u;
@@ -5101,83 +5001,36 @@ void ClearDynamicParticles(bool drop_snapshots) {
   g_breath_vb_addr = 0u;
   g_gl1_rabbit.mat_ptr = 0u;
   g_gl1_rabbit.vb_addr = 0u;
-  if (drop_snapshots) {
-    g_gl1_rabbit.n_verts = 0u;
-    g_gl1_rabbit.snap_vb_addr = 0u;
-    g_gl1_rabbit.tpl.clear();
-    g_gl1_rabbit.inited = false;
-  }
   for (auto& sf : g_gl1_snow_floor) {
     sf.mat_ptr = 0u;
     sf.vb_addr = 0u;
-    if (drop_snapshots) {
-      sf.n_verts = 0u;
-      sf.verts.clear();
-    }
-  }
-  if (drop_snapshots) {
-    g_gl1_snow_floor_count = 0u;
   }
   for (auto& ws : g_bc_water) {
     ws.mat_ptr = 0u;
     ws.vb_addr = 0u;
-    if (drop_snapshots) {
-      ws.n_verts = 0u;
-      ws.snap_vb_addr = 0u;
-      ws.base_verts.clear();
-    }
   }
   g_gl2_waterfall.mat_ptr = 0u;
   g_gl2_waterfall.vb_addr = 0u;
-  if (drop_snapshots) {
-    g_gl2_waterfall.n_verts = 0u;
-    g_gl2_waterfall.snap_vb_addr = 0u;
-    g_gl2_waterfall.base_verts.clear();
-  }
   for (auto& se : g_sea_env) {
     se.mat_ptr = 0u;
     se.vb_addr = 0u;
-    if (drop_snapshots) {
-      se.n_verts = 0u;
-      se.snap_vb_addr = 0u;
-      se.base_verts.clear();
-    }
   }
   g_sea_bubbles_mat_ptr = 0u;
   g_sea_bubbles_vb_addr = 0u;
-  g_sea_sparks_mat_ptr = 0u;
-  g_sea_sparks_vb_addr = 0u;
   g_sea_caustic1_tex.fill(0u);
   g_sea_caustic2_tex.fill(0u);
   for (auto& sc : g_sea_schools) sc.inited = false;
   for (auto& sw : g_sea_fish_species) {
     sw.mat_ptr = 0u;
     sw.vb_addr = 0u;
-    if (drop_snapshots) {
-      sw.unit_nv = 0u;
-      sw.n_copies = 0u;
-      sw.snap_vb_addr = 0u;
-      sw.tpl.clear();
-    }
   }
   for (auto& sw : g_sea_swimmers) {
     sw.mat_ptr = 0u;
     sw.vb_addr = 0u;
-    if (drop_snapshots) {
-      sw.unit_nv = 0u;
-      sw.n_copies = 0u;
-      sw.snap_vb_addr = 0u;
-      sw.tpl.clear();
-    }
   }
   for (auto& ps : g_bc_palms) {
     ps.mat_ptr = 0u;
     ps.vb_addr = 0u;
-    if (drop_snapshots) {
-      ps.n_verts = 0u;
-      ps.snap_vb_addr = 0u;
-      ps.base_verts.clear();
-    }
   }
   g_gulls_mat_ptr = 0u;
   g_gulls_vb_addr = 0u;
@@ -5192,43 +5045,10 @@ void ClearDynamicParticles(bool drop_snapshots) {
   auto clear_debris = [&](DebrisPack& pack) {
     pack.mat_ptr = 0u;
     pack.vb_addr = 0u;
-    if (drop_snapshots) {
-      pack.n_verts = 0u;
-      pack.snap_vb_addr = 0u;
-      pack.pieces.clear();
-      pack.bodies.clear();
-    }
   };
   clear_debris(g_gl1_snow_chunks);
   clear_debris(g_gl1_snow_hat);
   clear_debris(g_gl2_ice_shards);
-  if (drop_snapshots) {
-    g_gulls_snap_vb_addr = 0u;
-    g_gull_up.clear();
-    g_gull_mid.clear();
-    g_gull_down.clear();
-    g_coconuts_snap_vb_addr = 0u;
-    g_coconuts_unit_nv = 0u;
-    g_coconut_template.clear();
-    g_crabs_snap_vb_addr = 0u;
-    g_crabs_unit_nv = 0u;
-    g_crab_template.clear();
-    g_duck_eyes_snap_vb_addr = 0u;
-    g_duck_eyes_unit_nv = 0u;
-    g_duck_eyes_template.clear();
-    g_duck_beak_snap_vb_addr = 0u;
-    g_duck_beak_unit_nv = 0u;
-    g_duck_beak_template.clear();
-    g_bc_sand_hm_sum.clear();
-    g_bc_sand_hm_cnt.clear();
-    g_bc_sand_hm_y.clear();
-    g_bc_sand_hm_ready = false;
-    g_bc_d2uc_nx = 0u;
-    g_bc_d2uc_nz = 0u;
-    g_bc_d2uc_y.clear();
-    g_walls.ForgetProps();
-    ResetRoundStageState();
-  }
 }
 
 int64_t NowMs() {
@@ -5361,7 +5181,9 @@ void LoadStageSounds(const StageFiles& stage) {
 void PlayCustomStageSfx(CustomSfxId id, float vol_scale) {
   if (!SfxMixer().Play(static_cast<size_t>(id), vol_scale, NowMs())) return;
   SfxMixerThread().Start(SfxMixer(), ReadSfxSettings, NowMs);
-  REXLOG_INFO("[doa4][DOA2U_STAGES] PlayCustomStageSfx(id={}, vol={:.2f})", static_cast<uint32_t>(id), vol_scale);
+  if (FirstOnThisStage(g_sfx_logged, static_cast<uint32_t>(id))) {
+    REXLOG_INFO("[doa4][DOA2U_STAGES] PlayCustomStageSfx(id={}, vol={:.2f})", static_cast<uint32_t>(id), vol_scale);
+  }
 }
 
 void SetAmbientLoopSfx(CustomSfxId id, float vol_scale) {
@@ -6107,7 +5929,6 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
     g_active_stage_kind = 0u;
     g_active_tier = 0u;
     g_active_dat_ptr = 0u;
-    g_active_tier1_off = 0u;
     SetAquCliffVtable(ctx, base, false);
     ClearFadeOccluders();
     return;
@@ -6120,7 +5941,6 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
   g_active_stage_kind = g_tables.Has(stage_kind) ? static_cast<uint8_t>(stage_kind) : uint8_t(0);
   g_active_tier = tier;
   g_active_dat_ptr = dat_ptr;
-  g_active_tier1_off = tier1_off;
   if (!g_gl1_entering_slope_displacement) {
     g_round_active_frames = 0u;
     g_gl1_on_cliff_slope = false;
@@ -6179,7 +5999,6 @@ void RestoreTatami(uint8_t* base) {
       g_active_stage_kind = 0u;
       g_active_tier = 0u;
       g_active_dat_ptr = 0u;
-      g_active_tier1_off = 0u;
     }
   }
   if (done.Any()) {
@@ -6342,7 +6161,7 @@ ListedStages Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_roo
 
         LoadStageSounds(stage.files);
 
-        g_slots.push_back({sname, tpr_fid, dat_fid, tpr_afs, dat_afs});
+        g_slots.push_back({sname, tpr_fid, dat_fid});
         REXLOG_INFO("[doa4][DOA2U_STAGES] Registered dedicated slot '{}' -> stg.afs[{}, {}] (fid {}, {}, {} + {} bytes)",
                     sname, tpr_afs, dat_afs, tpr_fid, dat_fid, stage.tp->size(), stage.dat->size());
       }
@@ -8357,15 +8176,7 @@ REX_HOOK_RAW(sub_827830B0) {
         __imp__sub_827830B0(ctx, base);
         return;
       }
-      if (tag == kMatSeaSparksTag) {
-        if (mat != g_sea_sparks_mat_ptr || g_sea_sparks_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 48u * 4u);
-          if (addr != 0u) {
-            g_sea_sparks_mat_ptr = mat;
-            g_sea_sparks_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic SEA chain/arch hit sparks VBUF @ {:#010x}", addr);
-          }
-        }
+      if (tag == kMatSeaSparksTag) {  // never moved: its points stay out of sight, where the file has them
         __imp__sub_827830B0(ctx, base);
         return;
       }

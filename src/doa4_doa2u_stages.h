@@ -37,7 +37,7 @@ ListedStages Install(rex::filesystem::IFileSystem& vfs, const std::filesystem::p
 // nothing of ours is there. Main thread only.
 void RestoreTatami(uint8_t* base);
 
-// Called from existing 0.4.27 hooks on Stage Select init / preview / banner / tiers:
+// Called from the game's other hooks for Stage Select, the fight's start and the cameras.
 void OnStageListInit(PPCContext& ctx, uint8_t* base);
 void OnStagePageOpen(PPCContext& ctx, uint8_t* base);
 void OnStagePreview(PPCContext& ctx, uint8_t* base);

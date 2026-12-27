@@ -244,7 +244,7 @@ class StageWiring(unittest.TestCase):
 
     def test_the_sounds_play_on_every_system(self):
         text = code("doa4_doa2u_stages.cpp")
-        self.assertEqual(text.count("_WIN32"), 2)  # windows.h, and the program's own folder
+        self.assertNotIn("_WIN32", text)
         self.assertNotRegex(text, r"waveOut|SDL_|mmsystem")
 
     def test_the_mixer_reads_every_setting(self):
@@ -254,6 +254,19 @@ class StageWiring(unittest.TestCase):
                       ".game_volume = g_sfx_host_vol.load(std::memory_order_relaxed), "
                       '.audio_volume = rex::cvar::Query<int32_t>("audio_volume"), '
                       '.audio_mute = rex::cvar::Query<bool>("audio_mute")};', text)
+
+    def test_a_sound_is_logged_once_per_stage(self):
+        text = code("doa4_doa2u_stages.cpp")
+        self.assertRegex(text, r"if \(FirstOnThisStage\(g_sfx_logged, static_cast<uint32_t>\(id\)\)\) \{ REXLOG_INFO\([^;]*PlayCustomStageSfx\(")
+        self.assertRegex(text, r"&& FirstOnThisStage\(g_breath_logged, p\)\) \{ REXLOG_INFO\([^;]*Cold breath")
+        self.assertIn("static_assert(static_cast<uint32_t>(CustomSfxId::kCount) <= 32u);", text)
+        load = text[text.index("void ClearDynamicParticles() {"):]    # when a stage is loaded or left
+        self.assertIn("g_sfx_logged = 0u; g_breath_logged = 0u;", load[:load.index("int64_t NowMs()")])
+
+    def test_custom_stages_lies_beside_the_program(self):
+        text = code("doa4_doa2u_stages.cpp")
+        self.assertIn('fs::path GetCustomStagesDir() { return rex::platform::GetExecutableFolder() / "custom_stages"; }', text)
+        self.assertNotIn("current_path(", text)
 
     def test_the_first_sound_starts_the_mixer(self):
         text = code("doa4_doa2u_stages.cpp")
