@@ -50,7 +50,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ./tools/build_macos_release.sh 2>&1 | tee macos-build.log
+          bash tools/build_macos_release.sh 2>&1 | tee macos-build.log
       - name: Stage verified release
         shell: bash
         env:
