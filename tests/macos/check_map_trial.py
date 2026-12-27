@@ -37,6 +37,10 @@ int main() {
     }
     assert(!t.pairs && !t.hold && !t.first && !t.votes);
   };
+  t = MapLeadTrial{false};
+  compare(19,19,false); // No extra submission without evidence.
+  compare(18,21,true);
+  t = MapLeadTrial{};
   compare(19,19,true);
   compare(21,18,false);
   compare(18,18.1,false);

@@ -22,6 +22,12 @@ bool Doa4MapBatchEnabled() { return true; }
 bool AsyncSubmissionEnabled() { return true; }
 """ + extract("bool Doa4StartScene(", "}  // namespace") + """
 int main() {
+  for (unsigned mask=0;mask<8;++mask)
+    for(unsigned done : {7u,8u,9u,10u,11u})
+      for(unsigned prior : {1439u,1440u,1945u})
+        for(unsigned draws : {319u,320u,321u})
+          assert(Doa4SecondStrip(prior,draws,mask&1 ? 1280 : 640,mask&2,mask&4,10,done)
+                 == (mask==4 && prior>=1440 && draws==320 && (done==9 || done==10)));
   for (unsigned flags=0; flags<16; ++flags)
     for (unsigned prior : {1439u,1440u,1900u})
       for (unsigned n : {288u,289u,304u,320u,432u,448u,464u})

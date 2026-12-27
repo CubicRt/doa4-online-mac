@@ -2439,10 +2439,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 00000000..40f14efb
+index 00000000..2be63389
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,1980 @@
+@@ -0,0 +1,1983 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -4274,6 +4274,9 @@ index 00000000..40f14efb
 +    }
 +  } doa4_map_trial_;
 +  MapLeadTrial doa4_strip_trial_;
++  MapLeadTrial doa4_second_trial_{false};
++  bool doa4_wait_left_ = false;
++  bool doa4_right_pending_ = false;
 +  bool doa4_map_lead_sent_ = false;
 +  uint32_t doa4_map_leads_ = 0;
 +
@@ -25038,10 +25041,10 @@ index 00000000..3cde67c7
 +}  // namespace rex::thread
 diff --git a/include/rex/graphics/metal/metal_tiled_publish_run.h b/include/rex/graphics/metal/metal_tiled_publish_run.h
 new file mode 100644
-index 00000000..880d93ec
+index 00000000..b7fe6eed
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_tiled_publish_run.h
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,164 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -25132,7 +25135,8 @@ index 00000000..880d93ec
 +// Only split a validated 720p guest rectangle. The last band includes
 +// the partial tile row. No worker writes into a neighbor or the padding.
 +inline bool CopySceneTiles(uint8_t* dst, const uint8_t* src, uint32_t x,
-+                           uint32_t width, uint32_t extent, bool parallel) {
++                           uint32_t width, uint32_t extent, unsigned lanes) {
++  if (lanes != 1 && lanes != 2 && lanes != 4) return false;
 +  if (!((width == 1280 && !x) || (width == 640 && (x == 0 || x == 640))))
 +    return false;
 +  constexpr uint32_t pitch = 1280;
@@ -25143,10 +25147,10 @@ index 00000000..880d93ec
 +  auto copy = [dst, src](uint32_t offset, uint32_t bytes) {
 +    std::memcpy(dst + offset, src + offset, bytes);
 +  };
-+  if (!parallel) return PublishTiled32(x, 0, width, height, pitch, extent, copy);
-+  dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t lane) {
-+    uint32_t start = lane * full_rows / 4 * 32;
-+    uint32_t end = lane == 3 ? height : (lane + 1) * full_rows / 4 * 32;
++  if (lanes == 1) return PublishTiled32(x, 0, width, height, pitch, extent, copy);
++  dispatch_apply(lanes, DISPATCH_APPLY_AUTO, ^(size_t lane) {
++    uint32_t start = lane * full_rows / lanes * 32;
++    uint32_t end = lane + 1 == lanes ? height : (lane + 1) * full_rows / lanes * 32;
 +    PublishTiled32(x, start, width, end - start, pitch, extent, copy);
 +  });
 +  return true;
@@ -25179,6 +25183,22 @@ index 00000000..880d93ec
 +    }
 +    parallel = total[1] < 0.92 * total[0] && times[1][30] <= times[0][30] &&
 +               times[1][16] < times[0][16];
++    return true;
++  }
++};
++
++// If four lanes lose on latency, compare two against a fresh serial baseline.
++// Keep the chosen lane count stable once either comparison succeeds.
++struct SceneCopyChoice {
++  SceneCopyTrial trial;
++  unsigned candidate = 4;
++
++  unsigned Lanes() const { return trial.UseWorkers() ? candidate : 1; }
++
++  bool TrySmaller() {
++    if (trial.samples != 64 || trial.parallel || candidate != 4) return false;
++    candidate = 2;
++    trial = {};
 +    return true;
 +  }
 +};
@@ -75261,10 +75281,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 00000000..f5bf0da3
+index 00000000..b88349be
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,24452 @@
+@@ -0,0 +1,24498 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -82142,6 +82162,8 @@ index 00000000..f5bf0da3
 +  // Also reset an incomplete trial on a suppressed presentation.
 +  if (doa4_map_trial_.sampled) doa4_map_trial_.Finish(0, 0);
 +  if (doa4_strip_trial_.sampled) doa4_strip_trial_.Finish(0, 0);
++  if (doa4_second_trial_.sampled) doa4_second_trial_.Finish(0, 0);
++  doa4_wait_left_ = doa4_right_pending_ = false;
 +  doa4_map_lead_sent_ = false;
 +  doa4_lead_submission_ = 0;
 +  playback_gpu_written_.clear();
@@ -82870,6 +82892,14 @@ index 00000000..f5bf0da3
 +  return draws >= 192;
 +}
 +
++// After a left-column resolve, allow one additional submission during
++// the next long 640-wide pass. Avoid short post passes and deep queues.
++bool Doa4SecondStrip(uint32_t prior, uint32_t draws, uint32_t pitch,
++                     bool query, bool pass, uint64_t submitted, uint64_t done) {
++  return prior >= 1440 && draws == 320 && pitch == 640 && !query && pass &&
++         done <= submitted && submitted - done <= 1;
++}
++
 +// Use existing swap timestamps. Ignore isolated hitches and clear the
 +// history across pauses. Separate enter/exit thresholds avoid oscillating
 +// when a few frames move just above or below the budget.
@@ -83148,7 +83178,24 @@ index 00000000..f5bf0da3
 +      // move the threshold back down if the GPU starts waiting for it.
 +      doa4_timing_strip_ = doa4_sustained_lag_ && (!queued || Doa4WideBalance());
 +      EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++      static const bool second = metal::ParseMetalEnvironmentFlag(
++          std::getenv("XE_METAL_DOA4_4K_SECOND_STRIP"), false);
++      doa4_wait_left_ = second && boundary_only && overlap_strip && doa4_sustained_lag_ &&
++          doa4_previous_draws_ >= 1440 && !doa4_map_trial_.sampled &&
++          !doa4_strip_trial_.sampled && AsyncSubmissionEnabled();
 +      doa4_timing_strip_ = false;
++    }
++  }
++  if (doa4_right_pending_ && draws_since_commit_ >= 320) {
++    doa4_right_pending_ = false;
++    if (boundary_only && frame_command_buffer_ && doa4_sustained_lag_ &&
++        Doa4SecondStrip(doa4_previous_draws_, draws_since_commit_,
++            (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu,
++            zpd_query_open_, frame_open_, submission_counter_,
++            completed_submission_.load(std::memory_order_acquire))) {
++      doa4_second_trial_.sampled = true;
++      if (doa4_second_trial_.UseLead())
++        EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
 +    }
 +  }
 +  // Diagnostic (XE_METAL_COMMIT_EVERY_DRAWS=N): commit the frame's command
@@ -91357,6 +91404,16 @@ index 00000000..f5bf0da3
 +  // optional size split. Dependency checks and end-of-frame still flush.
 +  static const bool batch_post = metal::ParseMetalEnvironmentFlag(
 +      std::getenv("XE_METAL_DOA4_BATCH_POST"), false);
++  // A column can have both depth and color resolves. Keep the arm
++  // across either order, but cancel it on any unrelated resolve.
++  if (doa4_wait_left_ || doa4_right_pending_) {
++    const auto& dst = resolve_info.copy_dest_coordinate_info;
++    const bool left = resolve_info.coordinate_info.width_div_8 == 80 &&
++        resolve_info.height_div_8 == 90 && dst.pitch_aligned_div_32 == 40 &&
++        !dst.offset_x_div_8 && !dst.offset_y_div_8 && resolve_info.copy_dest_extent_length;
++    doa4_right_pending_ = left;
++    if (left || draws_since_commit_ >= 320) doa4_wait_left_ = false;
++  }
 +  const bool draw_limit = s_resolve_commit_min_draws &&
 +                          draws_since_commit_ >= s_resolve_commit_min_draws;
 +  const bool size_limit =
@@ -95551,19 +95608,21 @@ index 00000000..f5bf0da3
 +            pitch_aligned == 1280 && doa4_sustained_lag_ && doa4_previous_draws_ >= 1440 &&
 +            Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
 +            (!doa4_map_trial_.sampled || doa4_map_trial_.hold)) {
-+          static thread_local metal::SceneCopyTrial trials[3];
-+          auto& trial = trials[wb.width == 1280 ? 0 : wb.dest_offset_x ? 2 : 1];
++          static thread_local metal::SceneCopyChoice choices[3];
++          auto& choice = choices[wb.width == 1280 ? 0 : wb.dest_offset_x ? 2 : 1];
++          auto& trial = choice.trial;
 +          const auto start = trial.samples < 64 ? SeamNowNs() : 0;
 +          copied_tiles = metal::CopySceneTiles(dest, src_base, wb.dest_offset_x,
-+              wb.width, wb.range_bytes(), trial.UseWorkers());
++              wb.width, wb.range_bytes(), choice.Lanes());
 +          if (copied_tiles) {
 +            published_bytes += uint64_t(wb.width) * wb.height * 4;
 +            if (start && trial.Record(SeamNowNs() - start)) {
-+              REXLOG_INFO("MetalCopyTrial x={} width={} serial={:.1f} parallel={:.1f} us "
-+                          "p95={:.1f}/{:.1f} us selected={}", wb.dest_offset_x, wb.width,
++              REXLOG_INFO("MetalCopyTrial x={} width={} lanes={} serial={:.1f} parallel={:.1f} us "
++                          "p95={:.1f}/{:.1f} us selected={}", wb.dest_offset_x, wb.width, choice.candidate,
 +                          trial.total[0] / 32000.0, trial.total[1] / 32000.0,
 +                          trial.times[0][30] / 1000.0, trial.times[1][30] / 1000.0,
 +                          trial.parallel ? "parallel" : "serial");
++              choice.TrySmaller();
 +            }
 +          }
 +        }
@@ -97791,6 +97850,13 @@ index 00000000..f5bf0da3
 +    if (count) {
 +      intervals[(count - 1) & 127] =
 +          std::chrono::duration<double, std::milli>(now - previous_swap).count();
++    }
++    if (doa4_second_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
++                                 count ? intervals[(count - 1) & 127] : 0.0)) {
++      const auto& trial = doa4_second_trial_;
++      REXLOG_INFO("MetalSecondTrial swap#{}: {} matched pairs, split={:.3f} joined={:.3f} ms, "
++                  "vote={} selected={}", count, trial.pairs, trial.lead_ms / trial.pairs,
++                  trial.batch_ms / trial.pairs, trial.votes, trial.enabled ? "split" : "joined");
 +    }
 +    if (doa4_strip_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
 +                                 count ? intervals[(count - 1) & 127] : 0.0)) {

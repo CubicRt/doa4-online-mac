@@ -45,7 +45,7 @@ static void CheckSceneCopies() {
           std::memcpy(expected.data() + off, src.data() + off, 4);
         }
       }
-      for (bool workers : {false, true}) {
+      for (unsigned workers : {1u, 2u, 4u}) {
         std::vector<uint8_t> actual(size, 0xAB);
         if (CopySceneTiles(actual.data(), src.data(), x, w, end - 1, workers) ||
             actual != std::vector<uint8_t>(size, 0xAB)) std::abort();
@@ -54,8 +54,9 @@ static void CheckSceneCopies() {
       }
     }
   }
-  if (CopySceneTiles(nullptr, nullptr, 32, 640, size, true) ||
-      CopySceneTiles(nullptr, nullptr, 0, 320, size, true)) std::abort();
+  if (CopySceneTiles(nullptr, nullptr, 32, 640, size, 4) ||
+      CopySceneTiles(nullptr, nullptr, 0, 320, size, 4) ||
+      CopySceneTiles(nullptr, nullptr, 0, 1280, size, 3)) std::abort();
   for (int test = 0; test < 4; ++test) {
     SceneCopyTrial trial;
     for (unsigned i = 0; i < 64; ++i) {
@@ -67,6 +68,17 @@ static void CheckSceneCopies() {
       if (trial.Record(ns) != (i == 63)) std::abort();
     }
     if (trial.UseWorkers() != (test == 0) || trial.Record(1)) std::abort();
+  }
+  for (unsigned winner : {1u, 2u, 4u}) {
+    SceneCopyChoice choice;
+    do {
+      if (choice.TrySmaller()) std::abort();
+      for (unsigned i = 0; i < 64; ++i) {
+        const unsigned lanes = choice.Lanes();
+        if (choice.trial.Record(lanes == winner ? 70 : 100) != (i == 63)) std::abort();
+      }
+    } while (choice.TrySmaller());
+    if (choice.Lanes() != winner || choice.TrySmaller()) std::abort();
   }
   puts("Parallel and serial tiles, padding, bounds and copy selection passed");
 }

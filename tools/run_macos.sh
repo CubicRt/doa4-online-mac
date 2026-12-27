@@ -88,7 +88,7 @@ export XE_METAL_GPU_BUSY="${XE_METAL_GPU_BUSY:-1}"
 # Avoid a second full-resolution scaling pass on Retina displays.
 export XE_METAL_PRESENT_METALFX="${XE_METAL_PRESENT_METALFX:-0}"
 # Copy independent, completed results during the final GPU wait.
-# Use four workers only when both average and tail copy times improve.
+# Try two workers if four fail the speed or tail latency checks.
 export XE_METAL_DOA4_4K_TUNE_COPY="${XE_METAL_DOA4_4K_TUNE_COPY:-1}"
 # Optional staged copies found no eligible batches during Alpha-152 combat.
 export XE_METAL_DOA4_STAGED_PUBLICATION="${XE_METAL_DOA4_STAGED_PUBLICATION:-0}"
@@ -118,6 +118,8 @@ export XE_METAL_DOA4_BATCH_POST="${XE_METAL_DOA4_BATCH_POST:-1}"
 # Reduce timer overshoot on the guest VSync thread without busy-waiting.
 export XE_METAL_DOA4_VBLANK_SLEEP="${XE_METAL_DOA4_VBLANK_SLEEP:-1}"
 # Heavy combat consistently favored batching and a separate scene strip.
+# Compare a second scene submission only on sustained heavy frames.
+export XE_METAL_DOA4_4K_SECOND_STRIP="${XE_METAL_DOA4_4K_SECOND_STRIP:-1}"
 # Allow the timing feedback to move the split beyond 288 draws.
 export XE_METAL_DOA4_4K_LONG_STRIP="${XE_METAL_DOA4_4K_LONG_STRIP:-1}"
 export XE_METAL_DOA4_4K_MAP_LEAD="${XE_METAL_DOA4_4K_MAP_LEAD:-0}"

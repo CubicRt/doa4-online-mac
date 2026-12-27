@@ -352,6 +352,16 @@ an early submission of the first scene strip with keeping that pass open.
 comparisons. It leaves resolution, draw order and required synchronization
 unchanged. Set `XE_METAL_DOA4_4K_TUNE_STRIP=0` to keep the original split policy.
 
+At 3× the launcher also enables `XE_METAL_DOA4_4K_SECOND_STRIP=1`.
+After an early first split and a left 640×720 resolve into a 1280-wide
+image, the next long 640-wide pass can submit at 320 draws. This requires
+sustained lag, at least 1,440 prior draws, an open pass, no open visibility
+query and at most one outstanding submission. The renderer compares
+32 similar frame pairs using the rules above. `MetalSecondTrial` reports
+the measured swap intervals. An inconclusive initial result keeps the
+pass joined. Disable this experiment with
+`XE_METAL_DOA4_4K_SECOND_STRIP=0 ./tools/run_macos.sh`.
+
 `MetalGpuGaps` groups gaps between completed Metal command buffers by
 the next submission. The buckets cover a change in swap index, further
 work before the scene, and scene or post work. Pauses of 50 ms or longer
@@ -585,7 +595,8 @@ image. Each worker copies disjoint tile rows and finishes before the
 renderer retires the write. No worker copies padding. After 32 samples
 of each method, `MetalCopyTrial` selects workers only if the mean drops
 by more than 8%, the median improves and the 95th percentile does not
-increase. The decision lasts for the renderer thread's lifetime.
+increase. If four workers fail any check, two workers are tested against
+a fresh serial baseline under the same rules. The final decision lasts for the renderer thread's lifetime.
 Use `XE_METAL_DOA4_4K_TUNE_COPY=0 ./tools/run_macos.sh` to keep serial
 bulk copies. The internal render target remains 3840×2160.
 
