@@ -1139,6 +1139,37 @@ class UpscaledPictures(unittest.TestCase):
                     self.assertGreater(np.corrcoef(kept.ravel(), original[:, :, 1].ravel())[0, 1], 0.9)       # DXT twice
                     self.assertGreater(kept.std(), 0.85 * original[:, :, 1].std())
 
+    def test_only_what_is_seen_says_how_much_grain_was_lost(self):
+        """Colours far under clear points stay as DOA2U has them, with hard steps that the upscaler keeps."""
+        seen = np.arange(64) < 32
+        grain = np.random.default_rng(4).normal(0, 9, (64, 64, 1))
+        steps = np.where(np.arange(64) // 4 % 2, 255, 0)[:, None, None]
+        got = {}
+        for what, under in (("steps", steps), ("one colour", 120)):
+            colour = np.where(seen[None, :, None], 120 + grain, np.broadcast_to(under, (64, 64, 1)))
+            original = self.with_alpha(np.where(seen, 255, 0) * np.ones((64, 1)), np.clip(colour, 0, 255).round().astype(int))
+            answer = np.where(seen[None, :, None], 120, hd_bc._inpaint_alpha_rgb(original)).repeat(4, 0).repeat(4, 1)      # of what was sent
+            answer = self.with_alpha(original[:, :, 3].repeat(4, 0).repeat(4, 1), answer)
+            for module in self.MODULES:
+                with self.subTest(module, under=what):
+                    got[module, what] = self.finish(module, {12: (original, [2])}, {12: answer})[12][:, :124, :3].astype(int)
+                    kept, wanted = in_points(got[module, what])[:, 2:28, 1], original[:, 2:28, 1].astype(float)
+                    self.assertGreater(kept.std(), 0.85 * wanted.std())
+                    self.assertGreater(np.corrcoef(kept.ravel(), wanted.ravel())[0, 1], 0.9)
+        for module in self.MODULES:
+            self.assertLessEqual(abs(got[module, "steps"] - got[module, "one colour"])[:, :112].max(), 8, module)      # a step of DXT
+
+    def test_faint_points_are_seen_and_clear_ones_are_not(self):
+        grain = np.random.default_rng(4).normal(0, 9, (64, 64, 1))
+        for alpha, comes_back in ((60, True), (4, False), (0, False)):
+            original = self.with_alpha(np.full((64, 64), alpha), (120 + grain).round().astype(int))
+            answer = np.full((256, 256, 4), (110, 110, 110, alpha), np.uint8)
+            for module in self.MODULES:
+                with self.subTest(module, alpha=alpha), np.errstate(all="raise"):
+                    kept = in_points(self.finish(module, {12: (original, [2])}, {12: answer})[12])[:, :, 1]
+                    self.assertLess(abs(kept.mean() - 120), 2)                              # the smooth part is always put right
+                    (self.assertGreater if comes_back else self.assertLess)(kept.std(), 0.85 * 9 if comes_back else 2)
+
     def test_a_picture_has_the_size_that_the_stage_allows(self):
         original = self.with_alpha(np.full((64, 512), 255))
         original[:, 256:, 0] = 200
@@ -1316,6 +1347,14 @@ class Colour(unittest.TestCase):
         got = hd_bc.in_the_originals_colour(self.points(250, (512, 512)), original, True)
         self.assertGreater(self.share(got, original), 0.85)
         self.assertLess(abs(got.mean((0, 1)) - original.mean((0, 1))).max(), 0.15)
+
+    def test_every_colour_counts(self):
+        """Grain in one of the three colours alone."""
+        for colour in range(3):
+            with self.subTest(colour):
+                original = self.points(120 + self.grain(5) * np.eye(3)[colour], (128, 128))
+                got = hd_bc.in_the_originals_colour(self.points(120, (512, 512)), original, True)
+                self.assertGreater(self.share(got, original), 0.9)
 
     def test_what_comes_back_goes_on_over_the_rim(self):
         original, flat = self.points(120 + self.grain(5, 32), (32, 32)), self.points(120, (128, 128))

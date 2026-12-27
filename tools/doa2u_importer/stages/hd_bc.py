@@ -36,6 +36,8 @@ SMOOTH = 4
 # In between, a part of it does, so that two pictures beside each other that lost about the same look alike.
 ENOUGH = 0.9
 LOST = 0.75
+# The least alpha of a point that counts for this share. What lies under clearer points is not DOA2U's picture and may have hard steps.
+SEEN = 8
 # is_soft: the points of the original that a whole step takes. In the three stages the outlines of shapes have 1.0 to 2.8, the soft
 # courses 3.8 and more.
 SOFT = 3.3
@@ -411,24 +413,28 @@ def _shrunk(points):
     return points.reshape(h // 4, 4, w // 4, 4, 3).mean((1, 3))
 
 
-def in_the_originals_colour(answer, original, repeats):
+def in_the_originals_colour(answer, original, repeats, seen=None):
     """The upscaler's answer, (4h, 4w, 3), with the colour of the original, (h, w, 3): it makes some pictures lighter, darker or of
     another shade. The smooth part of the difference is put right, so that edges stay as they are. What the original has beyond that,
     grain above all, comes back only as far as the answer has clearly less detail than the original: the upscaler takes the grain of
-    sand and snow for noise. `repeats`: the picture goes on at its other side."""
+    sand and snow for noise. `repeats`: the picture goes on at its other side. `seen`: (h, w), which points say how much is missing;
+    None for all."""
     def coloured(answer):
         return answer + _enlarged(_evened(original - _shrunk(answer), repeats), 1, Image.Resampling.BILINEAR)
 
     def detail(points):
         return points - _evened(points, repeats)[1:-1, 1:-1]
 
+    def strength(points):
+        return abs(points if seen is None else points[seen]).mean()
+
     def enlarged(points):
         return _enlarged(np.pad(points, ((3, 3), (3, 3), (0, 0)), mode='wrap' if repeats else 'edge'), 3, Image.Resampling.BICUBIC)
 
     result = coloured(answer)
     there, left = detail(original), detail(_shrunk(result))
-    most = abs(there).mean()
-    amount = min((ENOUGH - abs(left).mean() / most) / (ENOUGH - LOST), 1) if most else 0
+    most = strength(there) if seen is None or seen.any() else 0
+    amount = min((ENOUGH - strength(left) / most) / (ENOUGH - LOST), 1) if most else 0
     if amount > 0:
         missing = amount * (there - left)
         result = result + enlarged(2 * missing - _shrunk(enlarged(missing)))        # enlarging takes a part of it away: once more
@@ -465,7 +471,8 @@ def finished_points(p, pictures, tid, log):
     def inside(picture, times):
         return np.asarray(picture)[py * times:(py + h) * times, px * times:(px + w) * times]
 
-    colour = in_the_originals_colour(inside(done[0], 4), inside(p.sent[f'tex_{tid:03d}_rgb'], 1), px > 0)
+    seen = rgba[:, :, 3] >= SEEN if has_alpha else None
+    colour = in_the_originals_colour(inside(done[0], 4), inside(p.sent[f'tex_{tid:03d}_rgb'], 1), px > 0, seen)
     alpha = np.full((4 * h, 4 * w), 255, dtype=np.uint8)
     if has_alpha:
         if tid in p.blended and is_soft(rgba[:, :, 3]):
