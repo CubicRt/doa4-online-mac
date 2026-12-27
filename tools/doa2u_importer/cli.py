@@ -20,7 +20,7 @@ import os
 import sys
 
 from . import DATA_DIR, ImportRefused, importer
-from .stages import StagesRefused
+from .stages import FAILED, StagesRefused
 
 DEFAULT_EXPECTED = os.path.join(DATA_DIR, "expected_outputs.json")   # the package's data/, never the cwd (s5 N9)
 
@@ -64,8 +64,15 @@ def parser():
 
 
 def make_stages(args) -> int:
-    from .stages import run     # loads numpy and Pillow, which the costume import does without
     try:
+        try:
+            from .stages import run     # loads numpy and Pillow, which the costume import does without
+        except ImportError as e:
+            refusal = StagesRefused(FAILED, "the importer is not whole (%s)" % importer._one_line(e))
+            if args.progress:
+                importer.emit("@refused %s %s" % (refusal.code, refusal.text))
+                importer.emit("@result failed -")
+            raise refusal from e
         run.run_stages(args.user_data, game_dir=args.game, doa2u_dir=args.doa2u, from_kept=args.from_kept,
                        from_game=args.from_game, write_expected=args.write_expected,
                        progress=importer.emit if args.progress else None)

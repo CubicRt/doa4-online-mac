@@ -2,14 +2,20 @@
 
     python -m doa2u_importer stages --user-data D --game G (--doa2u F | --from-kept) [--from-game] [--progress]
 
-It leaves a finished set for the game's next start, in the way of the costume import (importer.py):
-  <ud>/stages_work/doa2u.new/     the set: manifest.txt and the files it names
-  <ud>/stages_work/doa2u.ready    the SHA-1 of that manifest and a line feed; the last file of the set to be written
-  <ud>/stages/doa2u/              the installed set. It is only read: a stage that comes out wrong is taken over from it
-  <ud>/stages_old/                a finished set that was never put in place and is replaced now
+It leaves a finished set for the game's next start, by the names and rules of src/doa4_doa2u_import_swap.h:
+  <ud>/stages_work/doa2u.new/       the set: manifest.txt and the files it names
+  <ud>/stages_work/doa2u.ready      its marker, the SHA-1 of that manifest and a line feed. A set without it does not count
+  <ud>/stages_work/doa2u.finished/, doa2u.finished.ready   an earlier finished set, moved there by the game or by this command.
+                                    The next start takes it when there is no doa2u.new to take
+  <ud>/stages_work/doa2u.part/, doa2u.part.ready   the new set while it is written
+  <ud>/stages/doa2u/                the installed set; only read
+  <ud>/stages_old/                  a set that was in doa2u.finished when a newer one needed its place
   <ud>/stages_work/doa2u.lock, doa2u-xbe/, doa2u-stages-<stamp>.json (the report)
-Nothing here is changed before all stages are made, except that what an interrupted run left is removed. The DOA2U and DOA4
-folders are only read.
+The DOA2U and DOA4 folders are only read.
+
+A run that is refused or killed leaves the player with what they had, installed or waiting. The new set is written whole beside the
+others; then only renames follow (put_in_line), and at each moment between them the next start finds the old set or the new one.
+When one fails, those before it are undone. What a killed run left is removed at the start of the next one (clear_leftovers).
 
 manifest.txt:
   version 1
@@ -18,8 +24,9 @@ manifest.txt:
   file <name> <size> <sha1>                   <stage>.stage.tp.pak, .stage_dat.bin.pak, .motion.bin, .sfx_*.wav
 
 A stage counts only when every file has the size and SHA-256 of data/expected_stages.json. That list is about the files before
-they are packed: another zlib may pack them differently. A stage that fails is left out or taken over from the installed set, and
-the result is `partial`. When no stage can be made, or a file is missing, in use or of another version, everything stays as it is.
+they are packed: another zlib may pack them differently. A stage that fails is taken over from the set that waits or else from the
+installed one, or left out, and the result is `partial`. The run is refused when no stage can be made, when the set that waits has
+more stages, and when a file is missing, in use or of another version, or the disk or the memory is full.
 
 Lines with --progress: `@phase stages`, `@progress <n> <total>`, then `@result ok|partial <report>` with exit 0, or
 `@refused <code> <text>` and `@result failed -` with exit 1. The codes are those of stages/__init__.py.
@@ -46,9 +53,12 @@ EXPECTED = "expected_stages.json"
 MANIFEST = "manifest.txt"
 NEEDED = (".stage.tp.pak", ".stage_dat.bin.pak", ".motion.bin")     # what no stage can do without
 UPSCALED = ".stage_hd.tp.pak"
+NO_MEMORY = "not enough memory"
 ONE_STAGE = (GAME_FILES, FAILED)        # a stage can fail with these alone; any other code is about all of them
-BUILT, HEARD, PACKED, WRITTEN = 60, 70, 100, 10     # progress: within a stage, and for writing the set; about its share of the time
+BUILT, HEARD, PACKED, WRITTEN = 60, 70, 100, 10      # progress: within a stage, and for writing the set; about its share of the time
 STAGE_LINE = re.compile(r"stage ([a-z_]+) ([1-9][0-9]{0,8}) ([0-9a-f]{64})")
+TEMPORARY = re.compile(r"doa2u(\.part|\.finished)?\.ready(\.tmp\d+|\.before)|doa2u\.part\.ready|doa2u-stages-.*\.json\.tmp\d+")
+TEMPORARY_XBE = re.compile(r"DOA2\.xbe\.tmp\d+")
 FILE_LINE = re.compile(r"file (([a-z_]+)\.[A-Za-z0-9_][A-Za-z0-9_.]*) ([0-9]{1,12}) ([0-9a-f]{40})")
 
 
@@ -65,6 +75,16 @@ def _write_file(path, data):
 def _read_file(path):
     with open(path, "rb") as f:
         return f.read()
+
+
+def _is_ready(folder, marker):
+    """Whether the marker belongs to the set in the folder, as the game sees it."""
+    manifest = os.path.join(folder, MANIFEST)
+    return os.path.isfile(marker) and os.path.isfile(manifest) and _read_file(marker) == _marker(_read_file(manifest))
+
+
+def _marker(manifest):
+    return (hashlib.sha1(manifest).hexdigest() + "\n").encode("ascii")
 
 
 def _chain(e):
@@ -86,6 +106,8 @@ def _as_refusal(e):
     chain = _chain(e)
     if any(importer._disk_full(x) for x in chain):
         return StagesRefused(NO_SPACE, "the disk is full")
+    if any(isinstance(x, MemoryError) for x in chain):
+        return StagesRefused(FAILED, NO_MEMORY)
     if isinstance(e, StagesRefused):
         return e
     if isinstance(e, ImportRefused):
@@ -131,6 +153,9 @@ class _Run:
         self.work, self.old = os.path.join(self.ud, "stages_work"), os.path.join(self.ud, "stages_old")
         self.installed = os.path.join(self.ud, "stages", "doa2u")
         self.new, self.ready = os.path.join(self.work, "doa2u.new"), os.path.join(self.work, "doa2u.ready")
+        self.part, self.part_ready = os.path.join(self.work, "doa2u.part"), os.path.join(self.work, "doa2u.part.ready")
+        self.finished, self.finished_ready = os.path.join(self.work, "doa2u.finished"), os.path.join(self.work, "doa2u.finished.ready")
+        self.waiting = None         # the folder of the set that the next start would put in place now
         self.stamp = (clock or datetime.datetime.now)().strftime("%Y%m%d-%H%M%S")
         self.started, self.total = time.monotonic(), len(NAMES) * PACKED + WRITTEN
         self.report = {"format": 1, "stamp": self.stamp, "failed": [], "stages": {}, "log": [],
@@ -187,8 +212,10 @@ class _Run:
                 made[name] = self.make(stage, files, number * PACKED, expected["stages"][name])
             except Exception as e:
                 failed[name] = _as_refusal(e)
-                if failed[name].code not in ONE_STAGE:
+                if failed[name].code not in ONE_STAGE or failed[name].text == NO_MEMORY:
                     raise
+                if failed[name] is not e:
+                    failed[name].__cause__ = e
                 self.report["failed"].append({"stage": name, "code": failed[name].code, "reason": failed[name].text, **_cause(e)})
                 self.say("%s could not be made: %s" % (name, failed[name].text))
             self.at("progress", (number + 1) * PACKED, self.total)
@@ -198,6 +225,8 @@ class _Run:
         found = {file: data for _, one in made.values() for file, data in one.items()}
         for entry in self.report["failed"]:
             entry["kept_version"] = self.take_over(entry["stage"], stages, found)
+        if len(stages) < self.stages_waiting():
+            raise next(e for name, e in failed.items() if name not in stages)
         self.write_set(stages, found)
         self.report.update(result="partial" if failed else "ok", folder=self.new, stages={
             name: {"version": version, "fingerprint": fingerprint, "made": name in made}
@@ -207,22 +236,29 @@ class _Run:
     # ---- before ----
 
     def clear_leftovers(self):
-        """An unfinished set and a marker without its set go, and so do our temporary files. A finished set stays for now."""
-        for path, is_kind, kind in ((self.new, os.path.isdir, "folder"), (self.ready, os.path.isfile, "file")):
+        """Unfinished sets, markers without their set and our temporary files go. Finds the set that waits, which stays where it is:
+        the game knows both places, and removes a doa2u.ready that appears during a run that is refused."""
+        for path, is_kind, kind in ((self.new, os.path.isdir, "folder"), (self.ready, os.path.isfile, "file"),
+                                    (self.finished, os.path.isdir, "folder"), (self.finished_ready, os.path.isfile, "file")):
             if os.path.lexists(path) and not is_kind(path):
                 raise StagesRefused(FAILED, "%s is not a %s; move it away and run again" % (path, kind))
-        for name in os.listdir(self.work):
-            if re.fullmatch(r"doa2u(\.ready|-stages-.*\.json)\.tmp\d+", name):
-                reuse.remove_path(os.path.join(self.work, name))
-        manifest = os.path.join(self.new, MANIFEST)
-        if os.path.isfile(self.ready) and os.path.isfile(manifest) \
-                and _read_file(self.ready) == (importer._sha1_file(manifest) + "\n").encode("ascii"):
-            return
-        if os.path.isfile(self.ready):
+        for folder, names in ((self.work, TEMPORARY), (os.path.join(self.work, "doa2u-xbe"), TEMPORARY_XBE)):
+            for name in os.listdir(folder) if os.path.isdir(folder) else ():
+                if names.fullmatch(name):
+                    reuse.remove_path(os.path.join(folder, name))
+        unfinished = [self.part]
+        if _is_ready(self.new, self.ready):
+            self.waiting = self.new
+        else:
             reuse.remove_path(self.ready)
-        if os.path.isdir(self.new):
-            reuse.remove_path(self.new)
+            unfinished.append(self.new)
+        for folder in filter(os.path.lexists, unfinished):
+            reuse.remove_path(folder)
             self.say("an unfinished set of stages was removed")
+        if not os.path.isdir(self.finished):
+            reuse.remove_path(self.finished_ready)
+        elif not self.waiting and _is_ready(self.finished, self.finished_ready):
+            self.waiting = self.finished
 
     def open_sources(self):
         if self.from_kept:
@@ -274,51 +310,109 @@ class _Run:
         codes = {e.code for e in failed.values()}
         raise StagesRefused(codes.pop() if len(codes) == 1 else FAILED, ", ".join(dict.fromkeys(e.text for e in failed.values())))
 
-    def take_over(self, name, stages, found):
-        """Puts a stage of the installed set into `stages` and `found`; its version, or None when it has none that is whole."""
-        path = os.path.join(self.installed, MANIFEST)
+    @staticmethod
+    def read_older(folder, file):
+        """A file of an older set. ValueError when it cannot be read, but `locked` when it is only in use: it may be whole."""
+        path = os.path.join(folder, file)
         try:
-            versions, listed = read_manifest(_read_file(path))
-            if name not in versions:
-                raise ValueError("it is not in the installed set")
-            if any(name + end not in listed.get(name, {}) for end in NEEDED):
-                raise ValueError("the installed set does not list all its files")
-            whole = {}
-            for file, (size, sha1) in listed[name].items():
-                path = os.path.join(self.installed, file)
-                data = _read_file(path) if os.path.lexists(path) else None
-                if data is not None and (len(data), hashlib.sha1(data).hexdigest()) == (size, sha1):
-                    whole[file] = data
-                elif file == name + UPSCALED:       # the stage works without it
-                    self.say("%s is damaged and left out" % file)
-                else:
+            return _read_file(path)
+        except OSError as e:
+            if isinstance(e, PermissionError) and os.path.isfile(path):
+                raise StagesRefused(LOCKED, file) from e
+            raise ValueError("%s: %s" % (file, e.strerror)) from e
+
+    def stages_waiting(self):
+        """How many stages the set that waits has."""
+        try:
+            return len(read_manifest(self.read_older(self.waiting, MANIFEST))[0]) if self.waiting else 0
+        except ValueError:
+            return 0
+
+    def take_over(self, name, stages, found):
+        """Puts a stage of the set that waits, or else of the installed one, into `stages` and `found`. Its version, or None when
+        neither has it whole."""
+        for folder in filter(None, (self.waiting, self.installed)):
+            try:
+                version, whole = self.older_stage(folder, name)
+            except ValueError as e:
+                self.say("%s is not taken over from %s: %s" % (name, folder, e))
+                continue
+            stages[name] = version
+            found.update(whole)
+            self.say("%s is taken over from %s, version %d" % (name, folder, version[0]))
+            return version[0]
+        return None
+
+    def older_stage(self, folder, name):
+        """((stages_version, fingerprint), {file name: bytes}) of a stage of an older set. ValueError when it is not whole."""
+        versions, listed = read_manifest(self.read_older(folder, MANIFEST))
+        if name not in versions:
+            raise ValueError("it is not in that set")
+        if any(name + end not in listed.get(name, {}) for end in NEEDED):
+            raise ValueError("that set does not list all its files")
+        whole = {}
+        for file, size_and_sha1 in listed[name].items():
+            try:
+                data = self.read_older(folder, file)
+                if (len(data), hashlib.sha1(data).hexdigest()) != size_and_sha1:
                     raise ValueError("%s is damaged" % file)
-        except (FileNotFoundError, NotADirectoryError, ValueError) as e:
-            self.say("%s: no older one is taken over (%s: %s)" % (name, type(e).__name__, e))
-            return None
-        except PermissionError as e:        # it may be whole: do not lose it
-            raise StagesRefused(LOCKED, os.path.basename(path)) from e
-        stages[name] = versions[name]
-        found.update(whole)
-        self.say("%s: the installed one (version %d) stays" % (name, versions[name][0]))
-        return versions[name][0]
+                whole[file] = data
+            except ValueError as e:
+                if file != name + UPSCALED:         # the stage works without that one
+                    raise
+                self.say("left out: %s" % e)
+        return versions[name], whole
 
     # ---- after ----
 
     def write_set(self, stages, found):
         self.report["step"] = "writing the set"
-        if os.path.isdir(self.new):         # finished, but the game has not put it in place yet
-            os.makedirs(self.old, exist_ok=True)
-            importer._rename(self.new, importer.free_name(self.old, "doa2u.new-" + self.stamp))
-            reuse.remove_path(self.ready)
-        os.mkdir(self.new)
+        os.mkdir(self.part)
         for name in sorted(found):
-            _write_file(os.path.join(self.new, name), found[name])
+            _write_file(os.path.join(self.part, name), found[name])
         manifest = write_manifest(stages, found)
-        _write_file(os.path.join(self.new, MANIFEST), manifest)
-        importer._write_new(self.ready, (hashlib.sha1(manifest).hexdigest() + "\n").encode("ascii"))
+        _write_file(os.path.join(self.part, MANIFEST), manifest)
+        importer._write_new(self.part_ready, _marker(manifest))
+        self.report["step"] = "putting the set in line for the next start"
+        self.put_in_line()
         self.say("%d stages, %d files, %d bytes: ready for the game's next start"
                  % (len(stages), len(found), sum(map(len, found.values()))))
+
+    def put_in_line(self):
+        """doa2u.part becomes doa2u.new; a set that waits there becomes doa2u.finished first. Its marker is written there before it
+        moves, and the old marker is moved out of the way before the new set comes. All or nothing, unless the program is killed."""
+        undo = []
+
+        def move(path, to):
+            importer._rename(path, to)
+            undo.append(lambda: importer._rename(to, path))
+        try:
+            if self.waiting == self.new:
+                if os.path.isdir(self.finished):            # older still
+                    if not os.path.isdir(self.old):
+                        os.mkdir(self.old)
+                        undo.append(lambda: os.rmdir(self.old))
+                    move(self.finished, importer.free_name(self.old, "doa2u.new-" + self.stamp))
+                    if os.path.isfile(self.finished_ready):
+                        move(self.finished_ready, self.finished_ready + ".before")
+                importer._write_new(self.finished_ready, _read_file(self.ready))
+                undo.append(lambda: reuse.remove_path(self.finished_ready))
+                move(self.new, self.finished)
+                move(self.ready, self.ready + ".before")
+            move(self.part, self.new)
+            move(self.part_ready, self.ready)
+        except Exception:
+            try:
+                while undo:
+                    undo.pop()()
+            except OSError as e:        # the next start finds the old set all the same, as after a kill
+                self.say("the steps before that could not all be undone (%s)" % e)
+            raise
+        for path in (self.ready + ".before", self.finished_ready + ".before"):
+            try:
+                reuse.remove_path(path)
+            except OSError as e:        # the next run removes it
+                self.say("%s could not be removed (%s)" % (path, e))
 
     def write_list(self, files):
         """The list of expected files. Its stages_version rises when a file changed, so that players are offered the new stages."""
