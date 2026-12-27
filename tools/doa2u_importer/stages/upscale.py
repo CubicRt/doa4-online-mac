@@ -8,6 +8,7 @@ of the upscaler package; its model lies beside it in models/.
 
   <ud>/stages_work/pictures/<key>.png   the finished pictures. The key is made from the picture that was sent, the model, the program's
                                         version and the tile size (key_of), so a picture of something else never counts
+  <ud>/stages_work/built/<key>          the packed upscaled textures of a stage that is built, until they are in the set (built_key, sealed)
   <ud>/stages_work/upscale/             the work folder of one start of the upscaler: in/ and out/, with the keys as names. The next run
                                         takes the right answers that a killed one left there; then it goes, and at the end again
   <ud>/stages_work/doa2u.lock           the lock of the command `stages`
@@ -17,22 +18,25 @@ of the upscaler package; its model lies beside it in models/.
                                         holds until the next `stages`, for another importer or for another stage in the set
 
 The set. The newest whole one is taken, by the names and rules of run.py: the one that waits for the game's next start, else the
-installed one; without a whole one the whole stages of the newest. The new set is that one, the same bytes in every file, and
-<stage>.stage_hd.tp.pak for each stage that has none yet. It is written and put in line as `stages` does it, so a run that is killed
-leaves what was there. A stage gets the file only when it is the one that this importer makes: its three files are those of
-data/expected_stages.json, and what is built from the pictures has the fingerprint that the set names. The others stay as they are, and
-the report says why (`failed`). When the sets have changed by the time the new one is written, the run is refused (`locked`).
-When all three stages have the file, pictures/ and upscale/ go: the next `stages` takes the files over (run.py).
+installed one. When only damaged ones are there the run is refused: the game uses what is whole of such a set, and a new one without the
+damaged stage would take the rest of that away. The new set is the one that was read, the same bytes in every file, and
+<stage>.stage_hd.tp.pak for each stage that has none yet, or a damaged one. It is written and put in line once, with all stages, as
+`stages` does it, so a run that is killed leaves what was there. A stage gets the file only when it is the one that this importer makes:
+its three files are those of data/expected_stages.json, and what is built from the pictures has the fingerprint that the set names. The
+others stay as they are, and the report says why (`failed`). When the sets have changed by the time the new one is written, the run is refused (`locked`).
+When all three stages have the file, pictures/ and upscale/ go: the next `stages` takes the files over (run.py). built/ goes with each set.
 
 The run can be killed at any moment. An answer is checked in the work folder and then renamed into pictures/, so only the picture that the
 upscaler was at is made again. Pictures from there are checked like new ones, since a PC that loses its power can leave broken files.
+The game ends the run at each fight, and building the three stages takes more than a minute: each one that is built is kept in built/.
 
 A picture whose answer is missing or wrong twice stays original. When the upscaler fails, the pictures of that start that are not
 finished are tried one by one, after all others: a failure at one picture alone counts as a wrong answer of it. The run is refused
 (codes in __init__.py) when more than a tenth of all stay original, when there is no graphics chip for the upscaler (no-gpu), when three
 starts in a row fail without one good picture, the last of them with one picture that was made before or is a small one
-(upscaler-failed), and when the disk is too full. What was finished stays for the next run. It is also refused when there is no whole
-stage at all (missing-file) and when no stage can get its file (game-files): both need another import.
+(upscaler-failed), and when the disk is too full. What was finished stays for the next run. It is also refused when there is no set at
+all (missing-file), when there is no whole one and when no stage can get its file (game-files): these need another import. When it is only
+the disk that keeps every stage from it, the code is `failed`.
 
 Lines with --progress: `@phase pictures`, `@progress <finished pictures> <all>` after each start of the upscaler, `@phase set` and
 further `@progress` lines that go on from there, with more in all, then with exit 0 `@result ready <report>`, or at once
@@ -101,6 +105,9 @@ class Finished(collections.abc.Mapping):
 
     def __getitem__(self, name):
         return Image.open(io.BytesIO(self.files[name]))
+
+    def __contains__(self, name):           # the one of Mapping opens the picture
+        return name in self.files
 
     def __iter__(self):
         return iter(self.files)
@@ -179,12 +186,6 @@ def _patiently(action, path):
             if os.name != "nt" or attempt == reuse.RENAME_TRIES - 1:
                 raise StagesRefused(LOCKED, "%s is in use" % path) from e
             time.sleep(reuse.RENAME_WAIT)
-
-
-def _flush(path):
-    """Has the system write a file to the disk now."""
-    with open(path, "rb+") as f:
-        os.fsync(f.fileno())
 
 
 # ---- the program ----
@@ -322,7 +323,8 @@ def _start(command, folder):
 
 
 class _Upscaling:
-    def __init__(self, pictures, tool, work, tile, batch, progress, log):
+    def __init__(self, pictures, tool, work, tile, batch, progress, log, reserve):
+        self.reserve = reserve
         self.tool, self.work, self.tile, self.batch = tool, work, tile, batch
         self.progress, self.log = progress or (lambda done, total: None), log or (lambda line: None)
         self.store, self.room = os.path.join(work, "pictures"), os.path.join(work, "upscale")
@@ -417,14 +419,15 @@ class _Upscaling:
         return what is None
 
     def check_space(self):
-        """Refuses when the disk has no room for the finished pictures of those that are left and for one batch."""
+        """Refuses when the disk has no room for the finished pictures of those that are left, for one batch and for the reserve."""
         points = [self.area(key) for key in (*self.waiting, *self.alone)]
         if not points:
             return
-        needed = sum(points) * FINISHED_BYTES + min(sum(points), max(BATCH_POINTS, *points)) * WORK_BYTES
+        needed = sum(points) * FINISHED_BYTES + min(sum(points), max(BATCH_POINTS, *points)) * WORK_BYTES + self.reserve
         free = shutil.disk_usage(self.work).free
         if free < needed:
-            raise StagesRefused(NO_SPACE, "the upscaled pictures need %d MB, %d MB are free" % (-(-needed // 10 ** 6), free // 10 ** 6))
+            raise StagesRefused(NO_SPACE, "the upscaled pictures %sneed %d MB, %d MB are free"
+                                % ("and stages " * bool(self.reserve), -(-needed // 10 ** 6), free // 10 ** 6))
 
     def next_batch(self):
         """The keys of the next start."""
@@ -498,7 +501,7 @@ class _Upscaling:
             return NOT_MADE
         what = fault(self.sent[key], data)
         if what is None and key not in self.finished:
-            _patiently(_flush, path)
+            _patiently(run._flush, path)
             with run._using(path):
                 importer._rename(path, self.path(key))
             self.finished[key] = data
@@ -525,10 +528,11 @@ class _Upscaling:
             raise StagesRefused(UPSCALER_FAILED, self.failure)
 
 
-def upscale_pictures(pictures, tool, work, *, tile=TILE, batch=BATCH, progress=None, log=None):
+def upscale_pictures(pictures, tool, work, *, tile=TILE, batch=BATCH, progress=None, log=None, reserve=0):
     """Has the upscaler make the pictures that the store in the folder `work` (stages_work) does not have yet. pictures: {name: Image}. The
-    caller holds the lock. progress(finished, all) after each start; log(line). StagesRefused as the head of this file says."""
-    return _Upscaling(pictures, tool, work, tile, batch, progress, log).run()
+    caller holds the lock. progress(finished, all) after each start; log(line). reserve: the bytes that the caller needs on the disk
+    afterwards. StagesRefused as the head of this file says."""
+    return _Upscaling(pictures, tool, work, tile, batch, progress, log, reserve).run()
 
 
 def remove_unused(work, keys, log):
@@ -555,6 +559,18 @@ def importer_id(folder=os.path.dirname(os.path.abspath(__file__))):
     return found.hexdigest()
 
 
+def built_key(stage, fingerprint, sent, done):
+    """The name in built/ of a stage's upscaled textures: another one for each thing they depend on. 32 letters, as in key_of. fingerprint:
+    of the stage in the set; sent: {name: Image}, the pictures; done: the names of those that do not stay original."""
+    pictures = [[name, key_of(sent[name]), name in done] for name in sorted(sent)]
+    return hashlib.sha256(json.dumps([importer_id(), stage, fingerprint, pictures]).encode("ascii")).hexdigest()[:32]
+
+
+def _seal(key, data):
+    """Stands before the data in a file of built/."""
+    return hashlib.sha256(key.encode("ascii") + data).digest()
+
+
 class _Run(run._Run):
     REPORT = "doa2u-upscale-"
 
@@ -564,6 +580,7 @@ class _Run(run._Run):
         self.stages, self.found = {}, {}        # of the new set: {name: (stages_version, fingerprint)}, {file name: bytes}
         self.before = None                      # what sets_now gave before anything was read
         self.failures = {}                      # {name: [fingerprint, reason]}, as in NOT_UPSCALED
+        self.disk_faults = set()                # the stages that a fault of the disk stopped
         self.report["inputs"] = {"user_data": self.ud, "game": game, "tool": tool, "from_game": from_game}
 
     def clear_restored(self):
@@ -576,12 +593,13 @@ class _Run(run._Run):
         self.before = self.sets_now()
         self.read_set()
         without = [name for name in self.stages if name + run.UPSCALED not in self.found]
-        if not without and not self.report["failed"]:
+        if not without:
             self.clear_pictures(self.found)
+            self.clear_built()
             self.report.update(result="current", pictures={"all": 0, "made": 0, "from_store": 0, "kept_original": []})
             return
         stages = self.stages_to_make(without)
-        self.check_space(len(stages))
+        reserve = self.check_space(len(stages))
         self.report["step"] = "reading the pictures"
         files = self.open_sources()
         sent = {}
@@ -595,7 +613,7 @@ class _Run(run._Run):
         self.report["step"] = "upscaling"
         names = {(stage, name): "%s/%s" % (run.NAMES[stage], name) for stage, one in sent.items() for name in one}
         made = upscale_pictures({both: sent[stage][name] for (stage, name), both in names.items()}, self.tool, self.work,
-                                progress=lambda done, total: self.at("progress", done, total), log=self.say)
+                                progress=lambda done, total: self.at("progress", done, total), log=self.say, reserve=reserve)
         self.report.update(graphics_chips=made.gpu, pictures={"all": len(made.done) + len(made.kept_original), "made": made.made,
                                                               "from_store": made.from_store, "kept_original": made.kept_original})
         self.say("%d pictures made, %d there already, %d stay original" % (made.made, made.from_store, len(made.kept_original)))
@@ -603,8 +621,10 @@ class _Run(run._Run):
             remove_unused(self.work, made.keys, self.note)
         finished = {stage: Finished({name: made.done.files[names[stage, name]] for name in one if names[stage, name] in made.done})
                     for stage, one in sent.items()}
+        keys = {stage: built_key(run.NAMES[stage], self.stages[run.NAMES[stage]][1], one, set(finished[stage])) for stage, one in sent.items()}
         del made, sent                          # so that use_pictures has the only ones
-        self.use_pictures(files, finished)
+        self.clear_built(set(keys.values()))
+        self.use_pictures(files, finished, keys)
 
     # ---- the set ----
 
@@ -618,31 +638,30 @@ class _Run(run._Run):
         return found
 
     def read_set(self):
-        """Reads the newest set with every stage whole, else the whole stages of the newest that has one, as the game does at its start."""
+        """Reads the newest set with every stage whole, as the game does at its start. Refuses when there is none."""
         aside = self.finished if self.waiting != self.finished and run._is_ready(self.finished, self.finished_ready) else None
-        found = []
+        refusal = None
         for folder in filter(None, (self.waiting, aside, self.installed)):
             try:
                 names = run.read_manifest(self.read_older(folder, run.MANIFEST))[0]
             except ValueError:
                 continue
-            stages, damaged = {}, {}
+            stages, damaged = {}, []
             for name in names:
                 try:
                     stages[name] = self.older_stage(folder, name)
                 except ValueError as e:
-                    damaged[name] = str(e)
-            if stages:
-                found.append((folder, stages, damaged))
-        if not found:
-            raise StagesRefused(MISSING_FILE, "there is no whole stage")
-        folder, stages, damaged = next((one for one in found if not one[2]), found[0])
+                    damaged.append("%s: %s" % (name, e))
+            if stages and not damaged:
+                break
+            if damaged:
+                refusal = refusal or StagesRefused(GAME_FILES, ", ".join(damaged))
+        else:
+            raise refusal or StagesRefused(MISSING_FILE, "there is no finished set of stages")
         self.say("the set in %s is used" % folder)
         for name, (version_and_fingerprint, files) in stages.items():
             self.stages[name] = version_and_fingerprint
             self.found.update(files)
-        for name, why in damaged.items():
-            self.leave(name, GAME_FILES, why)
 
     def stages_to_make(self, names):
         """Which of these can get their upscaled textures, by the converter's names. Refuses when none can."""
@@ -676,25 +695,35 @@ class _Run(run._Run):
         return hashlib.sha256(stage_dat + tables).hexdigest()
 
     def check_space(self, count):
-        """Refuses when the disk has no room for the new set, before anything is worked out for it. Each new file may be as large as the
-        game takes a stage: how large it is, is known only when it is there."""
-        needed = sum(map(len, self.found.values())) + count * convert.LARGEST_STAGE
+        """Refuses when the disk has no room for the new set and for the built stages that are kept until it is there, before anything is
+        worked out for them; the bytes they need. Each new file may be as large as the game takes a stage: how large it is, is known only
+        when it is there. A stage that an earlier run kept needs that room only once more."""
+        names = os.listdir(self.built) if os.path.isdir(self.built) else ()
+        before = min(count, sum(run.BUILT_FILE.fullmatch(name) is not None and "." not in name for name in names))
+        needed = sum(map(len, self.found.values())) + (2 * count - before) * convert.LARGEST_STAGE
         free = shutil.disk_usage(self.work).free
         if free < needed:
             raise StagesRefused(NO_SPACE, "the upscaled stages need %d MB, %d MB are free" % (-(-needed // 10 ** 6), free // 10 ** 6))
+        return needed
 
-    def use_pictures(self, files, finished):
+    def use_pictures(self, files, finished, keys):
         """Builds the stages with the finished pictures, writes the new set and puts it in line. files: the convert.StageSources;
         finished: {stage: Finished}, by the names that convert.build_stage takes, without the pictures that stay original. Each stage's go
-        when it is built."""
+        when it is built. keys: {stage: built_key}; a stage that an earlier run built is taken from there."""
         self.at("phase", "set")
         done, new = self.report["pictures"]["all"], []
         total = done + 2 * len(finished) + 1
         for stage in list(finished):
-            name = run.NAMES[stage]
+            name, pictures = run.NAMES[stage], finished.pop(stage)
             self.report["step"] = "making %s" % name
             try:
-                self.found[name + run.UPSCALED] = self.build_upscaled(stage, files, finished.pop(stage), done + 1, total)
+                data = self.built_before(keys[stage])
+                if data is None:
+                    data = self.build_upscaled(stage, files, pictures, done + 1, total)
+                    self.keep_built(keys[stage], data)
+                else:
+                    self.say("the upscaled textures of %s are there from an earlier run" % name)
+                self.found[name + run.UPSCALED] = data
                 new.append(name)
             except Exception as e:
                 self.give_up(name, e)
@@ -704,10 +733,40 @@ class _Run(run._Run):
             self.refuse_all()
         self.write_set(self.stages, self.found)
         self.clear_pictures(self.found)
+        self.clear_built()
         self.report.update(result="ready", folder=self.new, stages={
             name: {"version": version, "fingerprint": fingerprint, "upscaled": name + run.UPSCALED in self.found, "made": name in new}
             for name, (version, fingerprint) in self.stages.items()})
         self.at("progress", total, total)
+
+    def built_before(self, key):
+        """The packed upscaled textures that an earlier run kept by this name, or None. A file that is not right goes."""
+        path = os.path.join(self.built, key)
+        if not os.path.lexists(path):
+            return None
+        try:
+            found = kept.read_file(path)
+            seal, data = found[:hashlib.sha256().digest_size], found[hashlib.sha256().digest_size:]
+            if seal == _seal(key, data):
+                return data
+            self.say("a stage that an earlier run built is damaged; it is built again")
+            os.remove(path)
+        except OSError as e:
+            self.note("%s could not be read or removed (%s)" % (path, e))
+        return None
+
+    def keep_built(self, key, data):
+        """Keeps them for a run that comes after a killed one. A failure costs only that."""
+        path = os.path.join(self.built, key)
+        temp = path + ".tmp%d" % os.getpid()
+        try:
+            os.makedirs(self.built, exist_ok=True)
+            run._write_file(temp, _seal(key, data) + data)
+            importer._rename(temp, path)
+        except OSError as e:
+            self.note("a built stage could not be kept (%s)" % e)
+            with contextlib.suppress(OSError):
+                reuse.remove_path(temp)
 
     def build_upscaled(self, stage, files, pictures, done, total):
         """The packed stage.tp with these pictures. It may only stand beside the files of the set when it was built with the same floor and
@@ -731,8 +790,9 @@ class _Run(run._Run):
         self.say("%s gets no upscaled textures: %s" % (name, reason))
 
     def refuse_all(self):
-        """No stage can get them. Another import may help, which is what the game says of this code."""
-        raise StagesRefused(GAME_FILES, ", ".join(dict.fromkeys(one["reason"] for one in self.report["failed"])))
+        """No stage can get them. Another import may help, which is what the game says of `game-files`; not when it is the disk alone."""
+        only_the_disk = self.disk_faults.issuperset(one["stage"] for one in self.report["failed"])
+        raise StagesRefused(FAILED if only_the_disk else GAME_FILES, ", ".join(dict.fromkeys(one["reason"] for one in self.report["failed"])))
 
     def give_up(self, name, e):
         """For an `except`: raises what is about all stages. What is about this one is remembered, as it would come out the same at each
@@ -742,6 +802,7 @@ class _Run(run._Run):
             raise
         self.leave(name, refusal.code, refusal.text, **run._cause(e))
         if any(isinstance(x, OSError) for x in run._chain(e)):
+            self.disk_faults.add(name)
             return
         self.failures[name] = [self.stages[name][1], refusal.text]
         path = os.path.join(self.work, run.NOT_UPSCALED)

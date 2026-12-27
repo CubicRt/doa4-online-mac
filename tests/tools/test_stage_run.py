@@ -711,9 +711,30 @@ class UpscaledBefore(Command):
                 older = self.those_of(self.put_set(upscaled=STAGES, **more))
                 del older["aquarium"]
                 self.assertEqual(self.upscaled(), older)
+                self.assertEqual(self.left_out(), ["the upscaled textures of aquarium are not taken over from %s: they belong to %s"
+                                 % (os.path.join(self.ud, "stages", "doa2u"),
+                                    "another stage.tp" if what == "other textures" else "another version of the stage")])
                 shutil.rmtree(os.path.join(self.ud, "stages_work"))
         self.put_set(upscaled=STAGES, version=VERSION - 1)
         self.assertEqual(self.upscaled(), {})
+        self.assertEqual([line.split(": ")[1] for line in self.left_out()], ["they belong to another version of the stage"] * 3)
+        for name in ("stages", "stages_work"):
+            shutil.rmtree(os.path.join(self.ud, name))
+        self.put_set(version=VERSION - 1)
+        self.assertEqual((self.upscaled(), [line for line in self.lines if "upscaled" in line]), ({}, []), "there was nothing to leave out")
+
+    def left_out(self):
+        return [line for line in self.lines if "are not taken over from" in line]
+
+    def test_a_set_that_does_not_list_the_original(self):
+        files = self.put_set(upscaled=("aquarium",))
+        path = os.path.join(self.ud, "stages", "doa2u", "manifest.txt")
+        lines = read(path).splitlines(True)
+        self.assertIn("aquarium.stage.tp.pak", files)
+        write(b"".join(line for line in lines if b" aquarium.stage.tp.pak " not in line), path)
+        self.assertEqual(self.upscaled(), {})
+        line, = self.left_out()
+        self.assertTrue(line.endswith(": that set does not list aquarium.stage.tp.pak"), line)
 
     def test_what_is_damaged_or_in_use_is_left_out(self):
         path = os.path.join(self.ud, "stages", "doa2u", "aquarium")
@@ -752,11 +773,12 @@ class UpscaledBefore(Command):
             with self.subTest(upscaled):
                 shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
                 self.put_set(upscaled=upscaled)
-                for name in ("pictures/" + key, "upscale/in/" + key, "doa2u-upscale-failed.json"):
+                for name in ("pictures/" + key, "upscale/in/" + key, "built/" + "0" * 32, "doa2u-upscale-failed.json"):
                     write(b"x", self.ud, "stages_work", name)
                 self.upscaled()
                 left = tree(os.path.join(self.ud, "stages_work"))
-                self.assertEqual(["pictures/" + key in left, "pictures" in left, "upscale/in/" + key in left], [stay] * 3)
+                self.assertEqual(["pictures/" + key in left, "pictures" in left, "upscale/in/" + key in left, "built/" + "0" * 32 in left,
+                                  "built" in left], [stay] * 5)
                 self.assertNotIn("doa2u-upscale-failed.json", left)
 
     def test_an_import_that_is_refused_leaves_them(self):

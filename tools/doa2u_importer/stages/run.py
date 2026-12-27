@@ -41,7 +41,7 @@ memory is full.
 The stages are made with DOA2U's own textures. The upscaled ones that the command `upscale` added to the set that waits or else to the
 installed one (<stage>.stage_hd.tp.pak) are taken over where they belong to exactly this stage: the same version and fingerprint, and
 the same stage.tp. A stage without them is upscaled again by the game's own rule. When all three have them, what `upscale` left in
-stages_work goes: pictures/ and upscale/. Its list of stages that it cannot upscale (NOT_UPSCALED) goes with each new set.
+stages_work goes: pictures/, built/ and upscale/. Its list of stages that it cannot upscale (NOT_UPSCALED) goes with each new set.
 
 Lines with --progress: `@phase stages`, `@progress <n> <total>`, then `@result ok|partial <report>` with exit 0, or
 `@refused <code> <text>` and `@result failed -` with exit 1. The codes are those of stages/__init__.py.
@@ -75,6 +75,7 @@ BUILT, HEARD, PACKED, WRITTEN = 60, 70, 100, 10      # progress: within a stage,
 STAGE_LINE = re.compile(r"stage ([a-z_]+) ([1-9][0-9]{0,8}) ([0-9a-f]{64})")
 TEMPORARY = re.compile(r"doa2u(\.part|\.finished)?\.ready(\.tmp\d+|\.before)|doa2u\.part\.ready|doa2u-(stages|upscale)-.*\.json\.tmp\d+")
 PICTURE_FILE = re.compile(r"([0-9a-f]{32})\.png")     # of upscale.py, in stages_work/pictures
+BUILT_FILE = re.compile(r"[0-9a-f]{32}(\.tmp\d+)?")     # of upscale.py, in stages_work/built
 NOT_UPSCALED = "doa2u-upscale-failed.json"              # of upscale.py, in stages_work
 RESTORED_MARK = re.compile(r"(doa2u-xbe(-\d+)?)\.ours")
 RESTORED_XBE = re.compile(r"DOA2\.xbe(\.tmp\d+)?")
@@ -85,10 +86,19 @@ def _digest(data):
     return [len(data), hashlib.sha256(data).hexdigest()]
 
 
+def _flush(path):
+    """Has the system write a file to the disk now."""
+    with open(path, "rb+") as f:
+        os.fsync(f.fileno())
+
+
 def _write_file(path, data):
-    """Every file of the set but the marker, and every kept file (a test makes it fail)."""
+    """Every file of the set but the marker, and every kept file (a test makes it fail). It is on the disk then: a PC that loses its power
+    keeps what was renamed or removed after it, but not what the system still had to write."""
     with open(path, "xb") as f:
         f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def _is_ready(folder, marker):
@@ -191,7 +201,7 @@ class _Run:
         self.new, self.ready = os.path.join(self.work, "doa2u.new"), os.path.join(self.work, "doa2u.ready")
         self.part, self.part_ready = os.path.join(self.work, "doa2u.part"), os.path.join(self.work, "doa2u.part.ready")
         self.finished, self.finished_ready = os.path.join(self.work, "doa2u.finished"), os.path.join(self.work, "doa2u.finished.ready")
-        self.kept = os.path.join(self.work, "sources")
+        self.kept, self.built = os.path.join(self.work, "sources"), os.path.join(self.work, "built")
         self.program = None         # the DOA2U program that was found in the player's folder
         self.waiting = None         # the folder of the set that the next start would put in place now
         self.stamp = (clock or datetime.datetime.now)().strftime("%Y%m%d-%H%M%S")
@@ -451,10 +461,14 @@ class _Run:
             try:
                 versions, listed = read_manifest(self.read_older(folder, MANIFEST))
                 files = listed.get(name, {})
-                if versions.get(name) != version_and_fingerprint or original not in files or upscaled not in files:
+                if upscaled not in files:
                     continue
+                if versions.get(name) != version_and_fingerprint:
+                    raise ValueError("they belong to another version of the stage")
+                if original not in files:
+                    raise ValueError("that set does not list %s" % original)
                 if _digest(pack.unpack(self.read_listed(folder, original, files[original]))) != stage_tp:
-                    continue
+                    raise ValueError("they belong to another stage.tp")
                 data = self.read_listed(folder, upscaled, files[upscaled])
             except (ValueError, StagesRefused) as e:
                 self.say("the upscaled textures of %s are not taken over from %s: %s" % (name, folder, e))
@@ -490,6 +504,7 @@ class _Run:
         manifest = write_manifest(stages, found)
         _write_file(os.path.join(self.part, MANIFEST), manifest)
         importer._write_new(self.part_ready, _marker(manifest))
+        _flush(self.part_ready)
         self.report["step"] = "putting the set in line for the next start"
         self.put_in_line()
         self.say("%d stages, %d files, %d bytes: ready for the game's next start"
@@ -544,17 +559,28 @@ class _Run:
         line. What is not ours stays."""
         if any(name + UPSCALED not in files for name in NAMES.values()):
             return
-        store = os.path.join(self.work, "pictures")
         try:
             reuse.remove_path(os.path.join(self.work, "upscale"))
-            if os.path.isdir(store):
-                for name in filter(PICTURE_FILE.fullmatch, os.listdir(store)):
-                    if os.path.isfile(os.path.join(store, name)):
-                        os.remove(os.path.join(store, name))
-                if not os.listdir(store):
-                    os.rmdir(store)
         except OSError as e:
-            self.say("the finished pictures could not all be removed (%s)" % e)
+            self.say("the folder upscale could not be removed (%s)" % e)
+        self.clear_folder(os.path.join(self.work, "pictures"), PICTURE_FILE)
+        self.clear_built()
+
+    def clear_built(self, keep=()):
+        """The upscaled stages that `upscale` built and kept for its next run go, all but these."""
+        self.clear_folder(self.built, BUILT_FILE, keep)
+
+    def clear_folder(self, folder, ours, keep=()):
+        """Our files in a folder of stages_work go, and the folder when that leaves it empty. It never raises: the next run removes them."""
+        try:
+            if os.path.isdir(folder):
+                for name in filter(ours.fullmatch, os.listdir(folder)):
+                    if name not in keep and os.path.isfile(os.path.join(folder, name)):
+                        os.remove(os.path.join(folder, name))
+                if not os.listdir(folder):
+                    os.rmdir(folder)
+        except OSError as e:
+            self.say("%s could not be cleared (%s)" % (folder, e))
 
     def keep_sources(self, files, partial):
         """Puts the DOA2U files in stages_work/sources. It never raises: the stages are finished."""
@@ -590,7 +616,9 @@ class _Run:
         self.clear_kept()
 
     def write_list(self, files):
-        """The list of expected files. Its stages_version rises when a file changed, so that players are offered the new stages."""
+        """The list of expected files. Its stages_version rises when a file changed, so that players are offered the new stages. It also has
+        to rise, by hand, when a later release makes the upscaled files in another way or with another look: an import takes those of the
+        older set over and compares only this version and the original files (older_upscaled)."""
         found = {"doa4": {"stage_AQU.tp": _digest(files.doa4("stage_AQU.tp"))}, "stages": {
             name: {file: _digest(data) for file, data in sorted(self.build(stage, files, number * PACKED).items())}
             for number, (stage, name) in enumerate(NAMES.items())}}

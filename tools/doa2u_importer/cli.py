@@ -83,6 +83,7 @@ def _stages(args, progress):
 
 
 def _upscale(args, progress):
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"    # numpy looks at it when it is loaded; its buffers for 16 threads are 500 MB
     from .stages import upscale
     upscale.run_upscale(args.user_data, game_dir=args.game, tool=args.tool, from_game=args.from_game, progress=progress)
 
