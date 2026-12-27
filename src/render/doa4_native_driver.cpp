@@ -1,6 +1,7 @@
 #include "render/doa4_native_driver.h"
 
 #include <cstdlib>
+#include <cstdint>
 #include <format>
 #include <string>
 
@@ -11,8 +12,6 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
-#include <rex/module.h>
-#include <rex/ui/ui_system.h>
 
 #include "render/doa4_native_config.h"
 
@@ -194,42 +193,76 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
     return;
   }
 
-  // ImGuiHost::BuildFrame restores the caller's ImGui context (typically null) before
-  // UISystem::DrawOverlays calls RenderOverlays, so fall back to IUISystem's IO context pointer.
-  ImGuiContext* ctx = ImGui::GetCurrentContext();
-  if (!ctx) {
-    if (auto* ui = REX_INTERFACE(rex::ui::IUISystem);
-        ui && !ui->IsHeadless() && ui->HasWindow()) {
-      ctx = ui->GetImGuiIO().Ctx;
-    }
-  }
-  if (!ctx) {
-    return;
-  }
-
-  ScopedImGuiContext scope(ctx);
-
+  // Use a dedicated driver-owned ImGuiContext so ImGui_ImplSDLGPU3 never attaches to ImGuiHost's
+  // context (whose PlatformIO.Textures holds OverlayFrames' sentinel TexID=1 under async overlays,
+  // which would otherwise cause SDL_ReleaseGPUTexture((SDL_GPUTexture*)1) on shutdown).
+  ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
   if (!imgui_initialized_) {
     const SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(device_, window_);
     if (swap_fmt == SDL_GPU_TEXTUREFORMAT_INVALID) {
       return;
     }
+    ImGuiContext* ctx = ImGui::CreateContext(nullptr);
+    if (!ctx) {
+      return;
+    }
+    ImGui::SetCurrentContext(ctx);
     ImGui_ImplSDLGPU3_InitInfo init_info{};
     init_info.Device = device_;
     init_info.ColorTargetFormat = swap_fmt;
     init_info.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
     if (!ImGui_ImplSDLGPU3_Init(&init_info)) {
+      ImGui::DestroyContext(ctx);
+      ImGui::SetCurrentContext(prev_ctx);
       return;
     }
     imgui_ctx_ = ctx;
     imgui_initialized_ = true;
-  } else if (imgui_ctx_ != ctx) {
+    ImGui::SetCurrentContext(prev_ctx);
+  }
+  if (!imgui_ctx_) {
     return;
   }
 
+  ScopedImGuiContext scope(imgui_ctx_);
+
   // Lazily creates the sampler and graphics pipeline on first use (no-op once created).
   ImGui_ImplSDLGPU3_NewFrame();
+
+  // Track SDL_GPUTexture* handles created/destroyed via draw_data.Textures (detached from our
+  // private context's empty PlatformIO.Textures) so Shutdown() releases every live texture.
+  overlay_tex_snapshot_.clear();
+  if (draw_data.Textures != nullptr) {
+    overlay_tex_snapshot_.reserve(static_cast<size_t>(draw_data.Textures->Size));
+    for (const ImTextureData* tex : *draw_data.Textures) {
+      overlay_tex_snapshot_.push_back(
+          tex ? reinterpret_cast<SDL_GPUTexture*>(static_cast<uintptr_t>(tex->GetTexID()))
+              : nullptr);
+    }
+  }
+
   ImGui_ImplSDLGPU3_PrepareDrawData(&draw_data, cmd_);
+
+  if (draw_data.Textures != nullptr) {
+    const int count = draw_data.Textures->Size;
+    for (int i = 0; i < count && static_cast<size_t>(i) < overlay_tex_snapshot_.size(); ++i) {
+      const ImTextureData* tex = (*draw_data.Textures)[i];
+      SDL_GPUTexture* before_tex = overlay_tex_snapshot_[static_cast<size_t>(i)];
+      SDL_GPUTexture* after_tex =
+          tex ? reinterpret_cast<SDL_GPUTexture*>(static_cast<uintptr_t>(tex->GetTexID()))
+              : nullptr;
+      if (before_tex != after_tex) {
+        if (before_tex != nullptr) {
+          overlay_textures_.erase(before_tex);
+        }
+        if (after_tex != nullptr) {
+          overlay_textures_.insert(after_tex);
+        }
+      } else if (tex && tex->Status == ImTextureStatus_Destroyed && before_tex != nullptr) {
+        overlay_textures_.erase(before_tex);
+      }
+    }
+  }
 
   SDL_GPUColorTargetInfo color_target{};
   color_target.texture = swapchain_tex_;
@@ -267,20 +300,31 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
 
   if (device_) {
     SDL_WaitForGPUIdle(device_);
-  }
-
-  // Review Focus #2 guard: shut down ImGui_ImplSDLGPU3 only when initialized, IUISystem is still
-  // alive with an open window, and its live ImGuiContext matches imgui_ctx_.
-  if (ShouldShutdownImGuiBackend(imgui_initialized_, imgui_ctx_ != nullptr)) {
-    auto* ui = REX_INTERFACE(rex::ui::IUISystem);
-    const bool ctx_alive =
-        ui && !ui->IsHeadless() && ui->HasWindow() && ui->GetImGuiIO().Ctx == imgui_ctx_;
-    if (ctx_alive) {
-      ScopedImGuiContext scope(imgui_ctx_);
-      ImGui_ImplSDLGPU3_Shutdown();
+    for (SDL_GPUTexture* tex : overlay_textures_) {
+      SDL_ReleaseGPUTexture(device_, tex);
     }
+  }
+  overlay_textures_.clear();
+  overlay_tex_snapshot_.clear();
+
+  // Review Focus #2 guard: shut down ImGui_ImplSDLGPU3 and destroy our dedicated ImGuiContext.
+  // Because imgui_ctx_ owns an empty PlatformIO.Textures, ImGui_ImplSDLGPU3_DestroyDeviceObjects()
+  // never touches ImGuiHost's sentinel TexID=1 or double-releases overlay_textures_.
+  if (ShouldShutdownImGuiBackend(imgui_initialized_, imgui_ctx_ != nullptr)) {
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = imgui_ctx_;
     imgui_initialized_ = false;
     imgui_ctx_ = nullptr;
+    ImGui::SetCurrentContext(ctx);
+    ImGui_ImplSDLGPU3_Shutdown();
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(prev_ctx == ctx ? nullptr : prev_ctx);
+  } else if (imgui_ctx_ != nullptr) {
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = imgui_ctx_;
+    imgui_ctx_ = nullptr;
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(prev_ctx == ctx ? nullptr : prev_ctx);
   }
 
   if (device_ && window_) {

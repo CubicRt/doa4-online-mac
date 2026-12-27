@@ -4,6 +4,8 @@
 #include <atomic>
 #include <memory>
 #include <string_view>
+#include <unordered_set>
+#include <vector>
 
 #include <rex/gpu/graphics_driver.h>
 #include <rex/result.h>
@@ -66,6 +68,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   ImGuiContext* imgui_ctx_ = nullptr;
   bool imgui_initialized_ = false;
   bool logged_backend_ = false;
+  std::unordered_set<SDL_GPUTexture*> overlay_textures_;
+  std::vector<SDL_GPUTexture*> overlay_tex_snapshot_;
 
   std::atomic<bool> frame_ready_{false};
   std::atomic<bool> gpu_discard_active_{false};
