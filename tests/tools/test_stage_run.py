@@ -402,17 +402,17 @@ class Finished(Command):
     def test_temporary_files_of_a_killed_run_go(self):
         ours = ["doa2u.ready.tmp7", "doa2u.part.ready", "doa2u.part.ready.tmp7", "doa2u.finished.ready", "doa2u.finished.ready.tmp7",
                 "doa2u.ready.before", "doa2u.finished.ready.before", "doa2u-stages-20260101-000000.json.tmp7", "doa2u-xbe/DOA2.xbe",
-                "doa2u-xbe/DOA2.xbe.tmp999", "sources.new/env_GL.wva"]
+                "doa2u-xbe/DOA2.xbe.tmp999", "doa2u-xbe.ours", "doa2u-xbe-1/DOA2.xbe", "doa2u-xbe-1.ours", "sources.new/env_GL.wva"]
         others = ["doa2u.ready.tmp", "doa2u.ready.tmp7x", "xdoa2u.ready.tmp7", "doa2u.other.before", "doa2u-stages-20260101-000000.json",
                   "doa2u-xbe/DOA2.xbe.tmp", "doa2u-xbe/DOA2.xbe.tmp7x", "doa2u-xbe/DOA2.xbe.tmp7.txt",
-                  "doa2u-xbe/xDOA2.xbe.tmp7"]
+                  "doa2u-xbe/xDOA2.xbe.tmp7", "doa2u-xbe-2/DOA2.xbe", "xdoa2u-xbe-2.ours"]
         for name in ours + others:
             write(name.encode(), self.ud, "stages_work", name)
         write(b"half", self.ud, "stages_work/doa2u.part/aquarium.stage.tp.pak")
         os.remove(os.path.join(self.game, "stg.afs"))
         self.assertEqual(self.command()[0], 1)
         self.assertEqual({name[len("stages_work/"):] for name in tree(self.ud) if name.startswith("stages_work/")},
-                         {*others, "doa2u-xbe", "doa2u.lock", REPORT[len("stages_work/"):]})
+                         {*others, "doa2u-xbe", "doa2u-xbe-2", "doa2u.lock", REPORT[len("stages_work/"):]})
 
     def test_a_file_where_the_set_belongs(self):
         write(b"something", self.ud, "stages_work/doa2u.new")
@@ -750,6 +750,23 @@ class Refused(Command):
                 folder = os.path.join(self.ud, "stages_work", name)
                 with refuses(run.reuse, "remove_path", folder, 0):
                     self.refused("locked", "%s is in use" % folder)
+
+    def test_a_finished_set_in_use(self):
+        """Its marker or manifest cannot be read now: that says nothing about the set, so the player is to try again."""
+        real = kept.read_file
+        for set_aside, marker in ((False, "doa2u.ready"), (True, "doa2u.finished.ready")):
+            for name in (marker, "doa2u.%s/manifest.txt" % ("finished" if set_aside else "new")):
+                with self.subTest(name):
+                    shutil.rmtree(os.path.join(self.ud, "stages_work"), ignore_errors=True)
+                    self.waits(set_aside=set_aside)
+                    path = os.path.join(self.ud, "stages_work", *name.split("/"))
+
+                    def in_use(at):
+                        if at == path:
+                            raise PermissionError(errno.EACCES, "Permission denied", at)
+                        return real(at)
+                    with mock.patch.object(kept, "read_file", in_use):
+                        self.refused("locked", "%s is in use" % path)
 
     def test_no_user_data_folder(self):
         gone = os.path.join(self.root, "gone")
@@ -1212,10 +1229,12 @@ class Kept(Command):
 
     def test_the_restored_program_does_not_stay_twice(self):
         """check_doa2u writes a restored copy to stages_work/doa2u-xbe; it goes when the run ends, however it ends."""
-        copy = os.path.join(self.ud, "stages_work", "doa2u-xbe")
+        copy, folders = os.path.join(self.ud, "stages_work", "doa2u-xbe"), []
 
         def restored(folder, work_dir):
-            self.assertEqual(work_dir, copy)
+            folders.append(work_dir)
+            self.assertFalse(os.path.exists(work_dir))
+            self.assertTrue(os.path.isfile(work_dir + ".ours"))         # so a killed run's folder is known
             write(b"restored", work_dir, "DOA2.xbe")
             return os.path.join(work_dir, "DOA2.xbe")
         self.patch(sources, "check_doa2u", restored)
@@ -1226,6 +1245,34 @@ class Kept(Command):
         with self.fails_for("aquarium", MemoryError()):
             self.assertEqual(self.command()[0], 1)
         self.assertEqual(os.listdir(copy), ["note.txt"])
+        self.assertEqual(folders, [copy, copy + "-1"])
+        self.assertEqual([name for name in os.listdir(os.path.dirname(copy)) if name.startswith("doa2u-xbe")], ["doa2u-xbe"])
+
+    def test_the_players_own_program_there(self):
+        """A DOA2.xbe in stages_work/doa2u-xbe that no run of ours wrote stays as it is, whatever is picked."""
+        self.keep()
+        copy = os.path.join(self.ud, "stages_work", "doa2u-xbe")
+
+        def restored(folder, work_dir):
+            write(b"restored", work_dir, "DOA2.xbe")
+            return os.path.join(work_dir, "DOA2.xbe")
+        self.patch(sources, "check_doa2u", restored)
+        elsewhere = self.arguments()
+        nowhere = [*elsewhere[:elsewhere.index("--doa2u") + 1], os.path.join(self.root, "gone"), "--progress"]
+        picks = [("the kept files", self.from_kept(), 0), ("another folder", elsewhere, 0), ("nothing there", nowhere, 1)]
+        if os.name == "nt":
+            here = [*nowhere]
+            here[here.index("--doa2u") + 1] = chr(92) * 2 + "?" + chr(92) + copy
+            picks.append(("the folder itself in its long form", here, 0))
+            for name in ("datadvd.afs", "datahdd.afs", "datahdd2.afs"):
+                write(read(self.doa2u, name), copy, name)
+        write(b"the player's own", copy, "DOA2.xbe")
+        before = tree(copy)
+        for what, arguments, code in picks:
+            with self.subTest(what):
+                self.no_report()
+                self.assertEqual(self.command(*arguments)[0], code)
+                self.assertEqual(tree(copy), before)
 
     def broken_at(self, act):
         """Every write, rename and removal of a run that has to do with the kept files calls act(number, path) first."""
@@ -1343,6 +1390,7 @@ class Kept(Command):
             clear()
             with self.subTest(what):
                 write(b"the player's own", copy, "DOA2.xbe")
+                write(b"", copy + ".ours")          # a killed run made the folder
                 for name in archives if place is not None else ():
                     write(read(self.doa2u, name), copy, place, name)
                 os.makedirs(away)
@@ -1362,6 +1410,7 @@ class Kept(Command):
         for name in (*archives, "DOA2.xbe"):
             write(read(self.doa2u, name), pick, name)
         write(b"restored", copy, "DOA2.xbe")
+        write(b"", copy + ".ours")
         arguments[arguments.index("--doa2u") + 1] = pick
         self.command(*arguments)
         self.assertEqual((os.path.exists(copy), os.path.exists(os.path.join(pick, "DOA2.xbe"))), (False, True))

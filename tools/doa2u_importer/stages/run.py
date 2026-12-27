@@ -14,7 +14,8 @@ It leaves a finished set for the game's next start, by the names and rules of sr
   <ud>/stages_old/                  a set that was in doa2u.finished when a newer one needed its place
   <ud>/stages_work/sources/         the DOA2U files the stages were made from (kept.py); sources.new/ while they are written,
                                     sources.old/ the earlier ones while the new ones take their place
-  <ud>/stages_work/doa2u.lock, doa2u-stages-<stamp>.json (the report); doa2u-xbe/ (a restored DOA2.xbe, until the run ends)
+  <ud>/stages_work/doa2u.lock, doa2u-stages-<stamp>.json (the report); doa2u-xbe[-n]/ (a restored DOA2.xbe, until the run ends)
+                                    and doa2u-xbe[-n].ours, which says that a run of this command made that folder
 The DOA2U and DOA4 folders are only read.
 
 A run that is refused or killed leaves the player with what they had, installed or waiting. The new set is written whole beside the
@@ -68,6 +69,7 @@ ONE_STAGE = (GAME_FILES, FAILED)        # a stage can fail with these alone; any
 BUILT, HEARD, PACKED, WRITTEN = 60, 70, 100, 10      # progress: within a stage, and for writing the set; about its share of the time
 STAGE_LINE = re.compile(r"stage ([a-z_]+) ([1-9][0-9]{0,8}) ([0-9a-f]{64})")
 TEMPORARY = re.compile(r"doa2u(\.part|\.finished)?\.ready(\.tmp\d+|\.before)|doa2u\.part\.ready|doa2u-stages-.*\.json\.tmp\d+")
+RESTORED_MARK = re.compile(r"(doa2u-xbe(-\d+)?)\.ours")
 RESTORED_XBE = re.compile(r"DOA2\.xbe(\.tmp\d+)?")
 FILE_LINE = re.compile(r"file (([a-z_]+)\.[A-Za-z0-9_][A-Za-z0-9_.]*) ([0-9]{1,12}) ([0-9a-f]{40})")
 
@@ -85,7 +87,12 @@ def _write_file(path, data):
 def _is_ready(folder, marker):
     """Whether the marker belongs to the set in the folder, as the game sees it."""
     manifest = os.path.join(folder, MANIFEST)
-    return os.path.isfile(marker) and os.path.isfile(manifest) and kept.read_file(marker) == _marker(kept.read_file(manifest))
+    if not (os.path.isfile(marker) and os.path.isfile(manifest)):
+        return False
+    with _using(marker):
+        found = kept.read_file(marker)
+    with _using(manifest):
+        return found == _marker(kept.read_file(manifest))
 
 
 def _marker(manifest):
@@ -93,8 +100,8 @@ def _marker(manifest):
 
 
 @contextlib.contextmanager
-def _moving(path):
-    """Around a move or a removal of something of our own: Windows refuses it while another program has it open."""
+def _using(path):
+    """Around a move, a removal or a read of something of our own: Windows refuses it while another program has it open."""
     try:
         yield
     except PermissionError as e:
@@ -175,7 +182,7 @@ class _Run:
         self.new, self.ready = os.path.join(self.work, "doa2u.new"), os.path.join(self.work, "doa2u.ready")
         self.part, self.part_ready = os.path.join(self.work, "doa2u.part"), os.path.join(self.work, "doa2u.part.ready")
         self.finished, self.finished_ready = os.path.join(self.work, "doa2u.finished"), os.path.join(self.work, "doa2u.finished.ready")
-        self.kept, self.restored = os.path.join(self.work, "sources"), os.path.join(self.work, "doa2u-xbe")
+        self.kept = os.path.join(self.work, "sources")
         self.program = None         # the DOA2U program that was found in the player's folder
         self.waiting = None         # the folder of the set that the next start would put in place now
         self.stamp = (clock or datetime.datetime.now)().strftime("%Y%m%d-%H%M%S")
@@ -267,38 +274,51 @@ class _Run:
             if os.path.lexists(path) and not is_kind(path):
                 raise StagesRefused(FAILED, "%s is not a %s; move it away and run again" % (path, kind))
         for name in filter(TEMPORARY.fullmatch, os.listdir(self.work)):
-            with _moving(os.path.join(self.work, name)):
+            with _using(os.path.join(self.work, name)):
                 reuse.remove_path(os.path.join(self.work, name))
         self.clear_kept()
         unfinished = [self.part]
         if _is_ready(self.new, self.ready):
             self.waiting = self.new
         else:
-            with _moving(self.ready):
+            with _using(self.ready):
                 reuse.remove_path(self.ready)
             unfinished.append(self.new)
         for folder in filter(os.path.lexists, unfinished):
-            with _moving(folder):
+            with _using(folder):
                 reuse.remove_path(folder)
             self.say("an unfinished set of stages was removed")
         if not os.path.isdir(self.finished):
-            with _moving(self.finished_ready):
+            with _using(self.finished_ready):
                 reuse.remove_path(self.finished_ready)
         elif not self.waiting and _is_ready(self.finished, self.finished_ready):
             self.waiting = self.finished
 
     def clear_restored(self):
-        """At the end of every run: the restored DOA2.xbe goes, also one of a killed run. What else is in its folder is not ours,
-        and nothing is when the player's own files are there."""
+        """The DOA2.xbe that this run or a killed one restored goes, with its folder when that leaves it empty. Only a folder with
+        our mark beside it was made by us (restore_folder). What else is in it is not ours, and nothing is when the picked files
+        are there."""
         try:
-            if any(_lies_in(path, self.restored) for path in (self.doa2u, self.program) if path):
-                return
-            for name in filter(RESTORED_XBE.fullmatch, os.listdir(self.restored) if os.path.isdir(self.restored) else ()):
-                reuse.remove_path(os.path.join(self.restored, name))
-            if os.path.isdir(self.restored) and not os.listdir(self.restored):
-                os.rmdir(self.restored)
+            for mark in filter(RESTORED_MARK.fullmatch, os.listdir(self.work)):
+                folder = os.path.join(self.work, RESTORED_MARK.fullmatch(mark)[1])
+                if any(_lies_in(path, folder) for path in (self.doa2u, self.program) if path):
+                    continue
+                if os.path.isdir(folder):
+                    for name in filter(RESTORED_XBE.fullmatch, os.listdir(folder)):
+                        reuse.remove_path(os.path.join(folder, name))
+                    if not os.listdir(folder):
+                        os.rmdir(folder)
+                os.remove(os.path.join(self.work, mark))
         except OSError as e:            # the next run removes it
-            self.note("%s could not be cleared (%s)" % (self.restored, e))
+            self.note("the restored DOA2.xbe could not be cleared (%s)" % e)
+
+    def restore_folder(self):
+        """A folder for the restored DOA2.xbe that is not there yet, so that nothing of the player's is in it; first its mark."""
+        self.clear_restored()
+        folder = importer.free_name(self.work, "doa2u-xbe")
+        with open(folder + ".ours", "wb"):
+            pass
+        return folder
 
     def clear_kept(self):
         """What keep_sources left, also in a run that was killed. The stages do not depend on it, so a failure ends nothing."""
@@ -327,7 +347,7 @@ class _Run:
             self.program = sources.find_xbe(folder)
         except ImportRefused as e:
             raise StagesRefused(MISSING_FILE, "DOA2.xbe") from e
-        xbe = sources.check_doa2u(self.doa2u, self.restored)
+        xbe = sources.check_doa2u(self.doa2u, self.restore_folder())
         datahdd, datadvd = (sources._find_entry_ci(folder, name, preferred=(name,)) for name in ("datahdd.afs", "datadvd.afs"))
         return convert.StageSources(datahdd, datadvd, self.stg(), xbe)
 
@@ -443,7 +463,7 @@ class _Run:
         undo = []
 
         def move(path, to):
-            with _moving(path):
+            with _using(path):
                 importer._rename(path, to)
             undo.append(lambda: importer._rename(to, path))
         try:
