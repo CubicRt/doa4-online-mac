@@ -20,6 +20,7 @@ static int g_failures = 0;
 
 using rex::GraphicsFamily;
 using rex::gpu::native_policy::AcceptsGraphicsDriver;
+using rex::gpu::native_policy::OnRunSleepMs;
 using rex::gpu::native_policy::RunFrameWaitTimeoutMs;
 using rex::gpu::native_policy::ShouldSpawnPresentThread;
 using rex::gpu::native_policy::UsesNullRegisterFallback;
@@ -43,6 +44,11 @@ static_assert(!ShouldSpawnPresentThread(false, false));
 static_assert(!ShouldSpawnPresentThread(false, true));
 static_assert(ShouldSpawnPresentThread(true, false));
 static_assert(!ShouldSpawnPresentThread(true, true));
+
+static_assert(OnRunSleepMs(false, false) == 1u);
+static_assert(OnRunSleepMs(false, true) == 1u);
+static_assert(OnRunSleepMs(true, true) == 0u);
+static_assert(OnRunSleepMs(true, false) == 5u);
 
 static void TestAcceptsGraphicsDriver() {
   CHECK(AcceptsGraphicsDriver(GraphicsFamily::kXenos, true) == true);
@@ -74,11 +80,22 @@ static void TestShouldSpawnPresentThread() {
   CHECK(ShouldSpawnPresentThread(true, true) == false);
 }
 
+static void TestOnRunSleepMs() {
+  // Non-main-thread drivers (Xenos) keep the original 1 ms App::OnRun() sleep.
+  CHECK(OnRunSleepMs(false, false) == 1u);
+  CHECK(OnRunSleepMs(false, true) == 1u);
+  // Main-thread present with a presented frame sleeps 0 ms (no extra OS timer jitter).
+  CHECK(OnRunSleepMs(true, true) == 0u);
+  // Review Focus #2: minimized / skipped swapchain sleeps 5 ms (kSkipDelay) to prevent spin.
+  CHECK(OnRunSleepMs(true, false) == 5u);
+}
+
 int main() {
   TestAcceptsGraphicsDriver();
   TestUsesNullRegisterFallback();
   TestRunFrameWaitTimeoutMs();
   TestShouldSpawnPresentThread();
+  TestOnRunSleepMs();
   if (g_failures) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
