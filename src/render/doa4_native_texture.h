@@ -1,0 +1,34 @@
+// Guest Xenos texture descriptor parser, untiler, endian swapper, and 16-bit unpacker
+// for native SDL_GPU texture uploads.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "render/doa4_native_2d.h"
+
+namespace doa4::native_render {
+
+struct DecodedTextureInfo {
+  uint64_t key = 0;
+  uint32_t phys_base = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t row_pitch_bytes = 0;
+  NativeTextureFormat format = NativeTextureFormat::kUnknown;
+  uint8_t swizzle[4] = {0, 1, 2, 3};
+};
+
+// Parses 6 host-endian Xenos TextureFetch dwords (already swapped from guest BE).
+// Returns false if fetch.type != kTexture or format is unsupported or width/height == 0.
+bool DescribeGuestTexture(const uint32_t fetch_dwords[6], DecodedTextureInfo* out) noexcept;
+
+// Untiles/endian-swaps mip 0 from `phys_mem` (length `phys_mem_size`) into `out_upload`
+// (and optionally populates `out_info`). Returns false cleanly on any invalid or OOB input.
+bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
+                            const uint8_t* phys_mem,
+                            size_t phys_mem_size,
+                            TextureUploadCmd* out_upload,
+                            DecodedTextureInfo* out_info = nullptr);
+
+}  // namespace doa4::native_render
