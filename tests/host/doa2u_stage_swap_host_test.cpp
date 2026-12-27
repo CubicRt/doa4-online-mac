@@ -13,6 +13,7 @@
 #include "../../src/doa4_doa3_import_swap.h"
 #include "../../src/doa4_gamefiles.h"  // Sha1Hex, for the markers and manifests made here
 #include "../../src/doa4_utf8.h"
+#include "fs_retry.h"
 
 #include <algorithm>
 #include <chrono>
@@ -178,7 +179,7 @@ void Make(const Places& p, const State& s) {
   if (s.n == New::kUnfinished) WriteAll(p.N / "aquarium.motion.bin", SetFile("new"));
   if (s.n == New::kWhole || s.n == New::kDamaged || s.n == New::kShortOfAFile) MakeSet(p.N, "new");
   if (s.n == New::kDamaged) Damage(p.N, "new");
-  if (s.n == New::kShortOfAFile) fs::remove(p.N / "aquarium.motion.bin");
+  if (s.n == New::kShortOfAFile) CHECK(Removed(p.N / "aquarium.motion.bin"));
   const auto mark = [](const fs::path& at, Mark m, const std::string& which) {
     if (m == Mark::kGood) MakeMarker(at, which);
     if (m == Mark::kWrong) MakeMarker(at, "something else");
@@ -429,7 +430,7 @@ void TestNoFolderOnTheScreen() {
   std::printf("group a folder that cannot be made\n");
   const Places p(Row("no old folder"), "stages");
   Make(p, {New::kWhole, Mark::kGood, Set::kNone, Mark::kNone, Used::kFolder});
-  fs::remove_all(p.old);
+  CHECK(FsRetried(p.old, [&](std::error_code& ec) { fs::remove_all(p.old, ec); }));
   WriteAll(p.old, "a file in its place");
   Log log;
   CHECK(Swap(p, &log) == "stages_old could not be made; the DOA2U stages were not put in place");

@@ -9,6 +9,7 @@
 
 #include "../../src/doa4_doa2u_import_swap.h"
 #include "../../src/doa4_gamefiles.h"  // Sha1Hex, for the marker of a manifest made here
+#include "fs_retry.h"
 
 #include <chrono>
 #include <cstdio>
@@ -245,11 +246,11 @@ void TestLibraryProblem() {
   CHECK(imp::LibraryProblem(lib) == "a.tpr has 2 bytes, not 3");
   WriteAll(lib / "a.tpr", "");
   CHECK(imp::LibraryProblem(lib) == "a.tpr has 0 bytes, not 3");
-  fs::remove(lib / "a.tpr");
+  CHECK(Removed(lib / "a.tpr"));
   CHECK(imp::LibraryProblem(lib) == "a.tpr is missing");
-  fs::create_directories(lib / "a.tpr");
+  CHECK(FsRetried(lib / "a.tpr", [&](std::error_code& ec) { fs::create_directories(lib / "a.tpr", ec); }));
   CHECK(imp::LibraryProblem(lib) == "a.tpr is missing");  // a folder by that name is not the file
-  fs::remove(lib / "a.tpr");
+  CHECK(Removed(lib / "a.tpr"));
   WriteAll(lib / "a.tpr", "abc");
   std::string last_zero = kMillion;
   last_zero.back() = '\0';
@@ -313,7 +314,8 @@ void TestFolderForAFile() {
     CHECK(all.state == State::kWhole && all.bytes == bytes);
     CHECK(some.state == State::kWhole && some.bytes == bytes.substr(0, 4));
   }
-  fs::resize_file(lib / "file", imp::kReadNowMost + 5);  // what no caller's file can be: nobody asks for so much memory
+  // what no caller's file can be: nobody asks for so much memory
+  CHECK(FsRetried(lib / "file", [&](std::error_code& ec) { fs::resize_file(lib / "file", imp::kReadNowMost + 5, ec); }));
   CHECK(imp::ReadNow(lib / "file").bytes.size() == imp::kReadNowMost);
   WriteAll(lib / "file", "");
 #if !defined(_WIN32)
@@ -390,7 +392,7 @@ void TestDamagedLibrary() {
     const Paths p(Row("damaged_first"));
     MakeLibrary(p.N);
     WriteAll(p.M, doa4::gamefiles::Sha1Hex(GoodManifest().data(), GoodManifest().size()) + "\n");
-    fs::remove(p.N / "b.cat");
+    CHECK(Removed(p.N / "b.cat"));
     const std::string why = imp::CompleteSwapAtStart(p.ud, nullptr, Fixed());
     CHECK(why ==
           "The new DOA2U costumes are in place, but a file is damaged (b.cat is missing), so some of them are left out. "
@@ -492,8 +494,8 @@ void TestSetAside() {
     const auto before = Snap(p.work);
     CHECK(Has(set(p, nullptr, holding(p.F)), "held"));
     CHECK(Snap(p.work) == before);
-    fs::rename(p.N, p.old / "doa2u.new-x");  // the importer's leftover rule, then a cancel
-    fs::remove(p.M);
+    CHECK(Moved(p.N, p.old / "doa2u.new-x"));  // the importer's leftover rule, then a cancel
+    CHECK(Removed(p.M));
     CHECK(imp::CompleteSwapAtStart(p.ud, nullptr, Fixed()).empty());
     CHECK(Which(p.C) == "first");
   }
@@ -501,15 +503,15 @@ void TestSetAside() {
     const Aside p(Row(marked ? "aside_second_held" : "aside_second_held_unmarked"));
     MakeFinished(p.F, p.FM, "first");
     MakeFinished(p.N, p.M, "second");
-    if (!marked) fs::remove(p.FM);
+    if (!marked) CHECK(Removed(p.FM));
     const auto before = Snap(p.work);
     Log log;
     CHECK(Has(set(p, &log, holding(p.N)), "held"));
     CHECK(Snap(p.work) == before);
     CHECK(Snap(p.old).empty());
     CHECK(log.Any("moved back"));
-    fs::rename(p.N, p.old / "doa2u.new-x");  // the importer's leftover rule, then a cancel
-    fs::remove(p.M);
+    CHECK(Moved(p.N, p.old / "doa2u.new-x"));  // the importer's leftover rule, then a cancel
+    CHECK(Removed(p.M));
     CHECK(imp::CompleteSwapAtStart(p.ud, nullptr, Fixed()).empty());
     CHECK(marked ? Which(p.C) == "first" : !fs::exists(p.C));
   }
@@ -643,7 +645,7 @@ void TestFinishedAtStart() {
   {
     const Aside p(Row("f_unmarked"));  // no marker, or another library's: never put in place
     MakeFinished(p.F, p.FM, "first");
-    fs::remove(p.FM);
+    CHECK(Removed(p.FM));
     MakeC(p);
     const auto before = Snap(p.ud);
     CHECK(start(p).empty());
@@ -677,7 +679,7 @@ void TestFinishedAtStart() {
     const Aside p(Row("f_stuck"));
     MakeFinished(p.F, p.FM, "first");
     MakeFinished(p.N, p.M, "second");
-    fs::remove(p.FM);
+    CHECK(Removed(p.FM));
     WriteAll(p.FM / "in the way.txt", "x");  // a folder with a file in it: fs::remove refuses it
     MakeC(p);
     imp::SwapSeams seams = Fixed();
@@ -709,7 +711,7 @@ void TestCountInstalled() {
   CHECK(installed() == 2);
   WriteAll(p.F / "a.tpr", "first");
   CHECK(installed() == 1);
-  fs::remove(p.FM);
+  CHECK(Removed(p.FM));
   CHECK(installed() == 2);
   // 0.4.46 review: a damaged library in use is no reason to keep it
   WriteAll(p.C / "manifest.txt", "doa4-costumes 2\nfile a.tpr 3 " + kAbcHex + "\noutfit 1 a 1 none\nbody a.tpr a.tpr\n");
@@ -817,9 +819,9 @@ void TestBusyFile() {
     CHECK(state() == imp::LibraryState::kDamaged);
     WriteAll(lib / "a.tpr", "ab");
     CHECK(state() == imp::LibraryState::kDamaged);
-    fs::remove(lib / "a.tpr");
+    CHECK(Removed(lib / "a.tpr"));
     CHECK(state() == imp::LibraryState::kDamaged);
-    fs::remove(lib / "manifest.txt");
+    CHECK(Removed(lib / "manifest.txt"));
     CHECK(state() == imp::LibraryState::kDamaged);
   }
   for (const Busy::Kind kind : {Busy::kOpen, Busy::kRead}) {
