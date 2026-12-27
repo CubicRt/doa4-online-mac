@@ -1,0 +1,616 @@
+// Host test for src/render/doa4_native_2d.h (pure 2D vertex unpacking, blend/swizzle/sampler decoders, frame command PODs).
+// Built and run by run_native_2d_test.bat (pure game-only, POSIX-compatible).
+
+#include "render/doa4_native_2d.h"
+
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using doa4::native_render::Classify2DShader;
+using doa4::native_render::ClearCmd;
+using doa4::native_render::CoalesceTextureUploads;
+using doa4::native_render::DecodeBlendState;
+using doa4::native_render::DecodeSamplerKey;
+using doa4::native_render::DecodeSwizzleChannel;
+using doa4::native_render::Draw2DCmd;
+using doa4::native_render::kDevActiveVertexShaderOffset;
+using doa4::native_render::kDevBlendAndPresentFlagsOffset;
+using doa4::native_render::kDevDepthStencilOffset;
+using doa4::native_render::kDevPaSuScModeCntlOffset;
+using doa4::native_render::kDevPixelShaderOffset;
+using doa4::native_render::kDevRbAlphaRefOffset;
+using doa4::native_render::kDevRbBlendControl0Offset;
+using doa4::native_render::kDevRbBlendRedOffset;
+using doa4::native_render::kDevRbColorControlOffset;
+using doa4::native_render::kDevRbColorMaskOffset;
+using doa4::native_render::kDevRenderTargetsOffset;
+using doa4::native_render::kDevScissorRectOffset;
+using doa4::native_render::kDevScissorTestEnableOffset;
+using doa4::native_render::kDevTextureFetchOffset;
+using doa4::native_render::kDevTexturesOffset;
+using doa4::native_render::kDevViewportOffset;
+using doa4::native_render::kDevVsConstantsOffset;
+using doa4::native_render::kFrameTargetColorSurfaceOffset;
+using doa4::native_render::kFrameTargetDepthSurfaceOffset;
+using doa4::native_render::kGlobalBlitPs8Bit;
+using doa4::native_render::kGlobalBlitPs8BitPreset2;
+using doa4::native_render::kGlobalBlitPs8BitScreen;
+using doa4::native_render::kGlobalBlitPsPaletted;
+using doa4::native_render::kGlobalBlitPsTextured;
+using doa4::native_render::kGlobalBlitPsUntextured;
+using doa4::native_render::kGlobalBlitVsUv0;
+using doa4::native_render::kGlobalBlitVsUv1;
+using doa4::native_render::kGlobalBlitVsUv2;
+using doa4::native_render::kGlobalDefaultTargetsPtr;
+using doa4::native_render::kGlobalYuvHandles;
+using doa4::native_render::Known2DShaders;
+using doa4::native_render::kPrimQuadList;
+using doa4::native_render::kPrimRectList;
+using doa4::native_render::kPrimTriangleList;
+using doa4::native_render::kPrimTriangleStrip;
+using doa4::native_render::kTexBaseFlushOffset;
+using doa4::native_render::kTexFetchOffset;
+using doa4::native_render::kTexFetchSizeOffset;
+using doa4::native_render::Native2DVertex;
+using doa4::native_render::NativeBlendKey;
+using doa4::native_render::NativeCmdEntry;
+using doa4::native_render::NativeCmdType;
+using doa4::native_render::NativeFrameCommands;
+using doa4::native_render::NativeSamplerKey;
+using doa4::native_render::NativeShaderKind;
+using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::ResolveCmd;
+using doa4::native_render::SetRenderTargetCmd;
+using doa4::native_render::TextureUploadCmd;
+using doa4::native_render::UnpackImmediateVertices;
+
+// Compile-time constexpr checks.
+static_assert(sizeof(Native2DVertex) == 44);
+static_assert(kDevTextureFetchOffset == 0x0480u);
+static_assert(kDevVsConstantsOffset == 0x0780u);
+static_assert(kDevBlendAndPresentFlagsOffset == 0x2CBCu);
+static_assert(kDevRbColorMaskOffset == 0x2D1Cu);
+static_assert(kDevRbBlendRedOffset == 0x2D20u);
+static_assert(kDevRbAlphaRefOffset == 0x2D44u);
+static_assert(kDevRbBlendControl0Offset == 0x2D78u);
+static_assert(kDevRbColorControlOffset == 0x2D7Cu);
+static_assert(kDevPaSuScModeCntlOffset == 0x2D88u);
+static_assert(kDevScissorTestEnableOffset == 0x2EB0u);
+static_assert(kDevRenderTargetsOffset == 0x30F8u);
+static_assert(kDevDepthStencilOffset == 0x3108u);
+static_assert(kDevTexturesOffset == 0x31A0u);
+static_assert(kDevViewportOffset == 0x3208u);
+static_assert(kDevScissorRectOffset == 0x3220u);
+static_assert(kDevPixelShaderOffset == 0x3290u);
+static_assert(kDevActiveVertexShaderOffset == 0x3294u);
+static_assert(kTexBaseFlushOffset == 0x08u);
+static_assert(kTexFetchOffset == 0x10u);
+static_assert(kTexFetchSizeOffset == 0x18u);
+static_assert(kGlobalYuvHandles == 0x831A5FD8u);
+static_assert(kGlobalBlitPsPaletted == 0x8319FC00u);
+static_assert(kGlobalBlitPs8BitScreen == 0x8319FC04u);
+static_assert(kGlobalBlitPs8BitPreset2 == 0x8319FC08u);
+static_assert(kGlobalBlitPs8Bit == 0x8319FC0Cu);
+static_assert(kGlobalBlitPsUntextured == 0x8319FC10u);
+static_assert(kGlobalBlitPsTextured == 0x8319F4CCu);
+static_assert(kGlobalBlitVsUv2 == 0x8319FC44u);
+static_assert(kGlobalBlitVsUv1 == 0x8319FC48u);
+static_assert(kGlobalBlitVsUv0 == 0x8319FC4Cu);
+static_assert(kGlobalDefaultTargetsPtr == 0x8357A144u);
+static_assert(kFrameTargetColorSurfaceOffset == 0x100u);
+static_assert(kFrameTargetDepthSurfaceOffset == 0x118u);
+static_assert(kPrimTriangleList == 0x04u);
+static_assert(kPrimTriangleStrip == 0x06u);
+static_assert(kPrimRectList == 0x08u);
+static_assert(kPrimQuadList == 0x0Du);
+static_assert(DecodeSwizzleChannel(0xFFFFFFFFu, 4u) <= 5u);
+
+constexpr bool ApproxEq(float a, float b, float eps = 1e-5f) noexcept {
+  const float d = a - b;
+  return d >= -eps && d <= eps;
+}
+
+void AppendBeU32(std::vector<uint8_t>& buf, uint32_t v) {
+  buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void AppendBeF32(std::vector<uint8_t>& buf, float f) {
+  AppendBeU32(buf, std::bit_cast<uint32_t>(f));
+}
+
+void AppendVert16(std::vector<uint8_t>& buf, float x, float y, float z, uint32_t argb) {
+  AppendBeF32(buf, x);
+  AppendBeF32(buf, y);
+  AppendBeF32(buf, z);
+  AppendBeU32(buf, argb);
+}
+
+void AppendVert20(std::vector<uint8_t>& buf, float x, float y, float z, float u, float v) {
+  AppendBeF32(buf, x);
+  AppendBeF32(buf, y);
+  AppendBeF32(buf, z);
+  AppendBeF32(buf, u);
+  AppendBeF32(buf, v);
+}
+
+void AppendVert24(std::vector<uint8_t>& buf,
+                  float x,
+                  float y,
+                  float z,
+                  uint32_t argb,
+                  float u,
+                  float v) {
+  AppendBeF32(buf, x);
+  AppendBeF32(buf, y);
+  AppendBeF32(buf, z);
+  AppendBeU32(buf, argb);
+  AppendBeF32(buf, u);
+  AppendBeF32(buf, v);
+}
+
+void AppendVert32(std::vector<uint8_t>& buf,
+                  float x,
+                  float y,
+                  float z,
+                  uint32_t argb,
+                  float u0,
+                  float v0,
+                  float u1,
+                  float v1) {
+  AppendBeF32(buf, x);
+  AppendBeF32(buf, y);
+  AppendBeF32(buf, z);
+  AppendBeU32(buf, argb);
+  AppendBeF32(buf, u0);
+  AppendBeF32(buf, v0);
+  AppendBeF32(buf, u1);
+  AppendBeF32(buf, v1);
+}
+
+constexpr uint32_t PackSwizzleDword3(uint32_t x, uint32_t y, uint32_t z, uint32_t w) noexcept {
+  return ((x & 7u) << 1u) | ((y & 7u) << 4u) | ((z & 7u) << 7u) | ((w & 7u) << 10u);
+}
+
+void TestOffsets() {
+  CHECK(sizeof(Native2DVertex) == 44u);
+  CHECK(kDevTextureFetchOffset == 0x0480u);
+  CHECK(kDevVsConstantsOffset == 0x0780u);
+  CHECK(kDevBlendAndPresentFlagsOffset == 0x2CBCu);
+  CHECK(kDevRbColorMaskOffset == 0x2D1Cu);
+  CHECK(kDevRbBlendRedOffset == 0x2D20u);
+  CHECK(kDevRbAlphaRefOffset == 0x2D44u);
+  CHECK(kDevRbBlendControl0Offset == 0x2D78u);
+  CHECK(kDevRbColorControlOffset == 0x2D7Cu);
+  CHECK(kDevPaSuScModeCntlOffset == 0x2D88u);
+  CHECK(kDevScissorTestEnableOffset == 0x2EB0u);
+  CHECK(kDevRenderTargetsOffset == 0x30F8u);
+  CHECK(kDevDepthStencilOffset == 0x3108u);
+  CHECK(kDevTexturesOffset == 0x31A0u);
+  CHECK(kDevViewportOffset == 0x3208u);
+  CHECK(kDevScissorRectOffset == 0x3220u);
+  CHECK(kDevPixelShaderOffset == 0x3290u);
+  CHECK(kDevActiveVertexShaderOffset == 0x3294u);
+  CHECK(kTexBaseFlushOffset == 0x08u);
+  CHECK(kTexFetchOffset == 0x10u);
+  CHECK(kTexFetchSizeOffset == 0x18u);
+  CHECK(kGlobalYuvHandles == 0x831A5FD8u);
+  CHECK(kGlobalBlitPsPaletted == 0x8319FC00u);
+  CHECK(kGlobalBlitPs8BitScreen == 0x8319FC04u);
+  CHECK(kGlobalBlitPs8BitPreset2 == 0x8319FC08u);
+  CHECK(kGlobalBlitPs8Bit == 0x8319FC0Cu);
+  CHECK(kGlobalBlitPsUntextured == 0x8319FC10u);
+  CHECK(kGlobalBlitPsTextured == 0x8319F4CCu);
+  CHECK(kGlobalBlitVsUv2 == 0x8319FC44u);
+  CHECK(kGlobalBlitVsUv1 == 0x8319FC48u);
+  CHECK(kGlobalBlitVsUv0 == 0x8319FC4Cu);
+  CHECK(kGlobalDefaultTargetsPtr == 0x8357A144u);
+  CHECK(kFrameTargetColorSurfaceOffset == 0x100u);
+  CHECK(kFrameTargetDepthSurfaceOffset == 0x118u);
+  CHECK(kPrimTriangleList == 0x04u);
+  CHECK(kPrimTriangleStrip == 0x06u);
+  CHECK(kPrimRectList == 0x08u);
+  CHECK(kPrimQuadList == 0x0Du);
+
+  NativeFrameCommands frame;
+  CHECK(frame.Empty());
+  frame.order.push_back(NativeCmdEntry{NativeCmdType::kClear, 0u});
+  frame.clears.push_back(ClearCmd{});
+  frame.set_rts.push_back(SetRenderTargetCmd{});
+  frame.resolves.push_back(ResolveCmd{});
+  frame.draws.push_back(Draw2DCmd{});
+  frame.vertices.push_back(Native2DVertex{});
+  CHECK(!frame.Empty());
+  frame.Clear();
+  CHECK(frame.Empty());
+  CHECK(frame.vertices.empty());
+  CHECK(frame.clears.empty());
+  CHECK(frame.set_rts.empty());
+  CHECK(frame.resolves.empty());
+  CHECK(frame.draws.empty());
+}
+
+void TestClassify2DShader() {
+  Known2DShaders known;
+  known.yuv_vs = 0x1001u;
+  known.yuv_ps1 = 0x1002u;
+  known.yuv_ps2 = 0x1003u;
+  known.blit_vs_uv0 = 0x2001u;
+  known.blit_vs_uv1 = 0x2002u;
+  known.blit_vs_uv2 = 0x2003u;
+  known.blit_ps_untextured = 0x3001u;
+  known.blit_ps_textured = 0x3002u;
+  known.blit_ps_8bit = 0x3003u;
+  known.blit_ps_8bit_preset2 = 0x3004u;
+  known.blit_ps_8bit_screen = 0x3005u;
+  known.blit_ps_paletted = 0x3006u;
+
+  CHECK(Classify2DShader(0u, known) == NativeShaderKind::kUnknown);
+  CHECK(Classify2DShader(0xDEADBEEFu, known) == NativeShaderKind::kUnknown);
+  CHECK(Classify2DShader(known.yuv_vs, known) == NativeShaderKind::kUnknown);
+  CHECK(Classify2DShader(known.blit_vs_uv0, known) == NativeShaderKind::kUnknown);
+  CHECK(Classify2DShader(known.blit_vs_uv1, known) == NativeShaderKind::kUnknown);
+  CHECK(Classify2DShader(known.blit_vs_uv2, known) == NativeShaderKind::kUnknown);
+  CHECK(Classify2DShader(known.yuv_ps1, known) == NativeShaderKind::kYuvVideo);
+  CHECK(Classify2DShader(known.yuv_ps2, known) == NativeShaderKind::kYuvVideo);
+  CHECK(Classify2DShader(known.blit_ps_untextured, known) == NativeShaderKind::kBlitUntextured);
+  CHECK(Classify2DShader(known.blit_ps_textured, known) == NativeShaderKind::kBlitTextured);
+  CHECK(Classify2DShader(known.blit_ps_8bit, known) == NativeShaderKind::kBlit8Bit);
+  CHECK(Classify2DShader(known.blit_ps_8bit_preset2, known) == NativeShaderKind::kBlit8Bit);
+  CHECK(Classify2DShader(known.blit_ps_8bit_screen, known) == NativeShaderKind::kBlit8BitScreen);
+  CHECK(Classify2DShader(known.blit_ps_paletted, known) == NativeShaderKind::kBlitPaletted);
+
+  // Zero ps_handle must still return kUnknown even when Known2DShaders is default-initialized.
+  Known2DShaders empty_known{};
+  CHECK(Classify2DShader(0u, empty_known) == NativeShaderKind::kUnknown);
+}
+
+void TestUnpackImmediateVertices() {
+  // 1. 16B untextured QUADLIST: 4 BE verts -> 6 TRIANGLELIST verts [0,1,2,0,2,3], ARGB 0x80FF4000.
+  {
+    std::vector<uint8_t> be;
+    AppendVert16(be, 10.0f, 20.0f, 0.5f, 0x80FF4000u);
+    AppendVert16(be, 110.0f, 20.0f, 0.5f, 0x80FF4000u);
+    AppendVert16(be, 110.0f, 70.0f, 0.5f, 0x80FF4000u);
+    AppendVert16(be, 10.0f, 70.0f, 0.5f, 0x80FF4000u);
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimQuadList, 4u, 16u, be.data(), be.size(), false, out);
+    CHECK(emitted == 6u);
+    CHECK(out.size() == 6u);
+    // [0, 1, 2, 0, 2, 3]
+    CHECK(ApproxEq(out[0].pos[0], 10.0f) && ApproxEq(out[0].pos[1], 20.0f));
+    CHECK(ApproxEq(out[1].pos[0], 110.0f) && ApproxEq(out[1].pos[1], 20.0f));
+    CHECK(ApproxEq(out[2].pos[0], 110.0f) && ApproxEq(out[2].pos[1], 70.0f));
+    CHECK(ApproxEq(out[3].pos[0], 10.0f) && ApproxEq(out[3].pos[1], 20.0f));
+    CHECK(ApproxEq(out[4].pos[0], 110.0f) && ApproxEq(out[4].pos[1], 70.0f));
+    CHECK(ApproxEq(out[5].pos[0], 10.0f) && ApproxEq(out[5].pos[1], 70.0f));
+    CHECK(ApproxEq(out[0].pos[2], 0.5f));
+    CHECK(ApproxEq(out[0].color[0], 1.0f));
+    CHECK(ApproxEq(out[0].color[1], 64.0f / 255.0f));
+    CHECK(ApproxEq(out[0].color[2], 0.0f));
+    CHECK(ApproxEq(out[0].color[3], 128.0f / 255.0f));
+    CHECK(ApproxEq(out[0].uv0[0], 0.0f) && ApproxEq(out[0].uv0[1], 0.0f));
+    CHECK(ApproxEq(out[0].uv1[0], 0.0f) && ApproxEq(out[0].uv1[1], 0.0f));
+  }
+
+  // 2. 24B 1-UV QUADLIST with 2 quads where quad 1 is an all-zero D3dSpriteBatch pad quad.
+  {
+    std::vector<uint8_t> be;
+    AppendVert24(be, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+    AppendVert24(be, 64.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f);
+    AppendVert24(be, 64.0f, 64.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f);
+    AppendVert24(be, 0.0f, 64.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f);
+    be.resize(be.size() + 4u * 24u, 0u);  // all-zero pad quad
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimQuadList, 8u, 24u, be.data(), be.size(), false, out);
+    CHECK(emitted == 6u);
+    CHECK(out.size() == 6u);
+    CHECK(ApproxEq(out[2].uv0[0], 1.0f) && ApproxEq(out[2].uv0[1], 1.0f));
+    CHECK(ApproxEq(out[5].uv0[0], 0.0f) && ApproxEq(out[5].uv0[1], 1.0f));
+  }
+
+  // 3. 32B 2-UV QUADLIST preserves both uv0 and uv1.
+  {
+    std::vector<uint8_t> be;
+    AppendVert32(be, 1.0f, 2.0f, 0.25f, 0xFF112233u, 0.1f, 0.2f, 0.3f, 0.4f);
+    AppendVert32(be, 2.0f, 2.0f, 0.25f, 0xFF112233u, 0.5f, 0.2f, 0.7f, 0.4f);
+    AppendVert32(be, 2.0f, 3.0f, 0.25f, 0xFF112233u, 0.5f, 0.6f, 0.7f, 0.8f);
+    AppendVert32(be, 1.0f, 3.0f, 0.25f, 0xFF112233u, 0.1f, 0.6f, 0.3f, 0.8f);
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimQuadList, 4u, 32u, be.data(), be.size(), false, out);
+    CHECK(emitted == 6u);
+    CHECK(out.size() == 6u);
+    CHECK(ApproxEq(out[0].uv0[0], 0.1f) && ApproxEq(out[0].uv0[1], 0.2f));
+    CHECK(ApproxEq(out[0].uv1[0], 0.3f) && ApproxEq(out[0].uv1[1], 0.4f));
+    CHECK(ApproxEq(out[4].uv0[0], 0.5f) && ApproxEq(out[4].uv0[1], 0.6f));
+    CHECK(ApproxEq(out[4].uv1[0], 0.7f) && ApproxEq(out[4].uv1[1], 0.8f));
+  }
+
+  // 4. 20B YUV NDC QUADLIST (is_yuv_ndc = true) unpacks pos + uv0 and sets color = {1,1,1,1}.
+  {
+    std::vector<uint8_t> be;
+    AppendVert20(be, -1.0f, 1.0f, 0.0f, 0.0f, 0.0f);
+    AppendVert20(be, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f);
+    AppendVert20(be, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f);
+    AppendVert20(be, -1.0f, -1.0f, 0.0f, 0.0f, 1.0f);
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimQuadList, 4u, 20u, be.data(), be.size(), true, out);
+    CHECK(emitted == 6u);
+    CHECK(out.size() == 6u);
+    CHECK(ApproxEq(out[0].pos[0], -1.0f) && ApproxEq(out[0].pos[1], 1.0f));
+    CHECK(ApproxEq(out[2].pos[0], 1.0f) && ApproxEq(out[2].pos[1], -1.0f));
+    CHECK(ApproxEq(out[2].uv0[0], 1.0f) && ApproxEq(out[2].uv0[1], 1.0f));
+    for (int c = 0; c < 4; ++c) {
+      CHECK(ApproxEq(out[0].color[c], 1.0f));
+      CHECK(ApproxEq(out[5].color[c], 1.0f));
+    }
+  }
+
+  // 5. 24B TRIANGLESTRIP (4 verts -> 6 verts [0,1,2,2,1,3]).
+  {
+    std::vector<uint8_t> be;
+    AppendVert24(be, 0.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+    AppendVert24(be, 10.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f);
+    AppendVert24(be, 0.0f, 10.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f);
+    AppendVert24(be, 10.0f, 10.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 1.0f);
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimTriangleStrip, 4u, 24u, be.data(), be.size(), false, out);
+    CHECK(emitted == 6u);
+    CHECK(out.size() == 6u);
+    // [0, 1, 2, 2, 1, 3]
+    CHECK(ApproxEq(out[0].pos[0], 0.0f) && ApproxEq(out[0].pos[1], 0.0f));
+    CHECK(ApproxEq(out[1].pos[0], 10.0f) && ApproxEq(out[1].pos[1], 0.0f));
+    CHECK(ApproxEq(out[2].pos[0], 0.0f) && ApproxEq(out[2].pos[1], 10.0f));
+    CHECK(ApproxEq(out[3].pos[0], 0.0f) && ApproxEq(out[3].pos[1], 10.0f));
+    CHECK(ApproxEq(out[4].pos[0], 10.0f) && ApproxEq(out[4].pos[1], 0.0f));
+    CHECK(ApproxEq(out[5].pos[0], 10.0f) && ApproxEq(out[5].pos[1], 10.0f));
+  }
+
+  // 6. 24B RECTLIST (3 verts [v0, v1, v2] -> infers v3 = v1 + v2 - v0, emits [v0, v1, v2, v1, v3, v2]).
+  {
+    std::vector<uint8_t> be;
+    AppendVert24(be, 10.0f, 20.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+    AppendVert24(be, 50.0f, 20.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f);
+    AppendVert24(be, 10.0f, 80.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 1.0f);
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimRectList, 3u, 24u, be.data(), be.size(), false, out);
+    CHECK(emitted == 6u);
+    CHECK(out.size() == 6u);
+    // [v0, v1, v2, v1, v3, v2]
+    CHECK(ApproxEq(out[0].pos[0], 10.0f) && ApproxEq(out[0].pos[1], 20.0f));
+    CHECK(ApproxEq(out[1].pos[0], 50.0f) && ApproxEq(out[1].pos[1], 20.0f));
+    CHECK(ApproxEq(out[2].pos[0], 10.0f) && ApproxEq(out[2].pos[1], 80.0f));
+    CHECK(ApproxEq(out[3].pos[0], 50.0f) && ApproxEq(out[3].pos[1], 20.0f));
+    CHECK(ApproxEq(out[4].pos[0], 50.0f) && ApproxEq(out[4].pos[1], 80.0f));
+    CHECK(ApproxEq(out[4].uv0[0], 1.0f) && ApproxEq(out[4].uv0[1], 1.0f));
+    CHECK(ApproxEq(out[5].pos[0], 10.0f) && ApproxEq(out[5].pos[1], 80.0f));
+  }
+
+  // 7. 24B TRIANGLELIST (3 verts -> 3 verts).
+  {
+    std::vector<uint8_t> be;
+    AppendVert24(be, 1.0f, 2.0f, 0.0f, 0xFFFFFFFFu, 0.0f, 0.0f);
+    AppendVert24(be, 3.0f, 2.0f, 0.0f, 0xFFFFFFFFu, 1.0f, 0.0f);
+    AppendVert24(be, 2.0f, 5.0f, 0.0f, 0xFFFFFFFFu, 0.5f, 1.0f);
+
+    std::vector<Native2DVertex> out;
+    const size_t emitted =
+        UnpackImmediateVertices(kPrimTriangleList, 3u, 24u, be.data(), be.size(), false, out);
+    CHECK(emitted == 3u);
+    CHECK(out.size() == 3u);
+    CHECK(ApproxEq(out[2].pos[0], 2.0f) && ApproxEq(out[2].pos[1], 5.0f));
+    CHECK(ApproxEq(out[2].uv0[0], 0.5f) && ApproxEq(out[2].uv0[1], 1.0f));
+  }
+
+  // 8. Invalid/truncated inputs return 0 cleanly without mutating `out`.
+  {
+    std::vector<uint8_t> be(48u, 0x11u);
+    std::vector<Native2DVertex> out(1u);
+    CHECK(UnpackImmediateVertices(kPrimQuadList, 4u, 24u, be.data(), be.size(), false, out) == 0u);
+    CHECK(UnpackImmediateVertices(kPrimQuadList, 4u, 24u, nullptr, 96u, false, out) == 0u);
+    CHECK(UnpackImmediateVertices(kPrimQuadList, 4u, 12u, be.data(), be.size(), false, out) == 0u);
+    CHECK(UnpackImmediateVertices(kPrimQuadList, 0u, 24u, be.data(), be.size(), false, out) == 0u);
+    CHECK(UnpackImmediateVertices(0x7Fu, 3u, 16u, be.data(), be.size(), false, out) == 0u);
+    CHECK(UnpackImmediateVertices(kPrimQuadList, 0x40000000u, 16u, be.data(), be.size(), false, out) ==
+          0u);
+    CHECK(out.size() == 1u);
+  }
+}
+
+void TestDecodeBlendState() {
+  // Disabled (bit 31 == 0): ignore blend control, preserve rb_color_mask low nibble.
+  {
+    const NativeBlendKey k = DecodeBlendState(0x40000000u, 0x06000706u, 0xFFFFFFF5u);
+    CHECK(!k.enable_blend);
+    CHECK(k.color_src == 1u);
+    CHECK(k.color_dst == 0u);
+    CHECK(k.color_op == 0u);
+    CHECK(k.alpha_src == 1u);
+    CHECK(k.alpha_dst == 0u);
+    CHECK(k.alpha_op == 0u);
+    CHECK(k.write_mask == 0x05u);
+  }
+
+  // Enabled without separate alpha (bit 31 == 1, bit 30 == 0): alpha copies color.
+  {
+    // color_src = 6 (SrcAlpha), color_op = 4 (RevSubtract), color_dst = 7 (OneMinusSrcAlpha)
+    // alpha_src = 1, alpha_op = 0, alpha_dst = 0 (must be ignored and replaced by color).
+    const uint32_t rb_blendcontrol0 =
+        (6u << 0u) | (4u << 5u) | (7u << 8u) | (1u << 16u) | (2u << 21u) | (3u << 24u);
+    const NativeBlendKey k = DecodeBlendState(0x80000000u, rb_blendcontrol0, 0x0000000Fu);
+    CHECK(k.enable_blend);
+    CHECK(k.color_src == 6u);
+    CHECK(k.color_op == 4u);
+    CHECK(k.color_dst == 7u);
+    CHECK(k.alpha_src == 6u);
+    CHECK(k.alpha_op == 4u);
+    CHECK(k.alpha_dst == 7u);
+    CHECK(k.write_mask == 0x0Fu);
+  }
+
+  // Enabled with separate alpha (bit 31 == 1, bit 30 == 1): keeps independent alpha fields.
+  {
+    // color: src=6, op=0, dst=7; alpha: src=1, op=1, dst=7.
+    const uint32_t rb_blendcontrol0 =
+        (6u << 0u) | (0u << 5u) | (7u << 8u) | (1u << 16u) | (1u << 21u) | (7u << 24u);
+    const NativeBlendKey k = DecodeBlendState(0xC0000000u, rb_blendcontrol0, 0x00000007u);
+    CHECK(k.enable_blend);
+    CHECK(k.color_src == 6u);
+    CHECK(k.color_op == 0u);
+    CHECK(k.color_dst == 7u);
+    CHECK(k.alpha_src == 1u);
+    CHECK(k.alpha_op == 1u);
+    CHECK(k.alpha_dst == 7u);
+    CHECK(k.write_mask == 0x07u);
+  }
+}
+
+void TestDecodeSwizzle() {
+  // Identity (R, G, B, A) = (0, 1, 2, 3)
+  const uint32_t id = PackSwizzleDword3(0u, 1u, 2u, 3u);
+  CHECK(DecodeSwizzleChannel(id, 0u) == 0u);
+  CHECK(DecodeSwizzleChannel(id, 1u) == 1u);
+  CHECK(DecodeSwizzleChannel(id, 2u) == 2u);
+  CHECK(DecodeSwizzleChannel(id, 3u) == 3u);
+
+  // A8 (0, 0, 0, R) = (4, 4, 4, 0)
+  const uint32_t a8 = PackSwizzleDword3(4u, 4u, 4u, 0u);
+  CHECK(DecodeSwizzleChannel(a8, 0u) == 4u);
+  CHECK(DecodeSwizzleChannel(a8, 1u) == 4u);
+  CHECK(DecodeSwizzleChannel(a8, 2u) == 4u);
+  CHECK(DecodeSwizzleChannel(a8, 3u) == 0u);
+
+  // L8 (R, R, R, 1) = (0, 0, 0, 5)
+  const uint32_t l8 = PackSwizzleDword3(0u, 0u, 0u, 5u);
+  CHECK(DecodeSwizzleChannel(l8, 0u) == 0u);
+  CHECK(DecodeSwizzleChannel(l8, 1u) == 0u);
+  CHECK(DecodeSwizzleChannel(l8, 2u) == 0u);
+  CHECK(DecodeSwizzleChannel(l8, 3u) == 5u);
+
+  // X8R8G8B8 (B, G, R, 1) = (2, 1, 0, 5)
+  const uint32_t xrgb = PackSwizzleDword3(2u, 1u, 0u, 5u);
+  CHECK(DecodeSwizzleChannel(xrgb, 0u) == 2u);
+  CHECK(DecodeSwizzleChannel(xrgb, 1u) == 1u);
+  CHECK(DecodeSwizzleChannel(xrgb, 2u) == 0u);
+  CHECK(DecodeSwizzleChannel(xrgb, 3u) == 5u);
+
+  // Values 6 and 7 clamp to 5, and out-of-range channel_idx >= 4 is safe.
+  const uint32_t clamp_test = PackSwizzleDword3(6u, 7u, 4u, 5u);
+  CHECK(DecodeSwizzleChannel(clamp_test, 0u) == 5u);
+  CHECK(DecodeSwizzleChannel(clamp_test, 1u) == 5u);
+  CHECK(DecodeSwizzleChannel(clamp_test, 4u) <= 5u);
+  CHECK(DecodeSwizzleChannel(clamp_test, 99u) <= 5u);
+}
+
+void TestDecodeSamplerKey() {
+  // Clamp-to-edge (u=2, v=2) + linear (mag=1, min=1)
+  {
+    const uint32_t dword0 = (2u << 10u) | (2u << 13u);
+    const uint32_t dword3 = (1u << 19u) | (1u << 21u);
+    const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3);
+    CHECK(s.clamp_u == 2u);
+    CHECK(s.clamp_v == 2u);
+    CHECK(s.mag_linear == 1u);
+    CHECK(s.min_linear == 1u);
+  }
+
+  // Wrap/Repeat (u=0, v=0) + point (mag=0, min=0)
+  {
+    const uint32_t dword0 = (0u << 10u) | (0u << 13u);
+    const uint32_t dword3 = (0u << 19u) | (0u << 21u);
+    const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3);
+    CHECK(s.clamp_u == 0u);
+    CHECK(s.clamp_v == 0u);
+    CHECK(s.mag_linear == 0u);
+    CHECK(s.min_linear == 0u);
+  }
+
+  // Mixed clamp/filter + neighbor bits set (ensure no bitfield bleed)
+  {
+    const uint32_t dword0 = 0xFFFF0000u | (7u << 13u) | (1u << 10u) | 0x3FFu;
+    const uint32_t dword3 = 0xFF800000u | (1u << 19u) | (0u << 21u) | 0x7FFFFu;
+    const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3);
+    CHECK(s.clamp_u == 1u);
+    CHECK(s.clamp_v == 7u);
+    CHECK(s.mag_linear == 1u);
+    CHECK(s.min_linear == 0u);
+  }
+}
+
+void TestCoalesceTextureUploads() {
+  std::vector<TextureUploadCmd> pending;
+  pending.push_back(TextureUploadCmd{
+      1u, 16u, 16u, 64u, NativeTextureFormat::kR8G8B8A8Unorm, {0x11u, 0x22u}});
+  pending.push_back(TextureUploadCmd{
+      2u, 32u, 32u, 32u, NativeTextureFormat::kR8Unorm, {0x33u}});
+
+  std::vector<TextureUploadCmd> incoming;
+  incoming.push_back(TextureUploadCmd{
+      1u, 64u, 64u, 256u, NativeTextureFormat::kR8G8B8A8Unorm, {0x44u, 0x55u, 0x66u}});
+  incoming.push_back(TextureUploadCmd{
+      3u, 8u, 8u, 16u, NativeTextureFormat::kBc1RgbaUnorm, {0x77u}});
+
+  CoalesceTextureUploads(pending, std::move(incoming));
+  CHECK(pending.size() == 3u);
+  CHECK(pending[0].key == 1u);
+  CHECK(pending[0].width == 64u);
+  CHECK(pending[0].pixels == (std::vector<uint8_t>{0x44u, 0x55u, 0x66u}));
+  CHECK(pending[1].key == 2u);
+  CHECK(pending[1].pixels == (std::vector<uint8_t>{0x33u}));
+  CHECK(pending[2].key == 3u);
+  CHECK(pending[2].format == NativeTextureFormat::kBc1RgbaUnorm);
+  CHECK(pending[2].pixels == (std::vector<uint8_t>{0x77u}));
+}
+
+}  // namespace
+
+int main() {
+  TestOffsets();
+  TestClassify2DShader();
+  TestUnpackImmediateVertices();
+  TestDecodeBlendState();
+  TestDecodeSwizzle();
+  TestDecodeSamplerKey();
+  TestCoalesceTextureUploads();
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}
