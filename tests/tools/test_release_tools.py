@@ -6565,6 +6565,63 @@ def test_macos_install_names(root):
                 check(True, "macOS: actual host dependency rejected")
 
 
+def test_macos_metal_only_archive(root):
+    # An old local build may still have diagnostic Vulkan files. Stage a
+    # fake native runtime with both stale and absent Vulkan to exercise the
+    # actual archive collection without requiring a GPU or Mach-O binaries.
+    from pathlib import Path
+    import tarfile
+    from unittest.mock import patch
+    module = load("release_stage_macos")
+    fake = Path(root) / "source"
+    build = Path(root) / "build"
+    build.mkdir()
+    for name in {"dead_or_alive_4", *module.REQUIRED, "librexgpu-xenos-vulkan.dylib"}:
+        (build / name).touch()
+    stale = build / "vulkan/lib"
+    stale.mkdir(parents=True)
+    (stale / "libvulkan.1.dylib").touch()
+    (stale / "libMoltenVK.dylib").touch()
+    icd = build / "vulkan/share/vulkan/icd.d/MoltenVK_icd.json"
+    icd.parent.mkdir(parents=True)
+    icd.touch()
+    for name in (
+        "tools/run_macos.sh", "Play DOA4 macOS.command", "LICENSE", "THIRD_PARTY_NOTICES.md",
+        "out/sdk-source/rexglue-sdk/LICENSE",
+        "out/sdk-source/rexglue-sdk/docs/licenses/NOTICE",
+        "out/sdk-source/rexglue-sdk/thirdparty/sample/LICENSE",
+        "out/sdk-source/DirectXShaderCompiler/LICENSE.TXT",
+        "out/sdk-source/DirectXShaderCompiler/ThirdPartyNotices.txt",
+        "out/sdk-source/metal-shader-converter/include/LICENSE.txt",
+        "out/sdk-source/metal-shader-converter/include/Acknowledgements.rtf",
+    ):
+        path = fake / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for suffix in ("stale", "clean"):
+        out = Path(root) / suffix
+        if suffix == "clean":
+            (build / "librexgpu-xenos-vulkan.dylib").unlink()
+            shutil.rmtree(build / "vulkan")
+        with patch.object(module, "ROOT", fake), \
+             patch.object(module, "runtime_search_paths", return_value=["@loader_path"]), \
+             patch.object(module, "run", return_value="arm64"), \
+             patch.object(module, "normalize_bundled_install_name"), \
+             patch.object(module, "relocate_sdk_search_paths"), \
+             patch.object(module, "verify_dependencies"):
+            module.stage(build, out, "macos-alpha-v0.4.48", "a" * 40, "b" * 40)
+        archive = next(out.glob("*.tar.gz"))
+        with tarfile.open(archive) as tf:
+            names = tf.getnames()
+        check(any(n.endswith("/librexgpu-xenos-metal.dylib") for n in names),
+              f"macOS {suffix}: Metal driver included")
+        check(not any("/vulkan/" in n or n.endswith("/vulkan") or
+                      Path(n).name.startswith("librexgpu-xenos-vulkan") or
+                      Path(n).name in ("libMoltenVK.dylib", "libvulkan.1.dylib")
+                      for n in names),
+              f"macOS {suffix}: no Vulkan module, runtime or ICD in archive")
+
+
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     # RELEASE_TOOLS_ONLY=<prefix>[,<prefix>...] runs only the tests whose names start with one of them (mutation

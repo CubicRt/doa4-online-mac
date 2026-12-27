@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 test -f generated/default/sources.cmake
 
 export HOMEBREW_NO_AUTO_UPDATE=1
-brew install cmake ninja directx-headers vulkan-headers vulkan-loader molten-vk shaderc glslang
+brew install cmake ninja directx-headers
 xcodebuild -version
 clang++ --version
 df -h .
@@ -46,9 +46,5 @@ cmake --build "$sdk/DirectXShaderCompiler/build_dxilconv_macos" --target dxilcon
 # Keep the experimental port's online identity and Windows/Linux update
 # behavior unchanged. The GitHub release tag is package metadata only.
 cmake --preset mac-arm64-metal \
-    -DVulkan_INCLUDE_DIR="$(brew --prefix vulkan-headers)/include" \
-    -DVulkan_LIBRARY="$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib" \
-    -DVulkan_MoltenVK_LIBRARY="$(brew --prefix molten-vk)/lib/libMoltenVK.dylib" \
-    -DVulkan_MoltenVK_INCLUDE_DIR="$(brew --prefix molten-vk)/include" \
     -DDOA4_RELEASE_REPO="${GITHUB_REPOSITORY:-CubicRt/doa4-online-mac}"
 cmake --build --preset mac-arm64-metal --target dead_or_alive_4 -j 2

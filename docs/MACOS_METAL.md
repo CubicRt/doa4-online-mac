@@ -5,8 +5,8 @@ It uses the fork from `netplay_sdk.txt` (cb548b425295c05136df35b371e8cf78413f97f
 with a native Metal driver adapted from ReXGlue pull request #634
 (`f5a34069d3f0daeb2c7fa5a075a1e0a361ede149`), itself derived from macXenos.
 The driver and shader/header source notices remain intact. The Windows and Linux
-presets retain their existing backends and defaults. The Mac build uses
-Metal by default and includes Vulkan for diagnostics. It does not install
+presets retain their existing backends and defaults. The native Mac preset
+builds Metal without the optional Vulkan/MoltenVK renderer. It does not install
 upstream platform updates.
 
 ## Launch the game
@@ -81,7 +81,7 @@ build job. It fetches the pinned generated-code checkout using the same
 SDK, applies the native Metal patch, builds the shader converter
 dependencies and the `mac-arm64-metal` preset, then uploads
 `release-staging-macos`. The archive contains the normal command launcher,
-executable, runtime libraries (including Metal and diagnostic Vulkan),
+executable, native Metal runtime libraries (no Vulkan/MoltenVK),
 license notices and a checksum. It never includes game data, generated
 sources, personal settings, saves or logs.
 
@@ -141,11 +141,10 @@ hosted build needs that secret and has not yet been verified.
 
 ## Rebuild the existing checkout
 
-Make sure the LunarG SDK environment is set up (use the path of your installed
-version), then:
+The Metal-only preset requires no LunarG Vulkan SDK or MoltenVK. With the
+native shader-converter dependencies already built, run:
 
 ```sh
-source ~/VulkanSDK/1.4.370.0/setup-env.sh
 cmake --preset mac-arm64-metal -U DOA4_NETPLAY_VERSION
 cmake --build --preset mac-arm64-metal --target dead_or_alive_4 -j 4
 ```
@@ -156,6 +155,11 @@ the current release after a branch update.
 The preset expects the SDK and shader converter dependencies under
 `out/sdk-source`. It uses the local native build of DXIL conversion. The
 game's executable and library modules are under `out/build/mac-arm64-metal`.
+After changing from an older dual-backend build, reconfigure with the preset.
+The release staging tool ignores any stale Vulkan module/runtime in the old
+build directory. A developer who needs Vulkan diagnostics can use a separate
+configuration with `-DREXGLUE_GPU_VULKAN=ON` and the LunarG SDK; that is not
+the native Metal-only release.
 
 ## Recover generated sources after an upstream pull
 

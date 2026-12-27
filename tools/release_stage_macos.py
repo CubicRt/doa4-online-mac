@@ -6,7 +6,6 @@ Never include a player's game files, settings, saves, generated sources or logs.
 """
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -24,7 +23,6 @@ REQUIRED = {
     "librexgpu-xenos-metal.dylib", "librexui-sdl3.dylib",
     "librexhid-sdl3.dylib", "librexapu-sdl3.dylib",
 }
-VULKAN = ("libvulkan.1.dylib", "libMoltenVK.dylib")
 
 
 def run(*args):
@@ -46,8 +44,8 @@ def sha(path):
 def normalize_bundled_install_name(binary):
     """Relocate a copied dylib's own LC_ID_DYLIB, not its dependencies.
 
-    Homebrew's MoltenVK (and sometimes the Vulkan loader) identifies itself
-    by an absolute path. otool -L includes that install ID as its first row,
+    Some vendor or locally built libraries identify themselves by an
+    absolute path. otool -L includes that install ID as its first row,
     even though it is not a load dependency. Set a portable ID on the
     staged copy and re-sign it after modifying the Mach-O load command.
     """
@@ -131,8 +129,11 @@ def stage(build, out, tag, port_commit, sdk_commit):
     sdk = ROOT / "out/sdk-source/rexglue-sdk"
     dxc = ROOT / "out/sdk-source/DirectXShaderCompiler"
     converter = ROOT / "out/sdk-source/metal-shader-converter"
+    # An old incremental local build can still contain the diagnostic
+    # Vulkan module. Never pick it up in a native Metal-only archive.
     libs = {p.name: p for p in build.glob("*.dylib")
-            if p.is_file() and (p.name.startswith("librex") or p.name in REQUIRED or p.name == "libTracyClient.dylib")}
+            if p.is_file() and not p.name.startswith("librexgpu-xenos-vulkan")
+            and (p.name.startswith("librex") or p.name in REQUIRED or p.name == "libTracyClient.dylib")}
     if REQUIRED - libs.keys():
         raise ValueError("Missing runtime libraries: " + ", ".join(sorted(REQUIRED - libs.keys())))
     with tempfile.TemporaryDirectory() as tmp:
@@ -141,15 +142,6 @@ def stage(build, out, tag, port_commit, sdk_commit):
         copy_file(build / "dead_or_alive_4", runtime / "dead_or_alive_4")
         for name, src in sorted(libs.items()):
             copy_file(src, runtime / name)
-        for name in VULKAN:
-            src = build / "vulkan/lib" / name
-            # Older local CMake builds may have copied the loader inside a
-            # directory of the same name. Normalize that known layout.
-            if src.is_dir():
-                src = src / name
-            copy_file(src, runtime / "vulkan/lib" / name)
-        icd = Path("vulkan/share/vulkan/icd.d/MoltenVK_icd.json")
-        copy_file(build / icd, runtime / icd)
         copy_file(ROOT / "tools/run_macos.sh", base / "tools/run_macos.sh")
         copy_file(ROOT / "Play DOA4 macOS.command", base / "Play DOA4 macOS.command")
         copy_file(ROOT / "LICENSE", base / "LICENSE")
@@ -179,14 +171,8 @@ def stage(build, out, tag, port_commit, sdk_commit):
                 normalize_bundled_install_name(binary)
                 relocate_sdk_search_paths(binary)
             verify_dependencies(binary, runtime, executable_rpaths)
-        # The SDK finds the local Vulkan folder relative to the executable.
-        # Verify its manifest points to our staged MoltenVK, not the runner.
-        manifest = runtime / icd
-        library = json.loads(manifest.read_text())["ICD"]["library_path"]
-        if (manifest.parent / library).resolve() != (runtime / "vulkan/lib/libMoltenVK.dylib").resolve():
-            raise ValueError(f"MoltenVK ICD manifest points outside staged library: {library}")
         (base / "README.txt").write_text(
-            f"DOA4 Online {tag} (Apple Silicon / native Metal)\n"
+            f"DOA4 Online {tag} (Apple Silicon / native Metal only)\n"
             f"Port commit: {port_commit}\nSDK commit: {sdk_commit}\n\n"
             "Extract the archive and open Play DOA4 macOS.command, or run ./tools/run_macos.sh.\n"
             "On first launch provide your own matching extracted DOA4 (Rev 1) game files.\n"
