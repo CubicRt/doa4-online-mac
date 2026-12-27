@@ -4,4 +4,5 @@ assets/costume_art/*.d4art binary
 tools/run_host_tests_posix.py text eol=lf
 tests/host/posix_manifest.txt text eol=lf
 tests/host/fixtures/** -text
+tools/doa2u_upscaler_licenses/** -text
 tests/host/posix_sdk_manifest.txt text eol=lf
