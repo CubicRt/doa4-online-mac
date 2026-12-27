@@ -28,13 +28,14 @@ int main() {
     if(!p) fprintf(stderr,"compute %s: %s\n",name.UTF8String,err.localizedDescription.UTF8String);
     return p;
   };
-  auto render=[&](NSString* name,uint32_t mode,bool blend)->id<MTLRenderPipelineState>{
+  auto render=[&](NSString* name,uint32_t mode,bool blend,bool no_write=false)->id<MTLRenderPipelineState>{
     MTLRenderPipelineDescriptor* d=[MTLRenderPipelineDescriptor new];
     d.vertexFunction=[lib newFunctionWithName:@"proto_vs"];
     d.fragmentFunction=[lib newFunctionWithName:name];
     d.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
     if(mode) d.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float_Stencil8;
     if(mode==2) d.stencilAttachmentPixelFormat=MTLPixelFormatDepth32Float_Stencil8;
+    if(no_write)d.colorAttachments[0].writeMask=MTLColorWriteMaskNone;
     if(blend){
       d.colorAttachments[0].blendingEnabled=YES;
       d.colorAttachments[0].sourceRGBBlendFactor=MTLBlendFactorSourceAlpha;
@@ -63,9 +64,9 @@ int main() {
     if(b)memset(b.contents,0xA5,n);return b;
   };
   // One pair for each resolve and fetch endian, including asymmetric cases.
-  for(uint32_t mode:{0u,1u,2u}) {
+  for(bool no_write:{false,true})for(uint32_t mode:{0u,1u,2u}) {
     auto pattern=render(@"proto_pattern",mode,false), blended=render(@"proto_pattern",mode,true);
-    auto epilogue=render(@"proto_resolve",mode,false);
+    auto epilogue=render(@"proto_resolve",mode,false,no_write);
     if(!pattern||!blended||!epilogue)return 1;
     MTLDepthStencilDescriptor* pd=[MTLDepthStencilDescriptor new];
     pd.depthCompareFunction=MTLCompareFunctionAlways;pd.depthWriteEnabled=YES;
@@ -192,7 +193,7 @@ int main() {
     }
     size_t depth=mode?compare(rd[0],rd[1],pa*srch):0;
     size_t stencil=mode==2?compare(rst[0],rst[1],pst*srch):0;
-    printf("mode=%u resolve endian=%u fetch endian=%u: guest=%zu snapshot=%zu forward=%zu attachment=%zu depth=%zu stencil=%zu guard=%zu changed=%zu\n",mode,endian,fe,g,s,fw,att,depth,stencil,guard,changed);
+    printf("no_write=%d mode=%u resolve endian=%u fetch endian=%u: guest=%zu snapshot=%zu forward=%zu attachment=%zu depth=%zu stencil=%zu guard=%zu changed=%zu\n",no_write,mode,endian,fe,g,s,fw,att,depth,stencil,guard,changed);
     if(g||s||fw||att||depth||stencil||guard||!changed)return 1;
     }
   }

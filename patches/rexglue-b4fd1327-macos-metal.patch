@@ -2690,10 +2690,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..f1200ce15df35b45297c8e5133131bc9fc70551e
+index 0000000000000000000000000000000000000000..45707e8b2654493f0afca75e7312da73090c0e8d
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,2087 @@
+@@ -0,0 +1,2096 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2731,6 +2731,7 @@ index 0000000000000000000000000000000000000000..f1200ce15df35b45297c8e5133131bc9
 +#include "rex/graphics/metal/metal_gamma_ramp_apply.h"
 +#include "rex/graphics/metal/metal_memexport_gap_report.h"
 +#include "rex/graphics/metal/metal_memory_authority.h"
++#include "rex/graphics/metal/metal_publication_components.h"
 +#include "rex/graphics/metal/metal_need_wait_classify.h"
 +#include "rex/graphics/metal/metal_resolve_shader_pipelines.h"
 +#include "rex/graphics/metal/metal_seam_timing.h"
@@ -3105,7 +3106,7 @@ index 0000000000000000000000000000000000000000..f1200ce15df35b45297c8e5133131bc9
 +  // first open of a frame and after each resolve (a pass boundary, see
 +  // reopen_clear_); otherwise it loads so multiple draws accumulate. Returns the
 +  // encoder (id<MTL...>) or nullptr on failure.
-+  void* BeginFrameEncoder();
++  void* BeginFrameEncoder(bool bounded_scene_draw = false);
 +  // Closes any open render encoder (a transfer is a pass boundary) and returns
 +  // the frame id<MTLCommandBuffer>, creating it if needed. `site` names the
 +  // caller for the pass census (metal::MetalTransferSite).
@@ -3425,6 +3426,10 @@ index 0000000000000000000000000000000000000000..f1200ce15df35b45297c8e5133131bc9
 +  // the open encoder was created with; a draw whose accumulated render targets
 +  // differ closes the encoder and opens a new pass.
 +  uint64_t encoder_attachment_key_ = 0;
++  // True only after an actual bounded LOAD descriptor opened successfully.
++  bool encoder_bounded_scene_load_ = false;
++  uint64_t bounded_scene_load_passes_ = 0;
++  uint64_t bounded_scene_full_reopens_ = 0;
 +  // The MetalPassAttachment set the open encoder binds with Load + Store
 +  // (depth, stencil, colour 0..3); DontCare scratch attachments are excluded.
 +  uint32_t encoder_bound_attachments_ = 0;
@@ -4398,6 +4403,10 @@ index 0000000000000000000000000000000000000000..f1200ce15df35b45297c8e5133131bc9
 +  // copied. Ranged host reads, waits, cache clears and trace capture stay
 +  // eager.
 +  bool lazy_full_domain_request_ = false;
++  // Only IssueSwap RAM convergence, not a completion/fence signal.
++  bool doa4_component_swap_publication_ = false;
++  metal::DeferredPublicationFragments component_reassert_fragments_;
++  bool FlushComponentReassertFragments(bool allow_wait);
 +  void RegisterGpuResidentResolve(uint32_t base, uint32_t extent_bytes);
 +  // An older armed export a new one covers and replaces, with the pages it
 +  // still owned (not yet published) when it was retired.
@@ -18971,10 +18980,10 @@ index 00000000..67ff7af2
 +#endif  // XENIA_GPU_METAL_METAL_PWL_GAMMA_H_
 diff --git a/include/rex/graphics/metal/metal_render_target_cache.h b/include/rex/graphics/metal/metal_render_target_cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..94bdecc46aab24b95545588aea052d3de6dd328a
+index 0000000000000000000000000000000000000000..a60ce35444c39dabf1ca5550ab4382cd3eb4c129
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_render_target_cache.h
-@@ -0,0 +1,1442 @@
+@@ -0,0 +1,1445 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -19205,6 +19214,9 @@ index 0000000000000000000000000000000000000000..94bdecc46aab24b95545588aea052d3d
 +  std::string FormatPackCensus(bool reset);
 +  // A stable identity for "did the attachment set change" pass management.
 +  uint64_t current_attachment_key() const;
++  // Exact key proof for the native 2x scene strip; no reliance on its
++  // hashed pass identity or register approximations.
++  bool IsDoa4BoundedSceneAttachmentSet() const;
 +  // Human-readable composition behind current_attachment_key(). That key is a
 +  // one-way rolling hash, so an rt= hash recurring in GPU fault reports cannot
 +  // otherwise be resolved back to concrete render targets. Lives here because
@@ -76505,10 +76517,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59def0add89
+index 0000000000000000000000000000000000000000..6c4a77f162347f223458bf1abea8f1dfcb7c083c
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,25854 @@
+@@ -0,0 +1,26329 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -76525,8 +76537,11 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +#include "rex/graphics/metal/metal_command_processor.h"
 +#include "rex/graphics/metal/doa4_vertex_fetch.h"
 +#include "rex/graphics/metal/metal_encode_stream.h"
++#include "rex/graphics/metal/metal_early_gamma_admission.h"
 +#include "rex/graphics/metal/metal_tiled_publish_run.h"
++#include "rex/graphics/metal/metal_publication_components.h"
 +#include "rex/graphics/metal/doa4_map_lease_census.h"
++#include "rex/graphics/metal/doa4_bounded_scene_pass.h"
 +#include "rex/graphics/metal/metal_fxaa_shader.h"
 +#include "rex/graphics/metal/metal_gamma_ramp_shader.h"
 +#include "rex/graphics/metal/metal_pwl_gamma.h"
@@ -80457,7 +80472,8 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +}
 +}  // namespace
 +
-+void* MetalCommandProcessor::BeginFrameEncoder() {
++void* MetalCommandProcessor::BeginFrameEncoder(bool bounded_scene_draw) {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return nullptr;
 +  // Attach whatever the RT cache accumulated for the current draw (Update()
 +  // ran in IssueDraw). The attachment key detects guest pass changes.
 +  // Passes that bind no guest target: memexport-only (VS) draws and
@@ -80493,6 +80509,19 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      !by_use || (want_bound & ~encoder_bound_attachments_) == 0;
 +  bool reuse_encoder = frame_open_ && encoder_attachment_key_ == want_key &&
 +                       attachments_covered;
++  // Never clip a later draw to a previously bounded descriptor. If the
++  // incoming draw doesn't satisfy the pre-encoder scissor proof, fall back
++  // to a full LOAD pass before encoding it.
++  const bool scene_extent_reopen =
++      reuse_encoder && encoder_bounded_scene_load_ && !bounded_scene_draw;
++  reuse_encoder = metal::Doa4SceneEncoderMayReuse(
++      reuse_encoder, encoder_bounded_scene_load_, bounded_scene_draw);
++  if (scene_extent_reopen) {
++    ++bounded_scene_full_reopens_;
++    if ((bounded_scene_full_reopens_ & 255u)==1u)
++      REXLOG_INFO("MetalBoundedSceneLoad: full reopens={} bounded passes={}",
++          bounded_scene_full_reopens_,bounded_scene_load_passes_);
++  }
 +  bool zpd_rebuild = false;
 +  if (reuse_encoder && ZPDSegmentPending()) {
 +    // A report can open, and a closed segment can become pending again, while
@@ -80907,6 +80936,39 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +    }
 +  }
 +
++  bool bounded_scene_pass = false;
++  if (bounded_scene_draw && !s_probe_bound_rows && !scratch_only_pass &&
++      !dummy_depth_pass_ && raster_sample_count==2u &&
++      render_target_cache_->IsDoa4BoundedSceneAttachmentSet()) {
++    id<MTLTexture> c=pass.colorAttachments[0].texture;
++    id<MTLTexture> d=pass.depthAttachment.texture;
++    const auto exact_texture = [](id<MTLTexture> t, MTLPixelFormat format) {
++      return t && t.textureType==MTLTextureType2DMultisample &&
++          t.sampleCount==2 && t.pixelFormat==format &&
++          t.width==metal::kDoa4SceneStripWidth &&
++          t.height==metal::kDoa4SceneStripBackingHeight;
++    };
++    // This route was verified only with ordinary LOAD+STORE on all bound
++    // planes. Do not interfere with pending clears, dead-load discards,
++    // native MSAA resolve-on-store, unbound stencil or MRT paths.
++    if (exact_texture(c,MTLPixelFormatRGBA8Unorm) &&
++        exact_texture(d,MTLPixelFormatDepth32Float_Stencil8) &&
++        pass.stencilAttachment.texture==d &&
++        !pass.colorAttachments[1].texture && !pass.colorAttachments[2].texture &&
++        !pass.colorAttachments[3].texture &&
++        pass.colorAttachments[0].loadAction==MTLLoadActionLoad &&
++        pass.depthAttachment.loadAction==MTLLoadActionLoad &&
++        pass.stencilAttachment.loadAction==MTLLoadActionLoad &&
++        pass.colorAttachments[0].storeAction==MTLStoreActionStore &&
++        pass.depthAttachment.storeAction==MTLStoreActionStore &&
++        pass.stencilAttachment.storeAction==MTLStoreActionStore &&
++        !pass.colorAttachments[0].resolveTexture &&
++        !pass.depthAttachment.resolveTexture && !pass.stencilAttachment.resolveTexture) {
++      pass.renderTargetWidth=metal::kDoa4SceneStripWidth;
++      pass.renderTargetHeight=metal::kDoa4SceneStripActiveHeight;
++      bounded_scene_pass=true;
++    }
++  }
 +  if (PassTimingEnabled()) {
 +    PassTimingAttach(
 +        pass, command_buffer.device, want_key,
@@ -81012,6 +81074,10 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +  }
 +  frame_encoder_deferred_ = deferred_pass;
 +  frame_open_ = true;
++  encoder_bounded_scene_load_=bounded_scene_pass;
++  if (bounded_scene_pass && ((++bounded_scene_load_passes_ & 255u)==1u))
++    REXLOG_INFO("MetalBoundedSceneLoad: bounded passes={} full reopens={}",
++        bounded_scene_load_passes_,bounded_scene_full_reopens_);
 +  static const bool in_pass_capture = metal::ParseMetalEnvironmentFlag(
 +      std::getenv("XE_METAL_DOA4_IN_PASS_565"),false);
 +  if (in_pass_capture) {
@@ -82202,6 +82268,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +}
 +
 +bool MetalCommandProcessor::ReleaseCachesForClear() {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return false;
 +  // Step 5 of the deferred cache-clear ordering. Reached only through
 +  // ExecuteDeferredCacheClear's kExecute decision, which is what guarantees
 +  // the device is idle and every GPU-produced guest write has already reached
@@ -82923,6 +82990,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +    DrainUndrainedPassEnd();
 +    return;
 +  }
++  encoder_bounded_scene_load_=false;
 +  in_pass_resolve_planner_.EndPass();
 +  in_pass_color0_=nullptr;
 +  in_pass_encoder_supported_=false;
@@ -83039,6 +83107,46 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
 +                      std::chrono::steady_clock::now().time_since_epoch())
 +                      .count());
++}
++
++// Read-only component publication attribution. No GPU waits or guest writes.
++bool PublicationComponentInventoryEnabled() {
++  static const bool on=metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_PUBLICATION_COMPONENT_INVENTORY"),false);
++  return on;
++}
++struct PublicationComponentStamp {uint64_t tag=0,host_ns=0;double gpu_end=0;};
++struct PublicationComponentStampRing {
++  std::mutex mutex;
++  std::array<PublicationComponentStamp,512> stamps{};
++};
++PublicationComponentStampRing& PublicationComponentStamps() {
++  static PublicationComponentStampRing stamps;
++  return stamps;
++}
++void NotePublicationComponentCompletion(uint64_t tag,double gpu_end) {
++  if (!PublicationComponentInventoryEnabled()) return;
++  auto& ring=PublicationComponentStamps();
++  const uint64_t now=SeamNowNs();
++  std::lock_guard<std::mutex> lock(ring.mutex);
++  ring.stamps[tag%ring.stamps.size()]={tag,now,gpu_end};
++}
++void ReportPublicationComponentInventory(uint64_t swap,uint64_t done,uint64_t wake,
++    uint64_t final_tag,uint64_t wait_ns,const metal::PublicationComponents& components) {
++  auto ready=metal::ReadyPublicationComponents(components,done);
++  auto staged=metal::ReadyPublicationComponents(components,wake?wake:done);
++  PublicationComponentStamp w{},f{};
++  if(wake){auto& ring=PublicationComponentStamps();std::lock_guard<std::mutex> lock(ring.mutex);
++    w=ring.stamps[wake%ring.stamps.size()];f=ring.stamps[final_tag%ring.stamps.size()];}
++  const bool timing=wake&&w.tag==wake&&f.tag==final_tag&&w.gpu_end>0&&f.gpu_end>=w.gpu_end&&f.host_ns>=w.host_ns;
++  std::string inventory;
++  for(const auto& g:components.groups)
++    inventory+=std::format(" [{:X},{:X})={}rec/{}KiB@{}",g.page_first<<16u,g.page_end<<16u,
++                           g.members.size(),g.record_bytes/1024u,g.final_tag);
++  REXLOG_INFO("MetalPublicationComponents swap={} valid={} groups={} ready={}rec/{}KiB done={} wake={} final={} staged={}rec/{}KiB gap_gpu={:.3f}ms gap_host={:.3f}ms timed={} wait={:.3f}ms:{}",
++              swap,components.valid,components.groups.size(),ready.records,ready.bytes/1024u,done,wake,final_tag,
++              staged.records,staged.bytes/1024u,timing?(f.gpu_end-w.gpu_end)*1000.0:0.0,
++              timing?double(f.host_ns-w.host_ns)/1e6:0.0,timing,double(wait_ns)/1e6,inventory);
 +}
 +}  // namespace
 +
@@ -83175,6 +83283,8 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +  const bool timing_scene = doa4_scene_started_;
 +  const bool timing_strip = doa4_timing_strip_;
 +  [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++    if (PublicationComponentInventoryEnabled())
++      NotePublicationComponentCompletion(submission,cb.GPUEndTime);
 +    if (GpuBusyTimingEnabled()) {
 +      NoteGpuBusyInterval(cb.GPUStartTime, cb.GPUEndTime, timing_frame, timing_scene,
 +                          submission, timing_strip);
@@ -84514,6 +84624,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +                                      uint32_t index_count,
 +                                      ::rex::gpu::CommandProcessor::IndexBuffer* index_buffer_info,
 +                                      bool major_mode_explicit) {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return false;
 +  // Draw-for-draw trace, field-for-field identical to the one the Vulkan backend writes
 +  // (src/graphics/vulkan/command_processor.cpp, REX_TRACE), so the two backends can be diffed draw by draw. It was
 +  // lost from this backend in the port, and without it "the quad list draws over-add" cannot be turned into "this
@@ -89526,10 +89637,80 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i)
 +      if (!(pass_bound & metal::MetalPassColorAttachmentBit(i)))
 +        discard_slots &= ~(1u << (i + 1u));
++    if (metal::Doa4MapLeaseCensusEnabled() &&
++        metal::Doa4LeaseCensus().pending_resolves &&
++        !metal::Doa4LeaseCensus().first_draw_seen &&
++        Doa4Use4K(draw_resolution_scale_x_,draw_resolution_scale_y_) &&
++        rt0_info.color_base==metal::kDoa4LeaseBase &&
++        rt0_info.color_format==xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++        (uint32_t(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch)+79u)/80u==7u &&
++        regs.Get<reg::RB_SURFACE_INFO>().msaa_samples==xenos::MSAASamples::k1X) {
++      const auto blend=regs.Get<reg::RB_BLENDCONTROL>(
++          xenos::compat::BlendControlRegisterIndex(0));
++      const auto cc=regs.Get<reg::RB_COLORCONTROL>();
++      const auto mode=regs.Get<reg::PA_SU_SC_MODE_CNTL>();
++      const auto clip=regs.Get<reg::PA_CL_CLIP_CNTL>();
++      const bool replacement=(normalized_color_mask&0xFu)==0xFu &&
++          pixel_shader && pixel_shader->IsColorTargetWritten(0) &&
++          !pixel_shader->DoesKillPixels() && !pixel_shader->GetMemExportEMWritten() &&
++          !pixel_shader->IsDepthWritten() && !memexport_draw &&
++          !mode.cull_front && !mode.cull_back && !clip.ucp_ena &&
++          mode.poly_mode==xenos::PolygonModeEnable::kDisabled &&
++          !cc.alpha_to_mask_enable &&
++          (!cc.alpha_test_enable || cc.alpha_func==xenos::CompareFunction::kAlways) &&
++          (!norm_depth.z_enable || norm_depth.zfunc==xenos::CompareFunction::kAlways) &&
++          !norm_depth.stencil_enable &&
++          blend.color_srcblend==xenos::BlendFactor::kOne &&
++          blend.color_destblend==xenos::BlendFactor::kZero &&
++          blend.color_comb_fcn==xenos::BlendOp::kAdd &&
++          blend.alpha_srcblend==xenos::BlendFactor::kOne &&
++          blend.alpha_destblend==xenos::BlendFactor::kZero &&
++          blend.alpha_comb_fcn==xenos::BlendOp::kAdd;
++      const auto init=regs.Get<reg::VGT_DRAW_INITIATOR>();
++      const uint32_t shape=prim_type==xenos::PrimitiveType::kRectangleList && init.num_indices==3 ? 0u :
++          prim_type==xenos::PrimitiveType::kQuadList && init.num_indices==4 ? 1u :
++          (prim_type==xenos::PrimitiveType::kTriangleList && init.num_indices==3) ||
++          (prim_type==xenos::PrimitiveType::kTriangleStrip && init.num_indices==4) ? 2u : 3u;
++      const bool strict_full=(discard_slots&2u) && overwrite_rect[0]<=0.0f &&
++          overwrite_rect[1]<=0.0f && overwrite_rect[2]>=512.0f && overwrite_rect[3]>=512.0f;
++      metal::Doa4LeaseCensus().NoteFirstDraw(shape,replacement,strict_full);
++      static uint32_t logged=0;
++      if(logged++<16)
++        REXLOG_INFO("MetalMapLeaseFirstDraw: prim={} count={} replacement={} strict_full={} rect=[{},{},{},{}] vs={:016X} ps={:016X} depth={:08X} color={:08X} blend={:08X}",
++            uint32_t(prim_type),uint32_t(init.num_indices),replacement,strict_full,
++            overwrite_rect[0],overwrite_rect[1],overwrite_rect[2],overwrite_rect[3],
++            vertex_shader?vertex_shader->GetUcodeDataHash():0u,
++            pixel_shader?pixel_shader->GetUcodeDataHash():0u,
++            norm_depth.value,cc.value,blend.value);
++    }
 +    render_target_cache_->SetDrawOverwrite(overwrite_slots, overwrite_rect, discard_slots);
 +  }
++  // Compute the exact guest scissor before opening or reusing a bounded
++  // scene pass, and reuse these same numbers when programming Metal below.
++  static const bool s_bounded_scene_load=metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_BOUNDED_SCENE_LOAD"),false) &&
++      !std::getenv("XE_METAL_PROBE_RT_BOUND_ROWS") &&
++      !std::getenv("XE_METAL_PROBE_LOAD_DONTCARE") &&
++      !std::getenv("XE_METAL_PROBE_STORE_DONTCARE");
++  ::rex::gpu::draw_state::Scissor bounded_scene_scissor{};
++  bool have_bounded_scene_scissor=false, bounded_scene_draw=false;
++  if (s_bounded_scene_load && !memexport_draw && !pixel_export_only &&
++      !dummy_depth && Doa4Use4K(draw_resolution_scale_x_,draw_resolution_scale_y_) &&
++      msaa_fold_scale_x==1u && msaa_fold_scale_y==1u &&
++      render_target_cache_->IsDoa4BoundedSceneAttachmentSet()) {
++    ::rex::gpu::draw_state::GetScissor(regs,bounded_scene_scissor,true);
++    bounded_scene_draw=metal::Doa4SceneScissorFits(
++        bounded_scene_scissor.offset[1],bounded_scene_scissor.extent[1],
++        draw_resolution_scale_y_);
++    // Identical scale and clamping order to the ordinary scissor path.
++    bounded_scene_scissor.offset[0]*=draw_resolution_scale_x_;
++    bounded_scene_scissor.extent[0]*=draw_resolution_scale_x_;
++    bounded_scene_scissor.offset[1]*=draw_resolution_scale_y_;
++    bounded_scene_scissor.extent[1]*=draw_resolution_scale_y_;
++    have_bounded_scene_scissor=true;
++  }
 +  __unsafe_unretained id<MTLRenderCommandEncoder> encoder =
-+      (__bridge id<MTLRenderCommandEncoder>)BeginFrameEncoder();
++      (__bridge id<MTLRenderCommandEncoder>)BeginFrameEncoder(bounded_scene_draw);
 +  if (!encoder) {
 +    RecordDrawSkip(MetalDrawSkipReason::kResourceFailure,
 +                   "encoder-unavailable");
@@ -90294,6 +90475,9 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +        return true;
 +      }
 +      ::rex::gpu::draw_state::Scissor guest_scissor;
++      if (have_bounded_scene_scissor) {
++        guest_scissor=bounded_scene_scissor;
++      } else {
 +      ::rex::gpu::draw_state::GetScissor(regs, guest_scissor, true);
 +      // Scale the guest scissor by the same factor as the viewport: the draw
 +      // resolution scale, times the fold scale of an MSAA clear folded into
@@ -90302,6 +90486,13 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      guest_scissor.extent[0] *= msaa_fold_scale_x * draw_resolution_scale_x_;
 +      guest_scissor.offset[1] *= msaa_fold_scale_y * draw_resolution_scale_y_;
 +      guest_scissor.extent[1] *= msaa_fold_scale_y * draw_resolution_scale_y_;
++      }
++      if (encoder_bounded_scene_load_) {
++        // The pre-encoder test guaranteed no vertical clipping; keep the
++        // actual scissor validation extent consistent with the descriptor.
++        REX_ASSERT(have_bounded_scene_scissor && bounded_scene_draw);
++        render_height=std::min(render_height,metal::kDoa4SceneStripActiveHeight);
++      }
 +      MetalScissorRect metal_scissor = ClampScissorToRenderExtent(
 +          guest_scissor, render_width, render_height);
 +      if (metal_scissor.empty()) {
@@ -93340,6 +93531,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +}
 +
 +bool MetalCommandProcessor::IssueCopy() {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return false;
 +  // First slice of the EDRAM->guest resolve (the gameplay gray-screen blocker):
 +  // decode the resolve with the reusable draw_util helper and record the guest
 +  // destination base so the texture cache can bridge it to our color RT. No data
@@ -98596,6 +98788,14 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +        const uint8_t* ram =
 +            TranslateGuest<const uint8_t*>(g0);
 +        if (ram) {
++          if (component_reassert_fragments_.collecting()) {
++            // This is a CPU WRITE to the GPU's shared resource, not mere page
++            // metadata. Later command buffers may still READ these foreign
++            // bytes, even though the page-component proof excludes writers.
++            // Preserve the exact gap and order; do not mutate it until final.
++            component_reassert_fragments_.Add(g0, g1 - g0);
++            return;
++          }
 +          shared_memory_->NoteCpuWrite(g0, g1 - g0);
 +          std::memcpy(reassert_buffer_contents + g0, ram, g1 - g0);
 +        }
@@ -98668,9 +98868,49 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      });
 +}
 +
++bool MetalCommandProcessor::FlushComponentReassertFragments(bool allow_wait) {
++  if (!component_reassert_fragments_.tag()) return true;
++  if (component_reassert_fragments_.collecting()) return false;
++  const uint64_t tag = component_reassert_fragments_.tag();
++  auto completed = completed_submission_.load(std::memory_order_acquire);
++  if (completed < tag && allow_wait) {
++    if (!WaitForSubmission(tag, 4000, nullptr)) return false;
++    completed = completed_submission_.load(std::memory_order_acquire);
++  }
++  return component_reassert_fragments_.Flush(completed, [&](const auto& ranges) {
++    // These are the precise foreign gaps the established drain would refresh.
++    // No pending writer owned any gap when recorded, and the component proof
++    // excludes all later GPU writers to its pages. Read live RAM at the final
++    // boundary, just as the old wait-then-publication route would have done.
++    if (!shared_memory_ || shared_memory_->is_zero_copy() ||
++        shared_memory_->GetCpuBuffer() != shared_memory_->GetBuffer()) return false;
++    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)shared_memory_->GetCpuBuffer();
++    auto* contents = static_cast<uint8_t*>(buffer.contents);
++    if (!contents) return false;
++    for (const auto& r : ranges) {
++      if (uint64_t(r.start) + r.length > buffer.length ||
++          !metal::GuestRange::FromExactBaseLength(r.start, r.length) ||
++          !TranslateGuest<const uint8_t*>(r.start)) return false;
++    }
++    // Preflight above is complete; no partial failure can leave a subset of
++    // the queued writes applied. Preserve the original NoteCpuWrite sequence.
++    for (const auto& r : ranges) {
++      const auto* ram = TranslateGuest<const uint8_t*>(r.start);
++      shared_memory_->NoteCpuWrite(r.start, r.length);
++      std::memcpy(contents + r.start, ram, r.length);
++    }
++    return true;
++  });
++}
++
 +MetalCommandProcessor::ProducerDependencyOutcome
 +MetalCommandProcessor::ResolvePendingProducerDependencies(
 +    const metal::ConsumerDecision& decision_in) {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) {
++    ProducerDependencyOutcome failed;
++    failed.complete = false;
++    return failed;
++  }
 +  // An empty selection adds no commit, wait or drain (the early no-op below);
 +  // answer it before copying the decision (XE_METAL_HOSTREAD_FAST=0 copies).
 +  if (HostReadFastEnabled() && decision_in.selected.empty()) {
@@ -98817,6 +99057,24 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      if (seam_c) {
 +        ++seam_c->wait_requested;
 +      }
++      // Diagnostic only: snapshot candidate independent page groups before
++      // the ordinary final wait; no early drain or extra wait is performed.
++      metal::PublicationComponents component_inventory;
++      uint64_t component_done=0,component_wake=0;
++      bool sample_components=false;
++      if(PublicationComponentInventoryEnabled()&&lazy_full_domain_request_&&
++          shared_memory_&&shared_memory_->GetCpuBuffer()&&
++          shared_memory_->GetCpuBuffer()==shared_memory_->GetBuffer()&&
++          pending_memexports_.empty()&&!lazy_read_callback_handle_&&
++          decision.selected.size()==pending_writebacks_.size()) {
++        static uint64_t inventory_samples=0;
++        sample_components=((++inventory_samples-1u)&127u)==0u;
++        if(sample_components){
++          component_done=completed_submission_.load(std::memory_order_acquire);
++          component_inventory=metal::BuildPublicationComponents(decision,need_class.wait_submission);
++          component_wake=metal::PublicationComponentWakeup(component_inventory,component_done,need_class.wait_submission);
++        }
++      }
 +      // Only overlap a complete inventory of GPU-current resolves. Ranged
 +      // reads and mixed/untagged inventories retain the normal wait first.
 +      static const bool overlap_publication = metal::ParseMetalEnvironmentFlag(
@@ -98824,7 +99082,93 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      uint64_t partial_wait_ns = 0;
 +      bool partial_block = false;
 +      bool prefix_complete = true;
-+      if (overlap_publication && lazy_full_domain_request_ && !seam_on &&
++      bool component_taken = false;
++      static const bool component_staged = metal::ParseMetalEnvironmentFlag(
++          std::getenv("XE_METAL_DOA4_COMPONENT_STAGED_PUBLICATION"), false);
++      if (component_staged && doa4_component_swap_publication_ &&
++          lazy_full_domain_request_ && !seam_on && !SkipConsumerWaitEnabled() &&
++          // The final producer must also be the last committed command buffer:
++          // a later submitted reader could otherwise race deferred CPU writes.
++          need_class.wait_submission == submission_counter_ &&
++          Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++          shared_memory_ && shared_memory_->GetCpuBuffer() &&
++          shared_memory_->GetCpuBuffer() == shared_memory_->GetBuffer() &&
++          !shared_memory_->is_zero_copy() && pending_memexports_.empty() &&
++          !lazy_read_callback_handle_ &&
++          decision.selected.size() == pending_writebacks_.size()) {
++        // The exact selected inventory must match every live record; refuse
++        // staging storage, lazy ownership, cropped guest extents, or an
++        // unrepresented writer. There is no producer generation after the
++        // selected set while IssueSwap blocks on this single GPU-thread queue.
++        bool exact = true;
++        for (size_t i = 0; i < decision.selected.size(); ++i) {
++          const auto& p = decision.selected[i];
++          const auto& wb = pending_writebacks_[i];
++          if (!wb.gpu_current || wb.staging || wb.lazy_armed ||
++              p.sequence != wb.authority_sequence || p.submission != wb.submission ||
++              p.range.start() != wb.guest_addr || p.range.length() != wb.range_bytes() ||
++              p.state != metal::TransitState::kGpuCurrentShared) {
++            exact = false; break;
++          }
++        }
++        if (exact) {
++          const uint64_t final = need_class.wait_submission;
++          const auto plan = metal::BuildPublicationComponents(decision, final);
++          const auto done = completed_submission_.load(std::memory_order_acquire);
++          const auto already = metal::ReadyPublicationComponents(plan, done);
++          const uint64_t cut = already.bytes >= 2u * 1024u * 1024u && done < final
++              ? done : metal::PublicationComponentWakeup(plan, done, final);
++          auto split = metal::SplitPublicationComponents(decision, plan, cut, final);
++          if (split.valid && split.ready_bytes >= 2u * 1024u * 1024u) {
++            // Wait at most once early, only for real incomplete work. The
++            // remaining wait inherits the original 4s cumulative budget.
++            auto completed = completed_submission_.load(std::memory_order_acquire);
++            if (completed < cut) {
++              ScopedPacingWaitSite pacing_site(kPacingDrainNeed);
++              const auto begin = SeamNowNs();
++              const bool ok = WaitForSubmission(cut, 4000, &partial_block);
++              partial_wait_ns = SeamNowNs() - begin;
++              if (!ok) {
++                need_wait_meter_.RecordWait(partial_wait_ns, partial_block, true);
++                outcome.complete = false;
++                return outcome;
++              }
++              completed = completed_submission_.load(std::memory_order_acquire);
++            }
++            // If both tags have completed already, keep the ordinary final
++            // chronology rather than doing extra work. The planned split
++            // cannot read a page touched by a still-later selected writer.
++            if (completed >= cut && completed < final &&
++                component_reassert_fragments_.Begin(final)) {
++              component_taken = true;
++              ++overlap_boundaries_;
++              ++staged_batches_;
++              metal::ConsumerDecision ready;
++              ready.consumer = decision.consumer;
++              ready.selected = std::move(split.ready);
++              const auto before = publish_ns_;
++              outcome.drain = DrainSelectedPendingProducers(
++                  ready, metal::MemexportBoundaryEvidence::kNone);
++              component_reassert_fragments_.Seal();
++              const auto elapsed = publish_ns_ - before;
++              overlap_publish_ns_ += elapsed;
++              overlap_records_ += outcome.drain.drained_records;
++              prefix_complete = metal::ConsumerPublicationComplete(ready, outcome.drain);
++              if (prefix_complete) {
++                decision.selected = std::move(split.remaining);
++              }
++              static uint64_t component_batches = 0;
++              const uint64_t n = ++component_batches;
++              if (n <= 8 || (n & 127u) == 0u || !prefix_complete) {
++                REXLOG_INFO("MetalComponentStage swap={} count={} records={}/{} KiB={} cut={} final={} copy={:.3f}ms complete={}",
++                            metal_swap_count_, n, outcome.drain.drained_records, ready.selected.size(),
++                            split.ready_bytes / 1024u, cut, final, double(elapsed) / 1e6, prefix_complete);
++              }
++            }
++          }
++        }
++      }
++      if (!component_taken && !partial_wait_ns && overlap_publication && lazy_full_domain_request_ && !seam_on &&
 +          shared_memory_ && shared_memory_->GetCpuBuffer() &&
 +          shared_memory_->GetCpuBuffer() == shared_memory_->GetBuffer() &&
 +          pending_memexports_.empty() && !lazy_read_callback_handle_ &&
@@ -98882,6 +99226,9 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      did_block = did_block || partial_block;
 +      const uint64_t wait_ns = partial_wait_ns + (SeamNowNs() - wait_t0);
 +      need_wait_meter_.RecordWait(wait_ns, did_block, /*timed_out=*/!waited);
++      if(sample_components&&waited)
++        ReportPublicationComponentInventory(metal_swap_count_,component_done,component_wake,
++            need_class.wait_submission,wait_ns,component_inventory);
 +      if (seam_c) {
 +        seam_c->required_wait.Record(wait_ns);
 +        if (did_block) {
@@ -98901,6 +99248,13 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +          ++seam_c->failed;
 +          seam_c->inclusive.Record(SeamNowNs() - seam_incl0);
 +        }
++        outcome.complete = false;
++        return outcome;
++      }
++      // The final acquire is mandatory before the foreign-fragment CPU
++      // writes. A timeout above leaves the queue armed for guarded retry;
++      // nothing writes the shared resource while an old GPU reader is active.
++      if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(false)) {
 +        outcome.complete = false;
 +        return outcome;
 +      }
@@ -99173,6 +99527,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +
 +bool MetalCommandProcessor::PrepareGuestMemoryForHostRead(
 +    uint32_t guest_address, uint32_t length) {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return false;
 +  if (!length) {
 +    return true;
 +  }
@@ -99631,6 +99986,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +bool MetalCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr,
 +                                      uint32_t frontbuffer_width,
 +                                      uint32_t frontbuffer_height) {
++  if (component_reassert_fragments_.tag() && !FlushComponentReassertFragments(true)) return false;
 +  // SWAP WALL TIME: how long the guest's swap spends inside our swap path. The GPU finishes a frame in about 8 ms,
 +  // so if this is anywhere near the frame interval then the pacing point, not the guest or the GPU, is the limiter.
 +  // SWAP WALL TIME: how long the guest's swap spends inside our swap path. The GPU finishes a frame in about 8 ms,
@@ -99638,13 +99994,15 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +  if (metal::Doa4MapLeaseCensusEnabled() &&
 +      (metal_swap_count_ & 127u) == 127u) {
 +    auto& s=metal::Doa4LeaseCensus();
-+    REXLOG_INFO("MetalMapLeaseCensus swap#{}: map_draws={} crop_rejected={} max={}x{} authority={} foreign={} snapshot_strips={} full_snapshots={} direct_resolves={} active_clear_req={} no_clear={} foreign_copy={} after_outside={} repeated_source={} next_load={} next_clear={} next_dontcare={} clear_performed={} partial_clear={} unexpected_write={} pending={}",
++    REXLOG_INFO("MetalMapLeaseCensus swap#{}: map_draws={} crop_rejected={} max={}x{} authority={} foreign={} snapshot_strips={} full_snapshots={} direct_resolves={} active_clear_req={} no_clear={} foreign_copy={} after_outside={} repeated_source={} next_load={} next_clear={} next_dontcare={} clear_performed={} partial_clear={} unexpected_write={} pending={} first_draws={} first_rect={} first_quad={} first_triangle={} first_other={} first_replace={} first_replace_quad={} first_strict_full={}",
 +        metal_swap_count_,s.map_draws,s.crop_rejected_draws,s.max_right,s.max_bottom,
 +        s.map_authority_writes,s.foreign_authority_writes,s.snapshot_strips,
 +        s.exact_full_snapshots,s.direct_resolves,s.full_active_clear_requests,
 +        s.no_full_clear,s.other_copy_spans,s.snapshots_after_outside,
 +        s.same_source_resolves,s.next_pass_load,s.next_pass_clear,s.next_pass_dontcare,
-+        s.next_clear_performed,s.next_partial_clear,s.unexpected_write,s.pending_resolves);
++        s.next_clear_performed,s.next_partial_clear,s.unexpected_write,s.pending_resolves,
++        s.first_draws,s.first_rect,s.first_quad,s.first_triangle,s.first_other,
++        s.first_replacement,s.first_replacement_quad,s.first_strict_full);
 +    s.ResetInterval();
 +  }
 +  const std::chrono::steady_clock::time_point swap_wall_start = std::chrono::steady_clock::now();
@@ -99928,13 +100286,376 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +  // already completed every submission, so this adds no wait for a disjoint or
 +  // empty pending set. kHostCpuRead expresses a RAM-publication boundary, so it
 +  // adds no shared-buffer revalidation and no second queue.
++  // Shared exact 4K gamma encoder, used by the ordinary callback and the
++  // narrow speculative mailbox route below. No source or shader differences.
++  auto encode_direct_gamma = [&](id<MTLCommandBuffer> command_buffer,
++                                 id<MTLTexture> mailbox, id<MTLTexture> source_rt,
++                                 bool direct_4k, bool ordinary) -> bool {
++      static id<MTLRenderPipelineState> direct_pipeline = nil;
++      static id<MTLDevice> attempted_device = nil;
++      if (attempted_device != mailbox.device) {
++        attempted_device = mailbox.device;
++        direct_pipeline = nil;
++        // The source and the omitted intermediate are both RGBA8Unorm.
++        // A channel permutation preserves every code point exactly.
++        NSString* direct_shader = @R"MSL(
++fragment float4 doa4_direct_gamma(XeSwzVOut in [[stage_in]],
++                                  texture2d_array<float> src [[texture(0)]],
++                                  const device uint* ramp [[buffer(0)]]) {
++  float4 c = xe_swz_apply(src.read(uint2(in.pos.xy), 0, 0), 0xA0Au);
++  uint3 idx = uint3(c.rgb * 255.0f + 0.5f);
++  return float4(float((ramp[idx.r] >> 20) & 1023u) / 1023.0f,
++                float((ramp[idx.g] >> 10) & 1023u) / 1023.0f,
++                float(ramp[idx.b] & 1023u) / 1023.0f, 1.0f);
++}
++)MSL";
++        NSError* error = nil;
++        id<MTLLibrary> lib = [mailbox.device newLibraryWithSource:
++            [kMetalPresentSwizzleShader stringByAppendingString:direct_shader]
++            options:nil error:&error];
++        if (lib) {
++          MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
++          desc.vertexFunction = [lib newFunctionWithName:@"xe_swz_vs"];
++          desc.fragmentFunction = [lib newFunctionWithName:@"doa4_direct_gamma"];
++          desc.colorAttachments[0].pixelFormat = mailbox.pixelFormat;
++          direct_pipeline = [mailbox.device newRenderPipelineStateWithDescriptor:desc error:&error];
++        }
++        if (direct_pipeline) {
++          REXLOG_INFO("MetalPresent: direct DOA4 gamma ready");
++        } else {
++          REXLOG_WARN("MetalPresent: direct gamma unavailable: {}",
++              error ? error.localizedDescription.UTF8String : "unknown");
++        }
++      }
++      if (direct_pipeline) {
++        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
++        pass.colorAttachments[0].texture = mailbox;
++        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
++        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLRenderCommandEncoder> enc = [command_buffer renderCommandEncoderWithDescriptor:
++            metal::MetalApplyXenosSamplePositions(pass)];
++        if (enc) {
++          [enc setRenderPipelineState:direct_pipeline];
++          [enc setFragmentTexture:source_rt atIndex:0];
++          [enc setFragmentBytes:GetGammaRamp256EntryTable() length:kGammaRampTableBytes atIndex:0];
++          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++          [enc endEncoding];
++          ++gamma_ramp_applications_;
++          ++gamma_ramp_uploads_;
++          if (direct_4k) {
++            static unsigned logged_buffers = 0;
++            const unsigned bit = ordinary ? 1u : 2u;
++            if (!(logged_buffers & bit)) {
++              logged_buffers |= bit;
++              REXLOG_INFO("MetalPresent: 4K direct gamma active on {:08X}", frontbuffer_ptr);
++            }
++          }
++          return true;
++        }
++      }
++    return false;
++  };
++  auto wants_guest_hash = [](uint32_t count) {
++    static const std::vector<uint32_t> guest_hash_swaps = [] {
++      std::vector<uint32_t> ids;
++      const char* spec = std::getenv("XE_METAL_GUEST_HASH_SWAPS");
++      if (!spec || !*spec) return ids;
++      constexpr auto parse_id = [](std::string_view token, uint32_t& out) {
++        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
++        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
++        if (token.empty()) return false;
++        uint32_t value = 0;
++        for (char c : token) {
++          if (c < '0' || c > '9') return false;
++          const uint32_t digit = uint32_t(c - '0');
++          if (value > (UINT32_MAX - digit) / 10u) return false;
++          value = value * 10u + digit;
++        }
++        out = value;
++        return true;
++      };
++      static_assert([](auto parse) {
++        uint32_t value = 0;
++        return parse("0", value) && value == 0 &&
++               parse(" 4294967295 ", value) && value == UINT32_MAX &&
++               !parse("4294967296", value) && !parse("", value) &&
++               !parse("-1", value) && !parse("2x", value);
++      }(parse_id));
++      std::string_view list(spec);
++      for (;;) {
++        const size_t comma = list.find(',');
++        uint32_t id = 0;
++        if (!parse_id(list.substr(0, comma), id)) {
++          REXLOG_WARN("MetalGuestHash: invalid XE_METAL_GUEST_HASH_SWAPS; diagnostic disabled");
++          return std::vector<uint32_t>{};
++        }
++        ids.push_back(id);
++        if (comma == std::string_view::npos) break;
++        list.remove_prefix(comma + 1);
++      }
++      std::sort(ids.begin(), ids.end());
++      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
++      return ids;
++    }();
++    return !guest_hash_swaps.empty() &&
++        std::binary_search(guest_hash_swaps.begin(), guest_hash_swaps.end(), count);
++  };
++  auto finish_guest_mailbox = [&](id<MTLCommandBuffer> command_buffer,
++                                  id<MTLTexture> mailbox, uint32_t count,
++                                  bool want_guest_hash) {
++    // Read the exact post-gamma, post-FXAA guest mailbox, before window
++    // scaling, MetalFX or overlays. Encode the readback on the same command
++    // buffer so it cannot race another paint or a mailbox reuse. A selected
++    // successful readback waits for completion; all other swaps use the
++    // ordinary submission path. Raw dumps require a separate explicit directory.
++    id<MTLBuffer> guest_hash_readback = nil;
++    size_t guest_hash_row_bytes = 0, guest_hash_stride = 0;
++    if (want_guest_hash) {
++      const bool format_supported =
++          mailbox.pixelFormat == MTLPixelFormatRGBA8Unorm ||
++          mailbox.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
++          mailbox.pixelFormat == MTLPixelFormatBGRA8Unorm ||
++          mailbox.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
++      const size_t width = mailbox.width, height = mailbox.height;
++      if (!command_buffer || !format_supported ||
++          mailbox.textureType != MTLTextureType2D || mailbox.sampleCount != 1 ||
++          !width || !height || width > (SIZE_MAX - 255u) / 4u) {
++        REXLOG_WARN("MetalGuestHash swap={}: FAILED unsupported or unavailable mailbox {}x{} fmt={}",
++                    count, width, height, uint64_t(mailbox.pixelFormat));
++      } else {
++        guest_hash_row_bytes = width * 4u;
++        guest_hash_stride = (guest_hash_row_bytes + 255u) & ~size_t(255u);
++        if (height > SIZE_MAX / guest_hash_stride ||
++            guest_hash_stride * height > mailbox.device.maxBufferLength) {
++          REXLOG_WARN("MetalGuestHash swap={}: FAILED readback extent overflow", count);
++        } else {
++          guest_hash_readback =
++              [mailbox.device newBufferWithLength:guest_hash_stride * height
++                                         options:MTLResourceStorageModeShared];
++          if (!guest_hash_readback) {
++            REXLOG_WARN("MetalGuestHash swap={}: FAILED readback allocation", count);
++          } else {
++            id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
++            if (!blit) {
++              REXLOG_WARN("MetalGuestHash swap={}: FAILED blit encoder", count);
++              guest_hash_readback = nil;
++            } else {
++              blit.label = @"cp:guest-mailbox-hash";
++              [blit copyFromTexture:mailbox
++                       sourceSlice:0
++                       sourceLevel:0
++                      sourceOrigin:MTLOriginMake(0, 0, 0)
++                        sourceSize:MTLSizeMake(width, height, 1)
++                          toBuffer:guest_hash_readback
++                 destinationOffset:0
++            destinationBytesPerRow:guest_hash_stride
++          destinationBytesPerImage:guest_hash_stride * height];
++              [blit endEncoding];
++            }
++          }
++        }
++      }
++    }
++    [command_buffer commit];
++    if (SwapLifetimeEnabled() && true &&
++        true && AsyncSubmissionEnabled() && !guest_hash_readback) {
++      // Queue order carries the mailbox to the presenter (same command
++      // queue); the ramp buffer is ringed, so nothing here needs completion.
++    } else {
++      [command_buffer waitUntilCompleted];
++      // The wait above is what makes a single ramp buffer safe; clearing
++      // here ties the invariant to the wait rather than to a comment.
++      gamma_ramp_upload_in_flight_ = false;
++    }
++    if (guest_hash_readback) {
++      if (command_buffer.status != MTLCommandBufferStatusCompleted || command_buffer.error ||
++          !guest_hash_readback.contents) {
++        REXLOG_WARN("MetalGuestHash swap={}: FAILED GPU readback status={}",
++                    count, uint32_t(command_buffer.status));
++      } else {
++        const auto* bytes = static_cast<const uint8_t*>(guest_hash_readback.contents);
++        // FNV-1a, in raster order, hashing each visible four-channel byte
++        // exactly once. The aligned transfer's row padding is not image data.
++        uint64_t hash = 14695981039346656037ull;
++        for (size_t y = 0; y < size_t(mailbox.height); ++y) {
++          const auto* row = bytes + y * guest_hash_stride;
++          for (size_t x = 0; x < guest_hash_row_bytes; ++x)
++            hash = (hash ^ row[x]) * 1099511628211ull;
++        }
++        REXLOG_INFO("MetalGuestHash swap={} size={}x{} fmt={} hash={:016X}",
++                    count, mailbox.width, mailbox.height,
++                    uint64_t(mailbox.pixelFormat), hash);
++
++        // Optional bounded byte-for-byte comparison artifact. Keep the hash
++        // useful alone, and require an explicitly chosen *existing absolute*
++        // directory for raw dumps. No disk activity on the normal path.
++        static const char* const dump_dir = std::getenv("XE_METAL_GUEST_DUMP_DIR");
++        if (dump_dir && *dump_dir) {
++          constexpr size_t kMaxDumpBytes = 256u * 1024u * 1024u;
++          constexpr uint32_t kMaxDumpFrames = 12;
++          static size_t dump_bytes = 0;
++          static uint32_t dump_frames = 0;
++          const size_t image_bytes = guest_hash_row_bytes * size_t(mailbox.height);
++          if (dump_dir[0] != '/') {
++            REXLOG_WARN("MetalGuestDump swap={}: FAILED absolute directory required", count);
++          } else if (dump_frames >= kMaxDumpFrames ||
++                     image_bytes > kMaxDumpBytes - dump_bytes) {
++            REXLOG_WARN("MetalGuestDump swap={}: FAILED diagnostic capture budget", count);
++          } else {
++            // Charge each attempted write, including failures, to the budget.
++            ++dump_frames;
++            dump_bytes += image_bytes;
++            const std::string path = std::string(dump_dir) + "/swap-" +
++                                     std::to_string(count) + ".raw";
++            // O_EXCL refuses any existing file, including a symlink. Missing
++            // parent is an explicit error, not permission to make directories.
++            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
++            if (fd < 0) {
++              REXLOG_WARN("MetalGuestDump swap={}: FAILED exclusive output open", count);
++            } else {
++              FILE* file = ::fdopen(fd, "wb");
++              bool ok = file != nullptr;
++              if (file) {
++                for (size_t y = 0; y < size_t(mailbox.height) && ok; ++y) {
++                  ok = std::fwrite(bytes + y * guest_hash_stride, 1,
++                                   guest_hash_row_bytes, file) == guest_hash_row_bytes;
++                }
++                // A buffered write may still fail while closing.
++                ok = std::fclose(file) == 0 && ok;
++              } else {
++                ::close(fd);
++              }
++              if (!ok) {
++                // Only remove a partial file this exclusive open created.
++                ::unlink(path.c_str());
++                REXLOG_WARN("MetalGuestDump swap={}: FAILED output write", count);
++              } else {
++                REXLOG_INFO("MetalGuestDump swap={} bytes={}", count, image_bytes);
++              }
++            }
++          }
++        }
++      }
++    }
++  };
++
 +  metal::GuestRangeSet swap_publication_domain;
 +  swap_publication_domain.Add(metal::GuestRange::FromBaseLength(
 +      0, static_cast<uint32_t>(metal::GuestRange::kGuestPhysicalSize)));
-+  lazy_full_domain_request_ = true;
-+  const bool swap_publication_ok = ResolveRamConsumerDependencies(
-+      metal::ConsumerKind::kHostCpuRead, swap_publication_domain);
-+  lazy_full_domain_request_ = false;
++  bool swap_publication_ok = false;
++  bool swap_publication_attempted = false;
++  auto publish_swap_ram = [&] {
++    if (!swap_publication_attempted) {
++      swap_publication_attempted = true;
++      lazy_full_domain_request_ = true;
++      doa4_component_swap_publication_ = true;
++      swap_publication_ok = ResolveRamConsumerDependencies(
++          metal::ConsumerKind::kHostCpuRead, swap_publication_domain);
++      doa4_component_swap_publication_ = false;
++      lazy_full_domain_request_ = false;
++    }
++    return swap_publication_ok;
++  };
++  bool early_refreshed = false;
++  static const bool early_gamma = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_EARLY_GAMMA"), false);
++  // The ordinary direct-gamma route is a single complete RGBA8 destination,
++  // reads the registered snapshot only and copies the ramp into its encoder.
++  // Do NOT speculate on fallback/RAM/PWL/FXAA/diagnostic-specific paths.
++  auto early_snapshot = [&]() -> metal::EarlyGammaSnapshot {
++    metal::EarlyGammaSnapshot key{};
++    if (!render_target_cache_ || !texture_cache_ ||
++        !render_target_cache_->sample_edram_raster_enabled()) return key;
++    const auto generation = resolve_snapshot_generation_.find(frontbuffer_ptr);
++    const auto layout = ram_color_layouts_.find(frontbuffer_ptr);
++    if (generation == resolve_snapshot_generation_.end() ||
++        layout == ram_color_layouts_.end()) return key;
++    id<MTLTexture> source = (__bridge id<MTLTexture>)
++        render_target_cache_->GetResolveSnapshot(frontbuffer_ptr);
++    if (!source) return key;
++    auto fetch = register_file_->GetTextureFetch(0);
++    const bool matching_fetch = IsTextureFetchConstantServable(
++        fetch.type, ::rex::graphics::metal::GetMetalSettings().gpu_allow_invalid_fetch_constants.Get()) &&
++        fetch.dimension == xenos::DataDimension::k2DOrStacked &&
++        (uint32_t(fetch.base_address) << 12) == frontbuffer_ptr;
++    key.texture = reinterpret_cast<uintptr_t>((__bridge void*)source);
++    key.base = frontbuffer_ptr;
++    key.generation = generation->second;
++    key.layout_generation = layout->second.generation;
++    key.endian = layout->second.endian;
++    key.width = uint32_t(source.width);
++    key.height = uint32_t(source.height);
++    key.swap_rb = layout->second.swap_rb == 1u;
++    key.swizzle = matching_fetch ? uint32_t(fetch.swizzle) & 0xFFFu
++                                 : key.swap_rb ? 0xA0Au : 0x688u;
++    key.exact_rgba8_array = source.pixelFormat == MTLPixelFormatRGBA8Unorm &&
++                           source.textureType == MTLTextureType2DArray &&
++                           source.sampleCount == 1 && source.arrayLength >= 1 &&
++                           source.storageMode == MTLStorageModePrivate;
++    return key;
++  };
++  // Most settings are static in the current diagnostic path; read them only
++  // for an opt-in route. Disallow probes whose declared ordering would change.
++  if (early_gamma && metal_swap_count_ && frame_has_render_ &&
++      SwapLifetimeEnabled() && AsyncSubmissionEnabled() &&
++      !lazy_read_callback_handle_ && !frame_command_buffer_ &&
++      !GetGraphicsDriver().IsLagMarksEnabled() &&
++      Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++      frontbuffer_width == 1280 && frontbuffer_height == 720 &&
++      GetActualSwapPostEffect() == SwapPostEffect::kNone &&
++      !PwlGammaSelected() &&
++      ::rex::graphics::metal::GetMetalSettings().metal_guest_gamma_ramp.Get() &&
++      !metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_LIGHT_STATS"), false) &&
++      !metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_DOA4_LIGHT_GUARD"), false) &&
++      !metal::ParseMetalEnvironmentFlag(std::getenv("XE_METAL_FUSE_PRESENT"), false) &&
++      !(std::getenv("XE_METAL_PRESENT_SNAPSHOT") &&
++        std::strcmp(std::getenv("XE_METAL_PRESENT_SNAPSHOT"), "0") == 0) &&
++      !(std::getenv("XE_METAL_PRESENT_SWIZZLE") &&
++        std::strcmp(std::getenv("XE_METAL_PRESENT_SWIZZLE"), "0") == 0) &&
++      !std::getenv("XE_METAL_FLICKER_LOG") && !std::getenv("XE_METAL_EXPO_TRACE") &&
++      !std::getenv("XE_METAL_PRESENT_BASE") && !std::getenv("XE_METAL_SNAPHASH")) {
++    const auto before = early_snapshot();
++    auto* early_presenter = GetGraphicsDriver().GetHostPresenter();
++    auto* early_provider = static_cast<rex::ui::metal::MetalProvider*>(GetGraphicsDriver().GetProvider());
++    if (metal::EarlyGammaEligible(before) && early_presenter && early_provider &&
++        early_provider->command_queue()) {
++      id<MTLCommandQueue> early_queue = (__bridge id<MTLCommandQueue>)early_provider->command_queue();
++      // The presenter reserves its writable mailbox. Its ready index is
++      // advanced ONLY on a true callback return (Presenter::RefreshGuestOutputInternal).
++      // Encoded GPU work uses the same queue after the final scene submission.
++      early_refreshed = early_presenter->RefreshGuestOutput(3840, 2160, 16, 9,
++          [&](::rex::gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
++        auto& metal_context = static_cast<rex::ui::metal::MetalGuestOutputRefreshContext&>(context);
++        id<MTLTexture> mailbox = (__bridge id<MTLTexture>)metal_context.target_texture();
++        id<MTLTexture> source = (__bridge id<MTLTexture>)(void*)before.texture;
++        id<MTLCommandBuffer> gamma_cb = [early_queue commandBuffer];
++        if (!mailbox || mailbox.pixelFormat != MTLPixelFormatRGBA8Unorm ||
++            mailbox.width != 3840 || mailbox.height != 2160 || mailbox == source ||
++            !gamma_cb || !encode_direct_gamma(gamma_cb, mailbox, source, true, true)) return false;
++        finish_guest_mailbox(gamma_cb, mailbox, metal_swap_count_, wants_guest_hash(metal_swap_count_));
++        // Same CPU visibility boundary and failure policy, performed once.
++        const bool published = publish_swap_ram();
++        const auto after = early_snapshot();
++        // Preserve the incumbent asynchronous mailbox contract: this committed
++        // gamma and the presenter's paint use the SAME queue, which orders the
++        // read after the write. Reject an already-observed failure, but do
++        // not add a GPU wait to an ordinary swap. The selected hash diagnostic
++        // still waits exactly as it does in the incumbent path.
++        // On a mismatch the callback returns false, the same writable
++        // mailbox is retained, and the normal re-encode queues AFTER this CB.
++        const MTLCommandBufferStatus gamma_status = gamma_cb.status;
++        const bool gamma_submission_ok = gamma_status >= MTLCommandBufferStatusCommitted &&
++            gamma_status != MTLCommandBufferStatusError && !gamma_cb.error;
++        if (!metal::EarlyGammaMayExpose(before, after, published, gamma_submission_ok)) return false;
++        static uint64_t early_count = 0;
++        if ((++early_count & 511u) == 1u)
++          REXLOG_INFO("MetalEarlyGamma: {} queue-before-publication mailboxes", early_count);
++        return true;
++      });
++    }
++  }
++  // Fallback before mailbox publication (also if allocation/encoding failed).
++  publish_swap_ram();
 +  XE_UNLIKELY_IF(!swap_publication_ok) {
 +    // Fail closed: full-domain publication did not converge every selected
 +    // producer (the shared executor's stop-on-first-failed-retirement policy
@@ -101272,49 +101993,7 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +        (__bridge id<MTLTexture>)metal_context.target_texture();
 +    // Optional exact guest-output oracle. These are zero-based guest swap
 +    // IDs, not host presentation counts or wall-clock input timings.
-+    static const std::vector<uint32_t> guest_hash_swaps = [] {
-+      std::vector<uint32_t> ids;
-+      const char* spec = std::getenv("XE_METAL_GUEST_HASH_SWAPS");
-+      if (!spec || !*spec) return ids;
-+      constexpr auto parse_id = [](std::string_view token, uint32_t& out) {
-+        while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
-+        while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
-+        if (token.empty()) return false;
-+        uint32_t value = 0;
-+        for (char c : token) {
-+          if (c < '0' || c > '9') return false;
-+          const uint32_t digit = uint32_t(c - '0');
-+          if (value > (UINT32_MAX - digit) / 10u) return false;
-+          value = value * 10u + digit;
-+        }
-+        out = value;
-+        return true;
-+      };
-+      static_assert([](auto parse) {
-+        uint32_t value = 0;
-+        return parse("0", value) && value == 0 &&
-+               parse(" 4294967295 ", value) && value == UINT32_MAX &&
-+               !parse("4294967296", value) && !parse("", value) &&
-+               !parse("-1", value) && !parse("2x", value);
-+      }(parse_id));
-+      std::string_view list(spec);
-+      for (;;) {
-+        const size_t comma = list.find(',');
-+        uint32_t id = 0;
-+        if (!parse_id(list.substr(0, comma), id)) {
-+          REXLOG_WARN("MetalGuestHash: invalid XE_METAL_GUEST_HASH_SWAPS; diagnostic disabled");
-+          return std::vector<uint32_t>{};
-+        }
-+        ids.push_back(id);
-+        if (comma == std::string_view::npos) break;
-+        list.remove_prefix(comma + 1);
-+      }
-+      std::sort(ids.begin(), ids.end());
-+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-+      return ids;
-+    }();
-+    const bool want_guest_hash = !guest_hash_swaps.empty() &&
-+        std::binary_search(guest_hash_swaps.begin(), guest_hash_swaps.end(), count);
++    const bool want_guest_hash = wants_guest_hash(count);
 +    if (!mailbox) {
 +      if (want_guest_hash)
 +        REXLOG_WARN("MetalGuestHash swap={}: FAILED no guest mailbox", count);
@@ -101377,68 +102056,8 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +        present_height >= 1440 && !PwlGammaSelected() &&
 +        source_rt.textureType == MTLTextureType2DArray && source_rt != mailbox &&
 +        ::rex::graphics::metal::GetMetalSettings().metal_guest_gamma_ramp.Get()) {
-+      static id<MTLRenderPipelineState> direct_pipeline = nil;
-+      static id<MTLDevice> attempted_device = nil;
-+      if (attempted_device != mailbox.device) {
-+        attempted_device = mailbox.device;
-+        direct_pipeline = nil;
-+        // The source and the omitted intermediate are both RGBA8Unorm.
-+        // A channel permutation preserves every code point exactly.
-+        NSString* direct_shader = @R"MSL(
-+fragment float4 doa4_direct_gamma(XeSwzVOut in [[stage_in]],
-+                                  texture2d_array<float> src [[texture(0)]],
-+                                  const device uint* ramp [[buffer(0)]]) {
-+  float4 c = xe_swz_apply(src.read(uint2(in.pos.xy), 0, 0), 0xA0Au);
-+  uint3 idx = uint3(c.rgb * 255.0f + 0.5f);
-+  return float4(float((ramp[idx.r] >> 20) & 1023u) / 1023.0f,
-+                float((ramp[idx.g] >> 10) & 1023u) / 1023.0f,
-+                float(ramp[idx.b] & 1023u) / 1023.0f, 1.0f);
-+}
-+)MSL";
-+        NSError* error = nil;
-+        id<MTLLibrary> lib = [mailbox.device newLibraryWithSource:
-+            [kMetalPresentSwizzleShader stringByAppendingString:direct_shader]
-+            options:nil error:&error];
-+        if (lib) {
-+          MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
-+          desc.vertexFunction = [lib newFunctionWithName:@"xe_swz_vs"];
-+          desc.fragmentFunction = [lib newFunctionWithName:@"doa4_direct_gamma"];
-+          desc.colorAttachments[0].pixelFormat = mailbox.pixelFormat;
-+          direct_pipeline = [mailbox.device newRenderPipelineStateWithDescriptor:desc error:&error];
-+        }
-+        if (direct_pipeline) {
-+          REXLOG_INFO("MetalPresent: direct DOA4 gamma ready");
-+        } else {
-+          REXLOG_WARN("MetalPresent: direct gamma unavailable: {}",
-+              error ? error.localizedDescription.UTF8String : "unknown");
-+        }
-+      }
-+      if (direct_pipeline) {
-+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
-+        pass.colorAttachments[0].texture = mailbox;
-+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
-+        id<MTLRenderCommandEncoder> enc = [command_buffer renderCommandEncoderWithDescriptor:
-+            metal::MetalApplyXenosSamplePositions(pass)];
-+        if (enc) {
-+          [enc setRenderPipelineState:direct_pipeline];
-+          [enc setFragmentTexture:source_rt atIndex:0];
-+          [enc setFragmentBytes:GetGammaRamp256EntryTable() length:kGammaRampTableBytes atIndex:0];
-+          [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-+          [enc endEncoding];
-+          ++gamma_ramp_applications_;
-+          ++gamma_ramp_uploads_;
-+          if (direct_4k) {
-+            static unsigned logged_buffers = 0;
-+            const unsigned bit = ordinary ? 1u : 2u;
-+            if (!(logged_buffers & bit)) {
-+              logged_buffers |= bit;
-+              REXLOG_INFO("MetalPresent: 4K direct gamma active on {:08X}", frontbuffer_ptr);
-+            }
-+          }
-+          direct_done = true;
-+        }
-+      }
++      direct_done = encode_direct_gamma(command_buffer, mailbox, source_rt,
++                                        direct_4k, ordinary);
 +    }
 +    if (!direct_done && swizzle_source && !ramp_view) {
 +      // Render the snapshot through the guest swap swizzle into a private
@@ -102108,144 +102727,12 @@ index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59d
 +      EncodeSwapFxaa((__bridge void*)command_buffer, (__bridge void*)mailbox,
 +                     swap_post_effect == SwapPostEffect::kFXAAExtreme);
 +    }
-+    // Read the exact post-gamma, post-FXAA guest mailbox, before window
-+    // scaling, MetalFX or overlays. Encode the readback on the same command
-+    // buffer so it cannot race another paint or a mailbox reuse. A selected
-+    // successful readback waits for completion; all other swaps use the
-+    // ordinary submission path. No files are written by this diagnostic.
-+    id<MTLBuffer> guest_hash_readback = nil;
-+    size_t guest_hash_row_bytes = 0, guest_hash_stride = 0;
-+    if (want_guest_hash) {
-+      const bool format_supported =
-+          mailbox.pixelFormat == MTLPixelFormatRGBA8Unorm ||
-+          mailbox.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB ||
-+          mailbox.pixelFormat == MTLPixelFormatBGRA8Unorm ||
-+          mailbox.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
-+      const size_t width = mailbox.width, height = mailbox.height;
-+      if (!command_buffer || !format_supported ||
-+          mailbox.textureType != MTLTextureType2D || mailbox.sampleCount != 1 ||
-+          !width || !height || width > (SIZE_MAX - 255u) / 4u) {
-+        REXLOG_WARN("MetalGuestHash swap={}: FAILED unsupported or unavailable mailbox {}x{} fmt={}",
-+                    count, width, height, uint64_t(mailbox.pixelFormat));
-+      } else {
-+        guest_hash_row_bytes = width * 4u;
-+        guest_hash_stride = (guest_hash_row_bytes + 255u) & ~size_t(255u);
-+        if (height > SIZE_MAX / guest_hash_stride ||
-+            guest_hash_stride * height > mailbox.device.maxBufferLength) {
-+          REXLOG_WARN("MetalGuestHash swap={}: FAILED readback extent overflow", count);
-+        } else {
-+          guest_hash_readback =
-+              [mailbox.device newBufferWithLength:guest_hash_stride * height
-+                                         options:MTLResourceStorageModeShared];
-+          if (!guest_hash_readback) {
-+            REXLOG_WARN("MetalGuestHash swap={}: FAILED readback allocation", count);
-+          } else {
-+            id<MTLBlitCommandEncoder> blit = [command_buffer blitCommandEncoder];
-+            if (!blit) {
-+              REXLOG_WARN("MetalGuestHash swap={}: FAILED blit encoder", count);
-+              guest_hash_readback = nil;
-+            } else {
-+              blit.label = @"cp:guest-mailbox-hash";
-+              [blit copyFromTexture:mailbox
-+                       sourceSlice:0
-+                       sourceLevel:0
-+                      sourceOrigin:MTLOriginMake(0, 0, 0)
-+                        sourceSize:MTLSizeMake(width, height, 1)
-+                          toBuffer:guest_hash_readback
-+                 destinationOffset:0
-+            destinationBytesPerRow:guest_hash_stride
-+          destinationBytesPerImage:guest_hash_stride * height];
-+              [blit endEncoding];
-+            }
-+          }
-+        }
-+      }
-+    }
-+    [command_buffer commit];
-+    if (SwapLifetimeEnabled() && true &&
-+        true && AsyncSubmissionEnabled() && !guest_hash_readback) {
-+      // Queue order carries the mailbox to the presenter (same command
-+      // queue); the ramp buffer is ringed, so nothing here needs completion.
-+    } else {
-+      [command_buffer waitUntilCompleted];
-+      // The wait above is what makes a single ramp buffer safe; clearing
-+      // here ties the invariant to the wait rather than to a comment.
-+      gamma_ramp_upload_in_flight_ = false;
-+    }
-+    if (guest_hash_readback) {
-+      if (command_buffer.status != MTLCommandBufferStatusCompleted || command_buffer.error ||
-+          !guest_hash_readback.contents) {
-+        REXLOG_WARN("MetalGuestHash swap={}: FAILED GPU readback status={}",
-+                    count, uint32_t(command_buffer.status));
-+      } else {
-+        const auto* bytes = static_cast<const uint8_t*>(guest_hash_readback.contents);
-+        // FNV-1a, in raster order, hashing each visible four-channel byte
-+        // exactly once. The aligned transfer's row padding is not image data.
-+        uint64_t hash = 14695981039346656037ull;
-+        for (size_t y = 0; y < size_t(mailbox.height); ++y) {
-+          const auto* row = bytes + y * guest_hash_stride;
-+          for (size_t x = 0; x < guest_hash_row_bytes; ++x)
-+            hash = (hash ^ row[x]) * 1099511628211ull;
-+        }
-+        REXLOG_INFO("MetalGuestHash swap={} size={}x{} fmt={} hash={:016X}",
-+                    count, mailbox.width, mailbox.height,
-+                    uint64_t(mailbox.pixelFormat), hash);
-+
-+        // Optional bounded byte-for-byte comparison artifact. Keep the hash
-+        // useful alone, and require an explicitly chosen *existing absolute*
-+        // directory for raw dumps. No disk activity on the normal path.
-+        static const char* const dump_dir = std::getenv("XE_METAL_GUEST_DUMP_DIR");
-+        if (dump_dir && *dump_dir) {
-+          constexpr size_t kMaxDumpBytes = 256u * 1024u * 1024u;
-+          constexpr uint32_t kMaxDumpFrames = 12;
-+          static size_t dump_bytes = 0;
-+          static uint32_t dump_frames = 0;
-+          const size_t image_bytes = guest_hash_row_bytes * size_t(mailbox.height);
-+          if (dump_dir[0] != '/') {
-+            REXLOG_WARN("MetalGuestDump swap={}: FAILED absolute directory required", count);
-+          } else if (dump_frames >= kMaxDumpFrames ||
-+                     image_bytes > kMaxDumpBytes - dump_bytes) {
-+            REXLOG_WARN("MetalGuestDump swap={}: FAILED diagnostic capture budget", count);
-+          } else {
-+            // Charge each attempted write, including failures, to the budget.
-+            ++dump_frames;
-+            dump_bytes += image_bytes;
-+            const std::string path = std::string(dump_dir) + "/swap-" +
-+                                     std::to_string(count) + ".raw";
-+            // O_EXCL refuses any existing file, including a symlink. Missing
-+            // parent is an explicit error, not permission to make directories.
-+            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
-+            if (fd < 0) {
-+              REXLOG_WARN("MetalGuestDump swap={}: FAILED exclusive output open", count);
-+            } else {
-+              FILE* file = ::fdopen(fd, "wb");
-+              bool ok = file != nullptr;
-+              if (file) {
-+                for (size_t y = 0; y < size_t(mailbox.height) && ok; ++y) {
-+                  ok = std::fwrite(bytes + y * guest_hash_stride, 1,
-+                                   guest_hash_row_bytes, file) == guest_hash_row_bytes;
-+                }
-+                // A buffered write may still fail while closing.
-+                ok = std::fclose(file) == 0 && ok;
-+              } else {
-+                ::close(fd);
-+              }
-+              if (!ok) {
-+                // Only remove a partial file this exclusive open created.
-+                ::unlink(path.c_str());
-+                REXLOG_WARN("MetalGuestDump swap={}: FAILED output write", count);
-+              } else {
-+                REXLOG_INFO("MetalGuestDump swap={} bytes={}", count, image_bytes);
-+              }
-+            }
-+          }
-+        }
-+      }
-+    }
++    finish_guest_mailbox(command_buffer, mailbox, count, want_guest_hash);
 +    return true;
 +  };
-+  const bool refreshed = presenter->RefreshGuestOutput(present_width, present_height, /*aspect_x=*/16,
-+                                /*aspect_y=*/9, refresher);
++  const bool refreshed = early_refreshed ||
++      presenter->RefreshGuestOutput(present_width, present_height, /*aspect_x=*/16,
++                                    /*aspect_y=*/9, refresher);
 +  frame_has_render_ = false;
 +
 +  // Replay-determinism oracle (fix-metal-trace-replay-state-reset task 1.2):
@@ -109804,10 +110291,10 @@ index 00000000..5fdd76fd
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_render_target_cache.mm b/src/gpu/xenos/metal/metal_render_target_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..7bc2d47a0c2a9797f602b42153774ac964aa40f2
+index 0000000000000000000000000000000000000000..f5e6db47a9bf57ce01579ce016c73576ac7f9272
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_render_target_cache.mm
-@@ -0,0 +1,11220 @@
+@@ -0,0 +1,11236 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -112495,6 +112982,22 @@ index 0000000000000000000000000000000000000000..7bc2d47a0c2a9797f602b42153774ac9
 +          (accumulated[i] ? uint64_t(accumulated[i]->GetKey().key) + 1 : 0);
 +  }
 +  return key;
++}
++
++bool MetalRenderTargetCache::IsDoa4BoundedSceneAttachmentSet() const {
++  if (!sample_edram_raster_enabled_ || GetDrawResolutionScaleX()!=3 ||
++      GetDrawResolutionScaleY()!=3) return false;
++  RenderTarget* const* accumulated=GetLastUpdateAccumulatedRenderTargets();
++  if (!accumulated[0] || !accumulated[1]) return false;
++  for (uint32_t i=2;i<=xenos::kMaxColorRenderTargets;++i)
++    if (accumulated[i]) return false;
++  const auto d=accumulated[0]->GetKey(), c=accumulated[1]->GetKey();
++  return d.is_depth && !c.is_depth && d.base_tiles==736u && c.base_tiles==0u &&
++      d.GetPitchTiles()==8u && c.GetPitchTiles()==8u &&
++      d.msaa_samples==xenos::MSAASamples::k2X &&
++      c.msaa_samples==xenos::MSAASamples::k2X &&
++      d.GetDepthFormat()==xenos::DepthRenderTargetFormat::kD24S8 &&
++      c.GetColorFormat()==xenos::ColorRenderTargetFormat::k_8_8_8_8;
 +}
 +
 +uint32_t MetalRenderTargetCache::current_msaa_samples() const {
@@ -138449,10 +138952,10 @@ index 0000000000000000000000000000000000000000..ff4bf384fde9b8c70ed0481a2fc2e874
 +}
 diff --git a/include/rex/graphics/metal/doa4_map_lease_census.h b/include/rex/graphics/metal/doa4_map_lease_census.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..81b3bf04ad52ad698f51d216eaae19db7729633f
+index 0000000000000000000000000000000000000000..bf4b709c713745c2c4b944d3331dd9389aea8f5a
 --- /dev/null
 +++ b/include/rex/graphics/metal/doa4_map_lease_census.h
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,112 @@
 +#pragma once
 +// Trace-only inventory for an exact immutable 512x512 map lease. No routing,
 +// ownership, or render state change. The guest 560-pixel pitch is retained.
@@ -138482,7 +138985,10 @@ index 0000000000000000000000000000000000000000..81b3bf04ad52ad698f51d216eaae19db
 +           same_source_resolves=0, next_pass_clear=0, next_pass_dontcare=0,
 +           next_pass_load=0, next_clear_performed=0, next_partial_clear=0,
 +           unexpected_write=0;
-+  uint64_t pending_resolves=0;
++  uint64_t pending_resolves=0, first_draws=0, first_rect=0, first_quad=0,
++           first_triangle=0, first_other=0, first_replacement=0,
++           first_replacement_quad=0, first_strict_full=0;
++  bool first_draw_seen=false;
 +  uint32_t max_right=0,max_bottom=0;
 +  // A sticky disqualification since the last witnessed full active clear.
 +  bool outside_since_clear=false;
@@ -138514,11 +139020,25 @@ index 0000000000000000000000000000000000000000..81b3bf04ad52ad698f51d216eaae19db
 +    ++direct_resolves;
 +    same_source_resolves+=pending_resolves!=0;
 +    ++pending_resolves;
++    first_draw_seen=false;
 +    full_active_clear_requests+=active_clear;
 +    full_physical_clear_requests+=physical_clear;
 +    no_full_clear+=!active_clear;
 +    // A requested clear is only a candidate, not a proof of actual
 +    // clear success or of canonical padding ownership.
++  }
++  // Observation before opening the next pass; do not alter discard rules.
++  void NoteFirstDraw(uint32_t shape,bool replacement,bool strict_full) {
++    if(!pending_resolves || first_draw_seen)return;
++    first_draw_seen=true;
++    first_draws+=pending_resolves;
++    if(shape==0u)first_rect+=pending_resolves;
++    else if(shape==1u)first_quad+=pending_resolves;
++    else if(shape==2u)first_triangle+=pending_resolves;
++    else first_other+=pending_resolves;
++    first_replacement+=replacement?pending_resolves:0;
++    first_replacement_quad+=replacement&&shape==1u?pending_resolves:0;
++    first_strict_full+=strict_full?pending_resolves:0;
 +  }
 +  void NoteNextPass(uint32_t action) {
 +    if(action==2u)next_pass_clear+=pending_resolves;
@@ -138536,9 +139056,11 @@ index 0000000000000000000000000000000000000000..81b3bf04ad52ad698f51d216eaae19db
 +  void ResetInterval() {
 +    const bool sticky=outside_since_clear;
 +    const uint64_t pending=pending_resolves;
++    const bool seen=first_draw_seen;
 +    *this={};
 +    outside_since_clear=sticky;
 +    pending_resolves=pending;
++    first_draw_seen=seen;
 +  }
 +};
 +inline Doa4MapLeaseCensus& Doa4LeaseCensus() {
@@ -138546,3 +139068,216 @@ index 0000000000000000000000000000000000000000..81b3bf04ad52ad698f51d216eaae19db
 +  return stats;
 +}
 +}
+diff --git a/include/rex/graphics/metal/doa4_bounded_scene_pass.h b/include/rex/graphics/metal/doa4_bounded_scene_pass.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b2611ce49b49236c28b6562034e7f6dcdec7be3e
+--- /dev/null
++++ b/include/rex/graphics/metal/doa4_bounded_scene_pass.h
+@@ -0,0 +1,25 @@
++#pragma once
++#include <cstdint>
++
++namespace rex::graphics::metal {
++// Verified on M2: bounded LOAD preserves all physical padding, even though
++// bounded CLEAR or DontCare can invalidate 16 extra rows at y=2160.
++inline constexpr uint32_t kDoa4SceneStripWidth = 1920u;
++inline constexpr uint32_t kDoa4SceneStripBackingHeight = 2208u;
++inline constexpr uint32_t kDoa4SceneStripActiveHeight = 2160u;
++
++// The horizontal extent stays the physical width. Require the entire
++// unclamped guest scissor vertically within the bounded pass (no clipping).
++inline constexpr bool Doa4SceneScissorFits(uint32_t guest_y,
++                                           uint32_t guest_height,
++                                           uint32_t scale_y) {
++  return scale_y == 3u && guest_height != 0u &&
++      (uint64_t(guest_y) + uint64_t(guest_height)) * scale_y <=
++          kDoa4SceneStripActiveHeight;
++}
++inline constexpr bool Doa4SceneEncoderMayReuse(bool reuse,
++                                               bool encoder_bounded,
++                                               bool draw_fits) {
++  return reuse && (!encoder_bounded || draw_fits);
++}
++}  // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_early_gamma_admission.h b/include/rex/graphics/metal/metal_early_gamma_admission.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b438ea39afe3176f6ee6ad6489ced416448574b
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_early_gamma_admission.h
+@@ -0,0 +1,35 @@
++#pragma once
++// Pure admission/commit contract for exact queue-before-publication gamma.
++#include <cstdint>
++
++namespace rex::graphics::metal {
++struct EarlyGammaSnapshot {
++  uintptr_t texture = 0;
++  uint32_t base = 0, generation = 0, layout_generation = 0, endian = 0;
++  uint32_t width = 0, height = 0, swizzle = 0;
++  bool swap_rb = false, exact_rgba8_array = false;
++
++  constexpr bool operator==(const EarlyGammaSnapshot&) const = default;
++};
++
++constexpr bool EarlyGammaEligible(const EarlyGammaSnapshot& s) {
++  // Restrict to the ordinary DOA4 buffers; the high buffer has separate
++  // overlapping guest watches and never enters the experiment.
++  return s.texture && (s.base == 0x08E62000u || s.base == 0x0920C000u ||
++                       s.base == 0x08688000u) &&
++         s.generation && s.generation == s.layout_generation && s.swap_rb &&
++         s.width == 3840 && s.height == 2160 && s.swizzle == 0xA0Au &&
++         s.exact_rgba8_array;
++}
++
++// Neither a successful speculative encode nor a successful RAM publish
++// independently authorizes the writable mailbox to become visible. A
++// submitted, not-known-failed gamma CB may still be pending: same-queue order
++// is the incumbent mailbox's existing asynchronous paint contract.
++constexpr bool EarlyGammaMayExpose(const EarlyGammaSnapshot& before,
++                                  const EarlyGammaSnapshot& after,
++                                  bool published_ram, bool gamma_submission_ok) {
++  return published_ram && gamma_submission_ok && EarlyGammaEligible(before) &&
++         EarlyGammaEligible(after) && before == after;
++}
++}  // namespace rex::graphics::metal
+diff --git a/include/rex/graphics/metal/metal_publication_components.h b/include/rex/graphics/metal/metal_publication_components.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca7fad01872d2386be49421e81f3b1053a252fb1
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_publication_components.h
+@@ -0,0 +1,135 @@
++#ifndef XENIA_GPU_METAL_METAL_PUBLICATION_COMPONENTS_H_
++#define XENIA_GPU_METAL_METAL_PUBLICATION_COMPONENTS_H_
++#include "rex/graphics/metal/metal_memory_authority.h"
++#include <algorithm>
++#include <cstdint>
++#include <vector>
++namespace rex::graphics::metal {
++// A component is a transitive overlap of outward-rounded 64 KiB tracking
++// pages. Every record belongs to exactly one component. Publication of any
++// complete component cannot invalidate or refresh another's pages.
++struct PublicationComponent {
++  uint32_t page_first=0,page_end=0; // half-open page identifiers
++  uint64_t final_tag=0,record_bytes=0;
++  std::vector<size_t> members; // indices in original chronological order
++};
++struct PublicationComponents {
++  bool valid=false;
++  std::vector<PublicationComponent> groups;
++};
++inline PublicationComponents BuildPublicationComponents(const ConsumerDecision& d,uint64_t final_tag) {
++  PublicationComponents plan;
++  const auto& r=d.selected;
++  if(d.consumer!=ConsumerKind::kHostCpuRead||r.size()<2||r.size()>64||!final_tag)return plan;
++  std::vector<size_t> order;order.reserve(r.size());
++  uint64_t seq=0,tag=0;
++  for(size_t i=0;i<r.size();++i){const auto& x=r[i];
++    if(x.state!=TransitState::kGpuCurrentShared||!x.submission||x.submission<tag||x.submission>final_tag||
++        x.sequence<=seq||x.range.end()<=x.range.start())return plan;
++    seq=x.sequence;tag=x.submission;order.push_back(i);
++  }
++  if(tag!=final_tag)return plan;
++  std::sort(order.begin(),order.end(),[&](size_t a,size_t b){return r[a].range.start()<r[b].range.start();});
++  for(size_t i:order){const auto& p=r[i];uint32_t lo=p.range.start()>>16,hi=((p.range.end()-1u)>>16)+1u;
++    // Adjacent but distinct pages do not overlap. Transitive chains merge.
++    if(plan.groups.empty()||lo>=plan.groups.back().page_end)plan.groups.push_back({lo,hi,0,0,{}});
++    auto& g=plan.groups.back();g.page_end=std::max(g.page_end,hi);g.final_tag=std::max(g.final_tag,p.submission);
++    g.record_bytes+=p.range.length();g.members.push_back(i);
++  }
++  for(auto& g:plan.groups)std::sort(g.members.begin(),g.members.end());
++  plan.valid=true;return plan;
++}
++struct PublicationComponentReady {uint64_t bytes=0;size_t records=0,groups=0;};
++inline PublicationComponentReady ReadyPublicationComponents(const PublicationComponents& plan,uint64_t tag){
++  PublicationComponentReady result;
++  if(!plan.valid)return result;
++  for(const auto& g:plan.groups)if(g.final_tag<=tag){result.bytes+=g.record_bytes;result.records+=g.members.size();++result.groups;}
++  return result;
++}
++inline uint64_t PublicationComponentWakeup(const PublicationComponents& plan,uint64_t done,uint64_t final_tag,uint64_t minimum_bytes=2u*1024u*1024u){
++  if(!plan.valid||done>=final_tag)return 0;
++  const auto already=ReadyPublicationComponents(plan,done);
++  uint64_t candidate=0;
++  for(const auto& g:plan.groups){const uint64_t t=g.final_tag;
++    if(t<=done||t>=final_tag||(candidate&&t>=candidate))continue;
++    if(ReadyPublicationComponents(plan,t).bytes-already.bytes>=minimum_bytes)candidate=t;
++  }
++  return candidate;
++}
++// The cut applies to complete page groups, never to individual records.
++// Preserve original registration order independently in both output batches;
++// the shared selective drain still stops at the first failed retirement.
++struct PublicationComponentSplit {
++  bool valid = false;
++  std::vector<PendingProducer> ready, remaining;
++  uint64_t ready_bytes = 0;
++};
++inline PublicationComponentSplit SplitPublicationComponents(
++    const ConsumerDecision& d, const PublicationComponents& plan, uint64_t cut,
++    uint64_t final_tag) {
++  PublicationComponentSplit split;
++  if (!plan.valid || !cut || cut >= final_tag || d.selected.size() > 64)
++    return split;
++  // Verify that the transient plan partitions this exact selection.
++  uint8_t classification[64]{};
++  for (const auto& g : plan.groups) {
++    uint8_t kind = g.final_tag <= cut ? 1 : 2;
++    for (size_t i : g.members) {
++      if (i >= d.selected.size() || classification[i] ||
++          (kind == 1 && d.selected[i].submission > cut)) return {};
++      classification[i] = kind;
++    }
++  }
++  for (size_t i = 0; i < d.selected.size(); ++i) {
++    const auto& r = d.selected[i];
++    if (classification[i] == 1) {
++      split.ready.push_back(r);
++      split.ready_bytes += r.range.length();
++    } else if (classification[i] == 2) {
++      split.remaining.push_back(r);
++    } else return {};
++  }
++  split.valid = !split.ready.empty() && !split.remaining.empty();
++  return split;
++}
++// Deferred *physical* shared-buffer refreshes, not RAM publication or page
++// metadata. The GPU may still read those foreign partial-page fragments after
++// the component's last producer. Record the exact ordered gaps, then allow a
++// caller to perform them only after the real final completion. On a timeout
++// keep the queue; the next consumer must retry before touching shared memory.
++class DeferredPublicationFragments {
++ public:
++  struct Fragment { uint32_t start, length; };
++  bool Begin(uint64_t final_tag) {
++    if (!final_tag || tag_ || collecting_) return false;
++    tag_ = final_tag;
++    collecting_ = true;
++    return true;
++  }
++  bool collecting() const { return collecting_; }
++  uint64_t tag() const { return tag_; }
++  void Add(uint32_t start, uint32_t length) {
++    if (length) fragments_.push_back({start, length});
++  }
++  void Seal() {
++    collecting_ = false;
++    if (fragments_.empty()) tag_ = 0;
++  }
++  template <typename ApplyAll>
++  bool Flush(uint64_t completed, ApplyAll&& apply_all) {
++    if (!tag_) return true;
++    if (collecting_ || completed < tag_) return false;
++    // ApplyAll must preflight all ranges before the first physical write.
++    // A rejected application retains the complete original ordered queue.
++    if (!apply_all(fragments_)) return false;
++    fragments_.clear();
++    tag_ = 0;
++    return true;
++  }
++ private:
++  uint64_t tag_ = 0;
++  bool collecting_ = false;
++  std::vector<Fragment> fragments_;
++};
++} // namespace rex::graphics::metal
++#endif
