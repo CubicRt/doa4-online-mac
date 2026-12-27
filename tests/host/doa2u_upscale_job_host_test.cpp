@@ -2611,6 +2611,40 @@ static void TestProgress() {
     CHECK_TEXT(line(1.0, "@progress 221 221\n"), head + "221 of 221 pictures");
     CHECK(w.job->state() == State::kRunning);
   }
+  g_row = "the_set";  // the pictures are there, the stages are being built: no count, and no time that is left
+  {
+    World w;
+    w.Start();
+    const auto child = w.Run();
+    const auto line = [&](double later, const std::string& says) {
+      child->Say(says);
+      w.Tick(later);
+      return w.job->Line();
+    };
+    const std::string set = "Upscaling the DOA2U stages: putting the textures together";
+    line(1.0, "@phase pictures\n@progress 0 221\n");
+    line(60.0, "@progress 100 221\n");
+    CHECK_TEXT(line(60.0, "@progress 221 221\n"), "Upscaling the DOA2U stages: 221 of 221 pictures");
+    CHECK_TEXT(line(1.0, "@phase set\n"), set);
+    CHECK_TEXT(line(20.0, "@progress 223 228\n"), set);
+    CHECK(w.job->state() == State::kRunning);
+    w.Tick(1.0, {.fight = true});
+    w.WorkerEnds();
+    w.Tick(1.0, {.fight = true});
+    w.stamp = "20261227-121212";
+    w.Run();  // nothing of the one before, from the tick on that starts the next
+    CHECK_TEXT(w.job->Line(), kStartingLine);
+    w.Tick();
+    CHECK_TEXT(w.job->Line(), kStartingLine);
+  }
+  g_row = "the_set_without_pictures";  // "current" ends at once, but a line may come before any count
+  {
+    World w;
+    w.Start();
+    w.Run()->Say("@phase set\n");
+    w.Tick();
+    CHECK_TEXT(w.job->Line(), "Upscaling the DOA2U stages: putting the textures together");
+  }
   g_row = "time_left_of_the_next_child";  // nothing of the one before
   {
     World w;

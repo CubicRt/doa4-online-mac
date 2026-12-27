@@ -161,6 +161,7 @@ int main() {
   Then("stop_then_a", waiting, "stop ", stopped, "again ");
   Then("again_then_a", stopped, "again ", waiting, "stop ");
   Then("longer_stop_then_a", longer, "stop ", stopped, "again ");
+  Then("longer_again_then_a", longer, "again ", waiting, "stop ");  // its own button is gone
   in.try_again = false;
   in.state = State::kDone;
   Row("done", in, "original ");

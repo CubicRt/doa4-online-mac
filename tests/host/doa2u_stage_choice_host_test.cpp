@@ -460,6 +460,12 @@ static void TestJob() {
     in.try_again = true;
     CHECK(DescribeChoice(in).try_again);
   }
+  g_row = "no_button_without_a_line";  // after an import that ended in a fight, until the files were looked at
+  in.line.clear();
+  for (const State state : {State::kWaiting, State::kDownloading, State::kRunning, State::kRefused}) {
+    in.state = state;
+    CHECK(!DescribeChoice(in).stop && !DescribeChoice(in).try_again);
+  }
   g_row = "setup_has_no_job_line";  // the buttons of that screen are about its import
   in = Extras();
   in.extras = false;

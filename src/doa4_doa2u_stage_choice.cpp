@@ -125,9 +125,10 @@ ChoiceView DescribeChoice(const ChoiceInput& in) {
     if (v.line.empty() && v.upscaled && possible && !made && in.set.readable && !in.set.sources && !in.importing) {
       v.line = kNeedsImportText;
     }
-    v.stop = in.state == UpscaleJob::State::kWaiting || in.state == UpscaleJob::State::kDownloading ||
-             in.state == UpscaleJob::State::kRunning;
-    v.try_again = in.try_again;
+    // The job has no line between an import and its next look at the files: then no button either.
+    v.stop = !in.line.empty() && (in.state == UpscaleJob::State::kWaiting || in.state == UpscaleJob::State::kDownloading ||
+                                  in.state == UpscaleJob::State::kRunning);
+    v.try_again = !in.line.empty() && in.try_again;
   }
   // Of upscaled textures that are not there yet, or not in their place, the line says what comes.
   const bool line_says = v.upscaled && (!made || (in.set.waits && !v.line.empty()));

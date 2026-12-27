@@ -545,6 +545,10 @@ class UpscaleWiring(unittest.TestCase):
                      "in.lobby_past_hosting = lobby_ && doa4::online_view::LobbyPastHosting(lobby_->status().state);",
                      "in.doa2u_import = Doa2uImportBusy();", "in.doa3_import = Doa3ImportBusy();"):
             self.order(gate, part, "return doa4::doa2u_upscale::GateOf(in); }")  # what is read behind it counts for nothing
+        # the game's memory is not there yet on the first-run screen
+        self.assertRegex(gate, r"if \(guest_ready_\) \{ in\.scene = guest_\.Read\([^;{}]*; in\.replay = guest_\.Read\([^;{}]*; "
+                               r"in\.online_word = guest_\.ReadBe32\([^;{}]*; \}")
+        self.assertEqual(gate.count("guest_."), 3)
         # our own child never meets a lock that the question holds
         self.assertRegex(tick, r"gate\.other_copy = upscale_lock_\.Held\( ?clock, doa4::doa2u_upscale::AskForLock\(upscale_job_->state\(\), gate\), "
                          r"\[this\] \{ return doa4::doa2u_upscale::StagesLockHeld\(user_data_\); \}\);")

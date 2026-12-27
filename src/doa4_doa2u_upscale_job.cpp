@@ -57,6 +57,7 @@ constexpr std::string_view kSeeLog = " The game's log says more.";
 constexpr std::string_view kStoppedText = "Upscaling the DOA2U stages is stopped.";
 constexpr std::string_view kWaitingText = "Upscaling the DOA2U stages: waiting. It goes on by itself while you are in the menus.";
 constexpr std::string_view kRunningText = "Upscaling the DOA2U stages: ";
+constexpr std::string_view kSetText = "putting the textures together";  // after kRunningText
 constexpr std::string_view kReadyText = "The upscaled textures of the DOA2U stages are ready. Restart the game to use them.";
 constexpr std::string_view kDoneText = "The DOA2U stages have upscaled textures.";
 constexpr std::string_view kNothingText = "There is nothing more to upscale for the DOA2U stages.";
@@ -112,7 +113,7 @@ std::string NeededSpace(const std::string& text) {
   return text.substr(from, end - from) + " MB";
 }
 
-// Removes the logs of earlier children, all but the newest few. The importer's reports beside them are not ours.
+// Removes the logs of earlier children, all but the newest few. The command `upscale` does the same with its reports beside them.
 void RemoveOldLogs(const fs::path& folder) {
   constexpr size_t kKept = 5;
   std::vector<std::pair<fs::file_time_type, fs::path>> logs;
@@ -219,6 +220,7 @@ struct UpscaleJob::Attempt {
   bool stuck = false;   // the child should have ended long ago
   GetProgress get;
   int done = 0, total = 0;
+  bool set = false;  // the pictures are finished: it builds the stages (`@phase set`)
   EndKind end = EndKind::kFailed;
   std::string code, line;
   bool got_one = false, cut = false;  // a download was finished; one was ended by this job before it was
@@ -401,6 +403,7 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
       std::unique_lock<std::mutex> lock(S.m);
       A.done = lines.progress.done;
       A.total = lines.progress.total;
+      A.set = lines.progress.phase == "set";
       A.stuck = stuck;
       S.cv.wait_for(lock, A.stop ? std::min(kAskEvery, std::chrono::milliseconds(A.poll_ms)) : std::chrono::milliseconds(A.poll_ms));
     }
@@ -610,6 +613,7 @@ void UpscaleJob::Collect(double now_s) {
     unpacking_ = A.get.step == GetProgress::Step::kUnpack;
     percent_ = A.get.total == 0 ? 0 : int(std::min<uint64_t>(100, A.get.done * 100 / A.get.total));
     stuck_ = A.stuck && !A.ended;
+    building_set_ = A.set;
     if (!A.ended) {
       if (A.total > 0 && (!last_ || last_->done != A.done)) {
         last_ = doa2u_import::EtaSample{now_s, A.done};
@@ -798,7 +802,7 @@ void UpscaleJob::Begin(double open) {
   total_ = percent_ = 0;
   downloading_ = attempt->downloading;
   for_importer_ = attempt->for_importer;
-  unpacking_ = false;
+  unpacking_ = building_set_ = false;
   try {
     fx_.run_async([shared = shared_, attempt] { Work(shared, attempt); });
   } catch (const std::exception& e) {  // no thread to be had
@@ -838,6 +842,7 @@ std::string UpscaleJob::Line() const {
       return unpacking_ ? "Unpacking " + what : "Downloading " + what + ": " + std::to_string(percent_) + "%";
     }
     case State::kRunning: {
+      if (building_set_) return std::string(kRunningText) + std::string(kSetText);
       if (!last_) return std::string(kRunningText) + "starting";
       std::string text = std::string(kRunningText) + std::to_string(last_->done) + " of " + std::to_string(total_) + " pictures";
       const int left = doa2u_import::EtaSeconds(last_->done - first_->done, last_->t - first_->t, total_ - last_->done);

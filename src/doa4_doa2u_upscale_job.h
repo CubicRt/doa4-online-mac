@@ -195,7 +195,7 @@ class UpscaleJob {
   // of the running attempt
   std::optional<doa2u_import::EtaSample> first_, last_;
   int total_ = 0, percent_ = 0;
-  bool downloading_ = false, unpacking_ = false, for_importer_ = false, stuck_ = false;
+  bool downloading_ = false, unpacking_ = false, for_importer_ = false, stuck_ = false, building_set_ = false;
 };
 
 // Effects::stop_upscaler of an import flow, which can be made before the job is and may run on after it. Copies share one place, and

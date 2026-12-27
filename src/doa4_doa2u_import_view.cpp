@@ -79,10 +79,16 @@ void DrawStageTextures(const doa2u_upscale::ChoiceHooks& hooks, bool can_import,
   if (!v.error.empty()) Wrapped(v.error, &red);
   if (!v.next_start.empty()) Wrapped(v.next_start, &yellow);
   // In front of the line, whose length changes all the time, so that they stay where they are. One takes the other's place, with the
-  // same id, so that a gamepad's highlight stays there. While a download waits longer there are both.
-  if (v.stop && ImGui::Button("Stop###upscaling")) defer(hooks.stop);
+  // same id, so that a gamepad's highlight stays there. While a download waits longer there are both. A press of `Try again` ends that,
+  // so the two then change their ids, and the highlight is on `Stop`.
+  static int id = 0;
+  const auto label = [](const char* text, int n) { return std::string(text) + "###upscaling" + std::to_string(n); };
+  if (v.stop && ImGui::Button(label("Stop", id).c_str())) defer(hooks.stop);
   if (v.stop && v.try_again) ImGui::SameLine();
-  if (v.try_again && ImGui::Button(v.stop ? "Try again" : "Try again###upscaling")) defer(hooks.try_again);
+  if (v.try_again && ImGui::Button(label("Try again", v.stop ? 1 - id : id).c_str())) {
+    if (v.stop) id = 1 - id;
+    defer(hooks.try_again);
+  }
   if (!v.line.empty()) {
     if (v.stop || v.try_again) {
       ImGui::SameLine();
