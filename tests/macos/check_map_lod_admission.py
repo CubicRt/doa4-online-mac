@@ -93,6 +93,16 @@ int main() {
   assert(!PostLodObservedSampler(mix,0,0,s));
   assert(PostLodObservedSampler(mix,2,0,s));
   assert(PostLodObservedSampler(mix,2,-32,s));
+  for(int i=-512;i<=511;++i) {
+    assert(PostLodObservedSampler(mix,2,i,s,false)==(i==-32||i==0));
+    assert(PostLodObservedSampler(mix,2,i,s,true)==(i==-48||i==-32||i==0));
+  }
+  assert(!PostLodObservedSampler(mix,0,-48,s,true));
+  { auto q=s;q.addr_s=0;assert(!PostLodObservedSampler(mix,2,-48,q,true)); }
+  { auto q=s;q.aniso=2;assert(!PostLodObservedSampler(mix,2,-48,q,true)); }
+  { auto q=s;q.lod_max=0.0f;assert(!PostLodObservedSampler(mix,2,-48,q,true)); }
+  { auto q=s;q.mag_filter=0;assert(!PostLodObservedSampler(mix,2,-48,q,true)); }
+  assert(!PostLodObservedSampler(copy,0,-48,s,true));
   assert(!PostLodObservedSampler(mix,1,0,s));
   s.addr_s=s.addr_t=0;
   assert(PostLodObservedSampler(mix,1,0,s));

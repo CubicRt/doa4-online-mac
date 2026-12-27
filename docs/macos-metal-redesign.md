@@ -182,3 +182,45 @@ memoized authority; strict repeat count 0. The 256x256 maps also had no
 strict duplicates. Never eliminate those transfers based only on address
 equality. Keep only the proven depth-repeat optimization in the combined
 opt-in redesign profile (`XE_METAL_DOA4_DEPTH_REPEAT_DEDUP=0` overrides it).
+
+## Second redesign: tile authority experimental checkpoint (December 27)
+
+All new routes remain individually opt-in, with the prior merged Mac branch
+and runtime preserved. Native 3840x2160, actual 2x MSAA, no MetalFX. Two
+Alpha-152 fighters, continuous real Kyoto Night upper-area endpoint checks.
+
+| Route | Real location | Active duration | Median/minimum FPS |
+| --- | --- | --- | --- |
+| Unmodified control, pass/PS census | +20.03–20.96 | 30.4s | 53.2/52.3 |
+| 1x RGB8 resolve fusion, native clear, post LOD and multi-wave publication | +20.02–20.94 | 30.5s | 55.8/54.7 |
+| Above plus 565 pair packing and native depth-prefix fusion | +17.64–18.01 | 30.3s | 57.5/56.7 |
+| Above plus true 2x scene fusion and bounded proven second-strip lock | Opposite end 19.92–21.30 | 45.4s | 58.0/55.9 |
+
+The earlier strict +18 endpoint checkpoint was 54.5/52.1 FPS. Different
+instrumentation and fighter motion mean these are location-matched, not
+frame-identical comparisons. The +20 diagnostic control includes expensive
+pass and shader census instrumentation; do not attribute the entire 2.6 FPS
+difference to code. The second-strip lock was admitted only following a
+strong paired trial, sustained 59.3–60.0 FPS windows, then released upon
+leaving its initial +/-192 draw band. Full run is not a strict 60 FPS pass.
+Zero GPU faults during measured gameplay; the last run completed the match
+measurement but recorded a nonstandard guest-thread exception after the
+shutdown watchdog and the 2s thread-stop timeout. This teardown is not yet
+verified regression-free. Screenshots retained original stage and fighters.
+
+Experimental flags: `XE_METAL_DOA4_FUSED_RGBA8_FORWARD=1`,
+`XE_METAL_DOA4_FUSE_NATIVE_SCENE_CLEAR_LOAD=1`,
+`XE_METAL_DOA4_POST_LOD0_MIX_BIAS48=1`,
+`XE_METAL_DOA4_MULTI_WAVE_PUBLICATION=1`,
+`XE_METAL_DOA4_FAST_PACKED_565=1`,
+`XE_METAL_DOA4_FUSE_NATIVE_SCENE_DEPTH_PREFIX=1`,
+`XE_METAL_DOA4_FUSED_MSAA_SCENE=1`,
+`XE_METAL_DOA4_4K_LOCK_PROVEN_SECOND=1`. Depth-prefix fusion activated in
+menus but not in the recorded heavy fight, so no combat gain attributed.
+The GPU parity tests check the actual fused forward, packed 565 and true
+MSAA kernels, with all producer outputs, guest padding, and endian variants.
+The color clear test compares 99.5M packed pixels; depth prefix compares
+50.9M exact samples including padded rows. Multi-wave publication and
+scheduling lock have independent CPU tests. The rejected static-gradient
+optimization is not present. A read-only full-scene dirty-region census
+showed full scissor and viewport; no unsafe partial updates are made.

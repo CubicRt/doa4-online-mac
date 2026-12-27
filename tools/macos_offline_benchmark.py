@@ -1292,7 +1292,11 @@ def main():
                 except subprocess.TimeoutExpired:
                     game.kill()
                     game.wait()
-    combat = log.read_bytes()[phase_start:phase_end].decode(errors="replace")
+    complete_log = log.read_bytes()
+    shutdown_log = complete_log[phase_end:].decode(errors="replace") if phase_end is not None else ""
+    shutdown_fault = (game.returncode not in (0, -15) or "Metal FATAL:" in shutdown_log or "[ERROR] dead_or_alive_4 crashed" in shutdown_log)
+    print(f"After measurement: process exit={game.returncode}, clean shutdown: {not shutdown_fault}", flush=True)
+    combat = complete_log[phase_start:phase_end].decode(errors="replace")
     all_points = [(float(fps), int(draws)) for fps, draws in re.findall(
         r"MetalFrameStats swap#\d+: ([\d.]+) fps, [\d.]+ commits/frame, (\d+) draws/frame", combat)]
     # Associate the measured FPS windows with the actual fighter checkpoints
