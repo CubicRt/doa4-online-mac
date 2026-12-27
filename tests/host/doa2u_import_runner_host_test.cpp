@@ -14,6 +14,8 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -47,7 +49,12 @@
 static std::atomic<int> g_kills_of_nobody{0};   // signals to a child, or to its group, that was reaped already
 static std::atomic<int> g_waits_that_block{0};
 static std::atomic<int> g_linger_ms{0};         // a thread that has just reaped a child stands still for so long
+static std::atomic<int> g_look_error{0};        // the error that a look at a group gets
 extern "C" int kill(pid_t pid, int sig) noexcept {
+  if (sig == 0 && g_look_error != 0) {
+    errno = g_look_error;
+    return -1;
+  }
   siginfo_t info{};
   if (sig != 0 && ::syscall(SYS_waitid, P_PID, pid < 0 ? -pid : pid, &info, WEXITED | WNOHANG | WNOWAIT, nullptr) != 0) ++g_kills_of_nobody;
   return int(::syscall(SYS_kill, pid, sig));
@@ -659,6 +666,147 @@ pid_t Join(pid_t group, bool only_a_thread) {
   ::_exit(0);
 }
 
+// Whether this process has ended. One that nobody has reaped yet has ended too.
+bool Ended(pid_t pid) {
+  const char state = StateOf(pid);
+  return state == 0 || state == 'Z';
+}
+
+// The numbers that a child wrote on one line into its log.
+std::vector<pid_t> Numbers(const fs::path& log, size_t count) {
+  std::vector<pid_t> out;
+  Within5s([&] {
+    out.clear();
+    std::ifstream in(log);
+    std::string line;
+    std::getline(in, line);
+    if (in.eof()) return false;  // not all of the line yet
+    std::istringstream words(line);
+    for (pid_t pid = 0; words >> pid;) out.push_back(pid);
+    return out.size() == count;
+  });
+  CHECK(out.size() == count);
+  out.resize(count);
+  return out;
+}
+
+void TestChildEndIgnored() {
+  Group("child_end_ignored: whoever started the game had it ignore the ends of children");
+  std::string err;
+  const int nobody = g_kills_of_nobody;
+  struct sigaction before {};
+  ::sigaction(SIGCHLD, nullptr, &before);
+  for (const bool by_flag : {false, true}) {
+    struct sigaction ignore {};
+    ignore.sa_handler = by_flag ? SIG_DFL : SIG_IGN;
+    ignore.sa_flags = by_flag ? SA_NOCLDWAIT : 0;
+    ::sigaction(SIGCHLD, &ignore, nullptr);
+    auto j = imp::ChildJob::Start("/bin/sh", {L"-c", L"exit 7"}, g_dir, g_dir / "ignored.log", &err);
+    CHECK(j != nullptr);
+    if (!j) continue;
+    CHECK(Within5s([&] { return !j->running(); }));
+    CHECK(j->exit_code() == 7);
+  }
+  // the child would inherit it, and lose the ends of its own children
+  ::signal(SIGCHLD, SIG_IGN);
+  auto own = imp::ChildJob::Start("/bin/grep", {L"SigIgn", L"/proc/self/status"}, g_dir, g_dir / "inherited.log", &err);
+  CHECK(own != nullptr && Within5s([&] { return !own->running(); }));
+  if (own) {
+    const auto lines = imp::LogTail(own->log_path()).ReadNewLines();
+    CHECK(lines.size() == 1 && !(std::strtoull(lines[0].substr(lines[0].find(':') + 1).c_str(), nullptr, 16) >> (SIGCHLD - 1) & 1));
+  }
+  // somebody in the game does it later: the system reaps the child, and its number is free. What it left ends all the same
+  auto late = imp::ChildJob::Start("/bin/sh", {L"-c", L"sleep 30 & echo $$ $!; sleep 0.2; exit 7"}, g_dir, g_dir / "ignored_late.log", &err);
+  ::signal(SIGCHLD, SIG_IGN);
+  CHECK(late != nullptr);
+  if (late) {
+    const std::vector<pid_t> pids = Numbers(late->log_path(), 2);
+    CHECK(Within5s([&] { return StateOf(pids[0]) == 0; }));
+    CHECK(StateOf(pids[1]) == 'S');
+    CHECK(!late->running() && late->exit_code() == -1);
+    late->Kill();
+    CHECK(Within5s([&] { return Ended(pids[1]); }));
+    CHECK(Within5s([&] { return late->active_processes() == 0; }));
+  }
+  ::sigaction(SIGCHLD, &before, nullptr);
+  CHECK(g_kills_of_nobody == nobody);
+}
+
+void TestLookThatFails() {
+  Group("child_look_that_fails: what cannot be looked at counts as still there");
+  std::string err;
+  auto j = imp::ChildJob::Start("/bin/sh", {L"-c", L"exit 7"}, g_dir, g_dir / "look.log", &err);
+  CHECK(j != nullptr);
+  if (!j) return;
+  CHECK(Within5s([&] { return !j->running(); }));
+  g_look_error = EPERM;
+  CHECK(j->active_processes() == 1);
+  g_look_error = 0;
+  CHECK(Within5s([&] { return j->active_processes() == 0; }));
+
+  // no file number is left for the look at a process
+  auto k = imp::ChildJob::Start("/bin/sh", {L"-c", L"echo $$; exec sleep 0.3"}, g_dir, g_dir / "numbers.log", &err);
+  CHECK(k != nullptr);
+  if (!k) return;
+  const pid_t group = Numbers(k->log_path(), 1)[0];
+  const pid_t member = Join(group, false);
+  CHECK(Within5s([&] { return ::getpgid(member) == group; }));
+  CHECK(Within5s([&] { return StateOf(group) == 'Z'; }));
+  CHECK(!k->running());  // this ends `member` too. While it is not reaped, another one can join its group
+  const pid_t stays = Join(group, false);
+  CHECK(Within5s([&] { return ::getpgid(stays) == group; }));
+  rlimit limit{};
+  ::getrlimit(RLIMIT_NOFILE, &limit);
+  const int free_number = ::dup(STDIN_FILENO);
+  ::close(free_number);
+  rlimit one = limit;
+  one.rlim_cur = rlim_t(free_number) + 1;  // for the list of the processes, and none for a process of it
+  ::setrlimit(RLIMIT_NOFILE, &one);
+  const int seen = k->active_processes();
+  ::setrlimit(RLIMIT_NOFILE, &limit);
+  CHECK(seen == 1);
+  ::syscall(SYS_kill, stays, SIGKILL);
+  int status = 0;
+  ::waitpid(stays, &status, 0);
+  ::waitpid(member, &status, 0);
+  CHECK(Within5s([&] { return k->active_processes() == 0; }));
+}
+
+// The other half of TestGameDies: a game with an importer, which has started a program of its own.
+int RunAsGame(const fs::path& log) {
+  std::string err;
+  std::unique_ptr<imp::ChildJob> job;
+  // the thread that starts it ends at once, as the upscaling's does
+  std::thread([&] { job = imp::ChildJob::Start("/bin/sh", {L"-c", L"sleep 30 & echo $$ $!; wait"}, log.parent_path(), log, &err); }).join();
+  ::sleep(30);
+  return job ? 0 : 1;
+}
+
+void TestGameDies() {
+  Group("child_game_dies: what the game has started ends with it, however it ends, and not with the thread that started it");
+  for (const int signal : {SIGKILL, SIGSEGV, SIGTERM}) {
+    const fs::path log = g_dir / ("dies" + std::to_string(signal) + ".log");
+    const pid_t game = ::fork();
+    if (game == 0) {
+      const rlimit none{};
+      ::setrlimit(RLIMIT_CORE, &none);
+      ::execl("/proc/self/exe", "doa4", "--as-game", log.c_str(), nullptr);
+      ::_exit(127);
+    }
+    const std::vector<pid_t> pids = Numbers(log, 2);
+    if (pids[0] == 0) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    CHECK(StateOf(pids[0]) == 'S' && StateOf(pids[1]) == 'S');  // the thread has ended long ago
+    ::syscall(SYS_kill, game, signal);
+    int status = 0;
+    CHECK(::waitpid(game, &status, 0) == game && WIFSIGNALED(status) && WTERMSIG(status) == signal);
+    CHECK(Within5s([&] { return Ended(pids[0]) && Ended(pids[1]); }));
+    for (const pid_t pid : pids) {
+      if (!Ended(pid)) ::syscall(SYS_kill, pid, SIGKILL);
+    }
+  }
+}
+
 void TestWhatItStarted() {
   Group("child_what_it_started: active_processes is 0 when nothing of the group is left that still has anything");
   std::string err;
@@ -758,12 +906,19 @@ void TestChild() {
   }
   TestTwoThreads();
   TestWhatItStarted();
+  TestChildEndIgnored();
+  TestLookThatFails();
+  TestGameDies();
 #endif
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if !defined(_WIN32)
+  if (argc == 3 && std::string(argv[1]) == "--as-game") return RunAsGame(argv[2]);
+#endif
+  (void)argc, (void)argv;
   const auto stamp = std::chrono::system_clock::now().time_since_epoch().count();
   g_dir = fs::temp_directory_path() / "doa4_doa2u_import_runner_test" / ("data-" + std::to_string(stamp));
   std::error_code ec;

@@ -404,21 +404,26 @@ std::string WideToUtf8(const std::wstring& w) {
 
 // Whether a process of the group still has anything. One that has ended and was not reaped by who adopted it has not, but it can stay
 // for ever in a container whose first process reaps nobody. It is a zombie with one thread: with more, only its first one has ended.
+// What cannot be looked at counts as still there.
 bool GroupLeft(pid_t group) {
-  if (::kill(-group, 0) != 0) return false;
+  if (::kill(-group, 0) != 0) return errno != ESRCH;
   std::error_code ec;
   std::filesystem::directory_iterator it("/proc", ec);
   if (ec) return true;
   for (const std::filesystem::directory_iterator end; !ec && it != end; it.increment(ec)) {
     const std::string name = it->path().filename().string();
     if (name.find_first_not_of("0123456789") != name.npos) continue;
-    std::ifstream in(it->path() / "stat", std::ios::binary);
     std::string text(1024, 0);
-    in.read(text.data(), std::streamsize(text.size()));
-    text.resize(size_t(in.gcount()));
+    ssize_t got = -1;
+    const int in = ::open((it->path() / "stat").c_str(), O_RDONLY | O_CLOEXEC);
+    if (in >= 0) got = ::read(in, text.data(), text.size());  // the system writes it in one piece
+    const int error = errno;
+    if (in >= 0) ::close(in);
+    if (got < 0 && (error == ENOENT || error == ESRCH)) continue;  // it has just ended
+    text.resize(got < 0 ? 0 : size_t(got));
     // "<pid> (<name>) <state> <parent> <group> ...", the number of threads is the 20th field; the name can hold anything
     const size_t close = text.rfind(')');
-    if (close == text.npos) continue;  // it has just ended
+    if (close == text.npos) return true;
     std::istringstream fields(text.substr(close + 1));
     std::string state, skipped;
     long parent = 0, of_group = 0, threads = 0;
@@ -427,6 +432,30 @@ bool GroupLeft(pid_t group) {
     if (fields >> threads && of_group == group && !((state == "Z" && threads <= 1) || state == "X")) return true;
   }
   return bool(ec);  // the list broke off: not known, so not gone
+}
+
+void HearChildrenEnd() {
+  struct sigaction now {};
+  if (::sigaction(SIGCHLD, nullptr, &now) != 0) return;
+  const bool ignored = !(now.sa_flags & SA_SIGINFO) && now.sa_handler == SIG_IGN;
+  if (!ignored && !(now.sa_flags & SA_NOCLDWAIT)) return;
+  if (ignored) now.sa_handler = SIG_DFL;
+  now.sa_flags &= ~SA_NOCLDWAIT;
+  (void)::sigaction(SIGCHLD, &now, nullptr);
+}
+
+// In the forked child, after it has its group: a process of that group which ends the whole group when `lifeline` does, and so when the
+// game is gone. PR_SET_PDEATHSIG would follow the thread that started the child, and would not reach what the child starts. Without
+// /bin/sh nothing ends with the game, as before. vfork, since the pages of the game are many; only calls on numbers follow it.
+void StartWatcher(int lifeline) {
+  static char name[] = "sh", option[] = "-c", script[] = "read x; kill -KILL 0";
+  static char* const argv[] = {name, option, script, nullptr};
+  if (::vfork() != 0) return;
+  const int nul = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+  if (nul >= 0 && ::dup2(lifeline, STDIN_FILENO) >= 0 && ::dup2(nul, STDOUT_FILENO) >= 0 && ::dup2(nul, STDERR_FILENO) >= 0) {
+    ::execv("/bin/sh", argv);
+  }
+  ::_exit(127);
 }
 
 }  // namespace
@@ -470,9 +499,15 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   ::fcntl(err_pipe[0], F_SETFD, FD_CLOEXEC);
   ::fcntl(err_pipe[1], F_SETFD, FD_CLOEXEC);
 
+  int lifeline[2] = {-1, -1};  // nobody writes to it. The game alone keeps the end for writing, so no exec may take it along
+  if (::pipe2(lifeline, O_CLOEXEC) != 0) lifeline[0] = lifeline[1] = -1;
+  job->lifeline_ = lifeline[1];
+  HearChildrenEnd();
+
   const pid_t pid = ::fork();
   if (pid < 0) {
     err = "cannot fork for " + exe_utf8 + " (" + std::strerror(errno) + ")";
+    if (lifeline[0] >= 0) ::close(lifeline[0]);
     ::close(err_pipe[0]);
     ::close(err_pipe[1]);
     ::close(nul_fd);
@@ -482,6 +517,7 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   if (pid == 0) {
     ::close(err_pipe[0]);
     (void)::setpgid(0, 0);
+    if (lifeline[0] >= 0) StartWatcher(lifeline[0]);
     // Signal Python worker_pool/probe_client to keep descendants in this process group
     // so Kill() tears down the entire importer + worker + probe tree atomically.
     (void)::setenv("DOA4_CHILD_JOB", "1", 1);
@@ -501,6 +537,7 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
   }
 
   (void)::setpgid(pid, pid);
+  if (lifeline[0] >= 0) ::close(lifeline[0]);
   ::close(nul_fd);
   ::close(log_fd);
   ::close(err_pipe[1]);
@@ -521,10 +558,12 @@ std::unique_ptr<ChildJob> ChildJob::Start(const std::filesystem::path& exe, cons
 }
 
 ChildJob::~ChildJob() {
-  if (!running()) return;
-  Kill();
-  int status = 0;
-  while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {}
+  if (running()) {
+    Kill();
+    int status = 0;
+    while (::waitpid(static_cast<pid_t>(pid_), &status, 0) < 0 && errno == EINTR) {}
+  }
+  if (lifeline_ >= 0) ::close(lifeline_);
 }
 
 bool ChildJob::running() const {
@@ -542,8 +581,15 @@ bool ChildJob::Look() const {
   if (r == 0 && info.si_pid == 0) return true;
   if (r < 0 && errno != ECHILD) return true;
   // It has ended. Until it is reaped the number is its own, so what it left in its group is ended first. None of them can start
-  // another process any more once the signal is sent. (ECHILD: SIGCHLD is ignored, and the system has reaped it.)
-  (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  // another process any more once the signal is sent.
+  // ECHILD: somebody has SIGCHLD ignored since Start, the system has reaped it, and the number can be another program's. The
+  // watcher is in the right group, and ends it.
+  if (r == 0) {
+    (void)::kill(-static_cast<pid_t>(pid_), SIGKILL);
+  } else if (lifeline_ >= 0) {
+    ::close(lifeline_);
+    lifeline_ = -1;
+  }
   int status = 0;
   const pid_t reaped = ::waitpid(static_cast<pid_t>(pid_), &status, WNOHANG);
   reaped_ = true;

@@ -71,6 +71,8 @@ inline constexpr unsigned kKilledExitCode = 0xC000013A;
 // Kill ends the whole tree (TerminateJobObject with kKilledExitCode); so does the destructor, by closing the job.
 // Linux: the child is the leader of a process group of its own, and Kill sends SIGKILL to the group. When the child has ended
 // by itself, the first call that sees it ends what it left in the group. The exit code of a killed one is 128 + SIGKILL.
+// When the game itself ends in any way, the group is ended as well, as Windows does with the job. Start has SIGCHLD taken back from
+// "ignored", which the game can inherit: the exit code would be lost, and the child's number be free before anybody has asked.
 // All calls but the destructor may come from several threads at once, and none of them waits for a process.
 class ChildJob {
  public:
@@ -105,7 +107,8 @@ class ChildJob {
 #if !defined(_WIN32)
   bool Look() const;         // running(), with m_ held
   int pid_ = -1;             // the child and its group
-  mutable std::mutex m_;     // guards the next three. Never held over a call that waits
+  mutable std::mutex m_;     // guards the next four. Never held over a call that waits
+  mutable int lifeline_ = -1;    // a process of the group waits for its end, which comes with the game's at the latest (StartWatcher)
   mutable bool reaped_ = false;  // from here on the number pid_ can be another program's
   mutable bool empty_ = false;   // nothing of the group is left
   mutable int exit_code_ = -1;
