@@ -641,43 +641,55 @@ if(DOA4_STAGES_TEST_NP)
 endif()
 # ---- doa2u fix 4 test-build options (end) ----
 
-# The DOA2U importer's pin (importer download plan, P1): when doa2u_importer_pin.txt exists, its seven key=value lines
-# become DOA4_DOA2U_PIN_* definitions (doa4_doa2u_importer_game.cpp's BuiltInPin); without the file the exe has no pin
-# and never downloads. Only the keys' presence is checked here (file(STRINGS) drops CR bytes); the full grammar is
-# doa2u_asset.py --check-pin's, which the release workflow runs before building. A pin change reconfigures.
+# The pins of the two packages the game downloads (importer download plan, P1): the DOA2U importer and the upscaling
+# program for its stages. When a pin file exists, its seven key=value lines become <prefix>_* definitions
+# (doa4_doa2u_importer_game.cpp's BuiltInPin and UpscalerPin); without the file the exe has no such pin and never
+# downloads that package. Only the keys' presence is checked here (file(STRINGS) drops CR bytes); the full grammar is
+# --check-pin's in tools/doa2u_asset.py and tools/doa2u_upscaler_asset.py, which the release workflow runs before
+# building. A pin change reconfigures.
+function(doa4_define_pin pin_file prefix)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pin_file}")
+    set(keys name sha256 content_id zip_bytes unpacked_bytes files library_version)
+    foreach(key IN LISTS keys)
+        unset(value_${key})
+    endforeach()
+    file(STRINGS "${pin_file}" lines)
+    foreach(line IN LISTS lines)
+        if(line MATCHES "^([a-z0-9_]+)=(.*)$")
+            set(value_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    foreach(key IN LISTS keys)
+        if(NOT DEFINED value_${key})
+            message(FATAL_ERROR "${pin_file}: ${key} missing")
+        endif()
+    endforeach()
+    foreach(target dead_or_alive_4 dead_or_alive_4_common)
+        target_compile_definitions(${target} PRIVATE
+            ${prefix}_NAME="${value_name}"
+            ${prefix}_SHA256="${value_sha256}"
+            ${prefix}_CONTENT_ID="${value_content_id}"
+            ${prefix}_ZIP_BYTES=${value_zip_bytes}ULL
+            ${prefix}_UNPACKED_BYTES=${value_unpacked_bytes}ULL
+            ${prefix}_FILES=${value_files}u
+            ${prefix}_LIBRARY_VERSION=${value_library_version})
+    endforeach()
+    message(STATUS "${prefix}: ${value_name}")
+endfunction()
 if(WIN32)
     set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
+    set(DOA4_UPSCALER_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_upscaler_pin.txt")
 else()
     set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin_linux.txt")
+    set(DOA4_UPSCALER_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_upscaler_pin_linux.txt")
+endif()
+if(EXISTS "${DOA4_UPSCALER_PIN_FILE}")
+    doa4_define_pin("${DOA4_UPSCALER_PIN_FILE}" DOA4_UPSCALER_PIN)
+else()
+    message(STATUS "DOA4_UPSCALER_PIN: none (this exe never downloads the upscaler)")
 endif()
 if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DOA4_DOA2U_PIN_FILE}")
-    set(DOA4_DOA2U_PIN_KEYS name sha256 content_id zip_bytes unpacked_bytes files library_version)
-    foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
-        unset(DOA4_DOA2U_PIN_VALUE_${key})
-    endforeach()
-    file(STRINGS "${DOA4_DOA2U_PIN_FILE}" DOA4_DOA2U_PIN_LINES)
-    foreach(line IN LISTS DOA4_DOA2U_PIN_LINES)
-        string(REGEX REPLACE "\r$" "" line "${line}")  # a no-op: file(STRINGS) already drops CR bytes (kept anyway)
-        if(line MATCHES "^([a-z0-9_]+)=(.*)$")
-            set(DOA4_DOA2U_PIN_VALUE_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
-        endif()
-    endforeach()
-    foreach(key IN LISTS DOA4_DOA2U_PIN_KEYS)
-        if(NOT DEFINED DOA4_DOA2U_PIN_VALUE_${key})
-            message(FATAL_ERROR "${DOA4_DOA2U_PIN_FILE}: ${key} missing")
-        endif()
-    endforeach()
-    foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
-        target_compile_definitions(${_doa4_t} PRIVATE
-            DOA4_DOA2U_PIN_NAME="${DOA4_DOA2U_PIN_VALUE_name}"
-            DOA4_DOA2U_PIN_SHA256="${DOA4_DOA2U_PIN_VALUE_sha256}"
-            DOA4_DOA2U_PIN_CONTENT_ID="${DOA4_DOA2U_PIN_VALUE_content_id}"
-            DOA4_DOA2U_PIN_ZIP_BYTES=${DOA4_DOA2U_PIN_VALUE_zip_bytes}ULL
-            DOA4_DOA2U_PIN_UNPACKED_BYTES=${DOA4_DOA2U_PIN_VALUE_unpacked_bytes}ULL
-            DOA4_DOA2U_PIN_FILES=${DOA4_DOA2U_PIN_VALUE_files}u
-            DOA4_DOA2U_PIN_LIBRARY_VERSION=${DOA4_DOA2U_PIN_VALUE_library_version})
-    endforeach()
+    doa4_define_pin("${DOA4_DOA2U_PIN_FILE}" DOA4_DOA2U_PIN)
     # The conversion_version of this tree's two importers, for the "import them again" notes (Pin in
     # doa4_doa2u_importer_get.h). The pin file has no line for them: doa2u_asset.py --check-pin takes its seven keys only.
     foreach(_doa4_game doa2u doa3)
@@ -704,10 +716,9 @@ if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
     foreach(_doa4_t dead_or_alive_4 dead_or_alive_4_common)
         target_compile_definitions(${_doa4_t} PRIVATE DOA4_DOA2U_STAGES_VERSION=${CMAKE_MATCH_1})
     endforeach()
-    message(STATUS "DOA2U importer pin: ${DOA4_DOA2U_PIN_VALUE_name}")
 else()
     # A pin added later is read only at the next configure (the file is a configure dependency only once it exists).
-    message(STATUS "DOA2U importer pin: none (this exe never downloads)")
+    message(STATUS "DOA4_DOA2U_PIN: none (this exe never downloads the importer)")
 endif()
 
 # Netplay: GekkoNet (BSD-2) for the lockstep input exchange, without its ASIO adapter (the port's transport

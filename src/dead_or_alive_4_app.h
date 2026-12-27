@@ -1008,6 +1008,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
     }
 #endif
+    if (doa4::doa2u_importer::UpscalerPin()) {
+      for (std::string& note : doa4::doa2u_importer::CleanUpAtStart(doa4::doa2u_importer::kUpscalerPackage, doa4::updater::ExeDir())) {
+        doa2u_cleanup_notes_.push_back(std::move(note));
+      }
+    }
     portable_cleanup_notes_ = doa4::portable::CleanUpMigratingAtStart(ExeFolder());
     // A mistake in dead_or_alive_4.toml is repaired BEFORE anything reads the file: App::Init loads it right after this
     // function returns (SDK app.cpp), and one mistake makes it drop every setting (doa4_config.h, RepairConfigAtStart).

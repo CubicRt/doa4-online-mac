@@ -69,6 +69,7 @@ doa2u_props | tests/host/doa2u_props_host_test.cpp src/doa4_doa2u_props.cpp src/
 doa2u_importer_get | tests/host/doa2u_importer_get_host_test.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_select | tests/host/doa2u_select_host_test.cpp src/doa4_doa2u_select.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_sfx_pause | tests/host/doa2u_sfx_pause_host_test.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_upscaler_get | tests/host/doa2u_upscaler_get_host_test.cpp src/doa4_doa2u_importer_get.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_files | tests/host/doa2u_stage_files_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_gate | tests/host/doa2u_stage_gate_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_guards | tests/host/doa2u_stage_guards_host_test.cpp | -D_GLIBCXX_ASSERTIONS
@@ -206,6 +207,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !costume_moves | other: multi-step build (2 compile lines)
 !d3d12_intel_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
 !doa2u_importer_unpack | other: multi-step build (2 compile lines)
+!doa2u_upscaler_unpack | other: multi-step build (2 compile lines)
 !doa2u_runtime | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !doa2u_stage_pack | other: multi-step build (2 compile lines)
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
