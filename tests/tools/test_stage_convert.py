@@ -990,8 +990,8 @@ class UpscaledMeshes(unittest.TestCase):
 class UpscaledPictures(unittest.TestCase):
     """What is made of the upscaler's answers. The stages here have one made-up picture under each number that is used."""
 
-    # numbers that all three stages upscale, each four times as wide and high; the last one repeats
-    COUNT, PLAIN, REPEATS = 170, (12, 14, 16, 17, 18, 19), {"hd_gl": 140, "hd_bc": 20, "hd_sea": 40}
+    # how many numbers, and one that repeats in each stage; 12, 14, 16 to 19 and 22 to 24 are upscaled in all three and do not repeat
+    COUNT, REPEATS = 170, {"hd_gl": 140, "hd_bc": 20, "hd_sea": 40}
 
     def finish(self, module, pictures, answers):
         """{number: finished points}. pictures: {number: (points, [alpha modes of its materials])}; answers: {number: points}."""
@@ -1040,22 +1040,44 @@ class UpscaledPictures(unittest.TestCase):
                 self.assertLess(abs(in_points(got, 16) - in_points(original))[:, :, :3].max(), 4)       # DXT keeps 5 or 6 bits
                 self.assertGreater(abs(in_points(answer, 16) - in_points(original))[:, :, :3].min(), 8)
 
-    def test_a_soft_course_stays_and_a_cut_out_stays_sharp(self):
-        ramp = np.tile(np.clip((np.arange(64) - 20) * 10.0, 0, 255), (64, 1))
-        edge = np.where(np.arange(64) < 32, 0, 255) * np.ones((64, 1))
+    def test_a_picture_that_repeats_is_put_right_over_its_rim(self):
+        """It is sent with a rim of itself around it, which goes away again; what is wrong at one side counts at the other."""
+        turn = np.arange(64) / 64 * 2 * np.pi
+        colour = np.dstack([np.tile(120 + 60 * np.sin(turn), (64, 1)), np.tile(120 + 60 * np.sin(turn), (64, 1)).T, np.full((64, 64), 120)])
+        original = self.with_alpha(np.full((64, 64), 255), colour)
+        answer = original.repeat(4, 0).repeat(4, 1)
+        answer[:, :48, :3] -= 40
+        for module, number in self.REPEATS.items():
+            with self.subTest(module):
+                got = self.finish(module, {number: (original, [0])}, {number: answer})[number].astype(int)
+                self.assertLess(abs(in_points(got, 16) - in_points(original)).max(), 30)
+                self.assertGreater((got[:, -8:, 2] - answer[:, -8:, 2]).mean(), 8)
+
+    RAMP = tuple(min(max((x - 20) * 10, 0), 255) for x in range(64))      # a row of a soft course
+
+    def check_alphas(self, pictures, stay):
+        """`pictures`: {number: (row of the original's alpha, alpha modes of its materials)}, `stay`: the ones that keep that alpha.
+        The answer has a hard edge everywhere."""
         hard = np.where(np.arange(256) < 130, 0, 255) * np.ones((256, 1))
-        pictures = {12: (ramp, [2]), 14: (ramp, [3]), 16: (ramp, [1]), 17: (ramp, [0]), 18: (edge, [2]), 19: (ramp, [0, 2])}
         for module in self.MODULES:
-            got = self.finish(module, {n: (self.with_alpha(alpha), modes) for n, (alpha, modes) in pictures.items()},
+            got = self.finish(module, {n: (self.with_alpha(np.tile(row, (64, 1))), modes) for n, (row, modes) in pictures.items()},
                               dict.fromkeys(pictures, self.with_alpha(hard)))
-            for number, (alpha, modes) in pictures.items():
+            for number, (row, modes) in pictures.items():
                 with self.subTest(module, number=number, modes=modes):
                     now = got[number][:, :, 3].astype(int)
-                    if number in (12, 14, 19):
-                        self.assertLess(abs(in_points(now[:, :, None])[:, :, 0] - alpha).max(), 6)
+                    if number in stay:
+                        self.assertLess(abs(in_points(now[:, :, None])[:, :, 0] - row).max(), 6)
                         self.assertLess(np.diff(now, axis=1).max(), 8)
                     else:
                         self.assertLess(abs(now - hard).max(), 2)
+
+    def test_a_soft_course_stays_and_a_cut_out_stays_sharp(self):
+        edge = np.where(np.arange(64) < 32, 0, 255)
+        self.check_alphas({12: (self.RAMP, [2]), 14: (self.RAMP, [3]), 16: (self.RAMP, [1]), 17: (self.RAMP, [0]), 18: (edge, [2])}, (12, 14))
+
+    def test_every_material_of_a_picture_counts(self):
+        """One that cuts a shape out keeps the sharp alpha for all; one that does not look at the alpha changes nothing."""
+        self.check_alphas({19: (self.RAMP, [0, 2]), 22: (self.RAMP, [2, 1]), 23: (self.RAMP, [2, 0]), 24: (self.RAMP, [1, 2])}, (19, 23))
 
     def test_a_soft_course_goes_on_over_the_rim_of_a_picture_that_repeats(self):
         saw = np.tile(np.linspace(0, 255, 64), (64, 1))
@@ -1075,6 +1097,8 @@ class UpscaledPictures(unittest.TestCase):
         cases = (("ramp", np.clip(128 + x * 12, 0, 255), True), ("faint cloud", np.clip(60 - away * 2, 0, 60), True),
                  ("outline", np.where(away < 20, 255, 0), False), ("outline, one point soft", np.clip((20 - away) * 255, 0, 255), False),
                  ("a patch that lets some through", patch, False), ("ramp down one side", np.clip(128 + y * 12, 0, 255), True),
+                 ("edge across", np.where(y < 0, 0, 255), False), ("edge down", np.where(x < 0, 0, 255), False),
+                 ("faint edge", np.where(y < 0, 100, 140), True),
                  ("all the same", np.full((64, 64), 200), True), ("one point", np.full((1, 1), 7), True))
         for what, alpha, soft in cases:
             with self.subTest(what):
@@ -1139,6 +1163,13 @@ class Colour(unittest.TestCase):
         got = hd_bc.in_the_originals_colour(answer, original, False).astype(int)
         self.assertLess(got[:100].max(), 6)
         self.assertGreater(got[-100:].min(), 249)
+
+    def test_details_darker_than_black_stay_black(self):
+        """An answer that is too light as a whole, with details that are black already; and the other way round."""
+        stripes = np.where(np.arange(256) // 4 % 2, 60, 0)[:, None]
+        for original, answer, expected in ((10, stripes, (0, 40)), (245, 255 - stripes, (215, 255))):
+            got = hd_bc.in_the_originals_colour(self.points(answer, (256, 256)), self.points(original), True)
+            self.assertLessEqual(abs(np.sort(np.unique(got)).astype(int)[[0, -1]] - expected).max(), 2)
 
 
 @needs_numpy
