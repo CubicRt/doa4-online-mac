@@ -375,6 +375,12 @@ def levels_as_drawn(stage):
     return found
 
 
+def formats_and_sizes(stage):
+    """[(format, width, height)] of a stage.tp's pictures"""
+    words = [struct.unpack_from(">2I", head, 0x14) for kind, head in stage_file(stage)[2] if kind == b"TX2D"]
+    return [(base & 0xFF, (size & 0x1FFF) + 1, (size >> 13 & 0x1FFF) + 1) for base, size in words]
+
+
 def in_rows(kind, w, h, data):
     """A level of DOA2U's file with its rows from the top: the Xbox keeps uncompressed points in Z order."""
     if kind not in (0x06, 0x07):
@@ -1182,7 +1188,8 @@ class WithTheGames(unittest.TestCase):
 class SameAsBefore(WithTheGames):
     """The converter gives the bytes it gave when the reference was made: in every run, in any order of the stages, and until a change
     alters them. The reference comes from this same code, so it does not show that those bytes are right. That is for others: small
-    levels and LOD bias for DrawnFarAway and SmallLevels, with made-up files; the rest for SameAsTheOldConverter."""
+    levels and LOD bias for DrawnFarAway and SmallLevels, with made-up files; level 0 and the floor for SameAsTheOldConverter. Meshes,
+    sounds and the upscaled set were compared with the old converter when it moved here (93e01173) and are only held still by this."""
 
     def same(self, name, kind, got):
         for file, data, want in zip(("stage.tp", "stage_dat.bin"), got, self.stage_files("DOA2U_STAGES_REFERENCE", name, kind)):
@@ -1216,8 +1223,9 @@ class SameAsBefore(WithTheGames):
 
 @needs_numpy
 class SameAsTheOldConverter(WithTheGames):
-    """What the old converter gave, for the set with DOA2U's own pictures: every picture's level 0 and all of stage_dat.bin. It had no
-    small levels, and one LOD bias for everything, so it says nothing about those. The meshes are not compared here."""
+    """What the old converter gave, for the set with DOA2U's own pictures: every picture's format, size and level 0, and all of
+    stage_dat.bin. It had no small levels, and one LOD bias for everything, so it says nothing about those. The meshes are not compared
+    here."""
 
     def test_level_0_of_every_picture_and_the_floor(self):
         folder_of("DOA2U_STAGES_OLD_OUTPUT")
@@ -1230,6 +1238,7 @@ class SameAsTheOldConverter(WithTheGames):
                 new_stage, new_floor = convert.build_stage(name, self.sources)
                 new = levels_as_drawn(new_stage)
                 self.assertEqual(len(new), len(old))
+                self.assertEqual(formats_and_sizes(new_stage), formats_and_sizes(stage))
                 self.assertEqual([i for i, levels in enumerate(old) if new[i][0] != levels[0]], [], "pictures with another level 0")
                 self.assertTrue(new_floor == floor_file, "stage_dat.bin")
 

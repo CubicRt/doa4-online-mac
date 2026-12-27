@@ -10,20 +10,26 @@ sys.path). Exit codes: 0 done; 1 refused or failed (the refusal printed, nothing
 --from-game (run by DOA4 itself, one-pick spec 4.3): no DOA4 process check, no rename round trip, the templates derived
 first, and the run stops once N and M are written: exit 0 then means ready (the game's next start puts the library in
 place). --progress prints the `@` lines of importer's docstring on stdout, UTF-8, one whole line each.
+
+    python -m doa2u_importer stages --user-data P --game P (--doa2u P | --from-kept) [--from-game] [--progress]
+
+makes the three DOA2U stages; stages/run.py describes it. The exit codes are the same. It needs numpy and Pillow.
 """
 import argparse
 import os
 import sys
 
 from . import DATA_DIR, ImportRefused, importer
+from .stages import StagesRefused
 
 DEFAULT_EXPECTED = os.path.join(DATA_DIR, "expected_outputs.json")   # the package's data/, never the cwd (s5 N9)
 
 
 def parser():
     p = argparse.ArgumentParser(prog="python -m doa2u_importer",
-                                description="Import every DOA2U costume into <user data>/costumes/doa2u.")
-    sub = p.add_subparsers(dest="command", required=True, metavar="import")
+                                description="Import every DOA2U costume into <user data>/costumes/doa2u, or make the "
+                                            "DOA2U stages.")
+    sub = p.add_subparsers(dest="command", required=True, metavar="import|stages")
     imp = sub.add_parser("import", help="convert, plan and write the DOA2U library (about 25 minutes)",
                          description="Convert every DOA2U recipe with the DOA4 Character Editor's engine, plan the "
                                      "outfits and swap the new library into <user data>/costumes/doa2u.")
@@ -41,7 +47,32 @@ def parser():
     imp.add_argument("--progress", action="store_true", help="print the machine-readable @ lines on stdout")
     imp.add_argument("--probe-exe", default=None,
                      help="path to dead_or_alive_4[.exe] for headless --costume-probe-server")
+    stages = sub.add_parser("stages", help="make the three DOA2U stages (some seconds)",
+                            description="Make Frozen Peaks, New Zack Island and the Aquarium with DOA2U's own pictures and "
+                                        "leave them in <user data>/stages_work for the game's next start.")
+    stages.add_argument("--user-data", required=True, help="the DOA4 user data folder (it must exist)")
+    stages.add_argument("--game", required=True, help="the DOA4 folder holding stg.afs")
+    source = stages.add_mutually_exclusive_group(required=True)
+    source.add_argument("--doa2u", help="the DOA2U folder holding datadvd.afs (or its DOA2 subfolder)")
+    source.add_argument("--from-kept", action="store_true", help="use the DOA2U files that an earlier run kept")
+    stages.add_argument("--from-game", action="store_true",
+                        help="run from DOA4 itself (changes nothing: the stages always wait for the next start)")
+    stages.add_argument("--progress", action="store_true", help="print the machine-readable @ lines on stdout")
+    stages.add_argument("--write-expected", metavar="FILE",
+                        help="for developers: write the list of expected files to FILE instead of making the stages")
     return p
+
+
+def make_stages(args) -> int:
+    from .stages import run     # loads numpy and Pillow, which the costume import does without
+    try:
+        run.run_stages(args.user_data, game_dir=args.game, doa2u_dir=args.doa2u, from_kept=args.from_kept,
+                       from_game=args.from_game, write_expected=args.write_expected,
+                       progress=importer.emit if args.progress else None)
+    except StagesRefused as e:
+        print("stages refused: %s" % e, file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv=None) -> int:
@@ -50,6 +81,8 @@ def main(argv=None) -> int:
         args = parser().parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
+    if args.command == "stages":
+        return make_stages(args)
     modes = {}   # without the flags run_import gets exactly today's keywords (spec 4.3)
     if args.from_game:
         modes["from_game"] = True

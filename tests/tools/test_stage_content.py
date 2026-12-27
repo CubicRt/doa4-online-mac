@@ -71,6 +71,8 @@ ALLOWED_CONVERTER = {
     ("tools/doa2u_importer/stages/doa4_stage.py", "(numbers)"): {167: "the function that writes a material, field by field"},
     ("tools/doa2u_importer/stages/floor.py", "faces"): {36: "corner numbers of the 12 triangles of a box"},
     ("tools/doa2u_importer/stages/moving.py", "(numbers)"): {59: "the function that unpacks DXT1"},
+    ("tools/doa2u_importer/data/expected_stages.json", "(whole file)"): {32: "the sizes of the files we make, and the version"},
+    ("tools/doa2u_importer/data/expected_stages.json", "(numbers)"): {229: "the same sizes, and SHA-256 values in hex"},
 }
 ALLOWED_UPSCALED = {
     ("tools/doa2u_importer/stages/hd_bc.py", "TILING_TIDS"): {25: "picture numbers chosen by us: they repeat"},
