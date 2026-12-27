@@ -291,3 +291,24 @@ pass true.** Both Alpha-152s verified, zero GPU faults, clean shutdown.
 Native GPU busy was about 14.6–14.9ms through the heaviest combat; no skipped
 or middle-bridge or lower-tier windows counted. This is a strict measured
 window pass, not a proof that every individual frame in every mode is 60.
+
+Same final executable/profile, offline Watch mode CPU vs CPU regression:
+
+| Stage / roster | Active duration | Median/minimum FPS | Strict pass |
+| --- | --- | --- | --- |
+| Nassau Station (Halo), Alpha mirror | 30.1s | 60.0/59.9 | Yes |
+| The Crash Club Watch Tag, Alpha/Christie mirror | 30.1s | 60.0/59.9 | Yes |
+
+Crash Club had both Alphas active at all 20 checked points. Both runs shut
+down cleanly, no GPU faults. This samples multiple high-load stages, not
+exhaustive game/mode validation. The production patch is still on
+`experimental/metal-tile-authority`, with the original Mac branch unchanged.
+To reproduce the combined profile after rebuilding on this branch:
+
+```sh
+cmake --build --preset mac-arm64-metal
+DOA4_MAC_TILE_AUTHORITY_PERF=1 ./tools/run_macos.sh --offline
+```
+
+Keep the existing game settings at scale 3 and MSAA enabled to match the
+benchmark. Normal launch still uses the previously merged renderer defaults.
