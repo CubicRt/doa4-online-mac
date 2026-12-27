@@ -250,6 +250,73 @@ class Sources {
   std::map<uint16_t, File> files_;
 };
 
+// The sources of one slot, checked. Returns "" or the cause; a source with a cause is never passed to the generator.
+std::string Fetch(Sources& sources, const MakeDef& def, std::shared_ptr<const std::vector<uint8_t>>* source,
+                  std::shared_ptr<const std::vector<uint8_t>>* metal) {
+  bool missing = false, differs = false;
+  *source = sources.Get(def.source_file, def.source_size, def.source_sha1, &missing, &differs);
+  if (*source && def.metal_sha1) *metal = sources.Get(def.metal_file, def.metal_size, def.metal_sha1, &missing, &differs);
+  if (!missing && !differs) return {};
+  // The metal is looked for only when the body is good.
+  const std::string file = *source ? std::to_string(def.metal_file) + " (metal)" : std::to_string(def.source_file);
+  return "source " + file + (missing ? " missing" : " differs");
+}
+
+// The slot table a Status was loaded from, by its slots' own rows.
+SlotTable SlotsOf(const Status& s) {
+  SlotTable slots{};
+  for (size_t i = 0; i < kSlotCount; ++i) slots[i] = *s.slots[i].def;
+  return slots;
+}
+
+// The generator for every job, on up to `threads` workers (this thread is one of them). Nothing else runs on the others.
+void Generate(const SlotTable& slots, const Generator& generate, unsigned threads, std::vector<Job>& jobs) {
+  if (jobs.empty()) return;
+  const auto run = [&slots, &generate](Job& job) {
+    try {
+      std::string why;
+      std::span<const uint8_t> metal;
+      if (job.metal) metal = *job.metal;
+      std::optional<std::vector<uint8_t>> made = generate(slots[job.slot].name, *job.source, metal, &why);
+      if (made) {
+        job.made = std::move(made);
+      } else {
+        job.cause = "generator: " + why;
+      }
+    } catch (const std::exception& e) {
+      job.cause = std::string("generator: ") + e.what();
+    } catch (...) {
+      job.cause = "generator: unknown exception";
+    }
+    job.source.reset();  // the last slot made from a file frees it
+    job.metal.reset();
+  };
+  std::atomic<size_t> next{0};
+  const auto worker = [&jobs, &next, &run] {
+    for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
+      try {
+        run(jobs[j]);
+      } catch (...) {  // what run's own handlers throw (no memory for a cause): the job is left without a result
+      }
+    }
+  };
+  struct Joined {
+    std::vector<std::thread> threads;
+    ~Joined() {
+      for (std::thread& t : threads) t.join();
+    }
+  } joined;
+  const size_t workers = std::min<size_t>(threads, jobs.size());
+  for (size_t t = 1; t < workers; ++t) {
+    try {
+      joined.threads.emplace_back(worker);
+    } catch (...) {
+      break;  // no more threads: the ones there are make the rest
+    }
+  }
+  worker();
+}
+
 void Body(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs, const fs::path& folder,
           const fs::path& game_root, const GuestBytes& guest, const MakeOptions& opt, Work& w) {
   // Which slots are good, and which of those the manifest names. A slot is good when its usable line names a file that
@@ -308,68 +375,17 @@ void Body(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs, c
         continue;
       }
       reserved += slots[i].size;
-      bool missing = false, differs = false;
-      const MakeDef& def = defs[i];
-      std::shared_ptr<const std::vector<uint8_t>> source =
-          sources.Get(def.source_file, def.source_size, def.source_sha1, &missing, &differs);
-      std::shared_ptr<const std::vector<uint8_t>> metal;
-      if (source && def.metal_sha1) metal = sources.Get(def.metal_file, def.metal_size, def.metal_sha1, &missing, &differs);
-      if (missing || differs) {  // never passed to the generator
-        // The metal is looked for only when the body is good.
-        const std::string file = source ? std::to_string(def.metal_file) + " (metal)" : std::to_string(def.source_file);
-        NotMade(w, i, "source " + file + (missing ? " missing" : " differs"));
+      std::shared_ptr<const std::vector<uint8_t>> source, metal;
+      const std::string cause = Fetch(sources, defs[i], &source, &metal);
+      if (!cause.empty()) {
+        NotMade(w, i, cause);
         continue;
       }
       jobs.push_back(Job{i, std::move(source), std::move(metal), std::nullopt, {}});
     }
   }
 
-  // The generator, on up to opt.threads workers (this thread is one of them). Nothing else runs on the others.
-  if (!jobs.empty()) {
-    const auto run = [&slots, &opt](Job& job) {
-      try {
-        std::string why;
-        std::span<const uint8_t> metal;
-        if (job.metal) metal = *job.metal;
-        std::optional<std::vector<uint8_t>> made = opt.generate(slots[job.slot].name, *job.source, metal, &why);
-        if (made) {
-          job.made = std::move(made);
-        } else {
-          job.cause = "generator: " + why;
-        }
-      } catch (const std::exception& e) {
-        job.cause = std::string("generator: ") + e.what();
-      } catch (...) {
-        job.cause = "generator: unknown exception";
-      }
-      job.source.reset();  // the last slot made from a file frees it
-      job.metal.reset();
-    };
-    std::atomic<size_t> next{0};
-    const auto worker = [&jobs, &next, &run] {
-      for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
-        try {
-          run(jobs[j]);
-        } catch (...) {  // what run's own handlers throw (no memory for a cause): the job is left without a result
-        }
-      }
-    };
-    struct Joined {
-      std::vector<std::thread> threads;
-      ~Joined() {
-        for (std::thread& t : threads) t.join();
-      }
-    } joined;
-    const size_t workers = std::min<size_t>(opt.threads, jobs.size());
-    for (size_t t = 1; t < workers; ++t) {
-      try {
-        joined.threads.emplace_back(worker);
-      } catch (...) {
-        break;  // no more threads: the ones there are make the rest
-      }
-    }
-    worker();
-  }
+  Generate(slots, opt.generate, opt.threads, jobs);
 
   // Back on this thread, in table order: each result's size and SHA-1, then the write.
   const std::string tag = PlainTag(opt.temp_tag);
@@ -533,6 +549,51 @@ const std::array<MakeDef, kSlotCount>& MakeDefs() {
     return defs;
   }();
   return kDefs;
+}
+
+size_t MakeInMemory(const std::array<MakeDef, kSlotCount>& defs, const std::filesystem::path& game_root,
+                    const GuestBytes& guest, const Generator& generate, unsigned threads, Status* status) {
+  if (!generate || !status->usable || status->slots.size() != kSlotCount) return 0;
+  const auto keeps = [status](size_t i, const std::string& cause) {
+    status->notes.push_back(std::string(status->slots[i].def->name) + ": not made in memory: " + cause);
+  };
+  size_t made = 0;
+  try {
+    const SlotTable slots = SlotsOf(*status);
+    std::vector<Job> jobs;
+    Sources sources(game_root, guest);
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      if (!status->slots[i].stand_in) continue;
+      Job job;
+      job.slot = i;
+      job.cause = Fetch(sources, defs[i], &job.source, &job.metal);
+      if (job.cause.empty()) {
+        jobs.push_back(std::move(job));
+      } else {
+        keeps(i, job.cause);
+      }
+    }
+    Generate(slots, generate, threads, jobs);
+    for (Job& job : jobs) {
+      LoadedSlot& l = status->slots[job.slot];
+      if (!job.made) {
+        keeps(job.slot, job.cause.empty() ? std::string("generator: unknown exception") : job.cause);
+      } else if (job.made->size() != l.def->size || Sha1Of(*job.made) != l.def->sha1) {
+        keeps(job.slot, "made file fails its check");
+      } else {
+        l.tpr = std::make_shared<afs::MemorySource>(std::move(*job.made));
+        l.stand_in = false;
+        l.in_memory = true;
+        ++made;
+      }
+      job.made.reset();
+    }
+  } catch (const std::exception& e) {
+    status->notes.push_back(std::string("in memory: stopped: ") + e.what());
+  } catch (...) {
+    status->notes.push_back("in memory: stopped: unknown exception");
+  }
+  return made;
 }
 
 MakeReport MakeMissing(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs,

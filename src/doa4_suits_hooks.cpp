@@ -100,6 +100,9 @@
 
 #include "doa4_suits_hooks.h"
 #include "rollback/rb_render_skip_hooks.h"
+#if defined(DOA4_ROLLBACK)
+#include <rex/savestate.h>
+#endif
 
 #include <xmmintrin.h>
 
@@ -1164,7 +1167,8 @@ void FinalizeEnterCostumeStep(PPCContext& ctx, uint8_t* base, QuickPickerEnterCo
   if (new_char >= doa4::rpo::catalog::kCharCount) return;
   const auto local_cat = LocalCatalogCopy();
   const uint32_t raw_actual =
-      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr);
+      qp::CostumeCountFor(uint8_t(new_char), *enter.fixed.select, *enter.fixed.max, local_cat ? &*local_cat : nullptr,
+                          gate::RoomAlpha152());
   const uint32_t list_count = qp::PickerCountWithRandom(raw_actual);
   const uint32_t actual_count = rcs::ActualCountFromList(list_count);
   rex::memory::store_and_swap<uint32_t>(base + enter.picker + qp::kCountOffset, list_count);
@@ -3305,6 +3309,10 @@ int AgeWanted() {
 
 REX_HOOK_RAW(sub_82373E50) {
   const uint32_t state = ctx.r3.u32;
+#if defined(DOA4_ROLLBACK)
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kWorkerMorph,
+                                                 rex::savestate::IsGpuDiscardActive());
+#endif
   if (doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kWorkerMeshGroup)) {
     // Preserve the exact 1-bit parity clear at *(state + 0x50) so the mesh-group object stays clean
     // for the next live frame while skipping bust-age + vertex morph / draw-list submission.

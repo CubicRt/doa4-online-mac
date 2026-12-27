@@ -210,6 +210,7 @@ struct FrameLine {
   // T15f fix 2 (plan R-34, ledger R271, Y5): the time BuildBlock's copy loop took (two now_us readings around it, only
   // when the loop runs, at a parked cut; 0 otherwise). Not in boundary_us, which times Boundary(n) only.
   uint64_t nv_us = 0;
+  uint64_t block_us = 0;  // BuildBlock's whole time (nv_us is part of it)
   uint64_t ctx_bytes = 0, stack_bytes = 0, record_bytes = 0;
   uint64_t nv_bytes = 0;  // T15f (fix 2, R-34): the sets copied at this cut, kind 1 and host kind 2 rows (kNvSetBytes
                           // each), in the bytes sum; not the memory the saved rows' nv arrays hold (1636 bytes in every

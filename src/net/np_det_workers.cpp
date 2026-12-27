@@ -333,6 +333,19 @@ bool RpoWorkersSwitchOn() {
   return on;
 }
 
+// The worker order of a player's DOA ONLINE room (g_rpo_workers). A recorded test pair is an np session, which would run its
+// workers in the session's own order: DOA4_RPO_LANES_TEST=1 with a session in mode 0 gives such a pair the players' order.
+bool RpoOrder() {
+  if (!doa4::np::Active()) return true;
+  static const bool test = [] {
+    const char* e = TestSwitch("DOA4_RPO_LANES_TEST");
+    const bool v = e != nullptr && e[0] == '1' && Mode() == 0;
+    if (v) LogLine("job workers: DOA ONLINE's own order in this session (test switch DOA4_RPO_LANES_TEST=1)");
+    return v;
+  }();
+  return test;
+}
+
 void RpoPlaceThis(uint32_t tid, uint32_t done, uint32_t wait, const uint8_t* base) {
   const uint32_t entry = ThreadStart();
   if (!rpo_workers::IsJobWorkerEntry(entry)) {
@@ -385,6 +398,7 @@ void WorkersPreFrame(uint32_t frame, uint8_t* base) {
 
 void WorkerCreated(uint32_t start, uint32_t tid) {
   if (std::find(std::begin(kWorkerEntries), std::end(kWorkerEntries), start) == std::end(kWorkerEntries)) return;
+  if (doa4::np::Active() && RpoOrder()) RpoWorkerCreated(start, tid);  // a recorded test pair in the players' order
   const bool lanes_mode = Mode() == 4;  // decided before any guest thread (CurrentMeta); read holding no lock (review M8)
   bool full = false;
   {
@@ -444,8 +458,9 @@ REX_HOOK_RAW(sub_827921C0) {
     g_serial_mu.unlock();
   }
   StageArrive();  // issue #10: counted before the original call signals this worker's done event
-  if (!doa4::np::Active()) {
+  if (RpoOrder()) {
     const uint32_t done = ctx.r3.u32, wait = ctx.r4.u32;
+    if (t_rpo_rank >= 0) doa4::rb::render_skip::hooks::SectionEnd(doa4::np::rpo_workers::LaneOfWorker(t_rpo_rank));
     if (t_rpo_round != 0) {
       g_rpo_workers.WorkerEnd(t_rpo_rank, t_rpo_round);
       t_rpo_round = 0;
@@ -462,6 +477,7 @@ REX_HOOK_RAW(sub_827921C0) {
     __imp__sub_827921C0(ctx, base);
     if (t_rpo_rank >= 0) {
       g_rpo_workers.WorkerWake(t_rpo_rank, kRpoWorkerTimeout, &t_rpo_round);
+      doa4::rb::render_skip::hooks::SectionBegin();
     }
     return;
   }
@@ -492,6 +508,7 @@ REX_HOOK_RAW(sub_827921C0) {
     if (t_lane == -2) {
       t_lane = PlaceThis(tid, done, wait, base);
     } else if (t_lane >= 0) {
+      doa4::rb::render_skip::hooks::SectionEnd(doa4::np::rpo_workers::LaneOfWorker(t_lane));
       eng::CpuSectionEnd();
       eng::WorkerEnd(t_lane, done, wait);
     }
@@ -500,6 +517,7 @@ REX_HOOK_RAW(sub_827921C0) {
     if (t_lane >= 0) {
       eng::WorkerWake(t_lane);
       eng::CpuSectionBegin();
+      doa4::rb::render_skip::hooks::SectionBegin();
     }
     return;
   }
@@ -563,7 +581,7 @@ REX_HOOK_RAW(sub_82792140) {
   if (lanes_main && lr == 0x824F491Cu) eng::MainReachedMid();
   // Issue #10: the round opens at the first start event (+20; the five are set in order +20 to +36). The call site is read first,
   // so other SetEvent calls pay one compare.
-  const bool rpo_main = !doa4::np::Active() && (lr == 0x824F48ACu || lr == 0x824F491Cu) && IsMainThread();
+  const bool rpo_main = RpoOrder() && (lr == 0x824F48ACu || lr == 0x824F491Cu) && IsMainThread();
   if (lr == 0x824F48ACu && handle == Be32(base, kPool + 20) && IsMainThread()) {
     StageRoundStart();
     if (rpo_main) {
@@ -630,16 +648,20 @@ REX_HOOK_RAW(sub_82791190) {
   if (doa4::np::Active() && t_lane >= 0 && ctx.r3.u32 == Be32(base, kPool + 60) && Mode() == 4) {
     const int w = t_lane;
     eng::MidWaitBegin(w);
+    const uint64_t t0 = doa4::rb::render_skip::hooks::NowUs();
     __imp__sub_82791190(ctx, base);
+    doa4::rb::render_skip::hooks::SectionPause(doa4::rb::render_skip::hooks::NowUs() - t0);
     eng::MidWaitEnd(w);
     eng::StallTest(w);
     return;
   }
-  if (!doa4::np::Active() && t_rpo_rank >= 0 && t_rpo_round != 0 && ctx.r3.u32 == Be32(base, kPool + 60)) {
+  if (t_rpo_rank >= 0 && t_rpo_round != 0 && RpoOrder() && ctx.r3.u32 == Be32(base, kPool + 60)) {
     const int w = t_rpo_rank;
     const uint64_t r = t_rpo_round;
     g_rpo_workers.WorkerMidWaitBegin(w, r);
+    const uint64_t t0 = doa4::rb::render_skip::hooks::NowUs();
     __imp__sub_82791190(ctx, base);
+    doa4::rb::render_skip::hooks::SectionPause(doa4::rb::render_skip::hooks::NowUs() - t0);
     g_rpo_workers.WorkerMidWaitEnd(w, r);
     return;
   }
@@ -669,7 +691,7 @@ REX_HOOK_RAW(sub_827922E0) {
                                ? doa4::rb::render_skip::hooks::NowUs()
                                : 0u;
 #endif
-  if (!doa4::np::Active()) {
+  if (RpoOrder()) {
     if (main_join) g_rpo_workers.MainBeforeJoin();
     __imp__sub_827922E0(ctx, base);
     if (main_join) g_rpo_workers.MainAfterJoin();

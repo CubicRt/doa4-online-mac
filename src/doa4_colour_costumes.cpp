@@ -223,10 +223,15 @@ bool Installed(InstallOutcome outcome) { return outcome == InstallOutcome::kInst
 std::string Status::Summary() const {
   if (slots.empty()) return "colour costumes: off";
   if (!usable) return "colour costumes: not installed (see the notes)";
-  size_t stand_ins = 0;
-  for (const LoadedSlot& l : slots) stand_ins += l.stand_in ? 1 : 0;
-  return "colour costumes: " + std::to_string(slots.size()) + " slots, " + std::to_string(slots.size() - stand_ins) +
-         " from files, " + std::to_string(stand_ins) + " stand-ins";
+  size_t stand_ins = 0, in_memory = 0;
+  for (const LoadedSlot& l : slots) {
+    stand_ins += l.stand_in ? 1 : 0;
+    in_memory += l.in_memory ? 1 : 0;
+  }
+  return "colour costumes: " + std::to_string(slots.size()) + " slots, " +
+         std::to_string(slots.size() - stand_ins - in_memory) + " from files, " +
+         (in_memory ? std::to_string(in_memory) + " made in memory, " : std::string()) + std::to_string(stand_ins) +
+         " stand-ins";
 }
 
 Status Load(const std::filesystem::path& folder, const std::filesystem::path& game_root, const GuestBytes& guest,

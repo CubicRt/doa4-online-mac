@@ -139,6 +139,14 @@ struct MakeReport {
 MakeReport MakeMissing(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs,
                        const std::filesystem::path& folder, const std::filesystem::path& game_root,
                        const GuestBytes& guest, const MakeOptions& opt);
+// What Load left on a stand-in, made in memory: every slot of *status with stand_in set is generated from its sources
+// (checked as in MakeMissing), and a result that has the slot's size and SHA-1 becomes its bytes (stand_in false, in_memory
+// true). For a PC whose folder lacks a file or cannot be written: a stand-in would show Alpha's original smoke round a
+// recoloured body. Returns how many were made. A slot that cannot be made keeps its stand-in, with a note "<slot>: not
+// made in memory: <cause>" (the causes of MakeMissing). Writes nothing to disk. Nothing when *status
+// is not usable.
+size_t MakeInMemory(const std::array<MakeDef, kSlotCount>& defs, const std::filesystem::path& game_root,
+                    const GuestBytes& guest, const Generator& generate, unsigned threads, Status* status);
 std::string MakeTempTag();  // "<process id>-<steady clock ticks>"
 
 }  // namespace doa4::colour_costumes

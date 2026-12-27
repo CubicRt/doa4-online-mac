@@ -3,6 +3,7 @@
 
 #if defined(DOA4_ROLLBACK)
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -46,6 +47,8 @@ REX_EXTERN(__imp__sub_824F3E68);
 REX_EXTERN(__imp__sub_824F4398);
 REX_EXTERN(__imp__sub_82349E50);
 REX_EXTERN(__imp__sub_8235A3E8);
+REX_EXTERN(__imp__sub_8233A0B8);
+REX_EXTERN(__imp__sub_82344940);
 REX_EXTERN(sub_827839D8);
 REX_EXTERN(sub_82783A70);
 }
@@ -72,7 +75,10 @@ const EnvSkipConfig& ReadEnvSkipOnce() {
   return cfg;
 }
 
+std::atomic<int64_t> g_mask_override{-1};  // rung 2's sweep; -1: none
+
 uint32_t ReadSkipMaskNow() {
+  if (const int64_t o = g_mask_override.load(std::memory_order_acquire); o >= 0) return static_cast<uint32_t>(o) & kAllBits;
   const EnvSkipConfig& cfg = ReadEnvSkipOnce();
   if (cfg.explicit_set) return cfg.explicit_mask;
   return ResolveSkipMask(nullptr, doa4::np::OnlineRollbackActive());
@@ -98,6 +104,8 @@ ProfilerState& Prof() {
 
 bool ProfileEnabled() { return ReadProfileOnce(); }
 uint32_t ActiveSkipMask() { return ReadSkipMaskNow(); }
+void SetMaskOverrideForTest(uint32_t mask) { g_mask_override.store(int64_t(mask), std::memory_order_release); }
+void ClearMaskOverrideForTest() { g_mask_override.store(-1, std::memory_order_release); }
 
 bool ShouldSkipNow(uint32_t bit) {
   return ShouldSkip(ReadSkipMaskNow(), bit, rex::savestate::IsGpuDiscardActive());
@@ -144,6 +152,26 @@ void LogSummary() {
   }
   if (!resim_line.empty()) REXLOG_INFO("{}", resim_line);
   if (!live_line.empty()) REXLOG_INFO("{}", live_line);
+}
+
+namespace {
+thread_local uint64_t t_section_t0 = 0;  // 0: no section timed
+thread_local uint64_t t_section_paused = 0;
+}  // namespace
+
+void SectionBegin() {
+  t_section_t0 = ReadProfileOnce() ? NowUs() : 0u;
+  t_section_paused = 0;
+}
+
+void SectionPause(uint64_t us) { t_section_paused += us; }
+
+void SectionEnd(int lane) {
+  if (t_section_t0 == 0u) return;
+  const uint64_t us = NowUs() - t_section_t0;
+  t_section_t0 = 0;
+  RecordPhase(lane == 0 ? Phase::kLaneA : lane == 1 ? Phase::kLaneB : Phase::kFreeWorkers,
+              rex::savestate::IsGpuDiscardActive(), us > t_section_paused ? us - t_section_paused : 0u);
 }
 
 ScopedPhase::ScopedPhase(Phase p, bool discard)
@@ -343,6 +371,7 @@ REX_HOOK_RAW(sub_824F4398) {
 // Worker-thread fighter model pass parts draw (sub_82349E50, called by 4 fighter-model workers).
 // Queue draining in worker_DrainFighterModelJobQueue (0x8234A038) still runs untouched.
 REX_HOOK_RAW(sub_82349E50) {
+  rsh::ScopedPhase prof(rs::Phase::kWorkerModelStep, rex::savestate::IsGpuDiscardActive());
   if (rsh::ShouldSkipNow(rs::kWorkerFighterModel)) return;
   __imp__sub_82349E50(ctx, base);
 }
@@ -350,8 +379,22 @@ REX_HOOK_RAW(sub_82349E50) {
 // Worker-thread cloth GPU vertex-buffer write (sub_8235A3E8, called by 5 cloth workers).
 // Cloth physics step (sub_82357438) still runs so hair/cloth stays continuous across rollbacks.
 REX_HOOK_RAW(sub_8235A3E8) {
+  rsh::ScopedPhase prof(rs::Phase::kWorkerClothWrite, rex::savestate::IsGpuDiscardActive());
   if (rsh::ShouldSkipNow(rs::kWorkerClothVb)) return;
   __imp__sub_8235A3E8(ctx, base);
+}
+
+// Profile only: normals of the meshes that chains, sheets and springs have bent (gfx_RecomputePartNormals). Never skip
+// it: the 2026-12-26 Tag sweep still had other .data after 8 re-simulated frames in half of the windows.
+REX_HOOK_RAW(sub_8233A0B8) {
+  rsh::ScopedPhase prof(rs::Phase::kWorkerNormals, rex::savestate::IsGpuDiscardActive());
+  __imp__sub_8233A0B8(ctx, base);
+}
+
+// Profile only: vertex positions copied between meshes of a model (gfx_CopyMeshVertexPositions).
+REX_HOOK_RAW(sub_82344940) {
+  rsh::ScopedPhase prof(rs::Phase::kWorkerVertexCopy, rex::savestate::IsGpuDiscardActive());
+  __imp__sub_82344940(ctx, base);
 }
 
 #endif  // defined(DOA4_ROLLBACK)

@@ -855,15 +855,16 @@ static void LocalCatalogBuilder() {
       {cat::kHelenaChar, 11, 36, false, 1, 1, FakeHash(11)},      // DOAX2 suit on Helena
       {cat::kKokoroChar, 15, 40, false, 1, 1, FakeHash(12)},      // colour slot on Kokoro
       {cat::kChristieChar, 25, 50, false, 4, 2, FakeHash(13)},    // DOA2U outfit on Christie
-      {cat::kAlpha152Char, 1, 60, true, 1, 1, FakeHash(14)},      // Alpha-152 red: MUST be excluded
-      {cat::kAlpha152Char, 21, 61, false, 1, 1, FakeHash(15)},    // Alpha-152 appended: MUST be excluded
+      {cat::kAlpha152Char, 1, 60, true, 1, 1, FakeHash(14)},      // Alpha-152 red: takes over COS. 2
+      {cat::kAlpha152Char, 21, 61, false, 1, 1, FakeHash(15)},    // Alpha-152 appended
+      {cat::kAlpha152Char, 22, 62, false, 1, 1, FakeHash(17)},    // and a second one after it
       {5, 1, 70, true, 1, 1, FakeHash(16)},                       // replacing extra on Kasumi
   };
 
   // Extras OFF: appended costumes start right at RetailMax[c].
   {
     const cat::Catalog c = gate::BuildLocalCatalog(m, {false, false, false}, applied);
-    CHECK(c.entries.size() == 5);
+    CHECK(c.entries.size() == 8);
     const auto* hel_o = cat::FindByCostume(c, cat::kHelenaChar, m.by_character[cat::kHelenaChar]);
     const auto* hel_s = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(m.by_character[cat::kHelenaChar] + 1));
     CHECK(hel_o != nullptr && hel_o->kind == cat::EntryKind::kCustomAppended && hel_o->first_model == 30 &&
@@ -875,9 +876,17 @@ static void LocalCatalogBuilder() {
     CHECK(chr != nullptr && chr->first_model == 50 && chr->underwear == 4 && chr->rows == 2);
     const auto* kas = cat::FindByCostume(c, 5, 1);
     CHECK(kas != nullptr && kas->kind == cat::EntryKind::kCustomReplaced && kas->first_model == 70);
-    // Alpha-152 excluded
-    CHECK(cat::FindByModel(c, cat::kAlpha152Char, 60).entry == nullptr);
-    CHECK(cat::FindByModel(c, cat::kAlpha152Char, 61).entry == nullptr);
+    // Alpha-152 like everyone else: the replaced COS. 2 keeps its number, the appended ones follow her retail costumes.
+    const uint8_t a0 = m.by_character[cat::kAlpha152Char];
+    const auto* al_r = cat::FindByCostume(c, cat::kAlpha152Char, 1);
+    const auto* al_1 = cat::FindByCostume(c, cat::kAlpha152Char, a0);
+    const auto* al_2 = cat::FindByCostume(c, cat::kAlpha152Char, uint8_t(a0 + 1));
+    CHECK(al_r != nullptr && al_r->kind == cat::EntryKind::kCustomReplaced && al_r->first_model == 60 &&
+          al_r->identity == FakeHash(14));
+    CHECK(al_1 != nullptr && al_1->kind == cat::EntryKind::kCustomAppended && al_1->first_model == 61 &&
+          al_1->identity == FakeHash(15));
+    CHECK(al_2 != nullptr && al_2->first_model == 62 && al_2->identity == FakeHash(17));
+    CHECK(cat::TotalCountFor(&c, cat::kAlpha152Char, a0) == uint8_t(a0 + 2));
     // Encodes & decodes cleanly
     const std::vector<uint8_t> enc = cat::Encode(c);
     CHECK(!enc.empty());
@@ -888,7 +897,7 @@ static void LocalCatalogBuilder() {
   // Extras ON: Helena (+1), Kokoro (+2), Christie (+1) shift appended costume_index accordingly!
   {
     const cat::Catalog c = gate::BuildLocalCatalog(m, {true, true, true}, applied);
-    CHECK(c.entries.size() == 9);  // 5 custom + 4 retail additions (1 Helena, 2 Kokoro, 1 Christie)
+    CHECK(c.entries.size() == 12);  // 8 custom + 4 retail additions (1 Helena, 2 Kokoro, 1 Christie)
     const uint8_t h0 = m.by_character[cat::kHelenaChar];
     const auto* hel_ex = cat::FindByCostume(c, cat::kHelenaChar, h0);
     const auto* hel_o = cat::FindByCostume(c, cat::kHelenaChar, uint8_t(h0 + 1));
@@ -1508,19 +1517,30 @@ static void Alpha152RoomParityTests() {
     CHECK(State(grid_on, 22) == 3 && State(grid_on, 23) == 3);
   }
 
-  // WriteRoomRow, WriteSharedRoomRow, WriteRoomSnapshot populate Alpha-152's retail costume count when true,
-  // keeping custom catalog entries for Alpha-152 excluded.
+  // WriteRoomRow, WriteSharedRoomRow, WriteRoomSnapshot: with Alpha-152 on, she is counted like every other character
+  // (retail costumes plus what the catalog appends; a replaced costume adds none). Off, she stays at 1 / 1 / 0 whatever
+  // the catalog holds: the catalog is published in every room.
   {
     cat::Catalog custom;
     custom.entries.push_back({5, cat::EntryKind::kCustomAppended, kMaxima[5], 21, 1, 1, FakeHash(61), 0});
-    custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomAppended, kMaxima[gate::kAlpha152Char], 40, 1, 1,
-                              FakeHash(62), 0});
+    custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomReplaced, 1, 39, 1, 1, FakeHash(60), 0});
+    for (uint8_t i = 0; i < 3; ++i) {
+      custom.entries.push_back({gate::kAlpha152Char, cat::EntryKind::kCustomAppended,
+                                uint8_t(kMaxima[gate::kAlpha152Char] + i), uint8_t(40 + i), 1, 1, FakeHash(uint8_t(62 + i)), 0});
+    }
+    const uint8_t alpha_all = uint8_t(kMaxima[gate::kAlpha152Char] + 3);
+    const cat::Catalog bare;  // a player with none of her costumes
 
     std::vector<uint8_t> row_on(25, 0), row_off(25, 0);
     gate::WriteRoomRow(row_off, s, m, &custom, false);
     gate::WriteRoomRow(row_on, s, m, &custom, true);
     CHECK(row_off[gate::kAlpha152Char] == 1);
-    CHECK(row_on[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);  // retail max, custom excluded
+    CHECK(row_on[gate::kAlpha152Char] == alpha_all);
+    std::vector<uint8_t> row_bare(25, 0), row_none(25, 0);
+    gate::WriteRoomRow(row_bare, s, m, &bare, true);
+    gate::WriteRoomRow(row_none, s, m, nullptr, true);
+    CHECK(row_bare[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    CHECK(row_none[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
     CHECK(row_on[5] == uint8_t(kMaxima[5] + 1));
 
     std::vector<uint8_t> shared_on(25, 2), shared_off(25, 2);
@@ -1529,18 +1549,29 @@ static void Alpha152RoomParityTests() {
     gate::WriteSharedRoomRow(shared_off, s, m, &custom, false);
     gate::WriteSharedRoomRow(shared_on, s, m, &custom, true);
     CHECK(shared_off[gate::kAlpha152Char] == 1);
-    CHECK(shared_on[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    CHECK(shared_on[gate::kAlpha152Char] == alpha_all);
 
-    std::vector<uint8_t> shared_null(25, 2);
-    shared_null[gate::kAlpha152Char] = 99;
+    // The peer's catalog is not here yet: the count the peer sent stands (it is the peer's own total), a lower one is
+    // raised to retail. Off: 1, whatever was sent.
+    std::vector<uint8_t> shared_null(25, 2), shared_low(25, 2), shared_null_off(25, 2);
+    shared_null[gate::kAlpha152Char] = alpha_all;
+    shared_low[gate::kAlpha152Char] = 1;
+    shared_null_off[gate::kAlpha152Char] = alpha_all;
     gate::WriteSharedRoomRow(shared_null, s, m, nullptr, true);
-    CHECK(shared_null[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    gate::WriteSharedRoomRow(shared_low, s, m, nullptr, true);
+    gate::WriteSharedRoomRow(shared_null_off, s, m, nullptr, false);
+    CHECK(shared_null[gate::kAlpha152Char] == alpha_all);
+    CHECK(shared_low[gate::kAlpha152Char] == kMaxima[gate::kAlpha152Char]);
+    CHECK(shared_null_off[gate::kAlpha152Char] == 1);
+
+    // Both PCs list the same number for one player: the owner's own row and the other PC's row for that player.
+    CHECK(row_on[gate::kAlpha152Char] == shared_on[gate::kAlpha152Char]);
 
     std::vector<uint8_t> snap_on(36, 0x5A), snap_off(36, 0x5A);
     CHECK(gate::WriteRoomSnapshot(snap_off, s, m, &custom, false));
     CHECK(gate::WriteRoomSnapshot(snap_on, s, m, &custom, true));
     CHECK(snap_off[2 + kAlphaProfile] == 0);
-    CHECK(snap_on[2 + kAlphaProfile] == kMaxima[gate::kAlpha152Char]);
+    CHECK(snap_on[2 + kAlphaProfile] == alpha_all);
   }
 
   // SwitchByte: inside room follows room_alpha152; outside room follows offline_alpha152; 1-arg compatibility preserved.

@@ -63,6 +63,20 @@ const char* PhaseName(Phase p) {
     case Phase::kPostProcess: return "post";
     case Phase::kHudDraw: return "hud";
     case Phase::kFramePresent: return "present";
+    case Phase::kLaneA: return "lane_a";
+    case Phase::kLaneB: return "lane_b";
+    case Phase::kFreeWorkers: return "cloth_workers";
+    case Phase::kWorkerMorph: return "w_morph";
+    case Phase::kWorkerModelStep: return "w_model";
+    case Phase::kWorkerNormals: return "w_normals";
+    case Phase::kWorkerVertexCopy: return "w_vcopy";
+    case Phase::kWorkerClothWrite: return "w_cloth_vb";
+    case Phase::kCut: return "cut";
+    case Phase::kCutPark: return "cut_park";
+    case Phase::kCutThreadSets: return "cut_nv";
+    case Phase::kCutBoundary: return "cut_boundary";
+    case Phase::kCutHostSnap: return "cut_hostsnap";
+    case Phase::kCutBlock: return "cut_block";
     case Phase::kCount: break;
   }
   return "?";

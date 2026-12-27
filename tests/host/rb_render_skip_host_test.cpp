@@ -2,6 +2,7 @@
 #include "rollback/rb_render_skip.h"
 
 #include <cstdio>
+#include <set>
 #include <string>
 
 namespace rs = doa4::rb::render_skip;
@@ -41,6 +42,7 @@ void TestParseSkipMask() {
   Check(rs::ParseSkipMask("0xZZ") == 0u, "malformed hex falls back to 0");
   Check(rs::ParseSkipMask("0x380") == (rs::kWorkerFighterModel | rs::kWorkerMeshGroup | rs::kWorkerClothVb),
         "hex 0x380 selects all three worker draw skip bits");
+  Check(rs::ParseSkipMask("0x200") == 0x200u && rs::ParseSkipMask("0x400") == 0u, "bit 9 is the last one");
 
   Check(rs::ResolveSkipMask(nullptr, true) == 0u, "unset env with data sweep active -> 0");
   Check(rs::ResolveSkipMask("", true) == 0u, "empty env with data sweep active -> 0");
@@ -64,6 +66,26 @@ void TestShouldSkip() {
   Check(!rs::ShouldSkip(0u, rs::kFighterDraw, true), "never skips when mask is 0");
   Check(rs::ShouldSkip(rs::kFighterDraw, rs::kFighterDraw, true), "skips matching bit when discard active");
   Check(!rs::ShouldSkip(rs::kFighterDraw, rs::kHudDraw, true), "does not skip unmasked bit");
+}
+
+void TestPhaseLine() {
+  std::set<std::string> names;
+  rs::PhaseProfiler prof;
+  for (size_t i = 0; i < rs::PhaseProfiler::kPhaseCount; ++i) {
+    const auto p = static_cast<rs::Phase>(i);
+    Check(std::string(rs::PhaseName(p)) != "?", "every phase has a name");
+    names.insert(rs::PhaseName(p));
+    prof.Record(p, true, 100000 + i);  // six digits each: a long run's worst line
+  }
+  Check(names.size() == rs::PhaseProfiler::kPhaseCount, "phase names differ");
+  const std::string line = prof.FormatLine(true, rs::kAllBits);
+  bool all = true;
+  for (size_t i = 1; i < rs::PhaseProfiler::kPhaseCount; ++i) {
+    const std::string want =
+        std::string(" ") + rs::PhaseName(static_cast<rs::Phase>(i)) + "=" + std::to_string(100000 + i) + "us";
+    all = all && line.find(want) != std::string::npos;
+  }
+  Check(all, "one line holds every phase");
 }
 
 void TestPhaseProfiler() {
@@ -102,6 +124,7 @@ int main() {
   TestParseProfileSwitch();
   TestShouldSkip();
   TestPhaseProfiler();
+  TestPhaseLine();
   if (g_fails == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
