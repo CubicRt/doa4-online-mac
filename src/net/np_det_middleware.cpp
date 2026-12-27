@@ -717,6 +717,16 @@ REX_HOOK_RAW(sub_824F1360) {
 #else
   if (On(kAudio) && IsMainThread()) g_limiter_n = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
 #endif
+#if defined(__APPLE__) && defined(__aarch64__)
+  // Record transitions only. Keep the guest limiter and rollback schedule intact.
+  static thread_local uint32_t last_vblanks = 1;
+  const uint32_t requested = rex::memory::load_and_swap<uint32_t>(base + kExtraVblanksWord);
+  const uint32_t vblanks = requested > 1 ? requested : 1;
+  if (vblanks != last_vblanks) {
+    REXLOG_INFO("[doa4][PACING] guest limiter requested {} vblanks (previous {})", vblanks, last_vblanks);
+    last_vblanks = vblanks;
+  }
+#endif
   __imp__sub_824F1360(ctx, base);
   g_limiter_pending = 0;
   g_limiter_sched = false;

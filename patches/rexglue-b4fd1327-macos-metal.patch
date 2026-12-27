@@ -2439,10 +2439,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 00000000..534a36a5
+index 00000000..40f14efb
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,1903 @@
+@@ -0,0 +1,1980 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -3089,7 +3089,11 @@ index 00000000..534a36a5
 +    uint32_t count = 0;
 +    uint32_t words[16] = {};
 +    bool Matches(uint64_t current, const uint32_t* indices, uint32_t size) const;
-+  } descriptor_tables_[2][64];
++  } descriptor_tables_[2][512];
++  // Return an exact hit or choose a slot to fill after a successful upload.
++  static DescriptorTable* SelectDescriptorTable(DescriptorTable* stage, uint32_t hash,
++      uint64_t submission, const uint32_t* indices, uint32_t count, bool paired,
++      bool& hit);
 +  uint64_t table_hits_ = 0, table_uploads_ = 0;
 +  uint64_t sampler_checks_ = 0;
 +  bool sampler_disabled_ = false;
@@ -3496,6 +3500,12 @@ index 00000000..534a36a5
 +  uint64_t publish_ns_ = 0;
 +  uint32_t publish_calls_ = 0;
 +  uint32_t overlap_boundaries_ = 0;
++  uint64_t doa4_lead_submission_ = 0;
++  uint32_t doa4_map_pair_batches_ = 0;
++  uint32_t doa4_late_strip_batches_ = 0;
++  uint32_t staged_batches_ = 0;
++  uint32_t empty_swaps_window_ = 0;
++  uint64_t empty_swap_wall_ns_ = 0;
 +  uint32_t overlap_records_ = 0;
 +  uint64_t overlap_publish_ns_ = 0;
 +
@@ -4197,6 +4207,73 @@ index 00000000..534a36a5
 +  bool doa4_sustained_lag_ = false;
 +  uint32_t doa4_adaptive_submissions_ = 0;
 +  uint32_t doa4_map_deferrals_ = 0;
++  // Compare adjacent heavy frames in alternating order. Keep the choice
++  // local to this renderer and never wait for a GPU timestamp.
++  struct MapLeadTrial {
++    bool enabled = true, sampled = false, first = false;
++    bool decided = false, reversal = false;
++    uint32_t pairs = 0, hold = 0, first_draws = 0;
++    int votes = 0;
++    double first_ms = 0, lead_ms = 0, batch_ms = 0;
++
++    bool UseLead() const {
++      if (hold) return enabled;
++      return first == bool(pairs & 1);
++    }
++
++    // A missing or dissimilar neighbor invalidates the pair. Exclude
++    // pauses and sustained stalls from the steady-state cost estimate.
++    bool Finish(uint32_t draws, double ms) {
++      const bool eligible = sampled && draws >= 1440 && ms >= 10 && ms < 30;
++      sampled = false;
++      if (!eligible) {
++        first = false;
++        return false;
++      }
++      if (hold) {
++        if (!--hold) {
++          pairs = 0;
++          votes = 0;
++          lead_ms = batch_ms = 0;
++        }
++        return false;
++      }
++      if (!first) {
++        first_ms = ms;
++        first_draws = draws;
++        first = true;
++        return false;
++      }
++      const bool second_leads = UseLead();
++      first = false;
++      if ((draws > first_draws ? draws - first_draws : first_draws - draws) > 48)
++        return false;
++      const double a = second_leads ? ms : first_ms;
++      const double b = second_leads ? first_ms : ms;
++      lead_ms += a;
++      batch_ms += b;
++      votes += int(a + 0.15 < b) - int(b + 0.15 < a);
++      if (++pairs < 32) return false;
++      const bool lead_wins = votes >= 8 && lead_ms + pairs * 0.2 < batch_ms;
++      const bool batch_wins = votes <= -8 && batch_ms + pairs * 0.2 < lead_ms;
++      // Confirm a reversal in a second window. An inconclusive window
++      // cancels a pending reversal, not the last measured winner.
++      if (lead_wins || batch_wins) {
++        if (!decided || enabled == lead_wins || reversal) {
++          enabled = lead_wins;
++          decided = true;
++          reversal = false;
++        } else {
++          reversal = true;
++        }
++      } else {
++        reversal = false;
++      }
++      hold = reversal ? 96 : 600;
++      return true;
++    }
++  } doa4_map_trial_;
++  MapLeadTrial doa4_strip_trial_;
 +  bool doa4_map_lead_sent_ = false;
 +  uint32_t doa4_map_leads_ = 0;
 +
@@ -12730,10 +12807,10 @@ index 00000000..89f42c49
 +#endif  // XENIA_GPU_METAL_METAL_MEMEXPORT_RASTER_FLAGS_H_
 diff --git a/include/rex/graphics/metal/metal_memory_authority.h b/include/rex/graphics/metal/metal_memory_authority.h
 new file mode 100644
-index 00000000..627b2136
+index 00000000..8e6b4e0a
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_memory_authority.h
-@@ -0,0 +1,1297 @@
+@@ -0,0 +1,1327 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -12968,6 +13045,36 @@ index 00000000..627b2136
 +    }
 +  }
 +  return safe;
++}
++
++// Choose one wakeup during a long swap wait. This predicts work only:
++// the caller must acquire the real completion counter before reading bytes.
++// Prefer a large batch with some GPU work still queued behind it.
++inline uint64_t ResolveWakeup(const ConsumerDecision& decision, uint64_t done,
++                              uint64_t final_tag) {
++  const auto& records = decision.selected;
++  if (records.size() < 2 || records.size() > 64 || done >= final_tag ||
++      decision.consumer != ConsumerKind::kHostCpuRead) return 0;
++  uint64_t bytes = 0, candidate = 0, previous = 0;
++  for (size_t i = 0; i < records.size(); ++i) {
++    const auto& r = records[i];
++    if (!r.submission || r.submission < previous || r.submission > final_tag ||
++        r.state != TransitState::kGpuCurrentShared ||
++        !r.sequence || (i && r.sequence <= records[i - 1].sequence)) return 0;
++    previous = r.submission;
++  }
++  if (previous != final_tag) return 0;
++  for (size_t i = 0; i + 1 < records.size(); ++i) {
++    const auto& r = records[i];
++    if (r.submission <= done || r.submission == final_tag) continue;
++    bytes += r.range.end() - r.range.start();
++    if (r.submission == records[i + 1].submission || bytes < 512 * 1024) continue;
++    // Only wake at a clean split, even for disjoint bytes on a shared page.
++    if (CompletedResolvePrefix(decision, r.submission) != i + 1) continue;
++    candidate = r.submission;
++    if (bytes >= 2 * 1024 * 1024) break;
++  }
++  return candidate;
 +}
 +
 +// Producer-state-specific request ranges. Most consumers read the same ranges
@@ -24931,10 +25038,10 @@ index 00000000..3cde67c7
 +}  // namespace rex::thread
 diff --git a/include/rex/graphics/metal/metal_tiled_publish_run.h b/include/rex/graphics/metal/metal_tiled_publish_run.h
 new file mode 100644
-index 00000000..15c29687
+index 00000000..880d93ec
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_tiled_publish_run.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,147 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -24948,6 +25055,10 @@ index 00000000..15c29687
 +#define XENIA_GPU_METAL_METAL_TILED_PUBLISH_RUN_H_
 +
 +#include <cstdint>
++#if defined(__APPLE__) && defined(__BLOCKS__)
++#include <cstring>
++#include <dispatch/dispatch.h>
++#endif
 +
 +namespace rex {
 +namespace graphics {
@@ -25016,6 +25127,62 @@ index 00000000..15c29687
 +  }
 +  return true;
 +}
++
++#if defined(__APPLE__) && defined(__BLOCKS__)
++// Only split a validated 720p guest rectangle. The last band includes
++// the partial tile row. No worker writes into a neighbor or the padding.
++inline bool CopySceneTiles(uint8_t* dst, const uint8_t* src, uint32_t x,
++                           uint32_t width, uint32_t extent, bool parallel) {
++  if (!((width == 1280 && !x) || (width == 640 && (x == 0 || x == 640))))
++    return false;
++  constexpr uint32_t pitch = 1280;
++  constexpr uint32_t height = 720;
++  constexpr uint32_t full_rows = height / 32;
++  if (extent < full_rows * pitch * 128 + (x + width) * 128 - 2048)
++    return false;
++  auto copy = [dst, src](uint32_t offset, uint32_t bytes) {
++    std::memcpy(dst + offset, src + offset, bytes);
++  };
++  if (!parallel) return PublishTiled32(x, 0, width, height, pitch, extent, copy);
++  dispatch_apply(4, DISPATCH_APPLY_AUTO, ^(size_t lane) {
++    uint32_t start = lane * full_rows / 4 * 32;
++    uint32_t end = lane == 3 ? height : (lane + 1) * full_rows / 4 * 32;
++    PublishTiled32(x, start, width, end - start, pitch, extent, copy);
++  });
++  return true;
++}
++
++// Interleave serial and four-way copies in ABBA order per rectangle shape.
++// Require a clear time saving without a slower tail before using workers.
++struct SceneCopyTrial {
++  unsigned samples = 0;
++  uint64_t total[2] = {};
++  uint64_t times[2][32] = {};
++  bool parallel = false;
++
++  bool UseWorkers() const {
++    return samples >= 64 ? parallel : ((samples & 3) == 1 || (samples & 3) == 2);
++  }
++  bool Record(uint64_t ns) {
++    if (samples >= 64) return false;
++    unsigned mode = UseWorkers();
++    total[mode] += ns;
++    times[mode][samples / 2] = ns;
++    if (++samples != 64) return false;
++    for (auto& row : times) {
++      for (unsigned i = 1; i < 32; ++i) {
++        uint64_t v = row[i];
++        unsigned j = i;
++        while (j && row[j - 1] > v) { row[j] = row[j - 1]; --j; }
++        row[j] = v;
++      }
++    }
++    parallel = total[1] < 0.92 * total[0] && times[1][30] <= times[0][30] &&
++               times[1][16] < times[0][16];
++    return true;
++  }
++};
++#endif
 +
 +}  // namespace metal
 +}  // namespace gpu
@@ -75094,10 +75261,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 00000000..55574a66
+index 00000000..f5bf0da3
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,24217 @@
+@@ -0,0 +1,24452 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -77436,6 +77603,22 @@ index 00000000..55574a66
 +    uint64_t current, const uint32_t* indices, uint32_t size) const {
 +  return current && current == submission && count == size && size && size <= 16 &&
 +         !std::memcmp(words, indices, size * sizeof(uint32_t));
++}
++
++MetalCommandProcessor::DescriptorTable* MetalCommandProcessor::SelectDescriptorTable(
++    DescriptorTable* stage, uint32_t hash, uint64_t submission,
++    const uint32_t* indices, uint32_t count, bool paired, bool& hit) {
++  auto* first = stage + (paired ? (hash >> 24) * 2u : hash >> 26);
++  hit = first->Matches(submission, indices, count);
++  if (hit || !paired) return first;
++  auto* second = first + 1;
++  hit = second->Matches(submission, indices, count);
++  if (hit) return second;
++  // Prefer a stale entry. For a full pair use a separate hash bit, so a
++  // stream of misses need not evict both frequently reused tables.
++  if (first->submission != submission) return first;
++  if (second->submission != submission) return second;
++  return (hash & (1u << 23)) ? second : first;
 +}
 +
 +void MetalCommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
@@ -81956,7 +82139,11 @@ index 00000000..55574a66
 +  doa4_first_strip_pending_ = false;
 +  doa4_maps_pending_ = false;
 +  doa4_scene_started_ = false;
++  // Also reset an incomplete trial on a suppressed presentation.
++  if (doa4_map_trial_.sampled) doa4_map_trial_.Finish(0, 0);
++  if (doa4_strip_trial_.sampled) doa4_strip_trial_.Finish(0, 0);
 +  doa4_map_lead_sent_ = false;
++  doa4_lead_submission_ = 0;
 +  playback_gpu_written_.clear();
 +  uint64_t finalize_index = ++swap_finalize_index_;
 +  // Seam-timing per-frame emission FROM THE LIFECYCLE BOUNDARY: this runs for
@@ -82617,6 +82804,12 @@ index 00000000..55574a66
 +  return enabled;
 +}
 +
++bool Doa4WideBalance() {
++  static const bool enabled = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_WIDE_BALANCE"), false);
++  return enabled;
++}
++
 +bool Doa4Use4K(uint32_t x, uint32_t y) {
 +  static const bool enabled = metal::ParseMetalEnvironmentFlag(
 +      std::getenv("XE_METAL_DOA4_4K"), false);
@@ -82652,6 +82845,16 @@ index 00000000..55574a66
 +         previous >= 896 && draws >= 16 && draws <= 64;
 +}
 +
++// Some stages start drawing the scene without a preceding 256x256 map.
++// Two batches of 128 draws cannot fit in the first 240 draws of a swap.
++// Limit this extra tile store to busy scenes with repeated late frames.
++bool Doa4LeadUnmappedScene(uint32_t prior, uint32_t frame_draws, uint32_t batch,
++                           uint32_t pitch, uint8_t late, bool query, bool pass) {
++  return prior >= 896 && batch >= 128 && batch <= frame_draws &&
++         frame_draws <= 240 && pitch == 640 && !query && pass &&
++         __builtin_popcount(unsigned(late)) >= 2;
++}
++
 +// An ordinary map submission can precede the scene just like the explicit
 +// map kickoff. Accept only the very next draw, before its render pass opens.
 +bool Doa4SceneAfterMap(bool enabled, uint32_t draws, uint32_t pitch,
@@ -82683,14 +82886,15 @@ index 00000000..55574a66
 +// Compare both sides of the early strip. Requiring a consistent direction
 +// prevents a single compilation stall from moving the split. Units: seconds.
 +uint32_t Doa4BalanceStrip(uint32_t target, int& votes, unsigned& samples,
-+                          double before, double after) {
++                          double before, double after, bool wide = false,
++                          bool extend = false) {
 +  if (!(before >= 0 && after >= 0 && before < 0.005 && after < 0.005))
 +    return target;
 +  if (before > after + 0.00015) --votes;
 +  if (after > before + 0.00015) ++votes;
 +  if (++samples == 8) {
 +    if (votes <= -4 && target > 64) target -= 16;
-+    if (votes >= 4 && target < 192) target += 16;
++    if (votes >= 4 && target < (wide ? (extend ? 384u : 288u) : 192u)) target += 16;
 +    samples = 0;
 +    votes = 0;
 +  }
@@ -82704,8 +82908,43 @@ index 00000000..55574a66
 +                          bool query_open, bool maps_complete, bool lagging = false,
 +                          uint32_t target = 128) {
 +  return prior_draws >= (lagging ? 896u : 1152u) &&
-+         draws >= (lagging ? target : 192u) && draws <= 288 &&
++         draws >= (lagging ? target : 192u) &&
++         (draws <= 288 || (lagging && prior_draws >= 1440 && draws == target && target <= 384)) &&
 +         pitch == 640 && !query_open && maps_complete;
++}
++
++// Submission on the same queue preserves ordering. With one map buffer
++// outstanding, hide the CPU completion callback latency on late frames.
++// Keep a substantial first batch to amortize the tile store and reload.
++bool Doa4QueueScene(uint64_t submitted, uint64_t completed, uint8_t late,
++                    uint32_t prior, uint32_t draws, uint32_t pitch,
++                    bool query, bool pass, uint32_t target = 192) {
++  return submitted > completed && submitted - completed == 1 && pass &&
++         __builtin_popcount(unsigned(late)) >= 2 &&
++         Doa4SubmitFirstStrip(prior, draws, pitch, query, true, true, target > 192 ? target : 192);
++}
++
++// A lead map and the map batch at scene start can both be in flight.
++// Queue one substantial strip behind that exact pair on the same queue.
++bool Doa4QueueBehindMapPair(uint64_t submitted, uint64_t completed, uint64_t lead,
++                            uint32_t prior, uint32_t draws, uint32_t pitch,
++                            bool query, bool pass, uint32_t target) {
++  return lead && completed < submitted && submitted - completed == 2 &&
++         lead == submitted - 1 && pass && prior >= 1440 &&
++         Doa4SubmitFirstStrip(prior, draws, pitch, query, true, true,
++                              target > 224 ? target : 224);
++}
++
++// When the first map is still running at draw 288, let the encoder keep
++// filling this strip. Submit only after the lead completes, while the
++// current render pass is still open, without an additional CPU wait.
++bool Doa4LateSceneStrip(uint64_t submitted, uint64_t completed, uint64_t lead,
++                        uint32_t prior, uint32_t draws, uint32_t pitch,
++                        bool query, bool pass, bool lagging) {
++  return lagging && prior >= 1440 && draws > 288 && draws <= 448 &&
++         (draws % 16) == 0 && pass && !query && pitch == 640 &&
++         submitted > 1 && lead == submitted - 1 &&
++         completed >= lead && completed <= submitted;
 +}
 +}  // namespace
 +
@@ -82822,7 +83061,21 @@ index 00000000..55574a66
 +      ++doa4_regular_map_starts_;
 +    }
 +  }
-+  if (allow_kickoff && Doa4StartScene(allow_kickoff, draws_since_commit_,
++  static const bool direct_lead = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_4K_SCENE_LEAD"), false);
++  const bool unmapped_lead = direct_lead && boundary_only && overlap_strip &&
++      !doa4_scene_started_ && !doa4_maps_pending_ && !doa4_first_strip_pending_ &&
++      draws_since_commit_ >= 128 && draws_since_commit_ % 16 == 0 &&
++      AsyncSubmissionEnabled() && frame_command_buffer_ &&
++      Doa4LeadUnmappedScene(doa4_previous_draws_, draw_count_ - doa4_swap_draw_base_,
++          draws_since_commit_, (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu,
++          doa4_late_swaps_, zpd_query_open_, frame_open_) &&
++      completed_submission_.load(std::memory_order_acquire) >= submission_counter_;
++  if (unmapped_lead) {
++    ++doa4_strip_submissions_;
++    doa4_strip_draws_ += draws_since_commit_;
++    EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++  } else if (allow_kickoff && Doa4StartScene(allow_kickoff, draws_since_commit_,
 +          (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu, zpd_query_open_,
 +          boundary_only, doa4_maps_pending_, frame_open_)) {
 +    if (boundary_only) {
@@ -82837,19 +83090,66 @@ index 00000000..55574a66
 +    EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
 +    doa4_first_strip_pending_ = boundary_only && overlap_strip;
 +  } else if (doa4_first_strip_pending_ && draws_since_commit_ >= 64 &&
-+             draws_since_commit_ <= 288 && (draws_since_commit_ % 16) == 0 &&
-+             Doa4SubmitFirstStrip(doa4_previous_draws_, draws_since_commit_,
-+                 (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu, zpd_query_open_,
-+                 completed_submission_.load(std::memory_order_acquire) >= submission_counter_,
-+                 doa4_sustained_lag_, doa4_strip_target_)) {
-+    if (draws_since_commit_ < 192 || doa4_previous_draws_ < 1152) {
-+      ++doa4_adaptive_submissions_;
++             draws_since_commit_ <= 448 && (draws_since_commit_ % 16) == 0 &&
++             doa4_scene_started_) {
++    const uint32_t pitch = (*register_file_)[XE_GPU_REG_RB_SURFACE_INFO] & 0x3FFFu;
++    const uint64_t completed = completed_submission_.load(std::memory_order_acquire);
++    static const bool queue_scene = metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_QUEUE_SCENE"), false);
++    static const bool map_pair = metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_MAP_PAIR"), false);
++    const bool can_queue = queue_scene && boundary_only && overlap_strip &&
++        AsyncSubmissionEnabled() && frame_command_buffer_;
++    static const bool late_strip = metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_LATE_STRIP"), false);
++    const bool late_start = late_strip && can_queue &&
++        Doa4LateSceneStrip(submission_counter_, completed, doa4_lead_submission_,
++                           doa4_previous_draws_, draws_since_commit_, pitch,
++                           zpd_query_open_, frame_open_, doa4_sustained_lag_);
++    const bool behind_pair = can_queue && map_pair && doa4_sustained_lag_ &&
++        Doa4QueueBehindMapPair(submission_counter_, completed, doa4_lead_submission_,
++                              doa4_previous_draws_, draws_since_commit_, pitch,
++                              zpd_query_open_, frame_open_, doa4_strip_target_);
++    const bool queued = (late_start && completed < submission_counter_) || behind_pair || (can_queue &&
++        Doa4QueueScene(submission_counter_, completed, doa4_late_swaps_,
++                       doa4_previous_draws_, draws_since_commit_, pitch,
++                       zpd_query_open_, frame_open_, doa4_strip_target_));
++    bool split = late_start || queued || Doa4SubmitFirstStrip(doa4_previous_draws_, draws_since_commit_,
++          pitch, zpd_query_open_, completed >= submission_counter_,
++          doa4_sustained_lag_, doa4_strip_target_);
++    // Only vary an optional submission after the map decision has settled.
++    // Keep the normal render pass open on a joined frame. All hazard and
++    // resolve commits still run in their original order.
++    static const bool tune_strip = metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_TUNE_STRIP"), false);
++    if (split && tune_strip && frame_open_ && doa4_sustained_lag_ &&
++        doa4_previous_draws_ >= 1440 && doa4_map_trial_.sampled &&
++        !doa4_map_trial_.enabled && !doa4_map_trial_.reversal &&
++        doa4_map_trial_.hold && doa4_map_trial_.hold <= 536) {
++      doa4_strip_trial_.sampled = true;
++      split = doa4_strip_trial_.UseLead();
++      if (!split) doa4_first_strip_pending_ = false;
 +    }
-+    ++doa4_strip_submissions_;
-+    doa4_strip_draws_ += draws_since_commit_;
-+    doa4_timing_strip_ = doa4_sustained_lag_;
-+    EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
-+    doa4_timing_strip_ = false;
++    if (split) {
++      if (late_start) ++doa4_late_strip_batches_;
++      if (behind_pair) ++doa4_map_pair_batches_;
++      if (queued) {
++        static thread_local uint32_t queued_count = 0;
++        if ((++queued_count & 255u) == 1u) {
++          REXLOG_INFO("MetalSceneQueue: {} batches queued behind maps", queued_count);
++        }
++      }
++      if (draws_since_commit_ < 192 || doa4_previous_draws_ < 1152) {
++        ++doa4_adaptive_submissions_;
++      }
++      ++doa4_strip_submissions_;
++      doa4_strip_draws_ += draws_since_commit_;
++      // Measure both submission paths so a queued batch can also
++      // move the threshold back down if the GPU starts waiting for it.
++      doa4_timing_strip_ = doa4_sustained_lag_ && (!queued || Doa4WideBalance());
++      EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
++      doa4_timing_strip_ = false;
++    }
 +  }
 +  // Diagnostic (XE_METAL_COMMIT_EVERY_DRAWS=N): commit the frame's command
 +  // buffer once N draws are encoded in it, so a GPU-timeout fault's draw
@@ -89065,8 +89365,12 @@ index 00000000..55574a66
 +        uint32_t hash = count;
 +        for (uint32_t i = 0; i < count; ++i)
 +          hash = (hash ^ indices[i]) * 2654435761u;
-+        table = &descriptor_tables_[marshal_stage][hash >> 26];
-+        if (table->Matches(CurrentEncodingSubmission(), indices, count)) {
++        static const bool paired = metal::ParseMetalEnvironmentFlag(
++            std::getenv("XE_METAL_DOA4_TABLE_PAIRS"), false);
++        bool hit;
++        table = SelectDescriptorTable(descriptor_tables_[marshal_stage], hash,
++            CurrentEncodingSubmission(), indices, count, paired, hit);
++        if (hit) {
 +          out->gpu_address = table->gpu;
 +          ++table_hits_;
 +          return true;
@@ -91076,11 +91380,18 @@ index 00000000..55574a66
 +    static const bool lead_maps = metal::ParseMetalEnvironmentFlag(
 +        std::getenv("XE_METAL_DOA4_4K_MAP_LEAD"), false);
 +    const bool batch = Doa4BatchMap(effect_map, draw_limit, draws_since_commit_);
-+    const bool lead = batch && lead_maps && frame_command_buffer_ &&
++    bool lead = batch && lead_maps && frame_command_buffer_ &&
 +        Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
 +        Doa4LeadMaps(doa4_maps_pending_, doa4_map_lead_sent_, doa4_sustained_lag_,
 +            completed_submission_.load(std::memory_order_acquire) >= submission_counter_,
 +            zpd_query_open_, frame_open_, doa4_previous_draws_, draws_since_commit_);
++    static const bool tune_maps = metal::ParseMetalEnvironmentFlag(
++        std::getenv("XE_METAL_DOA4_4K_TUNE_MAPS"), false);
++    if (lead && tune_maps && doa4_previous_draws_ >= 1440) {
++      // All eligible boundaries in this frame use the same decision.
++      doa4_map_trial_.sampled = true;
++      lead = doa4_map_trial_.UseLead();
++    }
 +    if (batch && !lead) {
 +      doa4_maps_pending_ = true;
 +      ++doa4_map_deferrals_;
@@ -91090,6 +91401,7 @@ index 00000000..55574a66
 +      EndFrameEncoder(metal::SeamBoundaryReason::kResolveSizeSplit);
 +      if (lead) {
 +        doa4_map_lead_sent_ = true;
++        doa4_lead_submission_ = submission_counter_;
 +        ++doa4_map_leads_;
 +      }
 +      // Keep the normal draw/size limit. A later commit cancels the candidate.
@@ -95230,13 +95542,37 @@ index 00000000..55574a66
 +        };
 +        static const bool bulk_publish = metal::ParseMetalEnvironmentFlag(
 +            std::getenv("XE_METAL_BULK_PUBLISH"), true);
-+        const bool copied_tiles = bulk_publish && !owned_only && !sentinel_check &&
-+            !wb.dest_is_3d && wb.bpp == 4 &&
-+            metal::PublishTiled32(wb.dest_offset_x, wb.dest_offset_y, wb.width,
-+                                  wb.height, pitch_aligned, wb.range_bytes(),
-+                                  [&](uint32_t off, uint32_t len) {
-+                                    published_bytes += copy_run(off, len);
-+                                  });
++        const bool can_bulk = bulk_publish && !owned_only && !sentinel_check &&
++            !wb.dest_is_3d && wb.bpp == 4;
++        static const bool tune_copy = metal::ParseMetalEnvironmentFlag(
++            std::getenv("XE_METAL_DOA4_4K_TUNE_COPY"), false);
++        bool copied_tiles = false;
++        if (can_bulk && tune_copy && !wb.dest_offset_y && wb.height == 720 &&
++            pitch_aligned == 1280 && doa4_sustained_lag_ && doa4_previous_draws_ >= 1440 &&
++            Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++            (!doa4_map_trial_.sampled || doa4_map_trial_.hold)) {
++          static thread_local metal::SceneCopyTrial trials[3];
++          auto& trial = trials[wb.width == 1280 ? 0 : wb.dest_offset_x ? 2 : 1];
++          const auto start = trial.samples < 64 ? SeamNowNs() : 0;
++          copied_tiles = metal::CopySceneTiles(dest, src_base, wb.dest_offset_x,
++              wb.width, wb.range_bytes(), trial.UseWorkers());
++          if (copied_tiles) {
++            published_bytes += uint64_t(wb.width) * wb.height * 4;
++            if (start && trial.Record(SeamNowNs() - start)) {
++              REXLOG_INFO("MetalCopyTrial x={} width={} serial={:.1f} parallel={:.1f} us "
++                          "p95={:.1f}/{:.1f} us selected={}", wb.dest_offset_x, wb.width,
++                          trial.total[0] / 32000.0, trial.total[1] / 32000.0,
++                          trial.times[0][30] / 1000.0, trial.times[1][30] / 1000.0,
++                          trial.parallel ? "parallel" : "serial");
++            }
++          }
++        }
++        if (can_bulk && !copied_tiles) {
++          copied_tiles = metal::PublishTiled32(wb.dest_offset_x, wb.dest_offset_y, wb.width,
++              wb.height, pitch_aligned, wb.range_bytes(), [&](uint32_t off, uint32_t len) {
++                published_bytes += copy_run(off, len);
++              });
++        }
 +        if (copied_tiles) {
 +          static const bool logged = [] {
 +            REXLOG_INFO("MetalPublish: bulk tiled copies active");
@@ -96070,6 +96406,8 @@ index 00000000..55574a66
 +      // reads and mixed/untagged inventories retain the normal wait first.
 +      static const bool overlap_publication = metal::ParseMetalEnvironmentFlag(
 +          std::getenv("XE_METAL_DOA4_OVERLAP_PUBLICATION"), false);
++      uint64_t partial_wait_ns = 0;
++      bool partial_block = false;
 +      bool prefix_complete = true;
 +      if (overlap_publication && lazy_full_domain_request_ && !seam_on &&
 +          shared_memory_ && shared_memory_->GetCpuBuffer() &&
@@ -96077,8 +96415,33 @@ index 00000000..55574a66
 +          pending_memexports_.empty() && !lazy_read_callback_handle_ &&
 +          decision.selected.size() == pending_writebacks_.size()) {
 +        ++overlap_boundaries_;
-+        const size_t prefix = metal::CompletedResolvePrefix(
-+            decision, completed_submission_.load(std::memory_order_acquire));
++        static const bool staged = metal::ParseMetalEnvironmentFlag(
++            std::getenv("XE_METAL_DOA4_STAGED_PUBLICATION"), false);
++        auto completed = completed_submission_.load(std::memory_order_acquire);
++        size_t prefix = metal::CompletedResolvePrefix(decision, completed);
++        if (staged && doa4_sustained_lag_ &&
++            Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_)) {
++          const auto wake = metal::ResolveWakeup(decision, completed, need_class.wait_submission);
++          if (wake) {
++            // Split the existing wait, without polling or relaxing its deadline.
++            ScopedPacingWaitSite pacing_site(kPacingDrainNeed);
++            const auto begin = SeamNowNs();
++            const bool ok = WaitForSubmission(wake, 4000, &partial_block);
++            partial_wait_ns = SeamNowNs() - begin;
++            if (!ok) {
++              need_wait_meter_.RecordWait(partial_wait_ns, partial_block, true);
++              outcome.complete = false;
++              return outcome;
++            }
++            completed = completed_submission_.load(std::memory_order_acquire);
++            // Keep the planned split even if more work finished while waking.
++            const size_t batch = metal::CompletedResolvePrefix(decision, std::min(completed, wake));
++            if (completed >= wake && completed < need_class.wait_submission && batch) {
++              ++staged_batches_;
++              prefix = batch;
++            }
++          }
++        }
 +        if (prefix) {
 +          metal::ConsumerDecision ready;
 +          ready.consumer = decision.consumer;
@@ -96097,9 +96460,12 @@ index 00000000..55574a66
 +      const uint64_t wait_t0 = SeamNowNs();
 +      bool did_block = false;
 +      ScopedPacingWaitSite pacing_site(kPacingDrainNeed);
++      const uint32_t remaining_ms =
++          4000u - uint32_t(std::min<uint64_t>(4000, partial_wait_ns / 1000000));
 +      const bool waited =
-+          WaitForSubmission(need_class.wait_submission, 4000, &did_block);
-+      const uint64_t wait_ns = SeamNowNs() - wait_t0;
++          WaitForSubmission(need_class.wait_submission, remaining_ms, &did_block);
++      did_block = did_block || partial_block;
++      const uint64_t wait_ns = partial_wait_ns + (SeamNowNs() - wait_t0);
 +      need_wait_meter_.RecordWait(wait_ns, did_block, /*timed_out=*/!waited);
 +      if (seam_c) {
 +        seam_c->required_wait.Record(wait_ns);
@@ -96503,9 +96869,11 @@ index 00000000..55574a66
 +      end > accumulator.last_end && gap > -0.005 && gap < 0.005) {
 +    const double idle = std::max(0.0, gap);
 +    if (submission == doa4_expect_submission_ && !strip) {
++      static const bool extend = metal::ParseMetalEnvironmentFlag(
++          std::getenv("XE_METAL_DOA4_4K_LONG_STRIP"), false);
 +      const uint32_t next = Doa4BalanceStrip(
 +          doa4_next_target_.load(std::memory_order_relaxed), doa4_gap_votes_,
-+          doa4_vote_count_, doa4_before_strip_, idle);
++          doa4_vote_count_, doa4_before_strip_, idle, Doa4WideBalance(), extend);
 +      doa4_next_target_.store(next, std::memory_order_relaxed);
 +      doa4_gap_before_sum_ += doa4_before_strip_;
 +      doa4_gap_after_sum_ += idle;
@@ -96845,6 +97213,7 @@ index 00000000..55574a66
 +  struct SwapWallRecorder {
 +    MetalCommandProcessor* self;
 +    std::chrono::steady_clock::time_point start;
++    bool empty;
 +    ~SwapWallRecorder() {
 +      const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
 +                                       std::chrono::steady_clock::now() - start)
@@ -96852,8 +97221,12 @@ index 00000000..55574a66
 +      self->swap_wall_total_ns_ += ns;
 +      self->swap_wall_max_ns_ = ns > self->swap_wall_max_ns_ ? ns : self->swap_wall_max_ns_;
 +      ++self->swap_wall_count_;
++      if (empty) {
++        ++self->empty_swaps_window_;
++        self->empty_swap_wall_ns_ += ns;
++      }
 +    }
-+  } swap_wall_recorder{this, swap_wall_start};
++  } swap_wall_recorder{this, swap_wall_start, !frame_has_render_};
 +
 +  // Diagnostic (XE_METAL_STALE_SCAN=<swaps>): every N swaps, with the GPU
 +  // idle, compare the shared buffer's uploaded pages against guest RAM and
@@ -97419,6 +97792,20 @@ index 00000000..55574a66
 +      intervals[(count - 1) & 127] =
 +          std::chrono::duration<double, std::milli>(now - previous_swap).count();
 +    }
++    if (doa4_strip_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
++                                 count ? intervals[(count - 1) & 127] : 0.0)) {
++      const auto& trial = doa4_strip_trial_;
++      REXLOG_INFO("MetalStripTrial swap#{}: {} matched pairs, split={:.3f} joined={:.3f} ms, "
++                  "vote={} selected={}", count, trial.pairs, trial.lead_ms / trial.pairs,
++                  trial.batch_ms / trial.pairs, trial.votes, trial.enabled ? "split" : "joined");
++    }
++    if (doa4_map_trial_.Finish(draw_count_ - doa4_swap_draw_base_,
++                               count ? intervals[(count - 1) & 127] : 0.0)) {
++      const auto& trial = doa4_map_trial_;
++      REXLOG_INFO("MetalMapTrial swap#{}: {} matched pairs, early={:.3f} batched={:.3f} ms, "
++                  "vote={} selected={}", count, trial.pairs, trial.lead_ms / trial.pairs,
++                  trial.batch_ms / trial.pairs, trial.votes, trial.enabled ? "early" : "batched");
++    }
 +    static const bool adaptive = metal::ParseMetalEnvironmentFlag(
 +        std::getenv("XE_METAL_DOA4_4K_ADAPTIVE"), false);
 +    if (count && adaptive && Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_)) {
@@ -97432,6 +97819,9 @@ index 00000000..55574a66
 +        std::getenv("XE_METAL_DOA4_4K_BALANCE"), false);
 +    doa4_strip_target_ = balance && GpuBusyTimingEnabled() && doa4_sustained_lag_
 +        ? doa4_next_target_.load(std::memory_order_relaxed) : 128u;
++    // A target learned in heavy combat must never suppress shorter scenes.
++    if (draw_count_ - doa4_swap_draw_base_ < 1440 && doa4_strip_target_ > 288)
++      doa4_strip_target_ = 288;
 +    previous_swap = now;
 +    if ((count & 127) == 0 && count) {
 +      // Swap intervals include guest pacing. Avoid a GPU readback or fence.
@@ -97441,7 +97831,8 @@ index 00000000..55574a66
 +                  count, intervals[63], intervals[121], intervals[127], late);
 +      float secs =
 +          std::chrono::duration<float>(now - s_last_time).count();
-+      if (doa4_map_deferrals_ || doa4_scene_batches_ || doa4_regular_map_starts_) {
++      if (doa4_map_deferrals_ || doa4_scene_batches_ || doa4_regular_map_starts_ ||
++          doa4_strip_submissions_) {
 +        REXLOG_INFO("MetalSceneBatch swap#{}: {} deferred map splits, {} early scene commits, "
 +                    "{} heavy strip submissions, {} regular map starts, {} adaptive",
 +                    count, doa4_map_deferrals_, doa4_scene_batches_,
@@ -97504,6 +97895,13 @@ index 00000000..55574a66
 +            const double avg_ms = swap_wall_count_ ? double(swap_wall_total_ns_) / 1e6 / double(swap_wall_count_) : 0.0;
 +            REXLOG_INFO("MetalSwapWall: avg {:.2f} ms over {} swaps, worst {:.2f} ms", avg_ms, swap_wall_count_,
 +                        double(swap_wall_max_ns_) / 1e6);
++            if (empty_swaps_window_) {
++              REXLOG_INFO("MetalEmptySwaps swap#{}: {} of {} swaps, {:.2f} ms/empty swap inside IssueSwap",
++                          count, empty_swaps_window_, swap_wall_count_,
++                          double(empty_swap_wall_ns_) / 1e6 / empty_swaps_window_);
++              empty_swaps_window_ = 0;
++              empty_swap_wall_ns_ = 0;
++            }
 +            swap_wall_total_ns_ = 0;
 +            swap_wall_max_ns_ = 0;
 +            swap_wall_count_ = 0;
@@ -97604,8 +98002,11 @@ index 00000000..55574a66
 +          }
 +        }
 +        REXLOG_INFO("MetalGpuGaps swap#{}: frame={:.3f} pre-scene={:.3f} "
-+                    "scene/post={:.3f} ms/frame, {} map leads",
-+                    count, gaps[0], gaps[1], gaps[2], doa4_map_leads_);
++                    "scene/post={:.3f} ms/frame, {} map leads, {} paired starts, {} late starts",
++                    count, gaps[0], gaps[1], gaps[2], doa4_map_leads_, doa4_map_pair_batches_,
++                    doa4_late_strip_batches_);
++        doa4_late_strip_batches_ = 0;
++        doa4_map_pair_batches_ = 0;
 +        doa4_map_leads_ = 0;
 +        REXLOG_INFO("MetalGpuBusy swap#{}: {:.2f} ms/frame busy, {:.1f}% of wall",
 +               count, busy_ms / 128.0,
@@ -97684,8 +98085,9 @@ index 00000000..55574a66
 +                    double(publish_ns_) / 128000000.0, double(publish_calls_) / 128.0);
 +      }
 +      if (overlap_boundaries_) {
-+        REXLOG_INFO("MetalOverlap swap#{}: {} boundaries, {} early resolves, {:.3f} ms/frame pre-wait publication",
-+                    count, overlap_boundaries_, overlap_records_, double(overlap_publish_ns_) / 128000000.0);
++        REXLOG_INFO("MetalOverlap swap#{}: {} boundaries, {} early resolves, {:.3f} ms/frame pre-wait publication, {} staged batches",
++                    count, overlap_boundaries_, overlap_records_, double(overlap_publish_ns_) / 128000000.0, staged_batches_);
++        staged_batches_ = 0;
 +        overlap_boundaries_ = overlap_records_ = 0;
 +        overlap_publish_ns_ = 0;
 +      }
@@ -130752,3 +131154,138 @@ index 523e2347..86c23789 100644
        }
      }
    });
+diff --git a/include/rex/savestate.h b/include/rex/savestate.h
+index 838b49e7..c141750d 100644
+--- a/include/rex/savestate.h
++++ b/include/rex/savestate.h
+@@ -33,11 +33,19 @@ struct PPCContext;  // rex/ppc/context.h (global namespace); CtxHash (T14) reads
+ 
+ namespace rex::savestate {
+ 
++#if REX_PLATFORM_MAC
++inline constexpr size_t kMacStoreMapSize = 1u << 20;
++#endif
++
+ // What Enable needs from Memory.
+ struct Setup {
+   uint8_t* virtual_membase;
+   uint8_t* physical_membase;
+   rex::memory::FileMappingHandle mapping;
++#if REX_PLATFORM_MAC
++  // MapViewsMac owns a PROT_NONE prefix immediately below virtual_membase.
++  bool store_map_reserved = false;
++#endif
+ };
+ 
+ // The switch: non-zero once Enable has placed the map. The inline tests read it. Enable sets g_on and the map
+diff --git a/src/base/savestate/savestate_map.cpp b/src/base/savestate/savestate_map.cpp
+index d203ef5b..5291bdd9 100644
+--- a/src/base/savestate/savestate_map.cpp
++++ b/src/base/savestate/savestate_map.cpp
+@@ -12,6 +12,9 @@
+ #include <rex/savestate.h>
+ 
+ #include <atomic>
++#if REX_PLATFORM_MAC
++#include <sys/mman.h>
++#endif
+ 
+ #include <rex/memory/virtual_memory.h>
+ #include <rex/memory/map_table.h>
+@@ -66,6 +69,27 @@ bool Enable(const Setup& setup) {
+     return false;
+   }
+   uint8_t* const want = setup.virtual_membase - kMapSize;
++#if REX_PLATFORM_MAC
++  static_assert(kMacStoreMapSize == kMapSize);
++  // MapViewsMac already owns this range. Commit only changes protection.
++  // For standalone callers use a non-fixed hint, never destructive MAP_FIXED.
++  if (!setup.store_map_reserved) {
++    void* reservation = mmap(want, kMapSize, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (reservation != want) {
++      if (reservation != MAP_FAILED) munmap(reservation, kMapSize);
++      return false;
++    }
++  }
++  if (mprotect(want, kMapSize, PROT_READ | PROT_WRITE) != 0 ||
++      !detail::PlaceSaveView(setup.mapping, setup.virtual_membase)) {
++    if (setup.store_map_reserved) {
++      mprotect(want, kMapSize, PROT_NONE);
++    } else {
++      munmap(want, kMapSize);
++    }
++    return false;
++  }
++#else
+   // Reserve first, then commit: a reservation refuses a range that is already taken on every platform (on POSIX a
+   // commit-type AllocFixed would re-protect an existing mapping instead).
+   void* const reserved = rex::memory::AllocFixed(want, kMapSize, rex::memory::AllocationType::kReserve,
+@@ -87,6 +111,7 @@ bool Enable(const Setup& setup) {
+     rex::memory::DeallocFixed(want, kMapSize, rex::memory::DeallocationType::kRelease);
+     return false;
+   }
++#endif
+   g_map = want;  // fresh pages read 0: nothing is armed
+   g_virt_base = reinterpret_cast<uintptr_t>(setup.virtual_membase);
+   g_armed_any = 0;
+diff --git a/src/kernel/memory.cpp b/src/kernel/memory.cpp
+index 99669dc1..45b66f43 100644
+--- a/src/kernel/memory.cpp
++++ b/src/kernel/memory.cpp
+@@ -510,12 +510,15 @@ int GuestAddressSpace::MapViewsMac() {
+       static_cast<size_t>(kViewRanges[rex::CountOf(kViewRanges) - 1].virtual_address_end -
+                           kViewRanges[0].virtual_address_start + 1);
+ 
+-  void* reserved_base = mmap(nullptr, total_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  // Darwin may choose the lowest usable guest base. Keep the rollback map
++  // adjacent from the start, without replacing an unrelated mapping later.
++  constexpr size_t prefix = rex::savestate::kMacStoreMapSize;
++  void* reserved_base = mmap(nullptr, total_size + prefix, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   if (reserved_base == MAP_FAILED) {
+     REXSYS_FAIL(1, "MapViewsMac: reserve failed: {}", std::strerror(errno));
+   }
+ 
+-  u8* mapping_base = reinterpret_cast<u8*>(reserved_base);
++  u8* mapping_base = reinterpret_cast<u8*>(reserved_base) + prefix;
+ 
+   for (size_t n = 0; n < rex::CountOf(kViewRanges); n++) {
+     size_t view_size = static_cast<size_t>(kViewRanges[n].virtual_address_end -
+@@ -531,7 +534,7 @@ int GuestAddressSpace::MapViewsMac() {
+           "MapViewsMac: map failed view {} addr 0x{:016X} size 0x{:X} offset 0x{:X} err {} ({})", n,
+           reinterpret_cast<uintptr_t>(target_address), view_size, file_offset, err,
+           std::strerror(err));
+-      munmap(reserved_base, total_size);
++      munmap(reserved_base, total_size + prefix);
+       for (auto& view : views_.all_views) {
+         view = nullptr;
+       }
+@@ -561,6 +564,12 @@ int GuestAddressSpace::MapViews(u8* mapping_base) {
+ }
+ 
+ void GuestAddressSpace::UnmapViews() {
++#if REX_PLATFORM_MAC
++  if (views_.all_views[0]) {
++    constexpr size_t prefix = rex::savestate::kMacStoreMapSize;
++    munmap(views_.all_views[0] - prefix, prefix);
++  }
++#endif
+   for (size_t n = 0; n < rex::CountOf(views_.all_views); n++) {
+     if (views_.all_views[n]) {
+       size_t length = kViewRanges[n].virtual_address_end - kViewRanges[n].virtual_address_start + 1;
+diff --git a/src/kernel/savestate_glue.cpp b/src/kernel/savestate_glue.cpp
+index db56dc6f..d10313fa 100644
+--- a/src/kernel/savestate_glue.cpp
++++ b/src/kernel/savestate_glue.cpp
+@@ -93,8 +93,10 @@ bool EnableFor(rex::kernel::TitleRuntime& runtime) {
+   }
+   SetSeams(Seams{&KindOfCurrentThread, &SeamProtectOnRelease, &SeamInvalidate, &SeamCurrentRecord,
+                  &SeamReadSpLr, &KindNameOfCurrentThread});
+-  const Setup setup{memory->GetVirtualMembase(), memory->GetPhysicalMembase(),
+-                    memory->GetMapping()};
++  Setup setup{memory->GetVirtualMembase(), memory->GetPhysicalMembase(), memory->GetMapping()};
++#if REX_PLATFORM_MAC
++  setup.store_map_reserved = true;
++#endif
+   if (!Enable(setup)) {
+     return false;
+   }

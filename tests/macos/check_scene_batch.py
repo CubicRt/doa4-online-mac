@@ -9,6 +9,23 @@ start = src.index("bool Doa4EffectMap(")
 end = src.index("}  // namespace", start)
 code = "#include <cstdint>\n#include <cassert>\n" + src[start:end] + """
 int main() {
+  for (unsigned mask=0;mask<4;++mask)
+    for (unsigned late : {0u,1u,128u,129u,255u})
+      for (unsigned prior : {895u,896u,1300u})
+        for (unsigned n : {127u,128u,240u,241u})
+          assert(Doa4LeadUnmappedScene(prior,n,n,640,late,mask&1,mask&2)
+            == (mask==2 && late>=129 && prior>=896 && n>=128 && n<=240));
+  assert(!Doa4LeadUnmappedScene(1200,128,129,640,255,false,true));
+  assert(!Doa4LeadUnmappedScene(1200,128,128,1280,255,false,true));
+  unsigned batch_draws=0, leads=0;
+  for (unsigned n=1;n<=1100;++n) {
+    ++batch_draws;
+    if (batch_draws%16==0 && Doa4LeadUnmappedScene(1100,n,batch_draws,640,3,false,true)) {
+      ++leads;
+      batch_draws=0;
+    }
+  }
+  assert(leads==1);
   for (unsigned mask=0; mask<64; ++mask)
     for (unsigned prior : {895u,896u,1500u})
       for (unsigned n : {0u,15u,16u,32u,64u,65u})

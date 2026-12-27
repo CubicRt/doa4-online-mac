@@ -2,11 +2,21 @@
 # Launch the experimental native ARM64/Metal build with an isolated save directory.
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-build="$root/out/build/mac-arm64-metal"
+preset=mac-arm64-metal
+# Older shortcuts pass --online. Both modes now use the same executable.
+case "${1:-}" in
+  --online) shift ;;
+  --offline)
+    shift
+    export DOA4_RP=off
+    unset DOA4_NP DOA4_NP_HANDOFF DOA4_NP_AFTER_SESSION
+    ;;
+esac
+build="$root/out/build/$preset"
 game="${DOA4_GAME_DATA:-$root/out/game-data/DOA4}"
 user_data="${DOA4_USER_DATA:-$root/out/macos-user-data}"
 if [[ ! -x "$build/dead_or_alive_4" ]]; then
-  echo "The macOS Metal build is missing. Run cmake --build --preset mac-arm64-metal first." >&2
+  echo "Missing build. Run cmake --preset $preset and cmake --build --preset $preset first." >&2
   exit 1
 fi
 # Assemble both scaled scene strips from the current swap.
@@ -21,6 +31,15 @@ export XE_METAL_DOA4_4K="${XE_METAL_DOA4_4K:-1}"
 export XE_METAL_DOA4_4K_BOUNDARY="${XE_METAL_DOA4_4K_BOUNDARY:-1}"
 # Start long first strips when the GPU has completed the effect maps.
 export XE_METAL_DOA4_4K_OVERLAP="${XE_METAL_DOA4_4K_OVERLAP:-1}"
+# Overlap the first 4K scene batch on stages without an effect map kickoff.
+export XE_METAL_DOA4_4K_SCENE_LEAD="${XE_METAL_DOA4_4K_SCENE_LEAD:-1}"
+# Queue one scene batch behind the last effect map on repeatedly late frames.
+export XE_METAL_DOA4_4K_QUEUE_SCENE="${XE_METAL_DOA4_4K_QUEUE_SCENE:-1}"
+# Optional strip scheduling experiments. Both slowed the 4K combat test.
+export XE_METAL_DOA4_4K_LATE_STRIP="${XE_METAL_DOA4_4K_LATE_STRIP:-0}"
+export XE_METAL_DOA4_4K_MAP_PAIR="${XE_METAL_DOA4_4K_MAP_PAIR:-0}"
+# Let long scenes move the split later if the GPU stalls after it.
+export XE_METAL_DOA4_4K_WIDE_BALANCE="${XE_METAL_DOA4_4K_WIDE_BALANCE:-1}"
 # Start earlier after sustained late frames, using existing swap timestamps.
 # Balance idle gaps around the existing first scene submission on late frames.
 export XE_METAL_DOA4_4K_BALANCE="${XE_METAL_DOA4_4K_BALANCE:-1}"
@@ -69,6 +88,10 @@ export XE_METAL_GPU_BUSY="${XE_METAL_GPU_BUSY:-1}"
 # Avoid a second full-resolution scaling pass on Retina displays.
 export XE_METAL_PRESENT_METALFX="${XE_METAL_PRESENT_METALFX:-0}"
 # Copy independent, completed results during the final GPU wait.
+# Use four workers only when both average and tail copy times improve.
+export XE_METAL_DOA4_4K_TUNE_COPY="${XE_METAL_DOA4_4K_TUNE_COPY:-1}"
+# Optional staged copies found no eligible batches during Alpha-152 combat.
+export XE_METAL_DOA4_STAGED_PUBLICATION="${XE_METAL_DOA4_STAGED_PUBLICATION:-0}"
 export XE_METAL_DOA4_OVERLAP_PUBLICATION="${XE_METAL_DOA4_OVERLAP_PUBLICATION:-1}"
 # Specialize known pixel texture signs and omit unused bias/gamma switches.
 export XE_METAL_DOA4_PLAIN_FETCH="${XE_METAL_DOA4_PLAIN_FETCH:-1}"
@@ -86,14 +109,22 @@ export XE_METAL_DOA4_INDEX_SELECT="${XE_METAL_DOA4_INDEX_SELECT:-1}"
 export XE_METAL_DOA4_VERTEX_SELECT="${XE_METAL_DOA4_VERTEX_SELECT:-1}"
 # Resolve live textures, then deduplicate identical 3x descriptor uploads.
 export XE_METAL_DOA4_MATERIALS="${XE_METAL_DOA4_MATERIALS:-1}"
+# Keep two exact descriptor tables per bucket in the current submission.
+export XE_METAL_DOA4_TABLE_PAIRS="${XE_METAL_DOA4_TABLE_PAIRS:-1}"
 # Reserve the per-draw shader constants together when they fit contiguously.
 export XE_METAL_DOA4_BATCH_CONSTANTS="${XE_METAL_DOA4_BATCH_CONSTANTS:-1}"
 # Batch short 320/1280-wide post passes without changing the scene splits.
 export XE_METAL_DOA4_BATCH_POST="${XE_METAL_DOA4_BATCH_POST:-1}"
 # Reduce timer overshoot on the guest VSync thread without busy-waiting.
 export XE_METAL_DOA4_VBLANK_SLEEP="${XE_METAL_DOA4_VBLANK_SLEEP:-1}"
-# Start a closed map batch early only when late and the queue is idle.
-export XE_METAL_DOA4_4K_MAP_LEAD="${XE_METAL_DOA4_4K_MAP_LEAD:-1}"
+# Heavy combat consistently favored batching and a separate scene strip.
+# Allow the timing feedback to move the split beyond 288 draws.
+export XE_METAL_DOA4_4K_LONG_STRIP="${XE_METAL_DOA4_4K_LONG_STRIP:-1}"
+export XE_METAL_DOA4_4K_MAP_LEAD="${XE_METAL_DOA4_4K_MAP_LEAD:-0}"
+# Compare early and batched effect passes on similar heavy 3x frames.
+export XE_METAL_DOA4_4K_TUNE_MAPS="${XE_METAL_DOA4_4K_TUNE_MAPS:-0}"
+# Compare a single render pass with the optional early strip submission.
+export XE_METAL_DOA4_4K_TUNE_STRIP="${XE_METAL_DOA4_4K_TUNE_STRIP:-0}"
 # Group small maps with the start of the scaled scene.
 export XE_METAL_DOA4_BATCH_MAPS="${XE_METAL_DOA4_BATCH_MAPS:-1}"
 export XE_METAL_RESOLVE_COMMIT_MIN_BYTES="${XE_METAL_RESOLVE_COMMIT_MIN_BYTES:-262144}"

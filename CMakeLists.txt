@@ -289,7 +289,7 @@ endif()
 
 # Unified rollback executable: on Windows x64 and Linux x86_64, dead_or_alive_4 includes rollback netcode directly
 # using a build-time patched copy of generated/default (Mode 2 stack-exempt store-map checks + inline GPR/FPR
-# prologue/epilogue helpers via tools/rollback_patch.py) and src/rollback/*. Non-x86_64 targets (ARM64, macOS) stay plain.
+# prologue/epilogue helpers via tools/rollback_patch.py) and src/rollback/*. The macOS ARM64 Metal preset also enables this.
 set(_doa4_rb_default OFF)
 if((WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
     set(_doa4_rb_default ON)
@@ -410,6 +410,8 @@ if(DOA4_UNIFIED_ROLLBACK)
     endif()
     if(WIN32)
         set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch.cpp)
+    elseif(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+        set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch_macos.cpp)
     else()
         set(_doa4_rb_fiber_switch src/rollback/rb_fiber_switch_sysv.cpp)
     endif()
@@ -466,17 +468,8 @@ endif()
 rexglue_setup_target(dead_or_alive_4)
 target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
 
-# Keep the experimental native macOS build offline until its rendering and
-# runtime are validated. Other platforms retain the existing netplay paths.
 if(APPLE)
-    option(DOA4_MAC_OFFLINE "Disable online play in the experimental macOS build" ON)
-    if(DOA4_MAC_OFFLINE)
-        if(DOA4_UNIFIED_ROLLBACK OR DOA4_RPO_RELEASE OR DOA4_RPO_TEST_BUILD)
-            message(FATAL_ERROR "DOA4_MAC_OFFLINE cannot be combined with rollback or online release/test builds")
-        endif()
-        target_compile_definitions(dead_or_alive_4 PRIVATE DOA4_MAC_OFFLINE)
-        target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_MAC_OFFLINE)
-    endif()
+    target_link_libraries(dead_or_alive_4 PRIVATE "-framework SystemConfiguration" "-framework CoreFoundation")
     if(TARGET rexgpu-xenos-metal)
         add_custom_command(TARGET dead_or_alive_4 POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DXILCONV_LIBRARY}" "$<TARGET_FILE_DIR:dead_or_alive_4>"
@@ -565,7 +558,10 @@ if(DOA4_RPO_RELEASE)
             "clear one here: -DDOA4_RPO_TEST_BUILD=OFF or -DDOA4_RPO_RELEASE=OFF")
     endif()
     get_filename_component(DOA4_RPO_RELEASE_FOLDER "${CMAKE_BINARY_DIR}" NAME)
-    if(NOT DOA4_RPO_RELEASE_FOLDER STREQUAL "win-amd64-rpo-release" AND DOA4_RELEASE_TAG STREQUAL "dev")
+    if(APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64" AND
+       DOA4_RPO_RELEASE_FOLDER STREQUAL "mac-arm64-metal" AND DOA4_UNIFIED_ROLLBACK)
+        message(STATUS "Unified macOS Metal build")
+    elseif(NOT DOA4_RPO_RELEASE_FOLDER STREQUAL "win-amd64-rpo-release" AND DOA4_RELEASE_TAG STREQUAL "dev")
         message(FATAL_ERROR "DOA4_RPO_RELEASE=ON in a local build only in a build folder named win-amd64-rpo-release "
             "(cmake --preset win-amd64-rpo-release), never in ${CMAKE_BINARY_DIR}; to clear it here: "
             "-DDOA4_RPO_RELEASE=OFF")

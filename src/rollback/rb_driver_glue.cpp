@@ -35,8 +35,6 @@
 #include "rollback/rb_rung2.h"
 #include "rollback/rb_rung2_glue.h"
 
-#include <xmmintrin.h>
-
 #include <algorithm>
 #include <chrono>
 #include <chrono>
@@ -546,7 +544,7 @@ Driver& TheDriver() { return *TheInstalled().driver; }
 // counters (closing can invoke inline CRI jobs), and dead guest stack bytes.
 void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
   const ::PPCContext saved = ctx;
-  const unsigned csr = _mm_getcsr();
+  const unsigned csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const doa4::np::ThreadClock saved_clock = doa4::np::det::SaveCurrentThreadClock();
   uint32_t saved_counters[doa4::np::det::kGlueCounterCount] = {};
   const bool have_counters = doa4::np::det::CountersGet(saved_counters, doa4::np::det::kGlueCounterCount);
@@ -571,7 +569,7 @@ void CloseSpeculativeAdxf(::PPCContext& ctx, uint8_t* base, uint32_t handle) {
   }
   doa4::np::det::RestoreCurrentThreadClock(saved_clock);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 }  // namespace

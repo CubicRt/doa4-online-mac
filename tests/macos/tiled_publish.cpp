@@ -29,7 +29,50 @@ static unsigned Check(unsigned x, unsigned y, unsigned w, unsigned h, unsigned p
   return calls;
 }
 
+static void CheckSceneCopies() {
+  using namespace rex::graphics::metal;
+  constexpr unsigned size = 1280 * 736 * 4;
+  std::vector<uint8_t> src(size);
+  for (unsigned i = 0; i < size; ++i) src[i] = (i * 97u ^ (i >> 13)) & 255u;
+  for (unsigned w : {640u, 1280u}) {
+    for (unsigned x = 0; x + w <= 1280; x += w) {
+      std::vector<uint8_t> expected(size, 0xAB);
+      unsigned end = 0;
+      for (unsigned y = 0; y < 720; ++y) {
+        for (unsigned i = x; i < x + w; ++i) {
+          unsigned off = Tiled2D(i, y, 1280, 2);
+          if (off + 4 > end) end = off + 4;
+          std::memcpy(expected.data() + off, src.data() + off, 4);
+        }
+      }
+      for (bool workers : {false, true}) {
+        std::vector<uint8_t> actual(size, 0xAB);
+        if (CopySceneTiles(actual.data(), src.data(), x, w, end - 1, workers) ||
+            actual != std::vector<uint8_t>(size, 0xAB)) std::abort();
+        if (!CopySceneTiles(actual.data(), src.data(), x, w, end, workers) ||
+            actual != expected) std::abort();
+      }
+    }
+  }
+  if (CopySceneTiles(nullptr, nullptr, 32, 640, size, true) ||
+      CopySceneTiles(nullptr, nullptr, 0, 320, size, true)) std::abort();
+  for (int test = 0; test < 4; ++test) {
+    SceneCopyTrial trial;
+    for (unsigned i = 0; i < 64; ++i) {
+      bool parallel = (i % 4 == 1 || i % 4 == 2);
+      if (trial.UseWorkers() != parallel) std::abort();
+      unsigned ns = 100;
+      if (parallel) ns = test == 0 ? 75 : test == 1 ? 95 :
+                         test == 2 ? (i < 4 ? 150 : 70) : 120;
+      if (trial.Record(ns) != (i == 63)) std::abort();
+    }
+    if (trial.UseWorkers() != (test == 0) || trial.Record(1)) std::abort();
+  }
+  puts("Parallel and serial tiles, padding, bounds and copy selection passed");
+}
+
 int main() {
+  CheckSceneCopies();
   using rex::graphics::metal::SceneStripCoverage;
   constexpr auto left = SceneStripCoverage(1280, 0, false, true);
   static_assert(left == 640);

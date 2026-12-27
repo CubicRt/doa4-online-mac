@@ -152,7 +152,7 @@
         },
         {
             "name": "mac-arm64-metal",
-            "displayName": "macOS ARM64 Release (experimental native Metal, offline)",
+            "displayName": "macOS ARM64 Release (native Metal with rollback and online play)",
             "generator": "Ninja",
             "binaryDir": "${sourceDir}/out/build/mac-arm64-metal",
             "condition": {
@@ -170,9 +170,8 @@
                 "REXGLUE_DXC_INCLUDE_DIR": "${sourceDir}/out/sdk-source/DirectXShaderCompiler/include",
                 "REXGLUE_METAL_SHADER_CONVERTER_DIR": "${sourceDir}/out/sdk-source/metal-shader-converter",
                 "DXILCONV_LIBRARY": "${sourceDir}/out/sdk-source/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib",
-                "DOA4_MAC_OFFLINE": "ON",
-                "DOA4_UNIFIED_ROLLBACK": "OFF",
-                "DOA4_RPO_RELEASE": "OFF",
+                "DOA4_UNIFIED_ROLLBACK": "ON",
+                "DOA4_RPO_RELEASE": "ON",
                 "DOA4_RPO_TEST_BUILD": "OFF"
             }
         }

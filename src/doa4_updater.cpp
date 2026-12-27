@@ -1703,7 +1703,10 @@ fs::path ExeDir() {
 
 Env GameEnv() {
   Env e;
-#if defined(_WIN32)
+#if defined(__APPLE__)
+  // Upstream publishes Windows and Linux archives only.
+  e.may_install = false;
+#elif defined(_WIN32)
   e.get = WinHttpGet;
 #if !defined(DOA4_UPDATER_HOST_TEST) || defined(DOA4_UPDATER_WITH_ZIP)
   e.extract_zip = ExtractWindowsZip;

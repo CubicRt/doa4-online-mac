@@ -606,7 +606,7 @@ std::string LowerAscii(std::string text) {
 
 // The exe, then its runtime shared libraries sorted by file name without case: on Windows the exact 20 v0.13.0 DLLs
 // of doa4::updater::kFiles (so a stale rexruntime.dll or a third-party overlay DLL beside the exe never breaks the
-// online handshake); on POSIX every librex*.so*, libSDL3.so*, libTracyClient.so* beside the exe. XXH3 of each file,
+// online handshake); on POSIX the adjacent ReXGlue, SDL3 and Tracy shared libraries (.so or .dylib). XXH3 of each file,
 // then XXH3 of the "<name>=<hash>\n" list, so a rename changes the id too. 0 when any file cannot be read.
 uint64_t ComputeBuildId(std::string* unreadable) {
 #if defined(DOA4_RPO_RELEASE) && defined(DOA4_RELEASE_TAG) && defined(DOA4_RELEASE_PORT_COMMIT) && \
@@ -647,7 +647,11 @@ uint64_t ComputeBuildId(std::string* unreadable) {
     std::error_code type_ec;
     if (it->is_directory(type_ec)) continue;
     const std::string fn = doa4::Utf8(it->path().filename());
+#if defined(__APPLE__)
+    if (!fn.ends_with(".dylib")) continue;
+#else
     if (fn.find(".so") == std::string::npos) continue;
+#endif
     if (fn.rfind("librex", 0) == 0 || fn.rfind("libSDL3", 0) == 0 || fn.rfind("libTracyClient", 0) == 0)
       files.push_back(it->path());
   }

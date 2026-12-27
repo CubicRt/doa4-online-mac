@@ -18,6 +18,35 @@ struct MetalCommandProcessor {
 """ + c[c.index("bool MetalCommandProcessor::DescriptorTable::Matches"):c.index("void MetalCommandProcessor::WriteRegister")] + """
 int main() {
   MetalCommandProcessor cp;
+  // Force identical hashes with different bytes, including the last bucket.
+  for (bool paired : {false,true}) {
+    unsigned uploads=0;
+    auto access=[&](unsigned stage, uint64_t submission, uint32_t value) {
+      bool hit=false;
+      auto* entry=cp.SelectDescriptorTable(cp.descriptor_tables_[stage],
+          0xFFFFFFFFu,submission,&value,1,paired,hit);
+      if (hit) {
+        assert(entry->gpu==value+1000u);
+      } else {
+        ++uploads;
+        entry->submission=submission;
+        entry->words[0]=value;
+        entry->count=1;
+        entry->gpu=value+1000u;
+      }
+      return hit;
+    };
+    for (unsigned i=0;i<100;++i) {
+      assert(access(0,1,i%2)==(paired && i>=2));
+    }
+    assert(uploads==(paired ? 2u : 100u));
+    assert(!access(1,1,1));  // separate shader stage
+    assert(!access(0,2,1));  // expired allocation
+    assert(access(0,2,1));
+    assert(!access(0,2,2));
+    assert(!access(0,2,3));
+    assert(access(0,2,3));
+  }
   auto& table = cp.descriptor_tables_[0][0];
   uint32_t words[17]{};
   for (unsigned n=1;n<=16;++n) {

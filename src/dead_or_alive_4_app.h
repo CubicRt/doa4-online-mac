@@ -1271,7 +1271,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
       }
     }
-#if !defined(DOA4_MAC_OFFLINE)
+#if !defined(__APPLE__)
     StartUpdateNotice();
 #endif
 

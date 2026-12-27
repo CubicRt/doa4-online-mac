@@ -1,22 +1,52 @@
 # Experimental macOS ARM64 native Metal build
 
-This is a development build of DOA4 Online 0.4.46, not an upstream supported release.
-It uses the fork from `netplay_sdk.txt` (b4fd1327a40331cd4af674886357fe1632436bf6)
+This is a development build of DOA4 Online 0.4.47, not an upstream supported release.
+It uses the fork from `netplay_sdk.txt` (7610efeb39d46c36de49eb125efc9c3f4d4f6fc5)
 with a native Metal driver adapted from ReXGlue pull request #634
 (`f5a34069d3f0daeb2c7fa5a075a1e0a361ede149`), itself derived from macXenos.
 The driver and shader/header source notices remain intact. The Windows and Linux
-presets retain their existing backends and defaults. The experimental macOS
-preset disables rollback, retail online, private online UI, and startup update
-checks. Vulkan remains built as a diagnostic fallback, but Metal is the selected
-runtime driver; it does not render through MoltenVK.
+presets retain their existing backends and defaults. The Mac build uses
+Metal by default and includes Vulkan for diagnostics. It does not install
+upstream platform updates.
 
-## Run the local build
+## Launch the game
 
-Double-click `Play DOA4 macOS.command` in Finder, or run:
+Double-click `Play DOA4 macOS.command` in Finder or run the following from
+the project root.
 
 ```sh
 ./tools/run_macos.sh
 ```
+
+The game attempts public sign-in at startup. Choose a local mode for
+single-player or couch play, **DOA ONLINE** for public rooms, or the
+**Online** tab for private sessions. To skip public sign-in, run
+`./tools/run_macos.sh --offline`. The older `--online` command still works.
+
+All modes use the same executable and settings file under
+`out/build/mac-arm64-metal`. Upgrading from the two builds keeps the
+original offline settings. If you customized the former online build,
+reapply any preferences you want from its separate TOML file. Both modes
+use `out/macos-user-data` for saves and online identity.
+
+## Online testing
+
+The preset uses the project's version for the server handshake and keeps
+the local executable and runtime library checks for peer compatibility.
+Use the same Mac build on both ends for the first private test. No official
+release identity is supplied. Public lobby access has been tested. Cross-play, spectating and
+rollback during live matches still need verification. Keep the identity
+file and logs under `out/macos-user-data/online` private.
+
+Run `bash tests/macos/run_online.sh` to check ARM64 stack switching,
+restore, page permissions, event delivery, rollback, handoff and UDP loopback.
+This requires the SDK checkout and local UDP sockets. It does not contact the
+public server. For a live test, check sign-in, hosting and joining, a full
+match with rollback enabled, a rematch and returning to the lobby on both
+machines. Check `out/build/mac-arm64-metal/logs` for rollback
+refusals and desync reports.
+
+## Graphics and game data
 
 The Mac launcher uses bilinear scaling directly to the display to reduce
 fullscreen GPU time on Retina screens. The picture may look softer. To compare
@@ -43,9 +73,12 @@ version), then:
 
 ```sh
 source ~/VulkanSDK/1.4.370.0/setup-env.sh
-cmake --preset mac-arm64-metal
+cmake --preset mac-arm64-metal -U DOA4_NETPLAY_VERSION
 cmake --build --preset mac-arm64-metal --target dead_or_alive_4 -j 4
 ```
+
+The `-U DOA4_NETPLAY_VERSION` option clears the cached version so CMake picks up
+the current release after a branch update.
 
 The preset expects the SDK and shader converter dependencies under
 `out/sdk-source`. It uses the local native build of DXIL conversion. The
@@ -56,7 +89,8 @@ game's executable and library modules are under `out/build/mac-arm64-metal`.
 Clone the pinned SDK into `out/sdk-source/rexglue-sdk` and check out the
 commit from `netplay_sdk.txt`; initialize all its submodules recursively.
 Apply `patches/rexglue-b4fd1327-macos-metal.patch` from that SDK checkout,
-exactly once. The patch is against the original pinned SDK and includes
+exactly once. The filename identifies the original SDK base. The patch also
+applies cleanly to `7610efeb` and includes
 the recovered BSD-licensed Metal reference driver and local adaptations,
 so downloading the removed fork again is not necessary.
 
@@ -92,8 +126,10 @@ Run `python3 tests/macos/check_vertex_select.py` to check the integer operations
 At 3× with `XE_METAL_DOA4_MATERIALS=1`, the renderer resolves texture
 bindings and residency on every draw. It shares an upload only if all
 descriptor indices match byte for byte in the current open submission.
-Each stage has 64 entries for tables up to 16 words. Larger tables upload
-normally. This replaces the material history that failed a binding
+With `XE_METAL_DOA4_TABLE_PAIRS=1`, each shader stage has 256 buckets
+with two entries each. Larger tables above 16 words upload normally.
+Compare `MetalTables` uploads per draw with the previous 64 single entries
+using `XE_METAL_DOA4_TABLE_PAIRS=0 ./tools/run_macos.sh`. This replaces the material history that failed a binding
 verification. `XE_METAL_DOA4_MATERIALS=0` selects the original single-draw
 binding memo. Verification mode `XE_METAL_BIND_MEMO=2` tests that original
 memo and bypasses the new reuse paths.
@@ -248,8 +284,41 @@ previous mid-strip split after 192 draws, launch with
 
 With `XE_METAL_DOA4_4K_OVERLAP=1`, frames following at least 1,152 draws
 can submit part of the first scene strip once. Every 16 draws from 192
-through 288 the renderer checks that the maps have completed and no
+through 288 (or at the extended target described below) the renderer checks that the maps have completed and no
 visibility query is open. Any intervening commit cancels the opportunity.
+
+The launcher enables `XE_METAL_DOA4_4K_SCENE_LEAD=1` to start a busy
+640-wide scene even without a map kickoff. After two late intervals in
+eight and at least 896 draws in the previous frame, the renderer can submit
+one batch of at least 128 draws within the first 240 draws. This requires
+an idle queue, an open pass and no open visibility query. Compare the same
+stage using `XE_METAL_DOA4_4K_SCENE_LEAD=0 ./tools/run_macos.sh`.
+Check heavy strip counts, GPU frame gaps and p95 swap intervals together.
+
+With `XE_METAL_DOA4_4K_QUEUE_SCENE=1`, a 3× scene following effect maps
+can submit its first 192–288 draws (up to 384 with extended feedback) while one previous submission is still
+outstanding on the same Metal queue. This requires an open render pass,
+no open visibility query, at least 896 previous draws and two late intervals
+in eight. Queued batches always require at least 192 draws.
+Look for `MetalSceneQueue` in the log. To compare the previous behavior,
+run `XE_METAL_DOA4_4K_QUEUE_SCENE=0 ./tools/run_macos.sh`.
+
+When a heavy 3× scene reaches 288 draws with both map submissions
+still pending, the optional late strip experiment allows a later split at 304–448
+draws in steps of 16. It checks completion without blocking and requires
+the lead map to have finished, an open 640-wide pass, no open visibility
+query, sustained lag and at least 1,440 previous draws. A normal submission
+cancels this opportunity. Compare `late starts` in `MetalGpuGaps` with
+`XE_METAL_DOA4_4K_LATE_STRIP=1 ./tools/run_macos.sh`. The Mac limiter
+logs changes in guest vblank requests under `[doa4][PACING]`.
+
+The optional experiment `XE_METAL_DOA4_4K_MAP_PAIR=1` allows
+one strip of 224–288 draws behind two outstanding submissions when
+the first is this frame's lead effect map and the second immediately
+precedes the strip. This requires at least 1,440 draws in the previous
+frame, a 640-wide open pass, and no active visibility query. Compare
+`paired starts` and `scene/post` in `MetalGpuGaps` with
+`XE_METAL_DOA4_4K_MAP_PAIR=0 ./tools/run_macos.sh`.
 
 With `XE_METAL_DOA4_4K_ADAPTIVE=1`, six of the last eight swap intervals
 above 17.5 ms lower the thresholds to 896 previous draws and 128
@@ -259,12 +328,29 @@ reports the subset of strip submissions that used the lower thresholds.
 For a same-stage comparison with the original thresholds, run
 `XE_METAL_DOA4_4K_ADAPTIVE=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
 
-The launcher enables `XE_METAL_DOA4_4K_MAP_LEAD=1` at 3×. During sustained
+At 3× the launcher batches effect maps by default. Set
+`XE_METAL_DOA4_4K_MAP_LEAD=1` to try early submission. During sustained
 lag after at least 896 draws in the preceding frame, one batch of 16 to 64
 draws may submit at a closed effect map boundary if an earlier map is
 pending and all previous submissions have completed. The renderer keeps
 its visibility query and render pass boundaries. Compare the same stage
-with `XE_METAL_DOA4_4K_MAP_LEAD=0 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+with `XE_METAL_DOA4_4K_MAP_LEAD=1 XE_METAL_PASS_TIMING=1 ./tools/run_macos.sh`.
+
+With map lead enabled, set `XE_METAL_DOA4_4K_TUNE_MAPS=1` to compare it with batching during
+sustained slowdowns. `MetalMapTrial` reports swap intervals for 32 adjacent
+frame pairs with at least 1,440 draws and a difference of at most 48 draws.
+The renderer alternates which option goes first. It changes the choice only
+if the average gain exceeds 0.2 ms and at least eight more pairs favor
+that option by over 0.15 ms. It holds the choice for 600 eligible frames
+before measuring again. Reversing an established winner requires two
+consecutive wins, with a shorter wait of 96 eligible frames between them. Set
+`XE_METAL_DOA4_4K_TUNE_MAPS=0` to keep the existing map lead setting.
+
+With both options above and `XE_METAL_DOA4_4K_TUNE_STRIP=1`, a batching win starts a wait of 64 eligible frames before the renderer compares
+an early submission of the first scene strip with keeping that pass open.
+`MetalStripTrial` uses the same paired timing rules and pauses during map
+comparisons. It leaves resolution, draw order and required synchronization
+unchanged. Set `XE_METAL_DOA4_4K_TUNE_STRIP=0` to keep the original split policy.
 
 `MetalGpuGaps` groups gaps between completed Metal command buffers by
 the next submission. The buckets cover a change in swap index, further
@@ -275,7 +361,15 @@ The map lead count covers the same 128-swap reporting window.
 With `XE_METAL_DOA4_4K_BALANCE=1`, late frames can adjust the 128-draw
 threshold using completed GPU timestamps. Eight valid pairs of gaps before
 and after the early strip produce one decision. A net four votes beyond
-a 0.15 ms difference moves the threshold by 16 draws within 64–192.
+a 0.15 ms difference moves the threshold by 16 draws. The launcher enables
+`XE_METAL_DOA4_4K_WIDE_BALANCE=1` to allow 64–288 draws and use timing
+from both queued and idle submissions. With the default
+`XE_METAL_DOA4_4K_LONG_STRIP=1`, frames following at least 1,440 draws can
+extend the target up to 384. Above 288 only the exact target is eligible.
+Set it to zero to restore the 288 cap. If the GPU waits longer after the
+split, the first batch grows. If it waits longer before the split, it shrinks.
+Compare with `XE_METAL_DOA4_4K_WIDE_BALANCE=0 ./tools/run_macos.sh`
+to restore the 64–192 range and use only idle submissions for feedback.
 Gaps of 5 ms or more and pairs crossing swaps are ignored. The normal
 192-draw threshold, idle queue requirement and visibility query checks
 remain unchanged. Check `MetalStripTiming` for measured gaps and actual
@@ -416,6 +510,16 @@ and does not directly measure savings. Compare the same matchup and stage
 with `XE_METAL_DOA4_OVERLAP_PUBLICATION=0 ./tools/run_macos.sh` to measure
 the effect. Zero early resolves means no overlap was possible.
 
+During sustained 3× slowdowns, an optional test enables one intermediate
+wakeup during eligible waits. The renderer can copy a completed batch of
+at least 512 KiB while later GPU submissions finish. It checks for shared
+64 KiB pages before choosing the split and rechecks completion before
+copying. The final wait remains in place. Compare the same match with
+`XE_METAL_DOA4_STAGED_PUBLICATION=1 ./tools/run_macos.sh`. Watch the
+staged batch count in `MetalOverlap`, swap intervals and GPU gaps.
+`MetalEmptySwaps` counts swaps with no rendered draws and reports the
+time spent inside the swap handler for those swaps.
+
 The macOS launcher now defaults to a 256 KiB resolve split and a 128-draw
 split at existing resolve boundaries to start GPU work earlier. These are
 the Metal renderer's existing asynchronous submission controls, not a
@@ -474,6 +578,16 @@ to compare tile coverage with the SDK addressing function. Each aligned
 copy loop combines whole rows of tiles when pitch equals width, and
 handles tails in 8-row groups without touching the surrounding bytes. The diagnostic
 luminance readback is now opt-in via `XE_METAL_FLICKER_LOG=1`.
+
+During sustained 3× combat slowdowns, the launcher tests serial and
+four-worker copies for each 640×720 half and the full 1280×720 guest
+image. Each worker copies disjoint tile rows and finishes before the
+renderer retires the write. No worker copies padding. After 32 samples
+of each method, `MetalCopyTrial` selects workers only if the mean drops
+by more than 8%, the median improves and the 95th percentile does not
+increase. The decision lasts for the renderer thread's lifetime.
+Use `XE_METAL_DOA4_4K_TUNE_COPY=0 ./tools/run_macos.sh` to keep serial
+bulk copies. The internal render target remains 3840×2160.
 
 ### Waterfall Valley
 

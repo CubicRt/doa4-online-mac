@@ -1066,21 +1066,13 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
         ImGui::EndTabItem();
       }
       if (TabItem("Online", 3, steer_focus)) {
-#if defined(DOA4_MAC_OFFLINE)
-        ImGui::TextUnformatted("Online play is disabled in the experimental macOS build.");
-#else
         DrawOnlineTab();
-#endif
         ImGui::EndTabItem();
       }
       const char* friends_tab_label =
           !friends_view.tab_label.empty() ? friends_view.tab_label.c_str() : "Friends###friends_tab";
       if (TabItem(friends_tab_label, 4, steer_focus)) {
-#if defined(DOA4_MAC_OFFLINE)
-        ImGui::TextUnformatted("Online play is disabled in the experimental macOS build.");
-#else
         DrawFriendsTab(friends_in, friends_view);
-#endif
         ImGui::EndTabItem();
       } else {
         friends_tab_.ResetTransient();

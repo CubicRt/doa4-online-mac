@@ -35,6 +35,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #if defined(__APPLE__)
+#include <SystemConfiguration/SystemConfiguration.h>
 #include <cstdlib>
 #else
 #include <sys/random.h>
@@ -121,6 +122,22 @@ bool NextHop(const std::string& lan_hint, portmap::Ipv4* gw) {
   if (hop == 0 || hop == dest) return false;  // no next hop, or the destination is on-link
   std::memcpy(gw->data(), &hop, 4);
   return true;
+}
+#elif defined(__APPLE__)
+bool NextHop(const std::string&, portmap::Ipv4* gw) {
+  auto state = SCDynamicStoreCopyValue(nullptr, CFSTR("State:/Network/Global/IPv4"));
+  if (!state) return false;
+  bool valid = false;
+  if (CFGetTypeID(state) == CFDictionaryGetTypeID()) {
+    auto router = CFDictionaryGetValue(static_cast<CFDictionaryRef>(state), kSCPropNetIPv4Router);
+    char address[INET_ADDRSTRLEN]{};
+    valid = router && CFGetTypeID(router) == CFStringGetTypeID() &&
+            CFStringGetCString(static_cast<CFStringRef>(router), address, sizeof(address),
+                               kCFStringEncodingASCII) &&
+            inet_pton(AF_INET, address, gw->data()) == 1;
+  }
+  CFRelease(state);
+  return valid;
 }
 #else
 bool NextHop(const std::string& lan_hint, portmap::Ipv4* gw) {

@@ -36,6 +36,26 @@ int main() {
   add(65536,1,2);
   d.selected.back().sequence = 1;
   assert(!CompletedResolvePrefix(d, 1));
+  d.selected.clear();
+  add(0, 1<<20, 1);
+  add(1<<20, 1<<20, 2);
+  add(2<<20, 1<<20, 3);
+  add(3<<20, 1<<20, 4);
+  assert(ResolveWakeup(d, 0, 4)==2);
+  assert(ResolveWakeup(d, 1, 4)==3);
+  assert(!ResolveWakeup(d, 3, 4));
+  assert(!ResolveWakeup(d, 0, 5));
+  d.selected.back().state = TransitState::kPendingMemexport;
+  assert(!ResolveWakeup(d, 0, 4));
+  d.selected.back().state = TransitState::kGpuCurrentShared;
+  d.selected[2].submission = 1;
+  assert(!ResolveWakeup(d, 0, 4));
+  d.selected.clear();
+  add(0, (1<<20)+1, 1);
+  add((1<<20)+2, 16, 2);
+  assert(!ResolveWakeup(d, 0, 2));  // Last tracking page is shared.
+  add(2<<20, 64, 3);
+  assert(ResolveWakeup(d, 0, 3)==2);
   std::mt19937 g(8);
   for (int n=0; n<10000; ++n) {
     d.selected.clear();
@@ -56,6 +76,19 @@ int main() {
         if (occupied[j]) expected=i;
     }
     assert(CompletedResolvePrefix(d, done)==expected);
+    const auto wake = ResolveWakeup(d, done, count);
+    if (wake) {
+      assert(wake > done && wake < count);
+      assert(CompletedResolvePrefix(d, wake)==wake);
+      for (size_t j=0; j<wake; ++j) {
+        auto a=d.selected[j].range;
+        for (size_t k=wake; k<count; ++k) {
+          auto b=d.selected[k].range;
+          assert((a.end()-1)/65536 < b.start()/65536 ||
+                 (b.end()-1)/65536 < a.start()/65536);
+        }
+      }
+    }
   }
   puts("Publication overlap boundary and 10,000 randomized cases passed");
 }
