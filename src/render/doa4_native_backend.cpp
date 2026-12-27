@@ -1,0 +1,1164 @@
+#include "render/doa4_native_backend.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <vector>
+
+#include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_pixels.h>
+
+#include <rex/logging/log_category.h>
+#include <rex/logging/logger.h>
+
+#include "render/doa4_native_config.h"
+#include "render/doa4_native_shaders.h"
+
+namespace doa4::native_render {
+namespace {
+
+constexpr uint32_t kMaxOffscreenRtDim = 4096u;
+constexpr uint32_t kMaxTextureDim = 16384u;
+constexpr uint32_t kTexTransferAlign = 512u;
+constexpr uint32_t kMinTransferBufBytes = 65536u;
+constexpr uint32_t kMinVertexBufBytes = 65536u;
+constexpr uint32_t kMaxSamplersPerDraw = 3u;
+constexpr SDL_GPUTextureFormat kMainColorFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+
+static_assert(sizeof(Native2DVertex) == 44u);
+static_assert(offsetof(Native2DVertex, pos) == 0u);
+static_assert(offsetof(Native2DVertex, color) == 12u);
+static_assert(offsetof(Native2DVertex, uv0) == 28u);
+static_assert(offsetof(Native2DVertex, uv1) == 36u);
+
+struct TextureFormatLayout {
+  SDL_GPUTextureFormat sdl_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+  uint32_t block_dim = 0;
+  uint32_t bytes_per_block = 0;
+};
+
+constexpr TextureFormatLayout GetTextureFormatLayout(NativeTextureFormat fmt) noexcept {
+  switch (fmt) {
+    case NativeTextureFormat::kR8Unorm:
+      return {SDL_GPU_TEXTUREFORMAT_R8_UNORM, 1u, 1u};
+    case NativeTextureFormat::kR8G8Unorm:
+      return {SDL_GPU_TEXTUREFORMAT_R8G8_UNORM, 1u, 2u};
+    case NativeTextureFormat::kR8G8B8A8Unorm:
+      return {SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, 1u, 4u};
+    case NativeTextureFormat::kBc1RgbaUnorm:
+      return {SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM, 4u, 8u};
+    case NativeTextureFormat::kBc2RgbaUnorm:
+      return {SDL_GPU_TEXTUREFORMAT_BC2_RGBA_UNORM, 4u, 16u};
+    case NativeTextureFormat::kBc3RgbaUnorm:
+      return {SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM, 4u, 16u};
+    case NativeTextureFormat::kBc4RUnorm:
+      return {SDL_GPU_TEXTUREFORMAT_BC4_R_UNORM, 4u, 8u};
+    case NativeTextureFormat::kBc5RgUnorm:
+      return {SDL_GPU_TEXTUREFORMAT_BC5_RG_UNORM, 4u, 16u};
+    case NativeTextureFormat::kUnknown:
+    default:
+      return {};
+  }
+}
+
+constexpr SDL_GPUBlendFactor ToSdlBlendFactor(uint8_t xenos_factor,
+                                              SDL_GPUBlendFactor fallback) noexcept {
+  switch (xenos_factor) {
+    case 0u:
+      return SDL_GPU_BLENDFACTOR_ZERO;
+    case 1u:
+      return SDL_GPU_BLENDFACTOR_ONE;
+    case 4u:
+      return SDL_GPU_BLENDFACTOR_SRC_COLOR;
+    case 5u:
+      return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+    case 6u:
+      return SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    case 7u:
+      return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    case 8u:
+      return SDL_GPU_BLENDFACTOR_DST_COLOR;
+    case 9u:
+      return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
+    case 10u:
+      return SDL_GPU_BLENDFACTOR_DST_ALPHA;
+    case 11u:
+      return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
+    case 12u:
+      return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
+    case 13u:
+      return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 14u:
+      return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
+    case 15u:
+      return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case 16u:
+      return SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
+    default:
+      return fallback;
+  }
+}
+
+constexpr SDL_GPUBlendOp ToSdlBlendOp(uint8_t xenos_op) noexcept {
+  switch (xenos_op) {
+    case 0u:
+      return SDL_GPU_BLENDOP_ADD;
+    case 1u:
+      return SDL_GPU_BLENDOP_SUBTRACT;
+    case 2u:
+      return SDL_GPU_BLENDOP_MIN;
+    case 3u:
+      return SDL_GPU_BLENDOP_MAX;
+    case 4u:
+      return SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
+    default:
+      return SDL_GPU_BLENDOP_ADD;
+  }
+}
+
+constexpr bool BlendKeyUsesFactorPair(const NativeBlendKey& key,
+                                      uint8_t f0,
+                                      uint8_t f1) noexcept {
+  if (!key.enable_blend) {
+    return false;
+  }
+  const uint8_t factors[4] = {key.color_src, key.color_dst, key.alpha_src, key.alpha_dst};
+  for (uint8_t f : factors) {
+    if (f == f0 || f == f1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+constexpr SDL_GPUSamplerAddressMode ToSdlAddressMode(uint8_t clamp_mode) noexcept {
+  switch (clamp_mode) {
+    case 0u:
+      return SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+    case 1u:
+      return SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
+    default:
+      return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+  }
+}
+
+constexpr uint32_t AlignUpU32(uint32_t value, uint32_t align) noexcept {
+  const uint32_t mask = align - 1u;
+  return (value + mask) & ~mask;
+}
+
+constexpr size_t Fnv1aByte(size_t hash, uint8_t b) noexcept {
+  if constexpr (sizeof(size_t) >= 8u) {
+    hash ^= static_cast<size_t>(b);
+    hash *= static_cast<size_t>(0x100000001B3ULL);
+  } else {
+    hash ^= static_cast<size_t>(b);
+    hash *= static_cast<size_t>(0x01000193u);
+  }
+  return hash;
+}
+
+constexpr size_t Fnv1aInit() noexcept {
+  if constexpr (sizeof(size_t) >= 8u) {
+    return static_cast<size_t>(0xCBF29CE484222325ULL);
+  } else {
+    return static_cast<size_t>(0x811C9DC5u);
+  }
+}
+
+constexpr size_t HashU32(size_t hash, uint32_t value) noexcept {
+  hash = Fnv1aByte(hash, static_cast<uint8_t>(value & 0xFFu));
+  hash = Fnv1aByte(hash, static_cast<uint8_t>((value >> 8u) & 0xFFu));
+  hash = Fnv1aByte(hash, static_cast<uint8_t>((value >> 16u) & 0xFFu));
+  hash = Fnv1aByte(hash, static_cast<uint8_t>((value >> 24u) & 0xFFu));
+  return hash;
+}
+
+struct ScaledRect {
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t w = 0;
+  int32_t h = 0;
+};
+
+ScaledRect ScaleAndClampRect(const int32_t guest_rect[4],
+                             uint32_t guest_w,
+                             uint32_t guest_h,
+                             uint32_t native_w,
+                             uint32_t native_h) noexcept {
+  if (guest_w == 0u || guest_h == 0u || native_w == 0u || native_h == 0u) {
+    return {};
+  }
+  const double sx = static_cast<double>(native_w) / static_cast<double>(guest_w);
+  const double sy = static_cast<double>(native_h) / static_cast<double>(guest_h);
+  const int64_t max_w = static_cast<int64_t>(native_w);
+  const int64_t max_h = static_cast<int64_t>(native_h);
+  const auto clamp_coord = [](double value, int64_t max_val) -> int32_t {
+    const double clamped = std::clamp(value, 0.0, static_cast<double>(max_val));
+    return static_cast<int32_t>(std::clamp<long long>(std::llround(clamped), 0, max_val));
+  };
+  const int32_t x0 = clamp_coord(static_cast<double>(guest_rect[0]) * sx, max_w);
+  const int32_t y0 = clamp_coord(static_cast<double>(guest_rect[1]) * sy, max_h);
+  const int32_t x1 = clamp_coord(static_cast<double>(guest_rect[2]) * sx, max_w);
+  const int32_t y1 = clamp_coord(static_cast<double>(guest_rect[3]) * sy, max_h);
+  if (x1 <= x0 || y1 <= y0) {
+    return {};
+  }
+  return ScaledRect{x0, y0, x1 - x0, y1 - y0};
+}
+
+SDL_GPUTexture* CreateTexture2D(SDL_GPUDevice* device,
+                                SDL_GPUTextureFormat format,
+                                SDL_GPUTextureUsageFlags usage,
+                                uint32_t width,
+                                uint32_t height) {
+  SDL_GPUTextureCreateInfo info{};
+  info.type = SDL_GPU_TEXTURETYPE_2D;
+  info.format = format;
+  info.usage = usage;
+  info.width = width;
+  info.height = height;
+  info.layer_count_or_depth = 1u;
+  info.num_levels = 1u;
+  info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+  return SDL_CreateGPUTexture(device, &info);
+}
+
+uint32_t ComputeGrowSize(uint32_t current, uint32_t needed, uint32_t min_size) noexcept {
+  uint64_t next = std::max<uint64_t>(current, min_size);
+  if (next < needed) {
+    const uint64_t doubled = static_cast<uint64_t>(current) * 2u;
+    next = std::max<uint64_t>(needed, std::max<uint64_t>(doubled, min_size));
+  }
+  if (next > std::numeric_limits<uint32_t>::max()) {
+    return needed;
+  }
+  return static_cast<uint32_t>(next);
+}
+
+}  // namespace
+
+size_t Doa4NativeBackend::SamplerKeyHash::operator()(const NativeSamplerKey& k) const noexcept {
+  size_t hash = Fnv1aInit();
+  hash = Fnv1aByte(hash, k.clamp_u);
+  hash = Fnv1aByte(hash, k.clamp_v);
+  hash = Fnv1aByte(hash, k.mag_linear);
+  hash = Fnv1aByte(hash, k.min_linear);
+  return hash;
+}
+
+size_t Doa4NativeBackend::PipelineKeyHash::operator()(const PipelineKey& k) const noexcept {
+  size_t hash = Fnv1aInit();
+  hash = Fnv1aByte(hash, static_cast<uint8_t>(k.shader_kind));
+  hash = Fnv1aByte(hash, static_cast<uint8_t>(k.blend_key.enable_blend ? 1u : 0u));
+  hash = Fnv1aByte(hash, k.blend_key.color_src);
+  hash = Fnv1aByte(hash, k.blend_key.color_dst);
+  hash = Fnv1aByte(hash, k.blend_key.color_op);
+  hash = Fnv1aByte(hash, k.blend_key.alpha_src);
+  hash = Fnv1aByte(hash, k.blend_key.alpha_dst);
+  hash = Fnv1aByte(hash, k.blend_key.alpha_op);
+  hash = Fnv1aByte(hash, k.blend_key.write_mask);
+  hash = HashU32(hash, static_cast<uint32_t>(k.format));
+  return hash;
+}
+
+Doa4NativeBackend::~Doa4NativeBackend() {
+  Shutdown();
+}
+
+SDL_GPUShader* Doa4NativeBackend::CreateShaderFromBytecode(const ShaderBytecode& bc,
+                                                           bool is_vertex) {
+  if (!device_ || bc.data == nullptr || bc.size == 0u) {
+    if (!logged_missing_shaders_) {
+      logged_missing_shaders_ = true;
+      REXLOG_WARN("[doa4][NATIVE] Tier 1 DXBC shader bytecode unavailable; draws will no-op");
+    }
+    return nullptr;
+  }
+
+  SDL_GPUShaderCreateInfo info{};
+  info.code_size = bc.size;
+  info.code = bc.data;
+  info.entrypoint = "main";
+  info.format = SDL_GPU_SHADERFORMAT_DXBC;
+  info.stage = is_vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+  info.num_samplers = bc.num_samplers;
+  info.num_storage_textures = 0u;
+  info.num_storage_buffers = 0u;
+  info.num_uniform_buffers = bc.num_uniform_buffers;
+
+  SDL_GPUShader* shader = SDL_CreateGPUShader(device_, &info);
+  if (!shader && !logged_missing_shaders_) {
+    logged_missing_shaders_ = true;
+    REXLOG_WARN("[doa4][NATIVE] SDL_CreateGPUShader failed (is_vertex={}): {}", is_vertex,
+                SDL_GetError());
+  }
+  return shader;
+}
+
+SDL_GPUShader* Doa4NativeBackend::SelectFragmentShader(NativeShaderKind kind) const noexcept {
+  switch (kind) {
+    case NativeShaderKind::kBlitUntextured:
+      return ps_untextured_;
+    case NativeShaderKind::kBlitTextured:
+    case NativeShaderKind::kBlit8Bit:
+    case NativeShaderKind::kBlit8BitScreen:
+      return ps_textured_;
+    case NativeShaderKind::kBlitPaletted:
+      return ps_paletted_;
+    case NativeShaderKind::kYuvVideo:
+      return ps_yuv_;
+    case NativeShaderKind::kUnknown:
+    default:
+      return nullptr;
+  }
+}
+
+bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device, uint32_t render_w, uint32_t render_h) {
+  Shutdown();
+  if (!device || render_w == 0u || render_h == 0u) {
+    return false;
+  }
+
+  device_ = device;
+  render_w_ = render_w;
+  render_h_ = render_h;
+
+  main_color_ = CreateTexture2D(
+      device_, kMainColorFormat,
+      SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, render_w_, render_h_);
+  if (!main_color_) {
+    REXLOG_ERROR("[doa4][NATIVE] failed to create main color RT {}x{}: {}", render_w_, render_h_,
+                 SDL_GetError());
+    Shutdown();
+    return false;
+  }
+
+  main_depth_ = CreateTexture2D(
+      device_, SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, render_w_,
+      render_h_);
+  if (!main_depth_) {
+    REXLOG_ERROR("[doa4][NATIVE] failed to create main depth RT {}x{}: {}", render_w_, render_h_,
+                 SDL_GetError());
+    Shutdown();
+    return false;
+  }
+
+  white_tex_ = CreateTexture2D(device_, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                               SDL_GPU_TEXTUREUSAGE_SAMPLER, 1u, 1u);
+  if (!white_tex_) {
+    REXLOG_ERROR("[doa4][NATIVE] failed to create 1x1 white fallback texture: {}", SDL_GetError());
+    Shutdown();
+    return false;
+  }
+  white_tex_uploaded_ = false;
+
+  vs_blit_ = CreateShaderFromBytecode(GetTier1VertexShaderDxbc(), true);
+  ps_untextured_ =
+      CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kBlitUntextured), false);
+  ps_textured_ =
+      CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kBlitTextured), false);
+  ps_paletted_ =
+      CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kBlitPaletted), false);
+  ps_yuv_ = CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kYuvVideo), false);
+
+  return true;
+}
+
+void Doa4NativeBackend::Shutdown() {
+  if (device_) {
+    for (auto& [key, pipeline] : pipeline_cache_) {
+      (void)key;
+      if (pipeline) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
+      }
+    }
+    for (auto& [key, sampler] : sampler_cache_) {
+      (void)key;
+      if (sampler) {
+        SDL_ReleaseGPUSampler(device_, sampler);
+      }
+    }
+    if (vs_blit_) {
+      SDL_ReleaseGPUShader(device_, vs_blit_);
+    }
+    if (ps_untextured_) {
+      SDL_ReleaseGPUShader(device_, ps_untextured_);
+    }
+    if (ps_textured_) {
+      SDL_ReleaseGPUShader(device_, ps_textured_);
+    }
+    if (ps_paletted_) {
+      SDL_ReleaseGPUShader(device_, ps_paletted_);
+    }
+    if (ps_yuv_) {
+      SDL_ReleaseGPUShader(device_, ps_yuv_);
+    }
+    if (vertex_buf_) {
+      SDL_ReleaseGPUBuffer(device_, vertex_buf_);
+    }
+    if (vertex_transfer_buf_) {
+      SDL_ReleaseGPUTransferBuffer(device_, vertex_transfer_buf_);
+    }
+    if (tex_transfer_buf_) {
+      SDL_ReleaseGPUTransferBuffer(device_, tex_transfer_buf_);
+    }
+    if (main_color_) {
+      SDL_ReleaseGPUTexture(device_, main_color_);
+    }
+    if (main_depth_) {
+      SDL_ReleaseGPUTexture(device_, main_depth_);
+    }
+    if (white_tex_) {
+      SDL_ReleaseGPUTexture(device_, white_tex_);
+    }
+    for (auto& [key, entry] : offscreen_rts_) {
+      (void)key;
+      if (entry.texture) {
+        SDL_ReleaseGPUTexture(device_, entry.texture);
+      }
+    }
+    for (auto& [key, entry] : rt_aliases_) {
+      (void)key;
+      if (entry.texture) {
+        SDL_ReleaseGPUTexture(device_, entry.texture);
+      }
+    }
+    for (auto& [key, entry] : texture_cache_) {
+      (void)key;
+      if (entry.texture) {
+        SDL_ReleaseGPUTexture(device_, entry.texture);
+      }
+    }
+  }
+
+  pipeline_cache_.clear();
+  sampler_cache_.clear();
+  offscreen_rts_.clear();
+  rt_aliases_.clear();
+  texture_cache_.clear();
+
+  vs_blit_ = nullptr;
+  ps_untextured_ = nullptr;
+  ps_textured_ = nullptr;
+  ps_paletted_ = nullptr;
+  ps_yuv_ = nullptr;
+  vertex_buf_ = nullptr;
+  vertex_buf_capacity_ = 0u;
+  vertex_transfer_buf_ = nullptr;
+  vertex_transfer_capacity_ = 0u;
+  tex_transfer_buf_ = nullptr;
+  tex_transfer_capacity_ = 0u;
+  main_color_ = nullptr;
+  main_depth_ = nullptr;
+  white_tex_ = nullptr;
+  white_tex_uploaded_ = false;
+  logged_missing_shaders_ = false;
+  logged_pipeline_failure_ = false;
+  render_w_ = 0u;
+  render_h_ = 0u;
+  stats_ = {};
+  device_ = nullptr;
+}
+
+bool Doa4NativeBackend::HasExecutedFrame() const noexcept {
+  return stats_.frames_executed > 0u;
+}
+
+Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
+  return stats_;
+}
+
+SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& key) {
+  if (auto it = sampler_cache_.find(key); it != sampler_cache_.end()) {
+    return it->second;
+  }
+
+  SDL_GPUSamplerCreateInfo info{};
+  info.min_filter = key.min_linear != 0u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+  info.mag_filter = key.mag_linear != 0u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+  info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+  info.address_mode_u = ToSdlAddressMode(key.clamp_u);
+  info.address_mode_v = ToSdlAddressMode(key.clamp_v);
+  info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+
+  SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device_, &info);
+  if (sampler) {
+    sampler_cache_.emplace(key, sampler);
+  }
+  return sampler;
+}
+
+SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreatePipeline(NativeShaderKind kind,
+                                                                const NativeBlendKey& blend_key,
+                                                                int32_t sdl_format) {
+  const PipelineKey key{kind, blend_key, sdl_format};
+  if (auto it = pipeline_cache_.find(key); it != pipeline_cache_.end()) {
+    return it->second;
+  }
+
+  SDL_GPUShader* frag = SelectFragmentShader(kind);
+  if (!vs_blit_ || !frag) {
+    return nullptr;
+  }
+
+  SDL_GPUVertexBufferDescription vb_desc{};
+  vb_desc.slot = 0u;
+  vb_desc.pitch = static_cast<Uint32>(sizeof(Native2DVertex));
+  vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+  vb_desc.instance_step_rate = 0u;
+
+  const SDL_GPUVertexAttribute attrs[4] = {
+      {0u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
+       static_cast<Uint32>(offsetof(Native2DVertex, pos))},
+      {1u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,
+       static_cast<Uint32>(offsetof(Native2DVertex, color))},
+      {2u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+       static_cast<Uint32>(offsetof(Native2DVertex, uv0))},
+      {3u, 0u, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,
+       static_cast<Uint32>(offsetof(Native2DVertex, uv1))},
+  };
+
+  SDL_GPUColorTargetDescription color_desc{};
+  color_desc.format = static_cast<SDL_GPUTextureFormat>(sdl_format);
+  color_desc.blend_state.enable_blend = blend_key.enable_blend;
+  color_desc.blend_state.enable_color_write_mask = true;
+  color_desc.blend_state.color_write_mask =
+      static_cast<SDL_GPUColorComponentFlags>(blend_key.write_mask & 0x0Fu);
+  if (blend_key.enable_blend) {
+    color_desc.blend_state.src_color_blendfactor =
+        ToSdlBlendFactor(blend_key.color_src, SDL_GPU_BLENDFACTOR_ONE);
+    color_desc.blend_state.dst_color_blendfactor =
+        ToSdlBlendFactor(blend_key.color_dst, SDL_GPU_BLENDFACTOR_ZERO);
+    color_desc.blend_state.color_blend_op = ToSdlBlendOp(blend_key.color_op);
+    color_desc.blend_state.src_alpha_blendfactor =
+        ToSdlBlendFactor(blend_key.alpha_src, SDL_GPU_BLENDFACTOR_ONE);
+    color_desc.blend_state.dst_alpha_blendfactor =
+        ToSdlBlendFactor(blend_key.alpha_dst, SDL_GPU_BLENDFACTOR_ZERO);
+    color_desc.blend_state.alpha_blend_op = ToSdlBlendOp(blend_key.alpha_op);
+  } else {
+    color_desc.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    color_desc.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+    color_desc.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    color_desc.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    color_desc.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ZERO;
+    color_desc.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+  }
+
+  SDL_GPUGraphicsPipelineCreateInfo info{};
+  info.vertex_shader = vs_blit_;
+  info.fragment_shader = frag;
+  info.vertex_input_state.vertex_buffer_descriptions = &vb_desc;
+  info.vertex_input_state.num_vertex_buffers = 1u;
+  info.vertex_input_state.vertex_attributes = attrs;
+  info.vertex_input_state.num_vertex_attributes = 4u;
+  info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+  info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+  info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+  info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+  info.rasterizer_state.enable_depth_clip = true;
+  info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+  info.depth_stencil_state.enable_depth_test = false;
+  info.depth_stencil_state.enable_depth_write = false;
+  info.depth_stencil_state.enable_stencil_test = false;
+  info.target_info.color_target_descriptions = &color_desc;
+  info.target_info.num_color_targets = 1u;
+  info.target_info.has_depth_stencil_target = false;
+
+  SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+  if (!pipeline) {
+    if (!logged_pipeline_failure_) {
+      logged_pipeline_failure_ = true;
+      REXLOG_WARN("[doa4][NATIVE] SDL_CreateGPUGraphicsPipeline failed: {}", SDL_GetError());
+    }
+    return nullptr;
+  }
+  pipeline_cache_.emplace(key, pipeline);
+  stats_.pipeline_count = pipeline_cache_.size();
+  return pipeline;
+}
+
+SDL_GPUTexture* Doa4NativeBackend::GetOrCreateRenderTarget(
+    std::unordered_map<uint32_t, CachedTexture>& cache,
+    uint32_t key,
+    uint32_t width,
+    uint32_t height,
+    uint32_t* out_w,
+    uint32_t* out_h) {
+  const uint32_t clamped_w = std::clamp(width, 1u, kMaxOffscreenRtDim);
+  const uint32_t clamped_h = std::clamp(height, 1u, kMaxOffscreenRtDim);
+  const int32_t fmt = static_cast<int32_t>(kMainColorFormat);
+
+  auto it = cache.find(key);
+  if (it != cache.end() && it->second.texture && it->second.width == clamped_w &&
+      it->second.height == clamped_h && it->second.format == fmt) {
+    if (out_w) *out_w = clamped_w;
+    if (out_h) *out_h = clamped_h;
+    return it->second.texture;
+  }
+
+  if (it != cache.end() && it->second.texture) {
+    SDL_ReleaseGPUTexture(device_, it->second.texture);
+    it->second.texture = nullptr;
+  }
+
+  SDL_GPUTexture* tex = CreateTexture2D(
+      device_, kMainColorFormat,
+      SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, clamped_w, clamped_h);
+  if (!tex) {
+    if (it != cache.end()) {
+      cache.erase(it);
+    }
+    return nullptr;
+  }
+  cache[key] = CachedTexture{tex, clamped_w, clamped_h, fmt};
+  if (out_w) *out_w = clamped_w;
+  if (out_h) *out_h = clamped_h;
+  return tex;
+}
+
+bool Doa4NativeBackend::EnsureTextureTransferBuffer(uint32_t needed_bytes) {
+  if (tex_transfer_buf_ && tex_transfer_capacity_ >= needed_bytes) {
+    return true;
+  }
+  if (tex_transfer_buf_) {
+    SDL_ReleaseGPUTransferBuffer(device_, tex_transfer_buf_);
+    tex_transfer_buf_ = nullptr;
+    tex_transfer_capacity_ = 0u;
+  }
+  const uint32_t alloc_size = ComputeGrowSize(0u, needed_bytes, kMinTransferBufBytes);
+  SDL_GPUTransferBufferCreateInfo info{};
+  info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+  info.size = alloc_size;
+  tex_transfer_buf_ = SDL_CreateGPUTransferBuffer(device_, &info);
+  if (!tex_transfer_buf_) {
+    return false;
+  }
+  tex_transfer_capacity_ = alloc_size;
+  return true;
+}
+
+bool Doa4NativeBackend::EnsureVertexBuffers(uint32_t needed_bytes) {
+  if (!vertex_buf_ || vertex_buf_capacity_ < needed_bytes) {
+    const uint32_t new_cap =
+        ComputeGrowSize(vertex_buf_capacity_, needed_bytes, kMinVertexBufBytes);
+    if (vertex_buf_) {
+      SDL_ReleaseGPUBuffer(device_, vertex_buf_);
+      vertex_buf_ = nullptr;
+      vertex_buf_capacity_ = 0u;
+    }
+    SDL_GPUBufferCreateInfo buf_info{};
+    buf_info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    buf_info.size = new_cap;
+    vertex_buf_ = SDL_CreateGPUBuffer(device_, &buf_info);
+    if (!vertex_buf_) {
+      return false;
+    }
+    vertex_buf_capacity_ = new_cap;
+  }
+
+  if (!vertex_transfer_buf_ || vertex_transfer_capacity_ < needed_bytes) {
+    const uint32_t new_cap =
+        ComputeGrowSize(vertex_transfer_capacity_, needed_bytes, kMinVertexBufBytes);
+    if (vertex_transfer_buf_) {
+      SDL_ReleaseGPUTransferBuffer(device_, vertex_transfer_buf_);
+      vertex_transfer_buf_ = nullptr;
+      vertex_transfer_capacity_ = 0u;
+    }
+    SDL_GPUTransferBufferCreateInfo xfer_info{};
+    xfer_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    xfer_info.size = new_cap;
+    vertex_transfer_buf_ = SDL_CreateGPUTransferBuffer(device_, &xfer_info);
+    if (!vertex_transfer_buf_) {
+      return false;
+    }
+    vertex_transfer_capacity_ = new_cap;
+  }
+  return true;
+}
+
+void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
+                                     const NativeFrameCommands& frame,
+                                     std::vector<TextureUploadCmd>& uploads) {
+  if (!device_ || !cmd || !main_color_) {
+    uploads.clear();
+    return;
+  }
+
+  // Review Focus #2: All texture and vertex uploads execute in a copy pass BEFORE any render pass.
+  const bool need_white_upload = !white_tex_uploaded_ && (white_tex_ != nullptr);
+  const bool need_tex_uploads = need_white_upload || !uploads.empty();
+  const bool need_vtx_upload = !frame.vertices.empty();
+
+  if (need_tex_uploads || need_vtx_upload) {
+    struct PlannedTexUpload {
+      SDL_GPUTexture* dst_tex = nullptr;
+      uint32_t offset = 0;
+      uint32_t pixels_per_row = 0;
+      uint32_t w = 0;
+      uint32_t h = 0;
+      const uint8_t* src = nullptr;
+      uint32_t size = 0;
+      bool is_white = false;
+    };
+
+    static constexpr uint8_t kWhitePixel[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
+    std::vector<PlannedTexUpload> planned_tex;
+    uint32_t tex_cursor = 0u;
+
+    if (need_white_upload) {
+      planned_tex.push_back(PlannedTexUpload{
+          white_tex_, 0u, 0u, 1u, 1u, kWhitePixel, 4u, true,
+      });
+      tex_cursor = 4u;
+    }
+
+    planned_tex.reserve(planned_tex.size() + uploads.size());
+    for (const TextureUploadCmd& u : uploads) {
+      if (u.width == 0u || u.height == 0u || u.pixels.empty()) {
+        continue;
+      }
+      const TextureFormatLayout layout = GetTextureFormatLayout(u.format);
+      if (layout.sdl_format == SDL_GPU_TEXTUREFORMAT_INVALID || layout.block_dim == 0u ||
+          layout.bytes_per_block == 0u) {
+        continue;
+      }
+      if (u.width > kMaxTextureDim || u.height > kMaxTextureDim) {
+        continue;
+      }
+      const uint32_t block_dim = layout.block_dim;
+      const uint32_t tex_w = (block_dim == 4u) ? AlignUpU32(u.width, 4u) : u.width;
+      const uint32_t tex_h = (block_dim == 4u) ? AlignUpU32(u.height, 4u) : u.height;
+      if (tex_w == 0u || tex_h == 0u || tex_w > kMaxTextureDim || tex_h > kMaxTextureDim) {
+        continue;
+      }
+
+      const uint32_t block_w = tex_w / block_dim;
+      const uint32_t block_h = tex_h / block_dim;
+      const uint32_t min_row_bytes = block_w * layout.bytes_per_block;
+      if (u.row_pitch_bytes < min_row_bytes ||
+          (u.row_pitch_bytes % layout.bytes_per_block) != 0u) {
+        continue;
+      }
+      const uint64_t upload_bytes_64 =
+          static_cast<uint64_t>(u.row_pitch_bytes) * static_cast<uint64_t>(block_h);
+      if (upload_bytes_64 == 0u || upload_bytes_64 > u.pixels.size() ||
+          upload_bytes_64 > std::numeric_limits<uint32_t>::max()) {
+        continue;
+      }
+      const uint32_t upload_bytes = static_cast<uint32_t>(upload_bytes_64);
+      if (tex_cursor > std::numeric_limits<uint32_t>::max() - (kTexTransferAlign - 1u)) {
+        break;
+      }
+      const uint32_t aligned_offset = AlignUpU32(tex_cursor, kTexTransferAlign);
+      if (aligned_offset > std::numeric_limits<uint32_t>::max() - upload_bytes) {
+        break;
+      }
+
+      const int32_t sdl_fmt_int = static_cast<int32_t>(layout.sdl_format);
+      auto it = texture_cache_.find(u.key);
+      SDL_GPUTexture* dst_tex = nullptr;
+      if (it != texture_cache_.end() && it->second.texture && it->second.width == tex_w &&
+          it->second.height == tex_h && it->second.format == sdl_fmt_int) {
+        dst_tex = it->second.texture;
+      } else {
+        if (it != texture_cache_.end() && it->second.texture) {
+          SDL_ReleaseGPUTexture(device_, it->second.texture);
+          it->second.texture = nullptr;
+        }
+        dst_tex =
+            CreateTexture2D(device_, layout.sdl_format, SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h);
+        if (!dst_tex) {
+          if (it != texture_cache_.end()) {
+            texture_cache_.erase(it);
+          }
+          continue;
+        }
+        texture_cache_[u.key] = CachedTexture{dst_tex, tex_w, tex_h, sdl_fmt_int};
+      }
+
+      const uint32_t pixels_per_row = (u.row_pitch_bytes / layout.bytes_per_block) * block_dim;
+      planned_tex.push_back(PlannedTexUpload{
+          dst_tex, aligned_offset, pixels_per_row, tex_w, tex_h, u.pixels.data(), upload_bytes,
+          false,
+      });
+      tex_cursor = aligned_offset + upload_bytes;
+    }
+
+    bool copy_tex_ready = false;
+    if (!planned_tex.empty() && tex_cursor > 0u && EnsureTextureTransferBuffer(tex_cursor)) {
+      void* mapped = SDL_MapGPUTransferBuffer(device_, tex_transfer_buf_, true);
+      if (mapped) {
+        auto* dst = static_cast<uint8_t*>(mapped);
+        for (const PlannedTexUpload& p : planned_tex) {
+          std::memcpy(dst + p.offset, p.src, p.size);
+        }
+        SDL_UnmapGPUTransferBuffer(device_, tex_transfer_buf_);
+        copy_tex_ready = true;
+      }
+    }
+
+    bool copy_vtx_ready = false;
+    uint32_t vtx_bytes = 0u;
+    if (need_vtx_upload) {
+      const uint64_t vtx_bytes_64 =
+          static_cast<uint64_t>(frame.vertices.size()) * static_cast<uint64_t>(sizeof(Native2DVertex));
+      if (vtx_bytes_64 > 0u && vtx_bytes_64 <= std::numeric_limits<uint32_t>::max()) {
+        vtx_bytes = static_cast<uint32_t>(vtx_bytes_64);
+        if (EnsureVertexBuffers(vtx_bytes)) {
+          void* mapped = SDL_MapGPUTransferBuffer(device_, vertex_transfer_buf_, true);
+          if (mapped) {
+            std::memcpy(mapped, frame.vertices.data(), vtx_bytes);
+            SDL_UnmapGPUTransferBuffer(device_, vertex_transfer_buf_);
+            copy_vtx_ready = true;
+          }
+        }
+      }
+    }
+
+    if (copy_tex_ready || copy_vtx_ready) {
+      SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+      if (copy_pass) {
+        if (copy_tex_ready) {
+          for (const PlannedTexUpload& p : planned_tex) {
+            SDL_GPUTextureTransferInfo src_info{};
+            src_info.transfer_buffer = tex_transfer_buf_;
+            src_info.offset = p.offset;
+            src_info.pixels_per_row = p.pixels_per_row;
+            src_info.rows_per_layer = 0u;
+
+            SDL_GPUTextureRegion dst_region{};
+            dst_region.texture = p.dst_tex;
+            dst_region.w = p.w;
+            dst_region.h = p.h;
+            dst_region.d = 1u;
+
+            SDL_UploadToGPUTexture(copy_pass, &src_info, &dst_region, true);
+            if (p.is_white) {
+              white_tex_uploaded_ = true;
+            } else {
+              stats_.textures_uploaded += 1u;
+            }
+          }
+        }
+        if (copy_vtx_ready) {
+          SDL_GPUTransferBufferLocation src_loc{};
+          src_loc.transfer_buffer = vertex_transfer_buf_;
+          src_loc.offset = 0u;
+
+          SDL_GPUBufferRegion dst_reg{};
+          dst_reg.buffer = vertex_buf_;
+          dst_reg.offset = 0u;
+          dst_reg.size = vtx_bytes;
+
+          SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
+        }
+        SDL_EndGPUCopyPass(copy_pass);
+      }
+    }
+
+    uploads.clear();
+  }
+
+  if (frame.Empty()) {
+    return;
+  }
+
+  SDL_GPUTexture* active_rt = main_color_;
+  uint32_t active_w = render_w_;
+  uint32_t active_h = render_h_;
+  uint32_t active_guest_w = 1280u;
+  uint32_t active_guest_h = 720u;
+  const int32_t active_fmt = static_cast<int32_t>(kMainColorFormat);
+  SDL_GPURenderPass* pass = nullptr;
+
+  auto end_pass = [&pass]() {
+    if (pass) {
+      SDL_EndGPURenderPass(pass);
+      pass = nullptr;
+    }
+  };
+
+  for (const NativeCmdEntry& entry : frame.order) {
+    switch (entry.type) {
+      case NativeCmdType::kClear: {
+        if (entry.index >= frame.clears.size()) {
+          break;
+        }
+        const ClearCmd& clr = frame.clears[entry.index];
+        if ((clr.flags & 0x01u) == 0u || !active_rt) {
+          break;
+        }
+        end_pass();
+        SDL_GPUColorTargetInfo ct{};
+        ct.texture = active_rt;
+        ct.clear_color = SDL_FColor{clr.color[0], clr.color[1], clr.color[2], clr.color[3]};
+        ct.load_op = SDL_GPU_LOADOP_CLEAR;
+        ct.store_op = SDL_GPU_STOREOP_STORE;
+        pass = SDL_BeginGPURenderPass(cmd, &ct, 1u, nullptr);
+        break;
+      }
+
+      case NativeCmdType::kSetRt: {
+        if (entry.index >= frame.set_rts.size()) {
+          break;
+        }
+        const SetRenderTargetCmd& rt = frame.set_rts[entry.index];
+        end_pass();
+        if (rt.is_main_rt) {
+          active_rt = main_color_;
+          active_w = render_w_;
+          active_h = render_h_;
+          active_guest_w = (rt.width > 0u) ? rt.width : 1280u;
+          active_guest_h = (rt.height > 0u) ? rt.height : 720u;
+        } else {
+          uint32_t new_w = 0u;
+          uint32_t new_h = 0u;
+          SDL_GPUTexture* off = GetOrCreateRenderTarget(offscreen_rts_, rt.rt_guest_addr, rt.width,
+                                                        rt.height, &new_w, &new_h);
+          if (off) {
+            active_rt = off;
+            active_w = new_w;
+            active_h = new_h;
+            active_guest_w = std::clamp(rt.width, 1u, kMaxOffscreenRtDim);
+            active_guest_h = std::clamp(rt.height, 1u, kMaxOffscreenRtDim);
+          }
+        }
+        break;
+      }
+
+      case NativeCmdType::kResolve: {
+        if (entry.index >= frame.resolves.size()) {
+          break;
+        }
+        const ResolveCmd& res = frame.resolves[entry.index];
+        // Review Focus #2: SDL_BlitGPUTexture must execute outside any active render pass.
+        end_pass();
+        if (!active_rt) {
+          break;
+        }
+        uint32_t alias_w = 0u;
+        uint32_t alias_h = 0u;
+        SDL_GPUTexture* alias = GetOrCreateRenderTarget(rt_aliases_, res.dest_tex_addr, res.dest_w,
+                                                        res.dest_h, &alias_w, &alias_h);
+        if (!alias) {
+          break;
+        }
+        SDL_GPUBlitInfo blit{};
+        blit.source.texture = active_rt;
+        if (res.has_src_rect) {
+          const ScaledRect sr =
+              ScaleAndClampRect(res.src_rect, active_guest_w, active_guest_h, active_w, active_h);
+          if (sr.w <= 0 || sr.h <= 0) {
+            break;
+          }
+          blit.source.x = static_cast<uint32_t>(sr.x);
+          blit.source.y = static_cast<uint32_t>(sr.y);
+          blit.source.w = static_cast<uint32_t>(sr.w);
+          blit.source.h = static_cast<uint32_t>(sr.h);
+        } else {
+          blit.source.x = 0u;
+          blit.source.y = 0u;
+          blit.source.w = active_w;
+          blit.source.h = active_h;
+        }
+        blit.destination.texture = alias;
+        blit.destination.x = 0u;
+        blit.destination.y = 0u;
+        blit.destination.w = alias_w;
+        blit.destination.h = alias_h;
+        blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        blit.flip_mode = SDL_FLIP_NONE;
+        blit.filter = SDL_GPU_FILTER_LINEAR;
+        blit.cycle = true;
+        SDL_BlitGPUTexture(cmd, &blit);
+        stats_.resolves_executed += 1u;
+        break;
+      }
+
+      case NativeCmdType::kDraw2D: {
+        if (entry.index >= frame.draws.size() || !active_rt || !vertex_buf_) {
+          break;
+        }
+        const Draw2DCmd& draw = frame.draws[entry.index];
+        if (draw.vertex_count == 0u || draw.shader_kind == NativeShaderKind::kUnknown) {
+          break;
+        }
+        if (draw.first_vertex > frame.vertices.size() ||
+            draw.vertex_count > frame.vertices.size() - draw.first_vertex) {
+          break;
+        }
+
+        const uint32_t guest_w = (draw.guest_rt_w > 0u) ? draw.guest_rt_w : active_guest_w;
+        const uint32_t guest_h = (draw.guest_rt_h > 0u) ? draw.guest_rt_h : active_guest_h;
+
+        SDL_Rect scissor{0, 0, static_cast<int>(active_w), static_cast<int>(active_h)};
+        if (draw.scissor_enabled) {
+          const ScaledRect sc =
+              ScaleAndClampRect(draw.scissor, guest_w, guest_h, active_w, active_h);
+          if (sc.w <= 0 || sc.h <= 0) {
+            break;
+          }
+          scissor = SDL_Rect{sc.x, sc.y, sc.w, sc.h};
+        }
+
+        SDL_GPUGraphicsPipeline* pipeline =
+            GetOrCreatePipeline(draw.shader_kind, draw.blend_key, active_fmt);
+        if (!pipeline) {
+          break;
+        }
+
+        const ShaderBytecode ps_bc = GetTier1PixelShaderDxbc(draw.shader_kind);
+        const uint32_t num_samplers = std::min<uint32_t>(ps_bc.num_samplers, kMaxSamplersPerDraw);
+        std::array<SDL_GPUTextureSamplerBinding, kMaxSamplersPerDraw> bindings{};
+        bool samplers_ok = true;
+        for (uint32_t i = 0u; i < num_samplers; ++i) {
+          SDL_GPUTexture* tex = nullptr;
+          if (draw.tex_rt_aliases[i] != 0u) {
+            if (auto it = rt_aliases_.find(draw.tex_rt_aliases[i]); it != rt_aliases_.end()) {
+              tex = it->second.texture;
+            }
+          } else if (draw.tex_keys[i] != 0u) {
+            if (auto it = texture_cache_.find(draw.tex_keys[i]); it != texture_cache_.end()) {
+              tex = it->second.texture;
+            }
+          }
+          if (!tex) {
+            tex = white_tex_;
+          }
+          SDL_GPUSampler* samp = GetOrCreateSampler(draw.samplers[i]);
+          if (!tex || !samp) {
+            samplers_ok = false;
+            break;
+          }
+          bindings[i] = SDL_GPUTextureSamplerBinding{tex, samp};
+        }
+        if (!samplers_ok) {
+          break;
+        }
+
+        if (!pass) {
+          SDL_GPUColorTargetInfo ct{};
+          ct.texture = active_rt;
+          ct.load_op = SDL_GPU_LOADOP_LOAD;
+          ct.store_op = SDL_GPU_STOREOP_STORE;
+          pass = SDL_BeginGPURenderPass(cmd, &ct, 1u, nullptr);
+          if (!pass) {
+            break;
+          }
+        }
+
+        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+
+        const SDL_GPUBufferBinding vb_binding{vertex_buf_, 0u};
+        SDL_BindGPUVertexBuffers(pass, 0u, &vb_binding, 1u);
+
+        const float sx =
+            (guest_w > 0u) ? static_cast<float>(active_w) / static_cast<float>(guest_w) : 1.0f;
+        const float sy =
+            (guest_h > 0u) ? static_cast<float>(active_h) / static_cast<float>(guest_h) : 1.0f;
+        SDL_GPUViewport vp{};
+        if (draw.viewport[2] > 0.0f && draw.viewport[3] > 0.0f) {
+          vp.x = draw.viewport[0] * sx;
+          vp.y = draw.viewport[1] * sy;
+          vp.w = draw.viewport[2] * sx;
+          vp.h = draw.viewport[3] * sy;
+        } else {
+          vp.x = 0.0f;
+          vp.y = 0.0f;
+          vp.w = static_cast<float>(active_w);
+          vp.h = static_cast<float>(active_h);
+        }
+        vp.min_depth = std::clamp(draw.viewport[4], 0.0f, 1.0f);
+        vp.max_depth = std::clamp(draw.viewport[5], 0.0f, 1.0f);
+        SDL_SetGPUViewport(pass, &vp);
+        SDL_SetGPUScissor(pass, &scissor);
+
+        if (BlendKeyUsesFactorPair(draw.blend_key, 14u, 15u)) {
+          const float a = draw.blend_factor[3];
+          SDL_SetGPUBlendConstants(pass, SDL_FColor{a, a, a, a});
+        } else if (BlendKeyUsesFactorPair(draw.blend_key, 12u, 13u)) {
+          SDL_SetGPUBlendConstants(
+              pass, SDL_FColor{draw.blend_factor[0], draw.blend_factor[1], draw.blend_factor[2],
+                               draw.blend_factor[3]});
+        }
+
+        Blit2DVsUniforms vs_u{};
+        std::memcpy(vs_u.mvp_rows, draw.mvp_rows, sizeof(vs_u.mvp_rows));
+        std::memcpy(vs_u.uv_scale, draw.uv_scale, sizeof(vs_u.uv_scale));
+        SDL_PushGPUVertexUniformData(cmd, 0u, &vs_u, static_cast<Uint32>(sizeof(vs_u)));
+
+        if (draw.shader_kind != NativeShaderKind::kYuvVideo) {
+          Blit2DPsUniforms ps_u{};
+          std::memcpy(ps_u.swizzle0, draw.swizzles[0], sizeof(ps_u.swizzle0));
+          std::memcpy(ps_u.swizzle1, draw.swizzles[1], sizeof(ps_u.swizzle1));
+          std::memcpy(ps_u.alpha_test, draw.alpha_test, sizeof(ps_u.alpha_test));
+          std::memcpy(ps_u.mode_flags, draw.mode_flags, sizeof(ps_u.mode_flags));
+          SDL_PushGPUFragmentUniformData(cmd, 0u, &ps_u, static_cast<Uint32>(sizeof(ps_u)));
+        }
+
+        if (num_samplers > 0u) {
+          SDL_BindGPUFragmentSamplers(pass, 0u, bindings.data(), num_samplers);
+        }
+
+        SDL_DrawGPUPrimitives(pass, draw.vertex_count, 1u, draw.first_vertex, 0u);
+        stats_.draws_executed += 1u;
+        if (draw.shader_kind == NativeShaderKind::kYuvVideo) {
+          stats_.yuv_draws_executed += 1u;
+        }
+        break;
+      }
+    }
+  }
+
+  end_pass();
+  stats_.frames_executed += 1u;
+}
+
+bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
+                                        SDL_GPUTexture* swapchain,
+                                        uint32_t swap_w,
+                                        uint32_t swap_h,
+                                        bool letterbox) {
+  if (!cmd || !main_color_ || !swapchain || swap_w == 0u || swap_h == 0u ||
+      stats_.frames_executed == 0u) {
+    return false;
+  }
+
+  const PresentRect dst =
+      ComputePresentRect(static_cast<int32_t>(swap_w), static_cast<int32_t>(swap_h),
+                         static_cast<int32_t>(render_w_), static_cast<int32_t>(render_h_),
+                         letterbox);
+  if (dst.x < 0 || dst.y < 0 || dst.w <= 0 || dst.h <= 0) {
+    return false;
+  }
+
+  SDL_GPUBlitInfo blit{};
+  blit.source.texture = main_color_;
+  blit.source.x = 0u;
+  blit.source.y = 0u;
+  blit.source.w = render_w_;
+  blit.source.h = render_h_;
+
+  blit.destination.texture = swapchain;
+  blit.destination.x = static_cast<uint32_t>(dst.x);
+  blit.destination.y = static_cast<uint32_t>(dst.y);
+  blit.destination.w = static_cast<uint32_t>(dst.w);
+  blit.destination.h = static_cast<uint32_t>(dst.h);
+
+  blit.load_op = SDL_GPU_LOADOP_CLEAR;
+  blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+  blit.flip_mode = SDL_FLIP_NONE;
+  blit.filter = SDL_GPU_FILTER_LINEAR;
+  blit.cycle = false;
+
+  SDL_BlitGPUTexture(cmd, &blit);
+  return true;
+}
+
+}  // namespace doa4::native_render

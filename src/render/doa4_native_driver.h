@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
@@ -13,6 +14,8 @@
 #include <rex/types.h>
 #include <rex/utility.h>
 
+#include "render/doa4_native_2d.h"
+#include "render/doa4_native_backend.h"
 #include "render/doa4_native_sync.h"
 
 struct ImGuiContext;
@@ -51,6 +54,10 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void RenderOverlays(ImDrawData& draw_data) override;
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
+  rex::IPhysicalMemory* PhysicalMemory() const noexcept;
+  void SubmitNativeFrame(NativeFrameCommands&& frame,
+                         std::vector<TextureUploadCmd>&& uploads,
+                         bool gpu_discard_active);
 
   // Title-control / telemetry overrides
   rex::u64 GetSwapCount() const override;
@@ -92,6 +99,12 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::u32> last_swap_ordinal_{0};
 
   FramePacer60Hz swap_pacer_{};
+  Doa4NativeBackend backend_{};
+  std::mutex frame_mutex_;
+  NativeFrameCommands latest_frame_{};
+  std::vector<TextureUploadCmd> pending_uploads_{};
+  bool has_latest_frame_ = false;
+  std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;
   std::atomic<bool> vsync_running_{false};
   rex::ScopeGuard vsync_thread_{};

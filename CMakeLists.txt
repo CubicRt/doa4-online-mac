@@ -282,6 +282,7 @@ src/doa4_texture_guard_hooks.cpp
     src/render/doa4_native_provider.cpp
     src/render/doa4_native_hooks.cpp
     src/render/doa4_native_texture.cpp
+    src/render/doa4_native_backend.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.

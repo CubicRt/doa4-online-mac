@@ -18,6 +18,7 @@
 #include <rex/platform/thread.h>
 #include <rex/savestate.h>
 
+#include "doa4_sdk.h"
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_sync.h"
 #include "rollback/rb_wait.h"
@@ -145,6 +146,13 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   device_ = device;
   window_ = sdl_window;
 
+  const int32_t scale = std::clamp(rex::cvar::Query<int32_t>("resolution_scale"), 1, 4);
+  const uint32_t render_w = static_cast<uint32_t>(1280 * scale);
+  const uint32_t render_h = static_cast<uint32_t>(720 * scale);
+  if (!backend_.Initialize(device_, render_w, render_h)) {
+    REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
+  }
+
   int px_w = 0;
   int px_h = 0;
   if (SDL_GetWindowSizeInPixels(window_, &px_w, &px_h) && px_w > 0 && px_h > 0) {
@@ -168,11 +176,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
                                                         rex::IPhysicalWriteWatch& watch,
                                                         rex::IGuestInterrupts& interrupts) {
   (void)info;
-  (void)memory;
   (void)watch;
   // Clean re-attach safety if AttachTitle is called again without an intervening DetachTitle.
   DetachTitle();
 
+  physical_memory_.store(&memory, std::memory_order_release);
   guest_interrupts_ = &interrupts;
   rex::IGuestInterrupts* const interrupts_ptr = &interrupts;
   swap_pacer_.Reset();
@@ -198,6 +206,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
       });
   if (!thread) {
     vsync_running_.store(false, std::memory_order_release);
+    physical_memory_.store(nullptr, std::memory_order_release);
     guest_interrupts_ = nullptr;
     return rex::Err(std::move(thread.error()));
   }
@@ -208,6 +217,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
 void Doa4NativeGraphicsDriver::DetachTitle() {
   vsync_running_.store(false, std::memory_order_release);
   vsync_thread_ = rex::ScopeGuard{};
+  physical_memory_.store(nullptr, std::memory_order_release);
   guest_interrupts_ = nullptr;
 }
 
@@ -246,24 +256,46 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     return false;
   }
 
-  SDL_GPUColorTargetInfo color_target{};
-  color_target.texture = swapchain_tex_;
-  color_target.clear_color = SDL_FColor{0.06f, 0.08f, 0.12f, 1.0f};
-  color_target.load_op = SDL_GPU_LOADOP_CLEAR;
-  color_target.store_op = SDL_GPU_STOREOP_STORE;
-
-  SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd_, &color_target, 1, nullptr);
-  if (!pass) {
-    SDL_SubmitGPUCommandBuffer(cmd_);
-    cmd_ = nullptr;
-    swapchain_tex_ = nullptr;
-    swap_w_ = 0;
-    swap_h_ = 0;
-    return false;
+  NativeFrameCommands local_frame;
+  std::vector<TextureUploadCmd> local_uploads;
+  bool have_frame = false;
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    local_uploads = std::move(pending_uploads_);
+    pending_uploads_.clear();
+    if (has_latest_frame_) {
+      local_frame = std::move(latest_frame_);
+      latest_frame_.Clear();
+      has_latest_frame_ = false;
+      have_frame = true;
+    }
   }
-  // End the clear pass immediately so RenderOverlays can call ImGui_ImplSDLGPU3_PrepareDrawData
-  // (which opens a copy pass) outside any active render pass.
-  SDL_EndGPURenderPass(pass);
+  if (have_frame || !local_uploads.empty()) {
+    backend_.ExecuteFrame(cmd_, local_frame, local_uploads);
+  }
+
+  const bool letterbox = rex::cvar::Query<bool>("present_letterbox");
+  if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, letterbox)) {
+    // Phase 0 fallback clear pass before the first native frame executes.
+    SDL_GPUColorTargetInfo color_target{};
+    color_target.texture = swapchain_tex_;
+    color_target.clear_color = SDL_FColor{0.06f, 0.08f, 0.12f, 1.0f};
+    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd_, &color_target, 1, nullptr);
+    if (!pass) {
+      SDL_SubmitGPUCommandBuffer(cmd_);
+      cmd_ = nullptr;
+      swapchain_tex_ = nullptr;
+      swap_w_ = 0;
+      swap_h_ = 0;
+      return false;
+    }
+    // End the clear pass immediately so RenderOverlays can call ImGui_ImplSDLGPU3_PrepareDrawData
+    // (which opens a copy pass) outside any active render pass.
+    SDL_EndGPURenderPass(pass);
+  }
   return true;
 }
 
@@ -396,6 +428,25 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active) {
   }
 }
 
+rex::IPhysicalMemory* Doa4NativeGraphicsDriver::PhysicalMemory() const noexcept {
+  return physical_memory_.load(std::memory_order_acquire);
+}
+
+void Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
+                                                 std::vector<TextureUploadCmd>&& uploads,
+                                                 bool gpu_discard_active) {
+  const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
+  if (!discard) {
+    // Review Focus #1: coalesce uploads independently of overwriting latest_frame_ so static
+    // textures submitted during minimized/dropped frames survive until the next present.
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    CoalesceTextureUploads(pending_uploads_, std::move(uploads));
+    latest_frame_ = std::move(frame);
+    has_latest_frame_ = true;
+  }
+  OnGuestSwap(gpu_discard_active);
+}
+
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   if (cmd_) {
     SDL_SubmitGPUCommandBuffer(cmd_);
@@ -407,9 +458,23 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
 
   if (device_) {
     SDL_WaitForGPUIdle(device_);
+    const Doa4NativeBackend::Stats stats = backend_.GetStats();
+    REXLOG_INFO(
+        "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} textures={} resolves={} pipelines={}",
+        stats.frames_executed, stats.draws_executed, stats.yuv_draws_executed,
+        stats.textures_uploaded, stats.resolves_executed, stats.pipeline_count);
+    backend_.Shutdown();
     for (SDL_GPUTexture* tex : overlay_textures_) {
       SDL_ReleaseGPUTexture(device_, tex);
     }
+  } else {
+    backend_.Shutdown();
+  }
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    latest_frame_.Clear();
+    pending_uploads_.clear();
+    has_latest_frame_ = false;
   }
   overlay_textures_.clear();
   overlay_tex_snapshot_.clear();
