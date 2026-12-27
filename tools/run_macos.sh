@@ -12,7 +12,8 @@ case "${1:-}" in
     unset DOA4_NP DOA4_NP_HANDOFF DOA4_NP_AFTER_SESSION
     ;;
 esac
-build="$root/out/build/$preset"
+# Optional immutable runtime for local A/B benchmarking.
+build="${DOA4_MAC_BUILD_DIR:-$root/out/build/$preset}"
 game="${DOA4_GAME_DATA:-$root/out/game-data/DOA4}"
 user_data="${DOA4_USER_DATA:-$root/out/macos-user-data}"
 if [[ ! -x "$build/dead_or_alive_4" ]]; then

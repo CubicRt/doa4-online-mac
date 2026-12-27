@@ -2690,10 +2690,10 @@ index 00000000..f41b430e
 +#endif  // XENIA_GPU_METAL_METAL_CACHE_CLEAR_ADMISSION_H_
 diff --git a/include/rex/graphics/metal/metal_command_processor.h b/include/rex/graphics/metal/metal_command_processor.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..3d849bba2efde86841fd48dfda69dcfe5460eb1c
+index 0000000000000000000000000000000000000000..f1200ce15df35b45297c8e5133131bc9fc70551e
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_command_processor.h
-@@ -0,0 +1,2073 @@
+@@ -0,0 +1,2087 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2724,6 +2724,7 @@ index 0000000000000000000000000000000000000000..3d849bba2efde86841fd48dfda69dcfe
 +#include "rex/graphics/metal/metal_flat_index_map.h"
 +#include "gpu/xenos/xenos_graphics_driver_base.h"
 +#include "rex/graphics/metal/metal_pass_census.h"
++#include "rex/graphics/metal/metal_in_pass_resolve.h"
 +#include "rex/graphics/metal/metal_auto_trace_trigger.h"
 +#include "rex/graphics/metal/metal_draw_skip_accounting.h"
 +#include "rex/graphics/metal/metal_fault_episode.h"
@@ -2933,6 +2934,7 @@ index 0000000000000000000000000000000000000000..3d849bba2efde86841fd48dfda69dcfe
 +  // Shared cross-backend resolve-copy dispatch (task 4.2). Returns false when
 +  // unavailable; the caller keeps its existing path.
 +  bool DispatchSharedResolveCopy(const draw_util::ResolveInfo& resolve_info);
++  bool TryEncodeInPass565Resolve(const draw_util::ResolveInfo& resolve_info);
 +  MetalResolveShaderPipelines resolve_shader_pipelines_;
 +  uint64_t shared_resolve_dispatches_ = 0;
 +
@@ -3309,6 +3311,18 @@ index 0000000000000000000000000000000000000000..3d849bba2efde86841fd48dfda69dcfe
 +  // The open pass was begun on the encoder thread (MetalEncodeStream::
 +  // BeginRenderPass): frame_render_encoder_ is then a token, not an encoder.
 +  bool frame_encoder_deferred_ = false;
++  // Actual encoder attachments, captured at the descriptor; guest registers
++  // and the used-RT cache may subsequently change. Only the opt-in RGB565
++  // packet uses these fields and it cannot use deferred/scratch encoders.
++  bool in_pass_encoder_supported_ = false;
++  void* in_pass_color0_ = nullptr;
++  uint32_t in_pass_depth_format_ = 0, in_pass_stencil_format_ = 0;
++  uint32_t in_pass_encoder_width_ = 0, in_pass_encoder_height_ = 0;
++  void* in_pass_resolve_library_ = nullptr;
++  void* in_pass_resolve_depth_state_ = nullptr;
++  bool in_pass_resolve_pipeline_failed_ = false;
++  std::map<uint64_t,void*> in_pass_resolve_pipelines_;
++  in_pass_resolve::Planner in_pass_resolve_planner_;
 +  // A deferred pass was ended without a Drain (the next pass begins on the
 +  // encoder thread too); the frame command buffer must not be used directly
 +  // until DrainUndrainedPassEnd().
@@ -6365,10 +6379,10 @@ index 00000000..2597fde0
 +#endif  // XENIA_GPU_METAL_METAL_EDRAM_AUTHORITY_H_
 diff --git a/include/rex/graphics/metal/metal_edram_msl.h b/include/rex/graphics/metal/metal_edram_msl.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..e02803dece99f343d26897b2b75ea0f61569f655
+index 0000000000000000000000000000000000000000..43d82e77327896f9aa1cc061ba1d73d87738f263
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_edram_msl.h
-@@ -0,0 +1,2740 @@
+@@ -0,0 +1,2838 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -9100,6 +9114,104 @@ index 0000000000000000000000000000000000000000..e02803dece99f343d26897b2b75ea0f6
 +  const uint idx = xe_edram_offset_bytes(src.x,src.y,p.src_base,8u,1u,1u,0u,guest) >> 2u;
 +  canonical[idx] = word;
 +  return DepthStencilFragOut{xe_depth_word_to_host(word,1u),xe_stencil(word)};
++}
++
++// Direct attachment authority handoff. Map a destination native pixel/sample
++// to the same physical 32-bit EDRAM sample in another 1x/2x attachment.
++// Both attachments use the same storage kind: for D24S8 the half-tile X
++// permutation cancels on both sides. 2x only increases the raw Y sample row.
++// The CPU proves both allocation geometries and the complete interval.
++struct AttachmentHandoffParams {
++  uint src_base, src_pitch, src_msaa;
++  uint dst_base, dst_pitch, dst_msaa;
++  uint first, end, row_start;
++};
++inline bool xe_handoff_source(uint2 dst, uint dst_native_sample,
++    constant AttachmentHandoffParams& p, thread uint2& src,
++    thread uint& src_native_sample) {
++  const uint raw_y = (dst.y << p.dst_msaa) +
++      (p.dst_msaa ? xe_metal_sample_to_guest(1u,dst_native_sample) : 0u);
++  const uint tile = p.dst_base + (raw_y / XE_EDRAM_TILE_HEIGHT_SAMPLES) * p.dst_pitch +
++                    dst.x / XE_EDRAM_TILE_WIDTH_SAMPLES;
++  if (tile < p.first || tile >= p.end) return false;
++  const uint local = tile - p.src_base;
++  const uint raw_src_y = (local / p.src_pitch) * XE_EDRAM_TILE_HEIGHT_SAMPLES +
++                          raw_y % XE_EDRAM_TILE_HEIGHT_SAMPLES;
++  src = uint2((local % p.src_pitch) * XE_EDRAM_TILE_WIDTH_SAMPLES +
++                 dst.x % XE_EDRAM_TILE_WIDTH_SAMPLES,
++              raw_src_y >> p.src_msaa);
++  src_native_sample = p.src_msaa ? xe_metal_sample_to_guest(1u,raw_src_y&1u) : 0u;
++  return true;
++}
++kernel void handoff_rgba8_2x_to_1x_cs(
++    texture2d_ms<float,access::read> source [[texture(0)]],
++    texture2d<float,access::write> destination [[texture(1)]],
++    constant AttachmentHandoffParams& p [[buffer(0)]],
++    uint2 gid [[thread_position_in_grid]]) {
++  const uint2 dst = uint2(gid.x,gid.y + p.row_start);
++  uint2 src; uint sample;
++  if (dst.x >= destination.get_width() || dst.y >= destination.get_height() ||
++      !xe_handoff_source(dst,0u,p,src,sample)) return;
++  destination.write(source.read(src,sample),dst);
++}
++fragment float4 handoff_rgba8_2x_to_1x_fs(
++    ColorVOut in [[stage_in]],
++    texture2d_ms<float,access::read> source [[texture(0)]],
++    constant AttachmentHandoffParams& p [[buffer(0)]]) {
++  uint2 src; uint sample;
++  if (!xe_handoff_source(uint2(in.pos.xy),0u,p,src,sample)) {
++    discard_fragment(); return float4(0.0f);
++  }
++  return source.read(src,sample);
++}
++fragment float4 handoff_rgba8_1x_to_2x_fs(
++    ColorVOut in [[stage_in]],
++    texture2d<float,access::read> source [[texture(0)]],
++    constant AttachmentHandoffParams& p [[buffer(0)]], uint sample [[sample_id]]) {
++  uint2 src; uint unused;
++  if (!xe_handoff_source(uint2(in.pos.xy),sample,p,src,unused)) {
++    discard_fragment(); return float4(0.0f);
++  }
++  return source.read(src);
++}
++
++// Same raw physical mapping for depth. Preserve the incumbent 24-bit
++// quantization (not unquantized host depth) and exact stencil. The D24S8
++// unpack->pack mapping is injective for all 24-bit codes, so a later real
++// canonical reader can reproduce the same bytes from the new attachment.
++inline DepthStencilFragOut xe_handoff_d24s8(float value,uint stencil) {
++  const uint word = xe_pack_depth_stencil(xe_host_to_depth_d24(value,1u),stencil&255u);
++  return DepthStencilFragOut{xe_depth_word_to_host(word,1u),xe_stencil(word)};
++}
++fragment DepthStencilFragOut handoff_d24s8_2x_to_1x_fs(
++    DepthVOut in [[stage_in]], depth2d_ms<float,access::read> source [[texture(0)]],
++    texture2d_ms<uint,access::read> source_stencil [[texture(1)]],
++    constant AttachmentHandoffParams& p [[buffer(0)]]) {
++  uint2 src; uint sample;
++  if (!xe_handoff_source(uint2(in.pos.xy),0u,p,src,sample)) {
++    discard_fragment(); return DepthStencilFragOut{0.0f,0u};
++  }
++  return xe_handoff_d24s8(source.read(src,sample),source_stencil.read(src,sample).r);
++}
++fragment DepthStencilFragOut handoff_d24s8_1x_to_2x_fs(
++    DepthVOut in [[stage_in]], depth2d<float,access::read> source [[texture(0)]],
++    texture2d<uint,access::read> source_stencil [[texture(1)]],
++    constant AttachmentHandoffParams& p [[buffer(0)]],uint sample [[sample_id]]) {
++  uint2 src; uint unused;
++  if (!xe_handoff_source(uint2(in.pos.xy),sample,p,src,unused)) {
++    discard_fragment(); return DepthStencilFragOut{0.0f,0u};
++  }
++  return xe_handoff_d24s8(source.read(src),source_stencil.read(src).r);
++}
++fragment DepthStencilFragOut handoff_d24s8_2x_to_2x_fs(
++    DepthVOut in [[stage_in]], depth2d_ms<float,access::read> source [[texture(0)]],
++    texture2d_ms<uint,access::read> source_stencil [[texture(1)]],
++    constant AttachmentHandoffParams& p [[buffer(0)]],uint sample [[sample_id]]) {
++  uint2 src; uint src_sample;
++  if (!xe_handoff_source(uint2(in.pos.xy),sample,p,src,src_sample)) {
++    discard_fragment(); return DepthStencilFragOut{0.0f,0u};
++  }
++  return xe_handoff_d24s8(source.read(src,src_sample),source_stencil.read(src,src_sample).r);
 +}
 +
 +)MSL";
@@ -18859,10 +18971,10 @@ index 00000000..67ff7af2
 +#endif  // XENIA_GPU_METAL_METAL_PWL_GAMMA_H_
 diff --git a/include/rex/graphics/metal/metal_render_target_cache.h b/include/rex/graphics/metal/metal_render_target_cache.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6fa99cc69b4339a1e203b61b1a432a347515d40c
+index 0000000000000000000000000000000000000000..94bdecc46aab24b95545588aea052d3de6dd328a
 --- /dev/null
 +++ b/include/rex/graphics/metal/metal_render_target_cache.h
-@@ -0,0 +1,1430 @@
+@@ -0,0 +1,1442 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -19187,6 +19299,10 @@ index 0000000000000000000000000000000000000000..6fa99cc69b4339a1e203b61b1a432a34
 +                               uint32_t height, uint32_t sample_select,
 +                               const void* snapshot);
 +  void EndDirectColorResolve() { direct_color_source_ = nullptr; }
++  // Only valid after a successful BeginDirectColorResolve, which proved
++  // contiguous same-owner bytes without encoding a transfer.
++  void* direct_color_resolve_texture() const { return direct_color_texture_; }
++  uint32_t direct_color_resolve_rt_format() const { return direct_color_rt_format_; }
 +  // XE_METAL_DIRECT_COLOR_VERIFY: run the pack-first resolve of the same
 +  // request with the direct source set aside, then put it back.
 +  bool IsDirectColorResolveActive() const {
@@ -19783,6 +19899,14 @@ index 0000000000000000000000000000000000000000..6fa99cc69b4339a1e203b61b1a432a34
 +                                       RenderTarget* render_target,
 +                                       uint32_t start_tiles,
 +                                       uint32_t end_tiles);
++  enum class DirectDepthHandoffResult { kDeclined, kEncoded, kFailed };
++  DirectDepthHandoffResult TryDirectCanonicalDepthHandoff(
++      const void* command_buffer,
++      const std::vector<MetalEdramAuthorityTracker::SyncOperation>& operations,
++      size_t materialize_first);
++  bool TryDirectCanonicalColorHandoff(const void* command_buffer,
++      const MetalEdramAuthorityTracker::SyncOperation& pack,
++      const MetalEdramAuthorityTracker::SyncOperation& materialize);
 +  bool TryFusedCanonicalDepthSync(const void* command_buffer,
 +      const MetalEdramAuthorityTracker::SyncOperation& pack,
 +      const MetalEdramAuthorityTracker::SyncOperation& materialize);
@@ -76381,10 +76505,10 @@ index 00000000..59e66643
 +#include "metal_irconverter_runtime.h"
 diff --git a/src/gpu/xenos/metal/metal_command_processor.mm b/src/gpu/xenos/metal/metal_command_processor.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e798185a74ccb5
+index 0000000000000000000000000000000000000000..a5bddb542b97e42dc56b498ba3cfd59def0add89
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_command_processor.mm
-@@ -0,0 +1,25321 @@
+@@ -0,0 +1,25854 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -76402,6 +76526,7 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +#include "rex/graphics/metal/doa4_vertex_fetch.h"
 +#include "rex/graphics/metal/metal_encode_stream.h"
 +#include "rex/graphics/metal/metal_tiled_publish_run.h"
++#include "rex/graphics/metal/doa4_map_lease_census.h"
 +#include "rex/graphics/metal/metal_fxaa_shader.h"
 +#include "rex/graphics/metal/metal_gamma_ramp_shader.h"
 +#include "rex/graphics/metal/metal_pwl_gamma.h"
@@ -76417,6 +76542,8 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +#include <dlfcn.h>
 +#include <objc/runtime.h>
 +#include <pthread.h>
++#include <fcntl.h>
++#include <unistd.h>
 +
 +// Public ObjC ABI for manual autorelease-pool scopes that span calls (the
 +// per-frame pool cycled at IssueSwap can't be an @autoreleasepool block).
@@ -76454,6 +76581,8 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +#include "rex/graphics/metal/metal_binding_layout.h"
 +#include "rex/graphics/metal/metal_cache_clear_admission.h"
 +#include "rex/graphics/metal/metal_edram_authority.h"
++#include "rex/graphics/metal/metal_edram_msl.h"
++#include "rex/graphics/metal/metal_in_pass_resolve_msl.h"
 +#include "rex/graphics/metal/metal_fetch_overlap.h"
 +#include "rex/graphics/metal/metal_fixed_function_state.h"
 +#include "rex/graphics/metal/metal_msaa_clear_fold.h"
@@ -79782,6 +79911,12 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  release(null_texture_);
 +  release(null_sampler_);
 +  release(snapshot_zero_buffer_);
++  for (auto& entry : in_pass_resolve_pipelines_) release(entry.second);
++  in_pass_resolve_pipelines_.clear();
++  release(in_pass_resolve_library_);
++  release(in_pass_resolve_depth_state_);
++  in_pass_resolve_pipeline_failed_=false;
++  in_pass_resolve_planner_.EndPass();
 +  for (auto& pair : depth_stencil_states_) {
 +    release(pair.second);
 +  }
@@ -80622,6 +80757,23 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +      pass.colorAttachments[i].clearColor = MTLClearColorMake(
 +          clear_color[0], clear_color[1], clear_color[2], clear_color[3]);
 +    }
++    if (metal::Doa4MapLeaseCensusEnabled() && i==0 &&
++        metal::Doa4LeaseCensus().pending_resolves &&
++        draw_resolution_scale_x_==3 && draw_resolution_scale_y_==3) {
++      const auto color=register_file_->Get<reg::RB_COLOR_INFO>();
++      const auto surf=register_file_->Get<reg::RB_SURFACE_INFO>();
++      id<MTLTexture> tex=pass.colorAttachments[0].texture;
++      if(color.color_base==metal::kDoa4LeaseBase &&
++         color.color_format==xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++         (uint32_t(surf.surface_pitch)+79u)/80u==metal::kDoa4LeasePitch &&
++         surf.msaa_samples==xenos::MSAASamples::k1X &&
++         tex.width==metal::kDoa4LeasePhysicalWidth && tex.height==metal::kDoa4LeaseExtent) {
++        // Classify the descriptor before opening the next raster pass.
++        const auto a=pass.colorAttachments[0].loadAction;
++        metal::Doa4LeaseCensus().NoteNextPass(
++            a==MTLLoadActionClear ? 2u : a==MTLLoadActionDontCare ? 0u : 1u);
++      }
++    }
 +    if (ms_resolve_store) {
 +      pass.colorAttachments[i].resolveTexture =
 +          (__bridge id<MTLTexture>)color_resolves[i];
@@ -80860,6 +81012,33 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  }
 +  frame_encoder_deferred_ = deferred_pass;
 +  frame_open_ = true;
++  static const bool in_pass_capture = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_IN_PASS_565"),false);
++  if (in_pass_capture) {
++    auto* color=final_pass.colorAttachments[0].texture;
++    auto* dep=final_pass.depthAttachment.texture;
++    auto* stencil=final_pass.stencilAttachment.texture;
++    in_pass_color0_=(__bridge void*)color;
++    in_pass_depth_format_=dep?uint32_t(dep.pixelFormat):0u;
++    in_pass_stencil_format_=stencil?uint32_t(stencil.pixelFormat):0u;
++    in_pass_encoder_width_=color?uint32_t(color.width):0u;
++    in_pass_encoder_height_=color?uint32_t(color.height):0u;
++    for (id<MTLTexture> attachment : {dep,stencil}) {
++      if (attachment) {
++        in_pass_encoder_width_=std::min(in_pass_encoder_width_,uint32_t(attachment.width));
++        in_pass_encoder_height_=std::min(in_pass_encoder_height_,uint32_t(attachment.height));
++      }
++    }
++    if (final_pass.renderTargetWidth)
++      in_pass_encoder_width_=std::min(in_pass_encoder_width_,uint32_t(final_pass.renderTargetWidth));
++    if (final_pass.renderTargetHeight)
++      in_pass_encoder_height_=std::min(in_pass_encoder_height_,uint32_t(final_pass.renderTargetHeight));
++    in_pass_encoder_supported_=!deferred_pass && !scratch_only_pass &&
++        !dummy_depth_pass_ && color && raster_sample_count==1u &&
++        !final_pass.colorAttachments[1].texture &&
++        !final_pass.colorAttachments[2].texture &&
++        !final_pass.colorAttachments[3].texture;
++  }
 +  encoder_attachment_key_ = want_key;
 +  {
 +    // The Load + Store set this pass binds (scratch DontCare attachments of
@@ -82744,6 +82923,9 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +    DrainUndrainedPassEnd();
 +    return;
 +  }
++  in_pass_resolve_planner_.EndPass();
++  in_pass_color0_=nullptr;
++  in_pass_encoder_supported_=false;
 +  if (PassCensusEnabled()) {
 +    pass_census_.EndPass(reason, detail, resolve_touches_pass);
 +  }
@@ -85824,6 +86006,33 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  }
 +  const bool pixel_memexport_ranges_present =
 +      memexport_ranges.size() > vertex_memexport_range_count;
++  // A packet's fragment stores are visible to subsequent encoders, but
++  // same-pass texture/buffer sampling is not established. Check actual
++  // shader bindings before texture memo, shared-cache transfers, or draw.
++  if (in_pass_resolve_planner_.size()) {
++    bool split=zpd_query_open_ || ZPDSegmentPending() ||
++        vertex_shader->GetMemExportEMWritten() ||
++        (pixel_shader && pixel_shader->GetMemExportEMWritten());
++    for (MetalShader* shader : {vertex_shader,pixel_shader}) {
++      if (!shader || split) continue;
++      for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
++        if (binding.fetch_constant>=xenos::kTextureFetchConstantCount) {
++          split=true;break;
++        }
++        auto fetch=regs.GetTextureFetch(binding.fetch_constant);
++        auto ranges=ComputeFetchGuestRanges(fetch);
++        if ((ranges.base_begin>=ranges.base_end && ranges.mip_begin>=ranges.mip_end) ||
++            ranges.base_end>0x20000000ull || ranges.mip_end>0x20000000ull ||
++            in_pass_resolve_planner_.BeforeTexture(
++                {ranges.base_begin,ranges.base_end})!=in_pass_resolve::Boundary::KeepPass ||
++            in_pass_resolve_planner_.BeforeTexture(
++                {ranges.mip_begin,ranges.mip_end})!=in_pass_resolve::Boundary::KeepPass) {
++          split=true;break;
++        }
++      }
++    }
++    if (split) EndFrameEncoder(metal::SeamBoundaryReason::kConsumerDependency);
++  }
 +  // Destination preparation, shared by BOTH memexport producer routes
 +  // (task 1.2 reuse audit: the VS-only route's call shape generalizes
 +  // untouched -- normalized range through DecideMemexportDestinationPreparation
@@ -86686,6 +86895,15 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +        tess_stream_range != std::nullopt || already_covered;
 +  }
 +  vertex_dependency_ranges.Normalize();
++  if (in_pass_resolve_planner_.size()) {
++    for (const auto& range : vertex_dependency_ranges.ranges()) {
++      if (in_pass_resolve_planner_.Before(in_pass_resolve::Access{
++              {range.start(),range.end()}})!=in_pass_resolve::Boundary::KeepPass) {
++        EndFrameEncoder(metal::SeamBoundaryReason::kConsumerDependency);
++        break;
++      }
++    }
++  }
 +
 +  if (!vertex_dependency_ranges.empty() &&
 +      (!pending_writebacks_.empty() || !pending_memexports_.empty())) {
@@ -88505,7 +88723,7 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +    }
 +    if (RcCensusEnabled()) {
 +      RcCensusNoteTextureRequest(texture_request.resolve_ranges,
-+                                 trace_draw_index_);
++                                 draw_count_);
 +    }
 +    metal::ConsumerDecision authority_decision =
 +        QueryPendingProducerDependencies(metal::ConsumerKind::kTexture,
@@ -90101,6 +90319,16 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +        es.SetScissorRect(scissor_rect);
 +        std::memcpy(fs.scissor, scissor_values, sizeof(scissor_values));
 +        fs.scissor_valid = true;
++      }
++      if (metal::Doa4MapLeaseCensusEnabled() &&
++          Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++          (normalized_color_mask & 0xFu) && rt0_info.color_base == 1472 &&
++          rt0_info.color_format == xenos::ColorRenderTargetFormat::k_8_8_8_8 &&
++          (uint32_t(regs.Get<reg::RB_SURFACE_INFO>().surface_pitch) + 79u) / 80u == 7u &&
++          regs.Get<reg::RB_SURFACE_INFO>().msaa_samples == xenos::MSAASamples::k1X) {
++        metal::Doa4LeaseCensus().NoteDraw(
++            uint32_t(metal_scissor.x + metal_scissor.width),
++            uint32_t(metal_scissor.y + metal_scissor.height));
 +      }
 +      draw_host_y0 = uint32_t(metal_scissor.y);
 +      draw_host_y1 = uint32_t(metal_scissor.y + metal_scissor.height);
@@ -91810,6 +92038,41 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +    es.DrawPrimitives(prim, vertex_start, vertex_count);
 +  };
 +  auto mark_raster_targets_written = [&] {
++    // Record actual prior draws only on eligible opt-in encoder signatures.
++    // An in-pass fragment packet writes GPU resources across tiles, so
++    // earlier shader reads of the same resources cannot be assumed finished
++    // merely because framebuffer fetch observes earlier draws at its pixel.
++    if (in_pass_encoder_supported_) {
++      if (vertex_shader->GetMemExportEMWritten() ||
++          (pixel_shader && pixel_shader->GetMemExportEMWritten()))
++        in_pass_resolve_planner_.NotePriorUnknown();
++      for (const auto& range : vertex_dependency_ranges.ranges())
++        in_pass_resolve_planner_.NotePriorRange({range.start(),range.end()});
++      for (MetalShader* shader : {vertex_shader,pixel_shader}) {
++        if (!shader) continue;
++        for (const auto& binding : shader->GetTextureBindingsAfterTranslation()) {
++          if (binding.fetch_constant>=xenos::kTextureFetchConstantCount) {
++            in_pass_resolve_planner_.NotePriorUnknown();continue;
++          }
++          auto ranges=ComputeFetchGuestRanges(regs.GetTextureFetch(binding.fetch_constant));
++          if (ranges.base_begin>=ranges.base_end &&
++              ranges.mip_begin>=ranges.mip_end)
++            in_pass_resolve_planner_.NotePriorUnknown();
++          in_pass_resolve_planner_.NotePriorRange({ranges.base_begin,ranges.base_end});
++          in_pass_resolve_planner_.NotePriorRange({ranges.mip_begin,ranges.mip_end});
++        }
++      }
++      // Capture actual Metal view identity as well as guest range, including
++      // its parent allocation (different views alias the same texture).
++      for (void* tex : texture_cache_->active_textures()) {
++        __unsafe_unretained id<MTLTexture> t=(__bridge id<MTLTexture>)tex;
++        for (uint32_t depth=0;t && depth<4;++depth) {
++          in_pass_resolve_planner_.NotePriorResource(uintptr_t((__bridge void*)t));
++          t=t.parentTexture;
++        }
++        if(t) in_pass_resolve_planner_.NotePriorUnknown();
++      }
++    }
 +    if (pixel_export_only) {
 +      // Only a scratch depth is bound; no guest target was written.
 +      return;
@@ -92791,6 +93054,291 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  return s_enabled;
 +}
 +
++// First in-pass producer packet. Unlike the optional resolve-size heuristic,
++// the actual resolve executes in the tile-resident render pass. Nothing
++// after the draw can fail into the old path: all validation, pipelines,
++// storage, and destination residency are proved before issuing the packet.
++bool MetalCommandProcessor::TryEncodeInPass565Resolve(
++    const draw_util::ResolveInfo& info) {
++  static const bool enabled = metal::ParseMetalEnvironmentFlag(
++      std::getenv("XE_METAL_DOA4_IN_PASS_565"), false);
++  if (!enabled) return false;
++  const auto& c = info.coordinate_info;
++  const auto& dc = info.copy_dest_coordinate_info;
++  const auto& d = info.copy_dest_info;
++  const auto& e = info.color_edram_info;
++  constexpr uint32_t kSize=512, kHost=1536, kBytes=512u*512u*2u;
++  if (info.IsCopyingDepth() || uint32_t(d.copy_dest_format)!=4u ||
++      uint32_t(c.width_div_8)*8u!=kSize ||
++      uint32_t(info.height_div_8)*8u!=kSize) return false;
++  enum Reject { kContext, kShape, kOwner, kSnapshot, kForward, kOverlap,
++                kResidency, kPipeline, kPlanner, kPriorAccess, kEncoded, kCount };
++  static uint64_t stats[kCount] = {};
++  static uint64_t attempts=0;
++  auto note=[&](Reject r) {
++    ++stats[r];
++    if (((++attempts-1u)&1023u)==0u)
++      REXLOG_INFO("MetalInPass565: attempts={} encoded={} context={} shape={} owner={} snapshot={} forward={} overlap={} residency={} pipeline={} planner={} prior_access={}",
++                  attempts,stats[kEncoded],stats[kContext],stats[kShape],
++                  stats[kOwner],stats[kSnapshot],stats[kForward],stats[kOverlap],
++                  stats[kResidency],stats[kPipeline],stats[kPlanner],stats[kPriorAccess]);
++    return r==kEncoded;
++  };
++  // Keep all opt-in validation/diagnostics and alternative implementations
++  // on the incumbent path; the parity harness validates the actual route.
++  static const bool diagnostic = [] {
++    for (const char* key : {"XE_METAL_NO_WRITEBACK","XE_METAL_DIRECT_COLOR_VERIFY",
++         "XE_METAL_PROBE_RESOLVE","XE_METAL_SERIALIZE_RESOLVES",
++         "XE_METAL_RESOLVE_DUMP","XE_METAL_GAMMA_PARITY",
++         "XE_METAL_RESOLVE_LOG","XE_METAL_SCATTER_SKIP_BASE",
++         "XE_METAL_GUEST_RAM_WATCH_LOG","XE_METAL_RESOLVE_NULL_CB_LEGACY",
++         "XE_METAL_PROBE_RT_BOUND_ROWS","XE_METAL_PROBE_LOAD_DONTCARE",
++         "XE_METAL_PROBE_STORE_DONTCARE","XE_METAL_SNAPSHOT_ALL"}) {
++      if (std::getenv(key)) return true;
++    }
++    return false;
++  }();
++  static const bool stage3 = [] {
++    const char* v=std::getenv("XE_METAL_STAGE3");
++    return !v || v[0]!='0';
++  }();
++  if (diagnostic || !stage3 || !GpuResolveScatterEnabled() ||
++      SharedResolveShadersEnabled() || !AsyncSubmissionEnabled() ||
++      S7TagsOff() || !frame_open_ || !frame_command_buffer_ ||
++      !frame_render_encoder_ || frame_encoder_deferred_ || !encode_stream_ ||
++      !render_target_cache_ || !render_target_cache_->sample_edram_raster_enabled() ||
++      !texture_cache_ || !shared_texture_cache_ || !shared_memory_ ||
++      !in_pass_color0_ || !in_pass_encoder_supported_ || zpd_query_open_ ||
++      ZPDSegmentPending() || discrete_mirror_ || memexport_pass_ ||
++      dummy_depth_pass_ || pixel_export_pass_ ||
++      !Doa4Use4K(draw_resolution_scale_x_,draw_resolution_scale_y_) ||
++      doa4_maps_pending_ || doa4_first_strip_pending_)
++    return note(kContext);
++  // Do not defeat a configured draw/arena safety limit. Only the optional
++  // byte-size split is replaced by the producer packet.
++  static const uint32_t draw_limit=[] {
++    const char* v=std::getenv("XE_METAL_RESOLVE_COMMIT_MIN_DRAWS");
++    return v?uint32_t(std::strtoul(v,nullptr,10)):0u;
++  }();
++  if (draw_limit && draws_since_commit_>=draw_limit) return note(kContext);
++  if (info.rb_copy_control.copy_command!=xenos::CopyCommand::kConvert ||
++      info.IsClearingColor() || info.IsClearingDepth() ||
++      info.IsColorRawCopySafe() || d.copy_dest_array || d.copy_dest_layer ||
++      !d.copy_dest_swap || uint32_t(d.copy_dest_number)!=0u ||
++      int32_t(d.copy_dest_exp_bias)!=0 || uint32_t(d.copy_dest_endian)>1u ||
++      uint32_t(e.format)!=0u || e.format_is_64bpp ||
++      uint32_t(e.msaa_samples)!=0u || uint32_t(dc.copy_sample_select)!=0u ||
++      c.edram_offset_x_div_8 || c.edram_offset_y_div_8 ||
++      dc.offset_x_div_8 || dc.offset_y_div_8 ||
++      uint32_t(dc.pitch_aligned_div_32)*32u!=kSize ||
++      info.copy_dest_extent_start!=info.copy_dest_base ||
++      info.copy_dest_extent_length!=kBytes)
++    return note(kShape);
++  auto dest=metal::GuestRange::FromExactBaseLength(info.copy_dest_base,kBytes);
++  if (!dest || (dest->start()&1u)) return note(kShape);
++  id<MTLTexture> source=(__bridge id<MTLTexture>)in_pass_color0_;
++  if (![source.device supportsFamily:MTLGPUFamilyApple1] ||
++      source.sampleCount!=1 || source.pixelFormat!=MTLPixelFormatRGBA8Unorm ||
++      source.width<kHost || source.height<kHost ||
++      in_pass_encoder_width_<kHost || in_pass_encoder_height_<kHost)
++    return note(kShape);
++  // Existing snapshot only. First use falls back, initializing via the
++  // ordinary path. Exactly reproduce the existing strip-parent eligibility.
++  uint32_t parent_y=0;
++  id<MTLTexture> parent=(__bridge id<MTLTexture>)render_target_cache_->FindContainingSnapshot(
++      dest->start(),MTLPixelFormatRGBA8Unorm,&parent_y);
++  if (parent && parent.width==kHost &&
++      uint64_t(parent_y)*3u+kHost<=parent.height) return note(kSnapshot);
++  id<MTLTexture> snap=(__bridge id<MTLTexture>)render_target_cache_->GetResolveSnapshot(dest->start());
++  if (!snap || snap==source || snap.textureType!=MTLTextureType2DArray ||
++      snap.arrayLength!=1 || snap.mipmapLevelCount!=1 || snap.sampleCount!=1 ||
++      snap.pixelFormat!=MTLPixelFormatRGBA8Unorm || snap.width!=kHost ||
++      snap.height!=kHost || !(snap.usage&MTLTextureUsageShaderWrite))
++    return note(kSnapshot);
++  uint32_t b,l,r,p;
++  info.GetCopyEDRAMTileSpan(b,l,r,p);
++  // Unlike ResolveSpanTouchesCurrentAttachments, BeginDirectColorResolve
++  // proves EVERY tile has the single newest/clean owner; it emits no
++  // transfer, and supplies the actual attachment texture identity.
++  bool proved=render_target_cache_->BeginDirectColorResolve(
++      uint32_t(e.base_tiles),uint32_t(e.pitch_tiles),0,0,false,
++      b,l,r,p,0,0,kSize,kSize,0,(__bridge void*)snap);
++  bool exact=proved &&
++      render_target_cache_->direct_color_resolve_texture()==in_pass_color0_ &&
++      render_target_cache_->direct_color_resolve_rt_format()==0u;
++  render_target_cache_->EndDirectColorResolve();
++  if (!exact) return note(kOwner);
++  MetalSharedTextureCache::ResolveForwardTarget target;
++  if (!shared_texture_cache_->FindResolveForward(dest->start(),kSize,1,0,0,
++                                                  kSize,kSize,kBytes,&target) ||
++      target.kind!=4u || !target.packed_565_exact_range ||
++      target.endian>1u || target.origin_y || target.width!=kSize ||
++      target.height!=kSize || target.guest_base!=dest->start() ||
++      target.guest_size!=kBytes) return note(kForward);
++  id<MTLTexture> forward=(__bridge id<MTLTexture>)target.mtl_texture;
++  if (!forward || forward==source || forward==snap ||
++      forward.textureType!=MTLTextureType2D || forward.sampleCount!=1 ||
++      forward.mipmapLevelCount!=1 || forward.pixelFormat!=MTLPixelFormatB5G6R5Unorm ||
++      forward.width!=kSize || forward.height!=kSize ||
++      !(forward.usage&MTLTextureUsageShaderWrite)) return note(kForward);
++  // Require a GPU-resident destination and retain the incumbent's
++  // writer-before-writer guard. Older shared resolves are already GPU-
++  // ordered; staged writebacks and any memexport remain fallback.
++  static const bool overlap_current=[] {
++    const char* v=std::getenv("XE_METAL_GPU_RESOLVE_OVERLAP");
++    return !(v && v[0]=='0' && !v[1]);
++  }();
++  for (const auto& producer : SnapshotPendingProducers()) {
++    if (producer.range.Overlaps(*dest) &&
++        !(overlap_current && producer.state==metal::TransitState::kGpuCurrentShared))
++      return note(kOverlap);
++  }
++  in_pass_resolve::Shape shape;
++  shape.apple_1x=shape.open_render=shape.single_owner=shape.direct_rgba8=
++      shape.no_pending_materialize=shape.scatter_preflight=shape.resident_resources=
++      shape.snapshot_exact=shape.forward_exact=shape.source_swapped=true;
++  shape.host_scale=3;shape.samples=1;shape.width=shape.height=shape.pitch=kSize;
++  shape.source_host_w=uint32_t(source.width);shape.source_host_h=uint32_t(source.height);
++  shape.format=4;shape.bpp_log2=1;shape.exp_bias=1;
++  shape.dest_endian=uint32_t(d.copy_dest_endian);shape.fetch_endian=target.endian;
++  shape.guest={dest->start(),dest->end()};
++  shape.attached_source=shape.owner_source=uintptr_t(in_pass_color0_);
++  shape.snapshot=uintptr_t((__bridge void*)snap);
++  shape.forward=uintptr_t((__bridge void*)forward);
++  if (in_pass_resolve_planner_.PriorConflicts(shape)) return note(kPriorAccess);
++  if (!in_pass_resolve_planner_.CanEncode(shape)) return note(kPlanner);
++  // Residency preflight may itself encode a transfer or commit. Do not
++  // touch the previous encoder if that happened. No output was encoded.
++  // Strong refs keep Objective-C object addresses from being recycled
++  // across a RequestRange-induced encoder/command-buffer replacement.
++  id<MTLCommandBuffer> old_cb=(__bridge id<MTLCommandBuffer>)frame_command_buffer_;
++  id<MTLRenderCommandEncoder> old_enc=(__bridge id<MTLRenderCommandEncoder>)frame_render_encoder_;
++  id<MTLBuffer> buffer=(__bridge id<MTLBuffer>)shared_memory_->GetBuffer();
++  if (!buffer || dest->end()>buffer.length ||
++      !shared_memory_->RequestRange(dest->start(),kBytes) ||
++      !frame_open_ || frame_command_buffer_!=(__bridge void*)old_cb ||
++      frame_render_encoder_!=(__bridge void*)old_enc)
++    return note(kResidency);
++  // A watch can retire the snapshot without closing the encoder. A strong
++  // local reference keeps it alive, not discoverable by the guest registry.
++  if (render_target_cache_->GetResolveSnapshot(dest->start())!=(__bridge void*)snap)
++    return note(kSnapshot);
++  // RequestRange can run watches (texture liveness) even without a transfer.
++  MetalSharedTextureCache::ResolveForwardTarget rechecked;
++  if (!shared_texture_cache_->FindResolveForward(dest->start(),kSize,1,0,0,
++          kSize,kSize,kBytes,&rechecked) ||
++      rechecked.texture!=target.texture || rechecked.mtl_texture!=target.mtl_texture ||
++      rechecked.kind!=target.kind || rechecked.endian!=target.endian ||
++      rechecked.guest_base!=target.guest_base || rechecked.guest_size!=target.guest_size ||
++      !rechecked.packed_565_exact_range || rechecked.origin_y ||
++      rechecked.width!=kSize || rechecked.height!=kSize)
++    return note(kForward);
++  target=rechecked;
++  id<MTLDevice> dev=source.device;
++  // Fixed Apple pipeline, exact actual attachment signature (C0, DC0,
++  // DSC0). Depth/stencil are bound but never tested or written.
++  uint64_t key=(uint64_t(in_pass_depth_format_)<<32)|in_pass_stencil_format_;
++  void*& entry=in_pass_resolve_pipelines_[key];
++  if (!entry) {
++    if (in_pass_resolve_pipeline_failed_) return note(kPipeline);
++    if (!in_pass_resolve_library_) {
++      NSString* code=[@"#define XE_EDRAM_TILE_WIDTH_SAMPLES 240u\n#define XE_EDRAM_TILE_HEIGHT_SAMPLES 48u\n"
++        stringByAppendingString:[NSString stringWithUTF8String:metal::kEdramMsl]];
++      code=[code stringByAppendingString:[NSString stringWithUTF8String:metal::kInPassResolveMsl]];
++      NSError* err=nil;
++      id<MTLLibrary> lib=[dev newLibraryWithSource:code options:nil error:&err];
++      if (!lib) {
++        REXLOG_WARN("MetalInPass565 shader compile failed: {}",err.localizedDescription.UTF8String);
++        in_pass_resolve_pipeline_failed_=true;return note(kPipeline);
++      }
++      in_pass_resolve_library_=(__bridge_retained void*)lib;
++    }
++    id<MTLLibrary> lib=(__bridge id<MTLLibrary>)in_pass_resolve_library_;
++    MTLRenderPipelineDescriptor* pd=[MTLRenderPipelineDescriptor new];
++    pd.vertexFunction=[lib newFunctionWithName:@"proto_vs"];
++    pd.fragmentFunction=[lib newFunctionWithName:@"proto_resolve"];
++    pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
++    pd.depthAttachmentPixelFormat=MTLPixelFormat(in_pass_depth_format_);
++    pd.stencilAttachmentPixelFormat=MTLPixelFormat(in_pass_stencil_format_);
++    pd.rasterSampleCount=1;
++    NSError* err=nil;
++    id<MTLRenderPipelineState> pipeline=[dev newRenderPipelineStateWithDescriptor:pd error:&err];
++    if (!pipeline) {
++      REXLOG_WARN("MetalInPass565 pipeline failed: {}",err.localizedDescription.UTF8String);
++      in_pass_resolve_pipeline_failed_=true;return note(kPipeline);
++    }
++    entry=(__bridge_retained void*)pipeline;
++  }
++  if ((in_pass_depth_format_ || in_pass_stencil_format_) && !in_pass_resolve_depth_state_) {
++    MTLDepthStencilDescriptor* ds=[MTLDepthStencilDescriptor new];
++    ds.depthCompareFunction=MTLCompareFunctionAlways;ds.depthWriteEnabled=NO;
++    id<MTLDepthStencilState> state=[dev newDepthStencilStateWithDescriptor:ds];
++    if (!state) return note(kPipeline);
++    in_pass_resolve_depth_state_=(__bridge_retained void*)state;
++  }
++  // Encode stream completion is required before touching its actual encoder.
++  // Use exactly the proven shader and production params, then invalidate
++  // state dedupe to force the next ordinary draw to rebind everything.
++  encode_stream_->Drain();
++  id<MTLRenderCommandEncoder> encoder=(__bridge id<MTLRenderCommandEncoder>)frame_render_encoder_;
++  uint32_t params[28]={};
++  params[0]=uint32_t(e.base_tiles);params[1]=uint32_t(e.pitch_tiles);
++  params[10]=0;params[11]=1;float bias=1.0f;
++  std::memcpy(&params[13],&bias,4);params[14]=params[15]=kSize;
++  params[16]=4;params[17]=1;params[18]=shape.dest_endian;params[20]=1;
++  params[21]=dest->start();params[22]=kSize;params[25]=kBytes;
++  uint32_t fwd[5]={4,target.endian,kSize,kSize,0};
++  [encoder setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)entry];
++  if (in_pass_depth_format_ || in_pass_stencil_format_)
++    [encoder setDepthStencilState:(__bridge id<MTLDepthStencilState>)in_pass_resolve_depth_state_];
++  [encoder setCullMode:MTLCullModeNone];
++  [encoder setTriangleFillMode:MTLTriangleFillModeFill];
++  [encoder setFrontFacingWinding:MTLWindingCounterClockwise];
++  [encoder setDepthBias:0 slopeScale:0 clamp:0];
++  [encoder setViewport:MTLViewport{0,0,kHost,kHost,0,1}];
++  [encoder setScissorRect:MTLScissorRect{0,0,kHost,kHost}];
++  [encoder setFragmentBuffer:buffer offset:0 atIndex:0];
++  [encoder setFragmentBytes:params length:sizeof(params) atIndex:1];
++  [encoder setFragmentBytes:fwd length:sizeof(fwd) atIndex:2];
++  [encoder setFragmentTexture:snap atIndex:0];
++  [encoder setFragmentTexture:forward atIndex:1];
++  [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++  [encoder setFragmentTexture:nil atIndex:0];
++  [encoder setFragmentTexture:nil atIndex:1];
++  if (encoder_depth_stencil_state_)
++    [encoder setDepthStencilState:(__bridge id<MTLDepthStencilState>)encoder_depth_stencil_state_];
++  encoder_depth_stencil_state_=nullptr;
++  encoder_stencil_ref_front_=encoder_stencil_ref_back_=~0u;
++  ResetEncoderDedupe();
++  // This cannot fail after preflight: state is unchanged on this GPU-thread,
++  // and no packet has been published since CanEncode. If the invariant is
++  // violated, close the pass (not the command buffer), then publish the one
++  // actual packet normally. Never run the guest resolve a second time.
++  if (!in_pass_resolve_planner_.NoteEncoded(shape)) {
++    REXLOG_ERROR("MetalInPass565 planner state changed unexpectedly after encoding");
++    EndRenderEncoder(metal::MetalPassEndReason::kColorResolve);
++  }
++  last_color_resolve_base_=dest->start();
++  last_color_resolve_start_=dest->start();
++  last_color_resolve_length_=kBytes;
++  ++resolve_snapshot_generation_[dest->start()];
++  texture_cache_->RegisterResolvedTarget(dest->start(),(__bridge void*)snap,
++      kSize,kSize,false,true,dest->start(),kBytes);
++  pending_writebacks_.push_back(PendingWriteback{
++      nullptr,dest->start(),kSize,kSize,2u,0u,shape.dest_endian,
++      kSize,0u,0u,kBytes,uint32_t(dc.height_aligned_div_32)<<5,
++      0u,0u,0u,1u,1u,CurrentEncodingSubmission(),4u,
++      uint32_t(trace_draw_index_),metal_swap_count_,0u,++memory_authority_sequence_});
++  RegisterGpuResidentResolve(dest->start(),kBytes);
++  shared_texture_cache_->CompleteResolveForward(target);
++  ram_color_layouts_[dest->start()]=RamColorLayout{
++      shape.dest_endian,1u,resolve_snapshot_generation_[dest->start()]};
++  texture_cache_->MarkResolvedTargetRamBacked(dest->start(),kSize,kSize,true,shape.dest_endian);
++  // Same census/logical draw count as the guest resolve; packet is not a
++  // guest draw and does not increment guest draw_count_ or query samples.
++  return note(kEncoded);
++}
++
 +bool MetalCommandProcessor::IssueCopy() {
 +  // First slice of the EDRAM->guest resolve (the gameplay gray-screen blocker):
 +  // decode the resolve with the reusable draw_util helper and record the guest
@@ -92880,6 +93428,24 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +        resolve_info.copy_dest_extent_start,
 +        resolve_info.copy_dest_extent_length);
 +  }
++  if (metal::Doa4MapLeaseCensusEnabled() &&
++      Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_)) {
++    uint32_t b, len, rows, pitch;
++    resolve_info.GetCopyEDRAMTileSpan(b,len,rows,pitch);
++    bool overlaps=false;
++    for(uint32_t y=0;y<rows;++y) {
++      const uint32_t first=(b+y*pitch)&(xenos::kEDRAMTileCount-1u);
++      const uint32_t end=first+len;
++      overlaps |= metal::Doa4LeaseOverlap(first,end) ||
++          (end>xenos::kEDRAMTileCount &&
++           metal::Doa4LeaseOverlap(0,end-xenos::kEDRAMTileCount));
++    }
++    if(overlaps && (resolve_info.IsCopyingDepth() ||
++        resolve_info.color_edram_info.base_tiles!=1472 ||
++        resolve_info.color_edram_info.pitch_tiles!=7 ||
++        uint32_t(resolve_info.color_edram_info.msaa_samples)!=0))
++      ++metal::Doa4LeaseCensus().other_copy_spans;
++  }
 +  // XE_METAL_RESOLVE_CLASS_CENSUS=1 (diagnostic, default off): resolves per
 +  // frame by class -- depth/color, EDRAM format, MSAA, destination format,
 +  // copy and clear, and whether the source span is an attachment of the open
@@ -92946,7 +93512,7 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  }
 +  if (RcCensusEnabled() && resolve_info.copy_dest_extent_length) {
 +    RcCensusNoteResolve(resolve_info.copy_dest_extent_start,
-+                        resolve_info.copy_dest_extent_length, trace_draw_index_,
++                        resolve_info.copy_dest_extent_length, draw_count_,
 +                        resolve_info.IsCopyingDepth());
 +  }
 +  // Commit encoded draws BEFORE processing the resolve (default-on;
@@ -92998,6 +93564,9 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +    if (left || draws_since_commit_ >= Doa4RightTarget(doa4_previous_draws_))
 +      doa4_wait_left_ = false;
 +  }
++  // If the strict packet encoded, the resolve is already complete on the
++  // current render encoder and owns the usual pending writeback record.
++  if (TryEncodeInPass565Resolve(resolve_info)) return true;
 +  const bool draw_limit = s_resolve_commit_min_draws &&
 +                          draws_since_commit_ >= s_resolve_commit_min_draws;
 +  const bool size_limit =
@@ -93800,6 +94369,21 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +                         exp_bias_scale, /*dest_x_offset=*/0, dest_int_bits,
 +                         dual ? assembly_snap : nullptr, assembly_x, &scene_written,
 +                         fused_snapshot_scatter.buffer ? &fused_snapshot_scatter : nullptr);
++            if (metal::Doa4MapLeaseCensusEnabled() && direct_color && resolved &&
++                Doa4Use4K(draw_resolution_scale_x_, draw_resolution_scale_y_) &&
++                resolve_info.color_edram_info.base_tiles == 1472 &&
++                resolve_info.color_edram_info.pitch_tiles == 7 &&
++                !samples && !select && rw == 512 && rh == 512 &&
++                !coord.edram_offset_x_div_8 && !coord.edram_offset_y_div_8 &&
++                resolve_info.copy_dest_info.copy_dest_swap &&
++                !array_dest && !parent_snap && !assembly_snap && !strip_y_offset &&
++                dest_pixel_format == MTLPixelFormatRGBA8Unorm &&
++                !dest_int_bits && exp_bias_scale == 1.0f) {
++              // Copy and clear are distinct commands: this is the requested
++              // subsequent color clear, not a claim the backend performed it.
++              metal::Doa4LeaseCensus().NoteDirectResolve(
++                  resolve_info.IsClearingColor(), false);
++            }
 +            if (fused_snapshot_scatter.written) {
 +              fused_scatter_submission = CurrentEncodingSubmission();
 +              static uint64_t fused_count = 0;
@@ -98460,6 +99044,17 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  if (requested_ranges.empty()) {
 +    return true;
 +  }
++  // Preserve the normal authority decision/wait, but close a pending packet
++  // pass before any overlapping guest RAM consumer can be serviced.
++  if (in_pass_resolve_planner_.size()) {
++    for (const auto& range : requested_ranges.ranges()) {
++      if (in_pass_resolve_planner_.Before(in_pass_resolve::Access{
++              {range.start(),range.end()},0,true})!=in_pass_resolve::Boundary::KeepPass) {
++        EndRenderEncoder(metal::MetalPassEndReason::kColorResolve);
++        break;
++      }
++    }
++  }
 +
 +  metal::ConsumerDecision decision = QueryPendingProducerDependencies(
 +      consumer, metal::ConsumerRequest::Uniform(requested_ranges));
@@ -99040,6 +99635,18 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +  // so if this is anywhere near the frame interval then the pacing point, not the guest or the GPU, is the limiter.
 +  // SWAP WALL TIME: how long the guest's swap spends inside our swap path. The GPU finishes a frame in about 8 ms,
 +  // so if this is anywhere near the frame interval then the pacing point, not the guest or the GPU, is the limiter.
++  if (metal::Doa4MapLeaseCensusEnabled() &&
++      (metal_swap_count_ & 127u) == 127u) {
++    auto& s=metal::Doa4LeaseCensus();
++    REXLOG_INFO("MetalMapLeaseCensus swap#{}: map_draws={} crop_rejected={} max={}x{} authority={} foreign={} snapshot_strips={} full_snapshots={} direct_resolves={} active_clear_req={} no_clear={} foreign_copy={} after_outside={} repeated_source={} next_load={} next_clear={} next_dontcare={} clear_performed={} partial_clear={} unexpected_write={} pending={}",
++        metal_swap_count_,s.map_draws,s.crop_rejected_draws,s.max_right,s.max_bottom,
++        s.map_authority_writes,s.foreign_authority_writes,s.snapshot_strips,
++        s.exact_full_snapshots,s.direct_resolves,s.full_active_clear_requests,
++        s.no_full_clear,s.other_copy_spans,s.snapshots_after_outside,
++        s.same_source_resolves,s.next_pass_load,s.next_pass_clear,s.next_pass_dontcare,
++        s.next_clear_performed,s.next_partial_clear,s.unexpected_write,s.pending_resolves);
++    s.ResetInterval();
++  }
 +  const std::chrono::steady_clock::time_point swap_wall_start = std::chrono::steady_clock::now();
 +  struct SwapWallRecorder {
 +    MetalCommandProcessor* self;
@@ -101583,6 +102190,56 @@ index 0000000000000000000000000000000000000000..841d75de5a05c50dd7d9a1d770e79818
 +        REXLOG_INFO("MetalGuestHash swap={} size={}x{} fmt={} hash={:016X}",
 +                    count, mailbox.width, mailbox.height,
 +                    uint64_t(mailbox.pixelFormat), hash);
++
++        // Optional bounded byte-for-byte comparison artifact. Keep the hash
++        // useful alone, and require an explicitly chosen *existing absolute*
++        // directory for raw dumps. No disk activity on the normal path.
++        static const char* const dump_dir = std::getenv("XE_METAL_GUEST_DUMP_DIR");
++        if (dump_dir && *dump_dir) {
++          constexpr size_t kMaxDumpBytes = 256u * 1024u * 1024u;
++          constexpr uint32_t kMaxDumpFrames = 12;
++          static size_t dump_bytes = 0;
++          static uint32_t dump_frames = 0;
++          const size_t image_bytes = guest_hash_row_bytes * size_t(mailbox.height);
++          if (dump_dir[0] != '/') {
++            REXLOG_WARN("MetalGuestDump swap={}: FAILED absolute directory required", count);
++          } else if (dump_frames >= kMaxDumpFrames ||
++                     image_bytes > kMaxDumpBytes - dump_bytes) {
++            REXLOG_WARN("MetalGuestDump swap={}: FAILED diagnostic capture budget", count);
++          } else {
++            // Charge each attempted write, including failures, to the budget.
++            ++dump_frames;
++            dump_bytes += image_bytes;
++            const std::string path = std::string(dump_dir) + "/swap-" +
++                                     std::to_string(count) + ".raw";
++            // O_EXCL refuses any existing file, including a symlink. Missing
++            // parent is an explicit error, not permission to make directories.
++            const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
++            if (fd < 0) {
++              REXLOG_WARN("MetalGuestDump swap={}: FAILED exclusive output open", count);
++            } else {
++              FILE* file = ::fdopen(fd, "wb");
++              bool ok = file != nullptr;
++              if (file) {
++                for (size_t y = 0; y < size_t(mailbox.height) && ok; ++y) {
++                  ok = std::fwrite(bytes + y * guest_hash_stride, 1,
++                                   guest_hash_row_bytes, file) == guest_hash_row_bytes;
++                }
++                // A buffered write may still fail while closing.
++                ok = std::fclose(file) == 0 && ok;
++              } else {
++                ::close(fd);
++              }
++              if (!ok) {
++                // Only remove a partial file this exclusive open created.
++                ::unlink(path.c_str());
++                REXLOG_WARN("MetalGuestDump swap={}: FAILED output write", count);
++              } else {
++                REXLOG_INFO("MetalGuestDump swap={} bytes={}", count, image_bytes);
++              }
++            }
++          }
++        }
 +      }
 +    }
 +    return true;
@@ -109147,10 +109804,10 @@ index 00000000..5fdd76fd
 +}  // namespace rex
 diff --git a/src/gpu/xenos/metal/metal_render_target_cache.mm b/src/gpu/xenos/metal/metal_render_target_cache.mm
 new file mode 100644
-index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc169fbb7f1
+index 0000000000000000000000000000000000000000..7bc2d47a0c2a9797f602b42153774ac964aa40f2
 --- /dev/null
 +++ b/src/gpu/xenos/metal/metal_render_target_cache.mm
-@@ -0,0 +1,10808 @@
+@@ -0,0 +1,11220 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -109163,6 +109820,7 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +#include "rex/graphics/metal/metal_xenos_sample_positions.h"
 +#include "rex/graphics/metal/metal_render_target_cache.h"
 +#include "rex/graphics/metal/metal_pass_census.h"
++#include "rex/graphics/metal/doa4_map_lease_census.h"
 +
 +#import <Metal/Metal.h>
 +
@@ -110883,6 +111541,16 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +      "XE_METAL_DOA4_DEFER_SCENE_COLOR_CLEAR");
 +  return enabled;
 +}
++static bool DirectDepthAuthorityHandoffEnabled() {
++  static const bool enabled = IsMetalEnvironmentFlagEnabled(
++      "XE_METAL_DOA4_DIRECT_DEPTH_AUTHORITY_HANDOFF");
++  return enabled;
++}
++static bool DirectColorAuthorityHandoffEnabled() {
++  static const bool enabled = IsMetalEnvironmentFlagEnabled(
++      "XE_METAL_DOA4_DIRECT_COLOR_AUTHORITY_HANDOFF");
++  return enabled;
++}
 +static bool FusedMsaa2DepthAliasEnabled() {
 +  static const bool enabled = IsMetalEnvironmentFlagEnabled(
 +      "XE_METAL_DOA4_FUSED_MSAA2_DEPTH_ALIAS");
@@ -111289,6 +111957,54 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +                 draw_overwrite_rect_[3], pitch * tile_width, y0, y1,
 +                 uint32_t(rt_key.msaa_samples), operations.size(),
 +                 materialize_first);
++        }
++      }
++    }
++    // A direct attachment handoff is not a canonical pack. When the
++    // planner emits just one exact pack/materialize pair, the destination
++    // can instead become the newest owner of those tiles after a successful
++    // transfer. The canonical buffer intentionally remains stale; every
++    // later real canonical reader will pack that owner in the normal path.
++    // Mixed owners and planned full overwrite retain the incumbent encoding.
++    if (slot != 0 && DirectColorAuthorityHandoffEnabled() && !overwrite &&
++        operations.size() == 2u && materialize_first == 1u &&
++        operations[0].start_tiles == operations[1].start_tiles &&
++        operations[0].end_tiles == operations[1].end_tiles) {
++      if (!command_buffer)
++        command_buffer = (__bridge id<MTLCommandBuffer>)
++            command_processor_.PrepareTransferCommandBuffer(uint32_t(MetalTransferSite::kRasterViews));
++      const void* cb = (__bridge const void*)command_buffer;
++      if (cb && TryDirectCanonicalColorHandoff(cb, operations[0],operations[1])) {
++        canonical_authority_.MarkAttachment(attachment,
++            operations[1].start_tiles, operations[1].end_tiles,
++            ++canonical_authority_order_);
++        // A prior deferred clear is still physically unpublished. Keep
++        // its raw pending metadata as on an ordinary attachment raster
++        // write; only a real successful canonical pack supersedes it.
++        memo = {attachment, start_tiles, end_tiles, canonical_authority_.version(), true};
++        continue;
++      }
++    }
++    // One depth materialize may combine a large direct depth source with
++    // unrelated canonical/packed padding. Keep that padding on the ordinary
++    // paths, and write both it and the selected direct interval in a single
++    // render pass. The helper marks only the successfully handed-off tiles.
++    if (slot == 0 && DirectDepthAuthorityHandoffEnabled() && !overwrite &&
++        materialize_first && materialize_first + 1u == operations.size()) {
++      if (!command_buffer)
++        command_buffer = (__bridge id<MTLCommandBuffer>)
++            command_processor_.PrepareTransferCommandBuffer(uint32_t(MetalTransferSite::kRasterViews));
++      const void* cb = (__bridge const void*)command_buffer;
++      if (cb) {
++        const auto result = TryDirectCanonicalDepthHandoff(cb,operations,materialize_first);
++        if (result == DirectDepthHandoffResult::kEncoded) {
++          memo = {attachment, start_tiles, end_tiles, canonical_authority_.version(), true};
++          continue;
++        }
++        if (result == DirectDepthHandoffResult::kFailed) {
++          canonical_authority_.ResetUnknown();
++          ForgetTileClearKnowledge();
++          return false;
 +        }
 +      }
 +    }
@@ -111722,6 +112438,15 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +    const uint32_t mark_end = s_mark_draw_rows ? d1 : end_tiles;
 +    if (mark_end <= mark_start) {
 +      continue;
++    }
++    if (Doa4MapLeaseCensusEnabled() &&
++        GetDrawResolutionScaleX()==3 && GetDrawResolutionScaleY()==3) {
++      const auto& k=render_target->GetKey();
++      const bool map=!k.is_depth && k.base_tiles==kDoa4LeaseBase &&
++          k.GetPitchTiles()==kDoa4LeasePitch &&
++          k.msaa_samples==xenos::MSAASamples::k1X &&
++          k.GetColorFormat()==xenos::ColorRenderTargetFormat::k_8_8_8_8;
++      Doa4LeaseCensus().NoteAuthorityWrite(map,mark_start,mark_end);
 +    }
 +    static const bool s_mark_skip =
 +        MetalSwitchEnabled(::rex::graphics::metal::GetMetalSettings().metal_raster_mark_skip.Get(),
@@ -113699,6 +114424,330 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +  if (((++counts[slot]-1)&255)==0)
 +    REXLOG_INFO("MetalDepthAlias: fused {}x count={} {}->{} span={} tiles prefix={}",
 +                samples,counts[slot],sk.base_tiles,dk.base_tiles,end-first,first-mat_first);
++  return true;
++}
++
++// A grouped depth handoff replaces the dominant D24S8 pack and its
++// materialization, but not the other producers of the destination interval.
++// The remaining pack(s) encode first into canonical; disjoint generic/native
++// materializes and the direct transfer then share one render encoder. Only
++// the direct range loses canonical authority, and only after encoder success.
++MetalRenderTargetCache::DirectDepthHandoffResult
++MetalRenderTargetCache::TryDirectCanonicalDepthHandoff(
++    const void* command_buffer,
++    const std::vector<MetalEdramAuthorityTracker::SyncOperation>& operations,
++    size_t materialize_first) {
++  using Result=DirectDepthHandoffResult;
++  using Kind=MetalEdramAuthorityTracker::SyncKind;
++  using Location=MetalEdramAuthorityTracker::Location;
++  auto decline=[](const char* why) {
++    static uint64_t count=0;
++    if (++count<=8u || (count&2047u)==0u)
++      REXLOG_INFO("MetalAuthorityHandoff: depth decline={} count={}",why,count);
++    return Result::kDeclined;
++  };
++  if (!command_buffer||!sample_edram_raster_enabled_||
++      GetDrawResolutionScaleX()!=3u||GetDrawResolutionScaleY()!=3u||
++      !CanonicalStencilExportEnabled()||!materialize_first||
++      materialize_first+1u!=operations.size()) return decline("shape/settings");
++  const auto& mat=operations[materialize_first];
++  if (mat.kind!=Kind::kMaterializeFromCanonical||mat.start_tiles>=mat.end_tiles)
++    return decline("materialize");
++  auto* dst_rt=FindCanonicalAttachment(mat.attachment);
++  if (!dst_rt) return decline("destination");
++  const auto& dk=dst_rt->GetKey();
++  const bool dst_ms=dk.msaa_samples==xenos::MSAASamples::k2X;
++  auto known_key=[](const RenderTargetKey& key) {
++    return key.is_depth&&!key.Is64bpp()&&
++        key.GetDepthFormat()==xenos::DepthRenderTargetFormat::kD24S8&&
++        ((key.msaa_samples==xenos::MSAASamples::k1X&&key.base_tiles==720u&&key.GetPitchTiles()==16u)||
++         (key.msaa_samples==xenos::MSAASamples::k2X&&(key.base_tiles==720u||key.base_tiles==736u)&&key.GetPitchTiles()==8u));
++  };
++  if (!known_key(dk)||!MetalSelectTwoSourceIntersections(two_source_records_,dk.key,mat.start_tiles,mat.end_tiles).empty())
++    return decline("layout/two-source");
++  // All pack ops must be independent exact overlapping materialize ranges,
++  // returned by the tracker in tile order. Other packs may have any format;
++  // they retain the original canonical path.
++  size_t selected=materialize_first;
++  RenderTarget* src_rt=nullptr;
++  uint32_t largest=0, previous=mat.start_tiles;
++  for (size_t i=0;i<materialize_first;++i) {
++    const auto& op=operations[i];
++    if (op.kind!=Kind::kPackToCanonical||op.attachment==mat.attachment||
++        op.start_tiles<previous||op.start_tiles<mat.start_tiles||op.end_tiles>mat.end_tiles||
++        op.start_tiles>=op.end_tiles||op.consumer_order!=mat.consumer_order||op.producer_order>op.consumer_order)
++      return decline("pack/order");
++    previous=op.end_tiles;
++    auto* candidate=FindCanonicalAttachment(op.attachment);
++    if (!candidate||!known_key(candidate->GetKey())) continue;
++    const auto& sk=candidate->GetKey();
++    // Restrict direct pair to observed combat/menu combinations. No 1x→1x
++    // or unrelated EDRAM alias is changed by this architecture trial.
++    const bool src_ms=sk.msaa_samples==xenos::MSAASamples::k2X;
++    if ((!src_ms&&!dst_ms)||sk==dk||
++        ((src_ms!=dst_ms)&&((src_ms?sk.base_tiles:dk.base_tiles)!=736u))) continue;
++    if (op.end_tiles-op.start_tiles>largest) {
++      largest=op.end_tiles-op.start_tiles;selected=i;src_rt=candidate;
++    }
++  }
++  if (!src_rt||selected==materialize_first||largest<128u||
++      uint64_t(largest)*2u<uint64_t(mat.end_tiles-mat.start_tiles))
++    return decline("no-dominant-source");
++  const auto& pack=operations[selected];
++  const auto& sk=src_rt->GetKey();
++  const bool src_ms=sk.msaa_samples==xenos::MSAASamples::k2X;
++  const uint32_t first=pack.start_tiles,end=pack.end_tiles;
++  for (uint32_t t=mat.start_tiles;t<mat.end_tiles;++t) {
++    const auto& ts=canonical_authority_.tile(t);
++    if (ts.location!=Location::kCanonical||ts.clean_attachment!=mat.attachment||
++        ts.submission_order!=mat.consumer_order) return decline("authority");
++  }
++  auto* src_target=static_cast<MetalRenderTarget*>(src_rt);
++  auto* dst_target=static_cast<MetalRenderTarget*>(dst_rt);
++  id<MTLTexture> src=(__bridge id<MTLTexture>)(src_ms?src_target->msaa_texture():src_target->texture());
++  id<MTLTexture> dst=(__bridge id<MTLTexture>)(dst_ms?dst_target->msaa_texture():dst_target->texture());
++  const uint32_t tile_h=dst_ms?24u:48u,pitch=dk.GetPitchTiles();
++  id<MTLBuffer> canonical=(__bridge id<MTLBuffer>)canonical_edram_;
++  const uint64_t mat_bytes=uint64_t(mat.end_tiles)*240u*48u*sizeof(uint32_t);
++  if(!src||!dst||src==dst||src.device!=dst.device||
++      src.pixelFormat!=MTLPixelFormatDepth32Float_Stencil8||dst.pixelFormat!=MTLPixelFormatDepth32Float_Stencil8||
++      src.sampleCount!=(src_ms?2u:1u)||dst.sampleCount!=(dst_ms?2u:1u)||
++      src.textureType!=(src_ms?MTLTextureType2DMultisample:MTLTextureType2D)||
++      dst.textureType!=(dst_ms?MTLTextureType2DMultisample:MTLTextureType2D)||
++      !(src.usage&MTLTextureUsageShaderRead)||!(dst.usage&MTLTextureUsageShaderRead)||
++      !(dst.usage&MTLTextureUsageRenderTarget)||
++      (src_ms&&MsaaStencilExtract(src.device))||!canonical||mat_bytes>canonical.length||mat_bytes>canonical_edram_size()||
++      !CanonicalPackCoversWholeTiles(sk.base_tiles,sk.GetPitchTiles(),first,end,
++                                    src.width,src.height,240u,src_ms?24u:48u)||
++      !CanonicalPackCoversWholeTiles(dk.base_tiles,pitch,mat.start_tiles,mat.end_tiles,
++                                    dst.width,dst.height,240u,tile_h)||
++      !EnsureCanonicalMaterializePipeline()) return decline("texture/coverage");
++  id<MTLTexture> stencil=[src newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8];
++  const ShadowDepthPipelines* depth=EnsureShadowDepthPipelines(dst_ms?2u:1u);
++  if (!stencil||stencil.sampleCount!=src.sampleCount||!depth||!depth->depth_state||
++      !depth->mat_depth_sten_range) return decline("stencil/pipeline");
++  static id<MTLDevice> device=nil;
++  static id<MTLRenderPipelineState> pipelines[3]={};static bool attempted[3]={};
++  if(device!=src.device){device=src.device;for(unsigned i=0;i<3;++i){pipelines[i]=nil;attempted[i]=false;}}
++  const unsigned route=src_ms?(dst_ms?2u:0u):1u;
++  if(!attempted[route]) {
++    attempted[route]=true;
++    id<MTLLibrary> lib=(__bridge id<MTLLibrary>)canonical_materialize_library_;
++    auto* desc=[[MTLRenderPipelineDescriptor alloc] init];
++    desc.vertexFunction=[lib newFunctionWithName:@"xe_depth_vs"];
++    NSString* name=route==0?@"handoff_d24s8_2x_to_1x_fs":route==1?@"handoff_d24s8_1x_to_2x_fs":@"handoff_d24s8_2x_to_2x_fs";
++    desc.fragmentFunction=[lib newFunctionWithName:name];desc.rasterSampleCount=dst_ms?2u:1u;
++    desc.depthAttachmentPixelFormat=MTLPixelFormatDepth32Float_Stencil8;
++    desc.stencilAttachmentPixelFormat=MTLPixelFormatDepth32Float_Stencil8;
++    if(desc.vertexFunction&&desc.fragmentFunction)pipelines[route]=[device newRenderPipelineStateWithDescriptor:desc error:nil];
++  }
++  id<MTLRenderPipelineState> direct=pipelines[route];
++  if(!direct)return decline("direct-pipeline");
++  id<MTLBuffer> lane=(__bridge id<MTLBuffer>)EnsureHostLaneBuffer((__bridge void*)device);
++  if(!lane)return decline("lane");
++  // Preflight is complete: encode all nonselected packs in original order.
++  // Their canonical ranges are disjoint from the handoff. Any failure aborts
++  // via the caller's ordinary authority-loss handling, not a stale read.
++  for(size_t i=0;i<materialize_first;++i)
++    if(i!=selected&&!EncodeCanonicalAuthorityOperation(command_buffer,operations[i]))return Result::kFailed;
++  auto uniform_range=[&](uint32_t lo,uint32_t hi) {
++    return dst_ms&&lo<hi&&MsaaNativeDepthPrefixEnabled()&&uniform_msaa_depth_pipeline_&&
++        (lo-dk.base_tiles)%pitch==0u&&(hi-dk.base_tiles)%pitch==0u&&
++        UniformDepthPrefixEnd(lo,hi,pitch,[&](uint32_t tile){return tile_clear_[tile];})==hi;
++  };
++  const bool pre_uniform=uniform_range(mat.start_tiles,first);
++  const bool post_uniform=uniform_range(end,mat.end_tiles);
++  if ((!pre_uniform&&mat.start_tiles<first&&!FlushDeferredCanonicalClears(command_buffer,mat.start_tiles,first))||
++      (!post_uniform&&end<mat.end_tiles&&!FlushDeferredCanonicalClears(command_buffer,end,mat.end_tiles)))
++    return Result::kFailed;
++  id<MTLCommandBuffer> command=(__bridge id<MTLCommandBuffer>)command_buffer;
++  auto* pass=[MTLRenderPassDescriptor renderPassDescriptor];
++  const bool full=mat.start_tiles==dk.base_tiles&&mat.end_tiles==dk.base_tiles+dst.height/tile_h*pitch;
++  pass.depthAttachment.texture=dst;pass.stencilAttachment.texture=dst;
++  pass.depthAttachment.loadAction=full?MTLLoadActionDontCare:MTLLoadActionLoad;
++  pass.stencilAttachment.loadAction=full?MTLLoadActionDontCare:MTLLoadActionLoad;
++  pass.depthAttachment.storeAction=MTLStoreActionStore;pass.stencilAttachment.storeAction=MTLStoreActionStore;
++  id<MTLRenderCommandEncoder> enc=TimedTransferRender(command,dst_ms?metal::MetalApplyXenosSamplePositions(pass):pass,"authority-depth-handoff-group");
++  // If opening the encoder fails, the original operations are still valid:
++  // the other packs already encoded identical canonical words and no direct
++  // authority has been changed. Retry the incumbent path conservatively.
++  if(!enc)return decline("encoder");
++  enc.label=@"rtcache:authority-depth-handoff-group";
++  auto scissor=[&](uint32_t lo,uint32_t hi){
++    const NSUInteger top=(lo-dk.base_tiles)/pitch*tile_h;
++    const NSUInteger bottom=((hi-dk.base_tiles+pitch-1u)/pitch)*tile_h;
++    [enc setScissorRect:MTLScissorRect{0,top,dst.width,bottom-top}];
++  };
++  auto remainder=[&](uint32_t lo,uint32_t hi,bool native){
++    if(lo>=hi)return;
++    [enc setDepthStencilState:(__bridge id<MTLDepthStencilState>)depth->depth_state];
++    scissor(lo,hi);
++    if(native){
++      const uint32_t word=tile_clear_[lo].lo;const float dep=(word>>8)?1.0f:0.0f;
++      [enc setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)uniform_msaa_depth_pipeline_];
++      [enc setStencilReferenceValue:word&255u];[enc setVertexBytes:&dep length:sizeof(dep) atIndex:0];
++    }else{
++      const EdramSurfaceParams p{dk.base_tiles,pitch,uint32_t(dst_ms),1u,0u,canonical_edram_size()/uint32_t(sizeof(uint32_t))};
++      const uint32_t range[2]={lo,hi},mode=0;
++      [enc setRenderPipelineState:(__bridge id<MTLRenderPipelineState>)depth->mat_depth_sten_range];
++      [enc setStencilReferenceValue:0];[enc setFragmentBuffer:canonical offset:0 atIndex:0];
++      [enc setFragmentBytes:&p length:sizeof(p) atIndex:1];[enc setFragmentBytes:range length:sizeof(range) atIndex:2];
++      [enc setFragmentBytes:&mode length:sizeof(mode) atIndex:3];[enc setFragmentBuffer:lane offset:0 atIndex:4];
++    }
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++  };
++  remainder(mat.start_tiles,first,pre_uniform);
++  remainder(end,mat.end_tiles,post_uniform);
++  const uint32_t params[9]={sk.base_tiles,sk.GetPitchTiles(),uint32_t(src_ms),
++      dk.base_tiles,pitch,uint32_t(dst_ms),first,end,0u};
++  [enc setRenderPipelineState:direct];[enc setDepthStencilState:(__bridge id<MTLDepthStencilState>)depth->depth_state];
++  [enc setStencilReferenceValue:0];[enc setFragmentTexture:src atIndex:0];[enc setFragmentTexture:stencil atIndex:1];
++  [enc setFragmentBytes:params length:sizeof(params) atIndex:0];scissor(first,end);
++  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[enc endEncoding];
++  if(dst_ms)InvalidateMsaaStencilCache((__bridge void*)dst,kMsaaStencilMaterialize);
++  // Materialized remainders stay canonical and clean; only the direct
++  // interval hands off its physical authority. Pending old raw clear words
++  // survive until a real canonical pack, just as with raster-dirty tiles.
++  canonical_authority_.MarkAttachment(mat.attachment,first,end,++canonical_authority_order_);
++  static uint64_t counts[3]={};
++  if(((++counts[route]-1u)&255u)==0u)
++    REXLOG_INFO("MetalAuthorityHandoff: depth {}x base{}->{}x base{} count={} direct={} remainder={} uniform={}",
++                src_ms?2:1,sk.base_tiles,dst_ms?2:1,dk.base_tiles,counts[route],end-first,
++                mat.end_tiles-mat.start_tiles-(end-first),pre_uniform||post_uniform);
++  return Result::kEncoded;
++}
++
++// Exact RGBA8 cross-MSAA ownership handoff for the two combat scene
++// layouts. Unlike the fused canonical path, this writes no raw EDRAM data.
++// The caller changes the scheduler's optimistic canonical/clean state to
++// attachment authority only after this returns true.
++bool MetalRenderTargetCache::TryDirectCanonicalColorHandoff(
++    const void* command_buffer,
++    const MetalEdramAuthorityTracker::SyncOperation& pack,
++    const MetalEdramAuthorityTracker::SyncOperation& materialize) {
++  using Kind = MetalEdramAuthorityTracker::SyncKind;
++  using Location = MetalEdramAuthorityTracker::Location;
++  auto decline = [&](const char* why) {
++    static uint64_t count=0;
++    if (++count<=8u || (count&2047u)==0u)
++      REXLOG_INFO("MetalAuthorityHandoff: color decline={} count={} tiles=[{},{})",
++                  why,count,pack.start_tiles,pack.end_tiles);
++    return false;
++  };
++  if (!command_buffer || !sample_edram_raster_enabled_ ||
++      GetDrawResolutionScaleX()!=3u || GetDrawResolutionScaleY()!=3u ||
++      pack.kind!=Kind::kPackToCanonical || materialize.kind!=Kind::kMaterializeFromCanonical ||
++      pack.attachment==materialize.attachment || pack.start_tiles!=materialize.start_tiles ||
++      pack.end_tiles!=materialize.end_tiles || pack.consumer_order!=materialize.consumer_order ||
++      pack.producer_order>pack.consumer_order)
++    return decline("order");
++  auto* src_rt=FindCanonicalAttachment(pack.attachment);
++  auto* dst_rt=FindCanonicalAttachment(materialize.attachment);
++  if (!src_rt||!dst_rt) return decline("attachment");
++  const auto& sk=src_rt->GetKey(); const auto& dk=dst_rt->GetKey();
++  const bool src_ms=sk.msaa_samples==xenos::MSAASamples::k2X;
++  const bool dst_ms=dk.msaa_samples==xenos::MSAASamples::k2X;
++  const uint32_t first=pack.start_tiles,end=pack.end_tiles;
++  if (sk.is_depth||dk.is_depth||sk.Is64bpp()||dk.Is64bpp()||
++      sk.GetColorFormat()!=xenos::ColorRenderTargetFormat::k_8_8_8_8||
++      dk.GetColorFormat()!=xenos::ColorRenderTargetFormat::k_8_8_8_8||
++      sk.base_tiles||dk.base_tiles||src_ms==dst_ms||
++      (!src_ms&&sk.msaa_samples!=xenos::MSAASamples::k1X)||
++      (!dst_ms&&dk.msaa_samples!=xenos::MSAASamples::k1X)||
++      sk.GetPitchTiles()!=(src_ms?8u:16u)||dk.GetPitchTiles()!=(dst_ms?8u:16u)||
++      first>=end||end>720u)
++    return decline("layout");
++  // The existing planner has already selected the newest producer and
++  // made the destination optimistically clean. Require that exact state
++  // for the entire interval before replacing its two operations.
++  for (uint32_t t=first;t<end;++t) {
++    const auto& state=canonical_authority_.tile(t);
++    if (state.location!=Location::kCanonical ||
++        state.clean_attachment!=materialize.attachment ||
++        state.submission_order!=materialize.consumer_order)
++      return decline("authority");
++  }
++  auto* src_target=static_cast<MetalRenderTarget*>(src_rt);
++  auto* dst_target=static_cast<MetalRenderTarget*>(dst_rt);
++  id<MTLTexture> src=(__bridge id<MTLTexture>)(src_ms?src_target->msaa_texture():src_target->texture());
++  id<MTLTexture> dst=(__bridge id<MTLTexture>)(dst_ms?dst_target->msaa_texture():dst_target->texture());
++  if (!src||!dst||src==dst||src.device!=dst.device||
++      src.pixelFormat!=MTLPixelFormatRGBA8Unorm||dst.pixelFormat!=MTLPixelFormatRGBA8Unorm||
++      src.sampleCount!=(src_ms?2u:1u)||dst.sampleCount!=(dst_ms?2u:1u)||
++      src.textureType!=(src_ms?MTLTextureType2DMultisample:MTLTextureType2D)||
++      dst.textureType!=(dst_ms?MTLTextureType2DMultisample:MTLTextureType2D)||
++      src.mipmapLevelCount!=1u||dst.mipmapLevelCount!=1u||
++      !(src.usage&MTLTextureUsageShaderRead)||
++      !CanonicalPackCoversWholeTiles(sk.base_tiles,sk.GetPitchTiles(),first,end,
++                                    src.width,src.height,240u,src_ms?24u:48u)||
++      !CanonicalPackCoversWholeTiles(dk.base_tiles,dk.GetPitchTiles(),first,end,
++                                    dst.width,dst.height,240u,dst_ms?24u:48u)||
++      !EnsureCanonicalMaterializePipeline())
++    return decline("texture/coverage");
++  static id<MTLDevice> device=nil;
++  static id<MTLComputePipelineState> compute=nil;
++  static id<MTLRenderPipelineState> render[2]={};
++  static bool attempted_compute=false,attempted_render[2]={};
++  if (device!=src.device) {
++    device=src.device;compute=nil;attempted_compute=false;
++    for (unsigned i=0;i<2;++i) {render[i]=nil;attempted_render[i]=false;}
++  }
++  id<MTLLibrary> lib=(__bridge id<MTLLibrary>)canonical_materialize_library_;
++  const bool prefer_compute=!dst_ms&&(dst.usage&MTLTextureUsageShaderWrite);
++  if (prefer_compute&&!attempted_compute) {
++    attempted_compute=true;
++    id<MTLFunction> f=[lib newFunctionWithName:@"handoff_rgba8_2x_to_1x_cs"];
++    if (f) compute=[device newComputePipelineStateWithFunction:f error:nil];
++  }
++  const bool use_compute=prefer_compute&&compute;
++  const unsigned rs=dst_ms?1u:0u;
++  if (!use_compute&&!attempted_render[rs]) {
++    attempted_render[rs]=true;
++    auto* desc=[[MTLRenderPipelineDescriptor alloc] init];
++    desc.vertexFunction=[lib newFunctionWithName:@"xe_color_vs"];
++    desc.fragmentFunction=[lib newFunctionWithName:dst_ms?@"handoff_rgba8_1x_to_2x_fs":@"handoff_rgba8_2x_to_1x_fs"];
++    desc.rasterSampleCount=dst_ms?2u:1u;
++    desc.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA8Unorm;
++    if(desc.vertexFunction&&desc.fragmentFunction)
++      render[rs]=[device newRenderPipelineStateWithDescriptor:desc error:nil];
++  }
++  if (!use_compute&&(!render[rs]||!(dst.usage&MTLTextureUsageRenderTarget)))
++    return decline("pipeline/usage");
++  const uint32_t pitch=dk.GetPitchTiles(),tile_h=dst_ms?24u:48u;
++  const uint32_t row=(first/pitch)*tile_h;
++  const uint32_t bottom=((end+pitch-1u)/pitch)*tile_h;
++  const uint32_t params[9]={0u,sk.GetPitchTiles(),uint32_t(src_ms),
++      0u,pitch,uint32_t(dst_ms),first,end,row};
++  id<MTLCommandBuffer> command=(__bridge id<MTLCommandBuffer>)command_buffer;
++  if (use_compute) {
++    id<MTLComputeCommandEncoder> enc=TimedTransferCompute(command,"authority-color-handoff-compute");
++    if (!enc) return decline("encoder");
++    enc.label=@"rtcache:authority-color-handoff-compute";
++    [enc setComputePipelineState:compute];[enc setTexture:src atIndex:0];[enc setTexture:dst atIndex:1];
++    [enc setBytes:params length:sizeof(params) atIndex:0];
++    const NSUInteger tw=compute.threadExecutionWidth;
++    const NSUInteger th=std::max<NSUInteger>(1,std::min<NSUInteger>(8,compute.maxTotalThreadsPerThreadgroup/tw));
++    [enc dispatchThreads:MTLSizeMake(dst.width,bottom-row,1) threadsPerThreadgroup:MTLSizeMake(tw,th,1)];
++    [enc endEncoding];
++  } else {
++    auto* pass=[MTLRenderPassDescriptor renderPassDescriptor];
++    pass.colorAttachments[0].texture=dst;
++    const bool full=first==0u&&end==dst.height/tile_h*pitch;
++    pass.colorAttachments[0].loadAction=full?MTLLoadActionDontCare:MTLLoadActionLoad;
++    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> enc=TimedTransferRender(command,
++        dst_ms?metal::MetalApplyXenosSamplePositions(pass):pass,"authority-color-handoff-render");
++    if (!enc) return decline("encoder");
++    enc.label=@"rtcache:authority-color-handoff-render";
++    [enc setRenderPipelineState:render[rs]];[enc setFragmentTexture:src atIndex:0];
++    [enc setFragmentBytes:params length:sizeof(params) atIndex:0];
++    [enc setScissorRect:MTLScissorRect{0,row,dst.width,bottom-row}];
++    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];[enc endEncoding];
++  }
++  static uint64_t counts[2]={};
++  if (((++counts[rs]-1u)&255u)==0u)
++    REXLOG_INFO("MetalAuthorityHandoff: color {}x->{}x count={} tiles={} route={}",
++                src_ms?2:1,dst_ms?2:1,counts[rs],end-first,use_compute?"compute":"render");
 +  return true;
 +}
 +
@@ -116497,6 +117546,19 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +            [encoder dispatchThreads:MTLSizeMake(clipped_width * sx, clipped_height * sy, 1)
 +                threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
 +            [encoder endEncoding];
++            if (Doa4MapLeaseCensusEnabled() && !pair && sx==3 && sy==3 &&
++                base_tiles==kDoa4LeaseBase && pitch_tiles==kDoa4LeasePitch &&
++                width==512 && height==512) {
++              Doa4LeaseCensus().NoteSnapshot(
++                  !write_scene && !source_x && !source_y &&
++                  !dest_x_offset && !dest_y_offset &&
++                  clipped_width==width && clipped_height==height &&
++                  src.textureType==MTLTextureType2D && src.sampleCount==1 &&
++                  src.width==kDoa4LeasePhysicalWidth && src.height==kDoa4LeaseExtent &&
++                  destination.textureType==MTLTextureType2DArray &&
++                  destination.arrayLength==1 && destination.mipmapLevelCount==1 &&
++                  destination.width==kDoa4LeaseExtent && destination.height==kDoa4LeaseExtent);
++            }
 +            if (write_scene) *scene_written = true;
 +            return CompletePendingSnapshotInitialization(
 +                dest_snapshot, full_pending_snapshot_write, command_buffer);
@@ -117798,6 +118860,13 @@ index 0000000000000000000000000000000000000000..c6f982d7dd79597baad9660bb3bedbc1
 +  }
 +  bool used_native_clear = false;
 +  auto mark_cleared = [&]() {
++    if (Doa4MapLeaseCensusEnabled() && GetDrawResolutionScaleX()==3 &&
++        GetDrawResolutionScaleY()==3 && base_tiles==kDoa4LeaseBase &&
++        surface_pitch_tiles==kDoa4LeasePitch && !msaa_samples && !is_64bpp &&
++        color_format==xenos::ColorRenderTargetFormat::k_8_8_8_8) {
++      Doa4LeaseCensus().NoteClearPerformed(
++          !source_x && !source_y && width>=512 && height>=512);
++    }
 +    if (MetalCommandProcessor::PassCensusEnabled()) {
 +      ++pack_census_.attachment_clears;
 +    }
@@ -137160,3 +138229,320 @@ index 20153f81c45bfb623f11f9f7bd37299494a96c18..4272d8212ca0e45893274179b60272e6
        for (u32 i = 0; i < component_count; ++i) {
          a_.OpMul(dxbc::Dest::R(system_temp_result_, i ? 0b0010 : 0b0001),
                   operands[0].SelectFromSwizzled(i), operands[1].SelectFromSwizzled(i));
+diff --git a/include/rex/graphics/metal/metal_in_pass_resolve.h b/include/rex/graphics/metal/metal_in_pass_resolve.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..755b12eb929e4ae206b993231bdd67626af05b28
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_in_pass_resolve.h
+@@ -0,0 +1,164 @@
++#pragma once
++#include <array>
++#include <cstdint>
++#include <cstddef>
++
++namespace in_pass_resolve {
++// Prototype only. All addresses are half-open physical guest extents; resource
++// identities are actual Metal allocations, not guest base or bindless slots.
++struct Range {
++  uint64_t begin=0, end=0;
++  constexpr bool valid() const { return begin < end; }
++  constexpr bool overlaps(Range b) const {
++    return valid() && b.valid() && begin < b.end && b.begin < end;
++  }
++};
++struct Shape {
++  bool apple_1x=false, open_render=false, single_owner=false;
++  bool direct_rgba8=false, no_pending_materialize=false;
++  bool scatter_preflight=false, resident_resources=false;
++  bool snapshot_exact=false, forward_exact=false, query_open=false;
++  bool clear_color=false, clear_depth=false, raw_copy=false, verify=false;
++  bool array_or_layer=false, source_swapped=false;
++  uint32_t host_scale=0, samples=0, sample=0, width=0, height=0, pitch=0;
++  uint32_t source_x=0, source_y=0, dest_x=0, dest_y=0;
++  uint32_t source_host_w=0, source_host_h=0, format=0, bpp_log2=0;
++  uint32_t dest_endian=0, fetch_endian=0, dest_number=0;
++  float exp_bias=0;
++  Range guest;
++  uint64_t attached_source=0, owner_source=0, snapshot=0, forward=0;
++};
++// Only the single measured 512x512 shape (native 1-sample effect attachment,
++// 3x host resolution) is eligible. No speculative depth/materialization,
++// ownership transfer, query, array, alias, in-place texture or integer route.
++constexpr bool Eligible(const Shape& s) {
++  return s.apple_1x && s.open_render && s.single_owner && s.direct_rgba8 &&
++    s.no_pending_materialize && s.scatter_preflight && s.resident_resources &&
++    s.snapshot_exact && s.forward_exact && !s.query_open &&
++    !s.clear_color && !s.clear_depth && !s.raw_copy && !s.verify &&
++    !s.array_or_layer && s.source_swapped && s.exp_bias == 1.0f &&
++    s.host_scale == 3 && s.samples == 1 && s.sample == 0 &&
++    s.width == 512 && s.height == 512 && s.pitch == 512 &&
++    !s.source_x && !s.source_y && !s.dest_x && !s.dest_y &&
++    s.source_host_w >= 1536 && s.source_host_h >= 1536 &&
++    s.format == 4 && s.bpp_log2 == 1 && !s.dest_number &&
++    s.dest_endian <= 1 && s.fetch_endian <= 1 &&
++    s.guest.valid() && s.guest.end - s.guest.begin == 512u*512u*2u &&
++    !(s.guest.begin & 1) && s.guest.end <= 0x20000000ull &&
++    s.attached_source && s.attached_source == s.owner_source &&
++    s.snapshot && s.snapshot != s.attached_source &&
++    s.forward && s.forward != s.snapshot && s.forward != s.attached_source;
++}
++enum class Boundary { KeepPass, EndPass, CommitAndWait };
++struct Access {
++  // Conservative: one range/allocation per test; real backend must enumerate
++  // every potentially aliased fetch, export, upload, index and shader access.
++  Range guest;
++  uint64_t resource=0;
++  bool host_read=false, other_encoder=false, unknown=false;
++  bool query_change=false, attachment_change=false;
++};
++struct Pending {
++  Range guest;
++  uint64_t snapshot=0, forward=0;
++};
++class Planner {
++ public:
++  static constexpr size_t kCapacity=32;
++  Boundary Before(const Access& a) const {
++    if (a.unknown || a.query_change || a.attachment_change || a.other_encoder)
++      return a.host_read ? Boundary::CommitAndWait : Boundary::EndPass;
++    for (size_t i=0; i<count_; ++i) {
++      const Pending& p=pending_[i];
++      if (p.guest.overlaps(a.guest) ||
++          (a.resource && (a.resource==p.snapshot || a.resource==p.forward))) {
++        return a.host_read ? Boundary::CommitAndWait : Boundary::EndPass;
++      }
++    }
++    return Boundary::KeepPass;
++  }
++  // The bridge stores RGBA8 even for guest RGB565. Its strip-parent search
++  // may recognize a base in the full RGBA8 footprint; treat that wider
++  // domain as a possible alias for texture reads. GPU buffer reads retain
++  // the exact tiled guest byte extent.
++  Boundary BeforeTexture(Range range, uint64_t resource=0) const {
++    if (Before(Access{range,resource}) != Boundary::KeepPass)
++      return Boundary::EndPass;
++    for (size_t i=0; i<count_; ++i) {
++      Range bridge{pending_[i].guest.begin,
++                   pending_[i].guest.begin + 512u*512u*4u};
++      if (bridge.overlaps(range)) return Boundary::EndPass;
++    }
++    return Boundary::KeepPass;
++  }
++  // Earlier draws can access arbitrary tiles of textures/buffers. A
++  // framebuffer-fetch packet orders only at the same framebuffer pixel,
++  // not across all shader reads from a texture. Reject write-after-read
++  // (and unknown prior writes) rather than assuming render order is a
++  // global resource barrier. 64 KiB pages deliberately over-approximate.
++  void NotePriorRange(Range range) {
++    if (!range.valid()) return;
++    if (range.end>0x20000000ull) { NotePriorUnknown();return; }
++    prior_used_=true;
++    uint32_t first=uint32_t(range.begin>>16),last=uint32_t((range.end-1)>>16);
++    for(uint32_t page=first;page<=last;++page)
++      prior_pages_[page>>6]|=1ull<<(page&63);
++  }
++  void NotePriorUnknown() { prior_used_=prior_unknown_=true; }
++  void NotePriorResource(uint64_t id) {
++    if (!id || prior_unknown_) return;
++    prior_used_=true;
++    size_t i=(id>>4)&(kPriorResources-1);
++    for(size_t n=0;n<kPriorResources;++n,i=(i+1)&(kPriorResources-1)) {
++      if(prior_resources_[i]==id) return;
++      if(!prior_resources_[i]) {prior_resources_[i]=id;return;}
++    }
++    NotePriorUnknown();
++  }
++  bool PriorConflicts(const Shape& s) const {
++    if (prior_unknown_) return true;
++    if (!prior_used_) return false;
++    uint64_t end=s.guest.begin+512u*512u*4u;
++    if (!s.guest.valid() || end>0x20000000ull) return true;
++    uint32_t first=uint32_t(s.guest.begin>>16),last=uint32_t((end-1)>>16);
++    for(uint32_t page=first;page<=last;++page)
++      if(prior_pages_[page>>6]&(1ull<<(page&63))) return true;
++    for(uint64_t id:{s.snapshot,s.forward}) {
++      size_t i=(id>>4)&(kPriorResources-1);
++      for(size_t n=0;n<kPriorResources;++n,i=(i+1)&(kPriorResources-1)) {
++        if(prior_resources_[i]==id) return true;
++        if(!prior_resources_[i]) break;
++      }
++    }
++    return false;
++  }
++  bool CanEncode(const Shape& s) const {
++    return Eligible(s) && count_<kCapacity && !PriorConflicts(s) &&
++      Before(Access{s.guest,s.snapshot})==Boundary::KeepPass &&
++      Before(Access{{},s.forward})==Boundary::KeepPass;
++  }
++  // Called only after the GPU packet is encoded and existing publication
++  // registered successfully. The pass cannot be reopened after a failed
++  // publication; discard prototype and use production fallback from scratch.
++  bool NoteEncoded(const Shape& s) {
++    if (!CanEncode(s)) return false;
++    pending_[count_++]={s.guest,s.snapshot,s.forward};
++    return true;
++  }
++  void EndPass() {
++    count_=0;
++    if(prior_used_) {
++      prior_pages_.fill(0);prior_resources_.fill(0);
++      prior_used_=prior_unknown_=false;
++    }
++  }
++  size_t size() const { return count_; }
++ private:
++  static constexpr size_t kPriorResources=1024;
++  std::array<Pending,kCapacity> pending_{};
++  size_t count_=0;
++  bool prior_used_=false,prior_unknown_=false;
++  std::array<uint64_t,128> prior_pages_{};
++  std::array<uint64_t,kPriorResources> prior_resources_{};
++};
++}  // namespace in_pass_resolve
+diff --git a/include/rex/graphics/metal/metal_in_pass_resolve_msl.h b/include/rex/graphics/metal/metal_in_pass_resolve_msl.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff4bf384fde9b8c70ed0481a2fc2e874a40cc034
+--- /dev/null
++++ b/include/rex/graphics/metal/metal_in_pass_resolve_msl.h
+@@ -0,0 +1,42 @@
++#pragma once
++namespace rex::graphics::metal {
++inline constexpr const char* kInPassResolveMsl=R"MSL(
++vertex float4 proto_vs(uint v [[vertex_id]]) {
++  return float4(v == 1 ? 3.0 : -1.0, v == 2 ? 3.0 : -1.0, 0, 1);
++}
++fragment float4 proto_pattern(float4 pos [[position]],
++                              constant uint& seed [[buffer(0)]]) {
++  uint2 xy=uint2(pos.xy);
++  uint n=(xy.x+1)*0x9E3779B9u ^ (xy.y+2)*0x85EBCA6Bu ^ seed;
++  n^=n>>13;n*=0xC2B2AE35u;n^=n>>16;
++  return float4((uint4(n)>>uint4(0,8,16,24))&255u)/255.0;
++}
++// Source is same framebuffer sample, never an attachment bound as a texture.
++// The actual 1x RGBA8 render target is unchanged, as is every pixel outside
++// the resolve scissor. Full scaled snapshot and guest center-pixel scatter
++// are exactly the incumbent production operations.
++fragment float4 proto_resolve(float4 pos [[position]],
++                             float4 color [[color(0)]],
++                             device uchar* guest [[buffer(0)]],
++                             constant CanonicalResolveParams& p [[buffer(1)]],
++                             constant XeResolveForward& f [[buffer(2)]],
++                             texture2d_array<float,access::write> snap [[texture(0)]],
++                             texture2d<float,access::write> forward [[texture(1)]]) {
++  uint2 host=uint2(pos.xy);
++  uint2 scale=xe_resolution_scale();
++  uint2 texel=host/scale;
++  if (texel.x >= p.width || texel.y >= p.height) return color;
++  // Existing snapshot fast-path retains all 3x source pixels, with R/B swap.
++  snap.write(color.bgra,host,0u);
++  if (all(host % scale == (scale>>1u))) {
++    uint off=xe_tiled2d_offset(texel.x,texel.y,p.dest_pitch_aligned,1u);
++    if (!p.dest_extent_bytes || off+2u<=p.dest_extent_bytes) {
++      float4 value=xe_resolve_color_finish(
++          xe_unpack_color32(xe_pack_color32_working(color,0u),p.color_format),p);
++      xe_resolve_store_565_fwd(forward,f,guest,p.dest_base+off,texel,value,p);
++    }
++  }
++  return color;
++}
++)MSL";
++}
+diff --git a/include/rex/graphics/metal/doa4_map_lease_census.h b/include/rex/graphics/metal/doa4_map_lease_census.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..81b3bf04ad52ad698f51d216eaae19db7729633f
+--- /dev/null
++++ b/include/rex/graphics/metal/doa4_map_lease_census.h
+@@ -0,0 +1,93 @@
++#pragma once
++// Trace-only inventory for an exact immutable 512x512 map lease. No routing,
++// ownership, or render state change. The guest 560-pixel pitch is retained.
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++
++namespace rex::graphics::metal {
++inline constexpr uint32_t kDoa4LeaseBase=1472, kDoa4LeasePitch=7;
++inline constexpr uint32_t kDoa4LeaseEnd=kDoa4LeaseBase+32*kDoa4LeasePitch;
++inline constexpr uint32_t kDoa4LeaseExtent=512*3, kDoa4LeasePhysicalWidth=560*3;
++inline bool Doa4MapLeaseCensusEnabled() {
++  static const bool on=[] {
++    const char* v=std::getenv("XE_METAL_DOA4_MAP_LEASE_CENSUS");
++    return v&&v[0]=='1'&&!v[1];
++  }();
++  return on;
++}
++inline constexpr bool Doa4LeaseOverlap(uint32_t first,uint32_t end) {
++  return end>first && first<kDoa4LeaseEnd && end>kDoa4LeaseBase;
++}
++struct Doa4MapLeaseCensus {
++  uint64_t map_draws=0, crop_rejected_draws=0, map_authority_writes=0,
++           foreign_authority_writes=0, snapshot_strips=0, exact_full_snapshots=0,
++           direct_resolves=0, full_active_clear_requests=0, no_full_clear=0,
++           other_copy_spans=0, full_physical_clear_requests=0,
++           same_source_resolves=0, next_pass_clear=0, next_pass_dontcare=0,
++           next_pass_load=0, next_clear_performed=0, next_partial_clear=0,
++           unexpected_write=0;
++  uint64_t pending_resolves=0;
++  uint32_t max_right=0,max_bottom=0;
++  // A sticky disqualification since the last witnessed full active clear.
++  bool outside_since_clear=false;
++  uint64_t snapshots_after_outside=0;
++  void NoteDraw(uint32_t right,uint32_t bottom) {
++    ++map_draws;
++    max_right=std::max(max_right,right);max_bottom=std::max(max_bottom,bottom);
++    if(right>kDoa4LeaseExtent||bottom>kDoa4LeaseExtent) {
++      ++crop_rejected_draws;outside_since_clear=true;
++    }
++  }
++  void NoteAuthorityWrite(bool exact_map,uint32_t first,uint32_t end) {
++    if(!Doa4LeaseOverlap(first,end))return;
++    if(exact_map) {
++      ++map_authority_writes;
++      unexpected_write+=pending_resolves;
++      pending_resolves=0;
++    }
++    else ++foreign_authority_writes;
++  }
++  void NoteSnapshot(bool exact_full) {
++    ++snapshot_strips;
++    if(exact_full) {
++      ++exact_full_snapshots;
++      snapshots_after_outside+=outside_since_clear;
++    }
++  }
++  void NoteDirectResolve(bool active_clear,bool physical_clear) {
++    ++direct_resolves;
++    same_source_resolves+=pending_resolves!=0;
++    ++pending_resolves;
++    full_active_clear_requests+=active_clear;
++    full_physical_clear_requests+=physical_clear;
++    no_full_clear+=!active_clear;
++    // A requested clear is only a candidate, not a proof of actual
++    // clear success or of canonical padding ownership.
++  }
++  void NoteNextPass(uint32_t action) {
++    if(action==2u)next_pass_clear+=pending_resolves;
++    else if(action==0u)next_pass_dontcare+=pending_resolves;
++    else next_pass_load+=pending_resolves;
++    pending_resolves=0;
++  }
++  void NoteClearPerformed(bool full_active) {
++    if(full_active) {
++      next_clear_performed+=pending_resolves;
++      outside_since_clear=false;
++    } else next_partial_clear+=pending_resolves;
++    pending_resolves=0;
++  }
++  void ResetInterval() {
++    const bool sticky=outside_since_clear;
++    const uint64_t pending=pending_resolves;
++    *this={};
++    outside_since_clear=sticky;
++    pending_resolves=pending;
++  }
++};
++inline Doa4MapLeaseCensus& Doa4LeaseCensus() {
++  static Doa4MapLeaseCensus stats;
++  return stats;
++}
++}
