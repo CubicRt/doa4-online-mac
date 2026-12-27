@@ -95,7 +95,7 @@ inline constexpr std::string_view kReimportLine =
     "These costumes were built by an older importer. Import them again to get the newest ones.";
 // kFailed's detail when Effects::stop_upscaler gave up.
 inline constexpr std::string_view kStillUpscaling =
-    "the upscaling of the stages has not ended yet; wait a minute, then import again";
+    "the upscaling of the stages, or its download, has not ended yet; wait a minute or restart the game, then import again";
 inline constexpr std::string_view kBusyText = "Wait for the DOA2U import to finish first.";
 inline constexpr std::string_view kAsciiLimitLine =
     "The DOA2U import cannot use a folder whose name has letters outside English yet.";
@@ -321,8 +321,9 @@ struct Effects {
   std::filesystem::path exe_folder;
   // The upscaling of the stages (doa2u_upscale::UpscaleJob::Stopper) uses the same importer and the same files. When something is
   // due, the worker calls this first of all, before a download (which replaces the importer's folder) and before any child: it ends
-  // the upscaling and waits until it is gone, with a bound of its own, or until `cancelled` says so. False: the import ends there
-  // (kFailed, kStillUpscaling), nothing was started. It captures nothing of the app, as start_job. Empty: nothing to stop.
+  // the upscaling and waits until nothing of it is left that an import could meet, with a bound of its own, or until
+  // `cancelled` says so. False: the import ends there (kFailed, kStillUpscaling), nothing was started. It captures nothing of the
+  // app, as start_job. Empty: nothing to stop.
   std::function<bool(const std::function<bool()>& cancelled)> stop_upscaler;
 };
 

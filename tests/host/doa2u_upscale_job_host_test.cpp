@@ -183,12 +183,14 @@ struct World {
   std::thread::id ui = std::this_thread::get_id();
   bool wrong_thread = false, overlap = false;
   int reads = 0;  // of the installed set
+  bool unread = false;  // another program holds it
   uint64_t free = 1000 * kMB;
   bool free_known = true;
   std::function<void()> on_free;
   std::vector<fs::path> free_paths;
   std::string stamp = "20261227-101112";
-  milliseconds stop_bound{5000};
+  milliseconds stop_bound{5000}, stuck_after{60000};
+  int poll_ms = 1;
   // the worker's
   std::mutex m;
   std::vector<std::shared_ptr<Child>> children;
@@ -196,6 +198,7 @@ struct World {
   Lines gets;  // the folder of each package asked for
   std::map<std::string, pkg::GetResult> get_results;  // by folder; none: it works
   bool get_waits = false, get_throws = false, get_deaf = false;  // deaf: it does not look at `cancelled`
+  std::string get_waits_for;  // the folder of the package that waits; "": each
   std::atomic<bool> get_go{false};
   std::atomic<int> get_cancels{0}, get_running{0};
   std::vector<pkg::GetProgress> get_says;
@@ -234,8 +237,9 @@ struct World {
 
   UpscaleEffects Effects() {
     UpscaleEffects fx;
-    fx.poll_ms = 1;
+    fx.poll_ms = poll_ms;
     fx.stop_bound = stop_bound;
+    fx.stuck_after = stuck_after;
     fx.start_job = [this](const imp::JobRequest& request, std::string* error) -> std::unique_ptr<imp::Job> {
       std::lock_guard<std::mutex> lock(m);
       auto child = std::make_shared<Child>();
@@ -266,7 +270,7 @@ struct World {
       ++get_running;
       if (get_throws) throw std::runtime_error("boom");
       pkg::GetResult out;
-      while (get_waits && !get_go) {
+      while (get_waits && !get_go && (get_waits_for.empty() || get_waits_for == package.folder)) {
         if (!get_deaf && cancelled()) {
           ++get_cancels;
           out.outcome = pkg::GetResult::Outcome::kCancelled;
@@ -302,7 +306,7 @@ struct World {
     };
     fx.newest_set = [this] {
       ++reads;
-      return ReadNewestSet(ud);
+      return unread ? NewestSet{.unread = true} : ReadNewestSet(ud);
     };
     fx.stamp = [this] { return stamp; };
     fx.log = [this](const std::string& line) {
@@ -379,13 +383,14 @@ struct World {
   fs::path StateFile() const { return ud / "stages_work" / "upscale_state.txt"; }
 };
 
-static const std::string kOriginals = " The stages keep their original textures.";
+static const std::string kOriginals = " Stages without upscaled textures keep the original ones.";
 static const std::string kWaitingLine = "Upscaling the DOA2U stages: waiting. It goes on by itself while you are in the menus.";
 static const std::string kStartingLine = "Upscaling the DOA2U stages: starting";
 static const std::string kReadyLine = "The upscaled textures of the DOA2U stages are ready. Restart the game to use them.";
 static const std::string kDoneLine = "The DOA2U stages have upscaled textures.";
 static const std::string kNothingLine = "There is nothing more to upscale for the DOA2U stages.";
 static const std::string kChipLine = "Upscaling does not work on this graphics chip." + kOriginals;
+static const std::string kPcLine = "Upscaling does not work on this PC. The game's log says more.";
 static const std::string kErrorLine = "Upscaling the DOA2U stages stopped with an error." + kOriginals + " The game's log says more.";
 static const std::string kImportLine = "Upscaling needs the DOA2U stages to be imported from the disc again." + kOriginals;
 
@@ -800,7 +805,7 @@ static void TestEnds() {
       {"ready", ready, State::kDone, kReadyLine, false, false, 0},
       {"current", "@result current -\n", State::kDone, kNothingLine, false, false, 0},
       {"no_gpu", "@refused no-gpu invalid gpu device\n" + failed, State::kRefused, kChipLine, true, true},
-      {"upscaler_failed", "@refused upscaler-failed it does not work\n" + failed, State::kRefused, kChipLine, true, true},
+      {"upscaler_failed", "@refused upscaler-failed it does not work\n" + failed, State::kRefused, kPcLine, true, true},
       {"too_many_bad", "@progress 221 221\n@refused too-many-bad 40 of 221\n" + failed, State::kRefused, kChipLine, true, true},
       {"no_space", "@refused no-space the upscaled pictures need 412 MB, 3 MB are free\n" + failed, State::kRefused,
        "Upscaling the DOA2U stages needs 412 MB of free space." + kOriginals, false, true},
@@ -874,6 +879,15 @@ static void TestEnds() {
     CHECK(w.worker_ended && w.Children() == 2);
     w.Tick(1.5);
     CHECK(Until([&] { return w.Children() == 3; }));
+  }
+  g_row = "try_again_ends_the_five_minutes";
+  {
+    World w;
+    w.Start();
+    w.Finish(w.Run(), "@refused locked x\n@result failed -\n", 1);
+    w.job->TryAgain();
+    w.Tick(0.1);
+    CHECK(w.job->state() == State::kRunning);
   }
   g_row = "end_ours";  // stopped by us; it had said ready already
   {
@@ -995,7 +1009,7 @@ static void TestSavedRefusal() {
     CHECK(Has(ReadText(w.StateFile()), code));
     CHECK(!tried(w) && !tried(w));
     CHECK(w.job->state() == State::kRefused && w.job->try_again_offered());
-    CHECK_TEXT(w.job->Line(), kChipLine);
+    CHECK_TEXT(w.job->Line(), std::string(code) == "upscaler-failed" ? kPcLine : kChipLine);
     CHECK(!fs::exists(w.StateFile().string() + ".tmp"));
   }
   g_row = "saved_other_adapter";
@@ -1041,6 +1055,18 @@ static void TestSavedRefusal() {
     CHECK(!tried(w));
     PutPackage(pkg::kImporterPackage, w.exe, std::string(64, 'f'));
     CHECK(tried(w));
+  }
+  g_row = "saved_other_folder";  // the game was moved: letters of its path can be the reason
+  {
+    World w;
+    refuse(w, "@refused upscaler-failed text\n@result failed -\n");
+    const std::string text = ReadText(w.StateFile());
+    CHECK(!Has(text, "user data") && !Has(text, doa4::Utf8(w.root)) && !Has(text, w.root.filename().string() + "/"));
+    fs::rename(w.ud, w.root / "moved");
+    w.ud = w.setup.user_data = w.root / "moved";
+    CHECK(tried(w));
+    w.Finish(w.Last(), "@refused upscaler-failed text\n@result failed -\n", 1);
+    CHECK(!tried(w));
   }
   g_row = "saved_damaged";
   {
@@ -1097,6 +1123,7 @@ static void TestSavedRefusal() {
     w.Finish(w.Run(), kNoGpu, 1);
     CHECK(w.job->state() == State::kRefused && AnyHas(w.logs, "upscale_state.txt"));
     CHECK_TEXT(w.job->Line(), kChipLine);
+    CHECK(!fs::exists(w.StateFile().string() + ".tmp"));
     CHECK(w.Quiet());
     w.Tick(1.0, {.importing = true});
     CHECK(w.Quiet());
@@ -1105,6 +1132,19 @@ static void TestSavedRefusal() {
     w.Tick();
     CHECK(w.job->state() == State::kRunning);
   }
+}
+
+static void TestUnwrittenBesideAnOldOne() {
+  g_row = "cannot_replace_an_old_one";  // the file on the disk speaks of another chip and cannot be changed
+  World w;
+  WriteFile(w.StateFile(), "version 1\nan older refusal\n");
+  fs::create_directories(w.StateFile().string() + ".tmp/in the way");
+  w.Start();
+  w.Finish(w.Run(), kNoGpu, 1);
+  CHECK(w.job->state() == State::kRefused);
+  w.Tick(1.0, {.importing = true});
+  CHECK(w.Quiet());
+  CHECK(w.job->state() == State::kRefused && w.Children() == 1);
 }
 
 // ---- The packages ------------------------------------------------------------------------------------------------------------------
@@ -1176,6 +1216,21 @@ static void TestPackages() {
     CHECK(w.job->state() == State::kDownloading);
     CHECK(Until([&] { return w.Children() == 1; }) && w.Gets() == 1);
   }
+  g_row = "space_for_both_downloads";
+  {
+    World w;
+    w.Pins();
+    fs::remove_all(w.exe);
+    w.free = 653 * kMB - 1;
+    w.Start();
+    CHECK(w.Quiet());
+    CHECK(w.job->state() == State::kRefused && w.Gets() == 0);
+    CHECK_TEXT(w.job->Line(), "Upscaling the DOA2U stages needs 653 MB of free space." + kOriginals);
+    w.free = 653 * kMB;
+    w.job->TryAgain();
+    w.Tick();
+    CHECK(w.job->state() == State::kDownloading);
+  }
   g_row = "space_not_known";
   {
     World w;
@@ -1208,7 +1263,7 @@ static void TestPackages() {
     w.Tick(1.0, {.fight = true});
     CHECK(w.job->state() == State::kWaiting && w.Children() == 0);
     w.Tick();
-    w.Tick(9.9);
+    w.Tick(19.9);
     CHECK(w.Gets() == 1);
     w.get_says = {{pkg::GetProgress::Step::kUnpack, 3, 14}};
     w.Tick(0.2);
@@ -1233,6 +1288,21 @@ static void TestPackages() {
     CHECK(Until([&] { return w.get_running == 1; }));
     w.Tick();
     CHECK_TEXT(w.job->Line(), "Downloading the DOA2U importer: 0%");
+  }
+  g_row = "download_line_of_the_second";
+  {
+    World w;
+    w.Pins();
+    fs::remove_all(w.exe);
+    w.get_waits = true;
+    w.get_waits_for = "upscaler";
+    w.get_says = {{pkg::GetProgress::Step::kDownload, 7, 100}};
+    w.Start();
+    w.Tick();
+    w.Tick(10.0);
+    CHECK(Until([&] { return w.get_running == 2; }));
+    w.Tick();
+    CHECK_TEXT(w.job->Line(), "Downloading the upscaler for the DOA2U stages: 7%");
   }
   g_row = "other_copy_while_downloading";  // the lock of the stages is not a reason to throw a download away
   {
@@ -1379,7 +1449,69 @@ static void TestImport() {
     w.Tick(10.0);
     CHECK(Until([&] { return w.get_running == 1; }));
     CHECK(w.job->Stopper()(never));
+    w.WorkerEnds();
     CHECK(w.get_cancels == 1 && w.Children() == 0);
+  }
+  g_row = "stopper_stalled_download";  // GetPackage looks at `cancelled` only when data arrive
+  for (const char* folder : {"upscaler", "doa2u"}) {
+    World w;
+    w.Pins();
+    fs::remove_all(w.exe / folder);
+    w.stop_bound = milliseconds(200);
+    w.get_waits = w.get_deaf = true;
+    w.Start();
+    w.Tick();
+    w.Tick(10.0);
+    CHECK(Until([&] { return w.get_running == 1; }));
+    // the importer's folder is the import's too: only the upscaler's download may go on beside it
+    CHECK(w.job->Stopper()(never) == (std::string(folder) == "upscaler"));
+    CHECK(!w.worker_ended);
+    w.Tick(1.0);
+    CHECK(w.job->state() == State::kWaiting);
+    w.Tick(3600.0);
+    CHECK(w.Gets() == 1 && w.job->state() == State::kWaiting);  // no second one beside it
+    CHECK(!w.job->Shutdown(milliseconds(50)));  // this one waits for all
+    w.get_go = true;
+    w.WorkerEnds();
+    CHECK(w.Children() == 0);  // and no child comes of it
+  }
+  g_row = "stopper_child_after_the_download";  // the download is over: a child may be there any moment
+  {
+    World w;
+    w.Pins();
+    fs::remove_all(w.exe / "upscaler");
+    w.stop_bound = milliseconds(100);
+    auto fx = w.Effects();
+    std::atomic<bool> inside{false}, go{false};
+    const auto real = fx.start_job;
+    fx.start_job = [&, real](const imp::JobRequest& r, std::string* e) {
+      inside = true;
+      while (!go) std::this_thread::sleep_for(milliseconds(1));
+      return real(r, e);
+    };
+    w.job = std::make_unique<UpscaleJob>(w.setup, std::move(fx));
+    w.job->Want(true);
+    w.Tick();
+    w.Tick(10.0);
+    CHECK(Until([&] { return inside.load(); }));
+    CHECK(!w.job->Stopper()(never));
+    go = true;
+    w.WorkerEnds();
+    CHECK(w.job->Stopper()(never));
+  }
+  g_row = "two_stoppers";  // they wait, and do not keep waking each other
+  {
+    World w;
+    w.stubborn = true;
+    w.poll_ms = 100;
+    w.stop_bound = milliseconds(400);
+    w.Start();
+    const auto child = w.Run();
+    const auto stop = w.job->Stopper();
+    std::thread one([&] { stop(never); }), two([&] { stop(never); });
+    one.join();
+    two.join();
+    CHECK(child->kills >= 2 && child->kills < 300);
   }
   g_row = "stopper_never_ends";
   {
@@ -1512,6 +1644,23 @@ static void TestImport() {
     CHECK(w.Quiet());
     CHECK(w.job->state() == State::kRefused);
   }
+  g_row = "import_and_old_counts";  // the pictures that a child kept were another set's
+  {
+    World w;
+    w.Start();
+    const auto child = w.Run();
+    PutWaitingSet(w.ud, kAllStages);
+    const fs::path path = w.ud / "stages_work" / "r.json";
+    WriteFile(path, "{\"pictures\": {\"all\": 221, \"kept_original\": [\"a\", \"b\", \"c\"]}}");
+    w.Finish(child, "@result ready " + doa4::Utf8(path) + "\n", 0);
+    CHECK_TEXT(w.job->Line(), kReadyLine + " 3 of 221 pictures keep their original texture.");
+    fs::remove_all(w.ud / "stages_work" / "doa2u.new");
+    fs::remove(w.ud / "stages_work" / "doa2u.ready");
+    w.Tick(1.0, {.importing = true});
+    PutSet(w.ud / "stages" / "doa2u", kAllStages, 7);
+    w.Tick(1.0);
+    CHECK_TEXT(w.job->Line(), kDoneLine);
+  }
   g_row = "import_and_a_saved_refusal";
   {
     World w;
@@ -1581,6 +1730,490 @@ static void TestImport() {
   }
 }
 
+// ---- Fix round 1 -------------------------------------------------------------------------------------------------------------------------
+static void TestUnread() {
+  g_row = "unread_at_the_start";  // for one look
+  {
+    World w;
+    w.unread = true;
+    w.Start();
+    w.Tick();
+    CHECK(w.job->state() == State::kOff && w.reads == 1);
+    w.unread = false;
+    w.Tick(29.0);
+    CHECK(w.reads == 1);
+    w.Tick(1.5);
+    CHECK(w.reads == 2 && w.job->state() == State::kRunning);
+  }
+  g_row = "unread_for_an_hour";
+  {
+    World w;
+    w.unread = true;
+    w.Start();
+    for (int i = 0; i < 7200; ++i) w.Tick(0.5);
+    CHECK(w.reads >= 115 && w.reads <= 121);
+    CHECK(w.job->state() == State::kOff && w.worker_ended && w.Children() == 0);
+    w.unread = false;
+    w.Tick(30.0);
+    CHECK(w.job->state() == State::kRunning);
+  }
+  g_row = "unread_after_a_child";  // nothing starts on a set that nobody has seen
+  {
+    World w;
+    w.Start();
+    const auto child = w.Run();
+    w.Tick(1.0, {.fight = true});
+    w.unread = true;
+    w.WorkerEnds();
+    w.Tick(1.0, {.fight = true});
+    w.Tick(0.0);
+    w.Tick(20.0);
+    CHECK(w.Children() == 1 && w.worker_ended && w.job->state() == State::kWaiting);
+    CHECK_TEXT(w.job->Line(), kWaitingLine);
+    w.unread = false;
+    w.Tick(20.0);
+    CHECK(w.job->state() == State::kRunning);
+  }
+  for (const std::string says : {"KeyError: 3\n", "@result current -\n"}) {
+    g_row = "unread_after_an_import_with_a_new_set";  // R65 holds, a little later
+    World w;
+    w.Start();
+    w.Finish(w.Run(), says, says[0] == '@' ? 0 : 1);
+    const State held = w.job->state();
+    w.Tick(1.0, {.importing = true});
+    PutWaitingSet(w.ud, {}, 5);
+    w.unread = true;
+    w.Tick(1.0);
+    CHECK(w.job->state() == held);
+    w.unread = false;
+    w.Tick(30.5);
+    CHECK(w.job->state() == State::kRunning);
+    CHECK(Until([&] { return w.Children() == 2; }));
+    g_row = "unread_after_an_import_without_a_new_set";  // unread is not changed, neither at that look nor at the next
+    World v;
+    v.Start();
+    v.Finish(v.Run(), says, says[0] == '@' ? 0 : 1);
+    v.Tick(1.0, {.importing = true});
+    v.unread = true;
+    v.Tick(1.0);
+    v.unread = false;
+    CHECK(v.Quiet());
+    CHECK(v.job->state() == held && v.Children() == 1);
+    v.Tick(1.0, {.importing = true});  // the next import that changed nothing
+    CHECK(v.Quiet());
+    CHECK(v.job->state() == held);
+  }
+  g_row = "gone_and_back";  // no set at one look, the same one at the next
+  {
+    World w;
+    w.Start();
+    w.Finish(w.Run(), "KeyError: 3\n", 1);
+    for (const bool there : {false, true}) {
+      w.Tick(1.0, {.importing = true});
+      fs::rename(w.ud / (there ? "away" : "stages"), w.ud / (there ? "stages" : "away"));
+      w.Tick(1.0);
+    }
+    CHECK(w.Quiet());
+    CHECK(w.job->state() == State::kRefused);
+  }
+  g_row = "unread_upscaled_set_after_an_import";  // it is not known to be done any more
+  {
+    World w;
+    PutSet(w.ud / "stages" / "doa2u", kAllStages);
+    w.Start();
+    w.Tick();
+    CHECK(w.job->state() == State::kDone);
+    w.Tick(1.0, {.importing = true});
+    w.unread = true;
+    w.Tick(1.0);
+    CHECK(w.job->state() == State::kOff);
+    CHECK_TEXT(w.job->Line(), "");
+  }
+#if defined(_WIN32)
+  g_row = "read_newest_set_unread";  // the real reader, while another program holds the file
+  for (const char* name : {"stages/doa2u/manifest.txt", "stages_work/doa2u.new/manifest.txt", "stages_work/doa2u.ready"}) {
+    World w;
+    const fs::path file = w.ud / name;
+    if (!fs::exists(file)) PutWaitingSet(w.ud, {});
+    CHECK(!ReadNewestSet(w.ud).unread);
+    const HANDLE held = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    const NewestSet set = ReadNewestSet(w.ud);
+    CHECK(set.unread && !set.readable && set.id.empty());
+    CloseHandle(held);
+    CHECK(ReadNewestSet(w.ud).readable);
+  }
+#endif
+  g_row = "read_newest_set_none";
+  {
+    World w(false);
+    CHECK(!ReadNewestSet(w.ud).unread);
+    WriteFile(w.ud / "stages" / "doa2u" / "manifest.txt", "nothing\n");  // damaged, not unread: another look shows the same
+    CHECK(!ReadNewestSet(w.ud).unread && !ReadNewestSet(w.ud).readable);
+  }
+}
+
+// R66: a download that a closed gate cut off is not made again and again.
+static void TestDownloadsWait() {
+  const auto prepare = [](World& w) {
+    w.Pins();
+    fs::remove_all(w.exe / "upscaler");
+    w.get_waits = true;
+    w.Start();
+    w.Tick();
+  };
+  // The gate is open since this moment; the download starts after `open` seconds and not before.
+  const auto starts_after = [](World& w, double open) {
+    const size_t before = w.Gets();
+    if (open > 10.0) w.Tick(10.0);
+    w.Tick(open > 10.0 ? open - 10.1 : 9.9);
+    const bool early = w.Gets() != before || !w.worker_ended;
+    const bool waits = w.job->state() == State::kWaiting && w.job->Line() == kWaitingLine;
+    w.Tick(0.2);
+    const bool now = w.job->state() == State::kDownloading && Until([&] { return w.Gets() == before + 1; });
+    return !early && waits && now;
+  };
+  const auto cut = [](World& w) {
+    w.Tick(0.5, {.fight = true});
+    w.WorkerEnds();
+    w.Tick(0.5, {.fight = true});
+    w.Tick();
+  };
+  g_row = "download_waits_longer";
+  {
+    World w;
+    prepare(w);
+    for (const double open : {10.0, 20.0, 40.0, 80.0, 160.0, kMostOpenSeconds, kMostOpenSeconds}) {
+      CHECK(starts_after(w, open));
+      cut(w);
+    }
+    // a gap starts the wait anew, but does not make it longer
+    w.Tick(200.0);
+    w.Tick(1.0, {.online = true});
+    w.Tick();
+    CHECK(starts_after(w, kMostOpenSeconds));
+  }
+  const auto cut_three = [&](World& w) {
+    prepare(w);
+    for (const double open : {10.0, 20.0, 40.0}) {
+      CHECK(starts_after(w, open));
+      cut(w);
+    }
+  };
+  g_row = "download_wait_try_again";
+  {
+    World w;
+    cut_three(w);
+    w.Tick(12.0);
+    CHECK(w.worker_ended);
+    w.job->TryAgain();
+    w.Tick();
+    CHECK(w.job->state() == State::kDownloading);
+    cut(w);
+    CHECK(starts_after(w, 20.0));
+  }
+  g_row = "download_wait_new_start";
+  {
+    World w;
+    cut_three(w);
+    w.Start();
+    w.Tick();
+    CHECK(starts_after(w, 10.0));
+  }
+  g_row = "download_wait_is_not_the_childs";
+  {
+    World w;
+    cut_three(w);
+    PutPackage(pkg::kUpscalerPackage, w.exe, kIdB);  // an update of the game brought it, say
+    w.Tick(9.9);
+    CHECK(w.worker_ended);
+    w.Tick(0.2);
+    CHECK(w.job->state() == State::kRunning);
+  }
+  g_row = "download_wait_after_a_finished_one";
+  {
+    World w;
+    cut_three(w);
+    w.get_go = true;
+    w.Tick(10.0);
+    w.Tick(70.0);
+    CHECK(Until([&] { return w.Children() == 1; }));
+    w.Tick(1.0, {.fight = true});
+    w.WorkerEnds();
+    w.Tick(1.0, {.fight = true});
+    fs::remove_all(w.exe / "upscaler");
+    w.get_go = false;
+    w.Tick();
+    CHECK(starts_after(w, 10.0));
+  }
+  g_row = "download_wait_one_of_two_finished";
+  {
+    World w;
+    w.get_waits_for = "upscaler";
+    cut_three(w);
+    fs::remove_all(w.exe);
+    w.Tick(10.0);
+    w.Tick(70.0);
+    CHECK(Until([&] { return w.Gets() == 5; }));  // the importer is there now, the upscaler is cut off
+    cut(w);
+    CHECK(starts_after(w, 20.0));
+  }
+  g_row = "download_wait_first_finished_all_the_same";  // the gate closed too late to cut it off: the second one has its 10 s
+  {
+    World w;
+    w.get_deaf = true;
+    w.get_waits_for = "doa2u";
+    prepare(w);
+    fs::remove_all(w.exe);
+    CHECK(starts_after(w, 10.0));
+    w.Tick(0.5, {.fight = true});
+    w.get_go = true;
+    w.WorkerEnds();
+    w.Tick(0.5, {.fight = true});
+    CHECK(w.Gets() == 1);
+    w.Tick();
+    w.Tick(9.9);
+    CHECK(w.Gets() == 1);
+    w.Tick(0.2);
+    CHECK(Until([&] { return w.Gets() == 2; }));
+  }
+  g_row = "download_wait_after_an_import";  // the stopper closes the gate as well
+  {
+    World w;
+    prepare(w);
+    CHECK(starts_after(w, 10.0));
+    w.job->Stopper()([] { return false; });
+    w.WorkerEnds();
+    w.Tick(1.0);
+    CHECK(starts_after(w, 20.0));
+  }
+  g_row = "download_wait_player";  // what the player ends does not count
+  {
+    World w;
+    prepare(w);
+    CHECK(starts_after(w, 10.0));
+    w.job->Want(false);
+    w.WorkerEnds();
+    w.Tick(1.0, {.fight = true});
+    w.job->Want(true);
+    w.Tick();
+    CHECK(starts_after(w, 10.0));
+  }
+  g_row = "download_wait_hour";
+  {
+    World w;
+    prepare(w);
+    for (double t = 0; t < 3600; t += 12.0) {
+      w.Tick(0.5);
+      w.Tick(10.5);
+      if (w.job->state() == State::kDownloading) CHECK(Until([&] { return w.get_running >= 1; }));
+      w.Tick(0.5, {.fight = true});
+      w.WorkerEnds();
+      w.Tick(0.5, {.fight = true});
+    }
+    CHECK(w.Gets() == 1);
+    CHECK_TEXT(w.job->Line(), kWaitingLine);
+  }
+}
+
+static void TestOldLogs() {
+  g_row = "old_logs";
+  World w;
+  const fs::path work = w.ud / "stages_work";
+  const auto now = fs::file_time_type::clock::now();
+  // the time counts, not the name
+  const char* old[] = {"doa2u-upscale-9.log", "doa2u-upscale-8.log", "doa2u-upscale-again-2.log"};
+  const char* kept[] = {"doa2u-upscale-1.log", "doa2u-upscale-2.log", "doa2u-upscale-3.log", "doa2u-upscale-4.log", "doa2u-upscale-5.log"};
+  const char* others[] = {"doa2u-upscale-1.json", "doa2u-upscale-1.log.txt", "doa2u-stages-1.log", "x-doa2u-upscale-1.log", "upscale_notes.log",
+                          "doa2u-upscale-.txt"};
+  int n = 0;
+  for (const char* name : old) {
+    WriteFile(work / name, "x");
+    fs::last_write_time(work / name, now - std::chrono::hours(100 - ++n));
+  }
+  for (const char* name : others) {
+    WriteFile(work / name, "x");
+    fs::last_write_time(work / name, now - std::chrono::hours(200));
+  }
+  for (const char* name : kept) {
+    WriteFile(work / name, "x");
+    fs::last_write_time(work / name, now - std::chrono::hours(20 - ++n));
+  }
+  fs::create_directories(work / "doa2u-upscale-folder.log");
+  w.Start();
+  const auto child = w.Run();
+  for (const char* name : old) CHECK(!fs::exists(work / name));
+  for (const char* name : kept) CHECK(fs::exists(work / name));
+  for (const char* name : others) CHECK(fs::exists(work / name));
+  CHECK(fs::is_directory(work / "doa2u-upscale-folder.log") && fs::exists(child->log));
+#if defined(_WIN32)
+  g_row = "old_log_held";  // it stays, and nothing else changes
+  {
+    World v;
+    const fs::path there = v.ud / "stages_work";
+    for (int i = 1; i <= 7; ++i) {
+      const fs::path log = there / ("doa2u-upscale-" + std::to_string(i) + ".log");
+      WriteFile(log, "x");
+      fs::last_write_time(log, now - std::chrono::hours(20 - i));
+    }
+    const HANDLE held = CreateFileW((there / "doa2u-upscale-1.log").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    v.Start();
+    v.Run();
+    CHECK(fs::exists(there / "doa2u-upscale-1.log") && !fs::exists(there / "doa2u-upscale-2.log") && fs::exists(there / "doa2u-upscale-3.log"));
+    v.Tick();
+    CHECK(v.job->state() == State::kRunning);
+    CloseHandle(held);
+  }
+#endif
+}
+
+static void TestStuck() {
+  const std::string line = "The upscaling of the DOA2U stages cannot be ended. Please restart the game.";
+  const auto until = [](World& w, State state) {
+    return Until([&] {
+      w.Tick();
+      return w.job->state() == state;
+    });
+  };
+  for (const bool ready : {false, true}) {
+    g_row = ready ? "stuck_after_ready" : "stuck_after_a_fight";
+    World w;
+    w.stubborn = true;
+    w.stuck_after = milliseconds(60);
+    w.Start();
+    const auto child = w.Run();
+    std::this_thread::sleep_for(milliseconds(150));
+    w.Tick();
+    CHECK(w.job->state() == State::kRunning);  // a child at work is not stuck, however long it takes
+    if (ready) {
+      child->Say("@result ready -\n");
+      child->running = false;
+    } else {
+      w.Tick(1.0, {.fight = true});
+    }
+    CHECK(until(w, State::kRefused));
+    CHECK_TEXT(w.job->Line(), line);
+    CHECK(!w.job->try_again_offered());
+    std::this_thread::sleep_for(milliseconds(150));
+    w.Tick(1.0);
+    CHECK(std::count_if(w.logs.begin(), w.logs.end(), [](const std::string& l) { return Has(l, "has not ended"); }) == 1);
+    w.job->TryAgain();
+    w.Tick(1000.0);
+    CHECK(w.Children() == 1 && w.job->state() == State::kRefused);
+    w.job->Want(false);
+    CHECK_TEXT(w.job->Line(), "");
+    w.job->Want(true);
+    child->End(ready ? 0 : 1);  // it ends after all
+    w.WorkerEnds();
+    w.Tick();
+    CHECK(w.job->state() == (ready ? State::kDone : State::kRunning));
+  }
+  g_row = "not_stuck_yet";
+  {
+    World w;
+    w.stubborn = true;
+    w.Start();
+    w.Run();
+    w.Tick(1.0, {.fight = true});
+    std::this_thread::sleep_for(milliseconds(100));
+    w.Tick(3600.0);
+    CHECK(w.job->state() == State::kWaiting);
+  }
+}
+
+static void TestResume() {
+  g_row = "resume";  // a relaunch or an update that was called off
+  {
+    World w;
+    w.Start();
+    w.Run();
+    CHECK(w.job->Shutdown(milliseconds(5000)));
+    w.Tick(50.0);
+    CHECK(w.job->state() == State::kOff);
+    PutSet(w.ud / "stages" / "doa2u", {}, 3);
+    const int reads = w.reads;
+    w.job->Resume();
+    w.Tick(50.0);
+    CHECK(w.job->state() == State::kWaiting && w.reads == reads + 1);
+    w.Tick(9.9);
+    CHECK(w.job->state() == State::kWaiting);
+    w.Tick(0.2);
+    CHECK(w.job->state() == State::kRunning && Until([&] { return w.Children() == 2; }));
+    w.job->Resume();  // without a Shutdown it does nothing
+    w.Tick();
+    CHECK(w.job->state() == State::kRunning && w.reads == reads + 1);
+  }
+  g_row = "resume_while_waiting";  // the files are looked at again
+  {
+    World w;
+    w.Start();
+    w.Tick();
+    w.job->Shutdown(milliseconds(0));
+    PutSet(w.ud / "stages" / "doa2u", kAllStages, 3);
+    w.job->Resume();
+    w.Tick();
+    CHECK(w.job->state() == State::kDone);
+  }
+  g_row = "resume_beside_an_old_child";
+  {
+    World w;
+    w.stubborn = true;
+    w.Start();
+    const auto child = w.Run();
+    CHECK(!w.job->Shutdown(milliseconds(50)));
+    w.job->Resume();
+    w.Tick();
+    w.Tick(20.0);
+    CHECK(w.Children() == 1 && w.job->state() == State::kWaiting);
+    child->End(1);
+    w.WorkerEnds();
+    w.Tick();
+    CHECK(Until([&] { return w.Children() == 2; }));
+  }
+  g_row = "resume_keeps";  // a refusal, and the player's Stop
+  {
+    World w;
+    w.Start();
+    w.Finish(w.Run(), "KeyError: 3\n", 1);
+    w.job->Shutdown(milliseconds(0));
+    w.job->Resume();
+    CHECK(w.Quiet());
+    CHECK(w.job->state() == State::kRefused);
+    World v;
+    v.Start();
+    v.Tick();
+    v.job->Stop();
+    v.job->Shutdown(milliseconds(0));
+    v.job->Resume();
+    CHECK(v.Quiet());
+    CHECK(v.job->state() == State::kOff && v.job->try_again_offered());
+  }
+}
+
+static void TestOneTick() {
+  g_row = "fight_for_one_tick_during_the_start";
+  World w;
+  auto fx = w.Effects();
+  std::atomic<bool> inside{false}, go{false};
+  const auto real = fx.start_job;
+  fx.start_job = [&, real](const imp::JobRequest& r, std::string* e) {
+    inside = true;
+    while (!go) std::this_thread::sleep_for(milliseconds(1));
+    return real(r, e);
+  };
+  w.job = std::make_unique<UpscaleJob>(w.setup, std::move(fx));
+  w.job->Want(true);
+  w.Tick();
+  w.Tick(10.0);
+  CHECK(Until([&] { return inside.load(); }));
+  w.Tick(0.1, {.fight = true});
+  w.Tick(0.1);
+  CHECK(w.job->state() == State::kWaiting);
+  go = true;
+  CHECK(Until([&] { return w.worker_ended.load(); }));  // killed without another closed tick
+  CHECK(w.Children() == 1 && w.Last()->kills >= 1);
+}
+
 // ---- The end of the game -------------------------------------------------------------------------------------------------------------
 static void TestShutdown() {
   const auto after = [](World& w) {  // nothing starts any more
@@ -1610,7 +2243,7 @@ static void TestShutdown() {
       CHECK(Until([&] { return w.get_running == 1; }));
     }
     CHECK(w.job->Shutdown(state == "running" || state == "downloading" ? milliseconds(5000) : milliseconds(0)));
-    if (state == "running") CHECK(child->kills >= 1 && child->destroyed);
+    if (state == "running") CHECK(child->kills >= 1 && child->destroyed && AnyHas(w.logs, "the upscaling was stopped"));
     if (state == "downloading") CHECK(w.get_cancels == 1);
     after(w);
     CHECK(w.job->Shutdown(milliseconds(0)));
@@ -1706,6 +2339,13 @@ int main(int argc, char** argv) {
   TestOpenGate();
   TestClosedGate();
   TestSlowEnd();
+  TestOneTick();
+  TestUnread();
+  TestDownloadsWait();
+  TestOldLogs();
+  TestStuck();
+  TestResume();
+  TestUnwrittenBesideAnOldOne();
   TestDue();
   TestWant();
   TestRealChild();

@@ -243,6 +243,7 @@ class ReleaseAssets(unittest.TestCase):
         text = read("docs", "RELEASE_CHECKLIST.md")
         command, publish = text.find("tools/release_assets_check.py alpha-v<x.y.z>"), text.find("--draft=false")
         self.assertTrue(0 < text.rfind("gh release upload") < command < publish)
+        self.assertIn("the release's own commit", text[command - 400:command])
 
 
 class Repository(unittest.TestCase):

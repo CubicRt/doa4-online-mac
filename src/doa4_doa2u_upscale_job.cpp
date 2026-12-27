@@ -34,12 +34,14 @@ namespace {
 // How often whoever waits for an end asks for it again.
 constexpr std::chrono::milliseconds kAskEvery{20};
 
-// The refusals that hold for this graphics chip and these programs, and are saved.
-constexpr std::string_view kChipCodes[] = {"no-gpu", "upscaler-failed", "too-many-bad"};
+// The refusals that hold for this graphics chip, these programs and this folder, and are saved.
+constexpr std::string_view kSavedCodes[] = {"no-gpu", "upscaler-failed", "too-many-bad"};
+
+constexpr std::string_view kLogName = "doa2u-upscale-";
 
 // ---- What the player reads ------------------------------------------------------------------------------------------------
 // One line each, without a path or a technical word: those go to the log.
-constexpr std::string_view kOriginals = " The stages keep their original textures.";
+constexpr std::string_view kOriginals = " Stages without upscaled textures keep the original ones.";
 constexpr std::string_view kSeeLog = " The game's log says more.";
 constexpr std::string_view kStoppedText = "Upscaling the DOA2U stages is stopped.";
 constexpr std::string_view kWaitingText = "Upscaling the DOA2U stages: waiting. It goes on by itself while you are in the menus.";
@@ -48,10 +50,17 @@ constexpr std::string_view kReadyText = "The upscaled textures of the DOA2U stag
 constexpr std::string_view kDoneText = "The DOA2U stages have upscaled textures.";
 constexpr std::string_view kNothingText = "There is nothing more to upscale for the DOA2U stages.";
 constexpr std::string_view kChipText = "Upscaling does not work on this graphics chip.";
+constexpr std::string_view kPcText = "Upscaling does not work on this PC.";
+constexpr std::string_view kStuckText = "The upscaling of the DOA2U stages cannot be ended. Please restart the game.";
 constexpr std::string_view kErrorText = "Upscaling the DOA2U stages stopped with an error.";
 constexpr std::string_view kImportText = "Upscaling needs the DOA2U stages to be imported from the disc again.";
 constexpr std::string_view kNoSpaceText = "There is not enough free space to upscale the DOA2U stages.";
 
+// upscaler-failed: a chip that it does not work on, but also a program that is blocked or damaged, or a folder it cannot work in.
+std::string SavedText(std::string_view code) {
+  if (code == "upscaler-failed") return std::string(kPcText) + std::string(kSeeLog);
+  return std::string(kChipText) + std::string(kOriginals);
+}
 std::string SpaceText(const std::string& megabytes) {
   if (megabytes.empty()) return std::string(kNoSpaceText);
   return "Upscaling the DOA2U stages needs " + megabytes + " of free space.";
@@ -93,6 +102,23 @@ std::string NeededSpace(const std::string& text) {
   return text.substr(from, end - from) + " MB";
 }
 
+// Removes the logs of earlier children, all but the newest few. The importer's reports beside them are not ours.
+void RemoveOldLogs(const fs::path& folder) {
+  constexpr size_t kKept = 5;
+  std::vector<std::pair<fs::file_time_type, fs::path>> logs;
+  std::error_code ec;
+  for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code no_file;
+    const std::string name = Utf8(it->path().filename());
+    if (!name.starts_with(kLogName) || !name.ends_with(".log") || !fs::is_regular_file(it->symlink_status(no_file))) continue;
+    const fs::file_time_type time = it->last_write_time(no_file);
+    if (!no_file) logs.emplace_back(time, it->path());
+  }
+  if (logs.size() <= kKept) return;
+  std::sort(logs.begin(), logs.end(), std::greater<>());
+  for (size_t i = kKept; i < logs.size(); ++i) fs::remove(logs[i].second, ec);  // one that is held stays
+}
+
 // The package that will be used: with a pin its own, else what stands in the folder.
 std::string PackageId(const Package& package, const fs::path& exe_folder, const std::optional<Pin>& pin) {
   if (pin) return pin->content_id;
@@ -118,11 +144,14 @@ NewestSet ReadNewestSet(const fs::path& user_data) {
   const doa2u_import::InUse set = doa2u_import::FindInUse(doa2u_import::kStageSwap, user_data);
   NewestSet out;
   out.sources = doa2u_import::FileThere(user_data / "stages_work" / "sources" / "sources.txt") != doa2u_import::LibraryState::kDamaged;
-  std::ifstream in(set.folder / "manifest.txt", std::ios::binary);
-  if (!set.unread.empty() || !in) return out;
+  const fs::path file = set.folder / "manifest.txt";
+  std::ifstream in(file, std::ios::binary);
+  out.unread = !set.unread.empty() || (!in && doa2u_import::FileThere(file) != doa2u_import::LibraryState::kDamaged);
+  if (out.unread || !in) return out;
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text);
-  if (in.bad() || manifest.stages.empty()) return out;
+  out.unread = in.bad();
+  if (out.unread || manifest.stages.empty()) return out;
   out.readable = true;
   out.waits = set.waits;
   out.upscaled = std::all_of(manifest.stages.begin(), manifest.stages.end(), [](const doa2u_stages::StageManifest::Stage& stage) {
@@ -153,6 +182,7 @@ struct UpscaleJob::Attempt {
   doa2u_import::StartJobFn start_job;
   GetPackageFn get_package;
   int poll_ms = 250;
+  std::chrono::milliseconds stuck_after{};
   fs::path exe_folder;
   std::vector<std::pair<Package, Pin>> downloads;
   doa2u_import::JobRequest request;
@@ -161,11 +191,13 @@ struct UpscaleJob::Attempt {
   // under Shared::m:
   bool ended = false;  // the worker touches nothing more
   std::shared_ptr<doa2u_import::Job> job;
-  bool downloading = false, for_importer = false;
+  bool downloading = false, for_importer = false;  // before the child's start. for_importer: which of the two packages
+  bool stuck = false;   // the child should have ended long ago
   GetProgress get;
   int done = 0, total = 0;
   EndKind end = EndKind::kFailed;
   std::string code, line;
+  bool got_one = false, cut = false;  // a download was finished; one was ended by this job before it was
   std::optional<doa2u_import::UpscaledPictures> pictures;
 };
 // Held by the job, its worker and every Stopper(). Nothing here leads to the job or the app.
@@ -180,16 +212,23 @@ struct UpscaleJob::Shared {
 // Asks the worker for its end, with m held. True when there is none.
 bool UpscaleJob::Ask(Shared& shared) {
   if (!shared.attempt) return true;
-  shared.attempt->stop = true;
+  const bool asked = shared.attempt->stop.exchange(true);
   if (shared.attempt->job) shared.attempt->job->Kill();
-  shared.cv.notify_all();
+  if (!asked) shared.cv.notify_all();  // once: whoever waits comes through here again and again
   return false;
 }
 
-bool UpscaleJob::StopAndWait(Shared& shared, std::chrono::milliseconds bound, const std::function<bool()>& cancelled) {
+// The download of the upscaler, once it is asked to end, is in nobody's way but its own: it has its own folder and lock, and no child
+// comes after it, since the worker looks at `stop` under m when it is over. A stalled one can take a minute to notice.
+bool UpscaleJob::OnlyUpscalerDownload(const Shared& shared) {
+  const Attempt& A = *shared.attempt;
+  return A.stop && A.downloading && !A.for_importer;
+}
+
+bool UpscaleJob::StopAndWait(Shared& shared, std::chrono::milliseconds bound, const std::function<bool()>& cancelled, bool for_import) {
   const Clock::time_point deadline = Clock::now() + bound;
   std::unique_lock<std::mutex> lock(shared.m);
-  while (!Ask(shared)) {
+  while (!Ask(shared) && !(for_import && OnlyUpscalerDownload(shared))) {
     const Clock::time_point now = Clock::now();
     if (now >= deadline) return false;
     if (cancelled) {
@@ -209,7 +248,7 @@ std::function<bool(const std::function<bool()>&)> UpscaleJob::Stopper() const {
       std::lock_guard<std::mutex> lock(shared->m);
       ++shared->stops;
     }
-    return StopAndWait(*shared, bound, cancelled);
+    return StopAndWait(*shared, bound, cancelled, true);
   };
 }
 
@@ -223,6 +262,7 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
   };
   EndKind end = EndKind::kFailed;
   std::string code, line;
+  bool got_one = false, cut = false;
   std::optional<doa2u_import::UpscaledPictures> pictures;
 
   // True when the package is in its place.
@@ -251,11 +291,14 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
       }
     }
     if (!got.log.empty()) log("the download of " + pin.name + ": " + got.log);
+    const bool ok = got.outcome == GetResult::Outcome::kOk;
+    got_one = got_one || ok;
     if (A.stop) {
       end = EndKind::kStopped;
+      cut = !ok;
       return false;
     }
-    if (got.outcome == GetResult::Outcome::kOk) return true;
+    if (ok) return true;
     log(pin.name + " could not be downloaded: " + (got.detail.empty() ? "no reason given" : got.detail));
     end = EndKind::kDownload;
     line = DownloadText(importer, got.cause);
@@ -264,6 +307,19 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
 
   // The child, from its start until nothing of it is left.
   const auto run_child = [&] {
+    {
+      std::lock_guard<std::mutex> lock(S.m);
+      if (A.stop) {
+        end = EndKind::kStopped;
+        return;
+      }
+      A.downloading = false;  // from here on whoever waits has to wait for a child
+    }
+    try {
+      RemoveOldLogs(A.request.log.parent_path());
+    } catch (const std::exception& e) {  // they are in nobody's way
+      log(std::string("old logs could not be removed: ") + e.what());
+    }
     std::shared_ptr<doa2u_import::Job> job;
     std::string error;
     if (A.start_job) {
@@ -283,7 +339,6 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
     const std::string log_path = Utf8(job->log_path());
     {
       std::lock_guard<std::mutex> lock(S.m);
-      A.downloading = false;
       A.job = job;
     }
     log("the upscaling has started, log " + log_path);
@@ -291,10 +346,20 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
     doa2u_import::LogTail tail(job->log_path());
     doa2u_import::ChildLines lines;
     std::string word, report;  // of the last @result
+    std::optional<Clock::time_point> ending;
+    bool stuck = false;
     for (;;) {
       const bool running = job->running();
       const bool gone = job->gone() && !running;  // in this order: what it started ends after it, or with it
-      if (!gone && (A.stop || !running)) job->Kill();
+      if (!gone && (A.stop || !running)) {
+        job->Kill();
+        if (!ending) ending = Clock::now();
+        if (!stuck && Clock::now() - *ending >= A.stuck_after) {
+          stuck = true;
+          log(std::string("the upscaling has not ended: ") + (running ? "the importer" : "a program that it started") +
+              " is still there, log " + log_path);
+        }
+      }
       for (const std::string& text : tail.ReadNewLines()) {
         lines.Add(text);
         const std::optional<doa2u_import::AtLine> at = doa2u_import::ParseAtLine(text);
@@ -312,6 +377,7 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
       std::unique_lock<std::mutex> lock(S.m);
       A.done = lines.progress.done;
       A.total = lines.progress.total;
+      A.stuck = stuck;
       S.cv.wait_for(lock, A.stop ? std::min(kAskEvery, std::chrono::milliseconds(A.poll_ms)) : std::chrono::milliseconds(A.poll_ms));
     }
     const int exit_code = job->exit_code();
@@ -338,7 +404,7 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
     if (lines.refused) {
       code = lines.refused_code;
       log("the upscaling was refused: " + code + " " + lines.refused_text + ", log " + log_path);
-      if (std::find(std::begin(kChipCodes), std::end(kChipCodes), code) != std::end(kChipCodes)) {
+      if (std::find(std::begin(kSavedCodes), std::end(kSavedCodes), code) != std::end(kSavedCodes)) {
         end = EndKind::kChip;
       } else if (code == "locked") {
         end = EndKind::kLocked;
@@ -356,13 +422,7 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
 
   try {
     const bool there = std::all_of(A.downloads.begin(), A.downloads.end(), [&](const auto& d) { return download(d.first, d.second); });
-    if (there) {
-      if (A.stop) {
-        end = EndKind::kStopped;
-      } else {
-        run_child();
-      }
-    }
+    if (there) run_child();
   } catch (const std::exception& e) {
     end = EndKind::kFailed;
     log(std::string("the upscaling stopped: ") + e.what());
@@ -373,6 +433,8 @@ void UpscaleJob::Work(const std::shared_ptr<Shared>& shared, const std::shared_p
   A.code = std::move(code);
   A.line = std::move(line);
   A.pictures = pictures;
+  A.got_one = got_one;
+  A.cut = cut;
   A.ended = true;
   S.attempt.reset();
   S.cv.notify_all();
@@ -432,8 +494,10 @@ void UpscaleJob::TryAgain() {
   if (shut_down_) return;
   stopped_ = false;
   not_before_ = 0.0;
+  cut_downloads_ = 0;
+  open_needed_ = kOpenSeconds;
   if (refused_ && refused_->why != Refusal::kNeedsImport) {
-    if (refused_->why == Refusal::kChip) ForgetSaved();
+    if (refused_->why == Refusal::kSaved) ForgetSaved();
     refused_.reset();
   }
   look_due_ = true;
@@ -442,11 +506,20 @@ void UpscaleJob::TryAgain() {
 
 bool UpscaleJob::Shutdown(std::chrono::milliseconds bound) {
   shut_down_ = true;
-  const bool gone = StopAndWait(*shared_, bound, {});
+  const bool gone = StopAndWait(*shared_, bound, {}, false);
   FlushLog();
   if (!gone) Log("shutdown: the upscaling has not ended yet");
   Update();
   return gone;
+}
+
+void UpscaleJob::Resume() {
+  if (!shut_down_) return;
+  shut_down_ = false;
+  open_since_.reset();
+  open_needed_ = kOpenSeconds;
+  look_due_ = true;
+  Update();
 }
 
 fs::path UpscaleJob::StateFile() const { return setup_.user_data / "stages_work" / "upscale_state.txt"; }
@@ -454,12 +527,14 @@ fs::path UpscaleJob::StateFile() const { return setup_.user_data / "stages_work"
 // The whole text of the file for this refusal, here and now. It is compared as a whole, so that a damaged file, one of a later
 // version and one of another chip or program are the same thing: none.
 std::string UpscaleJob::StateText(std::string_view code) const {
+  const std::string folder = Utf8(setup_.user_data);  // only its hash is written: a path can hold the player's name
   std::string importer = PackageId(doa2u_importer::kImporterPackage, setup_.exe_folder, setup_.importer_pin);
   if (!setup_.importer_pin) {  // a self-built importer changes without another marker
     const doa2u_import::NextVersions v = doa2u_import::VersionsOfNextImport(setup_.exe_folder, std::nullopt);
     for (const std::optional<int>& n : {v.library, v.conversion, v.stages}) importer += " " + std::to_string(n.value_or(0));
   }
-  return "version 1\nrefused " + std::string(code) + "\nadapter " + setup_.adapter + "\nupscaler " +
+  return "version 1\nrefused " + std::string(code) + "\nadapter " + setup_.adapter + "\nfolder " +
+         gamefiles::Sha1Hex(folder.data(), folder.size()).substr(0, 12) + "\nupscaler " +
          PackageId(doa2u_importer::kUpscalerPackage, setup_.exe_folder, setup_.upscaler_pin) + "\nimporter " + importer + "\n";
 }
 
@@ -492,7 +567,8 @@ void UpscaleJob::ForgetSaved() {
 }
 
 void UpscaleJob::Refuse(Refusal why, std::string line) {
-  refused_ = Refused{why, std::move(line) + std::string(kOriginals) + (why == Refusal::kFailed ? std::string(kSeeLog) : std::string())};
+  if (why != Refusal::kSaved) line += std::string(kOriginals) + (why == Refusal::kFailed ? std::string(kSeeLog) : std::string());
+  refused_ = Refused{why, std::move(line)};
 }
 
 // What the worker came to.
@@ -505,6 +581,7 @@ void UpscaleJob::Collect(double now_s) {
     for_importer_ = A.for_importer;
     unpacking_ = A.get.step == GetProgress::Step::kUnpack;
     percent_ = A.get.total == 0 ? 0 : int(std::min<uint64_t>(100, A.get.done * 100 / A.get.total));
+    stuck_ = A.stuck && !A.ended;
     if (!A.ended) {
       if (A.total > 0 && (!last_ || last_->done != A.done)) {
         last_ = doa2u_import::EtaSample{now_s, A.done};
@@ -515,6 +592,8 @@ void UpscaleJob::Collect(double now_s) {
     }
   }
   // the worker has ended: nothing of A changes any more
+  if (A.got_one) cut_downloads_ = 0;
+  if (A.cut && wanted_ && !stopped_) ++cut_downloads_;  // not by the player
   switch (A.end) {
     case EndKind::kStopped:
       break;
@@ -527,7 +606,7 @@ void UpscaleJob::Collect(double now_s) {
       if (std::error_code ec; !saved_.empty() || fs::exists(StateFile(), ec)) ForgetSaved();
       break;
     case EndKind::kChip:
-      Refuse(Refusal::kChip, std::string(kChipText));
+      Refuse(Refusal::kSaved, SavedText(A.code));
       SaveRefusal(A.code);
       break;
     case EndKind::kLocked:
@@ -550,15 +629,25 @@ void UpscaleJob::Collect(double now_s) {
   look_due_ = true;
 }
 
-void UpscaleJob::Look() {
-  const bool after_import = std::exchange(import_since_look_, false);
+void UpscaleJob::Look(double now_s) {
   look_due_ = false;
-  const std::string before = set_.id;
-  set_ = fx_.newest_set ? fx_.newest_set() : ReadNewestSet(setup_.user_data);
-  if (after_import) {
-    const bool changed = !set_.id.empty() && set_.id != before;
-    if (changed) finished_ = false;
-    if (refused_ && (refused_->why == Refusal::kNeedsImport || (changed && refused_->why != Refusal::kChip))) refused_.reset();
+  NewestSet set = fx_.newest_set ? fx_.newest_set() : ReadNewestSet(setup_.user_data);
+  if (set.unread) {  // that says nothing about it: what was known stays, and so does the question whether an import changed it
+    if (!unread_) Log("the stages cannot be read right now, the upscaling looks again later");
+    unread_ = true;
+    look_again_ = now_s + kUnreadSeconds;
+    return;
+  }
+  unread_ = false;
+  set_ = std::move(set);
+  const bool changed = !set_.id.empty() && set_.id != known_id_;
+  if (!set_.id.empty()) known_id_ = set_.id;
+  if (std::exchange(import_since_look_, false)) {
+    if (changed) {
+      finished_ = made_ = false;
+      kept_ = pictures_ = 0;
+    }
+    if (refused_ && (refused_->why == Refusal::kNeedsImport || (changed && refused_->why != Refusal::kSaved))) refused_.reset();
   }
   if (!set_.readable || set_.upscaled || !set_.sources) return;  // not due: no more files are read
   if (!saved_read_) {
@@ -566,13 +655,11 @@ void UpscaleJob::Look() {
     std::ifstream in(StateFile(), std::ios::binary);
     if (in) saved_.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
-  if (refused_ && refused_->why != Refusal::kChip) return;
-  const bool holds = !saved_.empty() && std::any_of(std::begin(kChipCodes), std::end(kChipCodes),
-                                                    [&](std::string_view code) { return saved_ == StateText(code); });
-  if (holds) {
-    Refuse(Refusal::kChip, std::string(kChipText));
-  } else {
-    refused_.reset();
+  if (refused_ && refused_->why != Refusal::kSaved) return;
+  refused_.reset();
+  if (saved_.empty()) return;
+  for (const std::string_view code : kSavedCodes) {
+    if (saved_ == StateText(code)) Refuse(Refusal::kSaved, SavedText(code));
   }
 }
 
@@ -598,22 +685,28 @@ void UpscaleJob::Tick(double now_s, const UpscaleGate& gate) {
     importing_ = false;
     look_due_ = import_since_look_ = true;
   }
-  if (wanted_ && look_due_ && !gate.importing) Look();  // an import is still at the files until then
+  if (unread_ && now_s >= look_again_) look_due_ = true;
+  if (wanted_ && look_due_ && !gate.importing) Look(now_s);  // an import is still at the files until then
 
   const bool ends = gate.fight || gate.online || gate.importing;
-  if (ends || stopper_called || (gate.other_copy && !attempt_)) open_since_.reset();
+  if (ends || stopper_called || (gate.other_copy && !attempt_)) {
+    open_since_.reset();
+    open_needed_ = kOpenSeconds;
+  }
   if (ends) {
     std::lock_guard<std::mutex> lock(shared_->m);
     Ask(*shared_);
   } else if (!open_since_ && (attempt_ || !gate.other_copy)) {
     open_since_ = now_s;
   }
-  if (!attempt_ && Due() && open_since_ && now_s - *open_since_ >= kOpenSeconds && now_s >= not_before_) Begin();
+  if (!attempt_ && !unread_ && Due() && open_since_ && now_s - *open_since_ >= open_needed_ && now_s >= not_before_) {
+    Begin(now_s - *open_since_);
+  }
   Update();
 }
 
-// Starts the worker, or refuses.
-void UpscaleJob::Begin() {
+// Starts the worker, or refuses, or finds that a download has to wait longer. open: for so long the gate has been open.
+void UpscaleJob::Begin(double open) {
   auto attempt = std::make_shared<Attempt>();
   uint64_t bytes = 0;
   for (const auto& [package, pin] : {std::pair(&doa2u_importer::kImporterPackage, &setup_.importer_pin),
@@ -627,6 +720,13 @@ void UpscaleJob::Begin() {
     if (need == Need::kDownload) {
       attempt->downloads.emplace_back(*package, **pin);
       bytes += (*pin)->zip_bytes + (*pin)->unpacked_bytes;
+    }
+  }
+  if (!attempt->downloads.empty()) {
+    const double needed = std::min(kMostOpenSeconds, kOpenSeconds * (1 << std::min(cut_downloads_, 5)));
+    if (open < needed) {
+      open_needed_ = needed;  // no more files are read until then
+      return;
     }
   }
   if (bytes > 0) {
@@ -651,11 +751,12 @@ void UpscaleJob::Begin() {
   attempt->start_job = fx_.start_job;
   attempt->get_package = fx_.get_package;
   attempt->poll_ms = std::max(1, fx_.poll_ms);
+  attempt->stuck_after = fx_.stuck_after;
   attempt->exe_folder = setup_.exe_folder;
   attempt->downloading = !attempt->downloads.empty();
   attempt->for_importer = attempt->downloading && attempt->downloads.front().first.folder == doa2u_importer::kImporterPackage.folder;
   attempt->request = BuildUpscaleRequest(
-      setup_, setup_.user_data / "stages_work" / ("doa2u-upscale-" + (fx_.stamp ? fx_.stamp() : doa2u_import::LocalStamp()) + ".log"));
+      setup_, setup_.user_data / "stages_work" / (std::string(kLogName) + (fx_.stamp ? fx_.stamp() : doa2u_import::LocalStamp()) + ".log"));
   {
     std::lock_guard<std::mutex> lock(shared_->m);
     if (shared_->stops != stops_seen_) return;  // an import has been told since that nothing runs: the next Tick sees to it
@@ -682,9 +783,11 @@ void UpscaleJob::Begin() {
 void UpscaleJob::Update() {
   if (shut_down_ || !wanted_) {
     state_ = State::kOff;
+  } else if (stuck_) {
+    state_ = State::kRefused;
   } else if (attempt_ && !attempt_->stop) {
     state_ = downloading_ ? State::kDownloading : State::kRunning;
-  } else if (finished_ || (set_.readable && set_.upscaled)) {
+  } else if (finished_ || (set_.readable && set_.upscaled && !unread_)) {
     state_ = State::kDone;
   } else if (refused_) {
     state_ = State::kRefused;
@@ -713,7 +816,7 @@ std::string UpscaleJob::Line() const {
       return std::string(made_ || (set_.upscaled && set_.waits) ? kReadyText : set_.upscaled ? kDoneText : kNothingText) +
              KeptText(kept_, pictures_);
     case State::kRefused:
-      return refused_->line;
+      return stuck_ ? std::string(kStuckText) : refused_->line;
   }
   return {};
 }

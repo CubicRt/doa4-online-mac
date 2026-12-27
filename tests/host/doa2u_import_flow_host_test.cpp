@@ -4478,8 +4478,8 @@ static void TestStopUpscaler() {
     CHECK(update ? flow.StartStageUpdate(e.game, e.ud, e.exe) : flow.Start(e.game, e.ud, e.exe));
     CHECK_LINES(f.order, Lines{"stop"});
     CHECK(flow.stage() == Stage::kResult && flow.result()->outcome == Outcome::kFailed && !flow.result()->stages && flow.can_retry());
-    CHECK_LINES(flow.ResultLines(), (Lines{"The DOA2U import failed (the upscaling of the stages has not ended yet; wait a minute, then "
-                                           "import again). Nothing was changed."}));
+    CHECK_LINES(flow.ResultLines(), (Lines{"The DOA2U import failed (the upscaling of the stages, or its download, has not ended yet; "
+                                           "wait a minute or restart the game, then import again). Nothing was changed."}));
     CHECK(f.pending_calls == (update ? std::vector<bool>{} : std::vector<bool>{true}));  // it is offered again
   }
   g_row = "stop_upscaler_cancelled";
