@@ -56,6 +56,8 @@
 
 namespace doa4::doa2u_import {
 
+struct SwapGame;  // doa4_doa2u_import_swap.h: costumes or stages
+
 // ---- Fixed copy (constraints.md "Exact player texts"; tests pin each) -------------------------------------------------
 inline constexpr std::string_view kSectionTitle =
     "DOA2U (NTSC) costumes (optional): needs your own NTSC copy of Dead or Alive 2 Ultimate";
@@ -411,6 +413,32 @@ bool ReimportNoteFor(const std::filesystem::path& installed_file, const std::fil
 // version.json is what that import would write (so a tree ahead of its pinned importer never shows the note for ever).
 std::optional<int> PinConversionVersion(const std::filesystem::path& exe_folder,
                                         const std::optional<doa2u_importer::Pin>& pin);
+
+// ---- What an import need not make again -------------------------------------------------------------------------------
+// The versions that the next import would write: with a pin its library_version (as ReimportNote), and its other two while a
+// download is due; else those of the importer in place. nullopt: not known.
+struct NextVersions {
+  std::optional<int> library, conversion, stages;
+};
+NextVersions VersionsOfNextImport(const std::filesystem::path& exe_folder, const std::optional<doa2u_importer::Pin>& pin);
+std::filesystem::path BundledStagesFile(const std::filesystem::path& exe_folder);  // .../data/expected_stages.json
+
+// What the game has after its next start when no other import ends by then, going by the markers: a finished library or set
+// that waits (N of doa4_doa2u_import_swap.h, else F), else the installed one (whether there is one or not).
+struct InUse {
+  std::filesystem::path folder;
+  bool waits = false;  // it is put in place at the next start
+};
+InUse FindInUse(const SwapGame& game, const std::filesystem::path& user_data);
+
+// Whether the costumes or the stages of FindInUse are what the next import would make. The files themselves are not read:
+// LibraryProblem does that, which takes a second or more for costumes. An unknown version is never current.
+//   Costumes: not older than `next`, and complete. A library does not say what is missing from it, but the report of its import
+//   does (<ud>/costumes_work/doa2u-import-<stamp>.json): it is the one that names exactly the files of this manifest.txt and its
+//   size. Complete: there is such a report, and none of them has a failed costume. Without one the costumes are not current.
+//   Stages: not older than `next`, and all three with their data, movement and textures.
+bool CostumesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
+bool StagesCurrent(const std::filesystem::path& user_data, const NextVersions& next);
 
 struct StartupDoa2u {
   bool offer;

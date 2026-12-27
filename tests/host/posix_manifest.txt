@@ -60,7 +60,7 @@ doa2u_arms | tests/host/doa2u_arms_host_test.cpp src/doa4_doa2u_arms.cpp | -D_GL
 doa2u_chain | tests/host/doa2u_chain_host_test.cpp src/doa2u_chain.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_eyes | tests/host/doa2u_eyes_host_test.cpp src/doa4_doa2u_eyes.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_disc | tests/host/doa2u_import_disc_host_test.cpp src/doa4_doa2u_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
-doa2u_import_flow | tests/host/doa2u_import_flow_host_test.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_import_flow | tests/host/doa2u_import_flow_host_test.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_doa2u_stage_library.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_runner | tests/host/doa2u_import_runner_host_test.cpp src/doa4_doa2u_import_runner.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_import_swap | tests/host/doa2u_import_swap_host_test.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_neck | tests/host/doa2u_neck_host_test.cpp src/doa4_doa2u_neck.cpp | -D_GLIBCXX_ASSERTIONS
@@ -79,7 +79,7 @@ doa2u_stage_swap | tests/host/doa2u_stage_swap_host_test.cpp src/doa4_doa3_impor
 doa2u_stage_library | tests/host/doa2u_stage_library_host_test.cpp src/doa4_doa2u_stage_library.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_vbuf_ring | tests/host/doa2u_vbuf_ring_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_disc | tests/host/doa3_import_disc_host_test.cpp src/doa4_doa3_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
-doa3_import_flow | tests/host/doa3_import_flow_host_test.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
+doa3_import_flow | tests/host/doa3_import_flow_host_test.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_doa2u_stage_library.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_swap | tests/host/doa3_import_swap_host_test.cpp src/doa4_doa3_import_swap.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 duplicate_costumes | tests/host/duplicate_costumes_host_test.cpp src/doa4_duplicate_costumes.cpp src/retail/rpo_catalog.cpp | -D_GLIBCXX_ASSERTIONS
 easy_mode | tests/host/easy_mode_host_test.cpp src/doa4_easy_mode.cpp |
@@ -121,7 +121,7 @@ np_vsm | tests/host/np_vsm_host_test.cpp src/net/np_vsm_pure.cpp | -D_GLIBCXX_AS
 np_wire | tests/host/np_wire_host_test.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 online_chat | tests/host/online_chat_host_test.cpp src/doa4_online_chat.cpp | -D_GLIBCXX_ASSERTIONS
 online_item_block | tests/host/online_item_block_host_test.cpp |
-online_view | tests/host/online_view_host_test.cpp src/doa4_online_view.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
+online_view | tests/host/online_view_host_test.cpp src/doa4_online_view.cpp src/doa4_doa3_import_flow.cpp src/doa4_doa2u_import_flow.cpp src/doa4_doa2u_import_runner.cpp src/doa4_doa2u_importer_get.cpp src/doa4_doa2u_import_swap.cpp src/doa4_doa2u_stage_library.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp src/net/np_rules.cpp src/net/np_wire.cpp | -D_GLIBCXX_ASSERTIONS
 overlay_paint | tests/host/overlay_paint_host_test.cpp |
 pad_box | tests/host/pad_box_host_test.cpp src/doa4_pad_box.cpp | -D_GLIBCXX_ASSERTIONS
 pad_calibration_ui | tests/host/pad_calibration_ui_host_test.cpp src/doa4_pad_calibration_ui.cpp | -D_GLIBCXX_ASSERTIONS -I src

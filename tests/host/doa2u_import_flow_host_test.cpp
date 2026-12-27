@@ -2129,6 +2129,175 @@ static void TestReadFailures() {
   CHECK(!read("{\"actions\": " + nested(200000) + ", \"failed\": []}"));
 }
 
+// ---- What an import need not make again ----------------------------------------------------------------------------------
+static std::string Sha1Of(const std::string& text) { return doa4::gamefiles::Sha1Hex(text.data(), text.size()); }
+
+// A finished import of costumes as importer.py leaves it: `folder` with manifest.txt, its file and the version file, and the
+// report. `names` and `bytes` are what the report says of the library.
+struct MadeCostumes {
+  int library = 5, conversion = 2, costumes = 4;
+  bool failed = false, plan_failures = false, report = true;
+  std::string result = "ready", names = "\"outfit.tpr\": \"kas04.tpr\"";
+  int more_bytes = 0;
+  std::string stamp = "20261127-180001";
+  std::string Manifest() const { return ManifestOf(costumes); }
+  void Write(const fs::path& ud, const fs::path& folder) const {
+    WriteFile(folder / "manifest.txt", Manifest());
+    WriteFile(folder / "outfit.tpr", "abc");
+    WriteFile(folder / "doa2u-import.json", "{\"conversion_version\": " + std::to_string(conversion) + ", \"library_version\": " +
+                                                std::to_string(library) + "}\n");
+    if (!report) return;
+    WriteFile(ud / "costumes_work" / ("doa2u-import-" + stamp + ".json"),
+              kReportHead + (failed ? kReportFailed : kReportNoneFailed) + " \"library\": {\n  \"files\": 1,\n  \"manifest_bytes\": " +
+                  std::to_string(int(Manifest().size()) + more_bytes) + ",\n  \"names\": {" + names + "},\n  \"outfits\": 4\n },\n" +
+                  (plan_failures ? kReportPlanFailures : kReportNoPlanFailures) + " \"result\": \"" + result + "\"\n}\n");
+  }
+};
+
+// A set of stages as stages/run.py leaves it. `leave_out`: a file that manifest.txt does not list.
+static std::string PutStages(const fs::path& folder, int version = 3, Lines stages = {"frozen_peaks", "new_zack_island", "aquarium"},
+                             const std::string& leave_out = {}, bool upscaled = false) {
+  std::string manifest = "version 1\nstages_version " + std::to_string(version) + "\n";
+  for (const auto& stage : stages) manifest += "stage " + stage + " " + std::to_string(version) + " " + std::string(64, 'a') + "\n";
+  for (const auto& stage : stages) {
+    for (const std::string file : {"stage.tp.pak", "stage_dat.bin.pak", "motion.bin", "sfx_a.wav", "stage_hd.tp.pak"}) {
+      const std::string name = stage + "." + file, bytes = name + " of version " + std::to_string(version);
+      if (name == leave_out || (file == "stage_hd.tp.pak" && !upscaled)) continue;
+      WriteFile(folder / name, bytes);
+      manifest += "file " + name + " " + std::to_string(bytes.size()) + " " + Sha1Of(bytes) + "\n";
+    }
+  }
+  WriteFile(folder / "manifest.txt", manifest);
+  return manifest;
+}
+static std::string ReadText(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+}
+// <folder> waits for the next start: its marker, <work>/<name>.ready.
+static void PutMarker(const fs::path& folder, const fs::path& marker) {
+  WriteFile(marker, Sha1Of(ReadText(folder / "manifest.txt")) + "\n");
+}
+
+static void TestVersionsOfNextImport() {
+  g_row = "versions_of_next_import";
+  const fs::path root = Fresh("next");
+  const fs::path exe = MakeExe(root);
+  const auto is = [](const NextVersions& v, std::optional<int> library, std::optional<int> conversion, std::optional<int> stages) {
+    return v.library == library && v.conversion == conversion && v.stages == stages;
+  };
+  CHECK(is(VersionsOfNextImport(exe, std::nullopt), {}, {}, {}));  // an importer without those files
+  WriteFile(BundledVersionFile(exe), "{\"conversion_version\": 2, \"library_version\": 5}\n");
+  CHECK(BundledStagesFile(exe) == exe / "doa2u" / "importer" / "doa2u_importer" / "data" / "expected_stages.json");
+  WriteFile(BundledStagesFile(exe), "{\n \"stages_version\": 3,\n \"doa4\": {}}\n");
+  CHECK(is(VersionsOfNextImport(exe, std::nullopt), 5, 2, 3));
+  doa4::doa2u_importer::Pin pin;
+  pin.content_id = kPinId;
+  pin.library_version = 15;
+  pin.conversion_version = 12;
+  pin.stages_version = 13;
+  CHECK(is(VersionsOfNextImport(exe, pin), 15, 12, 13));  // another importer is in place: the pin's is downloaded first
+  pin.stages_version = pin.conversion_version = 0;        // not known, and the old importer's numbers are no answer
+  CHECK(is(VersionsOfNextImport(exe, pin), 15, {}, {}));
+  pin.stages_version = 13;
+  InstallImporter(exe, kPinId);  // the pin's importer is the one that runs: its own numbers
+  CHECK(is(VersionsOfNextImport(exe, pin), 15, 2, 3));
+}
+
+static void TestCostumesCurrent() {
+  const NextVersions next{5, 2, 3};
+  struct Case {
+    const char* row;
+    MadeCostumes made;
+    bool current;
+  };
+  const Case cases[] = {
+      {"costumes_current", {}, true},
+      {"costumes_current_newer", {.library = 6, .conversion = 3}, true},
+      {"costumes_older_library", {.library = 4}, false},
+      {"costumes_older_conversion", {.conversion = 1}, false},
+      {"costumes_failed", {.failed = true}, false},
+      {"costumes_character_failed", {.plan_failures = true}, false},
+      {"costumes_no_report", {.report = false}, false},
+      {"costumes_report_of_a_refusal", {.result = "refused"}, false},
+      {"costumes_report_of_other_files", {.names = "\"other.tpr\": \"x\""}, false},
+      {"costumes_report_of_more_files", {.names = "\"other.tpr\": \"x\", \"outfit.tpr\": \"x\""}, false},
+      {"costumes_report_of_other_size", {.more_bytes = 1}, false},
+  };
+  for (const Case& c : cases) {
+    g_row = c.row;
+    const fs::path ud = Fresh(c.row);
+    c.made.Write(ud, ud / "costumes" / "doa2u");
+    CHECK(CostumesCurrent(ud, next) == c.current);
+  }
+  g_row = "costumes_current_edges";
+  {
+    const fs::path ud = Fresh("costumes_edges"), installed = ud / "costumes" / "doa2u", work = ud / "costumes_work";
+    CHECK(!CostumesCurrent(ud, next));  // nothing installed
+    MadeCostumes{}.Write(ud, installed);
+    CHECK(CostumesCurrent(ud, next));
+    CHECK(!CostumesCurrent(ud, {std::nullopt, 2, 3}) && !CostumesCurrent(ud, {5, std::nullopt, 3}));
+    CHECK(CostumesCurrent(ud, {5, 2, std::nullopt}));
+    WriteFile(work / "doa2u-import-20260101-000000.json", "half a rep");
+    CHECK(CostumesCurrent(ud, next));
+    // a second report that names the same files, with failures: which of the two is this library's is not known
+    MadeCostumes{.failed = true, .stamp = "20261128-180001"}.Write(ud, Fresh("elsewhere"));
+    CHECK(!CostumesCurrent(ud, next));
+  }
+  // The library that waits is the one that counts: the newer place first, and only with its marker.
+  g_row = "costumes_in_use";
+  {
+    const fs::path ud = Fresh("costumes_waiting"), installed = ud / "costumes" / "doa2u", work = ud / "costumes_work";
+    const auto in_use = [&](const fs::path& folder, bool waits) {
+      const InUse got = FindInUse(kSwapGame, ud);
+      return got.folder == folder && got.waits == waits;
+    };
+    CHECK(in_use(installed, false));
+    MadeCostumes{}.Write(ud, installed);
+    MadeCostumes{.library = 4, .costumes = 3, .stamp = "2"}.Write(ud, work / "doa2u.finished");
+    CHECK(in_use(installed, false) && CostumesCurrent(ud, next));  // no marker
+    PutMarker(work / "doa2u.finished", work / "doa2u.finished.ready");
+    CHECK(in_use(work / "doa2u.finished", true) && !CostumesCurrent(ud, next));
+    MadeCostumes{.costumes = 6, .stamp = "3"}.Write(ud, work / "doa2u.new");
+    CHECK(in_use(work / "doa2u.finished", true));
+    PutMarker(work / "doa2u.new", work / "doa2u.ready");
+    CHECK(in_use(work / "doa2u.new", true) && CostumesCurrent(ud, next));
+  }
+}
+
+static void TestStagesCurrent() {
+  const NextVersions next{5, 2, 3};
+  g_row = "stages_current";
+  const auto current = [&](const char* what, const auto&... arguments) {
+    const fs::path ud = Fresh(what);
+    PutStages(ud / "stages" / "doa2u", arguments...);
+    return StagesCurrent(ud, next);
+  };
+  const Lines all = {"frozen_peaks", "new_zack_island", "aquarium"};
+  CHECK(!StagesCurrent(Fresh("no_stages"), next));
+  CHECK(current("stages", 3));
+  CHECK(current("stages_newer", 4));
+  CHECK(!current("stages_older", 2));
+  CHECK(!current("stages_two", 3, Lines{"frozen_peaks", "aquarium"}));
+  for (const char* file : {"stage.tp.pak", "stage_dat.bin.pak", "motion.bin"}) {
+    CHECK(!current("stages_no_file", 3, all, std::string("new_zack_island.") + file));
+  }
+  CHECK(current("stages_no_sound", 3, all, std::string("aquarium.sfx_a.wav")));  // the list of one's files is the importer's
+  CHECK(current("stages_upscaled", 3, all, std::string(), true));
+  const fs::path ud = Fresh("stages_waiting"), work = ud / "stages_work";
+  PutStages(ud / "stages" / "doa2u");
+  CHECK(!StagesCurrent(ud, {5, 2, std::nullopt}));
+  CHECK(StagesCurrent(ud, {std::nullopt, std::nullopt, 3}));
+  PutStages(work / "doa2u.new", 2);
+  CHECK(StagesCurrent(ud, next));
+  PutMarker(work / "doa2u.new", work / "doa2u.ready");
+  CHECK(!StagesCurrent(ud, next));
+  CHECK(FindInUse(kStageSwap, ud).folder == work / "doa2u.new" && FindInUse(kStageSwap, ud).waits);
+  WriteFile(ud / "stages" / "doa2u" / "manifest.txt", "something else");
+  fs::remove(work / "doa2u.ready");
+  CHECK(!StagesCurrent(ud, next));
+}
+
 static void TestFailedText() {
   g_row = "failed_text";
   const auto text = [](int costumes, int characters) {
@@ -3245,6 +3414,9 @@ int main() {
   TestBackOffered();
   TestReadyMarker();
   TestReadFailures();
+  TestVersionsOfNextImport();
+  TestCostumesCurrent();
+  TestStagesCurrent();
   TestFailedText();
   TestFailedCostumes();
   TestFinishedLibraryKept();

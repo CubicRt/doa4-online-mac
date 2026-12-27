@@ -21,9 +21,10 @@
     !defined(DOA4_DOA2U_PIN_UNPACKED_BYTES) || !defined(DOA4_DOA2U_PIN_FILES) || !defined(DOA4_DOA2U_PIN_LIBRARY_VERSION)
 #error "doa2u_importer_pin.txt: DOA4_DOA2U_PIN_SHA256 is defined without the other six pin definitions"
 #endif
-// CMake reads these two from tools/doa2u_importer and tools/doa3_importer (data/version.json) when there is a pin file.
-#if !defined(DOA4_DOA2U_CONVERSION_VERSION) || !defined(DOA4_DOA3_CONVERSION_VERSION)
-#error "DOA4_DOA2U_PIN_SHA256 is defined without the importers' conversion versions (CMakeLists.txt)"
+// CMake reads these three from tools/doa2u_importer and tools/doa3_importer (data/version.json, and expected_stages.json for
+// the stages) when there is a pin file.
+#if !defined(DOA4_DOA2U_CONVERSION_VERSION) || !defined(DOA4_DOA3_CONVERSION_VERSION) || !defined(DOA4_DOA2U_STAGES_VERSION)
+#error "DOA4_DOA2U_PIN_SHA256 is defined without the importers' versions (CMakeLists.txt)"
 #endif
 static_assert(sizeof(DOA4_DOA2U_PIN_SHA256) == 65, "doa2u_importer_pin.txt: sha256 must be 64 hex digits");
 static_assert(sizeof(DOA4_DOA2U_PIN_CONTENT_ID) == 65, "doa2u_importer_pin.txt: content_id must be 64 hex digits");
@@ -77,6 +78,7 @@ std::optional<Pin> BuiltInPin() {
   pin.library_version = DOA4_DOA2U_PIN_LIBRARY_VERSION;
   pin.conversion_version = DOA4_DOA2U_CONVERSION_VERSION;
   pin.doa3_conversion_version = DOA4_DOA3_CONVERSION_VERSION;
+  pin.stages_version = DOA4_DOA2U_STAGES_VERSION;
   return pin;
 #else
   return std::nullopt;  // no doa2u_importer_pin.txt at configure time: a self-built game, never downloads

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -14,11 +15,13 @@
 #include <iterator>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <system_error>
 #include <thread>
 
 #include "doa4_doa2u_import_runner.h"
 #include "doa4_doa2u_import_swap.h"
+#include "doa4_doa2u_stage_library.h"
 #include "doa4_utf8.h"
 
 namespace doa4::doa2u_import {
@@ -531,6 +534,13 @@ class JsonReader {
     }
     return false;
   }
+  bool Number(uint64_t* out) {
+    Peek();
+    const auto [end, ec] = std::from_chars(text_.data() + at_, text_.data() + text_.size(), *out);
+    if (ec != std::errc()) return false;
+    at_ = size_t(end - text_.data());
+    return true;
+  }
   bool Skip() {
     switch (Peek()) {
       case '{':
@@ -580,18 +590,29 @@ class JsonReader {
   int depth_ = 0;
 };
 
-std::string Count(int n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
-
-}  // namespace
-
-std::optional<ImportFailures> ReadFailures(const fs::path& report) {
+// What the importer's report says of an import: what failed, and the library it wrote.
+struct ImportReport {
+  std::string result;
+  ImportFailures failures;
+  std::set<std::string> files;  // of the library
+  uint64_t manifest_bytes = 0;  // the size of its manifest.txt
+};
+std::optional<ImportReport> ReadReport(const fs::path& report) {
   std::ifstream in(report, std::ios::binary);
   if (!in) return std::nullopt;
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  ImportFailures out;
+  ImportReport out;
   std::set<std::string> assets;
   bool failed_seen = false;
   JsonReader json(text);
+  const auto library = [&](const std::string& key) {
+    if (key == "manifest_bytes" && std::isdigit(static_cast<unsigned char>(json.Peek()))) return json.Number(&out.manifest_bytes);
+    if (key != "names" || json.Peek() != '{') return json.Skip();
+    return json.Object([&](const std::string& name) {
+      out.files.insert(name);
+      return json.Skip();
+    });
+  };
   const bool ok = json.Object([&](const std::string& key) {
     if (key == "failed") {
       failed_seen = true;
@@ -607,15 +628,26 @@ std::optional<ImportFailures> ReadFailures(const fs::path& report) {
     }
     if (key == "plan_failures") {
       return json.Array([&] {
-        ++out.characters;
+        ++out.failures.characters;
         return json.Skip();
       });
     }
+    if (key == "library" && json.Peek() == '{') return json.Object(library);
+    if (key == "result" && json.Peek() == '"') return json.String(&out.result);
     return json.Skip();
   });
   if (!ok || !failed_seen) return std::nullopt;
-  out.costumes = int(assets.size());
+  out.failures.costumes = int(assets.size());
   return out;
+}
+
+std::string Count(int n, const char* what) { return std::to_string(n) + " " + what + (n == 1 ? "" : "s"); }
+
+}  // namespace
+
+std::optional<ImportFailures> ReadFailures(const fs::path& path) {
+  const std::optional<ImportReport> report = ReadReport(path);
+  return report ? std::optional(report->failures) : std::nullopt;
 }
 
 std::string FailedText(const ImportFailures& f) {
@@ -964,6 +996,87 @@ std::optional<int> PinConversionVersion(const fs::path& exe_folder, const std::o
   if (!pin || pin->conversion_version <= 0) return std::nullopt;
   if (doa2u_importer::Decide(exe_folder, pin) != doa2u_importer::Need::kDownload) return std::nullopt;
   return pin->conversion_version;
+}
+
+// ---- What an import need not make again -------------------------------------------------------------------------------
+fs::path BundledStagesFile(const fs::path& exe_folder) {
+  return exe_folder / "doa2u" / "importer" / "doa2u_importer" / "data" / "expected_stages.json";
+}
+
+NextVersions VersionsOfNextImport(const fs::path& exe_folder, const std::optional<doa2u_importer::Pin>& pin) {
+  const auto known = [](int version) { return version > 0 ? std::optional(version) : std::nullopt; };
+  if (doa2u_importer::Decide(exe_folder, pin) == doa2u_importer::Need::kDownload) {
+    return {known(pin->library_version), known(pin->conversion_version), known(pin->stages_version)};
+  }
+  const fs::path file = BundledVersionFile(exe_folder);
+  return {pin ? known(pin->library_version) : ReadLibraryVersion(file), ReadConversionVersion(file),
+          ReadVersionNumber(BundledStagesFile(exe_folder), "\"stages_version\"")};
+}
+
+InUse FindInUse(const SwapGame& game, const fs::path& user_data) {
+  const std::string id = game.id, root = game.root;
+  const fs::path work = user_data / (root + "_work");
+  for (const char* name : {"", ".finished"}) {
+    const fs::path folder = work / (id + (*name ? name : ".new"));
+    if (MarkerMatches(work / (id + name + ".ready"), folder)) return {folder, true};
+  }
+  return {user_data / root / id, false};
+}
+
+namespace {
+
+// Whether the import that wrote this library left nothing out, by its report (CostumesCurrent).
+bool ImportedComplete(const fs::path& user_data, const fs::path& library) {
+  std::ifstream in(library / "manifest.txt", std::ios::binary);
+  if (!in) return false;
+  const std::string manifest((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::set<std::string> files;
+  std::istringstream lines(manifest);
+  for (std::string line; std::getline(lines, line);) {
+    std::istringstream words(line);
+    std::string kind, name;
+    if (words >> kind >> name && kind == "file") files.insert(name);
+  }
+  if (files.empty()) return false;
+  bool found = false;
+  std::error_code ec;
+  fs::directory_iterator it(user_data / "costumes_work", ec);
+  for (const fs::directory_iterator end; !ec && it != end; it.increment(ec)) {
+    const std::optional<std::string> name = TryUtf8(it->path().filename());
+    if (!name || !name->starts_with("doa2u-import-") || !name->ends_with(".json")) continue;
+    const std::optional<ImportReport> report = ReadReport(it->path());
+    if (!report || report->result != "ready" || report->manifest_bytes != manifest.size() || report->files != files) continue;
+    if (report->failures.any()) return false;
+    found = true;
+  }
+  return found && !ec;
+}
+
+}  // namespace
+
+bool CostumesCurrent(const fs::path& user_data, const NextVersions& next) {
+  const fs::path library = FindInUse(kSwapGame, user_data).folder, version = library / "doa2u-import.json";
+  if (!next.library || !next.conversion) return false;
+  return ReadLibraryVersion(version).value_or(-1) >= *next.library &&
+         ReadConversionVersion(version).value_or(-1) >= *next.conversion && ImportedComplete(user_data, library);
+}
+
+bool StagesCurrent(const fs::path& user_data, const NextVersions& next) {
+  if (!next.stages) return false;
+  std::ifstream in(FindInUse(kStageSwap, user_data).folder / "manifest.txt", std::ios::binary);
+  if (!in) return false;
+  std::string text(size_t(1) << 20, '\0');  // a real one has less than 3000 bytes
+  in.read(text.data(), std::streamsize(text.size()));
+  text.resize(size_t(in.gcount()));
+  const doa2u_stages::StageManifest manifest = doa2u_stages::ReadStageManifest(text);
+  if (manifest.stages_version < *next.stages || manifest.stages.size() != doa2u_stages::kStageNames.size()) return false;
+  return std::all_of(manifest.stages.begin(), manifest.stages.end(), [](const doa2u_stages::StageManifest::Stage& stage) {
+    const auto listed = [&](std::string_view file) {
+      return std::any_of(stage.files.begin(), stage.files.end(),
+                         [&](const LibraryFile& f) { return f.name == stage.name + "." + std::string(file); });
+    };
+    return listed(doa2u_stages::kTextures) && listed(doa2u_stages::kData) && listed(doa2u_stages::kMotion);
+  });
 }
 
 StartupDoa2u DecideStartup(bool lobby, bool pending, bool first_run_shown) {

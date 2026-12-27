@@ -43,6 +43,8 @@ struct Pin {
   // tools/doa3_importer, data/version.json; CMakeLists.txt reads them, the pin file has no line for them). 0: not known.
   int conversion_version = 0;
   int doa3_conversion_version = 0;
+  // The stages_version of tools/doa2u_importer/data/expected_stages.json, read the same way. 0: not known.
+  int stages_version = 0;
 };
 
 // "" when the entry may be written, else why (player-facing, short: "a link", "outside doa2u/", ...).
