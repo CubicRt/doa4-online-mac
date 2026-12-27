@@ -76,8 +76,8 @@ REX_HOOK_RAW(sub_8275BFB0) {
     return;
   }
   uint8_t* const flags_ptr = base + dev + doa4::native_render::kDevCommandFlagsOffset;
-  DOA4_RB_ANNOUNCE(flags_ptr, 1u);
   const uint8_t saved = *flags_ptr;
+  DOA4_RB_ANNOUNCE(flags_ptr, 1u);
   *flags_ptr = static_cast<uint8_t>(saved | doa4::native_render::kDevCommandFlagSkipReplayBit);
 
   __imp__sub_8275BFB0(ctx, base);

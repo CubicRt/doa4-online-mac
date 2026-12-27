@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <format>
 #include <string>
-#include <thread>
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_video.h>
@@ -16,6 +15,7 @@
 #include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
+#include <rex/platform/thread.h>
 #include <rex/savestate.h>
 
 #include "render/doa4_native_config.h"
@@ -174,26 +174,28 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
   DetachTitle();
 
   guest_interrupts_ = &interrupts;
+  rex::IGuestInterrupts* const interrupts_ptr = &interrupts;
   swap_pacer_.Reset();
   vsync_running_.store(true, std::memory_order_release);
 
-  auto thread = interrupts.StartHostThread("Native VSync", [this](std::stop_token stop) {
-    rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuVsync);
-    FramePacer60Hz vblank_pacer;
-    while (vsync_running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
-      const int64_t sleep_ns = vblank_pacer.NextSleepNs(SteadyNowNs());
-      if (sleep_ns > 0) {
-        const int64_t clamped_ns = std::min<int64_t>(sleep_ns, 50000000LL);
-        rex::savestate::WaitScope ss_wait(true);
-        std::this_thread::sleep_for(std::chrono::nanoseconds(clamped_ns));
-      }
-      if (ShouldRaiseNativeVblank(
-              guest_interrupts_ != nullptr,
-              stop.stop_requested() || !vsync_running_.load(std::memory_order_acquire))) {
-        (void)guest_interrupts_->RaiseGraphicsInterrupt(0, 2);
-      }
-    }
-  });
+  auto thread =
+      interrupts.StartHostThread("Native VSync", [this, interrupts_ptr](std::stop_token stop) {
+        rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuVsync);
+        FramePacer60Hz vblank_pacer;
+        while (vsync_running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
+          const int64_t sleep_ns = vblank_pacer.NextSleepNs(SteadyNowNs());
+          if (sleep_ns > 0) {
+            const int64_t clamped_ns = std::min<int64_t>(sleep_ns, 50000000LL);
+            rex::savestate::WaitScope ss_wait(true);
+            rex::platform::SleepFor(std::chrono::nanoseconds(clamped_ns));
+          }
+          if (ShouldRaiseNativeVblank(
+                  interrupts_ptr != nullptr,
+                  stop.stop_requested() || !vsync_running_.load(std::memory_order_acquire))) {
+            (void)interrupts_ptr->RaiseGraphicsInterrupt(0, 2);
+          }
+        }
+      });
   if (!thread) {
     vsync_running_.store(false, std::memory_order_release);
     guest_interrupts_ = nullptr;
@@ -376,16 +378,20 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active) {
   }
   if (ShouldSignalNativeFrame(discard, false)) {
     swap_count_.fetch_add(1, std::memory_order_acq_rel);
-    last_swap_ordinal_.fetch_add(1, std::memory_order_acq_rel);
+    rex::u32 next_ord = last_swap_ordinal_.load(std::memory_order_relaxed) + 1;
+    if (next_ord == 0) {
+      next_ord = 1;
+    }
     last_swap_qpc_.store(static_cast<rex::i64>(rex::Clock::GetHostTickCount()),
-                         std::memory_order_release);
+                         std::memory_order_relaxed);
+    last_swap_ordinal_.store(next_ord, std::memory_order_release);
     frame_ready_.store(true, std::memory_order_release);
   }
   if (ShouldPaceGuestSwap(discard, false)) {
     const int64_t sleep_ns = swap_pacer_.NextSleepNs(SteadyNowNs());
     if (sleep_ns > 0) {
       DOA4_RB_WAIT(4);
-      std::this_thread::sleep_for(std::chrono::nanoseconds(sleep_ns));
+      rex::platform::SleepFor(std::chrono::nanoseconds(sleep_ns));
     }
   }
 }
@@ -455,10 +461,11 @@ rex::u64 Doa4NativeGraphicsDriver::GetSwapCount() const {
 }
 
 rex::u32 Doa4NativeGraphicsDriver::GetLastGuestSwap(rex::i64* qpc_out) const {
+  const rex::u32 ord = last_swap_ordinal_.load(std::memory_order_acquire);
   if (qpc_out) {
-    *qpc_out = last_swap_qpc_.load(std::memory_order_acquire);
+    *qpc_out = last_swap_qpc_.load(std::memory_order_relaxed);
   }
-  return last_swap_ordinal_.load(std::memory_order_acquire);
+  return ord;
 }
 
 rex::savestate::GpuDrain Doa4NativeGraphicsDriver::DrainGpu(rex::u32 timeout_ms) {
