@@ -58,6 +58,7 @@
 #include <optional>
 #include <string>
 
+#include <rex/gpu/unlocked/scene.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
@@ -154,6 +155,7 @@ mt::SceneGenTracker g_scene_gen;
 // Spectator smoothness: per-stream playback high-water tracker (guarded by g_spec_mu; never held across guest calls).
 std::mutex g_spec_mu;
 mt::SpectatorPlayTracker g_spec_tracker;
+std::atomic<bool> g_spec_discontinuity{false};
 
 // Online lobby departure reconciliation (guarded by g_depart_mu; never held across guest calls).
 std::mutex g_depart_mu;
@@ -761,44 +763,70 @@ REX_HOOK_RAW(sub_8243ADF8) {
   for (uint32_t i = 0; i < 4u; ++i) {
     r.slot_state[i] = MwLoad32(base, kSpectatorStream + 2420u + i * 4u);
   }
-  if (mt::RecoverSpectatorRing(&r)) {
+  const bool recovered = mt::RecoverSpectatorRing(&r);
+  if (recovered) {
     MwStore32(base, kSpectatorStream + 4u, r.cur_chunk);
     MwStore32(base, kSpectatorStream + 8u, r.sub_frame);
     MwStore32(base, kSpectatorStream + 12u, r.record_idx);
     MwStore32(base, kSpectatorStream + 2464u, r.stall_frames);
     MwStore32(base, kSpectatorStream + 2420u + (r.cur_chunk & 3u) * 4u, r.slot_state[r.cur_chunk & 3u]);
   }
-  std::lock_guard<std::mutex> lk(g_spec_mu);
-  g_spec_tracker.ObserveStep(r.state, r.stream_key, r.cur_chunk, r.slot_state[r.cur_chunk & 3u]);
+  bool jumped = false;
+  {
+    std::lock_guard<std::mutex> lk(g_spec_mu);
+    jumped = g_spec_tracker.ObserveStep(r.state, r.stream_key, r.cur_chunk, r.slot_state[r.cur_chunk & 3u]);
+  }
+  if ((recovered || jumped) && rex::gpu::unlocked::ActiveRate() != 60) {
+    rex::gpu::unlocked::MarkSceneDiscontinuity();
+  }
 }
 
 // Spectator smoothness (sub_824395E0): block retail's loc_82439720 backward rewind when a late duplicate of an
 // already-played or skipped chunk arrives while cur_chunk is not playing, preventing backward jerks and
 // preventing the stale packet from overwriting a buffered future slot sharing (pkt_seq & 3).
+// Also detects retail +4/+5 cursor mutations to arm a next-frame scene discontinuity for unlocked 120/240 FPS.
 REX_HOOK_RAW(sub_824395E0) {
   const uint32_t pkt = ctx.r4.u32;
-  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0) {
-    const uint32_t state = MwLoad32(base, kSpectatorStream + 0u);
-    if (state == 5u) {
+  const bool in_room = g_in_room.load(std::memory_order_relaxed);
+  bool track_jump = false;
+  uint32_t state_before = 0;
+  uint32_t key_before = 0;
+  uint32_t chunk_before = 0;
+  uint32_t sub_before = 0;
+  if (in_room && pkt != 0) {
+    state_before = MwLoad32(base, kSpectatorStream + 0u);
+    if (state_before == 5u) {
+      key_before = MwLoad32(base, kSpectatorStream + 2440u);
+      chunk_before = MwLoad32(base, kSpectatorStream + 4u);
+      sub_before = MwLoad32(base, kSpectatorStream + 8u);
+      track_jump = true;
       const uint32_t pkt_kind = MwLoad32(base, pkt + 29u);
       const uint32_t kind_masked = pkt_kind & 0x7FFFFFFFu;
       if (kind_masked == 4u || kind_masked == 5u) {
-        const uint32_t stream_key = MwLoad32(base, kSpectatorStream + 2440u);
-        const uint32_t cur_chunk = MwLoad32(base, kSpectatorStream + 4u);
-        const uint32_t cur_slot_state = MwLoad32(base, kSpectatorStream + 2420u + (cur_chunk & 3u) * 4u);
+        const uint32_t cur_slot_state = MwLoad32(base, kSpectatorStream + 2420u + (chunk_before & 3u) * 4u);
         const uint32_t pkt_key = MwLoad32(base, pkt + 21u);
         const uint32_t pkt_seq = MwLoad32(base, pkt + 33u);
         bool drop = false;
         {
           std::lock_guard<std::mutex> lk(g_spec_mu);
-          drop = g_spec_tracker.ShouldDropLateRewind(state, stream_key, cur_chunk, cur_slot_state, pkt_kind, pkt_key,
-                                                     pkt_seq);
+          drop = g_spec_tracker.ShouldDropLateRewind(state_before, key_before, chunk_before, cur_slot_state, pkt_kind,
+                                                     pkt_key, pkt_seq);
         }
         if (drop) return;
       }
     }
   }
   __imp__sub_824395E0(ctx, base);
+  if (track_jump) {
+    const uint32_t state_after = MwLoad32(base, kSpectatorStream + 0u);
+    const uint32_t key_after = MwLoad32(base, kSpectatorStream + 2440u);
+    const uint32_t chunk_after = MwLoad32(base, kSpectatorStream + 4u);
+    const uint32_t sub_after = MwLoad32(base, kSpectatorStream + 8u);
+    if (mt::SpectatorPacketJumped(state_before, key_before, chunk_before, sub_before, state_after, key_after,
+                                  chunk_after, sub_after)) {
+      g_spec_discontinuity.store(true, std::memory_order_release);
+    }
+  }
 }
 
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
@@ -1009,6 +1037,8 @@ REX_HOOK_RAW(sub_8242F6E0) {
 
 namespace doa4::rpo::match {
 
+bool TakeSpectatorDiscontinuity() { return g_spec_discontinuity.exchange(false, std::memory_order_acq_rel); }
+
 void OnFightMainMtReseeded(uint8_t* base) {
   const bool in_room = doa4::rpo::gate::InRoom();
   if (!in_room) return;
@@ -1063,6 +1093,7 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
       std::lock_guard<std::mutex> lk(g_spec_mu);
       g_spec_tracker.Reset();
     }
+    g_spec_discontinuity.store(false, std::memory_order_relaxed);
     std::optional<SceneGenSummary> finished_scene_gen;
     {
       std::lock_guard<std::mutex> lk(g_scene_gen_mu);

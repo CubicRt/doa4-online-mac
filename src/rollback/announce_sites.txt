@@ -955,6 +955,7 @@ src/net/np_session.cpp|ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr
 src/net/np_session.cpp|ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];|1|read|v0.13/0.4.0 read of guest memory
+src/net/np_session.cpp|ss.pause_menu = base[doa4::unlocked_fps::kPauseMenuStateAddr];|1|read|online/offline in-fight pause overlay gate for unlocked FPS
 src/net/np_session.cpp|ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);|1|read|v0.13/0.4.0 read of guest memory
 src/net/np_session.cpp|ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);|1|read|v0.13/0.4.0 read of guest memory

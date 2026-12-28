@@ -85,6 +85,7 @@
 #include "../retail/rp_hash.h"
 #include "../retail/rp_switch.h"
 #include "../retail/rpo_chat_hooks.h"
+#include "../retail/rpo_match_hooks.h"
 #include "../retail/rpo_rollback_runtime.h"
 #include "np_core.h"
 #include "np_start_rules.h"
@@ -3684,12 +3685,14 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];
     ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
     ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];
+    ss.pause_menu = base[doa4::unlocked_fps::kPauseMenuStateAddr];
     ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];
     ss.retail_online = rex::memory::load_and_swap<uint32_t>(base + doa4::unlocked_fps::kRetailOnlineFlagAddr);
     ss.time_scale = rex::memory::load_and_swap<float>(base + doa4::unlocked_fps::kTimeScaleAddr);
     ss.np_online = doa4::np::Online();
     ss.freecam_active = doa4::freecam::runtime::Active();
     bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
+    if (doa4::rpo::match::TakeSpectatorDiscontinuity()) allows = false;
 #if defined(DOA4_ROLLBACK)
     if (doa4::np::TakeRbSceneDiscontinuity() || doa4::rpo::rollback::TakeSceneDiscontinuity()) allows = false;
 #endif
@@ -3699,12 +3702,13 @@ REX_HOOK_RAW(sub_824F4498) {
                            (uint64_t(ss.fight_phase) << 16) | (uint64_t(ss.pause_flag) << 24) |
                            (uint64_t(ss.replay_flag) << 32) | (uint64_t(ss.retail_online != 0) << 40) |
                            (uint64_t(ss.time_scale >= 0.99f) << 41) | (uint64_t(ss.np_online) << 42) |
-                           (uint64_t(allows) << 43);
+                           (uint64_t(allows) << 43) | (uint64_t(ss.pause_menu != 0) << 44);
       if (sig != prev_sig) {
         prev_sig = sig;
-        REXLOG_INFO("[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} pause={} replay={} ronline={} tscale={:.3f} nponline={}",
-                    uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.pause_flag,
-                    ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
+        REXLOG_INFO(
+            "[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} pause={} pmenu={} replay={} ronline={} tscale={:.3f} nponline={}",
+            uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.pause_flag, ss.pause_menu,
+            ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
       }
     }
     rex::gpu::unlocked::SetSceneAllows(allows, uf_scene_frame++);
