@@ -1,0 +1,431 @@
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../src/doa4_jukebox_catalog.h"
+#include "../../src/doa4_jukebox_config.h"
+#include "../../src/doa4_jukebox_rules.h"
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+  ++g_checks;
+  if (!cond) {
+    ++g_failures;
+    std::fprintf(stderr, "FAIL line %d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(x) Check((x), #x, __LINE__)
+
+namespace fs = std::filesystem;
+using namespace doa4::jukebox;
+
+void PutBe32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+  buf[off + 0] = uint8_t((v >> 24) & 0xFFu);
+  buf[off + 1] = uint8_t((v >> 16) & 0xFFu);
+  buf[off + 2] = uint8_t((v >> 8) & 0xFFu);
+  buf[off + 3] = uint8_t(v & 0xFFu);
+}
+
+bool WriteMinimalXwbV23(const fs::path& path, uint32_t entry_count) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  constexpr uint32_t kBankDataOff = 0x30u;
+  constexpr uint32_t kBankDataLen = 96u;
+  constexpr uint32_t kEntrySize = 24u;
+  const uint32_t entry_meta_off = kBankDataOff + kBankDataLen;
+  const uint32_t entry_meta_len = entry_count * kEntrySize;
+  const uint32_t data_off = (entry_meta_off + entry_meta_len + 0xFFFu) & ~0xFFFu;
+  std::vector<uint8_t> buf(data_off + 256u, 0u);
+  buf[0] = 'D';
+  buf[1] = 'N';
+  buf[2] = 'B';
+  buf[3] = 'W';
+  PutBe32(buf, 4, 23u);
+  PutBe32(buf, 8, kBankDataOff);
+  PutBe32(buf, 12, kBankDataLen);
+  PutBe32(buf, 16, entry_meta_off);
+  PutBe32(buf, 20, entry_meta_len);
+  PutBe32(buf, 40, data_off);
+  PutBe32(buf, 44, 256u);
+  PutBe32(buf, kBankDataOff, 1u);
+  PutBe32(buf, kBankDataOff + 4, entry_count);
+  PutBe32(buf, kBankDataOff + 72, kEntrySize);
+  for (uint32_t i = 0; i < entry_count; ++i) {
+    const size_t eo = entry_meta_off + size_t(i) * kEntrySize;
+    PutBe32(buf, eo + 0, 1000u << 4);
+    PutBe32(buf, eo + 4, 1u | (2u << 1) | (48000u << 4));
+    PutBe32(buf, eo + 12, 16u);
+  }
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+  return bool(out);
+}
+
+bool TouchFile(const fs::path& path) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write("x", 1);
+  return bool(out);
+}
+
+struct TestEnv {
+  fs::path root;
+  fs::path game_root;
+  fs::path user_data;
+  Catalog catalog;
+
+  TestEnv() {
+    root = fs::temp_directory_path() / "doa4_jukebox_rules_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    game_root = root / "game";
+    user_data = root / "user";
+    CHECK(WriteMinimalXwbV23(game_root / "SOUND" / "bgm_stream.xwb", 86u));
+
+    const fs::path d2 = user_data / "jukebox" / "doa2u";
+    std::vector<TrackInfo> d2_tracks;
+    const char* d2_ids[] = {"doa2u:bgm_doa2_ks", "doa2u:bgm_doa2_ln", "doa2u:bgm_doa2_gn",
+                            "doa2u:bgm_doa2_zk", "doa2u:bgm_doa2_tg"};
+    for (const char* id : d2_ids) {
+      std::string fn = std::string(id + 6) + ".adx";
+      CHECK(TouchFile(d2 / fn));
+      TrackInfo t;
+      t.id = id;
+      t.game = Game::kDoa2u;
+      t.format = AudioFormat::kAdx;
+      t.default_in_pool = true;
+      t.file_path = d2 / fn;
+      d2_tracks.push_back(t);
+    }
+    CHECK(WriteGameManifest(d2 / "manifest.json", Game::kDoa2u, d2_tracks));
+    catalog.Load(game_root, user_data);
+  }
+
+  ~TestEnv() {
+    std::error_code ec;
+    fs::remove_all(root, ec);
+  }
+};
+
+void TestPreviewCutsceneShop() {
+  TestEnv env;
+  Config cfg = DefaultConfig();
+  ApplyPreset(cfg, Preset::kDoa2u);
+  cfg.story_time_attack_mode = StoryMode::kPlaylist;
+  cfg.menu_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_ks"};
+  cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_ks"};
+  cfg.keep_crash_club = false;
+  cfg.keep_halo_stage = false;
+
+  PlaylistEngine engine;
+
+  // Preview always wins over everything else.
+  {
+    PlayContext ctx{0x80000015u, 0, 1, false, true};
+    CHECK(engine.Resolve(ctx, cfg, env.catalog, 1).action == Resolution::Action::kIgnorePreview);
+    ctx.rtm_active = true;
+    CHECK(engine.Resolve(ctx, cfg, env.catalog, 2).action == Resolution::Action::kIgnorePreview);
+  }
+
+  // Cutscene (rtm_active=true) always keeps retail regardless of mode or slots.
+  {
+    const PlayContext cases[] = {
+        {0x80000015u, 0, 1, true, false},
+        {0x80000015u, 3, 1, true, false},
+        {0x8000001fu, 0, 0, true, false},
+        {0x80000022u, 9, 1, true, false},
+    };
+    for (const auto& ctx : cases) {
+      CHECK(engine.Resolve(ctx, cfg, env.catalog, 3).action == Resolution::Action::kKeepRetail);
+    }
+  }
+
+  // Zack's Shop (0x80000020) always keeps retail.
+  {
+    const PlayContext ctx{0x80000020u, 0, 0, false, false};
+    CHECK(engine.Resolve(ctx, cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
+  }
+}
+
+void TestMenuAndSparringSlots() {
+  TestEnv env;
+  Config cfg = DefaultConfig();
+  ApplyPreset(cfg, Preset::kDoa2u);
+  PlaylistEngine engine;
+
+  // Main Menu: kDefault, kPlaylist, kPinned, missing pinned, and same DOA4 cue.
+  {
+    const PlayContext menu{0x8000001fu, 9, 0x13, false, false};  // menu cue overrides stale mode 9
+    cfg.menu_slot = {SlotMode::kDefault, ""};
+    CHECK(engine.Resolve(menu, cfg, env.catalog, 1).action == Resolution::Action::kKeepRetail);
+
+    cfg.menu_slot = {SlotMode::kPlaylist, ""};
+    auto r = engine.Resolve(menu, cfg, env.catalog, 2);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_ks");
+
+    cfg.menu_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_tg"};
+    r = engine.Resolve(menu, cfg, env.catalog, 3);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_tg");
+
+    // Missing/unimported track pinned to Main Menu -> kKeepRetail (Review Focus #2).
+    cfg.menu_slot = {SlotMode::kPinned, "doa3:ks_sng"};
+    CHECK(engine.Resolve(menu, cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
+
+    cfg.menu_slot = {SlotMode::kPinned, "doa2u:does_not_exist"};
+    CHECK(engine.Resolve(menu, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
+
+    cfg.menu_slot = {SlotMode::kPinned, ""};
+    CHECK(engine.Resolve(menu, cfg, env.catalog, 6).action == Resolution::Action::kKeepRetail);
+
+    // Pinned DOA4 menu cue (or alias bgm_ups) playing on menu -> kKeepRetail.
+    cfg.menu_slot = {SlotMode::kPinned, "doa4:bgm_select"};
+    CHECK(engine.Resolve(menu, cfg, env.catalog, 7).action == Resolution::Action::kKeepRetail);
+  }
+
+  // Sparring: game_mode in {9, 10, 0x1B} or cue 0x80000022.
+  {
+    const PlayContext spar_modes[] = {
+        {0x80000015u, 9, 1, false, false},
+        {0x80000015u, 10, 1, false, false},
+        {0x80000015u, 0x1B, 1, false, false},
+        {0x80000022u, 0, 1, false, false},
+    };
+    cfg.sparring_slot = {SlotMode::kDefault, ""};
+    for (const auto& ctx : spar_modes) {
+      CHECK(engine.Resolve(ctx, cfg, env.catalog, 1).action == Resolution::Action::kKeepRetail);
+    }
+
+    cfg.sparring_slot = {SlotMode::kPlaylist, ""};
+    for (const auto& ctx : spar_modes) {
+      CHECK(engine.Resolve(ctx, cfg, env.catalog, 2).action == Resolution::Action::kPlayHostTrack);
+    }
+
+    cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_gn"};
+    auto r = engine.Resolve(spar_modes[0], cfg, env.catalog, 3);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_gn");
+
+    // Missing pinned track on sparring -> kKeepRetail.
+    cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_by"};
+    CHECK(engine.Resolve(spar_modes[0], cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
+
+    // Stage 0x13 && game_mode == 0x0A && keep_crash_club -> kKeepRetail.
+    cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_gn"};
+    cfg.keep_crash_club = true;
+    const PlayContext spar_cc_10{0x80000021u, 0x0A, 0x13, false, false};
+    CHECK(engine.Resolve(spar_cc_10, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
+
+    cfg.keep_crash_club = false;
+    r = engine.Resolve(spar_cc_10, cfg, env.catalog, 6);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_gn");
+
+    // Stage 0x13 && game_mode == 9 (not 0x0A) still uses sparring_slot.
+    cfg.keep_crash_club = true;
+    const PlayContext spar_cc_9{0x80000022u, 9, 0x13, false, false};
+    r = engine.Resolve(spar_cc_9, cfg, env.catalog, 7);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_gn");
+  }
+}
+
+void TestStoryTimeAttackAndVersusStageExceptions() {
+  TestEnv env;
+  Config cfg = DefaultConfig();
+  ApplyPreset(cfg, Preset::kDoa2u);
+  PlaylistEngine engine;
+
+  // Story (3) & Time Attack (4).
+  for (uint8_t mode : {uint8_t(3), uint8_t(4)}) {
+    cfg.story_time_attack_mode = StoryMode::kRetail;
+    CHECK(engine.Resolve({0x80000015u, mode, 1, false, false}, cfg, env.catalog, 1).action ==
+          Resolution::Action::kKeepRetail);
+
+    cfg.story_time_attack_mode = StoryMode::kPlaylist;
+    CHECK(engine.Resolve({0x80000015u, mode, 1, false, false}, cfg, env.catalog, 2).action ==
+          Resolution::Action::kPlayHostTrack);
+
+    cfg.keep_crash_club = true;
+    CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 3).action ==
+          Resolution::Action::kKeepRetail);
+    cfg.keep_crash_club = false;
+    CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 4).action ==
+          Resolution::Action::kPlayHostTrack);
+
+    cfg.keep_halo_stage = true;
+    CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 5).action ==
+          Resolution::Action::kKeepRetail);
+    cfg.keep_halo_stage = false;
+    CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 6).action ==
+          Resolution::Action::kPlayHostTrack);
+  }
+
+  // Versus / Online / Survival / Team / Watch / Replays.
+  for (uint8_t mode : {uint8_t(0), uint8_t(1), uint8_t(2), uint8_t(5), uint8_t(6), uint8_t(7),
+                       uint8_t(8), uint8_t(11), uint8_t(12), uint8_t(13)}) {
+    cfg.versus_mode = VersusMode::kRetail;
+    CHECK(engine.Resolve({0x80000015u, mode, 1, false, false}, cfg, env.catalog, 1).action ==
+          Resolution::Action::kKeepRetail);
+
+    cfg.versus_mode = VersusMode::kPlaylist;
+    cfg.keep_crash_club = true;
+    cfg.keep_halo_stage = true;
+    CHECK(engine.Resolve({0x80000015u, mode, 1, false, false}, cfg, env.catalog, 2).action ==
+          Resolution::Action::kPlayHostTrack);
+    CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 3).action ==
+          Resolution::Action::kKeepRetail);
+    CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 4).action ==
+          Resolution::Action::kKeepRetail);
+
+    cfg.keep_crash_club = false;
+    cfg.keep_halo_stage = false;
+    CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 5).action ==
+          Resolution::Action::kPlayHostTrack);
+    CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 6).action ==
+          Resolution::Action::kPlayHostTrack);
+  }
+}
+
+void TestInOrderShuffleAndSameCue() {
+  TestEnv env;
+  Config cfg = DefaultConfig();
+  ApplyPreset(cfg, Preset::kDoa2u);
+  cfg.play_order = PlayOrder::kInOrder;
+
+  PlaylistEngine engine;
+  const PlayContext fight{0x80000015u, 0, 1, false, false};
+
+  // In-order wraps cleanly across all 5 available DOA2U tracks.
+  std::vector<std::string> expected = {
+      "doa2u:bgm_doa2_ks", "doa2u:bgm_doa2_ln", "doa2u:bgm_doa2_gn",
+      "doa2u:bgm_doa2_zk", "doa2u:bgm_doa2_tg",
+  };
+  for (size_t i = 0; i < 12u; ++i) {
+    auto r = engine.Resolve(fight, cfg, env.catalog, i);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == expected[i % expected.size()]);
+  }
+
+  // Shuffle visits every active track once per cycle and never repeats across refill.
+  cfg.play_order = PlayOrder::kShuffle;
+  engine.ResetShuffle();
+  std::string prev;
+  for (int cycle = 0; cycle < 10; ++cycle) {
+    std::set<std::string> seen;
+    for (size_t i = 0; i < expected.size(); ++i) {
+      // Deliberately reuse a constant seed step to confirm refills stay varied/safe.
+      auto r = engine.Resolve(fight, cfg, env.catalog, 42u);
+      CHECK(r.action == Resolution::Action::kPlayHostTrack);
+      CHECK(r.track_id != prev);
+      CHECK(seen.insert(r.track_id).second);
+      prev = r.track_id;
+    }
+    CHECK(seen.size() == expected.size());
+  }
+
+  // 2-track pool strictly alternates with no consecutive repeat.
+  SetGameBatch(cfg, env.catalog, Game::kDoa2u, Batch::kNone);
+  SetTrackEnabled(cfg, *env.catalog.FindById("doa2u:bgm_doa2_ks"), true);
+  SetTrackEnabled(cfg, *env.catalog.FindById("doa2u:bgm_doa2_ln"), true);
+  engine.ResetShuffle();
+  prev.clear();
+  for (int i = 0; i < 12; ++i) {
+    auto r = engine.Resolve(fight, cfg, env.catalog, uint64_t(i) + 100u);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id != prev);
+    prev = r.track_id;
+  }
+
+  // 1-track pool works without hanging or crashing.
+  SetTrackEnabled(cfg, *env.catalog.FindById("doa2u:bgm_doa2_ln"), false);
+  for (int i = 0; i < 4; ++i) {
+    auto r = engine.Resolve(fight, cfg, env.catalog, uint64_t(i) + 200u);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_ks");
+  }
+
+  // Pool shrink mid-session under InOrder wraps safely.
+  PlaylistEngine shrink_engine;
+  cfg.play_order = PlayOrder::kInOrder;
+  SetGameBatch(cfg, env.catalog, Game::kDoa2u, Batch::kBattleDefaults);
+  CHECK(shrink_engine.Resolve(fight, cfg, env.catalog, 1).track_id == "doa2u:bgm_doa2_ks");
+  CHECK(shrink_engine.Resolve(fight, cfg, env.catalog, 2).track_id == "doa2u:bgm_doa2_ln");
+  CHECK(shrink_engine.Resolve(fight, cfg, env.catalog, 3).track_id == "doa2u:bgm_doa2_gn");
+  SetGameBatch(cfg, env.catalog, Game::kDoa2u, Batch::kNone);
+  SetTrackEnabled(cfg, *env.catalog.FindById("doa2u:bgm_doa2_ks"), true);
+  CHECK(shrink_engine.Resolve(fight, cfg, env.catalog, 4).track_id == "doa2u:bgm_doa2_ks");
+
+  // Same DOA4 cue (both primary and alias) -> kKeepRetail, and advances cursor.
+  ApplyPreset(cfg, Preset::kDoa4);
+  SetGameBatch(cfg, env.catalog, Game::kDoa4, Batch::kNone);
+  SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_bas"), true);
+  SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_kas"), true);
+  cfg.play_order = PlayOrder::kInOrder;
+  PlaylistEngine doa4_engine;
+  CHECK(doa4_engine.Resolve({0x80000003u, 0, 1, false, false}, cfg, env.catalog, 1).action ==
+        Resolution::Action::kKeepRetail);  // bgm_bas primary
+  CHECK(doa4_engine.Resolve({0x80000003u, 0, 1, false, false}, cfg, env.catalog, 2).track_id ==
+        "doa4:bgm_kas");
+  CHECK(doa4_engine.Resolve({0x80000004u, 0, 1, false, false}, cfg, env.catalog, 3).action ==
+        Resolution::Action::kKeepRetail);  // bgm_bas_doa2 alias
+}
+
+void TestEmptyPoolFallbacks() {
+  TestEnv env;
+  PlaylistEngine engine;
+  const PlayContext fight{0x80000015u, 0, 1, false, false};
+
+  // All games unchecked.
+  Config cfg = DefaultConfig();
+  cfg.versus_mode = VersusMode::kPlaylist;
+  cfg.enabled_games = {false, false, false, false};
+  CHECK(engine.Resolve(fight, cfg, env.catalog, 1).action == Resolution::Action::kKeepRetail);
+  cfg.play_order = PlayOrder::kShuffle;
+  CHECK(engine.Resolve(fight, cfg, env.catalog, 2).action == Resolution::Action::kKeepRetail);
+
+  // Game enabled, all tracks unchecked.
+  ApplyPreset(cfg, Preset::kDoa2u);
+  SetGameBatch(cfg, env.catalog, Game::kDoa2u, Batch::kNone);
+  CHECK(engine.Resolve(fight, cfg, env.catalog, 3).action == Resolution::Action::kKeepRetail);
+
+  // Game enabled, tracks checked, but files deleted on disk and catalog reloaded.
+  ApplyPreset(cfg, Preset::kDoa2u);
+  std::error_code ec;
+  fs::remove_all(env.user_data / "jukebox" / "doa2u", ec);
+  env.catalog.Load(env.game_root, env.user_data);
+  CHECK(env.catalog.ImportedCount(Game::kDoa2u) == 0u);
+  CHECK(engine.Resolve(fight, cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
+  cfg.play_order = PlayOrder::kShuffle;
+  CHECK(engine.Resolve(fight, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
+}
+
+}  // namespace
+
+int main() {
+  TestPreviewCutsceneShop();
+  TestMenuAndSparringSlots();
+  TestStoryTimeAttackAndVersusStageExceptions();
+  TestInOrderShuffleAndSameCue();
+  TestEmptyPoolFallbacks();
+  if (g_failures != 0) {
+    std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}
