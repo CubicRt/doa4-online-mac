@@ -1041,9 +1041,21 @@ MusicResult ImportGameMusic(Game game, const fs::path& source, const fs::path& u
   }
 
   EmitProgress(progress, "Swapping", track_count, track_count, 0.98f);
+  if (IsCancelled(cancelled)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kCancelled;
+    res.detail = "Import cancelled";
+    return res;
+  }
   // Release open playback handles on the existing <game> folder BEFORE moving it.
   if (before_swap_release) {
     before_swap_release(game);
+  }
+  if (IsCancelled(cancelled)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kCancelled;
+    res.detail = "Import cancelled";
+    return res;
   }
 
   RemoveDirQuiet(old_dir);
@@ -1156,7 +1168,13 @@ bool Runner::Start(RunRequest request) {
               });
             }
           },
-          before_swap);
+          [&state, &before_swap](Game g) {
+            if (state->disarmed.load(std::memory_order_acquire) ||
+                state->cancel.load(std::memory_order_acquire)) {
+              return;
+            }
+            if (before_swap) before_swap(g);
+          });
     } catch (const std::exception& ex) {
       res.outcome = MusicOutcome::kFailed;
       res.detail = ex.what();
@@ -1176,9 +1194,12 @@ bool Runner::Start(RunRequest request) {
     state->cv.notify_all();
 
     if (notify_result) {
-      dispatch(state, [state, res]() {
-        if (state->on_result) state->on_result(res);
-      });
+      try {
+        dispatch(state, [state, res]() {
+          if (state->on_result) state->on_result(res);
+        });
+      } catch (...) {
+      }
     }
   });
 

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -852,6 +853,147 @@ void TestRunnerLifecycle() {
   CHECK(!fs::exists(ud / "jukebox" / "doax2.new"));
 }
 
+void TestRunnerThrowingCallbacksDoNotTerminate() {
+  ScopedTempDir tmp("runner_throw");
+  const fs::path src = tmp.path / "disc";
+  const fs::path ud = tmp.path / "ud";
+  const auto adx = BuildAdxV3(44100u, 2u, 22050u, false, 0u, 0u);
+  WriteBytes(src / "bgm.afs", BuildAfs({{"bgm_doa2_ks.adx", adx}}, true));
+
+  // Subcase A: throwing post() on result dispatch must not terminate the process.
+  {
+    Runner runner;
+    Runner::RunRequest req;
+    req.game = Game::kDoa2u;
+    req.source = src;
+    req.user_data = ud;
+    req.reference_lufs = -18.0;
+    req.post = [](std::function<void()>) { throw std::runtime_error("ui queue closed"); };
+    req.on_result = [](const MusicResult&) {};
+
+    CHECK(runner.Start(std::move(req)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (runner.busy() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(!runner.busy());
+    CHECK(runner.result().has_value());
+    CHECK(runner.result()->outcome == MusicOutcome::kReady);
+  }
+
+  // Subcase B: throwing synchronous on_result (null post) must not terminate the process.
+  {
+    Runner runner;
+    Runner::RunRequest req;
+    req.game = Game::kDoa2u;
+    req.source = src;
+    req.user_data = ud;
+    req.reference_lufs = -18.0;
+    req.on_result = [](const MusicResult&) { throw std::runtime_error("on_result boom"); };
+
+    CHECK(runner.Start(std::move(req)));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (runner.busy() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(!runner.busy());
+    CHECK(runner.result().has_value());
+    CHECK(runner.result()->outcome == MusicOutcome::kReady);
+  }
+}
+
+void TestCancelBeforeSwapSkipsReleaseAndPreservesExisting() {
+  ScopedTempDir tmp("cancel_swap");
+  const fs::path ud = tmp.path / "ud";
+  const std::string sentinel_json = "{\"version\":1,\"game\":\"doa2u\",\"tracks\":[]}";
+
+  // Subcase A: cancel triggered during EmitProgress("Swapping") aborts before release/rename.
+  {
+    const fs::path src = tmp.path / "doa2u_disc";
+    const auto adx = BuildAdxV3(44100u, 2u, 22050u, false, 0u, 0u);
+    WriteBytes(src / "bgm.afs", BuildAfs({{"bgm_doa2_ks.adx", adx}}, true));
+
+    const fs::path existing_manifest = ud / "jukebox" / "doa2u" / "manifest.json";
+    WriteText(existing_manifest, sentinel_json);
+
+    std::atomic<bool> cancel_flag{false};
+    bool saw_swapping = false;
+    int release_calls = 0;
+    DecodeCallbacks decoders;
+    const auto res = ImportGameMusic(
+        Game::kDoa2u, src, ud, -18.0, decoders,
+        [&] { return cancel_flag.load(); },
+        [&](const MusicProgress& p) {
+          if (p.phase == "Swapping") {
+            saw_swapping = true;
+            cancel_flag.store(true);
+          }
+        },
+        [&](Game) { ++release_calls; });
+
+    CHECK(saw_swapping);
+    CHECK(res.outcome == MusicOutcome::kCancelled);
+    CHECK(release_calls == 0);
+    CHECK(ReadText(existing_manifest) == sentinel_json);
+    CHECK(!fs::exists(ud / "jukebox" / "doa2u.new"));
+    CHECK(!fs::exists(ud / "jukebox" / "doa2u.old"));
+  }
+
+  // Subcase B: detached worker after Runner::Shutdown() timeout never calls before_swap_release
+  // or replaces <game>/.
+  {
+    const fs::path dx_src = tmp.path / "dx_disc";
+    WriteBytes(dx_src / "dat" / "sound" / "songs" / "BWitched.mp3", BuildId3v23Mp3("T", "A"));
+    const std::string dx_sentinel = "{\"version\":1,\"game\":\"doax2\",\"tracks\":[]}";
+    const fs::path dx_manifest = ud / "jukebox" / "doax2" / "manifest.json";
+    WriteText(dx_manifest, dx_sentinel);
+
+    auto entered_decode = std::make_shared<std::atomic<bool>>(false);
+    auto release_decode = std::make_shared<std::atomic<bool>>(false);
+    auto release_calls = std::make_shared<std::atomic<int>>(0);
+
+    Runner runner;
+    Runner::RunRequest req;
+    req.game = Game::kDoaX2;
+    req.source = dx_src;
+    req.user_data = ud;
+    req.reference_lufs = -18.0;
+    req.decoders.decode_mp3 = [entered_decode, release_decode](const fs::path&,
+                                                               const PcmFloatSink& sink) -> bool {
+      entered_decode->store(true);
+      while (!release_decode->load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      // Ignore sink returning false and return true to ensure post-decode guards still block swap.
+      std::vector<float> pcm(512u * 2u, 0.1f);
+      sink(pcm.data(), 512u, 44100u, 2u);
+      return true;
+    };
+    req.before_swap_release = [release_calls](Game) { ++(*release_calls); };
+
+    CHECK(runner.Start(std::move(req)));
+    const auto enter_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!entered_decode->load() && std::chrono::steady_clock::now() < enter_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(entered_decode->load());
+
+    // Bound expires while blocked in decode_mp3, so Shutdown detaches with disarmed+cancel set.
+    CHECK(!runner.Shutdown(std::chrono::milliseconds(50)));
+    release_decode->store(true);
+
+    const auto exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (runner.busy() && std::chrono::steady_clock::now() < exit_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(!runner.busy());
+    CHECK(release_calls->load() == 0);
+    CHECK(ReadText(dx_manifest) == dx_sentinel);
+    CHECK(!fs::exists(ud / "jukebox" / "doax2.new"));
+    CHECK(!fs::exists(ud / "jukebox" / "doax2.old"));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -862,6 +1004,8 @@ int main() {
   TestWrongSourceAndCancel();
   TestXdvdfsIsoExtraction();
   TestRunnerLifecycle();
+  TestRunnerThrowingCallbacksDoNotTerminate();
+  TestCancelBeforeSwapSkipsReleaseAndPreservesExisting();
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
