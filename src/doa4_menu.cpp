@@ -66,6 +66,7 @@
 #include "doa4_freecam_runtime.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
+#include "doa4_jukebox_import_gate.h"
 #include "doa4_language.h"
 #include "doa4_online_chat.h"
 #include "doa4_photo_win.h"
@@ -909,9 +910,25 @@ bool MenuDialog::SuitsImportEnabled(std::string* why) const {
 
 void MenuDialog::StartSuitsImport() {
   if (!host_.suits_import) return;
-  std::string why;
-  if (!SuitsImportEnabled(&why)) {
-    REXLOG_INFO("[doa4][SUITS] import: start refused: {}", why);
+  std::string costume_why;
+  const bool costumes_ok = SuitsImportEnabled(&costume_why);
+  if (host_.suits_music.runner && host_.suits_music.want_costumes && host_.suits_music.want_music &&
+      host_.suits_music.start) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoaX2, !host_.suits_import->source().empty(), *host_.suits_music.want_costumes,
+        *host_.suits_music.want_music, costume_why, session_locked, host_.suits_music.runner->busy());
+    if (!gate.start_enabled) {
+      REXLOG_INFO("[doa4][SUITS] import: start refused: {}", gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.suits_music.want_costumes && gate.costumes_enabled;
+    const bool do_music = *host_.suits_music.want_music && gate.music_enabled;
+    host_.suits_music.start(do_costumes, do_music, host_.suits_import->source());
+    return;
+  }
+  if (!costumes_ok) {
+    REXLOG_INFO("[doa4][SUITS] import: start refused: {}", costume_why);
     return;
   }
   const MenuHost::SuitsImportInfo info = host_.suits_import_info ? host_.suits_import_info() : MenuHost::SuitsImportInfo{};
@@ -2770,6 +2787,23 @@ void MenuDialog::DrawSuitsImport() {
   std::string why;
   const bool choosing = flow.stage() == suits_import::Stage::kChoose;
   const bool enabled = SuitsImportEnabled(&why);
+  const bool has_music = host_.suits_music.runner && host_.suits_music.want_costumes && host_.suits_music.want_music;
+  if (has_music) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    hooks.want_costumes = host_.suits_music.want_costumes;
+    hooks.want_music = host_.suits_music.want_music;
+    hooks.costumes_enabled = enabled;
+    hooks.costumes_disabled_text = why;
+    hooks.music_enabled = !session_locked;
+    hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
+    auto* mr = host_.suits_music.runner;
+    hooks.music_busy = mr->busy();
+    if (hooks.music_busy) hooks.music_progress = mr->progress();
+    hooks.music_result = mr->result();
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+    suits_import::DrawSuitImport(flow, hooks);
+    return;
+  }
   ImGui::BeginDisabled(choosing && !enabled);
   suits_import::DrawSuitImport(flow, hooks);
   ImGui::EndDisabled();
@@ -2788,6 +2822,20 @@ void MenuDialog::DrawDoa2uImport() {
   hooks.import_label = "Import DOA2U (NTSC) costumes...";
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa2uImportEnabled(&hooks.disabled_text);
+  if (host_.doa2u_music.runner && host_.doa2u_music.want_costumes && host_.doa2u_music.want_music) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    hooks.want_costumes = host_.doa2u_music.want_costumes;
+    hooks.want_music = host_.doa2u_music.want_music;
+    hooks.costumes_enabled = hooks.enabled;
+    hooks.costumes_disabled_text = hooks.disabled_text;
+    hooks.music_enabled = !session_locked;
+    hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
+    auto* mr = host_.doa2u_music.runner;
+    hooks.music_busy = mr->busy();
+    if (hooks.music_busy) hooks.music_progress = mr->progress();
+    hooks.music_result = mr->result();
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+  }
   if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
   // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
   const bool ready = flow.stage() == doa2u_import::Stage::kResult && flow.result() &&
@@ -2819,9 +2867,25 @@ bool MenuDialog::Doa2uImportEnabled(std::string* why) const {
 
 void MenuDialog::StartDoa2uImport() {
   if (!host_.doa2u_import) return;
-  std::string why;
-  if (!Doa2uImportEnabled(&why)) {
-    REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", why);
+  std::string costume_why;
+  const bool costumes_ok = Doa2uImportEnabled(&costume_why);
+  if (host_.doa2u_music.runner && host_.doa2u_music.want_costumes && host_.doa2u_music.want_music &&
+      host_.doa2u_music.start) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoa2u, !host_.doa2u_import->source().empty(), *host_.doa2u_music.want_costumes,
+        *host_.doa2u_music.want_music, costume_why, session_locked, host_.doa2u_music.runner->busy());
+    if (!gate.start_enabled) {
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.doa2u_music.want_costumes && gate.costumes_enabled;
+    const bool do_music = *host_.doa2u_music.want_music && gate.music_enabled;
+    host_.doa2u_music.start(do_costumes, do_music, host_.doa2u_import->source());
+    return;
+  }
+  if (!costumes_ok) {
+    REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", costume_why);
     return;
   }
   const MenuHost::Doa2uImportInfo info = host_.doa2u_import_info ? host_.doa2u_import_info() : MenuHost::Doa2uImportInfo{};
@@ -2843,6 +2907,20 @@ void MenuDialog::DrawDoa3Import() {
   hooks.import_label = "Import DOA3 (Japan) costumes...";
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa3ImportEnabled(&hooks.disabled_text);
+  if (host_.doa3_music.runner && host_.doa3_music.want_costumes && host_.doa3_music.want_music) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    hooks.want_costumes = host_.doa3_music.want_costumes;
+    hooks.want_music = host_.doa3_music.want_music;
+    hooks.costumes_enabled = hooks.enabled;
+    hooks.costumes_disabled_text = hooks.disabled_text;
+    hooks.music_enabled = !session_locked;
+    hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
+    auto* mr = host_.doa3_music.runner;
+    hooks.music_busy = mr->busy();
+    if (hooks.music_busy) hooks.music_progress = mr->progress();
+    hooks.music_result = mr->result();
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+  }
   if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
   // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
   const bool ready = flow.stage() == doa3_import::Stage::kResult && flow.result() &&
@@ -2871,9 +2949,25 @@ bool MenuDialog::Doa3ImportEnabled(std::string* why) const {
 
 void MenuDialog::StartDoa3Import() {
   if (!host_.doa3_import) return;
-  std::string why;
-  if (!Doa3ImportEnabled(&why)) {
-    REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", why);
+  std::string costume_why;
+  const bool costumes_ok = Doa3ImportEnabled(&costume_why);
+  if (host_.doa3_music.runner && host_.doa3_music.want_costumes && host_.doa3_music.want_music &&
+      host_.doa3_music.start) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoa3, !host_.doa3_import->source().empty(), *host_.doa3_music.want_costumes,
+        *host_.doa3_music.want_music, costume_why, session_locked, host_.doa3_music.runner->busy());
+    if (!gate.start_enabled) {
+      REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.doa3_music.want_costumes && gate.costumes_enabled;
+    const bool do_music = *host_.doa3_music.want_music && gate.music_enabled;
+    host_.doa3_music.start(do_costumes, do_music, host_.doa3_import->source());
+    return;
+  }
+  if (!costumes_ok) {
+    REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", costume_why);
     return;
   }
   const MenuHost::Doa3ImportInfo info = host_.doa3_import_info ? host_.doa3_import_info() : MenuHost::Doa3ImportInfo{};
@@ -3635,8 +3729,11 @@ void MenuDialog::DrawGameTab() {
     const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
     const bool doa3_busy = host_.doa3_import && host_.doa3_import->busy();
     const bool suits_busy = host_.suits_import && host_.suits_import->busy();
+    const bool music_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+                            (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
+                            (host_.doa3_music.runner && host_.doa3_music.runner->busy());
     const bool saves_change_disabled =
-        host_.user_data_from_command_line || session_locked || doa2u_busy || doa3_busy || suits_busy;
+        host_.user_data_from_command_line || session_locked || doa2u_busy || doa3_busy || suits_busy || music_busy;
     ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
     if (host_.user_data_from_command_line) {
       ImGui::TextWrapped("%s", "Chosen on the command line (--user_data_root).");

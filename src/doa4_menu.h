@@ -41,6 +41,7 @@
 #include "doa4_friends_view.h"
 #include "doa4_guest.h"
 #include "doa4_hotkeys.h"
+#include "doa4_jukebox_import.h"
 #include "doa4_online_tab.h"
 #include "doa4_online_view.h"
 #include "doa4_pad_calibration_ui.h"
@@ -168,6 +169,17 @@ struct MenuHost {
     std::string swap_problem, reimport_note;
   };
   std::function<Doa3ImportInfo()> doa3_import_info;
+  // Jukebox music import runners & checkbox preferences (Task 6): borrowed from the app (shut down after this menu
+  // closes, so closing Esc never cancels a running music import and posted callbacks never reference MenuDialog).
+  struct MusicImportHooks {
+    jukebox_import::Runner* runner = nullptr;
+    bool* want_costumes = nullptr;
+    bool* want_music = nullptr;
+    std::function<void(bool do_costumes, bool do_music, const std::filesystem::path& source)> start;
+  };
+  MusicImportHooks suits_music;
+  MusicImportHooks doa2u_music;
+  MusicImportHooks doa3_music;
   std::filesystem::path save_dir;  // the ups.dat save package folder, or empty
   // Where the one-time save backup goes: outside the folder the game lists
   // its saves from.

@@ -6,6 +6,7 @@
 
 #include <string>
 
+#include "doa4_jukebox_import_gate.h"
 #include "doa4_utf8.h"
 
 namespace doa4::suits_import {
@@ -22,16 +23,55 @@ void Wrapped(const std::string& text, const ImVec4* color = nullptr) {
   ImGui::PopTextWrapPos();
 }
 
-void Section(Flow& flow, const DrawHooks& hooks) {
+void WrappedDisabled(const std::string& text) {
+  if (text.empty()) return;
+  const ImVec4 muted = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+  Wrapped(text, &muted);
+}
+
+void DrawMusicStatus(const DrawHooks& hooks, const ImVec4& green, const ImVec4& amber, const ImVec4& red) {
+  if (hooks.music_busy) {
+    if (hooks.music_progress) {
+      const auto& p = *hooks.music_progress;
+      ImGui::ProgressBar(p.fraction, ImVec2(-1.0f, 0.0f));
+      std::string text = p.phase.empty() ? std::string("Importing music") : p.phase;
+      if (p.total > 0) {
+        text += ": " + std::to_string(p.done) + " / " + std::to_string(p.total);
+      }
+      Wrapped(text);
+    } else {
+      ImGui::ProgressBar(0.0f, ImVec2(-1.0f, 0.0f));
+      Wrapped("Importing music...");
+    }
+    if (hooks.cancel_music && ImGui::Button("Cancel music##suits")) hooks.cancel_music();
+    return;
+  }
+  if (!hooks.music_result) return;
+  const auto& r = *hooks.music_result;
+  if (r.outcome == jukebox_import::MusicOutcome::kReady) {
+    const std::string noun = (r.tracks_imported == 1) ? "track" : "tracks";
+    Wrapped("Music ready (" + std::to_string(r.tracks_imported) + " " + noun +
+                "). Ready now in Settings -> Jukebox (no restart needed).",
+            &green);
+  } else if (r.outcome == jukebox_import::MusicOutcome::kCancelled) {
+    Wrapped("Music import cancelled.", &amber);
+  } else {
+    Wrapped(r.detail.empty() ? std::string("Music import failed.") : ("Music import failed: " + r.detail), &red);
+  }
+}
+
+void Section(Flow& flow, const DrawHooks& hooks, bool choose_enabled) {
   Wrapped(std::string(kSectionTitle));
+  ImGui::BeginDisabled(!choose_enabled);
   if (ImGui::Button("Choose disc image (.iso)...##suits")) hooks.defer([&flow] { flow.ChooseImage(); });
   ImGui::SameLine();
   ImGui::AlignTextToFramePadding();
   ImGui::TextUnformatted("or");
   ImGui::SameLine();
   if (ImGui::Button("Choose extracted folder...##suits")) hooks.defer([&flow] { flow.ChooseFolder(); });
+  ImGui::EndDisabled();
   DrawSuitChosenLine(flow);
-  if (!flow.source().empty()) {
+  if (!flow.source().empty() && choose_enabled) {
     ImGui::SameLine();
     if (ImGui::SmallButton("Clear##suits")) flow.Clear();
   }
@@ -47,30 +87,78 @@ void DrawSuitChosenLine(const Flow& flow) {
 }
 
 void DrawSuitImport(Flow& flow, const DrawHooks& hooks) {
-  const ImVec4 red(1.0f, 0.45f, 0.4f, 1.0f), green(0.55f, 0.9f, 0.55f, 1.0f);
+  const ImVec4 red(1.0f, 0.45f, 0.4f, 1.0f), green(0.55f, 0.9f, 0.55f, 1.0f), amber(1.0f, 0.8f, 0.4f, 1.0f);
   switch (flow.stage()) {
-    case Stage::kChoose:
-      Section(flow, hooks);
+    case Stage::kChoose: {
+      const bool has_checks = hooks.want_costumes && hooks.want_music;
+      if (!has_checks) {
+        Section(flow, hooks, hooks.costumes_enabled);
+        if (hooks.start_import) {
+          ImGui::BeginDisabled(!hooks.costumes_enabled || flow.source().empty());
+          const std::string label =
+              (hooks.import_label.empty() ? std::string("Import") : hooks.import_label) + "##suits";
+          if (ImGui::Button(label.c_str())) hooks.defer(hooks.start_import);
+          ImGui::EndDisabled();
+        }
+        if (!hooks.costumes_enabled && !hooks.costumes_disabled_text.empty()) {
+          WrappedDisabled(hooks.costumes_disabled_text);
+        }
+        DrawMusicStatus(hooks, green, amber, red);
+        break;
+      }
+
+      const bool session_locked = !hooks.music_enabled && !hooks.music_busy;
+      const std::string costume_why =
+          hooks.costumes_enabled ? std::string()
+                                 : (hooks.costumes_disabled_text.empty() ? std::string("unavailable")
+                                                                         : hooks.costumes_disabled_text);
+      const jukebox_import::CheckGate gate = jukebox_import::EvaluateGate(
+          jukebox::Game::kDoaX2, !flow.source().empty(), *hooks.want_costumes, *hooks.want_music,
+          costume_why, session_locked, hooks.music_busy);
+      const bool choose_enabled = !hooks.music_busy && (gate.costumes_enabled || gate.music_enabled);
+      Section(flow, hooks, choose_enabled);
+
+      ImGui::BeginDisabled(hooks.music_busy || !gate.costumes_enabled);
+      ImGui::Checkbox("Swimsuits & accessories##suits_costumes", hooks.want_costumes);
+      ImGui::EndDisabled();
+      if (!gate.costumes_enabled && !gate.costumes_why.empty()) {
+        WrappedDisabled(gate.costumes_why);
+      }
+
+      ImGui::BeginDisabled(hooks.music_busy || !gate.music_enabled);
+      ImGui::Checkbox("Music tracks (21 songs)##suits_music", hooks.want_music);
+      ImGui::EndDisabled();
+      if (!gate.music_enabled && !hooks.music_busy) {
+        WrappedDisabled(hooks.music_disabled_text.empty() ? gate.music_why : hooks.music_disabled_text);
+      }
+
       if (hooks.start_import) {
-        ImGui::BeginDisabled(flow.source().empty());
-        const std::string label = (hooks.import_label.empty() ? std::string("Import") : hooks.import_label) + "##suits";
+        ImGui::BeginDisabled(!gate.start_enabled);
+        const std::string label = gate.button_label + "##suits";
         if (ImGui::Button(label.c_str())) hooks.defer(hooks.start_import);
         ImGui::EndDisabled();
+        if (!gate.start_enabled && !gate.start_why.empty()) {
+          const std::string start_why =
+              (session_locked && !hooks.music_disabled_text.empty()) ? hooks.music_disabled_text : gate.start_why;
+          WrappedDisabled(start_why);
+        }
       }
+      DrawMusicStatus(hooks, green, amber, red);
       break;
+    }
     case Stage::kRunning: {
       DrawSuitChosenLine(flow);
       const suitconv::Progress p = flow.progress();
       ImGui::ProgressBar(float(p.fraction), ImVec2(-1.0f, 0.0f));
       ImGui::TextUnformatted(PhaseText(p).c_str());
       if (ImGui::Button("Cancel##suits")) flow.Cancel();
+      DrawMusicStatus(hooks, green, amber, red);
       break;
     }
     case Stage::kResult: {
       const bool good = flow.result() && (flow.result()->outcome == suitconv::Outcome::kImported ||
                                           flow.result()->outcome == suitconv::Outcome::kImportedWithSkips ||
                                           flow.result()->outcome == suitconv::Outcome::kSwapPending);
-      const ImVec4 amber(1.0f, 0.8f, 0.4f, 1.0f);
       const auto* acc = (flow.result() && flow.result()->accessories) ? &*flow.result()->accessories : nullptr;
       const bool acc_warn = good && acc &&
                             (acc->status == acc::AccJobStatus::kSkippedNoItm ||
@@ -84,6 +172,7 @@ void DrawSuitImport(Flow& flow, const DrawHooks& hooks) {
         }
         Wrapped(line, col);
       }
+      DrawMusicStatus(hooks, green, amber, red);
       if (flow.auto_start()) {
         hooks.start_game();
         ImGui::TextUnformatted("Starting...");

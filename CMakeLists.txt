@@ -195,6 +195,14 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa3_import_swap.cpp
     src/doa4_doa3_import_flow.cpp
     src/doa4_doa3_import_view.cpp
+    # Jukebox (Tasks 3-5): pure audio decoders, loudness meter, container parsers, catalog, config, rules, and music importer.
+    src/doa4_jukebox_adx.cpp
+    src/doa4_jukebox_loudness.cpp
+    src/doa4_jukebox_containers.cpp
+    src/doa4_jukebox_catalog.cpp
+    src/doa4_jukebox_config.cpp
+    src/doa4_jukebox_rules.cpp
+    src/doa4_jukebox_import.cpp
     # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
     # below) and the game's pin and deps.
     src/doa4_doa2u_importer_get.cpp
@@ -466,7 +474,8 @@ else()
 endif()
 
 rexglue_setup_target(dead_or_alive_4)
-target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
+target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common rex::apu)
+target_link_libraries(dead_or_alive_4_common PRIVATE rex::apu)
 
 if(DOA4_UNIFIED_ROLLBACK)
     foreach(_doa4_rb_u dead_or_alive_4 dead_or_alive_4_common)

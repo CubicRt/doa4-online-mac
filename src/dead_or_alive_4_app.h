@@ -33,6 +33,7 @@
 
 #include <rex/app/app.h>
 #include <rex/app/title_app.h>
+#include <rex/apu/audio_decode.h>
 #include <rex/cli.h>
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
@@ -96,6 +97,9 @@
 #include "doa4_graphics.h"
 #include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
+#include "doa4_jukebox_containers.h"
+#include "doa4_jukebox_import.h"
+#include "doa4_jukebox_import_gate.h"
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
 #include "doa4_language.h"
@@ -765,6 +769,287 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return info;
   }
 
+  // ---- Jukebox music import runners (Task 6; runtime swap/reload wired in Task 7) ----------------------------------
+  void BeforeMusicSwapRelease(doa4::jukebox::Game game) { (void)game; }
+  void OnMusicCatalogReloaded() {}
+
+  // Captures nothing so even a worker detached after a shutdown timeout can never touch `this`.
+  static doa4::jukebox_import::DecodeCallbacks MakeJukeboxDecoders() {
+    doa4::jukebox_import::DecodeCallbacks cbs;
+    cbs.decode_xma = [](std::span<const uint8_t> data, uint32_t sample_rate, uint32_t channels,
+                        uint32_t block_size) -> std::optional<doa4::jukebox_import::DecodedPcm16> {
+      rex::apu::XmaFormat fmt;
+      fmt.codec = rex::apu::XmaCodec::kXma2;
+      fmt.sample_rate = sample_rate;
+      fmt.channels = channels;
+      fmt.block_size = block_size;
+      auto res = rex::apu::DecodeXmaBuffer(data, fmt);
+      if (!res) return std::nullopt;
+      doa4::jukebox_import::DecodedPcm16 out;
+      out.samples = std::move(res->samples);
+      out.sample_rate = res->sample_rate;
+      out.channels = res->channels;
+      return out;
+    };
+    cbs.decode_mp3 = [](const std::filesystem::path& mp3_path,
+                        const doa4::jukebox_import::PcmFloatSink& sink) -> bool {
+      if (!sink) return false;
+      std::error_code ec;
+      const uint64_t file_size = std::filesystem::file_size(mp3_path, ec);
+      if (ec || file_size == 0u) return false;
+
+      std::ifstream ifs(mp3_path, std::ios::binary);
+      if (!ifs.is_open()) return false;
+
+      // Skip leading ID3v2 header bytes before feeding FFmpeg's MP3 parser to avoid "Header missing" warnings.
+      size_t skip_front = 0u;
+      std::array<uint8_t, 10> hdr{};
+      ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+      const auto hdr_read = static_cast<size_t>(ifs.gcount());
+      if (hdr_read == hdr.size()) {
+        const auto tags = doa4::jukebox::containers::ParseId3Tags(
+            std::span<const uint8_t>(hdr.data(), hdr_read), {});
+        skip_front = tags.id3v2_size;
+      }
+      if (skip_front >= file_size) return false;
+
+      // Trim trailing 128-byte ID3v1 tag when present so EOF is not fed metadata bytes.
+      uint64_t audio_end = file_size;
+      if (file_size - skip_front >= 128u) {
+        std::array<uint8_t, 3> tag_sig{};
+        ifs.clear();
+        ifs.seekg(static_cast<std::streamoff>(file_size - 128u), std::ios::beg);
+        ifs.read(reinterpret_cast<char*>(tag_sig.data()), 3);
+        if (ifs.gcount() == 3 && tag_sig[0] == 'T' && tag_sig[1] == 'A' && tag_sig[2] == 'G') {
+          audio_end = file_size - 128u;
+        }
+      }
+      if (audio_end <= skip_front) return false;
+
+      rex::apu::Mp3StreamDecoder decoder;
+      if (!decoder.Open()) return false;
+
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(skip_front), std::ios::beg);
+      if (!ifs) return false;
+
+      constexpr size_t kChunkBytes = 16u * 1024u;
+      std::vector<uint8_t> chunk(kChunkBytes);
+      std::vector<float> pcm;
+      uint32_t sample_rate = 0u;
+      uint32_t channels = 0u;
+      bool decoded_any = false;
+      uint64_t remaining = audio_end - skip_front;
+
+      while (remaining > 0u) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, remaining));
+        ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
+        const auto got = static_cast<size_t>(ifs.gcount());
+        if (got == 0u) return false;
+        remaining -= got;
+
+        pcm.clear();
+        auto dec_res = decoder.DecodeBytes(std::span<const uint8_t>(chunk.data(), got), pcm, sample_rate, channels);
+        if (!dec_res) return false;
+
+        if (!pcm.empty() && sample_rate > 0u && channels > 0u) {
+          const size_t frames = pcm.size() / channels;
+          if (frames > 0u) {
+            decoded_any = true;
+            if (!sink(pcm.data(), frames, sample_rate, channels)) return false;
+          }
+        }
+      }
+      return decoded_any;
+    };
+    return cbs;
+  }
+
+  doa4::jukebox_import::Runner* MusicRunnerFor(doa4::jukebox::Game game) {
+    switch (game) {
+      case doa4::jukebox::Game::kDoaX2:
+        return &doax2_music_runner_;
+      case doa4::jukebox::Game::kDoa2u:
+        return &doa2u_music_runner_;
+      case doa4::jukebox::Game::kDoa3:
+        return &doa3_music_runner_;
+      case doa4::jukebox::Game::kDoa4:
+      case doa4::jukebox::Game::kCount:
+        return nullptr;
+    }
+    return nullptr;
+  }
+
+  void StartMusicImport(doa4::jukebox::Game game, const std::filesystem::path& source,
+                        const std::filesystem::path& user_data,
+                        std::function<void()> on_done_not_cancelled = {}) {
+    doa4::jukebox_import::Runner* runner = MusicRunnerFor(game);
+    if (!runner) return;
+    const char* name = doa4::jukebox::GameDisplayName(game);
+    if (source.empty() || user_data.empty()) {
+      REXLOG_WARN("[doa4][JUKEBOX] {} music import refused: source or user data folder is empty", name);
+      return;
+    }
+    doa4::jukebox_import::Runner::RunRequest req;
+    req.game = game;
+    req.source = source;
+    req.user_data = user_data;
+    if (game == doa4::jukebox::Game::kDoaX2) {
+      req.decoders = MakeJukeboxDecoders();
+    }
+    req.before_swap_release = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
+    req.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    req.on_result = [this, name, on_done = std::move(on_done_not_cancelled)](
+                        const doa4::jukebox_import::MusicResult& res) {
+      if (res.outcome == doa4::jukebox_import::MusicOutcome::kReady) {
+        REXLOG_INFO("[doa4][JUKEBOX] {} music import ready ({} tracks)", name, res.tracks_imported);
+        OnMusicCatalogReloaded();
+      } else if (res.outcome == doa4::jukebox_import::MusicOutcome::kCancelled) {
+        REXLOG_INFO("[doa4][JUKEBOX] {} music import cancelled", name);
+        return;
+      } else {
+        REXLOG_WARN("[doa4][JUKEBOX] {} music import failed: {}", name, res.detail);
+      }
+      if (on_done) on_done();
+    };
+    if (!runner->Start(std::move(req))) {
+      REXLOG_WARN("[doa4][JUKEBOX] {} music import not started: already busy", name);
+      return;
+    }
+    REXLOG_INFO("[doa4][JUKEBOX] {} music import started from {}", name, doa4::Utf8(source));
+  }
+
+  void StartSuitsFromUi(const std::filesystem::path& game_root, int workers, bool do_costumes, bool do_music,
+                        const std::filesystem::path& source, bool is_menu) {
+    if (!do_costumes && !do_music) return;
+    auto start_costumes = [this, game_root, workers, source, is_menu] {
+      doa4::suits_import::Flow* flow = is_menu ? menu_suits_flow_.get() : suits_flow_.get();
+      if (!flow || flow->busy() || flow->stage() != doa4::suits_import::Stage::kChoose || flow->source() != source) {
+        return;
+      }
+      if (doa4::vanilla::Running()) {
+        REXLOG_INFO("[doa4][SUITS] chained import skipped: {}", doa4::vanilla::kOffText);
+        return;
+      }
+      if (is_menu) {
+        if (SessionLocked() || !doa4::online_view::Describe(OnlineViewIn(false)).suits_import_enabled) {
+          REXLOG_INFO("[doa4][SUITS] chained import skipped: online state changed");
+          return;
+        }
+      }
+      const std::filesystem::path ud = UserData();
+      if (game_root.empty() || ud.empty()) {
+        REXLOG_INFO("[doa4][SUITS] import refused: game files or user data folder is not known yet");
+        return;
+      }
+      REXLOG_INFO("[doa4][SUITS] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
+      flow->Start(game_root, ud, workers);
+    };
+    if (!do_music) {
+      doax2_music_runner_.Reset();
+      start_costumes();
+      return;
+    }
+    StartMusicImport(doa4::jukebox::Game::kDoaX2, source, UserData(),
+                     do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+  }
+
+  void StartDoa2uFromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
+    if (!do_costumes && !do_music) return;
+    const std::filesystem::path game_root = SuitsGameRoot();
+    auto start_costumes = [this, game_root, source] {
+      if (!doa2u_flow_ || doa2u_flow_->busy() || doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
+          doa2u_flow_->source() != source) {
+        return;
+      }
+      const doa4::online_view::In in = OnlineViewIn(false);
+      doa4::online_view::Doa2uImportGate gate;
+      gate.flow = true;
+      gate.windows = doa4::doa2u_import::kWindows;
+      gate.busy = doa2u_flow_->busy();
+      gate.doa3_import_busy = Doa3ImportBusy();
+      gate.vanilla = doa4::vanilla::Running();
+      gate.session_locked = doa4::online_view::LockedInSession(doa4::online_view::Control::kExtras, SessionLocked());
+      gate.online = &in;
+      gate.lobby = Doa2uLobby();
+      const std::string why = doa4::online_view::Doa2uImportDisabledWhy(gate);
+      if (!why.empty()) {
+        REXLOG_INFO("[doa4][DOA2U-IMPORT] chained import skipped: {}", why);
+        return;
+      }
+      const std::filesystem::path ud = UserData();
+      if (game_root.empty() || ud.empty()) {
+        REXLOG_INFO("[doa4][DOA2U-IMPORT] import refused: game files or user data folder is not known yet");
+        return;
+      }
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
+      doa2u_flow_->Start(game_root, ud, ExeFolder());
+    };
+    if (!do_music) {
+      doa2u_music_runner_.Reset();
+      start_costumes();
+      return;
+    }
+    StartMusicImport(doa4::jukebox::Game::kDoa2u, source, UserData(),
+                     do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+  }
+
+  void StartDoa3FromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
+    if (!do_costumes && !do_music) return;
+    const std::filesystem::path game_root = SuitsGameRoot();
+    auto start_costumes = [this, game_root, source] {
+      if (!doa3_flow_ || doa3_flow_->busy() || doa3_flow_->stage() != doa4::doa3_import::Stage::kChoose ||
+          doa3_flow_->source() != source) {
+        return;
+      }
+      const doa4::online_view::In in = OnlineViewIn(false);
+      doa4::online_view::Doa3ImportGate gate;
+      gate.flow = true;
+      gate.windows = doa4::doa3_import::kWindows;
+      gate.busy = doa3_flow_->busy();
+      gate.doa2u_import_busy = Doa2uImportBusy();
+      gate.vanilla = doa4::vanilla::Running();
+      gate.session_locked = doa4::online_view::LockedInSession(doa4::online_view::Control::kExtras, SessionLocked());
+      gate.online = &in;
+      gate.lobby = Doa2uLobby();
+      const std::string why = doa4::online_view::Doa3ImportDisabledWhy(gate);
+      if (!why.empty()) {
+        REXLOG_INFO("[doa4][DOA3-IMPORT] chained import skipped: {}", why);
+        return;
+      }
+      const std::filesystem::path ud = UserData();
+      if (game_root.empty() || ud.empty()) {
+        REXLOG_INFO("[doa4][DOA3-IMPORT] import refused: game files or user data folder is not known yet");
+        return;
+      }
+      REXLOG_INFO("[doa4][DOA3-IMPORT] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
+      doa3_flow_->Start(game_root, ud, ExeFolder());
+    };
+    if (!do_music) {
+      doa3_music_runner_.Reset();
+      start_costumes();
+      return;
+    }
+    StartMusicImport(doa4::jukebox::Game::kDoa3, source, UserData(),
+                     do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+  }
+
+  void EndJukeboxImports() {
+    auto stop_one = [](const char* name, doa4::jukebox_import::Runner& runner) {
+      const bool busy = runner.busy();
+      if (busy) REXLOG_INFO("[doa4][JUKEBOX] {} music import running at shutdown: cancelling", name);
+      const bool joined = runner.Shutdown(std::chrono::milliseconds(5000));
+      if (!joined) {
+        REXLOG_WARN("[doa4][JUKEBOX] {} music import worker did not stop within 5000 ms: detached", name);
+      } else if (busy) {
+        REXLOG_INFO("[doa4][JUKEBOX] {} music import stopped", name);
+      }
+    };
+    stop_one("DOAX2", doax2_music_runner_);
+    stop_one("DOA2U", doa2u_music_runner_);
+    stop_one("DOA3", doa3_music_runner_);
+  }
+
   // The start-up section is over (UI thread, after a frame): close the screen, end the import flow, resume the start.
   void ResumeFromSetup() {
     std::function<void()> resume = std::move(setup_resume_);
@@ -862,6 +1147,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         ResumeFromSetup();
       };
     }
+    if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kSuitsOffer) {
+      host.suits_music = &doax2_music_runner_;
+      host.suits_want_costumes = &doax2_want_costumes_;
+      host.suits_want_music = &doax2_want_music_;
+      host.suits_costumes_enabled = !doa4::vanilla::Running();
+      host.suits_costumes_disabled_text =
+          doa4::vanilla::Running() ? std::string(doa4::vanilla::kOffText) : std::string();
+      host.suits_start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+        StartSuitsFromUi(SuitsGameRoot(), 0, do_costumes, do_music, source, /*is_menu=*/false);
+      };
+    }
     if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {
       host.doa2u = EnsureDoa2uFlow();  // the DOA2U section or offer (the app's one flow, borrowed)
       host.doa2u_again = [this] {  // "Import the DOA2U costumes again": the saved source, in the background
@@ -874,6 +1170,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         SaveDoa2uImportPending(false);
         ResumeFromSetup();
       };
+    }
+    if (mode == doa4::SetupHost::Mode::kFirstRun) {
+      host.doa2u_music = &doa2u_music_runner_;
+      host.doa2u_want_costumes = &doa2u_want_costumes_;
+      host.doa2u_want_music = &doa2u_want_music_;
+      host.doa2u_costumes_enabled = doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+      host.doa2u_costumes_disabled_text =
+          !doa4::doa2u_import::kWindows ? std::string(doa4::doa2u_import::kUnsupportedLine)
+          : doa4::vanilla::Running()    ? std::string(doa4::vanilla::kOffText)
+                                        : std::string();
     }
     if (mode == doa4::SetupHost::Mode::kDoa3Offer) {
       host.doa3 = EnsureDoa3Flow();  // the DOA3 offer only (Q1=A: omitted from kFirstRun)
@@ -1345,6 +1651,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     photo_notice_.Reset();
     net_overlay_.Reset();
     menu_.Reset();
+    // Disarm & stop music runners before destroying costume flows they can chain into.
+    EndJukeboxImports();
     EndMenuSuits();
     EndDoa2uImport();
     EndDoa3Import();
@@ -1639,16 +1947,55 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 game_files_ = folder;
                 setup_resume_ = [this, folder] { FinishStartSetup(folder); };
                 if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
-                  if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                    doa2u_flow_->Start(folder, UserData(), ExeFolder());
-                  } else {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                  const bool doa2u_costumes =
+                      doa2u_want_costumes_ && doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+                  const bool doa2u_music = doa2u_want_music_;
+                  const std::filesystem::path doa2u_src = doa2u_flow_->source();
+                  if (doa2u_costumes && doa2u_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U music + costumes import: starting music first (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData(), [this, folder, doa2u_src] {
+                      if (!doa2u_flow_ || doa2u_flow_->busy() ||
+                          doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
+                          doa2u_flow_->source() != doa2u_src || doa4::vanilla::Running() ||
+                          !doa4::doa2u_import::kWindows || Doa3ImportBusy()) {
+                        return;
+                      }
+                      if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
+                        REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
+                        doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                      } else {
+                        REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                      }
+                    });
+                  } else if (doa2u_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U music import: starting in background (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData());
+                  } else if (doa2u_costumes) {
+                    if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
+                      doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                    } else {
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                    }
                   }
                 }
                 if (suits_flow_ && !suits_flow_->source().empty()) {
-                  REXLOG_INFO("[doa4][SETUP] swimsuit import: starting");
-                  suits_flow_->Start(folder, UserData(), 0);
+                  const bool doax2_costumes = doax2_want_costumes_ && !doa4::vanilla::Running();
+                  const bool doax2_music = doax2_want_music_;
+                  const std::filesystem::path doax2_src = suits_flow_->source();
+                  if (doax2_costumes && doax2_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOAX2 music + swimsuits import: starting music first");
+                    StartSuitsFromUi(folder, 0, true, true, doax2_src, /*is_menu=*/false);
+                  } else if (doax2_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOAX2 music import: starting in background (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoaX2, doax2_src, UserData());
+                    PostToUI([this] { ResumeFromSetup(); });
+                  } else if (doax2_costumes) {
+                    REXLOG_INFO("[doa4][SETUP] swimsuit import: starting");
+                    suits_flow_->Start(folder, UserData(), 0);
+                  } else {
+                    PostToUI([this] { ResumeFromSetup(); });
+                  }
                 } else {
                   PostToUI([this] { ResumeFromSetup(); });
                 }
@@ -3672,6 +4019,24 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa3_import = EnsureDoa3Flow();
     host.doa3_lobby = Doa2uLobby();
     host.doa3_import_info = [this] { return Doa3MenuInfo(); };
+    host.suits_music.runner = &doax2_music_runner_;
+    host.suits_music.want_costumes = &doax2_want_costumes_;
+    host.suits_music.want_music = &doax2_want_music_;
+    host.suits_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+      StartSuitsFromUi(SuitsGameRoot(), 2, do_costumes, do_music, source, /*is_menu=*/true);
+    };
+    host.doa2u_music.runner = &doa2u_music_runner_;
+    host.doa2u_music.want_costumes = &doa2u_want_costumes_;
+    host.doa2u_music.want_music = &doa2u_want_music_;
+    host.doa2u_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+      StartDoa2uFromMenu(do_costumes, do_music, source);
+    };
+    host.doa3_music.runner = &doa3_music_runner_;
+    host.doa3_music.want_costumes = &doa3_want_costumes_;
+    host.doa3_music.want_music = &doa3_want_music_;
+    host.doa3_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+      StartDoa3FromMenu(do_costumes, do_music, source);
+    };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
@@ -4358,6 +4723,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::thread doa3_worker_;
   bool doa3_notes_ready_ = false;
   doa4::MenuHost::Doa3ImportInfo doa3_info_;
+  doa4::jukebox_import::Runner doax2_music_runner_;
+  doa4::jukebox_import::Runner doa2u_music_runner_;
+  doa4::jukebox_import::Runner doa3_music_runner_;
+  bool doax2_want_costumes_ = true;
+  bool doax2_want_music_ = true;
+  bool doa2u_want_costumes_ = true;
+  bool doa2u_want_music_ = true;
+  bool doa3_want_costumes_ = true;
+  bool doa3_want_music_ = true;
   std::function<void()> setup_resume_;
   std::thread setup_test_tick_;
   std::atomic<bool> setup_test_tick_stop_{false};
