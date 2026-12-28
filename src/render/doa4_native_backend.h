@@ -107,9 +107,11 @@ class Doa4NativeBackend {
 
   struct CachedBuffer {
     SDL_GPUBuffer* buffer = nullptr;
+    uint32_t offset = 0;
     uint32_t size = 0;
     uint32_t phys_addr = 0;
     uint64_t last_used_frame = 0;
+    BufferArenaAlloc alloc{};
   };
 
   struct GuestShaderEntry {
@@ -292,6 +294,7 @@ class Doa4NativeBackend {
 
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
+  void ReleaseCachedBuffer(CachedBuffer& entry, bool is_index);
   void ExecuteEviction(const EvictResourceCmd& ev);
   void EnforceCacheCaps(uint64_t current_frame);
   void UpdatePipelineCount() noexcept;
@@ -349,8 +352,12 @@ class Doa4NativeBackend {
 
   std::unordered_map<uint64_t, CachedBuffer> vb_cache_;
   uint64_t vb_cache_bytes_ = 0;
+  NativeBufferArena vb_arena_{16u * 1024u * 1024u, 4u};
+  std::vector<SDL_GPUBuffer*> vb_slabs_;
   std::unordered_map<uint64_t, CachedBuffer> ib_cache_;
   uint64_t ib_cache_bytes_ = 0;
+  NativeBufferArena ib_arena_{8u * 1024u * 1024u, 4u};
+  std::vector<SDL_GPUBuffer*> ib_slabs_;
 
   std::unordered_map<NativeSamplerKey, SDL_GPUSampler*, SamplerKeyHash> sampler_cache_;
   std::unordered_map<PipelineKey, SDL_GPUGraphicsPipeline*, PipelineKeyHash> pipeline_cache_;

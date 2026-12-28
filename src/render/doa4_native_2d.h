@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -436,6 +437,26 @@ struct TextureUploadCmd {
 // preserving untouched earlier keys and insertion order.
 inline void CoalesceTextureUploads(std::vector<TextureUploadCmd>& pending,
                                    std::vector<TextureUploadCmd>&& incoming) {
+  if (incoming.empty()) {
+    return;
+  }
+  if (pending.size() + incoming.size() > 16u) {
+    std::unordered_map<uint64_t, size_t> index;
+    index.reserve(pending.size() + incoming.size());
+    for (size_t i = 0u; i < pending.size(); ++i) {
+      index.emplace(pending[i].key, i);
+    }
+    for (TextureUploadCmd& cmd : incoming) {
+      auto [it, inserted] = index.emplace(cmd.key, pending.size());
+      if (inserted) {
+        pending.push_back(std::move(cmd));
+      } else {
+        pending[it->second] = std::move(cmd);
+      }
+    }
+    incoming.clear();
+    return;
+  }
   for (TextureUploadCmd& cmd : incoming) {
     bool updated = false;
     for (TextureUploadCmd& existing : pending) {

@@ -1055,8 +1055,12 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     return compiled;
   }
 
+  // Complex shaders (>= 24 KiB HLSL) with indexable temp arrays can stall FXC LEVEL1 for
+  // 500-950ms on cold compile; use LEVEL0 alongside irreducible CF state-machine shaders.
+  const bool use_opt_level_0 =
+      translated.used_cf_state_machine || (translated.hlsl.size() >= 24576u);
   if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
-                         translated.used_cf_state_machine)) {
+                         use_opt_level_0)) {
     guard.Finish(compiled, false);
     return compiled;
   }

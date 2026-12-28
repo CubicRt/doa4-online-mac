@@ -31,6 +31,7 @@ int g_failures = 0;
 
 using doa4::native_render::AppendEvictions;
 using doa4::native_render::BackendEvictionFeedback;
+using doa4::native_render::BufferArenaAlloc;
 using doa4::native_render::BufferUploadCmd;
 using doa4::native_render::BuildAutoIndexList;
 using doa4::native_render::CoalesceBufferUploads;
@@ -40,6 +41,7 @@ using doa4::native_render::DecodeTextureExpAdjustScale;
 using doa4::native_render::DecodeXenosSurfaceFormat;
 using doa4::native_render::Draw3DCmd;
 using doa4::native_render::Draw3DTexBinding;
+using doa4::native_render::Draw3DVfSlot;
 using doa4::native_render::EnqueueFrameEvictions;
 using doa4::native_render::EvictResourceCmd;
 using doa4::native_render::ExpandGuestIndicesToNativeList;
@@ -90,6 +92,7 @@ using doa4::native_render::kResTypeVb;
 using doa4::native_render::kXenosDepthBiasUnorm24Factor;
 using doa4::native_render::LruEvictCandidate;
 using doa4::native_render::Native3DFrameData;
+using doa4::native_render::NativeBufferArena;
 using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
 using doa4::native_render::NativeDepthStencilKey;
@@ -672,6 +675,57 @@ void TestVertexDeclHashAndBufferCoalescingAndPods() {
     CHECK(mixed[1].is_index && mixed[1].data == (std::vector<uint8_t>{3u, 4u}));
   }
 
+  // O(1) map-indexed CoalesceBufferUploads path (> 16 entries): preserves order, VB/IB split,
+  // and latest payloads across duplicate incoming updates.
+  {
+    std::vector<BufferUploadCmd> large_pending;
+    for (uint64_t k = 1u; k <= 36u; ++k) {
+      large_pending.push_back(BufferUploadCmd{
+          k, static_cast<uint32_t>(k * 0x100u), (k & 1u) != 0u, {static_cast<uint8_t>(k), 0x10u}});
+    }
+    std::vector<BufferUploadCmd> large_in;
+    // Update existing IB (key=1, is_index=true), add VB with same numeric key=1 (is_index=false),
+    // update existing VB twice (key=20, is_index=false), update last (key=36), and append new keys.
+    large_in.push_back(BufferUploadCmd{1u, 0x100u, true, {0xAAu}});
+    large_in.push_back(BufferUploadCmd{1u, 0x100u, false, {0xBBu}});
+    large_in.push_back(BufferUploadCmd{20u, 0x1400u, false, {0xCCu}});
+    large_in.push_back(BufferUploadCmd{20u, 0x1400u, false, {0xDDu}});
+    large_in.push_back(BufferUploadCmd{36u, 0x2400u, false, {0xEEu}});
+    for (uint64_t k = 37u; k <= 50u; ++k) {
+      large_in.push_back(BufferUploadCmd{
+          k, static_cast<uint32_t>(k * 0x100u), false, {static_cast<uint8_t>(k), 0x20u}});
+    }
+    large_in.push_back(BufferUploadCmd{42u, 0x2A00u, false, {0xFFu}});
+
+    CoalesceBufferUploads(large_pending, std::move(large_in));
+    CHECK(large_in.empty());
+    CHECK(large_pending.size() == 51u);
+    CHECK(large_pending[0].key == 1u && large_pending[0].is_index &&
+          large_pending[0].data == (std::vector<uint8_t>{0xAAu}));
+    CHECK(large_pending[1].key == 2u && !large_pending[1].is_index &&
+          large_pending[1].data == (std::vector<uint8_t>{2u, 0x10u}));
+    CHECK(large_pending[19].key == 20u && !large_pending[19].is_index &&
+          large_pending[19].data == (std::vector<uint8_t>{0xDDu}));
+    CHECK(large_pending[35].key == 36u && !large_pending[35].is_index &&
+          large_pending[35].data == (std::vector<uint8_t>{0xEEu}));
+    CHECK(large_pending[36].key == 1u && !large_pending[36].is_index &&
+          large_pending[36].data == (std::vector<uint8_t>{0xBBu}));
+    CHECK(large_pending[42].key == 42u && !large_pending[42].is_index &&
+          large_pending[42].data == (std::vector<uint8_t>{0xFFu}));
+    CHECK(large_pending[50].key == 50u && !large_pending[50].is_index &&
+          large_pending[50].data == (std::vector<uint8_t>{50u, 0x20u}));
+  }
+
+  // Draw3DVfSlot inline_offset default and brace init compatibility.
+  {
+    const Draw3DVfSlot slot_def{};
+    CHECK(slot_def.inline_offset == 0u);
+    const Draw3DVfSlot slot_5{95u, 0u, 0u, 128u, 2u};
+    CHECK(slot_5.inline_offset == 0u);
+    const Draw3DVfSlot slot_6{94u, 0u, 0x1000u, 256u, 2u, 512u};
+    CHECK(slot_6.vf_index == 94u && slot_6.inline_offset == 512u && slot_6.byte_size == 256u);
+  }
+
   // AppendEvictions retains all prior entries in FIFO order and clears incoming.
   {
     std::vector<EvictResourceCmd> ev_pending;
@@ -1112,6 +1166,181 @@ void TestPhysicalDirtyPageTracker() {
   CHECK(!tracker.RecordWriteAndCheckOverlap(0x1FFFF000u, 4096u));
 }
 
+void TestNativeBufferArena() {
+  // Default BufferArenaAlloc is invalid.
+  const BufferArenaAlloc invalid_def{};
+  CHECK(!invalid_def.IsValid());
+  CHECK(invalid_def.slab_index == BufferArenaAlloc::kInvalidSlab);
+
+  // 512B slabs, 4B alignment, default max_suballoc_size = 256B.
+  NativeBufferArena arena(512u, 4u);
+  CHECK(arena.SlabSize() == 512u);
+  CHECK(arena.Alignment() == 4u);
+  CHECK(arena.MaxSuballocSize() == 256u);
+  CHECK(arena.SlabCount() == 0u);
+
+  // Zero, oversized (> slab/2), and uint32 overflow allocations return invalid without creating slabs.
+  CHECK(!arena.Allocate(0u).IsValid());
+  CHECK(!arena.Allocate(257u).IsValid());
+  CHECK(!arena.Allocate(512u).IsValid());
+  CHECK(!arena.Allocate(std::numeric_limits<uint32_t>::max()).IsValid());
+  CHECK(arena.SlabCount() == 0u);
+
+  // Sub-allocation & 4-byte alignment rounding.
+  const BufferArenaAlloc a0 = arena.Allocate(1u);
+  CHECK(a0.IsValid() && a0.slab_index == 0u && a0.offset == 0u && a0.size == 4u);
+  const BufferArenaAlloc a1 = arena.Allocate(5u);
+  CHECK(a1.IsValid() && a1.slab_index == 0u && a1.offset == 4u && a1.size == 8u);
+  const BufferArenaAlloc a2 = arena.Allocate(12u);
+  CHECK(a2.IsValid() && a2.slab_index == 0u && a2.offset == 12u && a2.size == 12u);
+  CHECK(arena.SlabCount() == 1u);
+  CHECK(!arena.IsSlabEmpty(0u));
+  CHECK(arena.SlabAllocatedBytes(0u) == 24u);
+
+  // Free invalid/OOB handles are safe no-ops.
+  arena.Free(BufferArenaAlloc{});
+  arena.Free(BufferArenaAlloc{99u, 0u, 4u});
+  arena.Free(BufferArenaAlloc{0u, 512u, 4u});
+  CHECK(arena.SlabAllocatedBytes(0u) == 24u);
+
+  // Free all three -> left, right, and middle coalescing restores a single full-slab free block.
+  arena.Free(a0);  // free [0, 4)
+  arena.Free(a2);  // free [12, 24) -> merges with trailing [24, 512) into [12, 512)
+  CHECK(arena.FreeBlockCount(0u) == 2u);
+  arena.Free(a1);  // free [4, 12) -> merges BOTH left [0, 4) and right [12, 512) into [0, 512)
+  CHECK(arena.FreeBlockCount(0u) == 1u);
+  CHECK(arena.IsSlabEmpty(0u));
+  CHECK(arena.SlabAllocatedBytes(0u) == 0u);
+
+  // Defensive double-free guard does not corrupt free list or allocated_bytes.
+  arena.Free(a1);
+  CHECK(arena.FreeBlockCount(0u) == 1u);
+  CHECK(arena.IsSlabEmpty(0u));
+
+  // Verify left-only coalescing and right-only coalescing independently.
+  const BufferArenaAlloc b0 = arena.Allocate(64u);
+  const BufferArenaAlloc b1 = arena.Allocate(64u);
+  const BufferArenaAlloc b2 = arena.Allocate(64u);
+  const BufferArenaAlloc b3 = arena.Allocate(64u);
+  CHECK(b0.offset == 0u && b1.offset == 64u && b2.offset == 128u && b3.offset == 192u);
+  // Left-only coalesce: free b0, then free b1 (b2 still allocated on right).
+  arena.Free(b0);
+  arena.Free(b1);
+  const BufferArenaAlloc b01 = arena.Allocate(128u);
+  CHECK(b01.IsValid() && b01.slab_index == 0u && b01.offset == 0u && b01.size == 128u);
+  // Right-only coalesce: free b2, then free b01 -> merges [0, 128) + [128, 192) = [0, 192).
+  arena.Free(b2);
+  arena.Free(b01);
+  const BufferArenaAlloc b012 = arena.Allocate(192u);
+  CHECK(b012.IsValid() && b012.slab_index == 0u && b012.offset == 0u && b012.size == 192u);
+  arena.Free(b012);
+  arena.Free(b3);
+  CHECK(arena.IsSlabEmpty(0u));
+  CHECK(arena.FreeBlockCount(0u) == 1u);
+
+  // Multi-slab overflow and first-fit reuse across slabs.
+  const BufferArenaAlloc s0_a = arena.Allocate(256u);
+  const BufferArenaAlloc s0_b = arena.Allocate(256u);
+  CHECK(s0_a.slab_index == 0u && s0_a.offset == 0u);
+  CHECK(s0_b.slab_index == 0u && s0_b.offset == 256u);
+  CHECK(arena.FreeBlockCount(0u) == 0u);
+  CHECK(arena.SlabAllocatedBytes(0u) == 512u);
+
+  const BufferArenaAlloc s1_a = arena.Allocate(128u);
+  CHECK(s1_a.IsValid() && s1_a.slab_index == 1u && s1_a.offset == 0u && s1_a.size == 128u);
+  CHECK(arena.SlabCount() == 2u);
+
+  // Free slab 0's first half -> subsequent 200B alloc reuses slab 0 (first-fit) instead of slab 1.
+  arena.Free(s0_a);
+  const BufferArenaAlloc s0_reuse = arena.Allocate(200u);
+  CHECK(s0_reuse.IsValid() && s0_reuse.slab_index == 0u && s0_reuse.offset == 0u &&
+        s0_reuse.size == 200u);
+  CHECK(arena.SlabCount() == 2u);
+
+  // Reset drops all slabs cleanly.
+  arena.Reset();
+  CHECK(arena.SlabCount() == 0u);
+  CHECK(!arena.IsSlabEmpty(0u));
+  const BufferArenaAlloc after_reset = arena.Allocate(64u);
+  CHECK(after_reset.IsValid() && after_reset.slab_index == 0u && after_reset.offset == 0u);
+
+  // Custom 16-byte alignment and explicit full-slab max_suballoc_size.
+  NativeBufferArena arena16(128u, 16u, 128u);
+  const BufferArenaAlloc full = arena16.Allocate(120u);
+  CHECK(full.IsValid() && full.slab_index == 0u && full.offset == 0u && full.size == 128u);
+  CHECK(arena16.FreeBlockCount(0u) == 0u);
+  arena16.Free(full);
+  CHECK(arena16.IsSlabEmpty(0u) && arena16.FreeBlockCount(0u) == 1u);
+}
+
+void TestPhysicalDirtyPageTrackerUnwatchAndWidening() {
+  PhysicalDirtyPageTracker tracker;
+  uint64_t last_gen = 0u;
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+
+  // MarkWatchedRange return value: false on invalid, true on 0->1, false when already watched.
+  CHECK(!tracker.MarkWatchedRange(0x1000u, 0u));
+  CHECK(!tracker.MarkWatchedRange(0x20000000u, 4096u));
+  CHECK(tracker.MarkWatchedRange(0x1000u, 8192u));   // pages 1..2: newly watched -> true
+  CHECK(!tracker.MarkWatchedRange(0x1000u, 8192u));  // already watched -> false
+  CHECK(!tracker.MarkWatchedRange(0x1234u, 200u));   // subset already watched -> false
+  CHECK(tracker.MarkWatchedRange(0x1000u, 12288u));  // page 3 is new -> true
+  CHECK(!tracker.MarkWatchedRange(0x1000u, 12288u)); // all 3 pages watched -> false
+
+  // exact = true: clears only page 1's watched bit, marks dirty, returns aligned 4 KiB unwatch.
+  uint32_t u_addr = 0xDEADBEEFu;
+  uint32_t u_len = 0xDEADBEEFu;
+  CHECK(tracker.RecordWriteAndUnwatch(0x1200u, 64u, true, u_addr, u_len));
+  CHECK(u_addr == 0x1000u && u_len == 4096u);
+  CHECK(tracker.DirtyGen() == 1u);
+
+  // Writing page 1 again without re-watching: no overlap, no DirtyGen bump!
+  CHECK(!tracker.RecordWriteAndUnwatch(0x1200u, 64u, true, u_addr, u_len));
+  CHECK(u_addr == 0x1000u && u_len == 4096u);
+  CHECK(tracker.DirtyGen() == 1u);
+
+  // Page 1 can now be re-watched (returns true), while page 2 is still watched (returns false).
+  CHECK(!tracker.MarkWatchedRange(0x2000u, 4096u));
+  CHECK(tracker.MarkWatchedRange(0x1000u, 4096u));
+  CHECK(tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(ranges.size() == 1u && ranges[0].first == 0x1000u && ranges[0].second == 0x2000u);
+
+  // Invalid / OOB RecordWriteAndUnwatch returns false with sentinel [0, 0xFFFFFFFF].
+  CHECK(!tracker.RecordWriteAndUnwatch(0x1000u, 0u, false, u_addr, u_len));
+  CHECK(u_addr == 0u && u_len == 0xFFFFFFFFu);
+  CHECK(!tracker.RecordWriteAndUnwatch(0x20000000u, 4096u, false, u_addr, u_len));
+  CHECK(u_addr == 0u && u_len == 0xFFFFFFFFu);
+  CHECK(tracker.DirtyGen() == 1u);
+
+  // exact = false widens to enclosing 256 KiB (64-page) block, clears all 64 watched bits,
+  // and dirties ONLY the pages that were actually watched!
+  tracker.Reset();
+  last_gen = 0u;
+  CHECK(tracker.MarkWatchedRange(10u * 4096u, 4096u));  // page 10 in block 0 (pages 0..63)
+  CHECK(tracker.MarkWatchedRange(70u * 4096u, 4096u));  // page 70 in block 1 (pages 64..127)
+
+  // Write to unwatched page 12 in block 0 with exact=false: widens to pages 0..63, hits page 10.
+  CHECK(tracker.RecordWriteAndUnwatch(12u * 4096u + 128u, 32u, false, u_addr, u_len));
+  CHECK(u_addr == 0u && u_len == 256u * 1024u);
+  CHECK(tracker.DirtyGen() == 1u);
+  CHECK(tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(ranges.size() == 1u);
+  CHECK(ranges[0].first == 10u * 4096u && ranges[0].second == 11u * 4096u);
+
+  // Page 10 is now unwatched (MarkWatchedRange returns true), while page 70 stays watched!
+  CHECK(!tracker.MarkWatchedRange(70u * 4096u, 4096u));
+  // Writing block 0 again when no pages are watched: returns false, no DirtyGen bump, widened range.
+  CHECK(!tracker.RecordWriteAndUnwatch(12u * 4096u, 4096u, false, u_addr, u_len));
+  CHECK(u_addr == 0u && u_len == 256u * 1024u);
+  CHECK(tracker.DirtyGen() == 1u);
+  CHECK(tracker.MarkWatchedRange(10u * 4096u, 4096u));
+
+  // Top-of-RAM !exact widening clamps safely to the last 256 KiB block [0x1FFC0000, 0x20000000).
+  CHECK(tracker.MarkWatchedRange(0x1FFFF000u, 4096u));
+  CHECK(tracker.RecordWriteAndUnwatch(0x1FFFF800u, 64u, false, u_addr, u_len));
+  CHECK(u_addr == 0x1FFC0000u && u_len == 256u * 1024u);
+}
+
 void TestResolveRtAliasSwizzleAndSigns() {
   // 1) k_32_FLOAT (36u): (R, 1, 1, 1) with signed mode cleared; RGBA -> RRRR.
   {
@@ -1339,6 +1568,8 @@ int main() {
   TestEnqueueFrameEvictionsRunBeforeCopySplit();
   TestSelectLruEvictionsAndFeedback();
   TestPhysicalDirtyPageTracker();
+  TestNativeBufferArena();
+  TestPhysicalDirtyPageTrackerUnwatchAndWidening();
   TestResolveRtAliasSwizzleAndSigns();
   TestPackTexBorderFlags();
   if (g_failures != 0) {

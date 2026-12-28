@@ -98,12 +98,14 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   class WriteWatchListener final : public rex::IPhysicalWriteListener {
    public:
     explicit WriteWatchListener(PhysicalDirtyPageTracker* tracker) noexcept : tracker_(tracker) {}
-    rex::PhysicalRange OnPhysicalWrite(rex::PhysicalRange range, bool /*exact*/) override {
+    rex::PhysicalRange OnPhysicalWrite(rex::PhysicalRange range, bool exact) override {
       if (tracker_ == nullptr) {
         return rex::PhysicalRange{0u, 0xFFFFFFFFu};
       }
-      (void)tracker_->RecordWriteAndCheckOverlap(range.address, range.length);
-      return range;
+      uint32_t u_addr = 0u;
+      uint32_t u_len = 0xFFFFFFFFu;
+      (void)tracker_->RecordWriteAndUnwatch(range.address, range.length, exact, u_addr, u_len);
+      return rex::PhysicalRange{u_addr, u_len};
     }
 
    private:

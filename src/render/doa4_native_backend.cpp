@@ -722,7 +722,7 @@ bool Doa4NativeBackend::DrainEvictedFeedback(uint64_t& io_last_gen,
 void Doa4NativeBackend::StartPrewarmWorkers() {
   StopPrewarmWorkers();
   const unsigned hw = std::thread::hardware_concurrency();
-  const unsigned worker_count = std::clamp<unsigned>(hw / 2u, 2u, 4u);
+  const unsigned worker_count = std::clamp<unsigned>(hw / 2u, 2u, 8u);
   std::lock_guard<std::mutex> lock(prewarm_mutex_);
   prewarm_stop_ = false;
   prewarm_workers_.reserve(worker_count);
@@ -1147,11 +1147,17 @@ void Doa4NativeBackend::Shutdown() {
 
     for (auto& [key, entry] : vb_cache_) {
       (void)key;
-      if (entry.buffer) SDL_ReleaseGPUBuffer(device_, entry.buffer);
+      if (!entry.alloc.IsValid() && entry.buffer) SDL_ReleaseGPUBuffer(device_, entry.buffer);
     }
     for (auto& [key, entry] : ib_cache_) {
       (void)key;
-      if (entry.buffer) SDL_ReleaseGPUBuffer(device_, entry.buffer);
+      if (!entry.alloc.IsValid() && entry.buffer) SDL_ReleaseGPUBuffer(device_, entry.buffer);
+    }
+    for (SDL_GPUBuffer* slab : vb_slabs_) {
+      if (slab) SDL_ReleaseGPUBuffer(device_, slab);
+    }
+    for (SDL_GPUBuffer* slab : ib_slabs_) {
+      if (slab) SDL_ReleaseGPUBuffer(device_, slab);
     }
 
     if (main_color_) SDL_ReleaseGPUTexture(device_, main_color_);
@@ -1222,8 +1228,12 @@ void Doa4NativeBackend::Shutdown() {
   texture_cache_bytes_ = 0u;
   vb_cache_.clear();
   vb_cache_bytes_ = 0u;
+  vb_slabs_.clear();
+  vb_arena_.Reset();
   ib_cache_.clear();
   ib_cache_bytes_ = 0u;
+  ib_slabs_.clear();
+  ib_arena_.Reset();
 
   vs_blit_ = nullptr;
   ps_untextured_ = nullptr;
@@ -1857,6 +1867,22 @@ void Doa4NativeBackend::EvictShaderHandleOnUiThread(uint32_t handle) {
   }
 }
 
+void Doa4NativeBackend::ReleaseCachedBuffer(CachedBuffer& entry, bool is_index) {
+  if (entry.alloc.IsValid()) {
+    auto& arena = is_index ? ib_arena_ : vb_arena_;
+    arena.Free(entry.alloc);
+    entry.alloc = BufferArenaAlloc{};
+    entry.buffer = nullptr;
+    entry.offset = 0u;
+  } else if (entry.buffer) {
+    if (device_) {
+      SDL_ReleaseGPUBuffer(device_, entry.buffer);
+    }
+    entry.buffer = nullptr;
+    entry.offset = 0u;
+  }
+}
+
 void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
   if (!device_) {
     return;
@@ -1911,8 +1937,8 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
     case EvictResourceCmd::Kind::kVertexBufPhys: {
       for (auto it = vb_cache_.begin(); it != vb_cache_.end();) {
         if (it->second.phys_addr == target) {
-          if (it->second.buffer) SDL_ReleaseGPUBuffer(device_, it->second.buffer);
           vb_cache_bytes_ -= std::min<uint64_t>(vb_cache_bytes_, it->second.size);
+          ReleaseCachedBuffer(it->second, false);
           it = vb_cache_.erase(it);
         } else {
           ++it;
@@ -1924,8 +1950,8 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
     case EvictResourceCmd::Kind::kIndexBufPhys: {
       for (auto it = ib_cache_.begin(); it != ib_cache_.end();) {
         if (it->second.phys_addr == target) {
-          if (it->second.buffer) SDL_ReleaseGPUBuffer(device_, it->second.buffer);
           ib_cache_bytes_ -= std::min<uint64_t>(ib_cache_bytes_, it->second.size);
+          ReleaseCachedBuffer(it->second, true);
           it = ib_cache_.erase(it);
         } else {
           ++it;
@@ -1955,7 +1981,7 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
   std::vector<uint64_t> evicted_ib;
 
   auto trim_buf_cache = [&](std::unordered_map<uint64_t, CachedBuffer>& cache, uint64_t& bytes,
-                            std::vector<uint64_t>& evicted_keys) {
+                            bool is_index, std::vector<uint64_t>& evicted_keys) {
     if (bytes <= kMaxBufferCacheBytes) {
       return;
     }
@@ -1974,17 +2000,15 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
       if (it == cache.end()) {
         continue;
       }
-      if (it->second.buffer) {
-        SDL_ReleaseGPUBuffer(device_, it->second.buffer);
-      }
       bytes -= std::min<uint64_t>(bytes, it->second.size);
+      ReleaseCachedBuffer(it->second, is_index);
       cache.erase(it);
       evicted_keys.push_back(key);
       stats_.evictions_executed += 1u;
     }
   };
-  trim_buf_cache(vb_cache_, vb_cache_bytes_, evicted_vb);
-  trim_buf_cache(ib_cache_, ib_cache_bytes_, evicted_ib);
+  trim_buf_cache(vb_cache_, vb_cache_bytes_, false, evicted_vb);
+  trim_buf_cache(ib_cache_, ib_cache_bytes_, true, evicted_ib);
 
   if (texture_cache_bytes_ > kMaxTextureCacheBytes) {
     std::vector<LruEvictCandidate> candidates;
@@ -2110,10 +2134,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       bool is_inline_ib = false;
       bool is_new_buf = false;
       SDL_GPUBuffer* dst_buf = nullptr;
+      uint32_t dst_offset = 0u;
       uint32_t offset = 0u;
       const uint8_t* src = nullptr;
       uint32_t src_size = 0u;
       uint32_t upload_size = 0u;
+      BufferArenaAlloc new_alloc{};
     };
 
     static constexpr uint8_t kWhitePixel[4] = {0xFFu, 0xFFu, 0xFFu, 0xFFu};
@@ -2352,8 +2378,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     if (need_buf_uploads) {
       if (need_dummy_vb) {
         planned_bufs.push_back(PlannedBufUpload{
-            0u, 0u, false, true, false, false, false, dummy_vb_, 0u, kZeroDummyVb, kDummyVbBytes,
-            kDummyVbBytes,
+            0u, 0u, false, true, false, false, false, dummy_vb_, 0u, 0u, kZeroDummyVb, kDummyVbBytes,
+            kDummyVbBytes, BufferArenaAlloc{},
         });
         buf_cursor = kDummyVbBytes;
       }
@@ -2380,24 +2406,52 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         auto& cache = u.is_index ? ib_cache_ : vb_cache_;
         auto it = cache.find(u.key);
         SDL_GPUBuffer* dst_buf = nullptr;
+        uint32_t dst_offset = 0u;
         bool is_new = false;
+        BufferArenaAlloc new_alloc{};
         if (it != cache.end() && it->second.buffer && it->second.size == upload_size) {
           dst_buf = it->second.buffer;
+          dst_offset = it->second.offset;
         } else {
-          SDL_GPUBufferCreateInfo binfo{};
-          binfo.usage =
+          auto& arena = u.is_index ? ib_arena_ : vb_arena_;
+          auto& slabs = u.is_index ? ib_slabs_ : vb_slabs_;
+          const SDL_GPUBufferUsageFlags usage =
               u.is_index ? SDL_GPU_BUFFERUSAGE_INDEX : SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
-          binfo.size = upload_size;
-          dst_buf = SDL_CreateGPUBuffer(device_, &binfo);
-          if (!dst_buf) {
-            continue;
+          const BufferArenaAlloc alloc = arena.Allocate(upload_size);
+          if (alloc.IsValid()) {
+            if (alloc.slab_index >= slabs.size()) {
+              slabs.resize(static_cast<size_t>(alloc.slab_index) + 1u, nullptr);
+            }
+            if (!slabs[alloc.slab_index]) {
+              SDL_GPUBufferCreateInfo sinfo{};
+              sinfo.usage = usage;
+              sinfo.size = arena.SlabSize();
+              slabs[alloc.slab_index] = SDL_CreateGPUBuffer(device_, &sinfo);
+              if (!slabs[alloc.slab_index]) {
+                arena.Free(alloc);
+                continue;
+              }
+            }
+            dst_buf = slabs[alloc.slab_index];
+            dst_offset = alloc.offset;
+            new_alloc = alloc;
+            is_new = true;
+          } else {
+            SDL_GPUBufferCreateInfo binfo{};
+            binfo.usage = usage;
+            binfo.size = upload_size;
+            dst_buf = SDL_CreateGPUBuffer(device_, &binfo);
+            if (!dst_buf) {
+              continue;
+            }
+            dst_offset = 0u;
+            is_new = true;
           }
-          is_new = true;
         }
 
         planned_bufs.push_back(PlannedBufUpload{
-            u.key, u.phys_addr, u.is_index, false, false, false, is_new, dst_buf, aligned_off,
-            u.data.data(), src_size, upload_size,
+            u.key, u.phys_addr, u.is_index, false, false, false, is_new, dst_buf, dst_offset,
+            aligned_off, u.data.data(), src_size, upload_size, new_alloc,
         });
         buf_cursor = aligned_off + upload_size;
       }
@@ -2423,9 +2477,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           const uint32_t off = AlignUpU32(buf_cursor, kBufTransferAlign);
           if (off <= std::numeric_limits<uint32_t>::max() - inline_vb_upload_size) {
             planned_bufs.push_back(PlannedBufUpload{
-                0u, 0u, false, false, true, false, false, inline_3d_vb_, off,
+                0u, 0u, false, false, true, false, false, inline_3d_vb_, 0u, off,
                 d3d.inline_vb_bytes.data(), static_cast<uint32_t>(d3d.inline_vb_bytes.size()),
-                inline_vb_upload_size,
+                inline_vb_upload_size, BufferArenaAlloc{},
             });
             buf_cursor = off + inline_vb_upload_size;
           }
@@ -2435,9 +2489,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           const uint32_t off = AlignUpU32(buf_cursor, kBufTransferAlign);
           if (off <= std::numeric_limits<uint32_t>::max() - inline_ib_upload_size) {
             planned_bufs.push_back(PlannedBufUpload{
-                0u, 0u, true, false, false, true, false, inline_3d_ib_, off,
+                0u, 0u, true, false, false, true, false, inline_3d_ib_, 0u, off,
                 reinterpret_cast<const uint8_t*>(d3d.inline_indices.data()), inline_ib_upload_size,
-                inline_ib_upload_size,
+                inline_ib_upload_size, BufferArenaAlloc{},
             });
             buf_cursor = off + inline_ib_upload_size;
           }
@@ -2526,8 +2580,11 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         if (copy_buf_ready) {
           for (const PlannedBufUpload& pb : planned_bufs) {
             SDL_GPUTransferBufferLocation src_loc{buf_transfer_buf_, pb.offset};
-            SDL_GPUBufferRegion dst_reg{pb.dst_buf, 0u, pb.upload_size};
-            SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
+            SDL_GPUBufferRegion dst_reg{pb.dst_buf, pb.dst_offset, pb.upload_size};
+            // Never cycle slab-backed or cached buffers (cycling a slab would discard sibling
+            // allocations); keep cycling enabled for per-frame inline/dummy buffers.
+            const bool cycle = pb.is_dummy || pb.is_inline_vb || pb.is_inline_ib;
+            SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, cycle);
             if (pb.is_dummy) {
               dummy_vb_uploaded_ = true;
             } else if (pb.is_inline_vb) {
@@ -2540,11 +2597,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               uint64_t& bytes = pb.is_index ? ib_cache_bytes_ : vb_cache_bytes_;
               auto it = cache.find(pb.key);
               if (pb.is_new_buf) {
-                if (it != cache.end() && it->second.buffer && it->second.buffer != pb.dst_buf) {
-                  SDL_ReleaseGPUBuffer(device_, it->second.buffer);
+                if (it != cache.end()) {
                   bytes -= std::min<uint64_t>(bytes, it->second.size);
+                  ReleaseCachedBuffer(it->second, pb.is_index);
                 }
-                cache[pb.key] = CachedBuffer{pb.dst_buf, pb.upload_size, pb.phys_addr, current_frame};
+                cache[pb.key] = CachedBuffer{pb.dst_buf, pb.dst_offset, pb.upload_size,
+                                             pb.phys_addr, current_frame, pb.new_alloc};
                 bytes += pb.upload_size;
               } else if (it != cache.end()) {
                 it->second.phys_addr = pb.phys_addr;
@@ -2590,8 +2648,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       buf_uploads.clear();
     } else {
       for (const PlannedBufUpload& pb : planned_bufs) {
-        if (pb.is_new_buf && pb.dst_buf) {
-          SDL_ReleaseGPUBuffer(device_, pb.dst_buf);
+        if (pb.is_new_buf) {
+          if (pb.new_alloc.IsValid()) {
+            auto& arena = pb.is_index ? ib_arena_ : vb_arena_;
+            arena.Free(pb.new_alloc);
+          } else if (pb.dst_buf) {
+            SDL_ReleaseGPUBuffer(device_, pb.dst_buf);
+          }
         }
       }
     }
@@ -3298,6 +3361,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
 
         SDL_GPUBuffer* index_buf = nullptr;
+        uint32_t index_buf_offset = 0u;
         uint32_t first_index = 0u;
         uint32_t draw_count = 0u;
         if (draw.is_indexed) {
@@ -3308,6 +3372,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               break;
             }
             index_buf = inline_3d_ib_;
+            index_buf_offset = 0u;
             first_index = draw.inline_ib_first;
             draw_count = draw.inline_ib_count;
           } else if (draw.ib_cache_key != 0u && draw.index_count > 0u) {
@@ -3317,6 +3382,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               break;
             }
             index_buf = it->second.buffer;
+            index_buf_offset = it->second.offset;
             first_index = 0u;
             draw_count = draw.index_count;
             it->second.last_used_frame = current_frame;
@@ -3470,19 +3536,21 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               if (auto it = vb_cache_.find(slot.vb_cache_key);
                   it != vb_cache_.end() && it->second.buffer) {
                 bound = it->second.buffer;
-                off = 0u;
+                off = it->second.offset;
                 sz = (slot.byte_size > 0u && slot.byte_size <= it->second.size) ? slot.byte_size
                                                                                  : it->second.size;
                 em = static_cast<uint32_t>(slot.endian & 3u);
                 it->second.last_used_frame = current_frame;
               }
-            } else if (slot.byte_size > 0u && draw.inline_vb_size > 0u && inline_3d_vb_uploaded &&
-                       inline_3d_vb_ && draw.inline_vb_offset <= inline_3d_vb_valid_bytes &&
-                       draw.inline_vb_size <= inline_3d_vb_valid_bytes - draw.inline_vb_offset) {
-              bound = inline_3d_vb_;
-              off = draw.inline_vb_offset;
-              sz = std::min(slot.byte_size, draw.inline_vb_size);
-              em = static_cast<uint32_t>(slot.endian & 3u);
+            } else if (slot.byte_size > 0u && inline_3d_vb_uploaded && inline_3d_vb_) {
+              const uint32_t in_off = slot.inline_offset;
+              if (in_off <= inline_3d_vb_valid_bytes &&
+                  slot.byte_size <= inline_3d_vb_valid_bytes - in_off) {
+                bound = inline_3d_vb_;
+                off = in_off;
+                sz = slot.byte_size;
+                em = static_cast<uint32_t>(slot.endian & 3u);
+              }
             }
             break;
           }
@@ -3748,7 +3816,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
 
         if (draw.is_indexed) {
-          const SDL_GPUBufferBinding ib_binding{index_buf, 0u};
+          const SDL_GPUBufferBinding ib_binding{index_buf, index_buf_offset};
           SDL_BindGPUIndexBuffer(pass, &ib_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
           SDL_DrawGPUIndexedPrimitives(pass, draw_count, 1u, first_index, 0, 0u);
         } else {

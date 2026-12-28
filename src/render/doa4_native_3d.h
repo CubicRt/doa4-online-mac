@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -655,6 +657,36 @@ struct BufferUploadCmd {
 // preserving untouched earlier keys and insertion order (mirrors CoalesceTextureUploads).
 inline void CoalesceBufferUploads(std::vector<BufferUploadCmd>& pending,
                                   std::vector<BufferUploadCmd>&& incoming) {
+  if (incoming.empty()) {
+    return;
+  }
+  if (pending.size() + incoming.size() > 16u) {
+    struct BufMapKey {
+      uint64_t key = 0u;
+      bool is_index = false;
+      bool operator==(const BufMapKey&) const noexcept = default;
+    };
+    struct BufMapKeyHash {
+      size_t operator()(const BufMapKey& k) const noexcept {
+        return static_cast<size_t>(k.key ^ (k.is_index ? 0x9E3779B97F4A7C15ULL : 0ULL));
+      }
+    };
+    std::unordered_map<BufMapKey, size_t, BufMapKeyHash> index;
+    index.reserve(pending.size() + incoming.size());
+    for (size_t i = 0u; i < pending.size(); ++i) {
+      index.emplace(BufMapKey{pending[i].key, pending[i].is_index}, i);
+    }
+    for (BufferUploadCmd& cmd : incoming) {
+      auto [it, inserted] = index.emplace(BufMapKey{cmd.key, cmd.is_index}, pending.size());
+      if (inserted) {
+        pending.push_back(std::move(cmd));
+      } else {
+        pending[it->second] = std::move(cmd);
+      }
+    }
+    incoming.clear();
+    return;
+  }
   for (BufferUploadCmd& cmd : incoming) {
     bool updated = false;
     for (BufferUploadCmd& existing : pending) {
@@ -671,12 +703,160 @@ inline void CoalesceBufferUploads(std::vector<BufferUploadCmd>& pending,
   incoming.clear();
 }
 
+// Handle returned by NativeBufferArena::Allocate representing a sub-allocated slice of a GPU slab.
+struct BufferArenaAlloc {
+  static constexpr uint32_t kInvalidSlab = 0xFFFFFFFFu;
+  uint32_t slab_index = kInvalidSlab;
+  uint32_t offset = 0u;
+  uint32_t size = 0u;
+
+  constexpr bool IsValid() const noexcept {
+    return slab_index != kInvalidSlab && size > 0u;
+  }
+};
+
+// Pure free-list slab sub-allocator for static GPU vertex/index buffers (POSIX-testable, lock-free
+// / single-owner on the UI thread; zero SDL/SDK/Windows dependencies).
+class NativeBufferArena {
+ public:
+  explicit NativeBufferArena(uint32_t slab_size,
+                             uint32_t align = 4u,
+                             uint32_t max_suballoc_size = 0u) noexcept
+      : slab_size_(slab_size),
+        align_(align == 0u ? 1u : align),
+        max_suballoc_size_(max_suballoc_size == 0u ? (slab_size / 2u)
+                                                   : std::min(max_suballoc_size, slab_size)) {}
+
+  BufferArenaAlloc Allocate(uint32_t byte_size) {
+    if (byte_size == 0u || slab_size_ == 0u || max_suballoc_size_ == 0u) {
+      return {};
+    }
+    if (byte_size > std::numeric_limits<uint32_t>::max() - (align_ - 1u)) {
+      return {};
+    }
+    const uint32_t aligned_size =
+        ((align_ & (align_ - 1u)) == 0u)
+            ? ((byte_size + (align_ - 1u)) & ~(align_ - 1u))
+            : (((byte_size + align_ - 1u) / align_) * align_);
+    if (aligned_size == 0u || aligned_size > max_suballoc_size_ || aligned_size > slab_size_) {
+      return {};
+    }
+
+    for (size_t s = 0u; s < slabs_.size(); ++s) {
+      Slab& slab = slabs_[s];
+      if (slab_size_ - slab.allocated_bytes < aligned_size) {
+        continue;
+      }
+      for (auto it = slab.free_blocks.begin(); it != slab.free_blocks.end(); ++it) {
+        if (it->size >= aligned_size) {
+          const uint32_t off = it->offset;
+          if (it->size > aligned_size) {
+            it->offset += aligned_size;
+            it->size -= aligned_size;
+          } else {
+            slab.free_blocks.erase(it);
+          }
+          slab.allocated_bytes += aligned_size;
+          return BufferArenaAlloc{static_cast<uint32_t>(s), off, aligned_size};
+        }
+      }
+    }
+
+    if (slabs_.size() >= static_cast<size_t>(BufferArenaAlloc::kInvalidSlab)) {
+      return {};
+    }
+    const uint32_t new_idx = static_cast<uint32_t>(slabs_.size());
+    Slab new_slab{};
+    new_slab.allocated_bytes = aligned_size;
+    if (slab_size_ > aligned_size) {
+      new_slab.free_blocks.push_back(FreeBlock{aligned_size, slab_size_ - aligned_size});
+    }
+    slabs_.push_back(std::move(new_slab));
+    return BufferArenaAlloc{new_idx, 0u, aligned_size};
+  }
+
+  void Free(const BufferArenaAlloc& alloc) {
+    if (!alloc.IsValid() || alloc.slab_index >= slabs_.size()) {
+      return;
+    }
+    if (alloc.offset > slab_size_ || alloc.size > slab_size_ - alloc.offset) {
+      return;
+    }
+    Slab& slab = slabs_[alloc.slab_index];
+    auto it = std::lower_bound(
+        slab.free_blocks.begin(), slab.free_blocks.end(), alloc.offset,
+        [](const FreeBlock& b, uint32_t off) noexcept { return b.offset < off; });
+
+    // Defensive guard against double-free or overlapping free blocks.
+    if (it != slab.free_blocks.begin()) {
+      const auto prev = it - 1;
+      if (prev->offset + prev->size > alloc.offset) {
+        return;
+      }
+    }
+    if (it != slab.free_blocks.end()) {
+      if (alloc.offset + alloc.size > it->offset) {
+        return;
+      }
+    }
+
+    const bool merge_prev =
+        (it != slab.free_blocks.begin()) && ((it - 1)->offset + (it - 1)->size == alloc.offset);
+    const bool merge_next =
+        (it != slab.free_blocks.end()) && (alloc.offset + alloc.size == it->offset);
+    if (merge_prev && merge_next) {
+      (it - 1)->size += alloc.size + it->size;
+      slab.free_blocks.erase(it);
+    } else if (merge_prev) {
+      (it - 1)->size += alloc.size;
+    } else if (merge_next) {
+      it->offset = alloc.offset;
+      it->size += alloc.size;
+    } else {
+      slab.free_blocks.insert(it, FreeBlock{alloc.offset, alloc.size});
+    }
+    slab.allocated_bytes -= std::min(slab.allocated_bytes, alloc.size);
+  }
+
+  uint32_t SlabSize() const noexcept { return slab_size_; }
+  uint32_t Alignment() const noexcept { return align_; }
+  uint32_t MaxSuballocSize() const noexcept { return max_suballoc_size_; }
+  size_t SlabCount() const noexcept { return slabs_.size(); }
+  bool IsSlabEmpty(size_t idx) const noexcept {
+    return idx < slabs_.size() && slabs_[idx].allocated_bytes == 0u;
+  }
+  uint32_t SlabAllocatedBytes(size_t idx) const noexcept {
+    return idx < slabs_.size() ? slabs_[idx].allocated_bytes : 0u;
+  }
+  size_t FreeBlockCount(size_t idx) const noexcept {
+    return idx < slabs_.size() ? slabs_[idx].free_blocks.size() : 0u;
+  }
+  void Reset() { slabs_.clear(); }
+
+ private:
+  struct FreeBlock {
+    uint32_t offset = 0u;
+    uint32_t size = 0u;
+  };
+
+  struct Slab {
+    std::vector<FreeBlock> free_blocks;
+    uint32_t allocated_bytes = 0u;
+  };
+
+  uint32_t slab_size_ = 0u;
+  uint32_t align_ = 4u;
+  uint32_t max_suballoc_size_ = 0u;
+  std::vector<Slab> slabs_;
+};
+
 struct Draw3DVfSlot {
   uint8_t vf_index = 0;
   uint64_t vb_cache_key = 0;
   uint32_t phys_addr = 0;
   uint32_t byte_size = 0;
   uint8_t endian = 0;
+  uint32_t inline_offset = 0;
 };
 
 // Xenos TextureFetch dword_3: exp_adjust is a 6-bit signed exponent at bits 13..18.
@@ -1048,45 +1228,70 @@ class PhysicalDirtyPageTracker {
     dirty_gen_.store(0u, std::memory_order_release);
   }
 
-  void MarkWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
-    uint32_t first_page = 0u;
-    uint32_t last_page = 0u;
-    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
-      return;
-    }
-    const uint32_t first_word = first_page >> 6u;
-    const uint32_t last_word = last_page >> 6u;
-    for (uint32_t w = first_word; w <= last_word; ++w) {
-      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
-      watched_pages_[w].fetch_or(mask, std::memory_order_release);
-    }
-  }
-
-  bool RecordWriteAndCheckOverlap(uint32_t phys_addr, uint32_t length) noexcept {
+  // Marks all 4 KiB pages covering [phys_addr, phys_addr + length) as watched.
+  // Returns true iff at least one page transitioned from 0 -> 1 (caller must arm OS write watch).
+  bool MarkWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
     uint32_t first_page = 0u;
     uint32_t last_page = 0u;
     if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
       return false;
+    }
+    const uint32_t first_word = first_page >> 6u;
+    const uint32_t last_word = last_page >> 6u;
+    bool newly_watched = false;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      const uint64_t prev = watched_pages_[w].fetch_or(mask, std::memory_order_acq_rel);
+      if ((prev & mask) != mask) {
+        newly_watched = true;
+      }
+    }
+    return newly_watched;
+  }
+
+  // Atomically clears watched bits across the write range (widened to enclosing 256 KiB / 64-page
+  // blocks when !exact), records any previously-watched pages into dirty_pages_, and outputs the
+  // aligned physical range for the SDK write watch to unprotect.
+  bool RecordWriteAndUnwatch(uint32_t phys_addr,
+                             uint32_t length,
+                             bool exact,
+                             uint32_t& out_unwatch_addr,
+                             uint32_t& out_unwatch_len) noexcept {
+    uint32_t first_page = 0u;
+    uint32_t last_page = 0u;
+    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
+      out_unwatch_addr = 0u;
+      out_unwatch_len = 0xFFFFFFFFu;
+      return false;
+    }
+    if (!exact) {
+      first_page = first_page & ~63u;
+      last_page = std::min<uint32_t>(last_page | 63u, kPhysicalPageCount - 1u);
     }
     const uint32_t first_word = first_page >> 6u;
     const uint32_t last_word = last_page >> 6u;
     bool overlapped = false;
     for (uint32_t w = first_word; w <= last_word; ++w) {
       const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
-      if ((watched_pages_[w].load(std::memory_order_acquire) & mask) != 0u) {
+      const uint64_t prev = watched_pages_[w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t hit = prev & mask;
+      if (hit != 0u) {
+        dirty_pages_[w].fetch_or(hit, std::memory_order_acq_rel);
         overlapped = true;
-        break;
       }
     }
-    if (!overlapped) {
-      return false;
+    if (overlapped) {
+      dirty_gen_.fetch_add(1u, std::memory_order_release);
     }
-    for (uint32_t w = first_word; w <= last_word; ++w) {
-      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
-      dirty_pages_[w].fetch_or(mask, std::memory_order_acq_rel);
-    }
-    dirty_gen_.fetch_add(1u, std::memory_order_release);
-    return true;
+    out_unwatch_addr = first_page << kPhysicalPageShift;
+    out_unwatch_len = (last_page - first_page + 1u) << kPhysicalPageShift;
+    return overlapped;
+  }
+
+  bool RecordWriteAndCheckOverlap(uint32_t phys_addr, uint32_t length) noexcept {
+    uint32_t dummy_addr = 0u;
+    uint32_t dummy_len = 0u;
+    return RecordWriteAndUnwatch(phys_addr, length, true, dummy_addr, dummy_len);
   }
 
   uint64_t DirtyGen() const noexcept { return dirty_gen_.load(std::memory_order_acquire); }

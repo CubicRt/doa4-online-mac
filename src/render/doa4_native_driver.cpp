@@ -542,7 +542,10 @@ void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t l
   }
   // Mark watched bitmap BEFORE arming the OS write watch so any concurrent write immediately
   // after WatchPhysicalWrites is guaranteed to observe the watched bit.
-  write_tracker_.MarkWatchedRange(phys_addr, clamped_len);
+  // Skip the OS VirtualProtect syscall when every page in the range is already watched.
+  if (!write_tracker_.MarkWatchedRange(phys_addr, clamped_len)) {
+    return;
+  }
   w->WatchPhysicalWrites(rex::PhysicalRange{phys_addr, clamped_len});
 }
 

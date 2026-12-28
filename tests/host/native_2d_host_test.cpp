@@ -608,6 +608,49 @@ void TestCoalesceTextureUploads() {
   CHECK(pending[2].key == 3u);
   CHECK(pending[2].format == NativeTextureFormat::kBc1RgbaUnorm);
   CHECK(pending[2].pixels == (std::vector<uint8_t>{0x77u}));
+
+  // O(1) map-indexed coalescing path (> 16 entries): preserves insertion order & latest payloads.
+  {
+    std::vector<TextureUploadCmd> large_pending;
+    for (uint64_t k = 1u; k <= 40u; ++k) {
+      large_pending.push_back(TextureUploadCmd{
+          k, 16u, 16u, 64u, NativeTextureFormat::kR8G8B8A8Unorm,
+          {static_cast<uint8_t>(k), 0x01u}});
+    }
+    std::vector<TextureUploadCmd> large_in;
+    // Update first, middle, last, duplicate incoming key (latest wins), plus 15 new keys.
+    large_in.push_back(TextureUploadCmd{
+        1u, 32u, 32u, 128u, NativeTextureFormat::kR8G8B8A8Unorm, {0xA1u}});
+    large_in.push_back(TextureUploadCmd{
+        20u, 64u, 64u, 256u, NativeTextureFormat::kR8G8B8A8Unorm, {0xB1u}});
+    large_in.push_back(TextureUploadCmd{
+        20u, 128u, 128u, 512u, NativeTextureFormat::kR8G8B8A8Unorm, {0xB2u}});
+    large_in.push_back(TextureUploadCmd{
+        40u, 8u, 8u, 32u, NativeTextureFormat::kR8Unorm, {0xC1u}});
+    for (uint64_t k = 41u; k <= 55u; ++k) {
+      large_in.push_back(TextureUploadCmd{
+          k, 4u, 4u, 16u, NativeTextureFormat::kBc1RgbaUnorm,
+          {static_cast<uint8_t>(k), 0x02u}});
+    }
+    large_in.push_back(TextureUploadCmd{
+        45u, 4u, 4u, 16u, NativeTextureFormat::kBc1RgbaUnorm, {0xFEu}});
+
+    CoalesceTextureUploads(large_pending, std::move(large_in));
+    CHECK(large_in.empty());
+    CHECK(large_pending.size() == 55u);
+    for (uint64_t i = 0u; i < 55u; ++i) {
+      CHECK(large_pending[static_cast<size_t>(i)].key == i + 1u);
+    }
+    CHECK(large_pending[0].width == 32u &&
+          large_pending[0].pixels == (std::vector<uint8_t>{0xA1u}));
+    CHECK(large_pending[1].pixels == (std::vector<uint8_t>{2u, 0x01u}));
+    CHECK(large_pending[19].width == 128u &&
+          large_pending[19].pixels == (std::vector<uint8_t>{0xB2u}));
+    CHECK(large_pending[39].width == 8u &&
+          large_pending[39].pixels == (std::vector<uint8_t>{0xC1u}));
+    CHECK(large_pending[44].pixels == (std::vector<uint8_t>{0xFEu}));
+    CHECK(large_pending[54].pixels == (std::vector<uint8_t>{55u, 0x02u}));
+  }
 }
 
 }  // namespace
