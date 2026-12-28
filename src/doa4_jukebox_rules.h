@@ -13,7 +13,6 @@ namespace doa4::jukebox {
 
 inline constexpr uint32_t kCueMainMenu = 0x8000001fu;
 inline constexpr uint32_t kCueShop = 0x80000020u;
-inline constexpr uint32_t kCueCrashClub = 0x80000021u;
 inline constexpr uint32_t kCueSparring = 0x80000022u;
 
 inline constexpr uint8_t kStageCrashClub = 0x13u;

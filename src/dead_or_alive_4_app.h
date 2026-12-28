@@ -931,15 +931,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return nullptr;
   }
 
-  void StartMusicImport(doa4::jukebox::Game game, const std::filesystem::path& source,
+  bool StartMusicImport(doa4::jukebox::Game game, const std::filesystem::path& source,
                         const std::filesystem::path& user_data,
                         std::function<void()> on_done_not_cancelled = {}) {
     doa4::jukebox_import::Runner* runner = MusicRunnerFor(game);
-    if (!runner) return;
+    if (!runner) return false;
     const char* name = doa4::jukebox::GameDisplayName(game);
     if (source.empty() || user_data.empty()) {
       REXLOG_WARN("[doa4][JUKEBOX] {} music import refused: source or user data folder is empty", name);
-      return;
+      return false;
     }
     doa4::jukebox_import::Runner::RunRequest req;
     req.game = game;
@@ -966,30 +966,40 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     if (!runner->Start(std::move(req))) {
       REXLOG_WARN("[doa4][JUKEBOX] {} music import not started: already busy", name);
-      return;
+      return false;
     }
     REXLOG_INFO("[doa4][JUKEBOX] {} music import started from {}", name, doa4::Utf8(source));
+    return true;
   }
 
   void StartSuitsFromUi(const std::filesystem::path& game_root, int workers, bool do_costumes, bool do_music,
                         const std::filesystem::path& source, bool is_menu) {
     if (!do_costumes && !do_music) return;
-    auto start_costumes = [this, game_root, workers, source, is_menu] {
+    auto resume_if_first_run = [this, is_menu] {
+      if (!is_menu && needs_setup_) {
+        PostToUI([this] { ResumeFromSetup(); });
+      }
+    };
+    auto start_costumes = [this, game_root, workers, source, is_menu, resume_if_first_run] {
       doa4::suits_import::Flow* flow = is_menu ? menu_suits_flow_.get() : suits_flow_.get();
       if (!flow || flow->busy() || flow->stage() != doa4::suits_import::Stage::kChoose || flow->source() != source) {
+        if (!flow || !flow->busy()) resume_if_first_run();
         return;
       }
       if (doa4::vanilla::Running()) {
         REXLOG_INFO("[doa4][SUITS] chained import skipped: {}", doa4::vanilla::kOffText);
+        resume_if_first_run();
         return;
       }
       if (SessionLocked() || !doa4::online_view::Describe(OnlineViewIn(false)).suits_import_enabled) {
         REXLOG_INFO("[doa4][SUITS] chained import skipped: online state changed");
+        resume_if_first_run();
         return;
       }
       const std::filesystem::path ud = UserData();
       if (game_root.empty() || ud.empty()) {
         REXLOG_INFO("[doa4][SUITS] import refused: game files or user data folder is not known yet");
+        resume_if_first_run();
         return;
       }
       REXLOG_INFO("[doa4][SUITS] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
@@ -1000,8 +1010,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       start_costumes();
       return;
     }
-    StartMusicImport(doa4::jukebox::Game::kDoaX2, source, UserData(),
-                     do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+    const bool started = StartMusicImport(
+        doa4::jukebox::Game::kDoaX2, source, UserData(),
+        do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+    if (!started && !is_menu && !doax2_music_runner_.busy() && (!suits_flow_ || !suits_flow_->busy())) {
+      resume_if_first_run();
+    }
   }
 
   // Shared gate for async chained DOA2U costume starts (MenuDialog & kFirstRun) so Rule R60 holds in all lobby/session states.

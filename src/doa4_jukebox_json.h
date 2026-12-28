@@ -21,6 +21,7 @@ inline constexpr size_t kMaxInputBytes = 8u * 1024u * 1024u;
 
 struct Value {
   enum class Type : uint8_t { kNull, kBool, kNumber, kString, kArray, kObject };
+  struct Member;
 
   Type type = Type::kNull;
   bool bool_val = false;
@@ -29,7 +30,7 @@ struct Value {
   double num_val = 0.0;
   std::string str_val;
   std::vector<Value> arr_val;
-  std::vector<std::pair<std::string, Value>> obj_val;
+  std::vector<Member> obj_val;
 
   bool IsNull() const { return type == Type::kNull; }
   bool IsBool() const { return type == Type::kBool; }
@@ -38,13 +39,7 @@ struct Value {
   bool IsArray() const { return type == Type::kArray; }
   bool IsObject() const { return type == Type::kObject; }
 
-  const Value* Find(std::string_view key) const {
-    if (type != Type::kObject) return nullptr;
-    for (const auto& [k, v] : obj_val) {
-      if (k == key) return &v;
-    }
-    return nullptr;
-  }
+  const Value* Find(std::string_view key) const;
 
   std::optional<bool> AsBool() const {
     if (type != Type::kBool) return std::nullopt;
@@ -66,6 +61,19 @@ struct Value {
     return std::string_view(str_val);
   }
 };
+
+struct Value::Member {
+  std::string key;
+  Value value;
+};
+
+inline const Value* Value::Find(std::string_view key) const {
+  if (type != Type::kObject) return nullptr;
+  for (const auto& m : obj_val) {
+    if (m.key == key) return &m.value;
+  }
+  return nullptr;
+}
 
 namespace detail {
 
@@ -281,15 +289,15 @@ class Parser {
       auto val = ParseValue(depth + 1);
       if (!val) return std::nullopt;
       bool replaced = false;
-      for (auto& [ek, ev] : v.obj_val) {
-        if (ek == *key) {
-          ev = std::move(*val);
+      for (auto& m : v.obj_val) {
+        if (m.key == *key) {
+          m.value = std::move(*val);
           replaced = true;
           break;
         }
       }
       if (!replaced) {
-        v.obj_val.emplace_back(std::move(*key), std::move(*val));
+        v.obj_val.push_back(Value::Member{std::move(*key), std::move(*val)});
       }
       SkipWs();
       if (pos_ >= s_.size()) return std::nullopt;

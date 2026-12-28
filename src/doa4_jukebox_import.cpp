@@ -9,6 +9,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
@@ -1085,12 +1086,17 @@ MusicResult ImportGameMusic(Game game, const fs::path& source, const fs::path& u
 
   const std::string swap_err = doa4::durable::Rename(stage_dir, final_dir);
   if (!swap_err.empty()) {
+    std::string rollback_note;
     if (had_existing) {
-      doa4::durable::Rename(old_dir, final_dir);
+      const std::string rollback_err = doa4::durable::Rename(old_dir, final_dir);
+      if (!rollback_err.empty()) {
+        rollback_note = " (rollback failed; previous music kept in " + std::string(GameKey(game)) +
+                        ".old: " + rollback_err + ")";
+      }
     }
     cleanup_stage();
     res.outcome = MusicOutcome::kFailed;
-    res.detail = swap_err;
+    res.detail = swap_err + rollback_note;
     return res;
   }
 

@@ -76,6 +76,7 @@ const char* SlotModeLabel(SlotMode mode) {
 }
 
 void UiState::Init(const jukebox::Config& cfg, std::vector<TrackInfo> all_tracks) {
+  initial_config_ = cfg;
   config_ = cfg;
   pane_ = Pane::kLeft;
   left_row_ = static_cast<int>(LeftRow::kPreset);
@@ -86,6 +87,20 @@ void UiState::Init(const jukebox::Config& cfg, std::vector<TrackInfo> all_tracks
   previewing_track_id_.clear();
   closed_ = false;
   LoadTracksInternal(std::move(all_tracks));
+}
+
+bool UiState::MenuConfigChanged() const noexcept {
+  if (config_.menu_slot.mode != initial_config_.menu_slot.mode ||
+      config_.menu_slot.track_id != initial_config_.menu_slot.track_id) {
+    return true;
+  }
+  if (config_.menu_slot.mode == SlotMode::kPlaylist) {
+    return config_.enabled_games != initial_config_.enabled_games ||
+           config_.disabled_tracks != initial_config_.disabled_tracks ||
+           config_.enabled_tracks_override != initial_config_.enabled_tracks_override ||
+           config_.play_order != initial_config_.play_order;
+  }
+  return false;
 }
 
 void UiState::RefreshTracks(std::vector<TrackInfo> all_tracks) {
@@ -327,7 +342,15 @@ StepResult UiState::HandleAction(Action action) {
       }
       break;
     case Action::kPreview: {
-      if (pane_ != Pane::kRight || ImportedCount(active_tab_) == 0) break;
+      if (pane_ != Pane::kRight || ImportedCount(active_tab_) == 0) {
+        if (!previewing_track_id_.empty()) {
+          res.toggle_preview_track_id = previewing_track_id_;
+          previewing_track_id_.clear();
+          res.stop_preview = true;
+          res.restore_menu_bgm = true;
+        }
+        break;
+      }
       const size_t gi = static_cast<size_t>(active_tab_);
       const auto& list = tracks_by_game_[gi];
       const int idx = right_cursor_[gi];
@@ -356,6 +379,7 @@ StepResult UiState::HandleAction(Action action) {
         res.save_config = true;
         res.stop_preview = true;
         res.restore_menu_bgm = true;
+        res.menu_config_changed = MenuConfigChanged();
         res.arm_release_guard = true;
       }
       break;

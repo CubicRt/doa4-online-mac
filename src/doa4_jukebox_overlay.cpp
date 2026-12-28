@@ -450,7 +450,7 @@ void JukeboxDialog::ApplyStepResult(const StepResult& res) {
       host_.runtime->UpdateConfig(state_.config(), /*save_to_disk=*/true);
     }
     if ((res.stop_preview || res.restore_menu_bgm) && host_.runtime) {
-      host_.runtime->StopPreviewAndRestoreMenu();
+      host_.runtime->StopPreviewAndRestoreMenu(res.menu_config_changed);
     }
     const bool arm_guard = res.arm_release_guard;
     const std::optional<PadPress> press = arm_guard ? PadPressNow() : std::nullopt;
@@ -844,16 +844,19 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                          txt);
       }
     } else {
+      const float val_zone_w = 194.0f;
+      const float val_zone_x = rx + rw - val_zone_w - 8.0f;
+      const float label_max_w = std::max(0.0f, (val_zone_x - (rx + 12.0f)) - 6.0f);
       const float text_y = (rl.h > 40.0f) ? (rl.y + 7.0f) : (rl.y + 11.0f);
+      const std::string label_disp = c.FitText(14.5f, rl.label, label_max_w);
       if (focused) {
-        dl->AddText(c.font, c.FontPx(14.5f), c.Pt(rx + 12.0f, text_y), label_col, rl.label);
+        dl->AddText(c.font, c.FontPx(14.5f), c.Pt(rx + 12.0f, text_y), label_col,
+                    label_disp.c_str());
       } else {
-        c.DrawTextShadow(rx + 12.0f, text_y, 14.5f, label_col, rl.label);
+        c.DrawTextShadow(rx + 12.0f, text_y, 14.5f, label_col, label_disp);
       }
 
       const std::string val = left_value(rl.row);
-      const float val_zone_w = 194.0f;
-      const float val_zone_x = rx + rw - val_zone_w - 8.0f;
       const float val_fit_w = val_zone_w - 36.0f;
       const std::string val_disp = c.FitText(14.0f, val, val_fit_w);
       const float vw_txt = c.MeasureText(14.0f, val_disp);
@@ -881,7 +884,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                                                     : "Free Training & Sparring");
         const ImU32 sub_col = focused ? Col(52, 66, 86, 0.90f) : Col(148, 166, 190, 0.85f);
         dl->AddText(c.font, c.FontPx(11.0f), c.Pt(rx + 12.0f, rl.y + 25.0f), sub_col,
-                    c.FitText(11.0f, sub, rw - 24.0f).c_str());
+                    c.FitText(11.0f, sub, label_max_w).c_str());
       }
     }
 
@@ -1227,6 +1230,9 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
     px += DrawGlyphCap(c, px, cy, glyphs.b, true, glyphs.col_b, white, "Save & Close");
   } else {
     px += DrawGlyphCap(c, px, cy, glyphs.a, true, glyphs.col_a, white, "Select");
+    if (!state_.previewing_track_id().empty()) {
+      px += DrawGlyphCap(c, px, cy, glyphs.x, true, glyphs.col_x, white, "Stop Preview");
+    }
     px += DrawGlyphCap(c, px, cy, glyphs.y, true, glyphs.col_y, white, "Pool ON/OFF");
     px += DrawGlyphCap(c, px, cy, glyphs.lb, false, 0, true, "Prev Tab");
     px += DrawGlyphCap(c, px, cy, glyphs.rb, false, 0, true, "Next Tab");

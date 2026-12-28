@@ -56,7 +56,7 @@ class Runtime {
   void OnGuestMovieStart();
 
   bool StartPreview(std::string_view track_id);
-  void StopPreviewAndRestoreMenu();
+  void StopPreviewAndRestoreMenu(bool force_restore = false);
 
   // Synchronously closes open file handles for `game` before re-import directory swap.
   void ReleaseFilesForGame(Game game);

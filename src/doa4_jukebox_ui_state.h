@@ -61,6 +61,7 @@ struct StepResult {
   bool close = false;
   bool stop_preview = false;
   bool restore_menu_bgm = false;
+  bool menu_config_changed = false;
   bool arm_release_guard = false;
   std::optional<std::string> toggle_preview_track_id;
   bool reset_triggered = false;
@@ -109,11 +110,13 @@ class UiState {
 
  private:
   void LoadTracksInternal(std::vector<jukebox::TrackInfo> all_tracks);
+  bool MenuConfigChanged() const noexcept;
   void ClampCursor(jukebox::Game game);
   void CyclePreset(int delta, StepResult& res);
   void CycleSlotMode(jukebox::SlotConfig& slot, int delta, StepResult& res);
   jukebox::SlotConfig* ActivePickerSlot() noexcept;
 
+  jukebox::Config initial_config_ = jukebox::DefaultConfig();
   jukebox::Config config_ = jukebox::DefaultConfig();
   std::array<std::vector<jukebox::TrackInfo>, static_cast<size_t>(jukebox::Game::kCount)>
       tracks_by_game_{};

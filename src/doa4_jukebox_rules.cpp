@@ -1,6 +1,7 @@
 #include "doa4_jukebox_rules.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <unordered_set>
 
 namespace doa4::jukebox {

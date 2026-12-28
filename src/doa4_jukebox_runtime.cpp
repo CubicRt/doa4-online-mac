@@ -10,7 +10,7 @@ class IAudioSystem {
  public:
   virtual ~IAudioSystem() = default;
   virtual void SetHostMixCallback(
-      std::function<void(std::span<float, doa4::jukebox::kPlayerPlanarFrameSamples>)>) = 0;
+      std::function<bool(std::span<float, doa4::jukebox::kPlayerPlanarFrameSamples>)>) = 0;
 };
 }  // namespace rex::apu
 #define REXLOG_INFO(...) ((void)0)
@@ -83,10 +83,10 @@ void Runtime::Initialize(const fs::path& game_root, const fs::path& user_data,
   player_.Start();
 
   if (audio_) {
-    audio_->SetHostMixCallback([this](std::span<float, kPlayerPlanarFrameSamples> planar) {
+    audio_->SetHostMixCallback([this](std::span<float, kPlayerPlanarFrameSamples> planar) -> bool {
       player_.SetGuestBgmVolume(g_guest_bgm_vol.load(std::memory_order_relaxed));
       player_.SetMuted(g_music_muted.load(std::memory_order_relaxed));
-      player_.MixIntoPlanar(planar);
+      return player_.MixIntoPlanar(planar);
     });
   }
 
@@ -228,9 +228,14 @@ bool Runtime::StartPreview(std::string_view track_id) {
   return true;
 }
 
-void Runtime::StopPreviewAndRestoreMenu() {
+void Runtime::StopPreviewAndRestoreMenu(bool force_restore) {
   std::unique_lock<std::mutex> lk(mu_);
-  if (!initialized_ || !preview_active_) return;
+  if (!initialized_) return;
+  const bool was_preview = preview_active_;
+  const bool restore_menu =
+      !was_preview && force_restore && has_last_guest_ctx_ &&
+      last_guest_ctx_.cue_id == kCueMainMenu;
+  if (!was_preview && !restore_menu) return;
   preview_active_ = false;
   if (has_last_guest_ctx_) {
     PlayContext ctx = last_guest_ctx_;

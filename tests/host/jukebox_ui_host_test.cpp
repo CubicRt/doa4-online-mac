@@ -313,8 +313,31 @@ void TestPreviewAndUnimportedTab() {
   CHECK(r_stop.restore_menu_bgm);
   CHECK(st.previewing_track_id().empty());
 
-  // Unimported DOAX2 tab ignores checkbox toggle, preview, and picker assign.
+  // Preview can be stopped from Left Pane or an unimported tab, and stays a no-op when idle.
+  const StepResult r_start2 = st.HandleAction(Action::kPreview);
+  CHECK(r_start2.toggle_preview_track_id.has_value());
+  CHECK(st.previewing_track_id() == "doa4:bgm_kas");
+  st.SetPane(Pane::kLeft);
+  const StepResult r_stop_left = st.HandleAction(Action::kPreview);
+  CHECK(r_stop_left.toggle_preview_track_id.has_value());
+  CHECK(*r_stop_left.toggle_preview_track_id == "doa4:bgm_kas");
+  CHECK(r_stop_left.stop_preview);
+  CHECK(r_stop_left.restore_menu_bgm);
+  CHECK(st.previewing_track_id().empty());
+  const StepResult r_noop_left = st.HandleAction(Action::kPreview);
+  CHECK(!r_noop_left.toggle_preview_track_id.has_value());
+
+  st.SetPane(Pane::kRight);
+  const StepResult r_start3 = st.HandleAction(Action::kPreview);
+  CHECK(r_start3.toggle_preview_track_id.has_value());
   st.SelectTab(Game::kDoaX2);
+  CHECK(st.ImportedCount(Game::kDoaX2) == 0);
+  const StepResult r_stop_empty = st.HandleAction(Action::kPreview);
+  CHECK(r_stop_empty.stop_preview);
+  CHECK(r_stop_empty.restore_menu_bgm);
+  CHECK(st.previewing_track_id().empty());
+
+  // Unimported DOAX2 tab ignores checkbox toggle, preview, and picker assign.
   CHECK(st.ImportedCount(Game::kDoaX2) == 0);
   const StepResult r_tog = st.HandleAction(Action::kConfirm);
   CHECK(!r_tog.config_changed);
@@ -341,8 +364,36 @@ void TestRootCancelCloseAndReleaseGuard() {
   CHECK(r.save_config);
   CHECK(r.stop_preview);
   CHECK(r.restore_menu_bgm);
+  CHECK(!r.menu_config_changed);
   CHECK(r.arm_release_guard);
   CHECK(st.is_closed());
+
+  // Changing menu_slot flags menu_config_changed on close without prior preview.
+  UiState st_menu;
+  st_menu.Init(DefaultConfig(), SampleTracks());
+  st_menu.SetLeftRow(static_cast<int>(LeftRow::kMainMenu));
+  st_menu.HandleAction(Action::kRight);  // Default -> Playlist
+  const StepResult r_menu = st_menu.HandleAction(Action::kCancel);
+  CHECK(r_menu.close);
+  CHECK(r_menu.menu_config_changed);
+
+  // Changing pool while menu_slot is Playlist also flags menu_config_changed on close.
+  Config playlist_cfg = DefaultConfig();
+  playlist_cfg.menu_slot.mode = SlotMode::kPlaylist;
+  UiState st_pool;
+  st_pool.Init(playlist_cfg, SampleTracks());
+  st_pool.HandleAction(Action::kToggleGame);
+  const StepResult r_pool = st_pool.HandleAction(Action::kCancel);
+  CHECK(r_pool.close);
+  CHECK(r_pool.menu_config_changed);
+
+  // Changing pool while menu_slot is Default does NOT flag menu_config_changed.
+  UiState st_non_menu;
+  st_non_menu.Init(DefaultConfig(), SampleTracks());
+  st_non_menu.HandleAction(Action::kToggleGame);
+  const StepResult r_non_menu = st_non_menu.HandleAction(Action::kCancel);
+  CHECK(r_non_menu.close);
+  CHECK(!r_non_menu.menu_config_changed);
 }
 
 void TestMouseClickHelpers() {

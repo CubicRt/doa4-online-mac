@@ -25,7 +25,7 @@ class IAudioSystem {
  public:
   virtual ~IAudioSystem() = default;
   virtual void SetHostMixCallback(
-      std::function<void(std::span<float, doa4::jukebox::kPlayerPlanarFrameSamples>)>) = 0;
+      std::function<bool(std::span<float, doa4::jukebox::kPlayerPlanarFrameSamples>)>) = 0;
 };
 }  // namespace rex::apu
 
@@ -49,9 +49,9 @@ void Check(bool ok, const char* expr, int line) {
 #define CHECK(expr) Check((expr), #expr, __LINE__)
 
 struct FakeAudioSystem : rex::apu::IAudioSystem {
-  std::function<void(std::span<float, kPlayerPlanarFrameSamples>)> cb;
+  std::function<bool(std::span<float, kPlayerPlanarFrameSamples>)> cb;
   void SetHostMixCallback(
-      std::function<void(std::span<float, kPlayerPlanarFrameSamples>)> fn) override {
+      std::function<bool(std::span<float, kPlayerPlanarFrameSamples>)> fn) override {
     cb = std::move(fn);
   }
 };
@@ -230,15 +230,17 @@ void TestMixFadeMuteFiniteGuard(const fs::path& tmp) {
   player.SetGuestBgmVolume(1.0f);
   player.SetMuted(false);
 
+  std::array<float, kPlayerPlanarFrameSamples> planar{};
+  // Idle player must report false (nothing mixed into planar).
+  CHECK(!player.MixIntoPlanar(planar));
+
   const TrackInfo t = MakeWavTrack(Game::kDoa2u, "doa2u:tone", wav, 1.0f);
   CHECK(player.Play(t, {}));
 
   // Wait until the decoder thread pre-fills and publishes the ring slot.
-  std::array<float, kPlayerPlanarFrameSamples> planar{};
   bool got_signal = WaitUntil([&] {
     planar.fill(0.0f);
-    player.MixIntoPlanar(planar);
-    return std::fabs(planar[255]) > 1e-4f;
+    return player.MixIntoPlanar(planar) && std::fabs(planar[255]) > 1e-4f;
   });
   CHECK(got_signal);
   CHECK(player.IsHostTrackActive());
@@ -288,6 +290,8 @@ void TestMixFadeMuteFiniteGuard(const fs::path& tmp) {
   }
   CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
   CHECK(!g_cb_active.load(std::memory_order_acquire));
+  planar.fill(0.0f);
+  CHECK(!player.MixIntoPlanar(planar));
 
   // Missing/unreadable file triggers failure callback and drops host_active_ back to false.
   std::atomic<bool> failed{false};
@@ -307,6 +311,7 @@ void TestMixFadeMuteFiniteGuard(const fs::path& tmp) {
     return std::fabs(planar[255]) > 1e-4f;
   });
   CHECK(nan_ok);
+  all_finite = true;
   for (float s : planar) {
     if (!std::isfinite(s)) all_finite = false;
   }
@@ -315,6 +320,7 @@ void TestMixFadeMuteFiniteGuard(const fs::path& tmp) {
   player.Shutdown();
   CHECK(!player.IsHostTrackActive());
   CHECK(!g_cb_active.load(std::memory_order_acquire));
+  CHECK(!player.MixIntoPlanar(planar));
 }
 
 void TestConcurrencyAndReleaseRegressions(const fs::path& tmp) {
@@ -367,6 +373,8 @@ void TestConcurrencyAndReleaseRegressions(const fs::path& tmp) {
   }
   CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
   CHECK(!g_cb_active.load(std::memory_order_acquire));
+  planar.fill(0.0f);
+  CHECK(!player.MixIntoPlanar(planar));
 
   // Bonus Trace: kDoa2u playing -> Play(kDoa3) immediately followed by ReleaseFilesForGame(kDoa3)
   // must finish fading out kDoa2u cleanly and drop host_active_ to false.
@@ -380,6 +388,8 @@ void TestConcurrencyAndReleaseRegressions(const fs::path& tmp) {
   }
   CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
   CHECK(!g_cb_active.load(std::memory_order_acquire));
+  planar.fill(0.0f);
+  CHECK(!player.MixIntoPlanar(planar));
 
   // Critical #3: concurrent ReleaseFilesForGame(kDoa2u) + ReleaseFilesForGame(kDoa3) while kDoa2u plays.
   // After ReleaseFilesForGame(kDoa2u) returns, wav2 MUST be closed and deletable/renamable immediately.
@@ -403,6 +413,8 @@ void TestConcurrencyAndReleaseRegressions(const fs::path& tmp) {
   CHECK(rel2_ok.load(std::memory_order_acquire));
   CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
   CHECK(!g_cb_active.load(std::memory_order_acquire));
+  planar.fill(0.0f);
+  CHECK(!player.MixIntoPlanar(planar));
 
   // Critical #1 stress: concurrent Play / Stop / Release never desync g_cb_active from IsHostTrackActive().
   std::atomic<bool> done{false};
@@ -554,6 +566,31 @@ void TestRuntimeSwapWindowGuard(const fs::path& tmp) {
   runtime.OnGuestPlayBgm(0x8000001fu, 0u, 0u, false);
   CHECK(runtime.NowPlaying().has_value());
   CHECK(runtime.NowPlaying()->track_id == "doa2u:00");
+
+  // Changing Main Menu slot without prior preview applies immediately with force_restore = true.
+  cfg.menu_slot = SlotConfig{SlotMode::kPinned, "doa3:00"};
+  CHECK(runtime.UpdateConfig(cfg, true));
+  runtime.StopPreviewAndRestoreMenu(false);
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa2u:00");
+  runtime.StopPreviewAndRestoreMenu(true);
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa3:00");
+  CHECK(!runtime.NowPlaying()->is_preview);
+
+  // Switching back to Default stops host track cleanly without prior preview.
+  cfg.menu_slot = SlotConfig{SlotMode::kDefault, {}};
+  CHECK(runtime.UpdateConfig(cfg, true));
+  runtime.StopPreviewAndRestoreMenu(true);
+  CHECK(!runtime.NowPlaying().has_value());
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+
+  // Non-Main-Menu cue must NOT be force-restored on Save & Close without prior preview.
+  runtime.OnGuestPlayBgm(0x80000022u, 9u, 1u, false);
+  cfg.menu_slot = SlotConfig{SlotMode::kPinned, "doa3:00"};
+  CHECK(runtime.UpdateConfig(cfg, true));
+  runtime.StopPreviewAndRestoreMenu(true);
+  CHECK(!runtime.NowPlaying().has_value());
 
   SetActiveRuntime(nullptr);
   runtime.Shutdown();

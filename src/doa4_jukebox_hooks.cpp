@@ -313,8 +313,8 @@ REX_HOOK_RAW(sub_82778618) {
 }
 
 REX_HOOK_RAW(sub_8242A2C8) {
-  __imp__sub_8242A2C8(ctx, base);
   doa4::jukebox::OnGuestMovieStart();
+  __imp__sub_8242A2C8(ctx, base);
 }
 
 // ---- Retail Settings menu hooks (row 6 = "JUKEBOX", row 7 = Exit) ------------------------------

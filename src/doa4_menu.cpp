@@ -1187,6 +1187,12 @@ void MenuDialog::DrawQuitConfirm() {
            host_.doa3_import && host_.doa3_import->busy())) {
     ImGui::TextUnformatted(line);
   }
+  const bool any_music_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+                              (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
+                              (host_.doa3_music.runner && host_.doa3_music.runner->busy());
+  if (any_music_busy) {
+    ImGui::TextUnformatted("A music import is in progress and will be cancelled.");
+  }
   PushQuitColours();
   const bool quit = ImGui::Button("Quit");
   ImGui::PopStyleColor(4);

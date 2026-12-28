@@ -114,7 +114,8 @@ class JukeboxPlayer {
 
   // Called on AudioSystem's mixing thread. Zero allocations, zero locks.
   // Mixes interleaved stereo frames into planar FL [0..255] and FR [256..511].
-  void MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept;
+  // Returns true only when an active slot mixed audio into `planar`.
+  bool MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept;
 
  private:
   static constexpr size_t kNumGames = static_cast<size_t>(Game::kCount);

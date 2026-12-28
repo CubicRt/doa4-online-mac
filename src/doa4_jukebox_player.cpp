@@ -341,7 +341,7 @@ void JukeboxPlayer::EndGameSwap(Game game) {
   }
 }
 
-void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept {
+bool JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept {
   constexpr float kFadeStep = 1.0f / static_cast<float>(kPlayerFadeFrames);
   constexpr float kUnderrunDecay = 0.9f;
 
@@ -349,7 +349,7 @@ void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> pl
   uint32_t idx = active_ring_.load(std::memory_order_acquire);
   if (idx >= kRingSlots) {
     applied_vol_ = 0.0f;
-    return;
+    return false;
   }
   in_mix_slot_.store(idx + 1u, std::memory_order_seq_cst);
   if (active_ring_.load(std::memory_order_seq_cst) != idx) {
@@ -357,12 +357,12 @@ void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> pl
     idx = active_ring_.load(std::memory_order_acquire);
     if (idx >= kRingSlots) {
       applied_vol_ = 0.0f;
-      return;
+      return false;
     }
     in_mix_slot_.store(idx + 1u, std::memory_order_seq_cst);
     if (active_ring_.load(std::memory_order_seq_cst) != idx) {
       in_mix_slot_.store(0u, std::memory_order_release);
-      return;
+      return false;
     }
   }
 
@@ -383,6 +383,7 @@ void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> pl
   const size_t take = std::min(avail, kPlayerPlanarChannelSamples);
 
   float fade_env = slot.fade_env;
+  const bool mixed_active_audio = !(fading_out && fade_env <= 0.0f);
   float last_l = slot.last_l;
   float last_r = slot.last_r;
   float* out_l = planar.data();
@@ -427,6 +428,7 @@ void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> pl
   }
 
   in_mix_slot_.store(0u, std::memory_order_release);
+  return mixed_active_audio;
 }
 
 void JukeboxPlayer::WaitForReaderDrain(uint32_t slot_idx) noexcept {
