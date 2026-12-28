@@ -42,6 +42,7 @@ int g_failures = 0;
 
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
+using doa4::native_render::kTexSwizSignedIntFlag;
 using doa4::native_render::kTranslatorVersion;
 using doa4::native_render::Native3DPsMetaUniforms;
 using doa4::native_render::Native3DVsMetaUniforms;
@@ -450,7 +451,8 @@ void TestSimpleVsVfetchAndPosExport() {
   in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
   in.sq_program_cntl = 3u;
   in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
-  in.extra_zero_vs_semantics.push_back(81u);
+  in.filter_vs_to_ps_semantics = true;
+  in.ps_required_semantics = {80u, 81u};
 
   const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
   CHECK(res.ok);
@@ -1392,7 +1394,7 @@ void TestPsBoolLoopOffsetsAndSortedSignature() {
   CHECK(!Contains(sw_res.hlsl, "bools[5]"));
   RecordCompiled("ps_high_bool_loop_switch", XenosShaderStage::kPixel, sw_res);
 
-  // VSOut with extra_zero_vs_semantics inserted between outputs must be sorted by semantic_id.
+  // VSOut filtered to exact PS semantics (including zero-filled 95) must be sorted by semantic_id.
   std::vector<RawCf> vs_cfs = {
       MakeCfExec(1u, 1u, MakeSeq({false}), true),
   };
@@ -1409,7 +1411,8 @@ void TestPsBoolLoopOffsetsAndSortedSignature() {
       XenosInterpolatorBinding{1u, 160u, 0xFu},
       XenosInterpolatorBinding{0u, 80u, 0xFu},
   };
-  vs_in.extra_zero_vs_semantics = {95u};
+  vs_in.filter_vs_to_ps_semantics = true;
+  vs_in.ps_required_semantics = {160u, 95u, 80u};
   const TranslatedHlslResult vs_res = TranslateXenosUcodeToHlsl(vs_in);
   CHECK(vs_res.ok);
   const size_t vs_svpos = vs_res.hlsl.find("SV_Position");
@@ -1438,6 +1441,91 @@ void TestPsBoolLoopOffsetsAndSortedSignature() {
   CHECK(Contains(big_res.hlsl, "[branch] if (pc <"));
   CHECK(!Contains(big_res.hlsl, "switch (pc)"));
   RecordCompiled("ps_large_cf_dispatch_tree", XenosShaderStage::kPixel, big_res);
+}
+
+void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
+  // VS exports {TEXCOORD0, TEXCOORD1, TEXCOORD2}; PS reads non-prefix {TEXCOORD0, TEXCOORD2, TEXCOORD5}.
+  std::vector<RawCf> vs_cfs = {
+      MakeCfExec(1u, 4u, MakeSeq({false, false, false, false}), true),
+  };
+  std::vector<RawInstr> vs_body = {
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator0), 0xFu, 0u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator1), 0xFu, 0u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator2), 0xFu, 0u),
+  };
+  const std::vector<uint32_t> vs_ucode = BuildShader(vs_cfs, vs_body);
+
+  std::vector<RawCf> ps_cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> ps_body = {
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ps_ucode = BuildShader(ps_cfs, ps_body);
+
+  XenosShaderTranslateInput ps_in;
+  ps_in.stage = XenosShaderStage::kPixel;
+  ps_in.host_ucode_dwords = ps_ucode.data();
+  ps_in.ucode_dword_count = static_cast<uint32_t>(ps_ucode.size());
+  ps_in.sq_program_cntl = 6u << 8u;
+  ps_in.interpolators = {
+      XenosInterpolatorBinding{0u, 0u, 0xFu},
+      XenosInterpolatorBinding{2u, 2u, 0xFu},
+      XenosInterpolatorBinding{3u, 5u, 0xFu},
+  };
+  const TranslatedHlslResult ps_res = TranslateXenosUcodeToHlsl(ps_in);
+  CHECK(ps_res.ok);
+  CHECK(ps_res.semantic_ids == (std::vector<uint8_t>{0u, 2u, 5u}));
+  CHECK(kTexSwizSignedIntFlag == (1u << 21u));
+  CHECK(Contains(ps_res.hlsl, "0x200000u"));
+  CHECK(Contains(ps_res.hlsl, "signed_int"));
+  CHECK(Contains(ps_res.hlsl, "b - 256.0"));
+  RecordCompiled("ps_nonprefix_and_signed_int_swiz", XenosShaderStage::kPixel, ps_res);
+
+  XenosShaderTranslateInput vs_in;
+  vs_in.stage = XenosShaderStage::kVertex;
+  vs_in.host_ucode_dwords = vs_ucode.data();
+  vs_in.ucode_dword_count = static_cast<uint32_t>(vs_ucode.size());
+  vs_in.sq_program_cntl = 3u;
+  vs_in.interpolators = {
+      XenosInterpolatorBinding{0u, 0u, 0xFu},
+      XenosInterpolatorBinding{1u, 1u, 0xFu},
+      XenosInterpolatorBinding{2u, 2u, 0xFu},
+  };
+  vs_in.filter_vs_to_ps_semantics = true;
+  vs_in.ps_required_semantics = ps_res.semantic_ids;
+  const TranslatedHlslResult vs_res = TranslateXenosUcodeToHlsl(vs_in);
+  CHECK(vs_res.ok);
+  CHECK(vs_res.semantic_ids == (std::vector<uint8_t>{0u, 2u, 5u}));
+  CHECK(Contains(vs_res.hlsl, "float4 pos : SV_Position;"));
+  CHECK(Contains(vs_res.hlsl, "float4 o_0 : TEXCOORD0;"));
+  CHECK(!Contains(vs_res.hlsl, "TEXCOORD1"));
+  CHECK(!Contains(vs_res.hlsl, "out_v.o_1"));
+  CHECK(Contains(vs_res.hlsl, "float4 o_2 : TEXCOORD2;"));
+  CHECK(Contains(vs_res.hlsl, "float4 oz_5 : TEXCOORD5;"));
+  const size_t p_sv = vs_res.hlsl.find("SV_Position");
+  const size_t p_0 = vs_res.hlsl.find("TEXCOORD0");
+  const size_t p_2 = vs_res.hlsl.find("TEXCOORD2");
+  const size_t p_5 = vs_res.hlsl.find("TEXCOORD5");
+  CHECK(p_sv < p_0 && p_0 < p_2 && p_2 < p_5);
+  RecordCompiled("vs_nonprefix_filtered_to_ps", XenosShaderStage::kVertex, vs_res);
+
+  // Depth-only pass: VS emits SV_Position only (no TEXCOORD outputs).
+  XenosShaderTranslateInput vs_depth = vs_in;
+  vs_depth.ps_required_semantics.clear();
+  const TranslatedHlslResult depth_res = TranslateXenosUcodeToHlsl(vs_depth);
+  CHECK(depth_res.ok);
+  CHECK(depth_res.semantic_ids.empty());
+  CHECK(Contains(depth_res.hlsl, "SV_Position"));
+  CHECK(!Contains(depth_res.hlsl, "TEXCOORD"));
+  RecordCompiled("vs_depth_only_pos_only", XenosShaderStage::kVertex, depth_res);
 }
 
 #ifdef _WIN32
@@ -1526,6 +1614,7 @@ int main() {
   TestCubeUnnormOffsetAndGetWeights3dCube();
   TestPsStructuredLoopOuterTfetch();
   TestPsBoolLoopOffsetsAndSortedSignature();
+  TestNonPrefixVsPsLinkageAndSignedIntFlag();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

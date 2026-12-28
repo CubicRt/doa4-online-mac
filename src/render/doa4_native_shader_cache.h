@@ -78,7 +78,7 @@ class NativeShaderCache {
   void SetCacheDirectory(std::filesystem::path dir);
 
   // Dynamically loads OS d3dcompiler_47.dll once via std::call_once on Windows and compiles
-  // SM5_1 HLSL ("vs_5_1"/"ps_5_1", entry "main", D3DCOMPILE_OPTIMIZATION_LEVEL3) to DXBC.
+  // SM5_1 HLSL ("vs_5_1"/"ps_5_1", entry "main", D3DCOMPILE_OPTIMIZATION_LEVEL1) to DXBC.
   bool CompileHlslToDxbc(std::string_view hlsl,
                          XenosShaderStage stage,
                          std::vector<uint8_t>& out_dxbc,
@@ -88,7 +88,8 @@ class NativeShaderCache {
                                    const GuestVertexDeclKey* decl,
                                    uint8_t override_stream0_stride_dwords,
                                    bool force_positional_interp,
-                                   const std::vector<uint8_t>& extra_zero_vs_semantics);
+                                   bool filter_vs_to_ps_semantics,
+                                   const std::vector<uint8_t>& ps_required_semantics);
 
  private:
   mutable std::mutex mutex_;

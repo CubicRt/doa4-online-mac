@@ -95,6 +95,16 @@ constexpr TextureFormatLayout GetTextureFormatLayout(NativeTextureFormat fmt) no
       return {SDL_GPU_TEXTUREFORMAT_R16G16_UNORM, 1u, 4u};
     case NativeTextureFormat::kR16G16B16A16Unorm:
       return {SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM, 1u, 8u};
+    case NativeTextureFormat::kR8Snorm:
+      return {SDL_GPU_TEXTUREFORMAT_R8_SNORM, 1u, 1u};
+    case NativeTextureFormat::kR8G8Snorm:
+      return {SDL_GPU_TEXTUREFORMAT_R8G8_SNORM, 1u, 2u};
+    case NativeTextureFormat::kR8G8B8A8Snorm:
+      return {SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM, 1u, 4u};
+    case NativeTextureFormat::kR16G16Snorm:
+      return {SDL_GPU_TEXTUREFORMAT_R16G16_SNORM, 1u, 4u};
+    case NativeTextureFormat::kR16G16B16A16Snorm:
+      return {SDL_GPU_TEXTUREFORMAT_R16G16B16A16_SNORM, 1u, 8u};
     case NativeTextureFormat::kD24UnormS8Uint:
     case NativeTextureFormat::kUnknown:
     default:
@@ -405,7 +415,7 @@ uint32_t PackPsTexSwizzle(const Draw3DTexBinding& binding) noexcept {
   if (binding.is_depth_alias || binding.rt_alias != 0u) {
     return 0u;
   }
-  uint32_t packed = kTexSwizValidFlag;
+  uint32_t packed = kTexSwizValidFlag | (binding.is_unorm_signed_int ? kTexSwizSignedIntFlag : 0u);
   for (uint32_t c = 0u; c < 4u; ++c) {
     packed |= static_cast<uint32_t>(binding.swizzle[c] & 0x07u) << (c * 3u);
     packed |= static_cast<uint32_t>(binding.sign_mode[c] & 0x03u) << (12u + c * 2u);
@@ -558,8 +568,9 @@ size_t Doa4NativeBackend::Tier2ShaderKeyHash::operator()(const Tier2ShaderKey& k
   hash = HashU64(hash, k.generation);
   hash = HashU64(hash, k.decl_hash);
   hash = Fnv1aByte(hash, static_cast<uint8_t>(k.force_positional_interp ? 1u : 0u));
-  hash = HashU32(hash, static_cast<uint32_t>(k.extra_sems.size()));
-  for (uint8_t sem : k.extra_sems) {
+  hash = Fnv1aByte(hash, static_cast<uint8_t>(k.filter_vs_to_ps_semantics ? 1u : 0u));
+  hash = HashU32(hash, static_cast<uint32_t>(k.ps_required_sems.size()));
+  for (uint8_t sem : k.ps_required_sems) {
     hash = Fnv1aByte(hash, sem);
   }
   return hash;
@@ -1139,7 +1150,8 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2
   info.rasterizer_state.enable_depth_bias = key.rast_key.enable_depth_bias;
   info.rasterizer_state.depth_bias_constant_factor =
       key.rast_key.enable_depth_bias
-          ? std::bit_cast<float>(key.rast_key.depth_bias_constant_bits)
+          ? ScaleXenosDepthBiasConstantUnorm24(
+                std::bit_cast<float>(key.rast_key.depth_bias_constant_bits))
           : 0.0f;
   info.rasterizer_state.depth_bias_slope_factor =
       key.rast_key.enable_depth_bias
@@ -1244,22 +1256,28 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     const GuestVertexDeclKey* decl,
     uint64_t decl_hash,
     bool force_positional_interp,
-    const std::vector<uint8_t>& extra_zero_vs_sems) {
+    bool filter_vs_to_ps_semantics,
+    const std::vector<uint8_t>& ps_required_sems) {
   if (!entry.parsed) {
     return nullptr;
   }
-  std::vector<uint8_t> extra_sorted = extra_zero_vs_sems;
-  std::sort(extra_sorted.begin(), extra_sorted.end());
-  extra_sorted.erase(std::unique(extra_sorted.begin(), extra_sorted.end()), extra_sorted.end());
-
   const bool is_vs = (entry.parsed->stage == XenosShaderStage::kVertex);
+  const bool filter_vs = is_vs && filter_vs_to_ps_semantics;
+  std::vector<uint8_t> req_sorted;
+  if (filter_vs) {
+    req_sorted = ps_required_sems;
+    std::sort(req_sorted.begin(), req_sorted.end());
+    req_sorted.erase(std::unique(req_sorted.begin(), req_sorted.end()), req_sorted.end());
+  }
+
   Tier2ShaderKey key{};
   key.handle = handle;
   key.generation = entry.generation;
   key.decl_hash = is_vs ? decl_hash : 0u;
   key.force_positional_interp = force_positional_interp;
-  if (is_vs) {
-    key.extra_sems = extra_sorted;
+  key.filter_vs_to_ps_semantics = filter_vs;
+  if (filter_vs) {
+    key.ps_required_sems = req_sorted;
   }
 
   auto& cache = is_vs ? tier2_vs_cache_ : tier2_ps_cache_;
@@ -1269,7 +1287,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
 
   const CompiledTier2Shader compiled =
       shader_cache_.GetOrCompile(*entry.parsed, is_vs ? decl : nullptr, 0u,
-                                 force_positional_interp, is_vs ? extra_sorted : std::vector<uint8_t>{});
+                                 force_positional_interp, filter_vs, req_sorted);
   if (!compiled.ok || compiled.dxbc.empty()) {
     stats_.shaders_tier2_failed += 1u;
     if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
@@ -1339,22 +1357,13 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2V
     uint64_t decl_hash,
     bool force_pos,
     const Tier2ShaderEntry* ps_entry) {
-  const Tier2ShaderEntry* vs_base =
-      GetOrCompileTier2Shader(vs_handle, vs_guest, decl, decl_hash, force_pos, {});
-  if (!vs_base || !ps_entry) {
-    return vs_base;
+  if (!ps_entry) {
+    // Depth-only pass: export SV_Position only (o0).
+    return GetOrCompileTier2Shader(vs_handle, vs_guest, decl, decl_hash, force_pos, true, {});
   }
-
-  std::vector<uint8_t> missing_sems;
-  for (uint8_t req : ps_entry->semantic_ids) {
-    if (!std::binary_search(vs_base->semantic_ids.begin(), vs_base->semantic_ids.end(), req)) {
-      missing_sems.push_back(req);
-    }
-  }
-  if (missing_sems.empty()) {
-    return vs_base;
-  }
-  return GetOrCompileTier2Shader(vs_handle, vs_guest, decl, decl_hash, force_pos, missing_sems);
+  // Match VSOut register layout 1:1 with PSIn (o1..oN == v1..vN in sorted TEXCOORD order).
+  return GetOrCompileTier2Shader(vs_handle, vs_guest, decl, decl_hash, force_pos, true,
+                                 ps_entry->semantic_ids);
 }
 
 bool Doa4NativeBackend::EnsureTransferBuffer(SDL_GPUTransferBuffer** buf,
@@ -1363,12 +1372,12 @@ bool Doa4NativeBackend::EnsureTransferBuffer(SDL_GPUTransferBuffer** buf,
   if (*buf && *cap >= needed_bytes) {
     return true;
   }
+  const uint32_t alloc_size = ComputeGrowSize(*cap, needed_bytes, kMinTransferBufBytes);
   if (*buf) {
     SDL_ReleaseGPUTransferBuffer(device_, *buf);
     *buf = nullptr;
     *cap = 0u;
   }
-  const uint32_t alloc_size = ComputeGrowSize(0u, needed_bytes, kMinTransferBufBytes);
   SDL_GPUTransferBufferCreateInfo info{};
   info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
   info.size = alloc_size;
@@ -1629,15 +1638,26 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
 void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                      const NativeFrameBundle& bundle,
                                      std::vector<TextureUploadCmd>& tex_uploads,
-                                     std::vector<BufferUploadCmd>& buf_uploads) {
+                                     std::vector<BufferUploadCmd>& buf_uploads,
+                                     std::vector<EvictResourceCmd>& evictions) {
+  const NativeFrameCommands& frame = bundle.cmds;
+  const Native3DFrameData& d3d = bundle.d3d;
   if (!device_ || !cmd || !main_color_) {
     tex_uploads.clear();
     buf_uploads.clear();
+    if (device_) {
+      for (const EvictResourceCmd& ev : frame.evictions) {
+        ExecuteEviction(ev);
+      }
+      for (const EvictResourceCmd& ev : evictions) {
+        ExecuteEviction(ev);
+      }
+      DrainPendingShaderEvictions();
+    }
+    evictions.clear();
     return;
   }
 
-  const NativeFrameCommands& frame = bundle.cmds;
-  const Native3DFrameData& d3d = bundle.d3d;
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
   DrainPendingShaderEvictions();
@@ -2183,6 +2203,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   }
 
   if (frame.Empty() && d3d.Empty()) {
+    for (const EvictResourceCmd& ev : frame.evictions) {
+      ExecuteEviction(ev);
+    }
+    for (const EvictResourceCmd& ev : evictions) {
+      ExecuteEviction(ev);
+    }
+    evictions.clear();
+    DrainPendingShaderEvictions();
     return;
   }
 
@@ -2328,8 +2356,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     begin_pass(want_color, want_depth, do_color, rgba, do_depth, clear_z, do_stencil, clear_s);
   };
 
-  std::vector<EvictResourceCmd> deferred_evictions;
   uint32_t last_full_color_resolve_alias = 0u;
+  uint32_t color_resolves_count = 0u;
+  bool drew_to_main_color = false;
 
   for (const NativeCmdEntry& entry : frame.order) {
     if (!cmd) {
@@ -2688,6 +2717,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               }
               SDL_BlitGPUTexture(cmd, &blit);
               stats_.resolves_executed += 1u;
+              color_resolves_count += 1u;
               if (res.dest_tex_addr != 0u &&
                   (res.dest_tex_addr == frame.front_buffer_addr ||
                    (res.dest_w >= 1280u && res.dest_h >= 720u))) {
@@ -2841,6 +2871,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
         SDL_DrawGPUPrimitives(pass, draw.vertex_count, 1u, draw.first_vertex, 0u);
         stats_.draws_executed += 1u;
+        if (active_rt == main_color_) {
+          drew_to_main_color = true;
+        }
         if (draw.shader_kind == NativeShaderKind::kYuvVideo) {
           stats_.yuv_draws_executed += 1u;
         }
@@ -2852,7 +2885,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
         const Draw3DCmd& draw = d3d.draws_3d[entry.index];
-        if (draw.raster_key.cull_mode == 3u && !draw.raster_key.fill_wireframe) {
+        if (draw.raster_key.cull_mode == 3u) {
           break;
         }
 
@@ -2948,7 +2981,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         SDL_GPUShader* ps_gpu = ps_dummy_depth_;
         uint64_t ps_id = 0u;
         if (!depth_only) {
-          ps_entry = GetOrCompileTier2Shader(draw.ps_handle, ps_guest, nullptr, 0u, force_pos, {});
+          ps_entry = GetOrCompileTier2Shader(draw.ps_handle, ps_guest, nullptr, 0u, force_pos,
+                                             false, {});
           if (!ps_entry || !ps_entry->shader) {
             break;
           }
@@ -3315,13 +3349,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           SDL_DrawGPUPrimitives(pass, draw_count, 1u, 0u, 0u);
         }
         stats_.draws_3d_executed += 1u;
+        if (pass_color && active_rt == main_color_) {
+          drew_to_main_color = true;
+        }
         break;
       }
 
       case NativeCmdType::kEvict: {
-        if (entry.index < frame.evictions.size()) {
-          deferred_evictions.push_back(frame.evictions[entry.index]);
-        }
+        // Evictions execute unconditionally after render passes close (even if !cmd broke early).
         break;
       }
     }
@@ -3329,10 +3364,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
   end_pass();
 
-  // Execute evictions strictly after all render passes close so no in-pass handle is released.
-  for (const EvictResourceCmd& ev : deferred_evictions) {
+  // Execute evictions strictly after all render passes close so no in-pass handle is released,
+  // and even if a mid-frame descriptor split returned !cmd.
+  for (const EvictResourceCmd& ev : frame.evictions) {
     ExecuteEviction(ev);
   }
+  for (const EvictResourceCmd& ev : evictions) {
+    ExecuteEviction(ev);
+  }
+  evictions.clear();
   DrainPendingShaderEvictions();
   EnforceCacheCaps(current_frame);
 
@@ -3341,6 +3381,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   } else if (last_full_color_resolve_alias != 0u &&
              rt_aliases_.contains(last_full_color_resolve_alias)) {
     present_alias_addr_ = last_full_color_resolve_alias;
+  } else if (drew_to_main_color && color_resolves_count == 0u && frame.front_buffer_addr == 0u) {
+    present_alias_addr_ = 0u;
   }
   stats_.frames_executed = current_frame;
 }

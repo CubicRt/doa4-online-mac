@@ -66,6 +66,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool SubmitNativeFrame(NativeFrameBundle&& bundle,
                          std::vector<TextureUploadCmd>&& tex_uploads,
                          std::vector<BufferUploadCmd>&& buf_uploads,
+                         std::vector<EvictResourceCmd>&& evictions,
                          bool gpu_discard_active);
   // Phase 1B backwards-compatible forwarding overload (Pre-flight Ruling #3).
   bool SubmitNativeFrame(NativeFrameCommands&& frame,
@@ -118,6 +119,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativeFrameBundle latest_bundle_{};
   std::vector<TextureUploadCmd> pending_uploads_{};
   std::vector<BufferUploadCmd> pending_buf_uploads_{};
+  std::vector<EvictResourceCmd> pending_evictions_{};
   bool has_latest_frame_ = false;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;

@@ -91,6 +91,31 @@ constexpr FormatMapping MapTextureFormat(rex::xenos::TextureFormat fmt) noexcept
   }
 }
 
+constexpr NativeTextureFormat ApplySignedFormat(
+    rex::xenos::TextureFormat guest_fmt,
+    NativeTextureFormat base_fmt,
+    const rex::xenos::TextureFetch& fetch) noexcept {
+  const bool sx = (fetch.sign_x == rex::xenos::TextureSign::kSigned);
+  const bool sy = (fetch.sign_y == rex::xenos::TextureSign::kSigned);
+  const bool sz = (fetch.sign_z == rex::xenos::TextureSign::kSigned);
+  const bool sw = (fetch.sign_w == rex::xenos::TextureSign::kSigned);
+  switch (guest_fmt) {
+    case rex::xenos::TextureFormat::k_8:
+      return sx ? NativeTextureFormat::kR8Snorm : base_fmt;
+    case rex::xenos::TextureFormat::k_8_8:
+    case rex::xenos::TextureFormat::k_CTX1:
+      return (sx && sy) ? NativeTextureFormat::kR8G8Snorm : base_fmt;
+    case rex::xenos::TextureFormat::k_8_8_8_8:
+      return (sx && sy && sz && sw) ? NativeTextureFormat::kR8G8B8A8Snorm : base_fmt;
+    case rex::xenos::TextureFormat::k_16_16:
+      return (sx && sy) ? NativeTextureFormat::kR16G16Snorm : base_fmt;
+    case rex::xenos::TextureFormat::k_16_16_16_16:
+      return (sx && sy && sz && sw) ? NativeTextureFormat::kR16G16B16A16Snorm : base_fmt;
+    default:
+      return base_fmt;
+  }
+}
+
 constexpr uint64_t Fnv1aMixU32(uint64_t hash, uint32_t value) noexcept {
   constexpr uint64_t kFnvPrime = 0x100000001B3ULL;
   for (uint32_t i = 0u; i < 4u; ++i) {
@@ -109,7 +134,8 @@ constexpr uint64_t ComputeTextureKey(uint32_t phys_base,
                                      uint32_t tiled,
                                      uint32_t pitch,
                                      uint32_t endianness,
-                                     uint32_t swizzle_raw) noexcept {
+                                     uint32_t swizzle_raw,
+                                     uint32_t sign_bits) noexcept {
   uint64_t hash = 0xCBF29CE484222325ULL;
   hash = Fnv1aMixU32(hash, phys_base);
   hash = Fnv1aMixU32(hash, guest_format);
@@ -121,6 +147,7 @@ constexpr uint64_t ComputeTextureKey(uint32_t phys_base,
   hash = Fnv1aMixU32(hash, pitch);
   hash = Fnv1aMixU32(hash, endianness);
   hash = Fnv1aMixU32(hash, swizzle_raw);
+  hash = Fnv1aMixU32(hash, sign_bits);
   return hash;
 }
 
@@ -410,25 +437,29 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   // Mask physical base address to the 512 MB Xbox 360 RAM range (matches SDK).
   const uint32_t phys_base = (static_cast<uint32_t>(fetch.base_address) & 0x1FFFFu) << 12u;
 
+  const uint32_t sign_bits =
+      static_cast<uint32_t>(fetch.sign_x) | (static_cast<uint32_t>(fetch.sign_y) << 2u) |
+      (static_cast<uint32_t>(fetch.sign_z) << 4u) | (static_cast<uint32_t>(fetch.sign_w) << 6u);
+
   DecodedTextureInfo info;
   info.phys_base = phys_base;
   info.width = width;
   info.height = height;
   info.row_pitch_bytes = static_cast<uint32_t>(output_row_pitch);
-  info.format = mapping.native;
+  info.format = ApplySignedFormat(fetch.format, mapping.native, fetch);
   info.dimension = native_dim;
   info.depth_or_layers = depth_or_layers;
   for (uint32_t i = 0u; i < 4u; ++i) {
     info.swizzle[i] = DecodeSwizzleChannel(fetch_dwords[3], i);
   }
-  // Hash the guest Xenos format (not NativeTextureFormat) so distinct guest formats that decode
-  // to the same native format never collide.
+  // Hash the guest Xenos format and channel signedness so distinct guest formats/SNORM variants
+  // that share dimensions never collide.
   info.key = ComputeTextureKey(phys_base, static_cast<uint32_t>(fetch.format),
                                static_cast<uint32_t>(native_dim), width, height, depth_or_layers,
                                static_cast<uint32_t>(fetch.tiled),
                                static_cast<uint32_t>(fetch.pitch),
                                static_cast<uint32_t>(fetch.endianness),
-                               static_cast<uint32_t>(fetch.swizzle));
+                               static_cast<uint32_t>(fetch.swizzle), sign_bits);
 
   out->info = info;
   out->fetch = fetch;

@@ -141,6 +141,7 @@ struct CaptureState {
   Native3DFrameData current_d3d{};
   std::vector<TextureUploadCmd> pending_uploads{};
   std::vector<BufferUploadCmd> pending_buf_uploads{};
+  std::vector<EvictResourceCmd> pending_evictions{};
   PendingImmediateDraw pending_draw{};
   std::unordered_map<uint64_t, uint32_t> uploaded_tex_keys{};
   std::unordered_map<uint64_t, CachedVbSpan> uploaded_vb_keys{};
@@ -246,9 +247,11 @@ inline uint64_t ApplyBufVersion(uint64_t base_key, uint64_t version) noexcept {
   return h != 0u ? h : 1u;
 }
 
-inline bool HasPendingBufUpload(const std::vector<BufferUploadCmd>& pending, uint64_t key) noexcept {
+inline bool HasPendingBufUpload(const std::vector<BufferUploadCmd>& pending,
+                                uint64_t key,
+                                bool is_index) noexcept {
   for (const BufferUploadCmd& existing : pending) {
-    if (existing.key == key) {
+    if (existing.key == key && existing.is_index == is_index) {
       return true;
     }
   }
@@ -339,12 +342,47 @@ void UpsertPendingUpload(std::vector<TextureUploadCmd>& pending, TextureUploadCm
 
 void UpsertPendingBufUpload(std::vector<BufferUploadCmd>& pending, BufferUploadCmd&& upload) {
   for (BufferUploadCmd& existing : pending) {
-    if (existing.key == upload.key) {
+    if (existing.key == upload.key && existing.is_index == upload.is_index) {
       existing = std::move(upload);
       return;
     }
   }
   pending.push_back(std::move(upload));
+}
+
+uint32_t ReadTexBaseFlush(uint8_t* base, uint32_t tex_addr, uint32_t slot, const char* ctx) noexcept {
+  if ((tex_addr & 3u) == 0u &&
+      tex_addr <= std::numeric_limits<uint32_t>::max() - kTexBaseFlushOffset &&
+      doa4::sdk::IsGuestMapped(tex_addr + kTexBaseFlushOffset, 4u, false)) {
+    return LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+  }
+  static std::atomic<uint32_t> s_bad_tex_ptr_logs{0u};
+  if (s_bad_tex_ptr_logs.fetch_add(1u, std::memory_order_relaxed) < kMaxCaptureTexFailLogs) {
+    REXLOG_WARN(
+        "[doa4][NATIVE] unmapped/unaligned tex_addr=0x{:08X} at {} slot={}; skipping base_flush read",
+        tex_addr, ctx, slot);
+  }
+  return kTexBaseFlushCleanValue;
+}
+
+constexpr bool IsFloatTextureFormat(NativeTextureFormat fmt) noexcept {
+  return fmt == NativeTextureFormat::kR16Float || fmt == NativeTextureFormat::kR16G16Float ||
+         fmt == NativeTextureFormat::kR16G16B16A16Float || fmt == NativeTextureFormat::kR32Float;
+}
+
+constexpr uint32_t SnormHardwareChannels(NativeTextureFormat fmt) noexcept {
+  switch (fmt) {
+    case NativeTextureFormat::kR8Snorm:
+      return 1u;
+    case NativeTextureFormat::kR8G8Snorm:
+    case NativeTextureFormat::kR16G16Snorm:
+      return 2u;
+    case NativeTextureFormat::kR8G8B8A8Snorm:
+    case NativeTextureFormat::kR16G16B16A16Snorm:
+      return 4u;
+    default:
+      return 0u;
+  }
 }
 
 bool ExtractExecFields(const rex::xenos::ucode::ControlFlowInstruction& cf,
@@ -395,7 +433,7 @@ ShaderUsageSummary BuildShaderUsageSummary(const ParsedGuestShader& parsed) noex
       uint32_t exec_addr = 0u;
       uint32_t exec_count = 0u;
       uint32_t seq = 0u;
-      if (ExtractExecFields(ab[j], exec_addr, exec_count, seq)) {
+      if (ExtractExecFields(ab[j], exec_addr, exec_count, seq) && exec_count > 0u) {
         cf_bound = std::min(cf_bound, exec_addr);
       }
     }
@@ -536,7 +574,7 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       // Preserve any upload already queued/referenced this frame by versioning the next upload
       // and scheduling a frame-end eviction so temporary versions never leak in vb_cache_.
       if (state.frame_referenced_vb_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key)) {
+          HasPendingBufUpload(state.pending_buf_uploads, key, false)) {
         state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
         state.pending_evict_vb_phys.insert(phys_base);
       }
@@ -551,7 +589,7 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
       if (state.frame_referenced_ib_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key)) {
+          HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
         state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
         state.pending_evict_ib_phys.insert(phys_base);
       }
@@ -568,7 +606,7 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
       const uint64_t key = it->first;
       const uint64_t base_key = it->second.base_key;
       if (state.frame_referenced_ib_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key)) {
+          HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
         state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
         state.pending_evict_ib_phys.insert(phys_base);
       }
@@ -652,19 +690,26 @@ void CaptureTexSlotLocked(CaptureState& state,
   out_tb.dims[0] = info.width;
   out_tb.dims[1] = info.height;
   out_tb.dims[2] = info.depth_or_layers;
-
-  uint32_t base_flush = kTexBaseFlushCleanValue;
-  if ((tex_addr & 3u) == 0u &&
-      doa4::sdk::IsGuestMapped(tex_addr + kTexBaseFlushOffset, 4u, false)) {
-    base_flush = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
-  } else {
-    static std::atomic<uint32_t> s_bad_tex_ptr_logs{0u};
-    if (s_bad_tex_ptr_logs.fetch_add(1u, std::memory_order_relaxed) < kMaxCaptureTexFailLogs) {
-      REXLOG_WARN(
-          "[doa4][NATIVE] unmapped/unaligned tex_addr=0x{:08X} at slot={}; skipping base_flush read",
-          tex_addr, guest_slot);
+  const uint32_t snorm_ch = SnormHardwareChannels(info.format);
+  if (snorm_ch > 0u) {
+    for (uint32_t c = 0u; c < snorm_ch; ++c) {
+      if (out_tb.sign_mode[c] == 1u) {
+        out_tb.sign_mode[c] = 0u;
+      }
     }
+    out_tb.is_unorm_signed_int = false;
+  } else if (!IsFloatTextureFormat(info.format)) {
+    bool any_signed = false;
+    for (uint32_t c = 0u; c < 4u; ++c) {
+      if (out_tb.sign_mode[c] == 1u) {
+        any_signed = true;
+        break;
+      }
+    }
+    out_tb.is_unorm_signed_int = any_signed;
   }
+
+  const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, guest_slot, "3d");
   const bool dirty =
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
   if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
@@ -712,7 +757,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     if (!ps_meta_ok) {
       return false;
     }
-    draw.has_param_gen = (ps_summary.sq_program_cntl & (1u << 17u)) != 0u;
+    draw.has_param_gen = (ps_summary.sq_program_cntl & (1u << 18u)) != 0u;
     draw.param_gen_pos = static_cast<uint8_t>((ps_summary.sq_context_misc >> 8u) & 0xFFu);
   }
 
@@ -881,6 +926,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       }
     }
     want_vf_mask |= (1u << (95u - kVertexFetchSlotBase));
+    want_vf_mask |= vs_summary.used_vf_mask;
   } else if (vs_meta_ok && vs_summary.used_vf_mask != 0u) {
     want_vf_mask = vs_summary.used_vf_mask;
   } else {
@@ -1480,19 +1526,7 @@ void CaptureBeginVerticesAfter(uint8_t* base,
       }
       DecodedTextureInfo info{};
       if (DescribeGuestTexture(fetch, &info)) {
-        uint32_t base_flush = kTexBaseFlushCleanValue;
-        if ((tex_addr & 3u) == 0u &&
-            doa4::sdk::IsGuestMapped(tex_addr + kTexBaseFlushOffset, 4u, false)) {
-          base_flush = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
-        } else {
-          static std::atomic<uint32_t> s_bad_tex_ptr_2d_logs{0u};
-          if (s_bad_tex_ptr_2d_logs.fetch_add(1u, std::memory_order_relaxed) <
-              kMaxCaptureTexFailLogs) {
-            REXLOG_WARN(
-                "[doa4][NATIVE] unmapped/unaligned tex_addr=0x{:08X} at 2d slot={}; skipping base_flush read",
-                tex_addr, s);
-          }
-        }
+        const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, s, "2d");
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
         if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
@@ -1615,6 +1649,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
     state.current_d3d.const_pool.resize(saved_const_pool);
     return;
   }
+  draw.indx_offset = 0;
   state.frame_referenced_ib_keys.insert(ib_key);
   draw.is_indexed = true;
   draw.ib_cache_key = ib_key;
@@ -1650,6 +1685,7 @@ void CaptureDrawVerticesAutoIndexAfter(uint8_t* base,
     state.current_d3d.const_pool.resize(saved_const_pool);
     return;
   }
+  draw.indx_offset = 0;
 
   if (prim_type == kPrimTriangleList) {
     draw.is_indexed = false;
@@ -1809,14 +1845,11 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
   }
   const uint32_t common = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResCommonOffset));
   const uint32_t res_type = common & kResTypeMask;
-  const bool discard = rex::savestate::IsGpuDiscardActive();
   auto emit_evict = [&](EvictResourceCmd::Kind kind, uint32_t target) {
-    if (discard || target == 0u) {
+    if (target == 0u) {
       return;
     }
-    const uint32_t ev_idx = static_cast<uint32_t>(state.current_frame.evictions.size());
-    state.current_frame.evictions.push_back(EvictResourceCmd{kind, target});
-    state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kEvict, ev_idx});
+    state.pending_evictions.push_back(EvictResourceCmd{kind, target});
   };
 
   if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeVb) {
@@ -1863,30 +1896,28 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
 }
 
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr) {
+  Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
   NativeFrameBundle bundle;
   std::vector<TextureUploadCmd> uploads;
   std::vector<BufferUploadCmd> buf_uploads;
+  std::vector<EvictResourceCmd> evictions;
   std::unordered_set<uint32_t> evicted_vb_phys;
   std::unordered_set<uint32_t> evicted_ib_phys;
   {
     CaptureState& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
     FlushPendingImmediateDrawLocked(state, base);
-    if (!gpu_discard_active) {
+    if (!gpu_discard_active && drv != nullptr) {
+      evictions = std::move(state.pending_evictions);
+      state.pending_evictions.clear();
       for (uint32_t phys : state.pending_evict_vb_phys) {
         if (phys != 0u) {
-          const uint32_t ev_idx = static_cast<uint32_t>(state.current_frame.evictions.size());
-          state.current_frame.evictions.push_back(
-              EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys});
-          state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kEvict, ev_idx});
+          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys});
         }
       }
       for (uint32_t phys : state.pending_evict_ib_phys) {
         if (phys != 0u) {
-          const uint32_t ev_idx = static_cast<uint32_t>(state.current_frame.evictions.size());
-          state.current_frame.evictions.push_back(
-              EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys});
-          state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kEvict, ev_idx});
+          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys});
         }
       }
       evicted_vb_phys = std::move(state.pending_evict_vb_phys);
@@ -1901,17 +1932,18 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     state.current_d3d.Clear();
     state.frame_referenced_vb_keys.clear();
     state.frame_referenced_ib_keys.clear();
-    // Preserve pending uploads across discard swaps so uploaded_*_keys stays consistent with GPU state.
-    if (!gpu_discard_active) {
+    // Preserve pending uploads and evictions across discard swaps (or absent driver).
+    if (!gpu_discard_active && drv != nullptr) {
       uploads = std::move(state.pending_uploads);
       state.pending_uploads.clear();
       buf_uploads = std::move(state.pending_buf_uploads);
       state.pending_buf_uploads.clear();
     }
   }
-  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
-    const bool accepted = drv->SubmitNativeFrame(std::move(bundle), std::move(uploads),
-                                                 std::move(buf_uploads), gpu_discard_active);
+  if (drv != nullptr) {
+    const bool accepted =
+        drv->SubmitNativeFrame(std::move(bundle), std::move(uploads), std::move(buf_uploads),
+                               std::move(evictions), gpu_discard_active);
     if (accepted) {
       if (!evicted_vb_phys.empty() || !evicted_ib_phys.empty()) {
         CaptureState& state = GetState();
@@ -1950,6 +1982,7 @@ void CaptureReset() {
   state.current_d3d.Clear();
   state.pending_uploads.clear();
   state.pending_buf_uploads.clear();
+  state.pending_evictions.clear();
   state.pending_draw.active = false;
   state.pending_draw.is_3d = false;
   state.pending_draw.has_decl = false;

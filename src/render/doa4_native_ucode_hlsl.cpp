@@ -617,8 +617,12 @@ bool RunPreScan(const XenosShaderTranslateInput& input,
     ControlFlowInstruction ab[2]{};
     UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
     for (uint32_t j = 0; j < 2u; ++j) {
-      if (IsControlFlowOpcodeExec(ab[j].GetOpcode())) {
-        st.cf_pair_bound = std::min(st.cf_pair_bound, ab[j].exec.GetAddress());
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      bool is_end = false;
+      if (ExtractExecFields(ab[j], exec_addr, exec_count, seq, is_end) && exec_count > 0u) {
+        st.cf_pair_bound = std::min(st.cf_pair_bound, exec_addr);
       }
     }
   }
@@ -842,6 +846,7 @@ bool RunPreScan(const XenosShaderTranslateInput& input,
   // Build VS outputs / PS inputs and sorted unique semantic_ids.
   std::set<uint8_t> sem_set;
   if (is_vs) {
+    std::vector<InterpInfo> avail_outputs;
     std::set<uint8_t> seen_regs;
     for (const XenosInterpolatorBinding& b : input.interpolators) {
       if (b.reg_index >= 16u || !seen_regs.insert(b.reg_index).second) {
@@ -849,20 +854,37 @@ bool RunPreScan(const XenosShaderTranslateInput& input,
       }
       const uint8_t sem =
           input.force_positional_interp ? static_cast<uint8_t>(80u + b.reg_index) : b.semantic_id;
-      st.vs_outputs.push_back(InterpInfo{b.reg_index, sem, b.comp_mask});
-      sem_set.insert(sem);
+      avail_outputs.push_back(InterpInfo{b.reg_index, sem, b.comp_mask});
     }
     if (input.interpolators.empty() && (input.no_remap || input.force_positional_interp)) {
       const uint32_t exp_count = std::min<uint32_t>(((input.sq_program_cntl >> 20u) & 0xFu) + 1u, 16u);
       for (uint32_t r = 0; r < exp_count; ++r) {
         const uint8_t sem = static_cast<uint8_t>(80u + r);
-        st.vs_outputs.push_back(InterpInfo{static_cast<uint8_t>(r), sem, 0xFu});
-        sem_set.insert(sem);
+        avail_outputs.push_back(InterpInfo{static_cast<uint8_t>(r), sem, 0xFu});
       }
     }
-    for (uint8_t extra_sem : input.extra_zero_vs_semantics) {
-      if (sem_set.insert(extra_sem).second) {
-        st.vs_extra_zeros.push_back(extra_sem);
+    if (input.filter_vs_to_ps_semantics) {
+      // Emit SV_Position followed by the exact sorted PS semantic subset (mapping matching VS
+      // exports, zero-initializing absent PS semantics, and dropping unconsumed VS exports).
+      std::unordered_map<uint8_t, InterpInfo> sem_to_vs_out;
+      for (const InterpInfo& info : avail_outputs) {
+        sem_to_vs_out.try_emplace(info.semantic_id, info);
+      }
+      std::vector<uint8_t> req_sems = input.ps_required_semantics;
+      std::sort(req_sems.begin(), req_sems.end());
+      req_sems.erase(std::unique(req_sems.begin(), req_sems.end()), req_sems.end());
+      for (uint8_t req : req_sems) {
+        sem_set.insert(req);
+        if (auto it = sem_to_vs_out.find(req); it != sem_to_vs_out.end()) {
+          st.vs_outputs.push_back(it->second);
+        } else {
+          st.vs_extra_zeros.push_back(req);
+        }
+      }
+    } else {
+      for (const InterpInfo& info : avail_outputs) {
+        st.vs_outputs.push_back(info);
+        sem_set.insert(info.semantic_id);
       }
     }
   } else {
@@ -971,10 +993,16 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
        << "  v += trunc(v * sc);\n"
        << "  return v * (1.0 / 1023.0);\n"
        << "}\n"
-       << "float xe_apply_sign(float v, uint sgn) {\n"
+       << "float xe_apply_sign(float v, uint sgn, bool signed_int) {\n"
        << "  float r = v;\n"
-       << "  if (sgn == 2u) r = v * 2.0 - 1.0;\n"
-       << "  else if (sgn == 3u) r = xe_pwl_gamma_to_linear(v);\n"
+       << "  if (sgn == 1u && signed_int) {\n"
+       << "    float b = v * 255.0;\n"
+       << "    r = (v >= 0.5) ? max((b - 256.0) / 127.0, -1.0) : (b / 127.0);\n"
+       << "  } else if (sgn == 2u) {\n"
+       << "    r = v * 2.0 - 1.0;\n"
+       << "  } else if (sgn == 3u) {\n"
+       << "    r = xe_pwl_gamma_to_linear(v);\n"
+       << "  }\n"
        << "  return r;\n"
        << "}\n"
        << "float xe_sel_comp(float4 v, uint sel) {\n"
@@ -989,11 +1017,12 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
        << "float4 xe_apply_tex_swiz(float4 v, uint packed) {\n"
        << "  float4 r = v;\n"
        << "  if ((packed & 0x100000u) != 0u) {\n"
+       << "    bool signed_int = (packed & 0x200000u) != 0u;\n"
        << "    float4 s = float4(\n"
-       << "      xe_apply_sign(v.x, (packed >> 12u) & 3u),\n"
-       << "      xe_apply_sign(v.y, (packed >> 14u) & 3u),\n"
-       << "      xe_apply_sign(v.z, (packed >> 16u) & 3u),\n"
-       << "      xe_apply_sign(v.w, (packed >> 18u) & 3u));\n"
+       << "      xe_apply_sign(v.x, (packed >> 12u) & 3u, signed_int),\n"
+       << "      xe_apply_sign(v.y, (packed >> 14u) & 3u, signed_int),\n"
+       << "      xe_apply_sign(v.z, (packed >> 16u) & 3u, signed_int),\n"
+       << "      xe_apply_sign(v.w, (packed >> 18u) & 3u, signed_int));\n"
        << "    r = float4(\n"
        << "      xe_sel_comp(s, (packed >> 0u) & 7u),\n"
        << "      xe_sel_comp(s, (packed >> 3u) & 7u),\n"

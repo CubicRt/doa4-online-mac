@@ -541,7 +541,7 @@ void TestDiskCacheRoundtripAndCorruption() {
   // Compile & persist with cache #1.
   NativeShaderCache cache1;
   cache1.SetCacheDirectory(tmp_root);
-  const CompiledTier2Shader vs1 = cache1.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  const CompiledTier2Shader vs1 = cache1.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
   CHECK(vs1.ok);
   CHECK(!vs1.from_disk_cache);
   CHECK(vs1.dxbc.size() >= 4u && std::memcmp(vs1.dxbc.data(), "DXBC", 4u) == 0);
@@ -551,7 +551,7 @@ void TestDiskCacheRoundtripAndCorruption() {
   CHECK(vs1.vfetch_buffers[0].vf_slot == 93u);
   CHECK(vs1.semantic_ids.size() == 1u && vs1.semantic_ids[0] == 0x50u);
 
-  const CompiledTier2Shader ps1 = cache1.GetOrCompile(ps_parsed, nullptr, 0u, false, {});
+  const CompiledTier2Shader ps1 = cache1.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
   CHECK(ps1.ok);
   CHECK(!ps1.from_disk_cache);
   CHECK(ps1.dxbc.size() >= 4u && std::memcmp(ps1.dxbc.data(), "DXBC", 4u) == 0);
@@ -576,7 +576,7 @@ void TestDiskCacheRoundtripAndCorruption() {
   // Fresh cache #2 hits disk cleanly with byte-identical DXBC + metadata.
   NativeShaderCache cache2;
   cache2.SetCacheDirectory(tmp_root);
-  const CompiledTier2Shader vs2 = cache2.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  const CompiledTier2Shader vs2 = cache2.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
   CHECK(vs2.ok);
   CHECK(vs2.from_disk_cache);
   CHECK(vs2.dxbc == vs1.dxbc);
@@ -584,7 +584,7 @@ void TestDiskCacheRoundtripAndCorruption() {
   CHECK(vs2.vfetch_buffers.size() == 1u && vs2.vfetch_buffers[0].vf_slot == 93u);
   CHECK(vs2.semantic_ids == vs1.semantic_ids);
 
-  const CompiledTier2Shader ps2 = cache2.GetOrCompile(ps_parsed, nullptr, 0u, false, {});
+  const CompiledTier2Shader ps2 = cache2.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
   CHECK(ps2.ok);
   CHECK(ps2.from_disk_cache);
   CHECK(ps2.dxbc == ps1.dxbc);
@@ -609,7 +609,7 @@ void TestDiskCacheRoundtripAndCorruption() {
 
   NativeShaderCache cache3;
   cache3.SetCacheDirectory(tmp_root);
-  const CompiledTier2Shader vs3 = cache3.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  const CompiledTier2Shader vs3 = cache3.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
   CHECK(vs3.ok);
   CHECK(!vs3.from_disk_cache);
   CHECK(vs3.dxbc == vs1.dxbc);
@@ -617,7 +617,7 @@ void TestDiskCacheRoundtripAndCorruption() {
   // Repair persisted: fresh cache #4 hits disk again.
   NativeShaderCache cache4;
   cache4.SetCacheDirectory(tmp_root);
-  const CompiledTier2Shader vs4 = cache4.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  const CompiledTier2Shader vs4 = cache4.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
   CHECK(vs4.ok);
   CHECK(vs4.from_disk_cache);
   CHECK(vs4.dxbc == vs1.dxbc);
@@ -625,10 +625,24 @@ void TestDiskCacheRoundtripAndCorruption() {
   // Empty cache directory disables disk I/O cleanly.
   NativeShaderCache cache_mem;
   cache_mem.SetCacheDirectory({});
-  const CompiledTier2Shader vs_mem = cache_mem.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  const CompiledTier2Shader vs_mem = cache_mem.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
   CHECK(vs_mem.ok);
   CHECK(!vs_mem.from_disk_cache);
   CHECK(vs_mem.dxbc == vs1.dxbc);
+
+  // Filtered VS variant uses a distinct cache key and persists exact PS semantic subset.
+  const std::vector<uint8_t> filt_sems = {0x55u, 0x50u};
+  const CompiledTier2Shader vs_filt1 =
+      cache1.GetOrCompile(vs_parsed, &decl, 0u, false, true, filt_sems);
+  CHECK(vs_filt1.ok);
+  CHECK(!vs_filt1.from_disk_cache);
+  CHECK(vs_filt1.semantic_ids == (std::vector<uint8_t>{0x50u, 0x55u}));
+  const CompiledTier2Shader vs_filt2 =
+      cache4.GetOrCompile(vs_parsed, &decl, 0u, false, true, {0x50u, 0x55u});
+  CHECK(vs_filt2.ok);
+  CHECK(vs_filt2.from_disk_cache);
+  CHECK(vs_filt2.dxbc == vs_filt1.dxbc);
+  CHECK(vs_filt2.semantic_ids == (std::vector<uint8_t>{0x50u, 0x55u}));
 
   // Invalid HLSL returns clean compile error.
   std::vector<uint8_t> bad_dxbc;
@@ -639,7 +653,8 @@ void TestDiskCacheRoundtripAndCorruption() {
 
   // Empty shader fails gracefully.
   ParsedGuestShader empty_shader;
-  const CompiledTier2Shader bad_res = cache_mem.GetOrCompile(empty_shader, nullptr, 0u, false, {});
+  const CompiledTier2Shader bad_res =
+      cache_mem.GetOrCompile(empty_shader, nullptr, 0u, false, false, {});
   CHECK(!bad_res.ok);
   CHECK(!bad_res.error.empty());
 

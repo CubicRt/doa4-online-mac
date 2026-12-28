@@ -71,7 +71,8 @@ class Doa4NativeBackend {
   void ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                     const NativeFrameBundle& bundle,
                     std::vector<TextureUploadCmd>& tex_uploads,
-                    std::vector<BufferUploadCmd>& buf_uploads);
+                    std::vector<BufferUploadCmd>& buf_uploads,
+                    std::vector<EvictResourceCmd>& evictions);
   bool BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
                        SDL_GPUTexture* swapchain,
                        uint32_t swap_w,
@@ -170,7 +171,8 @@ class Doa4NativeBackend {
     uint64_t generation = 0u;
     uint64_t decl_hash = 0u;
     bool force_positional_interp = false;
-    std::vector<uint8_t> extra_sems;
+    bool filter_vs_to_ps_semantics = false;
+    std::vector<uint8_t> ps_required_sems;
     bool operator==(const Tier2ShaderKey&) const noexcept = default;
   };
 
@@ -227,7 +229,8 @@ class Doa4NativeBackend {
       const GuestVertexDeclKey* decl,
       uint64_t decl_hash,
       bool force_positional_interp,
-      const std::vector<uint8_t>& extra_zero_vs_sems);
+      bool filter_vs_to_ps_semantics,
+      const std::vector<uint8_t>& ps_required_sems);
   const Tier2ShaderEntry* GetOrCompileTier2VsForPs(const GuestShaderEntry& vs_guest,
                                                    uint32_t vs_handle,
                                                    const GuestVertexDeclKey* decl,

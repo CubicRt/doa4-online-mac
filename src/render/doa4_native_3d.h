@@ -139,6 +139,19 @@ struct NativeRasterizerKey {
   constexpr bool operator==(const NativeRasterizerKey&) const noexcept = default;
 };
 
+// Converts a normalized Xenos PA_SU_POLY_OFFSET_FRONT_OFFSET float into integer
+// D24_UNORM_S8_UINT ULP units expected by SDL_gpu_d3d12.c (SDL_lroundf).
+inline constexpr float kXenosDepthBiasUnorm24Factor = 16777215.0f;
+
+inline float ScaleXenosDepthBiasConstantUnorm24(float front_offset) noexcept {
+  if (!std::isfinite(front_offset) || front_offset == 0.0f) {
+    return 0.0f;
+  }
+  const float scaled = std::ceil(std::fabs(front_offset) * kXenosDepthBiasUnorm24Factor);
+  const float clamped = std::fmin(scaled, kXenosDepthBiasUnorm24Factor);
+  return std::copysign(clamped, front_offset);
+}
+
 // Decodes host-endian Xenos PA_SU_SC_MODE_CNTL, polygon offset registers, and clip_disable.
 // Divides front_scale by 16.0f (subpixel unit scale per 82757048.asm).
 constexpr NativeRasterizerKey DecodeRasterizerState(uint32_t pa_su_sc_mode_cntl,
@@ -643,7 +656,7 @@ inline void CoalesceBufferUploads(std::vector<BufferUploadCmd>& pending,
   for (BufferUploadCmd& cmd : incoming) {
     bool updated = false;
     for (BufferUploadCmd& existing : pending) {
-      if (existing.key == cmd.key) {
+      if (existing.key == cmd.key && existing.is_index == cmd.is_index) {
         existing = std::move(cmd);
         updated = true;
         break;
@@ -668,6 +681,7 @@ struct Draw3DTexBinding {
   uint64_t tex_key = 0;
   uint32_t rt_alias = 0;
   bool is_depth_alias = false;
+  bool is_unorm_signed_int = false;
   NativeSamplerKey sampler_key{};
   uint8_t swizzle[4] = {0u, 1u, 2u, 3u};
   uint8_t sign_mode[4] = {0u, 0u, 0u, 0u};
@@ -741,7 +755,7 @@ struct NativeFrameBundle {
     cmds.Clear();
     d3d.Clear();
   }
-  bool Empty() const noexcept { return cmds.Empty(); }
+  bool Empty() const noexcept { return cmds.Empty() && d3d.Empty(); }
 };
 
 }  // namespace doa4::native_render

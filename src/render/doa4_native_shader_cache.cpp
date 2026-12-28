@@ -318,6 +318,7 @@ bool ParseProgramHeader(const uint8_t* hdr_base,
 }
 
 uint32_t ComputeCfPairBound(const std::vector<uint32_t>& host_ucode_dwords) noexcept {
+  using rex::xenos::ucode::ControlFlowOpcode;
   const uint32_t total_triples = static_cast<uint32_t>(host_ucode_dwords.size() / 3u);
   uint32_t bound = total_triples;
   for (uint32_t i = 0u; i < bound; ++i) {
@@ -325,8 +326,25 @@ uint32_t ComputeCfPairBound(const std::vector<uint32_t>& host_ucode_dwords) noex
     rex::xenos::ucode::UnpackControlFlowInstructions(
         host_ucode_dwords.data() + static_cast<size_t>(i) * 3u, ab);
     for (uint32_t j = 0u; j < 2u; ++j) {
-      if (rex::xenos::ucode::IsControlFlowOpcodeExec(ab[j].GetOpcode())) {
-        bound = std::min(bound, ab[j].exec.GetAddress());
+      const ControlFlowOpcode op = ab[j].GetOpcode();
+      if (!rex::xenos::ucode::IsControlFlowOpcodeExec(op)) {
+        continue;
+      }
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      if (op == ControlFlowOpcode::kExec || op == ControlFlowOpcode::kExecEnd) {
+        exec_addr = ab[j].exec.GetAddress();
+        exec_count = ab[j].exec.GetCount();
+      } else if (op == ControlFlowOpcode::kCondExecPred ||
+                 op == ControlFlowOpcode::kCondExecPredEnd) {
+        exec_addr = ab[j].cond_exec_pred.GetAddress();
+        exec_count = ab[j].cond_exec_pred.GetCount();
+      } else {
+        exec_addr = ab[j].cond_exec.GetAddress();
+        exec_count = ab[j].cond_exec.GetCount();
+      }
+      if (exec_count > 0u) {
+        bound = std::min(bound, exec_addr);
       }
     }
   }
@@ -337,10 +355,11 @@ Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
                                const GuestVertexDeclKey* decl,
                                uint8_t override_stream0_stride_dwords,
                                bool force_positional_interp,
-                               const std::vector<uint8_t>& extra_zero_sorted) noexcept {
+                               bool filter_vs_to_ps_semantics,
+                               const std::vector<uint8_t>& ps_req_sorted) noexcept {
   std::vector<uint8_t> buf;
   buf.reserve(256u + shader.interpolators.size() * 3u + shader.vfetch_patches.size() * 16u +
-              extra_zero_sorted.size());
+              ps_req_sorted.size());
 
   AppendU32Le(buf, kTranslatorVersion);
   AppendU8(buf, static_cast<uint8_t>(shader.stage));
@@ -392,8 +411,9 @@ Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
     buf.insert(buf.end(), decl->stream_strides_dwords, decl->stream_strides_dwords + 16u);
   }
 
-  AppendU32Le(buf, static_cast<uint32_t>(extra_zero_sorted.size()));
-  buf.insert(buf.end(), extra_zero_sorted.begin(), extra_zero_sorted.end());
+  AppendU8(buf, filter_vs_to_ps_semantics ? 1u : 0u);
+  AppendU32Le(buf, static_cast<uint32_t>(ps_req_sorted.size()));
+  buf.insert(buf.end(), ps_req_sorted.begin(), ps_req_sorted.end());
   return ComputeSha256(buf.data(), buf.size());
 }
 
@@ -827,7 +847,11 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
       const char* msg = static_cast<const char*>(errors->vtbl->GetBufferPointer(errors));
       const SIZE_T len = errors->vtbl->GetBufferSize(errors);
       if (msg != nullptr && len > 0u) {
-        out_error.assign(msg, len);
+        SIZE_T trimmed = len;
+        while (trimmed > 0u && msg[trimmed - 1u] == '\0') {
+          --trimmed;
+        }
+        out_error.assign(msg, trimmed);
       }
     }
     if (out_error.empty()) {
@@ -872,13 +896,21 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     const GuestVertexDeclKey* decl,
     uint8_t override_stream0_stride_dwords,
     bool force_positional_interp,
-    const std::vector<uint8_t>& extra_zero_vs_semantics) {
-  std::vector<uint8_t> extra_sorted = extra_zero_vs_semantics;
-  std::sort(extra_sorted.begin(), extra_sorted.end());
-  extra_sorted.erase(std::unique(extra_sorted.begin(), extra_sorted.end()), extra_sorted.end());
+    bool filter_vs_to_ps_semantics,
+    const std::vector<uint8_t>& ps_required_semantics) {
+  const bool filter_vs =
+      (shader.stage == XenosShaderStage::kVertex) && filter_vs_to_ps_semantics;
+  std::vector<uint8_t> ps_req_sorted;
+  if (filter_vs) {
+    ps_req_sorted = ps_required_semantics;
+    std::sort(ps_req_sorted.begin(), ps_req_sorted.end());
+    ps_req_sorted.erase(std::unique(ps_req_sorted.begin(), ps_req_sorted.end()),
+                        ps_req_sorted.end());
+  }
 
-  const Sha256Digest key_digest = ComputeVariantKey(
-      shader, decl, override_stream0_stride_dwords, force_positional_interp, extra_sorted);
+  const Sha256Digest key_digest =
+      ComputeVariantKey(shader, decl, override_stream0_stride_dwords, force_positional_interp,
+                        filter_vs, ps_req_sorted);
   const std::string key_hex = key_digest.Hex();
 
   std::filesystem::path disk_path;
@@ -917,7 +949,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   in.no_remap = shader.no_remap;
   in.force_positional_interp = force_positional_interp;
   in.interpolators = shader.interpolators;
-  in.extra_zero_vs_semantics = extra_sorted;
+  in.filter_vs_to_ps_semantics = filter_vs;
+  in.ps_required_semantics = ps_req_sorted;
   in.vertex_decl = decl;
   in.override_stream0_stride_dwords = override_stream0_stride_dwords;
 

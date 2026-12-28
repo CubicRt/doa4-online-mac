@@ -267,6 +267,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   NativeFrameBundle local_bundle;
   std::vector<TextureUploadCmd> local_tex_uploads;
   std::vector<BufferUploadCmd> local_buf_uploads;
+  std::vector<EvictResourceCmd> local_evictions;
   bool have_frame = false;
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -274,6 +275,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     pending_uploads_.clear();
     local_buf_uploads = std::move(pending_buf_uploads_);
     pending_buf_uploads_.clear();
+    local_evictions = std::move(pending_evictions_);
+    pending_evictions_.clear();
     if (has_latest_frame_) {
       local_bundle = std::move(latest_bundle_);
       latest_bundle_.Clear();
@@ -281,17 +284,19 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       have_frame = true;
     }
   }
-  if (have_frame || !local_tex_uploads.empty() || !local_buf_uploads.empty()) {
+  if (have_frame || !local_tex_uploads.empty() || !local_buf_uploads.empty() ||
+      !local_evictions.empty()) {
     // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
     // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
     SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
     if (exec_cmd) {
-      backend_.ExecuteFrame(exec_cmd, local_bundle, local_tex_uploads, local_buf_uploads);
+      backend_.ExecuteFrame(exec_cmd, local_bundle, local_tex_uploads, local_buf_uploads,
+                            local_evictions);
       if (exec_cmd) {
         SDL_SubmitGPUCommandBuffer(exec_cmd);
       }
     }
-    if (!local_tex_uploads.empty() || !local_buf_uploads.empty()) {
+    if (!local_tex_uploads.empty() || !local_buf_uploads.empty() || !local_evictions.empty()) {
       std::lock_guard<std::mutex> lock(frame_mutex_);
       if (!local_tex_uploads.empty()) {
         CoalesceTextureUploads(local_tex_uploads, std::move(pending_uploads_));
@@ -300,6 +305,10 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       if (!local_buf_uploads.empty()) {
         CoalesceBufferUploads(local_buf_uploads, std::move(pending_buf_uploads_));
         pending_buf_uploads_ = std::move(local_buf_uploads);
+      }
+      if (!local_evictions.empty()) {
+        AppendEvictions(local_evictions, std::move(pending_evictions_));
+        pending_evictions_ = std::move(local_evictions);
       }
     }
   }
@@ -473,16 +482,20 @@ void Doa4NativeGraphicsDriver::EvictGuestShader(uint32_t handle) {
 bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  std::vector<TextureUploadCmd>&& tex_uploads,
                                                  std::vector<BufferUploadCmd>&& buf_uploads,
+                                                 std::vector<EvictResourceCmd>&& evictions,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
-  if (!discard) {
-    // Review Focus #1: coalesce texture & buffer uploads independently of overwriting
-    // latest_bundle_ so static resources submitted during dropped frames survive until present.
+  if (!discard || !evictions.empty()) {
+    // Review Focus #1: coalesce texture & buffer uploads and always retain evictions
+    // independently of overwriting latest_bundle_ or discard swaps.
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    CoalesceTextureUploads(pending_uploads_, std::move(tex_uploads));
-    CoalesceBufferUploads(pending_buf_uploads_, std::move(buf_uploads));
-    latest_bundle_ = std::move(bundle);
-    has_latest_frame_ = true;
+    AppendEvictions(pending_evictions_, std::move(evictions));
+    if (!discard) {
+      CoalesceTextureUploads(pending_uploads_, std::move(tex_uploads));
+      CoalesceBufferUploads(pending_buf_uploads_, std::move(buf_uploads));
+      latest_bundle_ = std::move(bundle);
+      has_latest_frame_ = true;
+    }
   }
   OnGuestSwap(gpu_discard_active);
   return !discard;
@@ -494,8 +507,9 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
   NativeFrameBundle bundle{};
   bundle.cmds = std::move(frame);
   std::vector<BufferUploadCmd> empty_buf_uploads;
+  std::vector<EvictResourceCmd> empty_evictions;
   return SubmitNativeFrame(std::move(bundle), std::move(uploads), std::move(empty_buf_uploads),
-                           gpu_discard_active);
+                           std::move(empty_evictions), gpu_discard_active);
 }
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
@@ -537,6 +551,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     latest_bundle_.Clear();
     pending_uploads_.clear();
     pending_buf_uploads_.clear();
+    pending_evictions_.clear();
     has_latest_frame_ = false;
   }
   overlay_textures_.clear();

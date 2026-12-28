@@ -13,11 +13,15 @@
 namespace doa4::native_render {
 
 // Bumped whenever generated HLSL codegen or meta uniform ABI changes (invalidates disk cache).
-inline constexpr uint32_t kTranslatorVersion = 3u;
+inline constexpr uint32_t kTranslatorVersion = 4u;
 
 // Bit 20 of Native3DPsMetaUniforms::tex_swiz[k][0] marks explicit swizzle/sign data present;
 // when clear (zero-initialized struct), shader treats the texture as identity RGBA unsigned.
 inline constexpr uint32_t kTexSwizValidFlag = 1u << 20u;
+
+// Bit 21 marks a UNORM integer texture where channels still carrying sign_mode == 1 require
+// shader-side two's-complement 8-bit decode (left clear for float and hardware *_SNORM textures).
+inline constexpr uint32_t kTexSwizSignedIntFlag = 1u << 21u;
 
 // Binary layout matching HLSL `cbuffer VsMeta : register(b1, space1)` 1:1.
 struct Native3DVsMetaUniforms {
@@ -69,7 +73,8 @@ struct XenosShaderTranslateInput {
   bool no_remap = false;
   bool force_positional_interp = false;
   std::vector<XenosInterpolatorBinding> interpolators;
-  std::vector<uint8_t> extra_zero_vs_semantics;
+  bool filter_vs_to_ps_semantics = false;
+  std::vector<uint8_t> ps_required_semantics;
   std::vector<XenosVfetchPatchSlot> vfetch_patches;
   const GuestVertexDeclKey* vertex_decl = nullptr;  // nullptr for direct vfetch mode.
   uint8_t override_stream0_stride_dwords = 0;

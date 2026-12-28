@@ -1038,6 +1038,84 @@ void TestDecodeCubeAnd3D() {
   }
 }
 
+void TestSignedSnormFormatsAndKeys() {
+  struct Case {
+    rex::xenos::TextureFormat guest;
+    NativeTextureFormat unorm;
+    NativeTextureFormat snorm;
+  };
+  const Case cases[] = {
+      {rex::xenos::TextureFormat::k_8, NativeTextureFormat::kR8Unorm, NativeTextureFormat::kR8Snorm},
+      {rex::xenos::TextureFormat::k_8_8, NativeTextureFormat::kR8G8Unorm,
+       NativeTextureFormat::kR8G8Snorm},
+      {rex::xenos::TextureFormat::k_8_8_8_8, NativeTextureFormat::kR8G8B8A8Unorm,
+       NativeTextureFormat::kR8G8B8A8Snorm},
+      {rex::xenos::TextureFormat::k_16_16, NativeTextureFormat::kR16G16Unorm,
+       NativeTextureFormat::kR16G16Snorm},
+      {rex::xenos::TextureFormat::k_16_16_16_16, NativeTextureFormat::kR16G16B16A16Unorm,
+       NativeTextureFormat::kR16G16B16A16Snorm},
+      {rex::xenos::TextureFormat::k_CTX1, NativeTextureFormat::kR8G8Unorm,
+       NativeTextureFormat::kR8G8Snorm},
+  };
+  for (const Case& c : cases) {
+    rex::xenos::TextureFetch f =
+        MakeBase2DFetch(c.guest, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    DecodedTextureInfo u_info;
+    CHECK(DescribeGuestTexture(d, &u_info));
+    CHECK(u_info.format == c.unorm);
+
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kSigned;
+    f.sign_z = rex::xenos::TextureSign::kSigned;
+    f.sign_w = rex::xenos::TextureSign::kSigned;
+    PackFetch(f, d);
+    DecodedTextureInfo s_info;
+    CHECK(DescribeGuestTexture(d, &s_info));
+    CHECK(s_info.format == c.snorm);
+    CHECK(s_info.key != u_info.key);
+  }
+
+  // Mixed-channel signedness on k_8_8_8_8 stays UNORM (shader handles per-channel sign) with distinct key.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8_8_8, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    DecodedTextureInfo u_info;
+    CHECK(DescribeGuestTexture(d, &u_info));
+
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kSigned;
+    f.sign_z = rex::xenos::TextureSign::kSigned;
+    f.sign_w = rex::xenos::TextureSign::kUnsigned;
+    PackFetch(f, d);
+    DecodedTextureInfo m_info;
+    CHECK(DescribeGuestTexture(d, &m_info));
+    CHECK(m_info.format == NativeTextureFormat::kR8G8B8A8Unorm);
+    CHECK(m_info.key != u_info.key);
+  }
+
+  // DecodeGuestTextureMip0 preserves raw two's-complement bytes for k_8_8 SNORM.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8, 4u, 2u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kSigned;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(2u * 256u, 0u);
+    mem[0] = 0x80u;  // -128
+    mem[1] = 0x7Fu;  // +127
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.format == NativeTextureFormat::kR8G8Snorm);
+    CHECK(upload.pixels[0] == 0x80u && upload.pixels[1] == 0x7Fu);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1049,6 +1127,7 @@ int main() {
   TestDecodeInvalidAndOutOfBounds();
   TestDecodeHdrAndPackedAndCompressedExtFormats();
   TestDecodeCubeAnd3D();
+  TestSignedSnormFormatsAndKeys();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

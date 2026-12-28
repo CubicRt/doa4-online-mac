@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,7 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::AppendEvictions;
 using doa4::native_render::BufferUploadCmd;
 using doa4::native_render::BuildAutoIndexList;
 using doa4::native_render::CoalesceBufferUploads;
@@ -80,6 +82,7 @@ using doa4::native_render::kResTypeIb;
 using doa4::native_render::kResTypeMask;
 using doa4::native_render::kResTypeTex;
 using doa4::native_render::kResTypeVb;
+using doa4::native_render::kXenosDepthBiasUnorm24Factor;
 using doa4::native_render::Native3DFrameData;
 using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
@@ -90,6 +93,7 @@ using doa4::native_render::NativeRasterizerKey;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::ResolveCmd;
+using doa4::native_render::ScaleXenosDepthBiasConstantUnorm24;
 using doa4::native_render::SetDepthStencilCmd;
 using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::TextureUploadCmd;
@@ -307,6 +311,22 @@ void TestDecodeRasterizerState() {
     const NativeRasterizerKey r = DecodeRasterizerState(cntl, 8.0f, 0.0f, false);
     CHECK(r.cull_mode == 2u);
     CHECK(r.fill_wireframe);
+  }
+
+  // Constant depth bias ULP scaling for D24_UNORM_S8_UINT (SDK draw_state.h:121,138-148).
+  {
+    CHECK(kXenosDepthBiasUnorm24Factor == 16777215.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(0.0f) == 0.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(-0.0f) == 0.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(std::nanf("")) == 0.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(std::numeric_limits<float>::infinity()) == 0.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(-std::numeric_limits<float>::infinity()) == 0.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(0.0001f) == 1678.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(-0.0001f) == -1678.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(1e-9f) == 1.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(-1e-9f) == -1.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(2.0f) == 16777215.0f);
+    CHECK(ScaleXenosDepthBiasConstantUnorm24(-2.0f) == -16777215.0f);
   }
 }
 
@@ -628,6 +648,36 @@ void TestVertexDeclHashAndBufferCoalescingAndPods() {
   CHECK(pending[1].key == 20u && pending[1].is_index);
   CHECK(pending[2].key == 30u && pending[2].phys_addr == 0x3000u);
 
+  // CoalesceBufferUploads distinguishes VB vs IB sharing the same key.
+  {
+    std::vector<BufferUploadCmd> mixed;
+    mixed.push_back(BufferUploadCmd{42u, 0x4000u, false, {1u, 2u}});
+    std::vector<BufferUploadCmd> mixed_in;
+    mixed_in.push_back(BufferUploadCmd{42u, 0x4000u, true, {3u, 4u}});
+    CoalesceBufferUploads(mixed, std::move(mixed_in));
+    CHECK(mixed.size() == 2u);
+    CHECK(!mixed[0].is_index && mixed[0].data == (std::vector<uint8_t>{1u, 2u}));
+    CHECK(mixed[1].is_index && mixed[1].data == (std::vector<uint8_t>{3u, 4u}));
+  }
+
+  // AppendEvictions retains all prior entries in FIFO order and clears incoming.
+  {
+    std::vector<EvictResourceCmd> ev_pending;
+    ev_pending.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, 0x100u});
+    std::vector<EvictResourceCmd> ev_in;
+    ev_in.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x200u});
+    ev_in.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, 0x300u});
+    AppendEvictions(ev_pending, std::move(ev_in));
+    CHECK(ev_in.empty());
+    CHECK(ev_pending.size() == 3u);
+    CHECK(ev_pending[0].kind == EvictResourceCmd::Kind::kRtAddr && ev_pending[0].addr_or_handle == 0x100u);
+    CHECK(ev_pending[1].kind == EvictResourceCmd::Kind::kTextureAddr && ev_pending[1].addr_or_handle == 0x200u);
+    CHECK(ev_pending[2].kind == EvictResourceCmd::Kind::kVertexBufPhys && ev_pending[2].addr_or_handle == 0x300u);
+    std::vector<EvictResourceCmd> ev_empty;
+    AppendEvictions(ev_pending, std::move(ev_empty));
+    CHECK(ev_pending.size() == 3u);
+  }
+
   // Extended POD defaults & Clear().
   TextureUploadCmd tex{};
   CHECK(tex.dimension == NativeTextureDimension::k2D);
@@ -645,6 +695,10 @@ void TestVertexDeclHashAndBufferCoalescingAndPods() {
   CHECK(res.clear_stencil == 0u);
 
   NativeFrameBundle bundle{};
+  CHECK(bundle.Empty());
+  bundle.d3d.draws_3d.push_back(Draw3DCmd{});
+  CHECK(!bundle.Empty());
+  bundle.d3d.Clear();
   CHECK(bundle.Empty());
   bundle.cmds.set_ds.push_back(SetDepthStencilCmd{});
   bundle.cmds.evictions.push_back(

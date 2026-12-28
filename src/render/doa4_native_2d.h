@@ -74,6 +74,11 @@ enum class NativeTextureFormat : uint8_t {
   kR16G16Unorm,
   kR16G16B16A16Unorm,
   kD24UnormS8Uint,
+  kR8Snorm,
+  kR8G8Snorm,
+  kR8G8B8A8Snorm,
+  kR16G16Snorm,
+  kR16G16B16A16Snorm,
 };
 
 enum class NativeTextureDimension : uint8_t {
@@ -482,6 +487,16 @@ struct EvictResourceCmd {
   Kind kind = Kind::kTextureAddr;
   uint32_t addr_or_handle = 0;
 };
+
+// Appends incoming eviction commands in FIFO order without dropping prior entries.
+inline void AppendEvictions(std::vector<EvictResourceCmd>& pending,
+                            std::vector<EvictResourceCmd>&& incoming) {
+  if (incoming.empty()) {
+    return;
+  }
+  pending.insert(pending.end(), incoming.begin(), incoming.end());
+  incoming.clear();
+}
 
 struct ResolveCmd {
   uint32_t dest_tex_addr = 0;
