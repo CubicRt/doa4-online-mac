@@ -28,6 +28,7 @@ package reqside
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -63,6 +64,7 @@ const (
 	DefaultReqBurst     = 100.0
 	DefaultIdle         = 60 * time.Second
 	DefaultPingAfter    = 20 * time.Second
+	replacedWait        = 5 * time.Second  // a replaced session's client has this long to read REPLACED and close
 	pingLate            = 2 * time.Second  // a released client sends a frame at least every 20 s (in a room 10 s)
 	DefaultWriteStall   = 10 * time.Second // ledger R16: one frame write may take this long
 	DefaultJoinerGrace  = 5 * time.Second  // ledger R25: covers 1s+2s reconnects without blocking rage-quit eviction
@@ -787,6 +789,7 @@ func (s *Server) run(c *conn) {
 		c.kill()
 		return
 	}
+	defer s.linger(c) // after ended: the player's side of the session does not wait for the old client
 	defer s.ended(c)
 	s.log.Count("signins", 1)
 	s.wg.Add(1)
@@ -804,7 +807,9 @@ func (s *Server) readLoop(c *conn) {
 			s.log.Count("panics", 1)
 			s.log.Error("request", fmt.Errorf("panic: %v", r))
 		}
-		c.kill()
+		if !c.sess.superseded.Load() { // else linger closes it
+			c.kill()
+		}
 	}()
 	for {
 		f, err := c.sess.Read()
@@ -815,6 +820,25 @@ func (s *Server) readLoop(c *conn) {
 		if !s.dispatch(c, f) {
 			return
 		}
+	}
+}
+
+// linger ends the connection of a session a newer sign-in has replaced: it
+// makes sure REPLACED is written, then reads and drops what the client still
+// sends until the client closes, for replacedWait at most, and closes. Closed
+// any sooner, the connection could be reset and REPLACED lost (Session.Replace).
+// Nothing read here is dispatched. A connection of any other end is closed
+// already.
+func (s *Server) linger(c *conn) {
+	if !c.sess.superseded.Load() {
+		return
+	}
+	defer c.kill()
+	c.sess.Replace() // normally done: then this only waits until its read deadline is set
+	stop := s.after(replacedWait, c.kill)
+	defer stop()
+	if c.nc.SetReadDeadline(time.Time{}) == nil {
+		io.Copy(io.Discard, c.nc)
 	}
 }
 
@@ -1016,7 +1040,9 @@ func (c *conn) writer() {
 			if it.done != nil {
 				close(it.done)
 			}
-			if err != nil {
+			// A replaced session's frames are dropped, and it is linger that
+			// closes the connection: closing it here could lose REPLACED.
+			if err != nil && !c.sess.superseded.Load() {
 				c.kill()
 				return
 			}
@@ -1070,6 +1096,15 @@ func (g *guardConn) Write(b []byte) (int, error) {
 	n, err := g.Conn.Write(b)
 	stop()
 	return n, err
+}
+
+// CloseWrite ends the sending side only (Session.Replace); an error on a
+// connection that cannot.
+func (g *guardConn) CloseWrite() error {
+	if cw, ok := g.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.ErrUnsupported
 }
 
 // ---- idle and the server's PING --------------------------------------------------
