@@ -896,6 +896,7 @@ void Doa4NativeBackend::Shutdown() {
 
   main_color_ = nullptr;
   main_depth_ = nullptr;
+  present_alias_addr_ = 0u;
   white_tex_ = nullptr;
   white_cube_ = nullptr;
   white_3d_ = nullptr;
@@ -1512,6 +1513,9 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
   }
   switch (ev.kind) {
     case EvictResourceCmd::Kind::kTextureAddr: {
+      if (target == present_alias_addr_) {
+        present_alias_addr_ = 0u;
+      }
       if (auto it = rt_aliases_.find(target); it != rt_aliases_.end()) {
         if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
         rt_aliases_.erase(it);
@@ -1534,6 +1538,9 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       break;
     }
     case EvictResourceCmd::Kind::kRtAddr: {
+      if (target == present_alias_addr_) {
+        present_alias_addr_ = 0u;
+      }
       auto erase_rt = [&](std::unordered_map<uint32_t, CachedTexture>& m) {
         if (auto it = m.find(target); it != m.end()) {
           if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
@@ -2322,6 +2329,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   };
 
   std::vector<EvictResourceCmd> deferred_evictions;
+  uint32_t last_full_color_resolve_alias = 0u;
 
   for (const NativeCmdEntry& entry : frame.order) {
     if (!cmd) {
@@ -2675,8 +2683,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               blit.flip_mode = SDL_FLIP_NONE;
               blit.filter = SDL_GPU_FILTER_LINEAR;
               blit.cycle = full_dst;
+              if (!ensure_cmd_descriptors(1u, 1u)) {
+                break;
+              }
               SDL_BlitGPUTexture(cmd, &blit);
               stats_.resolves_executed += 1u;
+              if (res.dest_tex_addr != 0u &&
+                  (res.dest_tex_addr == frame.front_buffer_addr ||
+                   (res.dest_w >= 1280u && res.dest_h >= 720u))) {
+                last_full_color_resolve_alias = res.dest_tex_addr;
+              }
             }
           }
         }
@@ -2795,6 +2811,27 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           std::memcpy(ps_u.swizzle1, draw.swizzles[1], sizeof(ps_u.swizzle1));
           std::memcpy(ps_u.alpha_test, draw.alpha_test, sizeof(ps_u.alpha_test));
           std::memcpy(ps_u.mode_flags, draw.mode_flags, sizeof(ps_u.mode_flags));
+          if (draw.blend_key.enable_blend) {
+            // C9a: mirror Xenos d3d12 command_processor.cpp:3730-3757 for MIN/MAX + SRC_ALPHA.
+            const bool color_min_max =
+                (draw.blend_key.color_op == 2u || draw.blend_key.color_op == 3u);
+            const bool alpha_min_max =
+                (draw.blend_key.alpha_op == 2u || draw.blend_key.alpha_op == 3u);
+            const auto reads_src_alpha = [](uint8_t f) {
+              return f == 6u || f == 7u || f == 16u;
+            };
+            const bool color_reads_sa =
+                !color_min_max && (reads_src_alpha(draw.blend_key.color_src) ||
+                                   reads_src_alpha(draw.blend_key.color_dst));
+            const bool alpha_src_is_sa =
+                (draw.blend_key.alpha_src == 6u || draw.blend_key.alpha_src == 4u);
+            if (color_min_max && draw.blend_key.color_src == 6u) {
+              ps_u.mode_flags[2] = 1u;
+            }
+            if (alpha_min_max && alpha_src_is_sa && !color_reads_sa) {
+              ps_u.mode_flags[3] = 1u;
+            }
+          }
           SDL_PushGPUFragmentUniformData(cmd, 0u, &ps_u, static_cast<Uint32>(sizeof(ps_u)));
         }
 
@@ -3299,6 +3336,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   DrainPendingShaderEvictions();
   EnforceCacheCaps(current_frame);
 
+  if (frame.front_buffer_addr != 0u && rt_aliases_.contains(frame.front_buffer_addr)) {
+    present_alias_addr_ = frame.front_buffer_addr;
+  } else if (last_full_color_resolve_alias != 0u &&
+             rt_aliases_.contains(last_full_color_resolve_alias)) {
+    present_alias_addr_ = last_full_color_resolve_alias;
+  }
   stats_.frames_executed = current_frame;
 }
 
@@ -3312,20 +3355,32 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
     return false;
   }
 
+  SDL_GPUTexture* src_tex = main_color_;
+  uint32_t src_w = render_w_;
+  uint32_t src_h = render_h_;
+  if (present_alias_addr_ != 0u) {
+    if (auto it = rt_aliases_.find(present_alias_addr_);
+        it != rt_aliases_.end() && it->second.texture && it->second.width > 0u &&
+        it->second.height > 0u) {
+      src_tex = it->second.texture;
+      src_w = it->second.width;
+      src_h = it->second.height;
+    }
+  }
+
   const PresentRect dst =
       ComputePresentRect(static_cast<int32_t>(swap_w), static_cast<int32_t>(swap_h),
-                         static_cast<int32_t>(render_w_), static_cast<int32_t>(render_h_),
-                         letterbox);
+                         static_cast<int32_t>(src_w), static_cast<int32_t>(src_h), letterbox);
   if (dst.x < 0 || dst.y < 0 || dst.w <= 0 || dst.h <= 0) {
     return false;
   }
 
   SDL_GPUBlitInfo blit{};
-  blit.source.texture = main_color_;
+  blit.source.texture = src_tex;
   blit.source.x = 0u;
   blit.source.y = 0u;
-  blit.source.w = render_w_;
-  blit.source.h = render_h_;
+  blit.source.w = src_w;
+  blit.source.h = src_h;
 
   blit.destination.texture = swapchain;
   blit.destination.x = static_cast<uint32_t>(dst.x);

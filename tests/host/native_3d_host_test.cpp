@@ -546,6 +546,26 @@ void TestExpandRectlistRawVertices() {
     CHECK(ApproxEq(ReadBeF32(v3 + 16u), 1.0f));
   }
 
+  // Test with packed Xbox 360 D3DDECLTYPE descriptors (FLOAT3=0x2A23B9, FLOAT2=0x2C23A5).
+  {
+    GuestVertexDeclKey decl{};
+    decl.element_count = 2u;
+    decl.elements[0] = GuestVertexElement{0u, 0u, 0x2A23B9u, 0u, 0u, 0u};
+    decl.elements[1] = GuestVertexElement{0u, 12u, 0x2C23A5u, 0u, 5u, 0u};
+    decl.stream_strides_dwords[0] = 5u;
+
+    std::vector<uint8_t> out_verts;
+    std::vector<uint32_t> out_indices;
+    CHECK(ExpandRectListRawVertices(3u, 20u, &decl, be.data(), be.size(), out_verts, out_indices));
+    CHECK(out_verts.size() == 80u);
+    const uint8_t* v3 = out_verts.data() + 60u;
+    CHECK(ApproxEq(ReadBeF32(v3 + 0u), 1280.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 4u), 720.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 8u), 0.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 12u), 1.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 16u), 1.0f));
+  }
+
   // Reject truncated / invalid inputs.
   {
     std::vector<uint8_t> out_verts;

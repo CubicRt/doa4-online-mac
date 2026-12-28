@@ -67,7 +67,7 @@ bool CaptureSetSuppressInternalClears(bool suppress);
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr);
 void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size);
 void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr);
-void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active);
+void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr = 0u);
 void CaptureReset();
 uint64_t CaptureGetTexFailedCount() noexcept;
 

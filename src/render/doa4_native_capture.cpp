@@ -1862,7 +1862,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
   }
 }
 
-void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active) {
+void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr) {
   NativeFrameBundle bundle;
   std::vector<TextureUploadCmd> uploads;
   std::vector<BufferUploadCmd> buf_uploads;
@@ -1895,6 +1895,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active) {
       state.pending_evict_ib_phys.clear();
     }
     bundle.cmds = std::move(state.current_frame);
+    bundle.cmds.front_buffer_addr = front_buffer_addr;
     bundle.d3d = std::move(state.current_d3d);
     state.current_frame.Clear();
     state.current_d3d.Clear();

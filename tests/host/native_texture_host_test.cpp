@@ -538,6 +538,30 @@ void TestDecodeInvalidAndOutOfBounds() {
     TextureUploadCmd min_upload;
     CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &min_upload, &min_info));
     CHECK(min_upload.pixels[0] == 0x5Au);
+
+    // Chained/aliased/zero-base descriptors with mip_min_level > 0 must be rejected.
+    const struct {
+      uint32_t base_addr;
+      uint32_t mip_addr;
+      uint32_t mip_max;
+    } kBadMipMinCases[] = {
+        {1u, 1u, 2u},
+        {0u, 0u, 0u},
+        {1u, 2u, 0u},
+    };
+    for (const auto& c : kBadMipMinCases) {
+      auto bad = valid_linear;
+      bad.mip_min_level = 1u;
+      bad.base_address = c.base_addr;
+      bad.mip_address = c.mip_addr;
+      bad.mip_max_level = c.mip_max;
+      uint32_t bd[6]{};
+      PackFetch(bad, bd);
+      DecodedTextureInfo bad_info;
+      TextureUploadCmd bad_upload;
+      CHECK(!DescribeGuestTexture(bd, &bad_info));
+      CHECK(!DecodeGuestTextureMip0(bd, mem.data(), mem.size(), &bad_upload, &bad_info));
+    }
   }
 
   // Incompatible tiled sub-word endian modes must fail cleanly instead of copying unswapped bytes.

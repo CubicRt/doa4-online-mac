@@ -605,7 +605,7 @@ inline bool ExpandRectListRawVertices(uint32_t vertex_count,
         if (e.stream != 0u) {
           continue;
         }
-        const uint32_t comps = detail::FloatComponentCountForXenosVertexFormat(e.type);
+        const uint32_t comps = detail::FloatComponentCountForXenosVertexFormat(e.type & 0x3Fu);
         for (uint32_t c = 0u; c < comps; ++c) {
           const size_t off = static_cast<size_t>(e.offset) + static_cast<size_t>(c) * 4u;
           if (off + 4u <= stride_sz) {

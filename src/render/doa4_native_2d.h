@@ -545,6 +545,7 @@ struct NativeFrameCommands {
   std::vector<Draw2DCmd> draws;
   std::vector<EvictResourceCmd> evictions;
   std::vector<NativeCmdEntry> order;
+  uint32_t front_buffer_addr = 0u;
 
   void Clear() {
     vertices.clear();
@@ -555,6 +556,7 @@ struct NativeFrameCommands {
     draws.clear();
     evictions.clear();
     order.clear();
+    front_buffer_addr = 0u;
   }
   bool Empty() const noexcept { return order.empty(); }
 };

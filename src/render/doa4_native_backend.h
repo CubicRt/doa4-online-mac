@@ -257,6 +257,7 @@ class Doa4NativeBackend {
 
   SDL_GPUTexture* main_color_ = nullptr;
   SDL_GPUTexture* main_depth_ = nullptr;
+  uint32_t present_alias_addr_ = 0u;
   SDL_GPUTexture* white_tex_ = nullptr;
   SDL_GPUTexture* white_cube_ = nullptr;
   SDL_GPUTexture* white_3d_ = nullptr;

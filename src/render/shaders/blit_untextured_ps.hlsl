@@ -42,6 +42,14 @@ void ApplyAlphaTest(float alpha) {
 }
 
 float4 main(PsIn input) : SV_Target {
-  ApplyAlphaTest(input.color.a);
-  return input.color;
+  float4 c = input.color;
+  ApplyAlphaTest(c.a);
+  // C9a: Xenos MIN/MAX blending applies SRC_ALPHA before comparing with dst; D3D12 ignores it.
+  if (mode_flags.z != 0u) {
+    c.rgb *= c.a;
+  }
+  if (mode_flags.w != 0u) {
+    c.a *= c.a;
+  }
+  return c;
 }

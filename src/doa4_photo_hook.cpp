@@ -67,13 +67,15 @@ REX_HOOK_RAW(sub_8275AEE0) {
       cp->SetReadbackResolve(want ? "some" : "none");
     }
   }
+  const uint32_t front_buffer_addr = uint32_t(ctx.r4.u32);
   __imp__sub_8275AEE0(ctx, base);
   doa4::intro_skip::CountSwap();  // the movie log's swap clock (doa4_intro_skip.h), host-only
   if (doa4::lagtrace::On()) doa4::lagtrace::OnSwapReturn();
   if (auto* watcher = g_watcher.load(std::memory_order_acquire)) watcher->OnSwap(state);
   if (doa4::native_render::ActiveNativeDriver() != nullptr) {
     if (!doa4::native_render::IsKeepAliveSwapLr(lr)) {
-      doa4::native_render::CaptureSubmitSwap(base, rex::savestate::IsGpuDiscardActive());
+      doa4::native_render::CaptureSubmitSwap(base, rex::savestate::IsGpuDiscardActive(),
+                                             front_buffer_addr);
     }
   }
 }
