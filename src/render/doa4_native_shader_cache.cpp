@@ -621,8 +621,9 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
                                         D3dBlob** code,
                                         D3dBlob** error_msgs);
 
-// D3DCOMPILE_OPTIMIZATION_LEVEL3 from Windows SDK d3dcompiler.h.
-constexpr UINT kD3dCompileOptimizationLevel3 = 1u << 15u;
+// D3DCOMPILE_OPTIMIZATION_LEVEL1 from Windows SDK d3dcompiler.h (default FXC level; avoids
+// multi-second /O3 stalls on runtime-translated CF dispatch trees during cold shader compiles).
+constexpr UINT kD3dCompileOptimizationLevel1 = 1u << 14u;
 
 PFN_D3DCompile LoadOsD3dCompile() noexcept {
   static std::once_flag s_once;
@@ -819,7 +820,7 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
   const char* target = (stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
   const HRESULT hr =
       compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main", target,
-                 kD3dCompileOptimizationLevel3, 0u, &code, &errors);
+                 kD3dCompileOptimizationLevel1, 0u, &code, &errors);
 
   if (FAILED(hr) || code == nullptr || code->vtbl == nullptr) {
     if (errors != nullptr && errors->vtbl != nullptr && errors->vtbl->GetBufferPointer != nullptr) {

@@ -13,7 +13,7 @@
 namespace doa4::native_render {
 
 // Bumped whenever generated HLSL codegen or meta uniform ABI changes (invalidates disk cache).
-inline constexpr uint32_t kTranslatorVersion = 1u;
+inline constexpr uint32_t kTranslatorVersion = 3u;
 
 // Bit 20 of Native3DPsMetaUniforms::tex_swiz[k][0] marks explicit swizzle/sign data present;
 // when clear (zero-initialized struct), shader treats the texture as identity RGBA unsigned.

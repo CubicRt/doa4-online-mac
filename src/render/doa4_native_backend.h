@@ -66,7 +66,9 @@ class Doa4NativeBackend {
   void EvictGuestShader(uint32_t handle);
   void ClearGuestShaders();
 
-  void ExecuteFrame(SDL_GPUCommandBuffer* cmd,
+  // May submit and replace `cmd` mid-frame to stay below SDL3 D3D12's descriptor heap limits;
+  // callers must pass a dedicated non-swapchain command buffer and submit it if non-null on return.
+  void ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                     const NativeFrameBundle& bundle,
                     std::vector<TextureUploadCmd>& tex_uploads,
                     std::vector<BufferUploadCmd>& buf_uploads);

@@ -520,6 +520,26 @@ void TestDecodeInvalidAndOutOfBounds() {
     CHECK(!DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload, &info));
   }
 
+  // Base-resident descriptor with mip_min_level > 0 (e.g. D3DSAMP_MAXMIPLEVEL clamp via
+  // sub_82758318: base_address != 0, mip_address == 0, mip_max_level == 0) must describe and
+  // decode from phys_base cleanly without failing or tripping SDK REX_ASSERT_ALWAYS.
+  {
+    auto f = valid_linear;
+    f.mip_min_level = 1u;
+    f.mip_max_level = 0u;
+    f.base_address = 1u;
+    f.mip_address = 0u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(4096u + 16u * 256u, 0x5Au);
+    DecodedTextureInfo min_info;
+    CHECK(DescribeGuestTexture(d, &min_info));
+    CHECK(min_info.phys_base == 4096u);
+    TextureUploadCmd min_upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &min_upload, &min_info));
+    CHECK(min_upload.pixels[0] == 0x5Au);
+  }
+
   // Incompatible tiled sub-word endian modes must fail cleanly instead of copying unswapped bytes.
   {
     struct BadTiledEndian {

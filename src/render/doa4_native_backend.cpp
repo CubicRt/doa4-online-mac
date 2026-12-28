@@ -1619,7 +1619,7 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
   }
 }
 
-void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
+void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                      const NativeFrameBundle& bundle,
                                      std::vector<TextureUploadCmd>& tex_uploads,
                                      std::vector<BufferUploadCmd>& buf_uploads) {
@@ -2211,6 +2211,38 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
     }
   };
 
+  // Work around upstream SDL_gpu_d3d12.c:5041 off-by-count descriptor overflow check
+  // (SAMPLER_GPU_DESCRIPTOR_COUNT=2048, VIEW_GPU_DESCRIPTOR_COUNT=65536). Splitting the
+  // non-swapchain command buffer well below those limits prevents INVALID_DESCRIPTOR_HANDLE
+  // crashes and heap corruption in heavy 3D frames without modifying the read-only SDK.
+  static constexpr uint32_t kMaxSamplersPerCmd = 1536u;
+  static constexpr uint32_t kMaxViewsPerCmd = 49152u;
+  uint32_t cmd_samplers_used = 0u;
+  uint32_t cmd_views_used = 0u;
+  auto ensure_cmd_descriptors = [&](uint32_t add_samplers, uint32_t add_views) -> bool {
+    if (!cmd) {
+      return false;
+    }
+    if (cmd_samplers_used + add_samplers <= kMaxSamplersPerCmd &&
+        cmd_views_used + add_views <= kMaxViewsPerCmd) {
+      cmd_samplers_used += add_samplers;
+      cmd_views_used += add_views;
+      return true;
+    }
+    end_pass();
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) {
+      cmd = nullptr;
+      return false;
+    }
+    cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!cmd) {
+      return false;
+    }
+    cmd_samplers_used = add_samplers;
+    cmd_views_used = add_views;
+    return true;
+  };
+
   auto active_depth_matches_color = [&]() -> bool {
     if (!active_depth_enabled || !active_depth_tex) {
       return false;
@@ -2292,6 +2324,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
   std::vector<EvictResourceCmd> deferred_evictions;
 
   for (const NativeCmdEntry& entry : frame.order) {
+    if (!cmd) {
+      break;
+    }
     switch (entry.type) {
       case NativeCmdType::kClear: {
         if (entry.index >= frame.clears.size()) {
@@ -2539,6 +2574,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
                 const double inv_ah = 1.0 / static_cast<double>(alias_h);
                 const bool full_dst =
                     (dst_x == 0u && dst_y == 0u && dst_w == alias_w && dst_h == alias_h);
+                if (!ensure_cmd_descriptors(1u, 1u)) {
+                  break;
+                }
                 SDL_GPUColorTargetInfo ct{};
                 ct.texture = depth_alias;
                 ct.load_op = full_dst ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
@@ -2713,6 +2751,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
           break;
         }
 
+        if (num_samplers > 0u && !ensure_cmd_descriptors(num_samplers, num_samplers)) {
+          break;
+        }
         if (!ensure_load_pass(true, false)) {
           break;
         }
@@ -3119,6 +3160,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
           }
         }
 
+        const uint32_t need_cmd_samps = num_vs_samps + num_ps_samps;
+        const uint32_t need_cmd_views = num_vs_samps + num_ps_samps + num_vs_vbs;
+        if ((need_cmd_samps > 0u || need_cmd_views > 0u) &&
+            !ensure_cmd_descriptors(need_cmd_samps, need_cmd_views)) {
+          break;
+        }
         if (!ensure_load_pass(pass_color, has_depth)) {
           break;
         }

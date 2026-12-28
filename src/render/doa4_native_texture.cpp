@@ -333,8 +333,17 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
     default:
       return false;
   }
-  if (fetch.mip_min_level > 0u && (fetch.base_address != 0u || fetch.mip_address == 0u)) {
-    return false;
+  // Match SDK TextureInfo::SetupMemoryRanges (texture_info.cpp:286-293):
+  // when mip_min_level > 0, allow mip-only (base==0 && mip!=0), base-only (base!=0 && mip==0),
+  // or aliased (base!=0 && base==mip) descriptors without triggering REX_ASSERT_ALWAYS().
+  if (fetch.mip_min_level > 0u) {
+    const bool valid_alias =
+        (fetch.base_address != 0u && fetch.mip_address == 0u) ||
+        (fetch.base_address != 0u && fetch.base_address == fetch.mip_address);
+    const bool valid_mip_only = (fetch.base_address == 0u && fetch.mip_address != 0u);
+    if (!valid_alias && !valid_mip_only) {
+      return false;
+    }
   }
 
   const rex::xenos::FormatInfo* fmt_info = rex::xenos::FormatInfo::Get(fetch.format);
@@ -465,10 +474,14 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
     return false;
   }
 
-  // Mip 0 is absent when mip_min_level > 0, or when mip_max_level > 0 with base_address == 0.
-  if (parsed.fetch.mip_min_level > 0u ||
-      (parsed.tex_info.mip_max_level > 0u && parsed.fetch.base_address == 0u &&
-       parsed.fetch.mip_address != 0u)) {
+  // Mip 0 is absent when base_address == 0 with mip_address != 0 (mip-only stream).
+  // DOA4 also sets mip_min_level > 0 via D3DSAMP_MAXMIPLEVEL (sub_82758318) on base-resident
+  // textures (base_address != 0, mip_address == 0); allow those to decode from phys_base.
+  if (parsed.fetch.mip_min_level > 0u && parsed.fetch.base_address == 0u) {
+    return false;
+  }
+  if (parsed.tex_info.mip_max_level > 0u && parsed.fetch.base_address == 0u &&
+      parsed.fetch.mip_address != 0u) {
     return false;
   }
 

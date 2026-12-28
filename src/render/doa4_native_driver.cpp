@@ -282,7 +282,15 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     }
   }
   if (have_frame || !local_tex_uploads.empty() || !local_buf_uploads.empty()) {
-    backend_.ExecuteFrame(cmd_, local_bundle, local_tex_uploads, local_buf_uploads);
+    // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
+    // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
+    SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (exec_cmd) {
+      backend_.ExecuteFrame(exec_cmd, local_bundle, local_tex_uploads, local_buf_uploads);
+      if (exec_cmd) {
+        SDL_SubmitGPUCommandBuffer(exec_cmd);
+      }
+    }
     if (!local_tex_uploads.empty() || !local_buf_uploads.empty()) {
       std::lock_guard<std::mutex> lock(frame_mutex_);
       if (!local_tex_uploads.empty()) {

@@ -22,6 +22,7 @@
 #include <rex/savestate.h>
 #include <rex/xenos/ucode.h>
 
+#include "doa4_sdk.h"
 #include "render/doa4_native_2d.h"
 #include "render/doa4_native_3d.h"
 #include "render/doa4_native_driver.h"
@@ -652,8 +653,18 @@ void CaptureTexSlotLocked(CaptureState& state,
   out_tb.dims[1] = info.height;
   out_tb.dims[2] = info.depth_or_layers;
 
-  const uint32_t base_flush =
-      LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+  uint32_t base_flush = kTexBaseFlushCleanValue;
+  if ((tex_addr & 3u) == 0u &&
+      doa4::sdk::IsGuestMapped(tex_addr + kTexBaseFlushOffset, 4u, false)) {
+    base_flush = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+  } else {
+    static std::atomic<uint32_t> s_bad_tex_ptr_logs{0u};
+    if (s_bad_tex_ptr_logs.fetch_add(1u, std::memory_order_relaxed) < kMaxCaptureTexFailLogs) {
+      REXLOG_WARN(
+          "[doa4][NATIVE] unmapped/unaligned tex_addr=0x{:08X} at slot={}; skipping base_flush read",
+          tex_addr, guest_slot);
+    }
+  }
   const bool dirty =
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
   if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
@@ -1469,8 +1480,19 @@ void CaptureBeginVerticesAfter(uint8_t* base,
       }
       DecodedTextureInfo info{};
       if (DescribeGuestTexture(fetch, &info)) {
-        const uint32_t base_flush =
-            LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+        uint32_t base_flush = kTexBaseFlushCleanValue;
+        if ((tex_addr & 3u) == 0u &&
+            doa4::sdk::IsGuestMapped(tex_addr + kTexBaseFlushOffset, 4u, false)) {
+          base_flush = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+        } else {
+          static std::atomic<uint32_t> s_bad_tex_ptr_2d_logs{0u};
+          if (s_bad_tex_ptr_2d_logs.fetch_add(1u, std::memory_order_relaxed) <
+              kMaxCaptureTexFailLogs) {
+            REXLOG_WARN(
+                "[doa4][NATIVE] unmapped/unaligned tex_addr=0x{:08X} at 2d slot={}; skipping base_flush read",
+                tex_addr, s);
+          }
+        }
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
         if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {

@@ -954,7 +954,8 @@ void TestCfLoopAndCondExecEnd() {
 
   const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
   CHECK(res.ok);
-  CHECK(Contains(res.hlsl, "switch (pc)"));
+  CHECK(Contains(res.hlsl, "[branch] if (pc <"));
+  CHECK(!Contains(res.hlsl, "switch (pc)"));
   CHECK(Contains(res.hlsl, "loops["));
   CHECK(Contains(res.hlsl, "aL"));
   CHECK(Contains(res.hlsl, "call_stack"));
@@ -1321,6 +1322,7 @@ void TestPsStructuredLoopOuterTfetch() {
 
   const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
   CHECK(res.ok);
+  CHECK(!Contains(res.hlsl, "if (pc <"));
   CHECK(!Contains(res.hlsl, "switch (pc)"));
   CHECK(Contains(res.hlsl, "[loop] for ("));
   CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
@@ -1328,6 +1330,114 @@ void TestPsStructuredLoopOuterTfetch() {
   CHECK(Contains(res.hlsl, "ddx_coarse("));
   CHECK(Contains(res.hlsl, "tex_1.SampleLevel("));
   RecordCompiled("ps_structured_loop_outer_tfetch", XenosShaderStage::kPixel, res);
+}
+
+void TestPsBoolLoopOffsetsAndSortedSignature() {
+  // PS using Xenos PS-range bool_addr (128, 255) and loop_id (16, 31) in structured loop path.
+  std::vector<RawCf> loop_cfs = {
+      MakeCfLoopStart(3u, 16u, false),
+      MakeCfCondExec(2u, 1u, MakeSeq({false}), 128u, true, false, false),
+      MakeCfLoopEnd(1u, 16u, false, true),
+      MakeCfCondExec(2u, 1u, MakeSeq({false}), 255u, true, true, false),
+  };
+  std::vector<RawInstr> loop_body = {
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+  };
+  const std::vector<uint32_t> loop_ucode = BuildShader(loop_cfs, loop_body);
+  XenosShaderTranslateInput ps_in;
+  ps_in.stage = XenosShaderStage::kPixel;
+  ps_in.host_ucode_dwords = loop_ucode.data();
+  ps_in.ucode_dword_count = static_cast<uint32_t>(loop_ucode.size());
+  ps_in.sq_program_cntl = 2u << 8u;
+  ps_in.interpolators = {
+      XenosInterpolatorBinding{1u, 160u, 0xFu},
+      XenosInterpolatorBinding{0u, 80u, 0xFu},
+  };
+  const TranslatedHlslResult ps_res = TranslateXenosUcodeToHlsl(ps_in);
+  CHECK(ps_res.ok);
+  CHECK(Contains(ps_res.hlsl, "loops[0][0]"));
+  CHECK(Contains(ps_res.hlsl, "bools[0] >> 0u"));
+  CHECK(Contains(ps_res.hlsl, "bools[3] >> 31u"));
+  CHECK(!Contains(ps_res.hlsl, "loops[4]["));
+  CHECK(!Contains(ps_res.hlsl, "bools[4]"));
+  CHECK(!Contains(ps_res.hlsl, "bools[7]"));
+  const size_t ps_svpos = ps_res.hlsl.find("SV_Position");
+  const size_t ps_tc80 = ps_res.hlsl.find("TEXCOORD80");
+  const size_t ps_tc160 = ps_res.hlsl.find("TEXCOORD160");
+  CHECK(ps_svpos != std::string::npos && ps_tc80 != std::string::npos &&
+        ps_tc160 != std::string::npos);
+  CHECK(ps_svpos < ps_tc80 && ps_tc80 < ps_tc160);
+  RecordCompiled("ps_high_bool_loop_structured", XenosShaderStage::kPixel, ps_res);
+
+  // PS using loop_id=31 in switch-fallback path (cond_call/return forces switch(pc)).
+  std::vector<RawCf> sw_cfs = {
+      MakeCfLoopStart(3u, 31u, false),
+      MakeCfCondCall(5u, false, false, 160u, true),
+      MakeCfLoopEnd(1u, 31u, false, true),
+      MakeCfExec(3u, 1u, MakeSeq({false}), true),
+      RawCf{},
+      MakeCfReturn(),
+  };
+  const std::vector<uint32_t> sw_ucode = BuildShader(sw_cfs, loop_body);
+  XenosShaderTranslateInput sw_in = ps_in;
+  sw_in.host_ucode_dwords = sw_ucode.data();
+  sw_in.ucode_dword_count = static_cast<uint32_t>(sw_ucode.size());
+  const TranslatedHlslResult sw_res = TranslateXenosUcodeToHlsl(sw_in);
+  CHECK(sw_res.ok);
+  CHECK(Contains(sw_res.hlsl, "[branch] if (pc <"));
+  CHECK(!Contains(sw_res.hlsl, "switch (pc)"));
+  CHECK(Contains(sw_res.hlsl, "loops[3][3]"));
+  CHECK(Contains(sw_res.hlsl, "bools[1] >> 0u"));
+  CHECK(!Contains(sw_res.hlsl, "loops[7]"));
+  CHECK(!Contains(sw_res.hlsl, "bools[5]"));
+  RecordCompiled("ps_high_bool_loop_switch", XenosShaderStage::kPixel, sw_res);
+
+  // VSOut with extra_zero_vs_semantics inserted between outputs must be sorted by semantic_id.
+  std::vector<RawCf> vs_cfs = {
+      MakeCfExec(1u, 1u, MakeSeq({false}), true),
+  };
+  std::vector<RawInstr> vs_body = {
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+  };
+  const std::vector<uint32_t> vs_ucode = BuildShader(vs_cfs, vs_body);
+  XenosShaderTranslateInput vs_in;
+  vs_in.stage = XenosShaderStage::kVertex;
+  vs_in.host_ucode_dwords = vs_ucode.data();
+  vs_in.ucode_dword_count = static_cast<uint32_t>(vs_ucode.size());
+  vs_in.sq_program_cntl = 1u;
+  vs_in.interpolators = {
+      XenosInterpolatorBinding{1u, 160u, 0xFu},
+      XenosInterpolatorBinding{0u, 80u, 0xFu},
+  };
+  vs_in.extra_zero_vs_semantics = {95u};
+  const TranslatedHlslResult vs_res = TranslateXenosUcodeToHlsl(vs_in);
+  CHECK(vs_res.ok);
+  const size_t vs_svpos = vs_res.hlsl.find("SV_Position");
+  const size_t vs_tc80 = vs_res.hlsl.find("TEXCOORD80");
+  const size_t vs_tc95 = vs_res.hlsl.find("TEXCOORD95");
+  const size_t vs_tc160 = vs_res.hlsl.find("TEXCOORD160");
+  CHECK(vs_svpos < vs_tc80 && vs_tc80 < vs_tc95 && vs_tc95 < vs_tc160);
+  RecordCompiled("vs_sorted_extra_zero_sig", XenosShaderStage::kVertex, vs_res);
+
+  // >=64-CF dispatch must compile cleanly under FXC /O3 without X3528 nesting failures.
+  std::vector<RawCf> big_cfs;
+  big_cfs.reserve(72u);
+  const uint32_t body_start = 36u;
+  for (uint32_t i = 0u; i < 70u; ++i) {
+    big_cfs.push_back(MakeCfCondExec(body_start, 1u, MakeSeq({false}), 128u + (i & 31u), true,
+                                     false, false));
+  }
+  big_cfs.push_back(MakeCfCondCall(71u, true));
+  big_cfs.push_back(MakeCfExec(body_start, 1u, MakeSeq({false}), true));
+  const std::vector<uint32_t> big_ucode = BuildShader(big_cfs, loop_body);
+  XenosShaderTranslateInput big_in = ps_in;
+  big_in.host_ucode_dwords = big_ucode.data();
+  big_in.ucode_dword_count = static_cast<uint32_t>(big_ucode.size());
+  const TranslatedHlslResult big_res = TranslateXenosUcodeToHlsl(big_in);
+  CHECK(big_res.ok);
+  CHECK(Contains(big_res.hlsl, "[branch] if (pc <"));
+  CHECK(!Contains(big_res.hlsl, "switch (pc)"));
+  RecordCompiled("ps_large_cf_dispatch_tree", XenosShaderStage::kPixel, big_res);
 }
 
 #ifdef _WIN32
@@ -1415,6 +1525,7 @@ int main() {
   TestVfetchNoMemFullAndPatchedMini();
   TestCubeUnnormOffsetAndGetWeights3dCube();
   TestPsStructuredLoopOuterTfetch();
+  TestPsBoolLoopOffsetsAndSortedSignature();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

@@ -1094,8 +1094,10 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
 }
 
 std::string FormatBoolCond(uint32_t bool_addr, bool want_true) {
+  // Xenos bool constants span 0..127 (VS) and 128..255 (PS); each stage's cbuffer holds 4 uints.
+  const uint32_t local = bool_addr & 127u;
   std::ostringstream s;
-  s << "((bools[" << (bool_addr >> 5u) << "] >> " << (bool_addr & 31u) << "u) & 1u) "
+  s << "((bools[" << (local >> 5u) << "] >> " << (local & 31u) << "u) & 1u) "
     << (want_true ? "!= 0u" : "== 0u");
   return s.str();
 }
@@ -2060,28 +2062,54 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
   ss << "\n";
 
   // Stage I/O structs and entry signature.
+  // Keep SV_Position first and sort TEXCOORD fields by semantic_id in both VSOut and PSIn so
+  // D3D12 signature register order matches across linked stages.
   if (is_vs) {
-    ss << "struct VSOut {\n"
-       << "  float4 pos : SV_Position;\n";
+    struct VsOutField {
+      uint8_t semantic_id = 0u;
+      bool is_extra = false;
+      uint8_t reg_index = 0u;
+    };
+    std::vector<VsOutField> fields;
+    fields.reserve(st.vs_outputs.size() + st.vs_extra_zeros.size());
     for (const InterpInfo& out : st.vs_outputs) {
-      ss << "  float4 o_" << static_cast<uint32_t>(out.reg_index) << " : TEXCOORD"
-         << static_cast<uint32_t>(out.semantic_id) << ";\n";
+      fields.push_back(VsOutField{out.semantic_id, false, out.reg_index});
     }
     for (uint8_t extra : st.vs_extra_zeros) {
-      ss << "  float4 oz_" << static_cast<uint32_t>(extra) << " : TEXCOORD"
-         << static_cast<uint32_t>(extra) << ";\n";
+      fields.push_back(VsOutField{extra, true, 0u});
+    }
+    std::sort(fields.begin(), fields.end(), [](const VsOutField& a, const VsOutField& b) {
+      return a.semantic_id < b.semantic_id;
+    });
+
+    ss << "struct VSOut {\n"
+       << "  float4 pos : SV_Position;\n";
+    for (const VsOutField& f : fields) {
+      if (f.is_extra) {
+        ss << "  float4 oz_" << static_cast<uint32_t>(f.semantic_id) << " : TEXCOORD"
+           << static_cast<uint32_t>(f.semantic_id) << ";\n";
+      } else {
+        ss << "  float4 o_" << static_cast<uint32_t>(f.reg_index) << " : TEXCOORD"
+           << static_cast<uint32_t>(f.semantic_id) << ";\n";
+      }
     }
     ss << "};\n\n"
        << "VSOut main(uint vid : SV_VertexID) {\n"
        << "  VSOut out_v = (VSOut)0;\n"
        << "  float4 oPos = float4(0.0, 0.0, 0.0, 1.0);\n";
   } else {
-    ss << "struct PSIn {\n";
-    for (const InterpInfo& in : st.ps_inputs) {
+    std::vector<InterpInfo> sorted_inputs = st.ps_inputs;
+    std::sort(sorted_inputs.begin(), sorted_inputs.end(),
+              [](const InterpInfo& a, const InterpInfo& b) {
+                return a.semantic_id < b.semantic_id;
+              });
+
+    ss << "struct PSIn {\n"
+       << "  float4 sv_pos : SV_Position;\n";
+    for (const InterpInfo& in : sorted_inputs) {
       ss << "  float4 in_" << static_cast<uint32_t>(in.reg_index) << " : TEXCOORD"
          << static_cast<uint32_t>(in.semantic_id) << ";\n";
     }
-    ss << "  float4 sv_pos : SV_Position;\n";
     if (st.uses_param_gen) {
       ss << "  bool is_front : SV_IsFrontFace;\n";
     }
@@ -2149,7 +2177,8 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
         const ControlFlowInstruction& cf = ab[j];
         const ControlFlowOpcode cf_op = cf.GetOpcode();
         if (cf_op == ControlFlowOpcode::kLoopStart) {
-          const uint32_t lid = cf.loop_start.GetLoopID();
+          // Xenos loop constants span 0..15 (VS) and 16..31 (PS); each stage holds 16 (4 uint4).
+          const uint32_t lid = cf.loop_start.GetLoopID() & 15u;
           const std::string tag = std::to_string(cf_idx);
           ss << ind << "{\n"
              << ind << "  uint lc_" << tag << " = loops[" << (lid >> 2u) << "][" << (lid & 3u)
@@ -2220,9 +2249,13 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
        << "  uint loop_sp = 0u;\n"
        << "  uint cf_guard = 0u;\n"
        << "  [loop] while (pc != 0xFFFFFFFFu && cf_guard < " << kCfGuardLimit << "u) {\n"
-       << "    cf_guard++;\n"
-       << "    [branch] switch (pc) {\n";
+       << "    cf_guard++;\n";
 
+    // Collect CF case bodies and emit a balanced binary-search branch tree instead of a switch
+    // so FXC stays well within SM5.1 nesting limits (avoiding X3528 on >=64-CF shaders and the
+    // plain/forcecase switch internal compiler error 'l-value expected').
+    std::vector<std::string> cf_bodies;
+    cf_bodies.reserve(st.cf_count);
     for (uint32_t i = 0; i < st.cf_pair_bound; ++i) {
       ControlFlowInstruction ab[2]{};
       UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
@@ -2231,7 +2264,7 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
         const uint32_t next_pc = (cf_idx + 1u < st.cf_count) ? (cf_idx + 1u) : 0xFFFFFFFFu;
         const ControlFlowInstruction& cf = ab[j];
         const ControlFlowOpcode op = cf.GetOpcode();
-        ss << "      case " << cf_idx << "u: {\n";
+        std::ostringstream bs;
 
         uint32_t exec_addr = 0u;
         uint32_t exec_count = 0u;
@@ -2241,26 +2274,24 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
           bool has_cond = false;
           const std::string cond = FormatExecCond(cf, has_cond);
           if (has_cond) {
-            ss << "        if (" << cond << ") {\n";
-            EmitExecBody(ss, "          ", input, patch_map, st, exec_addr, exec_count, seq,
+            bs << "        if (" << cond << ") {\n";
+            EmitExecBody(bs, "          ", input, patch_map, st, exec_addr, exec_count, seq,
                          prev_full, true);
-            ss << "          pc = " << (is_end ? "0xFFFFFFFFu" : (std::to_string(next_pc) + "u"))
+            bs << "          pc = " << (is_end ? "0xFFFFFFFFu" : (std::to_string(next_pc) + "u"))
                << ";\n"
                << "        } else {\n"
                << "          pc = " << next_pc << "u;\n"
-               << "        }\n"
-               << "        break;\n";
+               << "        }\n";
           } else {
-            EmitExecBody(ss, "        ", input, patch_map, st, exec_addr, exec_count, seq,
+            EmitExecBody(bs, "        ", input, patch_map, st, exec_addr, exec_count, seq,
                          prev_full, true);
-            ss << "        pc = " << (is_end ? "0xFFFFFFFFu" : (std::to_string(next_pc) + "u"))
-               << ";\n"
-               << "        break;\n";
+            bs << "        pc = " << (is_end ? "0xFFFFFFFFu" : (std::to_string(next_pc) + "u"))
+               << ";\n";
           }
         } else if (op == ControlFlowOpcode::kLoopStart) {
-          const uint32_t lid = cf.loop_start.GetLoopID();
+          const uint32_t lid = cf.loop_start.GetLoopID() & 15u;
           const uint32_t skip = cf.loop_start.GetAddress();
-          ss << "        uint lc = loops[" << (lid >> 2u) << "][" << (lid & 3u) << "];\n"
+          bs << "        uint lc = loops[" << (lid >> 2u) << "][" << (lid & 3u) << "];\n"
              << "        uint lcnt = lc & 0xFFu;\n"
              << "        if (lcnt == 0u) {\n"
              << "          pc = " << skip << "u;\n"
@@ -2271,33 +2302,31 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
              << "            loop_sp++;\n"
              << "          }\n";
           if (!cf.loop_start.IsRepeat()) {
-            ss << "          aL = (int)((lc >> 8u) & 0xFFu);\n";
+            bs << "          aL = (int)((lc >> 8u) & 0xFFu);\n";
           }
-          ss << "          pc = " << next_pc << "u;\n"
-             << "        }\n"
-             << "        break;\n";
+          bs << "          pc = " << next_pc << "u;\n"
+             << "        }\n";
         } else if (op == ControlFlowOpcode::kLoopEnd) {
-          const uint32_t lid = cf.loop_end.GetLoopID();
+          const uint32_t lid = cf.loop_end.GetLoopID() & 15u;
           const uint32_t body_pc = cf.loop_end.GetAddress();
-          ss << "        uint lc = loops[" << (lid >> 2u) << "][" << (lid & 3u) << "];\n"
+          bs << "        uint lc = loops[" << (lid >> 2u) << "][" << (lid & 3u) << "];\n"
              << "        uint lidx = (loop_sp > 0u) ? (loop_sp - 1u) : 0u;\n"
              << "        int lrem = loop_cnt[lidx] - 1;\n"
              << "        loop_cnt[lidx] = lrem;\n";
           if (cf.loop_end.IsPredicatedBreak()) {
-            ss << "        bool do_brk = (lrem <= 0) || "
+            bs << "        bool do_brk = (lrem <= 0) || "
                << (cf.loop_end.GetCondition() ? "p0" : "!p0") << ";\n";
           } else {
-            ss << "        bool do_brk = (lrem <= 0);\n";
+            bs << "        bool do_brk = (lrem <= 0);\n";
           }
-          ss << "        if (do_brk) {\n"
+          bs << "        if (do_brk) {\n"
              << "          if (loop_sp > 0u) { loop_sp--; aL = loop_al[loop_sp]; }\n"
              << "          pc = " << next_pc << "u;\n"
              << "        } else {\n"
              << "          int lstep = ((int)(lc << 8u)) >> 24;\n"
              << "          aL += lstep;\n"
              << "          pc = " << body_pc << "u;\n"
-             << "        }\n"
-             << "        break;\n";
+             << "        }\n";
         } else if (op == ControlFlowOpcode::kCondCall) {
           const uint32_t target = cf.cond_call.GetAddress();
           std::string cond = "true";
@@ -2306,18 +2335,16 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
                        ? (cf.cond_call.GetCondition() ? "p0" : "!p0")
                        : FormatBoolCond(cf.cond_call.GetBoolAddress(), cf.cond_call.GetCondition());
           }
-          ss << "        if (" << cond << ") {\n"
+          bs << "        if (" << cond << ") {\n"
              << "          if (call_sp < 4u) { call_stack[call_sp] = " << next_pc
              << "u; call_sp++; }\n"
              << "          pc = " << target << "u;\n"
              << "        } else {\n"
              << "          pc = " << next_pc << "u;\n"
-             << "        }\n"
-             << "        break;\n";
+             << "        }\n";
         } else if (op == ControlFlowOpcode::kReturn) {
-          ss << "        if (call_sp > 0u) { call_sp--; pc = call_stack[call_sp]; }\n"
-             << "        else { pc = 0xFFFFFFFFu; }\n"
-             << "        break;\n";
+          bs << "        if (call_sp > 0u) { call_sp--; pc = call_stack[call_sp]; }\n"
+             << "        else { pc = 0xFFFFFFFFu; }\n";
         } else if (op == ControlFlowOpcode::kCondJmp) {
           const uint32_t target = cf.cond_jmp.GetAddress();
           std::string cond = "true";
@@ -2326,20 +2353,37 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
                        ? (cf.cond_jmp.GetCondition() ? "p0" : "!p0")
                        : FormatBoolCond(cf.cond_jmp.GetBoolAddress(), cf.cond_jmp.GetCondition());
           }
-          ss << "        if (" << cond << ") { pc = " << target << "u; }\n"
-             << "        else { pc = " << next_pc << "u; }\n"
-             << "        break;\n";
+          bs << "        if (" << cond << ") { pc = " << target << "u; }\n"
+             << "        else { pc = " << next_pc << "u; }\n";
         } else {
-          ss << "        pc = " << next_pc << "u;\n"
-             << "        break;\n";
+          bs << "        pc = " << next_pc << "u;\n";
         }
-        ss << "      }\n";
+        cf_bodies.push_back(bs.str());
       }
     }
-    ss << "      default:\n"
-       << "        pc = 0xFFFFFFFFu; break;\n"
-       << "    }\n"
-       << "  }\n";
+
+    auto emit_tree = [&](auto&& self, size_t lo, size_t hi, const std::string& ind) -> void {
+      if (lo >= hi) {
+        ss << ind << "pc = 0xFFFFFFFFu;\n";
+        return;
+      }
+      if (hi - lo == 1u) {
+        ss << ind << "[branch] if (pc == " << lo << "u) {\n"
+           << cf_bodies[lo]
+           << ind << "} else {\n"
+           << ind << "  pc = 0xFFFFFFFFu;\n"
+           << ind << "}\n";
+        return;
+      }
+      const size_t mid = lo + (hi - lo) / 2u;
+      ss << ind << "[branch] if (pc < " << mid << "u) {\n";
+      self(self, lo, mid, ind + "  ");
+      ss << ind << "} else {\n";
+      self(self, mid, hi, ind + "  ");
+      ss << ind << "}\n";
+    };
+    emit_tree(emit_tree, 0u, cf_bodies.size(), "    ");
+    ss << "  }\n";
   }
 
   // Stage epilogue.
