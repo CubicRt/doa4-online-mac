@@ -3677,6 +3677,43 @@ int main() {
     CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0u));
     CHECK(tr.ShouldDropLateRewind(5u, 9u, 1u, 0u, 4u, 9u, 0xFFFFFFFFu));
   }
+  {  // Online unlocked FPS: SpectatorPacketJumped & SpectatorPlayTracker::ObserveStep discontinuity return
+    // Normal packet insertion: active playback cursor unchanged -> false.
+    CHECK(!mt::SpectatorPacketJumped(5u, 7u, 10u, 3u, 5u, 7u, 10u, 3u));
+    // Retail +4 forced mid-chunk skip (cur_chunk +1 and sub_frame 3 -> 0) -> true.
+    CHECK(mt::SpectatorPacketJumped(5u, 7u, 10u, 3u, 5u, 7u, 11u, 0u));
+    // Retail +5 ring wipe (cur_chunk jumped +5, sub_frame 2 -> 0) -> true.
+    CHECK(mt::SpectatorPacketJumped(5u, 7u, 10u, 2u, 5u, 7u, 15u, 0u));
+    // Same chunk with mutated sub_frame -> true.
+    CHECK(mt::SpectatorPacketJumped(5u, 7u, 10u, 4u, 5u, 7u, 10u, 0u));
+    // Non-spectating state or stream_key change -> false.
+    CHECK(!mt::SpectatorPacketJumped(0u, 7u, 10u, 0u, 5u, 7u, 15u, 0u));
+    CHECK(!mt::SpectatorPacketJumped(5u, 7u, 10u, 2u, 0u, 7u, 0u, 0u));
+    CHECK(!mt::SpectatorPacketJumped(5u, 7u, 10u, 2u, 5u, 8u, 20u, 0u));
+
+    mt::SpectatorPlayTracker jt;
+    CHECK(!jt.ObserveStep(5u, 7u, 10u, 2u));  // first observed playing chunk
+    CHECK(!jt.ObserveStep(5u, 7u, 10u, 2u));  // same chunk across sub-frames
+    CHECK(!jt.ObserveStep(5u, 7u, 11u, 2u));  // normal +1 advance
+    CHECK(jt.ObserveStep(5u, 7u, 13u, 2u));   // forward skip (+2) -> jump!
+    CHECK(jt.ObserveStep(5u, 7u, 12u, 2u));   // backward jump (-1) -> jump!
+    // Non-playing slot does not corrupt last_chunk_; resuming after a skip still reports jump.
+    CHECK(!jt.ObserveStep(5u, 7u, 13u, 0u));
+    CHECK(!jt.ObserveStep(5u, 7u, 13u, 1u));
+    CHECK(jt.ObserveStep(5u, 7u, 15u, 2u));
+    // New stream_key resets cleanly without false jump.
+    CHECK(!jt.ObserveStep(5u, 8u, 100u, 2u));
+    // Leaving state 5 resets cleanly without false jump on re-entry.
+    CHECK(!jt.ObserveStep(0u, 8u, 0u, 0u));
+    CHECK(!jt.ObserveStep(5u, 8u, 200u, 2u));
+    // uint32_t wraparound: 0xFFFFFFFF -> 0 is consecutive (false); 0xFFFFFFFF -> 1 is a skip (true).
+    mt::SpectatorPlayTracker wt;
+    CHECK(!wt.ObserveStep(5u, 9u, 0xFFFFFFFFu, 2u));
+    CHECK(!wt.ObserveStep(5u, 9u, 0u, 2u));
+    mt::SpectatorPlayTracker wt2;
+    CHECK(!wt2.ObserveStep(5u, 9u, 0xFFFFFFFFu, 2u));
+    CHECK(wt2.ObserveStep(5u, 9u, 1u, 2u));
+  }
   {  // Lobby leave / host-migration fixes: ShouldUpdateMigratedHostAddr
     auto make_0c = [](uint8_t members, uint64_t sid) {
       const size_t len = 58u + size_t(members) * 62u;

@@ -765,12 +765,19 @@ struct SpectatorRingView {
 // when no future slot is filled (preserving retail's stall_frames > 60 end-of-stream timeout).
 bool RecoverSpectatorRing(SpectatorRingView* ring);
 
+// True when sub_824395E0 mutated the active spectator playback cursor (retail +4 forced mid-chunk skip, +5 ring wipe,
+// or rewind) while remaining in state 5 on the same stream_key. Normal packet insertion leaves cur_chunk and sub_frame
+// untouched. Used to arm a next-frame scene discontinuity for unlocked 120/240 FPS before frame F renders.
+bool SpectatorPacketJumped(uint32_t state_before, uint32_t key_before, uint32_t chunk_before, uint32_t sub_before,
+                           uint32_t state_after, uint32_t key_after, uint32_t chunk_after, uint32_t sub_after);
+
 // Tracks the highest chunk sequence that has actively played for the current spectator stream so sub_824395E0
 // cannot rewind playback backward onto an already-played or skipped chunk when a late duplicate arrives.
+// Also tracks the last played chunk so ObserveStep returns true on any non-consecutive chunk jump.
 class SpectatorPlayTracker {
  public:
   void Reset();
-  void ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state);
+  bool ObserveStep(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state);
   bool ShouldDropLateRewind(uint32_t state, uint32_t stream_key, uint32_t cur_chunk, uint32_t cur_slot_state,
                             uint32_t pkt_kind, uint32_t pkt_key, uint32_t pkt_seq) const;
 
@@ -779,6 +786,7 @@ class SpectatorPlayTracker {
   bool has_played_ = false;
   uint32_t stream_key_ = 0;
   uint32_t max_played_ = 0;
+  uint32_t last_chunk_ = 0;
 };
 
 // 7. Online lobby leave / host-migration stall fixes (sub_8242CCD0, sub_8242D1B0, sub_82447020):
