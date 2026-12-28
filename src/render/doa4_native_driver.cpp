@@ -225,6 +225,11 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   physical_memory_.store(nullptr, std::memory_order_release);
   guest_interrupts_ = nullptr;
   detached_tex_failed_cap_.fetch_add(CaptureGetTexFailedCount(), std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    pending_evictions_.prior_frame.clear();
+    pending_evictions_.current_frame.clear();
+  }
   backend_.ClearGuestShaders();
   CaptureReset();
 }
@@ -267,7 +272,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   NativeFrameBundle local_bundle;
   std::vector<TextureUploadCmd> local_tex_uploads;
   std::vector<BufferUploadCmd> local_buf_uploads;
-  std::vector<EvictResourceCmd> local_evictions;
+  std::vector<EvictResourceCmd> local_prior_evictions;
+  std::vector<EvictResourceCmd> local_post_evictions;
   bool have_frame = false;
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -275,8 +281,10 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     pending_uploads_.clear();
     local_buf_uploads = std::move(pending_buf_uploads_);
     pending_buf_uploads_.clear();
-    local_evictions = std::move(pending_evictions_);
-    pending_evictions_.clear();
+    local_prior_evictions = std::move(pending_evictions_.prior_frame);
+    pending_evictions_.prior_frame.clear();
+    local_post_evictions = std::move(pending_evictions_.current_frame);
+    pending_evictions_.current_frame.clear();
     if (has_latest_frame_) {
       local_bundle = std::move(latest_bundle_);
       latest_bundle_.Clear();
@@ -285,18 +293,19 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     }
   }
   if (have_frame || !local_tex_uploads.empty() || !local_buf_uploads.empty() ||
-      !local_evictions.empty()) {
+      !local_prior_evictions.empty() || !local_post_evictions.empty()) {
     // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
     // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
     SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
     if (exec_cmd) {
       backend_.ExecuteFrame(exec_cmd, local_bundle, local_tex_uploads, local_buf_uploads,
-                            local_evictions);
+                            local_prior_evictions, local_post_evictions);
       if (exec_cmd) {
         SDL_SubmitGPUCommandBuffer(exec_cmd);
       }
     }
-    if (!local_tex_uploads.empty() || !local_buf_uploads.empty() || !local_evictions.empty()) {
+    if (!local_tex_uploads.empty() || !local_buf_uploads.empty() ||
+        !local_prior_evictions.empty() || !local_post_evictions.empty()) {
       std::lock_guard<std::mutex> lock(frame_mutex_);
       if (!local_tex_uploads.empty()) {
         CoalesceTextureUploads(local_tex_uploads, std::move(pending_uploads_));
@@ -306,9 +315,12 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
         CoalesceBufferUploads(local_buf_uploads, std::move(pending_buf_uploads_));
         pending_buf_uploads_ = std::move(local_buf_uploads);
       }
-      if (!local_evictions.empty()) {
-        AppendEvictions(local_evictions, std::move(pending_evictions_));
-        pending_evictions_ = std::move(local_evictions);
+      if (!local_prior_evictions.empty() || !local_post_evictions.empty()) {
+        // Restore unconsumed evictions in strict FIFO order ahead of any newer prior_frame items
+        // so they execute before the next frame's copy pass (even if local_bundle was skipped).
+        AppendEvictions(local_prior_evictions, std::move(local_post_evictions));
+        AppendEvictions(local_prior_evictions, std::move(pending_evictions_.prior_frame));
+        pending_evictions_.prior_frame = std::move(local_prior_evictions);
       }
     }
   }
@@ -388,6 +400,29 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
       if (tex && tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames == 0) {
         tex->UnusedFrames = 1;
       }
+      if (tex && tex->Status == ImTextureStatus_WantUpdates) {
+        SDL_GPUTexture* cur_tex =
+            reinterpret_cast<SDL_GPUTexture*>(static_cast<uintptr_t>(tex->GetTexID()));
+        const auto it = overlay_textures_.find(cur_tex);
+        const bool found = (cur_tex != nullptr && it != overlay_textures_.end());
+        const int existing_w = found ? it->second.width : 0;
+        const int existing_h = found ? it->second.height : 0;
+        const OverlayTexUpdateAction action = DecideOverlayTextureUpdate(
+            found, existing_w, existing_h, tex->Width, tex->Height,
+            static_cast<int>(tex->UpdateRect.w), static_cast<int>(tex->UpdateRect.h));
+        if (action == OverlayTexUpdateAction::kFillFullUpdateRect) {
+          tex->UpdateRect = ImTextureRect{
+              0, 0, static_cast<unsigned short>(std::min(tex->Width, 65535)),
+              static_cast<unsigned short>(std::min(tex->Height, 65535))};
+        } else if (action == OverlayTexUpdateAction::kRecreateTexture) {
+          if (found) {
+            SDL_ReleaseGPUTexture(device_, cur_tex);
+            overlay_textures_.erase(it);
+          }
+          tex->SetTexID(ImTextureID_Invalid);
+          tex->SetStatus(ImTextureStatus_WantCreate);
+        }
+      }
       overlay_tex_snapshot_.push_back(
           tex ? reinterpret_cast<SDL_GPUTexture*>(static_cast<uintptr_t>(tex->GetTexID()))
               : nullptr);
@@ -409,7 +444,7 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
           overlay_textures_.erase(before_tex);
         }
         if (after_tex != nullptr) {
-          overlay_textures_.insert(after_tex);
+          overlay_textures_[after_tex] = OverlayTextureInfo{tex->Width, tex->Height};
         }
       } else if (tex && tex->Status == ImTextureStatus_Destroyed && before_tex != nullptr) {
         overlay_textures_.erase(before_tex);
@@ -489,7 +524,7 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
     // Review Focus #1: coalesce texture & buffer uploads and always retain evictions
     // independently of overwriting latest_bundle_ or discard swaps.
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    AppendEvictions(pending_evictions_, std::move(evictions));
+    EnqueueFrameEvictions(pending_evictions_, has_latest_frame_, discard, std::move(evictions));
     if (!discard) {
       CoalesceTextureUploads(pending_uploads_, std::move(tex_uploads));
       CoalesceBufferUploads(pending_buf_uploads_, std::move(buf_uploads));
@@ -539,7 +574,8 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         stats.shaders_tier2_cached, stats.shaders_tier2_failed, stats.vbs_cached, stats.ibs_cached,
         stats.evictions_executed);
     backend_.Shutdown();
-    for (SDL_GPUTexture* tex : overlay_textures_) {
+    for (const auto& [tex, info] : overlay_textures_) {
+      (void)info;
       SDL_ReleaseGPUTexture(device_, tex);
     }
   } else {
@@ -551,7 +587,8 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     latest_bundle_.Clear();
     pending_uploads_.clear();
     pending_buf_uploads_.clear();
-    pending_evictions_.clear();
+    pending_evictions_.prior_frame.clear();
+    pending_evictions_.current_frame.clear();
     has_latest_frame_ = false;
   }
   overlay_textures_.clear();
@@ -633,6 +670,10 @@ void Doa4NativeGraphicsDriver::ResetGpuDiscard() {
   gpu_discard_frames_.store(0, std::memory_order_relaxed);
   gpu_discard_draws_.store(0, std::memory_order_relaxed);
   gpu_discard_waits_.store(0, std::memory_order_relaxed);
+}
+
+bool Doa4NativeGraphicsDriver::IsGpuDiscardActive() const noexcept {
+  return gpu_discard_active_.load(std::memory_order_acquire);
 }
 
 rex::savestate::GpuDiscardStats Doa4NativeGraphicsDriver::GetGpuDiscardStats() const {

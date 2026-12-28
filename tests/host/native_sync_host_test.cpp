@@ -22,6 +22,7 @@ int g_failures = 0;
   } while (0)
 
 using doa4::native_render::ComputeCompletedSegmentPos;
+using doa4::native_render::DecideOverlayTextureUpdate;
 using doa4::native_render::FramePacer60Hz;
 using doa4::native_render::IsKeepAliveSwapLr;
 using doa4::native_render::kDevCmdPtrOffset;
@@ -33,6 +34,7 @@ using doa4::native_render::kDevRingWrapCountOffset;
 using doa4::native_render::kFenceCompletedFenceOffset;
 using doa4::native_render::kFenceCompletedSegmentPosOffset;
 using doa4::native_render::kKeepAliveSubmitSwapLr;
+using doa4::native_render::OverlayTexUpdateAction;
 using doa4::native_render::ShouldPaceGuestSwap;
 using doa4::native_render::ShouldRaiseNativeVblank;
 using doa4::native_render::ShouldSignalNativeFrame;
@@ -73,6 +75,19 @@ static_assert(!ShouldRaiseNativeVblank(false, true));
 static_assert(FramePacer60Hz::kNsPerSecond == 1'000'000'000LL);
 static_assert(FramePacer60Hz::kTargetHz == 60LL);
 static_assert(FramePacer60Hz::kMaxCatchupFrames == 2LL);
+
+static_assert(DecideOverlayTextureUpdate(true, 512, 256, 512, 256, 0, 0) ==
+              OverlayTexUpdateAction::kFillFullUpdateRect);
+static_assert(DecideOverlayTextureUpdate(true, 512, 256, 512, 256, 32, 16) ==
+              OverlayTexUpdateAction::kNone);
+static_assert(DecideOverlayTextureUpdate(true, 512, 256, 512, 512, 0, 0) ==
+              OverlayTexUpdateAction::kRecreateTexture);
+static_assert(DecideOverlayTextureUpdate(false, 0, 0, 512, 256, 0, 0) ==
+              OverlayTexUpdateAction::kRecreateTexture);
+static_assert(DecideOverlayTextureUpdate(true, 512, 256, 0, 256, 0, 0) ==
+              OverlayTexUpdateAction::kNone);
+static_assert(DecideOverlayTextureUpdate(true, 512, 256, 512, -1, 0, 0) ==
+              OverlayTexUpdateAction::kNone);
 
 void TestOffsets() {
   CHECK(kDevCmdPtrOffset == 0x0000u);
@@ -175,6 +190,34 @@ void TestFramePacer60Hz() {
   }
 }
 
+void TestDecideOverlayTextureUpdate() {
+  // OverlayFrames::Apply F7 FPS counter bug: existing atlas, same dims, empty UpdateRect.
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 256, 0, 0) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 256, 32, 0) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 256, 0, 16) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  // Valid sub-rect update is preserved untouched.
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 256, 32, 16) ==
+        OverlayTexUpdateAction::kNone);
+  // Atlas dimension change requires destroying old texture and forcing WantCreate.
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 512, 0, 0) ==
+        OverlayTexUpdateAction::kRecreateTexture);
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 1024, 256, 32, 16) ==
+        OverlayTexUpdateAction::kRecreateTexture);
+  // Missing GPU texture handle requires forcing WantCreate.
+  CHECK(DecideOverlayTextureUpdate(false, 0, 0, 512, 256, 0, 0) ==
+        OverlayTexUpdateAction::kRecreateTexture);
+  // Non-positive target dimensions are safely ignored.
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 0, 256, 0, 0) ==
+        OverlayTexUpdateAction::kNone);
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 0, 0, 0) ==
+        OverlayTexUpdateAction::kNone);
+  CHECK(DecideOverlayTextureUpdate(false, 0, 0, -16, 256, 0, 0) ==
+        OverlayTexUpdateAction::kNone);
+}
+
 }  // namespace
 
 int main() {
@@ -183,6 +226,7 @@ int main() {
   TestKeepAliveAndSwapPolicy();
   TestVblankTickAction();
   TestFramePacer60Hz();
+  TestDecideOverlayTextureUpdate();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

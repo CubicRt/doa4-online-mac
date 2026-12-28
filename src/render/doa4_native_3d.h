@@ -815,4 +815,30 @@ struct NativeFrameBundle {
   bool Empty() const noexcept { return cmds.Empty() && d3d.Empty(); }
 };
 
+struct FrameEvictionQueues {
+  std::vector<EvictResourceCmd> prior_frame;
+  std::vector<EvictResourceCmd> current_frame;
+};
+
+// Routes incoming evictions so evictions from overwritten frames run before the next frame's
+// copy pass (prior_frame), while the latest pending frame's evictions wait until after its
+// render passes close (current_frame).
+inline void EnqueueFrameEvictions(FrameEvictionQueues& queues,
+                                  bool has_existing_frame,
+                                  bool incoming_is_discard,
+                                  std::vector<EvictResourceCmd>&& incoming) {
+  if (incoming_is_discard) {
+    if (has_existing_frame) {
+      AppendEvictions(queues.current_frame, std::move(incoming));
+    } else {
+      AppendEvictions(queues.prior_frame, std::move(incoming));
+    }
+    return;
+  }
+  if (has_existing_frame) {
+    AppendEvictions(queues.prior_frame, std::move(queues.current_frame));
+  }
+  AppendEvictions(queues.current_frame, std::move(incoming));
+}
+
 }  // namespace doa4::native_render

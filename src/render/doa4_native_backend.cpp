@@ -1933,27 +1933,40 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                      const NativeFrameBundle& bundle,
                                      std::vector<TextureUploadCmd>& tex_uploads,
                                      std::vector<BufferUploadCmd>& buf_uploads,
-                                     std::vector<EvictResourceCmd>& evictions) {
+                                     std::vector<EvictResourceCmd>& prior_evictions,
+                                     std::vector<EvictResourceCmd>& post_evictions) {
   const NativeFrameCommands& frame = bundle.cmds;
   const Native3DFrameData& d3d = bundle.d3d;
   if (!device_ || !cmd || !main_color_) {
     tex_uploads.clear();
     buf_uploads.clear();
     if (device_) {
+      for (const EvictResourceCmd& ev : prior_evictions) {
+        ExecuteEviction(ev);
+      }
       for (const EvictResourceCmd& ev : frame.evictions) {
         ExecuteEviction(ev);
       }
-      for (const EvictResourceCmd& ev : evictions) {
+      for (const EvictResourceCmd& ev : post_evictions) {
         ExecuteEviction(ev);
       }
       DrainPendingShaderEvictions();
     }
-    evictions.clear();
+    prior_evictions.clear();
+    post_evictions.clear();
     return;
   }
 
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
+  DrainPendingShaderEvictions();
+
+  // Execute evictions from superseded/overwritten frames BEFORE the copy pass so stale entries
+  // at reused physical addresses are released before the new frame uploads replacements.
+  for (const EvictResourceCmd& ev : prior_evictions) {
+    ExecuteEviction(ev);
+  }
+  prior_evictions.clear();
   DrainPendingShaderEvictions();
 
   // Review Focus #2 & #5: All texture, cached VB/IB, 2D vertex, and 3D inline buffer uploads
@@ -2500,10 +2513,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     for (const EvictResourceCmd& ev : frame.evictions) {
       ExecuteEviction(ev);
     }
-    for (const EvictResourceCmd& ev : evictions) {
+    for (const EvictResourceCmd& ev : post_evictions) {
       ExecuteEviction(ev);
     }
-    evictions.clear();
+    post_evictions.clear();
     DrainPendingShaderEvictions();
     return;
   }
@@ -3662,15 +3675,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
   end_pass();
 
-  // Execute evictions strictly after all render passes close so no in-pass handle is released,
-  // and even if a mid-frame descriptor split returned !cmd.
+  // Execute current-frame evictions strictly after all render passes close so no in-pass handle
+  // is released, and even if a mid-frame descriptor split returned !cmd.
   for (const EvictResourceCmd& ev : frame.evictions) {
     ExecuteEviction(ev);
   }
-  for (const EvictResourceCmd& ev : evictions) {
+  for (const EvictResourceCmd& ev : post_evictions) {
     ExecuteEviction(ev);
   }
-  evictions.clear();
+  post_evictions.clear();
   DrainPendingShaderEvictions();
   EnforceCacheCaps(current_frame);
 

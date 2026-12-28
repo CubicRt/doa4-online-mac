@@ -76,7 +76,8 @@ class Doa4NativeBackend {
                     const NativeFrameBundle& bundle,
                     std::vector<TextureUploadCmd>& tex_uploads,
                     std::vector<BufferUploadCmd>& buf_uploads,
-                    std::vector<EvictResourceCmd>& evictions);
+                    std::vector<EvictResourceCmd>& prior_evictions,
+                    std::vector<EvictResourceCmd>& post_evictions);
   bool BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
                        SDL_GPUTexture* swapchain,
                        uint32_t swap_w,

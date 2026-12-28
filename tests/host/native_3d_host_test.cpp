@@ -39,9 +39,11 @@ using doa4::native_render::DecodeTextureExpAdjustScale;
 using doa4::native_render::DecodeXenosSurfaceFormat;
 using doa4::native_render::Draw3DCmd;
 using doa4::native_render::Draw3DTexBinding;
+using doa4::native_render::EnqueueFrameEvictions;
 using doa4::native_render::EvictResourceCmd;
 using doa4::native_render::ExpandGuestIndicesToNativeList;
 using doa4::native_render::ExpandRectListRawVertices;
+using doa4::native_render::FrameEvictionQueues;
 using doa4::native_render::GuestVaToPhys;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
@@ -799,6 +801,53 @@ void TestDecodeTextureExpAdjustScale() {
   CHECK(tb.exp_adjust_scale == 1.0f);
 }
 
+void TestEnqueueFrameEvictionsCrossFrameOverwrite() {
+  FrameEvictionQueues queues;
+  auto make_ev = [](uint32_t phys) -> std::vector<EvictResourceCmd> {
+    return {EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys}};
+  };
+
+  // Frame N submitted with no existing pending frame: lands in current_frame.
+  EnqueueFrameEvictions(queues, false, false, make_ev(0x1000u));
+  CHECK(queues.prior_frame.empty());
+  CHECK(queues.current_frame.size() == 1u);
+  CHECK(queues.current_frame[0].addr_or_handle == 0x1000u);
+
+  // Frame N+1 overwrites unpresented Frame N: Frame N's 0x1000 moves to prior_frame
+  // (runs before Frame N+1's copy pass), and Frame N+1's 0x2000 sits in current_frame.
+  EnqueueFrameEvictions(queues, true, false, make_ev(0x2000u));
+  CHECK(queues.prior_frame.size() == 1u);
+  CHECK(queues.prior_frame[0].addr_or_handle == 0x1000u);
+  CHECK(queues.current_frame.size() == 1u);
+  CHECK(queues.current_frame[0].addr_or_handle == 0x2000u);
+
+  // Discard swap while Frame N+1 is pending: appends to current_frame (never deletes
+  // resources referenced by Frame N+1 before render).
+  EnqueueFrameEvictions(queues, true, true, make_ev(0x3000u));
+  CHECK(queues.prior_frame.size() == 1u);
+  CHECK(queues.prior_frame[0].addr_or_handle == 0x1000u);
+  CHECK(queues.current_frame.size() == 2u);
+  CHECK(queues.current_frame[0].addr_or_handle == 0x2000u);
+  CHECK(queues.current_frame[1].addr_or_handle == 0x3000u);
+
+  // Frame N+2 with no new evictions overwrites Frame N+1: prior_frame gains 0x2000, 0x3000
+  // in FIFO order, and current_frame becomes empty.
+  std::vector<EvictResourceCmd> empty_ev;
+  EnqueueFrameEvictions(queues, true, false, std::move(empty_ev));
+  CHECK(queues.prior_frame.size() == 3u);
+  CHECK(queues.prior_frame[0].addr_or_handle == 0x1000u);
+  CHECK(queues.prior_frame[1].addr_or_handle == 0x2000u);
+  CHECK(queues.prior_frame[2].addr_or_handle == 0x3000u);
+  CHECK(queues.current_frame.empty());
+
+  // Discard swap with no pending frame: appends to prior_frame.
+  FrameEvictionQueues idle_queues;
+  EnqueueFrameEvictions(idle_queues, false, true, make_ev(0x4000u));
+  CHECK(idle_queues.prior_frame.size() == 1u);
+  CHECK(idle_queues.prior_frame[0].addr_or_handle == 0x4000u);
+  CHECK(idle_queues.current_frame.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -811,6 +860,7 @@ int main() {
   TestVertexDeclHashAndBufferCoalescingAndPods();
   TestResolveGuestTextureSwizzleAndSigns();
   TestDecodeTextureExpAdjustScale();
+  TestEnqueueFrameEvictionsCrossFrameOverwrite();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

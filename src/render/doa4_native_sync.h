@@ -50,6 +50,35 @@ constexpr bool ShouldRaiseNativeVblank(bool has_interrupts,
   return has_interrupts && !stop_requested;
 }
 
+// Action to take before ImGui_ImplSDLGPU3_PrepareDrawData processes a WantUpdates texture.
+enum class OverlayTexUpdateAction : uint8_t {
+  kNone = 0,
+  kFillFullUpdateRect,
+  kRecreateTexture,
+};
+
+// Decides how to repair an ImTextureStatus_WantUpdates request (handles OverlayFrames::Apply
+// leaving UpdateRect empty on dynamic atlas growth and atlas dimension changes).
+constexpr OverlayTexUpdateAction DecideOverlayTextureUpdate(
+    bool has_existing_tex,
+    int existing_w,
+    int existing_h,
+    int new_w,
+    int new_h,
+    int update_rect_w,
+    int update_rect_h) noexcept {
+  if (new_w <= 0 || new_h <= 0) {
+    return OverlayTexUpdateAction::kNone;
+  }
+  if (!has_existing_tex || existing_w != new_w || existing_h != new_h) {
+    return OverlayTexUpdateAction::kRecreateTexture;
+  }
+  if (update_rect_w <= 0 || update_rect_h <= 0) {
+    return OverlayTexUpdateAction::kFillFullUpdateRect;
+  }
+  return OverlayTexUpdateAction::kNone;
+}
+
 // Drift-free 60 Hz pacer with stall re-anchoring and backwards clock-jump guard.
 class FramePacer60Hz {
  public:

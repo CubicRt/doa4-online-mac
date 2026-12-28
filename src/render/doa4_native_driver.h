@@ -5,7 +5,7 @@
 #include <memory>
 #include <mutex>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #include <rex/gpu/graphics_driver.h>
@@ -80,6 +80,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void BeginGpuDiscard() override;
   void EndGpuDiscard() override;
   void ResetGpuDiscard() override;
+  bool IsGpuDiscardActive() const noexcept;
   rex::savestate::GpuDiscardStats GetGpuDiscardStats() const override;
   bool CaptureGuestOutput(rex::gpu::CapturedFrame& out) override;
   bool GetGpuTimingStats(rex::pace_stats::GpuTimingStats* out) const override;
@@ -99,7 +100,11 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   ImGuiContext* imgui_ctx_ = nullptr;
   bool imgui_initialized_ = false;
   bool logged_backend_ = false;
-  std::unordered_set<SDL_GPUTexture*> overlay_textures_;
+  struct OverlayTextureInfo {
+    int width = 0;
+    int height = 0;
+  };
+  std::unordered_map<SDL_GPUTexture*, OverlayTextureInfo> overlay_textures_;
   std::vector<SDL_GPUTexture*> overlay_tex_snapshot_;
 
   std::atomic<bool> frame_ready_{false};
@@ -119,7 +124,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativeFrameBundle latest_bundle_{};
   std::vector<TextureUploadCmd> pending_uploads_{};
   std::vector<BufferUploadCmd> pending_buf_uploads_{};
-  std::vector<EvictResourceCmd> pending_evictions_{};
+  FrameEvictionQueues pending_evictions_{};
   bool has_latest_frame_ = false;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;

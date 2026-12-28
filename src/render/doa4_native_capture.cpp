@@ -1866,6 +1866,8 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
 
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr) {
   Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+  const bool effective_discard =
+      gpu_discard_active || (drv != nullptr && drv->IsGpuDiscardActive());
   NativeFrameBundle bundle;
   std::vector<TextureUploadCmd> uploads;
   std::vector<BufferUploadCmd> buf_uploads;
@@ -1876,7 +1878,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     CaptureState& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
     FlushPendingImmediateDrawLocked(state, base);
-    if (!gpu_discard_active && drv != nullptr) {
+    if (!effective_discard && drv != nullptr) {
       evictions = std::move(state.pending_evictions);
       state.pending_evictions.clear();
       for (uint32_t phys : state.pending_evict_vb_phys) {
@@ -1902,7 +1904,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     state.frame_referenced_vb_keys.clear();
     state.frame_referenced_ib_keys.clear();
     // Preserve pending uploads and evictions across discard swaps (or absent driver).
-    if (!gpu_discard_active && drv != nullptr) {
+    if (!effective_discard && drv != nullptr) {
       uploads = std::move(state.pending_uploads);
       state.pending_uploads.clear();
       buf_uploads = std::move(state.pending_buf_uploads);
@@ -1912,7 +1914,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
   if (drv != nullptr) {
     const bool accepted =
         drv->SubmitNativeFrame(std::move(bundle), std::move(uploads), std::move(buf_uploads),
-                               std::move(evictions), gpu_discard_active);
+                               std::move(evictions), effective_discard);
     if (accepted) {
       if (!evicted_vb_phys.empty() || !evicted_ib_phys.empty()) {
         CaptureState& state = GetState();
