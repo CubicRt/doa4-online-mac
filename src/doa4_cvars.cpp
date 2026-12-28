@@ -249,3 +249,7 @@ REXCVAR_DEFINE_BOOL(online_alpha152_notice_seen, false, "DOA4",
 // Level 3 accessory picker or rendering accessories.
 REXCVAR_DEFINE_BOOL(doa4_doax2_accessories, true, "DOA4",
                     "Enable DOAX2 swimsuit accessories picker and rendering (offline)");
+// Controls tab, Controller: disable the controller Guide / Share / PlayStation touchpad menu trigger across all pads.
+// Host-only, live (applies on the next pad poll), never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_disable_guide_button, false, "DOA4",
+                    "Disable controller Guide button / PlayStation touchpad from opening the DOA4 menu");

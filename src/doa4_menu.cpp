@@ -349,6 +349,9 @@ constexpr const char* kButtonPromptsNote =
     "Shown in menus, tutorials and the Command List. Icons by Kenney (kenney.nl, CC0).";
 constexpr const char* kButtonNotesNote = "The game's Type A layout. Its Button Config (Options) can change these.";
 constexpr const char* kNoControllerNote = "No controller in this slot.";
+constexpr const char* kDisableGuideLabel = "Disable Guide button / PlayStation touchpad";
+constexpr const char* kDisableGuideNote =
+    "Stops controller Guide, Share, and PS touchpad from opening this menu (Esc still works).";
 constexpr const char* kKeyboardLabel = "Use keyboard as controller";
 constexpr const char* kPadListenText = "Press a button... (Esc cancels)";
 constexpr const char* kKeyListenText = "Press a key or mouse button... (Esc cancels)";
@@ -1288,6 +1291,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     w.push_back(text(fmt::format("Auto-detected: {}.", c.label)));
     w.push_back(text(fmt::format("Applies after a restart. Now showing: {}.", c.label)));
   }
+  w.push_back(toggle(kDisableGuideLabel));
+  w.push_back(text(kDisableGuideNote));
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
   w.push_back(toggle("Vibration (Player 4)"));
   w.push_back(text(kNoControllerNote));
@@ -1801,6 +1806,14 @@ void MenuDialog::DrawButtonPromptsSection() {
 }
 
 void MenuDialog::DrawPadSection() {
+  {
+    bool disable_guide = rex::cvar::Query<bool>("doa4_disable_guide_button");
+    if (ImGui::Checkbox(kDisableGuideLabel, &disable_guide)) {
+      SetPresentationSetting("doa4_disable_guide_button", disable_guide ? "true" : "false", false);
+    }
+    ImGui::TextDisabled("%s", kDisableGuideNote);
+    ImGui::Spacing();
+  }
   for (int slot = 0; slot < 4; ++slot) {
     if (slot) ImGui::SameLine();
     std::string label = fmt::format("Player {}", slot + 1);

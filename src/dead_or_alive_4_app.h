@@ -3176,6 +3176,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (hid) {
       rex::ui::IUISystem* ui = FindUI();
       const bool focus = ui && ui->IsFocused();
+      const bool guide_enabled = !rex::cvar::Query<bool>("doa4_disable_guide_button");
       std::array<bool, 4> slot_input_down{};
       bool exit_hold_changed = false;
       for (int slot = 0; slot < 4; ++slot) {
@@ -3219,7 +3220,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           }
         }
         const bool guide = (raw.state.buttons & doa4::pad_menu::kGuide) != 0;
-        if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+        if (guide_watch_[slot].Step(guide, focus, guide_enabled)) GuideToggle(slot);
         const rex::hid::PadCalibration cal = hid->GetPadCalibration(static_cast<uint32_t>(slot));
         const rex::hid::StickAxes fc_left =
             rex::hid::ApplyStickCalibration(cal.left, raw.state.thumb_lx, raw.state.thumb_ly);
