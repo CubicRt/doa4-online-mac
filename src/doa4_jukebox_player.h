@@ -1,0 +1,207 @@
+// Lock-free SPSC streaming stereo float BGM player for DOA4's Jukebox.
+// Supports DOA4 XWB v23 (XMA1 intro+loop), DOA2U/DOA3 ADX v3, DOAX2 MP3, and DOAX2 WAV.
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <thread>
+#include <vector>
+
+#include <rex/apu/audio_decode.h>
+
+#include "doa4_jukebox_adx.h"
+#include "doa4_jukebox_catalog.h"
+#include "doa4_jukebox_containers.h"
+#include "doa4_jukebox_loudness.h"
+
+namespace doa4::jukebox {
+
+inline constexpr uint32_t kPlayerSampleRate = 48000u;
+inline constexpr size_t kPlayerRingFrames = 8192u;  // Power of 2; ~170.7 ms @ 48 kHz
+inline constexpr size_t kPlayerFadeFrames = 1200u;  // 25 ms @ 48 kHz linear fade-in/out
+inline constexpr size_t kPlayerPlanarChannelSamples = 256u;
+inline constexpr size_t kPlayerPlanarFrameSamples = 6u * kPlayerPlanarChannelSamples;  // 1536
+
+// Converts DOA4 bgm_stream.xsb volume byte (0..255) to the retail XACT linear gain at
+// bgmVolume=100 and cue volume=1.0:
+//   bankRec[0].vol (0.21) * tbl[180]^2 (doa4_sound.xgs Default=180 * Music=180) * tbl[xsb_vol],
+// where tbl[k] = 10^(6/20) * (k/255)^2 (exact match to DAT_8203b0d8 / DAT_8203bca8).
+float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept;
+
+class JukeboxPlayer {
+ public:
+  using ActiveChangedFn = void (*)(bool active);
+  using OpenFailedFn = std::function<void()>;
+
+  JukeboxPlayer() = default;
+  ~JukeboxPlayer();
+
+  JukeboxPlayer(const JukeboxPlayer&) = delete;
+  JukeboxPlayer& operator=(const JukeboxPlayer&) = delete;
+  JukeboxPlayer(JukeboxPlayer&&) = delete;
+  JukeboxPlayer& operator=(JukeboxPlayer&&) = delete;
+
+  // Optional lock-free notification invoked whenever IsHostTrackActive() transitions.
+  void SetActiveChangedCallback(ActiveChangedFn fn) noexcept { active_changed_cb_ = fn; }
+
+  void Start();
+  // Stops decoder thread and closes all open files/decoders.
+  // Callers must clear IAudioSystem::SetHostMixCallback(nullptr) BEFORE calling Shutdown().
+  void Shutdown();
+
+  // Queues playback of `track`. Returns false immediately if the track is unavailable.
+  // On background open/decode failure, clears IsHostTrackActive() and invokes `on_open_failed`.
+  bool Play(const TrackInfo& track, const std::filesystem::path& game_root,
+            OpenFailedFn on_open_failed = {});
+
+  // Stops playback (with 25 ms fade-out when `fade_out` is true).
+  void Stop(bool fade_out);
+
+  // Synchronously closes any open streaming file handles belonging to `game` on the decoder
+  // thread before an atomic music-folder swap (Game::kCount releases all games).
+  void ReleaseFilesForGame(Game game);
+
+  // Lock-free state queries and live gain controls.
+  bool IsHostTrackActive() const noexcept { return host_active_.load(std::memory_order_acquire); }
+  void SetGuestBgmVolume(float vol) noexcept {
+    const float clean = (vol >= 0.0f && vol <= 4.0f) ? vol : 0.0f;
+    guest_bgm_vol_.store(clean, std::memory_order_relaxed);
+  }
+  void SetMuted(bool muted) noexcept { muted_.store(muted, std::memory_order_relaxed); }
+
+  // Called on AudioSystem's mixing thread. Zero allocations, zero locks.
+  // Mixes interleaved stereo frames into planar FL [0..255] and FR [256..511].
+  void MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept;
+
+ private:
+  static constexpr uint32_t kRingSlots = 2u;
+  static constexpr uint32_t kNoRing = 0xFFu;
+  static constexpr size_t kRingMask = kPlayerRingFrames - 1u;
+
+  struct RingSlot {
+    std::array<float, kPlayerRingFrames * 2u> data{};
+    alignas(64) std::atomic<size_t> write_pos{0};
+    alignas(64) std::atomic<size_t> read_pos{0};
+    std::atomic<bool> fade_out_req{false};
+    std::atomic<bool> fade_out_done{false};
+    float track_gain = 1.0f;
+    // Audio-thread-owned ramp state (reset by decoder thread before slot is published).
+    float fade_env = 0.0f;
+    float last_l = 0.0f;
+    float last_r = 0.0f;
+  };
+
+  struct PlayCmd {
+    TrackInfo track;
+    std::filesystem::path game_root;
+    OpenFailedFn on_open_failed;
+    uint64_t seq = 0;
+  };
+
+  struct StopCmd {
+    bool fade_out = false;
+    uint64_t seq = 0;
+  };
+
+  struct XwbWaveSpan {
+    uint64_t file_offset = 0;
+    uint32_t length = 0;
+    uint32_t sample_rate = 0;
+    uint8_t channels = 0;
+  };
+
+  void SetHostActive(bool active) noexcept;
+  void DecoderMain();
+  bool WaitForFadeOut(uint32_t slot_idx, uint64_t observed_release_seq, uint64_t observed_cmd_gen);
+  void WaitForReaderDrain(uint32_t slot_idx) noexcept;
+  void ClearActiveSlot();
+
+  bool OpenTrack(const TrackInfo& track, const std::filesystem::path& game_root);
+  bool OpenDoa4Xwb(const TrackInfo& track, const std::filesystem::path& game_root);
+  bool OpenAdx(const TrackInfo& track);
+  bool OpenMp3(const TrackInfo& track);
+  bool OpenWav(const TrackInfo& track);
+  void CloseCurrentTrack();
+
+  // Decodes up to `max_frames` stereo 48 kHz frames into `out_stereo`.
+  // Returns false on unrecoverable read/decode error.
+  bool FillResampledFrames(size_t max_frames, std::vector<float>& out_stereo, size_t& out_frames);
+  bool DecodeRawChunk(std::vector<float>& raw_stereo, size_t& out_frames);
+  bool DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_frames);
+  bool DecodeMp3Chunk(std::vector<float>& raw_stereo, size_t& out_frames);
+
+  std::array<RingSlot, kRingSlots> rings_{};
+  std::atomic<uint32_t> active_ring_{kNoRing};
+  std::atomic<uint32_t> in_mix_slot_{0};  // 0 = idle, slot_idx + 1 = audio thread reading slot
+
+  std::atomic<bool> host_active_{false};
+  std::atomic<float> guest_bgm_vol_{0.8f};
+  std::atomic<bool> muted_{false};
+  ActiveChangedFn active_changed_cb_ = nullptr;
+
+  // Audio-thread-owned volume slew state (prevents clicks on mute toggle / pause ducking).
+  float applied_vol_ = 0.0f;
+
+  // Command channel (never touched on the audio thread).
+  std::mutex cmd_mu_;
+  std::condition_variable cv_;
+  std::condition_variable done_cv_;
+  bool running_ = false;
+  bool stop_thread_ = false;
+  uint64_t cmd_gen_ = 0;
+  std::optional<PlayCmd> pending_play_;
+  std::optional<StopCmd> pending_stop_;
+  Game release_game_ = Game::kCount;
+  uint64_t release_req_seq_ = 0;
+  uint64_t release_ack_seq_ = 0;
+  std::thread decoder_thread_;
+
+  // Decoder-thread-owned active stream state.
+  bool track_open_ = false;
+  Game open_game_ = Game::kDoa4;
+  AudioFormat open_format_ = AudioFormat::kDoa4Xwb;
+  std::string open_track_id_;
+  OpenFailedFn open_failed_cb_;
+  uint32_t next_slot_hint_ = 0u;
+  uint32_t src_sample_rate_ = 48000u;
+  uint32_t src_channels_ = 2u;
+  loudness::StereoResampler resampler_{};
+
+  // Scratch buffers reused on decoder thread.
+  std::vector<float> pending_raw_;
+  size_t pending_raw_pos_ = 0;
+  std::vector<float> decode_scratch_;
+  std::vector<float> resampled_scratch_;
+  std::vector<uint8_t> io_buf_;
+
+  // Format-specific handles (decoder thread only).
+  std::ifstream xwb_file_;
+  bool xwb_has_intro_ = false;
+  bool xwb_in_intro_ = false;
+  XwbWaveSpan xwb_intro_{};
+  XwbWaveSpan xwb_loop_{};
+  uint64_t xwb_wave_pos_ = 0;
+  rex::apu::XmaStreamDecoder xma_dec_;
+
+  adx::StreamDecoder adx_dec_;
+
+  std::ifstream mp3_file_;
+  uint64_t mp3_audio_start_ = 0;
+  uint64_t mp3_audio_end_ = 0;
+  uint64_t mp3_pos_ = 0;
+  bool mp3_decoded_any_in_pass_ = false;
+  rex::apu::Mp3StreamDecoder mp3_dec_;
+
+  containers::WavStreamReader wav_dec_;
+};
+
+}  // namespace doa4::jukebox

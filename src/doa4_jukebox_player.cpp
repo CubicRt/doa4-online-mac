@@ -1,0 +1,916 @@
+#include "doa4_jukebox_player.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cctype>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <utility>
+
+#include <rex/logging/log_category.h>
+
+#include "doa4_utf8.h"
+
+namespace doa4::jukebox {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+constexpr uint32_t kXmaPacketSize = 2048u;
+constexpr size_t kMp3ChunkBytes = 16u * 1024u;
+constexpr size_t kDecodeBatchFrames = 1024u;
+constexpr size_t kPrefillTargetFrames = 4096u;
+constexpr size_t kRefillHighWaterFrames = 6144u;
+constexpr auto kFadeOutTimeout = std::chrono::milliseconds(50);
+
+float SanitizeSample(float s) noexcept {
+  return std::isfinite(s) ? s : 0.0f;
+}
+
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) !=
+        std::tolower(static_cast<unsigned char>(b[i]))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+fs::path FindChildCaseInsensitive(const fs::path& dir, std::string_view name) {
+  const fs::path exact = dir / doa4::PathFromUtf8(name);
+  std::error_code ec;
+  if (fs::exists(exact, ec) && !ec) return exact;
+  ec.clear();
+  if (!fs::is_directory(dir, ec) || ec) return {};
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec) break;
+    if (EqualsIgnoreCaseAscii(doa4::Utf8(entry.path().filename()), name)) {
+      return entry.path();
+    }
+  }
+  return {};
+}
+
+fs::path ResolveDoa4BgmXwb(const fs::path& game_root) {
+  if (game_root.empty()) return {};
+  const fs::path sound_dir = FindChildCaseInsensitive(game_root, "SOUND");
+  if (sound_dir.empty()) return {};
+  return FindChildCaseInsensitive(sound_dir, "bgm_stream.xwb");
+}
+
+uint32_t LoadLe32(const uint8_t* p) {
+  return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
+         (uint32_t(p[3]) << 24);
+}
+
+// Converts interleaved PCM of `channels` channels to stereo [L, R] floats in-place or appended.
+void AppendAsStereo(const float* src, size_t frames, uint32_t channels, std::vector<float>& dst) {
+  if (!src || frames == 0u || channels == 0u) return;
+  const size_t base = dst.size();
+  dst.resize(base + frames * 2u);
+  if (channels == 1u) {
+    for (size_t i = 0; i < frames; ++i) {
+      const float s = SanitizeSample(src[i]);
+      dst[base + i * 2u + 0u] = s;
+      dst[base + i * 2u + 1u] = s;
+    }
+  } else {
+    for (size_t i = 0; i < frames; ++i) {
+      dst[base + i * 2u + 0u] = SanitizeSample(src[i * channels + 0u]);
+      dst[base + i * 2u + 1u] = SanitizeSample(src[i * channels + 1u]);
+    }
+  }
+}
+
+bool FindMp3AudioRange(std::ifstream& ifs, uint64_t file_size, uint64_t& audio_start,
+                       uint64_t& audio_end) {
+  if (file_size == 0u) return false;
+  size_t skip_front = 0u;
+  std::array<uint8_t, 10> hdr{};
+  ifs.clear();
+  ifs.seekg(0, std::ios::beg);
+  ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+  const auto hdr_read = static_cast<size_t>(ifs.gcount());
+  if (hdr_read == hdr.size()) {
+    const auto tags = containers::ParseId3Tags(std::span<const uint8_t>(hdr.data(), hdr_read), {});
+    skip_front = tags.id3v2_size;
+  }
+  if (skip_front >= file_size) return false;
+
+  uint64_t end = file_size;
+  // Strip trailing ID3v1 ("TAG", 128 bytes) and APEv1/v2 ("APETAGEX") tags in either order.
+  for (int pass = 0; pass < 2; ++pass) {
+    bool trimmed = false;
+    if (end - skip_front >= 128u) {
+      std::array<uint8_t, 3> tag_sig{};
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(end - 128u), std::ios::beg);
+      ifs.read(reinterpret_cast<char*>(tag_sig.data()), 3);
+      if (ifs.gcount() == 3 && tag_sig[0] == 'T' && tag_sig[1] == 'A' && tag_sig[2] == 'G') {
+        end -= 128u;
+        trimmed = true;
+      }
+    }
+    if (!trimmed && end - skip_front >= 32u) {
+      std::array<uint8_t, 32> ape_ftr{};
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(end - 32u), std::ios::beg);
+      ifs.read(reinterpret_cast<char*>(ape_ftr.data()), static_cast<std::streamsize>(ape_ftr.size()));
+      if (ifs.gcount() == static_cast<std::streamsize>(ape_ftr.size()) &&
+          std::memcmp(ape_ftr.data(), "APETAGEX", 8) == 0) {
+        const uint32_t version = LoadLe32(ape_ftr.data() + 8);
+        const uint32_t tag_size = LoadLe32(ape_ftr.data() + 12);
+        const uint32_t flags = LoadLe32(ape_ftr.data() + 20);
+        const bool is_footer = (flags & 0x20000000u) == 0u;
+        const bool has_header = (flags & 0x80000000u) != 0u;
+        if ((version == 1000u || version == 2000u) && is_footer && tag_size >= 32u) {
+          const uint64_t total_ape = uint64_t(tag_size) + (has_header ? 32u : 0u);
+          if (total_ape <= end - skip_front) {
+            end -= total_ape;
+            trimmed = true;
+          }
+        }
+      }
+    }
+    if (!trimmed) break;
+  }
+
+  if (end <= skip_front) return false;
+  audio_start = skip_front;
+  audio_end = end;
+  return true;
+}
+
+}  // namespace
+
+float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept {
+  // Verified against live dead_or_alive_4.exe XACT dumps and planar FL/FR output on bgm_eat
+  // (svol=165, vol=1.0, bgmVolume=80 -> 0.138713 measured vs 0.138716 predicted, -0.0002 dB).
+  constexpr float kBankRec0BgmVol = 0.21f;
+  constexpr float kXactCurveScale = 1.99526231f;  // 10^(6.0 / 20.0)
+  constexpr float kXgsDefault180 = kXactCurveScale * (180.0f / 255.0f) * (180.0f / 255.0f);
+  constexpr float kCategoryScale = kXgsDefault180 * kXgsDefault180;
+  const float u = static_cast<float>(xsb_vol) / 255.0f;
+  return kBankRec0BgmVol * kCategoryScale * (kXactCurveScale * u * u);
+}
+
+JukeboxPlayer::~JukeboxPlayer() {
+  Shutdown();
+}
+
+void JukeboxPlayer::SetHostActive(bool active) noexcept {
+  const bool prev = host_active_.exchange(active, std::memory_order_release);
+  if (prev != active && active_changed_cb_) {
+    active_changed_cb_(active);
+  }
+}
+
+void JukeboxPlayer::Start() {
+  std::lock_guard<std::mutex> lk(cmd_mu_);
+  if (running_) return;
+  stop_thread_ = false;
+  running_ = true;
+  decoder_thread_ = std::thread([this] { DecoderMain(); });
+}
+
+void JukeboxPlayer::Shutdown() {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lk(cmd_mu_);
+    if (!running_) return;
+    stop_thread_ = true;
+    pending_play_.reset();
+    pending_stop_.reset();
+    ++cmd_gen_;
+    cv_.notify_all();
+    to_join = std::move(decoder_thread_);
+    running_ = false;
+  }
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+  active_ring_.store(kNoRing, std::memory_order_seq_cst);
+  SetHostActive(false);
+  applied_vol_ = 0.0f;
+}
+
+bool JukeboxPlayer::Play(const TrackInfo& track, const fs::path& game_root,
+                         OpenFailedFn on_open_failed) {
+  if (!track.available) {
+    Stop(false);
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(cmd_mu_);
+  if (!running_) return false;
+  pending_stop_.reset();
+  pending_play_ = PlayCmd{track, game_root, std::move(on_open_failed), ++cmd_gen_};
+  const uint32_t cur = active_ring_.load(std::memory_order_acquire);
+  if (cur < kRingSlots) {
+    rings_[cur].fade_out_req.store(true, std::memory_order_release);
+  }
+  SetHostActive(true);
+  cv_.notify_all();
+  return true;
+}
+
+void JukeboxPlayer::Stop(bool fade_out) {
+  std::lock_guard<std::mutex> lk(cmd_mu_);
+  if (!running_) {
+    SetHostActive(false);
+    return;
+  }
+  pending_play_.reset();
+  const uint32_t cur = active_ring_.load(std::memory_order_acquire);
+  if (!fade_out || cur >= kRingSlots) {
+    SetHostActive(false);
+  } else {
+    rings_[cur].fade_out_req.store(true, std::memory_order_release);
+  }
+  pending_stop_ = StopCmd{fade_out, ++cmd_gen_};
+  cv_.notify_all();
+}
+
+void JukeboxPlayer::ReleaseFilesForGame(Game game) {
+  std::unique_lock<std::mutex> lk(cmd_mu_);
+  if (!running_) return;
+  if (pending_play_ && (game == Game::kCount || pending_play_->track.game == game)) {
+    pending_play_.reset();
+    SetHostActive(false);
+  }
+  release_game_ = game;
+  const uint64_t want = ++release_req_seq_;
+  cv_.notify_all();
+  done_cv_.wait(lk, [&] { return release_ack_seq_ >= want || !running_; });
+}
+
+void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept {
+  constexpr float kFadeStep = 1.0f / static_cast<float>(kPlayerFadeFrames);
+  constexpr float kUnderrunDecay = 0.9f;
+
+  // Acquire active ring slot without locks using seq_cst Dekker handshake.
+  uint32_t idx = active_ring_.load(std::memory_order_acquire);
+  if (idx >= kRingSlots) {
+    applied_vol_ = 0.0f;
+    return;
+  }
+  in_mix_slot_.store(idx + 1u, std::memory_order_seq_cst);
+  if (active_ring_.load(std::memory_order_seq_cst) != idx) {
+    in_mix_slot_.store(0u, std::memory_order_release);
+    idx = active_ring_.load(std::memory_order_acquire);
+    if (idx >= kRingSlots) {
+      applied_vol_ = 0.0f;
+      return;
+    }
+    in_mix_slot_.store(idx + 1u, std::memory_order_seq_cst);
+    if (active_ring_.load(std::memory_order_seq_cst) != idx) {
+      in_mix_slot_.store(0u, std::memory_order_release);
+      return;
+    }
+  }
+
+  RingSlot& slot = rings_[idx];
+  const float raw_vol =
+      muted_.load(std::memory_order_relaxed) ? 0.0f : guest_bgm_vol_.load(std::memory_order_relaxed);
+  const float target_vol =
+      (std::isfinite(raw_vol) && raw_vol >= 0.0f) ? std::min(raw_vol, 4.0f) : 0.0f;
+  const float start_vol = applied_vol_;
+  const float vol_step = (target_vol - start_vol) / static_cast<float>(kPlayerPlanarChannelSamples);
+  const float track_gain =
+      (std::isfinite(slot.track_gain) && slot.track_gain >= 0.0f) ? slot.track_gain : 0.0f;
+  const bool fading_out = slot.fade_out_req.load(std::memory_order_acquire);
+
+  size_t r = slot.read_pos.load(std::memory_order_relaxed);
+  const size_t w = slot.write_pos.load(std::memory_order_acquire);
+  const size_t avail = w - r;
+  const size_t take = std::min(avail, kPlayerPlanarChannelSamples);
+
+  float fade_env = slot.fade_env;
+  float last_l = slot.last_l;
+  float last_r = slot.last_r;
+  float* out_l = planar.data();
+  float* out_r = planar.data() + kPlayerPlanarChannelSamples;
+
+  for (size_t i = 0; i < kPlayerPlanarChannelSamples; ++i) {
+    float l = 0.0f;
+    float r_s = 0.0f;
+    if (i < take) {
+      const size_t pos = ((r + i) & kRingMask) * 2u;
+      l = SanitizeSample(slot.data[pos + 0u]);
+      r_s = SanitizeSample(slot.data[pos + 1u]);
+      last_l = l;
+      last_r = r_s;
+    } else {
+      last_l *= kUnderrunDecay;
+      last_r *= kUnderrunDecay;
+      l = last_l;
+      r_s = last_r;
+    }
+
+    if (fading_out) {
+      fade_env = std::max(0.0f, fade_env - kFadeStep);
+    } else if (fade_env < 1.0f) {
+      fade_env = std::min(1.0f, fade_env + kFadeStep);
+    }
+
+    const float v = start_vol + vol_step * static_cast<float>(i + 1u);
+    const float gain = v * track_gain * fade_env;
+    out_l[i] += l * gain;
+    out_r[i] += r_s * gain;
+  }
+
+  slot.read_pos.store(r + take, std::memory_order_release);
+  slot.fade_env = fade_env;
+  slot.last_l = last_l;
+  slot.last_r = last_r;
+  applied_vol_ = target_vol;
+
+  if (fading_out && fade_env <= 0.0f) {
+    slot.fade_out_done.store(true, std::memory_order_release);
+  }
+
+  in_mix_slot_.store(0u, std::memory_order_release);
+}
+
+void JukeboxPlayer::WaitForReaderDrain(uint32_t slot_idx) noexcept {
+  if (slot_idx >= kRingSlots) return;
+  const uint32_t sentinel = slot_idx + 1u;
+  while (in_mix_slot_.load(std::memory_order_seq_cst) == sentinel) {
+    std::this_thread::yield();
+  }
+}
+
+void JukeboxPlayer::ClearActiveSlot() {
+  const uint32_t old = active_ring_.exchange(kNoRing, std::memory_order_seq_cst);
+  if (old < kRingSlots) {
+    WaitForReaderDrain(old);
+  }
+}
+
+bool JukeboxPlayer::WaitForFadeOut(uint32_t slot_idx, uint64_t observed_release_seq,
+                                   uint64_t observed_cmd_gen) {
+  if (slot_idx >= kRingSlots) return true;
+  RingSlot& slot = rings_[slot_idx];
+  slot.fade_out_req.store(true, std::memory_order_release);
+  const auto deadline = std::chrono::steady_clock::now() + kFadeOutTimeout;
+  while (!slot.fade_out_done.load(std::memory_order_acquire)) {
+    if (std::chrono::steady_clock::now() >= deadline) break;
+    std::unique_lock<std::mutex> lk(cmd_mu_);
+    if (stop_thread_ || release_req_seq_ > observed_release_seq || cmd_gen_ > observed_cmd_gen) {
+      return false;
+    }
+    cv_.wait_for(lk, std::chrono::milliseconds(5));
+  }
+  return true;
+}
+
+void JukeboxPlayer::DecoderMain() {
+  while (true) {
+    bool do_stop_thread = false;
+    bool do_release = false;
+    Game rel_game = Game::kCount;
+    uint64_t rel_seq = 0;
+    std::optional<StopCmd> stop_cmd;
+    std::optional<PlayCmd> play_cmd;
+    uint64_t seen_cmd_gen = 0;
+    uint64_t seen_rel_seq = 0;
+
+    {
+      std::unique_lock<std::mutex> lk(cmd_mu_);
+      cv_.wait_for(lk, track_open_ ? std::chrono::milliseconds(10) : std::chrono::milliseconds(500),
+                   [&] {
+                     return stop_thread_ || release_req_seq_ > release_ack_seq_ ||
+                            pending_stop_.has_value() || pending_play_.has_value();
+                   });
+      if (stop_thread_) {
+        do_stop_thread = true;
+      } else if (release_req_seq_ > release_ack_seq_) {
+        do_release = true;
+        rel_game = release_game_;
+        rel_seq = release_req_seq_;
+      } else if (pending_stop_.has_value()) {
+        stop_cmd = std::move(pending_stop_);
+        pending_stop_.reset();
+        seen_cmd_gen = cmd_gen_;
+        seen_rel_seq = release_ack_seq_;
+      } else if (pending_play_.has_value()) {
+        play_cmd = std::move(pending_play_);
+        pending_play_.reset();
+        seen_cmd_gen = cmd_gen_;
+        seen_rel_seq = release_ack_seq_;
+      }
+    }
+
+    if (do_stop_thread) {
+      ClearActiveSlot();
+      CloseCurrentTrack();
+      SetHostActive(false);
+      return;
+    }
+
+    if (do_release) {
+      if (track_open_ && (rel_game == Game::kCount || open_game_ == rel_game)) {
+        ClearActiveSlot();
+        CloseCurrentTrack();
+        SetHostActive(false);
+      }
+      {
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        release_ack_seq_ = rel_seq;
+      }
+      done_cv_.notify_all();
+      continue;
+    }
+
+    if (stop_cmd.has_value()) {
+      const uint32_t cur = active_ring_.load(std::memory_order_acquire);
+      if (stop_cmd->fade_out && cur < kRingSlots) {
+        if (!WaitForFadeOut(cur, seen_rel_seq, seen_cmd_gen)) {
+          continue;
+        }
+      }
+      ClearActiveSlot();
+      CloseCurrentTrack();
+      SetHostActive(false);
+      continue;
+    }
+
+    if (play_cmd.has_value()) {
+      const uint32_t cur = active_ring_.load(std::memory_order_acquire);
+      if (cur < kRingSlots) {
+        if (!WaitForFadeOut(cur, seen_rel_seq, seen_cmd_gen)) {
+          continue;
+        }
+      }
+      ClearActiveSlot();
+      CloseCurrentTrack();
+
+      if (!OpenTrack(play_cmd->track, play_cmd->game_root)) {
+        REXLOG_WARN("[doa4][JUKEBOX] failed to open track '{}' ({})", play_cmd->track.id,
+                    doa4::Utf8(play_cmd->track.file_path));
+        SetHostActive(false);
+        if (play_cmd->on_open_failed) play_cmd->on_open_failed();
+        continue;
+      }
+
+      open_failed_cb_ = play_cmd->on_open_failed;
+      // Compute calibrated linear gain for this track.
+      float gain = (std::isfinite(play_cmd->track.linear_gain) && play_cmd->track.linear_gain >= 0.0f)
+                       ? play_cmd->track.linear_gain
+                       : 1.0f;
+      if (play_cmd->track.format == AudioFormat::kDoa4Xwb) {
+        gain *= Doa4XsbVolumeToLinear(play_cmd->track.xsb_vol);
+      }
+
+      // Pick inactive slot (cur was cleared to kNoRing; flip slot index for clean handoff).
+      const uint32_t next_idx = (next_slot_hint_++) % kRingSlots;
+      WaitForReaderDrain(next_idx);
+      RingSlot& slot = rings_[next_idx];
+      slot.write_pos.store(0u, std::memory_order_relaxed);
+      slot.read_pos.store(0u, std::memory_order_relaxed);
+      slot.fade_out_req.store(false, std::memory_order_relaxed);
+      slot.fade_out_done.store(false, std::memory_order_relaxed);
+      slot.track_gain = gain;
+      slot.fade_env = 0.0f;
+      slot.last_l = 0.0f;
+      slot.last_r = 0.0f;
+
+      // Pre-fill ring before publishing so playback starts with zero underrun.
+      size_t prefilled = 0u;
+      bool ok = true;
+      while (prefilled < kPrefillTargetFrames) {
+        const size_t want = std::min(kDecodeBatchFrames, kPrefillTargetFrames - prefilled);
+        size_t got = 0u;
+        if (!FillResampledFrames(want, resampled_scratch_, got)) {
+          ok = false;
+          break;
+        }
+        if (got == 0u) break;
+        const size_t w = slot.write_pos.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < got; ++i) {
+          const size_t pos = ((w + i) & kRingMask) * 2u;
+          slot.data[pos + 0u] = resampled_scratch_[i * 2u + 0u];
+          slot.data[pos + 1u] = resampled_scratch_[i * 2u + 1u];
+        }
+        slot.write_pos.store(w + got, std::memory_order_release);
+        prefilled += got;
+      }
+
+      if (!ok || prefilled == 0u) {
+        REXLOG_WARN("[doa4][JUKEBOX] track '{}' decoded 0 frames or errored on open",
+                    play_cmd->track.id);
+        CloseCurrentTrack();
+        SetHostActive(false);
+        if (play_cmd->on_open_failed) play_cmd->on_open_failed();
+        continue;
+      }
+
+      // Check that no newer command/release arrived while opening and prefilling.
+      bool superseded = false;
+      {
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        superseded = stop_thread_ || release_req_seq_ > release_ack_seq_ || cmd_gen_ > seen_cmd_gen;
+      }
+      if (superseded) {
+        CloseCurrentTrack();
+        continue;
+      }
+
+      active_ring_.store(next_idx, std::memory_order_seq_cst);
+      SetHostActive(true);
+      continue;
+    }
+
+    // Steady-state refill of active ring slot.
+    if (track_open_) {
+      const uint32_t idx = active_ring_.load(std::memory_order_acquire);
+      if (idx < kRingSlots) {
+        RingSlot& slot = rings_[idx];
+        while (true) {
+          {
+            std::lock_guard<std::mutex> lk(cmd_mu_);
+            if (stop_thread_ || release_req_seq_ > release_ack_seq_ ||
+                pending_stop_.has_value() || pending_play_.has_value()) {
+              break;
+            }
+          }
+          const size_t w = slot.write_pos.load(std::memory_order_relaxed);
+          const size_t r = slot.read_pos.load(std::memory_order_acquire);
+          const size_t buffered = w - r;
+          if (buffered >= kRefillHighWaterFrames) break;
+          const size_t free_frames = kPlayerRingFrames - buffered;
+          const size_t want = std::min(kDecodeBatchFrames, free_frames);
+          if (want == 0u) break;
+
+          size_t got = 0u;
+          if (!FillResampledFrames(want, resampled_scratch_, got) || got == 0u) {
+            REXLOG_WARN("[doa4][JUKEBOX] stream error/EOF on track '{}'; falling back to retail",
+                        open_track_id_);
+            OpenFailedFn cb = std::move(open_failed_cb_);
+            ClearActiveSlot();
+            CloseCurrentTrack();
+            SetHostActive(false);
+            if (cb) cb();
+            break;
+          }
+          for (size_t i = 0; i < got; ++i) {
+            const size_t pos = ((w + i) & kRingMask) * 2u;
+            slot.data[pos + 0u] = resampled_scratch_[i * 2u + 0u];
+            slot.data[pos + 1u] = resampled_scratch_[i * 2u + 1u];
+          }
+          slot.write_pos.store(w + got, std::memory_order_release);
+        }
+      }
+    }
+  }
+}
+
+bool JukeboxPlayer::OpenTrack(const TrackInfo& track, const fs::path& game_root) {
+  CloseCurrentTrack();
+  open_game_ = track.game;
+  open_format_ = track.format;
+  open_track_id_ = track.id;
+  pending_raw_.clear();
+  pending_raw_pos_ = 0u;
+
+  bool ok = false;
+  switch (track.format) {
+    case AudioFormat::kDoa4Xwb:
+      ok = OpenDoa4Xwb(track, game_root);
+      break;
+    case AudioFormat::kAdx:
+      ok = OpenAdx(track);
+      break;
+    case AudioFormat::kMp3:
+      ok = OpenMp3(track);
+      break;
+    case AudioFormat::kWav:
+      ok = OpenWav(track);
+      break;
+  }
+  if (!ok) {
+    CloseCurrentTrack();
+    return false;
+  }
+  resampler_.Reset(src_sample_rate_, kPlayerSampleRate);
+  track_open_ = true;
+  return true;
+}
+
+bool JukeboxPlayer::OpenDoa4Xwb(const TrackInfo& track, const fs::path& game_root) {
+  if (track.xwb_loop_wave < 0) return false;
+  const fs::path xwb_path = ResolveDoa4BgmXwb(game_root);
+  if (xwb_path.empty()) return false;
+
+  std::error_code ec;
+  const uint64_t file_size = fs::file_size(xwb_path, ec);
+  if (ec || file_size == 0u) return false;
+
+  std::ifstream ifs(xwb_path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+
+  auto read_at = [&](uint64_t off, void* dst, size_t n) -> bool {
+    if (off > file_size || n > file_size - off) return false;
+    ifs.clear();
+    ifs.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+    return static_cast<bool>(ifs.read(static_cast<char*>(dst), static_cast<std::streamsize>(n)));
+  };
+
+  const auto info = containers::ParseXwbHeader(read_at, file_size);
+  if (!info) return false;
+
+  auto make_span = [&](int32_t idx, XwbWaveSpan& out) -> bool {
+    if (idx < 0 || static_cast<size_t>(idx) >= info->entries.size()) return false;
+    const auto& e = info->entries[static_cast<size_t>(idx)];
+    if (e.sample_rate == 0u || e.channels == 0u || e.play_length == 0u) return false;
+    const uint64_t abs_off = uint64_t(info->data_segment_offset) + uint64_t(e.play_offset);
+    if (abs_off > file_size || uint64_t(e.play_length) > file_size - abs_off) return false;
+    out = XwbWaveSpan{abs_off, e.play_length, e.sample_rate, e.channels};
+    return true;
+  };
+
+  if (!make_span(track.xwb_loop_wave, xwb_loop_)) return false;
+  xwb_has_intro_ = false;
+  xwb_in_intro_ = false;
+  if (track.xwb_intro_wave >= 0) {
+    if (!make_span(track.xwb_intro_wave, xwb_intro_)) return false;
+    xwb_has_intro_ = true;
+    xwb_in_intro_ = true;
+  }
+
+  const XwbWaveSpan& first = xwb_in_intro_ ? xwb_intro_ : xwb_loop_;
+  rex::apu::XmaFormat fmt;
+  fmt.codec = rex::apu::XmaCodec::kXma1;
+  fmt.sample_rate = first.sample_rate;
+  fmt.channels = first.channels;
+  fmt.block_size = kXmaPacketSize;
+  if (!xma_dec_.Open(fmt)) return false;
+
+  xwb_file_ = std::move(ifs);
+  xwb_wave_pos_ = 0u;
+  src_sample_rate_ = first.sample_rate;
+  src_channels_ = first.channels;
+  io_buf_.resize(kXmaPacketSize);
+  return true;
+}
+
+bool JukeboxPlayer::OpenAdx(const TrackInfo& track) {
+  if (track.file_path.empty()) return false;
+  if (!adx_dec_.Open(track.file_path)) return false;
+  src_sample_rate_ = adx_dec_.header().sample_rate;
+  src_channels_ = 2u;  // StreamDecoder always emits stereo float (mono duplicated)
+  return src_sample_rate_ > 0u;
+}
+
+bool JukeboxPlayer::OpenMp3(const TrackInfo& track) {
+  if (track.file_path.empty()) return false;
+  std::error_code ec;
+  const uint64_t file_size = fs::file_size(track.file_path, ec);
+  if (ec || file_size == 0u) return false;
+
+  std::ifstream ifs(track.file_path, std::ios::binary);
+  if (!ifs.is_open()) return false;
+
+  uint64_t start = 0u;
+  uint64_t end = 0u;
+  if (!FindMp3AudioRange(ifs, file_size, start, end)) return false;
+  if (!mp3_dec_.Open()) return false;
+
+  ifs.clear();
+  ifs.seekg(static_cast<std::streamoff>(start), std::ios::beg);
+  if (!ifs) return false;
+
+  mp3_file_ = std::move(ifs);
+  mp3_audio_start_ = start;
+  mp3_audio_end_ = end;
+  mp3_pos_ = start;
+  mp3_decoded_any_in_pass_ = false;
+  io_buf_.resize(kMp3ChunkBytes);
+
+  // Prime decoder to discover actual MP3 sample rate before resetting resampler.
+  src_sample_rate_ = track.sample_rate > 0u ? track.sample_rate : kPlayerSampleRate;
+  src_channels_ = 2u;
+  size_t got = 0u;
+  if (!DecodeMp3Chunk(pending_raw_, got)) return false;
+  pending_raw_pos_ = 0u;
+  return src_sample_rate_ > 0u;
+}
+
+bool JukeboxPlayer::OpenWav(const TrackInfo& track) {
+  if (track.file_path.empty()) return false;
+  if (!wav_dec_.Open(track.file_path, track.loop_start, track.loop_end)) return false;
+  src_sample_rate_ = wav_dec_.sample_rate();
+  src_channels_ = 2u;  // WavStreamReader always emits stereo float (mono duplicated)
+  return src_sample_rate_ > 0u;
+}
+
+void JukeboxPlayer::CloseCurrentTrack() {
+  track_open_ = false;
+  if (xwb_file_.is_open()) xwb_file_.close();
+  xwb_has_intro_ = false;
+  xwb_in_intro_ = false;
+  xwb_wave_pos_ = 0u;
+  xma_dec_ = rex::apu::XmaStreamDecoder{};
+
+  adx_dec_.Close();
+
+  if (mp3_file_.is_open()) mp3_file_.close();
+  mp3_audio_start_ = 0u;
+  mp3_audio_end_ = 0u;
+  mp3_pos_ = 0u;
+  mp3_decoded_any_in_pass_ = false;
+  mp3_dec_ = rex::apu::Mp3StreamDecoder{};
+
+  wav_dec_.Close();
+
+  pending_raw_.clear();
+  pending_raw_pos_ = 0u;
+  open_track_id_.clear();
+  open_failed_cb_ = {};
+}
+
+bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_frames) {
+  raw_stereo.clear();
+  out_frames = 0u;
+  for (int guard = 0; guard < 16; ++guard) {
+    const XwbWaveSpan& cur = xwb_in_intro_ ? xwb_intro_ : xwb_loop_;
+    if (xwb_wave_pos_ >= cur.length) {
+      if (xwb_in_intro_) {
+        xwb_in_intro_ = false;
+        xwb_wave_pos_ = 0u;
+        if (xwb_intro_.sample_rate != xwb_loop_.sample_rate ||
+            xwb_intro_.channels != xwb_loop_.channels) {
+          rex::apu::XmaFormat fmt;
+          fmt.codec = rex::apu::XmaCodec::kXma1;
+          fmt.sample_rate = xwb_loop_.sample_rate;
+          fmt.channels = xwb_loop_.channels;
+          fmt.block_size = kXmaPacketSize;
+          if (!xma_dec_.Open(fmt)) return false;
+          src_sample_rate_ = xwb_loop_.sample_rate;
+          src_channels_ = xwb_loop_.channels;
+          resampler_.Reset(src_sample_rate_, kPlayerSampleRate);
+        } else {
+          xma_dec_.Reset();
+        }
+      } else {
+        xwb_wave_pos_ = 0u;
+        xma_dec_.Reset();
+      }
+      continue;
+    }
+
+    const XwbWaveSpan& active = xwb_in_intro_ ? xwb_intro_ : xwb_loop_;
+    const uint64_t remaining = uint64_t(active.length) - xwb_wave_pos_;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(kXmaPacketSize, remaining));
+    xwb_file_.clear();
+    xwb_file_.seekg(static_cast<std::streamoff>(active.file_offset + xwb_wave_pos_), std::ios::beg);
+    if (!xwb_file_.read(reinterpret_cast<char*>(io_buf_.data()), static_cast<std::streamsize>(want))) {
+      return false;
+    }
+    xwb_wave_pos_ += want;
+
+    decode_scratch_.clear();
+    auto res = xma_dec_.DecodePacket(std::span<const uint8_t>(io_buf_.data(), want), decode_scratch_);
+    if (!res) {
+      // Tolerate isolated corrupt padding at wave end only if we already looped/decoded; fail hard otherwise.
+      if (xwb_wave_pos_ >= active.length) continue;
+      return false;
+    }
+    if (!decode_scratch_.empty() && active.channels > 0u) {
+      const size_t frames = decode_scratch_.size() / active.channels;
+      if (frames > 0u) {
+        AppendAsStereo(decode_scratch_.data(), frames, active.channels, raw_stereo);
+        out_frames = frames;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool JukeboxPlayer::DecodeMp3Chunk(std::vector<float>& raw_stereo, size_t& out_frames) {
+  raw_stereo.clear();
+  out_frames = 0u;
+  uint32_t detected_sr = src_sample_rate_;
+  uint32_t detected_ch = 0u;
+  bool wrapped_this_call = false;
+
+  for (int guard = 0; guard < 16; ++guard) {
+    if (mp3_pos_ >= mp3_audio_end_) {
+      if (wrapped_this_call || !mp3_decoded_any_in_pass_) return false;
+      wrapped_this_call = true;
+      mp3_pos_ = mp3_audio_start_;
+      mp3_decoded_any_in_pass_ = false;
+      mp3_dec_.Reset();
+      mp3_file_.clear();
+      mp3_file_.seekg(static_cast<std::streamoff>(mp3_audio_start_), std::ios::beg);
+      if (!mp3_file_) return false;
+    }
+
+    const uint64_t remaining = mp3_audio_end_ - mp3_pos_;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(kMp3ChunkBytes, remaining));
+    mp3_file_.clear();
+    mp3_file_.seekg(static_cast<std::streamoff>(mp3_pos_), std::ios::beg);
+    if (!mp3_file_.read(reinterpret_cast<char*>(io_buf_.data()), static_cast<std::streamsize>(want))) {
+      return false;
+    }
+    mp3_pos_ += want;
+    const bool is_last_chunk = (mp3_pos_ >= mp3_audio_end_);
+
+    decode_scratch_.clear();
+    auto res = mp3_dec_.DecodeBytes(std::span<const uint8_t>(io_buf_.data(), want),
+                                    decode_scratch_, detected_sr, detected_ch);
+    if (!res) {
+      if (is_last_chunk && mp3_decoded_any_in_pass_) {
+        continue;
+      }
+      return false;
+    }
+    if (!decode_scratch_.empty() && detected_ch > 0u) {
+      const size_t frames = decode_scratch_.size() / detected_ch;
+      if (frames > 0u) {
+        if (detected_sr > 0u && detected_sr != src_sample_rate_) {
+          src_sample_rate_ = detected_sr;
+          resampler_.Reset(src_sample_rate_, kPlayerSampleRate);
+        }
+        mp3_decoded_any_in_pass_ = true;
+        AppendAsStereo(decode_scratch_.data(), frames, detected_ch, raw_stereo);
+        out_frames = frames;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool JukeboxPlayer::DecodeRawChunk(std::vector<float>& raw_stereo, size_t& out_frames) {
+  switch (open_format_) {
+    case AudioFormat::kDoa4Xwb:
+      return DecodeXwbChunk(raw_stereo, out_frames);
+    case AudioFormat::kAdx: {
+      raw_stereo.resize(kDecodeBatchFrames * 2u);
+      size_t got = adx_dec_.ReadStereoFloat(raw_stereo.data(), kDecodeBatchFrames, true);
+      if (got == 0u) {
+        // Non-looping ADX tracks reach EOF under ReadStereoFloat(..., true); wrap cleanly to start.
+        adx_dec_.Reset();
+        got = adx_dec_.ReadStereoFloat(raw_stereo.data(), kDecodeBatchFrames, true);
+      }
+      if (got == 0u) return false;
+      raw_stereo.resize(got * 2u);
+      out_frames = got;
+      return true;
+    }
+    case AudioFormat::kMp3:
+      return DecodeMp3Chunk(raw_stereo, out_frames);
+    case AudioFormat::kWav: {
+      raw_stereo.resize(kDecodeBatchFrames * 2u);
+      const size_t got = wav_dec_.ReadStereoFloat(raw_stereo.data(), kDecodeBatchFrames, true);
+      if (got == 0u) return false;
+      raw_stereo.resize(got * 2u);
+      out_frames = got;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool JukeboxPlayer::FillResampledFrames(size_t max_frames, std::vector<float>& out_stereo,
+                                        size_t& out_frames) {
+  out_stereo.resize(max_frames * 2u);
+  out_frames = 0u;
+  int empty_guard = 0;
+
+  while (out_frames < max_frames) {
+    const size_t pending_total = pending_raw_.size() / 2u;
+    if (pending_raw_pos_ >= pending_total) {
+      size_t decoded_frames = 0u;
+      if (!DecodeRawChunk(pending_raw_, decoded_frames) || decoded_frames == 0u) {
+        return out_frames > 0u;
+      }
+      pending_raw_pos_ = 0u;
+    }
+
+    const size_t avail_in = (pending_raw_.size() / 2u) - pending_raw_pos_;
+    size_t consumed = 0u;
+    const size_t produced = resampler_.Process(
+        pending_raw_.data() + pending_raw_pos_ * 2u, avail_in,
+        out_stereo.data() + out_frames * 2u, max_frames - out_frames, &consumed);
+    pending_raw_pos_ += consumed;
+    out_frames += produced;
+
+    if (produced == 0u && consumed == 0u) {
+      if (++empty_guard > 8) return out_frames > 0u;
+    } else {
+      empty_guard = 0;
+    }
+  }
+
+  out_stereo.resize(out_frames * 2u);
+  return true;
+}
+
+}  // namespace doa4::jukebox

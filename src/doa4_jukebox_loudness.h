@@ -10,8 +10,9 @@
 namespace doa4::jukebox::loudness {
 
 inline constexpr double kDefaultDoa4ReferenceLufs = -18.0;
-// Updated empirically from live DOA4 planar BGM measurement in Task 7.
-inline constexpr double kDoa4ReferenceBgmLufs = kDefaultDoa4ReferenceLufs;
+// Empirically measured retail DOA4 40-track battle-pool median integrated LUFS at bgmVolume=100
+// (bankRec[0].vol=0.21 * tbl[180]^2 * tbl[xsb_vol]; exact live planar match within 0.0002 dB).
+inline constexpr double kDoa4ReferenceBgmLufs = -25.4;
 
 inline constexpr float kMinGainDb = -24.0f;
 inline constexpr float kMaxGainDb = 12.0f;

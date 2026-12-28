@@ -36,6 +36,8 @@
 #include <utility>
 #include <vector>
 
+#include "../doa4_jukebox_runtime.h"
+
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/netplay/lockstep.h>
@@ -834,6 +836,7 @@ REX_HOOK_RAW(sub_8242A168) {
     return;
   }
   NoteMovieStart(base, index, lr, "plays");
+  doa4::jukebox::OnGuestMovieStart();
   __imp__sub_8242A168(ctx, base);
 }
 

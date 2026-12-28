@@ -35,6 +35,7 @@
 #include <rex/app/app.h>
 #include <rex/app/title_app.h>
 #include <rex/apu/audio_decode.h>
+#include <rex/apu/audio_system.h>
 #include <rex/cli.h>
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
@@ -101,6 +102,7 @@
 #include "doa4_jukebox_containers.h"
 #include "doa4_jukebox_import.h"
 #include "doa4_jukebox_import_gate.h"
+#include "doa4_jukebox_runtime.h"
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
 #include "doa4_language.h"
@@ -770,9 +772,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return info;
   }
 
-  // ---- Jukebox music import runners (Task 6; runtime swap/reload wired in Task 7) ----------------------------------
-  void BeforeMusicSwapRelease(doa4::jukebox::Game game) { (void)game; }
-  void OnMusicCatalogReloaded() {}
+  // ---- Jukebox music import runners & runtime controller (Tasks 6-7) ----------------------------------
+  void BeforeMusicSwapRelease(doa4::jukebox::Game game) {
+    if (jukebox_runtime_) jukebox_runtime_->ReleaseFilesForGame(game);
+  }
+  void OnMusicCatalogReloaded() {
+    if (jukebox_runtime_) jukebox_runtime_->ReloadCatalog();
+  }
 
   // Captures nothing so even a worker detached after a shutdown timeout can never touch `this`.
   static doa4::jukebox_import::DecodeCallbacks MakeJukeboxDecoders() {
@@ -1588,6 +1594,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();
     SetUpSuits(title);
+    if (!jukebox_runtime_) jukebox_runtime_ = std::make_unique<doa4::jukebox::Runtime>();
+    jukebox_runtime_->Initialize(SuitsGameRoot(), UserData(), REX_INTERFACE(rex::apu::IAudioSystem));
+    doa4::jukebox::SetActiveRuntime(jukebox_runtime_.get());
     doa4_file_readers_log("start-up");
     doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
                                           rex::cvar::Query<bool>("doa4_friends_online_notices"));
@@ -1691,8 +1700,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     photo_notice_.Reset();
     net_overlay_.Reset();
     menu_.Reset();
-    // Disarm & stop music runners before destroying costume flows they can chain into.
+    // Disarm & stop music runners before shutting down Jukebox runtime and costume flows they can chain into.
     EndJukeboxImports();
+    doa4::jukebox::SetActiveRuntime(nullptr);
+    if (jukebox_runtime_) {
+      jukebox_runtime_->Shutdown();
+      jukebox_runtime_.reset();
+    }
     EndMenuSuits();
     EndDoa2uImport();
     EndDoa3Import();
@@ -4763,6 +4777,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::thread doa3_worker_;
   bool doa3_notes_ready_ = false;
   doa4::MenuHost::Doa3ImportInfo doa3_info_;
+  std::unique_ptr<doa4::jukebox::Runtime> jukebox_runtime_;
   doa4::jukebox_import::Runner doax2_music_runner_;
   doa4::jukebox_import::Runner doa2u_music_runner_;
   doa4::jukebox_import::Runner doa3_music_runner_;

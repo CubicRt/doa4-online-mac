@@ -1,0 +1,328 @@
+#include "doa4_jukebox_runtime.h"
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+#include <rex/apu/audio_system.h>
+#include <rex/logging/log_category.h>
+
+#include "doa4_sdk.h"
+#include "doa4_utf8.h"
+
+REXCVAR_DECLARE(bool, doa4_mute_music);
+
+namespace doa4::jukebox {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::mutex g_runtime_mu;
+Runtime* g_active_runtime = nullptr;
+std::atomic<bool> g_host_track_active{false};
+std::atomic<float> g_guest_bgm_vol{0.8f};
+std::atomic<bool> g_music_muted{false};
+
+void OnPlayerActiveChanged(bool active) noexcept {
+  g_host_track_active.store(active, std::memory_order_release);
+}
+
+float SanitizeVolume(float vol) noexcept {
+  if (!std::isfinite(vol) || vol < 0.0f) return 0.0f;
+  return std::min(vol, 4.0f);
+}
+
+}  // namespace
+
+Runtime::~Runtime() {
+  Shutdown();
+}
+
+void Runtime::Initialize(const fs::path& game_root, const fs::path& user_data,
+                         rex::apu::IAudioSystem* audio) {
+  Shutdown();
+
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    game_root_ = game_root;
+    user_data_ = user_data;
+    config_path_ = user_data_.empty() ? fs::path{} : (user_data_ / "jukebox" / "config.json");
+    catalog_.Load(game_root_, user_data_);
+    config_ = config_path_.empty() ? DefaultConfig() : LoadConfig(config_path_);
+    engine_.ResetShuffle();
+    preview_active_ = false;
+    has_last_guest_ctx_ = false;
+    last_guest_ctx_ = PlayContext{};
+    now_playing_.reset();
+    play_seq_ = 0u;
+    audio_ = audio;
+    initialized_ = true;
+  }
+
+  g_music_muted.store(REXCVAR_GET(doa4_mute_music), std::memory_order_relaxed);
+  player_.SetGuestBgmVolume(g_guest_bgm_vol.load(std::memory_order_relaxed));
+  player_.SetMuted(g_music_muted.load(std::memory_order_relaxed));
+  player_.SetActiveChangedCallback(&OnPlayerActiveChanged);
+  player_.Start();
+
+  if (audio_) {
+    audio_->SetHostMixCallback([this](std::span<float, kPlayerPlanarFrameSamples> planar) {
+      player_.SetGuestBgmVolume(g_guest_bgm_vol.load(std::memory_order_relaxed));
+      player_.SetMuted(g_music_muted.load(std::memory_order_relaxed));
+      player_.MixIntoPlanar(planar);
+    });
+  }
+
+  REXLOG_INFO("[doa4][JUKEBOX] runtime initialized (DOA4={} DOA2U={} DOA3={} DOAX2={})",
+              catalog_.ImportedCount(Game::kDoa4), catalog_.ImportedCount(Game::kDoa2u),
+              catalog_.ImportedCount(Game::kDoa3), catalog_.ImportedCount(Game::kDoaX2));
+}
+
+void Runtime::Shutdown() {
+  rex::apu::IAudioSystem* audio_to_clear = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!initialized_ && !audio_) return;
+    audio_to_clear = audio_;
+    audio_ = nullptr;
+    initialized_ = false;
+  }
+
+  // Must wait for any in-flight AudioSystem mixing-thread callback BEFORE destroying player state.
+  if (audio_to_clear) {
+    audio_to_clear->SetHostMixCallback(nullptr);
+  }
+  player_.Shutdown();
+  player_.SetActiveChangedCallback(nullptr);
+  g_host_track_active.store(false, std::memory_order_release);
+
+  std::lock_guard<std::mutex> lk(mu_);
+  preview_active_ = false;
+  has_last_guest_ctx_ = false;
+  now_playing_.reset();
+}
+
+void Runtime::SetGuestBgmVolume(float vol) noexcept {
+  const float clean = SanitizeVolume(vol);
+  g_guest_bgm_vol.store(clean, std::memory_order_relaxed);
+  player_.SetGuestBgmVolume(clean);
+}
+
+void Runtime::SetMusicMuted(bool muted) noexcept {
+  g_music_muted.store(muted, std::memory_order_relaxed);
+  player_.SetMuted(muted);
+}
+
+void Runtime::OnTrackOpenFailed(uint64_t seq) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (play_seq_ == seq) {
+    now_playing_.reset();
+    preview_active_ = false;
+  }
+}
+
+void Runtime::ApplyResolutionLocked(const Resolution& res, bool is_preview,
+                                    std::unique_lock<std::mutex>& lk) {
+  if (res.action == Resolution::Action::kIgnorePreview) {
+    return;
+  }
+  if (res.action != Resolution::Action::kPlayHostTrack) {
+    ++play_seq_;
+    now_playing_.reset();
+    lk.unlock();
+    player_.Stop(false);
+    return;
+  }
+
+  const TrackInfo* track = catalog_.FindById(res.track_id);
+  if (!track || !track->available) {
+    ++play_seq_;
+    now_playing_.reset();
+    lk.unlock();
+    player_.Stop(false);
+    return;
+  }
+
+  TrackInfo copy = *track;
+  fs::path root = game_root_;
+  const uint64_t seq = ++play_seq_;
+  now_playing_ = NowPlayingInfo{copy.id, copy.title, copy.subtitle, copy.game, is_preview};
+  lk.unlock();
+
+  if (!player_.Play(copy, root, [this, seq] { OnTrackOpenFailed(seq); })) {
+    OnTrackOpenFailed(seq);
+  }
+}
+
+void Runtime::OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id,
+                             bool rtm_active) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!initialized_) return;
+  last_guest_ctx_ = PlayContext{cue_id, game_mode, stage_id, rtm_active, false};
+  has_last_guest_ctx_ = true;
+
+  PlayContext ctx = last_guest_ctx_;
+  ctx.preview_active = preview_active_;
+  const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
+  ApplyResolutionLocked(res, false, lk);
+}
+
+void Runtime::OnGuestStopBgm(bool fade_out) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!initialized_ || preview_active_) return;
+  ++play_seq_;
+  now_playing_.reset();
+  lk.unlock();
+  player_.Stop(fade_out);
+}
+
+void Runtime::OnGuestMovieStart() {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!initialized_) return;
+  preview_active_ = false;
+  ++play_seq_;
+  now_playing_.reset();
+  lk.unlock();
+  player_.Stop(false);
+}
+
+bool Runtime::StartPreview(std::string_view track_id) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!initialized_) return false;
+  const TrackInfo* track = catalog_.FindById(track_id);
+  if (!track || !track->available) return false;
+
+  TrackInfo copy = *track;
+  fs::path root = game_root_;
+  preview_active_ = true;
+  const uint64_t seq = ++play_seq_;
+  now_playing_ = NowPlayingInfo{copy.id, copy.title, copy.subtitle, copy.game, true};
+  lk.unlock();
+
+  if (!player_.Play(copy, root, [this, seq] { OnTrackOpenFailed(seq); })) {
+    OnTrackOpenFailed(seq);
+    return false;
+  }
+  return true;
+}
+
+void Runtime::StopPreviewAndRestoreMenu() {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!initialized_ || !preview_active_) return;
+  preview_active_ = false;
+  if (has_last_guest_ctx_) {
+    PlayContext ctx = last_guest_ctx_;
+    ctx.preview_active = false;
+    const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
+    ApplyResolutionLocked(res, false, lk);
+    return;
+  }
+  ++play_seq_;
+  now_playing_.reset();
+  lk.unlock();
+  player_.Stop(true);
+}
+
+void Runtime::ReleaseFilesForGame(Game game) {
+  player_.ReleaseFilesForGame(game);
+  std::lock_guard<std::mutex> lk(mu_);
+  if (now_playing_ && (game == Game::kCount || now_playing_->game == game)) {
+    ++play_seq_;
+    now_playing_.reset();
+    preview_active_ = false;
+  }
+}
+
+void Runtime::ReloadCatalog() {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (!initialized_) return;
+  catalog_.Load(game_root_, user_data_);
+  REXLOG_INFO("[doa4][JUKEBOX] catalog reloaded (DOA4={} DOA2U={} DOA3={} DOAX2={})",
+              catalog_.ImportedCount(Game::kDoa4), catalog_.ImportedCount(Game::kDoa2u),
+              catalog_.ImportedCount(Game::kDoa3), catalog_.ImportedCount(Game::kDoaX2));
+}
+
+Config Runtime::GetConfig() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return config_;
+}
+
+bool Runtime::UpdateConfig(const Config& cfg, bool save_to_disk) {
+  fs::path path_copy;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    config_ = cfg;
+    path_copy = config_path_;
+  }
+  if (!save_to_disk || path_copy.empty()) return true;
+  if (!SaveConfig(path_copy, cfg)) {
+    REXLOG_WARN("[doa4][JUKEBOX] failed to save config to {}", doa4::Utf8(path_copy));
+    return false;
+  }
+  return true;
+}
+
+std::vector<TrackInfo> Runtime::GetCatalogTracks(Game game) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  const auto span = catalog_.TracksFor(game);
+  return std::vector<TrackInfo>(span.begin(), span.end());
+}
+
+std::vector<TrackInfo> Runtime::GetAllCatalogTracks() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return catalog_.AllTracks();
+}
+
+size_t Runtime::ImportedCount(Game game) const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return catalog_.ImportedCount(game);
+}
+
+std::optional<NowPlayingInfo> Runtime::NowPlaying() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return now_playing_;
+}
+
+void SetActiveRuntime(Runtime* runtime) {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  g_active_runtime = runtime;
+  if (!runtime) {
+    g_host_track_active.store(false, std::memory_order_release);
+  }
+}
+
+bool IsHostTrackActive() noexcept {
+  return g_host_track_active.load(std::memory_order_acquire);
+}
+
+void SetGuestBgmVolume(float vol) noexcept {
+  g_guest_bgm_vol.store(SanitizeVolume(vol), std::memory_order_relaxed);
+}
+
+void SetMusicMuted(bool muted) noexcept {
+  g_music_muted.store(muted, std::memory_order_relaxed);
+}
+
+void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active) {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  if (g_active_runtime) {
+    g_active_runtime->OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active);
+  }
+}
+
+void OnGuestStopBgm(bool fade_out) {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  if (g_active_runtime) {
+    g_active_runtime->OnGuestStopBgm(fade_out);
+  }
+}
+
+void OnGuestMovieStart() {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  if (g_active_runtime) {
+    g_active_runtime->OnGuestMovieStart();
+  }
+}
+
+}  // namespace doa4::jukebox

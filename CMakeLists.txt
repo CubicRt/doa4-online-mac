@@ -195,7 +195,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa3_import_swap.cpp
     src/doa4_doa3_import_flow.cpp
     src/doa4_doa3_import_view.cpp
-    # Jukebox (Tasks 3-5): pure audio decoders, loudness meter, container parsers, catalog, config, rules, and music importer.
+    # Jukebox (Tasks 3-7): pure audio decoders, loudness meter, container parsers, catalog, config, rules, importer, player, runtime, and hooks.
     src/doa4_jukebox_adx.cpp
     src/doa4_jukebox_loudness.cpp
     src/doa4_jukebox_containers.cpp
@@ -203,6 +203,9 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_jukebox_config.cpp
     src/doa4_jukebox_rules.cpp
     src/doa4_jukebox_import.cpp
+    src/doa4_jukebox_player.cpp
+    src/doa4_jukebox_runtime.cpp
+    src/doa4_jukebox_hooks.cpp
     # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
     # below) and the game's pin and deps.
     src/doa4_doa2u_importer_get.cpp

@@ -240,9 +240,9 @@ void TestAdxHeaderAndLoopWrap() {
 void TestLoudnessMeterCalibration() {
   using namespace doa4::jukebox;
 
-  // Verify both reference constants exist and match pre-flight ruling.
+  // Verify both reference constants exist and match empirical DOA4 calibration.
   CHECK(loudness::kDefaultDoa4ReferenceLufs == -18.0);
-  CHECK(loudness::kDoa4ReferenceBgmLufs == loudness::kDefaultDoa4ReferenceLufs);
+  CHECK(loudness::kDoa4ReferenceBgmLufs == -25.4);
 
   // 1 kHz stereo sine at -14 dBFS peak -> within +/-0.3 LU of -14.0 LUFS at both 48 kHz and 44.1 kHz.
   for (uint32_t sr : {48000u, 44100u}) {
