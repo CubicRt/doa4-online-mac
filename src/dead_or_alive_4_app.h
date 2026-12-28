@@ -774,7 +774,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // ---- Jukebox music import runners & runtime controller (Tasks 6-7) ----------------------------------
   void BeforeMusicSwapRelease(doa4::jukebox::Game game) {
-    if (jukebox_runtime_) jukebox_runtime_->ReleaseFilesForGame(game);
+    if (jukebox_runtime_) jukebox_runtime_->BeginGameSwap(game);
+  }
+  void AfterMusicSwap(doa4::jukebox::Game game) {
+    if (jukebox_runtime_) jukebox_runtime_->EndGameSwap(game);
   }
   void OnMusicCatalogReloaded() {
     if (jukebox_runtime_) jukebox_runtime_->ReloadCatalog();
@@ -941,6 +944,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       req.decoders = MakeJukeboxDecoders();
     }
     req.before_swap_release = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
+    req.after_swap = [this](doa4::jukebox::Game g) { AfterMusicSwap(g); };
     req.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     req.on_result = [this, name, on_done = std::move(on_done_not_cancelled)](
                         const doa4::jukebox_import::MusicResult& res) {

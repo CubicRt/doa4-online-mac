@@ -16,7 +16,33 @@
 #include <thread>
 #include <vector>
 
+#ifdef DOA4_JUKEBOX_HOST_TEST
+namespace rex::apu {
+enum class XmaCodec { kXma1, kXma2 };
+struct XmaFormat {
+  XmaCodec codec = XmaCodec::kXma1;
+  uint32_t sample_rate = 0;
+  uint32_t channels = 0;
+  uint32_t block_size = 0;
+};
+class XmaStreamDecoder {
+ public:
+  bool Open(const XmaFormat&) { return false; }
+  void Reset() {}
+  bool DecodePacket(std::span<const uint8_t>, std::vector<float>&) { return false; }
+};
+class Mp3StreamDecoder {
+ public:
+  bool Open() { return false; }
+  void Reset() {}
+  bool DecodeBytes(std::span<const uint8_t>, std::vector<float>&, uint32_t&, uint32_t&) {
+    return false;
+  }
+};
+}  // namespace rex::apu
+#else
 #include <rex/apu/audio_decode.h>
+#endif
 
 #include "doa4_jukebox_adx.h"
 #include "doa4_jukebox_catalog.h"
@@ -51,7 +77,11 @@ class JukeboxPlayer {
   JukeboxPlayer& operator=(JukeboxPlayer&&) = delete;
 
   // Optional lock-free notification invoked whenever IsHostTrackActive() transitions.
-  void SetActiveChangedCallback(ActiveChangedFn fn) noexcept { active_changed_cb_ = fn; }
+  // Invoked under internal command mutex (never on the audio thread); must not call back into this player.
+  void SetActiveChangedCallback(ActiveChangedFn fn) noexcept {
+    std::lock_guard<std::mutex> lk(cmd_mu_);
+    active_changed_cb_ = fn;
+  }
 
   void Start();
   // Stops decoder thread and closes all open files/decoders.
@@ -83,6 +113,7 @@ class JukeboxPlayer {
   void MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept;
 
  private:
+  static constexpr size_t kNumGames = static_cast<size_t>(Game::kCount);
   static constexpr uint32_t kRingSlots = 2u;
   static constexpr uint32_t kNoRing = 0xFFu;
   static constexpr size_t kRingMask = kPlayerRingFrames - 1u;
@@ -119,9 +150,12 @@ class JukeboxPlayer {
     uint8_t channels = 0;
   };
 
-  void SetHostActive(bool active) noexcept;
+  void SetHostActiveLocked(bool active) noexcept;
+  void SetDecoderTrackOpen(bool open, Game game) noexcept;
+  bool HasPendingReleaseLocked(Game game) const noexcept;
+  bool AnyPendingReleaseLocked() const noexcept;
   void DecoderMain();
-  bool WaitForFadeOut(uint32_t slot_idx, uint64_t observed_release_seq, uint64_t observed_cmd_gen);
+  bool WaitForFadeOut(uint32_t slot_idx, uint64_t observed_cmd_gen);
   void WaitForReaderDrain(uint32_t slot_idx) noexcept;
   void ClearActiveSlot();
 
@@ -152,7 +186,7 @@ class JukeboxPlayer {
   float applied_vol_ = 0.0f;
 
   // Command channel (never touched on the audio thread).
-  std::mutex cmd_mu_;
+  mutable std::mutex cmd_mu_;
   std::condition_variable cv_;
   std::condition_variable done_cv_;
   bool running_ = false;
@@ -160,9 +194,10 @@ class JukeboxPlayer {
   uint64_t cmd_gen_ = 0;
   std::optional<PlayCmd> pending_play_;
   std::optional<StopCmd> pending_stop_;
-  Game release_game_ = Game::kCount;
-  uint64_t release_req_seq_ = 0;
-  uint64_t release_ack_seq_ = 0;
+  std::array<uint64_t, kNumGames> release_req_seq_{};
+  std::array<uint64_t, kNumGames> release_ack_seq_{};
+  bool decoder_track_open_ = false;
+  Game decoder_open_game_ = Game::kDoa4;
   std::thread decoder_thread_;
 
   // Decoder-thread-owned active stream state.

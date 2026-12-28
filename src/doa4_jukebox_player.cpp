@@ -9,7 +9,11 @@
 #include <limits>
 #include <utility>
 
+#ifdef DOA4_JUKEBOX_HOST_TEST
+#define REXLOG_WARN(...) ((void)0)
+#else
 #include <rex/logging/log_category.h>
+#endif
 
 #include "doa4_utf8.h"
 
@@ -25,6 +29,10 @@ constexpr size_t kDecodeBatchFrames = 1024u;
 constexpr size_t kPrefillTargetFrames = 4096u;
 constexpr size_t kRefillHighWaterFrames = 6144u;
 constexpr auto kFadeOutTimeout = std::chrono::milliseconds(50);
+
+bool GameMatches(Game target, Game filter) noexcept {
+  return filter == Game::kCount || target == filter;
+}
 
 float SanitizeSample(float s) noexcept {
   return std::isfinite(s) ? s : 0.0f;
@@ -163,11 +171,29 @@ JukeboxPlayer::~JukeboxPlayer() {
   Shutdown();
 }
 
-void JukeboxPlayer::SetHostActive(bool active) noexcept {
+void JukeboxPlayer::SetHostActiveLocked(bool active) noexcept {
   const bool prev = host_active_.exchange(active, std::memory_order_release);
   if (prev != active && active_changed_cb_) {
     active_changed_cb_(active);
   }
+}
+
+void JukeboxPlayer::SetDecoderTrackOpen(bool open, Game game) noexcept {
+  std::lock_guard<std::mutex> lk(cmd_mu_);
+  decoder_track_open_ = open;
+  decoder_open_game_ = game;
+}
+
+bool JukeboxPlayer::HasPendingReleaseLocked(Game game) const noexcept {
+  const size_t idx = static_cast<size_t>(game);
+  return idx < kNumGames && release_req_seq_[idx] > release_ack_seq_[idx];
+}
+
+bool JukeboxPlayer::AnyPendingReleaseLocked() const noexcept {
+  for (size_t i = 0; i < kNumGames; ++i) {
+    if (release_req_seq_[i] > release_ack_seq_[i]) return true;
+  }
+  return false;
 }
 
 void JukeboxPlayer::Start() {
@@ -188,6 +214,7 @@ void JukeboxPlayer::Shutdown() {
     pending_stop_.reset();
     ++cmd_gen_;
     cv_.notify_all();
+    done_cv_.notify_all();
     to_join = std::move(decoder_thread_);
     running_ = false;
   }
@@ -195,7 +222,11 @@ void JukeboxPlayer::Shutdown() {
     to_join.join();
   }
   active_ring_.store(kNoRing, std::memory_order_seq_cst);
-  SetHostActive(false);
+  {
+    std::lock_guard<std::mutex> lk(cmd_mu_);
+    decoder_track_open_ = false;
+    SetHostActiveLocked(false);
+  }
   applied_vol_ = 0.0f;
 }
 
@@ -213,7 +244,7 @@ bool JukeboxPlayer::Play(const TrackInfo& track, const fs::path& game_root,
   if (cur < kRingSlots) {
     rings_[cur].fade_out_req.store(true, std::memory_order_release);
   }
-  SetHostActive(true);
+  SetHostActiveLocked(true);
   cv_.notify_all();
   return true;
 }
@@ -221,13 +252,13 @@ bool JukeboxPlayer::Play(const TrackInfo& track, const fs::path& game_root,
 void JukeboxPlayer::Stop(bool fade_out) {
   std::lock_guard<std::mutex> lk(cmd_mu_);
   if (!running_) {
-    SetHostActive(false);
+    SetHostActiveLocked(false);
     return;
   }
   pending_play_.reset();
   const uint32_t cur = active_ring_.load(std::memory_order_acquire);
   if (!fade_out || cur >= kRingSlots) {
-    SetHostActive(false);
+    SetHostActiveLocked(false);
   } else {
     rings_[cur].fade_out_req.store(true, std::memory_order_release);
   }
@@ -238,14 +269,36 @@ void JukeboxPlayer::Stop(bool fade_out) {
 void JukeboxPlayer::ReleaseFilesForGame(Game game) {
   std::unique_lock<std::mutex> lk(cmd_mu_);
   if (!running_) return;
-  if (pending_play_ && (game == Game::kCount || pending_play_->track.game == game)) {
-    pending_play_.reset();
-    SetHostActive(false);
+  std::array<uint64_t, kNumGames> want{};
+  if (game == Game::kCount) {
+    for (size_t i = 0; i < kNumGames; ++i) {
+      want[i] = ++release_req_seq_[i];
+    }
+  } else {
+    const size_t idx = static_cast<size_t>(game);
+    if (idx >= kNumGames) return;
+    want[idx] = ++release_req_seq_[idx];
   }
-  release_game_ = game;
-  const uint64_t want = ++release_req_seq_;
+  if (pending_play_ && GameMatches(pending_play_->track.game, game)) {
+    pending_play_.reset();
+    // If another game's track is still open and had fade_out_req set by the dropped Play,
+    // finish fading it out cleanly rather than leaving it silent with host_active_ stuck true.
+    if (decoder_track_open_ && !GameMatches(decoder_open_game_, game)) {
+      const uint32_t cur = active_ring_.load(std::memory_order_acquire);
+      if (cur < kRingSlots && rings_[cur].fade_out_req.load(std::memory_order_acquire) &&
+          !pending_stop_.has_value()) {
+        pending_stop_ = StopCmd{true, ++cmd_gen_};
+      }
+    }
+  }
   cv_.notify_all();
-  done_cv_.wait(lk, [&] { return release_ack_seq_ >= want || !running_; });
+  done_cv_.wait(lk, [&] {
+    if (!running_) return true;
+    for (size_t i = 0; i < kNumGames; ++i) {
+      if (want[i] > 0u && release_ack_seq_[i] < want[i]) return false;
+    }
+    return true;
+  });
 }
 
 void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept {
@@ -351,8 +404,7 @@ void JukeboxPlayer::ClearActiveSlot() {
   }
 }
 
-bool JukeboxPlayer::WaitForFadeOut(uint32_t slot_idx, uint64_t observed_release_seq,
-                                   uint64_t observed_cmd_gen) {
+bool JukeboxPlayer::WaitForFadeOut(uint32_t slot_idx, uint64_t observed_cmd_gen) {
   if (slot_idx >= kRingSlots) return true;
   RingSlot& slot = rings_[slot_idx];
   slot.fade_out_req.store(true, std::memory_order_release);
@@ -360,7 +412,7 @@ bool JukeboxPlayer::WaitForFadeOut(uint32_t slot_idx, uint64_t observed_release_
   while (!slot.fade_out_done.load(std::memory_order_acquire)) {
     if (std::chrono::steady_clock::now() >= deadline) break;
     std::unique_lock<std::mutex> lk(cmd_mu_);
-    if (stop_thread_ || release_req_seq_ > observed_release_seq || cmd_gen_ > observed_cmd_gen) {
+    if (stop_thread_ || cmd_gen_ > observed_cmd_gen || AnyPendingReleaseLocked()) {
       return false;
     }
     cv_.wait_for(lk, std::chrono::milliseconds(5));
@@ -372,55 +424,62 @@ void JukeboxPlayer::DecoderMain() {
   while (true) {
     bool do_stop_thread = false;
     bool do_release = false;
-    Game rel_game = Game::kCount;
-    uint64_t rel_seq = 0;
+    std::array<uint64_t, kNumGames> rel_snapshot{};
     std::optional<StopCmd> stop_cmd;
     std::optional<PlayCmd> play_cmd;
     uint64_t seen_cmd_gen = 0;
-    uint64_t seen_rel_seq = 0;
 
     {
       std::unique_lock<std::mutex> lk(cmd_mu_);
       cv_.wait_for(lk, track_open_ ? std::chrono::milliseconds(10) : std::chrono::milliseconds(500),
                    [&] {
-                     return stop_thread_ || release_req_seq_ > release_ack_seq_ ||
+                     return stop_thread_ || AnyPendingReleaseLocked() ||
                             pending_stop_.has_value() || pending_play_.has_value();
                    });
       if (stop_thread_) {
         do_stop_thread = true;
-      } else if (release_req_seq_ > release_ack_seq_) {
+      } else if (AnyPendingReleaseLocked()) {
         do_release = true;
-        rel_game = release_game_;
-        rel_seq = release_req_seq_;
+        for (size_t i = 0; i < kNumGames; ++i) {
+          if (release_req_seq_[i] > release_ack_seq_[i]) {
+            rel_snapshot[i] = release_req_seq_[i];
+          }
+        }
       } else if (pending_stop_.has_value()) {
         stop_cmd = std::move(pending_stop_);
         pending_stop_.reset();
         seen_cmd_gen = cmd_gen_;
-        seen_rel_seq = release_ack_seq_;
       } else if (pending_play_.has_value()) {
         play_cmd = std::move(pending_play_);
         pending_play_.reset();
         seen_cmd_gen = cmd_gen_;
-        seen_rel_seq = release_ack_seq_;
       }
     }
 
     if (do_stop_thread) {
       ClearActiveSlot();
       CloseCurrentTrack();
-      SetHostActive(false);
+      std::lock_guard<std::mutex> lk(cmd_mu_);
+      SetHostActiveLocked(false);
       return;
     }
 
     if (do_release) {
-      if (track_open_ && (rel_game == Game::kCount || open_game_ == rel_game)) {
+      const size_t open_idx = static_cast<size_t>(open_game_);
+      if (track_open_ && open_idx < kNumGames && rel_snapshot[open_idx] > 0u) {
         ClearActiveSlot();
         CloseCurrentTrack();
-        SetHostActive(false);
       }
       {
         std::lock_guard<std::mutex> lk(cmd_mu_);
-        release_ack_seq_ = rel_seq;
+        for (size_t i = 0; i < kNumGames; ++i) {
+          if (rel_snapshot[i] > release_ack_seq_[i]) {
+            release_ack_seq_[i] = rel_snapshot[i];
+          }
+        }
+        if (!decoder_track_open_ && !pending_play_.has_value()) {
+          SetHostActiveLocked(false);
+        }
       }
       done_cv_.notify_all();
       continue;
@@ -429,30 +488,69 @@ void JukeboxPlayer::DecoderMain() {
     if (stop_cmd.has_value()) {
       const uint32_t cur = active_ring_.load(std::memory_order_acquire);
       if (stop_cmd->fade_out && cur < kRingSlots) {
-        if (!WaitForFadeOut(cur, seen_rel_seq, seen_cmd_gen)) {
+        if (!WaitForFadeOut(cur, seen_cmd_gen)) {
+          std::lock_guard<std::mutex> lk(cmd_mu_);
+          // Re-queue Stop(true) when woken only by a ReleaseFilesForGame call so it is never lost.
+          if (!stop_thread_ && cmd_gen_ == seen_cmd_gen && !pending_stop_.has_value()) {
+            pending_stop_ = stop_cmd;
+          }
           continue;
         }
       }
       ClearActiveSlot();
       CloseCurrentTrack();
-      SetHostActive(false);
+      {
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        if (!pending_play_.has_value()) {
+          SetHostActiveLocked(false);
+        }
+      }
       continue;
     }
 
     if (play_cmd.has_value()) {
       const uint32_t cur = active_ring_.load(std::memory_order_acquire);
       if (cur < kRingSlots) {
-        if (!WaitForFadeOut(cur, seen_rel_seq, seen_cmd_gen)) {
+        if (!WaitForFadeOut(cur, seen_cmd_gen)) {
+          std::lock_guard<std::mutex> lk(cmd_mu_);
+          if (!stop_thread_ && cmd_gen_ == seen_cmd_gen) {
+            if (!HasPendingReleaseLocked(play_cmd->track.game)) {
+              if (!pending_play_.has_value()) {
+                pending_play_ = std::move(play_cmd);
+              }
+            } else if (decoder_track_open_ && !HasPendingReleaseLocked(decoder_open_game_)) {
+              if (!pending_stop_.has_value()) {
+                pending_stop_ = StopCmd{true, seen_cmd_gen};
+              }
+            } else if (!pending_play_.has_value()) {
+              SetHostActiveLocked(false);
+            }
+          }
           continue;
         }
       }
       ClearActiveSlot();
       CloseCurrentTrack();
 
+      {
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        if (stop_thread_ || cmd_gen_ > seen_cmd_gen || HasPendingReleaseLocked(play_cmd->track.game)) {
+          if (!pending_play_.has_value()) {
+            SetHostActiveLocked(false);
+          }
+          continue;
+        }
+      }
+
       if (!OpenTrack(play_cmd->track, play_cmd->game_root)) {
         REXLOG_WARN("[doa4][JUKEBOX] failed to open track '{}' ({})", play_cmd->track.id,
                     doa4::Utf8(play_cmd->track.file_path));
-        SetHostActive(false);
+        {
+          std::lock_guard<std::mutex> lk(cmd_mu_);
+          if (!pending_play_.has_value()) {
+            SetHostActiveLocked(false);
+          }
+        }
         if (play_cmd->on_open_failed) play_cmd->on_open_failed();
         continue;
       }
@@ -504,24 +602,35 @@ void JukeboxPlayer::DecoderMain() {
         REXLOG_WARN("[doa4][JUKEBOX] track '{}' decoded 0 frames or errored on open",
                     play_cmd->track.id);
         CloseCurrentTrack();
-        SetHostActive(false);
+        {
+          std::lock_guard<std::mutex> lk(cmd_mu_);
+          if (!pending_play_.has_value()) {
+            SetHostActiveLocked(false);
+          }
+        }
         if (play_cmd->on_open_failed) play_cmd->on_open_failed();
         continue;
       }
 
-      // Check that no newer command/release arrived while opening and prefilling.
+      // Check only whether this track's own game is being released or a newer command arrived.
+      // An unrelated game's pending release will be acknowledged on the next loop iteration.
       bool superseded = false;
       {
         std::lock_guard<std::mutex> lk(cmd_mu_);
-        superseded = stop_thread_ || release_req_seq_ > release_ack_seq_ || cmd_gen_ > seen_cmd_gen;
+        superseded =
+            stop_thread_ || cmd_gen_ > seen_cmd_gen || HasPendingReleaseLocked(play_cmd->track.game);
+        if (!superseded) {
+          active_ring_.store(next_idx, std::memory_order_seq_cst);
+          SetHostActiveLocked(true);
+        }
       }
       if (superseded) {
         CloseCurrentTrack();
-        continue;
+        std::lock_guard<std::mutex> lk(cmd_mu_);
+        if (!pending_play_.has_value()) {
+          SetHostActiveLocked(false);
+        }
       }
-
-      active_ring_.store(next_idx, std::memory_order_seq_cst);
-      SetHostActive(true);
       continue;
     }
 
@@ -533,8 +642,8 @@ void JukeboxPlayer::DecoderMain() {
         while (true) {
           {
             std::lock_guard<std::mutex> lk(cmd_mu_);
-            if (stop_thread_ || release_req_seq_ > release_ack_seq_ ||
-                pending_stop_.has_value() || pending_play_.has_value()) {
+            if (stop_thread_ || AnyPendingReleaseLocked() || pending_stop_.has_value() ||
+                pending_play_.has_value()) {
               break;
             }
           }
@@ -553,7 +662,12 @@ void JukeboxPlayer::DecoderMain() {
             OpenFailedFn cb = std::move(open_failed_cb_);
             ClearActiveSlot();
             CloseCurrentTrack();
-            SetHostActive(false);
+            {
+              std::lock_guard<std::mutex> lk(cmd_mu_);
+              if (!pending_play_.has_value()) {
+                SetHostActiveLocked(false);
+              }
+            }
             if (cb) cb();
             break;
           }
@@ -598,10 +712,16 @@ bool JukeboxPlayer::OpenTrack(const TrackInfo& track, const fs::path& game_root)
   }
   resampler_.Reset(src_sample_rate_, kPlayerSampleRate);
   track_open_ = true;
+  SetDecoderTrackOpen(true, open_game_);
   return true;
 }
 
 bool JukeboxPlayer::OpenDoa4Xwb(const TrackInfo& track, const fs::path& game_root) {
+  // Empirical audit of all 86 entries in retail bgm_stream.xwb (DNBW v23, 24-byte entries):
+  //   - 86/86 entries have loop_start == 32 (32-bit XMA1 packet header; packet 0, frame 0).
+  //   - All 46 catalog xwb_loop_wave entries span the full wave (min loop_len ratio 0.9985).
+  //   - Only short intro wave 40 (bgm_select intro, 7 pkts) ends early due to zero padding (49/2048 B).
+  // Therefore full-wave looping from packet 0 via XmaStreamDecoder::Reset() matches retail exactly.
   if (track.xwb_loop_wave < 0) return false;
   const fs::path xwb_path = ResolveDoa4BgmXwb(game_root);
   if (xwb_path.empty()) return false;
@@ -710,6 +830,7 @@ bool JukeboxPlayer::OpenWav(const TrackInfo& track) {
 
 void JukeboxPlayer::CloseCurrentTrack() {
   track_open_ = false;
+  SetDecoderTrackOpen(false, open_game_);
   if (xwb_file_.is_open()) xwb_file_.close();
   xwb_has_intro_ = false;
   xwb_in_intro_ = false;

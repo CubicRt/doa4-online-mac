@@ -1,0 +1,562 @@
+// Host test for JukeboxPlayer, Runtime swap guard, and ImportGameMusic after_swap RAII contract.
+// Compiles SDK-free using DOA4_JUKEBOX_HOST_TEST stubs for XMA/MP3 decoders and IAudioSystem.
+#include "../../src/doa4_jukebox_import.h"
+#include "../../src/doa4_jukebox_player.h"
+#include "../../src/doa4_jukebox_runtime.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <print>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace rex::apu {
+class IAudioSystem {
+ public:
+  virtual ~IAudioSystem() = default;
+  virtual void SetHostMixCallback(
+      std::function<void(std::span<float, doa4::jukebox::kPlayerPlanarFrameSamples>)>) = 0;
+};
+}  // namespace rex::apu
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace doa4::jukebox;
+using namespace doa4::jukebox_import;
+
+int g_checks = 0;
+int g_failures = 0;
+
+void Check(bool ok, const char* expr, int line) {
+  ++g_checks;
+  if (!ok) {
+    ++g_failures;
+    std::println("FAIL line {}: {}", line, expr);
+  }
+}
+
+#define CHECK(expr) Check((expr), #expr, __LINE__)
+
+struct FakeAudioSystem : rex::apu::IAudioSystem {
+  std::function<void(std::span<float, kPlayerPlanarFrameSamples>)> cb;
+  void SetHostMixCallback(
+      std::function<void(std::span<float, kPlayerPlanarFrameSamples>)> fn) override {
+    cb = std::move(fn);
+  }
+};
+
+std::atomic<bool> g_cb_active{false};
+void TestActiveChangedCb(bool active) {
+  g_cb_active.store(active, std::memory_order_release);
+}
+
+void WriteLe16(std::vector<uint8_t>& out, uint16_t v) {
+  out.push_back(uint8_t(v & 0xFFu));
+  out.push_back(uint8_t((v >> 8) & 0xFFu));
+}
+
+void WriteLe32(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(uint8_t(v & 0xFFu));
+  out.push_back(uint8_t((v >> 8) & 0xFFu));
+  out.push_back(uint8_t((v >> 16) & 0xFFu));
+  out.push_back(uint8_t((v >> 24) & 0xFFu));
+}
+
+void WriteBe16(std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+  buf[off + 0] = uint8_t((v >> 8) & 0xFFu);
+  buf[off + 1] = uint8_t(v & 0xFFu);
+}
+
+void WriteBe32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+  buf[off + 0] = uint8_t((v >> 24) & 0xFFu);
+  buf[off + 1] = uint8_t((v >> 16) & 0xFFu);
+  buf[off + 2] = uint8_t((v >> 8) & 0xFFu);
+  buf[off + 3] = uint8_t(v & 0xFFu);
+}
+
+void PutLe32At(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+  buf[off + 0] = uint8_t(v & 0xFFu);
+  buf[off + 1] = uint8_t((v >> 8) & 0xFFu);
+  buf[off + 2] = uint8_t((v >> 16) & 0xFFu);
+  buf[off + 3] = uint8_t((v >> 24) & 0xFFu);
+}
+
+std::vector<uint8_t> BuildAdxV3(uint32_t sample_rate, uint8_t channels, uint32_t total_samples) {
+  constexpr uint16_t kCopyrightOffset = 0x34u;
+  constexpr uint32_t kDataOffset = kCopyrightOffset + 4u;
+  const uint32_t num_blocks = (total_samples + 31u) / 32u;
+  std::vector<uint8_t> buf(kDataOffset + size_t(num_blocks) * 18u * size_t(channels), 0u);
+  buf[0] = 0x80u;
+  buf[1] = 0x00u;
+  WriteBe16(buf, 0x02, kCopyrightOffset);
+  buf[0x04] = 3u;
+  buf[0x05] = 18u;
+  buf[0x06] = 4u;
+  buf[0x07] = channels;
+  WriteBe32(buf, 0x08, sample_rate);
+  WriteBe32(buf, 0x0C, total_samples);
+  WriteBe16(buf, 0x10, 0u);
+  buf[0x12] = 3u;
+  buf[0x13] = 0u;
+  std::memcpy(buf.data() + kDataOffset - 6u, "(c)CRI", 6u);
+  for (uint32_t b = 0; b < num_blocks; ++b) {
+    const uint8_t nibble = (b & 1u) ? 0x04u : 0x0Cu;
+    const uint8_t packed = uint8_t((nibble << 4) | nibble);
+    for (uint8_t ch = 0; ch < channels; ++ch) {
+      const size_t off = kDataOffset + (size_t(b) * channels + ch) * 18u;
+      WriteBe16(buf, off, 1200u);
+      std::memset(buf.data() + off + 2u, packed, 16u);
+    }
+  }
+  return buf;
+}
+
+std::vector<uint8_t> BuildSingleFileAfs(const std::string& name, const std::vector<uint8_t>& data) {
+  auto align2k = [](uint32_t v) { return (v + 2047u) & ~2047u; };
+  const uint32_t data_off = align2k(8u + 8u + 8u);
+  const uint32_t dir_off = align2k(data_off + static_cast<uint32_t>(data.size()));
+  const uint32_t dir_sz = 48u;
+  std::vector<uint8_t> out(dir_off + dir_sz, 0u);
+  out[0] = 'A';
+  out[1] = 'F';
+  out[2] = 'S';
+  out[3] = 0u;
+  PutLe32At(out, 4u, 1u);
+  PutLe32At(out, 8u, data_off);
+  PutLe32At(out, 12u, static_cast<uint32_t>(data.size()));
+  std::memcpy(out.data() + data_off, data.data(), data.size());
+  PutLe32At(out, 16u, dir_off);
+  PutLe32At(out, 20u, dir_sz);
+  std::memcpy(out.data() + dir_off, name.data(), std::min<size_t>(31u, name.size()));
+  return out;
+}
+
+void WriteBytes(const fs::path& path, const std::vector<uint8_t>& bytes) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+void WriteConstantPcm16Wav(const fs::path& path, uint32_t sample_rate, uint32_t frames,
+                           int16_t left_sample, int16_t right_sample) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  const uint32_t data_bytes = frames * 4u;
+  std::vector<uint8_t> buf;
+  buf.reserve(44u + data_bytes);
+  buf.insert(buf.end(), {'R', 'I', 'F', 'F'});
+  WriteLe32(buf, 36u + data_bytes);
+  buf.insert(buf.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+  WriteLe32(buf, 16u);
+  WriteLe16(buf, 1u);  // PCM
+  WriteLe16(buf, 2u);  // stereo
+  WriteLe32(buf, sample_rate);
+  WriteLe32(buf, sample_rate * 4u);
+  WriteLe16(buf, 4u);
+  WriteLe16(buf, 16u);
+  buf.insert(buf.end(), {'d', 'a', 't', 'a'});
+  WriteLe32(buf, data_bytes);
+  for (uint32_t i = 0; i < frames; ++i) {
+    WriteLe16(buf, static_cast<uint16_t>(left_sample));
+    WriteLe16(buf, static_cast<uint16_t>(right_sample));
+  }
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+}
+
+TrackInfo MakeWavTrack(Game game, const std::string& id, const fs::path& wav_path,
+                       float linear_gain = 1.0f) {
+  TrackInfo t;
+  t.id = id;
+  t.title = id;
+  t.subtitle = "Test";
+  t.category = "Stage";
+  t.game = game;
+  t.format = AudioFormat::kWav;
+  t.available = true;
+  t.default_in_pool = true;
+  t.file_path = wav_path;
+  t.sample_rate = 48000u;
+  t.channels = 2u;
+  t.linear_gain = linear_gain;
+  return t;
+}
+
+bool WaitUntil(const std::function<bool()>& pred,
+               std::chrono::milliseconds timeout = std::chrono::milliseconds(1500)) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  return pred();
+}
+
+void TestXsbVolumeCurve() {
+  CHECK(Doa4XsbVolumeToLinear(0u) == 0.0f);
+  const float v113 = Doa4XsbVolumeToLinear(113u);
+  const float v127 = Doa4XsbVolumeToLinear(127u);
+  const float v165 = Doa4XsbVolumeToLinear(165u);
+  const float v180 = Doa4XsbVolumeToLinear(180u);
+  const float v255 = Doa4XsbVolumeToLinear(255u);
+  CHECK(v113 < v127 && v127 < v165 && v165 < v180 && v180 < v255);
+  // Verified live bgm_eat (svol=165, bgmVolume=0.80 -> 0.138716 predicted vs 0.138713 measured).
+  CHECK(std::fabs(v165 * 0.80f - 0.138716f) <= 1e-4f);
+  // Full scale: 0.21 * tbl[180]^2 * tbl[255].
+  const float expected_255 = 0.21f * 0.98839214f * 1.99526231f;
+  CHECK(std::fabs(v255 - expected_255) <= 2e-4f);
+}
+
+void TestMixFadeMuteFiniteGuard(const fs::path& tmp) {
+  const fs::path wav = tmp / "tone.wav";
+  WriteConstantPcm16Wav(wav, 48000u, 9600u, 16384, -16384);  // ~+0.5 / -0.5
+
+  JukeboxPlayer player;
+  player.SetActiveChangedCallback(&TestActiveChangedCb);
+  g_cb_active.store(false, std::memory_order_relaxed);
+  player.Start();
+  player.SetGuestBgmVolume(1.0f);
+  player.SetMuted(false);
+
+  const TrackInfo t = MakeWavTrack(Game::kDoa2u, "doa2u:tone", wav, 1.0f);
+  CHECK(player.Play(t, {}));
+
+  // Wait until the decoder thread pre-fills and publishes the ring slot.
+  std::array<float, kPlayerPlanarFrameSamples> planar{};
+  bool got_signal = WaitUntil([&] {
+    planar.fill(0.0f);
+    player.MixIntoPlanar(planar);
+    return std::fabs(planar[255]) > 1e-4f;
+  });
+  CHECK(got_signal);
+  CHECK(player.IsHostTrackActive());
+  CHECK(g_cb_active.load(std::memory_order_acquire));
+
+  // After ~1200 frames (5 blocks of 256), fade-in reaches 1.0 and L/R match +/-0.5.
+  for (int b = 0; b < 8; ++b) {
+    planar.fill(0.0f);
+    player.MixIntoPlanar(planar);
+  }
+  CHECK(std::fabs(planar[255] - 0.5f) <= 0.01f);
+  CHECK(std::fabs(planar[kPlayerPlanarChannelSamples + 255] - (-0.5f)) <= 0.01f);
+
+  // Non-finite guest volume must be sanitized to 0.0 (never emit NaN/Inf).
+  player.SetGuestBgmVolume(std::numeric_limits<float>::quiet_NaN());
+  planar.fill(0.0f);
+  player.MixIntoPlanar(planar);
+  bool all_finite = true;
+  for (float s : planar) {
+    if (!std::isfinite(s)) all_finite = false;
+  }
+  CHECK(all_finite);
+  CHECK(std::fabs(planar[255]) <= 1e-5f);
+
+  player.SetGuestBgmVolume(std::numeric_limits<float>::infinity());
+  planar.fill(0.0f);
+  player.MixIntoPlanar(planar);
+  CHECK(std::fabs(planar[255]) <= 1e-5f);
+
+  // Mute slews output down cleanly to silence.
+  player.SetGuestBgmVolume(1.0f);
+  planar.fill(0.0f);
+  player.MixIntoPlanar(planar);
+  CHECK(std::fabs(planar[255] - 0.5f) <= 0.01f);
+  player.SetMuted(true);
+  planar.fill(0.0f);
+  player.MixIntoPlanar(planar);
+  CHECK(std::fabs(planar[0]) > std::fabs(planar[255]));
+  CHECK(std::fabs(planar[255]) <= 1e-5f);
+
+  // Fade-out stop keeps host active during fade, then clears cleanly once faded out.
+  player.SetMuted(false);
+  player.Stop(true);
+  for (int b = 0; b < 8; ++b) {
+    planar.fill(0.0f);
+    player.MixIntoPlanar(planar);
+  }
+  CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
+  CHECK(!g_cb_active.load(std::memory_order_acquire));
+
+  // Missing/unreadable file triggers failure callback and drops host_active_ back to false.
+  std::atomic<bool> failed{false};
+  const TrackInfo missing = MakeWavTrack(Game::kDoa3, "doa3:missing", tmp / "nope.wav", 1.0f);
+  CHECK(player.Play(missing, {}, [&] { failed.store(true, std::memory_order_release); }));
+  CHECK(WaitUntil([&] { return failed.load(std::memory_order_acquire); }));
+  CHECK(!player.IsHostTrackActive());
+  CHECK(!g_cb_active.load(std::memory_order_acquire));
+
+  // Non-finite track linear_gain falls back to 1.0f without emitting NaN/Inf.
+  const TrackInfo nan_gain =
+      MakeWavTrack(Game::kDoa2u, "doa2u:nan_gain", wav, std::numeric_limits<float>::quiet_NaN());
+  CHECK(player.Play(nan_gain, {}));
+  bool nan_ok = WaitUntil([&] {
+    planar.fill(0.0f);
+    player.MixIntoPlanar(planar);
+    return std::fabs(planar[255]) > 1e-4f;
+  });
+  CHECK(nan_ok);
+  for (float s : planar) {
+    if (!std::isfinite(s)) all_finite = false;
+  }
+  CHECK(all_finite);
+
+  player.Shutdown();
+  CHECK(!player.IsHostTrackActive());
+  CHECK(!g_cb_active.load(std::memory_order_acquire));
+}
+
+void TestConcurrencyAndReleaseRegressions(const fs::path& tmp) {
+  const fs::path wav2 = tmp / "doa2u_track.wav";
+  const fs::path wav3 = tmp / "doa3_track.wav";
+  WriteConstantPcm16Wav(wav2, 48000u, 9600u, 12000, 12000);
+  WriteConstantPcm16Wav(wav3, 48000u, 9600u, 8000, 8000);
+
+  const TrackInfo t2 = MakeWavTrack(Game::kDoa2u, "doa2u:t", wav2, 1.0f);
+  const TrackInfo t3 = MakeWavTrack(Game::kDoa3, "doa3:t", wav3, 1.0f);
+
+  JukeboxPlayer player;
+  player.SetActiveChangedCallback(&TestActiveChangedCb);
+  g_cb_active.store(false, std::memory_order_relaxed);
+  player.Start();
+  player.SetGuestBgmVolume(1.0f);
+
+  std::array<float, kPlayerPlanarFrameSamples> planar{};
+  auto pump_until_active = [&]() {
+    return WaitUntil([&] {
+      planar.fill(0.0f);
+      player.MixIntoPlanar(planar);
+      return std::fabs(planar[255]) > 1e-4f;
+    });
+  };
+
+  // Critical #2 Trace A (same game): Play(kDoa2u) immediately preempted by ReleaseFilesForGame(kDoa2u).
+  for (int iter = 0; iter < 15; ++iter) {
+    CHECK(player.Play(t2, {}));
+    player.ReleaseFilesForGame(Game::kDoa2u);
+    CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
+    CHECK(g_cb_active.load(std::memory_order_acquire) == player.IsHostTrackActive());
+  }
+
+  // Critical #2 Trace A (different game): Play(kDoa2u) immediately followed by ReleaseFilesForGame(kDoa3)
+  // must NOT drop kDoa2u or leave host_active_ stuck true with silence.
+  CHECK(player.Play(t2, {}));
+  player.ReleaseFilesForGame(Game::kDoa3);
+  CHECK(pump_until_active());
+  CHECK(player.IsHostTrackActive());
+  CHECK(g_cb_active.load(std::memory_order_acquire));
+
+  // Critical #2 Trace B: kDoa2u playing -> Stop(true) interrupted by ReleaseFilesForGame(kDoa3)
+  // must NOT lose Stop(true) or leave host_active_ stuck true.
+  player.Stop(true);
+  player.ReleaseFilesForGame(Game::kDoa3);
+  for (int b = 0; b < 8; ++b) {
+    planar.fill(0.0f);
+    player.MixIntoPlanar(planar);
+  }
+  CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
+  CHECK(!g_cb_active.load(std::memory_order_acquire));
+
+  // Bonus Trace: kDoa2u playing -> Play(kDoa3) immediately followed by ReleaseFilesForGame(kDoa3)
+  // must finish fading out kDoa2u cleanly and drop host_active_ to false.
+  CHECK(player.Play(t2, {}));
+  CHECK(pump_until_active());
+  CHECK(player.Play(t3, {}));
+  player.ReleaseFilesForGame(Game::kDoa3);
+  for (int b = 0; b < 8; ++b) {
+    planar.fill(0.0f);
+    player.MixIntoPlanar(planar);
+  }
+  CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
+  CHECK(!g_cb_active.load(std::memory_order_acquire));
+
+  // Critical #3: concurrent ReleaseFilesForGame(kDoa2u) + ReleaseFilesForGame(kDoa3) while kDoa2u plays.
+  // After ReleaseFilesForGame(kDoa2u) returns, wav2 MUST be closed and deletable/renamable immediately.
+  const fs::path wav2_tmp = tmp / "doa2u_swap.wav";
+  const fs::path wav2_moved = tmp / "doa2u_swap.old.wav";
+  WriteConstantPcm16Wav(wav2_tmp, 48000u, 9600u, 10000, 10000);
+  const TrackInfo t2_swap = MakeWavTrack(Game::kDoa2u, "doa2u:swap", wav2_tmp, 1.0f);
+  CHECK(player.Play(t2_swap, {}));
+  CHECK(pump_until_active());
+
+  std::atomic<bool> rel2_ok{false};
+  std::thread th2([&] {
+    player.ReleaseFilesForGame(Game::kDoa2u);
+    std::error_code ec;
+    fs::rename(wav2_tmp, wav2_moved, ec);
+    rel2_ok.store(!ec, std::memory_order_release);
+  });
+  std::thread th3([&] { player.ReleaseFilesForGame(Game::kDoa3); });
+  th2.join();
+  th3.join();
+  CHECK(rel2_ok.load(std::memory_order_acquire));
+  CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
+  CHECK(!g_cb_active.load(std::memory_order_acquire));
+
+  // Critical #1 stress: concurrent Play / Stop / Release never desync g_cb_active from IsHostTrackActive().
+  std::atomic<bool> done{false};
+  std::thread s1([&] {
+    for (int i = 0; i < 40; ++i) {
+      player.Play(t2, {});
+      player.Stop((i % 2) == 0);
+    }
+    done.store(true, std::memory_order_release);
+  });
+  std::thread s2([&] {
+    while (!done.load(std::memory_order_acquire)) {
+      player.ReleaseFilesForGame(Game::kDoa2u);
+      player.ReleaseFilesForGame(Game::kDoa3);
+    }
+  });
+  s1.join();
+  s2.join();
+  player.Stop(false);
+  CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
+  CHECK(g_cb_active.load(std::memory_order_acquire) == player.IsHostTrackActive());
+
+  player.Shutdown();
+}
+
+void TestRuntimeSwapWindowGuard(const fs::path& tmp) {
+  const fs::path game_root = tmp / "doa4_root";
+  const fs::path user_data = tmp / "ud";
+  const fs::path doa2u_dir = user_data / "jukebox" / "doa2u";
+  const fs::path doa3_dir = user_data / "jukebox" / "doa3";
+  fs::create_directories(game_root);
+  fs::create_directories(doa2u_dir);
+  fs::create_directories(doa3_dir);
+
+  const fs::path wav2 = doa2u_dir / "track2.wav";
+  const fs::path wav3 = doa3_dir / "track3.wav";
+  WriteConstantPcm16Wav(wav2, 48000u, 9600u, 12000, 12000);
+  WriteConstantPcm16Wav(wav3, 48000u, 9600u, 9000, 9000);
+
+  TrackInfo t2 = MakeWavTrack(Game::kDoa2u, "doa2u:00", wav2, 0.5f);
+  TrackInfo t3 = MakeWavTrack(Game::kDoa3, "doa3:00", wav3, 0.5f);
+  CHECK(WriteGameManifest(doa2u_dir / "manifest.json", Game::kDoa2u, {t2}));
+  CHECK(WriteGameManifest(doa3_dir / "manifest.json", Game::kDoa3, {t3}));
+
+  FakeAudioSystem fake_audio;
+  Runtime runtime;
+  runtime.Initialize(game_root, user_data, &fake_audio);
+  SetActiveRuntime(&runtime);
+  CHECK(static_cast<bool>(fake_audio.cb));
+  CHECK(runtime.ImportedCount(Game::kDoa2u) == 1u);
+  CHECK(runtime.ImportedCount(Game::kDoa3) == 1u);
+
+  // During BeginGameSwap(kDoa2u), DOA2U tracks cannot be previewed or opened, while DOA3 still works.
+  CHECK(runtime.StartPreview("doa2u:00"));
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+  runtime.BeginGameSwap(Game::kDoa2u);
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+  CHECK(!runtime.NowPlaying().has_value());
+  CHECK(!runtime.StartPreview("doa2u:00"));
+  CHECK(runtime.StartPreview("doa3:00"));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa3:00");
+  runtime.EndGameSwap(Game::kDoa2u);
+  CHECK(runtime.StartPreview("doa2u:00"));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa2u:00");
+
+  // Also test OnGuestPlayBgm keeps retail (does not play DOA2U track) while DOA2U is swapping.
+  Config cfg = runtime.GetConfig();
+  cfg.enabled_games[static_cast<size_t>(Game::kDoa2u)] = true;
+  cfg.menu_slot = SlotConfig{SlotMode::kPinned, "doa2u:00"};
+  CHECK(runtime.UpdateConfig(cfg, true));
+  runtime.StopPreviewAndRestoreMenu();
+  runtime.BeginGameSwap(Game::kDoa2u);
+  runtime.OnGuestPlayBgm(0x8000001fu, 0u, 0u, false);
+  CHECK(!runtime.NowPlaying().has_value());
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+  runtime.EndGameSwap(Game::kDoa2u);
+  runtime.OnGuestPlayBgm(0x8000001fu, 0u, 0u, false);
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa2u:00");
+
+  SetActiveRuntime(nullptr);
+  runtime.Shutdown();
+  CHECK(!fake_audio.cb);
+}
+
+void TestImportAfterSwapRaii(const fs::path& tmp) {
+  const fs::path empty_src = tmp / "fake_doa2u_empty";
+  const fs::path ud = tmp / "imp_ud";
+  fs::create_directories(empty_src);
+  fs::create_directories(ud);
+
+  // Wrong source: before_swap never runs, so after_swap must not run either.
+  int before_calls = 0;
+  int after_calls = 0;
+  auto res = ImportGameMusic(
+      Game::kDoa2u, empty_src, ud, -25.4, {}, [] { return false; }, {},
+      [&](Game) { ++before_calls; }, [&](Game) { ++after_calls; });
+  CHECK(res.outcome == MusicOutcome::kWrongSource);
+  CHECK(before_calls == 0);
+  CHECK(after_calls == 0);
+
+  // Build valid 1-track DOA2U bgm.afs source.
+  const fs::path valid_src = tmp / "fake_doa2u_valid";
+  const auto adx = BuildAdxV3(48000u, 2u, 24000u);
+  WriteBytes(valid_src / "bgm.afs", BuildSingleFileAfs("m00.adx", adx));
+
+  // Cancel raised inside before_swap_release: after_swap MUST still fire via RAII SwapGuard.
+  std::atomic<bool> cancel_now{false};
+  before_calls = 0;
+  after_calls = 0;
+  auto res_cancel = ImportGameMusic(
+      Game::kDoa2u, valid_src, ud, -25.4, {},
+      [&] { return cancel_now.load(std::memory_order_acquire); }, {},
+      [&](Game) {
+        ++before_calls;
+        cancel_now.store(true, std::memory_order_release);
+      },
+      [&](Game) { ++after_calls; });
+  CHECK(res_cancel.outcome == MusicOutcome::kCancelled);
+  CHECK(before_calls == 1);
+  CHECK(after_calls == 1);
+
+  // Normal success: both callbacks fire once, in order.
+  std::vector<int> order;
+  auto res_ok = ImportGameMusic(
+      Game::kDoa2u, valid_src, ud, -25.4, {}, [] { return false; }, {},
+      [&](Game) { order.push_back(1); }, [&](Game) { order.push_back(2); });
+  CHECK(res_ok.outcome == MusicOutcome::kReady);
+  CHECK(res_ok.tracks_imported == 1);
+  CHECK(order.size() == 2u && order[0] == 1 && order[1] == 2);
+}
+
+}  // namespace
+
+int main() {
+  const fs::path tmp = fs::temp_directory_path() / "doa4_jukebox_player_host_test";
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp, ec);
+
+  TestXsbVolumeCurve();
+  TestMixFadeMuteFiniteGuard(tmp);
+  TestConcurrencyAndReleaseRegressions(tmp);
+  TestRuntimeSwapWindowGuard(tmp);
+  TestImportAfterSwapRaii(tmp);
+
+  fs::remove_all(tmp, ec);
+
+  if (g_failures == 0) {
+    std::println("PASSED: {} checks, 0 failures", g_checks);
+    return 0;
+  }
+  std::println("FAILED: {} checks, {} failures", g_checks, g_failures);
+  return 1;
+}

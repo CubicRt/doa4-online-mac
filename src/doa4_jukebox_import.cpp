@@ -944,7 +944,8 @@ MusicResult ImportGameMusic(Game game, const fs::path& source, const fs::path& u
                             double reference_lufs, const DecodeCallbacks& decoders,
                             const std::function<bool()>& cancelled,
                             const std::function<void(const MusicProgress&)>& progress,
-                            const std::function<void(Game)>& before_swap_release) {
+                            const std::function<void(Game)>& before_swap_release,
+                            const std::function<void(Game)>& after_swap) {
   MusicResult res;
   if (game != Game::kDoa2u && game != Game::kDoa3 && game != Game::kDoaX2) {
     res.outcome = MusicOutcome::kFailed;
@@ -1047,7 +1048,18 @@ MusicResult ImportGameMusic(Game game, const fs::path& source, const fs::path& u
     res.detail = "Import cancelled";
     return res;
   }
-  // Release open playback handles on the existing <game> folder BEFORE moving it.
+  // Release open playback handles on the existing <game> folder BEFORE moving it,
+  // and guarantee `after_swap` fires on every exit path once `before_swap_release` has run.
+  struct SwapGuard {
+    Game game;
+    const std::function<void(Game)>* fn = nullptr;
+    ~SwapGuard() {
+      if (fn && *fn) (*fn)(game);
+    }
+  } swap_guard{game, nullptr};
+  if (after_swap) {
+    swap_guard.fn = &after_swap;
+  }
   if (before_swap_release) {
     before_swap_release(game);
   }
@@ -1147,12 +1159,15 @@ bool Runner::Start(RunRequest request) {
   const double ref_lufs = request.reference_lufs;
   DecodeCallbacks decoders = std::move(request.decoders);
   auto before_swap = std::move(request.before_swap_release);
+  auto after_swap = std::move(request.after_swap);
 
   worker_ = std::thread([state, dispatch, game, source = std::move(source),
                          user_data = std::move(user_data), ref_lufs,
                          decoders = std::move(decoders),
-                         before_swap = std::move(before_swap)]() mutable {
+                         before_swap = std::move(before_swap),
+                         after_swap = std::move(after_swap)]() mutable {
     MusicResult res;
+    bool before_ran = false;
     try {
       res = ImportGameMusic(
           game, source, user_data, ref_lufs, decoders,
@@ -1168,12 +1183,19 @@ bool Runner::Start(RunRequest request) {
               });
             }
           },
-          [&state, &before_swap](Game g) {
+          [&state, &before_swap, &before_ran](Game g) {
             if (state->disarmed.load(std::memory_order_acquire) ||
                 state->cancel.load(std::memory_order_acquire)) {
               return;
             }
+            before_ran = true;
             if (before_swap) before_swap(g);
+          },
+          [&state, &after_swap, &before_ran](Game g) {
+            if (!before_ran || state->disarmed.load(std::memory_order_acquire)) {
+              return;
+            }
+            if (after_swap) after_swap(g);
           });
     } catch (const std::exception& ex) {
       res.outcome = MusicOutcome::kFailed;

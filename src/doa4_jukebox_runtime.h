@@ -1,6 +1,7 @@
 // App-owned Jukebox runtime controller and lock-free guest-hook bridge.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -58,6 +59,10 @@ class Runtime {
 
   // Synchronously closes open file handles for `game` before re-import directory swap.
   void ReleaseFilesForGame(Game game);
+  // Marks `game` as swapping (blocking new opens/previews for `game`) and releases its handles.
+  void BeginGameSwap(Game game);
+  // Clears the swapping guard after directory swap finishes (or fails/cancels).
+  void EndGameSwap(Game game);
   void ReloadCatalog();
 
   Config GetConfig() const;
@@ -68,12 +73,14 @@ class Runtime {
   std::optional<NowPlayingInfo> NowPlaying() const;
 
  private:
+  bool IsGameSwappingLocked(Game game) const noexcept;
   void OnTrackOpenFailed(uint64_t seq);
   void ApplyResolutionLocked(const Resolution& res, bool is_preview,
                              std::unique_lock<std::mutex>& lk);
 
   mutable std::mutex mu_;
   bool initialized_ = false;
+  std::array<bool, static_cast<size_t>(Game::kCount)> swapping_games_{};
   std::filesystem::path game_root_;
   std::filesystem::path user_data_;
   std::filesystem::path config_path_;

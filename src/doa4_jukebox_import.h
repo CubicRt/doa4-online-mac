@@ -74,7 +74,8 @@ MusicResult ImportGameMusic(Game game, const std::filesystem::path& source,
                             const DecodeCallbacks& decoders,
                             const std::function<bool()>& cancelled,
                             const std::function<void(const MusicProgress&)>& progress,
-                            const std::function<void(Game)>& before_swap_release);
+                            const std::function<void(Game)>& before_swap_release,
+                            const std::function<void(Game)>& after_swap = {});
 
 // Background-thread wrapper around ImportGameMusic with cancellation, bounded shutdown,
 // and optional UI-thread callback marshaling via `post`.
@@ -87,6 +88,7 @@ class Runner {
     double reference_lufs = doa4::jukebox::loudness::kDoa4ReferenceBgmLufs;
     DecodeCallbacks decoders;
     std::function<void(Game)> before_swap_release;
+    std::function<void(Game)> after_swap;
     std::function<void(std::function<void()>)> post;
     std::function<void(const MusicProgress&)> on_progress;
     std::function<void(const MusicResult&)> on_result;

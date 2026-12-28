@@ -4,13 +4,27 @@
 #include <cmath>
 #include <utility>
 
+#ifdef DOA4_JUKEBOX_HOST_TEST
+namespace rex::apu {
+class IAudioSystem {
+ public:
+  virtual ~IAudioSystem() = default;
+  virtual void SetHostMixCallback(
+      std::function<void(std::span<float, doa4::jukebox::kPlayerPlanarFrameSamples>)>) = 0;
+};
+}  // namespace rex::apu
+#define REXLOG_INFO(...) ((void)0)
+#define REXLOG_WARN(...) ((void)0)
+#define REXCVAR_GET(name) (false)
+#else
 #include <rex/apu/audio_system.h>
 #include <rex/logging/log_category.h>
 
 #include "doa4_sdk.h"
-#include "doa4_utf8.h"
 
 REXCVAR_DECLARE(bool, doa4_mute_music);
+#endif
+#include "doa4_utf8.h"
 
 namespace doa4::jukebox {
 
@@ -56,6 +70,7 @@ void Runtime::Initialize(const fs::path& game_root, const fs::path& user_data,
     last_guest_ctx_ = PlayContext{};
     now_playing_.reset();
     play_seq_ = 0u;
+    swapping_games_.fill(false);
     audio_ = audio;
     initialized_ = true;
   }
@@ -114,6 +129,11 @@ void Runtime::SetMusicMuted(bool muted) noexcept {
   player_.SetMuted(muted);
 }
 
+bool Runtime::IsGameSwappingLocked(Game game) const noexcept {
+  const size_t idx = static_cast<size_t>(game);
+  return idx < swapping_games_.size() && swapping_games_[idx];
+}
+
 void Runtime::OnTrackOpenFailed(uint64_t seq) {
   std::lock_guard<std::mutex> lk(mu_);
   if (play_seq_ == seq) {
@@ -136,7 +156,7 @@ void Runtime::ApplyResolutionLocked(const Resolution& res, bool is_preview,
   }
 
   const TrackInfo* track = catalog_.FindById(res.track_id);
-  if (!track || !track->available) {
+  if (!track || !track->available || IsGameSwappingLocked(track->game)) {
     ++play_seq_;
     now_playing_.reset();
     lk.unlock();
@@ -191,7 +211,7 @@ bool Runtime::StartPreview(std::string_view track_id) {
   std::unique_lock<std::mutex> lk(mu_);
   if (!initialized_) return false;
   const TrackInfo* track = catalog_.FindById(track_id);
-  if (!track || !track->available) return false;
+  if (!track || !track->available || IsGameSwappingLocked(track->game)) return false;
 
   TrackInfo copy = *track;
   fs::path root = game_root_;
@@ -231,6 +251,34 @@ void Runtime::ReleaseFilesForGame(Game game) {
     ++play_seq_;
     now_playing_.reset();
     preview_active_ = false;
+  }
+}
+
+void Runtime::BeginGameSwap(Game game) {
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (game == Game::kCount) {
+      swapping_games_.fill(true);
+    } else {
+      const size_t idx = static_cast<size_t>(game);
+      if (idx < swapping_games_.size()) swapping_games_[idx] = true;
+    }
+    if (now_playing_ && (game == Game::kCount || now_playing_->game == game)) {
+      ++play_seq_;
+      now_playing_.reset();
+      preview_active_ = false;
+    }
+  }
+  player_.ReleaseFilesForGame(game);
+}
+
+void Runtime::EndGameSwap(Game game) {
+  std::lock_guard<std::mutex> lk(mu_);
+  if (game == Game::kCount) {
+    swapping_games_.fill(false);
+  } else {
+    const size_t idx = static_cast<size_t>(game);
+    if (idx < swapping_games_.size()) swapping_games_[idx] = false;
   }
 }
 
