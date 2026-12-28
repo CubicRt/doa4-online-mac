@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -813,16 +814,45 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }
       if (skip_front >= file_size) return false;
 
-      // Trim trailing 128-byte ID3v1 tag when present so EOF is not fed metadata bytes.
+      // Trim trailing ID3v1 ("TAG", 128 bytes) and APEv1/v2 ("APETAGEX") tags when present so EOF is not fed metadata.
       uint64_t audio_end = file_size;
-      if (file_size - skip_front >= 128u) {
-        std::array<uint8_t, 3> tag_sig{};
-        ifs.clear();
-        ifs.seekg(static_cast<std::streamoff>(file_size - 128u), std::ios::beg);
-        ifs.read(reinterpret_cast<char*>(tag_sig.data()), 3);
-        if (ifs.gcount() == 3 && tag_sig[0] == 'T' && tag_sig[1] == 'A' && tag_sig[2] == 'G') {
-          audio_end = file_size - 128u;
+      auto load_le32 = [](const uint8_t* p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+      };
+      for (int pass = 0; pass < 2; ++pass) {
+        bool trimmed = false;
+        if (audio_end - skip_front >= 128u) {
+          std::array<uint8_t, 3> tag_sig{};
+          ifs.clear();
+          ifs.seekg(static_cast<std::streamoff>(audio_end - 128u), std::ios::beg);
+          ifs.read(reinterpret_cast<char*>(tag_sig.data()), 3);
+          if (ifs.gcount() == 3 && tag_sig[0] == 'T' && tag_sig[1] == 'A' && tag_sig[2] == 'G') {
+            audio_end -= 128u;
+            trimmed = true;
+          }
         }
+        if (!trimmed && audio_end - skip_front >= 32u) {
+          std::array<uint8_t, 32> ape_ftr{};
+          ifs.clear();
+          ifs.seekg(static_cast<std::streamoff>(audio_end - 32u), std::ios::beg);
+          ifs.read(reinterpret_cast<char*>(ape_ftr.data()), static_cast<std::streamsize>(ape_ftr.size()));
+          if (ifs.gcount() == static_cast<std::streamsize>(ape_ftr.size()) &&
+              std::memcmp(ape_ftr.data(), "APETAGEX", 8) == 0) {
+            const uint32_t version = load_le32(ape_ftr.data() + 8);
+            const uint32_t tag_size = load_le32(ape_ftr.data() + 12);
+            const uint32_t flags = load_le32(ape_ftr.data() + 20);
+            const bool is_footer = (flags & 0x20000000u) == 0u;
+            const bool has_header = (flags & 0x80000000u) != 0u;
+            if ((version == 1000u || version == 2000u) && is_footer && tag_size >= 32u) {
+              const uint64_t total_ape = uint64_t(tag_size) + (has_header ? 32u : 0u);
+              if (total_ape <= audio_end - skip_front) {
+                audio_end -= total_ape;
+                trimmed = true;
+              }
+            }
+          }
+        }
+        if (!trimmed) break;
       }
       if (audio_end <= skip_front) return false;
 
@@ -847,10 +877,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         const auto got = static_cast<size_t>(ifs.gcount());
         if (got == 0u) return false;
         remaining -= got;
+        const bool is_last_chunk = (remaining == 0u);
 
         pcm.clear();
         auto dec_res = decoder.DecodeBytes(std::span<const uint8_t>(chunk.data(), got), pcm, sample_rate, channels);
-        if (!dec_res) return false;
+        if (!dec_res) {
+          if (is_last_chunk && decoded_any) {
+            // Tolerate trailing non-ID3v1/APEv2 metadata or junk padding after valid audio has been decoded.
+            break;
+          }
+          return false;
+        }
 
         if (!pcm.empty() && sample_rate > 0u && channels > 0u) {
           const size_t frames = pcm.size() / channels;
@@ -931,11 +968,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][SUITS] chained import skipped: {}", doa4::vanilla::kOffText);
         return;
       }
-      if (is_menu) {
-        if (SessionLocked() || !doa4::online_view::Describe(OnlineViewIn(false)).suits_import_enabled) {
-          REXLOG_INFO("[doa4][SUITS] chained import skipped: online state changed");
-          return;
-        }
+      if (SessionLocked() || !doa4::online_view::Describe(OnlineViewIn(false)).suits_import_enabled) {
+        REXLOG_INFO("[doa4][SUITS] chained import skipped: online state changed");
+        return;
       }
       const std::filesystem::path ud = UserData();
       if (game_root.empty() || ud.empty()) {
@@ -954,6 +989,21 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                      do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
   }
 
+  // Shared gate for async chained DOA2U costume starts (MenuDialog & kFirstRun) so Rule R60 holds in all lobby/session states.
+  std::string Doa2uChainedImportDisabledWhy() {
+    const doa4::online_view::In in = OnlineViewIn(false);
+    doa4::online_view::Doa2uImportGate gate;
+    gate.flow = doa2u_flow_ != nullptr;
+    gate.windows = doa4::doa2u_import::kWindows;
+    gate.busy = gate.flow && doa2u_flow_->busy();
+    gate.doa3_import_busy = Doa3ImportBusy();
+    gate.vanilla = doa4::vanilla::Running();
+    gate.session_locked = doa4::online_view::LockedInSession(doa4::online_view::Control::kExtras, SessionLocked());
+    gate.online = &in;
+    gate.lobby = Doa2uLobby();
+    return doa4::online_view::Doa2uImportDisabledWhy(gate);
+  }
+
   void StartDoa2uFromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
     if (!do_costumes && !do_music) return;
     const std::filesystem::path game_root = SuitsGameRoot();
@@ -962,17 +1012,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           doa2u_flow_->source() != source) {
         return;
       }
-      const doa4::online_view::In in = OnlineViewIn(false);
-      doa4::online_view::Doa2uImportGate gate;
-      gate.flow = true;
-      gate.windows = doa4::doa2u_import::kWindows;
-      gate.busy = doa2u_flow_->busy();
-      gate.doa3_import_busy = Doa3ImportBusy();
-      gate.vanilla = doa4::vanilla::Running();
-      gate.session_locked = doa4::online_view::LockedInSession(doa4::online_view::Control::kExtras, SessionLocked());
-      gate.online = &in;
-      gate.lobby = Doa2uLobby();
-      const std::string why = doa4::online_view::Doa2uImportDisabledWhy(gate);
+      const std::string why = Doa2uChainedImportDisabledWhy();
       if (!why.empty()) {
         REXLOG_INFO("[doa4][DOA2U-IMPORT] chained import skipped: {}", why);
         return;
@@ -1956,16 +1996,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                     StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData(), [this, folder, doa2u_src] {
                       if (!doa2u_flow_ || doa2u_flow_->busy() ||
                           doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
-                          doa2u_flow_->source() != doa2u_src || doa4::vanilla::Running() ||
-                          !doa4::doa2u_import::kWindows || Doa3ImportBusy()) {
+                          doa2u_flow_->source() != doa2u_src) {
                         return;
                       }
-                      if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
-                        REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                        doa2u_flow_->Start(folder, UserData(), ExeFolder());
-                      } else {
-                        REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                      const std::string why = Doa2uChainedImportDisabledWhy();
+                      if (!why.empty()) {
+                        REXLOG_INFO("[doa4][SETUP] DOA2U chained import skipped: {}", why);
+                        return;
                       }
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
+                      doa2u_flow_->Start(folder, UserData(), ExeFolder());
                     });
                   } else if (doa2u_music) {
                     REXLOG_INFO("[doa4][SETUP] DOA2U music import: starting in background (non-blocking)");
