@@ -1702,6 +1702,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
     ib_entry.topology = topo;
     state.uploaded_ib_keys[ib_key] = ib_entry;
   }
+  state.frame_referenced_ib_keys.insert(ib_key);
 
   const size_t saved_const_pool = state.current_d3d.const_pool.size();
   Draw3DCmd draw{};
@@ -1711,7 +1712,6 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
     return;
   }
   draw.indx_offset = 0;
-  state.frame_referenced_ib_keys.insert(ib_key);
   draw.is_indexed = true;
   draw.ib_cache_key = ib_key;
   draw.index_count = ib_entry.expanded_count;

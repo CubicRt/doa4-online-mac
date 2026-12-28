@@ -526,7 +526,7 @@ rex::IPhysicalMemory* Doa4NativeGraphicsDriver::PhysicalMemory() const noexcept 
   return physical_memory_.load(std::memory_order_acquire);
 }
 
-void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t length) noexcept {
+void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t length) {
   if (length == 0u || phys_addr >= PhysicalDirtyPageTracker::kPhysicalMemorySize) {
     return;
   }

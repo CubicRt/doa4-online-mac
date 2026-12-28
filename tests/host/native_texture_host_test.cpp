@@ -1786,6 +1786,148 @@ void TestDecodePackedMip0AndPhysSize() {
       }
     }
   }
+
+  // 6) Cube 8x8x6 tiled k_DXT1 with packed_mips=1: each face uses offset (x=4, y=0).
+  {
+    constexpr uint32_t kW = 8u;
+    constexpr uint32_t kH = 8u;
+    constexpr uint32_t kBlocksX = kW / 4u;
+    constexpr uint32_t kBlocksY = kH / 4u;
+    constexpr uint32_t kPackX = 4u;
+    constexpr uint32_t kPackY = 0u;
+    constexpr uint32_t kBlockBytes = 8u;
+    constexpr uint32_t kFaceStride = 32u * 8u * 32u;  // 8192 (4KB aligned)
+
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT1, kW, kH, 1u, true, rex::xenos::Endian::k8in16, 0u);
+    f.dimension = rex::xenos::DataDimension::kCube;
+    f.size_2d.stack_depth = 5u;
+    f.packed_mips = 1u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    rex::xenos::TextureFetch f_unpacked = f;
+    f_unpacked.packed_mips = 0u;
+    uint32_t d_unpacked[6]{};
+    PackFetch(f_unpacked, d_unpacked);
+
+    DecodedTextureInfo info_packed;
+    DecodedTextureInfo info_unpacked;
+    CHECK(DescribeGuestTexture(d, &info_packed));
+    CHECK(DescribeGuestTexture(d_unpacked, &info_unpacked));
+    CHECK(info_packed.key != info_unpacked.key);
+
+    const uint32_t single_face_ub =
+        rex::xenos::GetTiledAddressUpperBound2D(kPackX + kBlocksX, kPackY + kBlocksY, 32u, 3u);
+    const uint32_t expected_total = 5u * kFaceStride + single_face_ub;
+    CHECK(info_packed.phys_size_bytes == expected_total);
+
+    std::vector<uint8_t> mem(expected_total, 0x77u);
+    for (uint32_t face = 0u; face < 6u; ++face) {
+      uint8_t* face_base = mem.data() + static_cast<size_t>(face) * kFaceStride;
+      for (uint32_t by = 0u; by < kBlocksY; ++by) {
+        for (uint32_t bx = 0u; bx < kBlocksX; ++bx) {
+          const int32_t off_bad = rex::xenos::GetTiledOffset2D(
+              static_cast<int32_t>(bx), static_cast<int32_t>(by), 32u, 3u);
+          std::memset(face_base + off_bad, 0xEE, kBlockBytes);
+
+          const int32_t off_good = rex::xenos::GetTiledOffset2D(
+              static_cast<int32_t>(kPackX + bx), static_cast<int32_t>(kPackY + by), 32u, 3u);
+          CHECK(off_good >= 0 && static_cast<uint32_t>(off_good) + kBlockBytes <= single_face_ub);
+          for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+            face_base[static_cast<size_t>(off_good) + i] =
+                static_cast<uint8_t>((face * 37u + by * 13u + bx * 5u + i) & 0xFFu);
+          }
+        }
+      }
+    }
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo out_info;
+    CHECK(!DecodeGuestTextureMip0(d, mem.data(), expected_total - 1u, &upload, &out_info));
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), expected_total, &upload, &out_info));
+    CHECK(upload.dimension == NativeTextureDimension::kCube);
+    CHECK(upload.depth_or_layers == 6u);
+    CHECK(out_info.phys_size_bytes == expected_total);
+    for (uint32_t face = 0u; face < 6u; ++face) {
+      const uint8_t* face_out =
+          upload.pixels.data() + static_cast<size_t>(face) * upload.slice_pitch_bytes;
+      for (uint32_t by = 0u; by < kBlocksY; ++by) {
+        for (uint32_t bx = 0u; bx < kBlocksX; ++bx) {
+          const uint8_t* blk = face_out + static_cast<size_t>(by * kBlocksX + bx) * kBlockBytes;
+          for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+            const uint8_t expected =
+                static_cast<uint8_t>((face * 37u + by * 13u + bx * 5u + (i ^ 1u)) & 0xFFu);
+            CHECK(blk[i] == expected);
+          }
+        }
+      }
+    }
+  }
+
+  // 7) >16 x >16 (32x32 tiled k_DXT1) with packed_mips=1 keeps mip-0 offset at (0, 0, 0).
+  {
+    constexpr uint32_t kW = 32u;
+    constexpr uint32_t kH = 32u;
+    constexpr uint32_t kBlocksX = kW / 4u;
+    constexpr uint32_t kBlocksY = kH / 4u;
+    constexpr uint32_t kBlockBytes = 8u;
+
+    uint32_t px = 99u;
+    uint32_t py = 99u;
+    uint32_t pz = 99u;
+    CHECK(!rex::xenos::GetPackedMipOffset(kW, kH, 1u, rex::xenos::TextureFormat::k_DXT1, 0u, px, py,
+                                          pz));
+    CHECK(px == 0u && py == 0u && pz == 0u);
+
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT1, kW, kH, 1u, true, rex::xenos::Endian::k8in16, 0u);
+    f.packed_mips = 1u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    rex::xenos::TextureFetch f_unpacked = f;
+    f_unpacked.packed_mips = 0u;
+    uint32_t d_unpacked[6]{};
+    PackFetch(f_unpacked, d_unpacked);
+
+    DecodedTextureInfo info_packed;
+    DecodedTextureInfo info_unpacked;
+    CHECK(DescribeGuestTexture(d, &info_packed));
+    CHECK(DescribeGuestTexture(d_unpacked, &info_unpacked));
+    CHECK(info_packed.key != info_unpacked.key);
+
+    const uint32_t expected_ub =
+        rex::xenos::GetTiledAddressUpperBound2D(kBlocksX, kBlocksY, 32u, 3u);
+    CHECK(info_packed.phys_size_bytes == expected_ub);
+    CHECK(info_unpacked.phys_size_bytes == expected_ub);
+
+    std::vector<uint8_t> mem(expected_ub, 0u);
+    for (uint32_t by = 0u; by < kBlocksY; ++by) {
+      for (uint32_t bx = 0u; bx < kBlocksX; ++bx) {
+        const int32_t off =
+            rex::xenos::GetTiledOffset2D(static_cast<int32_t>(bx), static_cast<int32_t>(by), 32u, 3u);
+        for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+          mem[static_cast<size_t>(off) + i] =
+              static_cast<uint8_t>((by * 29u + bx * 11u + i * 3u + 1u) & 0xFFu);
+        }
+      }
+    }
+
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    for (uint32_t by = 0u; by < kBlocksY; ++by) {
+      for (uint32_t bx = 0u; bx < kBlocksX; ++bx) {
+        const uint8_t* blk =
+            upload.pixels.data() + static_cast<size_t>(by * kBlocksX + bx) * kBlockBytes;
+        for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+          const uint8_t expected =
+              static_cast<uint8_t>((by * 29u + bx * 11u + (i ^ 1u) * 3u + 1u) & 0xFFu);
+          CHECK(blk[i] == expected);
+        }
+      }
+    }
+  }
 }
 
 }  // namespace

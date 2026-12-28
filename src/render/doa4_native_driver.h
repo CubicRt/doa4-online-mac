@@ -57,7 +57,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
-  void WatchPhysicalRange(uint32_t phys_addr, uint32_t length) noexcept;
+  void WatchPhysicalRange(uint32_t phys_addr, uint32_t length);
   PhysicalDirtyPageTracker& WriteTracker() noexcept { return write_tracker_; }
 
   // Thread-safe guest shader registration and eviction handoff.
@@ -92,10 +92,11 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
    public:
     explicit WriteWatchListener(PhysicalDirtyPageTracker* tracker) noexcept : tracker_(tracker) {}
     rex::PhysicalRange OnPhysicalWrite(rex::PhysicalRange range, bool /*exact*/) override {
-      if (tracker_ != nullptr && tracker_->RecordWriteAndCheckOverlap(range.address, range.length)) {
-        return range;
+      if (tracker_ == nullptr) {
+        return rex::PhysicalRange{0u, 0xFFFFFFFFu};
       }
-      return rex::PhysicalRange{0u, 0xFFFFFFFFu};
+      (void)tracker_->RecordWriteAndCheckOverlap(range.address, range.length);
+      return range;
     }
 
    private:

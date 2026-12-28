@@ -2105,6 +2105,100 @@ void TestScalarClampedPsPatchedMiniAndXenosF16() {
     RecordCompiled("alu_clamped_scalar_ps_unclamped", XenosShaderStage::kVertex, res);
   }
 
+  // 1b) Bug #3 edge cases:
+  //   (a) IsScalarClamped() && smask == 0u && ScaOpUpdatesPs(sop): pure ps update stays unclamped.
+  //   (b) IsScalarClamped() && !ScaOpUpdatesPs(sop): clamped kRetainPrev writes saturate(ps) without updating ps.
+  //   (c) Clamped scalar export (oC0): exports saturate(sca_raw) to oC0.w and assigns unclamped sca_raw to ps.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 3u, MakeSeq({false, false, false}), true),
+    };
+    AluSpec pure_ps_clamped;
+    pure_ps_clamped.sca_op = AluScalarOpcode::kAdds;
+    pure_ps_clamped.sca_dst = 1u;
+    pure_ps_clamped.sca_mask = 0u;  // smask == 0: pure ps update!
+    pure_ps_clamped.sca_clamp = true;
+    pure_ps_clamped.s3_temp = true;
+    pure_ps_clamped.s3_reg = 0u;
+    pure_ps_clamped.s3_swiz = MakeScaSwiz(0u, 1u);
+
+    AluSpec clamped_retain;
+    clamped_retain.sca_op = AluScalarOpcode::kRetainPrev;
+    clamped_retain.sca_dst = 1u;
+    clamped_retain.sca_mask = 0x1u;  // r1.x = saturate(ps), must NOT overwrite ps!
+    clamped_retain.sca_clamp = true;
+
+    AluSpec clamped_export;
+    clamped_export.is_export = true;
+    clamped_export.vec_op = AluVectorOpcode::kMax;
+    clamped_export.vec_dst = static_cast<uint32_t>(ExportRegister::kPSColor0);
+    clamped_export.vec_mask = 0x7u;  // oC0.xyz
+    clamped_export.s1_temp = true;
+    clamped_export.s1_reg = 1u;
+    clamped_export.s2_temp = true;
+    clamped_export.s2_reg = 1u;
+    clamped_export.sca_op = AluScalarOpcode::kAdds;
+    clamped_export.sca_mask = 0x8u;  // oC0.w
+    clamped_export.sca_clamp = true;
+    clamped_export.s3_temp = true;
+    clamped_export.s3_reg = 0u;
+    clamped_export.s3_swiz = MakeScaSwiz(2u, 3u);
+
+    std::vector<RawInstr> body = {
+        MakeAlu(pure_ps_clamped),
+        MakeAlu(clamped_retain),
+        MakeAlu(clamped_export),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 2u << 8u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    // (a) pure ps update: sca_raw -> ps, no r[1] write in that block.
+    const size_t p_a = res.hlsl.find("float sca_raw = (r[0].x + r[0].y);");
+    CHECK(p_a != std::string::npos);
+    if (p_a != std::string::npos) {
+      const size_t end_a = res.hlsl.find('}', p_a);
+      CHECK(end_a != std::string::npos);
+      if (end_a != std::string::npos) {
+        const std::string blk_a = res.hlsl.substr(p_a, end_a - p_a);
+        CHECK(Contains(blk_a, "ps = sca_raw;"));
+        CHECK(!Contains(blk_a, "r[1]."));
+      }
+    }
+    // (b) clamped kRetainPrev: float sca_res = saturate(ps); r[1].x = sca_res; no ps = assignment.
+    const size_t p_b = res.hlsl.find("float sca_res = saturate(ps);");
+    CHECK(p_b != std::string::npos);
+    if (p_b != std::string::npos) {
+      const size_t end_b = res.hlsl.find('}', p_b);
+      CHECK(end_b != std::string::npos);
+      if (end_b != std::string::npos) {
+        const std::string blk_b = res.hlsl.substr(p_b, end_b - p_b);
+        CHECK(Contains(blk_b, "r[1].x = sca_res;"));
+        CHECK(!Contains(blk_b, "ps ="));
+      }
+    }
+    // (c) clamped scalar export to oC0.w: saturate(sca_raw) -> oC0.w, unclamped sca_raw -> ps.
+    const size_t p_c = res.hlsl.find("float sca_raw = (r[0].z + r[0].w);");
+    CHECK(p_c != std::string::npos);
+    if (p_c != std::string::npos) {
+      const size_t end_c = res.hlsl.find('}', p_c);
+      CHECK(end_c != std::string::npos);
+      if (end_c != std::string::npos) {
+        const std::string blk_c = res.hlsl.substr(p_c, end_c - p_c);
+        CHECK(Contains(blk_c, "float sca_res = saturate(sca_raw);"));
+        CHECK(Contains(blk_c, "oC0.w = sca_res;"));
+        CHECK(Contains(blk_c, "ps = sca_raw;"));
+      }
+    }
+    RecordCompiled("alu_clamped_scalar_edge_cases", XenosShaderStage::kPixel, res);
+  }
+
   // 2) Bug #6a: ResolveVertexFetch derives r.is_mini from patch.orig_dwords (not raw_op).
   {
     std::vector<RawCf> cfs = {
