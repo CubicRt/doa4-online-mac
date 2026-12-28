@@ -5,9 +5,10 @@
 //   0x830AD1B2 (u8)  current scene state (4 = active fight scene 82403CE8; scene dispatcher 82403200)
 //   0x830ACF85 (u8)  fight state byte (2 = active fight round)
 //   0x82FCC952 (u8)  fight phase (1 = intro, 2/3 = active fight, 4/5/6 = KO/win/outro)
-//   0x82FCCC3F (u8)  pause / freeze byte (0 = running, non-zero = paused/held)
+//   0x82FCCC3F (u8)  pause / freeze byte (0 = running, non-zero = paused/held or online netcode stall)
+//   0x83033A7B (u8)  in-fight pause menu overlay byte (0 = closed, non-zero = pause/quit menu open)
 //   0x83036A30 (u8)  watch-replay flag (0 = live fight, non-zero = watching saved replay)
-//   0x8310B784 (u32) retail DOA ONLINE flag (0 = offline, non-zero = DOA ONLINE room/match)
+//   0x8310B784 (u32) retail DOA ONLINE flag (0 = offline, non-zero = DOA ONLINE room/match; logged only)
 //   0x830B8CBC (f32) global time scale (1.0 normal; 0.1..1.0 during KO slow motion 823F3880)
 #pragma once
 
@@ -29,6 +30,7 @@ inline constexpr uint8_t kFightPhaseActiveA = 2u;
 inline constexpr uint8_t kFightPhaseActiveB = 3u;
 
 inline constexpr uint32_t kPauseFlagAddr = 0x82FCCC3Fu;
+inline constexpr uint32_t kPauseMenuStateAddr = 0x83033A7Bu;
 inline constexpr uint32_t kReplayFlagAddr = 0x83036A30u;
 inline constexpr uint32_t kRetailOnlineFlagAddr = 0x8310B784u;
 inline constexpr uint32_t kTimeScaleAddr = 0x830B8CBCu;
@@ -38,6 +40,7 @@ struct SceneSample {
   uint8_t fight_state = 0;
   uint8_t fight_phase = 0;
   uint8_t pause_flag = 0;
+  uint8_t pause_menu = 0;
   uint8_t replay_flag = 0;
   uint32_t retail_online = 0;
   float time_scale = 1.0f;
@@ -45,15 +48,16 @@ struct SceneSample {
   bool freecam_active = false;
 };
 
-// True during an unpaused, full-speed live fight (offline or DOA4 Online PC netplay; stands down in menus, loading,
-// round intros/outros, KO slow-motion, pause, saved replays, free camera, and retail Xbox Live DOA ONLINE).
+// True during an unpaused, full-speed live fight (offline, DOA4 Online PC netplay, or DOA ONLINE fighters and
+// spectators; stands down in menus, loading, round intros/outros, KO slow-motion, pause/stalls, online pause overlay,
+// saved replays, and free camera).
 constexpr bool SceneAllowsUnlocked(const SceneSample& s) {
   if (s.freecam_active) return false;
-  if (s.retail_online != 0u) return false;
   if (s.scene_state != kSceneFight) return false;
   if (s.fight_state != kFightStateRound) return false;
   if (s.fight_phase != kFightPhaseActiveA && s.fight_phase != kFightPhaseActiveB) return false;
   if (s.pause_flag != 0u) return false;
+  if (s.pause_menu != 0u) return false;
   if (s.replay_flag != 0u) return false;
   if (!(s.time_scale >= 0.99f)) return false;
   return true;
