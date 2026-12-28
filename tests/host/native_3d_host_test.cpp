@@ -891,18 +891,18 @@ void TestEnqueueFrameEvictionsRunBeforeCopySplit() {
     CHECK(q.current_frame.size() == 1u);
     CHECK(q.current_frame[0].addr_or_handle == 0x5000u);
 
-    // Discard frame while has_existing_frame == true: run_before_copy==true STILL routes directly
-    // to prior_frame, while run_before_copy==false stays in current_frame.
+    // Discard frame while has_existing_frame == true: BOTH run_before_copy==true and false must
+    // wait in current_frame so the still-pending earlier frame cannot lose resources before render.
     std::vector<EvictResourceCmd> in_disc = {
         EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x6000u, true},
         EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, 0x7000u, false},
     };
     EnqueueFrameEvictions(q, true, true, std::move(in_disc));
-    CHECK(q.prior_frame.size() == 5u);
-    CHECK(q.prior_frame[4].addr_or_handle == 0x6000u && q.prior_frame[4].run_before_copy);
-    CHECK(q.current_frame.size() == 2u);
+    CHECK(q.prior_frame.size() == 4u);
+    CHECK(q.current_frame.size() == 3u);
     CHECK(q.current_frame[0].addr_or_handle == 0x5000u);
-    CHECK(q.current_frame[1].addr_or_handle == 0x7000u && !q.current_frame[1].run_before_copy);
+    CHECK(q.current_frame[1].addr_or_handle == 0x6000u && q.current_frame[1].run_before_copy);
+    CHECK(q.current_frame[2].addr_or_handle == 0x7000u && !q.current_frame[2].run_before_copy);
   }
 
   // Discard frame with no existing frame: both true and false go to prior_frame in FIFO order.

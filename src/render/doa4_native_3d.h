@@ -908,11 +908,19 @@ inline void EnqueueFrameEvictions(FrameEvictionQueues& queues,
                                   bool has_existing_frame,
                                   bool incoming_is_discard,
                                   std::vector<EvictResourceCmd>&& incoming) {
-  if (!incoming_is_discard && has_existing_frame) {
+  if (incoming_is_discard) {
+    if (has_existing_frame) {
+      AppendEvictions(queues.current_frame, std::move(incoming));
+    } else {
+      AppendEvictions(queues.prior_frame, std::move(incoming));
+    }
+    return;
+  }
+  if (has_existing_frame) {
     AppendEvictions(queues.prior_frame, std::move(queues.current_frame));
   }
   for (const EvictResourceCmd& ev : incoming) {
-    if (ev.run_before_copy || (incoming_is_discard && !has_existing_frame)) {
+    if (ev.run_before_copy) {
       queues.prior_frame.push_back(ev);
     } else {
       queues.current_frame.push_back(ev);

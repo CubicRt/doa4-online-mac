@@ -575,7 +575,8 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
     // Review Focus #1: coalesce texture & buffer uploads and always retain evictions
     // independently of overwriting latest_bundle_ or discard swaps.
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    if (!discard && (!pending_uploads_.empty() || !pending_buf_uploads_.empty())) {
+    if ((!discard || !has_latest_frame_) &&
+        (!pending_uploads_.empty() || !pending_buf_uploads_.empty())) {
       std::unordered_set<uint32_t> obsolete_tex_phys;
       std::unordered_set<uint32_t> obsolete_vb_phys;
       std::unordered_set<uint32_t> obsolete_ib_phys;
@@ -591,13 +592,13 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
           obsolete_ib_phys.insert(ev.addr_or_handle);
         }
       };
-      if (has_latest_frame_) {
+      if (!discard && has_latest_frame_) {
         for (const EvictResourceCmd& ev : pending_evictions_.current_frame) {
           record_obsolete(ev);
         }
       }
       for (const EvictResourceCmd& ev : evictions) {
-        if (ev.run_before_copy) {
+        if (discard || ev.run_before_copy) {
           record_obsolete(ev);
         }
       }
