@@ -1,12 +1,17 @@
-// UI-thread SDL_GPU 2D/video resource manager, command executor, and swapchain blit backend.
+// UI-thread SDL_GPU 2D/3D/video resource manager, command executor, and swapchain blit backend.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
 #include "render/doa4_native_2d.h"
+#include "render/doa4_native_3d.h"
+#include "render/doa4_native_shader_cache.h"
 
 struct SDL_GPUBuffer;
 struct SDL_GPUCommandBuffer;
@@ -25,13 +30,21 @@ class Doa4NativeBackend {
     uint64_t frames_executed = 0;
     uint64_t draws_executed = 0;
     uint64_t yuv_draws_executed = 0;
+    uint64_t draws_3d_executed = 0;
     uint64_t textures_uploaded = 0;
     uint64_t textures_unique = 0;
     uint64_t textures_failed = 0;
     uint64_t resolves_executed = 0;
+    uint64_t depth_resolves_executed = 0;
     uint64_t rt_aliases = 0;
     uint64_t offscreen_rts = 0;
     uint64_t pipeline_count = 0;
+    uint64_t shaders_tier2_compiled = 0;
+    uint64_t shaders_tier2_cached = 0;
+    uint64_t shaders_tier2_failed = 0;
+    uint64_t vbs_cached = 0;
+    uint64_t ibs_cached = 0;
+    uint64_t evictions_executed = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -40,12 +53,23 @@ class Doa4NativeBackend {
   Doa4NativeBackend(const Doa4NativeBackend&) = delete;
   Doa4NativeBackend& operator=(const Doa4NativeBackend&) = delete;
 
-  bool Initialize(SDL_GPUDevice* device, uint32_t render_w, uint32_t render_h);
+  bool Initialize(SDL_GPUDevice* device,
+                  uint32_t render_w,
+                  uint32_t render_h,
+                  const std::filesystem::path& shader_cache_dir = {});
+  void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
   void Shutdown();
   bool HasExecutedFrame() const noexcept;
+
+  // Thread-safe guest-to-UI shader registration and eviction handoff.
+  void RegisterGuestShader(uint32_t handle, ParsedGuestShader shader);
+  void EvictGuestShader(uint32_t handle);
+  void ClearGuestShaders();
+
   void ExecuteFrame(SDL_GPUCommandBuffer* cmd,
-                    const NativeFrameCommands& frame,
-                    std::vector<TextureUploadCmd>& uploads);
+                    const NativeFrameBundle& bundle,
+                    std::vector<TextureUploadCmd>& tex_uploads,
+                    std::vector<BufferUploadCmd>& buf_uploads);
   bool BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
                        SDL_GPUTexture* swapchain,
                        uint32_t swap_w,
@@ -58,7 +82,24 @@ class Doa4NativeBackend {
     SDL_GPUTexture* texture = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t depth_or_layers = 1;
     int32_t format = 0;  // SDL_GPUTextureFormat
+    NativeTextureDimension dimension = NativeTextureDimension::k2D;
+    uint32_t phys_addr = 0;
+    uint64_t approx_bytes = 0;
+    uint64_t last_used_frame = 0;
+  };
+
+  struct CachedBuffer {
+    SDL_GPUBuffer* buffer = nullptr;
+    uint32_t size = 0;
+    uint32_t phys_addr = 0;
+    uint64_t last_used_frame = 0;
+  };
+
+  struct GuestShaderEntry {
+    std::shared_ptr<const ParsedGuestShader> parsed;
+    uint64_t generation = 0;
   };
 
   struct PipelineKey {
@@ -68,28 +109,145 @@ class Doa4NativeBackend {
     bool operator==(const PipelineKey&) const noexcept = default;
   };
 
+  struct HelperPipelineKey {
+    uint8_t kind = 0;  // 0 = clear_rect, 1 = depth_resolve
+    bool has_color = false;
+    int32_t color_fmt = 0;
+    bool has_depth = false;
+    uint8_t color_write_mask = 0x0Fu;
+    bool clear_depth = false;
+    bool clear_stencil = false;
+    bool operator==(const HelperPipelineKey&) const noexcept = default;
+  };
+
+  struct Tier2DepthStencilKey {
+    bool enable_depth_test = false;
+    bool enable_depth_write = false;
+    uint8_t depth_func = 7u;
+    bool enable_stencil_test = false;
+    uint8_t front_stencil_func = 7u;
+    uint8_t front_fail_op = 0u;
+    uint8_t front_pass_op = 0u;
+    uint8_t front_depth_fail_op = 0u;
+    uint8_t back_stencil_func = 7u;
+    uint8_t back_fail_op = 0u;
+    uint8_t back_pass_op = 0u;
+    uint8_t back_depth_fail_op = 0u;
+    uint8_t stencil_compare_mask = 0xFFu;
+    uint8_t stencil_write_mask = 0xFFu;
+    bool operator==(const Tier2DepthStencilKey&) const noexcept = default;
+  };
+
+  struct Tier2RasterizerKey {
+    uint8_t cull_mode = 0u;
+    bool front_face_cw = false;
+    bool fill_wireframe = false;
+    bool enable_depth_bias = false;
+    uint32_t depth_bias_constant_bits = 0u;
+    uint32_t slope_scale_depth_bias_bits = 0u;
+    bool enable_depth_clip = true;
+    bool operator==(const Tier2RasterizerKey&) const noexcept = default;
+  };
+
+  struct Tier2PipelineKey {
+    uint64_t vs_shader_id = 0u;
+    uint64_t ps_shader_id = 0u;  // 0 = ps_dummy_depth_
+    int32_t color_fmt = 0;
+    bool has_color = false;
+    int32_t depth_fmt = 0;
+    bool has_depth = false;
+    NativeBlendKey blend_key{};
+    Tier2DepthStencilKey ds_key{};
+    Tier2RasterizerKey rast_key{};
+    NativePrimTopology topology = NativePrimTopology::kTriangleList;
+    bool operator==(const Tier2PipelineKey&) const noexcept = default;
+  };
+
+  struct Tier2ShaderKey {
+    uint32_t handle = 0u;
+    uint64_t generation = 0u;
+    uint64_t decl_hash = 0u;
+    bool force_positional_interp = false;
+    std::vector<uint8_t> extra_sems;
+    bool operator==(const Tier2ShaderKey&) const noexcept = default;
+  };
+
+  struct Tier2ShaderEntry {
+    uint64_t shader_id = 0u;
+    uint32_t handle = 0u;
+    SDL_GPUShader* shader = nullptr;
+    bool failed = false;
+    uint32_t num_samplers = 0u;
+    uint32_t num_storage_buffers = 0u;
+    std::vector<XenosUsedSamplerBinding> samplers;
+    std::vector<XenosUsedVfetchBinding> vfetch_buffers;
+    std::vector<uint8_t> semantic_ids;
+  };
+
   struct SamplerKeyHash {
     size_t operator()(const NativeSamplerKey& k) const noexcept;
   };
-
   struct PipelineKeyHash {
     size_t operator()(const PipelineKey& k) const noexcept;
+  };
+  struct HelperPipelineKeyHash {
+    size_t operator()(const HelperPipelineKey& k) const noexcept;
+  };
+  struct Tier2PipelineKeyHash {
+    size_t operator()(const Tier2PipelineKey& k) const noexcept;
+  };
+  struct Tier2ShaderKeyHash {
+    size_t operator()(const Tier2ShaderKey& k) const noexcept;
   };
 
   SDL_GPUShader* CreateShaderFromBytecode(const struct ShaderBytecode& bc, bool is_vertex);
   SDL_GPUShader* SelectFragmentShader(NativeShaderKind kind) const noexcept;
+  SDL_GPUTexture* GetFallbackTextureForDim(uint8_t dim) const noexcept;
   SDL_GPUSampler* GetOrCreateSampler(const NativeSamplerKey& key);
   SDL_GPUGraphicsPipeline* GetOrCreatePipeline(NativeShaderKind kind,
                                                const NativeBlendKey& blend_key,
                                                int32_t sdl_format);
+  SDL_GPUGraphicsPipeline* GetOrCreateHelperPipeline(const HelperPipelineKey& key);
+  SDL_GPUGraphicsPipeline* GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
+                                                    SDL_GPUShader* vs,
+                                                    SDL_GPUShader* ps);
   SDL_GPUTexture* GetOrCreateRenderTarget(std::unordered_map<uint32_t, CachedTexture>& cache,
                                           uint32_t key,
                                           uint32_t width,
                                           uint32_t height,
+                                          int32_t sdl_format,
+                                          uint32_t usage,
                                           uint32_t* out_w,
                                           uint32_t* out_h);
+  const Tier2ShaderEntry* GetOrCompileTier2Shader(
+      uint32_t handle,
+      const GuestShaderEntry& entry,
+      const GuestVertexDeclKey* decl,
+      uint64_t decl_hash,
+      bool force_positional_interp,
+      const std::vector<uint8_t>& extra_zero_vs_sems);
+  const Tier2ShaderEntry* GetOrCompileTier2VsForPs(const GuestShaderEntry& vs_guest,
+                                                   uint32_t vs_handle,
+                                                   const GuestVertexDeclKey* decl,
+                                                   uint64_t decl_hash,
+                                                   bool force_pos,
+                                                   const Tier2ShaderEntry* ps_entry);
+
+  bool EnsureTransferBuffer(SDL_GPUTransferBuffer** buf, uint32_t* cap, uint32_t needed_bytes);
+  bool EnsureGpuBuffer(SDL_GPUBuffer** buf,
+                       uint32_t* cap,
+                       uint32_t usage,
+                       uint32_t needed_bytes);
   bool EnsureTextureTransferBuffer(uint32_t needed_bytes);
   bool EnsureVertexBuffers(uint32_t needed_bytes);
+  bool EnsureBufferTransferBuffer(uint32_t needed_bytes);
+  bool EnsureInline3DBuffers(uint32_t vb_bytes, uint32_t ib_bytes);
+
+  void DrainPendingShaderEvictions();
+  void EvictShaderHandleOnUiThread(uint32_t handle);
+  void ExecuteEviction(const EvictResourceCmd& ev);
+  void EnforceCacheCaps(uint64_t current_frame);
+  void UpdatePipelineCount() noexcept;
 
   SDL_GPUDevice* device_ = nullptr;
   uint32_t render_w_ = 0;
@@ -98,15 +256,25 @@ class Doa4NativeBackend {
   SDL_GPUTexture* main_color_ = nullptr;
   SDL_GPUTexture* main_depth_ = nullptr;
   SDL_GPUTexture* white_tex_ = nullptr;
+  SDL_GPUTexture* white_cube_ = nullptr;
+  SDL_GPUTexture* white_3d_ = nullptr;
   bool white_tex_uploaded_ = false;
+  bool white_cube_uploaded_ = false;
+  bool white_3d_uploaded_ = false;
 
   SDL_GPUShader* vs_blit_ = nullptr;
   SDL_GPUShader* ps_untextured_ = nullptr;
   SDL_GPUShader* ps_textured_ = nullptr;
   SDL_GPUShader* ps_paletted_ = nullptr;
   SDL_GPUShader* ps_yuv_ = nullptr;
+  SDL_GPUShader* vs_clear_rect_ = nullptr;
+  SDL_GPUShader* ps_clear_rect_ = nullptr;
+  SDL_GPUShader* ps_depth_resolve_ = nullptr;
+  SDL_GPUShader* ps_dummy_depth_ = nullptr;
   bool logged_missing_shaders_ = false;
   bool logged_pipeline_failure_ = false;
+  uint32_t logged_tier2_shader_failures_ = 0;
+  uint32_t logged_tier2_pipeline_failures_ = 0;
 
   SDL_GPUBuffer* vertex_buf_ = nullptr;
   uint32_t vertex_buf_capacity_ = 0;
@@ -115,11 +283,43 @@ class Doa4NativeBackend {
   SDL_GPUTransferBuffer* tex_transfer_buf_ = nullptr;
   uint32_t tex_transfer_capacity_ = 0;
 
+  SDL_GPUBuffer* dummy_vb_ = nullptr;
+  bool dummy_vb_uploaded_ = false;
+  SDL_GPUBuffer* inline_3d_vb_ = nullptr;
+  uint32_t inline_3d_vb_capacity_ = 0;
+  SDL_GPUBuffer* inline_3d_ib_ = nullptr;
+  uint32_t inline_3d_ib_capacity_ = 0;
+  SDL_GPUTransferBuffer* buf_transfer_buf_ = nullptr;
+  uint32_t buf_transfer_capacity_ = 0;
+
   std::unordered_map<uint64_t, CachedTexture> texture_cache_;
+  uint64_t texture_cache_bytes_ = 0;
   std::unordered_map<uint32_t, CachedTexture> offscreen_rts_;
+  std::unordered_map<uint32_t, CachedTexture> offscreen_depths_;
   std::unordered_map<uint32_t, CachedTexture> rt_aliases_;
+  std::unordered_map<uint32_t, CachedTexture> depth_aliases_;
+
+  std::unordered_map<uint64_t, CachedBuffer> vb_cache_;
+  uint64_t vb_cache_bytes_ = 0;
+  std::unordered_map<uint64_t, CachedBuffer> ib_cache_;
+  uint64_t ib_cache_bytes_ = 0;
+
   std::unordered_map<NativeSamplerKey, SDL_GPUSampler*, SamplerKeyHash> sampler_cache_;
   std::unordered_map<PipelineKey, SDL_GPUGraphicsPipeline*, PipelineKeyHash> pipeline_cache_;
+  std::unordered_map<HelperPipelineKey, SDL_GPUGraphicsPipeline*, HelperPipelineKeyHash>
+      helper_pipeline_cache_;
+  std::unordered_map<Tier2PipelineKey, SDL_GPUGraphicsPipeline*, Tier2PipelineKeyHash>
+      tier2_pipeline_cache_;
+
+  std::mutex guest_shaders_mutex_;
+  std::unordered_map<uint32_t, GuestShaderEntry> guest_shaders_;
+  std::vector<uint32_t> pending_shader_evictions_;
+  uint64_t next_guest_shader_gen_ = 1u;
+
+  std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_vs_cache_;
+  std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_ps_cache_;
+  uint64_t next_tier2_shader_id_ = 1u;
+  NativeShaderCache shader_cache_;
 
   Stats stats_{};
 };

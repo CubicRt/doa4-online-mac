@@ -1,4 +1,4 @@
-// DOA4 native SDL_GPU graphics driver (Phase 0 skeleton + ImGui overlay backend).
+// DOA4 native SDL_GPU graphics driver (Phase 1C 2D/3D backend + ImGui overlay backend).
 #pragma once
 
 #include <atomic>
@@ -15,7 +15,9 @@
 #include <rex/utility.h>
 
 #include "render/doa4_native_2d.h"
+#include "render/doa4_native_3d.h"
 #include "render/doa4_native_backend.h"
+#include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_sync.h"
 
 struct ImGuiContext;
@@ -55,6 +57,17 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
+
+  // Thread-safe guest shader registration and eviction handoff.
+  void RegisterGuestShader(uint32_t handle, ParsedGuestShader shader);
+  void EvictGuestShader(uint32_t handle);
+
+  // Phase 1C bundled 2D+3D frame submission.
+  bool SubmitNativeFrame(NativeFrameBundle&& bundle,
+                         std::vector<TextureUploadCmd>&& tex_uploads,
+                         std::vector<BufferUploadCmd>&& buf_uploads,
+                         bool gpu_discard_active);
+  // Phase 1B backwards-compatible forwarding overload (Pre-flight Ruling #3).
   bool SubmitNativeFrame(NativeFrameCommands&& frame,
                          std::vector<TextureUploadCmd>&& uploads,
                          bool gpu_discard_active);
@@ -102,8 +115,9 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   FramePacer60Hz swap_pacer_{};
   Doa4NativeBackend backend_{};
   std::mutex frame_mutex_;
-  NativeFrameCommands latest_frame_{};
+  NativeFrameBundle latest_bundle_{};
   std::vector<TextureUploadCmd> pending_uploads_{};
+  std::vector<BufferUploadCmd> pending_buf_uploads_{};
   bool has_latest_frame_ = false;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;

@@ -15,6 +15,7 @@
 #include <rex/chrono.h>
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
+#include <rex/path_settings.h>
 #include <rex/platform/thread.h>
 #include <rex/savestate.h>
 
@@ -151,7 +152,8 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   const int32_t scale = std::clamp(rex::cvar::Query<int32_t>("resolution_scale"), 1, 4);
   const uint32_t render_w = static_cast<uint32_t>(1280 * scale);
   const uint32_t render_h = static_cast<uint32_t>(720 * scale);
-  if (!backend_.Initialize(device_, render_w, render_h)) {
+  const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
+  if (!backend_.Initialize(device_, render_w, render_h, shader_cache_dir)) {
     REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
   }
 
@@ -183,6 +185,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
   DetachTitle();
 
   physical_memory_.store(&memory, std::memory_order_release);
+  backend_.SetShaderCacheDir(REX_PATHS().cache_root.Get());
   guest_interrupts_ = &interrupts;
   rex::IGuestInterrupts* const interrupts_ptr = &interrupts;
   swap_pacer_.Reset();
@@ -222,6 +225,7 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   physical_memory_.store(nullptr, std::memory_order_release);
   guest_interrupts_ = nullptr;
   detached_tex_failed_cap_.fetch_add(CaptureGetTexFailedCount(), std::memory_order_relaxed);
+  backend_.ClearGuestShaders();
   CaptureReset();
 }
 
@@ -260,26 +264,35 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     return false;
   }
 
-  NativeFrameCommands local_frame;
-  std::vector<TextureUploadCmd> local_uploads;
+  NativeFrameBundle local_bundle;
+  std::vector<TextureUploadCmd> local_tex_uploads;
+  std::vector<BufferUploadCmd> local_buf_uploads;
   bool have_frame = false;
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    local_uploads = std::move(pending_uploads_);
+    local_tex_uploads = std::move(pending_uploads_);
     pending_uploads_.clear();
+    local_buf_uploads = std::move(pending_buf_uploads_);
+    pending_buf_uploads_.clear();
     if (has_latest_frame_) {
-      local_frame = std::move(latest_frame_);
-      latest_frame_.Clear();
+      local_bundle = std::move(latest_bundle_);
+      latest_bundle_.Clear();
       has_latest_frame_ = false;
       have_frame = true;
     }
   }
-  if (have_frame || !local_uploads.empty()) {
-    backend_.ExecuteFrame(cmd_, local_frame, local_uploads);
-    if (!local_uploads.empty()) {
+  if (have_frame || !local_tex_uploads.empty() || !local_buf_uploads.empty()) {
+    backend_.ExecuteFrame(cmd_, local_bundle, local_tex_uploads, local_buf_uploads);
+    if (!local_tex_uploads.empty() || !local_buf_uploads.empty()) {
       std::lock_guard<std::mutex> lock(frame_mutex_);
-      CoalesceTextureUploads(local_uploads, std::move(pending_uploads_));
-      pending_uploads_ = std::move(local_uploads);
+      if (!local_tex_uploads.empty()) {
+        CoalesceTextureUploads(local_tex_uploads, std::move(pending_uploads_));
+        pending_uploads_ = std::move(local_tex_uploads);
+      }
+      if (!local_buf_uploads.empty()) {
+        CoalesceBufferUploads(local_buf_uploads, std::move(pending_buf_uploads_));
+        pending_buf_uploads_ = std::move(local_buf_uploads);
+      }
     }
   }
 
@@ -441,20 +454,40 @@ rex::IPhysicalMemory* Doa4NativeGraphicsDriver::PhysicalMemory() const noexcept 
   return physical_memory_.load(std::memory_order_acquire);
 }
 
-bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
-                                                 std::vector<TextureUploadCmd>&& uploads,
+void Doa4NativeGraphicsDriver::RegisterGuestShader(uint32_t handle, ParsedGuestShader shader) {
+  backend_.RegisterGuestShader(handle, std::move(shader));
+}
+
+void Doa4NativeGraphicsDriver::EvictGuestShader(uint32_t handle) {
+  backend_.EvictGuestShader(handle);
+}
+
+bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
+                                                 std::vector<TextureUploadCmd>&& tex_uploads,
+                                                 std::vector<BufferUploadCmd>&& buf_uploads,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
   if (!discard) {
-    // Review Focus #1: coalesce uploads independently of overwriting latest_frame_ so static
-    // textures submitted during minimized/dropped frames survive until the next present.
+    // Review Focus #1: coalesce texture & buffer uploads independently of overwriting
+    // latest_bundle_ so static resources submitted during dropped frames survive until present.
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    CoalesceTextureUploads(pending_uploads_, std::move(uploads));
-    latest_frame_ = std::move(frame);
+    CoalesceTextureUploads(pending_uploads_, std::move(tex_uploads));
+    CoalesceBufferUploads(pending_buf_uploads_, std::move(buf_uploads));
+    latest_bundle_ = std::move(bundle);
     has_latest_frame_ = true;
   }
   OnGuestSwap(gpu_discard_active);
   return !discard;
+}
+
+bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
+                                                 std::vector<TextureUploadCmd>&& uploads,
+                                                 bool gpu_discard_active) {
+  NativeFrameBundle bundle{};
+  bundle.cmds = std::move(frame);
+  std::vector<BufferUploadCmd> empty_buf_uploads;
+  return SubmitNativeFrame(std::move(bundle), std::move(uploads), std::move(empty_buf_uploads),
+                           gpu_discard_active);
 }
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
@@ -473,12 +506,16 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     SDL_WaitForGPUIdle(device_);
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
     REXLOG_INFO(
-        "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} textures={} "
-        "textures_unique={} tex_failed_cap={} tex_failed_gpu={} resolves={} rt_aliases={} "
-        "offscreen_rts={} pipelines={}",
+        "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} draws_3d={} textures={} "
+        "textures_unique={} tex_failed_cap={} tex_failed_gpu={} resolves={} depth_resolves={} "
+        "rt_aliases={} offscreen_rts={} pipelines={} shaders_compiled={} shaders_cached={} "
+        "shaders_failed={} vbs_cached={} ibs_cached={} evictions={}",
         stats.frames_executed, stats.draws_executed, stats.yuv_draws_executed,
-        stats.textures_uploaded, stats.textures_unique, tex_failed_cap, stats.textures_failed,
-        stats.resolves_executed, stats.rt_aliases, stats.offscreen_rts, stats.pipeline_count);
+        stats.draws_3d_executed, stats.textures_uploaded, stats.textures_unique, tex_failed_cap,
+        stats.textures_failed, stats.resolves_executed, stats.depth_resolves_executed,
+        stats.rt_aliases, stats.offscreen_rts, stats.pipeline_count, stats.shaders_tier2_compiled,
+        stats.shaders_tier2_cached, stats.shaders_tier2_failed, stats.vbs_cached, stats.ibs_cached,
+        stats.evictions_executed);
     backend_.Shutdown();
     for (SDL_GPUTexture* tex : overlay_textures_) {
       SDL_ReleaseGPUTexture(device_, tex);
@@ -489,8 +526,9 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   CaptureReset();
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    latest_frame_.Clear();
+    latest_bundle_.Clear();
     pending_uploads_.clear();
+    pending_buf_uploads_.clear();
     has_latest_frame_ = false;
   }
   overlay_textures_.clear();
