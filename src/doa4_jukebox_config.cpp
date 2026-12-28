@@ -320,6 +320,11 @@ std::string SerializeConfig(const Config& cfg) {
   out += ", \"track_id\": ";
   json::AppendQuotedString(out, cfg.menu_slot.track_id);
   out += " },\n";
+  out += "  \"char_select_slot\": { \"mode\": ";
+  json::AppendQuotedString(out, SlotModeToString(cfg.char_select_slot.mode));
+  out += ", \"track_id\": ";
+  json::AppendQuotedString(out, cfg.char_select_slot.track_id);
+  out += " },\n";
   out += "  \"online_slot\": { \"mode\": ";
   json::AppendQuotedString(out, SlotModeToString(cfg.online_slot.mode));
   out += ", \"track_id\": ";
@@ -379,6 +384,7 @@ Config ParseConfig(std::string_view input) {
   }
 
   ParseSlot(root->Find("menu_slot"), cfg.menu_slot);
+  ParseSlot(root->Find("char_select_slot"), cfg.char_select_slot);
   ParseSlot(root->Find("online_slot"), cfg.online_slot);
   ParseSlot(root->Find("sparring_slot"), cfg.sparring_slot);
 

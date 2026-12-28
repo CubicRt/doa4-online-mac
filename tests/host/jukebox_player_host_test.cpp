@@ -727,19 +727,35 @@ void TestPlaybackTiming(const fs::path& tmp) {
     CHECK(np_playing->position_sec > 0.05 && np_playing->position_sec < 0.5);
   }
 
-  // Verify OnGuestMenuZoneChanged switches cleanly into DOA Online pinned track and back to retail.
+  // Verify OnGuestMenuZoneChanged switches cleanly across Main Menu, Character Select, and DOA Online.
   rt.StopPreviewAndRestoreMenu();
   Config cfg = rt.GetConfig();
   cfg.menu_slot = {SlotMode::kDefault, ""};
+  cfg.char_select_slot = {SlotMode::kPinned, "doax2:bgm_ending"};
   cfg.online_slot = {SlotMode::kPinned, "doax2:bgm_ending"};
   CHECK(rt.UpdateConfig(cfg, false));
-  rt.OnGuestPlayBgm(kCueMainMenu, 0, 0, false, false);
+  rt.OnGuestPlayBgm(kCueMainMenu, 0, 0, false, MenuZone::kMainMenu);
   CHECK(!rt.NowPlaying().has_value());
-  rt.OnGuestMenuZoneChanged(true);
+  rt.OnGuestMenuZoneChanged(MenuZone::kCharSelect);
+  const auto np_cs = rt.NowPlaying();
+  CHECK(np_cs.has_value() && np_cs->track_id == "doax2:bgm_ending");
+  rt.OnGuestMenuZoneChanged(MenuZone::kMainMenu);
+  CHECK(!rt.NowPlaying().has_value());
+  rt.OnGuestMenuZoneChanged(MenuZone::kOnlineMenu);
   const auto np_online = rt.NowPlaying();
   CHECK(np_online.has_value() && np_online->track_id == "doax2:bgm_ending");
-  rt.OnGuestMenuZoneChanged(false);
+  rt.OnGuestMenuZoneChanged(MenuZone::kMainMenu);
   CHECK(!rt.NowPlaying().has_value());
+
+  // When char_select_slot is Default ("Same as Main Menu"), moving Main Menu -> Character Select
+  // keeps the active Main Menu track playing seamlessly without dropping it.
+  cfg.menu_slot = {SlotMode::kPinned, "doax2:bgm_ending"};
+  cfg.char_select_slot = {SlotMode::kDefault, ""};
+  CHECK(rt.UpdateConfig(cfg, false));
+  rt.OnGuestPlayBgm(kCueMainMenu, 0, 0, false, MenuZone::kMainMenu);
+  CHECK(rt.NowPlaying().has_value() && rt.NowPlaying()->track_id == "doax2:bgm_ending");
+  rt.OnGuestMenuZoneChanged(MenuZone::kCharSelect);
+  CHECK(rt.NowPlaying().has_value() && rt.NowPlaying()->track_id == "doax2:bgm_ending");
 
   rt.Shutdown();
 }

@@ -428,6 +428,7 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(def_json.find("\"keep_halo_stage\": true") != std::string::npos);
   CHECK(def_json.find("\"story_time_attack_mode\": \"retail\"") != std::string::npos);
   CHECK(def_json.find("\"menu_slot\"") != std::string::npos);
+  CHECK(def_json.find("\"char_select_slot\"") != std::string::npos);
   CHECK(def_json.find("\"online_slot\"") != std::string::npos);
   CHECK(def_json.find("\"sparring_slot\"") != std::string::npos);
   CHECK(def_json.find("\"enabled_games\"") != std::string::npos);
@@ -443,6 +444,7 @@ void TestDefaultAndJsonRoundTrip() {
   custom.keep_halo_stage = false;
   custom.story_time_attack_mode = StoryMode::kPlaylist;
   custom.menu_slot = {SlotMode::kPinned, "doa4:bgm_kas\"\\test\tline"};
+  custom.char_select_slot = {SlotMode::kPinned, "doa3:select_sng"};
   custom.online_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_sel"};
   custom.sparring_slot = {SlotMode::kPlaylist, ""};
   custom.enabled_games = {true, true, false, true};
@@ -460,6 +462,8 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(parsed.story_time_attack_mode == StoryMode::kPlaylist);
   CHECK(parsed.menu_slot.mode == SlotMode::kPinned);
   CHECK(parsed.menu_slot.track_id == "doa4:bgm_kas\"\\test\tline");
+  CHECK(parsed.char_select_slot.mode == SlotMode::kPinned);
+  CHECK(parsed.char_select_slot.track_id == "doa3:select_sng");
   CHECK(parsed.online_slot.mode == SlotMode::kPinned);
   CHECK(parsed.online_slot.track_id == "doa2u:bgm_doa2_sel");
   CHECK(parsed.sparring_slot.mode == SlotMode::kPlaylist);
@@ -478,7 +482,8 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(with_extra.preset == Preset::kAllGames);
   CHECK(with_extra.menu_slot.mode == SlotMode::kPinned);
   CHECK(with_extra.menu_slot.track_id == "a/A\xF0\x9F\x98\x80");
-  CHECK(with_extra.online_slot.mode == SlotMode::kDefault);  // omitted online_slot defaults cleanly
+  CHECK(with_extra.char_select_slot.mode == SlotMode::kDefault);  // omitted char_select_slot defaults cleanly
+  CHECK(with_extra.online_slot.mode == SlotMode::kDefault);       // omitted online_slot defaults cleanly
   CHECK(with_extra.disabled_tracks.size() == 1u && with_extra.disabled_tracks[0] == "x");
   CHECK(with_extra.enabled_tracks_override.size() == 1u);
 

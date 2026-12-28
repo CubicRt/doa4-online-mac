@@ -65,6 +65,7 @@ struct Config {
   bool keep_halo_stage = true;
   StoryMode story_time_attack_mode = StoryMode::kRetail;
   SlotConfig menu_slot{};
+  SlotConfig char_select_slot{};
   SlotConfig online_slot{};
   SlotConfig sparring_slot{};
   std::array<bool, static_cast<size_t>(Game::kCount)> enabled_games{true, false, false, false};

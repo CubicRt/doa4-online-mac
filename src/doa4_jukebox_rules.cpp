@@ -51,9 +51,13 @@ Resolution PlaylistEngine::Resolve(const PlayContext& ctx, const Config& cfg,
     return {Resolution::Action::kKeepRetail, {}};
   }
 
-  // 3. Main Menu / Settings / DOA Online menus & lobby rooms.
+  // 3. Main Menu / Settings / Character Select / DOA Online menus & lobby rooms.
   if (ctx.cue_id == kCueMainMenu) {
-    if (ctx.in_online_menu && cfg.online_slot.mode != SlotMode::kDefault) {
+    if (ctx.menu_zone == MenuZone::kCharSelect &&
+        cfg.char_select_slot.mode != SlotMode::kDefault) {
+      return ResolveSlot(cfg.char_select_slot, ctx, cfg, catalog, rng_seed_step);
+    }
+    if (ctx.menu_zone == MenuZone::kOnlineMenu && cfg.online_slot.mode != SlotMode::kDefault) {
       return ResolveSlot(cfg.online_slot, ctx, cfg, catalog, rng_seed_step);
     }
     return ResolveSlot(cfg.menu_slot, ctx, cfg, catalog, rng_seed_step);

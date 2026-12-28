@@ -54,8 +54,8 @@ class Runtime {
   void SetMusicMuted(bool muted) noexcept;
 
   void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
-                      bool in_online_menu = false);
-  void OnGuestMenuZoneChanged(bool in_online_menu);
+                      MenuZone menu_zone = MenuZone::kMainMenu);
+  void OnGuestMenuZoneChanged(MenuZone menu_zone);
   void OnGuestStopBgm(bool fade_out);
   void OnGuestMovieStart();
 
@@ -110,8 +110,8 @@ bool IsHostTrackActive() noexcept;
 void SetGuestBgmVolume(float vol) noexcept;
 void SetMusicMuted(bool muted) noexcept;
 void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
-                    bool in_online_menu = false);
-void OnGuestMenuZoneChanged(bool in_online_menu);
+                    MenuZone menu_zone = MenuZone::kMainMenu);
+void OnGuestMenuZoneChanged(MenuZone menu_zone);
 void OnGuestStopBgm(bool fade_out);
 void OnGuestMovieStart();
 

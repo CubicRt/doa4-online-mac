@@ -21,13 +21,19 @@ inline constexpr uint8_t kStageCrashClub = 0x24u;
 inline constexpr uint8_t kModeStory = 3u;
 inline constexpr uint8_t kModeTimeAttack = 4u;
 
+enum class MenuZone : uint8_t {
+  kMainMenu = 0,
+  kCharSelect = 1,
+  kOnlineMenu = 2,
+};
+
 struct PlayContext {
   uint32_t cue_id = 0;
   uint8_t game_mode = 0;
   uint8_t stage_id = 0;
   bool rtm_active = false;
   bool preview_active = false;
-  bool in_online_menu = false;
+  MenuZone menu_zone = MenuZone::kMainMenu;
 };
 
 struct Resolution {

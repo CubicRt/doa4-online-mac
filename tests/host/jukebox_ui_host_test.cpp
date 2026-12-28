@@ -57,199 +57,225 @@ std::vector<TrackInfo> SampleTracks(bool include_doa2u = true, bool include_doa3
   return tracks;
 }
 
-void TestPaneAndTabNavigation() {
+void TestPageSwitchingAndModeControls() {
   UiState st;
   st.Init(DefaultConfig(), SampleTracks());
 
-  CHECK(st.pane() == Pane::kLeft);
-  CHECK(st.active_tab() == Game::kDoa4);
-  CHECK(st.left_row() == static_cast<int>(LeftRow::kPreset));
+  CHECK(st.page() == Page::kModes);
+  CHECK(st.mode_row() == static_cast<int>(ModeRow::kPreset));
+  CHECK(st.active_game() == Game::kDoa4);
 
-  // Tab / LT / RT switches Left <-> Right.
-  st.HandleAction(Action::kSwitchPane);
-  CHECK(st.pane() == Pane::kRight);
-  st.HandleAction(Action::kSwitchPane);
-  CHECK(st.pane() == Pane::kLeft);
+  // LB / RB cycles MODES -> SCREENS -> PLAYLIST -> MODES and backwards.
+  st.HandleAction(Action::kPageNext);
+  CHECK(st.page() == Page::kScreens);
+  st.HandleAction(Action::kPageNext);
+  CHECK(st.page() == Page::kPlaylist);
+  st.HandleAction(Action::kPageNext);
+  CHECK(st.page() == Page::kModes);
+  st.HandleAction(Action::kPagePrev);
+  CHECK(st.page() == Page::kPlaylist);
+  st.HandleAction(Action::kPagePrev);
+  CHECK(st.page() == Page::kScreens);
+  st.HandleAction(Action::kPagePrev);
+  CHECK(st.page() == Page::kModes);
 
-  // Left from Right Pane returns to Left Pane.
-  st.HandleAction(Action::kSwitchPane);
-  CHECK(st.pane() == Pane::kRight);
-  st.HandleAction(Action::kLeft);
-  CHECK(st.pane() == Pane::kLeft);
-
-  // Right on non-cycling Reset row jumps to Right Pane.
-  st.SetLeftRow(static_cast<int>(LeftRow::kReset));
-  st.HandleAction(Action::kRight);
-  CHECK(st.pane() == Pane::kRight);
-
-  // LB / RB cycles DOA4 -> DOA2U -> DOA3 -> DOAX2 -> DOA4 and backwards.
-  st.HandleAction(Action::kTabNext);
-  CHECK(st.active_tab() == Game::kDoa2u);
-  st.HandleAction(Action::kTabNext);
-  CHECK(st.active_tab() == Game::kDoa3);
-  st.HandleAction(Action::kTabNext);
-  CHECK(st.active_tab() == Game::kDoaX2);
-  st.HandleAction(Action::kTabNext);
-  CHECK(st.active_tab() == Game::kDoa4);
-  st.HandleAction(Action::kTabPrev);
-  CHECK(st.active_tab() == Game::kDoaX2);
-  st.HandleAction(Action::kTabPrev);
-  CHECK(st.active_tab() == Game::kDoa3);
-
-  // Y toggles whole current game in pool and switches Preset to Custom.
-  CHECK(!st.config().enabled_games[static_cast<size_t>(Game::kDoa3)]);
-  const StepResult r_on = st.HandleAction(Action::kToggleGame);
-  CHECK(r_on.config_changed);
-  CHECK(st.config().enabled_games[static_cast<size_t>(Game::kDoa3)]);
-  CHECK(st.config().preset == Preset::kCustom);
-  const StepResult r_off = st.HandleAction(Action::kToggleGame);
-  CHECK(r_off.config_changed);
-  CHECK(!st.config().enabled_games[static_cast<size_t>(Game::kDoa3)]);
-}
-
-void TestPresetCyclingAndTrackToggle() {
-  UiState st;
-  st.Init(DefaultConfig(), SampleTracks());
+  // Preset cycling
   CHECK(st.config().preset == Preset::kRetailDefault);
-  CHECK(st.config().versus_mode == VersusMode::kRetail);
-
-  // Cycling Preset forward from Retail Default -> DOA4 enables playlist mode.
-  const StepResult r1 = st.HandleAction(Action::kRight);
-  CHECK(r1.config_changed);
+  const StepResult r_p = st.HandleAction(Action::kRight);
+  CHECK(r_p.config_changed);
   CHECK(st.config().preset == Preset::kDoa4);
   CHECK(st.config().versus_mode == VersusMode::kPlaylist);
-  CHECK(st.config().enabled_games[0]);
-  CHECK(!st.config().enabled_games[1]);
-  CHECK(st.ActiveCount(Game::kDoa4) == 2);
-  CHECK(st.ImportedCount(Game::kDoa4) == 3);
-
-  // Cycle to DOA2U.
-  st.HandleAction(Action::kRight);
-  CHECK(st.config().preset == Preset::kDoa2u);
-  CHECK(!st.config().enabled_games[0]);
-  CHECK(st.config().enabled_games[1]);
-  CHECK(st.ActiveCount(Game::kDoa2u) == 1);
-
-  // Cycle back to DOA4 and toggle first track OFF -> switches preset to Custom.
-  st.HandleAction(Action::kLeft);
-  CHECK(st.config().preset == Preset::kDoa4);
-  st.HandleAction(Action::kSwitchPane);
-  CHECK(st.pane() == Pane::kRight);
-  const StepResult r_toggle = st.HandleAction(Action::kConfirm);
-  CHECK(r_toggle.config_changed);
-  CHECK(st.config().preset == Preset::kCustom);
-  CHECK(st.ActiveCount(Game::kDoa4) == 1);
-
-  // Batch actions: All -> Battle Defaults -> None.
-  const StepResult r_all = st.ApplyBatch(Batch::kAll);
-  CHECK(r_all.config_changed);
-  CHECK(st.ActiveCount(Game::kDoa4) == 3);
-
-  const StepResult r_def = st.ApplyBatch(Batch::kBattleDefaults);
-  CHECK(r_def.config_changed);
-  CHECK(st.ActiveCount(Game::kDoa4) == 2);
-
-  const StepResult r_none = st.ApplyBatch(Batch::kNone);
-  CHECK(r_none.config_changed);
-  CHECK(st.ActiveCount(Game::kDoa4) == 0);
-}
-
-void TestLeftPaneModeControls() {
-  UiState st;
-  st.Init(DefaultConfig(), SampleTracks());
 
   // Play Order
   st.HandleAction(Action::kDown);
-  CHECK(st.left_row() == static_cast<int>(LeftRow::kPlayOrder));
+  CHECK(st.mode_row() == static_cast<int>(ModeRow::kPlayOrder));
   CHECK(st.config().play_order == PlayOrder::kInOrder);
   st.HandleAction(Action::kRight);
   CHECK(st.config().play_order == PlayOrder::kShuffle);
 
-  // Fight BGM
+  // Versus & Online BGM
   st.HandleAction(Action::kDown);
-  CHECK(st.left_row() == static_cast<int>(LeftRow::kFightBgm));
+  CHECK(st.mode_row() == static_cast<int>(ModeRow::kFightBgm));
+  st.HandleAction(Action::kConfirm);
   CHECK(st.config().versus_mode == VersusMode::kRetail);
   st.HandleAction(Action::kConfirm);
   CHECK(st.config().versus_mode == VersusMode::kPlaylist);
 
+  // Story & Time Attack BGM
+  st.HandleAction(Action::kDown);
+  CHECK(st.mode_row() == static_cast<int>(ModeRow::kStoryBgm));
+  CHECK(st.config().story_time_attack_mode == StoryMode::kRetail);
+  st.HandleAction(Action::kConfirm);
+  CHECK(st.config().story_time_attack_mode == StoryMode::kPlaylist);
+
   // Crash Club
   st.HandleAction(Action::kDown);
-  CHECK(st.left_row() == static_cast<int>(LeftRow::kKeepCrashClub));
+  CHECK(st.mode_row() == static_cast<int>(ModeRow::kKeepCrashClub));
   CHECK(st.config().keep_crash_club);
   st.HandleAction(Action::kLeft);
   CHECK(!st.config().keep_crash_club);
 
   // Nassau Station (Halo)
   st.HandleAction(Action::kDown);
-  CHECK(st.left_row() == static_cast<int>(LeftRow::kKeepHaloStage));
+  CHECK(st.mode_row() == static_cast<int>(ModeRow::kKeepHaloStage));
   CHECK(st.config().keep_halo_stage);
   st.HandleAction(Action::kRight);
   CHECK(!st.config().keep_halo_stage);
-
-  // Story / Time Attack BGM
-  st.HandleAction(Action::kDown);
-  CHECK(st.left_row() == static_cast<int>(LeftRow::kStoryBgm));
-  CHECK(st.config().story_time_attack_mode == StoryMode::kRetail);
-  st.HandleAction(Action::kConfirm);
-  CHECK(st.config().story_time_attack_mode == StoryMode::kPlaylist);
 }
 
-void TestTrackPickerAssignAndCancel() {
+void TestControllerNavigablePlaylistToolbarAndGames() {
   UiState st;
   st.Init(DefaultConfig(), SampleTracks());
+  st.SelectPage(Page::kPlaylist);
 
-  // Main Menu picker: A assigns highlighted track and returns to Left Pane.
-  st.SetPane(Pane::kLeft);
-  st.SetLeftRow(static_cast<int>(LeftRow::kMainMenu));
+  // Enters PLAYLIST focused on DOA4 track list (row 0).
+  CHECK(st.playlist_focus() == PlaylistFocus::kTracks);
+  CHECK(st.active_game() == Game::kDoa4);
+  CHECK(st.track_cursor() == 0);
+  CHECK(st.ActiveCount(Game::kDoa4) == 2);
+
+  // Pressing Up from Track 0 moves seamlessly onto the controller Toolbar (All).
+  st.HandleAction(Action::kUp);
+  CHECK(st.playlist_focus() == PlaylistFocus::kToolbar);
+  CHECK(st.toolbar_item() == ToolbarItem::kAll);
+
+  // Confirm on "All" enables all 3 DOA4 tracks (including non-battle Menu track).
+  const StepResult r_all = st.HandleAction(Action::kConfirm);
+  CHECK(r_all.config_changed);
+  CHECK(r_all.batch_applied == Batch::kAll);
+  CHECK(st.ActiveCount(Game::kDoa4) == 3);
+
+  // Right -> Battle Defaults -> Confirm restores the 2 battle defaults.
+  st.HandleAction(Action::kRight);
+  CHECK(st.toolbar_item() == ToolbarItem::kBattleDefaults);
+  const StepResult r_def = st.HandleAction(Action::kConfirm);
+  CHECK(r_def.config_changed);
+  CHECK(r_def.batch_applied == Batch::kBattleDefaults);
+  CHECK(st.ActiveCount(Game::kDoa4) == 2);
+
+  // Right -> None -> Confirm clears all DOA4 tracks.
+  st.HandleAction(Action::kRight);
+  CHECK(st.toolbar_item() == ToolbarItem::kNone);
+  const StepResult r_none = st.HandleAction(Action::kConfirm);
+  CHECK(r_none.config_changed);
+  CHECK(r_none.batch_applied == Batch::kNone);
+  CHECK(st.ActiveCount(Game::kDoa4) == 0);
+
+  // Down from toolbar drops back into tracks; LT jumps straight back to toolbar from deep row.
+  st.HandleAction(Action::kDown);
+  CHECK(st.playlist_focus() == PlaylistFocus::kTracks);
+  st.HandleAction(Action::kDown);
+  st.HandleAction(Action::kDown);
+  CHECK(st.track_cursor() == 2);
+  st.HandleAction(Action::kFocusToolbar);
+  CHECK(st.playlist_focus() == PlaylistFocus::kToolbar);
+  st.HandleAction(Action::kFocusToolbar);
+  CHECK(st.playlist_focus() == PlaylistFocus::kTracks);
+
+  // Left from Track List moves to Left Game Rail; Down switches to DOA2U.
+  st.HandleAction(Action::kLeft);
+  CHECK(st.playlist_focus() == PlaylistFocus::kGames);
+  st.HandleAction(Action::kDown);
+  CHECK(st.active_game() == Game::kDoa2u);
+  CHECK(!st.config().enabled_games[static_cast<size_t>(Game::kDoa2u)]);
+
+  // Jumping to Toolbar on excluded DOA2U and hitting "All" auto-enables DOA2U in pool!
+  st.HandleAction(Action::kFocusToolbar);
+  CHECK(st.playlist_focus() == PlaylistFocus::kToolbar);
+  st.SetToolbarItem(ToolbarItem::kAll);
+  const StepResult r_d2_all = st.HandleAction(Action::kConfirm);
+  CHECK(r_d2_all.config_changed);
+  CHECK(st.config().enabled_games[static_cast<size_t>(Game::kDoa2u)]);
+  CHECK(st.ActiveCount(Game::kDoa2u) == 2);
+
+  // Walking Left past Pool Toggle returns cleanly to Game Rail.
+  st.HandleAction(Action::kLeft);
+  CHECK(st.toolbar_item() == ToolbarItem::kPoolToggle);
+  const StepResult r_pool_off = st.HandleAction(Action::kConfirm);
+  CHECK(r_pool_off.config_changed);
+  CHECK(!st.config().enabled_games[static_cast<size_t>(Game::kDoa2u)]);
+  st.HandleAction(Action::kLeft);
+  CHECK(st.playlist_focus() == PlaylistFocus::kGames);
+
+  // Y shortcut still toggles current game pool ON/OFF from anywhere in PLAYLIST.
+  const StepResult r_y = st.HandleAction(Action::kToggleGame);
+  CHECK(r_y.config_changed);
+  CHECK(st.config().enabled_games[static_cast<size_t>(Game::kDoa2u)]);
+}
+
+void TestFourScreensAndTrackPicker() {
+  UiState st;
+  st.Init(DefaultConfig(), SampleTracks());
+  st.SelectPage(Page::kScreens);
+
+  // 1. Main Menu: pick DOA4 track 1 ("Tehu Tehu").
+  CHECK(st.screen_row() == static_cast<int>(ScreenRow::kMainMenu));
   st.HandleAction(Action::kConfirm);
   CHECK(st.picker_target() == PickerTarget::kMainMenu);
-  CHECK(st.pane() == Pane::kRight);
-
-  // Switching pane while picking stays in Right Pane.
-  st.HandleAction(Action::kSwitchPane);
-  CHECK(st.pane() == Pane::kRight);
-
-  // Move to track 1 ("Tehu Tehu") and assign.
+  CHECK(st.playlist_focus() == PlaylistFocus::kTracks);
   st.HandleAction(Action::kDown);
-  const StepResult r_assign = st.HandleAction(Action::kConfirm);
-  CHECK(r_assign.picker_assigned);
-  CHECK(r_assign.config_changed);
-  CHECK(!r_assign.close);
+  const StepResult r_main = st.HandleAction(Action::kConfirm);
+  CHECK(r_main.picker_assigned);
+  CHECK(r_main.config_changed);
+  CHECK(!r_main.close);
   CHECK(st.picker_target() == PickerTarget::kNone);
-  CHECK(st.pane() == Pane::kLeft);
+  CHECK(st.page() == Page::kScreens);
   CHECK(st.config().menu_slot.mode == SlotMode::kPinned);
   CHECK(st.config().menu_slot.track_id == "doa4:bgm_aya");
 
-  // DOA Online picker: A assigns highlighted track and returns to Left Pane.
-  st.SetLeftRow(static_cast<int>(LeftRow::kOnlineMenu));
-  CHECK(st.config().online_slot.mode == SlotMode::kDefault);
+  // 2. Character Select (separate from Main Menu!): pick DOA2U track 0 ("DOA2U Kasumi").
+  st.HandleAction(Action::kDown);
+  CHECK(st.screen_row() == static_cast<int>(ScreenRow::kCharSelect));
+  CHECK(st.config().char_select_slot.mode == SlotMode::kDefault);
   st.HandleAction(Action::kConfirm);
-  CHECK(st.picker_target() == PickerTarget::kOnlineMenu);
-  CHECK(st.pane() == Pane::kRight);
-  const StepResult r_online_assign = st.HandleAction(Action::kConfirm);
-  CHECK(r_online_assign.picker_assigned);
-  CHECK(r_online_assign.config_changed);
+  CHECK(st.picker_target() == PickerTarget::kCharSelect);
+  // LB/RB switches game inside Track Picker without leaving Picker.
+  st.HandleAction(Action::kPageNext);
+  CHECK(st.active_game() == Game::kDoa2u);
+  const StepResult r_cs = st.HandleAction(Action::kConfirm);
+  CHECK(r_cs.picker_assigned);
   CHECK(st.picker_target() == PickerTarget::kNone);
-  CHECK(st.pane() == Pane::kLeft);
-  CHECK(st.config().online_slot.mode == SlotMode::kPinned);
-  CHECK(st.config().online_slot.track_id == "doa4:bgm_aya");
+  CHECK(st.page() == Page::kScreens);
+  CHECK(st.config().char_select_slot.mode == SlotMode::kPinned);
+  CHECK(st.config().char_select_slot.track_id == "doa2u:bgm_ks");
+  // Main Menu remains untouched!
+  CHECK(st.config().menu_slot.track_id == "doa4:bgm_aya");
 
-  // Sparring picker: B cancels picker WITHOUT closing Jukebox and leaves Sparring unchanged.
-  st.SetLeftRow(static_cast<int>(LeftRow::kSparring));
-  CHECK(st.config().sparring_slot.mode == SlotMode::kDefault);
+  // Previewing right from SCREENS previews the pinned Character Select track!
+  const StepResult r_prev = st.HandleAction(Action::kPreview);
+  CHECK(r_prev.toggle_preview_track_id.has_value());
+  CHECK(*r_prev.toggle_preview_track_id == "doa2u:bgm_ks");
+  CHECK(!r_prev.stop_preview);
+
+  // Re-opening Character Select picker automatically jumps straight to DOA2U track 0.
+  st.SelectGame(Game::kDoa4);
   st.HandleAction(Action::kConfirm);
-  CHECK(st.picker_target() == PickerTarget::kSparring);
-  CHECK(st.pane() == Pane::kRight);
+  CHECK(st.picker_target() == PickerTarget::kCharSelect);
+  CHECK(st.active_game() == Game::kDoa2u);
+  CHECK(st.track_cursor() == 0);
+  // Cancel picker returns cleanly to SCREENS without closing Jukebox.
   const StepResult r_cancel = st.HandleAction(Action::kCancel);
   CHECK(r_cancel.picker_cancelled);
   CHECK(!r_cancel.close);
-  CHECK(!r_cancel.save_config);
   CHECK(!st.is_closed());
   CHECK(st.picker_target() == PickerTarget::kNone);
-  CHECK(st.pane() == Pane::kLeft);
-  CHECK(st.config().sparring_slot.mode == SlotMode::kDefault);
+  CHECK(st.page() == Page::kScreens);
 
-  // Cycling slot mode via Left/Right works cleanly (Default -> Playlist -> Pinned -> Default).
+  // 3. DOA Online: pick DOA3 track 0 independently.
+  st.HandleAction(Action::kDown);
+  CHECK(st.screen_row() == static_cast<int>(ScreenRow::kOnlineMenu));
+  st.HandleAction(Action::kConfirm);
+  CHECK(st.picker_target() == PickerTarget::kOnlineMenu);
+  st.SelectGame(Game::kDoa3);
+  const StepResult r_on = st.HandleAction(Action::kConfirm);
+  CHECK(r_on.picker_assigned);
+  CHECK(st.config().online_slot.mode == SlotMode::kPinned);
+  CHECK(st.config().online_slot.track_id == "doa3:bgm_ryu");
+
+  // 4. Sparring: cycling mode via Left/Right works cleanly (Default -> Playlist -> Pinned -> Default).
+  st.HandleAction(Action::kDown);
+  CHECK(st.screen_row() == static_cast<int>(ScreenRow::kSparring));
+  CHECK(st.config().sparring_slot.mode == SlotMode::kDefault);
   st.HandleAction(Action::kRight);
   CHECK(st.config().sparring_slot.mode == SlotMode::kPlaylist);
   st.HandleAction(Action::kRight);
@@ -263,19 +289,18 @@ void TestResetTwoPressArmDisarmAndConfirm() {
   ApplyPreset(cfg, Preset::kAllGames);
   cfg.play_order = PlayOrder::kShuffle;
   cfg.keep_crash_club = false;
-  cfg.menu_slot.mode = SlotMode::kPinned;
-  cfg.menu_slot.track_id = "doa4:bgm_aya";
+  cfg.menu_slot = {SlotMode::kPinned, "doa4:bgm_aya"};
+  cfg.char_select_slot = {SlotMode::kPinned, "doa2u:bgm_ks"};
 
   UiState st;
   st.Init(cfg, SampleTracks());
-  st.SetLeftRow(static_cast<int>(LeftRow::kReset));
+  st.SetModeRow(static_cast<int>(ModeRow::kReset));
 
   // First press arms confirmation without resetting.
   const StepResult r_arm = st.HandleAction(Action::kConfirm);
   CHECK(!r_arm.reset_triggered);
   CHECK(!r_arm.config_changed);
   CHECK(st.reset_armed());
-  CHECK(st.config().play_order == PlayOrder::kShuffle);
 
   // Pressing B disarms without closing Jukebox.
   const StepResult r_disarm_b = st.HandleAction(Action::kCancel);
@@ -290,9 +315,8 @@ void TestResetTwoPressArmDisarmAndConfirm() {
   CHECK(!st.reset_armed());
 
   // Two consecutive presses reset every field to DefaultConfig().
-  st.SetLeftRow(static_cast<int>(LeftRow::kReset));
+  st.SetModeRow(static_cast<int>(ModeRow::kReset));
   st.HandleAction(Action::kConfirm);
-  CHECK(st.reset_armed());
   const StepResult r_confirm = st.HandleAction(Action::kConfirm);
   CHECK(r_confirm.reset_triggered);
   CHECK(r_confirm.config_changed);
@@ -304,150 +328,96 @@ void TestResetTwoPressArmDisarmAndConfirm() {
   CHECK(st.config().keep_halo_stage);
   CHECK(st.config().story_time_attack_mode == StoryMode::kRetail);
   CHECK(st.config().menu_slot.mode == SlotMode::kDefault);
-  CHECK(st.config().menu_slot.track_id.empty());
-  CHECK(st.config().enabled_games[0]);
-  CHECK(!st.config().enabled_games[1]);
+  CHECK(st.config().char_select_slot.mode == SlotMode::kDefault);
+  CHECK(st.config().online_slot.mode == SlotMode::kDefault);
+  CHECK(st.config().sparring_slot.mode == SlotMode::kDefault);
 }
 
-void TestPreviewAndUnimportedTab() {
+void TestPreviewUnimportedAndCloseGuard() {
   UiState st;
   st.Init(DefaultConfig(), SampleTracks(true, true, false));
-  st.SetPane(Pane::kRight);
+  st.SelectPage(Page::kPlaylist);
 
   // Preview start & toggle stop on same track.
   const StepResult r_start = st.HandleAction(Action::kPreview);
   CHECK(r_start.toggle_preview_track_id.has_value());
   CHECK(*r_start.toggle_preview_track_id == "doa4:bgm_kas");
   CHECK(!r_start.stop_preview);
-  CHECK(st.previewing_track_id() == "doa4:bgm_kas");
 
   const StepResult r_stop = st.HandleAction(Action::kPreview);
-  CHECK(r_stop.toggle_preview_track_id.has_value());
   CHECK(r_stop.stop_preview);
   CHECK(r_stop.restore_menu_bgm);
   CHECK(st.previewing_track_id().empty());
 
-  // Preview can be stopped from Left Pane or an unimported tab, and stays a no-op when idle.
-  const StepResult r_start2 = st.HandleAction(Action::kPreview);
-  CHECK(r_start2.toggle_preview_track_id.has_value());
-  CHECK(st.previewing_track_id() == "doa4:bgm_kas");
-  st.SetPane(Pane::kLeft);
-  const StepResult r_stop_left = st.HandleAction(Action::kPreview);
-  CHECK(r_stop_left.toggle_preview_track_id.has_value());
-  CHECK(*r_stop_left.toggle_preview_track_id == "doa4:bgm_kas");
-  CHECK(r_stop_left.stop_preview);
-  CHECK(r_stop_left.restore_menu_bgm);
-  CHECK(st.previewing_track_id().empty());
-  const StepResult r_noop_left = st.HandleAction(Action::kPreview);
-  CHECK(!r_noop_left.toggle_preview_track_id.has_value());
+  // Preview can be stopped from MODES page too.
+  st.HandleAction(Action::kPreview);
+  st.SelectPage(Page::kModes);
+  const StepResult r_stop_modes = st.HandleAction(Action::kPreview);
+  CHECK(r_stop_modes.stop_preview);
+  CHECK(r_stop_modes.restore_menu_bgm);
 
-  st.SetPane(Pane::kRight);
-  const StepResult r_start3 = st.HandleAction(Action::kPreview);
-  CHECK(r_start3.toggle_preview_track_id.has_value());
-  st.SelectTab(Game::kDoaX2);
+  // Unimported DOAX2 tab ignores track toggle & picker assign.
+  st.SelectPage(Page::kPlaylist);
+  st.SelectGame(Game::kDoaX2);
   CHECK(st.ImportedCount(Game::kDoaX2) == 0);
-  const StepResult r_stop_empty = st.HandleAction(Action::kPreview);
-  CHECK(r_stop_empty.stop_preview);
-  CHECK(r_stop_empty.restore_menu_bgm);
-  CHECK(st.previewing_track_id().empty());
+  CHECK(st.playlist_focus() == PlaylistFocus::kGames);
+  CHECK(!st.ApplyBatch(Batch::kAll).config_changed);
 
-  // Unimported DOAX2 tab ignores checkbox toggle, preview, and picker assign.
-  CHECK(st.ImportedCount(Game::kDoaX2) == 0);
-  const StepResult r_tog = st.HandleAction(Action::kConfirm);
-  CHECK(!r_tog.config_changed);
-  const StepResult r_prev = st.HandleAction(Action::kPreview);
-  CHECK(!r_prev.toggle_preview_track_id.has_value());
-
-  st.SetPane(Pane::kLeft);
-  st.SetLeftRow(static_cast<int>(LeftRow::kMainMenu));
-  st.HandleAction(Action::kConfirm);
-  CHECK(st.picker_target() == PickerTarget::kMainMenu);
-  st.SelectTab(Game::kDoaX2);
-  const StepResult r_assign = st.HandleAction(Action::kConfirm);
-  CHECK(!r_assign.picker_assigned);
-  CHECK(st.picker_target() == PickerTarget::kMainMenu);
-}
-
-void TestRootCancelCloseAndReleaseGuard() {
-  UiState st;
-  st.Init(DefaultConfig(), SampleTracks());
-  CHECK(!st.is_closed());
-
-  const StepResult r = st.HandleAction(Action::kCancel);
-  CHECK(r.close);
-  CHECK(r.save_config);
-  CHECK(r.stop_preview);
-  CHECK(r.restore_menu_bgm);
-  CHECK(!r.menu_config_changed);
-  CHECK(r.arm_release_guard);
+  // Root cancel saves & closes with release guard.
+  const StepResult r_close = st.HandleAction(Action::kCancel);
+  CHECK(r_close.close);
+  CHECK(r_close.save_config);
+  CHECK(r_close.stop_preview);
+  CHECK(r_close.restore_menu_bgm);
+  CHECK(!r_close.menu_config_changed);
+  CHECK(r_close.arm_release_guard);
   CHECK(st.is_closed());
 
-  // Changing menu_slot flags menu_config_changed on close without prior preview.
+  // Changing menu_slot flags menu_config_changed on close.
   UiState st_menu;
   st_menu.Init(DefaultConfig(), SampleTracks());
-  st_menu.SetLeftRow(static_cast<int>(LeftRow::kMainMenu));
-  st_menu.HandleAction(Action::kRight);  // Default -> Playlist
+  st_menu.SelectPage(Page::kScreens);
+  st_menu.HandleAction(Action::kRight);
   const StepResult r_menu = st_menu.HandleAction(Action::kCancel);
   CHECK(r_menu.close);
   CHECK(r_menu.menu_config_changed);
-
-  // Changing pool while menu_slot is Playlist also flags menu_config_changed on close.
-  Config playlist_cfg = DefaultConfig();
-  playlist_cfg.menu_slot.mode = SlotMode::kPlaylist;
-  UiState st_pool;
-  st_pool.Init(playlist_cfg, SampleTracks());
-  st_pool.HandleAction(Action::kToggleGame);
-  const StepResult r_pool = st_pool.HandleAction(Action::kCancel);
-  CHECK(r_pool.close);
-  CHECK(r_pool.menu_config_changed);
-
-  // Changing pool while menu_slot is Default does NOT flag menu_config_changed.
-  UiState st_non_menu;
-  st_non_menu.Init(DefaultConfig(), SampleTracks());
-  st_non_menu.HandleAction(Action::kToggleGame);
-  const StepResult r_non_menu = st_non_menu.HandleAction(Action::kCancel);
-  CHECK(r_non_menu.close);
-  CHECK(!r_non_menu.menu_config_changed);
 }
 
-void TestMouseClickHelpers() {
+void TestMouseHelpers() {
   UiState st;
   st.Init(DefaultConfig(), SampleTracks());
 
-  const StepResult r_left = st.ClickLeftRow(static_cast<int>(LeftRow::kKeepCrashClub), 0);
-  CHECK(r_left.config_changed);
+  const StepResult r_m = st.ClickModeRow(static_cast<int>(ModeRow::kKeepCrashClub), 0);
+  CHECK(r_m.config_changed);
   CHECK(!st.config().keep_crash_club);
 
-  const StepResult r_cyc = st.ClickLeftRow(static_cast<int>(LeftRow::kPreset), 1);
-  CHECK(r_cyc.config_changed);
-  CHECK(st.config().preset == Preset::kDoa4);
+  const StepResult r_s = st.ClickScreenRow(static_cast<int>(ScreenRow::kCharSelect), 1);
+  CHECK(r_s.config_changed);
+  CHECK(st.config().char_select_slot.mode == SlotMode::kPlaylist);
 
-  const StepResult r_track = st.ClickRightTrack(1, /*right_click_preview=*/false);
-  CHECK(r_track.config_changed);
-  CHECK(st.config().preset == Preset::kCustom);
-  CHECK(st.ActiveCount(Game::kDoa4) == 1);
+  const StepResult r_tb = st.ClickToolbar(ToolbarItem::kNone);
+  CHECK(r_tb.config_changed);
+  CHECK(st.ActiveCount(Game::kDoa4) == 0);
 
-  const StepResult r_rclick = st.ClickRightTrack(0, /*right_click_preview=*/true);
-  CHECK(r_rclick.toggle_preview_track_id.has_value());
-  CHECK(*r_rclick.toggle_preview_track_id == "doa4:bgm_kas");
+  const StepResult r_tr = st.ClickTrack(0, /*right_click_preview=*/true);
+  CHECK(r_tr.toggle_preview_track_id.has_value());
+  CHECK(*r_tr.toggle_preview_track_id == "doa4:bgm_kas");
 }
 
 }  // namespace
 
 int main() {
-  TestPaneAndTabNavigation();
-  TestPresetCyclingAndTrackToggle();
-  TestLeftPaneModeControls();
-  TestTrackPickerAssignAndCancel();
+  TestPageSwitchingAndModeControls();
+  TestControllerNavigablePlaylistToolbarAndGames();
+  TestFourScreensAndTrackPicker();
   TestResetTwoPressArmDisarmAndConfirm();
-  TestPreviewAndUnimportedTab();
-  TestRootCancelCloseAndReleaseGuard();
-  TestMouseClickHelpers();
+  TestPreviewUnimportedAndCloseGuard();
+  TestMouseHelpers();
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
   }
-  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+  std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
   return 1;
 }

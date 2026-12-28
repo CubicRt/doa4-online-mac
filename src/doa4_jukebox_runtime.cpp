@@ -58,6 +58,25 @@ float SanitizeVolume(float vol) noexcept {
   return std::min(vol, 4.0f);
 }
 
+const SlotConfig* EffectiveMenuSlot(const Config& cfg, MenuZone zone) noexcept {
+  if (zone == MenuZone::kCharSelect && cfg.char_select_slot.mode != SlotMode::kDefault) {
+    return &cfg.char_select_slot;
+  }
+  if (zone == MenuZone::kOnlineMenu && cfg.online_slot.mode != SlotMode::kDefault) {
+    return &cfg.online_slot;
+  }
+  return &cfg.menu_slot;
+}
+
+bool MenuSlotsEquivalent(const SlotConfig* a, const SlotConfig* b) noexcept {
+  if (a == b) return true;
+  if (!a || !b) return false;
+  if (a->mode != b->mode) return false;
+  if (a->mode == SlotMode::kDefault) return true;
+  if (a->mode == SlotMode::kPinned) return a->track_id == b->track_id;
+  return false;  // Separate playlist slots intentionally advance on transition.
+}
+
 }  // namespace
 
 Runtime::~Runtime() {
@@ -192,10 +211,10 @@ void Runtime::ApplyResolutionLocked(const Resolution& res, bool is_preview,
 }
 
 void Runtime::OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id,
-                             bool rtm_active, bool in_online_menu) {
+                             bool rtm_active, MenuZone menu_zone) {
   std::unique_lock<std::mutex> lk(mu_);
   if (!initialized_) return;
-  last_guest_ctx_ = PlayContext{cue_id, game_mode, stage_id, rtm_active, false, in_online_menu};
+  last_guest_ctx_ = PlayContext{cue_id, game_mode, stage_id, rtm_active, false, menu_zone};
   has_last_guest_ctx_ = true;
 
   PlayContext ctx = last_guest_ctx_;
@@ -204,20 +223,24 @@ void Runtime::OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_i
   ApplyResolutionLocked(res, false, lk);
 }
 
-void Runtime::OnGuestMenuZoneChanged(bool in_online_menu) {
+void Runtime::OnGuestMenuZoneChanged(MenuZone menu_zone) {
   std::unique_lock<std::mutex> lk(mu_);
   if (!initialized_ || preview_active_) return;
   if (!has_last_guest_ctx_) {
-    if (!in_online_menu || config_.online_slot.mode == SlotMode::kDefault) return;
-    last_guest_ctx_ = PlayContext{kCueMainMenu, 0u, 0u, false, false, true};
+    const SlotConfig* next_slot = EffectiveMenuSlot(config_, menu_zone);
+    if (next_slot == &config_.menu_slot) return;
+    last_guest_ctx_ = PlayContext{kCueMainMenu, 0u, 0u, false, false, menu_zone};
     has_last_guest_ctx_ = true;
   } else {
-    if (last_guest_ctx_.cue_id != kCueMainMenu ||
-        last_guest_ctx_.in_online_menu == in_online_menu) {
+    if (last_guest_ctx_.cue_id != kCueMainMenu || last_guest_ctx_.menu_zone == menu_zone) {
       return;
     }
-    last_guest_ctx_.in_online_menu = in_online_menu;
-    if (config_.online_slot.mode == SlotMode::kDefault) return;
+    const MenuZone prev_zone = last_guest_ctx_.menu_zone;
+    last_guest_ctx_.menu_zone = menu_zone;
+    if (MenuSlotsEquivalent(EffectiveMenuSlot(config_, prev_zone),
+                            EffectiveMenuSlot(config_, menu_zone))) {
+      return;
+    }
   }
 
   PlayContext ctx = last_guest_ctx_;
@@ -428,17 +451,17 @@ void SetMusicMuted(bool muted) noexcept {
 }
 
 void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
-                    bool in_online_menu) {
+                    MenuZone menu_zone) {
   std::lock_guard<std::mutex> lk(g_runtime_mu);
   if (g_active_runtime) {
-    g_active_runtime->OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active, in_online_menu);
+    g_active_runtime->OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active, menu_zone);
   }
 }
 
-void OnGuestMenuZoneChanged(bool in_online_menu) {
+void OnGuestMenuZoneChanged(MenuZone menu_zone) {
   std::lock_guard<std::mutex> lk(g_runtime_mu);
   if (g_active_runtime) {
-    g_active_runtime->OnGuestMenuZoneChanged(in_online_menu);
+    g_active_runtime->OnGuestMenuZoneChanged(menu_zone);
   }
 }
 
@@ -495,6 +518,25 @@ void HideSettingsRow() noexcept {
 SettingsRowState SnapshotSettingsRowState() noexcept {
   std::lock_guard<std::mutex> lk(g_settings_row_mu);
   return g_settings_row;
+}
+
+const SlotConfig* EffectiveMenuSlot(const Config& cfg, MenuZone zone) noexcept {
+  if (zone == MenuZone::kCharSelect && cfg.char_select_slot.mode != SlotMode::kDefault) {
+    return &cfg.char_select_slot;
+  }
+  if (zone == MenuZone::kOnlineMenu && cfg.online_slot.mode != SlotMode::kDefault) {
+    return &cfg.online_slot;
+  }
+  return &cfg.menu_slot;
+}
+
+bool MenuSlotsEquivalent(const SlotConfig* a, const SlotConfig* b) noexcept {
+  if (a == b) return true;
+  if (!a || !b) return false;
+  if (a->mode != b->mode) return false;
+  if (a->mode == SlotMode::kDefault) return true;
+  if (a->mode == SlotMode::kPinned) return a->track_id == b->track_id;
+  return false;  // Separate playlist slots intentionally advance on transition.
 }
 
 }  // namespace doa4::jukebox

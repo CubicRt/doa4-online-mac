@@ -59,7 +59,10 @@ REX_EXTERN(__imp__sub_82771050);
 REX_EXTERN(__imp__sub_82778618);
 REX_EXTERN(__imp__sub_8242A2C8);
 REX_EXTERN(__imp__sub_824A59B0);
+REX_EXTERN(__imp__sub_824AE570);
 REX_EXTERN(__imp__sub_8253D960);
+REX_EXTERN(__imp__sub_82536558);
+REX_EXTERN(__imp__sub_825367A8);
 
 REX_EXTERN(__imp__sub_8251EBC0);
 REX_EXTERN(__imp__sub_8251C2D0);
@@ -136,7 +139,26 @@ constexpr uint32_t kStyledObjOffset = 128u;
 
 constexpr std::string_view kJukeboxHelpText = "Customize background music playlists.";
 
-std::atomic<bool> g_in_online_menu{false};
+std::atomic<uint8_t> g_menu_zone{static_cast<uint8_t>(doa4::jukebox::MenuZone::kMainMenu)};
+
+doa4::jukebox::MenuZone MenuZoneForStackPage(int8_t page) noexcept {
+  // Page 4 = Character Select (offline & online), Page 5 = Stage Select immediately following it.
+  if (page == 4 || page == 5) {
+    return doa4::jukebox::MenuZone::kCharSelect;
+  }
+  return doa4::jukebox::MenuZone::kMainMenu;
+}
+
+doa4::jukebox::MenuZone CurrentMenuZone() noexcept {
+  return static_cast<doa4::jukebox::MenuZone>(g_menu_zone.load(std::memory_order_acquire));
+}
+
+void SetMenuZone(doa4::jukebox::MenuZone zone, bool notify) {
+  g_menu_zone.store(static_cast<uint8_t>(zone), std::memory_order_release);
+  if (notify) {
+    doa4::jukebox::OnGuestMenuZoneChanged(zone);
+  }
+}
 
 // Highlight and normal sprite bases per language index (0..7), copied verbatim from sub_823A33A0.
 constexpr std::array<uint32_t, 8> kHighlightSpriteBases = {
@@ -247,24 +269,56 @@ REX_HOOK_RAW(sub_82542038) {
   const uint8_t stage_idx = base ? base[kActiveStageIdxAddr] : 0u;
   const uint8_t stage_id = (base && stage_idx < 2u) ? base[kActiveStageSlotsAddr + stage_idx] : 0u;
   const bool rtm_active = base ? (base[kRtmActiveAddr] != 0u) : false;
-  const bool in_online_menu = g_in_online_menu.load(std::memory_order_acquire);
+  const doa4::jukebox::MenuZone menu_zone = CurrentMenuZone();
 
   __imp__sub_82542038(ctx, base);
   if (ctx.r3.s32 == 0) {
-    doa4::jukebox::OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active, in_online_menu);
+    doa4::jukebox::OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active, menu_zone);
   } else if (cue_id == doa4::jukebox::kCueMainMenu) {
-    doa4::jukebox::OnGuestMenuZoneChanged(in_online_menu);
+    doa4::jukebox::OnGuestMenuZoneChanged(menu_zone);
   }
 }
 
 REX_HOOK_RAW(sub_824A59B0) {
-  g_in_online_menu.store(true, std::memory_order_release);
+  SetMenuZone(doa4::jukebox::MenuZone::kOnlineMenu, false);
   __imp__sub_824A59B0(ctx, base);
 }
 
+REX_HOOK_RAW(sub_824AE570) {
+  SetMenuZone(doa4::jukebox::MenuZone::kOnlineMenu, false);
+  __imp__sub_824AE570(ctx, base);
+}
+
 REX_HOOK_RAW(sub_8253D960) {
-  g_in_online_menu.store(false, std::memory_order_release);
+  SetMenuZone(doa4::jukebox::MenuZone::kMainMenu, false);
   __imp__sub_8253D960(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82536558) {
+  if (base) {
+    const int8_t page = static_cast<int8_t>(base[kMenuStackStateAddr]);
+    if (page >= 0 && page < 18) {
+      SetMenuZone(MenuZoneForStackPage(page), false);
+    }
+  }
+  __imp__sub_82536558(ctx, base);
+  if (base) {
+    const int8_t page = static_cast<int8_t>(base[kMenuStackStateAddr]);
+    if (page >= 0 && page < 18) {
+      SetMenuZone(MenuZoneForStackPage(page), true);
+    }
+  }
+}
+
+REX_HOOK_RAW(sub_825367A8) {
+  const int8_t before_page = base ? static_cast<int8_t>(base[kMenuStackStateAddr]) : -1;
+  __imp__sub_825367A8(ctx, base);
+  if (!base) return;
+  const int8_t after_page = static_cast<int8_t>(base[kMenuStackStateAddr]);
+  const int32_t exit_code = static_cast<int32_t>(LoadU32(base, kMenuStackStateAddr + 0x24u));
+  if (after_page != before_page && exit_code == -1 && after_page >= 0 && after_page < 18) {
+    SetMenuZone(MenuZoneForStackPage(after_page), true);
+  }
 }
 
 REX_HOOK_RAW(sub_82542300) {

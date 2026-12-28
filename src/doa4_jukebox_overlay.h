@@ -22,8 +22,8 @@ class Runtime;
 
 namespace doa4::jukebox_ui {
 
-// Registers a clean semi-bold sans-serif font (Segoe UI Semibold / Yu Gothic Bold / Arial) in the
-// shared ImGui font atlas so Settings row 6 ("JUKEBOX") matches retail WARNING / EXIT 1:1.
+// Registers both the native-720p Settings row 6 ("JUKEBOX") font (matching retail spOption.xpr
+// WARNING / EXIT texel softness and geometry 1:1) and the Jukebox UI typography fonts.
 void AddSettingsLabelFont(ImFontAtlas* atlas);
 
 class SettingsLabelOverlayDialog : public doa4::ui::ImGuiDialog {
@@ -54,7 +54,7 @@ struct JukeboxHost {
 class JukeboxDialog : public doa4::ui::ImGuiDialog {
  public:
   JukeboxDialog(rex::ui::IUISystem* ui, JukeboxHost host);
-  ~JukeboxDialog() override;
+  ~JukeboxDialog();
 
   bool WantsExclusiveInput() const override { return true; }
   bool NeedsContinuousPaint() const override { return true; }
