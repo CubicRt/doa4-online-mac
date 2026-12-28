@@ -1550,7 +1550,7 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
 }
 
 void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
-  CHECK(kTranslatorVersion == 5u);
+  CHECK(kTranslatorVersion == 6u);
   std::vector<RawCf> cfs = {
       MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
   };
@@ -2381,6 +2381,252 @@ void TestPsClampToBorderEmulation() {
   }
 }
 
+void TestAcyclicDagCfAndBranchlessTexSwiz() {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  auto make_ps_in = [](const std::vector<uint32_t>& ucode, uint32_t num_regs) {
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = num_regs << 8u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+    return in;
+  };
+
+  auto make_add_c = [](uint32_t dst_reg, uint32_t src_reg, uint32_t const_reg) {
+    AluSpec op;
+    op.vec_op = AluVectorOpcode::kAdd;
+    op.vec_dst = dst_reg;
+    op.vec_mask = 0xFu;
+    op.s1_temp = true;
+    op.s1_reg = src_reg;
+    op.s2_temp = false;
+    op.s2_reg = const_reg;
+    return MakeAlu(op);
+  };
+
+  // 1a) Xbox 360 fxc outlined cold-branch DAG (two-way if/else with backward jmp to shared exece):
+  //   0: cjmp !b0 -> 3 (cold)
+  //   1: exec: tfetch2D r1, r0.xy, tf0 (hot)
+  //   2: exec_end: export oC0 = r1 (shared join!)
+  //   3: exec: tfetch2D r1, r0.xy, tf1 (cold)
+  //   4: jmp 2 (backward jump to shared join)
+  //   5: nop
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(3u, false, false, 128u, false),
+        MakeCfExec(3u, 1u, MakeSeq({true}), false),
+        MakeCfExec(4u, 1u, MakeSeq({false}), true),
+        MakeCfExec(5u, 1u, MakeSeq({true}), false),
+        MakeCfCondJmp(2u, true),
+    };
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_in(ucode, 2u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(!Contains(res.hlsl, "while (pc"));
+    CHECK(Contains(res.hlsl, "[branch] if"));
+    CHECK(Contains(res.hlsl, "} else {"));
+    CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
+    CHECK(Contains(res.hlsl, "tex_1.SampleBias("));
+    CHECK(!Contains(res.hlsl, "SampleLevel("));
+    // Shared join epilogue must be emitted once, not duplicated.
+    const size_t first_oc0 = res.hlsl.find("oC0.x =");
+    CHECK(first_oc0 != std::string::npos);
+    if (first_oc0 != std::string::npos) {
+      CHECK(res.hlsl.find("oC0.x =", first_oc0 + 1u) == std::string::npos);
+    }
+    RecordCompiled("dag_outlined_cold_branch_uniform_sample_bias", XenosShaderStage::kPixel, res);
+
+    // 5) Branchless xe_apply_tex_swiz family check on this same PS HLSL.
+    const size_t pwl_pos = res.hlsl.find("float xe_pwl_gamma_to_linear(float g)");
+    const size_t sgn_pos = res.hlsl.find("float xe_apply_sign(float v, uint sgn, bool signed_int)");
+    const size_t sel_pos = res.hlsl.find("float xe_sel_comp(float4 v, uint sel)");
+    const size_t swz_pos = res.hlsl.find("float4 xe_apply_tex_swiz(float4 v, uint4 swiz_pack)");
+    CHECK(pwl_pos != std::string::npos && sgn_pos != std::string::npos &&
+          sel_pos != std::string::npos && swz_pos != std::string::npos);
+    if (pwl_pos < sgn_pos && sgn_pos < sel_pos && sel_pos < swz_pos) {
+      const std::string pwl_fn = res.hlsl.substr(pwl_pos, sgn_pos - pwl_pos);
+      const std::string sgn_fn = res.hlsl.substr(sgn_pos, sel_pos - sgn_pos);
+      const std::string sel_fn = res.hlsl.substr(sel_pos, swz_pos - sel_pos);
+      const size_t swz_end = res.hlsl.find("struct PSIn", swz_pos);
+      const std::string swz_fn =
+          res.hlsl.substr(swz_pos, swz_end == std::string::npos ? std::string::npos : (swz_end - swz_pos));
+      CHECK(!Contains(pwl_fn, "if ("));
+      CHECK(Contains(pwl_fn, "bool b1 = s >= (64.0 / 255.0);"));
+      CHECK(!Contains(sgn_fn, "if ("));
+      CHECK(Contains(sgn_fn, "(sgn == 1u && signed_int) ? s1 : r"));
+      CHECK(!Contains(sel_fn, "else if (sel =="));
+      CHECK(!Contains(sel_fn, "if (sel =="));
+      CHECK(Contains(sel_fn, "(sel == 5u) ? 1.0 : 0.0"));
+      CHECK(Contains(swz_fn, "[branch] if ((packed & 0x100000u) != 0u)"));
+      CHECK(Contains(swz_fn, "[branch] if ((packed & 0xFF000u) != 0u)"));
+      CHECK(Contains(swz_fn, "[branch] if (swiz_pack.y != 0u)"));
+    }
+  }
+
+  // 1b) Outlined one-way cold branch (ft == merge): cjmp b0 -> cold; join; exece; cold: exec; jmp join.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(3u, false, false, 128u, true),
+        MakeCfExec(3u, 1u, MakeSeq({true}), false),
+        MakeCfExec(4u, 1u, MakeSeq({false}), true),
+        MakeCfExec(5u, 1u, MakeSeq({true}), false),
+        MakeCfCondJmp(1u, true),
+    };
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 0u, dst_xyzw),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_in(ucode, 2u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(!Contains(res.hlsl, "while (pc"));
+    CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
+    CHECK(Contains(res.hlsl, "tex_1.SampleBias("));
+    CHECK(!Contains(res.hlsl, "SampleLevel("));
+    const size_t t1_pos = res.hlsl.find("tex_1.SampleBias(");
+    const size_t t0_pos = res.hlsl.find("tex_0.SampleBias(");
+    CHECK(t1_pos != std::string::npos && t0_pos != std::string::npos && t1_pos < t0_pos);
+    RecordCompiled("dag_outlined_ft_eq_merge", XenosShaderStage::kPixel, res);
+  }
+
+  // 2) Nested outlined if / else if / else chain with chained unconditional backward jumps
+  //    (mirroring 4006F350_ps):
+  //   0: cjmp !b0 -> 5
+  //   1: cjmp !b1 -> 10
+  //   2: exec: r1 = r0 + c0
+  //   3: exec: r1 = r1 + c3  (inner join for b1)
+  //   4: exec_end: export oC0 = r1  (outer join for b0)
+  //   5: cjmp !b2 -> 8
+  //   6: exec: r1 = r0 + c1
+  //   7: jmp 4
+  //   8: exec: r1 = r0 + c2
+  //   9: jmp 4
+  //  10: exec: r1 = r0 + c4
+  //  11: jmp 3
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(5u, false, false, 128u, false),
+        MakeCfCondJmp(10u, false, false, 129u, false),
+        MakeCfExec(6u, 1u, MakeSeq({false}), false),
+        MakeCfExec(7u, 1u, MakeSeq({false}), false),
+        MakeCfExec(8u, 1u, MakeSeq({false}), true),
+        MakeCfCondJmp(8u, false, false, 130u, false),
+        MakeCfExec(9u, 1u, MakeSeq({false}), false),
+        MakeCfCondJmp(4u, true),
+        MakeCfExec(10u, 1u, MakeSeq({false}), false),
+        MakeCfCondJmp(4u, true),
+        MakeCfExec(11u, 1u, MakeSeq({false}), false),
+        MakeCfCondJmp(3u, true),
+    };
+    std::vector<RawInstr> body = {
+        make_add_c(1u, 0u, 0u),
+        make_add_c(1u, 1u, 3u),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+        make_add_c(1u, 0u, 1u),
+        make_add_c(1u, 0u, 2u),
+        make_add_c(1u, 0u, 4u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_in(ucode, 2u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(!Contains(res.hlsl, "while (pc"));
+    CHECK(Contains(res.hlsl, "c[0]"));
+    CHECK(Contains(res.hlsl, "c[1]"));
+    CHECK(Contains(res.hlsl, "c[2]"));
+    CHECK(Contains(res.hlsl, "c[3]"));
+    CHECK(Contains(res.hlsl, "c[4]"));
+    RecordCompiled("dag_nested_outlined_if_elseif_else", XenosShaderStage::kPixel, res);
+  }
+
+  // 3) Predicated (p0) DAG branch with tfetch2D inside the cold outlined block -> SampleLevel inside
+  //    predicated arms (preventing FXC X3570), SampleBias after reconvergence at the join!
+  //   0: cjmp !p0 -> 3 (predicated)
+  //   1: exec: tfetch2D r1, r0.xy, tf0 (hot predicated arm -> SampleLevel)
+  //   2: exec_end: tfetch2D r2, r0.xy, tf2 (join -> SampleBias); r1 = r1 + r2; export oC0 = r1
+  //   3: exec: tfetch2D r1, r0.xy, tf1 (cold outlined predicated arm -> SampleLevel)
+  //   4: jmp 2
+  //   5: nop
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(3u, false, true, 0u, false),
+        MakeCfExec(3u, 1u, MakeSeq({true}), false),
+        MakeCfExec(4u, 3u, MakeSeq({true, false, false}), true),
+        MakeCfExec(7u, 1u, MakeSeq({true}), false),
+        MakeCfCondJmp(2u, true),
+    };
+    AluSpec add_r1_r2;
+    add_r1_r2.vec_op = AluVectorOpcode::kAdd;
+    add_r1_r2.vec_dst = 1u;
+    add_r1_r2.vec_mask = 0xFu;
+    add_r1_r2.s1_temp = true;
+    add_r1_r2.s1_reg = 1u;
+    add_r1_r2.s2_temp = true;
+    add_r1_r2.s2_reg = 2u;
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 2u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+        MakeAlu(add_r1_r2),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_in(ucode, 3u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(!Contains(res.hlsl, "while (pc"));
+    // Sampler registration order in PreScan linear CF order: slot 0 -> tex_0, slot 2 -> tex_1, slot 1 -> tex_2.
+    CHECK(Contains(res.hlsl, "tex_0.SampleLevel("));
+    CHECK(!Contains(res.hlsl, "tex_0.SampleBias("));
+    CHECK(Contains(res.hlsl, "tex_1.SampleBias("));
+    CHECK(!Contains(res.hlsl, "tex_1.SampleLevel("));
+    CHECK(Contains(res.hlsl, "tex_2.SampleLevel("));
+    CHECK(!Contains(res.hlsl, "tex_2.SampleBias("));
+    RecordCompiled("dag_predicated_cold_branch_sample_level", XenosShaderStage::kPixel, res);
+  }
+
+  // 4) True non-loop cycle (cjmp jumping back to an ancestor) safely falls back to while(pc).
+  //   0: cjmp !b0 -> 2
+  //   1: jmp 0 (back-edge to gray ancestor 0 -> true cycle!)
+  //   2: exec_end: export oC0 = r0
+  //   3: nop
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(2u, false, false, 128u, false),
+        MakeCfCondJmp(0u, true),
+        MakeCfExec(2u, 1u, MakeSeq({false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_in(ucode, 1u));
+    CHECK(res.ok);
+    CHECK(res.used_cf_state_machine);
+    CHECK(Contains(res.hlsl, "while (pc != 0xFFFFFFFFu"));
+    RecordCompiled("dag_true_cycle_falls_back_o0", XenosShaderStage::kPixel, res, 0u, true);
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -2482,6 +2728,7 @@ int main() {
   TestPredicatedEarlyExitTaintsSampleLevel();
   TestScalarClampedPsPatchedMiniAndXenosF16();
   TestPsClampToBorderEmulation();
+  TestAcyclicDagCfAndBranchlessTexSwiz();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

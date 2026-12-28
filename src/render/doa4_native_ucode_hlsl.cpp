@@ -994,56 +994,53 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
        << "}\n"
        << "float xe_pwl_gamma_to_linear(float g) {\n"
        << "  float s = saturate(g);\n"
-       << "  float sc, bi;\n"
-       << "  if (s >= 96.0 / 255.0) {\n"
-       << "    if (s >= 192.0 / 255.0) { sc = 8.0 / 1024.0; bi = -1024.0; }\n"
-       << "    else { sc = 4.0 / 1024.0; bi = -256.0; }\n"
-       << "  } else {\n"
-       << "    if (s >= 64.0 / 255.0) { sc = 2.0 / 1024.0; bi = -64.0; }\n"
-       << "    else { sc = 1.0 / 1024.0; bi = 0.0; }\n"
-       << "  }\n"
+       << "  bool b1 = s >= (64.0 / 255.0);\n"
+       << "  bool b2 = s >= (96.0 / 255.0);\n"
+       << "  bool b3 = s >= (192.0 / 255.0);\n"
+       << "  float sc = b3 ? (8.0 / 1024.0) : (b2 ? (4.0 / 1024.0) : (b1 ? (2.0 / 1024.0) : (1.0 / 1024.0)));\n"
+       << "  float bi = b3 ? -1024.0 : (b2 ? -256.0 : (b1 ? -64.0 : 0.0));\n"
        << "  float v = s * (255.0 * 1024.0) * sc + bi;\n"
        << "  v += trunc(v * sc);\n"
        << "  return v * (1.0 / 1023.0);\n"
        << "}\n"
        << "float xe_apply_sign(float v, uint sgn, bool signed_int) {\n"
-       << "  float r = v;\n"
-       << "  if (sgn == 1u && signed_int) {\n"
-       << "    float b = v * 255.0;\n"
-       << "    r = (v >= 0.5) ? max((b - 256.0) / 127.0, -1.0) : (b / 127.0);\n"
-       << "  } else if (sgn == 2u) {\n"
-       << "    r = v * 2.0 - 1.0;\n"
-       << "  } else if (sgn == 3u) {\n"
-       << "    r = xe_pwl_gamma_to_linear(v);\n"
-       << "  }\n"
+       << "  float b = v * 255.0;\n"
+       << "  float s1 = (v >= 0.5) ? max((b - 256.0) / 127.0, -1.0) : (b / 127.0);\n"
+       << "  float s2 = v * 2.0 - 1.0;\n"
+       << "  float s3 = xe_pwl_gamma_to_linear(v);\n"
+       << "  float r = (sgn == 3u) ? s3 : v;\n"
+       << "  r = (sgn == 2u) ? s2 : r;\n"
+       << "  r = (sgn == 1u && signed_int) ? s1 : r;\n"
        << "  return r;\n"
        << "}\n"
        << "float xe_sel_comp(float4 v, uint sel) {\n"
-       << "  float r = 0.0;\n"
-       << "  if (sel == 0u) r = v.x;\n"
-       << "  else if (sel == 1u) r = v.y;\n"
-       << "  else if (sel == 2u) r = v.z;\n"
-       << "  else if (sel == 3u) r = v.w;\n"
-       << "  else if (sel == 5u) r = 1.0;\n"
+       << "  float r = (sel == 5u) ? 1.0 : 0.0;\n"
+       << "  r = (sel == 3u) ? v.w : r;\n"
+       << "  r = (sel == 2u) ? v.z : r;\n"
+       << "  r = (sel == 1u) ? v.y : r;\n"
+       << "  r = (sel == 0u) ? v.x : r;\n"
        << "  return r;\n"
        << "}\n"
        << "float4 xe_apply_tex_swiz(float4 v, uint4 swiz_pack) {\n"
        << "  float4 r = v;\n"
        << "  uint packed = swiz_pack.x;\n"
-       << "  if ((packed & 0x100000u) != 0u) {\n"
-       << "    bool signed_int = (packed & 0x200000u) != 0u;\n"
+       << "  [branch] if ((packed & 0x100000u) != 0u) {\n"
        << "    float4 c = float4(\n"
        << "      xe_sel_comp(v, (packed >> 0u) & 7u),\n"
        << "      xe_sel_comp(v, (packed >> 3u) & 7u),\n"
        << "      xe_sel_comp(v, (packed >> 6u) & 7u),\n"
        << "      xe_sel_comp(v, (packed >> 9u) & 7u));\n"
-       << "    r = float4(\n"
-       << "      xe_apply_sign(c.x, (packed >> 12u) & 3u, signed_int),\n"
-       << "      xe_apply_sign(c.y, (packed >> 14u) & 3u, signed_int),\n"
-       << "      xe_apply_sign(c.z, (packed >> 16u) & 3u, signed_int),\n"
-       << "      xe_apply_sign(c.w, (packed >> 18u) & 3u, signed_int));\n"
+       << "    r = c;\n"
+       << "    [branch] if ((packed & 0xFF000u) != 0u) {\n"
+       << "      bool signed_int = (packed & 0x200000u) != 0u;\n"
+       << "      r = float4(\n"
+       << "        xe_apply_sign(c.x, (packed >> 12u) & 3u, signed_int),\n"
+       << "        xe_apply_sign(c.y, (packed >> 14u) & 3u, signed_int),\n"
+       << "        xe_apply_sign(c.z, (packed >> 16u) & 3u, signed_int),\n"
+       << "        xe_apply_sign(c.w, (packed >> 18u) & 3u, signed_int));\n"
+       << "    }\n"
        << "  }\n"
-       << "  if (swiz_pack.y != 0u) {\n"
+       << "  [branch] if (swiz_pack.y != 0u) {\n"
        << "    r *= asfloat(swiz_pack.y);\n"
        << "  }\n"
        << "  return r;\n"
@@ -2462,6 +2459,378 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
   return true;
 }
 
+struct DagNode {
+  uint32_t succ[2]{};
+  uint32_t succ_count = 0u;
+};
+
+struct DagDfsFrame {
+  uint32_t node = 0u;
+  uint32_t next_succ = 0u;
+};
+
+struct AcyclicDagContext {
+  const XenosShaderTranslateInput& input;
+  const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*>& patch_map;
+  const PreScanState& st;
+  const std::vector<ControlFlowInstruction>& cfs;
+  const std::vector<uint32_t>& ipdom;
+  uint32_t exit_pc = 0u;
+  uint32_t emitted_nodes = 0u;
+  bool uses_early_exit = false;
+};
+
+bool EmitDagRegion(AcyclicDagContext& ctx,
+                   uint32_t u,
+                   uint32_t stop_pc,
+                   const std::string& ind,
+                   bool in_varying,
+                   uint32_t branch_depth,
+                   RawVfetchState& prev_full,
+                   bool& out_any_exit,
+                   bool& out_pred_exit,
+                   std::ostringstream& out) {
+  if (branch_depth > 32u || ctx.emitted_nodes > 1024u) {
+    return false;
+  }
+
+  while (u != stop_pc && u != ctx.exit_pc) {
+    if (++ctx.emitted_nodes > 1024u) {
+      return false;
+    }
+    const bool cur_varying = in_varying || out_pred_exit;
+    const ControlFlowInstruction& cf = ctx.cfs[u];
+    const ControlFlowOpcode op = cf.GetOpcode();
+    if (IsIgnorableCfOpcode(op)) {
+      u = u + 1u;
+      continue;
+    }
+
+    uint32_t exec_addr = 0u;
+    uint32_t exec_count = 0u;
+    uint32_t seq = 0u;
+    bool is_end = false;
+    if (ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+      const bool is_pred = (op == ControlFlowOpcode::kCondExecPred ||
+                            op == ControlFlowOpcode::kCondExecPredEnd);
+      const bool in_dyn = cur_varying || is_pred;
+      bool has_cond = false;
+      const std::string cond = FormatExecCond(cf, has_cond);
+      if (is_end) {
+        if (has_cond) {
+          const RawVfetchState saved_prev = prev_full;
+          RawVfetchState cond_prev = saved_prev;
+          out << ind << "if (" << cond << ") {\n";
+          EmitExecBody(out, ind + "  ", ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count,
+                       seq, cond_prev, in_dyn);
+          out << ind << "  break;\n";
+          out << ind << "}\n";
+          prev_full = saved_prev;
+          ctx.uses_early_exit = true;
+          out_any_exit = true;
+          if (is_pred || cur_varying) {
+            out_pred_exit = true;
+          }
+          u = u + 1u;
+          continue;
+        }
+        EmitExecBody(out, ind, ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count, seq,
+                     prev_full, in_dyn);
+        if (branch_depth > 0u) {
+          out << ind << "break;\n";
+          ctx.uses_early_exit = true;
+          out_any_exit = true;
+          if (cur_varying) {
+            out_pred_exit = true;
+          }
+        }
+        return true;
+      }
+
+      if (has_cond) {
+        const RawVfetchState saved_prev = prev_full;
+        RawVfetchState cond_prev = saved_prev;
+        out << ind << "if (" << cond << ") {\n";
+        EmitExecBody(out, ind + "  ", ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count, seq,
+                     cond_prev, in_dyn);
+        out << ind << "}\n";
+        if (!SameRawVfetchState(cond_prev, saved_prev)) {
+          prev_full = RawVfetchState{};
+        }
+      } else {
+        EmitExecBody(out, ind, ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count, seq,
+                     prev_full, in_dyn);
+      }
+      u = u + 1u;
+      continue;
+    }
+
+    if (op == ControlFlowOpcode::kCondJmp) {
+      const uint32_t target = cf.cond_jmp.GetAddress();
+      if (cf.cond_jmp.IsUnconditional()) {
+        u = target;
+        continue;
+      }
+      const uint32_t ft = u + 1u;
+      const uint32_t merge = ctx.ipdom[u];
+      const bool branch_varying = cur_varying || cf.cond_jmp.IsPredicated();
+      const std::string cond = FormatCfBranchCond(cf.cond_jmp);
+      const RawVfetchState saved_prev = prev_full;
+
+      if (target == merge && ft == merge) {
+        u = merge;
+        continue;
+      }
+      if (target == merge) {
+        RawVfetchState then_prev = saved_prev;
+        bool then_any_exit = false;
+        bool then_pred_exit = false;
+        out << ind << "[branch] if (!(" << cond << ")) {\n";
+        if (!EmitDagRegion(ctx, ft, merge, ind + "  ", branch_varying, branch_depth + 1u,
+                           then_prev, then_any_exit, then_pred_exit, out)) {
+          return false;
+        }
+        out << ind << "}\n";
+        if (!SameRawVfetchState(then_prev, saved_prev)) {
+          prev_full = RawVfetchState{};
+        }
+        out_any_exit = out_any_exit || then_any_exit;
+        out_pred_exit = out_pred_exit || then_pred_exit || (branch_varying && then_any_exit);
+      } else if (ft == merge) {
+        RawVfetchState else_prev = saved_prev;
+        bool else_any_exit = false;
+        bool else_pred_exit = false;
+        out << ind << "[branch] if (" << cond << ") {\n";
+        if (!EmitDagRegion(ctx, target, merge, ind + "  ", branch_varying, branch_depth + 1u,
+                           else_prev, else_any_exit, else_pred_exit, out)) {
+          return false;
+        }
+        out << ind << "}\n";
+        if (!SameRawVfetchState(else_prev, saved_prev)) {
+          prev_full = RawVfetchState{};
+        }
+        out_any_exit = out_any_exit || else_any_exit;
+        out_pred_exit = out_pred_exit || else_pred_exit || (branch_varying && else_any_exit);
+      } else {
+        RawVfetchState then_prev = saved_prev;
+        bool then_any_exit = false;
+        bool then_pred_exit = false;
+        out << ind << "[branch] if (!(" << cond << ")) {\n";
+        if (!EmitDagRegion(ctx, ft, merge, ind + "  ", branch_varying, branch_depth + 1u,
+                           then_prev, then_any_exit, then_pred_exit, out)) {
+          return false;
+        }
+        RawVfetchState else_prev = saved_prev;
+        bool else_any_exit = false;
+        bool else_pred_exit = false;
+        out << ind << "} else {\n";
+        if (!EmitDagRegion(ctx, target, merge, ind + "  ", branch_varying, branch_depth + 1u,
+                           else_prev, else_any_exit, else_pred_exit, out)) {
+          return false;
+        }
+        out << ind << "}\n";
+        if (!SameRawVfetchState(then_prev, saved_prev) ||
+            !SameRawVfetchState(else_prev, saved_prev)) {
+          prev_full = SameRawVfetchState(then_prev, else_prev) ? then_prev : RawVfetchState{};
+        }
+        out_any_exit = out_any_exit || then_any_exit || else_any_exit;
+        out_pred_exit = out_pred_exit || then_pred_exit || else_pred_exit ||
+                        (branch_varying && (then_any_exit || else_any_exit));
+      }
+      u = merge;
+      continue;
+    }
+
+    return false;
+  }
+
+  if (u == ctx.exit_pc && stop_pc != ctx.exit_pc) {
+    const bool cur_varying = in_varying || out_pred_exit;
+    out << ind << "break;\n";
+    ctx.uses_early_exit = true;
+    out_any_exit = true;
+    if (cur_varying) {
+      out_pred_exit = true;
+    }
+  }
+  return true;
+}
+
+bool TryEmitAcyclicDagCf(
+    const XenosShaderTranslateInput& input,
+    const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*>& patch_map,
+    const PreScanState& st,
+    const std::vector<ControlFlowInstruction>& cfs,
+    std::ostringstream& dag_out,
+    bool& out_uses_early_exit) {
+  out_uses_early_exit = false;
+  const uint32_t n = static_cast<uint32_t>(cfs.size());
+  if (n == 0u) {
+    return false;
+  }
+  const uint32_t kExit = n;
+
+  // Step A: Build CFG for all nodes reachable from 0u via iterative 3-color DFS.
+  std::vector<DagNode> nodes(n + 1u);
+  std::vector<uint8_t> state(n + 1u, 0u);  // 0=unvisited, 1=visiting(gray), 2=visited(black)
+  std::vector<uint32_t> postorder;
+  postorder.reserve(n + 1u);
+
+  auto build_node_succs = [&](uint32_t u) -> bool {
+    if (u == kExit) {
+      nodes[u].succ_count = 0u;
+      return true;
+    }
+    const ControlFlowInstruction& cf = cfs[u];
+    const ControlFlowOpcode op = cf.GetOpcode();
+    if (IsIgnorableCfOpcode(op)) {
+      nodes[u].succ[0] = u + 1u;
+      nodes[u].succ_count = 1u;
+      return true;
+    }
+    uint32_t exec_addr = 0u;
+    uint32_t exec_count = 0u;
+    uint32_t seq = 0u;
+    bool is_end = false;
+    if (ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+      bool has_cond = false;
+      (void)FormatExecCond(cf, has_cond);
+      if (is_end) {
+        if (!has_cond) {
+          nodes[u].succ[0] = kExit;
+          nodes[u].succ_count = 1u;
+        } else {
+          const uint32_t ft = u + 1u;
+          nodes[u].succ[0] = ft;
+          nodes[u].succ_count = 1u;
+          if (ft != kExit) {
+            nodes[u].succ[1] = kExit;
+            nodes[u].succ_count = 2u;
+          }
+        }
+      } else {
+        nodes[u].succ[0] = u + 1u;
+        nodes[u].succ_count = 1u;
+      }
+      return true;
+    }
+    if (op == ControlFlowOpcode::kCondJmp) {
+      const uint32_t target = cf.cond_jmp.GetAddress();
+      if (target > n) {
+        return false;
+      }
+      if (cf.cond_jmp.IsUnconditional()) {
+        nodes[u].succ[0] = target;
+        nodes[u].succ_count = 1u;
+      } else {
+        const uint32_t ft = u + 1u;
+        nodes[u].succ[0] = ft;
+        nodes[u].succ_count = 1u;
+        if (target != ft) {
+          nodes[u].succ[1] = target;
+          nodes[u].succ_count = 2u;
+        }
+      }
+      return true;
+    }
+    return false;
+  };
+
+  if (!build_node_succs(0u)) {
+    return false;
+  }
+  std::vector<DagDfsFrame> dfs_stack;
+  dfs_stack.reserve(std::min<uint32_t>(n + 1u, 256u));
+  state[0u] = 1u;
+  dfs_stack.push_back(DagDfsFrame{0u, 0u});
+
+  while (!dfs_stack.empty()) {
+    DagDfsFrame& top = dfs_stack.back();
+    const uint32_t u = top.node;
+    if (top.next_succ < nodes[u].succ_count) {
+      const uint32_t v = nodes[u].succ[top.next_succ++];
+      if (state[v] == 1u) {
+        return false;  // Cycle detected (back-edge to gray ancestor).
+      }
+      if (state[v] == 0u) {
+        if (!build_node_succs(v)) {
+          return false;
+        }
+        state[v] = 1u;
+        dfs_stack.push_back(DagDfsFrame{v, 0u});
+      }
+    } else {
+      state[u] = 2u;
+      postorder.push_back(u);
+      dfs_stack.pop_back();
+    }
+  }
+
+  if (state[kExit] != 2u || postorder.empty() || postorder[0] != kExit) {
+    return false;
+  }
+
+  // Step B: Exact 1-pass Immediate Post-Dominator computation in reverse-topological (postorder) order.
+  std::vector<uint32_t> po_idx(n + 1u, 0xFFFFFFFFu);
+  for (uint32_t i = 0u; i < static_cast<uint32_t>(postorder.size()); ++i) {
+    po_idx[postorder[i]] = i;
+  }
+
+  std::vector<uint32_t> ipdom(n + 1u, kExit);
+  ipdom[kExit] = kExit;
+  for (uint32_t u : postorder) {
+    if (u == kExit) {
+      continue;
+    }
+    const DagNode& dn = nodes[u];
+    if (dn.succ_count == 0u) {
+      return false;
+    }
+    uint32_t d = dn.succ[0];
+    for (uint32_t si = 1u; si < dn.succ_count; ++si) {
+      uint32_t a = d;
+      uint32_t b = dn.succ[si];
+      while (a != b) {
+        while (po_idx[a] > po_idx[b]) {
+          a = ipdom[a];
+        }
+        while (po_idx[b] > po_idx[a]) {
+          b = ipdom[b];
+        }
+      }
+      d = a;
+    }
+    ipdom[u] = d;
+  }
+
+  // Step C: Recursive structured HLSL emission guided by exact post-dominators.
+  AcyclicDagContext ctx{input, patch_map, st, cfs, ipdom, kExit, 0u, false};
+  RawVfetchState prev_full;
+  bool top_any_exit = false;
+  bool top_pred_exit = false;
+  std::ostringstream body_ss;
+  if (!EmitDagRegion(ctx, 0u, kExit, "  ", false, 0u, prev_full, top_any_exit, top_pred_exit,
+                     body_ss)) {
+    return false;
+  }
+
+  out_uses_early_exit = ctx.uses_early_exit;
+  if (ctx.uses_early_exit) {
+    const std::string raw = body_ss.str();
+    size_t pos = 0u;
+    while (pos < raw.size()) {
+      const size_t nl = raw.find('\n', pos);
+      const size_t end_pos = (nl == std::string::npos) ? raw.size() : (nl + 1u);
+      dag_out << "  ";
+      dag_out.write(raw.data() + pos, static_cast<std::streamsize>(end_pos - pos));
+      pos = end_pos;
+    }
+  } else {
+    dag_out << body_ss.str();
+  }
+  return true;
+}
+
 }  // namespace
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input) {
@@ -2735,6 +3104,8 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
     bool top_any_exit = false;
     bool top_pred_exit = false;
     std::ostringstream struct_ss;
+    std::ostringstream dag_ss;
+    bool dag_uses_early_exit = false;
     if (TryEmitStructuredCfRange(sctx, 0u, static_cast<uint32_t>(cfs.size()), "  ", 0u, 0u, false,
                                  0xFFFFFFFFu, false, 0u, 0u, struct_prev_full, top_any_exit,
                                  top_pred_exit, struct_ss)) {
@@ -2743,6 +3114,13 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
         ss << "  do {\n" << struct_ss.str() << "  } while (false);\n";
       } else {
         ss << struct_ss.str();
+      }
+    } else if (TryEmitAcyclicDagCf(input, patch_map, st, cfs, dag_ss, dag_uses_early_exit)) {
+      res.used_cf_state_machine = false;
+      if (dag_uses_early_exit) {
+        ss << "  do {\n" << dag_ss.str() << "  } while (false);\n";
+      } else {
+        ss << dag_ss.str();
       }
     } else {
       res.used_cf_state_machine = true;
