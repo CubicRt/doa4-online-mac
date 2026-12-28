@@ -168,7 +168,12 @@ void Runtime::ApplyResolutionLocked(const Resolution& res, bool is_preview,
   TrackInfo copy = *track;
   fs::path root = game_root_;
   const uint64_t seq = ++play_seq_;
-  now_playing_ = NowPlayingInfo{copy.id, copy.title, copy.subtitle, copy.game, is_preview};
+  const double dur_sec = (copy.sample_rate > 0u && copy.total_frames > 0u)
+                             ? static_cast<double>(copy.total_frames) /
+                                   static_cast<double>(copy.sample_rate)
+                             : 0.0;
+  now_playing_ =
+      NowPlayingInfo{copy.id, copy.title, copy.subtitle, copy.game, is_preview, 0.0, dur_sec};
   lk.unlock();
 
   if (!player_.Play(copy, root, [this, seq] { OnTrackOpenFailed(seq); })) {
@@ -218,7 +223,11 @@ bool Runtime::StartPreview(std::string_view track_id) {
   fs::path root = game_root_;
   preview_active_ = true;
   const uint64_t seq = ++play_seq_;
-  now_playing_ = NowPlayingInfo{copy.id, copy.title, copy.subtitle, copy.game, true};
+  const double dur_sec = (copy.sample_rate > 0u && copy.total_frames > 0u)
+                             ? static_cast<double>(copy.total_frames) /
+                                   static_cast<double>(copy.sample_rate)
+                             : 0.0;
+  now_playing_ = NowPlayingInfo{copy.id, copy.title, copy.subtitle, copy.game, true, 0.0, dur_sec};
   lk.unlock();
 
   if (!player_.Play(copy, root, [this, seq] { OnTrackOpenFailed(seq); })) {
@@ -335,8 +344,21 @@ size_t Runtime::ImportedCount(Game game) const {
 }
 
 std::optional<NowPlayingInfo> Runtime::NowPlaying() const {
-  std::lock_guard<std::mutex> lk(mu_);
-  return now_playing_;
+  std::optional<NowPlayingInfo> out;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    out = now_playing_;
+  }
+  if (out) {
+    const PlaybackTiming timing = player_.GetTiming();
+    if (timing.active) {
+      out->position_sec = timing.position_sec;
+      if (timing.duration_sec > 0.0) {
+        out->duration_sec = timing.duration_sec;
+      }
+    }
+  }
+  return out;
 }
 
 void SetActiveRuntime(Runtime* runtime) {

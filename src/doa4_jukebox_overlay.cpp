@@ -16,7 +16,6 @@
 #include "doa4_button_prompts.h"
 #include "doa4_costume_filter_overlay.h"
 #include "doa4_hitboxes.h"
-#include "doa4_hotkeys.h"
 #include "doa4_jukebox_runtime.h"
 
 namespace doa4::jukebox_ui {
@@ -369,6 +368,44 @@ bool IsBattleCategory(std::string_view cat) {
          cat == "Stage";
 }
 
+std::string FormatMmSs(int total_sec) {
+  const int clamped = std::max(0, total_sec);
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%d:%02d", clamped / 60, clamped % 60);
+  return std::string(buf);
+}
+
+std::string FormatNowPlayingTiming(double pos_sec, double dur_sec) {
+  const int dur_i = (dur_sec > 0.5) ? std::max(1, static_cast<int>(std::lround(dur_sec))) : 0;
+  int pos_i = std::max(0, static_cast<int>(std::floor(pos_sec)));
+  if (dur_i > 0) pos_i = std::min(pos_i, dur_i);
+  char buf[64];
+  if (dur_i > 0) {
+    std::snprintf(buf, sizeof(buf), "%ds / %ds  (%d:%02d / %d:%02d)", pos_i, dur_i, pos_i / 60,
+                  pos_i % 60, dur_i / 60, dur_i % 60);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%ds  (%d:%02d)", pos_i, pos_i / 60, pos_i % 60);
+  }
+  return std::string(buf);
+}
+
+std::string FormatRowTiming(double pos_sec, double dur_sec, bool is_playing) {
+  const int dur_i = (dur_sec > 0.5) ? std::max(1, static_cast<int>(std::lround(dur_sec))) : 0;
+  if (is_playing) {
+    int pos_i = std::max(0, static_cast<int>(std::floor(pos_sec)));
+    if (dur_i > 0) pos_i = std::min(pos_i, dur_i);
+    char buf[40];
+    if (dur_i > 0) {
+      std::snprintf(buf, sizeof(buf), "%ds / %ds", pos_i, dur_i);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%ds", pos_i);
+    }
+    return std::string(buf);
+  }
+  if (dur_i <= 0) return {};
+  return FormatMmSs(dur_i);
+}
+
 }  // namespace
 
 JukeboxDialog::JukeboxDialog(rex::ui::IUISystem* ui_sys, JukeboxHost host)
@@ -382,6 +419,8 @@ JukeboxDialog::JukeboxDialog(rex::ui::IUISystem* ui_sys, JukeboxHost host)
       now_playing_title_ = np->title;
       now_playing_game_ = np->game;
       now_playing_is_preview_ = np->is_preview;
+      now_playing_pos_sec_ = np->position_sec;
+      now_playing_dur_sec_ = np->duration_sec;
       if (np->is_preview) state_.SyncPreviewTrack(np->track_id);
     }
   } else {
@@ -399,11 +438,6 @@ std::optional<PadPress> JukeboxDialog::PadPressNow() const {
   return PadPress{*drive_slot_, drive_last_buttons_};
 }
 
-void JukeboxDialog::HandleCancelKey() {
-  if (close_posted_) return;
-  ApplyStepResult(state_.HandleAction(Action::kCancel));
-}
-
 void JukeboxDialog::RefreshFromRuntimeIfNeeded() {
   if (!host_.runtime) return;
   if (const auto np = host_.runtime->NowPlaying()) {
@@ -412,12 +446,16 @@ void JukeboxDialog::RefreshFromRuntimeIfNeeded() {
     now_playing_title_ = np->title;
     now_playing_game_ = np->game;
     now_playing_is_preview_ = np->is_preview;
+    now_playing_pos_sec_ = np->position_sec;
+    now_playing_dur_sec_ = np->duration_sec;
     state_.SyncPreviewTrack(np->is_preview ? std::string_view(np->track_id) : std::string_view{});
   } else {
     have_now_playing_ = false;
     now_playing_id_.clear();
     now_playing_title_.clear();
     now_playing_is_preview_ = false;
+    now_playing_pos_sec_ = 0.0;
+    now_playing_dur_sec_ = 0.0;
     state_.SyncPreviewTrack({});
   }
 }
@@ -667,12 +705,6 @@ void JukeboxDialog::HandleKeyboard(double /*now_sec*/) {
   if (ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
     ApplyStepResult(state_.HandleAction(Action::kCancel));
   }
-  // When Escape is the global Esc-menu hotkey, DeadOrAlive4App::ToggleMenu forwards Esc directly to
-  // HandleCancelKey() so a single Esc press never double-fires picker cancel + root close.
-  const std::string menu_key = rex::cvar::Query<std::string>(hotkeys::kHotkeys[hotkeys::kMenu].cvar);
-  if (menu_key != "Escape" && ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-    ApplyStepResult(state_.HandleAction(Action::kCancel));
-  }
 }
 
 void JukeboxDialog::EnsureScrollVisible(int idx, float list_h, float row_h) {
@@ -691,28 +723,54 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
   if (open_sec_ < 0.0) open_sec_ = now_sec;
   ++frame_counter_;
 
+  // When the ReXGlue Esc overlay is open on top of Jukebox, keep rendering Jukebox underneath like
+  // any native DOA4 screen while pausing all pad/keyboard/mouse input until the overlay closes.
+  const bool paused = host_.is_paused && host_.is_paused();
+  bool just_resumed = false;
+  if (paused) {
+    nav_feed_.Stop();
+    drive_slot_.reset();
+    drive_has_last_ = false;
+    claim_seen_.fill(false);
+    nav_up_held_ = nav_down_held_ = nav_left_held_ = nav_right_held_ = false;
+    repeat_dir_ = 0;
+    was_paused_ = true;
+  } else if (was_paused_) {
+    was_paused_ = false;
+    just_resumed = true;
+    if (host_.runtime) {
+      last_catalog_poll_sec_ = now_sec;
+      state_.RefreshTracks(host_.runtime->GetAllCatalogTracks());
+    }
+  }
+  const bool input_enabled = !paused && !just_resumed;
+
   if (host_.runtime && (now_sec - last_catalog_poll_sec_) >= 1.5) {
     last_catalog_poll_sec_ = now_sec;
     state_.RefreshTracks(host_.runtime->GetAllCatalogTracks());
   }
   RefreshFromRuntimeIfNeeded();
-  DrivePad(now_sec);
-  if (close_posted_) return;
-  HandleKeyboard(now_sec);
-  if (close_posted_) return;
+  if (input_enabled) {
+    DrivePad(now_sec);
+    if (close_posted_) return;
+    HandleKeyboard(now_sec);
+    if (close_posted_) return;
+  }
 
   const hitboxes::Viewport vp = hitboxes::ComputePresentViewport(
       io.DisplaySize.x, io.DisplaySize.y, 16.0f / 9.0f, /*letterbox=*/true);
   if (vp.width <= 0.0f || vp.height <= 0.0f) return;
 
-  // Full-display invisible window draws the edge-to-edge scrim and swallows clicks/wheel cleanly
-  // while keeping the 1280x720 Jukebox layout centered in the 16:9 rect (c.sx == c.sy).
+  // Full-display invisible window draws the edge-to-edge scrim and stays behind the Esc menu
+  // whenever the user opens the emulator overlay on top of Jukebox.
   ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
   ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
-  constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
-                                      ImGuiWindowFlags_NoSavedSettings |
-                                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav;
-  if (!ImGui::Begin("##doa4_jukebox_canvas", nullptr, kFlags)) {
+  ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                           ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
+                           ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoBringToFrontOnFocus |
+                           ImGuiWindowFlags_NoFocusOnAppearing;
+  if (paused) flags |= ImGuiWindowFlags_NoInputs;
+  if (!ImGui::Begin("##doa4_jukebox_canvas", nullptr, flags)) {
     ImGui::End();
     return;
   }
@@ -727,9 +785,10 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
   c.s = std::min(c.sx, c.sy);
   c.font = ImGui::GetFont();
 
-  const ImVec2 mp = io.MousePos;
-  const bool left_click = ImGui::IsMouseClicked(ImGuiMouseButton_Left);
-  const bool right_click = ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+  const ImVec2 mp = input_enabled ? io.MousePos : ImVec2(-1e9f, -1e9f);
+  const bool left_click = input_enabled && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+  const bool right_click = input_enabled && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
+  const float mouse_wheel = input_enabled ? io.MouseWheel : 0.0f;
 
   // 60-frame sinusoidal pulse matching DOA4's ui_TriangleWaveValue(..., 60).
   const float pulse = 0.80f + 0.20f * static_cast<float>(
@@ -759,19 +818,43 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                    non_retail ? Col(246, 250, 255, 0.98f) : Col(210, 220, 236, 0.92f),
                    preset_text);
 
-  // Now Playing readout + animated equalizer bars.
-  const float np_x = kHeaderX + 510.0f;
-  const float np_max_w = (kHeaderX + kHeaderW - 64.0f) - np_x;
-  c.DrawTextShadow(np_x, kHeaderY + 10.0f, 11.5f,
+  // Now Playing readout, live seconds/duration timer, progress bar, and animated equalizer bars.
+  const float np_x = kHeaderX + 492.0f;
+  const float np_right = kHeaderX + kHeaderW - 62.0f;
+  const float np_max_w = np_right - np_x;
+  c.DrawTextShadow(np_x, kHeaderY + 8.0f, 11.5f,
                    now_playing_is_preview_ ? Col(255, 222, 138, 0.95f) : Col(168, 186, 210, 0.90f),
                    now_playing_is_preview_ ? "NOW PLAYING  [PREVIEW]" : "NOW PLAYING");
+  if (have_now_playing_) {
+    const std::string time_str = FormatNowPlayingTiming(now_playing_pos_sec_, now_playing_dur_sec_);
+    const float tw = c.MeasureText(12.0f, time_str);
+    c.DrawTextShadow(np_right - tw, kHeaderY + 7.5f, 12.0f, Col(214, 232, 255, 0.96f), time_str);
+  }
   const std::string np_line = have_now_playing_
                                   ? ("[" + std::string(jukebox::GameDisplayName(now_playing_game_)) +
                                      "] " + now_playing_title_)
                                   : "Retail DOA4 BGM";
-  c.DrawTextShadow(np_x, kHeaderY + 29.0f, 17.0f, Col(244, 248, 255, 0.98f),
-                   c.FitText(17.0f, np_line, np_max_w));
-  c.DrawEqBars(kHeaderX + kHeaderW - 50.0f, kHeaderY + 20.0f, 32.0f, 24.0f, have_now_playing_,
+  c.DrawTextShadow(np_x, kHeaderY + 25.0f, 16.5f, Col(244, 248, 255, 0.98f),
+                   c.FitText(16.5f, np_line, np_max_w));
+  if (have_now_playing_) {
+    const float bar_y = kHeaderY + 49.0f;
+    const float bar_h = 4.5f;
+    dl->AddRectFilled(c.Pt(np_x, bar_y), c.Pt(np_right, bar_y + bar_h), Col(10, 14, 22, 0.80f),
+                      2.0f * c.s);
+    if (now_playing_dur_sec_ > 0.5) {
+      const float frac =
+          static_cast<float>(std::clamp(now_playing_pos_sec_ / now_playing_dur_sec_, 0.0, 1.0));
+      const float fill_w = np_max_w * frac;
+      if (fill_w > 1.0f) {
+        dl->AddRectFilledMultiColor(c.Pt(np_x, bar_y), c.Pt(np_x + fill_w, bar_y + bar_h),
+                                    Col(104, 132, 252, 0.95f), Col(198, 224, 255, 0.98f),
+                                    Col(198, 224, 255, 0.98f), Col(104, 132, 252, 0.95f));
+      }
+    }
+    dl->AddRect(c.Pt(np_x, bar_y), c.Pt(np_right, bar_y + bar_h), Col(140, 162, 194, 0.45f),
+                2.0f * c.s, 0, 1.0f);
+  }
+  c.DrawEqBars(kHeaderX + kHeaderW - 48.0f, kHeaderY + 20.0f, 32.0f, 24.0f, have_now_playing_,
                now_sec, false);
 
   // ---- Left Pane: Mode Rules & Settings --------------------------------------------------------
@@ -1076,8 +1159,8 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       last_focused_track_[gi] = focus_idx;
       EnsureScrollVisible(focus_idx, list_h, kTrackRowH);
     }
-    if (c.Hovered(list_x, content_y, list_w, list_h, mp) && std::fabs(io.MouseWheel) > 0.01f) {
-      scroll_target_y_[gi] -= io.MouseWheel * kTrackRowH * 2.2f;
+    if (c.Hovered(list_x, content_y, list_w, list_h, mp) && std::fabs(mouse_wheel) > 0.01f) {
+      scroll_target_y_[gi] -= mouse_wheel * kTrackRowH * 2.2f;
     }
     scroll_target_y_[gi] = std::clamp(scroll_target_y_[gi], 0.0f, max_scroll);
     scroll_y_[gi] += (scroll_target_y_[gi] - scroll_y_[gi]) * 0.28f;
@@ -1138,17 +1221,34 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
         }
       }
 
-      // Reserve right space for playing bars + optional category pill.
-      float right_reserve = is_playing ? 40.0f : 12.0f;
+      // Reserve right space for playing bars + duration readout + optional category pill.
+      float right_cursor = list_x + row_w - (is_playing ? 38.0f : 12.0f);
+      const double row_dur_sec =
+          is_playing && now_playing_dur_sec_ > 0.5
+              ? now_playing_dur_sec_
+              : ((t.sample_rate > 0u && t.total_frames > 0u)
+                     ? static_cast<double>(t.total_frames) / static_cast<double>(t.sample_rate)
+                     : 0.0);
+      const std::string dur_txt =
+          FormatRowTiming(is_playing ? now_playing_pos_sec_ : 0.0, row_dur_sec, is_playing);
+      float dur_x = 0.0f;
+      if (!dur_txt.empty()) {
+        const float dw = c.MeasureText(12.0f, dur_txt);
+        dur_x = right_cursor - dw;
+        right_cursor = dur_x - 10.0f;
+      }
+
       const bool show_cat = !IsBattleCategory(t.category);
       float cat_w = 0.0f;
+      float cat_x = 0.0f;
       if (show_cat) {
         cat_w = c.MeasureText(11.0f, t.category) + 14.0f;
-        right_reserve += cat_w + 8.0f;
+        cat_x = right_cursor - cat_w;
+        right_cursor = cat_x - 8.0f;
       }
 
       const float title_x = list_x + 42.0f;
-      const float title_max_w = row_w - 42.0f - right_reserve;
+      const float title_max_w = std::max(0.0f, right_cursor - title_x);
       const ImU32 title_col =
           focused ? (t.available ? Col(18, 22, 30, 0.98f) : Col(76, 82, 94, 0.85f))
                   : (t.available ? (checked || state_.picker_target() != PickerTarget::kNone
@@ -1169,7 +1269,6 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       }
 
       if (show_cat) {
-        const float cat_x = list_x + row_w - (is_playing ? 42.0f : 12.0f) - cat_w;
         const float cat_y = ry + 11.0f;
         dl->AddRectFilled(c.Pt(cat_x, cat_y), c.Pt(cat_x + cat_w, cat_y + 20.0f),
                           focused ? Col(28, 42, 62, 0.22f) : Col(76, 98, 128, 0.52f),
@@ -1180,6 +1279,13 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
         dl->AddText(c.font, c.FontPx(11.0f), c.Pt(cat_x + 7.0f, cat_y + 3.5f),
                     focused ? Col(22, 34, 52, 0.94f) : Col(218, 232, 248, 0.92f),
                     t.category.c_str());
+      }
+
+      if (!dur_txt.empty()) {
+        const ImU32 dur_col =
+            focused ? (is_playing ? Col(24, 48, 118, 0.98f) : Col(48, 62, 82, 0.90f))
+                    : (is_playing ? Col(198, 226, 255, 0.98f) : Col(164, 182, 206, 0.85f));
+        dl->AddText(c.font, c.FontPx(12.0f), c.Pt(dur_x, ry + 14.0f), dur_col, dur_txt.c_str());
       }
 
       if (is_playing) {
@@ -1214,12 +1320,27 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
   const float cy = kFooterY + kFooterH * 0.5f;
   float px = kFooterX + 20.0f;
   const bool white = glyphs.white_discs;
+  auto draw_back_prompt = [&](const char* label) {
+    const float start_x = px;
+    const float w = DrawGlyphCap(c, px, cy, glyphs.b, true, glyphs.col_b, white, label);
+    const float hit_w = std::max(0.0f, w - 12.0f);
+    const bool hov = c.Hovered(start_x - 4.0f, kFooterY + 5.0f, hit_w + 8.0f, kFooterH - 10.0f, mp);
+    if (hov) {
+      dl->AddRect(c.Pt(start_x - 4.0f, kFooterY + 5.0f),
+                  c.Pt(start_x + hit_w + 4.0f, kFooterY + kFooterH - 5.0f),
+                  Col(214, 232, 255, 0.65f), 4.0f * c.s, 0, 1.0f);
+    }
+    if (left_click && hov) {
+      ApplyStepResult(state_.HandleAction(Action::kCancel));
+    }
+    px += w;
+  };
   if (state_.picker_target() != PickerTarget::kNone) {
     px += DrawGlyphCap(c, px, cy, glyphs.a, true, glyphs.col_a, white, "Assign");
     px += DrawGlyphCap(c, px, cy, glyphs.x, true, glyphs.col_x, white, "Preview");
     px += DrawGlyphCap(c, px, cy, glyphs.lb, false, 0, true, "Prev Tab");
     px += DrawGlyphCap(c, px, cy, glyphs.rb, false, 0, true, "Next Tab");
-    px += DrawGlyphCap(c, px, cy, glyphs.b, true, glyphs.col_b, white, "Cancel Picker");
+    draw_back_prompt("Cancel Picker");
   } else if (state_.pane() == Pane::kRight) {
     px += DrawGlyphCap(c, px, cy, glyphs.a, true, glyphs.col_a, white, "Toggle Track");
     px += DrawGlyphCap(c, px, cy, glyphs.x, true, glyphs.col_x, white, "Preview");
@@ -1227,7 +1348,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
     px += DrawGlyphCap(c, px, cy, glyphs.lb, false, 0, true, "Prev Tab");
     px += DrawGlyphCap(c, px, cy, glyphs.rb, false, 0, true, "Next Tab");
     px += DrawGlyphCap(c, px, cy, glyphs.lt, false, 0, true, "Switch Pane");
-    px += DrawGlyphCap(c, px, cy, glyphs.b, true, glyphs.col_b, white, "Save & Close");
+    draw_back_prompt("Save & Close");
   } else {
     px += DrawGlyphCap(c, px, cy, glyphs.a, true, glyphs.col_a, white, "Select");
     if (!state_.previewing_track_id().empty()) {
@@ -1237,7 +1358,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
     px += DrawGlyphCap(c, px, cy, glyphs.lb, false, 0, true, "Prev Tab");
     px += DrawGlyphCap(c, px, cy, glyphs.rb, false, 0, true, "Next Tab");
     px += DrawGlyphCap(c, px, cy, glyphs.rt, false, 0, true, "Track List");
-    px += DrawGlyphCap(c, px, cy, glyphs.b, true, glyphs.col_b, white, "Save & Close");
+    draw_back_prompt("Save & Close");
   }
 
   if (!status_flash_.empty() && now_sec < status_flash_until_) {

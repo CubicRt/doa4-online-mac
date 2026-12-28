@@ -63,6 +63,12 @@ inline constexpr size_t kPlayerPlanarFrameSamples = 6u * kPlayerPlanarChannelSam
 // where tbl[k] = 10^(6/20) * (k/255)^2 (exact match to DAT_8203b0d8 / DAT_8203bca8).
 float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept;
 
+struct PlaybackTiming {
+  double position_sec = 0.0;
+  double duration_sec = 0.0;
+  bool active = false;
+};
+
 class JukeboxPlayer {
  public:
   using ActiveChangedFn = void (*)(bool active);
@@ -106,6 +112,7 @@ class JukeboxPlayer {
 
   // Lock-free state queries and live gain controls.
   bool IsHostTrackActive() const noexcept { return host_active_.load(std::memory_order_acquire); }
+  PlaybackTiming GetTiming() const noexcept;
   void SetGuestBgmVolume(float vol) noexcept {
     const float clean = (vol >= 0.0f && vol <= 4.0f) ? vol : 0.0f;
     guest_bgm_vol_.store(clean, std::memory_order_relaxed);
@@ -129,6 +136,10 @@ class JukeboxPlayer {
     alignas(64) std::atomic<size_t> read_pos{0};
     std::atomic<bool> fade_out_req{false};
     std::atomic<bool> fade_out_done{false};
+    alignas(64) std::atomic<uint64_t> frames_mixed{0};
+    std::atomic<uint64_t> total_frames_48k{0};
+    std::atomic<uint64_t> loop_start_48k{0};
+    std::atomic<uint64_t> loop_end_48k{0};
     float track_gain = 1.0f;
     // Audio-thread-owned ramp state (reset by decoder thread before slot is published).
     float fade_env = 0.0f;
@@ -152,6 +163,7 @@ class JukeboxPlayer {
     uint64_t file_offset = 0;
     uint32_t length = 0;
     uint32_t sample_rate = 0;
+    uint32_t duration_samples = 0;
     uint8_t channels = 0;
   };
 

@@ -4038,11 +4038,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
     if (setup_ || portable_dialog_) return;  // a pre-launch screen is up: nothing else to show yet
-    if (jukebox_dialog_) {
-      // Esc cancels Track Picker / disarms Reset before saving and closing Jukebox.
-      if (!pad_slot) jukebox_dialog_->HandleCancelKey();
-      return;
-    }
     if (menu_) {
       CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
@@ -4334,7 +4329,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
     }
     menu_open_.store(false, std::memory_order_release);
-    doa4::freecam::runtime::SetMenuSuspended(false);
+    doa4::freecam::runtime::SetMenuSuspended(jukebox_open_.load(std::memory_order_acquire));
     menu_.Reset();
     if (slot && close_hold_.Holds(*slot)) {
       REXLOG_INFO("[doa4][UI] menu closed (pad slot {} held neutral until its buttons 0x{:04X} are up)", *slot, buttons);
@@ -4354,6 +4349,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.runtime = jukebox_runtime_.get();
     host.hid = [] { return HidControl(); };
     host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    host.is_paused = [this] { return menu_open_.load(std::memory_order_acquire); };
     host.close = [this](bool arm_release_guard, std::optional<doa4::jukebox_ui::PadPress> press) {
       CloseJukebox(arm_release_guard, press);
     };
@@ -4382,7 +4378,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
     }
     jukebox_open_.store(false, std::memory_order_release);
-    doa4::freecam::runtime::SetMenuSuspended(false);
+    doa4::freecam::runtime::SetMenuSuspended(menu_open_.load(std::memory_order_acquire));
     jukebox_dialog_.Reset();
     if (slot && close_hold_.Holds(*slot)) {
       REXLOG_INFO("[doa4][JUKEBOX] UI closed (pad slot {} held neutral until buttons 0x{:04X} are up)",

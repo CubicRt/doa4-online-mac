@@ -24,9 +24,11 @@
 //     plays cue 0x3C (via ui_MenuPollConfirmPressed(true)) and calls RequestOpenUi().
 //     Depth != 0 delegates directly to __imp__sub_8251EBC0.
 //   - sub_823A33A0 (ui_OptionsScreenStepAndDraw): draws 8 frosted-glass row bars (x=100,
-//     y=130+i*39, w=360, h=44), draws "JUKEBOX" on row 6 in DOA4's native shadowed UTF-16BE
-//     style (layer 3, right-aligned x=437, y=386), shifts Exit's sprite down +39 px to row 7
-//     (y=402), and preserves all page-table / sound-row / pulse / banner logic verbatim.
+//     y=130+i*39, w=360, h=44), draws "JUKEBOX" on row 6 matched to the retail Settings sprites
+//     (layer 3, right-aligned x=421, y=387, scale 0.62x0.57, pure white fill with crisp dark
+//     rim unselected and pulsing #6873FC electric-blue glow when selected), shifts Exit's sprite
+//     down +39 px to row 7 (y=402), and preserves all page-table / sound-row / pulse / banner
+//     logic verbatim.
 //   - sub_823A1DE0 (ui_ShowMenuItemHelpBanner): for variant 0, remaps item 7 -> original item 6
 //     (Exit banner, preventing an OOB read on local_e0[7]), and for item 6 displays
 //     "Customize background music playlists." with retail A/B button prompts.
@@ -220,7 +222,7 @@ void CallPageHandler(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t fn, u
 }
 
 void DrawJukeboxRowText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, float x,
-                        float y, uint32_t color) {
+                        float y, float scale_x, float scale_y, uint32_t color) {
   if (str_ptr == 0u) return;
   const uint32_t draw = sp + kTextDrawOffset;
   ZeroGuest(base, draw, kTextDrawBytes);
@@ -235,8 +237,8 @@ void DrawJukeboxRowText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t st
   StoreU8(base, draw + 22u, 0x21u);  // font 0 / standard flags matching rpo_lobby_rules_hooks
   StoreU8(base, draw + 23u, 0x18u);  // visible | fit maxWidth
   StoreFloat(base, draw + 24u, 310.0f);
-  StoreFloat(base, draw + 28u, 1.0f);
-  StoreFloat(base, draw + 32u, 1.0f);
+  StoreFloat(base, draw + 28u, scale_x);
+  StoreFloat(base, draw + 32u, scale_y);
 
   ctx.r1.u32 = sp;
   ctx.r3.u64 = draw;
@@ -546,27 +548,75 @@ REX_HOOK_RAW(sub_823A33A0) {
                static_cast<int16_t>(kRowSpriteBaseY + kExitRowIndex * kRowSpriteStepY), page_alpha,
                const_1);
 
-  // Draw "JUKEBOX" on row 6 in DOA4's native shadowed UTF-16BE style.
+  // Draw "JUKEBOX" on row 6 matched to the retail Settings sprites (13 px cap height, 35 px right
+  // inset, pure white face with crisp dark rim unselected and pulsing #6873FC blue glow selected).
+  // Note: sub_823BB568 truncates posY to int, so all vertical glow/outline offsets use integer px.
   if (const uint32_t lbl_ptr = JukeboxLabelGuestPtr(); lbl_ptr != 0u) {
     StoreFloat(base, kTextOffset0Addr, 0.0f);
     StoreFloat(base, kTextScaleXAddr, 1.0f);
     StoreFloat(base, kTextScaleYAddr, 1.0f);
 
-    const float text_x = static_cast<float>(kRowSpriteX);
+    constexpr float kScaleX = 0.62f;
+    constexpr float kScaleY = 0.57f;
+    const float text_x = static_cast<float>(kRowSpriteX) - 16.0f;
     const float text_y =
-        row_y_start + static_cast<float>(kJukeboxRowIndex) * row_step + row_h * 0.5f;
+        row_y_start + static_cast<float>(kJukeboxRowIndex) * row_step + row_h * 0.5f + 1.0f;
     const bool selected = (cursor == kJukeboxRowIndex);
-    const uint32_t shade =
-        selected ? std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(pulse * 255.0f)), 215u,
-                                        255u)
-                 : 0xB8u;
-    const uint32_t main_col =
-        0xFF000000u | (shade << 16) | (shade << 8) | std::min<uint32_t>(255u, shade + (selected ? 0u : 8u));
-    DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + 1.5f, text_y + 1.5f, 0xCC000000u);
+
+    struct Offset {
+      float dx;
+      float dy;
+    };
     if (selected) {
-      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x - 0.5f, text_y, 0x55DCEBFFu);
+      // Layered cobalt-blue halo matching retail highlight sprites (sampled RGB 104, 115, 252).
+      constexpr uint32_t kGlowRgb = 0x006873FCu;
+      const float glow_pulse = std::clamp(pulse, 0.50f, 1.0f);
+      const uint32_t outer_a =
+          static_cast<uint32_t>(std::clamp<long>(std::lround(44.0f * glow_pulse), 20L, 56L));
+      const uint32_t mid_a =
+          static_cast<uint32_t>(std::clamp<long>(std::lround(104.0f * glow_pulse), 52L, 124L));
+      const uint32_t inner_a =
+          static_cast<uint32_t>(std::clamp<long>(std::lround(208.0f * glow_pulse), 116L, 228L));
+
+      constexpr std::array<Offset, 8> kOuterRing = {{
+          {-3.0f, 0.0f}, {3.0f, 0.0f}, {0.0f, -3.0f}, {0.0f, 3.0f},
+          {-2.0f, -2.0f}, {2.0f, -2.0f}, {-2.0f, 2.0f}, {2.0f, 2.0f},
+      }};
+      constexpr std::array<Offset, 8> kMidRing = {{
+          {-2.0f, 0.0f}, {2.0f, 0.0f}, {0.0f, -2.0f}, {0.0f, 2.0f},
+          {-1.5f, -1.0f}, {1.5f, -1.0f}, {-1.5f, 1.0f}, {1.5f, 1.0f},
+      }};
+      constexpr std::array<Offset, 8> kInnerRing = {{
+          {-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f},
+          {-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, 1.0f},
+      }};
+      for (const Offset& o : kOuterRing) {
+        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
+                           (outer_a << 24) | kGlowRgb);
+      }
+      for (const Offset& o : kMidRing) {
+        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
+                           (mid_a << 24) | kGlowRgb);
+      }
+      for (const Offset& o : kInnerRing) {
+        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
+                           (inner_a << 24) | kGlowRgb);
+      }
+    } else {
+      // Crisp 1 px dark bevel/rim matching unselected retail Settings labels (strongest on top).
+      constexpr std::array<Offset, 3> kTopRim = {{{-1.0f, -1.0f}, {0.0f, -1.0f}, {1.0f, -1.0f}}};
+      for (const Offset& o : kTopRim) {
+        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
+                           0xDC282828u);
+      }
+      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x - 1.0f, text_y, kScaleX, kScaleY,
+                         0xA8303030u);
+      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + 1.0f, text_y, kScaleX, kScaleY,
+                         0xA8303030u);
+      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x, text_y + 1.0f, kScaleX, kScaleY,
+                         0x68303030u);
     }
-    DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x, text_y, main_col);
+    DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x, text_y, kScaleX, kScaleY, 0xFFFFFFFFu);
 
     StoreFloat(base, kTextOffset0Addr, const_1);
     StoreFloat(base, kTextScaleXAddr, const_0_5);

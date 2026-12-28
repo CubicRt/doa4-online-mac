@@ -30,6 +30,8 @@ struct NowPlayingInfo {
   std::string subtitle;
   Game game = Game::kDoa4;
   bool is_preview = false;
+  double position_sec = 0.0;
+  double duration_sec = 0.0;
 };
 
 class Runtime {

@@ -644,6 +644,91 @@ void TestImportAfterSwapRaii(const fs::path& tmp) {
   CHECK(order.size() == 2u && order[0] == 1 && order[1] == 2);
 }
 
+void TestPlaybackTiming(const fs::path& tmp) {
+  // 1.0 s (48,000 frames @ 48 kHz) WAV with loop window [0.25 s, 0.75 s).
+  const fs::path wav = tmp / "timing_loop.wav";
+  WriteConstantPcm16Wav(wav, 48000u, 48000u, 8192, -8192);
+
+  JukeboxPlayer player;
+  player.Start();
+  player.SetGuestBgmVolume(1.0f);
+  player.SetMuted(false);
+
+  CHECK(!player.GetTiming().active);
+
+  TrackInfo t = MakeWavTrack(Game::kDoaX2, "doax2:timing_loop", wav, 1.0f);
+  t.total_frames = 48000u;
+  t.loop_start = 12000u;  // 0.25 s
+  t.loop_end = 36000u;    // 0.75 s
+  CHECK(player.Play(t, {}));
+
+  CHECK(WaitUntil([&] { return player.GetTiming().active; }));
+  const PlaybackTiming t0 = player.GetTiming();
+  CHECK(t0.active);
+  CHECK(std::fabs(t0.duration_sec - 1.0) <= 1e-4);
+  CHECK(std::fabs(t0.position_sec - 0.0) <= 1e-4);
+
+  // Mix 50 blocks (12,800 frames) -> wait for refill between batches so every block takes 256 frames.
+  std::array<float, kPlayerPlanarFrameSamples> planar{};
+  for (int b = 0; b < 50; ++b) {
+    planar.fill(0.0f);
+    CHECK(player.MixIntoPlanar(planar));
+    if ((b % 16) == 15) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  const PlaybackTiming t1 = player.GetTiming();
+  CHECK(t1.active);
+  CHECK(t1.position_sec > 0.20 && t1.position_sec < 0.35);
+
+  // Mix 100 more blocks (total 38,400 frames -> past loop_end 36,000, wrapped back into [0.25, 0.75)).
+  for (int b = 0; b < 100; ++b) {
+    planar.fill(0.0f);
+    CHECK(player.MixIntoPlanar(planar));
+    if ((b % 12) == 11) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+  const PlaybackTiming t2 = player.GetTiming();
+  CHECK(t2.active);
+  CHECK(t2.position_sec >= 0.25 - 1e-3 && t2.position_sec < 0.75);
+
+  player.Stop(false);
+  CHECK(WaitUntil([&] { return !player.GetTiming().active; }));
+  player.Shutdown();
+
+  // Verify Runtime::NowPlaying() exposes live position_sec and duration_sec.
+  const fs::path rt_ud = tmp / "timing_rt_ud";
+  const fs::path x2_dir = rt_ud / "jukebox" / "doax2";
+  fs::create_directories(x2_dir);
+  const fs::path wav_rt = x2_dir / "bgm_ending.wav";
+  WriteConstantPcm16Wav(wav_rt, 48000u, 96000u, 4096, 4096);  // 2.0 s
+  TrackInfo m = MakeWavTrack(Game::kDoaX2, "doax2:bgm_ending", wav_rt, 1.0f);
+  m.total_frames = 96000u;
+  CHECK(WriteGameManifest(x2_dir / "manifest.json", Game::kDoaX2, {m}));
+
+  FakeAudioSystem audio;
+  Runtime rt;
+  rt.Initialize({}, rt_ud, &audio);
+  CHECK(rt.StartPreview("doax2:bgm_ending"));
+  const auto np_init = rt.NowPlaying();
+  CHECK(np_init.has_value());
+  if (np_init) {
+    CHECK(std::fabs(np_init->duration_sec - 2.0) <= 1e-3);
+  }
+  CHECK(WaitUntil([&] {
+    planar.fill(0.0f);
+    return audio.cb && audio.cb(planar);
+  }));
+  for (int b = 0; b < 20; ++b) {
+    planar.fill(0.0f);
+    audio.cb(planar);
+  }
+  const auto np_playing = rt.NowPlaying();
+  CHECK(np_playing.has_value());
+  if (np_playing) {
+    CHECK(std::fabs(np_playing->duration_sec - 2.0) <= 1e-3);
+    CHECK(np_playing->position_sec > 0.05 && np_playing->position_sec < 0.5);
+  }
+  rt.Shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -657,6 +742,7 @@ int main() {
   TestConcurrencyAndReleaseRegressions(tmp);
   TestRuntimeSwapWindowGuard(tmp);
   TestImportAfterSwapRaii(tmp);
+  TestPlaybackTiming(tmp);
 
   fs::remove_all(tmp, ec);
 

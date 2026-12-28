@@ -158,52 +158,52 @@ struct Doa4Seed {
 // 46 unique DOA4 cues verified directly from SndCueTableRow (0x821881B0),
 // bgm_stream.xsb v31, and SOUND/bgm_stream.xwb v23 (86 entries).
 constexpr Doa4Seed kDoa4Seeds[] = {
-    {"doa4:bgm_alp", "Alpha-152", "Alpha-152 Theme", "Character", true, 0x80000000u, 2, 3, 143, 48000, 2, 16525240},
+    {"doa4:bgm_alp", "Alpha-152", "Alpha-152 Theme", "Character", true, 0x80000000u, 2, 3, 143, 48000, 2, 17267456},
     {"doa4:bgm_amazing", "Amazing", "Aerosmith", "Bonus", true, 0x80000001u, -1, 0, 143, 48000, 2, 17076480},
-    {"doa4:bgm_aya", "Shade", "Ayane Theme", "Character", true, 0x80000002u, 4, 5, 135, 48000, 2, 14691840},
-    {"doa4:bgm_bas", "Steel Horse Rider", "Bass Theme", "Character", true, 0x80000003u, 6, 7, 153, 48000, 2, 8352000},
-    {"doa4:bgm_bay", "Bayman Theme", "Bayman", "Character", true, 0x80000006u, 8, 9, 151, 48000, 2, 7798016},
-    {"doa4:bgm_boy", "Successor", "Eliot Theme", "Character", true, 0x80000007u, 10, 11, 139, 48000, 2, 11687168},
-    {"doa4:bgm_bra", "Drunk Wolf", "Brad Wong Theme", "Character", true, 0x80000008u, 12, 13, 143, 48000, 2, 15080448},
-    {"doa4:bgm_cri", "Serpent Dance", "Christie Theme", "Character", true, 0x80000009u, 14, 15, 141, 48000, 2, 9584640},
+    {"doa4:bgm_aya", "Shade", "Ayane Theme", "Character", true, 0x80000002u, 4, 5, 135, 48000, 2, 15119616},
+    {"doa4:bgm_bas", "Steel Horse Rider", "Bass Theme", "Character", true, 0x80000003u, 6, 7, 153, 48000, 2, 10394240},
+    {"doa4:bgm_bay", "Bayman Theme", "Bayman", "Character", true, 0x80000006u, 8, 9, 151, 48000, 2, 8129920},
+    {"doa4:bgm_boy", "Successor", "Eliot Theme", "Character", true, 0x80000007u, 10, 11, 139, 48000, 2, 12438016},
+    {"doa4:bgm_bra", "Drunk Wolf", "Brad Wong Theme", "Character", true, 0x80000008u, 12, 13, 143, 48000, 2, 16024448},
+    {"doa4:bgm_cri", "Serpent Dance", "Christie Theme", "Character", true, 0x80000009u, 14, 15, 141, 48000, 2, 9630778},
     {"doa4:bgm_eat", "Eat the Rich", "Aerosmith", "Bonus", true, 0x8000000au, -1, 1, 165, 48000, 2, 12024320},
-    {"doa4:bgm_ein", "Turn On The Lights", "Ein Theme", "Character", true, 0x8000000bu, 82, 83, 153, 44100, 2, 15190634},
-    {"doa4:bgm_gen", "Mentor", "Gen Fu Theme", "Character", true, 0x8000000du, 16, 17, 156, 48000, 2, 10355056},
-    {"doa4:bgm_hak", "Hitomi Theme", "Hitomi", "Character", true, 0x8000000eu, 18, 19, 143, 48000, 2, 13823488},
-    {"doa4:bgm_hel", "Solitary Desperation", "Helena Theme", "Character", true, 0x8000000fu, 21, 22, 170, 48000, 2, 10696502},
-    {"doa4:bgm_hel_doa2", "Blazed Up Melpomene", "Helena (DOA2)", "Character", true, 0x80000010u, 84, 85, 160, 44100, 2, 15184778},
+    {"doa4:bgm_ein", "Turn On The Lights", "Ein Theme", "Character", true, 0x8000000bu, 82, 83, 153, 44100, 2, 15440465},
+    {"doa4:bgm_gen", "Mentor", "Gen Fu Theme", "Character", true, 0x8000000du, 16, 17, 156, 48000, 2, 10987678},
+    {"doa4:bgm_hak", "Hitomi Theme", "Hitomi", "Character", true, 0x8000000eu, 18, 19, 143, 48000, 2, 15511808},
+    {"doa4:bgm_hel", "Solitary Desperation", "Helena Theme", "Character", true, 0x8000000fu, 21, 22, 170, 48000, 2, 11039669},
+    {"doa4:bgm_hel_doa2", "Blazed Up Melpomene", "Helena (DOA2)", "Character", true, 0x80000010u, 84, 85, 160, 44100, 2, 15990006},
     {"doa4:bgm_heli", "Helicopter", "Stage Cue", "Cue", false, 0x80000012u, -1, 20, 175, 48000, 2, 1042053},
-    {"doa4:bgm_hyt", "The Wind Is Howling", "Hayate Theme", "Character", true, 0x80000013u, 23, 24, 143, 48000, 2, 14525184},
-    {"doa4:bgm_jan", "Fang", "Jann Lee Theme", "Character", true, 0x80000014u, 25, 26, 153, 48000, 2, 8191362},
-    {"doa4:bgm_kas", "Purity", "Kasumi Theme", "Character", true, 0x80000015u, 27, 28, 165, 48000, 2, 9349564},
-    {"doa4:bgm_kor", "Moonlit Lady", "Kokoro Theme", "Character", true, 0x80000016u, 29, 30, 151, 48000, 2, 12051712},
-    {"doa4:bgm_lei", "Flowerbed", "Leifang Theme", "Character", true, 0x80000017u, 31, 32, 151, 48000, 2, 12757248},
-    {"doa4:bgm_leo", "Russian Roulette", "Leon Theme", "Character", true, 0x80000018u, 33, 34, 147, 48000, 2, 7813516},
-    {"doa4:bgm_lis", "La Mariposa Theme", "La Mariposa (Lisa)", "Character", true, 0x80000019u, 35, 36, 165, 48000, 2, 10169344},
+    {"doa4:bgm_hyt", "The Wind Is Howling", "Hayate Theme", "Character", true, 0x80000013u, 23, 24, 143, 48000, 2, 15434240},
+    {"doa4:bgm_jan", "Fang", "Jann Lee Theme", "Character", true, 0x80000014u, 25, 26, 153, 48000, 2, 9135883},
+    {"doa4:bgm_kas", "Purity", "Kasumi Theme", "Character", true, 0x80000015u, 27, 28, 165, 48000, 2, 9533185},
+    {"doa4:bgm_kor", "Moonlit Lady", "Kokoro Theme", "Character", true, 0x80000016u, 29, 30, 151, 48000, 2, 12476288},
+    {"doa4:bgm_lei", "Flowerbed", "Leifang Theme", "Character", true, 0x80000017u, 31, 32, 151, 48000, 2, 14263296},
+    {"doa4:bgm_leo", "Russian Roulette", "Leon Theme", "Character", true, 0x80000018u, 33, 34, 147, 48000, 2, 9841731},
+    {"doa4:bgm_lis", "La Mariposa Theme", "La Mariposa (Lisa)", "Character", true, 0x80000019u, 35, 36, 165, 48000, 2, 11142272},
     {"doa4:bgm_market", "Market", "Ambient Cue", "Menu", false, 0x8000001au, -1, 37, 143, 48000, 2, 2896987},
     {"doa4:bgm_ringin", "Ring In", "Jingle", "Cue", false, 0x8000001bu, -1, 49, 151, 48000, 2, 966544},
-    {"doa4:bgm_ryu", "Hunter's Moon", "Ryu Hayabusa Theme", "Character", true, 0x8000001cu, 38, 39, 160, 48000, 2, 7759286},
-    {"doa4:bgm_select", "Character Select", "Menu", "Menu", false, 0x8000001fu, 40, 41, 113, 48000, 2, 7298346},
-    {"doa4:bgm_shop", "Zack's Shop", "Shop", "Menu", false, 0x80000020u, 42, 43, 131, 48000, 2, 3840000},
-    {"doa4:bgm_spa", "SPARTAN-458", "Crash Club / Nicole", "Stage", true, 0x80000021u, -1, 44, 191, 44100, 2, 11031975},
-    {"doa4:bgm_sparring", "Sparring", "Training Mode", "Sparring", false, 0x80000022u, 45, 46, 156, 48000, 2, 13822208},
-    {"doa4:bgm_tin", "Tribal Beats", "Tina Theme", "Character", true, 0x80000023u, 47, 48, 143, 48000, 2, 14451968},
-    {"doa4:bgm_tng", "Jintsuriki", "Tengu Theme", "Character", true, 0x80000024u, 50, 51, 165, 44100, 2, 16324356},
-    {"doa4:bgm_zac", "Zany Zapper", "Zack Theme", "Character", true, 0x80000026u, 52, 53, 127, 48000, 2, 9773158},
-    {"doa4:rmx_alp", "Alpha-152 Remix", "Nassau Station (Kasumi)", "Remix", true, 0x80000027u, 66, 67, 170, 48000, 2, 11362220},
-    {"doa4:rmx_aya", "Ayane Remix", "Nassau Station (Hitomi)", "Remix", true, 0x80000028u, 54, 55, 170, 48000, 2, 9215954},
-    {"doa4:rmx_bas", "Bass Remix", "Nassau Station", "Remix", true, 0x80000029u, 56, 57, 170, 48000, 2, 5704908},
-    {"doa4:rmx_bay", "Bayman Remix", "Nassau Station (Leon)", "Remix", true, 0x8000002au, 72, 73, 170, 48000, 2, 10239966},
-    {"doa4:rmx_boy", "Eliot Remix", "Nassau Station (Leifang)", "Remix", true, 0x8000002bu, 70, 71, 165, 48000, 2, 9216470},
-    {"doa4:rmx_bra", "Brad Wong Remix", "Nassau Station (Jann Lee)", "Remix", true, 0x8000002cu, 64, 65, 175, 48000, 2, 7899362},
-    {"doa4:rmx_cri", "Christie Remix", "Nassau Station (Helena)", "Remix", true, 0x8000002du, 62, 63, 175, 48000, 2, 5221604},
-    {"doa4:rmx_ein", "Ein Remix", "Nassau Station (Hayate)", "Remix", true, 0x8000002eu, 58, 59, 165, 48000, 2, 7589860},
-    {"doa4:rmx_gen", "Gen Fu Remix", "Nassau Station", "Remix", true, 0x8000002fu, 60, 61, 170, 48000, 2, 9072000},
-    {"doa4:rmx_kor", "Kokoro Remix", "Nassau Station", "Remix", true, 0x80000035u, 68, 69, 160, 48000, 2, 11059412},
-    {"doa4:rmx_lis", "La Mariposa Remix", "Nassau Station (Tina)", "Remix", true, 0x80000038u, 76, 77, 170, 48000, 2, 6580852},
-    {"doa4:rmx_ryu", "Ryu Hayabusa Remix", "Nassau Station", "Remix", true, 0x80000039u, 74, 75, 170, 48000, 2, 9057104},
-    {"doa4:rmx_tng", "Tengu Remix", "Nassau Station", "Remix", true, 0x8000003bu, 78, 79, 170, 48000, 2, 5921124},
-    {"doa4:rmx_zac", "Zack Remix", "Nassau Station", "Remix", true, 0x8000003cu, 80, 81, 165, 48000, 2, 12672042},
+    {"doa4:bgm_ryu", "Hunter's Moon", "Ryu Hayabusa Theme", "Character", true, 0x8000001cu, 38, 39, 160, 48000, 2, 8815897},
+    {"doa4:bgm_select", "Character Select", "Menu", "Menu", false, 0x8000001fu, 40, 41, 113, 48000, 2, 7327524},
+    {"doa4:bgm_shop", "Zack's Shop", "Shop", "Menu", false, 0x80000020u, 42, 43, 131, 48000, 2, 3895516},
+    {"doa4:bgm_spa", "SPARTAN-458", "Nassau Station / Nicole", "Stage", true, 0x80000021u, -1, 44, 191, 44100, 2, 11031975},
+    {"doa4:bgm_sparring", "Sparring", "Training Mode", "Sparring", false, 0x80000022u, 45, 46, 156, 48000, 2, 14590208},
+    {"doa4:bgm_tin", "Tribal Beats", "Tina Theme", "Character", true, 0x80000023u, 47, 48, 143, 48000, 2, 14676096},
+    {"doa4:bgm_tng", "Jintsuriki", "Tengu Theme", "Character", true, 0x80000024u, 50, 51, 165, 44100, 2, 17165811},
+    {"doa4:bgm_zac", "Zany Zapper", "Zack Theme", "Character", true, 0x80000026u, 52, 53, 127, 48000, 2, 10111453},
+    {"doa4:rmx_alp", "Alpha-152 Remix", "Crash Club (Kasumi)", "Remix", true, 0x80000027u, 66, 67, 170, 48000, 2, 11934418},
+    {"doa4:rmx_aya", "Ayane Remix", "Crash Club (Hitomi)", "Remix", true, 0x80000028u, 54, 55, 170, 48000, 2, 9534555},
+    {"doa4:rmx_bas", "Bass Remix", "Crash Club", "Remix", true, 0x80000029u, 56, 57, 170, 48000, 2, 6472904},
+    {"doa4:rmx_bay", "Bayman Remix", "Crash Club (Leon)", "Remix", true, 0x8000002au, 72, 73, 170, 48000, 2, 11434541},
+    {"doa4:rmx_boy", "Eliot Remix", "Crash Club (Leifang)", "Remix", true, 0x8000002bu, 70, 71, 165, 48000, 2, 10697353},
+    {"doa4:rmx_bra", "Brad Wong Remix", "Crash Club (Jann Lee)", "Remix", true, 0x8000002cu, 64, 65, 175, 48000, 2, 8721109},
+    {"doa4:rmx_cri", "Christie Remix", "Crash Club (Helena)", "Remix", true, 0x8000002du, 62, 63, 175, 48000, 2, 5875181},
+    {"doa4:rmx_ein", "Ein Remix", "Crash Club (Hayate)", "Remix", true, 0x8000002eu, 58, 59, 165, 48000, 2, 8742356},
+    {"doa4:rmx_gen", "Gen Fu Remix", "Crash Club", "Remix", true, 0x8000002fu, 60, 61, 170, 48000, 2, 9981000},
+    {"doa4:rmx_kor", "Kokoro Remix", "Crash Club", "Remix", true, 0x80000035u, 68, 69, 160, 48000, 2, 11428020},
+    {"doa4:rmx_lis", "La Mariposa Remix", "Crash Club (Tina)", "Remix", true, 0x80000038u, 76, 77, 170, 48000, 2, 7336137},
+    {"doa4:rmx_ryu", "Ryu Hayabusa Remix", "Crash Club", "Remix", true, 0x80000039u, 74, 75, 170, 48000, 2, 9848529},
+    {"doa4:rmx_tng", "Tengu Remix", "Crash Club", "Remix", true, 0x8000003bu, 78, 79, 170, 48000, 2, 6939201},
+    {"doa4:rmx_zac", "Zack Remix", "Crash Club", "Remix", true, 0x8000003cu, 80, 81, 165, 48000, 2, 13427948},
 };
 
 struct ImportedSeed {
@@ -682,7 +682,25 @@ void Catalog::Load(const fs::path& game_root, const fs::path& user_data) {
                 t.file_path = xwb_path;
                 if (wave.sample_rate > 0) t.sample_rate = wave.sample_rate;
                 if (wave.channels > 0) t.channels = wave.channels;
-                if (wave.duration_samples > 0) t.total_frames = wave.duration_samples;
+                uint64_t combined_frames = wave.duration_samples;
+                if (t.xwb_intro_wave >= 0) {
+                  const auto& intro = info->entries[static_cast<size_t>(t.xwb_intro_wave)];
+                  if (intro.duration_samples > 0) {
+                    if (intro.sample_rate > 0 && t.sample_rate > 0 &&
+                        intro.sample_rate != t.sample_rate) {
+                      combined_frames += static_cast<uint64_t>(std::llround(
+                          static_cast<double>(intro.duration_samples) *
+                          static_cast<double>(t.sample_rate) /
+                          static_cast<double>(intro.sample_rate)));
+                    } else {
+                      combined_frames += intro.duration_samples;
+                    }
+                  }
+                }
+                if (combined_frames > 0) {
+                  t.total_frames = static_cast<uint32_t>(
+                      std::min<uint64_t>(combined_frames, UINT32_MAX));
+                }
               }
             }
           }

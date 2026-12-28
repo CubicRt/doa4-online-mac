@@ -229,21 +229,22 @@ void TestMenuAndSparringSlots() {
     cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_by"};
     CHECK(engine.Resolve(spar_modes[0], cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
 
-    // Stage 0x13 && game_mode == 0x0A && keep_crash_club -> kKeepRetail.
+    // Stage 0x13 (Nassau Station / Halo) && game_mode == 0x0A && keep_halo_stage -> kKeepRetail.
     cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_gn"};
-    cfg.keep_crash_club = true;
-    const PlayContext spar_cc_10{0x80000021u, 0x0A, 0x13, false, false};
-    CHECK(engine.Resolve(spar_cc_10, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
-
+    cfg.keep_halo_stage = true;
     cfg.keep_crash_club = false;
-    r = engine.Resolve(spar_cc_10, cfg, env.catalog, 6);
+    const PlayContext spar_halo_10{0x80000021u, 0x0A, 0x13, false, false};
+    CHECK(engine.Resolve(spar_halo_10, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
+
+    cfg.keep_halo_stage = false;
+    r = engine.Resolve(spar_halo_10, cfg, env.catalog, 6);
     CHECK(r.action == Resolution::Action::kPlayHostTrack);
     CHECK(r.track_id == "doa2u:bgm_doa2_gn");
 
     // Stage 0x13 && game_mode == 9 (not 0x0A) still uses sparring_slot.
-    cfg.keep_crash_club = true;
-    const PlayContext spar_cc_9{0x80000022u, 9, 0x13, false, false};
-    r = engine.Resolve(spar_cc_9, cfg, env.catalog, 7);
+    cfg.keep_halo_stage = true;
+    const PlayContext spar_halo_9{0x80000022u, 9, 0x13, false, false};
+    r = engine.Resolve(spar_halo_9, cfg, env.catalog, 7);
     CHECK(r.action == Resolution::Action::kPlayHostTrack);
     CHECK(r.track_id == "doa2u:bgm_doa2_gn");
   }
@@ -265,17 +266,20 @@ void TestStoryTimeAttackAndVersusStageExceptions() {
     CHECK(engine.Resolve({0x80000015u, mode, 1, false, false}, cfg, env.catalog, 2).action ==
           Resolution::Action::kPlayHostTrack);
 
-    cfg.keep_crash_club = true;
+    // Stage 0x13 = Nassau Station (Halo, bgm_spa); stage 0x24 = Crash Club (rmx_*).
+    cfg.keep_halo_stage = true;
+    cfg.keep_crash_club = false;
     CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 3).action ==
           Resolution::Action::kKeepRetail);
-    cfg.keep_crash_club = false;
+    cfg.keep_halo_stage = false;
     CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 4).action ==
           Resolution::Action::kPlayHostTrack);
 
-    cfg.keep_halo_stage = true;
+    cfg.keep_crash_club = true;
+    cfg.keep_halo_stage = false;
     CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 5).action ==
           Resolution::Action::kKeepRetail);
-    cfg.keep_halo_stage = false;
+    cfg.keep_crash_club = false;
     CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 6).action ==
           Resolution::Action::kPlayHostTrack);
   }
@@ -289,19 +293,26 @@ void TestStoryTimeAttackAndVersusStageExceptions() {
 
     cfg.versus_mode = VersusMode::kPlaylist;
     cfg.keep_crash_club = true;
-    cfg.keep_halo_stage = true;
+    cfg.keep_halo_stage = false;
     CHECK(engine.Resolve({0x80000015u, mode, 1, false, false}, cfg, env.catalog, 2).action ==
           Resolution::Action::kPlayHostTrack);
     CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 3).action ==
-          Resolution::Action::kKeepRetail);
+          Resolution::Action::kPlayHostTrack);
     CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 4).action ==
           Resolution::Action::kKeepRetail);
 
     cfg.keep_crash_club = false;
-    cfg.keep_halo_stage = false;
+    cfg.keep_halo_stage = true;
     CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 5).action ==
-          Resolution::Action::kPlayHostTrack);
+          Resolution::Action::kKeepRetail);
     CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 6).action ==
+          Resolution::Action::kPlayHostTrack);
+
+    cfg.keep_crash_club = false;
+    cfg.keep_halo_stage = false;
+    CHECK(engine.Resolve({0x80000021u, mode, 0x13, false, false}, cfg, env.catalog, 7).action ==
+          Resolution::Action::kPlayHostTrack);
+    CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 8).action ==
           Resolution::Action::kPlayHostTrack);
   }
 }

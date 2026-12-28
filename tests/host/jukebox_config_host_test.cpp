@@ -159,6 +159,7 @@ void TestCatalogCountsAndAliases() {
     CHECK(bgm_spa->xwb_loop_wave == 44);
     CHECK(bgm_spa->xsb_vol == 191u);
     CHECK(bgm_spa->sample_rate == 44100u);
+    CHECK(bgm_spa->subtitle.find("Nassau Station") != std::string::npos);
     CHECK(bgm_spa->default_in_pool);
   }
 
@@ -194,7 +195,14 @@ void TestCatalogCountsAndAliases() {
     CHECK(rmx_alp->xwb_intro_wave == 66);
     CHECK(rmx_alp->xwb_loop_wave == 67);
     CHECK(rmx_alp->xsb_vol == 170u);
+    CHECK(rmx_alp->subtitle.find("Crash Club") != std::string::npos);
     CHECK(MatchesDoa4Cue(*rmx_alp, 0x80000034u));  // rmx_kas
+  }
+  for (const auto& t : catalog.TracksFor(Game::kDoa4)) {
+    if (t.id.rfind("doa4:rmx_", 0) == 0) {
+      CHECK(t.subtitle.find("Crash Club") != std::string::npos);
+      CHECK(t.subtitle.find("Nassau Station") == std::string::npos);
+    }
   }
 
   const TrackInfo* bgm_ein = catalog.FindById("doa4:bgm_ein");
@@ -337,13 +345,17 @@ void TestManifestAndCatalogLoad() {
     }
   }
 
-  // Catalog::Load checks DOA4 XWB, DOA2U manifest, and DOAX2 format preservation.
+  // Catalog::Load checks DOA4 XWB (including intro+loop duration sum), DOA2U manifest, and DOAX2 formats.
   Catalog catalog;
   catalog.Load(game_root, user_data);
   CHECK(catalog.ImportedCount(Game::kDoa4) == 46u);
   CHECK(catalog.ImportedCount(Game::kDoa2u) == 1u);
   CHECK(catalog.ImportedCount(Game::kDoa3) == 0u);
   CHECK(catalog.ImportedCount(Game::kDoaX2) == 3u);
+  const TrackInfo* loaded_alp = catalog.FindById("doa4:bgm_alp");
+  CHECK(loaded_alp != nullptr && loaded_alp->total_frames == 2000u);  // intro(1000) + loop(1000)
+  const TrackInfo* loaded_eat = catalog.FindById("doa4:bgm_eat");
+  CHECK(loaded_eat != nullptr && loaded_eat->total_frames == 1000u);  // loop-only(1000)
 
   const TrackInfo* x2_mp3 = catalog.FindById("doax2:BWitched");
   CHECK(x2_mp3 != nullptr && x2_mp3->available && x2_mp3->format == AudioFormat::kMp3);

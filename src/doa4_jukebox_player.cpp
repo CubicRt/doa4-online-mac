@@ -38,6 +38,14 @@ float SanitizeSample(float s) noexcept {
   return std::isfinite(s) ? s : 0.0f;
 }
 
+uint64_t ScaleFramesTo48k(uint64_t frames, uint32_t sample_rate) noexcept {
+  if (frames == 0u || sample_rate == 0u) return 0u;
+  if (sample_rate == kPlayerSampleRate) return frames;
+  return static_cast<uint64_t>(std::llround(
+      static_cast<double>(frames) * static_cast<double>(kPlayerSampleRate) /
+      static_cast<double>(sample_rate)));
+}
+
 bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -341,6 +349,32 @@ void JukeboxPlayer::EndGameSwap(Game game) {
   }
 }
 
+PlaybackTiming JukeboxPlayer::GetTiming() const noexcept {
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const uint32_t idx = active_ring_.load(std::memory_order_acquire);
+    if (idx >= kRingSlots) return {};
+    const RingSlot& slot = rings_[idx];
+    if (slot.fade_out_req.load(std::memory_order_acquire)) return {};
+    const uint64_t mixed = slot.frames_mixed.load(std::memory_order_relaxed);
+    const uint64_t total = slot.total_frames_48k.load(std::memory_order_relaxed);
+    const uint64_t lstart = slot.loop_start_48k.load(std::memory_order_relaxed);
+    const uint64_t lend = slot.loop_end_48k.load(std::memory_order_relaxed);
+    if (active_ring_.load(std::memory_order_acquire) != idx) continue;
+    uint64_t pos = mixed;
+    if (lend > lstart && pos >= lend) {
+      pos = lstart + ((pos - lstart) % (lend - lstart));
+    } else if (total > 0u && pos >= total) {
+      pos = pos % total;
+    }
+    return PlaybackTiming{
+        static_cast<double>(pos) / static_cast<double>(kPlayerSampleRate),
+        static_cast<double>(total) / static_cast<double>(kPlayerSampleRate),
+        true,
+    };
+  }
+  return {};
+}
+
 bool JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept {
   constexpr float kFadeStep = 1.0f / static_cast<float>(kPlayerFadeFrames);
   constexpr float kUnderrunDecay = 0.9f;
@@ -418,6 +452,9 @@ bool JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> pl
   }
 
   slot.read_pos.store(r + take, std::memory_order_release);
+  if (take > 0u) {
+    slot.frames_mixed.fetch_add(take, std::memory_order_relaxed);
+  }
   slot.fade_env = fade_env;
   slot.last_l = last_l;
   slot.last_r = last_r;
@@ -608,6 +645,64 @@ void JukeboxPlayer::DecoderMain() {
         gain *= Doa4XsbVolumeToLinear(play_cmd->track.xsb_vol);
       }
 
+      uint64_t total_48k = 0u;
+      uint64_t loop_start_48k = 0u;
+      uint64_t loop_end_48k = 0u;
+      switch (open_format_) {
+        case AudioFormat::kDoa4Xwb: {
+          const uint64_t intro_48k =
+              xwb_has_intro_ ? ScaleFramesTo48k(xwb_intro_.duration_samples, xwb_intro_.sample_rate)
+                             : 0u;
+          const uint64_t loop_48k =
+              ScaleFramesTo48k(xwb_loop_.duration_samples, xwb_loop_.sample_rate);
+          total_48k = intro_48k + loop_48k;
+          loop_start_48k = intro_48k;
+          loop_end_48k = total_48k;
+          break;
+        }
+        case AudioFormat::kAdx: {
+          const auto& hdr = adx_dec_.header();
+          total_48k = ScaleFramesTo48k(hdr.total_samples, hdr.sample_rate);
+          if (hdr.loop_enabled && hdr.loop_end_sample > hdr.loop_start_sample &&
+              hdr.loop_end_sample <= hdr.total_samples) {
+            loop_start_48k = ScaleFramesTo48k(hdr.loop_start_sample, hdr.sample_rate);
+            loop_end_48k = ScaleFramesTo48k(hdr.loop_end_sample, hdr.sample_rate);
+          } else {
+            loop_start_48k = 0u;
+            loop_end_48k = total_48k;
+          }
+          break;
+        }
+        case AudioFormat::kWav: {
+          const uint32_t wav_total =
+              wav_dec_.total_frames() > 0u ? wav_dec_.total_frames() : play_cmd->track.total_frames;
+          total_48k = ScaleFramesTo48k(wav_total, src_sample_rate_);
+          if (play_cmd->track.loop_end > play_cmd->track.loop_start &&
+              play_cmd->track.loop_end <= wav_total) {
+            loop_start_48k = ScaleFramesTo48k(play_cmd->track.loop_start, src_sample_rate_);
+            loop_end_48k = ScaleFramesTo48k(play_cmd->track.loop_end, src_sample_rate_);
+          } else {
+            loop_start_48k = 0u;
+            loop_end_48k = total_48k;
+          }
+          break;
+        }
+        case AudioFormat::kMp3: {
+          const uint32_t mp3_sr =
+              play_cmd->track.sample_rate > 0u ? play_cmd->track.sample_rate : src_sample_rate_;
+          total_48k = ScaleFramesTo48k(play_cmd->track.total_frames, mp3_sr);
+          loop_start_48k = 0u;
+          loop_end_48k = total_48k;
+          break;
+        }
+      }
+      if (total_48k == 0u && play_cmd->track.total_frames > 0u &&
+          play_cmd->track.sample_rate > 0u) {
+        total_48k = ScaleFramesTo48k(play_cmd->track.total_frames, play_cmd->track.sample_rate);
+        loop_start_48k = 0u;
+        loop_end_48k = total_48k;
+      }
+
       // Pick inactive slot (cur was cleared to kNoRing; flip slot index for clean handoff).
       const uint32_t next_idx = (next_slot_hint_++) % kRingSlots;
       WaitForReaderDrain(next_idx);
@@ -616,6 +711,10 @@ void JukeboxPlayer::DecoderMain() {
       slot.read_pos.store(0u, std::memory_order_relaxed);
       slot.fade_out_req.store(false, std::memory_order_relaxed);
       slot.fade_out_done.store(false, std::memory_order_relaxed);
+      slot.frames_mixed.store(0u, std::memory_order_relaxed);
+      slot.total_frames_48k.store(total_48k, std::memory_order_relaxed);
+      slot.loop_start_48k.store(loop_start_48k, std::memory_order_relaxed);
+      slot.loop_end_48k.store(loop_end_48k, std::memory_order_relaxed);
       slot.track_gain = gain;
       slot.fade_env = 0.0f;
       slot.last_l = 0.0f;
@@ -794,7 +893,7 @@ bool JukeboxPlayer::OpenDoa4Xwb(const TrackInfo& track, const fs::path& game_roo
     if (e.sample_rate == 0u || e.channels == 0u || e.play_length == 0u) return false;
     const uint64_t abs_off = uint64_t(info->data_segment_offset) + uint64_t(e.play_offset);
     if (abs_off > file_size || uint64_t(e.play_length) > file_size - abs_off) return false;
-    out = XwbWaveSpan{abs_off, e.play_length, e.sample_rate, e.channels};
+    out = XwbWaveSpan{abs_off, e.play_length, e.sample_rate, e.duration_samples, e.channels};
     return true;
   };
 

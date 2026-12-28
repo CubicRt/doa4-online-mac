@@ -61,9 +61,9 @@ Resolution PlaylistEngine::Resolve(const PlayContext& ctx, const Config& cfg,
     return {Resolution::Action::kKeepRetail, {}};
   }
 
-  // 5. Sparring / Training (with Crash Club exception on stage 0x13 mode 0x0A).
+  // 5. Sparring / Training (with Nassau Station / Halo exception on stage 0x13 mode 0x0A).
   if (IsSparringContext(ctx)) {
-    if (ctx.stage_id == kStageCrashClub && ctx.game_mode == 0x0Au && cfg.keep_crash_club) {
+    if (ctx.stage_id == kStageHaloNassau && ctx.game_mode == 0x0Au && cfg.keep_halo_stage) {
       return {Resolution::Action::kKeepRetail, {}};
     }
     return ResolveSlot(cfg.sparring_slot, ctx, cfg, catalog, rng_seed_step);

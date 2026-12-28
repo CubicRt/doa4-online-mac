@@ -29,6 +29,7 @@ struct JukeboxHost {
   jukebox::Runtime* runtime = nullptr;
   std::function<rex::netplay::IHidTitleControl*()> hid;
   std::function<void(std::function<void()> fn)> defer;
+  std::function<bool()> is_paused;
   std::function<void(bool arm_release_guard, std::optional<PadPress> pad_press)> close;
 };
 
@@ -39,10 +40,6 @@ class JukeboxDialog : public doa4::ui::ImGuiDialog {
 
   bool WantsExclusiveInput() const override { return true; }
   bool NeedsContinuousPaint() const override { return true; }
-
-  // Called by DeadOrAlive4App::ToggleMenu when Esc is pressed while Jukebox is open so Track Picker
-  // cancel / Reset disarm run before root save-and-close.
-  void HandleCancelKey();
 
   // Returns the driving pad's slot and held buttons if a closing button (B or A) is held now,
   // allowing DeadOrAlive4App::CloseJukebox to hold that slot neutral until released.
@@ -83,12 +80,15 @@ class JukeboxDialog : public doa4::ui::ImGuiDialog {
   std::array<int, 4> last_focused_track_{};
   double open_sec_ = -1.0;
   bool close_posted_ = false;
+  bool was_paused_ = false;
   uint64_t frame_counter_ = 0;
   bool have_now_playing_ = false;
   std::string now_playing_id_;
   std::string now_playing_title_;
   jukebox::Game now_playing_game_ = jukebox::Game::kDoa4;
   bool now_playing_is_preview_ = false;
+  double now_playing_pos_sec_ = 0.0;
+  double now_playing_dur_sec_ = 0.0;
   double last_catalog_poll_sec_ = -10.0;
   std::string status_flash_;
   double status_flash_until_ = -1.0;
