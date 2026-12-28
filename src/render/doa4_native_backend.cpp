@@ -413,7 +413,7 @@ void FillDefaultStencilOps(SDL_GPUStencilOpState& st) noexcept {
 }
 
 uint32_t PackPsTexSwizzle(const Draw3DTexBinding& binding) noexcept {
-  if (binding.is_depth_alias || binding.rt_alias != 0u) {
+  if (binding.tex_key == 0u && binding.rt_alias == 0u) {
     return 0u;
   }
   uint32_t packed = kTexSwizValidFlag | (binding.is_unorm_signed_int ? kTexSwizSignedIntFlag : 0u);
@@ -502,6 +502,7 @@ size_t Doa4NativeBackend::SamplerKeyHash::operator()(const NativeSamplerKey& k) 
   size_t hash = Fnv1aInit();
   hash = Fnv1aByte(hash, k.clamp_u);
   hash = Fnv1aByte(hash, k.clamp_v);
+  hash = Fnv1aByte(hash, k.clamp_w);
   hash = Fnv1aByte(hash, k.mag_linear);
   hash = Fnv1aByte(hash, k.min_linear);
   return hash;
@@ -1251,7 +1252,7 @@ SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& ke
   info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
   info.address_mode_u = ToSdlAddressMode(key.clamp_u);
   info.address_mode_v = ToSdlAddressMode(key.clamp_v);
-  info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+  info.address_mode_w = ToSdlAddressMode(key.clamp_w);
 
   SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device_, &info);
   if (sampler) {
@@ -2852,7 +2853,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                 static_cast<int32_t>(kDepthAliasFormat),
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w,
                 &alias_h);
-            SDL_GPUSampler* point_clamp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 0u, 0u});
+            SDL_GPUSampler* point_clamp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 2u, 0u, 0u});
             HelperPipelineKey pkey{};
             pkey.kind = 1u;
             pkey.has_color = true;
@@ -3017,7 +3018,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               // SDL3 SDL_gpu.c:1813 forbids cycle = true with SDL_GPU_LOADOP_LOAD.
               blit.load_op = full_dst ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
               blit.flip_mode = SDL_FLIP_NONE;
-              blit.filter = SDL_GPU_FILTER_LINEAR;
+              const bool use_nearest =
+                  (active_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
+                  (src_w == dst_w && src_h == dst_h);
+              blit.filter = use_nearest ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
               blit.cycle = full_dst;
               if (!ensure_cmd_descriptors(1u, 1u)) {
                 break;
@@ -3479,7 +3483,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
         for (uint32_t i = 0u; i < num_vs_samps; ++i) {
           if (!vs_samplers[i].texture) {
-            SDL_GPUSampler* fallback_samp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 0u, 0u});
+            SDL_GPUSampler* fallback_samp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 2u, 0u, 0u});
             if (!white_tex_ || !fallback_samp) {
               samplers_ok = false;
               break;
@@ -3517,6 +3521,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             ps_meta.tex_swiz[host][0] = PackPsTexSwizzle(tb);
             ps_meta.tex_swiz[host][1] = std::bit_cast<uint32_t>(
                 tb.exp_adjust_scale == 0.0f ? 1.0f : tb.exp_adjust_scale);
+            ps_meta.tex_swiz[host][2] = (tb.tex_key != 0u || tb.rt_alias != 0u)
+                                            ? PackTexBorderFlags(tb.sampler_key, tb.border_color)
+                                            : 0u;
+            ps_meta.tex_swiz[host][3] = 0u;
             ps_meta.tex_dims[host][0] = 1.0f / static_cast<float>(dims[0]);
             ps_meta.tex_dims[host][1] = 1.0f / static_cast<float>(dims[1]);
             ps_meta.tex_dims[host][2] = 1.0f / static_cast<float>(dims[2]);
@@ -3527,7 +3535,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           }
           for (uint32_t i = 0u; i < num_ps_samps; ++i) {
             if (!ps_samplers[i].texture) {
-              SDL_GPUSampler* fallback_samp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 0u, 0u});
+              SDL_GPUSampler* fallback_samp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 2u, 0u, 0u});
               if (!white_tex_ || !fallback_samp) {
                 samplers_ok = false;
                 break;

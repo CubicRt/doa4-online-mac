@@ -2306,6 +2306,81 @@ void TestScalarClampedPsPatchedMiniAndXenosF16() {
   }
 }
 
+void TestPsClampToBorderEmulation() {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+
+  // 1) PS sampling 1D (slot 0), 2D (slot 1), 3D (slot 2), and Cube (slot 3):
+  //    1D/2D/3D wrap sample in xe_apply_border before xe_apply_tex_swiz; Cube skips border check.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 5u, MakeSeq({true, true, true, true, false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k1D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 2u, FetchOpDimension::k3DOrStacked, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 3u, FetchOpDimension::kCube, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 4u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 2u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 5u << 8u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(res.num_samplers == 4u);
+    CHECK(Contains(res.hlsl, "float4 xe_apply_border(float4 v, float3 uvc, uint bflags)"));
+    CHECK(Contains(res.hlsl, "[branch] if ((bflags & 7u) == 0u) return v;"));
+    CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_0.SampleBias(smp_0, uv, tex_dims[0].w), float3(uv.x, uv.y, 0.0), tex_swiz[0].z), tex_swiz[0])"));
+    CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_1.SampleBias(smp_1, uv, tex_dims[1].w), float3(uv.x, uv.y, 0.0), tex_swiz[1].z), tex_swiz[1])"));
+    CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_2.SampleBias(smp_2, uv, tex_dims[2].w), uv, tex_swiz[2].z), tex_swiz[2])"));
+    CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(tex_3.SampleBias(smp_3, uv, tex_dims[3].w), tex_swiz[3])"));
+    CHECK(!Contains(res.hlsl, "xe_apply_border(tex_3."));
+    RecordCompiled("ps_clamp_to_border_1d_2d_3d_cube", XenosShaderStage::kPixel, res);
+  }
+
+  // 2) Cube-only PS shader never invokes xe_apply_border in main().
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 7u, FetchOpDimension::kCube, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 2u << 8u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    const size_t main_pos = res.hlsl.find("main(");
+    CHECK(main_pos != std::string::npos);
+    if (main_pos != std::string::npos) {
+      const std::string main_body = res.hlsl.substr(main_pos);
+      CHECK(!Contains(main_body, "xe_apply_border("));
+      CHECK(Contains(main_body, "xe_apply_tex_swiz(tex_0.SampleBias(smp_0, uv, tex_dims[0].w), tex_swiz[0])"));
+    }
+    RecordCompiled("ps_cube_only_no_border", XenosShaderStage::kPixel, res);
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -2406,6 +2481,7 @@ int main() {
   TestUncondCondCallEarlyReturnResetsVfetchState();
   TestPredicatedEarlyExitTaintsSampleLevel();
   TestScalarClampedPsPatchedMiniAndXenosF16();
+  TestPsClampToBorderEmulation();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

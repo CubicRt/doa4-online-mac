@@ -548,35 +548,38 @@ void TestDecodeSwizzle() {
 }
 
 void TestDecodeSamplerKey() {
-  // Clamp-to-edge (u=2, v=2) + linear (mag=1, min=1)
+  // Clamp-to-edge (u=2, v=2, w=2) + linear (mag=1, min=1)
   {
-    const uint32_t dword0 = (2u << 10u) | (2u << 13u);
+    const uint32_t dword0 = (2u << 10u) | (2u << 13u) | (2u << 16u);
     const uint32_t dword3 = (1u << 19u) | (1u << 21u);
     const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3);
     CHECK(s.clamp_u == 2u);
     CHECK(s.clamp_v == 2u);
+    CHECK(s.clamp_w == 2u);
     CHECK(s.mag_linear == 1u);
     CHECK(s.min_linear == 1u);
   }
 
-  // Wrap/Repeat (u=0, v=0) + point (mag=0, min=0)
+  // Wrap/Repeat (u=0, v=0, w=0) + point (mag=0, min=0)
   {
-    const uint32_t dword0 = (0u << 10u) | (0u << 13u);
+    const uint32_t dword0 = (0u << 10u) | (0u << 13u) | (0u << 16u);
     const uint32_t dword3 = (0u << 19u) | (0u << 21u);
     const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3);
     CHECK(s.clamp_u == 0u);
     CHECK(s.clamp_v == 0u);
+    CHECK(s.clamp_w == 0u);
     CHECK(s.mag_linear == 0u);
     CHECK(s.min_linear == 0u);
   }
 
   // Mixed clamp/filter + neighbor bits set (ensure no bitfield bleed)
   {
-    const uint32_t dword0 = 0xFFFF0000u | (7u << 13u) | (1u << 10u) | 0x3FFu;
+    const uint32_t dword0 = 0xFFF80000u | (6u << 16u) | (7u << 13u) | (1u << 10u) | 0x3FFu;
     const uint32_t dword3 = 0xFF800000u | (1u << 19u) | (0u << 21u) | 0x7FFFFu;
     const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3);
     CHECK(s.clamp_u == 1u);
     CHECK(s.clamp_v == 7u);
+    CHECK(s.clamp_w == 6u);
     CHECK(s.mag_linear == 1u);
     CHECK(s.min_linear == 0u);
   }

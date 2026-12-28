@@ -40,7 +40,7 @@ struct Native3DPsMetaUniforms {
   uint32_t bools[4]{};         // HLSL: uint4 bools;
   uint32_t loops[16]{};        // HLSL: uint4 loops[4]; (packed LoopConstant: count|start<<8|step<<16)
   float alpha_test[4]{};       // HLSL: float4 alpha_test; ({enable, func, ref, exp_bias_scale})
-  uint32_t tex_swiz[16][4]{};  // HLSL: uint4 tex_swiz[16]; ({packed_swiz|sign<<12|flags<<20, asuint(exp_adjust_scale), 0, 0})
+  uint32_t tex_swiz[16][4]{};  // HLSL: uint4 tex_swiz[16]; ({packed_swiz|sign<<12|flags<<20, asuint(exp_adjust_scale), border_flags (bit0=clamp_u==6, bit1=clamp_v==6, bit2=clamp_w==6, bits3..4=border_color), 0})
   float tex_dims[16][4]{};     // HLSL: float4 tex_dims[16]; ({inv_w, inv_h, inv_d, lod_bias})
 };
 static_assert(sizeof(Native3DPsMetaUniforms) == 608u);

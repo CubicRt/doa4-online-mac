@@ -980,7 +980,19 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
        << "}\n";
   }
   if (st.uses_tex_swiz) {
-    ss << "float xe_pwl_gamma_to_linear(float g) {\n"
+    ss << "float4 xe_apply_border(float4 v, float3 uvc, uint bflags) {\n"
+       << "  [branch] if ((bflags & 7u) == 0u) return v;\n"
+       << "  bool oob = (((bflags & 1u) != 0u) && (uvc.x < 0.0 || uvc.x > 1.0)) ||\n"
+       << "             (((bflags & 2u) != 0u) && (uvc.y < 0.0 || uvc.y > 1.0)) ||\n"
+       << "             (((bflags & 4u) != 0u) && (uvc.z < 0.0 || uvc.z > 1.0));\n"
+       << "  uint bc = (bflags >> 3u) & 3u;\n"
+       << "  float4 col = (bc == 1u) ? float4(1.0, 1.0, 1.0, 1.0)\n"
+       << "             : ((bc == 2u) ? float4(0.5, 0.0, 0.5, 0.0)\n"
+       << "             : ((bc == 3u) ? float4(0.0, 0.5, 0.5, 0.0)\n"
+       << "                           : float4(0.0, 0.0, 0.0, 0.0)));\n"
+       << "  return oob ? col : v;\n"
+       << "}\n"
+       << "float xe_pwl_gamma_to_linear(float g) {\n"
        << "  float s = saturate(g);\n"
        << "  float sc, bi;\n"
        << "  if (s >= 96.0 / 255.0) {\n"
@@ -1976,8 +1988,15 @@ void EmitTfetchInstruction(std::ostringstream& ss,
 
   if (is_vs) {
     ss << inner << "float4 tf_res = " << sample_expr << ";\n";
+  } else if (dim == FetchOpDimension::kCube) {
+    ss << inner << "float4 tf_res = xe_apply_tex_swiz(" << sample_expr << ", " << swiz_var
+       << ");\n";
+  } else if (dim == FetchOpDimension::k3DOrStacked) {
+    ss << inner << "float4 tf_res = xe_apply_tex_swiz(xe_apply_border(" << sample_expr
+       << ", uv, " << swiz_var << ".z), " << swiz_var << ");\n";
   } else {
-    ss << inner << "float4 tf_res = xe_apply_tex_swiz(" << sample_expr << ", " << swiz_var << ");\n";
+    ss << inner << "float4 tf_res = xe_apply_tex_swiz(xe_apply_border(" << sample_expr
+       << ", float3(uv.x, uv.y, 0.0), " << swiz_var << ".z), " << swiz_var << ");\n";
   }
   store_dst("tf_res");
   ss << indent << "}\n";

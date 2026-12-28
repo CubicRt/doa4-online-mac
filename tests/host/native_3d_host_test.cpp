@@ -94,11 +94,14 @@ using doa4::native_render::NativeDepthStencilKey;
 using doa4::native_render::NativeFrameBundle;
 using doa4::native_render::NativePrimTopology;
 using doa4::native_render::NativeRasterizerKey;
+using doa4::native_render::NativeSamplerKey;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::PackTexBorderFlags;
 using doa4::native_render::PhysicalDirtyPageTracker;
 using doa4::native_render::ResolveCmd;
 using doa4::native_render::ResolveGuestTextureSwizzleAndSigns;
+using doa4::native_render::ResolveRtAliasSwizzleAndSigns;
 using doa4::native_render::ScaleXenosDepthBiasConstantUnorm24;
 using doa4::native_render::SetDepthStencilCmd;
 using doa4::native_render::SetRenderTargetCmd;
@@ -941,6 +944,140 @@ void TestPhysicalDirtyPageTracker() {
   CHECK(!tracker.RecordWriteAndCheckOverlap(0x1FFFF000u, 4096u));
 }
 
+void TestResolveRtAliasSwizzleAndSigns() {
+  // 1) k_32_FLOAT (36u): (R, 1, 1, 1) with signed mode cleared; RGBA -> RRRR.
+  {
+    const uint8_t guest_swiz[4] = {0u, 5u, 5u, 5u};
+    const uint8_t guest_sgn[4] = {1u, 1u, 1u, 1u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+    ResolveRtAliasSwizzleAndSigns(36u, false, guest_swiz, guest_sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 5u && out_swiz[2] == 5u && out_swiz[3] == 5u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
+    ResolveRtAliasSwizzleAndSigns(36u | 0xFFFFFFC0u, false, rgba, guest_sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 0u && out_swiz[3] == 0u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // 2) depth_alias: [0, 1, 5, 5] -> [0, 0, 5, 5] with signed cleared regardless of guest_fmt.
+  {
+    const uint8_t guest_swiz[4] = {0u, 1u, 5u, 5u};
+    const uint8_t guest_sgn[4] = {1u, 1u, 1u, 1u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+    ResolveRtAliasSwizzleAndSigns(22u, true, guest_swiz, guest_sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 5u && out_swiz[3] == 5u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // 3) k_8_8_8_8* (6u, 14u, 50u, 62u): host RGBA8 RT composes {2,1,0,3} -> [2,1,0,3]->[0,1,2,3]
+  //    and [2,1,0,5]->[0,1,2,5]; UNORM signed_int preserved when sign_mode==1.
+  for (uint32_t fmt : {6u, 14u, 50u, 62u}) {
+    const uint8_t bgra[4] = {2u, 1u, 0u, 3u};
+    const uint8_t xrgb[4] = {2u, 1u, 0u, 5u};
+    const uint8_t unsgn[4] = {0u, 0u, 0u, 0u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+
+    ResolveRtAliasSwizzleAndSigns(fmt, false, bgra, unsgn, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    ResolveRtAliasSwizzleAndSigns(fmt, false, xrgb, unsgn, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 5u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    const uint8_t sgn_b[4] = {1u, 0u, 3u, 0u};
+    ResolveRtAliasSwizzleAndSigns(fmt, false, bgra, sgn_b, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
+    CHECK(out_sgn[0] == 3u && out_sgn[1] == 0u && out_sgn[2] == 1u && out_sgn[3] == 0u);
+    CHECK(out_unorm_signed);
+  }
+
+  // 4) k_16_16_16_16_FLOAT (32u) & k_16_16_FLOAT (31u): signed cleared, is_unorm_signed_int==false.
+  {
+    const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
+    const uint8_t sgn[4] = {1u, 1u, 1u, 1u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+    ResolveRtAliasSwizzleAndSigns(32u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    ResolveRtAliasSwizzleAndSigns(31u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 1u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // 5) k_8 (2u) & k_8_8 (10u): format swizzle RRRR / RGGG, UNORM signed preserved.
+  {
+    const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
+    const uint8_t sgn[4] = {1u, 0u, 0u, 0u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = false;
+    ResolveRtAliasSwizzleAndSigns(2u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 0u && out_swiz[3] == 0u);
+    CHECK(out_sgn[0] == 1u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(out_unorm_signed);
+
+    out_unorm_signed = false;
+    ResolveRtAliasSwizzleAndSigns(10u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 1u);
+    CHECK(out_sgn[0] == 1u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(out_unorm_signed);
+  }
+}
+
+void TestPackTexBorderFlags() {
+  static_assert(PackTexBorderFlags(NativeSamplerKey{2u, 2u, 2u, 1u, 1u}, 3u) == 0u);
+  static_assert(PackTexBorderFlags(NativeSamplerKey{6u, 2u, 2u, 1u, 1u}, 1u) == (1u | (1u << 3u)));
+  static_assert(PackTexBorderFlags(NativeSamplerKey{6u, 6u, 6u, 0u, 0u}, 3u) == (7u | (3u << 3u)));
+
+  Draw3DTexBinding tb{};
+  CHECK(tb.border_color == 0u);
+
+  // No axis == 6 returns 0 regardless of clamp mode (0..5, 7) or border_color.
+  for (uint8_t cm : {0u, 1u, 2u, 3u, 4u, 5u, 7u}) {
+    for (uint8_t bc = 0u; bc < 4u; ++bc) {
+      CHECK(PackTexBorderFlags(NativeSamplerKey{cm, cm, cm, 1u, 1u}, bc) == 0u);
+    }
+  }
+
+  // Exhaustively verify all non-empty combinations of clamp_u/v/w == 6 with border colors 0..3.
+  for (uint32_t mask = 1u; mask <= 7u; ++mask) {
+    const NativeSamplerKey smp{
+        static_cast<uint8_t>((mask & 1u) ? 6u : 2u),
+        static_cast<uint8_t>((mask & 2u) ? 6u : 0u),
+        static_cast<uint8_t>((mask & 4u) ? 6u : 1u),
+        1u,
+        1u,
+    };
+    for (uint8_t bc = 0u; bc < 4u; ++bc) {
+      const uint32_t expected = mask | (static_cast<uint32_t>(bc) << 3u);
+      CHECK(PackTexBorderFlags(smp, bc) == expected);
+      // Upper bits of border_color are masked to 2 bits.
+      CHECK(PackTexBorderFlags(smp, static_cast<uint8_t>(bc | 0xFCu)) == expected);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -955,6 +1092,8 @@ int main() {
   TestDecodeTextureExpAdjustScale();
   TestEnqueueFrameEvictionsCrossFrameOverwrite();
   TestPhysicalDirtyPageTracker();
+  TestResolveRtAliasSwizzleAndSigns();
+  TestPackTexBorderFlags();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

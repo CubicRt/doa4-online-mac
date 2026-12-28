@@ -387,18 +387,20 @@ constexpr NativeBlendKey DecodeBlendState(uint32_t blend_and_present_flags,
 struct NativeSamplerKey {
   uint8_t clamp_u = 2;    // Xenos ClampMode (2 = clamp-to-edge, 0 = repeat/wrap)
   uint8_t clamp_v = 2;
+  uint8_t clamp_w = 2;
   uint8_t mag_linear = 1; // 1 = linear, 0 = point
   uint8_t min_linear = 1; // 1 = linear, 0 = point
   constexpr bool operator==(const NativeSamplerKey&) const noexcept = default;
 };
 
-// Xenos TextureFetch dword_0: clamp_x bits 10..12, clamp_y bits 13..15.
+// Xenos TextureFetch dword_0: clamp_x bits 10..12, clamp_y bits 13..15, clamp_z bits 16..18.
 // Xenos TextureFetch dword_3: mag_filter bits 19..20 (1=linear, 0=point), min_filter bits 21..22.
 constexpr NativeSamplerKey DecodeSamplerKey(uint32_t fetch_dword0,
                                             uint32_t fetch_dword3) noexcept {
   NativeSamplerKey key;
   key.clamp_u = static_cast<uint8_t>((fetch_dword0 >> 10u) & 0x07u);
   key.clamp_v = static_cast<uint8_t>((fetch_dword0 >> 13u) & 0x07u);
+  key.clamp_w = static_cast<uint8_t>((fetch_dword0 >> 16u) & 0x07u);
   const uint32_t mag_filter = (fetch_dword3 >> 19u) & 0x03u;
   const uint32_t min_filter = (fetch_dword3 >> 21u) & 0x03u;
   key.mag_linear = (mag_filter == 1u) ? 1u : 0u;

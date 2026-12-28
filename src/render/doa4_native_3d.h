@@ -735,12 +735,83 @@ inline void ResolveGuestTextureSwizzleAndSigns(const uint8_t guest_swizzle[4],
   out_is_unorm_signed_int = is_unorm_fallback_int && any_unorm_signed;
 }
 
+// Computes host-storage format swizzle + decoded-signed mask for resolved RT and depth aliases,
+// then composes guest fetch swizzle and sign modes via ResolveGuestTextureSwizzleAndSigns.
+inline void ResolveRtAliasSwizzleAndSigns(uint32_t guest_fmt_6bit,
+                                          bool is_depth_alias,
+                                          const uint8_t guest_swizzle[4],
+                                          const uint8_t guest_sign_mode[4],
+                                          uint8_t out_swizzle[4],
+                                          uint8_t out_sign_mode[4],
+                                          bool& out_is_unorm_signed_int) noexcept {
+  guest_fmt_6bit &= 0x3Fu;
+  uint8_t format_swizzle[4] = {0u, 1u, 2u, 3u};
+  uint8_t decoded_signed_mask = 0u;
+  bool is_unorm_fallback_int = true;
+  if (is_depth_alias || guest_fmt_6bit == 36u || guest_fmt_6bit == 27u || guest_fmt_6bit == 30u) {
+    format_swizzle[0] = 0u;
+    format_swizzle[1] = 0u;
+    format_swizzle[2] = 0u;
+    format_swizzle[3] = 0u;
+    decoded_signed_mask = 0x0Fu;
+    is_unorm_fallback_int = false;
+  } else if (guest_fmt_6bit == 6u || guest_fmt_6bit == 14u || guest_fmt_6bit == 50u ||
+             guest_fmt_6bit == 62u) {
+    format_swizzle[0] = 2u;
+    format_swizzle[1] = 1u;
+    format_swizzle[2] = 0u;
+    format_swizzle[3] = 3u;
+    decoded_signed_mask = 0u;
+    is_unorm_fallback_int = true;
+  } else if (guest_fmt_6bit == 28u || guest_fmt_6bit == 31u) {
+    format_swizzle[0] = 0u;
+    format_swizzle[1] = 1u;
+    format_swizzle[2] = 1u;
+    format_swizzle[3] = 1u;
+    decoded_signed_mask = 0x0Fu;
+    is_unorm_fallback_int = false;
+  } else if (guest_fmt_6bit == 29u || guest_fmt_6bit == 32u) {
+    format_swizzle[0] = 0u;
+    format_swizzle[1] = 1u;
+    format_swizzle[2] = 2u;
+    format_swizzle[3] = 3u;
+    decoded_signed_mask = 0x0Fu;
+    is_unorm_fallback_int = false;
+  } else if (guest_fmt_6bit == 2u || guest_fmt_6bit == 8u || guest_fmt_6bit == 9u) {
+    format_swizzle[0] = 0u;
+    format_swizzle[1] = 0u;
+    format_swizzle[2] = 0u;
+    format_swizzle[3] = 0u;
+    decoded_signed_mask = 0u;
+    is_unorm_fallback_int = true;
+  } else if (guest_fmt_6bit == 10u || guest_fmt_6bit == 25u) {
+    format_swizzle[0] = 0u;
+    format_swizzle[1] = 1u;
+    format_swizzle[2] = 1u;
+    format_swizzle[3] = 1u;
+    decoded_signed_mask = 0u;
+    is_unorm_fallback_int = true;
+  }
+  ResolveGuestTextureSwizzleAndSigns(guest_swizzle, guest_sign_mode, format_swizzle,
+                                     decoded_signed_mask, is_unorm_fallback_int, out_swizzle,
+                                     out_sign_mode, out_is_unorm_signed_int);
+}
+
+// Packs Xenos kClampToBorder (clamp == 6) axis bits (bits 0..2) and border_color (bits 3..4)
+// for Native3DPsMetaUniforms::tex_swiz[k][2]. Returns 0 when no axis uses kClampToBorder.
+constexpr uint32_t PackTexBorderFlags(const NativeSamplerKey& smp, uint8_t border_color) noexcept {
+  const uint32_t mask = (smp.clamp_u == 6u ? 1u : 0u) | (smp.clamp_v == 6u ? 2u : 0u) |
+                        (smp.clamp_w == 6u ? 4u : 0u);
+  return mask == 0u ? 0u : (mask | (static_cast<uint32_t>(border_color & 3u) << 3u));
+}
+
 struct Draw3DTexBinding {
   uint64_t tex_key = 0;
   uint32_t rt_alias = 0;
   bool is_depth_alias = false;
   bool is_unorm_signed_int = false;
   NativeSamplerKey sampler_key{};
+  uint8_t border_color = 0u;
   uint8_t swizzle[4] = {0u, 1u, 2u, 3u};
   uint8_t sign_mode[4] = {0u, 0u, 0u, 0u};
   uint32_t dims[3] = {1u, 1u, 1u};

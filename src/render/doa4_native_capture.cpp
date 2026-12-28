@@ -700,25 +700,12 @@ void CaptureTexSlotLocked(CaptureState& state,
     fetch[d] = LoadBeU32(fetch_ptr + d * 4u);
   }
   out_tb.sampler_key = DecodeSamplerKey(fetch[0], fetch[3]);
+  out_tb.border_color = static_cast<uint8_t>(fetch[5] & 3u);
   out_tb.lod_bias =
       static_cast<float>(static_cast<int32_t>(fetch[4] << 10u) >> 22) * (1.0f / 32.0f);
   out_tb.exp_adjust_scale = DecodeTextureExpAdjustScale(fetch[3]);
 
   if (tex_addr == 0u) {
-    return;
-  }
-  if (state.depth_alias_addrs.contains(tex_addr)) {
-    out_tb.rt_alias = tex_addr;
-    out_tb.is_depth_alias = true;
-    out_tb.tex_key = 0u;
-    ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
-    return;
-  }
-  if (state.rt_alias_addrs.contains(tex_addr)) {
-    out_tb.rt_alias = tex_addr;
-    out_tb.is_depth_alias = false;
-    out_tb.tex_key = 0u;
-    ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
     return;
   }
 
@@ -727,6 +714,27 @@ void CaptureTexSlotLocked(CaptureState& state,
   for (uint32_t c = 0u; c < 4u; ++c) {
     guest_swizzle[c] = DecodeSwizzleChannel(fetch[3], c);
     guest_sign_mode[c] = static_cast<uint8_t>((fetch[0] >> (2u + c * 2u)) & 3u);
+  }
+
+  if (state.depth_alias_addrs.contains(tex_addr)) {
+    out_tb.rt_alias = tex_addr;
+    out_tb.is_depth_alias = true;
+    out_tb.tex_key = 0u;
+    ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
+    ResolveRtAliasSwizzleAndSigns(fetch[1] & 0x3Fu, out_tb.is_depth_alias, guest_swizzle,
+                                  guest_sign_mode, out_tb.swizzle, out_tb.sign_mode,
+                                  out_tb.is_unorm_signed_int);
+    return;
+  }
+  if (state.rt_alias_addrs.contains(tex_addr)) {
+    out_tb.rt_alias = tex_addr;
+    out_tb.is_depth_alias = false;
+    out_tb.tex_key = 0u;
+    ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
+    ResolveRtAliasSwizzleAndSigns(fetch[1] & 0x3Fu, out_tb.is_depth_alias, guest_swizzle,
+                                  guest_sign_mode, out_tb.swizzle, out_tb.sign_mode,
+                                  out_tb.is_unorm_signed_int);
+    return;
   }
 
   DecodedTextureInfo info{};
