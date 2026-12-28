@@ -1,11 +1,15 @@
 // UI-thread SDL_GPU 2D/3D/video resource manager, command executor, and swapchain blit backend.
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -103,6 +107,29 @@ class Doa4NativeBackend {
   struct GuestShaderEntry {
     std::shared_ptr<const ParsedGuestShader> parsed;
     uint64_t generation = 0;
+  };
+
+  struct BatchLatch {
+    std::atomic<size_t> remaining{0};
+    std::mutex mutex;
+    std::condition_variable cv;
+
+    void SignalOne() noexcept {
+      if (remaining.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+        std::lock_guard<std::mutex> lock(mutex);
+        cv.notify_all();
+      }
+    }
+  };
+
+  struct PrewarmJob {
+    std::shared_ptr<const ParsedGuestShader> parsed;
+    bool has_decl = false;
+    GuestVertexDeclKey decl{};
+    bool force_positional_interp = false;
+    bool filter_vs_to_ps_semantics = false;
+    std::vector<uint8_t> ps_required_sems;
+    std::shared_ptr<BatchLatch> latch;
   };
 
   struct PipelineKey {
@@ -248,6 +275,13 @@ class Doa4NativeBackend {
   bool EnsureBufferTransferBuffer(uint32_t needed_bytes);
   bool EnsureInline3DBuffers(uint32_t vb_bytes, uint32_t ib_bytes);
 
+  void StartPrewarmWorkers();
+  void StopPrewarmWorkers();
+  void PrewarmWorkerLoop();
+  void ExecutePrewarmJob(const PrewarmJob& job);
+  void RunBatchJobs(std::vector<PrewarmJob> jobs);
+  void PrecompileFrameShaders(const Native3DFrameData& d3d);
+
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
   void ExecuteEviction(const EvictResourceCmd& ev);
@@ -321,6 +355,13 @@ class Doa4NativeBackend {
   std::unordered_map<uint32_t, GuestShaderEntry> guest_shaders_;
   std::vector<uint32_t> pending_shader_evictions_;
   uint64_t next_guest_shader_gen_ = 1u;
+
+  std::mutex prewarm_mutex_;
+  std::condition_variable prewarm_cv_;
+  std::deque<PrewarmJob> batch_queue_;
+  std::deque<PrewarmJob> prewarm_queue_;
+  std::vector<std::thread> prewarm_workers_;
+  bool prewarm_stop_ = false;
 
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_vs_cache_;
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_ps_cache_;

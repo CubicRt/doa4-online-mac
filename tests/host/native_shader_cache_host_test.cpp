@@ -6,6 +6,7 @@
 #include "render/doa4_native_shader_cache.h"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <rex/xenos/fetch.h>
@@ -710,6 +712,157 @@ void TestIrreducibleOptLevel0Fallback() {
   CHECK(compiled.dxbc == dxbc_o0);
 }
 
+ParsedGuestShader MakeDistinctSyntheticPs(uint32_t tf_slot) {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+  };
+  std::vector<RawInstr> body = {
+      MakeTfetch2d(tf_slot, 0u, 1u, dst_xyzw),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ps_ucode = BuildShader(cfs, body);
+  const std::vector<uint32_t> ps_ins = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> ps_blob =
+      BuildSyntheticPsContainer(ps_ucode, 0x00000200u, 0u, 0u, false, ps_ins);
+  ParsedGuestShader ps_parsed;
+  CHECK(ParseGuestShaderContainer(ps_blob.data(), ps_blob.size(), &ps_parsed));
+  return ps_parsed;
+}
+
+void TestConcurrentGetOrCompileDeduplicatesSameKey() {
+  const ParsedGuestShader ps_parsed = MakeDistinctSyntheticPs(0u);
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const std::filesystem::path version_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+
+  NativeShaderCache cache;
+  cache.SetCacheDirectory(tmp_root);
+
+  constexpr size_t kThreads = 4u;
+  std::barrier start_gate(static_cast<std::ptrdiff_t>(kThreads));
+  std::vector<CompiledTier2Shader> results(kThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (size_t i = 0u; i < kThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      start_gate.arrive_and_wait();
+      results[i] = cache.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
+    });
+  }
+  for (std::thread& t : threads) {
+    t.join();
+  }
+
+  CHECK(cache.GetCompileCount() == 1u);
+  for (size_t i = 0u; i < kThreads; ++i) {
+    CHECK(results[i].ok);
+    CHECK(!results[i].from_disk_cache);
+    CHECK(results[i].dxbc.size() >= 4u && std::memcmp(results[i].dxbc.data(), "DXBC", 4u) == 0);
+    if (i > 0u) {
+      CHECK(results[i].dxbc == results[0].dxbc);
+    }
+  }
+
+  size_t dxbc_files = 0u;
+  size_t tmp_files = 0u;
+  for (const auto& entry : std::filesystem::directory_iterator(version_dir, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.find(".tmp.") != std::string::npos) {
+      ++tmp_files;
+    } else if (entry.path().extension() == ".dxbc") {
+      ++dxbc_files;
+    }
+  }
+  CHECK(dxbc_files == 1u);
+  CHECK(tmp_files == 0u);
+
+  NativeShaderCache fresh;
+  fresh.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader loaded = fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
+  CHECK(loaded.ok);
+  CHECK(loaded.from_disk_cache);
+  CHECK(loaded.dxbc == results[0].dxbc);
+  CHECK(fresh.GetCompileCount() == 0u);
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
+void TestConcurrentGetOrCompileDistinctShadersParallel() {
+  constexpr size_t kThreads = 4u;
+  std::vector<ParsedGuestShader> shaders;
+  shaders.reserve(kThreads);
+  for (uint32_t i = 0u; i < kThreads; ++i) {
+    shaders.push_back(MakeDistinctSyntheticPs(i));
+  }
+
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const std::filesystem::path version_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+
+  NativeShaderCache cache;
+  cache.SetCacheDirectory(tmp_root);
+
+  std::barrier start_gate(static_cast<std::ptrdiff_t>(kThreads));
+  std::vector<CompiledTier2Shader> results(kThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (size_t i = 0u; i < kThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      start_gate.arrive_and_wait();
+      results[i] = cache.GetOrCompile(shaders[i], nullptr, 0u, false, false, {});
+    });
+  }
+  for (std::thread& t : threads) {
+    t.join();
+  }
+
+  CHECK(cache.GetCompileCount() == kThreads);
+  for (size_t i = 0u; i < kThreads; ++i) {
+    CHECK(results[i].ok);
+    CHECK(!results[i].from_disk_cache);
+    CHECK(results[i].dxbc.size() >= 4u && std::memcmp(results[i].dxbc.data(), "DXBC", 4u) == 0);
+    CHECK(results[i].samplers.size() == 1u &&
+          results[i].samplers[0].guest_slot == static_cast<uint8_t>(i));
+  }
+
+  size_t dxbc_files = 0u;
+  size_t tmp_files = 0u;
+  for (const auto& entry : std::filesystem::directory_iterator(version_dir, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.find(".tmp.") != std::string::npos) {
+      ++tmp_files;
+    } else if (entry.path().extension() == ".dxbc") {
+      ++dxbc_files;
+    }
+  }
+  CHECK(dxbc_files == kThreads);
+  CHECK(tmp_files == 0u);
+
+  NativeShaderCache fresh;
+  fresh.SetCacheDirectory(tmp_root);
+  for (size_t i = 0u; i < kThreads; ++i) {
+    const CompiledTier2Shader loaded = fresh.GetOrCompile(shaders[i], nullptr, 0u, false, false, {});
+    CHECK(loaded.ok);
+    CHECK(loaded.from_disk_cache);
+    CHECK(loaded.dxbc == results[i].dxbc);
+    CHECK(loaded.samplers.size() == 1u &&
+          loaded.samplers[0].guest_slot == static_cast<uint8_t>(i));
+  }
+  CHECK(fresh.GetCompileCount() == 0u);
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -718,6 +871,8 @@ int main() {
   TestParseGuestShaderRuntimeObjectVsAndPs();
   TestDiskCacheRoundtripAndCorruption();
   TestIrreducibleOptLevel0Fallback();
+  TestConcurrentGetOrCompileDeduplicatesSameKey();
+  TestConcurrentGetOrCompileDistinctShadersParallel();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

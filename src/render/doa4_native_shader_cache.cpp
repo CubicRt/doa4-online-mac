@@ -590,10 +590,16 @@ void SaveToDiskCacheAtomic(const std::filesystem::path& final_path,
   file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
 
   static std::atomic<uint64_t> s_tmp_seq{0};
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = 0ul;
+#endif
   const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
   const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
   std::filesystem::path tmp_path = final_path;
-  tmp_path += ".tmp." + std::to_string(tid_hash) + "." + std::to_string(seq);
+  tmp_path += ".tmp." + std::to_string(pid) + "." + std::to_string(tid_hash) + "." +
+              std::to_string(seq);
 
   std::error_code ec;
   {
@@ -843,6 +849,7 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
   const char* target = (stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
   const UINT opt_flags =
       use_opt_level_0 ? kD3dCompileOptimizationLevel0 : kD3dCompileOptimizationLevel1;
+  compile_count_.fetch_add(1u, std::memory_order_relaxed);
   const HRESULT hr = compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main",
                                 target, opt_flags, 0u, &code, &errors);
 
@@ -919,22 +926,90 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   const std::string key_hex = key_digest.Hex();
 
   std::filesystem::path disk_path;
+  std::shared_ptr<InFlightEntry> flight_entry;
+  bool is_compiler_owner = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = memory_cache_.find(key_hex);
     if (it != memory_cache_.end()) {
       return it->second;
     }
-    if (!cache_dir_.empty()) {
-      disk_path = cache_dir_ / (key_hex + ".dxbc");
+    const auto inflight_it = in_flight_.find(key_hex);
+    if (inflight_it != in_flight_.end()) {
+      flight_entry = inflight_it->second;
+    } else {
+      flight_entry = std::make_shared<InFlightEntry>();
+      in_flight_.emplace(key_hex, flight_entry);
+      is_compiler_owner = true;
+      if (!cache_dir_.empty()) {
+        disk_path = cache_dir_ / (key_hex + ".dxbc");
+      }
     }
   }
+
+  if (!is_compiler_owner) {
+    std::unique_lock<std::mutex> wait_lock(flight_entry->m);
+    flight_entry->cv.wait(wait_lock, [&flight_entry]() { return flight_entry->done; });
+    return flight_entry->result;
+  }
+
+  struct InFlightGuard {
+    NativeShaderCache* self;
+    const std::string& key_hex;
+    std::shared_ptr<InFlightEntry> entry;
+    bool finished = false;
+
+    void Finish(const CompiledTier2Shader& res, bool cache_if_ok) {
+      {
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        if (cache_if_ok && res.ok) {
+          self->memory_cache_[key_hex] = res;
+        }
+        const auto it = self->in_flight_.find(key_hex);
+        if (it != self->in_flight_.end() && it->second == entry) {
+          self->in_flight_.erase(it);
+        }
+      }
+      {
+        std::lock_guard<std::mutex> elock(entry->m);
+        entry->result = res;
+        entry->done = true;
+      }
+      entry->cv.notify_all();
+      finished = true;
+    }
+
+    ~InFlightGuard() {
+      if (finished) {
+        return;
+      }
+      try {
+        std::lock_guard<std::mutex> lock(self->mutex_);
+        const auto it = self->in_flight_.find(key_hex);
+        if (it != self->in_flight_.end() && it->second == entry) {
+          self->in_flight_.erase(it);
+        }
+      } catch (...) {
+      }
+      {
+        std::lock_guard<std::mutex> elock(entry->m);
+        if (!entry->done) {
+          try {
+            entry->result.ok = false;
+            entry->result.error = "Shader compilation aborted unexpectedly";
+          } catch (...) {
+          }
+          entry->done = true;
+        }
+      }
+      entry->cv.notify_all();
+    }
+  } guard{this, key_hex, flight_entry};
 
   if (!disk_path.empty()) {
     CompiledTier2Shader disk_loaded;
     if (LoadFromDiskCache(disk_path, shader.stage, &disk_loaded)) {
-      std::lock_guard<std::mutex> lock(mutex_);
-      memory_cache_[key_hex] = disk_loaded;
+      guard.Finish(disk_loaded, true);
       return disk_loaded;
     }
   }
@@ -942,6 +1017,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   CompiledTier2Shader compiled;
   if (shader.host_ucode_dwords.empty() || (shader.host_ucode_dwords.size() % 3u) != 0u) {
     compiled.error = "Parsed guest shader microcode is empty or misaligned";
+    guard.Finish(compiled, false);
     return compiled;
   }
 
@@ -975,11 +1051,13 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   const TranslatedHlslResult translated = TranslateXenosUcodeToHlsl(in);
   if (!translated.ok) {
     compiled.error = translated.error;
+    guard.Finish(compiled, false);
     return compiled;
   }
 
   if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
                          translated.used_cf_state_machine)) {
+    guard.Finish(compiled, false);
     return compiled;
   }
 
@@ -1000,10 +1078,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     SaveToDiskCacheAtomic(disk_path, shader.stage, compiled);
   }
 
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    memory_cache_[key_hex] = compiled;
-  }
+  guard.Finish(compiled, true);
   return compiled;
 }
 

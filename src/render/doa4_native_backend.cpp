@@ -39,6 +39,7 @@ constexpr uint32_t kMaxVsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
+constexpr size_t kMaxPrewarmQueueSize = 256u;
 constexpr uint64_t kMaxBufferCacheBytes = 512ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTextureCacheBytes = 512ull * 1024ull * 1024ull;
 constexpr uint32_t kClearColorMask = 0x0Fu;
@@ -647,12 +648,31 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
     return;
   }
   auto ptr = std::make_shared<const ParsedGuestShader>(std::move(shader));
-  std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
-  const uint64_t gen = next_guest_shader_gen_++;
-  if (guest_shaders_.contains(handle)) {
-    pending_shader_evictions_.push_back(handle);
+  {
+    std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
+    const uint64_t gen = next_guest_shader_gen_++;
+    if (guest_shaders_.contains(handle)) {
+      pending_shader_evictions_.push_back(handle);
+    }
+    guest_shaders_[handle] = GuestShaderEntry{ptr, gen};
   }
-  guest_shaders_[handle] = GuestShaderEntry{std::move(ptr), gen};
+  if (ptr->stage == XenosShaderStage::kPixel) {
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lock(prewarm_mutex_);
+      if (!prewarm_stop_ && !prewarm_workers_.empty() &&
+          prewarm_queue_.size() < kMaxPrewarmQueueSize) {
+        PrewarmJob job;
+        job.parsed = std::move(ptr);
+        job.force_positional_interp = job.parsed->no_remap;
+        prewarm_queue_.push_back(std::move(job));
+        notify = true;
+      }
+    }
+    if (notify) {
+      prewarm_cv_.notify_one();
+    }
+  }
 }
 
 void Doa4NativeBackend::EvictGuestShader(uint32_t handle) {
@@ -665,12 +685,284 @@ void Doa4NativeBackend::EvictGuestShader(uint32_t handle) {
 }
 
 void Doa4NativeBackend::ClearGuestShaders() {
-  std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
-  for (const auto& [handle, entry] : guest_shaders_) {
-    (void)entry;
-    pending_shader_evictions_.push_back(handle);
+  {
+    std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
+    for (const auto& [handle, entry] : guest_shaders_) {
+      (void)entry;
+      pending_shader_evictions_.push_back(handle);
+    }
+    guest_shaders_.clear();
   }
-  guest_shaders_.clear();
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    // Only drop unstarted background pre-warm jobs; never drop synchronous BatchLatch jobs.
+    prewarm_queue_.clear();
+  }
+}
+
+void Doa4NativeBackend::StartPrewarmWorkers() {
+  StopPrewarmWorkers();
+  const unsigned hw = std::thread::hardware_concurrency();
+  const unsigned worker_count = std::clamp<unsigned>(hw / 2u, 2u, 4u);
+  std::lock_guard<std::mutex> lock(prewarm_mutex_);
+  prewarm_stop_ = false;
+  prewarm_workers_.reserve(worker_count);
+  for (unsigned i = 0u; i < worker_count; ++i) {
+    prewarm_workers_.emplace_back(&Doa4NativeBackend::PrewarmWorkerLoop, this);
+  }
+}
+
+void Doa4NativeBackend::StopPrewarmWorkers() {
+  std::vector<std::thread> workers;
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    prewarm_stop_ = true;
+    prewarm_queue_.clear();
+    workers = std::move(prewarm_workers_);
+    prewarm_workers_.clear();
+  }
+  prewarm_cv_.notify_all();
+  for (std::thread& t : workers) {
+    if (t.joinable()) {
+      t.join();
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    while (!batch_queue_.empty()) {
+      PrewarmJob job = std::move(batch_queue_.front());
+      batch_queue_.pop_front();
+      if (job.latch) {
+        job.latch->SignalOne();
+      }
+    }
+    prewarm_stop_ = false;
+  }
+}
+
+void Doa4NativeBackend::PrewarmWorkerLoop() {
+  for (;;) {
+    PrewarmJob job;
+    {
+      std::unique_lock<std::mutex> lock(prewarm_mutex_);
+      prewarm_cv_.wait(lock, [this]() {
+        return prewarm_stop_ || !batch_queue_.empty() || !prewarm_queue_.empty();
+      });
+      if (!batch_queue_.empty()) {
+        job = std::move(batch_queue_.front());
+        batch_queue_.pop_front();
+      } else if (prewarm_stop_) {
+        return;
+      } else {
+        job = std::move(prewarm_queue_.front());
+        prewarm_queue_.pop_front();
+      }
+    }
+    ExecutePrewarmJob(job);
+  }
+}
+
+void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
+  struct LatchGuard {
+    BatchLatch* latch;
+    ~LatchGuard() {
+      if (latch) {
+        latch->SignalOne();
+      }
+    }
+  } guard{job.latch.get()};
+
+  if (job.parsed) {
+    const GuestVertexDeclKey* decl_ptr = job.has_decl ? &job.decl : nullptr;
+    (void)shader_cache_.GetOrCompile(*job.parsed, decl_ptr, 0u, job.force_positional_interp,
+                                     job.filter_vs_to_ps_semantics, job.ps_required_sems);
+  }
+}
+
+void Doa4NativeBackend::RunBatchJobs(std::vector<PrewarmJob> jobs) {
+  if (jobs.empty()) {
+    return;
+  }
+  if (jobs.size() == 1u) {
+    ExecutePrewarmJob(jobs[0]);
+    return;
+  }
+
+  auto latch = std::make_shared<BatchLatch>();
+  latch->remaining.store(jobs.size(), std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    // Push in reverse order so jobs[0] executes first from the front of batch_queue_.
+    for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+      it->latch = latch;
+      batch_queue_.push_front(std::move(*it));
+    }
+  }
+  prewarm_cv_.notify_all();
+
+  // Help execute batch jobs on the UI thread while background workers drain the rest.
+  for (;;) {
+    PrewarmJob job;
+    bool have_job = false;
+    {
+      std::lock_guard<std::mutex> lock(prewarm_mutex_);
+      if (!batch_queue_.empty()) {
+        job = std::move(batch_queue_.front());
+        batch_queue_.pop_front();
+        have_job = true;
+      }
+    }
+    if (!have_job) {
+      break;
+    }
+    ExecutePrewarmJob(job);
+  }
+
+  if (latch->remaining.load(std::memory_order_acquire) != 0u) {
+    std::unique_lock<std::mutex> lock(latch->mutex);
+    latch->cv.wait(lock, [&latch]() {
+      return latch->remaining.load(std::memory_order_acquire) == 0u;
+    });
+  }
+}
+
+void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
+  if (d3d.draws_3d.empty()) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_workers_.empty()) {
+      return;
+    }
+  }
+
+  struct ResolvedDraw {
+    const Draw3DCmd* draw = nullptr;
+    GuestShaderEntry vs_guest{};
+    GuestShaderEntry ps_guest{};
+    bool force_pos = false;
+    bool depth_only = false;
+  };
+
+  struct PsToMaterialize {
+    uint32_t handle = 0u;
+    GuestShaderEntry guest{};
+    bool force_pos = false;
+  };
+
+  std::vector<ResolvedDraw> resolved;
+  resolved.reserve(d3d.draws_3d.size());
+  std::unordered_set<Tier2ShaderKey, Tier2ShaderKeyHash> seen_ps;
+  std::vector<PrewarmJob> ps_jobs;
+  std::vector<PsToMaterialize> ps_to_materialize;
+
+  {
+    std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
+    for (const Draw3DCmd& draw : d3d.draws_3d) {
+      if (draw.raster_key.cull_mode == 3u) {
+        continue;
+      }
+      const auto vit = guest_shaders_.find(draw.vs_handle);
+      if (vit == guest_shaders_.end() || !vit->second.parsed) {
+        continue;
+      }
+      const bool depth_only = (draw.ps_handle == 0u);
+      GuestShaderEntry ps_guest{};
+      if (!depth_only) {
+        const auto pit = guest_shaders_.find(draw.ps_handle);
+        if (pit == guest_shaders_.end() || !pit->second.parsed) {
+          continue;
+        }
+        ps_guest = pit->second;
+      }
+      const GuestShaderEntry& vs_guest = vit->second;
+      const bool force_pos =
+          depth_only ? vs_guest.parsed->no_remap
+                     : (vs_guest.parsed->no_remap || ps_guest.parsed->no_remap ||
+                        (vs_guest.parsed->interpolators.empty() &&
+                         !ps_guest.parsed->interpolators.empty()) ||
+                        (!vs_guest.parsed->interpolators.empty() &&
+                         ps_guest.parsed->interpolators.empty()));
+
+      resolved.push_back(ResolvedDraw{&draw, vs_guest, ps_guest, force_pos, depth_only});
+
+      if (!depth_only) {
+        Tier2ShaderKey ps_key{};
+        ps_key.handle = draw.ps_handle;
+        ps_key.generation = ps_guest.generation;
+        ps_key.decl_hash = 0u;
+        ps_key.force_positional_interp = force_pos;
+        ps_key.filter_vs_to_ps_semantics = false;
+        if (!tier2_ps_cache_.contains(ps_key) && seen_ps.insert(ps_key).second) {
+          PrewarmJob job;
+          job.parsed = ps_guest.parsed;
+          job.force_positional_interp = force_pos;
+          ps_jobs.push_back(std::move(job));
+          ps_to_materialize.push_back(PsToMaterialize{draw.ps_handle, ps_guest, force_pos});
+        }
+      }
+    }
+  }
+
+  if (ps_jobs.size() >= 2u) {
+    RunBatchJobs(std::move(ps_jobs));
+  }
+
+  // Materialize missing PS entries on the UI thread so every draw's semantic_ids are known.
+  for (const PsToMaterialize& item : ps_to_materialize) {
+    (void)GetOrCompileTier2Shader(item.handle, item.guest, nullptr, 0u, item.force_pos, false, {});
+  }
+
+  std::unordered_set<Tier2ShaderKey, Tier2ShaderKeyHash> seen_vs;
+  std::vector<PrewarmJob> vs_jobs;
+  for (const ResolvedDraw& rd : resolved) {
+    std::vector<uint8_t> req_sorted;
+    if (!rd.depth_only) {
+      Tier2ShaderKey ps_key{};
+      ps_key.handle = rd.draw->ps_handle;
+      ps_key.generation = rd.ps_guest.generation;
+      ps_key.decl_hash = 0u;
+      ps_key.force_positional_interp = rd.force_pos;
+      ps_key.filter_vs_to_ps_semantics = false;
+      const auto pit = tier2_ps_cache_.find(ps_key);
+      if (pit == tier2_ps_cache_.end() || pit->second.failed || !pit->second.shader) {
+        continue;
+      }
+      req_sorted = pit->second.semantic_ids;
+      std::sort(req_sorted.begin(), req_sorted.end());
+      req_sorted.erase(std::unique(req_sorted.begin(), req_sorted.end()), req_sorted.end());
+    }
+
+    const GuestVertexDeclKey* decl_ptr =
+        (rd.draw->decl_hash != 0u && rd.draw->decl.element_count > 0u) ? &rd.draw->decl : nullptr;
+    const uint64_t decl_hash = decl_ptr ? rd.draw->decl_hash : 0u;
+
+    Tier2ShaderKey vs_key{};
+    vs_key.handle = rd.draw->vs_handle;
+    vs_key.generation = rd.vs_guest.generation;
+    vs_key.decl_hash = decl_hash;
+    vs_key.force_positional_interp = rd.force_pos;
+    vs_key.filter_vs_to_ps_semantics = true;
+    vs_key.ps_required_sems = req_sorted;
+
+    if (!tier2_vs_cache_.contains(vs_key) && seen_vs.insert(vs_key).second) {
+      PrewarmJob job;
+      job.parsed = rd.vs_guest.parsed;
+      if (decl_ptr != nullptr) {
+        job.has_decl = true;
+        job.decl = *decl_ptr;
+      }
+      job.force_positional_interp = rd.force_pos;
+      job.filter_vs_to_ps_semantics = true;
+      job.ps_required_sems = std::move(req_sorted);
+      vs_jobs.push_back(std::move(job));
+    }
+  }
+
+  if (vs_jobs.size() >= 2u) {
+    RunBatchJobs(std::move(vs_jobs));
+  }
 }
 
 bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
@@ -767,10 +1059,12 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   ps_depth_resolve_ = CreateShaderFromBytecode(GetTier1DepthResolvePixelShaderDxbc(), false);
   ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShaderDxbc(), false);
 
+  StartPrewarmWorkers();
   return true;
 }
 
 void Doa4NativeBackend::Shutdown() {
+  StopPrewarmWorkers();
   if (device_) {
     for (auto& [key, pipeline] : pipeline_cache_) {
       (void)key;
@@ -2213,6 +2507,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     DrainPendingShaderEvictions();
     return;
   }
+
+  PrecompileFrameShaders(d3d);
 
   SDL_GPUTexture* active_rt = main_color_;
   bool active_has_color = true;

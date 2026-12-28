@@ -3,9 +3,12 @@
 // Zero link-time d3dcompiler.lib dependency; zero game bytes.
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -86,6 +89,10 @@ class NativeShaderCache {
                          std::string& out_error,
                          bool use_opt_level_0 = false) const;
 
+  uint64_t GetCompileCount() const noexcept {
+    return compile_count_.load(std::memory_order_relaxed);
+  }
+
   CompiledTier2Shader GetOrCompile(const ParsedGuestShader& shader,
                                    const GuestVertexDeclKey* decl,
                                    uint8_t override_stream0_stride_dwords,
@@ -94,9 +101,18 @@ class NativeShaderCache {
                                    const std::vector<uint8_t>& ps_required_semantics);
 
  private:
+  struct InFlightEntry {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    CompiledTier2Shader result;
+  };
+
   mutable std::mutex mutex_;
   std::filesystem::path cache_dir_;
   std::unordered_map<std::string, CompiledTier2Shader> memory_cache_;
+  std::unordered_map<std::string, std::shared_ptr<InFlightEntry>> in_flight_;
+  mutable std::atomic<uint64_t> compile_count_{0};
 };
 
 }  // namespace doa4::native_render
