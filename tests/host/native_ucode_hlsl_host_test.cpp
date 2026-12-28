@@ -1134,6 +1134,201 @@ void TestVfetchPackedFormatsAndDeclPatching() {
   RecordCompiled("vfetch_packed_formats_and_patch", XenosShaderStage::kVertex, res);
 }
 
+void TestVsTfetchVtf() {
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 4u, MakeSeq({true, true, true, false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body = {
+      // 0: tfetch2D slot 16 with unnormalized + offset + lod_bias
+      MakeTfetch(FetchOpcode::kTextureFetch, 16u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw, true, false, false, 8, 2, -2, 0),
+      // 1: tfetchCube slot 17
+      MakeTfetch(FetchOpcode::kTextureFetch, 17u, FetchOpDimension::kCube, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+      // 2: getWeights2D slot 16
+      MakeTfetch(FetchOpcode::kGetTextureWeights, 16u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw),
+      // 3: export oPos = r1
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 4u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(res.num_samplers == 2u);
+  CHECK(!Contains(res.hlsl, "tex_dims"));
+  CHECK(!Contains(res.hlsl, "tex_swiz"));
+  CHECK(!Contains(res.hlsl, "xe_apply_tex_swiz"));
+  CHECK(Contains(res.hlsl, "SampleLevel("));
+  RecordCompiled("vs_tfetch_vtf", XenosShaderStage::kVertex, res);
+}
+
+void TestVfetchNoMemFullAndPatchedMini() {
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 5u, MakeSeq({true, true, true, true, false}), true),
+  };
+  const uint32_t dst_0001 = MakeFetchDstSwiz(FetchDestinationSwizzle::k0,
+                                             FetchDestinationSwizzle::k0,
+                                             FetchDestinationSwizzle::k0,
+                                             FetchDestinationSwizzle::k1);
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body = {
+      // 0: vfetch_full vf95, dst 0001 (!uses_memory!), stride 8 -> must still update vf_byte_addr!
+      MakeVfetch(false, 95u, 0u, 0u, 1u, dst_0001, VertexFormat::k_32_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+      // 1: unpatched vfetch_mini reading memory -> must use vf_byte_addr from instr 0 (vb_1 = vf95).
+      MakeVfetch(true, 0u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 3),
+      // 2: patched vfetch_mini switching to stream 2 (vf93, stride 9 -> 36 bytes, offset 16 bytes).
+      MakeVfetch(true, 0u, 0u, 0u, 3u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 0),
+      // 3: unpatched vfetch_mini reading memory -> still reuses vf_byte_addr from instr 0 (vb_1 = vf95).
+      MakeVfetch(true, 0u, 0u, 0u, 4u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 5),
+      // 4: export oPos = r2
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 2u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+
+  GuestVertexDeclKey decl;
+  decl.element_count = 1u;
+  // stream=2 -> vf93, offset=16 bytes (4 dwords), k_32_32_FLOAT (37), swiz (X,Y,0,1)
+  decl.elements[0] = GuestVertexElement{2u, 16u, 0x2C23A5u, 0u, 5u, 0u};
+  decl.stream_strides_dwords[2] = 9u;
+
+  XenosVfetchPatchSlot p_mini;
+  p_mini.instr_index = 2u;
+  p_mini.usage = 5u;
+  p_mini.usage_index = 0u;
+  p_mini.orig_dwords[0] = body[2].d0;
+  p_mini.orig_dwords[1] = body[2].d1;
+  p_mini.orig_dwords[2] = body[2].d2;
+
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 5u;
+  in.vfetch_patches = {p_mini};
+  in.vertex_decl = &decl;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(res.num_storage_buffers == 2u);
+  CHECK(res.vfetch_buffers.size() == 2u);
+  CHECK(res.vfetch_buffers[0].vf_slot == 93u);
+  CHECK(res.vfetch_buffers[1].vf_slot == 95u);
+  // Instr 0 updates vf_byte_addr with vf_info[1].x and stride 32 bytes before writing 0,0,0,1.
+  CHECK(Contains(res.hlsl, "vf_byte_addr = (int)vf_info[1].x + vf_idx * 32;"));
+  // Patched mini computes local base from vf_info[0].x and stride 36 bytes without overwriting vf_byte_addr.
+  CHECK(Contains(res.hlsl, "int vf_local_base = (int)vf_info[0].x + vf_idx * 36;"));
+  CHECK(Contains(res.hlsl, "int vf_off = vf_local_base + 16;"));
+  // Unpatched minis still reference vf_byte_addr with offsets +12 and +20.
+  CHECK(Contains(res.hlsl, "int vf_off = vf_byte_addr + 12;"));
+  CHECK(Contains(res.hlsl, "int vf_off = vf_byte_addr + 20;"));
+  RecordCompiled("vfetch_nomem_full_and_patched_mini", XenosShaderStage::kVertex, res);
+}
+
+void TestCubeUnnormOffsetAndGetWeights3dCube() {
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 4u, MakeSeq({true, true, true, false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body = {
+      // 0: kCube + unnormalized + offsets (+1.0, -1.0)
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::kCube, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw, true, false, false, 0, 2, -2, 0),
+      // 1: getWeights3D on slot 1
+      MakeTfetch(FetchOpcode::kGetTextureWeights, 1u, FetchOpDimension::k3DOrStacked, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+      // 2: getWeightsCube on slot 0
+      MakeTfetch(FetchOpcode::kGetTextureWeights, 0u, FetchOpDimension::kCube, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw),
+      // 3: export oC0 = r1
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kPixel;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = (4u << 8);
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(Contains(res.hlsl, "tc.xy = (tc.xy + float2(1.0, -1.0)) * tex_dims[0].xy;"));
+  CHECK(!Contains(res.hlsl, "tc.x += 1.0 * tex_dims[0].x"));
+  CHECK(Contains(res.hlsl, "float3 tw = frac(uv / max(tex_dims[1].xyz, 1e-6) - 0.5);"));
+  CHECK(Contains(res.hlsl, "float2 tw = frac(tc.xy / max(tex_dims[0].xy, 1e-6) - 0.5);"));
+  RecordCompiled("ps_cube_unnorm_offset_and_weights", XenosShaderStage::kPixel, res);
+}
+
+void TestPsStructuredLoopOuterTfetch() {
+  // 5 CFs (3 pairs, body starts at addr 3):
+  // 0: exec addr=3, count=3 (outer tfetch2D tf0, getCompTexLOD tf0, getGradients)
+  // 1: loop_start skip=4, loop_id=0
+  // 2: exec addr=6, count=1 (inner tfetch2D tf1)
+  // 3: loop_end body=2, loop_id=0
+  // 4: exec_end addr=7, count=1 (export oC0 = r1)
+  std::vector<RawCf> cfs = {
+      MakeCfExec(3u, 3u, MakeSeq({true, true, true}), false),
+      MakeCfLoopStart(4u, 0u, false),
+      MakeCfExec(6u, 1u, MakeSeq({true}), false),
+      MakeCfLoopEnd(2u, 0u, false, false),
+      MakeCfExec(7u, 1u, MakeSeq({false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body = {
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+      MakeTfetch(FetchOpcode::kGetTextureComputedLOD, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 2u,
+                 MakeFetchDstSwiz(FetchDestinationSwizzle::kX, FetchDestinationSwizzle::kKeep,
+                                  FetchDestinationSwizzle::kKeep, FetchDestinationSwizzle::kKeep)),
+      MakeTfetch(FetchOpcode::kGetTextureGradients, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw),
+      MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 4u, dst_xyzw),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kPixel;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = (5u << 8);
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(!Contains(res.hlsl, "switch (pc)"));
+  CHECK(Contains(res.hlsl, "[loop] for ("));
+  CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
+  CHECK(Contains(res.hlsl, "tex_0.CalculateLevelOfDetailUnclamped("));
+  CHECK(Contains(res.hlsl, "ddx_coarse("));
+  CHECK(Contains(res.hlsl, "tex_1.SampleLevel("));
+  RecordCompiled("ps_structured_loop_outer_tfetch", XenosShaderStage::kPixel, res);
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -1171,7 +1366,7 @@ void TestWindowsD3dcompileSmoke() {
     return;
   }
 
-  CHECK(g_compiled_shaders.size() >= 7u);
+  CHECK(g_compiled_shaders.size() >= 14u);
   for (const CompiledShaderCase& sc : g_compiled_shaders) {
     FakeBlob* code = nullptr;
     FakeBlob* errors = nullptr;
@@ -1215,6 +1410,10 @@ int main() {
   TestPsTfetch2dCube3dDenseSamplers();
   TestCfLoopAndCondExecEnd();
   TestVfetchPackedFormatsAndDeclPatching();
+  TestVsTfetchVtf();
+  TestVfetchNoMemFullAndPatchedMini();
+  TestCubeUnnormOffsetAndGetWeights3dCube();
+  TestPsStructuredLoopOuterTfetch();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif
