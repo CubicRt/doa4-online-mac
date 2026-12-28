@@ -153,6 +153,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   FrameEvictionQueues pending_evictions_{};
   bool has_latest_frame_ = false;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
+  std::mutex watch_range_mutex_;
   PhysicalDirtyPageTracker write_tracker_{};
   WriteWatchListener write_listener_{&write_tracker_};
   std::atomic<rex::IPhysicalWriteWatch*> write_watch_{nullptr};

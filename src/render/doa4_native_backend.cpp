@@ -2010,6 +2010,17 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
   trim_buf_cache(vb_cache_, vb_cache_bytes_, false, evicted_vb);
   trim_buf_cache(ib_cache_, ib_cache_bytes_, true, evicted_ib);
 
+  auto release_empty_slabs = [&](NativeBufferArena& arena, std::vector<SDL_GPUBuffer*>& slabs) {
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(slabs.size()); ++i) {
+      if (slabs[i] != nullptr && arena.IsSlabEmpty(i)) {
+        SDL_ReleaseGPUBuffer(device_, slabs[i]);
+        slabs[i] = nullptr;
+      }
+    }
+  };
+  release_empty_slabs(vb_arena_, vb_slabs_);
+  release_empty_slabs(ib_arena_, ib_slabs_);
+
   if (texture_cache_bytes_ > kMaxTextureCacheBytes) {
     std::vector<LruEvictCandidate> candidates;
     candidates.reserve(texture_cache_.size());
@@ -2429,14 +2440,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               slabs[alloc.slab_index] = SDL_CreateGPUBuffer(device_, &sinfo);
               if (!slabs[alloc.slab_index]) {
                 arena.Free(alloc);
-                continue;
               }
             }
-            dst_buf = slabs[alloc.slab_index];
-            dst_offset = alloc.offset;
-            new_alloc = alloc;
-            is_new = true;
-          } else {
+            if (slabs[alloc.slab_index]) {
+              dst_buf = slabs[alloc.slab_index];
+              dst_offset = alloc.offset;
+              new_alloc = alloc;
+              is_new = true;
+            }
+          }
+          if (!dst_buf) {
             SDL_GPUBufferCreateInfo binfo{};
             binfo.usage = usage;
             binfo.size = upload_size;

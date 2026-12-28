@@ -137,6 +137,34 @@ struct VbDirtyHistory {
   uint8_t streak = 0u;
 };
 
+struct StreamingVbEntry {
+  uint64_t last_used_frame = 0u;
+  uint64_t last_hash_frame = std::numeric_limits<uint64_t>::max();
+  uint64_t last_content_hash = 0u;
+  uint32_t last_byte_size = 0u;
+  uint16_t unchanged_frames = 0u;
+};
+
+uint64_t HashBufferBytes64(const uint8_t* data, uint32_t byte_size) noexcept {
+  uint64_t h = 0xCBF29CE484222325ULL ^ static_cast<uint64_t>(byte_size);
+  constexpr uint64_t kPrime = 0x100000001B3ULL;
+  uint32_t off = 0u;
+  for (; off + 8u <= byte_size; off += 8u) {
+    uint64_t w = 0u;
+    std::memcpy(&w, data + off, sizeof(w));
+    h ^= w;
+    h *= kPrime;
+  }
+  for (; off < byte_size; ++off) {
+    h ^= static_cast<uint64_t>(data[off]);
+    h *= kPrime;
+  }
+  h ^= h >> 33u;
+  h *= 0xFF51AFD7ED558CCDULL;
+  h ^= h >> 33u;
+  return h;
+}
+
 struct StreamingSliceKey {
   uint32_t phys = 0u;
   uint32_t byte_size = 0u;
@@ -194,7 +222,7 @@ struct CaptureState {
   std::unordered_map<uint64_t, ActiveBufVersion> active_ib_version{};
   uint64_t frame_counter = 0u;
   std::unordered_map<uint32_t, VbDirtyHistory> vb_dirty_history{};
-  std::unordered_map<uint32_t, uint64_t> streaming_vb_phys{};  // phys -> last_used_frame
+  std::unordered_map<uint32_t, StreamingVbEntry> streaming_vb_phys{};  // phys -> streaming state
   std::unordered_map<StreamingSliceKey, uint32_t, StreamingSliceKeyHash>
       frame_streaming_vb_slices{};
   std::unordered_set<uint64_t> frame_referenced_tex_keys{};
@@ -382,6 +410,11 @@ void RecordVbDirtyAndMaybePromoteLocked(CaptureState& state, uint32_t phys_base)
   auto [it, inserted] =
       state.vb_dirty_history.emplace(phys_base, VbDirtyHistory{state.frame_counter, 1u});
   if (!inserted) {
+    // Require distinct frames so same-frame double-invalidations during loading/init do not
+    // falsely promote a static VB.
+    if (state.frame_counter == it->second.last_dirty_frame) {
+      return;
+    }
     if (state.frame_counter <= it->second.last_dirty_frame + 8u) {
       it->second.streak = static_cast<uint8_t>(std::min<uint32_t>(it->second.streak + 1u, 10u));
     } else {
@@ -389,8 +422,13 @@ void RecordVbDirtyAndMaybePromoteLocked(CaptureState& state, uint32_t phys_base)
     }
     it->second.last_dirty_frame = state.frame_counter;
   }
-  if (it->second.streak >= 2u) {
-    state.streaming_vb_phys[phys_base] = state.frame_counter;
+  if (it->second.streak >= 3u) {
+    auto [sit, sinserted] =
+        state.streaming_vb_phys.emplace(phys_base, StreamingVbEntry{state.frame_counter});
+    if (!sinserted) {
+      sit->second.last_used_frame = state.frame_counter;
+      sit->second.unchanged_frames = 0u;
+    }
   }
 }
 
@@ -1326,9 +1364,25 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       continue;
     }
     bool used_streaming = false;
+    bool streaming_cap_fallback = false;
     if (byte_size <= kMaxStreamingVbBytes) {
       if (auto sit = state.streaming_vb_phys.find(phys); sit != state.streaming_vb_phys.end()) {
-        sit->second = state.frame_counter;
+        StreamingVbEntry& sentry = sit->second;
+        sentry.last_used_frame = state.frame_counter;
+        if (sentry.last_hash_frame != state.frame_counter) {
+          const uint64_t content_hash = HashBufferBytes64(phys_bytes + phys, byte_size);
+          if (sentry.last_hash_frame != std::numeric_limits<uint64_t>::max() &&
+              sentry.last_byte_size == byte_size && sentry.last_content_hash == content_hash) {
+            if (sentry.unchanged_frames < std::numeric_limits<uint16_t>::max()) {
+              ++sentry.unchanged_frames;
+            }
+          } else {
+            sentry.unchanged_frames = 0u;
+          }
+          sentry.last_content_hash = content_hash;
+          sentry.last_byte_size = byte_size;
+          sentry.last_hash_frame = state.frame_counter;
+        }
         auto& inline_vb = state.current_d3d.inline_vb_bytes;
         const StreamingSliceKey skey{phys, byte_size};
         uint32_t inline_off = 0u;
@@ -1340,6 +1394,9 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
               std::memcmp(inline_vb.data() + prev_off, phys_bytes + phys, byte_size) == 0) {
             inline_off = prev_it->second;
             reused = true;
+          } else {
+            // Mutated within the same frame: keep marked active so demotion never triggers.
+            sentry.unchanged_frames = 0u;
           }
         }
         if (reused) {
@@ -1355,6 +1412,8 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
             inline_vb.insert(inline_vb.end(), phys_bytes + phys, phys_bytes + phys + byte_size);
             state.frame_streaming_vb_slices[skey] = inline_off;
             used_streaming = true;
+          } else {
+            streaming_cap_fallback = true;
           }
         }
         if (used_streaming) {
@@ -1380,8 +1439,10 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     }
     const uint64_t vb_key = ApplyBufVersion(vb_base_key, vb_version);
     if (!state.uploaded_vb_keys.contains(vb_key)) {
-      if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
-        drv->WatchPhysicalRange(phys, byte_size);
+      if (!streaming_cap_fallback) {
+        if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
+          drv->WatchPhysicalRange(phys, byte_size);
+        }
       }
       BufferUploadCmd up{};
       up.key = vb_key;
@@ -1391,6 +1452,11 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       std::memcpy(up.data.data(), phys_bytes + phys, byte_size);
       UpsertPendingBufUploadLocked(state, std::move(up));
       state.uploaded_vb_keys[vb_key] = CachedVbSpan{phys, phys, phys + byte_size, vb_base_key};
+    }
+    if (streaming_cap_fallback && phys != 0u) {
+      // Temporary overflow fallback for a streaming VB: evict right after this frame's render
+      // passes so no orphaned static vb_cache_ entry or write-watch lingers on subsequent frames.
+      state.pending_post_evict_vb_phys.insert(phys);
     }
     state.frame_referenced_vb_keys.insert(vb_key);
     if (phys != 0u) {
@@ -2477,7 +2543,9 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
       ++state.frame_counter;
       if ((state.frame_counter % 60u) == 0u) {
         for (auto it = state.streaming_vb_phys.begin(); it != state.streaming_vb_phys.end();) {
-          if (state.frame_counter > it->second + 120u) {
+          if (state.frame_counter > it->second.last_used_frame + 120u ||
+              it->second.unchanged_frames > 120u) {
+            state.vb_dirty_history.erase(it->first);
             it = state.streaming_vb_phys.erase(it);
           } else {
             ++it;

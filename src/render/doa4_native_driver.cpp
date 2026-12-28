@@ -540,9 +540,12 @@ void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t l
   if (w == nullptr) {
     return;
   }
-  // Mark watched bitmap BEFORE arming the OS write watch so any concurrent write immediately
-  // after WatchPhysicalWrites is guaranteed to observe the watched bit.
-  // Skip the OS VirtualProtect syscall when every page in the range is already watched.
+  // Serialize MarkWatchedRange + WatchPhysicalWrites across callers so a second caller never
+  // observes already-watched=true before the OS write watch is actually armed. Lock order is
+  // strictly watch_range_mutex_ -> SDK watch_mutex_ (OnPhysicalWrite never takes this mutex).
+  // A concurrent sibling-page unwatch between MarkWatchedRange and WatchPhysicalWrites can only
+  // fail safe (setting dirty_pages_ and re-arming PAGE_READONLY conservatively).
+  std::lock_guard<std::mutex> watch_lock(watch_range_mutex_);
   if (!write_tracker_.MarkWatchedRange(phys_addr, clamped_len)) {
     return;
   }
