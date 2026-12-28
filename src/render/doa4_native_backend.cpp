@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1007,6 +1008,8 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   }
 
   device_ = device;
+  const char* gpu_driver = SDL_GetGPUDeviceDriver(device_);
+  is_d3d12_ = (gpu_driver != nullptr && std::strcmp(gpu_driver, "direct3d12") == 0);
   render_w_ = render_w;
   render_h_ = render_h;
 
@@ -1284,6 +1287,7 @@ void Doa4NativeBackend::Shutdown() {
   render_w_ = 0u;
   render_h_ = 0u;
   stats_ = {};
+  is_d3d12_ = false;
   device_ = nullptr;
 }
 
@@ -1333,7 +1337,7 @@ SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& ke
   } else {
     resolved.min_linear = key.min_linear != 0u ? 1u : 0u;
     resolved.mag_linear = key.mag_linear != 0u ? 1u : 0u;
-    resolved.mip_filter = (key.mip_filter == 1u) ? 1u : 0u;
+    resolved.mip_filter = mip_base_map ? 2u : ((key.mip_filter == 1u) ? 1u : 0u);
     resolved.aniso_filter = 0u;
   }
 
@@ -1360,7 +1364,10 @@ SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& ke
     info.max_anisotropy = 1.0f;
   }
   info.min_lod = static_cast<float>(resolved.min_lod);
-  info.max_lod = static_cast<float>(resolved.max_lod);
+  // kBaseMap uses NEAREST mip selection with max_lod = min_lod + 0.25 so mip 0 is always chosen
+  // while LOD > 0 still engages min_filter instead of mag_filter (matches SDK D3D12 sampler).
+  info.max_lod = (resolved.mip_filter == 2u) ? (info.min_lod + 0.25f)
+                                             : static_cast<float>(resolved.max_lod);
 
   SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device_, &info);
   if (sampler) {
@@ -2135,9 +2142,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
   int32_t aniso_override = -1;
-  if (!rex::cvar::GetFlagByName("anisotropic_override").empty()) {
-    aniso_override =
-        std::clamp<int32_t>(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5);
+  {
+    const std::string aniso_str = rex::cvar::GetFlagByName("anisotropic_override");
+    if (!aniso_str.empty()) {
+      int32_t parsed_aniso = -1;
+      const auto [ptr, ec] =
+          std::from_chars(aniso_str.data(), aniso_str.data() + aniso_str.size(), parsed_aniso);
+      if (ec == std::errc{} && ptr == aniso_str.data() + aniso_str.size()) {
+        aniso_override = std::clamp<int32_t>(parsed_aniso, -1, 5);
+      }
+    }
   }
 
   // Execute evictions from superseded/overwritten frames BEFORE the copy pass so stale entries
@@ -2340,12 +2354,20 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           mips_valid = false;
           break;
         }
-        const uint32_t mip_upload_w = (block_dim == 4u) ? AlignUpU32(md.width, 4u) : md.width;
-        const uint32_t mip_upload_h = (block_dim == 4u) ? AlignUpU32(md.height, 4u) : md.height;
-        const uint32_t max_mip_w = (block_dim == 4u) ? AlignUpU32(std::max(1u, tex_w >> m), 4u)
-                                                     : std::max(1u, tex_w >> m);
-        const uint32_t max_mip_h = (block_dim == 4u) ? AlignUpU32(std::max(1u, tex_h >> m), 4u)
-                                                     : std::max(1u, tex_h >> m);
+        const uint32_t mip_block_w = (block_dim == 4u) ? AlignUpU32(md.width, 4u) : md.width;
+        const uint32_t mip_block_h = (block_dim == 4u) ? AlignUpU32(md.height, 4u) : md.height;
+        // Pinned SDL3 D3D12 copies dst_region.w/h verbatim into D3D12_SUBRESOURCE_FOOTPRINT,
+        // which requires 4x4 block-multiple extents for BC mips (including 2x2/1x1). Vulkan and
+        // Metal copy dst_region.w/h into imageExtent/sourceSize, which must not exceed the mip
+        // dimensions, so only apply 4x4 dst_region alignment on D3D12.
+        const uint32_t mip_upload_w = (block_dim == 4u && is_d3d12_) ? mip_block_w : md.width;
+        const uint32_t mip_upload_h = (block_dim == 4u && is_d3d12_) ? mip_block_h : md.height;
+        const uint32_t max_mip_w = (block_dim == 4u && is_d3d12_)
+                                       ? AlignUpU32(std::max(1u, tex_w >> m), 4u)
+                                       : std::max(1u, tex_w >> m);
+        const uint32_t max_mip_h = (block_dim == 4u && is_d3d12_)
+                                       ? AlignUpU32(std::max(1u, tex_h >> m), 4u)
+                                       : std::max(1u, tex_h >> m);
         const uint32_t expected_slices = is_cube ? 6u : (is_3d ? std::max(1u, slices >> m) : 1u);
         const uint32_t mip_slices = is_cube ? 6u : (is_3d ? md.depth_or_layers : 1u);
         if (mip_upload_w == 0u || mip_upload_h == 0u || mip_upload_w > max_mip_w ||
@@ -2354,8 +2376,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
-        const uint32_t block_w = mip_upload_w / block_dim;
-        const uint32_t block_h = mip_upload_h / block_dim;
+        const uint32_t block_w = mip_block_w / block_dim;
+        const uint32_t block_h = mip_block_h / block_dim;
         const uint32_t min_row_bytes = block_w * layout.bytes_per_block;
         const size_t avail_bytes = u.pixels.size() - static_cast<size_t>(md.data_offset);
         if (block_h == 0u || md.row_pitch_bytes < min_row_bytes || avail_bytes < min_row_bytes) {

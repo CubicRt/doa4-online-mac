@@ -1052,9 +1052,16 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
     const uint32_t clamped_max_level =
         std::min<uint32_t>(static_cast<uint32_t>(fetch.mip_max_level), max_level_for_dims);
     if (candidate_mip_base != 0u && clamped_max_level > 0u) {
+      // Stacked 2D array descriptors advance each mip level by array_size layers in guest RAM,
+      // so pass the real stack depth to GetGuestTextureLayout even when sampling slice 0.
+      const uint32_t layout_depth_or_layers =
+          (fetch.dimension == rex::xenos::DataDimension::k2DOrStacked && tex_info.is_stacked)
+              ? (tex_info.depth_or_array_size_minus_1 + 1u)
+              : depth_or_layers;
       const rex::xenos::GuestTextureLayout layout = rex::xenos::GetGuestTextureLayout(
-          fetch.dimension, static_cast<uint32_t>(fetch.pitch), width, height, depth_or_layers,
-          tex_info.is_tiled, fetch.format, tex_info.has_packed_mips, true, clamped_max_level);
+          fetch.dimension, static_cast<uint32_t>(fetch.pitch), width, height,
+          layout_depth_or_layers, tex_info.is_tiled, fetch.format, tex_info.has_packed_mips, true,
+          clamped_max_level);
       if (layout.max_level > 0u && layout.mips_total_extent_bytes > 0u &&
           static_cast<uint64_t>(candidate_mip_base) +
                   static_cast<uint64_t>(layout.mips_total_extent_bytes) <=
@@ -1548,6 +1555,8 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
       result.mip_phys_addr = parsed.info.mip_phys_base;
     } else {
       // Gracefully fall back to mip 0 only if mip pages are OOB or truncated.
+      // Keep result.key / parsed.info.key matching DescribeGuestTexture() so capture cache
+      // lookups hit instead of re-decoding the same OOB descriptor every draw.
       result.pixels.resize(static_cast<size_t>(parsed.output_total_bytes));
       result.mips.resize(1u);
       result.mip_count = 1u;

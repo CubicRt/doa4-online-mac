@@ -181,14 +181,13 @@ constexpr NativeRasterizerKey DecodeRasterizerState(uint32_t pa_su_sc_mode_cntl,
     key.fill_wireframe = (active_ptype == 1u);
   }
 
-  const bool front_or_para = (pa_su_sc_mode_cntl & ((1u << 11u) | (1u << 13u))) != 0u;
+  const bool front_enable = (pa_su_sc_mode_cntl & (1u << 11u)) != 0u;
   const bool back_enable = (pa_su_sc_mode_cntl & (1u << 12u)) != 0u;
-  if (key.cull_mode == 1u && back_enable) {
-    key.enable_depth_bias = true;
-    key.depth_bias_constant = back_offset;
-    key.slope_scale_depth_bias = back_scale * (1.0f / 16.0f);
-  } else if (front_or_para) {
-    if (key.cull_mode == 0u && back_enable && front_scale == 0.0f && front_offset == 0.0f &&
+  const bool para_enable = (pa_su_sc_mode_cntl & (1u << 13u)) != 0u;
+  const bool front_active = (front_enable || para_enable) && !cull_front;
+  const bool back_active = back_enable && !cull_back;
+  if (front_active) {
+    if (back_active && front_scale == 0.0f && front_offset == 0.0f &&
         (back_scale != 0.0f || back_offset != 0.0f)) {
       key.enable_depth_bias = true;
       key.depth_bias_constant = back_offset;
@@ -198,7 +197,7 @@ constexpr NativeRasterizerKey DecodeRasterizerState(uint32_t pa_su_sc_mode_cntl,
       key.depth_bias_constant = front_offset;
       key.slope_scale_depth_bias = front_scale * (1.0f / 16.0f);
     }
-  } else if (back_enable && key.cull_mode != 2u) {
+  } else if (back_active) {
     key.enable_depth_bias = true;
     key.depth_bias_constant = back_offset;
     key.slope_scale_depth_bias = back_scale * (1.0f / 16.0f);

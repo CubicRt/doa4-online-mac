@@ -793,12 +793,10 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
         it->second.mip_end > it->second.mip_start &&
         it->second.mip_start < end && it->second.mip_end > start;
     if (base_overlap || mip_overlap) {
-      if (it->second.phys_base != 0u) {
-        dirty_tex_phys.insert(it->second.phys_base);
-      }
-      if (mip_overlap && it->second.mip_phys_base != 0u &&
-          it->second.mip_phys_base != it->second.phys_base) {
-        dirty_tex_phys.insert(it->second.mip_phys_base);
+      const uint32_t evict_phys =
+          (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
+      if (evict_phys != 0u) {
+        dirty_tex_phys.insert(evict_phys);
       }
       it = state.uploaded_tex_keys.erase(it);
     } else {
@@ -954,12 +952,10 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
         PhysicalDirtyPageTracker::RangesOverlapAny(it->second.mip_start, it->second.mip_end,
                                                    dirty_ranges);
     if (base_dirty || mip_dirty) {
-      if (it->second.phys_base != 0u) {
-        dirty_tex_phys.insert(it->second.phys_base);
-      }
-      if (mip_dirty && it->second.mip_phys_base != 0u &&
-          it->second.mip_phys_base != it->second.phys_base) {
-        dirty_tex_phys.insert(it->second.mip_phys_base);
+      const uint32_t evict_phys =
+          (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
+      if (evict_phys != 0u) {
+        dirty_tex_phys.insert(evict_phys);
       }
       it = state.uploaded_tex_keys.erase(it);
     } else {

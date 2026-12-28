@@ -292,7 +292,8 @@ void TestDecodeRasterizerState() {
     CHECK(r.enable_depth_clip);
   }
 
-  // Cull front, CW, dual-mode wireframe on back face, front_scale = 16.0f -> 1.0f, clip_disable.
+  // Cull front, CW, dual-mode wireframe on back face, front poly offset ignored when front culled,
+  // clip_disable.
   {
     const uint32_t cntl =
         (1u << 0u) |   // cull_front
@@ -300,15 +301,39 @@ void TestDecodeRasterizerState() {
         (1u << 3u) |   // poly_mode = kDualMode
         (2u << 5u) |   // front = triangles
         (1u << 8u) |   // back = lines (wireframe)
-        (1u << 11u);   // poly_offset_front_enable
+        (1u << 11u);   // poly_offset_front_enable (ignored because front faces are culled)
     const NativeRasterizerKey r = DecodeRasterizerState(cntl, 16.0f, 3.5f, true);
     CHECK(r.cull_mode == 1u);
     CHECK(r.front_face_cw);
     CHECK(r.fill_wireframe);
+    CHECK(!r.enable_depth_bias);
+    CHECK(ApproxEq(r.slope_scale_depth_bias, 0.0f));
+    CHECK(ApproxEq(r.depth_bias_constant, 0.0f));
+    CHECK(!r.enable_depth_clip);
+  }
+
+  // Cull back, CW, front_scale = 16.0f -> 1.0f, clip_disable.
+  {
+    const uint32_t cntl =
+        (1u << 1u) |   // cull_back
+        (1u << 2u) |   // face = CW
+        (1u << 11u);   // poly_offset_front_enable
+    const NativeRasterizerKey r = DecodeRasterizerState(cntl, 16.0f, 3.5f, true);
+    CHECK(r.cull_mode == 2u);
+    CHECK(r.front_face_cw);
+    CHECK(!r.fill_wireframe);
     CHECK(r.enable_depth_bias);
     CHECK(ApproxEq(r.slope_scale_depth_bias, 1.0f));
     CHECK(ApproxEq(r.depth_bias_constant, 3.5f));
     CHECK(!r.enable_depth_clip);
+  }
+
+  // Cull both front and back disables depth bias even when both bits 11 and 12 are set.
+  {
+    const uint32_t cntl = (1u << 0u) | (1u << 1u) | (1u << 11u) | (1u << 12u);
+    const NativeRasterizerKey r = DecodeRasterizerState(cntl, 16.0f, 3.5f, false, 32.0f, 1.5f);
+    CHECK(r.cull_mode == 3u);
+    CHECK(!r.enable_depth_bias);
   }
 
   // Cull back, CCW, poly_mode = 2 (triangles, ignores ptype fields).

@@ -303,6 +303,7 @@ class Doa4NativeBackend {
   void UpdatePipelineCount() noexcept;
 
   SDL_GPUDevice* device_ = nullptr;
+  bool is_d3d12_ = false;
   uint32_t render_w_ = 0;
   uint32_t render_h_ = 0;
 
