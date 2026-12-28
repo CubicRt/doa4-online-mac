@@ -654,7 +654,7 @@ REX_HOOK_RAW(sub_823A33A0) {
     ctx.r4.s64 = item;
     ctx.f1.f64 = static_cast<double>(page_alpha);
     ctx.lr = 0x823A3914u;
-    __imp__sub_823A1DE0(ctx, base);
+    sub_823A1DE0(ctx, base);
   }
 
   StoreFloat(base, kTextOffset0Addr, 0.0f);
@@ -675,6 +675,9 @@ REX_HOOK_RAW(sub_823A1DE0) {
   }
 
   const int16_t item = ctx.r4.s16;
+  if (item < 0 || item > kExitRowIndex) {
+    return;
+  }
   if (item == kExitRowIndex) {
     // Remap shifted row 7 (Exit) -> original retail row 6 (Exit banner) with no OOB read.
     ctx.r4.s64 = 6;

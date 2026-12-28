@@ -702,13 +702,13 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
   if (close_posted_) return;
 
   const hitboxes::Viewport vp = hitboxes::ComputePresentViewport(
-      io.DisplaySize.x, io.DisplaySize.y, 16.0f / 9.0f,
-      rex::cvar::Query<bool>("present_letterbox"));
+      io.DisplaySize.x, io.DisplaySize.y, 16.0f / 9.0f, /*letterbox=*/true);
   if (vp.width <= 0.0f || vp.height <= 0.0f) return;
 
-  // Invisible full-viewport window captures mouse clicks/wheel cleanly without any gray ImGui chrome.
-  ImGui::SetNextWindowPos(ImVec2(vp.x, vp.y), ImGuiCond_Always);
-  ImGui::SetNextWindowSize(ImVec2(vp.width, vp.height), ImGuiCond_Always);
+  // Full-display invisible window draws the edge-to-edge scrim and swallows clicks/wheel cleanly
+  // while keeping the 1280x720 Jukebox layout centered in the 16:9 rect (c.sx == c.sy).
+  ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+  ImGui::SetNextWindowSize(io.DisplaySize, ImGuiCond_Always);
   constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
                                       ImGuiWindowFlags_NoSavedSettings |
                                       ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNav;
@@ -736,9 +736,8 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                                           std::sin((double(frame_counter_ % 60u) / 60.0) * kTwoPi));
   const float arrow_blink = 0.35f + 0.65f * (0.5f + 0.5f * static_cast<float>(std::sin(now_sec * 6.0)));
 
-  // Subtle dark scrim over DOA4's live 3D Settings backdrop.
-  dl->AddRectFilled(ImVec2(vp.x, vp.y), ImVec2(vp.x + vp.width, vp.y + vp.height),
-                    Col(8, 12, 20, 0.42f));
+  // Subtle dark scrim across the full display over DOA4's live 3D Settings backdrop.
+  dl->AddRectFilled(ImVec2(0.0f, 0.0f), io.DisplaySize, Col(8, 12, 20, 0.42f));
 
   // ---- Header Bar ------------------------------------------------------------------------------
   c.DrawFrostedPanel(kHeaderX, kHeaderY, kHeaderW, kHeaderH, 0.88f);
