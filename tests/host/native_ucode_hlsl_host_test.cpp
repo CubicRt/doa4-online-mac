@@ -1185,13 +1185,13 @@ void TestVfetchNoMemFullAndPatchedMini() {
                                              FetchDestinationSwizzle::kZ,
                                              FetchDestinationSwizzle::kW);
   std::vector<RawInstr> body = {
-      // 0: vfetch_full vf95, dst 0001 (!uses_memory!), stride 8 -> must still update vf_byte_addr!
-      MakeVfetch(false, 95u, 0u, 0u, 1u, dst_0001, VertexFormat::k_32_32_32_FLOAT, false, false,
-                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+      // 0: vfetch_full vf95, src r3.y rounded, dst 0001 (!uses_memory!), stride 8 -> must still update vf_byte_addr!
+      MakeVfetch(false, 95u, 3u, 1u, 1u, dst_0001, VertexFormat::k_32_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, true, 8u, 0),
       // 1: unpatched vfetch_mini reading memory -> must use vf_byte_addr from instr 0 (vb_1 = vf95).
       MakeVfetch(true, 0u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
                  SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 3),
-      // 2: patched vfetch_mini switching to stream 2 (vf93, stride 9 -> 36 bytes, offset 16 bytes).
+      // 2: patched vfetch_mini (orig_dwords holds vfetch_mini) switching to stream 2 (vf93, stride 9 -> 36 bytes, offset 16 bytes).
       MakeVfetch(true, 0u, 0u, 0u, 3u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
                  SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 0),
       // 3: unpatched vfetch_mini reading memory -> still reuses vf_byte_addr from instr 0 (vb_1 = vf95).
@@ -1232,8 +1232,9 @@ void TestVfetchNoMemFullAndPatchedMini() {
   CHECK(res.vfetch_buffers[1].vf_slot == 95u);
   // Instr 0 updates vf_byte_addr with vf_info[1].x and stride 32 bytes before writing 0,0,0,1.
   CHECK(Contains(res.hlsl, "vf_byte_addr = (int)vf_info[1].x + vf_idx * 32;"));
-  // Patched mini computes local base from vf_info[0].x and stride 36 bytes without overwriting vf_byte_addr.
-  CHECK(Contains(res.hlsl, "int vf_local_base = (int)vf_info[0].x + vf_idx * 36;"));
+  // Patched mini inherits r[3].y + 0.5 from prev_full even though orig_dwords is a vfetch_mini,
+  // and computes vf_local_base from vf_info[0].x and stride 36 bytes without overwriting vf_byte_addr.
+  CHECK(Contains(res.hlsl, "int vf_idx = (int)floor(r[3].y + 0.5);\n    int vf_local_base = (int)vf_info[0].x + vf_idx * 36;"));
   CHECK(Contains(res.hlsl, "int vf_off = vf_local_base + 16;"));
   // Unpatched minis still reference vf_byte_addr with offsets +12 and +20.
   CHECK(Contains(res.hlsl, "int vf_off = vf_byte_addr + 12;"));

@@ -285,7 +285,7 @@ ResolvedVfetch ResolveVertexFetch(const VertexFetchInstruction& raw_op,
     r.dst_swiz = base_op.GetDestSwizzle();
     r.rf_mode = base_op.GetSignedRFMode();
     r.exp_adjust = base_op.GetExpAdjust();
-    if (r.is_mini && !has_orig && prev_full.valid) {
+    if (base_op.IsMiniFetch() && prev_full.valid) {
       r.is_index_rounded = prev_full.is_index_rounded;
       r.src_reg = prev_full.src_reg;
       r.src_rel = prev_full.src_rel;
