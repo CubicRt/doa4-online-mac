@@ -103,6 +103,8 @@ REXCVAR_DEFINE_STRING(doa4_game_files, "", "DOA4",
 // next start offers the import again.
 REXCVAR_DEFINE_BOOL(doa4_suits_import_pending, false, "DOA4",
                     "A DOAX2 swimsuit import was started and has not finished; the next start offers it again");
+REXCVAR_DEFINE_STRING(doa4_suits_source, "", "DOA4",
+                      "The DOAX2 folder or disc image the last DOAX2 import used");
 
 // DOA2U costume import (doa4_doa2u_import_flow.h, one-pick plan Task 5): set when an import starts, cleared when it
 // ends ready; while set, the next start offers the import again. The source is the last DOA2U folder or disc image

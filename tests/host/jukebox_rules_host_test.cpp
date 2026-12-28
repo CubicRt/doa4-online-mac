@@ -200,6 +200,31 @@ void TestMenuAndSparringSlots() {
     // Pinned DOA4 menu cue (or alias bgm_ups) playing on menu -> kKeepRetail.
     cfg.menu_slot = {SlotMode::kPinned, "doa4:bgm_select"};
     CHECK(engine.Resolve(menu, cfg, env.catalog, 7).action == Resolution::Action::kKeepRetail);
+
+    // DOA Online menu / lobby slot (in_online_menu=true):
+    // kDefault falls back to menu_slot; kPinned / kPlaylist override DOA Online independently.
+    const PlayContext online_menu{0x8000001fu, 0, 0, false, false, true};
+    cfg.menu_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_tg"};
+    cfg.online_slot = {SlotMode::kDefault, ""};
+    r = engine.Resolve(online_menu, cfg, env.catalog, 8);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_tg");
+
+    cfg.online_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_ks"};
+    r = engine.Resolve(online_menu, cfg, env.catalog, 9);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_ks");
+    // Offline Main Menu still uses menu_slot.
+    r = engine.Resolve(menu, cfg, env.catalog, 10);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_tg");
+
+    cfg.online_slot = {SlotMode::kPlaylist, ""};
+    r = engine.Resolve(online_menu, cfg, env.catalog, 11);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    // Zack's Shop inside DOA Online still keeps retail.
+    const PlayContext online_shop{kCueShop, 0, 0, false, false, true};
+    CHECK(engine.Resolve(online_shop, cfg, env.catalog, 12).action == Resolution::Action::kKeepRetail);
   }
 
   // Sparring: game_mode in {9, 10, 0x1B} or cue 0x80000022.

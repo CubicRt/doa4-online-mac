@@ -4,13 +4,18 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 #include <rex/hid/pad.h>
 #include <rex/hid/pad_calibration.h>
+#include <rex/logging/log_category.h>
 #include <rex/netplay/hid_control.h>
 
 #include "doa4_button_prompts.h"
@@ -61,6 +66,13 @@ constexpr float kFooterH = 40.0f;
 constexpr float kTrackRowH = 42.0f;
 
 constexpr double kTwoPi = 6.283185307179586;
+constexpr int64_t kStaleSettingsRowMs = 150;
+ImFont* g_settings_label_font = nullptr;
+
+int64_t OverlayNowMs() noexcept {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 struct LeftRowLayout {
   LeftRow row;
@@ -70,16 +82,17 @@ struct LeftRowLayout {
   const char* section_before;
 };
 
-constexpr std::array<LeftRowLayout, 9> kLeftRows = {{
-    {LeftRow::kPreset, 148.0f, 38.0f, "Preset", nullptr},
-    {LeftRow::kPlayOrder, 192.0f, 38.0f, "Play Order", nullptr},
-    {LeftRow::kFightBgm, 264.0f, 38.0f, "Fight BGM", "VERSUS / ONLINE / SURVIVAL / TEAM / WATCH / REPLAYS"},
-    {LeftRow::kKeepCrashClub, 308.0f, 38.0f, "Keep Crash Club BGM", nullptr},
-    {LeftRow::kKeepHaloStage, 352.0f, 38.0f, "Keep Nassau Station (Halo)", nullptr},
-    {LeftRow::kStoryBgm, 424.0f, 38.0f, "Mode BGM", "STORY / TIME ATTACK"},
-    {LeftRow::kMainMenu, 496.0f, 44.0f, "Main Menu", "MENUS & SPARRING"},
-    {LeftRow::kSparring, 546.0f, 44.0f, "Sparring", nullptr},
-    {LeftRow::kReset, 598.0f, 36.0f, "Reset to Default", nullptr},
+constexpr std::array<LeftRowLayout, 10> kLeftRows = {{
+    {LeftRow::kPreset, 144.0f, 34.0f, "Preset", nullptr},
+    {LeftRow::kPlayOrder, 183.0f, 34.0f, "Play Order", nullptr},
+    {LeftRow::kFightBgm, 244.0f, 34.0f, "Fight BGM", "VERSUS / ONLINE / SURVIVAL / TEAM / WATCH / REPLAYS"},
+    {LeftRow::kKeepCrashClub, 283.0f, 34.0f, "Keep Crash Club BGM", nullptr},
+    {LeftRow::kKeepHaloStage, 322.0f, 34.0f, "Keep Nassau Station (Halo)", nullptr},
+    {LeftRow::kStoryBgm, 383.0f, 34.0f, "Mode BGM", "STORY / TIME ATTACK"},
+    {LeftRow::kMainMenu, 444.0f, 42.0f, "Main Menu", "MENUS & SPARRING"},
+    {LeftRow::kOnlineMenu, 491.0f, 42.0f, "DOA Online", nullptr},
+    {LeftRow::kSparring, 538.0f, 42.0f, "Sparring", nullptr},
+    {LeftRow::kReset, 592.0f, 36.0f, "Reset to Default", nullptr},
 }};
 
 ImU32 Col(uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
@@ -379,14 +392,10 @@ std::string FormatNowPlayingTiming(double pos_sec, double dur_sec) {
   const int dur_i = (dur_sec > 0.5) ? std::max(1, static_cast<int>(std::lround(dur_sec))) : 0;
   int pos_i = std::max(0, static_cast<int>(std::floor(pos_sec)));
   if (dur_i > 0) pos_i = std::min(pos_i, dur_i);
-  char buf[64];
   if (dur_i > 0) {
-    std::snprintf(buf, sizeof(buf), "%ds / %ds  (%d:%02d / %d:%02d)", pos_i, dur_i, pos_i / 60,
-                  pos_i % 60, dur_i / 60, dur_i % 60);
-  } else {
-    std::snprintf(buf, sizeof(buf), "%ds  (%d:%02d)", pos_i, pos_i / 60, pos_i % 60);
+    return FormatMmSs(pos_i) + " / " + FormatMmSs(dur_i);
   }
-  return std::string(buf);
+  return FormatMmSs(pos_i);
 }
 
 std::string FormatRowTiming(double pos_sec, double dur_sec, bool is_playing) {
@@ -394,19 +403,173 @@ std::string FormatRowTiming(double pos_sec, double dur_sec, bool is_playing) {
   if (is_playing) {
     int pos_i = std::max(0, static_cast<int>(std::floor(pos_sec)));
     if (dur_i > 0) pos_i = std::min(pos_i, dur_i);
-    char buf[40];
     if (dur_i > 0) {
-      std::snprintf(buf, sizeof(buf), "%ds / %ds", pos_i, dur_i);
-    } else {
-      std::snprintf(buf, sizeof(buf), "%ds", pos_i);
+      return FormatMmSs(pos_i) + " / " + FormatMmSs(dur_i);
     }
-    return std::string(buf);
+    return FormatMmSs(pos_i);
   }
   if (dur_i <= 0) return {};
   return FormatMmSs(dur_i);
 }
 
+// Draws tracked uppercase text and transforms the emitted glyph vertices so the rendered ink
+// height equals `target_h_px`, aspect ratio is stretched horizontally by `stretch_x`, the right
+// edge lands exactly at `right_px + off_x`, and vertical center lands at `center_y_px + off_y`.
+void DrawMatchedSettingsLabelPass(ImDrawList* dl, ImFont* font, float base_font_px,
+                                  float tracking_px, float target_h_px, float stretch_x,
+                                  float right_px, float center_y_px, float off_x, float off_y,
+                                  ImU32 col, const char* text) {
+  if (!dl || !font || !text || !*text) return;
+  const int vtx_begin = dl->VtxBuffer.Size;
+  const size_t len = std::strlen(text);
+  float cx = 0.0f;
+  for (size_t i = 0; i < len; ++i) {
+    const char ch[2] = {text[i], '\0'};
+    dl->AddText(font, base_font_px, ImVec2(cx, 0.0f), col, ch, ch + 1);
+    cx += font->CalcTextSizeA(base_font_px, FLT_MAX, 0.0f, ch, ch + 1).x + tracking_px;
+  }
+  const int vtx_end = dl->VtxBuffer.Size;
+  if (vtx_end <= vtx_begin) return;
+
+  float min_x = dl->VtxBuffer[vtx_begin].pos.x;
+  float max_x = min_x;
+  float min_y = dl->VtxBuffer[vtx_begin].pos.y;
+  float max_y = min_y;
+  for (int i = vtx_begin + 1; i < vtx_end; ++i) {
+    const ImVec2& p = dl->VtxBuffer[i].pos;
+    min_x = std::min(min_x, p.x);
+    max_x = std::max(max_x, p.x);
+    min_y = std::min(min_y, p.y);
+    max_y = std::max(max_y, p.y);
+  }
+  const float actual_h = std::max(1.0f, max_y - min_y);
+  const float scale_y = target_h_px / actual_h;
+  const float scale_x = scale_y * stretch_x;
+  const float src_cy = (min_y + max_y) * 0.5f;
+  const float dst_right = right_px + off_x;
+  const float dst_cy = center_y_px + off_y;
+
+  for (int i = vtx_begin; i < vtx_end; ++i) {
+    ImVec2& p = dl->VtxBuffer[i].pos;
+    p.x = dst_right - (max_x - p.x) * scale_x;
+    p.y = dst_cy + (p.y - src_cy) * scale_y;
+  }
+}
+
 }  // namespace
+
+void AddSettingsLabelFont(ImFontAtlas* atlas) {
+  if (!atlas) return;
+  static constexpr ImWchar kAsciiRanges[] = {0x0020, 0x007E, 0};
+  static constexpr const char* kCandidates[] = {
+#if defined(_WIN32)
+      "C:\\Windows\\Fonts\\seguisb.ttf",
+      "C:\\Windows\\Fonts\\YuGothB.ttc",
+      "C:\\Windows\\Fonts\\arial.ttf",
+#else
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf",
+#endif
+  };
+  std::error_code ec;
+  for (const char* path : kCandidates) {
+    if (!std::filesystem::exists(path, ec)) continue;
+    ImFontConfig cfg;
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = false;
+    g_settings_label_font = atlas->AddFontFromFileTTF(path, 48.0f, &cfg, kAsciiRanges);
+    if (g_settings_label_font) {
+      REXLOG_INFO("[doa4][JUKEBOX] settings label font: {}", path);
+      return;
+    }
+  }
+  REXLOG_INFO("[doa4][JUKEBOX] settings label font: default fallback");
+}
+
+SettingsLabelOverlayDialog::SettingsLabelOverlayDialog(rex::ui::IUISystem* ui_sys)
+    : doa4::ui::ImGuiDialog(ui_sys) {}
+
+void SettingsLabelOverlayDialog::OnDraw(ImGuiIO& io) {
+  if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) return;
+
+  const jukebox::SettingsRowState st = jukebox::SnapshotSettingsRowState();
+  if (!st.visible) return;
+  const int64_t now_ms = OverlayNowMs();
+  if (st.updated_ms > 0 && (now_ms - st.updated_ms) > kStaleSettingsRowMs) {
+    jukebox::HideSettingsRow();
+    return;
+  }
+  const float alpha = std::clamp(st.page_alpha, 0.0f, 1.0f);
+  if (alpha <= 0.01f) return;
+
+  const hitboxes::Viewport vp = hitboxes::ComputePresentViewport(
+      io.DisplaySize.x, io.DisplaySize.y, 16.0f / 9.0f,
+      rex::cvar::Query<bool>("present_letterbox"));
+  if (vp.width <= 0.0f || vp.height <= 0.0f) return;
+
+  const float sx = vp.width / kVirtW;
+  const float sy = vp.height / kVirtH;
+  ImFont* font = g_settings_label_font ? g_settings_label_font : ImGui::GetFont();
+  if (!font) return;
+
+  // Exact 1280x720 virtual placement matching retail WARNING / EXIT sprites pixel-for-pixel:
+  //   right_x = 419.0, center_y = 387.0, cap_height = 13.3, stretch_x = 1.18, wide tracking.
+  const float right_px = vp.x + 419.0f * sx;
+  const float center_y_px = vp.y + 387.0f * sy;
+  const float target_h_px = 13.3f * sy;
+  const float base_font_px = std::max(12.0f, 20.0f * sy);
+  const float tracking_px = 3.1f * sy;
+  constexpr float kStretchX = 1.18f;
+  constexpr const char* kLabel = "JUKEBOX";
+
+  ImDrawList* dl = ImGui::GetBackgroundDrawList();
+  dl->PushClipRect(ImVec2(vp.x, vp.y), ImVec2(vp.x + vp.width, vp.y + vp.height), true);
+
+  if (st.selected) {
+    // Smooth radial cobalt-blue halo matching retail selected WARNING sprite (RGB 104, 115, 252).
+    const float glow_a = alpha * std::clamp(st.pulse, 0.55f, 1.0f);
+    struct Ring {
+      float radius_v;
+      int steps;
+      float alpha_mul;
+    };
+    constexpr std::array<Ring, 3> kRings = {{
+        {3.0f, 12, 0.15f},
+        {1.9f, 12, 0.34f},
+        {1.0f, 8, 0.68f},
+    }};
+    for (const Ring& ring : kRings) {
+      const ImU32 glow_col = Col(104, 115, 252, ring.alpha_mul * glow_a);
+      for (int i = 0; i < ring.steps; ++i) {
+        const float ang = static_cast<float>((kTwoPi * i) / ring.steps);
+        const float ox = std::cos(ang) * ring.radius_v * sx;
+        const float oy = std::sin(ang) * ring.radius_v * sy;
+        DrawMatchedSettingsLabelPass(dl, font, base_font_px, tracking_px, target_h_px, kStretchX,
+                                     right_px, center_y_px, ox, oy, glow_col, kLabel);
+      }
+    }
+  } else {
+    // Crisp dark top-left inset bevel strictly above the white strokes (zero bottom/right outline),
+    // matching retail unselected WARNING / EXIT sprites.
+    DrawMatchedSettingsLabelPass(dl, font, base_font_px, tracking_px, target_h_px, kStretchX,
+                                 right_px, center_y_px, 0.0f, -1.45f * sy,
+                                 Col(48, 48, 48, 0.78f * alpha), kLabel);
+    DrawMatchedSettingsLabelPass(dl, font, base_font_px, tracking_px, target_h_px, kStretchX,
+                                 right_px, center_y_px, -0.55f * sx, -1.05f * sy,
+                                 Col(64, 64, 64, 0.38f * alpha), kLabel);
+    DrawMatchedSettingsLabelPass(dl, font, base_font_px, tracking_px, target_h_px, kStretchX,
+                                 right_px, center_y_px, 0.55f * sx, -1.05f * sy,
+                                 Col(64, 64, 64, 0.30f * alpha), kLabel);
+  }
+
+  DrawMatchedSettingsLabelPass(dl, font, base_font_px, tracking_px, target_h_px, kStretchX,
+                               right_px, center_y_px, 0.0f, 0.0f,
+                               Col(255, 255, 255, 0.99f * alpha), kLabel);
+
+  dl->PopClipRect();
+}
 
 JukeboxDialog::JukeboxDialog(rex::ui::IUISystem* ui_sys, JukeboxHost host)
     : doa4::ui::ImGuiDialog(ui_sys), host_(std::move(host)) {
@@ -874,6 +1037,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       case LeftRow::kKeepHaloStage: return cfg.keep_halo_stage ? "ON" : "OFF";
       case LeftRow::kStoryBgm: return StoryModeLabel(cfg.story_time_attack_mode);
       case LeftRow::kMainMenu: return SlotModeLabel(cfg.menu_slot.mode);
+      case LeftRow::kOnlineMenu: return OnlineSlotModeLabel(cfg.online_slot.mode);
       case LeftRow::kSparring: return SlotModeLabel(cfg.sparring_slot.mode);
       case LeftRow::kReset:
         return state_.reset_armed() ? "Press A again to reset" : "Reset All Settings";
@@ -884,9 +1048,9 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
 
   for (const LeftRowLayout& rl : kLeftRows) {
     if (rl.section_before) {
-      c.DrawTextShadow(kLeftX + 18.0f, rl.y - 20.0f, 10.5f, Col(148, 172, 204, 0.88f),
+      c.DrawTextShadow(kLeftX + 18.0f, rl.y - 19.0f, 10.5f, Col(148, 172, 204, 0.88f),
                        rl.section_before);
-      dl->AddLine(c.Pt(kLeftX + 18.0f, rl.y - 6.0f), c.Pt(kLeftX + kLeftW - 18.0f, rl.y - 6.0f),
+      dl->AddLine(c.Pt(kLeftX + 18.0f, rl.y - 5.0f), c.Pt(kLeftX + kLeftW - 18.0f, rl.y - 5.0f),
                   Col(130, 152, 182, 0.28f), 1.0f);
     }
 
@@ -930,7 +1094,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       const float val_zone_w = 194.0f;
       const float val_zone_x = rx + rw - val_zone_w - 8.0f;
       const float label_max_w = std::max(0.0f, (val_zone_x - (rx + 12.0f)) - 6.0f);
-      const float text_y = (rl.h > 40.0f) ? (rl.y + 7.0f) : (rl.y + 11.0f);
+      const float text_y = (rl.h > 38.0f) ? (rl.y + 6.0f) : (rl.y + 9.0f);
       const std::string label_disp = c.FitText(14.5f, rl.label, label_max_w);
       if (focused) {
         dl->AddText(c.font, c.FontPx(14.5f), c.Pt(rx + 12.0f, text_y), label_col,
@@ -958,15 +1122,19 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                       chev_a);
       }
 
-      if (rl.row == LeftRow::kMainMenu || rl.row == LeftRow::kSparring) {
-        const SlotConfig& slot = (rl.row == LeftRow::kMainMenu) ? cfg.menu_slot : cfg.sparring_slot;
+      if (rl.row == LeftRow::kMainMenu || rl.row == LeftRow::kOnlineMenu ||
+          rl.row == LeftRow::kSparring) {
+        const SlotConfig& slot = (rl.row == LeftRow::kMainMenu)     ? cfg.menu_slot
+                                 : (rl.row == LeftRow::kOnlineMenu) ? cfg.online_slot
+                                                                    : cfg.sparring_slot;
         const std::string sub =
             (slot.mode == SlotMode::kPinned) ? ("Pinned: " + FormatSlotSummary(state_, slot))
-                                             : (rl.row == LeftRow::kMainMenu
-                                                    ? "Main Menu, Settings & Online lobby"
-                                                    : "Free Training & Sparring");
+            : (rl.row == LeftRow::kMainMenu) ? "Main Menu, Settings & Character Select"
+            : (rl.row == LeftRow::kOnlineMenu)
+                ? "DOA Online menus & lobby rooms"
+                : "Free Training & Sparring";
         const ImU32 sub_col = focused ? Col(52, 66, 86, 0.90f) : Col(148, 166, 190, 0.85f);
-        dl->AddText(c.font, c.FontPx(11.0f), c.Pt(rx + 12.0f, rl.y + 25.0f), sub_col,
+        dl->AddText(c.font, c.FontPx(11.0f), c.Pt(rx + 12.0f, rl.y + 24.0f), sub_col,
                     c.FitText(11.0f, sub, label_max_w).c_str());
       }
     }
@@ -1045,8 +1213,9 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
 
   // Track Picker sub-mode banner.
   if (state_.picker_target() != PickerTarget::kNone) {
-    const char* target_name =
-        (state_.picker_target() == PickerTarget::kMainMenu) ? "Main Menu" : "Sparring";
+    const char* target_name = (state_.picker_target() == PickerTarget::kMainMenu)   ? "Main Menu"
+                              : (state_.picker_target() == PickerTarget::kOnlineMenu) ? "DOA Online"
+                                                                                      : "Sparring";
     const std::string banner =
         std::string("Select a track for ") + target_name + "  (A: Assign, X: Preview, B: Cancel)";
     dl->AddRectFilled(c.Pt(kRightX + 14.0f, content_y),

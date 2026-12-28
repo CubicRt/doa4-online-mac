@@ -24,11 +24,9 @@
 //     plays cue 0x3C (via ui_MenuPollConfirmPressed(true)) and calls RequestOpenUi().
 //     Depth != 0 delegates directly to __imp__sub_8251EBC0.
 //   - sub_823A33A0 (ui_OptionsScreenStepAndDraw): draws 8 frosted-glass row bars (x=100,
-//     y=130+i*39, w=360, h=44), draws "JUKEBOX" on row 6 matched to the retail Settings sprites
-//     (layer 3, right-aligned x=421, y=387, scale 0.62x0.57, pure white fill with crisp dark
-//     rim unselected and pulsing #6873FC electric-blue glow when selected), shifts Exit's sprite
-//     down +39 px to row 7 (y=402), and preserves all page-table / sound-row / pulse / banner
-//     logic verbatim.
+//     y=130+i*39, w=360, h=44), publishes row 6 state for SettingsLabelOverlayDialog so "JUKEBOX"
+//     matches the retail WARNING / EXIT Settings sprites 1:1, shifts Exit's sprite down +39 px to
+//     row 7 (y=402), and preserves all page-table / sound-row / pulse / banner logic verbatim.
 //   - sub_823A1DE0 (ui_ShowMenuItemHelpBanner): for variant 0, remaps item 7 -> original item 6
 //     (Exit banner, preventing an OOB read on local_e0[7]), and for item 6 displays
 //     "Customize background music playlists." with retail A/B button prompts.
@@ -37,7 +35,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -60,6 +58,8 @@ REX_EXTERN(__imp__sub_827719C0);
 REX_EXTERN(__imp__sub_82771050);
 REX_EXTERN(__imp__sub_82778618);
 REX_EXTERN(__imp__sub_8242A2C8);
+REX_EXTERN(__imp__sub_824A59B0);
+REX_EXTERN(__imp__sub_8253D960);
 
 REX_EXTERN(__imp__sub_8251EBC0);
 REX_EXTERN(__imp__sub_8251C2D0);
@@ -133,11 +133,10 @@ constexpr int16_t kRowSpriteStepY = 39;   // 0x27
 constexpr uint32_t kSettingsScratchBytes = 320u;
 constexpr uint32_t kSettingsMinSafeSp = kSettingsScratchBytes + 0x1000u;
 constexpr uint32_t kStyledObjOffset = 128u;
-constexpr uint32_t kTextDrawOffset = 192u;
-constexpr uint32_t kTextDrawBytes = 36u;
 
-constexpr std::string_view kJukeboxLabel = "JUKEBOX";
 constexpr std::string_view kJukeboxHelpText = "Customize background music playlists.";
+
+std::atomic<bool> g_in_online_menu{false};
 
 // Highlight and normal sprite bases per language index (0..7), copied verbatim from sub_823A33A0.
 constexpr std::array<uint32_t, 8> kHighlightSpriteBases = {
@@ -199,12 +198,6 @@ uint32_t AllocPersistentUtf16Be(std::string_view text) {
   return guest_addr;
 }
 
-uint32_t JukeboxLabelGuestPtr() {
-  static uint32_t addr = 0u;
-  if (addr == 0u) addr = AllocPersistentUtf16Be(kJukeboxLabel);
-  return addr;
-}
-
 uint32_t JukeboxHelpGuestPtr() {
   static uint32_t addr = 0u;
   if (addr == 0u) addr = AllocPersistentUtf16Be(kJukeboxHelpText);
@@ -219,32 +212,6 @@ void CallPageHandler(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t fn, u
   ctx.r4.u64 = state_arg;
   ctx.lr = 0x823A37F0u;
   REX_CALL_INDIRECT_FUNC(fn);
-}
-
-void DrawJukeboxRowText(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t str_ptr, float x,
-                        float y, float scale_x, float scale_y, uint32_t color) {
-  if (str_ptr == 0u) return;
-  const uint32_t draw = sp + kTextDrawOffset;
-  ZeroGuest(base, draw, kTextDrawBytes);
-  StoreU16(base, draw + 0u, 36u);
-  StoreU16(base, draw + 2u, 264u);
-  StoreU32(base, draw + 4u, str_ptr);
-  StoreFloat(base, draw + 8u, x);
-  StoreFloat(base, draw + 12u, y);
-  StoreU32(base, draw + 16u, color);
-  StoreU8(base, draw + 20u, 0x90u);  // right align | vertical center
-  StoreU8(base, draw + 21u, 3u);     // layer 3 (matches Settings row bars & sprites)
-  StoreU8(base, draw + 22u, 0x21u);  // font 0 / standard flags matching rpo_lobby_rules_hooks
-  StoreU8(base, draw + 23u, 0x18u);  // visible | fit maxWidth
-  StoreFloat(base, draw + 24u, 310.0f);
-  StoreFloat(base, draw + 28u, scale_x);
-  StoreFloat(base, draw + 32u, scale_y);
-
-  ctx.r1.u32 = sp;
-  ctx.r3.u64 = draw;
-  ctx.r4.u64 = 1u;  // multiply alpha by g_ui_DrawState.alphaScale (page[4])
-  ctx.lr = 0x823A3658u;
-  sub_823BB568(ctx, base);
 }
 
 void DrawSpriteAt(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t sprite_id, int16_t x,
@@ -280,11 +247,24 @@ REX_HOOK_RAW(sub_82542038) {
   const uint8_t stage_idx = base ? base[kActiveStageIdxAddr] : 0u;
   const uint8_t stage_id = (base && stage_idx < 2u) ? base[kActiveStageSlotsAddr + stage_idx] : 0u;
   const bool rtm_active = base ? (base[kRtmActiveAddr] != 0u) : false;
+  const bool in_online_menu = g_in_online_menu.load(std::memory_order_acquire);
 
   __imp__sub_82542038(ctx, base);
   if (ctx.r3.s32 == 0) {
-    doa4::jukebox::OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active);
+    doa4::jukebox::OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active, in_online_menu);
+  } else if (cue_id == doa4::jukebox::kCueMainMenu) {
+    doa4::jukebox::OnGuestMenuZoneChanged(in_online_menu);
   }
+}
+
+REX_HOOK_RAW(sub_824A59B0) {
+  g_in_online_menu.store(true, std::memory_order_release);
+  __imp__sub_824A59B0(ctx, base);
+}
+
+REX_HOOK_RAW(sub_8253D960) {
+  g_in_online_menu.store(false, std::memory_order_release);
+  __imp__sub_8253D960(ctx, base);
 }
 
 REX_HOOK_RAW(sub_82542300) {
@@ -548,80 +528,8 @@ REX_HOOK_RAW(sub_823A33A0) {
                static_cast<int16_t>(kRowSpriteBaseY + kExitRowIndex * kRowSpriteStepY), page_alpha,
                const_1);
 
-  // Draw "JUKEBOX" on row 6 matched to the retail Settings sprites (13 px cap height, 35 px right
-  // inset, pure white face with crisp dark rim unselected and pulsing #6873FC blue glow selected).
-  // Note: sub_823BB568 truncates posY to int, so all vertical glow/outline offsets use integer px.
-  if (const uint32_t lbl_ptr = JukeboxLabelGuestPtr(); lbl_ptr != 0u) {
-    StoreFloat(base, kTextOffset0Addr, 0.0f);
-    StoreFloat(base, kTextScaleXAddr, 1.0f);
-    StoreFloat(base, kTextScaleYAddr, 1.0f);
-
-    constexpr float kScaleX = 0.62f;
-    constexpr float kScaleY = 0.57f;
-    const float text_x = static_cast<float>(kRowSpriteX) - 16.0f;
-    const float text_y =
-        row_y_start + static_cast<float>(kJukeboxRowIndex) * row_step + row_h * 0.5f + 1.0f;
-    const bool selected = (cursor == kJukeboxRowIndex);
-
-    struct Offset {
-      float dx;
-      float dy;
-    };
-    if (selected) {
-      // Layered cobalt-blue halo matching retail highlight sprites (sampled RGB 104, 115, 252).
-      constexpr uint32_t kGlowRgb = 0x006873FCu;
-      const float glow_pulse = std::clamp(pulse, 0.50f, 1.0f);
-      const uint32_t outer_a =
-          static_cast<uint32_t>(std::clamp<long>(std::lround(44.0f * glow_pulse), 20L, 56L));
-      const uint32_t mid_a =
-          static_cast<uint32_t>(std::clamp<long>(std::lround(104.0f * glow_pulse), 52L, 124L));
-      const uint32_t inner_a =
-          static_cast<uint32_t>(std::clamp<long>(std::lround(208.0f * glow_pulse), 116L, 228L));
-
-      constexpr std::array<Offset, 8> kOuterRing = {{
-          {-3.0f, 0.0f}, {3.0f, 0.0f}, {0.0f, -3.0f}, {0.0f, 3.0f},
-          {-2.0f, -2.0f}, {2.0f, -2.0f}, {-2.0f, 2.0f}, {2.0f, 2.0f},
-      }};
-      constexpr std::array<Offset, 8> kMidRing = {{
-          {-2.0f, 0.0f}, {2.0f, 0.0f}, {0.0f, -2.0f}, {0.0f, 2.0f},
-          {-1.5f, -1.0f}, {1.5f, -1.0f}, {-1.5f, 1.0f}, {1.5f, 1.0f},
-      }};
-      constexpr std::array<Offset, 8> kInnerRing = {{
-          {-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f},
-          {-1.0f, -1.0f}, {1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, 1.0f},
-      }};
-      for (const Offset& o : kOuterRing) {
-        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
-                           (outer_a << 24) | kGlowRgb);
-      }
-      for (const Offset& o : kMidRing) {
-        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
-                           (mid_a << 24) | kGlowRgb);
-      }
-      for (const Offset& o : kInnerRing) {
-        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
-                           (inner_a << 24) | kGlowRgb);
-      }
-    } else {
-      // Crisp 1 px dark bevel/rim matching unselected retail Settings labels (strongest on top).
-      constexpr std::array<Offset, 3> kTopRim = {{{-1.0f, -1.0f}, {0.0f, -1.0f}, {1.0f, -1.0f}}};
-      for (const Offset& o : kTopRim) {
-        DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + o.dx, text_y + o.dy, kScaleX, kScaleY,
-                           0xDC282828u);
-      }
-      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x - 1.0f, text_y, kScaleX, kScaleY,
-                         0xA8303030u);
-      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x + 1.0f, text_y, kScaleX, kScaleY,
-                         0xA8303030u);
-      DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x, text_y + 1.0f, kScaleX, kScaleY,
-                         0x68303030u);
-    }
-    DrawJukeboxRowText(ctx, base, sp, lbl_ptr, text_x, text_y, kScaleX, kScaleY, 0xFFFFFFFFu);
-
-    StoreFloat(base, kTextOffset0Addr, const_1);
-    StoreFloat(base, kTextScaleXAddr, const_0_5);
-    StoreFloat(base, kTextScaleYAddr, const_0_5);
-  }
+  // Publish Settings row 6 state so SettingsLabelOverlayDialog paints "JUKEBOX" 1:1 with WARNING / EXIT.
+  doa4::jukebox::PublishSettingsRowState(page_alpha, cursor == kJukeboxRowIndex, pulse);
 
   SetVirtualScreen(ctx, base, sp, orig_w, orig_h);
 

@@ -53,7 +53,9 @@ class Runtime {
   void SetGuestBgmVolume(float vol) noexcept;
   void SetMusicMuted(bool muted) noexcept;
 
-  void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active);
+  void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
+                      bool in_online_menu = false);
+  void OnGuestMenuZoneChanged(bool in_online_menu);
   void OnGuestStopBgm(bool fade_out);
   void OnGuestMovieStart();
 
@@ -107,8 +109,24 @@ void RequestOpenUi();
 bool IsHostTrackActive() noexcept;
 void SetGuestBgmVolume(float vol) noexcept;
 void SetMusicMuted(bool muted) noexcept;
-void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active);
+void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
+                    bool in_online_menu = false);
+void OnGuestMenuZoneChanged(bool in_online_menu);
 void OnGuestStopBgm(bool fade_out);
 void OnGuestMovieStart();
+
+// Host-side synced state for DOA4 Settings row 6 ("JUKEBOX") label overlay, matching
+// CostumeFilterOverlayDialog's pattern so the row matches retail WARNING / EXIT 1:1.
+struct SettingsRowState {
+  bool visible = false;
+  bool selected = false;
+  float page_alpha = 0.0f;
+  float pulse = 1.0f;
+  int64_t updated_ms = 0;
+};
+void SetSettingsRowVisibilityCallback(std::function<void(bool visible)> cb);
+void PublishSettingsRowState(float page_alpha, bool selected, float pulse) noexcept;
+void HideSettingsRow() noexcept;
+SettingsRowState SnapshotSettingsRowState() noexcept;
 
 }  // namespace doa4::jukebox

@@ -14,11 +14,29 @@
 #include "doa4_pad_menu.h"
 #include "doa4_sdk.h"
 
+struct ImFontAtlas;
+
 namespace doa4::jukebox {
 class Runtime;
 }  // namespace doa4::jukebox
 
 namespace doa4::jukebox_ui {
+
+// Registers a clean semi-bold sans-serif font (Segoe UI Semibold / Yu Gothic Bold / Arial) in the
+// shared ImGui font atlas so Settings row 6 ("JUKEBOX") matches retail WARNING / EXIT 1:1.
+void AddSettingsLabelFont(ImFontAtlas* atlas);
+
+class SettingsLabelOverlayDialog : public doa4::ui::ImGuiDialog {
+ public:
+  explicit SettingsLabelOverlayDialog(rex::ui::IUISystem* ui);
+  ~SettingsLabelOverlayDialog() override = default;
+
+  bool WantsExclusiveInput() const override { return false; }
+  bool NeedsContinuousPaint() const override { return false; }
+
+ protected:
+  void OnDraw(ImGuiIO& io) override;
+};
 
 struct PadPress {
   int slot = -1;

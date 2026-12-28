@@ -30,14 +30,16 @@ enum class LeftRow : uint8_t {
   kKeepHaloStage = 4,
   kStoryBgm = 5,
   kMainMenu = 6,
-  kSparring = 7,
-  kReset = 8,
-  kCount = 9,
+  kOnlineMenu = 7,
+  kSparring = 8,
+  kReset = 9,
+  kCount = 10,
 };
 
 enum class PickerTarget : uint8_t {
   kNone,
   kMainMenu,
+  kOnlineMenu,
   kSparring,
 };
 
@@ -74,6 +76,7 @@ const char* PlayOrderLabel(jukebox::PlayOrder order);
 const char* VersusModeLabel(jukebox::VersusMode mode);
 const char* StoryModeLabel(jukebox::StoryMode mode);
 const char* SlotModeLabel(jukebox::SlotMode mode);
+const char* OnlineSlotModeLabel(jukebox::SlotMode mode);
 
 class UiState {
  public:

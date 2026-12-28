@@ -736,6 +736,11 @@ void Flow::SetSource(const fs::path& source) {
   last_dir_ = fs::is_directory(source, ec) ? source : source.parent_path();
 }
 
+void Flow::SetLastDir(const fs::path& dir) {
+  if (busy()) return;
+  last_dir_ = dir;
+}
+
 void Flow::Clear() {
   if (busy()) return;
   source_.clear();

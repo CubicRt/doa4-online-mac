@@ -1,6 +1,7 @@
 #include "doa4_jukebox_runtime.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <utility>
 
@@ -38,6 +39,15 @@ std::function<void()> g_open_ui_cb;
 std::atomic<bool> g_host_track_active{false};
 std::atomic<float> g_guest_bgm_vol{0.8f};
 std::atomic<bool> g_music_muted{false};
+
+std::mutex g_settings_row_mu;
+SettingsRowState g_settings_row{};
+std::function<void(bool)> g_settings_row_vis_cb;
+
+int64_t SettingsNowMs() noexcept {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
 
 void OnPlayerActiveChanged(bool active) noexcept {
   g_host_track_active.store(active, std::memory_order_release);
@@ -182,14 +192,36 @@ void Runtime::ApplyResolutionLocked(const Resolution& res, bool is_preview,
 }
 
 void Runtime::OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id,
-                             bool rtm_active) {
+                             bool rtm_active, bool in_online_menu) {
   std::unique_lock<std::mutex> lk(mu_);
   if (!initialized_) return;
-  last_guest_ctx_ = PlayContext{cue_id, game_mode, stage_id, rtm_active, false};
+  last_guest_ctx_ = PlayContext{cue_id, game_mode, stage_id, rtm_active, false, in_online_menu};
   has_last_guest_ctx_ = true;
 
   PlayContext ctx = last_guest_ctx_;
   ctx.preview_active = preview_active_;
+  const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
+  ApplyResolutionLocked(res, false, lk);
+}
+
+void Runtime::OnGuestMenuZoneChanged(bool in_online_menu) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!initialized_ || preview_active_) return;
+  if (!has_last_guest_ctx_) {
+    if (!in_online_menu || config_.online_slot.mode == SlotMode::kDefault) return;
+    last_guest_ctx_ = PlayContext{kCueMainMenu, 0u, 0u, false, false, true};
+    has_last_guest_ctx_ = true;
+  } else {
+    if (last_guest_ctx_.cue_id != kCueMainMenu ||
+        last_guest_ctx_.in_online_menu == in_online_menu) {
+      return;
+    }
+    last_guest_ctx_.in_online_menu = in_online_menu;
+    if (config_.online_slot.mode == SlotMode::kDefault) return;
+  }
+
+  PlayContext ctx = last_guest_ctx_;
+  ctx.preview_active = false;
   const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
   ApplyResolutionLocked(res, false, lk);
 }
@@ -395,10 +427,18 @@ void SetMusicMuted(bool muted) noexcept {
   g_music_muted.store(muted, std::memory_order_relaxed);
 }
 
-void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active) {
+void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
+                    bool in_online_menu) {
   std::lock_guard<std::mutex> lk(g_runtime_mu);
   if (g_active_runtime) {
-    g_active_runtime->OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active);
+    g_active_runtime->OnGuestPlayBgm(cue_id, game_mode, stage_id, rtm_active, in_online_menu);
+  }
+}
+
+void OnGuestMenuZoneChanged(bool in_online_menu) {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  if (g_active_runtime) {
+    g_active_runtime->OnGuestMenuZoneChanged(in_online_menu);
   }
 }
 
@@ -414,6 +454,47 @@ void OnGuestMovieStart() {
   if (g_active_runtime) {
     g_active_runtime->OnGuestMovieStart();
   }
+}
+
+void SetSettingsRowVisibilityCallback(std::function<void(bool visible)> cb) {
+  std::lock_guard<std::mutex> lk(g_settings_row_mu);
+  g_settings_row_vis_cb = std::move(cb);
+}
+
+void PublishSettingsRowState(float page_alpha, bool selected, float pulse) noexcept {
+  std::function<void(bool)> cb;
+  {
+    std::lock_guard<std::mutex> lk(g_settings_row_mu);
+    const bool was_visible = g_settings_row.visible;
+    g_settings_row.visible = true;
+    g_settings_row.selected = selected;
+    g_settings_row.page_alpha = std::clamp(page_alpha, 0.0f, 1.0f);
+    g_settings_row.pulse = pulse;
+    g_settings_row.updated_ms = SettingsNowMs();
+    if (!was_visible && g_settings_row_vis_cb) {
+      cb = g_settings_row_vis_cb;
+    }
+  }
+  if (cb) cb(true);
+}
+
+void HideSettingsRow() noexcept {
+  std::function<void(bool)> cb;
+  {
+    std::lock_guard<std::mutex> lk(g_settings_row_mu);
+    if (!g_settings_row.visible) return;
+    g_settings_row.visible = false;
+    g_settings_row.page_alpha = 0.0f;
+    if (g_settings_row_vis_cb) {
+      cb = g_settings_row_vis_cb;
+    }
+  }
+  if (cb) cb(false);
+}
+
+SettingsRowState SnapshotSettingsRowState() noexcept {
+  std::lock_guard<std::mutex> lk(g_settings_row_mu);
+  return g_settings_row;
 }
 
 }  // namespace doa4::jukebox

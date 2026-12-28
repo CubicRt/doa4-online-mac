@@ -75,6 +75,15 @@ const char* SlotModeLabel(SlotMode mode) {
   return "Default";
 }
 
+const char* OnlineSlotModeLabel(SlotMode mode) {
+  switch (mode) {
+    case SlotMode::kDefault: return "Same as Main";
+    case SlotMode::kPlaylist: return "Playlist";
+    case SlotMode::kPinned: return "Pick Track...";
+  }
+  return "Same as Main";
+}
+
 void UiState::Init(const jukebox::Config& cfg, std::vector<TrackInfo> all_tracks) {
   initial_config_ = cfg;
   config_ = cfg;
@@ -160,6 +169,7 @@ void UiState::CycleSlotMode(SlotConfig& slot, int delta, StepResult& res) {
 SlotConfig* UiState::ActivePickerSlot() noexcept {
   switch (picker_target_) {
     case PickerTarget::kMainMenu: return &config_.menu_slot;
+    case PickerTarget::kOnlineMenu: return &config_.online_slot;
     case PickerTarget::kSparring: return &config_.sparring_slot;
     case PickerTarget::kNone: return nullptr;
   }
@@ -255,6 +265,9 @@ StepResult UiState::HandleAction(Action action) {
         case LeftRow::kMainMenu:
           CycleSlotMode(config_.menu_slot, delta, res);
           break;
+        case LeftRow::kOnlineMenu:
+          CycleSlotMode(config_.online_slot, delta, res);
+          break;
         case LeftRow::kSparring:
           CycleSlotMode(config_.sparring_slot, delta, res);
           break;
@@ -299,6 +312,10 @@ StepResult UiState::HandleAction(Action action) {
             break;
           case LeftRow::kMainMenu:
             picker_target_ = PickerTarget::kMainMenu;
+            pane_ = Pane::kRight;
+            break;
+          case LeftRow::kOnlineMenu:
+            picker_target_ = PickerTarget::kOnlineMenu;
             pane_ = Pane::kRight;
             break;
           case LeftRow::kSparring:

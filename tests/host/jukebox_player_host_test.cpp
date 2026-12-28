@@ -726,6 +726,21 @@ void TestPlaybackTiming(const fs::path& tmp) {
     CHECK(std::fabs(np_playing->duration_sec - 2.0) <= 1e-3);
     CHECK(np_playing->position_sec > 0.05 && np_playing->position_sec < 0.5);
   }
+
+  // Verify OnGuestMenuZoneChanged switches cleanly into DOA Online pinned track and back to retail.
+  rt.StopPreviewAndRestoreMenu();
+  Config cfg = rt.GetConfig();
+  cfg.menu_slot = {SlotMode::kDefault, ""};
+  cfg.online_slot = {SlotMode::kPinned, "doax2:bgm_ending"};
+  CHECK(rt.UpdateConfig(cfg, false));
+  rt.OnGuestPlayBgm(kCueMainMenu, 0, 0, false, false);
+  CHECK(!rt.NowPlaying().has_value());
+  rt.OnGuestMenuZoneChanged(true);
+  const auto np_online = rt.NowPlaying();
+  CHECK(np_online.has_value() && np_online->track_id == "doax2:bgm_ending");
+  rt.OnGuestMenuZoneChanged(false);
+  CHECK(!rt.NowPlaying().has_value());
+
   rt.Shutdown();
 }
 

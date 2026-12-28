@@ -452,6 +452,37 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #endif
   }
 
+  template <typename FlowT>
+  static void RestoreRememberedSource(FlowT* flow, const char* cvar_name) {
+    if (!flow) return;
+    const std::string saved_str = rex::cvar::Query<std::string>(cvar_name);
+    if (saved_str.empty()) return;
+    const std::filesystem::path saved = doa4::PathFromUtf8(saved_str);
+    std::error_code ec;
+    if (std::filesystem::exists(saved, ec) && !ec) {
+      flow->SetSource(saved);
+      return;
+    }
+    const std::filesystem::path parent = saved.parent_path();
+    ec.clear();
+    if (!parent.empty() && std::filesystem::is_directory(parent, ec) && !ec) {
+      flow->SetLastDir(parent);
+    }
+  }
+
+  void RememberSuitsSource(const std::filesystem::path& source) {
+    if (source.empty() || SessionLocked()) return;
+    (void)SaveSuitsSource(source);
+  }
+  void RememberDoa2uSource(const std::filesystem::path& source) {
+    if (source.empty() || SessionLocked()) return;
+    (void)SaveDoa2uSource(source);
+  }
+  void RememberDoa3Source(const std::filesystem::path& source) {
+    if (source.empty() || SessionLocked()) return;
+    (void)SaveDoa3Source(source);
+  }
+
   void BeginStartupSuits(doa4::suits_import::Mode mode) {
     EndStartupSuits();
     // The test script's DOAX2 source (DOA4_SETUP_TEST doax2=<path>): the pick effects return it without a dialog.
@@ -459,11 +490,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.pick_folder = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.start = [](doa4::suitconv::ImportRequest request) {
       return doa4::suits_import::StartJobRunner(std::move(request));
@@ -476,6 +511,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.save_pending = [this](bool pending) { return SaveSuitsImportPending(pending); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][SETUP] {}", line); };
     suits_flow_ = std::make_unique<doa4::suits_import::Flow>(mode, std::move(fx));
+    RestoreRememberedSource(suits_flow_.get(), "doa4_suits_source");
   }
 
   void EndStartupSuits() {
@@ -501,11 +537,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.start = [](doa4::suitconv::ImportRequest request) {
       return doa4::suits_import::StartJobRunner(std::move(request));
@@ -525,6 +565,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.save_pending = [this](bool pending) { return SaveSuitsImportPending(pending); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][SUITS] {}", line); };
     menu_suits_flow_ = std::make_unique<doa4::suits_import::Flow>(doa4::suits_import::Mode::kMenu, std::move(fx));
+    RestoreRememberedSource(menu_suits_flow_.get(), "doa4_suits_source");
     return menu_suits_flow_.get();
   }
 
@@ -561,10 +602,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa2u_flow_) return doa2u_flow_.get();
     doa4::doa2u_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate (NTSC) disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate (NTSC) disc image");
+      if (picked) RememberDoa2uSource(*picked);
+      return picked;
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
+      if (picked) RememberDoa2uSource(*picked);
+      return picked;
     };
     // A worker left running by a Shutdown that timed out may still call these two (5a fix round 1): they capture nothing.
     fx.start_job = doa4::doa2u_import::StartChildJob;
@@ -595,6 +640,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     fx.exe_folder = ExeFolder();
     doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
+    RestoreRememberedSource(doa2u_flow_.get(), "doa4_doa2u_source");
     return doa2u_flow_.get();
   }
 
@@ -697,10 +743,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa3_flow_) return doa3_flow_.get();
     doa4::doa3_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 (Japan) disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 (Japan) disc image");
+      if (picked) RememberDoa3Source(*picked);
+      return picked;
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");
+      if (picked) RememberDoa3Source(*picked);
+      return picked;
     };
     fx.start_job = doa4::doa3_import::StartChildJob;
     fx.extract_disc = [](const std::filesystem::path& image, const std::filesystem::path& target,
@@ -723,6 +773,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     fx.exe_folder = ExeFolder();
     doa3_flow_ = std::make_unique<doa4::doa3_import::Flow>(std::move(fx));
+    RestoreRememberedSource(doa3_flow_.get(), "doa4_doa3_source");
     return doa3_flow_.get();
   }
 
@@ -975,6 +1026,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void StartSuitsFromUi(const std::filesystem::path& game_root, int workers, bool do_costumes, bool do_music,
                         const std::filesystem::path& source, bool is_menu) {
     if (!do_costumes && !do_music) return;
+    RememberSuitsSource(source);
     auto resume_if_first_run = [this, is_menu] {
       if (!is_menu && needs_setup_) {
         PostToUI([this] { ResumeFromSetup(); });
@@ -1035,6 +1087,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void StartDoa2uFromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
     if (!do_costumes && !do_music) return;
+    RememberDoa2uSource(source);
     const std::filesystem::path game_root = SuitsGameRoot();
     auto start_costumes = [this, game_root, source] {
       if (!doa2u_flow_ || doa2u_flow_->busy() || doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
@@ -1065,6 +1118,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void StartDoa3FromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
     if (!do_costumes && !do_music) return;
+    RememberDoa3Source(source);
     const std::filesystem::path game_root = SuitsGameRoot();
     auto start_costumes = [this, game_root, source] {
       if (!doa3_flow_ || doa3_flow_->busy() || doa3_flow_->stage() != doa4::doa3_import::Stage::kChoose ||
@@ -1298,6 +1352,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       REXLOG_INFO("[doa4][SUITS] saved doa4_suits_import_pending = {}", pending ? "true" : "false");
     } else {
       REXLOG_WARN("[doa4][SUITS] could not save doa4_suits_import_pending ({})", error);
+    }
+    return error;
+  }
+  std::string SaveSuitsSource(const std::filesystem::path& source) {
+    const std::string text = doa4::Utf8Generic(source);
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_suits_source", doa4::TomlString(text));
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_suits_source", text);
+      REXLOG_INFO("[doa4][SUITS] saved doa4_suits_source = {}", text);
+    } else {
+      REXLOG_WARN("[doa4][SUITS] could not save doa4_suits_source ({})", error);
     }
     return error;
   }
@@ -1621,6 +1686,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     jukebox_runtime_->Initialize(SuitsGameRoot(), UserData(), REX_INTERFACE(rex::apu::IAudioSystem));
     doa4::jukebox::SetActiveRuntime(jukebox_runtime_.get());
     doa4::jukebox::SetOpenUiCallback([this] { PostToUI([this] { OpenJukebox(); }); });
+    doa4::jukebox::SetSettingsRowVisibilityCallback([this](bool want) {
+      PostToUI([this, want] { SetJukeboxSettingsLabelOverlay(want); });
+    });
     doa4_file_readers_log("start-up");
     doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
                                           rex::cvar::Query<bool>("doa4_friends_online_notices"));
@@ -1727,6 +1795,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Disarm & stop music runners before shutting down Jukebox runtime and costume flows they can chain into.
     EndJukeboxImports();
     doa4::jukebox::SetOpenUiCallback(nullptr);
+    doa4::jukebox::SetSettingsRowVisibilityCallback(nullptr);
+    doa4::jukebox::HideSettingsRow();
+    jukebox_settings_label_overlay_.Reset();
     jukebox_dialog_.Reset();
     jukebox_open_.store(false, std::memory_order_release);
     doa4::jukebox::SetActiveRuntime(nullptr);
@@ -3448,6 +3519,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     rex::ui::IUISystem* ui = FindUI();
     doa4::AddMenuFont(&ui->GetFonts());
     doa4::AddCostumeBadgeFont(&ui->GetFonts());
+    doa4::jukebox_ui::AddSettingsLabelFont(&ui->GetFonts());
     doa4::AddChatFont(&ui->GetFonts());
     doa4::AddFrameDataFonts(&ui->GetFonts());
 
@@ -4661,6 +4733,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  void SetJukeboxSettingsLabelOverlay(bool enabled) {
+    if (!enabled) {
+      jukebox_settings_label_overlay_.Reset();
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!jukebox_settings_label_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      jukebox_settings_label_overlay_.Attach(
+          ui, std::make_unique<doa4::jukebox_ui::SettingsLabelOverlayDialog>(ui));
+    }
+  }
+
   void SetAccOverlay(bool enabled) {
     if (!enabled) {
       acc_overlay_.Reset();
@@ -4865,6 +4950,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::MenuHost::Doa3ImportInfo doa3_info_;
   std::unique_ptr<doa4::jukebox::Runtime> jukebox_runtime_;
   ManagedDialog<doa4::jukebox_ui::JukeboxDialog> jukebox_dialog_;
+  ManagedDialog<doa4::jukebox_ui::SettingsLabelOverlayDialog> jukebox_settings_label_overlay_;
   std::atomic<bool> jukebox_open_{false};
   doa4::jukebox_import::Runner doax2_music_runner_;
   doa4::jukebox_import::Runner doa2u_music_runner_;

@@ -220,6 +220,20 @@ void TestTrackPickerAssignAndCancel() {
   CHECK(st.config().menu_slot.mode == SlotMode::kPinned);
   CHECK(st.config().menu_slot.track_id == "doa4:bgm_aya");
 
+  // DOA Online picker: A assigns highlighted track and returns to Left Pane.
+  st.SetLeftRow(static_cast<int>(LeftRow::kOnlineMenu));
+  CHECK(st.config().online_slot.mode == SlotMode::kDefault);
+  st.HandleAction(Action::kConfirm);
+  CHECK(st.picker_target() == PickerTarget::kOnlineMenu);
+  CHECK(st.pane() == Pane::kRight);
+  const StepResult r_online_assign = st.HandleAction(Action::kConfirm);
+  CHECK(r_online_assign.picker_assigned);
+  CHECK(r_online_assign.config_changed);
+  CHECK(st.picker_target() == PickerTarget::kNone);
+  CHECK(st.pane() == Pane::kLeft);
+  CHECK(st.config().online_slot.mode == SlotMode::kPinned);
+  CHECK(st.config().online_slot.track_id == "doa4:bgm_aya");
+
   // Sparring picker: B cancels picker WITHOUT closing Jukebox and leaves Sparring unchanged.
   st.SetLeftRow(static_cast<int>(LeftRow::kSparring));
   CHECK(st.config().sparring_slot.mode == SlotMode::kDefault);

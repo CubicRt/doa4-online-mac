@@ -195,13 +195,21 @@ void TestCatalogCountsAndAliases() {
     CHECK(rmx_alp->xwb_intro_wave == 66);
     CHECK(rmx_alp->xwb_loop_wave == 67);
     CHECK(rmx_alp->xsb_vol == 170u);
-    CHECK(rmx_alp->subtitle.find("Crash Club") != std::string::npos);
+    CHECK(rmx_alp->title == "Alpha-152 / Kasumi Remix");
+    CHECK(rmx_alp->subtitle == "Crash Club");
     CHECK(MatchesDoa4Cue(*rmx_alp, 0x80000034u));  // rmx_kas
+  }
+  const TrackInfo* rmx_bay = catalog.FindById("doa4:rmx_bay");
+  CHECK(rmx_bay != nullptr);
+  if (rmx_bay) {
+    CHECK(rmx_bay->title == "Bayman / Leon Remix");
+    CHECK(rmx_bay->subtitle == "Crash Club");
   }
   for (const auto& t : catalog.TracksFor(Game::kDoa4)) {
     if (t.id.rfind("doa4:rmx_", 0) == 0) {
-      CHECK(t.subtitle.find("Crash Club") != std::string::npos);
+      CHECK(t.subtitle == "Crash Club");
       CHECK(t.subtitle.find("Nassau Station") == std::string::npos);
+      CHECK(t.subtitle.find('(') == std::string::npos);
     }
   }
 
@@ -420,6 +428,7 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(def_json.find("\"keep_halo_stage\": true") != std::string::npos);
   CHECK(def_json.find("\"story_time_attack_mode\": \"retail\"") != std::string::npos);
   CHECK(def_json.find("\"menu_slot\"") != std::string::npos);
+  CHECK(def_json.find("\"online_slot\"") != std::string::npos);
   CHECK(def_json.find("\"sparring_slot\"") != std::string::npos);
   CHECK(def_json.find("\"enabled_games\"") != std::string::npos);
   CHECK(def_json.find("\"disabled_tracks\"") != std::string::npos);
@@ -434,6 +443,7 @@ void TestDefaultAndJsonRoundTrip() {
   custom.keep_halo_stage = false;
   custom.story_time_attack_mode = StoryMode::kPlaylist;
   custom.menu_slot = {SlotMode::kPinned, "doa4:bgm_kas\"\\test\tline"};
+  custom.online_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_sel"};
   custom.sparring_slot = {SlotMode::kPlaylist, ""};
   custom.enabled_games = {true, true, false, true};
   custom.disabled_tracks = {"doa4:bgm_kas", "doa4:bgm_aya", "doa4:bgm_kas"};
@@ -450,6 +460,8 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(parsed.story_time_attack_mode == StoryMode::kPlaylist);
   CHECK(parsed.menu_slot.mode == SlotMode::kPinned);
   CHECK(parsed.menu_slot.track_id == "doa4:bgm_kas\"\\test\tline");
+  CHECK(parsed.online_slot.mode == SlotMode::kPinned);
+  CHECK(parsed.online_slot.track_id == "doa2u:bgm_doa2_sel");
   CHECK(parsed.sparring_slot.mode == SlotMode::kPlaylist);
   CHECK(parsed.enabled_games[0]);
   CHECK(parsed.enabled_games[1]);
@@ -466,6 +478,7 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(with_extra.preset == Preset::kAllGames);
   CHECK(with_extra.menu_slot.mode == SlotMode::kPinned);
   CHECK(with_extra.menu_slot.track_id == "a/A\xF0\x9F\x98\x80");
+  CHECK(with_extra.online_slot.mode == SlotMode::kDefault);  // omitted online_slot defaults cleanly
   CHECK(with_extra.disabled_tracks.size() == 1u && with_extra.disabled_tracks[0] == "x");
   CHECK(with_extra.enabled_tracks_override.size() == 1u);
 

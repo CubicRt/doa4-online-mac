@@ -27,6 +27,7 @@ struct PlayContext {
   uint8_t stage_id = 0;
   bool rtm_active = false;
   bool preview_active = false;
+  bool in_online_menu = false;
 };
 
 struct Resolution {
