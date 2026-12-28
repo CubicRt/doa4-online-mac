@@ -58,7 +58,7 @@ enum class OverlayTexUpdateAction : uint8_t {
 };
 
 // Decides how to repair an ImTextureStatus_WantUpdates request (handles OverlayFrames::Apply
-// leaving UpdateRect empty on dynamic atlas growth and atlas dimension changes).
+// leaving UpdateRect empty or stale/oversized on dynamic atlas updates and dimension changes).
 constexpr OverlayTexUpdateAction DecideOverlayTextureUpdate(
     bool has_existing_tex,
     int existing_w,
@@ -73,7 +73,8 @@ constexpr OverlayTexUpdateAction DecideOverlayTextureUpdate(
   if (!has_existing_tex || existing_w != new_w || existing_h != new_h) {
     return OverlayTexUpdateAction::kRecreateTexture;
   }
-  if (update_rect_w <= 0 || update_rect_h <= 0) {
+  if (update_rect_w <= 0 || update_rect_h <= 0 ||
+      update_rect_w > new_w || update_rect_h > new_h) {
     return OverlayTexUpdateAction::kFillFullUpdateRect;
   }
   return OverlayTexUpdateAction::kNone;

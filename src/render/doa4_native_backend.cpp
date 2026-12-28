@@ -1959,8 +1959,6 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
-  DrainPendingShaderEvictions();
-
   // Execute evictions from superseded/overwritten frames BEFORE the copy pass so stale entries
   // at reused physical addresses are released before the new frame uploads replacements.
   for (const EvictResourceCmd& ev : prior_evictions) {

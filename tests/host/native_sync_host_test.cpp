@@ -88,6 +88,12 @@ static_assert(DecideOverlayTextureUpdate(true, 512, 256, 0, 256, 0, 0) ==
               OverlayTexUpdateAction::kNone);
 static_assert(DecideOverlayTextureUpdate(true, 512, 256, 512, -1, 0, 0) ==
               OverlayTexUpdateAction::kNone);
+static_assert(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 512, 512) ==
+              OverlayTexUpdateAction::kFillFullUpdateRect);
+static_assert(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 512, 128) ==
+              OverlayTexUpdateAction::kFillFullUpdateRect);
+static_assert(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 128, 512) ==
+              OverlayTexUpdateAction::kFillFullUpdateRect);
 
 void TestOffsets() {
   CHECK(kDevCmdPtrOffset == 0x0000u);
@@ -215,6 +221,25 @@ void TestDecideOverlayTextureUpdate() {
   CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 0, 0, 0) ==
         OverlayTexUpdateAction::kNone);
   CHECK(DecideOverlayTextureUpdate(false, 0, 0, -16, 256, 0, 0) ==
+        OverlayTexUpdateAction::kNone);
+  // Resize-then-update growth sequence: after kRecreateTexture resets UpdateRect to (0, 0),
+  // the next WantUpdates at the grown dimensions fills the full new rect instead of clipping.
+  CHECK(DecideOverlayTextureUpdate(true, 512, 256, 512, 512, 512, 256) ==
+        OverlayTexUpdateAction::kRecreateTexture);
+  CHECK(DecideOverlayTextureUpdate(true, 512, 512, 512, 512, 0, 0) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  // Resize-then-update shrink sequence: even if a stale oversized UpdateRect persists after
+  // kRecreateTexture, defense-in-depth replaces it with the full new rect to avoid OOB upload.
+  CHECK(DecideOverlayTextureUpdate(true, 512, 512, 256, 256, 512, 512) ==
+        OverlayTexUpdateAction::kRecreateTexture);
+  CHECK(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 512, 512) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  CHECK(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 512, 128) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  CHECK(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 128, 512) ==
+        OverlayTexUpdateAction::kFillFullUpdateRect);
+  // Exact-fit UpdateRect remains untouched.
+  CHECK(DecideOverlayTextureUpdate(true, 256, 256, 256, 256, 256, 256) ==
         OverlayTexUpdateAction::kNone);
 }
 

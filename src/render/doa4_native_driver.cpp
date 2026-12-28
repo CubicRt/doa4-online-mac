@@ -407,9 +407,16 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
         const bool found = (cur_tex != nullptr && it != overlay_textures_.end());
         const int existing_w = found ? it->second.width : 0;
         const int existing_h = found ? it->second.height : 0;
-        const OverlayTexUpdateAction action = DecideOverlayTextureUpdate(
-            found, existing_w, existing_h, tex->Width, tex->Height,
-            static_cast<int>(tex->UpdateRect.w), static_cast<int>(tex->UpdateRect.h));
+        const int rect_x = static_cast<int>(tex->UpdateRect.x);
+        const int rect_y = static_cast<int>(tex->UpdateRect.y);
+        const int rect_w = static_cast<int>(tex->UpdateRect.w);
+        const int rect_h = static_cast<int>(tex->UpdateRect.h);
+        OverlayTexUpdateAction action = DecideOverlayTextureUpdate(
+            found, existing_w, existing_h, tex->Width, tex->Height, rect_w, rect_h);
+        if (action == OverlayTexUpdateAction::kNone && tex->Width > 0 && tex->Height > 0 &&
+            (rect_x + rect_w > tex->Width || rect_y + rect_h > tex->Height)) {
+          action = OverlayTexUpdateAction::kFillFullUpdateRect;
+        }
         if (action == OverlayTexUpdateAction::kFillFullUpdateRect) {
           tex->UpdateRect = ImTextureRect{
               0, 0, static_cast<unsigned short>(std::min(tex->Width, 65535)),
@@ -421,6 +428,7 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
           }
           tex->SetTexID(ImTextureID_Invalid);
           tex->SetStatus(ImTextureStatus_WantCreate);
+          tex->UpdateRect = ImTextureRect{0, 0, 0, 0};
         }
       }
       overlay_tex_snapshot_.push_back(
@@ -434,7 +442,7 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
   if (draw_data.Textures != nullptr) {
     const int count = draw_data.Textures->Size;
     for (int i = 0; i < count && static_cast<size_t>(i) < overlay_tex_snapshot_.size(); ++i) {
-      const ImTextureData* tex = (*draw_data.Textures)[i];
+      ImTextureData* tex = (*draw_data.Textures)[i];
       SDL_GPUTexture* before_tex = overlay_tex_snapshot_[static_cast<size_t>(i)];
       SDL_GPUTexture* after_tex =
           tex ? reinterpret_cast<SDL_GPUTexture*>(static_cast<uintptr_t>(tex->GetTexID()))
@@ -448,6 +456,11 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
         }
       } else if (tex && tex->Status == ImTextureStatus_Destroyed && before_tex != nullptr) {
         overlay_textures_.erase(before_tex);
+      }
+      if (tex && tex->Status == ImTextureStatus_OK) {
+        // Clear stale UpdateRect (ImGui resets it in ImFontAtlasUpdateNewFrame on live atlases,
+        // while OverlayFrames::Apply never updates or clears it between frames).
+        tex->UpdateRect = ImTextureRect{0, 0, 0, 0};
       }
     }
   }
@@ -532,7 +545,7 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
       has_latest_frame_ = true;
     }
   }
-  OnGuestSwap(gpu_discard_active);
+  OnGuestSwap(discard);
   return !discard;
 }
 
