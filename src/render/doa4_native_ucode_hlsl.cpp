@@ -1,0 +1,2240 @@
+// Clean-binding Xenos microcode -> HLSL SM5_1 translator for doa4_native Tier 2 shaders.
+// No C++14 digit separators are used in this file (tools/rollback_patch.py compatibility).
+
+#include "render/doa4_native_ucode_hlsl.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <rex/xenos/fetch.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
+#include <rex/xenos/ucode.h>
+
+namespace doa4::native_render {
+namespace {
+
+using rex::xenos::FetchOpDimension;
+using rex::xenos::SignedRepeatingFractionMode;
+using rex::xenos::VertexFormat;
+using rex::xenos::ucode::AluInstruction;
+using rex::xenos::ucode::AluScalarOpcode;
+using rex::xenos::ucode::AluVectorOpcode;
+using rex::xenos::ucode::ControlFlowInstruction;
+using rex::xenos::ucode::ControlFlowOpcode;
+using rex::xenos::ucode::ExportRegister;
+using rex::xenos::ucode::FetchDestinationSwizzle;
+using rex::xenos::ucode::FetchInstruction;
+using rex::xenos::ucode::FetchOpcode;
+using rex::xenos::ucode::GetFetchDestinationComponentSwizzle;
+using rex::xenos::ucode::IsControlFlowOpcodeEnd;
+using rex::xenos::ucode::IsControlFlowOpcodeExec;
+using rex::xenos::ucode::TextureFetchInstruction;
+using rex::xenos::ucode::UnpackControlFlowInstructions;
+using rex::xenos::ucode::VertexFetchInstruction;
+
+constexpr uint32_t kMaxSamplers = 16u;
+constexpr uint32_t kMaxVfetchBuffers = 8u;
+constexpr uint32_t kMaxTempRegs = 64u;
+constexpr uint32_t kCfGuardLimit = 16384u;
+
+const char kCompChars[4] = {'x', 'y', 'z', 'w'};
+
+uint32_t GetVecOpCount(AluVectorOpcode op) {
+  switch (op) {
+    case AluVectorOpcode::kFrc:
+    case AluVectorOpcode::kTrunc:
+    case AluVectorOpcode::kFloor:
+    case AluVectorOpcode::kMax4:
+      return 1u;
+    case AluVectorOpcode::kMad:
+    case AluVectorOpcode::kCndEq:
+    case AluVectorOpcode::kCndGe:
+    case AluVectorOpcode::kCndGt:
+    case AluVectorOpcode::kDp2Add:
+      return 3u;
+    default:
+      return 2u;
+  }
+}
+
+bool VecOpChangesState(AluVectorOpcode op) {
+  switch (op) {
+    case AluVectorOpcode::kSetpEqPush:
+    case AluVectorOpcode::kSetpNePush:
+    case AluVectorOpcode::kSetpGtPush:
+    case AluVectorOpcode::kSetpGePush:
+    case AluVectorOpcode::kKillEq:
+    case AluVectorOpcode::kKillGt:
+    case AluVectorOpcode::kKillGe:
+    case AluVectorOpcode::kKillNe:
+    case AluVectorOpcode::kMaxA:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool VecOpKillsPixel(AluVectorOpcode op) {
+  return op == AluVectorOpcode::kKillEq || op == AluVectorOpcode::kKillGt ||
+         op == AluVectorOpcode::kKillGe || op == AluVectorOpcode::kKillNe;
+}
+
+bool ScaOpIsConstReg(AluScalarOpcode op) {
+  return op == AluScalarOpcode::kMulsc0 || op == AluScalarOpcode::kMulsc1 ||
+         op == AluScalarOpcode::kAddsc0 || op == AluScalarOpcode::kAddsc1 ||
+         op == AluScalarOpcode::kSubsc0 || op == AluScalarOpcode::kSubsc1;
+}
+
+bool ScaOpKillsPixel(AluScalarOpcode op) {
+  return op == AluScalarOpcode::kKillsEq || op == AluScalarOpcode::kKillsGt ||
+         op == AluScalarOpcode::kKillsGe || op == AluScalarOpcode::kKillsNe ||
+         op == AluScalarOpcode::kKillsOne;
+}
+
+bool ScaOpUsesTwoComps(AluScalarOpcode op) {
+  switch (op) {
+    case AluScalarOpcode::kAdds:
+    case AluScalarOpcode::kMuls:
+    case AluScalarOpcode::kMulsPrev2:
+    case AluScalarOpcode::kMaxs:
+    case AluScalarOpcode::kMins:
+    case AluScalarOpcode::kMaxAs:
+    case AluScalarOpcode::kMaxAsf:
+    case AluScalarOpcode::kSubs:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool ScaOpUpdatesPs(AluScalarOpcode op) {
+  return op != AluScalarOpcode::kRetainPrev;
+}
+
+bool IsFlowControlCfOpcode(ControlFlowOpcode op) {
+  return op == ControlFlowOpcode::kLoopStart || op == ControlFlowOpcode::kLoopEnd ||
+         op == ControlFlowOpcode::kCondCall || op == ControlFlowOpcode::kReturn ||
+         op == ControlFlowOpcode::kCondJmp;
+}
+
+bool IsCondExecEndOpcode(ControlFlowOpcode op) {
+  return op == ControlFlowOpcode::kCondExecEnd || op == ControlFlowOpcode::kCondExecPredEnd ||
+         op == ControlFlowOpcode::kCondExecPredCleanEnd;
+}
+
+std::string FormatFloat(float v) {
+  if (!std::isfinite(v)) {
+    return "0.0";
+  }
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%.9g", static_cast<double>(v));
+  std::string s(buf);
+  if (s.find('.') == std::string::npos && s.find('e') == std::string::npos &&
+      s.find('E') == std::string::npos) {
+    s += ".0";
+  }
+  return s;
+}
+
+std::string FormatMask(uint32_t mask) {
+  std::string s;
+  for (uint32_t c = 0; c < 4u; ++c) {
+    if ((mask & (1u << c)) != 0u) {
+      s.push_back(kCompChars[c]);
+    }
+  }
+  return s;
+}
+
+uint32_t FormatWordCount(VertexFormat fmt) {
+  switch (fmt) {
+    case VertexFormat::k_8_8_8_8:
+    case VertexFormat::k_2_10_10_10:
+    case VertexFormat::k_10_11_11:
+    case VertexFormat::k_11_11_10:
+    case VertexFormat::k_16_16:
+    case VertexFormat::k_16_16_FLOAT:
+    case VertexFormat::k_32:
+    case VertexFormat::k_32_FLOAT:
+      return 1u;
+    case VertexFormat::k_16_16_16_16:
+    case VertexFormat::k_16_16_16_16_FLOAT:
+    case VertexFormat::k_32_32:
+    case VertexFormat::k_32_32_FLOAT:
+      return 2u;
+    case VertexFormat::k_32_32_32_FLOAT:
+      return 3u;
+    case VertexFormat::k_32_32_32_32:
+    case VertexFormat::k_32_32_32_32_FLOAT:
+      return 4u;
+    default:
+      return 0u;
+  }
+}
+
+uint8_t NormalizeSamplerDim(FetchOpDimension dim) {
+  switch (dim) {
+    case FetchOpDimension::k1D:
+      return 0u;
+    case FetchOpDimension::k2D:
+      return 1u;
+    case FetchOpDimension::k3DOrStacked:
+      return 2u;
+    case FetchOpDimension::kCube:
+      return 3u;
+    default:
+      return 1u;
+  }
+}
+
+struct ResolvedVfetch {
+  bool is_mini = false;
+  bool predicated = false;
+  bool pred_cond = true;
+  uint32_t vf_slot = 0;
+  uint32_t src_reg = 0;
+  bool src_rel = false;
+  uint32_t src_swiz = 0;
+  uint32_t dst_reg = 0;
+  bool dst_rel = false;
+  uint32_t dst_swiz = 0;
+  VertexFormat format = VertexFormat::kUndefined;
+  bool is_signed = false;
+  bool is_integer = false;
+  SignedRepeatingFractionMode rf_mode = SignedRepeatingFractionMode::kZeroClampMinusOne;
+  bool is_index_rounded = false;
+  uint32_t stride_dwords = 0;
+  int32_t offset_dwords = 0;
+  int32_t exp_adjust = 0;
+  bool uses_memory = false;
+};
+
+struct RawVfetchState {
+  bool valid = false;
+  uint32_t vf_slot = 0;
+  uint32_t src_reg = 0;
+  bool src_rel = false;
+  uint32_t src_swiz = 0;
+  bool is_index_rounded = false;
+  uint32_t stride_dwords = 0;
+};
+
+uint32_t CombineSwizzle(uint32_t orig_swiz, const uint32_t elem_swiz[4]) {
+  uint32_t out = 0u;
+  for (uint32_t c = 0; c < 4u; ++c) {
+    const uint32_t os = static_cast<uint32_t>(GetFetchDestinationComponentSwizzle(orig_swiz, c));
+    const uint32_t mapped = (os <= 3u) ? elem_swiz[os] : os;
+    out |= (mapped & 0x7u) << (c * 3u);
+  }
+  return out;
+}
+
+bool SwizzleReadsAnyComponent(uint32_t swiz) {
+  for (uint32_t c = 0; c < 4u; ++c) {
+    if (static_cast<uint32_t>(GetFetchDestinationComponentSwizzle(swiz, c)) <= 3u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+ResolvedVfetch ResolveVertexFetch(const VertexFetchInstruction& raw_op,
+                                  uint32_t body_instr_index,
+                                  const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*>& patch_map,
+                                  const GuestVertexDeclKey* vertex_decl,
+                                  uint8_t override_stream0_stride_dwords,
+                                  RawVfetchState& prev_full) {
+  ResolvedVfetch r;
+  r.is_mini = raw_op.IsMiniFetch();
+  r.predicated = raw_op.IsPredicated();
+  r.pred_cond = raw_op.GetPredicateCondition();
+  r.dst_reg = raw_op.GetDest();
+  r.dst_rel = raw_op.IsDestRelative();
+  r.dst_swiz = raw_op.GetDestSwizzle();
+  r.format = raw_op.GetDataFormat();
+  r.is_signed = raw_op.IsSigned();
+  r.is_integer = !raw_op.IsNormalized();
+  r.rf_mode = raw_op.GetSignedRFMode();
+  r.exp_adjust = raw_op.GetExpAdjust();
+  r.offset_dwords = raw_op.GetOffset();
+
+  VertexFetchInstruction base_op = raw_op;
+  const auto pit = patch_map.find(body_instr_index);
+  if (pit != patch_map.end() && vertex_decl != nullptr) {
+    const XenosVfetchPatchSlot& patch = *pit->second;
+    const bool has_orig = (patch.orig_dwords[0] | patch.orig_dwords[1] | patch.orig_dwords[2]) != 0u;
+    if (has_orig) {
+      std::memcpy(&base_op, patch.orig_dwords, sizeof(base_op));
+    }
+    r.dst_reg = base_op.GetDest();
+    r.dst_rel = base_op.IsDestRelative();
+    r.dst_swiz = base_op.GetDestSwizzle();
+    r.rf_mode = base_op.GetSignedRFMode();
+    r.exp_adjust = base_op.GetExpAdjust();
+    r.is_index_rounded = base_op.IsIndexRounded();
+    r.src_reg = base_op.GetSrcReg();
+    r.src_rel = base_op.IsSrcRelative();
+    r.src_swiz = base_op.GetSrcSwizzle();
+
+    const uint32_t elem_count = std::min<uint32_t>(vertex_decl->element_count, 32u);
+    const GuestVertexElement* matched = nullptr;
+    for (uint32_t i = 0; i < elem_count; ++i) {
+      const GuestVertexElement& e = vertex_decl->elements[i];
+      if (e.usage == patch.usage && e.usage_index == patch.usage_index) {
+        matched = &e;
+        break;
+      }
+    }
+
+    if (matched != nullptr) {
+      const uint32_t stream = std::min<uint32_t>(matched->stream, 15u);
+      const uint32_t t = matched->type;
+      r.vf_slot = 95u - stream;
+      r.format = static_cast<VertexFormat>(t & 0x3Fu);
+      r.is_signed = ((t >> 8u) & 1u) != 0u;
+      r.is_integer = ((t >> 9u) & 1u) != 0u;
+      uint32_t elem_swiz[4] = {
+          (t >> 10u) & 0x7u,
+          (t >> 13u) & 0x7u,
+          (t >> 16u) & 0x7u,
+          (t >> 19u) & 0x7u,
+      };
+      // Match 8275CBC0.c:83-97: k8in16 decl type swaps X<->Y and Z<->W on real components.
+      if ((t & 0xC0u) == 0x40u) {
+        for (uint32_t c = 0; c < 4u; ++c) {
+          if (elem_swiz[c] <= 3u) {
+            elem_swiz[c] ^= 1u;
+          }
+        }
+      }
+      r.dst_swiz = CombineSwizzle(base_op.GetDestSwizzle(), elem_swiz);
+      r.offset_dwords = static_cast<int32_t>(matched->offset >> 2u);
+      r.stride_dwords = (stream == 0u && override_stream0_stride_dwords != 0u)
+                            ? static_cast<uint32_t>(override_stream0_stride_dwords)
+                            : static_cast<uint32_t>(vertex_decl->stream_strides_dwords[stream]);
+    } else {
+      // Unmatched element per 8275CBC0.c:63-68 -> vf95 constant (0,0,0,1).
+      r.vf_slot = 95u;
+      r.format = VertexFormat::k_8_8_8_8;
+      r.is_signed = false;
+      r.is_integer = false;
+      const uint32_t fallback_swiz[4] = {4u, 4u, 4u, 5u};
+      r.dst_swiz = CombineSwizzle(base_op.GetDestSwizzle(), fallback_swiz);
+      r.offset_dwords = 0;
+      r.stride_dwords = (override_stream0_stride_dwords != 0u)
+                            ? static_cast<uint32_t>(override_stream0_stride_dwords)
+                            : static_cast<uint32_t>(vertex_decl->stream_strides_dwords[0]);
+    }
+
+    if (!r.is_mini) {
+      prev_full = RawVfetchState{true, r.vf_slot, r.src_reg, r.src_rel,
+                                 r.src_swiz, r.is_index_rounded, r.stride_dwords};
+    }
+  } else if (r.is_mini) {
+    if (prev_full.valid) {
+      r.vf_slot = prev_full.vf_slot;
+      r.src_reg = prev_full.src_reg;
+      r.src_rel = prev_full.src_rel;
+      r.src_swiz = prev_full.src_swiz;
+      r.is_index_rounded = prev_full.is_index_rounded;
+      r.stride_dwords = prev_full.stride_dwords;
+    }
+  } else {
+    r.vf_slot = base_op.GetFetchConstantIndex();
+    r.src_reg = base_op.GetSrcReg();
+    r.src_rel = base_op.IsSrcRelative();
+    r.src_swiz = base_op.GetSrcSwizzle();
+    r.is_index_rounded = base_op.IsIndexRounded();
+    r.stride_dwords = base_op.GetStride();
+    if (r.vf_slot == 95u && override_stream0_stride_dwords != 0u) {
+      r.stride_dwords = override_stream0_stride_dwords;
+    }
+    prev_full = RawVfetchState{true, r.vf_slot, r.src_reg, r.src_rel,
+                               r.src_swiz, r.is_index_rounded, r.stride_dwords};
+  }
+
+  r.uses_memory = SwizzleReadsAnyComponent(r.dst_swiz) && FormatWordCount(r.format) > 0u;
+  return r;
+}
+
+struct InterpInfo {
+  uint8_t reg_index = 0;
+  uint8_t semantic_id = 0;
+  uint8_t comp_mask = 0xFu;
+};
+
+struct PreScanState {
+  uint32_t cf_pair_bound = 0;
+  uint32_t cf_count = 0;
+  uint32_t num_regs = 1;
+  bool has_flow_control = false;
+  bool has_cond_exec_end = false;
+  bool uses_a0 = false;
+  bool uses_aL = false;
+  bool uses_p0 = false;
+  bool uses_ps = false;
+  bool uses_discard = false;
+  bool writes_depth = false;
+  bool writes_pos = false;
+  bool uses_param_gen = false;
+  uint8_t param_gen_pos = 0;
+  bool uses_bswap = false;
+  bool uses_xe_mul = false;
+  bool uses_rcpc = false;
+  bool uses_rcpf = false;
+  bool uses_rsqc = false;
+  bool uses_rsqf = false;
+  bool uses_logc = false;
+  bool uses_muls_prev2 = false;
+  bool uses_cube_dir = false;
+  bool uses_tex_swiz = false;
+  bool uses_tex_lod_grad = false;
+  bool uses_vfetch = false;
+  bool uses_vf_fmt[64]{};
+  uint32_t written_color_mask = 0;
+  std::set<uint8_t> exported_vs_regs;
+
+  std::vector<XenosUsedSamplerBinding> samplers;
+  std::unordered_map<uint8_t, uint32_t> sampler_key_to_host;
+  std::vector<XenosUsedVfetchBinding> vfetch_buffers;
+  std::unordered_map<uint8_t, uint32_t> vf_slot_to_host;
+
+  std::vector<InterpInfo> vs_outputs;
+  std::vector<uint8_t> vs_extra_zeros;
+  std::vector<InterpInfo> ps_inputs;
+  std::vector<uint8_t> semantic_ids;
+};
+
+int RegisterSampler(PreScanState& st, uint8_t guest_slot, FetchOpDimension dim, std::string& err) {
+  const uint8_t ndim = NormalizeSamplerDim(dim);
+  const uint8_t key = static_cast<uint8_t>((guest_slot << 2u) | ((ndim == 0u ? 1u : ndim) & 3u));
+  const auto it = st.sampler_key_to_host.find(key);
+  if (it != st.sampler_key_to_host.end()) {
+    if (ndim == 1u) {
+      st.samplers[it->second].dimension = 1u;
+    }
+    return static_cast<int>(it->second);
+  }
+  if (st.samplers.size() >= kMaxSamplers) {
+    err = "Exceeded maximum of 16 unique texture samplers";
+    return -1;
+  }
+  const uint32_t host = static_cast<uint32_t>(st.samplers.size());
+  st.samplers.push_back(XenosUsedSamplerBinding{guest_slot, static_cast<uint8_t>(host), ndim});
+  st.sampler_key_to_host[key] = host;
+  return static_cast<int>(host);
+}
+
+void BumpReg(PreScanState& st, uint32_t idx) {
+  if (idx < kMaxTempRegs && idx + 1u > st.num_regs) {
+    st.num_regs = idx + 1u;
+  }
+}
+
+void TrackAluHelpers(const AluInstruction& op, PreScanState& st) {
+  const AluVectorOpcode vop = op.GetVectorOpcode();
+  const AluScalarOpcode sop = op.GetScalarOpcode();
+  switch (vop) {
+    case AluVectorOpcode::kMul:
+    case AluVectorOpcode::kMad:
+    case AluVectorOpcode::kDp4:
+    case AluVectorOpcode::kDp3:
+    case AluVectorOpcode::kDp2Add:
+    case AluVectorOpcode::kDst:
+      st.uses_xe_mul = true;
+      break;
+    case AluVectorOpcode::kMaxA:
+      st.uses_a0 = true;
+      break;
+    case AluVectorOpcode::kSetpEqPush:
+    case AluVectorOpcode::kSetpNePush:
+    case AluVectorOpcode::kSetpGtPush:
+    case AluVectorOpcode::kSetpGePush:
+      st.uses_p0 = true;
+      break;
+    case AluVectorOpcode::kKillEq:
+    case AluVectorOpcode::kKillGt:
+    case AluVectorOpcode::kKillGe:
+    case AluVectorOpcode::kKillNe:
+      st.uses_discard = true;
+      break;
+    default:
+      break;
+  }
+  switch (sop) {
+    case AluScalarOpcode::kMuls:
+    case AluScalarOpcode::kMulsPrev:
+    case AluScalarOpcode::kMulsc0:
+    case AluScalarOpcode::kMulsc1:
+      st.uses_xe_mul = true;
+      break;
+    case AluScalarOpcode::kMulsPrev2:
+      st.uses_xe_mul = true;
+      st.uses_muls_prev2 = true;
+      break;
+    case AluScalarOpcode::kRcpc:
+      st.uses_rcpc = true;
+      break;
+    case AluScalarOpcode::kRcpf:
+      st.uses_rcpf = true;
+      break;
+    case AluScalarOpcode::kRsqc:
+      st.uses_rsqc = true;
+      break;
+    case AluScalarOpcode::kRsqf:
+      st.uses_rsqf = true;
+      break;
+    case AluScalarOpcode::kLogc:
+      st.uses_logc = true;
+      break;
+    case AluScalarOpcode::kMaxAs:
+    case AluScalarOpcode::kMaxAsf:
+      st.uses_a0 = true;
+      break;
+    case AluScalarOpcode::kSetpEq:
+    case AluScalarOpcode::kSetpNe:
+    case AluScalarOpcode::kSetpGt:
+    case AluScalarOpcode::kSetpGe:
+    case AluScalarOpcode::kSetpInv:
+    case AluScalarOpcode::kSetpPop:
+    case AluScalarOpcode::kSetpClr:
+    case AluScalarOpcode::kSetpRstr:
+      st.uses_p0 = true;
+      break;
+    case AluScalarOpcode::kKillsEq:
+    case AluScalarOpcode::kKillsGt:
+    case AluScalarOpcode::kKillsGe:
+    case AluScalarOpcode::kKillsNe:
+    case AluScalarOpcode::kKillsOne:
+      st.uses_discard = true;
+      break;
+    default:
+      break;
+  }
+  if (op.IsPredicated()) {
+    st.uses_p0 = true;
+  }
+  if (op.GetScalarWriteMask() != 0u || sop != AluScalarOpcode::kRetainPrev) {
+    st.uses_ps = true;
+  }
+  if (op.IsConst0Addressed() || op.IsConst1Addressed()) {
+    if (op.IsConstAddressRegisterRelative()) {
+      st.uses_a0 = true;
+    } else {
+      st.uses_aL = true;
+    }
+  }
+  if (op.IsVectorDestRelative() || op.IsScalarDestRelative()) {
+    st.uses_aL = true;
+  }
+  const uint32_t vcnt = GetVecOpCount(vop);
+  for (uint32_t i = 1; i <= vcnt; ++i) {
+    if (op.IsSrcTemp(i)) {
+      const uint32_t reg = op.GetSrcReg(i);
+      BumpReg(st, AluInstruction::GetSrcTempReg(reg));
+      if (AluInstruction::IsSrcTempRelative(reg)) {
+        st.uses_aL = true;
+      }
+    }
+  }
+  if (ScaOpIsConstReg(sop)) {
+    BumpReg(st, op.GetScalarConstRegOpSrcTempReg());
+  } else if (sop != AluScalarOpcode::kRetainPrev && sop != AluScalarOpcode::kSetpClr) {
+    if (op.IsSrcTemp(3)) {
+      const uint32_t reg = op.GetSrcReg(3);
+      BumpReg(st, AluInstruction::GetSrcTempReg(reg));
+      if (AluInstruction::IsSrcTempRelative(reg)) {
+        st.uses_aL = true;
+      }
+    }
+  }
+}
+
+bool ExtractExecFields(const ControlFlowInstruction& cf,
+                       uint32_t& out_addr,
+                       uint32_t& out_count,
+                       uint32_t& out_seq,
+                       bool& out_is_end) {
+  const ControlFlowOpcode op = cf.GetOpcode();
+  if (!IsControlFlowOpcodeExec(op)) {
+    return false;
+  }
+  out_is_end = IsControlFlowOpcodeEnd(op);
+  if (op == ControlFlowOpcode::kExec || op == ControlFlowOpcode::kExecEnd) {
+    out_addr = cf.exec.GetAddress();
+    out_count = cf.exec.GetCount();
+    out_seq = cf.exec.GetSequence();
+  } else if (op == ControlFlowOpcode::kCondExecPred || op == ControlFlowOpcode::kCondExecPredEnd) {
+    out_addr = cf.cond_exec_pred.GetAddress();
+    out_count = cf.cond_exec_pred.GetCount();
+    out_seq = cf.cond_exec_pred.GetSequence();
+  } else {
+    out_addr = cf.cond_exec.GetAddress();
+    out_count = cf.cond_exec.GetCount();
+    out_seq = cf.cond_exec.GetSequence();
+  }
+  return true;
+}
+
+bool RunPreScan(const XenosShaderTranslateInput& input,
+                const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*>& patch_map,
+                PreScanState& st,
+                std::string& error) {
+  const uint32_t total_triples = input.ucode_dword_count / 3u;
+  st.cf_pair_bound = total_triples;
+  for (uint32_t i = 0; i < st.cf_pair_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0; j < 2u; ++j) {
+      if (IsControlFlowOpcodeExec(ab[j].GetOpcode())) {
+        st.cf_pair_bound = std::min(st.cf_pair_bound, ab[j].exec.GetAddress());
+      }
+    }
+  }
+  if (st.cf_pair_bound == 0u) {
+    error = "Shader contains no control-flow pairs";
+    return false;
+  }
+  st.cf_count = st.cf_pair_bound * 2u;
+
+  const bool is_vs = (input.stage == XenosShaderStage::kVertex);
+  const uint32_t sq_regs =
+      is_vs ? (input.sq_program_cntl & 0x3Fu) : ((input.sq_program_cntl >> 8u) & 0x3Fu);
+  st.num_regs = std::clamp<uint32_t>(sq_regs + 1u, 1u, kMaxTempRegs);
+
+  RawVfetchState prev_full;
+  std::set<uint8_t> used_vf_slots;
+
+  for (uint32_t i = 0; i < st.cf_pair_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0; j < 2u; ++j) {
+      const ControlFlowInstruction& cf = ab[j];
+      const ControlFlowOpcode cf_op = cf.GetOpcode();
+      if (IsFlowControlCfOpcode(cf_op)) {
+        st.has_flow_control = true;
+      }
+      if (cf_op == ControlFlowOpcode::kLoopStart || cf_op == ControlFlowOpcode::kLoopEnd) {
+        st.uses_aL = true;
+      }
+      if (cf_op == ControlFlowOpcode::kCondExecPred ||
+          cf_op == ControlFlowOpcode::kCondExecPredEnd ||
+          (cf_op == ControlFlowOpcode::kLoopEnd && cf.loop_end.IsPredicatedBreak()) ||
+          (cf_op == ControlFlowOpcode::kCondCall && cf.cond_call.IsPredicated()) ||
+          (cf_op == ControlFlowOpcode::kCondJmp && cf.cond_jmp.IsPredicated())) {
+        st.uses_p0 = true;
+      }
+      if (IsCondExecEndOpcode(cf_op)) {
+        st.has_cond_exec_end = true;
+      }
+
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      bool is_end = false;
+      if (!ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+        continue;
+      }
+      for (uint32_t k = 0; k < exec_count; ++k, seq >>= 2u) {
+        const uint32_t instr_idx = exec_addr + k;
+        if (instr_idx >= total_triples) {
+          error = "Exec instruction address exceeds microcode size";
+          return false;
+        }
+        const uint32_t* ptr = input.host_ucode_dwords + static_cast<size_t>(instr_idx) * 3u;
+        if ((seq & 1u) != 0u) {
+          FetchInstruction fop{};
+          std::memcpy(&fop, ptr, sizeof(fop));
+          if (fop.IsPredicated()) {
+            st.uses_p0 = true;
+          }
+          if (fop.GetOpcode() == FetchOpcode::kVertexFetch) {
+            const uint32_t body_idx = instr_idx >= st.cf_pair_bound ? (instr_idx - st.cf_pair_bound) : 0u;
+            const ResolvedVfetch vf =
+                ResolveVertexFetch(fop.GetVertexFetch(), body_idx, patch_map, input.vertex_decl,
+                                   input.override_stream0_stride_dwords, prev_full);
+            BumpReg(st, vf.dst_reg);
+            if (!vf.is_mini) {
+              BumpReg(st, vf.src_reg);
+            }
+            if (vf.src_rel || vf.dst_rel) {
+              st.uses_aL = true;
+            }
+            st.uses_vfetch = true;
+            if (vf.uses_memory) {
+              st.uses_bswap = true;
+              const uint32_t fi = static_cast<uint32_t>(vf.format);
+              if (fi < 64u) {
+                st.uses_vf_fmt[fi] = true;
+              }
+              used_vf_slots.insert(static_cast<uint8_t>(vf.vf_slot));
+            }
+          } else {
+            const TextureFetchInstruction& top = fop.GetTextureFetch();
+            const FetchOpcode fcode = top.GetOpcode();
+            BumpReg(st, top.GetSrcReg());
+            if (top.IsSrcRelative() || top.IsDestRelative()) {
+              st.uses_aL = true;
+            }
+            if (fcode == FetchOpcode::kSetTextureLOD ||
+                fcode == FetchOpcode::kSetTextureGradientsHorz ||
+                fcode == FetchOpcode::kSetTextureGradientsVert) {
+              st.uses_tex_lod_grad = true;
+            } else {
+              BumpReg(st, top.GetDest());
+              if (fcode == FetchOpcode::kTextureFetch ||
+                  fcode == FetchOpcode::kGetTextureComputedLOD ||
+                  fcode == FetchOpcode::kGetTextureWeights) {
+                if (RegisterSampler(st, static_cast<uint8_t>(top.GetFetchConstantIndex()),
+                                    top.GetDimension(), error) < 0) {
+                  return false;
+                }
+                if (top.GetDimension() == FetchOpDimension::kCube) {
+                  st.uses_cube_dir = true;
+                }
+                if (fcode == FetchOpcode::kTextureFetch) {
+                  st.uses_tex_swiz = true;
+                }
+                if (top.IsRegisterLODUsed() || top.HasRegisterGradients()) {
+                  st.uses_tex_lod_grad = true;
+                }
+              }
+            }
+          }
+        } else {
+          AluInstruction aop{};
+          std::memcpy(&aop, ptr, sizeof(aop));
+          TrackAluHelpers(aop, st);
+          if (aop.IsExport()) {
+            const uint32_t exp = aop.GetVectorDest();
+            const bool any_write =
+                (aop.GetVectorWriteMask() | aop.GetScalarWriteMask()) != 0u ||
+                aop.IsScalarDestRelative();
+            if (is_vs) {
+              if (exp == static_cast<uint32_t>(ExportRegister::kVSPosition)) {
+                st.writes_pos = true;
+              } else if (exp <= 15u && any_write) {
+                st.exported_vs_regs.insert(static_cast<uint8_t>(exp));
+              }
+            } else {
+              if (exp == static_cast<uint32_t>(ExportRegister::kPSDepth) && any_write) {
+                st.writes_depth = true;
+              } else if (exp <= 3u && any_write) {
+                st.written_color_mask |= (1u << exp);
+              }
+            }
+          } else {
+            if (aop.GetVectorWriteMask() != 0u) {
+              BumpReg(st, aop.GetVectorDest());
+            }
+            if (aop.GetScalarWriteMask() != 0u) {
+              BumpReg(st, aop.GetScalarDest());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (used_vf_slots.size() > kMaxVfetchBuffers) {
+    error = "Exceeded maximum of 8 unique vertex fetch buffer slots";
+    return false;
+  }
+  for (uint8_t slot : used_vf_slots) {
+    const uint32_t host = static_cast<uint32_t>(st.vfetch_buffers.size());
+    st.vfetch_buffers.push_back(XenosUsedVfetchBinding{slot, static_cast<uint8_t>(host)});
+    st.vf_slot_to_host[slot] = host;
+  }
+
+  if (!is_vs) {
+    const bool param_gen_bit = ((input.sq_program_cntl >> 18u) & 1u) != 0u;
+    const uint8_t pg_pos = static_cast<uint8_t>((input.sq_context_misc >> 8u) & 0xFFu);
+    if (param_gen_bit && pg_pos < st.num_regs && pg_pos < 16u) {
+      st.uses_param_gen = true;
+      st.param_gen_pos = pg_pos;
+    }
+  }
+
+  // Build VS outputs / PS inputs and sorted unique semantic_ids.
+  std::set<uint8_t> sem_set;
+  if (is_vs) {
+    std::set<uint8_t> seen_regs;
+    for (const XenosInterpolatorBinding& b : input.interpolators) {
+      if (b.reg_index >= 16u || !seen_regs.insert(b.reg_index).second) {
+        continue;
+      }
+      const uint8_t sem =
+          input.force_positional_interp ? static_cast<uint8_t>(80u + b.reg_index) : b.semantic_id;
+      st.vs_outputs.push_back(InterpInfo{b.reg_index, sem, b.comp_mask});
+      sem_set.insert(sem);
+    }
+    if (input.interpolators.empty() && (input.no_remap || input.force_positional_interp)) {
+      const uint32_t exp_count = std::min<uint32_t>(((input.sq_program_cntl >> 20u) & 0xFu) + 1u, 16u);
+      for (uint32_t r = 0; r < exp_count; ++r) {
+        const uint8_t sem = static_cast<uint8_t>(80u + r);
+        st.vs_outputs.push_back(InterpInfo{static_cast<uint8_t>(r), sem, 0xFu});
+        sem_set.insert(sem);
+      }
+    }
+    for (uint8_t extra_sem : input.extra_zero_vs_semantics) {
+      if (sem_set.insert(extra_sem).second) {
+        st.vs_extra_zeros.push_back(extra_sem);
+      }
+    }
+  } else {
+    std::set<uint8_t> seen_regs;
+    for (const XenosInterpolatorBinding& b : input.interpolators) {
+      if (b.reg_index >= 16u || (st.uses_param_gen && b.reg_index == st.param_gen_pos)) {
+        continue;
+      }
+      if (!seen_regs.insert(b.reg_index).second) {
+        continue;
+      }
+      const uint8_t sem =
+          input.force_positional_interp ? static_cast<uint8_t>(80u + b.reg_index) : b.semantic_id;
+      st.ps_inputs.push_back(InterpInfo{b.reg_index, sem, b.comp_mask});
+      sem_set.insert(sem);
+    }
+    if (input.interpolators.empty() && (input.no_remap || input.force_positional_interp)) {
+      const uint32_t max_in = std::min<uint32_t>(st.num_regs, 16u);
+      for (uint32_t r = 0; r < max_in; ++r) {
+        if (st.uses_param_gen && r == st.param_gen_pos) {
+          continue;
+        }
+        const uint8_t sem = static_cast<uint8_t>(80u + r);
+        st.ps_inputs.push_back(InterpInfo{static_cast<uint8_t>(r), sem, 0xFu});
+        sem_set.insert(sem);
+      }
+    }
+  }
+  st.semantic_ids.assign(sem_set.begin(), sem_set.end());
+  return true;
+}
+
+void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
+  if (st.uses_xe_mul) {
+    ss << "float xe_mul(float a, float b) {\n"
+       << "  return (a == 0.0 || b == 0.0) ? 0.0 : (a * b);\n"
+       << "}\n"
+       << "float4 xe_mul4(float4 a, float4 b) {\n"
+       << "  return float4(xe_mul(a.x, b.x), xe_mul(a.y, b.y), xe_mul(a.z, b.z), xe_mul(a.w, b.w));\n"
+       << "}\n";
+  }
+  if (st.uses_muls_prev2) {
+    ss << "float xe_muls_prev2(float a, float b, float prev) {\n"
+       << "  const float fmax = 3.402823466e+38;\n"
+       << "  if (prev == -fmax || !isfinite(prev) || !isfinite(b) || b <= 0.0) return -fmax;\n"
+       << "  return xe_mul(a, prev);\n"
+       << "}\n";
+  }
+  if (st.uses_rcpc) {
+    ss << "float xe_rcpc(float x) {\n"
+       << "  float t = (x == 1.0) ? 1.0 : (1.0 / x);\n"
+       << "  if (isinf(t)) return (t < 0.0) ? -3.402823466e+38 : 3.402823466e+38;\n"
+       << "  return t;\n"
+       << "}\n";
+  }
+  if (st.uses_rcpf) {
+    ss << "float xe_rcpf(float x) {\n"
+       << "  float t = (x == 1.0) ? 1.0 : (1.0 / x);\n"
+       << "  return isinf(t) ? asfloat(asuint(t) & 0x80000000u) : t;\n"
+       << "}\n";
+  }
+  if (st.uses_rsqc) {
+    ss << "float xe_rsqc(float x) {\n"
+       << "  float t = (x == 1.0) ? 1.0 : (1.0 / sqrt(x));\n"
+       << "  if (isinf(t)) return (t < 0.0) ? -3.402823466e+38 : 3.402823466e+38;\n"
+       << "  return t;\n"
+       << "}\n";
+  }
+  if (st.uses_rsqf) {
+    ss << "float xe_rsqf(float x) {\n"
+       << "  float t = (x == 1.0) ? 1.0 : (1.0 / sqrt(x));\n"
+       << "  return isinf(t) ? asfloat(asuint(t) & 0x80000000u) : t;\n"
+       << "}\n";
+  }
+  if (st.uses_logc) {
+    ss << "float xe_logc(float x) {\n"
+       << "  float t = (x == 1.0) ? 0.0 : log2(x);\n"
+       << "  return (t == asfloat(0xFF800000u)) ? -3.402823466e+38 : t;\n"
+       << "}\n";
+  }
+  if (st.uses_cube_dir) {
+    ss << "float3 xe_cube_dir(float sc, float tc, float face_f) {\n"
+       << "  float s = sc * 2.0 - 3.0;\n"
+       << "  float t = tc * 2.0 - 3.0;\n"
+       << "  uint face = min((uint)max(face_f, 0.0), 5u);\n"
+       << "  bool neg = (face & 1u) != 0u;\n"
+       << "  uint axis = face >> 1u;\n"
+       << "  float3 dir = float3(neg ? -s : s, -t, neg ? -1.0 : 1.0);\n"
+       << "  if (axis == 0u) dir = float3(neg ? -1.0 : 1.0, -t, neg ? s : -s);\n"
+       << "  else if (axis == 1u) dir = float3(s, neg ? -1.0 : 1.0, neg ? -t : t);\n"
+       << "  return dir;\n"
+       << "}\n";
+  }
+  if (st.uses_tex_swiz) {
+    ss << "float xe_pwl_gamma_to_linear(float g) {\n"
+       << "  float s = saturate(g);\n"
+       << "  float sc, bi;\n"
+       << "  if (s >= 96.0 / 255.0) {\n"
+       << "    if (s >= 192.0 / 255.0) { sc = 8.0 / 1024.0; bi = -1024.0; }\n"
+       << "    else { sc = 4.0 / 1024.0; bi = -256.0; }\n"
+       << "  } else {\n"
+       << "    if (s >= 64.0 / 255.0) { sc = 2.0 / 1024.0; bi = -64.0; }\n"
+       << "    else { sc = 1.0 / 1024.0; bi = 0.0; }\n"
+       << "  }\n"
+       << "  float v = s * (255.0 * 1024.0) * sc + bi;\n"
+       << "  v += trunc(v * sc);\n"
+       << "  return v * (1.0 / 1023.0);\n"
+       << "}\n"
+       << "float xe_apply_sign(float v, uint sgn) {\n"
+       << "  float r = v;\n"
+       << "  if (sgn == 2u) r = v * 2.0 - 1.0;\n"
+       << "  else if (sgn == 3u) r = xe_pwl_gamma_to_linear(v);\n"
+       << "  return r;\n"
+       << "}\n"
+       << "float xe_sel_comp(float4 v, uint sel) {\n"
+       << "  float r = 0.0;\n"
+       << "  if (sel == 0u) r = v.x;\n"
+       << "  else if (sel == 1u) r = v.y;\n"
+       << "  else if (sel == 2u) r = v.z;\n"
+       << "  else if (sel == 3u) r = v.w;\n"
+       << "  else if (sel == 5u) r = 1.0;\n"
+       << "  return r;\n"
+       << "}\n"
+       << "float4 xe_apply_tex_swiz(float4 v, uint packed) {\n"
+       << "  float4 r = v;\n"
+       << "  if ((packed & 0x100000u) != 0u) {\n"
+       << "    float4 s = float4(\n"
+       << "      xe_apply_sign(v.x, (packed >> 12u) & 3u),\n"
+       << "      xe_apply_sign(v.y, (packed >> 14u) & 3u),\n"
+       << "      xe_apply_sign(v.z, (packed >> 16u) & 3u),\n"
+       << "      xe_apply_sign(v.w, (packed >> 18u) & 3u));\n"
+       << "    r = float4(\n"
+       << "      xe_sel_comp(s, (packed >> 0u) & 7u),\n"
+       << "      xe_sel_comp(s, (packed >> 3u) & 7u),\n"
+       << "      xe_sel_comp(s, (packed >> 6u) & 7u),\n"
+       << "      xe_sel_comp(s, (packed >> 9u) & 7u));\n"
+       << "  }\n"
+       << "  return r;\n"
+       << "}\n";
+  }
+  if (st.uses_bswap) {
+    ss << "uint xe_bswap32(uint v, uint mode) {\n"
+       << "  if (mode == 1u) return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);\n"
+       << "  if (mode == 2u) {\n"
+       << "    v = ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);\n"
+       << "    return (v >> 16u) | (v << 16u);\n"
+       << "  }\n"
+       << "  if (mode == 3u) return (v >> 16u) | (v << 16u);\n"
+       << "  return v;\n"
+       << "}\n"
+       << "float xe_unpack_bits(uint word, uint off, uint width, bool is_signed, bool is_int, uint rf_mode) {\n"
+       << "  uint u = (word >> off) & ((1u << width) - 1u);\n"
+       << "  if (is_signed) {\n"
+       << "    int s = ((int)(u << (32u - width))) >> (32u - width);\n"
+       << "    float f = (float)s;\n"
+       << "    if (is_int) return f;\n"
+       << "    if (rf_mode == 1u) {\n"
+       << "      float z = 1.0 / (float)((1u << width) - 1u);\n"
+       << "      return f * (2.0 * z) + z;\n"
+       << "    }\n"
+       << "    if (width > 2u) f /= (float)((1u << (width - 1u)) - 1u);\n"
+       << "    return max(f, -1.0);\n"
+       << "  }\n"
+       << "  float fu = (float)u;\n"
+       << "  if (is_int) return fu;\n"
+       << "  return (width > 1u) ? (fu / (float)((1u << width) - 1u)) : fu;\n"
+       << "}\n";
+  }
+  const auto has_fmt = [&](VertexFormat f) { return st.uses_vf_fmt[static_cast<uint32_t>(f)]; };
+  if (has_fmt(VertexFormat::k_8_8_8_8)) {
+    ss << "float4 xe_unpack_8_8_8_8(uint w, bool s, bool i, uint rf) {\n"
+       << "  return float4(xe_unpack_bits(w, 0u, 8u, s, i, rf), xe_unpack_bits(w, 8u, 8u, s, i, rf),\n"
+       << "                xe_unpack_bits(w, 16u, 8u, s, i, rf), xe_unpack_bits(w, 24u, 8u, s, i, rf));\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_2_10_10_10)) {
+    ss << "float4 xe_unpack_2_10_10_10(uint w, bool s, bool i, uint rf) {\n"
+       << "  return float4(xe_unpack_bits(w, 0u, 10u, s, i, rf), xe_unpack_bits(w, 10u, 10u, s, i, rf),\n"
+       << "                xe_unpack_bits(w, 20u, 10u, s, i, rf), xe_unpack_bits(w, 30u, 2u, s, i, rf));\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_10_11_11)) {
+    ss << "float4 xe_unpack_10_11_11(uint w, bool s, bool i, uint rf) {\n"
+       << "  return float4(xe_unpack_bits(w, 0u, 11u, s, i, rf), xe_unpack_bits(w, 11u, 11u, s, i, rf),\n"
+       << "                xe_unpack_bits(w, 22u, 10u, s, i, rf), 0.0);\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_11_11_10)) {
+    ss << "float4 xe_unpack_11_11_10(uint w, bool s, bool i, uint rf) {\n"
+       << "  return float4(xe_unpack_bits(w, 0u, 10u, s, i, rf), xe_unpack_bits(w, 10u, 11u, s, i, rf),\n"
+       << "                xe_unpack_bits(w, 21u, 11u, s, i, rf), 0.0);\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_16_16)) {
+    ss << "float4 xe_unpack_16_16(uint w, bool s, bool i, uint rf) {\n"
+       << "  return float4(xe_unpack_bits(w, 0u, 16u, s, i, rf), xe_unpack_bits(w, 16u, 16u, s, i, rf), 0.0, 0.0);\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_16_16_16_16)) {
+    ss << "float4 xe_unpack_16_16_16_16(uint w0, uint w1, bool s, bool i, uint rf) {\n"
+       << "  return float4(xe_unpack_bits(w0, 0u, 16u, s, i, rf), xe_unpack_bits(w0, 16u, 16u, s, i, rf),\n"
+       << "                xe_unpack_bits(w1, 0u, 16u, s, i, rf), xe_unpack_bits(w1, 16u, 16u, s, i, rf));\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_16_16_FLOAT)) {
+    ss << "float4 xe_unpack_16_16_float(uint w) {\n"
+       << "  return float4(f16tof32(w & 0xFFFFu), f16tof32(w >> 16u), 0.0, 0.0);\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_16_16_16_16_FLOAT)) {
+    ss << "float4 xe_unpack_16_16_16_16_float(uint w0, uint w1) {\n"
+       << "  return float4(f16tof32(w0 & 0xFFFFu), f16tof32(w0 >> 16u),\n"
+       << "                f16tof32(w1 & 0xFFFFu), f16tof32(w1 >> 16u));\n"
+       << "}\n";
+  }
+  if (has_fmt(VertexFormat::k_32) || has_fmt(VertexFormat::k_32_32) ||
+      has_fmt(VertexFormat::k_32_32_32_32)) {
+    ss << "float xe_unpack_32(uint w, bool s, bool i, uint rf) {\n"
+       << "  if (s) {\n"
+       << "    float f = (float)((int)w);\n"
+       << "    if (i) return f;\n"
+       << "    if (rf == 1u) return f * (1.0 / 2147483647.5) + (0.5 / 2147483647.5);\n"
+       << "    return f * (1.0 / 2147483647.0);\n"
+       << "  }\n"
+       << "  float fu = (float)w;\n"
+       << "  return i ? fu : (fu * (1.0 / 4294967295.0));\n"
+       << "}\n";
+  }
+}
+
+std::string FormatBoolCond(uint32_t bool_addr, bool want_true) {
+  std::ostringstream s;
+  s << "((bools[" << (bool_addr >> 5u) << "] >> " << (bool_addr & 31u) << "u) & 1u) "
+    << (want_true ? "!= 0u" : "== 0u");
+  return s.str();
+}
+
+std::string FormatRegIndex(uint32_t reg, bool rel, uint32_t num_regs) {
+  if (!rel) {
+    return std::to_string(std::min<uint32_t>(reg, num_regs - 1u));
+  }
+  std::ostringstream s;
+  s << "clamp(" << reg << " + aL, 0, " << (num_regs - 1u) << ")";
+  return s.str();
+}
+
+std::string FormatConstIndex(uint32_t reg, bool rel, bool use_a0) {
+  if (!rel) {
+    return std::to_string(reg & 0xFFu);
+  }
+  std::ostringstream s;
+  s << "clamp(" << (reg & 0xFFu) << " + " << (use_a0 ? "a0" : "aL") << ", 0, 255)";
+  return s.str();
+}
+
+std::string FormatSwizStr(uint32_t swiz, uint32_t count) {
+  std::string s;
+  for (uint32_t c = 0; c < count; ++c) {
+    s.push_back(kCompChars[AluInstruction::GetSwizzledComponentIndex(swiz, c)]);
+  }
+  return s;
+}
+
+std::string FormatAluOperand(const AluInstruction& op,
+                             size_t idx,
+                             uint32_t num_regs,
+                             bool force_scalar_comp,
+                             uint32_t scalar_comp_slot) {
+  const bool is_temp = op.IsSrcTemp(idx);
+  const uint32_t raw_reg = op.GetSrcReg(idx);
+  std::string base;
+  bool do_abs = false;
+  if (is_temp) {
+    const uint32_t ridx = AluInstruction::GetSrcTempReg(raw_reg);
+    const bool rrel = AluInstruction::IsSrcTempRelative(raw_reg);
+    do_abs = AluInstruction::IsSrcTempValueAbsolute(raw_reg);
+    base = "r[" + FormatRegIndex(ridx, rrel, num_regs) + "]";
+  } else {
+    const bool crel = op.IsSrcConstAddressed(idx);
+    do_abs = op.HasAbsConstants();
+    base = "c[" + FormatConstIndex(raw_reg, crel, op.IsConstAddressRegisterRelative()) + "]";
+  }
+
+  const uint32_t swiz = op.GetSrcSwizzle(idx);
+  std::string val = base;
+  if (force_scalar_comp) {
+    val += ".";
+    val.push_back(kCompChars[AluInstruction::GetSwizzledComponentIndex(swiz, scalar_comp_slot)]);
+  } else if (swiz != 0u) {
+    val += "." + FormatSwizStr(swiz, 4u);
+  }
+
+  // Apply abs before negate per Xenos operand modifier semantics.
+  if (do_abs) {
+    val = "abs(" + val + ")";
+  }
+  if (op.IsSrcNegated(idx)) {
+    val = "-(" + val + ")";
+  }
+  return val;
+}
+
+std::string FormatVecExpr(const AluInstruction& op,
+                          const PreScanState& st,
+                          std::string& kill_pre,
+                          std::string& side_eff) {
+  const AluVectorOpcode vop = op.GetVectorOpcode();
+  const std::string s0 = FormatAluOperand(op, 1, st.num_regs, false, 0u);
+  const std::string s1 =
+      GetVecOpCount(vop) >= 2u ? FormatAluOperand(op, 2, st.num_regs, false, 0u) : "";
+  const std::string s2 =
+      GetVecOpCount(vop) >= 3u ? FormatAluOperand(op, 3, st.num_regs, false, 0u) : "";
+
+  switch (vop) {
+    case AluVectorOpcode::kAdd:
+      return "(" + s0 + " + " + s1 + ")";
+    case AluVectorOpcode::kMul:
+      return "xe_mul4(" + s0 + ", " + s1 + ")";
+    case AluVectorOpcode::kMad:
+      return "(xe_mul4(" + s0 + ", " + s1 + ") + " + s2 + ")";
+    case AluVectorOpcode::kMax:
+      return "((" + s0 + " >= " + s1 + ") ? " + s0 + " : " + s1 + ")";
+    case AluVectorOpcode::kMin:
+      return "((" + s0 + " < " + s1 + ") ? " + s0 + " : " + s1 + ")";
+    case AluVectorOpcode::kSeq:
+      return "float4(" + s0 + " == " + s1 + ")";
+    case AluVectorOpcode::kSgt:
+      return "float4(" + s0 + " > " + s1 + ")";
+    case AluVectorOpcode::kSge:
+      return "float4(" + s0 + " >= " + s1 + ")";
+    case AluVectorOpcode::kSne:
+      return "float4(" + s0 + " != " + s1 + ")";
+    case AluVectorOpcode::kFrc:
+      return "frac(" + s0 + ")";
+    case AluVectorOpcode::kTrunc:
+      return "trunc(" + s0 + ")";
+    case AluVectorOpcode::kFloor:
+      return "floor(" + s0 + ")";
+    case AluVectorOpcode::kCndEq:
+      return "((" + s0 + " == 0.0) ? " + s1 + " : " + s2 + ")";
+    case AluVectorOpcode::kCndGe:
+      return "((" + s0 + " >= 0.0) ? " + s1 + " : " + s2 + ")";
+    case AluVectorOpcode::kCndGt:
+      return "((" + s0 + " > 0.0) ? " + s1 + " : " + s2 + ")";
+    case AluVectorOpcode::kDp4:
+      return "((xe_mul(" + s0 + ".x, " + s1 + ".x) + xe_mul(" + s0 + ".y, " + s1 +
+             ".y) + xe_mul(" + s0 + ".z, " + s1 + ".z) + xe_mul(" + s0 + ".w, " + s1 +
+             ".w)).xxxx)";
+    case AluVectorOpcode::kDp3:
+      return "((xe_mul(" + s0 + ".x, " + s1 + ".x) + xe_mul(" + s0 + ".y, " + s1 +
+             ".y) + xe_mul(" + s0 + ".z, " + s1 + ".z)).xxxx)";
+    case AluVectorOpcode::kDp2Add:
+      return "((xe_mul(" + s0 + ".x, " + s1 + ".x) + xe_mul(" + s0 + ".y, " + s1 + ".y) + " +
+             s2 + ".x).xxxx)";
+    case AluVectorOpcode::kCube: {
+      // operands[0] carries .zzxy: x=cube_z, z=cube_x, w=cube_y.
+      std::ostringstream e;
+      e << "(abs(" << s0 << ".x) >= abs(" << s0 << ".z) && abs(" << s0 << ".x) >= abs(" << s0
+        << ".w) ? float4(-" << s0 << ".w, (" << s0 << ".x < 0.0 ? -" << s0 << ".z : " << s0
+        << ".z), 2.0 * " << s0 << ".x, (" << s0 << ".x < 0.0 ? 5.0 : 4.0)) : (abs(" << s0
+        << ".w) >= abs(" << s0 << ".z) ? float4((" << s0 << ".w < 0.0 ? -" << s0 << ".x : " << s0
+        << ".x), " << s0 << ".z, 2.0 * " << s0 << ".w, (" << s0 << ".w < 0.0 ? 3.0 : 2.0)) "
+        << ": float4(-" << s0 << ".w, (" << s0 << ".z < 0.0 ? " << s0 << ".x : -" << s0
+        << ".x), 2.0 * " << s0 << ".z, (" << s0 << ".z < 0.0 ? 1.0 : 0.0))))";
+      return e.str();
+    }
+    case AluVectorOpcode::kMax4:
+      return "(max(max(" + s0 + ".x, " + s0 + ".y), max(" + s0 + ".z, " + s0 + ".w)).xxxx)";
+    case AluVectorOpcode::kSetpEqPush:
+    case AluVectorOpcode::kSetpNePush:
+    case AluVectorOpcode::kSetpGtPush:
+    case AluVectorOpcode::kSetpGePush: {
+      const char* cmp = "==";
+      if (vop == AluVectorOpcode::kSetpNePush) cmp = "!=";
+      else if (vop == AluVectorOpcode::kSetpGtPush) cmp = ">";
+      else if (vop == AluVectorOpcode::kSetpGePush) cmp = ">=";
+      side_eff += "next_p0 = ((" + s0 + ".w == 0.0) && (" + s1 + ".w " + cmp + " 0.0)); ";
+      side_eff += "has_next_p0 = true; ";
+      return "(((" + s0 + ".x == 0.0) && (" + s1 + ".x " + cmp + " 0.0)) ? 0.0 : (" + s0 +
+             ".x + 1.0)).xxxx";
+    }
+    case AluVectorOpcode::kKillEq:
+    case AluVectorOpcode::kKillGt:
+    case AluVectorOpcode::kKillGe:
+    case AluVectorOpcode::kKillNe: {
+      const char* cmp = "==";
+      if (vop == AluVectorOpcode::kKillGt) cmp = ">";
+      else if (vop == AluVectorOpcode::kKillGe) cmp = ">=";
+      else if (vop == AluVectorOpcode::kKillNe) cmp = "!=";
+      kill_pre += "bool vec_kill = any(" + s0 + " " + cmp + " " + s1 + "); ";
+      return "(vec_kill ? 1.0 : 0.0).xxxx";
+    }
+    case AluVectorOpcode::kDst:
+      return "float4(1.0, xe_mul(" + s0 + ".y, " + s1 + ".y), " + s0 + ".z, " + s1 + ".w)";
+    case AluVectorOpcode::kMaxA:
+      side_eff += "next_a0 = clamp((int)floor(" + s0 + ".w + 0.5), -256, 255); ";
+      side_eff += "has_next_a0 = true; ";
+      return "((" + s0 + " >= " + s1 + ") ? " + s0 + " : " + s1 + ")";
+    default:
+      return "float4(0.0, 0.0, 0.0, 0.0)";
+  }
+}
+
+std::string FormatScaExpr(const AluInstruction& op,
+                          const PreScanState& st,
+                          std::string& kill_pre,
+                          std::string& side_eff) {
+  const AluScalarOpcode sop = op.GetScalarOpcode();
+  if (sop == AluScalarOpcode::kRetainPrev) {
+    return "ps";
+  }
+  if (sop == AluScalarOpcode::kSetpClr) {
+    side_eff += "next_p0 = false; has_next_p0 = true; ";
+    return "3.402823466e+38";
+  }
+
+  std::string a;
+  std::string b;
+  if (ScaOpIsConstReg(sop)) {
+    const uint32_t swz = op.GetSrcSwizzle(3);
+    const bool crel = op.IsSrcConstAddressed(3);
+    a = "c[" + FormatConstIndex(op.GetSrcReg(3), crel, op.IsConstAddressRegisterRelative()) + "]." +
+        kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 3u)];
+    b = "r[" + std::to_string(std::min<uint32_t>(op.GetScalarConstRegOpSrcTempReg(), st.num_regs - 1u)) +
+        "]." + kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 0u)];
+    if (op.HasAbsConstants()) {
+      a = "abs(" + a + ")";
+      b = "abs(" + b + ")";
+    }
+    if (op.IsSrcNegated(3)) {
+      a = "-(" + a + ")";
+      b = "-(" + b + ")";
+    }
+  } else {
+    a = FormatAluOperand(op, 3, st.num_regs, true, 3u);
+    if (ScaOpUsesTwoComps(sop)) {
+      b = FormatAluOperand(op, 3, st.num_regs, true, 0u);
+    }
+  }
+
+  switch (sop) {
+    case AluScalarOpcode::kAdds:
+    case AluScalarOpcode::kAddsc0:
+    case AluScalarOpcode::kAddsc1:
+      return "(" + a + " + " + b + ")";
+    case AluScalarOpcode::kAddsPrev:
+      return "(" + a + " + ps)";
+    case AluScalarOpcode::kMuls:
+    case AluScalarOpcode::kMulsc0:
+    case AluScalarOpcode::kMulsc1:
+      return "xe_mul(" + a + ", " + b + ")";
+    case AluScalarOpcode::kMulsPrev:
+      return "xe_mul(" + a + ", ps)";
+    case AluScalarOpcode::kMulsPrev2:
+      return "xe_muls_prev2(" + a + ", " + b + ", ps)";
+    case AluScalarOpcode::kMaxs:
+      return "((" + a + " >= " + b + ") ? " + a + " : " + b + ")";
+    case AluScalarOpcode::kMins:
+      return "((" + a + " < " + b + ") ? " + a + " : " + b + ")";
+    case AluScalarOpcode::kSeqs:
+      return "((" + a + " == 0.0) ? 1.0 : 0.0)";
+    case AluScalarOpcode::kSgts:
+      return "((" + a + " > 0.0) ? 1.0 : 0.0)";
+    case AluScalarOpcode::kSges:
+      return "((" + a + " >= 0.0) ? 1.0 : 0.0)";
+    case AluScalarOpcode::kSnes:
+      return "((" + a + " != 0.0) ? 1.0 : 0.0)";
+    case AluScalarOpcode::kFrcs:
+      return "frac(" + a + ")";
+    case AluScalarOpcode::kTruncs:
+      return "trunc(" + a + ")";
+    case AluScalarOpcode::kFloors:
+      return "floor(" + a + ")";
+    case AluScalarOpcode::kExp:
+      return "((" + a + " == 0.0) ? 1.0 : exp2(" + a + "))";
+    case AluScalarOpcode::kLogc:
+      return "xe_logc(" + a + ")";
+    case AluScalarOpcode::kLog:
+      return "((" + a + " == 1.0) ? 0.0 : log2(" + a + "))";
+    case AluScalarOpcode::kRcpc:
+      return "xe_rcpc(" + a + ")";
+    case AluScalarOpcode::kRcpf:
+      return "xe_rcpf(" + a + ")";
+    case AluScalarOpcode::kRcp:
+      return "((" + a + " == 1.0) ? 1.0 : (1.0 / " + a + "))";
+    case AluScalarOpcode::kRsqc:
+      return "xe_rsqc(" + a + ")";
+    case AluScalarOpcode::kRsqf:
+      return "xe_rsqf(" + a + ")";
+    case AluScalarOpcode::kRsq:
+      return "((" + a + " == 1.0) ? 1.0 : (1.0 / sqrt(" + a + ")))";
+    case AluScalarOpcode::kMaxAs:
+      side_eff += "next_a0 = clamp((int)floor(" + a + " + 0.5), -256, 255); has_next_a0 = true; ";
+      return "((" + a + " >= " + b + ") ? " + a + " : " + b + ")";
+    case AluScalarOpcode::kMaxAsf:
+      side_eff += "next_a0 = clamp((int)floor(" + a + "), -256, 255); has_next_a0 = true; ";
+      return "((" + a + " >= " + b + ") ? " + a + " : " + b + ")";
+    case AluScalarOpcode::kSubs:
+    case AluScalarOpcode::kSubsc0:
+    case AluScalarOpcode::kSubsc1:
+      return "(" + a + " - " + b + ")";
+    case AluScalarOpcode::kSubsPrev:
+      return "(" + a + " - ps)";
+    case AluScalarOpcode::kSetpEq:
+      side_eff += "next_p0 = (" + a + " == 0.0); has_next_p0 = true; ";
+      return "((" + a + " == 0.0) ? 0.0 : 1.0)";
+    case AluScalarOpcode::kSetpNe:
+      side_eff += "next_p0 = (" + a + " != 0.0); has_next_p0 = true; ";
+      return "((" + a + " != 0.0) ? 0.0 : 1.0)";
+    case AluScalarOpcode::kSetpGt:
+      side_eff += "next_p0 = (" + a + " > 0.0); has_next_p0 = true; ";
+      return "((" + a + " > 0.0) ? 0.0 : 1.0)";
+    case AluScalarOpcode::kSetpGe:
+      side_eff += "next_p0 = (" + a + " >= 0.0); has_next_p0 = true; ";
+      return "((" + a + " >= 0.0) ? 0.0 : 1.0)";
+    case AluScalarOpcode::kSetpInv:
+      side_eff += "next_p0 = (" + a + " == 1.0); has_next_p0 = true; ";
+      return "((" + a + " == 1.0) ? 0.0 : ((" + a + " == 0.0) ? 1.0 : " + a + "))";
+    case AluScalarOpcode::kSetpPop:
+      side_eff += "next_p0 = (" + a + " - 1.0 <= 0.0); has_next_p0 = true; ";
+      return "((" + a + " - 1.0 <= 0.0) ? 0.0 : (" + a + " - 1.0))";
+    case AluScalarOpcode::kSetpRstr:
+      side_eff += "next_p0 = (" + a + " == 0.0); has_next_p0 = true; ";
+      return "((" + a + " == 0.0) ? 0.0 : " + a + ")";
+    case AluScalarOpcode::kKillsEq:
+      kill_pre += "bool sca_kill = (" + a + " == 0.0); ";
+      return "(sca_kill ? 1.0 : 0.0)";
+    case AluScalarOpcode::kKillsGt:
+      kill_pre += "bool sca_kill = (" + a + " > 0.0); ";
+      return "(sca_kill ? 1.0 : 0.0)";
+    case AluScalarOpcode::kKillsGe:
+      kill_pre += "bool sca_kill = (" + a + " >= 0.0); ";
+      return "(sca_kill ? 1.0 : 0.0)";
+    case AluScalarOpcode::kKillsNe:
+      kill_pre += "bool sca_kill = (" + a + " != 0.0); ";
+      return "(sca_kill ? 1.0 : 0.0)";
+    case AluScalarOpcode::kKillsOne:
+      kill_pre += "bool sca_kill = (" + a + " == 1.0); ";
+      return "(sca_kill ? 1.0 : 0.0)";
+    case AluScalarOpcode::kSqrt:
+      return "sqrt(" + a + ")";
+    case AluScalarOpcode::kSin:
+      return "sin(" + a + ")";
+    case AluScalarOpcode::kCos:
+      return "cos(" + a + ")";
+    default:
+      return "0.0";
+  }
+}
+
+std::string FormatExportTargetName(const PreScanState& st,
+                                   bool is_vs,
+                                   uint32_t exp_reg,
+                                   bool& out_valid) {
+  out_valid = true;
+  if (is_vs) {
+    if (exp_reg == static_cast<uint32_t>(ExportRegister::kVSPosition)) {
+      return "oPos";
+    }
+    if (exp_reg <= 15u) {
+      for (const InterpInfo& info : st.vs_outputs) {
+        if (info.reg_index == exp_reg) {
+          return "out_v.o_" + std::to_string(exp_reg);
+        }
+      }
+    }
+  } else {
+    if (exp_reg == static_cast<uint32_t>(ExportRegister::kPSColor0)) {
+      return "oC0";
+    }
+    if (exp_reg == static_cast<uint32_t>(ExportRegister::kPSDepth)) {
+      return "oDepth";
+    }
+  }
+  out_valid = false;
+  return "";
+}
+
+void EmitAluInstruction(std::ostringstream& ss,
+                        const std::string& indent,
+                        const AluInstruction& op,
+                        const PreScanState& st,
+                        bool is_vs) {
+  const AluVectorOpcode vop = op.GetVectorOpcode();
+  const AluScalarOpcode sop = op.GetScalarOpcode();
+  const uint32_t vmask = op.GetVectorWriteMask();
+  const uint32_t smask = op.GetScalarWriteMask();
+  const bool is_export = op.IsExport();
+  const bool do_vec = (vmask != 0u) || VecOpChangesState(vop);
+  const bool do_sca = (smask != 0u) || ScaOpUpdatesPs(sop);
+  const bool do_zero_export = is_export && op.IsScalarDestRelative() && ((~(vmask | smask)) & 0xFu) != 0u;
+  if (!do_vec && !do_sca && !do_zero_export) {
+    return;
+  }
+
+  std::string inner = indent;
+  if (op.IsPredicated()) {
+    ss << indent << "if (" << (op.GetPredicateCondition() ? "p0" : "!p0") << ") {\n";
+    inner += "  ";
+  } else {
+    ss << indent << "{\n";
+    inner += "  ";
+  }
+
+  std::string kill_pre;
+  std::string side_eff;
+  const bool vec_kills = VecOpKillsPixel(vop);
+  const bool sca_kills = ScaOpKillsPixel(sop);
+  if (st.uses_p0) {
+    ss << inner << "bool next_p0 = p0; bool has_next_p0 = false;\n";
+  }
+  if (st.uses_a0) {
+    ss << inner << "int next_a0 = a0; bool has_next_a0 = false;\n";
+  }
+
+  // Evaluate kill predicates and both vector/scalar operands strictly from pre-write registers (Review Focus #2).
+  std::string vec_expr;
+  std::string sca_expr;
+  if (do_vec) {
+    vec_expr = FormatVecExpr(op, st, kill_pre, side_eff);
+  }
+  if (do_sca) {
+    sca_expr = FormatScaExpr(op, st, kill_pre, side_eff);
+  }
+  if (!kill_pre.empty()) {
+    ss << inner << kill_pre << "\n";
+  }
+  if (do_vec) {
+    ss << inner << "float4 vec_res = "
+       << (op.IsVectorClamped() ? ("saturate(" + vec_expr + ")") : vec_expr) << ";\n";
+  }
+  if (do_sca) {
+    ss << inner << "float sca_res = "
+       << (op.IsScalarClamped() ? ("saturate(" + sca_expr + ")") : sca_expr) << ";\n";
+  }
+  if (!side_eff.empty()) {
+    ss << inner << side_eff << "\n";
+  }
+
+  if (is_export) {
+    bool valid_exp = false;
+    const uint32_t exp_reg = op.GetVectorDest();
+    const std::string target = FormatExportTargetName(st, is_vs, exp_reg, valid_exp);
+    const bool is_depth = (!is_vs && exp_reg == static_cast<uint32_t>(ExportRegister::kPSDepth));
+    if (valid_exp) {
+      for (uint32_t c = 0; c < 4u; ++c) {
+        if (is_depth && c > 0u) {
+          break;
+        }
+        const bool vb = ((vmask >> c) & 1u) != 0u;
+        const bool sb = ((smask >> c) & 1u) != 0u;
+        const std::string lhs = is_depth ? target : (target + "." + kCompChars[c]);
+        if (vb && sb) {
+          ss << inner << lhs << " = 1.0;\n";
+        } else if (vb) {
+          ss << inner << lhs << " = vec_res." << kCompChars[c] << ";\n";
+        } else if (sb) {
+          ss << inner << lhs << " = sca_res;\n";
+        } else if (op.IsScalarDestRelative()) {
+          ss << inner << lhs << " = 0.0;\n";
+        }
+      }
+    }
+  } else {
+    if (vmask != 0u) {
+      const std::string dst =
+          "r[" + FormatRegIndex(op.GetVectorDest(), op.IsVectorDestRelative(), st.num_regs) + "]";
+      const std::string ms = FormatMask(vmask);
+      ss << inner << dst << "." << ms << " = vec_res." << ms << ";\n";
+    }
+    if (smask != 0u) {
+      const std::string dst =
+          "r[" + FormatRegIndex(op.GetScalarDest(), op.IsScalarDestRelative(), st.num_regs) + "]";
+      const std::string ms = FormatMask(smask);
+      if (ms.size() == 1u) {
+        ss << inner << dst << "." << ms << " = sca_res;\n";
+      } else {
+        ss << inner << dst << "." << ms << " = float" << ms.size() << "(sca_res";
+        for (size_t i = 1; i < ms.size(); ++i) {
+          ss << ", sca_res";
+        }
+        ss << ");\n";
+      }
+    }
+  }
+
+  if (ScaOpUpdatesPs(sop)) {
+    ss << inner << "ps = sca_res;\n";
+  }
+  if (st.uses_p0) {
+    ss << inner << "if (has_next_p0) p0 = next_p0;\n";
+  }
+  if (st.uses_a0) {
+    ss << inner << "if (has_next_a0) a0 = next_a0;\n";
+  }
+  if (!is_vs && (vec_kills || sca_kills)) {
+    if (vec_kills && sca_kills) {
+      ss << inner << "if (vec_kill || sca_kill) discard;\n";
+    } else if (vec_kills) {
+      ss << inner << "if (vec_kill) discard;\n";
+    } else {
+      ss << inner << "if (sca_kill) discard;\n";
+    }
+  }
+  ss << indent << "}\n";
+}
+
+void EmitVfetchInstruction(std::ostringstream& ss,
+                           const std::string& indent,
+                           const ResolvedVfetch& vf,
+                           const PreScanState& st) {
+  std::string inner = indent;
+  if (vf.predicated) {
+    ss << indent << "if (" << (vf.pred_cond ? "p0" : "!p0") << ") {\n";
+    inner += "  ";
+  } else {
+    ss << indent << "{\n";
+    inner += "  ";
+  }
+
+  if (!vf.uses_memory) {
+    const std::string dst = "r[" + FormatRegIndex(vf.dst_reg, vf.dst_rel, st.num_regs) + "]";
+    for (uint32_t c = 0; c < 4u; ++c) {
+      const FetchDestinationSwizzle sw = GetFetchDestinationComponentSwizzle(vf.dst_swiz, c);
+      if (sw == FetchDestinationSwizzle::k0) {
+        ss << inner << dst << "." << kCompChars[c] << " = 0.0;\n";
+      } else if (sw == FetchDestinationSwizzle::k1) {
+        ss << inner << dst << "." << kCompChars[c] << " = 1.0;\n";
+      }
+    }
+    ss << indent << "}\n";
+    return;
+  }
+
+  const auto hit = st.vf_slot_to_host.find(static_cast<uint8_t>(vf.vf_slot));
+  const uint32_t host = (hit != st.vf_slot_to_host.end()) ? hit->second : 0u;
+  if (!vf.is_mini) {
+    if (vf.stride_dwords != 0u) {
+      const std::string src_r = "r[" + FormatRegIndex(vf.src_reg, vf.src_rel, st.num_regs) + "]." +
+                                kCompChars[vf.src_swiz & 3u];
+      ss << inner << "int vf_idx = (int)floor(" << src_r
+         << (vf.is_index_rounded ? " + 0.5" : "") << ");\n";
+      ss << inner << "vf_byte_addr = (int)vf_info[" << host << "].x + vf_idx * "
+         << (vf.stride_dwords * 4u) << ";\n";
+    } else {
+      ss << inner << "vf_byte_addr = (int)vf_info[" << host << "].x;\n";
+    }
+  }
+
+  const int32_t off_bytes = vf.offset_dwords * 4;
+  ss << inner << "int vf_off = vf_byte_addr";
+  if (off_bytes > 0) {
+    ss << " + " << off_bytes;
+  } else if (off_bytes < 0) {
+    ss << " - " << (-off_bytes);
+  }
+  ss << ";\n";
+
+  const uint32_t nwords = FormatWordCount(vf.format);
+  ss << inner << "uint vf_end = vf_info[" << host << "].x + vf_info[" << host << "].y;\n";
+  ss << inner << "uint vf_em = vf_info[" << host << "].z;\n";
+  for (uint32_t w = 0; w < nwords; ++w) {
+    const uint32_t badd = w * 4u;
+    ss << inner << "uint vf_w" << w << " = ((vf_off + " << static_cast<int>(badd)
+       << " >= (int)vf_info[" << host << "].x) && ((uint)(vf_off + " << static_cast<int>(badd + 4u)
+       << ") <= vf_end)) ? xe_bswap32(vb_" << host << ".Load(((uint)(vf_off + "
+       << static_cast<int>(badd) << ")) & ~3u), vf_em) : 0u;\n";
+  }
+
+  const char* s_str = vf.is_signed ? "true" : "false";
+  const char* i_str = vf.is_integer ? "true" : "false";
+  const char* rf_str = (vf.rf_mode == SignedRepeatingFractionMode::kNoZero) ? "1u" : "0u";
+  std::string raw_expr = "float4(0.0, 0.0, 0.0, 0.0)";
+  switch (vf.format) {
+    case VertexFormat::k_8_8_8_8:
+      raw_expr = std::string("xe_unpack_8_8_8_8(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + ")";
+      break;
+    case VertexFormat::k_2_10_10_10:
+      raw_expr = std::string("xe_unpack_2_10_10_10(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + ")";
+      break;
+    case VertexFormat::k_10_11_11:
+      raw_expr = std::string("xe_unpack_10_11_11(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + ")";
+      break;
+    case VertexFormat::k_11_11_10:
+      raw_expr = std::string("xe_unpack_11_11_10(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + ")";
+      break;
+    case VertexFormat::k_16_16:
+      raw_expr = std::string("xe_unpack_16_16(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + ")";
+      break;
+    case VertexFormat::k_16_16_16_16:
+      raw_expr = std::string("xe_unpack_16_16_16_16(vf_w0, vf_w1, ") + s_str + ", " + i_str + ", " + rf_str + ")";
+      break;
+    case VertexFormat::k_16_16_FLOAT:
+      raw_expr = "xe_unpack_16_16_float(vf_w0)";
+      break;
+    case VertexFormat::k_16_16_16_16_FLOAT:
+      raw_expr = "xe_unpack_16_16_16_16_float(vf_w0, vf_w1)";
+      break;
+    case VertexFormat::k_32:
+      raw_expr = std::string("float4(xe_unpack_32(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + "), 0.0, 0.0, 0.0)";
+      break;
+    case VertexFormat::k_32_32:
+      raw_expr = std::string("float4(xe_unpack_32(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + "), xe_unpack_32(vf_w1, " + s_str + ", " + i_str + ", " + rf_str + "), 0.0, 0.0)";
+      break;
+    case VertexFormat::k_32_32_32_32:
+      raw_expr = std::string("float4(xe_unpack_32(vf_w0, ") + s_str + ", " + i_str + ", " + rf_str + "), xe_unpack_32(vf_w1, " + s_str + ", " + i_str + ", " + rf_str + "), xe_unpack_32(vf_w2, " + s_str + ", " + i_str + ", " + rf_str + "), xe_unpack_32(vf_w3, " + s_str + ", " + i_str + ", " + rf_str + "))";
+      break;
+    case VertexFormat::k_32_FLOAT:
+      raw_expr = "float4(asfloat(vf_w0), 0.0, 0.0, 0.0)";
+      break;
+    case VertexFormat::k_32_32_FLOAT:
+      raw_expr = "float4(asfloat(vf_w0), asfloat(vf_w1), 0.0, 0.0)";
+      break;
+    case VertexFormat::k_32_32_32_FLOAT:
+      raw_expr = "float4(asfloat(vf_w0), asfloat(vf_w1), asfloat(vf_w2), 0.0)";
+      break;
+    case VertexFormat::k_32_32_32_32_FLOAT:
+      raw_expr = "float4(asfloat(vf_w0), asfloat(vf_w1), asfloat(vf_w2), asfloat(vf_w3))";
+      break;
+    default:
+      break;
+  }
+  ss << inner << "float4 vf_raw = " << raw_expr << ";\n";
+  if (vf.exp_adjust != 0) {
+    ss << inner << "vf_raw *= ldexp(1.0, " << vf.exp_adjust << ");\n";
+  }
+
+  // Write dst components simultaneously via float4(...) when full mask, else masked.
+  const std::string dst = "r[" + FormatRegIndex(vf.dst_reg, vf.dst_rel, st.num_regs) + "]";
+  uint32_t write_mask = 0u;
+  std::string comps[4];
+  for (uint32_t c = 0; c < 4u; ++c) {
+    const FetchDestinationSwizzle sw = GetFetchDestinationComponentSwizzle(vf.dst_swiz, c);
+    if (sw == FetchDestinationSwizzle::kKeep) {
+      continue;
+    }
+    write_mask |= (1u << c);
+    if (sw == FetchDestinationSwizzle::k0) {
+      comps[c] = "0.0";
+    } else if (sw == FetchDestinationSwizzle::k1) {
+      comps[c] = "1.0";
+    } else {
+      comps[c] = std::string("vf_raw.") + kCompChars[static_cast<uint32_t>(sw) & 3u];
+    }
+  }
+  if (write_mask == 0xFu) {
+    ss << inner << dst << " = float4(" << comps[0] << ", " << comps[1] << ", " << comps[2] << ", "
+       << comps[3] << ");\n";
+  } else if (write_mask != 0u) {
+    std::string lhs_mask = FormatMask(write_mask);
+    std::ostringstream vals;
+    uint32_t emitted = 0u;
+    for (uint32_t c = 0; c < 4u; ++c) {
+      if ((write_mask & (1u << c)) == 0u) {
+        continue;
+      }
+      if (emitted++ > 0u) vals << ", ";
+      vals << comps[c];
+    }
+    if (emitted == 1u) {
+      ss << inner << dst << "." << lhs_mask << " = " << vals.str() << ";\n";
+    } else {
+      ss << inner << dst << "." << lhs_mask << " = float" << emitted << "(" << vals.str() << ");\n";
+    }
+  }
+  ss << indent << "}\n";
+}
+
+void EmitTfetchInstruction(std::ostringstream& ss,
+                           const std::string& indent,
+                           const TextureFetchInstruction& top,
+                           const PreScanState& st,
+                           bool is_vs) {
+  std::string inner = indent;
+  if (top.IsPredicated()) {
+    ss << indent << "if (" << (top.GetPredicateCondition() ? "p0" : "!p0") << ") {\n";
+    inner += "  ";
+  } else {
+    ss << indent << "{\n";
+    inner += "  ";
+  }
+
+  const FetchOpcode fcode = top.GetOpcode();
+  const uint32_t src_swz = top.GetSrcSwizzle();
+  const std::string src_reg = "r[" + FormatRegIndex(top.GetSrcReg(), top.IsSrcRelative(), st.num_regs) + "]";
+  const std::string sc_x = src_reg + "." + kCompChars[src_swz & 3u];
+  const std::string sc_y = src_reg + "." + kCompChars[(src_swz >> 2u) & 3u];
+  const std::string sc_z = src_reg + "." + kCompChars[(src_swz >> 4u) & 3u];
+
+  if (fcode == FetchOpcode::kSetTextureLOD) {
+    ss << inner << "tex_lod = " << sc_x << ";\n" << indent << "}\n";
+    return;
+  }
+  if (fcode == FetchOpcode::kSetTextureGradientsHorz) {
+    ss << inner << "tex_grad_h = float3(" << sc_x << ", " << sc_y << ", " << sc_z << ");\n"
+       << indent << "}\n";
+    return;
+  }
+  if (fcode == FetchOpcode::kSetTextureGradientsVert) {
+    ss << inner << "tex_grad_v = float3(" << sc_x << ", " << sc_y << ", " << sc_z << ");\n"
+       << indent << "}\n";
+    return;
+  }
+
+  const auto store_dst = [&](const std::string& val_name) {
+    const std::string dst = "r[" + FormatRegIndex(top.GetDest(), top.IsDestRelative(), st.num_regs) + "]";
+    for (uint32_t c = 0; c < 4u; ++c) {
+      const FetchDestinationSwizzle sw = GetFetchDestinationComponentSwizzle(top.GetDestSwizzle(), c);
+      if (sw == FetchDestinationSwizzle::kKeep) continue;
+      ss << inner << dst << "." << kCompChars[c] << " = ";
+      if (sw == FetchDestinationSwizzle::k0) ss << "0.0;\n";
+      else if (sw == FetchDestinationSwizzle::k1) ss << "1.0;\n";
+      else ss << val_name << "." << kCompChars[static_cast<uint32_t>(sw) & 3u] << ";\n";
+    }
+  };
+
+  if (fcode == FetchOpcode::kGetTextureGradients) {
+    if (is_vs || st.has_flow_control) {
+      ss << inner << "float4 tf_res = float4(0.0, 0.0, 0.0, 0.0);\n";
+    } else {
+      ss << inner << "float2 gx = ddx_coarse(float2(" << sc_x << ", " << sc_y << "));\n";
+      ss << inner << "float2 gy = ddy_coarse(float2(" << sc_x << ", " << sc_y << "));\n";
+      ss << inner << "float4 tf_res = float4(gx.x, gy.x, gx.y, gy.y);\n";
+    }
+    store_dst("tf_res");
+    ss << indent << "}\n";
+    return;
+  }
+  if (fcode == FetchOpcode::kGetTextureBorderColorFrac) {
+    ss << inner << "float4 tf_res = float4(0.0, 0.0, 0.0, 0.0);\n";
+    store_dst("tf_res");
+    ss << indent << "}\n";
+    return;
+  }
+
+  const FetchOpDimension dim = top.GetDimension();
+  const uint8_t ndim = NormalizeSamplerDim(dim);
+  const uint8_t key = static_cast<uint8_t>((top.GetFetchConstantIndex() << 2u) |
+                                           ((ndim == 0u ? 1u : ndim) & 3u));
+  const auto sit = st.sampler_key_to_host.find(key);
+  const uint32_t host = (sit != st.sampler_key_to_host.end()) ? sit->second : 0u;
+  const std::string dims_var = "tex_dims[" + std::to_string(host) + "]";
+  const std::string swiz_var = "tex_swiz[" + std::to_string(host) + "].x";
+  const std::string tex_var = "tex_" + std::to_string(host);
+  const std::string smp_var = "smp_" + std::to_string(host);
+
+  ss << inner << "float3 tc = float3(" << sc_x << ", "
+     << (dim == FetchOpDimension::k1D ? "0.0" : sc_y) << ", "
+     << ((dim == FetchOpDimension::k3DOrStacked || dim == FetchOpDimension::kCube) ? sc_z : "0.0")
+     << ");\n";
+
+  const float ox = top.GetOffsetX();
+  const float oy = top.GetOffsetY();
+  const float oz = top.GetOffsetZ();
+  if (dim == FetchOpDimension::kCube) {
+    if (ox != 0.0f) ss << inner << "tc.x += " << FormatFloat(ox) << " * " << dims_var << ".x;\n";
+    if (oy != 0.0f) ss << inner << "tc.y += " << FormatFloat(oy) << " * " << dims_var << ".y;\n";
+    if (top.HasUnnormalizedCoordinates()) {
+      ss << inner << "tc.xy *= " << dims_var << ".xy;\n";
+    }
+    ss << inner << "float3 uv = xe_cube_dir(tc.x, tc.y, tc.z + " << FormatFloat(oz) << ");\n";
+  } else if (dim == FetchOpDimension::k3DOrStacked) {
+    if (top.HasUnnormalizedCoordinates()) {
+      ss << inner << "tc.xyz = (tc.xyz + float3(" << FormatFloat(ox) << ", " << FormatFloat(oy)
+         << ", " << FormatFloat(oz) << ")) * " << dims_var << ".xyz;\n";
+    } else if (ox != 0.0f || oy != 0.0f || oz != 0.0f) {
+      ss << inner << "tc.xyz += float3(" << FormatFloat(ox) << ", " << FormatFloat(oy) << ", "
+         << FormatFloat(oz) << ") * " << dims_var << ".xyz;\n";
+    }
+    ss << inner << "float3 uv = tc.xyz;\n";
+  } else {
+    if (top.HasUnnormalizedCoordinates()) {
+      ss << inner << "tc.xy = (tc.xy + float2(" << FormatFloat(ox) << ", " << FormatFloat(oy)
+         << ")) * " << dims_var << ".xy;\n";
+    } else if (ox != 0.0f || oy != 0.0f) {
+      ss << inner << "tc.xy += float2(" << FormatFloat(ox) << ", " << FormatFloat(oy) << ") * "
+         << dims_var << ".xy;\n";
+    }
+    ss << inner << "float2 uv = tc.xy;\n";
+  }
+
+  if (fcode == FetchOpcode::kGetTextureComputedLOD) {
+    if (is_vs || st.has_flow_control) {
+      ss << inner << "float4 tf_res = float4(0.0, 0.0, 0.0, 0.0);\n";
+    } else {
+      ss << inner << "float tf_l = " << tex_var << ".CalculateLevelOfDetailUnclamped(" << smp_var
+         << ", uv);\n";
+      ss << inner << "float4 tf_res = float4(tf_l, 0.0, 0.0, 0.0);\n";
+    }
+    store_dst("tf_res");
+    ss << indent << "}\n";
+    return;
+  }
+  if (fcode == FetchOpcode::kGetTextureWeights) {
+    ss << inner << "float2 tw = frac(uv / max(" << dims_var << ".xy, 1e-6) - 0.5);\n";
+    ss << inner << "float4 tf_res = float4(tw.x, tw.y, 0.0, 0.0);\n";
+    store_dst("tf_res");
+    ss << indent << "}\n";
+    return;
+  }
+
+  const float instr_bias = top.GetLODBias();
+  const std::string bias_expr = (instr_bias != 0.0f)
+                                    ? ("(" + dims_var + ".w + " + FormatFloat(instr_bias) + ")")
+                                    : (dims_var + ".w");
+  const bool is_3c = (dim == FetchOpDimension::k3DOrStacked || dim == FetchOpDimension::kCube);
+  std::string sample_expr;
+  if (top.HasRegisterGradients()) {
+    const char* gsw = is_3c ? ".xyz" : ".xy";
+    ss << inner << "float gscale = exp2(" << bias_expr << ");\n";
+    sample_expr = tex_var + ".SampleGrad(" + smp_var + ", uv, tex_grad_h" + gsw +
+                  " * gscale, tex_grad_v" + gsw + " * gscale)";
+  } else if (top.IsRegisterLODUsed()) {
+    sample_expr = tex_var + ".SampleLevel(" + smp_var + ", uv, tex_lod + " + bias_expr + ")";
+  } else if (is_vs || st.has_flow_control) {
+    // Avoid FXC X3570 (gradient instruction inside varying loop) and VS Sample restrictions.
+    sample_expr = tex_var + ".SampleLevel(" + smp_var + ", uv, " + bias_expr + ")";
+  } else {
+    sample_expr = tex_var + ".SampleBias(" + smp_var + ", uv, " + bias_expr + ")";
+  }
+
+  ss << inner << "float4 tf_res = xe_apply_tex_swiz(" << sample_expr << ", " << swiz_var << ");\n";
+  store_dst("tf_res");
+  ss << indent << "}\n";
+}
+
+void EmitExecBody(std::ostringstream& ss,
+                  const std::string& indent,
+                  const XenosShaderTranslateInput& input,
+                  const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*>& patch_map,
+                  const PreScanState& st,
+                  uint32_t exec_addr,
+                  uint32_t exec_count,
+                  uint32_t seq,
+                  RawVfetchState& prev_full) {
+  const bool is_vs = (input.stage == XenosShaderStage::kVertex);
+  for (uint32_t k = 0; k < exec_count; ++k, seq >>= 2u) {
+    const uint32_t instr_idx = exec_addr + k;
+    const uint32_t* ptr = input.host_ucode_dwords + static_cast<size_t>(instr_idx) * 3u;
+    if ((seq & 1u) != 0u) {
+      FetchInstruction fop{};
+      std::memcpy(&fop, ptr, sizeof(fop));
+      if (fop.GetOpcode() == FetchOpcode::kVertexFetch) {
+        const uint32_t body_idx = instr_idx >= st.cf_pair_bound ? (instr_idx - st.cf_pair_bound) : 0u;
+        const ResolvedVfetch vf =
+            ResolveVertexFetch(fop.GetVertexFetch(), body_idx, patch_map, input.vertex_decl,
+                               input.override_stream0_stride_dwords, prev_full);
+        EmitVfetchInstruction(ss, indent, vf, st);
+      } else {
+        EmitTfetchInstruction(ss, indent, fop.GetTextureFetch(), st, is_vs);
+      }
+    } else {
+      AluInstruction aop{};
+      std::memcpy(&aop, ptr, sizeof(aop));
+      EmitAluInstruction(ss, indent, aop, st, is_vs);
+    }
+  }
+}
+
+std::string FormatExecCond(const ControlFlowInstruction& cf, bool& out_has_cond) {
+  const ControlFlowOpcode op = cf.GetOpcode();
+  if (op == ControlFlowOpcode::kCondExec || op == ControlFlowOpcode::kCondExecEnd ||
+      op == ControlFlowOpcode::kCondExecPredClean ||
+      op == ControlFlowOpcode::kCondExecPredCleanEnd) {
+    out_has_cond = true;
+    return FormatBoolCond(cf.cond_exec.GetBoolAddress(), cf.cond_exec.GetCondition());
+  }
+  if (op == ControlFlowOpcode::kCondExecPred || op == ControlFlowOpcode::kCondExecPredEnd) {
+    out_has_cond = true;
+    return cf.cond_exec_pred.GetCondition() ? "p0" : "!p0";
+  }
+  out_has_cond = false;
+  return "";
+}
+
+}  // namespace
+
+TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input) {
+  TranslatedHlslResult res;
+  if (input.host_ucode_dwords == nullptr || input.ucode_dword_count < 3u) {
+    res.error = "Empty or null Xenos microcode input";
+    return res;
+  }
+
+  std::unordered_map<uint32_t, const XenosVfetchPatchSlot*> patch_map;
+  for (const XenosVfetchPatchSlot& p : input.vfetch_patches) {
+    patch_map[p.instr_index] = &p;
+  }
+
+  PreScanState st;
+  if (!RunPreScan(input, patch_map, st, res.error)) {
+    return res;
+  }
+
+  const bool is_vs = (input.stage == XenosShaderStage::kVertex);
+  std::ostringstream ss;
+
+  // Resource declarations matching SDL_GPU_SHADERFORMAT_DXBC exact register spaces.
+  if (is_vs) {
+    const uint32_t ns = static_cast<uint32_t>(st.samplers.size());
+    for (const XenosUsedSamplerBinding& sb : st.samplers) {
+      const char* ttype = "Texture2D";
+      if (sb.dimension == 2u) ttype = "Texture3D";
+      else if (sb.dimension == 3u) ttype = "TextureCube";
+      ss << ttype << " tex_" << static_cast<uint32_t>(sb.host_register) << " : register(t"
+         << static_cast<uint32_t>(sb.host_register) << ", space0);\n";
+      ss << "SamplerState smp_" << static_cast<uint32_t>(sb.host_register) << " : register(s"
+         << static_cast<uint32_t>(sb.host_register) << ", space0);\n";
+    }
+    for (const XenosUsedVfetchBinding& vb : st.vfetch_buffers) {
+      ss << "ByteAddressBuffer vb_" << static_cast<uint32_t>(vb.host_register) << " : register(t"
+         << (ns + static_cast<uint32_t>(vb.host_register)) << ", space0);\n";
+    }
+    ss << "cbuffer VsConsts : register(b0, space1) {\n"
+       << "  float4 c[256];\n"
+       << "};\n"
+       << "cbuffer VsMeta : register(b1, space1) {\n"
+       << "  uint4 bools;\n"
+       << "  uint4 loops[4];\n"
+       << "  uint4 vf_info[8];\n"
+       << "  float4 ndc_scale;\n"
+       << "  float4 ndc_offset;\n"
+       << "  uint4 flags;\n"
+       << "};\n";
+  } else {
+    for (const XenosUsedSamplerBinding& sb : st.samplers) {
+      const char* ttype = "Texture2D";
+      if (sb.dimension == 2u) ttype = "Texture3D";
+      else if (sb.dimension == 3u) ttype = "TextureCube";
+      ss << ttype << " tex_" << static_cast<uint32_t>(sb.host_register) << " : register(t"
+         << static_cast<uint32_t>(sb.host_register) << ", space2);\n";
+      ss << "SamplerState smp_" << static_cast<uint32_t>(sb.host_register) << " : register(s"
+         << static_cast<uint32_t>(sb.host_register) << ", space2);\n";
+    }
+    ss << "cbuffer PsConsts : register(b0, space3) {\n"
+       << "  float4 c[256];\n"
+       << "};\n"
+       << "cbuffer PsMeta : register(b1, space3) {\n"
+       << "  uint4 bools;\n"
+       << "  uint4 loops[4];\n"
+       << "  float4 alpha_test;\n"
+       << "  uint4 tex_swiz[16];\n"
+       << "  float4 tex_dims[16];\n"
+       << "};\n";
+  }
+  ss << "\n";
+  EmitHelpers(ss, st);
+  ss << "\n";
+
+  // Stage I/O structs and entry signature.
+  if (is_vs) {
+    ss << "struct VSOut {\n"
+       << "  float4 pos : SV_Position;\n";
+    for (const InterpInfo& out : st.vs_outputs) {
+      ss << "  float4 o_" << static_cast<uint32_t>(out.reg_index) << " : TEXCOORD"
+         << static_cast<uint32_t>(out.semantic_id) << ";\n";
+    }
+    for (uint8_t extra : st.vs_extra_zeros) {
+      ss << "  float4 oz_" << static_cast<uint32_t>(extra) << " : TEXCOORD"
+         << static_cast<uint32_t>(extra) << ";\n";
+    }
+    ss << "};\n\n"
+       << "VSOut main(uint vid : SV_VertexID) {\n"
+       << "  VSOut out_v = (VSOut)0;\n"
+       << "  float4 oPos = float4(0.0, 0.0, 0.0, 1.0);\n";
+  } else {
+    ss << "struct PSIn {\n";
+    for (const InterpInfo& in : st.ps_inputs) {
+      ss << "  float4 in_" << static_cast<uint32_t>(in.reg_index) << " : TEXCOORD"
+         << static_cast<uint32_t>(in.semantic_id) << ";\n";
+    }
+    ss << "  float4 sv_pos : SV_Position;\n";
+    if (st.uses_param_gen) {
+      ss << "  bool is_front : SV_IsFrontFace;\n";
+    }
+    ss << "};\n\n"
+       << "struct PSOut {\n"
+       << "  float4 color0 : SV_Target0;\n";
+    if (st.writes_depth) {
+      ss << "  float depth : SV_Depth;\n";
+    }
+    ss << "};\n\n"
+       << "PSOut main(PSIn in_p) {\n"
+       << "  PSOut out_p = (PSOut)0;\n"
+       << "  float4 oC0 = float4(0.0, 0.0, 0.0, 0.0);\n";
+    if (st.writes_depth) {
+      ss << "  float oDepth = 0.0;\n";
+    }
+  }
+
+  // GPRs and implicit Xenos machine registers.
+  ss << "  float4 r[" << st.num_regs << "];\n"
+     << "  [unroll] for (uint ri = 0u; ri < " << st.num_regs << "u; ++ri) {\n"
+     << "    r[ri] = float4(0.0, 0.0, 0.0, 0.0);\n"
+     << "  }\n";
+  if (is_vs) {
+    ss << "  r[0] = float4((float)((int)vid + (int)flags.y), 0.0, 0.0, 0.0);\n";
+  } else {
+    for (const InterpInfo& in : st.ps_inputs) {
+      if (in.reg_index < st.num_regs) {
+        ss << "  r[" << static_cast<uint32_t>(in.reg_index) << "] = in_p.in_"
+           << static_cast<uint32_t>(in.reg_index) << ";\n";
+      }
+    }
+    if (st.uses_param_gen) {
+      ss << "  r[" << static_cast<uint32_t>(st.param_gen_pos)
+         << "] = float4(in_p.is_front ? floor(in_p.sv_pos.x) : -floor(in_p.sv_pos.x), "
+            "floor(in_p.sv_pos.y), 0.0, 0.0);\n";
+    }
+  }
+  if (st.uses_ps) ss << "  float ps = 0.0;\n";
+  if (st.uses_p0) ss << "  bool p0 = false;\n";
+  if (st.uses_a0) ss << "  int a0 = 0;\n";
+  if (st.uses_aL) ss << "  int aL = 0;\n";
+  if (st.uses_vfetch) ss << "  int vf_byte_addr = 0;\n";
+  if (st.uses_tex_lod_grad) {
+    ss << "  float tex_lod = 0.0;\n"
+       << "  float3 tex_grad_h = float3(0.0, 0.0, 0.0);\n"
+       << "  float3 tex_grad_v = float3(0.0, 0.0, 0.0);\n";
+  }
+
+  // Pass 2: emit CF body (straight-line when branchless, switch(pc) state machine when loops/calls/jumps exist).
+  RawVfetchState prev_full;
+  if (!st.has_flow_control) {
+    const bool wrap_do = st.has_cond_exec_end;
+    if (wrap_do) {
+      ss << "  do {\n";
+    }
+    const std::string base_ind = wrap_do ? "    " : "  ";
+    bool ended = false;
+    for (uint32_t i = 0; i < st.cf_pair_bound && !ended; ++i) {
+      ControlFlowInstruction ab[2]{};
+      UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+      for (uint32_t j = 0; j < 2u && !ended; ++j) {
+        const ControlFlowInstruction& cf = ab[j];
+        uint32_t exec_addr = 0u;
+        uint32_t exec_count = 0u;
+        uint32_t seq = 0u;
+        bool is_end = false;
+        if (!ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+          continue;
+        }
+        bool has_cond = false;
+        const std::string cond = FormatExecCond(cf, has_cond);
+        if (has_cond) {
+          ss << base_ind << "if (" << cond << ") {\n";
+          EmitExecBody(ss, base_ind + "  ", input, patch_map, st, exec_addr, exec_count, seq,
+                       prev_full);
+          if (is_end) {
+            ss << base_ind << "  break;\n";
+          }
+          ss << base_ind << "}\n";
+        } else {
+          EmitExecBody(ss, base_ind, input, patch_map, st, exec_addr, exec_count, seq, prev_full);
+          if (is_end) {
+            ended = true;
+          }
+        }
+      }
+    }
+    if (wrap_do) {
+      ss << "  } while (false);\n";
+    }
+  } else {
+    ss << "  uint pc = 0u;\n"
+       << "  uint call_stack[4] = {0u, 0u, 0u, 0u};\n"
+       << "  uint call_sp = 0u;\n"
+       << "  int loop_cnt[4] = {0, 0, 0, 0};\n"
+       << "  int loop_al[4] = {0, 0, 0, 0};\n"
+       << "  uint loop_sp = 0u;\n"
+       << "  uint cf_guard = 0u;\n"
+       << "  [loop] while (pc != 0xFFFFFFFFu && cf_guard < " << kCfGuardLimit << "u) {\n"
+       << "    cf_guard++;\n"
+       << "    [branch] switch (pc) {\n";
+
+    for (uint32_t i = 0; i < st.cf_pair_bound; ++i) {
+      ControlFlowInstruction ab[2]{};
+      UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+      for (uint32_t j = 0; j < 2u; ++j) {
+        const uint32_t cf_idx = i * 2u + j;
+        const uint32_t next_pc = (cf_idx + 1u < st.cf_count) ? (cf_idx + 1u) : 0xFFFFFFFFu;
+        const ControlFlowInstruction& cf = ab[j];
+        const ControlFlowOpcode op = cf.GetOpcode();
+        ss << "      case " << cf_idx << "u: {\n";
+
+        uint32_t exec_addr = 0u;
+        uint32_t exec_count = 0u;
+        uint32_t seq = 0u;
+        bool is_end = false;
+        if (ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+          bool has_cond = false;
+          const std::string cond = FormatExecCond(cf, has_cond);
+          if (has_cond) {
+            ss << "        if (" << cond << ") {\n";
+            EmitExecBody(ss, "          ", input, patch_map, st, exec_addr, exec_count, seq,
+                         prev_full);
+            ss << "          pc = " << (is_end ? "0xFFFFFFFFu" : (std::to_string(next_pc) + "u"))
+               << ";\n"
+               << "        } else {\n"
+               << "          pc = " << next_pc << "u;\n"
+               << "        }\n"
+               << "        break;\n";
+          } else {
+            EmitExecBody(ss, "        ", input, patch_map, st, exec_addr, exec_count, seq,
+                         prev_full);
+            ss << "        pc = " << (is_end ? "0xFFFFFFFFu" : (std::to_string(next_pc) + "u"))
+               << ";\n"
+               << "        break;\n";
+          }
+        } else if (op == ControlFlowOpcode::kLoopStart) {
+          const uint32_t lid = cf.loop_start.GetLoopID();
+          const uint32_t skip = cf.loop_start.GetAddress();
+          ss << "        uint lc = loops[" << (lid >> 2u) << "][" << (lid & 3u) << "];\n"
+             << "        uint lcnt = lc & 0xFFu;\n"
+             << "        if (lcnt == 0u) {\n"
+             << "          pc = " << skip << "u;\n"
+             << "        } else {\n"
+             << "          if (loop_sp < 4u) {\n"
+             << "            loop_cnt[loop_sp] = (int)lcnt;\n"
+             << "            loop_al[loop_sp] = aL;\n"
+             << "            loop_sp++;\n"
+             << "          }\n";
+          if (!cf.loop_start.IsRepeat()) {
+            ss << "          aL = (int)((lc >> 8u) & 0xFFu);\n";
+          }
+          ss << "          pc = " << next_pc << "u;\n"
+             << "        }\n"
+             << "        break;\n";
+        } else if (op == ControlFlowOpcode::kLoopEnd) {
+          const uint32_t lid = cf.loop_end.GetLoopID();
+          const uint32_t body_pc = cf.loop_end.GetAddress();
+          ss << "        uint lc = loops[" << (lid >> 2u) << "][" << (lid & 3u) << "];\n"
+             << "        uint lidx = (loop_sp > 0u) ? (loop_sp - 1u) : 0u;\n"
+             << "        int lrem = loop_cnt[lidx] - 1;\n"
+             << "        loop_cnt[lidx] = lrem;\n";
+          if (cf.loop_end.IsPredicatedBreak()) {
+            ss << "        bool do_brk = (lrem <= 0) || "
+               << (cf.loop_end.GetCondition() ? "p0" : "!p0") << ";\n";
+          } else {
+            ss << "        bool do_brk = (lrem <= 0);\n";
+          }
+          ss << "        if (do_brk) {\n"
+             << "          if (loop_sp > 0u) { loop_sp--; aL = loop_al[loop_sp]; }\n"
+             << "          pc = " << next_pc << "u;\n"
+             << "        } else {\n"
+             << "          int lstep = ((int)(lc << 8u)) >> 24;\n"
+             << "          aL += lstep;\n"
+             << "          pc = " << body_pc << "u;\n"
+             << "        }\n"
+             << "        break;\n";
+        } else if (op == ControlFlowOpcode::kCondCall) {
+          const uint32_t target = cf.cond_call.GetAddress();
+          std::string cond = "true";
+          if (!cf.cond_call.IsUnconditional()) {
+            cond = cf.cond_call.IsPredicated()
+                       ? (cf.cond_call.GetCondition() ? "p0" : "!p0")
+                       : FormatBoolCond(cf.cond_call.GetBoolAddress(), cf.cond_call.GetCondition());
+          }
+          ss << "        if (" << cond << ") {\n"
+             << "          if (call_sp < 4u) { call_stack[call_sp] = " << next_pc
+             << "u; call_sp++; }\n"
+             << "          pc = " << target << "u;\n"
+             << "        } else {\n"
+             << "          pc = " << next_pc << "u;\n"
+             << "        }\n"
+             << "        break;\n";
+        } else if (op == ControlFlowOpcode::kReturn) {
+          ss << "        if (call_sp > 0u) { call_sp--; pc = call_stack[call_sp]; }\n"
+             << "        else { pc = 0xFFFFFFFFu; }\n"
+             << "        break;\n";
+        } else if (op == ControlFlowOpcode::kCondJmp) {
+          const uint32_t target = cf.cond_jmp.GetAddress();
+          std::string cond = "true";
+          if (!cf.cond_jmp.IsUnconditional()) {
+            cond = cf.cond_jmp.IsPredicated()
+                       ? (cf.cond_jmp.GetCondition() ? "p0" : "!p0")
+                       : FormatBoolCond(cf.cond_jmp.GetBoolAddress(), cf.cond_jmp.GetCondition());
+          }
+          ss << "        if (" << cond << ") { pc = " << target << "u; }\n"
+             << "        else { pc = " << next_pc << "u; }\n"
+             << "        break;\n";
+        } else {
+          ss << "        pc = " << next_pc << "u;\n"
+             << "        break;\n";
+        }
+        ss << "      }\n";
+      }
+    }
+    ss << "      default:\n"
+       << "        pc = 0xFFFFFFFFu; break;\n"
+       << "    }\n"
+       << "  }\n";
+  }
+
+  // Stage epilogue.
+  if (is_vs) {
+    ss << "  if ((flags.x & 0x400u) == 0u && oPos.w != 0.0) {\n"
+       << "    oPos.w = 1.0 / oPos.w;\n"
+       << "  }\n"
+       << "  if ((flags.x & 0x100u) != 0u) {\n"
+       << "    oPos.xy *= oPos.w;\n"
+       << "  }\n"
+       << "  if ((flags.x & 0x200u) != 0u) {\n"
+       << "    oPos.z *= oPos.w;\n"
+       << "  }\n"
+       << "  oPos.xyz = oPos.xyz * ndc_scale.xyz + ndc_offset.xyz * oPos.w;\n"
+       << "  out_v.pos = oPos;\n"
+       << "  return out_v;\n"
+       << "}\n";
+  } else {
+    ss << "  if (alpha_test.x > 0.5) {\n"
+       << "    uint af = (uint)(alpha_test.y + 0.5);\n"
+       << "    float a = oC0.a;\n"
+       << "    float rref = alpha_test.z;\n"
+       << "    bool alpha_pass = true;\n"
+       << "    if (af == 0u) alpha_pass = false;\n"
+       << "    else if (af == 1u) alpha_pass = (a < rref);\n"
+       << "    else if (af == 2u) alpha_pass = (a == rref);\n"
+       << "    else if (af == 3u) alpha_pass = (a <= rref);\n"
+       << "    else if (af == 4u) alpha_pass = (a > rref);\n"
+       << "    else if (af == 5u) alpha_pass = (a != rref);\n"
+       << "    else if (af == 6u) alpha_pass = (a >= rref);\n"
+       << "    if (!alpha_pass) discard;\n"
+       << "  }\n"
+       << "  float exp_scale = (alpha_test.w != 0.0) ? alpha_test.w : 1.0;\n"
+       << "  out_p.color0 = oC0 * exp_scale;\n";
+    if (st.writes_depth) {
+      ss << "  out_p.depth = saturate(oDepth);\n";
+    }
+    ss << "  return out_p;\n"
+       << "}\n";
+  }
+
+  res.ok = true;
+  res.hlsl = ss.str();
+  res.num_samplers = static_cast<uint32_t>(st.samplers.size());
+  res.num_storage_buffers = static_cast<uint32_t>(st.vfetch_buffers.size());
+  res.num_uniform_buffers = 2u;
+  res.samplers = std::move(st.samplers);
+  res.vfetch_buffers = std::move(st.vfetch_buffers);
+  res.semantic_ids = std::move(st.semantic_ids);
+  res.writes_depth = st.writes_depth;
+  res.uses_discard = st.uses_discard;
+  res.uses_param_gen = st.uses_param_gen;
+  res.param_gen_pos = st.param_gen_pos;
+  return res;
+}
+
+}  // namespace doa4::native_render

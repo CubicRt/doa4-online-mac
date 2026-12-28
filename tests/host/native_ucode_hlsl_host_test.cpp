@@ -1,0 +1,1227 @@
+// Host test for src/render/doa4_native_ucode_hlsl.h/.cpp (Xenos ucode -> HLSL SM5_1 translator).
+// Built and run by run_native_ucode_hlsl_test.bat (uses rex::xenos headers from %REXSDK_DIR%).
+// Zero game bytes: all Xenos microcode sequences are hand-assembled synthetic instructions.
+
+#include "render/doa4_native_ucode_hlsl.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include <rex/xenos/fetch.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/state.h>
+#include <rex/xenos/ucode.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using doa4::native_render::GuestVertexDeclKey;
+using doa4::native_render::GuestVertexElement;
+using doa4::native_render::kTranslatorVersion;
+using doa4::native_render::Native3DPsMetaUniforms;
+using doa4::native_render::Native3DVsMetaUniforms;
+using doa4::native_render::TranslatedHlslResult;
+using doa4::native_render::TranslateXenosUcodeToHlsl;
+using doa4::native_render::XenosInterpolatorBinding;
+using doa4::native_render::XenosShaderStage;
+using doa4::native_render::XenosShaderTranslateInput;
+using doa4::native_render::XenosVfetchPatchSlot;
+using rex::xenos::FetchOpDimension;
+using rex::xenos::SignedRepeatingFractionMode;
+using rex::xenos::VertexFormat;
+using rex::xenos::ucode::AluScalarOpcode;
+using rex::xenos::ucode::AluVectorOpcode;
+using rex::xenos::ucode::ControlFlowOpcode;
+using rex::xenos::ucode::ExportRegister;
+using rex::xenos::ucode::FetchDestinationSwizzle;
+using rex::xenos::ucode::FetchOpcode;
+
+struct CompiledShaderCase {
+  std::string name;
+  XenosShaderStage stage;
+  std::string hlsl;
+};
+
+std::vector<CompiledShaderCase> g_compiled_shaders;
+
+struct RawCf {
+  uint32_t d0 = 0;
+  uint32_t d1 = 0;
+};
+
+struct RawInstr {
+  uint32_t d0 = 0;
+  uint32_t d1 = 0;
+  uint32_t d2 = 0;
+};
+
+bool Contains(const std::string& haystack, const char* needle) {
+  return haystack.find(needle) != std::string::npos;
+}
+
+void PackCfPair(const RawCf& a, const RawCf& b, uint32_t out[3]) {
+  out[0] = a.d0;
+  out[1] = (a.d1 & 0xFFFFu) | ((b.d0 & 0xFFFFu) << 16);
+  out[2] = ((b.d0 >> 16) & 0xFFFFu) | ((b.d1 & 0xFFFFu) << 16);
+}
+
+std::vector<uint32_t> BuildShader(const std::vector<RawCf>& cfs,
+                                  const std::vector<RawInstr>& body) {
+  std::vector<RawCf> padded = cfs;
+  if ((padded.size() & 1u) != 0u) {
+    padded.push_back(RawCf{0u, static_cast<uint32_t>(ControlFlowOpcode::kNop) << 12});
+  }
+  std::vector<uint32_t> out;
+  out.reserve((padded.size() / 2u + body.size()) * 3u);
+  for (size_t i = 0; i < padded.size(); i += 2u) {
+    uint32_t pair[3]{};
+    PackCfPair(padded[i], padded[i + 1u], pair);
+    out.push_back(pair[0]);
+    out.push_back(pair[1]);
+    out.push_back(pair[2]);
+  }
+  for (const RawInstr& ins : body) {
+    out.push_back(ins.d0);
+    out.push_back(ins.d1);
+    out.push_back(ins.d2);
+  }
+  return out;
+}
+
+RawCf MakeCfExec(uint32_t addr, uint32_t count, uint32_t seq, bool is_end, bool pred_clean = true) {
+  RawCf cf;
+  cf.d0 = (addr & 0xFFFu) | ((count & 0x7u) << 12) | ((seq & 0xFFFu) << 16);
+  const ControlFlowOpcode op = is_end ? ControlFlowOpcode::kExecEnd : ControlFlowOpcode::kExec;
+  cf.d1 = ((pred_clean ? 1u : 0u) << 9) | (static_cast<uint32_t>(op) << 12);
+  return cf;
+}
+
+RawCf MakeCfCondExec(uint32_t addr,
+                     uint32_t count,
+                     uint32_t seq,
+                     uint32_t bool_addr,
+                     bool cond,
+                     bool is_end,
+                     bool pred_clean = false) {
+  RawCf cf;
+  cf.d0 = (addr & 0xFFFu) | ((count & 0x7u) << 12) | ((seq & 0xFFFu) << 16);
+  ControlFlowOpcode op = ControlFlowOpcode::kCondExec;
+  if (pred_clean) {
+    op = is_end ? ControlFlowOpcode::kCondExecPredCleanEnd : ControlFlowOpcode::kCondExecPredClean;
+  } else {
+    op = is_end ? ControlFlowOpcode::kCondExecEnd : ControlFlowOpcode::kCondExec;
+  }
+  cf.d1 = ((bool_addr & 0xFFu) << 2) | ((cond ? 1u : 0u) << 10) |
+          (static_cast<uint32_t>(op) << 12);
+  return cf;
+}
+
+RawCf MakeCfLoopStart(uint32_t skip_addr, uint32_t loop_id, bool is_repeat = false) {
+  RawCf cf;
+  cf.d0 = (skip_addr & 0x1FFFu) | ((is_repeat ? 1u : 0u) << 13) | ((loop_id & 0x1Fu) << 16);
+  cf.d1 = static_cast<uint32_t>(ControlFlowOpcode::kLoopStart) << 12;
+  return cf;
+}
+
+RawCf MakeCfLoopEnd(uint32_t body_addr, uint32_t loop_id, bool pred_break = false, bool cond = true) {
+  RawCf cf;
+  cf.d0 = (body_addr & 0x1FFFu) | ((loop_id & 0x1Fu) << 16) | ((pred_break ? 1u : 0u) << 21);
+  cf.d1 = ((cond ? 1u : 0u) << 10) | (static_cast<uint32_t>(ControlFlowOpcode::kLoopEnd) << 12);
+  return cf;
+}
+
+RawCf MakeCfCondCall(uint32_t target,
+                     bool uncond,
+                     bool predicated = false,
+                     uint32_t bool_addr = 0u,
+                     bool cond = true) {
+  RawCf cf;
+  cf.d0 = (target & 0x1FFFu) | ((uncond ? 1u : 0u) << 13) | ((predicated ? 1u : 0u) << 14);
+  cf.d1 = ((bool_addr & 0xFFu) << 2) | ((cond ? 1u : 0u) << 10) |
+          (static_cast<uint32_t>(ControlFlowOpcode::kCondCall) << 12);
+  return cf;
+}
+
+RawCf MakeCfReturn() {
+  RawCf cf;
+  cf.d1 = static_cast<uint32_t>(ControlFlowOpcode::kReturn) << 12;
+  return cf;
+}
+
+RawCf MakeCfCondJmp(uint32_t target,
+                    bool uncond,
+                    bool predicated = false,
+                    uint32_t bool_addr = 0u,
+                    bool cond = true) {
+  RawCf cf;
+  cf.d0 = (target & 0x1FFFu) | ((uncond ? 1u : 0u) << 13) | ((predicated ? 1u : 0u) << 14);
+  cf.d1 = ((bool_addr & 0xFFu) << 2) | ((cond ? 1u : 0u) << 10) |
+          (static_cast<uint32_t>(ControlFlowOpcode::kCondJmp) << 12);
+  return cf;
+}
+
+// Sequence bits: 2 bits per instruction, bit 0 = fetch (1) / ALU (0), bit 1 = serialize.
+uint32_t MakeSeq(std::initializer_list<bool> is_fetch) {
+  uint32_t seq = 0u;
+  uint32_t shift = 0u;
+  for (bool f : is_fetch) {
+    if (f) {
+      seq |= (1u << shift);
+    }
+    shift += 2u;
+  }
+  return seq;
+}
+
+uint32_t MakeFetchDstSwiz(FetchDestinationSwizzle x,
+                          FetchDestinationSwizzle y,
+                          FetchDestinationSwizzle z,
+                          FetchDestinationSwizzle w) {
+  return static_cast<uint32_t>(x) | (static_cast<uint32_t>(y) << 3) |
+         (static_cast<uint32_t>(z) << 6) | (static_cast<uint32_t>(w) << 9);
+}
+
+uint32_t MakeTexSrcSwiz(uint32_t x, uint32_t y, uint32_t z) {
+  return (x & 3u) | ((y & 3u) << 2) | ((z & 3u) << 4);
+}
+
+// Encodes component-relative ALU swizzle from desired absolute components (0=x,1=y,2=z,3=w).
+uint32_t MakeRelSwiz(uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+  return ((x - 0u) & 3u) | (((y - 1u) & 3u) << 2) | (((z - 2u) & 3u) << 4) |
+         (((w - 3u) & 3u) << 6);
+}
+
+// Encodes scalar ALU swizzle where a = component 3 (W) and b = component 0 (X).
+uint32_t MakeScaSwiz(uint32_t a, uint32_t b = 0u) {
+  return MakeRelSwiz(b, 1u, 2u, a);
+}
+
+RawInstr MakeVfetch(bool is_mini,
+                    uint32_t vf_slot,
+                    uint32_t src_reg,
+                    uint32_t src_swiz,
+                    uint32_t dst_reg,
+                    uint32_t dst_swiz,
+                    VertexFormat fmt,
+                    bool is_signed,
+                    bool is_integer,
+                    SignedRepeatingFractionMode rf_mode,
+                    bool rounded,
+                    uint32_t stride_dwords,
+                    int32_t offset_dwords,
+                    int32_t exp_adjust = 0) {
+  const uint32_t const_index = vf_slot / 3u;
+  const uint32_t const_index_sel = vf_slot % 3u;
+  RawInstr ins;
+  ins.d0 = static_cast<uint32_t>(FetchOpcode::kVertexFetch) | ((src_reg & 0x3Fu) << 5) |
+           ((dst_reg & 0x3Fu) << 12) | (1u << 19) | ((const_index & 0x1Fu) << 20) |
+           ((const_index_sel & 0x3u) << 25) | ((src_swiz & 0x3u) << 30);
+  ins.d1 = (dst_swiz & 0xFFFu) | ((is_signed ? 1u : 0u) << 12) | ((is_integer ? 1u : 0u) << 13) |
+           (static_cast<uint32_t>(rf_mode) << 14) | ((rounded ? 1u : 0u) << 15) |
+           (static_cast<uint32_t>(fmt) << 16) |
+           ((static_cast<uint32_t>(exp_adjust) & 0x3Fu) << 24) | ((is_mini ? 1u : 0u) << 30);
+  ins.d2 = (stride_dwords & 0xFFu) | ((static_cast<uint32_t>(offset_dwords) & 0x7FFFFFu) << 8);
+  return ins;
+}
+
+RawInstr MakeTfetch(FetchOpcode opcode,
+                    uint32_t tf_slot,
+                    FetchOpDimension dim,
+                    uint32_t src_reg,
+                    uint32_t src_swiz,
+                    uint32_t dst_reg,
+                    uint32_t dst_swiz,
+                    bool denorm = false,
+                    bool use_reg_lod = false,
+                    bool use_reg_grad = false,
+                    int32_t lod_bias_16ths = 0,
+                    int32_t off_x_2 = 0,
+                    int32_t off_y_2 = 0,
+                    int32_t off_z_2 = 0) {
+  RawInstr ins;
+  ins.d0 = static_cast<uint32_t>(opcode) | ((src_reg & 0x3Fu) << 5) | ((dst_reg & 0x3Fu) << 12) |
+           (1u << 19) | ((tf_slot & 0x1Fu) << 20) | ((denorm ? 1u : 0u) << 25) |
+           ((src_swiz & 0x3Fu) << 26);
+  // mag/min/mip=kUseFetchConst(3), aniso=kUseFetchConst(7), arb=kUseFetchConst(7), vol=3.
+  ins.d1 = (dst_swiz & 0xFFFu) | (3u << 12) | (3u << 14) | (3u << 16) | (7u << 18) | (7u << 21) |
+           (3u << 24) | (3u << 26) | ((use_reg_lod ? 1u : 0u) << 29);
+  ins.d2 = (use_reg_grad ? 1u : 0u) | ((static_cast<uint32_t>(lod_bias_16ths) & 0x7Fu) << 2) |
+           (static_cast<uint32_t>(dim) << 14) | ((static_cast<uint32_t>(off_x_2) & 0x1Fu) << 16) |
+           ((static_cast<uint32_t>(off_y_2) & 0x1Fu) << 21) |
+           ((static_cast<uint32_t>(off_z_2) & 0x1Fu) << 26);
+  return ins;
+}
+
+struct AluSpec {
+  AluVectorOpcode vec_op = AluVectorOpcode::kMax;
+  uint32_t vec_dst = 0u;
+  uint32_t vec_mask = 0u;
+  bool vec_dst_rel = false;
+  bool vec_clamp = false;
+
+  AluScalarOpcode sca_op = AluScalarOpcode::kRetainPrev;
+  uint32_t sca_dst = 0u;
+  uint32_t sca_mask = 0u;
+  bool sca_dst_rel = false;
+  bool sca_clamp = false;
+
+  bool is_export = false;
+  bool abs_constants = false;
+  bool const0_rel = false;
+  bool const1_rel = false;
+  bool const_addr_a0 = false;
+  bool predicated = false;
+  bool pred_cond = true;
+
+  bool s1_temp = true;
+  uint32_t s1_reg = 0u;
+  uint32_t s1_swiz = 0u;
+  bool s1_neg = false;
+
+  bool s2_temp = true;
+  uint32_t s2_reg = 0u;
+  uint32_t s2_swiz = 0u;
+  bool s2_neg = false;
+
+  bool s3_temp = true;
+  uint32_t s3_reg = 0u;
+  uint32_t s3_swiz = 0u;
+  bool s3_neg = false;
+};
+
+RawInstr MakeAlu(const AluSpec& s) {
+  RawInstr ins;
+  ins.d0 = (s.vec_dst & 0x3Fu) | ((s.vec_dst_rel ? 1u : 0u) << 6) |
+           ((s.abs_constants ? 1u : 0u) << 7) | ((s.sca_dst & 0x3Fu) << 8) |
+           ((s.sca_dst_rel ? 1u : 0u) << 14) | ((s.is_export ? 1u : 0u) << 15) |
+           ((s.vec_mask & 0xFu) << 16) | ((s.sca_mask & 0xFu) << 20) |
+           ((s.vec_clamp ? 1u : 0u) << 24) | ((s.sca_clamp ? 1u : 0u) << 25) |
+           (static_cast<uint32_t>(s.sca_op) << 26);
+  ins.d1 = (s.s3_swiz & 0xFFu) | ((s.s2_swiz & 0xFFu) << 8) | ((s.s1_swiz & 0xFFu) << 16) |
+           ((s.s3_neg ? 1u : 0u) << 24) | ((s.s2_neg ? 1u : 0u) << 25) |
+           ((s.s1_neg ? 1u : 0u) << 26) | ((s.pred_cond ? 1u : 0u) << 27) |
+           ((s.predicated ? 1u : 0u) << 28) | ((s.const_addr_a0 ? 1u : 0u) << 29) |
+           ((s.const1_rel ? 1u : 0u) << 30) | ((s.const0_rel ? 1u : 0u) << 31);
+  ins.d2 = (s.s3_reg & 0xFFu) | ((s.s2_reg & 0xFFu) << 8) | ((s.s1_reg & 0xFFu) << 16) |
+           (static_cast<uint32_t>(s.vec_op) << 24) | ((s.s3_temp ? 1u : 0u) << 29) |
+           ((s.s2_temp ? 1u : 0u) << 30) | ((s.s1_temp ? 1u : 0u) << 31);
+  return ins;
+}
+
+RawInstr MakeAluMov(uint32_t dst, uint32_t mask, uint32_t src_reg, uint32_t src_swiz = 0u) {
+  AluSpec s;
+  s.vec_op = AluVectorOpcode::kMax;
+  s.vec_dst = dst;
+  s.vec_mask = mask;
+  s.s1_temp = true;
+  s.s1_reg = src_reg;
+  s.s1_swiz = src_swiz;
+  s.s2_temp = true;
+  s.s2_reg = src_reg;
+  s.s2_swiz = src_swiz;
+  return MakeAlu(s);
+}
+
+RawInstr MakeAluExportMov(uint32_t exp_reg, uint32_t mask, uint32_t src_reg) {
+  AluSpec s;
+  s.is_export = true;
+  s.vec_op = AluVectorOpcode::kMax;
+  s.vec_dst = exp_reg;
+  s.vec_mask = mask;
+  s.s1_temp = true;
+  s.s1_reg = src_reg;
+  s.s2_temp = true;
+  s.s2_reg = src_reg;
+  return MakeAlu(s);
+}
+
+RawInstr MakeAluConstRegScalar(AluScalarOpcode op,
+                               uint32_t sca_dst,
+                               uint32_t sca_mask,
+                               uint32_t const_reg,
+                               uint32_t temp_reg,
+                               uint32_t const_comp,
+                               uint32_t temp_comp) {
+  AluSpec s;
+  const uint32_t op_val = static_cast<uint32_t>(op);
+  // Per AluInstruction::GetScalarConstRegOpSrcTempReg(): bit0 = op&1, bit1 = src3_sel, bits2..5 = src3_swiz[2..5].
+  CHECK((op_val & 1u) == (temp_reg & 1u));
+  s.sca_op = op;
+  s.sca_dst = sca_dst;
+  s.sca_mask = sca_mask;
+  s.s3_temp = ((temp_reg >> 1) & 1u) != 0u;
+  s.s3_reg = const_reg;
+  // Low 2 bits of src3_swiz carry temp_comp (rel to X=0); bits 2..5 carry temp_reg[2..5]; bits 6..7 carry const_comp (rel to W=3).
+  s.s3_swiz = (temp_comp & 3u) | (temp_reg & 0x3Cu) | (((const_comp - 3u) & 3u) << 6);
+  return MakeAlu(s);
+}
+
+void RecordCompiled(const char* name, XenosShaderStage stage, const TranslatedHlslResult& res) {
+  if (res.ok) {
+    g_compiled_shaders.push_back(CompiledShaderCase{name, stage, res.hlsl});
+  }
+}
+
+void TestMetaUniformAbi() {
+  static_assert(sizeof(Native3DVsMetaUniforms) == 256u);
+  static_assert(sizeof(Native3DVsMetaUniforms) % 16u == 0u);
+  static_assert(sizeof(Native3DPsMetaUniforms) == 608u);
+  static_assert(sizeof(Native3DPsMetaUniforms) % 16u == 0u);
+  CHECK(kTranslatorVersion >= 1u);
+
+  XenosShaderTranslateInput empty_in;
+  const TranslatedHlslResult empty_res = TranslateXenosUcodeToHlsl(empty_in);
+  CHECK(!empty_res.ok);
+  CHECK(!empty_res.error.empty());
+}
+
+void TestSimpleVsVfetchAndPosExport() {
+  // CF 0: exec addr=1, count=2, fetch0 (vfetch_full vf95 FLOAT3 -> r0.xyz,1), fetch1 (vfetch_mini FLOAT2 -> r0.xy,0,1 overwriting r0!)
+  // CF 1: exec addr=3, count=6, alu dp4 c0..c3 -> r1.xyzw, export oPos(62), export o0(0)
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({true, true}), false),
+      MakeCfExec(3u, 6u, MakeSeq({false, false, false, false, false, false}), true),
+  };
+
+  std::vector<RawInstr> body;
+  // 0: vfetch_full vf95, src r0.x, dst r0.xyz1, FLOAT3 stride=8 offset=0
+  body.push_back(MakeVfetch(false, 95u, 0u, 0u, 0u,
+                            MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::k1),
+                            VertexFormat::k_32_32_32_FLOAT, false, false,
+                            SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0));
+  // 1: vfetch_mini dst r0.xy01 (overwrites r0!), FLOAT2 offset=3
+  body.push_back(MakeVfetch(true, 0u, 0u, 0u, 0u,
+                            MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::k0,
+                                             FetchDestinationSwizzle::k1),
+                            VertexFormat::k_32_32_FLOAT, false, false,
+                            SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 3));
+  // 2..5: dp4 r1.{x,y,z,w}, r0, c{0,1,2,3}
+  for (uint32_t row = 0; row < 4u; ++row) {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kDp4;
+    s.vec_dst = 1u;
+    s.vec_mask = 1u << row;
+    s.s1_temp = true;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = row;
+    body.push_back(MakeAlu(s));
+  }
+  // 6: export oPos = r1.xyzw
+  body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u));
+  // 7: export o0 = r0.xyzw
+  body.push_back(
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator0), 0xFu, 0u));
+
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 3u;
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+  in.extra_zero_vs_semantics.push_back(81u);
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(res.num_storage_buffers == 1u);
+  CHECK(res.num_samplers == 0u);
+  CHECK(res.num_uniform_buffers == 2u);
+  CHECK(res.vfetch_buffers.size() == 1u);
+  CHECK(res.vfetch_buffers[0].vf_slot == 95u);
+  CHECK(res.vfetch_buffers[0].host_register == 0u);
+  CHECK(Contains(res.hlsl, "ByteAddressBuffer vb_0 : register(t0, space0)"));
+  CHECK(Contains(res.hlsl, "cbuffer VsConsts : register(b0, space1)"));
+  CHECK(Contains(res.hlsl, "cbuffer VsMeta : register(b1, space1)"));
+  CHECK(Contains(res.hlsl, "SV_VertexID"));
+  CHECK(Contains(res.hlsl, "SV_Position"));
+  CHECK(Contains(res.hlsl, "TEXCOORD80"));
+  CHECK(Contains(res.hlsl, "TEXCOORD81"));
+  CHECK(Contains(res.hlsl, "vf_byte_addr"));
+  CHECK(Contains(res.hlsl, "flags.x & 0x400u"));
+  CHECK(Contains(res.hlsl, "flags.x & 0x100u"));
+  CHECK(Contains(res.hlsl, "flags.x & 0x200u"));
+  CHECK(Contains(res.hlsl, "ndc_scale"));
+  CHECK(Contains(res.hlsl, "ndc_offset"));
+  CHECK(res.semantic_ids.size() == 2u);
+  CHECK(res.semantic_ids[0] == 80u);
+  CHECK(res.semantic_ids[1] == 81u);
+  RecordCompiled("simple_vs_vfetch_and_pos_export", XenosShaderStage::kVertex, res);
+}
+
+void TestAluSimultaneousVecScalarRw() {
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 3u, MakeSeq({false, false, false}), true),
+  };
+  AluSpec dual;
+  dual.vec_op = AluVectorOpcode::kMul;
+  dual.vec_dst = 0u;
+  dual.vec_mask = 0x7u;  // r0.xyz
+  dual.s1_temp = true;
+  dual.s1_reg = 0u;
+  dual.s2_temp = true;
+  dual.s2_reg = 1u;
+  dual.sca_op = AluScalarOpcode::kAdds;
+  dual.sca_dst = 0u;
+  dual.sca_mask = 0x8u;  // r0.w
+  dual.s3_temp = true;
+  dual.s3_reg = 0u;
+  dual.s3_swiz = MakeScaSwiz(0u, 1u);  // r0.x + r0.y
+
+  std::vector<RawInstr> body = {
+      MakeAlu(dual),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator0), 0xFu, 0u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 3u;
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  const size_t pos_vec = res.hlsl.find("float4 vec_res");
+  const size_t pos_sca = res.hlsl.find("float sca_res");
+  const size_t pos_assign_vec = res.hlsl.find("r[0].xyz = vec_res");
+  const size_t pos_assign_sca = res.hlsl.find("r[0].w = sca_res");
+  CHECK(pos_vec != std::string::npos);
+  CHECK(pos_sca != std::string::npos);
+  CHECK(pos_assign_vec != std::string::npos);
+  CHECK(pos_assign_sca != std::string::npos);
+  CHECK(pos_vec < pos_assign_vec);
+  CHECK(pos_sca < pos_assign_vec);
+  CHECK(pos_vec < pos_assign_sca);
+  CHECK(pos_sca < pos_assign_sca);
+  RecordCompiled("alu_simultaneous_vec_scalar_rw", XenosShaderStage::kVertex, res);
+}
+
+void TestAluExportRulesAndXeMul() {
+  // VS exercising export (1,1)->1.0, (0,0)+rel->0.0, xe_mul, abs+neg, maxa/a0, setp_gt/p0,
+  // muls_prev2, retain_prev, rcpc/rcpf/rsqc/rsqf/logc/max4/dst/mulsc0/addsc1/subsc0.
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 7u, MakeSeq({false, false, false, false, false, false}), false),
+      MakeCfExec(8u, 6u, MakeSeq({false, false, false, false, false, false}), true),
+  };
+
+  std::vector<RawInstr> body;
+  // 0: maxa r2, c0, r0 + setp_gt r3.x, c1.w (with abs_constants + negate on s1, rel c[a0+2] in next)
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kMaxA;
+    s.vec_dst = 2u;
+    s.vec_mask = 0xFu;
+    s.abs_constants = true;
+    s.s1_temp = false;
+    s.s1_reg = 0u;
+    s.s1_neg = true;
+    s.s2_temp = true;
+    s.s2_reg = 0u;
+    s.sca_op = AluScalarOpcode::kSetpGt;
+    s.sca_dst = 3u;
+    s.sca_mask = 0x1u;
+    s.s3_temp = false;
+    s.s3_reg = 1u;
+    s.s3_swiz = MakeScaSwiz(3u, 0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 1: predicated mul r2, r2, c[a0+2] + muls_prev2 r3.x, r2.wx
+  {
+    AluSpec s;
+    s.predicated = true;
+    s.pred_cond = true;
+    s.vec_op = AluVectorOpcode::kMul;
+    s.vec_dst = 2u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 2u;
+    s.s2_temp = false;
+    s.s2_reg = 2u;
+    s.const0_rel = true;
+    s.const_addr_a0 = true;
+    s.sca_op = AluScalarOpcode::kMulsPrev2;
+    s.sca_dst = 3u;
+    s.sca_mask = 0x1u;
+    s.s3_temp = true;
+    s.s3_reg = 2u;
+    s.s3_swiz = MakeScaSwiz(3u, 0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 2: max4 r4.x, r2 + rcpc r4.y, r2.x
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kMax4;
+    s.vec_dst = 4u;
+    s.vec_mask = 0x1u;
+    s.s1_temp = true;
+    s.s1_reg = 2u;
+    s.sca_op = AluScalarOpcode::kRcpc;
+    s.sca_dst = 4u;
+    s.sca_mask = 0x2u;
+    s.s3_temp = true;
+    s.s3_reg = 2u;
+    s.s3_swiz = MakeScaSwiz(0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 3: dst r5, r2, r3 + rcpf r4.z, r2.x
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kDst;
+    s.vec_dst = 5u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 2u;
+    s.s2_temp = true;
+    s.s2_reg = 3u;
+    s.sca_op = AluScalarOpcode::kRcpf;
+    s.sca_dst = 4u;
+    s.sca_mask = 0x4u;
+    s.s3_temp = true;
+    s.s3_reg = 2u;
+    s.s3_swiz = MakeScaSwiz(0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 4: add r5, r5, r4 + rsqc r4.w, r2.x
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 5u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 5u;
+    s.s2_temp = true;
+    s.s2_reg = 4u;
+    s.sca_op = AluScalarOpcode::kRsqc;
+    s.sca_dst = 4u;
+    s.sca_mask = 0x8u;
+    s.s3_temp = true;
+    s.s3_reg = 2u;
+    s.s3_swiz = MakeScaSwiz(0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 5: rsqf r5.x, r2.x + vector nop
+  {
+    AluSpec s;
+    s.sca_op = AluScalarOpcode::kRsqf;
+    s.sca_dst = 5u;
+    s.sca_mask = 0x1u;
+    s.s3_temp = true;
+    s.s3_reg = 2u;
+    s.s3_swiz = MakeScaSwiz(0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 6: logc r5.y, r2.x
+  {
+    AluSpec s;
+    s.sca_op = AluScalarOpcode::kLogc;
+    s.sca_dst = 5u;
+    s.sca_mask = 0x2u;
+    s.s3_temp = true;
+    s.s3_reg = 2u;
+    s.s3_swiz = MakeScaSwiz(0u);
+    body.push_back(MakeAlu(s));
+  }
+  // 7: mulsc0 r5.z, c4.w, r2.x
+  body.push_back(MakeAluConstRegScalar(AluScalarOpcode::kMulsc0, 5u, 0x4u, 4u, 2u, 3u, 0u));
+  // 8: addsc1 r5.w, c4.x, r3.y
+  body.push_back(MakeAluConstRegScalar(AluScalarOpcode::kAddsc1, 5u, 0x8u, 4u, 3u, 0u, 1u));
+  // 9: subsc0 r4.x, c4.y, r2.z
+  body.push_back(MakeAluConstRegScalar(AluScalarOpcode::kSubsc0, 4u, 0x1u, 4u, 2u, 1u, 2u));
+  // 10: retain_prev r4.y (reads ps)
+  {
+    AluSpec s;
+    s.sca_op = AluScalarOpcode::kRetainPrev;
+    s.sca_dst = 4u;
+    s.sca_mask = 0x2u;
+    body.push_back(MakeAlu(s));
+  }
+  // 11: export oPos: vec_mask=0b1101 (x,z,w), sca_mask=0b1010 (y,w), sca_dst_rel=1 ->
+  //   x: vec_res.x, y: sca_res, z: vec_res.z, w: 1.0
+  // Next export o0: vec_mask=0b0001 (x), sca_mask=0b0010 (y), sca_dst_rel=1 ->
+  //   x: vec_res.x, y: sca_res, z: 0.0, w: 0.0
+  {
+    AluSpec s;
+    s.is_export = true;
+    s.vec_op = AluVectorOpcode::kMax;
+    s.vec_dst = static_cast<uint32_t>(ExportRegister::kVSPosition);
+    s.vec_mask = 0xDu;
+    s.sca_op = AluScalarOpcode::kAdds;
+    s.sca_mask = 0xAu;
+    s.sca_dst_rel = true;
+    s.s1_temp = true;
+    s.s1_reg = 5u;
+    s.s2_temp = true;
+    s.s2_reg = 5u;
+    s.s3_temp = true;
+    s.s3_reg = 4u;
+    s.s3_swiz = MakeScaSwiz(0u, 1u);
+    body.push_back(MakeAlu(s));
+  }
+  {
+    AluSpec s;
+    s.is_export = true;
+    s.vec_op = AluVectorOpcode::kMax;
+    s.vec_dst = static_cast<uint32_t>(ExportRegister::kVSInterpolator0);
+    s.vec_mask = 0x1u;
+    s.sca_op = AluScalarOpcode::kRetainPrev;
+    s.sca_mask = 0x2u;
+    s.sca_dst_rel = true;
+    s.s1_temp = true;
+    s.s1_reg = 5u;
+    s.s2_temp = true;
+    s.s2_reg = 5u;
+    body.push_back(MakeAlu(s));
+  }
+
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 6u;
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(Contains(res.hlsl, "xe_mul("));
+  CHECK(Contains(res.hlsl, "-(abs(c[0]))"));
+  CHECK(Contains(res.hlsl, "a0"));
+  CHECK(Contains(res.hlsl, "if (p0)"));
+  CHECK(Contains(res.hlsl, "oPos.w = 1.0"));
+  CHECK(Contains(res.hlsl, "out_v.o_0.z = 0.0"));
+  CHECK(Contains(res.hlsl, "out_v.o_0.w = 0.0"));
+  CHECK(Contains(res.hlsl, "xe_rcpc("));
+  CHECK(Contains(res.hlsl, "xe_rcpf("));
+  CHECK(Contains(res.hlsl, "xe_rsqc("));
+  CHECK(Contains(res.hlsl, "xe_rsqf("));
+  CHECK(Contains(res.hlsl, "xe_logc("));
+  CHECK(Contains(res.hlsl, "xe_muls_prev2("));
+  CHECK(Contains(res.hlsl, "ps"));
+  RecordCompiled("alu_export_rules_and_xe_mul", XenosShaderStage::kVertex, res);
+
+  // Separate PS checking kill_gt -> uses_discard == true and discard emission.
+  std::vector<RawCf> ps_cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({false, false}), true),
+  };
+  AluSpec kill_op;
+  kill_op.vec_op = AluVectorOpcode::kKillGt;
+  kill_op.s1_temp = true;
+  kill_op.s1_reg = 0u;
+  kill_op.s2_temp = false;
+  kill_op.s2_reg = 0u;
+  std::vector<RawInstr> ps_body = {
+      MakeAlu(kill_op),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+  };
+  const std::vector<uint32_t> ps_ucode = BuildShader(ps_cfs, ps_body);
+  XenosShaderTranslateInput ps_in;
+  ps_in.stage = XenosShaderStage::kPixel;
+  ps_in.host_ucode_dwords = ps_ucode.data();
+  ps_in.ucode_dword_count = static_cast<uint32_t>(ps_ucode.size());
+  ps_in.sq_program_cntl = 2u;
+  ps_in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+  const TranslatedHlslResult ps_res = TranslateXenosUcodeToHlsl(ps_in);
+  CHECK(ps_res.ok);
+  CHECK(ps_res.uses_discard);
+  CHECK(Contains(ps_res.hlsl, "bool vec_kill = any("));
+  CHECK(Contains(ps_res.hlsl, "discard;"));
+  RecordCompiled("alu_ps_kill_gt", XenosShaderStage::kPixel, ps_res);
+}
+
+void TestPsTfetch2dCube3dDenseSamplers() {
+  // PS sampling guest slots 0 (2D), 14 (2D shadow map), and 7 (Cube after kCube ALU op),
+  // plus PsParamGen and oDepth export.
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 6u, MakeSeq({true, true, false, true, false, false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body;
+  // 0: tfetch2D r2, r0.xy, tf0
+  body.push_back(MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                            MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw));
+  // 1: tfetch2D r3, r0.xy, tf14 (shadow map)
+  body.push_back(MakeTfetch(FetchOpcode::kTextureFetch, 14u, FetchOpDimension::k2D, 0u,
+                            MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw));
+  // 2: cube r4, r0.zzxy, r0.yxzz
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kCube;
+    s.vec_dst = 4u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 0u;
+    s.s1_swiz = MakeRelSwiz(2u, 2u, 0u, 1u);
+    s.s2_temp = true;
+    s.s2_reg = 0u;
+    s.s2_swiz = MakeRelSwiz(1u, 0u, 2u, 2u);
+    body.push_back(MakeAlu(s));
+  }
+  // 3: tfetchCube r5, r4.yxw, tf7
+  body.push_back(MakeTfetch(FetchOpcode::kTextureFetch, 7u, FetchOpDimension::kCube, 4u,
+                            MakeTexSrcSwiz(1u, 0u, 3u), 5u, dst_xyzw));
+  // 4: add r2, r2, r3
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 2u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 2u;
+    s.s2_temp = true;
+    s.s2_reg = 3u;
+    body.push_back(MakeAlu(s));
+  }
+  // 5: add r2, r2, r5 + export oC0 = r2, and let's add a second exec to export oDepth too
+  cfs[0] = MakeCfExec(1u, 7u, MakeSeq({true, true, false, true, false, false, false}), true);
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 2u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 2u;
+    s.s2_temp = true;
+    s.s2_reg = 5u;
+    body.push_back(MakeAlu(s));
+  }
+  // 6: export oC0 = r2 (replace with separate CF or pack two exports)
+  cfs.clear();
+  cfs.push_back(
+      MakeCfExec(1u, 7u, MakeSeq({true, true, false, true, false, false, false}), false));
+  cfs.push_back(MakeCfExec(8u, 1u, MakeSeq({false}), true));
+  body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 2u));
+  body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSDepth), 0x1u, 3u));
+
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kPixel;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = (6u << 8) | (1u << 18);  // ps_num_reg=6, param_gen=1
+  in.sq_context_misc = (1u << 8);               // param_gen_pos=1
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(res.num_samplers == 3u);
+  CHECK(res.samplers.size() == 3u);
+  CHECK(res.samplers[0].guest_slot == 0u && res.samplers[0].host_register == 0u &&
+        res.samplers[0].dimension == 1u);
+  CHECK(res.samplers[1].guest_slot == 14u && res.samplers[1].host_register == 1u &&
+        res.samplers[1].dimension == 1u);
+  CHECK(res.samplers[2].guest_slot == 7u && res.samplers[2].host_register == 2u &&
+        res.samplers[2].dimension == 3u);
+  CHECK(res.writes_depth);
+  CHECK(res.uses_param_gen);
+  CHECK(res.param_gen_pos == 1u);
+  CHECK(Contains(res.hlsl, "Texture2D tex_0 : register(t0, space2)"));
+  CHECK(Contains(res.hlsl, "Texture2D tex_1 : register(t1, space2)"));
+  CHECK(Contains(res.hlsl, "TextureCube tex_2 : register(t2, space2)"));
+  CHECK(Contains(res.hlsl, "SamplerState smp_2 : register(s2, space2)"));
+  CHECK(Contains(res.hlsl, "cbuffer PsConsts : register(b0, space3)"));
+  CHECK(Contains(res.hlsl, "cbuffer PsMeta : register(b1, space3)"));
+  CHECK(Contains(res.hlsl, "xe_cube_dir("));
+  CHECK(Contains(res.hlsl, "alpha_test"));
+  CHECK(Contains(res.hlsl, "discard;"));
+  CHECK(Contains(res.hlsl, "SV_Position"));
+  CHECK(Contains(res.hlsl, "SV_IsFrontFace"));
+  CHECK(Contains(res.hlsl, "SV_Depth"));
+  CHECK(Contains(res.hlsl, "SV_Target0"));
+  RecordCompiled("ps_tfetch_2d_cube_dense", XenosShaderStage::kPixel, res);
+
+  // Additional PS covering 3D fetch, unnormalized coords, texel offset, LOD/gradient overrides,
+  // getCompTexLOD, getGradients, setTexLOD, setGradientsH/V. (Max 6 fetches per Xenos exec!)
+  std::vector<RawCf> cfs3 = {
+      MakeCfExec(2u, 4u, MakeSeq({true, true, true, true}), false),
+      MakeCfExec(6u, 3u, MakeSeq({true, true, true}), false),
+      MakeCfExec(9u, 1u, MakeSeq({false}), true),
+  };
+  std::vector<RawInstr> body3;
+  body3.push_back(MakeTfetch(FetchOpcode::kSetTextureLOD, 0u, FetchOpDimension::k2D, 0u, 0u, 0u,
+                             0u));
+  body3.push_back(MakeTfetch(FetchOpcode::kSetTextureGradientsHorz, 0u, FetchOpDimension::k2D, 0u,
+                             MakeTexSrcSwiz(0u, 1u, 2u), 0u, 0u));
+  body3.push_back(MakeTfetch(FetchOpcode::kSetTextureGradientsVert, 0u, FetchOpDimension::k2D, 0u,
+                             MakeTexSrcSwiz(0u, 1u, 2u), 0u, 0u));
+  body3.push_back(MakeTfetch(FetchOpcode::kTextureFetch, 2u, FetchOpDimension::k3DOrStacked, 0u,
+                             MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw, true, true, false, 4, 2, -2,
+                             1));
+  body3.push_back(MakeTfetch(FetchOpcode::kTextureFetch, 5u, FetchOpDimension::k2D, 0u,
+                             MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw, false, false, true));
+  body3.push_back(MakeTfetch(FetchOpcode::kGetTextureComputedLOD, 2u,
+                             FetchOpDimension::k3DOrStacked, 0u, MakeTexSrcSwiz(0u, 1u, 2u), 4u,
+                             MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                              FetchDestinationSwizzle::kKeep,
+                                              FetchDestinationSwizzle::kKeep,
+                                              FetchDestinationSwizzle::kKeep)));
+  body3.push_back(MakeTfetch(FetchOpcode::kGetTextureGradients, 0u, FetchOpDimension::k2D, 0u,
+                             MakeTexSrcSwiz(0u, 1u, 2u), 5u, dst_xyzw));
+  body3.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 2u));
+
+  const std::vector<uint32_t> ucode3 = BuildShader(cfs3, body3);
+  XenosShaderTranslateInput in3;
+  in3.stage = XenosShaderStage::kPixel;
+  in3.host_ucode_dwords = ucode3.data();
+  in3.ucode_dword_count = static_cast<uint32_t>(ucode3.size());
+  in3.sq_program_cntl = (6u << 8);
+  in3.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res3 = TranslateXenosUcodeToHlsl(in3);
+  CHECK(res3.ok);
+  CHECK(res3.num_samplers == 2u);
+  CHECK(Contains(res3.hlsl, "Texture3D tex_0 : register(t0, space2)"));
+  CHECK(Contains(res3.hlsl, "SampleLevel("));
+  CHECK(Contains(res3.hlsl, "SampleGrad("));
+  CHECK(Contains(res3.hlsl, "CalculateLevelOfDetailUnclamped("));
+  CHECK(Contains(res3.hlsl, "ddx_coarse("));
+  CHECK(Contains(res3.hlsl, "ddy_coarse("));
+  CHECK(Contains(res3.hlsl, "tex_dims[0]"));
+  RecordCompiled("ps_tfetch_3d_lod_grad", XenosShaderStage::kPixel, res3);
+}
+
+void TestCfLoopAndCondExecEnd() {
+  // CF layout (6 CFs = 3 pairs, so body starts at addr 3):
+  // 0: loop_start skip=3, loop_id=2
+  // 1: exec addr=3, count=1 (r1 += c[aL + 0])
+  // 2: loop_end body=1, loop_id=2, pred_break=true, cond=true
+  // 3: cond_call target=5, uncond=false, bool_addr=3, cond=true
+  // 4: exec_end addr=4, count=1 (export oPos = r1)
+  // 5: return
+  std::vector<RawCf> cfs = {
+      MakeCfLoopStart(3u, 2u, false),
+      MakeCfExec(3u, 1u, MakeSeq({false}), false),
+      MakeCfLoopEnd(1u, 2u, true, true),
+      MakeCfCondCall(5u, false, false, 3u, true),
+      MakeCfExec(4u, 1u, MakeSeq({false}), true),
+      MakeCfReturn(),
+  };
+  AluSpec acc;
+  acc.vec_op = AluVectorOpcode::kAdd;
+  acc.vec_dst = 1u;
+  acc.vec_mask = 0xFu;
+  acc.s1_temp = true;
+  acc.s1_reg = 1u;
+  acc.s2_temp = false;
+  acc.s2_reg = 0u;
+  acc.const0_rel = true;
+  acc.const_addr_a0 = false;  // aL relative!
+  std::vector<RawInstr> body = {
+      MakeAlu(acc),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(Contains(res.hlsl, "switch (pc)"));
+  CHECK(Contains(res.hlsl, "loops["));
+  CHECK(Contains(res.hlsl, "aL"));
+  CHECK(Contains(res.hlsl, "call_stack"));
+  CHECK(Contains(res.hlsl, "bools["));
+  RecordCompiled("cf_loop_and_call", XenosShaderStage::kVertex, res);
+
+  // Straight-line shader with kCondExecEnd: must terminate ONLY when bool condition is true!
+  std::vector<RawCf> cee_cfs = {
+      MakeCfCondExec(1u, 1u, MakeSeq({false}), 4u, true, true, false),
+      MakeCfExec(2u, 1u, MakeSeq({false}), true),
+  };
+  std::vector<RawInstr> cee_body = {
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> cee_ucode = BuildShader(cee_cfs, cee_body);
+  XenosShaderTranslateInput cee_in;
+  cee_in.stage = XenosShaderStage::kVertex;
+  cee_in.host_ucode_dwords = cee_ucode.data();
+  cee_in.ucode_dword_count = static_cast<uint32_t>(cee_ucode.size());
+  cee_in.sq_program_cntl = 2u;
+
+  const TranslatedHlslResult cee_res = TranslateXenosUcodeToHlsl(cee_in);
+  CHECK(cee_res.ok);
+  const size_t if_pos = cee_res.hlsl.find("if (((bools[0]");
+  const size_t open_brace = cee_res.hlsl.find('{', if_pos == std::string::npos ? 0u : if_pos);
+  size_t close_pos = std::string::npos;
+  if (open_brace != std::string::npos) {
+    int depth = 1;
+    for (size_t i = open_brace + 1u; i < cee_res.hlsl.size(); ++i) {
+      if (cee_res.hlsl[i] == '{') ++depth;
+      else if (cee_res.hlsl[i] == '}') {
+        if (--depth == 0) {
+          close_pos = i;
+          break;
+        }
+      }
+    }
+  }
+  const size_t break_pos = cee_res.hlsl.find("break;", if_pos == std::string::npos ? 0u : if_pos);
+  CHECK(if_pos != std::string::npos);
+  CHECK(break_pos != std::string::npos);
+  CHECK(close_pos != std::string::npos);
+  CHECK(if_pos < break_pos && break_pos < close_pos);
+  // Second exec (reading r[1]) must follow the closing brace of the kCondExecEnd if block.
+  const size_t second_exec_pos = cee_res.hlsl.find("r[1]", close_pos == std::string::npos ? 0u : close_pos);
+  CHECK(second_exec_pos != std::string::npos);
+  RecordCompiled("cf_cond_exec_end", XenosShaderStage::kVertex, cee_res);
+
+  // PS with a loop and implicit-LOD tfetch2D must compile cleanly under ps_5_1 (no FXC X3570!).
+  std::vector<RawCf> ps_loop_cfs = {
+      MakeCfLoopStart(3u, 0u, false),
+      MakeCfExec(2u, 1u, MakeSeq({true}), false),
+      MakeCfLoopEnd(1u, 0u, false, false),
+      MakeCfExec(3u, 1u, MakeSeq({false}), true),
+  };
+  std::vector<RawInstr> ps_loop_body = {
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u,
+                 MakeFetchDstSwiz(FetchDestinationSwizzle::kX, FetchDestinationSwizzle::kY,
+                                  FetchDestinationSwizzle::kZ, FetchDestinationSwizzle::kW)),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ps_loop_ucode = BuildShader(ps_loop_cfs, ps_loop_body);
+  XenosShaderTranslateInput ps_loop_in;
+  ps_loop_in.stage = XenosShaderStage::kPixel;
+  ps_loop_in.host_ucode_dwords = ps_loop_ucode.data();
+  ps_loop_in.ucode_dword_count = static_cast<uint32_t>(ps_loop_ucode.size());
+  ps_loop_in.sq_program_cntl = (2u << 8);
+  ps_loop_in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+  const TranslatedHlslResult ps_loop_res = TranslateXenosUcodeToHlsl(ps_loop_in);
+  CHECK(ps_loop_res.ok);
+  RecordCompiled("cf_ps_loop_tfetch", XenosShaderStage::kPixel, ps_loop_res);
+}
+
+void TestVfetchPackedFormatsAndDeclPatching() {
+  // 3 CFs (2 pairs, body starts at addr 2): 6 fetches + 1 fetch + export oPos (max 6 per exec).
+  std::vector<RawCf> cfs = {
+      MakeCfExec(2u, 6u, MakeSeq({true, true, true, true, true, true}), false),
+      MakeCfExec(8u, 1u, MakeSeq({true}), false),
+      MakeCfExec(9u, 1u, MakeSeq({false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body;
+  // 0: k_2_10_10_10 signed normalized (kZeroClampMinusOne) on vf95 (patched to stream 2 -> vf93!)
+  body.push_back(MakeVfetch(false, 95u, 0u, 0u, 1u, dst_xyzw, VertexFormat::k_2_10_10_10, true,
+                            false, SignedRepeatingFractionMode::kZeroClampMinusOne, false, 12u, 0));
+  // 1: k_10_11_11 unsigned normalized
+  body.push_back(MakeVfetch(true, 0u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_10_11_11, false, false,
+                            SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 1));
+  // 2: k_11_11_10 signed normalized (kNoZero)
+  body.push_back(MakeVfetch(true, 0u, 0u, 0u, 3u, dst_xyzw, VertexFormat::k_11_11_10, true, false,
+                            SignedRepeatingFractionMode::kNoZero, false, 0u, 2));
+  // 3: k_16_16_FLOAT on vf94 (will be patched with D3DDECLTYPE_FLOAT16_2 = 0x2C235F -> k8in16 swap!)
+  body.push_back(MakeVfetch(false, 94u, 0u, 0u, 4u, dst_xyzw, VertexFormat::k_16_16_FLOAT, false,
+                            false, SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0,
+                            2));
+  // 4: k_16_16_16_16_FLOAT
+  body.push_back(MakeVfetch(true, 0u, 0u, 0u, 5u, dst_xyzw, VertexFormat::k_16_16_16_16_FLOAT,
+                            false, false, SignedRepeatingFractionMode::kZeroClampMinusOne, false,
+                            0u, 1));
+  // 5: k_8_8_8_8 unsigned integer
+  body.push_back(MakeVfetch(true, 0u, 0u, 0u, 6u, dst_xyzw, VertexFormat::k_8_8_8_8, false, true,
+                            SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 3));
+  // 6: k_16_16 signed integer
+  body.push_back(MakeVfetch(true, 0u, 0u, 0u, 7u, dst_xyzw, VertexFormat::k_16_16, true, true,
+                            SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 4));
+  // 7: export oPos = r1
+  body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u));
+
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+
+  GuestVertexDeclKey decl;
+  decl.element_count = 2u;
+  // Element 0: usage=0 (POSITION), usage_index=0, stream=2 -> vf93, offset=16 bytes (4 dwords),
+  // DEC3N-like type with k_2_10_10_10 (0x07), k8in32 (0x80), signed (0x100), normalized (0), swiz (X,Y,Z,W).
+  decl.elements[0] = GuestVertexElement{
+      2u, 16u,
+      static_cast<uint32_t>(VertexFormat::k_2_10_10_10) | 0x80u | 0x100u | (0u << 10) | (1u << 13) |
+          (2u << 16) | (3u << 19),
+      0u, 0u, 0u};
+  // Element 1: usage=5 (TEXCOORD), usage_index=0, stream=0 (override stride=6), offset=8 bytes (2 dwords),
+  // Xbox 360 D3DDECLTYPE_FLOAT16_2 = 0x2C235F (has (type & 0xC0) == 0x40 -> k8in16 swizzle swap X<->Y!).
+  decl.elements[1] = GuestVertexElement{0u, 8u, 0x2C235Fu, 0u, 5u, 0u};
+  decl.stream_strides_dwords[0] = 4u;
+  decl.stream_strides_dwords[2] = 9u;
+
+  XenosVfetchPatchSlot p0;
+  p0.instr_index = 0u;
+  p0.usage = 0u;
+  p0.usage_index = 0u;
+  p0.orig_dwords[0] = body[0].d0;
+  p0.orig_dwords[1] = body[0].d1;
+  p0.orig_dwords[2] = body[0].d2;
+
+  XenosVfetchPatchSlot p1;
+  p1.instr_index = 3u;
+  p1.usage = 5u;
+  p1.usage_index = 0u;
+  p1.orig_dwords[0] = body[3].d0;
+  p1.orig_dwords[1] = body[3].d1;
+  p1.orig_dwords[2] = body[3].d2;
+
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 8u;
+  in.vfetch_patches = {p0, p1};
+  in.vertex_decl = &decl;
+  in.override_stream0_stride_dwords = 6u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(res.num_storage_buffers == 2u);
+  CHECK(res.vfetch_buffers.size() == 2u);
+  CHECK(res.vfetch_buffers[0].vf_slot == 93u);  // 95 - stream 2!
+  CHECK(res.vfetch_buffers[1].vf_slot == 95u);  // 95 - stream 0!
+  CHECK(Contains(res.hlsl, "f16tof32("));
+  CHECK(Contains(res.hlsl, "xe_unpack_2_10_10_10("));
+  CHECK(Contains(res.hlsl, "xe_unpack_10_11_11("));
+  CHECK(Contains(res.hlsl, "xe_unpack_11_11_10("));
+  CHECK(Contains(res.hlsl, "xe_unpack_8_8_8_8("));
+  CHECK(Contains(res.hlsl, "xe_unpack_16_16("));
+  // Verify stride 9 dwords -> 36 bytes, offset 16 bytes -> +16, override stream0 stride 6 -> 24 bytes, offset 8 -> +8.
+  CHECK(Contains(res.hlsl, "* 36"));
+  CHECK(Contains(res.hlsl, "+ 16"));
+  CHECK(Contains(res.hlsl, "* 24"));
+  CHECK(Contains(res.hlsl, "+ 8"));
+  // Verify k8in16 swizzle swap on p1 (FLOAT16_2 -> raw.y, raw.x, 0.0, 1.0).
+  CHECK(Contains(res.hlsl, "float4(vf_raw.y, vf_raw.x, 0.0, 1.0)"));
+  // Verify exp_adjust=2 -> ldexp / 4.0.
+  CHECK(Contains(res.hlsl, "ldexp("));
+  RecordCompiled("vfetch_packed_formats_and_patch", XenosShaderStage::kVertex, res);
+}
+
+#ifdef _WIN32
+struct FakeBlobVtbl;
+struct FakeBlob {
+  FakeBlobVtbl* vtbl;
+};
+struct FakeBlobVtbl {
+  HRESULT(STDMETHODCALLTYPE* QueryInterface)(FakeBlob*, const GUID*, void**);
+  ULONG(STDMETHODCALLTYPE* AddRef)(FakeBlob*);
+  ULONG(STDMETHODCALLTYPE* Release)(FakeBlob*);
+  void*(STDMETHODCALLTYPE* GetBufferPointer)(FakeBlob*);
+  SIZE_T(STDMETHODCALLTYPE* GetBufferSize)(FakeBlob*);
+};
+using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
+                                        SIZE_T src_data_size,
+                                        LPCSTR source_name,
+                                        const void* defines,
+                                        void* include,
+                                        LPCSTR entrypoint,
+                                        LPCSTR target,
+                                        UINT flags1,
+                                        UINT flags2,
+                                        FakeBlob** code,
+                                        FakeBlob** error_msgs);
+
+void TestWindowsD3dcompileSmoke() {
+  HMODULE dll = LoadLibraryA("d3dcompiler_47.dll");
+  CHECK(dll != nullptr);
+  if (!dll) {
+    return;
+  }
+  auto d3d_compile = reinterpret_cast<PFN_D3DCompile>(GetProcAddress(dll, "D3DCompile"));
+  CHECK(d3d_compile != nullptr);
+  if (!d3d_compile) {
+    FreeLibrary(dll);
+    return;
+  }
+
+  CHECK(g_compiled_shaders.size() >= 7u);
+  for (const CompiledShaderCase& sc : g_compiled_shaders) {
+    FakeBlob* code = nullptr;
+    FakeBlob* errors = nullptr;
+    const char* target = (sc.stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
+    const HRESULT hr = d3d_compile(sc.hlsl.data(), sc.hlsl.size(), sc.name.c_str(), nullptr,
+                                   nullptr, "main", target, 0u, 0u, &code, &errors);
+    if (FAILED(hr)) {
+      std::printf("D3DCompile FAILED for %s (%s) hr=0x%08lX\n", sc.name.c_str(), target,
+                  static_cast<unsigned long>(hr));
+      if (errors && errors->vtbl && errors->vtbl->GetBufferPointer) {
+        const char* msg = static_cast<const char*>(errors->vtbl->GetBufferPointer(errors));
+        const SIZE_T len = errors->vtbl->GetBufferSize(errors);
+        std::printf("%.*s\n", static_cast<int>(len), msg);
+      }
+      std::printf("--- HLSL (%s) ---\n%s\n--- END ---\n", sc.name.c_str(), sc.hlsl.c_str());
+      std::fflush(stdout);
+    }
+    CHECK(SUCCEEDED(hr));
+    CHECK(code != nullptr);
+    if (code && code->vtbl) {
+      const auto* bytes = static_cast<const uint8_t*>(code->vtbl->GetBufferPointer(code));
+      const SIZE_T len = code->vtbl->GetBufferSize(code);
+      CHECK(len >= 4u && std::memcmp(bytes, "DXBC", 4u) == 0);
+      code->vtbl->Release(code);
+    }
+    if (errors && errors->vtbl) {
+      errors->vtbl->Release(errors);
+    }
+  }
+  FreeLibrary(dll);
+}
+#endif
+
+}  // namespace
+
+int main() {
+  TestMetaUniformAbi();
+  TestSimpleVsVfetchAndPosExport();
+  TestAluSimultaneousVecScalarRw();
+  TestAluExportRulesAndXeMul();
+  TestPsTfetch2dCube3dDenseSamplers();
+  TestCfLoopAndCondExecEnd();
+  TestVfetchPackedFormatsAndDeclPatching();
+#ifdef _WIN32
+  TestWindowsD3dcompileSmoke();
+#endif
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}
