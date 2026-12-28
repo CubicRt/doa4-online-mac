@@ -1994,6 +1994,9 @@ void EmitTfetchInstruction(std::ostringstream& ss,
   } else if (dim == FetchOpDimension::k3DOrStacked) {
     ss << inner << "float4 tf_res = xe_apply_tex_swiz(xe_apply_border(" << sample_expr
        << ", uv, " << swiz_var << ".z), " << swiz_var << ");\n";
+  } else if (dim == FetchOpDimension::k1D) {
+    ss << inner << "float4 tf_res = xe_apply_tex_swiz(xe_apply_border(" << sample_expr
+       << ", float3(uv.x, 0.0, 0.0), " << swiz_var << ".z), " << swiz_var << ");\n";
   } else {
     ss << inner << "float4 tf_res = xe_apply_tex_swiz(xe_apply_border(" << sample_expr
        << ", float3(uv.x, uv.y, 0.0), " << swiz_var << ".z), " << swiz_var << ");\n";

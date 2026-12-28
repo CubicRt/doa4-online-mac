@@ -739,6 +739,7 @@ inline void ResolveGuestTextureSwizzleAndSigns(const uint8_t guest_swizzle[4],
 // then composes guest fetch swizzle and sign modes via ResolveGuestTextureSwizzleAndSigns.
 inline void ResolveRtAliasSwizzleAndSigns(uint32_t guest_fmt_6bit,
                                           bool is_depth_alias,
+                                          bool copy_dest_swap,
                                           const uint8_t guest_swizzle[4],
                                           const uint8_t guest_sign_mode[4],
                                           uint8_t out_swizzle[4],
@@ -755,29 +756,22 @@ inline void ResolveRtAliasSwizzleAndSigns(uint32_t guest_fmt_6bit,
     format_swizzle[3] = 0u;
     decoded_signed_mask = 0x0Fu;
     is_unorm_fallback_int = false;
-  } else if (guest_fmt_6bit == 6u || guest_fmt_6bit == 14u || guest_fmt_6bit == 50u ||
-             guest_fmt_6bit == 62u) {
-    format_swizzle[0] = 2u;
-    format_swizzle[1] = 1u;
-    format_swizzle[2] = 0u;
-    format_swizzle[3] = 3u;
-    decoded_signed_mask = 0u;
-    is_unorm_fallback_int = true;
-  } else if (guest_fmt_6bit == 28u || guest_fmt_6bit == 31u) {
+  } else if (guest_fmt_6bit == 28u || guest_fmt_6bit == 31u || guest_fmt_6bit == 37u) {
     format_swizzle[0] = 0u;
     format_swizzle[1] = 1u;
     format_swizzle[2] = 1u;
     format_swizzle[3] = 1u;
     decoded_signed_mask = 0x0Fu;
     is_unorm_fallback_int = false;
-  } else if (guest_fmt_6bit == 29u || guest_fmt_6bit == 32u) {
-    format_swizzle[0] = 0u;
+  } else if (guest_fmt_6bit == 29u || guest_fmt_6bit == 32u || guest_fmt_6bit == 38u) {
+    format_swizzle[0] = copy_dest_swap ? 2u : 0u;
     format_swizzle[1] = 1u;
-    format_swizzle[2] = 2u;
+    format_swizzle[2] = copy_dest_swap ? 0u : 2u;
     format_swizzle[3] = 3u;
     decoded_signed_mask = 0x0Fu;
     is_unorm_fallback_int = false;
-  } else if (guest_fmt_6bit == 2u || guest_fmt_6bit == 8u || guest_fmt_6bit == 9u) {
+  } else if (guest_fmt_6bit == 2u || guest_fmt_6bit == 8u || guest_fmt_6bit == 9u ||
+             guest_fmt_6bit == 24u) {
     format_swizzle[0] = 0u;
     format_swizzle[1] = 0u;
     format_swizzle[2] = 0u;
@@ -789,6 +783,20 @@ inline void ResolveRtAliasSwizzleAndSigns(uint32_t guest_fmt_6bit,
     format_swizzle[1] = 1u;
     format_swizzle[2] = 1u;
     format_swizzle[3] = 1u;
+    decoded_signed_mask = 0u;
+    is_unorm_fallback_int = true;
+  } else if (guest_fmt_6bit == 4u) {
+    format_swizzle[0] = copy_dest_swap ? 2u : 0u;
+    format_swizzle[1] = 1u;
+    format_swizzle[2] = copy_dest_swap ? 0u : 2u;
+    format_swizzle[3] = copy_dest_swap ? 0u : 2u;
+    decoded_signed_mask = 0u;
+    is_unorm_fallback_int = true;
+  } else {
+    format_swizzle[0] = copy_dest_swap ? 2u : 0u;
+    format_swizzle[1] = 1u;
+    format_swizzle[2] = copy_dest_swap ? 0u : 2u;
+    format_swizzle[3] = 3u;
     decoded_signed_mask = 0u;
     is_unorm_fallback_int = true;
   }

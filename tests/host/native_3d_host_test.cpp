@@ -952,15 +952,15 @@ void TestResolveRtAliasSwizzleAndSigns() {
     uint8_t out_swiz[4]{};
     uint8_t out_sgn[4]{};
     bool out_unorm_signed = true;
-    ResolveRtAliasSwizzleAndSigns(36u, false, guest_swiz, guest_sgn, out_swiz, out_sgn,
+    ResolveRtAliasSwizzleAndSigns(36u, false, false, guest_swiz, guest_sgn, out_swiz, out_sgn,
                                   out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 5u && out_swiz[2] == 5u && out_swiz[3] == 5u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
 
     const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
-    ResolveRtAliasSwizzleAndSigns(36u | 0xFFFFFFC0u, false, rgba, guest_sgn, out_swiz, out_sgn,
-                                  out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(36u | 0xFFFFFFC0u, false, true, rgba, guest_sgn, out_swiz,
+                                  out_sgn, out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 0u && out_swiz[3] == 0u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
@@ -973,72 +973,149 @@ void TestResolveRtAliasSwizzleAndSigns() {
     uint8_t out_swiz[4]{};
     uint8_t out_sgn[4]{};
     bool out_unorm_signed = true;
-    ResolveRtAliasSwizzleAndSigns(22u, true, guest_swiz, guest_sgn, out_swiz, out_sgn,
+    ResolveRtAliasSwizzleAndSigns(22u, true, false, guest_swiz, guest_sgn, out_swiz, out_sgn,
                                   out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 5u && out_swiz[3] == 5u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
   }
 
-  // 3) k_8_8_8_8* (6u, 14u, 50u, 62u): host RGBA8 RT composes {2,1,0,3} -> [2,1,0,3]->[0,1,2,3]
-  //    and [2,1,0,5]->[0,1,2,5]; UNORM signed_int preserved when sign_mode==1.
+  // 3) k_8_8_8_8* (6u, 14u, 50u, 62u): copy_dest_swap=true composes {2,1,0,3} -> [2,1,0,3]->[0,1,2,3]
+  //    and [2,1,0,5]->[0,1,2,5]; copy_dest_swap=false (D3DFMT_A8B8G8R8) keeps [0,1,2,3]->[0,1,2,3].
   for (uint32_t fmt : {6u, 14u, 50u, 62u}) {
     const uint8_t bgra[4] = {2u, 1u, 0u, 3u};
     const uint8_t xrgb[4] = {2u, 1u, 0u, 5u};
+    const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
     const uint8_t unsgn[4] = {0u, 0u, 0u, 0u};
     uint8_t out_swiz[4]{};
     uint8_t out_sgn[4]{};
     bool out_unorm_signed = true;
 
-    ResolveRtAliasSwizzleAndSigns(fmt, false, bgra, unsgn, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(fmt, false, true, bgra, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
 
-    ResolveRtAliasSwizzleAndSigns(fmt, false, xrgb, unsgn, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(fmt, false, true, xrgb, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 5u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
 
+    ResolveRtAliasSwizzleAndSigns(fmt, false, false, rgba, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
     const uint8_t sgn_b[4] = {1u, 0u, 3u, 0u};
-    ResolveRtAliasSwizzleAndSigns(fmt, false, bgra, sgn_b, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(fmt, false, true, bgra, sgn_b, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
     CHECK(out_sgn[0] == 3u && out_sgn[1] == 0u && out_sgn[2] == 1u && out_sgn[3] == 0u);
     CHECK(out_unorm_signed);
   }
 
-  // 4) k_16_16_16_16_FLOAT (32u) & k_16_16_FLOAT (31u): signed cleared, is_unorm_signed_int==false.
+  // 4) k_2_10_10_10 (7u) & k_2_10_10_10_AS_16_16_16_16 (54u, Photo Mode DoF):
+  //    copy_dest_swap=true unswaps [2,1,0,3] -> [0,1,2,3].
+  for (uint32_t fmt : {7u, 54u}) {
+    const uint8_t bgra[4] = {2u, 1u, 0u, 3u};
+    const uint8_t unsgn[4] = {0u, 0u, 0u, 0u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+    ResolveRtAliasSwizzleAndSigns(fmt, false, true, bgra, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // 5) k_5_6_5 (4u, Alpha-152 RT alias): copy_dest_swap=true preserves RGBB replication and
+  //    unswaps D3DFMT_R5G6B5 [2,1,0,5] -> [0,1,2,5] and [2,1,0,3] -> [0,1,2,0].
+  {
+    const uint8_t xrgb[4] = {2u, 1u, 0u, 5u};
+    const uint8_t bgra[4] = {2u, 1u, 0u, 3u};
+    const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
+    const uint8_t unsgn[4] = {0u, 0u, 0u, 0u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+
+    ResolveRtAliasSwizzleAndSigns(4u, false, true, xrgb, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 5u);
+    CHECK(!out_unorm_signed);
+
+    ResolveRtAliasSwizzleAndSigns(4u, false, true, bgra, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    ResolveRtAliasSwizzleAndSigns(4u, false, false, rgba, unsgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 2u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // 6) 4-ch float (32u, 38u) & 2-ch float (31u, 37u): signed cleared, copy_dest_swap respected on 4-ch.
   {
     const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
+    const uint8_t bgra[4] = {2u, 1u, 0u, 3u};
     const uint8_t sgn[4] = {1u, 1u, 1u, 1u};
     uint8_t out_swiz[4]{};
     uint8_t out_sgn[4]{};
     bool out_unorm_signed = true;
-    ResolveRtAliasSwizzleAndSigns(32u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(32u, false, false, rgba, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
 
-    ResolveRtAliasSwizzleAndSigns(31u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(38u, false, true, bgra, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 2u && out_swiz[3] == 3u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    ResolveRtAliasSwizzleAndSigns(31u, false, true, rgba, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 1u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+
+    ResolveRtAliasSwizzleAndSigns(37u, false, false, rgba, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 1u);
     CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(!out_unorm_signed);
   }
 
-  // 5) k_8 (2u) & k_8_8 (10u): format swizzle RRRR / RGGG, UNORM signed preserved.
+  // 7) 1-ch UNORM (2u, 24u) & 2-ch UNORM (10u): never R/B swap even when copy_dest_swap=true.
   {
     const uint8_t rgba[4] = {0u, 1u, 2u, 3u};
     const uint8_t sgn[4] = {1u, 0u, 0u, 0u};
     uint8_t out_swiz[4]{};
     uint8_t out_sgn[4]{};
     bool out_unorm_signed = false;
-    ResolveRtAliasSwizzleAndSigns(2u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(2u, false, true, rgba, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 0u && out_swiz[3] == 0u);
     CHECK(out_sgn[0] == 1u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(out_unorm_signed);
 
+    const uint8_t a8_swiz[4] = {4u, 4u, 4u, 0u};  // D3DFMT_A8 (0, 0, 0, R)
     out_unorm_signed = false;
-    ResolveRtAliasSwizzleAndSigns(10u, false, rgba, sgn, out_swiz, out_sgn, out_unorm_signed);
+    ResolveRtAliasSwizzleAndSigns(2u, false, true, a8_swiz, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
+    CHECK(out_swiz[0] == 4u && out_swiz[1] == 4u && out_swiz[2] == 4u && out_swiz[3] == 0u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 1u);
+    CHECK(out_unorm_signed);
+
+    out_unorm_signed = false;
+    ResolveRtAliasSwizzleAndSigns(10u, false, true, rgba, sgn, out_swiz, out_sgn,
+                                  out_unorm_signed);
     CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 1u);
     CHECK(out_sgn[0] == 1u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
     CHECK(out_unorm_signed);

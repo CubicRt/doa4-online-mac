@@ -65,6 +65,7 @@ constexpr uint32_t kDevPaSuPolyOffsetFrontOffsetOffset = 0x2E94u;
 constexpr uint32_t kPaClClipCntlClipDisableBit = 1u << 16u;
 constexpr uint32_t kPaSuScModeCntlPrimResetEnableBit = 1u << 21u;
 constexpr uint32_t kTexFetchBaseAddrOffset = 0x14u;
+constexpr uint32_t kTexFetch3Offset = 0x1Cu;
 constexpr uint32_t kTexFetch5Offset = 0x24u;
 constexpr uint32_t kTexFetch5DimMask = 0x600u;
 constexpr uint32_t kTexFetch5Dim3D = 0x400u;
@@ -163,7 +164,7 @@ struct CaptureState {
   std::vector<std::pair<uint32_t, uint32_t>> dirty_watch_ranges_scratch{};
   std::unordered_map<uint32_t, ShaderUsageSummary> registered_shaders{};
   std::unordered_set<uint32_t> dirty_tex_addrs{};
-  std::unordered_set<uint32_t> rt_alias_addrs{};
+  std::unordered_map<uint32_t, bool> rt_alias_addrs{};  // dest_tex_addr -> RB_COPY_DEST_INFO::copy_dest_swap
   std::unordered_set<uint32_t> depth_alias_addrs{};
   uint32_t current_rt_w = kDefaultRtWidth;
   uint32_t current_rt_h = kDefaultRtHeight;
@@ -721,18 +722,18 @@ void CaptureTexSlotLocked(CaptureState& state,
     out_tb.is_depth_alias = true;
     out_tb.tex_key = 0u;
     ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
-    ResolveRtAliasSwizzleAndSigns(fetch[1] & 0x3Fu, out_tb.is_depth_alias, guest_swizzle,
+    ResolveRtAliasSwizzleAndSigns(fetch[1] & 0x3Fu, out_tb.is_depth_alias, false, guest_swizzle,
                                   guest_sign_mode, out_tb.swizzle, out_tb.sign_mode,
                                   out_tb.is_unorm_signed_int);
     return;
   }
-  if (state.rt_alias_addrs.contains(tex_addr)) {
+  if (auto rt_it = state.rt_alias_addrs.find(tex_addr); rt_it != state.rt_alias_addrs.end()) {
     out_tb.rt_alias = tex_addr;
     out_tb.is_depth_alias = false;
     out_tb.tex_key = 0u;
     ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
-    ResolveRtAliasSwizzleAndSigns(fetch[1] & 0x3Fu, out_tb.is_depth_alias, guest_swizzle,
-                                  guest_sign_mode, out_tb.swizzle, out_tb.sign_mode,
+    ResolveRtAliasSwizzleAndSigns(fetch[1] & 0x3Fu, out_tb.is_depth_alias, rt_it->second,
+                                  guest_swizzle, guest_sign_mode, out_tb.swizzle, out_tb.sign_mode,
                                   out_tb.is_unorm_signed_int);
     return;
   }
@@ -1409,7 +1410,10 @@ void CaptureEndTilingBefore(uint8_t* base,
   res.dest_point[1] = 0;
   res.is_depth = false;
 
-  state.rt_alias_addrs.insert(dest_tex_addr);
+  const uint32_t dest_fetch3 =
+      LoadBeU32(rex::memory::GuestPtr(base, dest_tex_addr + kTexFetch3Offset));
+  const bool copy_dest_swap = (DecodeSwizzleChannel(dest_fetch3, 0u) != 0u);
+  state.rt_alias_addrs[dest_tex_addr] = copy_dest_swap;
   state.depth_alias_addrs.erase(dest_tex_addr);
   state.dirty_tex_addrs.erase(dest_tex_addr);
   const uint32_t res_idx = static_cast<uint32_t>(state.current_frame.resolves.size());
@@ -1848,7 +1852,10 @@ void CaptureResolve(uint8_t* base,
     state.depth_alias_addrs.insert(dest_tex_addr);
     state.rt_alias_addrs.erase(dest_tex_addr);
   } else {
-    state.rt_alias_addrs.insert(dest_tex_addr);
+    const uint32_t dest_fetch3 =
+        LoadBeU32(rex::memory::GuestPtr(base, dest_tex_addr + kTexFetch3Offset));
+    const bool copy_dest_swap = (DecodeSwizzleChannel(dest_fetch3, 0u) != 0u);
+    state.rt_alias_addrs[dest_tex_addr] = copy_dest_swap;
     state.depth_alias_addrs.erase(dest_tex_addr);
   }
   state.dirty_tex_addrs.erase(dest_tex_addr);

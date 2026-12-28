@@ -2342,7 +2342,7 @@ void TestPsClampToBorderEmulation() {
     CHECK(res.num_samplers == 4u);
     CHECK(Contains(res.hlsl, "float4 xe_apply_border(float4 v, float3 uvc, uint bflags)"));
     CHECK(Contains(res.hlsl, "[branch] if ((bflags & 7u) == 0u) return v;"));
-    CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_0.SampleBias(smp_0, uv, tex_dims[0].w), float3(uv.x, uv.y, 0.0), tex_swiz[0].z), tex_swiz[0])"));
+    CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_0.SampleBias(smp_0, uv, tex_dims[0].w), float3(uv.x, 0.0, 0.0), tex_swiz[0].z), tex_swiz[0])"));
     CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_1.SampleBias(smp_1, uv, tex_dims[1].w), float3(uv.x, uv.y, 0.0), tex_swiz[1].z), tex_swiz[1])"));
     CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(xe_apply_border(tex_2.SampleBias(smp_2, uv, tex_dims[2].w), uv, tex_swiz[2].z), tex_swiz[2])"));
     CHECK(Contains(res.hlsl, "xe_apply_tex_swiz(tex_3.SampleBias(smp_3, uv, tex_dims[3].w), tex_swiz[3])"));
