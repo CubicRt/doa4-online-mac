@@ -1,0 +1,747 @@
+// Pure 3D state decoding, index/rect primitive expansion, vertex declaration hashing,
+// buffer upload coalescing, and 3D frame command PODs.
+// Standalone C++23 header with zero SDK, SDL, or Win32 dependencies; POSIX-testable.
+#pragma once
+
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+#include "render/doa4_native_2d.h"
+
+namespace doa4::native_render {
+
+// Verified DOA4 Xbox 360 D3dDevice and resource byte offsets.
+inline constexpr uint32_t kDevVertexFetchOffset = 0x06F0u;
+inline constexpr uint32_t kDevPsConstantsOffset = 0x1780u;
+inline constexpr uint32_t kDevVsBoolConstantsOffset = 0x2780u;
+inline constexpr uint32_t kDevPsBoolConstantsOffset = 0x2790u;
+inline constexpr uint32_t kDevVsIntConstantsOffset = 0x27A0u;
+inline constexpr uint32_t kDevPsIntConstantsOffset = 0x27E0u;
+inline constexpr uint32_t kDevRbBcControlOffset = 0x28A0u;
+inline constexpr uint32_t kDevRecordFlagsOffset = 0x28C0u;
+inline constexpr uint32_t kDevVertexDeclOffset = 0x2C90u;
+inline constexpr uint32_t kDevRbColorInfoOffset = 0x2CC4u;
+inline constexpr uint32_t kDevRbDepthInfoOffset = 0x2CC8u;
+inline constexpr uint32_t kDevVgtIndxOffset = 0x2D14u;
+inline constexpr uint32_t kDevVgtMultiPrimResetOffset = 0x2D18u;
+inline constexpr uint32_t kDevRbStencilRefMaskBfOffset = 0x2D3Cu;
+inline constexpr uint32_t kDevRbStencilRefMaskOffset = 0x2D40u;
+inline constexpr uint32_t kDevRbDepthControlOffset = 0x2D74u;
+inline constexpr uint32_t kDevPaClVteCntlOffset = 0x2D8Cu;
+inline constexpr uint32_t kDevPaSuVtxCntlOffset = 0x2E00u;
+inline constexpr uint32_t kDevPaSuPolyOffsetFrontScaleOffset = 0x2E90u;
+inline constexpr uint32_t kDevIndexBufferOffset = 0x30F4u;
+inline constexpr uint32_t kDevStreamsOffset = 0x310Cu;
+inline constexpr uint32_t kDevStreamStridesOffset = 0x3190u;
+inline constexpr uint32_t kDevTilingWidthOffset = 0x34A4u;
+inline constexpr uint32_t kDevTilingHeightOffset = 0x34A8u;
+
+inline constexpr uint32_t kResCommonOffset = 0x00u;
+inline constexpr uint32_t kResTypeMask = 0x70000u;
+inline constexpr uint32_t kResTypeVb = 0x10000u;
+inline constexpr uint32_t kResTypeIb = 0x20000u;
+inline constexpr uint32_t kResTypeTex = 0x30000u;
+
+// Additional Xenos primitive type constants (list/strip/rect/quad live in doa4_native_2d.h).
+inline constexpr uint32_t kPrimPointList = 0x01u;
+inline constexpr uint32_t kPrimLineList = 0x02u;
+inline constexpr uint32_t kPrimLineStrip = 0x03u;
+inline constexpr uint32_t kPrimTriangleFan = 0x05u;
+inline constexpr uint32_t kPrimLineLoop = 0x0Cu;
+inline constexpr uint32_t kPrimQuadStrip = 0x0Eu;
+
+// Converts a guest virtual address to a physical RAM offset (handles the +0x1000 0xE0000000+ gap).
+constexpr uint32_t GuestVaToPhys(uint32_t va) noexcept {
+  return (((va >> 20u) + 0x200u) & 0x1000u) + (va & 0x1FFFFFFFu);
+}
+
+struct NativeDepthStencilKey {
+  bool enable_depth_test = false;
+  bool enable_depth_write = false;
+  uint8_t depth_func = 7u;  // Xenos CompareFunction (7 = kAlways)
+  bool enable_stencil_test = false;
+  uint8_t front_stencil_func = 7u;
+  uint8_t front_fail_op = 0u;
+  uint8_t front_pass_op = 0u;
+  uint8_t front_depth_fail_op = 0u;
+  uint8_t back_stencil_func = 7u;
+  uint8_t back_fail_op = 0u;
+  uint8_t back_pass_op = 0u;
+  uint8_t back_depth_fail_op = 0u;
+  uint8_t stencil_compare_mask = 0xFFu;
+  uint8_t stencil_write_mask = 0xFFu;
+  uint8_t back_stencil_compare_mask = 0xFFu;
+  uint8_t back_stencil_write_mask = 0xFFu;
+  uint8_t stencil_ref = 0u;
+  uint8_t back_stencil_ref = 0u;
+  constexpr bool operator==(const NativeDepthStencilKey&) const noexcept = default;
+};
+
+// Decodes host-endian Xenos RB_DEPTHCONTROL, RB_STENCILREFMASK, and RB_STENCILREFMASK_BF.
+// When has_depth_target is false, forces both depth and stencil disabled.
+constexpr NativeDepthStencilKey DecodeDepthStencilState(uint32_t rb_depthcontrol,
+                                                        uint32_t rb_stencil_ref_mask,
+                                                        uint32_t rb_stencil_ref_mask_bf,
+                                                        bool has_depth_target) noexcept {
+  NativeDepthStencilKey key;
+  if (!has_depth_target) {
+    return key;
+  }
+
+  key.enable_stencil_test = (rb_depthcontrol & 1u) != 0u;
+  key.enable_depth_test = (rb_depthcontrol & (1u << 1u)) != 0u;
+  key.enable_depth_write = key.enable_depth_test && ((rb_depthcontrol & (1u << 2u)) != 0u);
+  key.depth_func = static_cast<uint8_t>((rb_depthcontrol >> 4u) & 0x07u);
+
+  key.front_stencil_func = static_cast<uint8_t>((rb_depthcontrol >> 8u) & 0x07u);
+  key.front_fail_op = static_cast<uint8_t>((rb_depthcontrol >> 11u) & 0x07u);
+  key.front_pass_op = static_cast<uint8_t>((rb_depthcontrol >> 14u) & 0x07u);
+  key.front_depth_fail_op = static_cast<uint8_t>((rb_depthcontrol >> 17u) & 0x07u);
+
+  key.stencil_ref = static_cast<uint8_t>(rb_stencil_ref_mask & 0xFFu);
+  key.stencil_compare_mask = static_cast<uint8_t>((rb_stencil_ref_mask >> 8u) & 0xFFu);
+  key.stencil_write_mask = static_cast<uint8_t>((rb_stencil_ref_mask >> 16u) & 0xFFu);
+
+  const bool backface_enable = (rb_depthcontrol & (1u << 7u)) != 0u;
+  if (backface_enable) {
+    key.back_stencil_func = static_cast<uint8_t>((rb_depthcontrol >> 20u) & 0x07u);
+    key.back_fail_op = static_cast<uint8_t>((rb_depthcontrol >> 23u) & 0x07u);
+    key.back_pass_op = static_cast<uint8_t>((rb_depthcontrol >> 26u) & 0x07u);
+    key.back_depth_fail_op = static_cast<uint8_t>((rb_depthcontrol >> 29u) & 0x07u);
+    key.back_stencil_ref = static_cast<uint8_t>(rb_stencil_ref_mask_bf & 0xFFu);
+    key.back_stencil_compare_mask = static_cast<uint8_t>((rb_stencil_ref_mask_bf >> 8u) & 0xFFu);
+    key.back_stencil_write_mask = static_cast<uint8_t>((rb_stencil_ref_mask_bf >> 16u) & 0xFFu);
+  } else {
+    key.back_stencil_func = key.front_stencil_func;
+    key.back_fail_op = key.front_fail_op;
+    key.back_pass_op = key.front_pass_op;
+    key.back_depth_fail_op = key.front_depth_fail_op;
+    key.back_stencil_ref = key.stencil_ref;
+    key.back_stencil_compare_mask = key.stencil_compare_mask;
+    key.back_stencil_write_mask = key.stencil_write_mask;
+  }
+  return key;
+}
+
+struct NativeRasterizerKey {
+  uint8_t cull_mode = 0u;  // 0 = none, 1 = front, 2 = back, 3 = front+back
+  bool front_face_cw = false;
+  bool fill_wireframe = false;
+  bool enable_depth_bias = false;
+  float depth_bias_constant = 0.0f;
+  float slope_scale_depth_bias = 0.0f;
+  bool enable_depth_clip = true;
+  constexpr bool operator==(const NativeRasterizerKey&) const noexcept = default;
+};
+
+// Decodes host-endian Xenos PA_SU_SC_MODE_CNTL, polygon offset registers, and clip_disable.
+// Divides front_scale by 16.0f (subpixel unit scale per 82757048.asm).
+constexpr NativeRasterizerKey DecodeRasterizerState(uint32_t pa_su_sc_mode_cntl,
+                                                    float front_scale,
+                                                    float front_offset,
+                                                    bool clip_disable) noexcept {
+  NativeRasterizerKey key;
+  const bool cull_front = (pa_su_sc_mode_cntl & 1u) != 0u;
+  const bool cull_back = (pa_su_sc_mode_cntl & (1u << 1u)) != 0u;
+  key.cull_mode =
+      static_cast<uint8_t>((cull_front ? 1u : 0u) | (cull_back ? 2u : 0u));
+  key.front_face_cw = (pa_su_sc_mode_cntl & (1u << 2u)) != 0u;
+
+  const uint32_t poly_mode = (pa_su_sc_mode_cntl >> 3u) & 0x03u;
+  if (poly_mode == 1u) {
+    const uint32_t front_ptype = (pa_su_sc_mode_cntl >> 5u) & 0x07u;
+    const uint32_t back_ptype = (pa_su_sc_mode_cntl >> 8u) & 0x07u;
+    const uint32_t active_ptype = (key.cull_mode == 1u) ? back_ptype : front_ptype;
+    key.fill_wireframe = (active_ptype == 1u);
+  }
+
+  constexpr uint32_t kPolyOffsetMask = (1u << 11u) | (1u << 12u) | (1u << 13u);
+  key.enable_depth_bias = (pa_su_sc_mode_cntl & kPolyOffsetMask) != 0u;
+  if (key.enable_depth_bias) {
+    key.depth_bias_constant = front_offset;
+    key.slope_scale_depth_bias = front_scale * (1.0f / 16.0f);
+  }
+  key.enable_depth_clip = !clip_disable;
+  return key;
+}
+
+// Maps a 6-bit Xenos TextureFormat value to NativeTextureFormat.
+constexpr NativeTextureFormat DecodeXenosSurfaceFormat(uint32_t xenos_fmt_6bit) noexcept {
+  switch (xenos_fmt_6bit & 0x3Fu) {
+    case 2u:   // k_8
+    case 8u:   // k_8_A
+    case 9u:   // k_8_B
+    case 58u:  // k_DXT3A
+      return NativeTextureFormat::kR8Unorm;
+    case 10u:  // k_8_8
+    case 60u:  // k_CTX1
+      return NativeTextureFormat::kR8G8Unorm;
+    case 3u:   // k_1_5_5_5
+    case 4u:   // k_5_6_5
+    case 6u:   // k_8_8_8_8
+    case 14u:  // k_8_8_8_8_A
+    case 15u:  // k_4_4_4_4
+    case 50u:  // k_8_8_8_8_AS_16_16_16_16
+    case 62u:  // k_8_8_8_8_GAMMA_EDRAM
+      return NativeTextureFormat::kR8G8B8A8Unorm;
+    case 7u:   // k_2_10_10_10
+    case 54u:  // k_2_10_10_10_AS_16_16_16_16
+      return NativeTextureFormat::kR10G10B10A2Unorm;
+    case 18u:  // k_DXT1
+    case 51u:  // k_DXT1_AS_16_16_16_16
+      return NativeTextureFormat::kBc1RgbaUnorm;
+    case 19u:  // k_DXT2_3
+    case 52u:  // k_DXT2_3_AS_16_16_16_16
+      return NativeTextureFormat::kBc2RgbaUnorm;
+    case 20u:  // k_DXT4_5
+    case 53u:  // k_DXT4_5_AS_16_16_16_16
+      return NativeTextureFormat::kBc3RgbaUnorm;
+    case 22u:  // k_24_8
+    case 23u:  // k_24_8_FLOAT
+      return NativeTextureFormat::kD24UnormS8Uint;
+    case 25u:  // k_16_16
+      return NativeTextureFormat::kR16G16Unorm;
+    case 26u:  // k_16_16_16_16
+      return NativeTextureFormat::kR16G16B16A16Unorm;
+    case 27u:  // k_16_EXPAND
+    case 30u:  // k_16_FLOAT
+      return NativeTextureFormat::kR16Float;
+    case 28u:  // k_16_16_EXPAND
+    case 31u:  // k_16_16_FLOAT
+      return NativeTextureFormat::kR16G16Float;
+    case 29u:  // k_16_16_16_16_EXPAND
+    case 32u:  // k_16_16_16_16_FLOAT
+      return NativeTextureFormat::kR16G16B16A16Float;
+    case 36u:  // k_32_FLOAT
+      return NativeTextureFormat::kR32Float;
+    case 49u:  // k_DXN
+      return NativeTextureFormat::kBc5RgUnorm;
+    case 59u:  // k_DXT5A
+      return NativeTextureFormat::kBc4RUnorm;
+    default:
+      return NativeTextureFormat::kUnknown;
+  }
+}
+
+struct GuestVertexElement {
+  uint16_t stream = 0;
+  uint16_t offset = 0;
+  uint32_t type = 0;
+  uint8_t method = 0;
+  uint8_t usage = 0;
+  uint8_t usage_index = 0;
+  constexpr bool operator==(const GuestVertexElement&) const noexcept = default;
+};
+
+struct GuestVertexDeclKey {
+  uint32_t element_count = 0;
+  GuestVertexElement elements[32]{};
+  uint8_t stream_strides_dwords[16]{};
+
+  uint64_t ComputeHash() const noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    auto mix_u8 = [&h](uint8_t b) noexcept {
+      h ^= static_cast<uint64_t>(b);
+      h *= 0x100000001B3ULL;
+    };
+    auto mix_u16 = [&mix_u8](uint16_t v) noexcept {
+      mix_u8(static_cast<uint8_t>(v & 0xFFu));
+      mix_u8(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    };
+    auto mix_u32 = [&mix_u8](uint32_t v) noexcept {
+      for (uint32_t i = 0u; i < 4u; ++i) {
+        mix_u8(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+      }
+    };
+    const uint32_t count = element_count <= 32u ? element_count : 32u;
+    mix_u32(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+      const GuestVertexElement& e = elements[i];
+      mix_u16(e.stream);
+      mix_u16(e.offset);
+      mix_u32(e.type);
+      mix_u8(e.method);
+      mix_u8(e.usage);
+      mix_u8(e.usage_index);
+    }
+    for (uint32_t s = 0u; s < 16u; ++s) {
+      mix_u8(stream_strides_dwords[s]);
+    }
+    return h;
+  }
+
+  constexpr bool operator==(const GuestVertexDeclKey&) const noexcept = default;
+};
+
+enum class NativePrimTopology : uint8_t {
+  kTriangleList = 0,
+  kLineList = 1,
+  kPointList = 2,
+};
+
+namespace detail {
+
+inline bool PrimTypeToTopology(uint32_t prim_type, NativePrimTopology* out_topology) noexcept {
+  switch (prim_type) {
+    case kPrimTriangleList:
+    case kPrimTriangleStrip:
+    case kPrimTriangleFan:
+    case kPrimQuadList:
+    case kPrimQuadStrip:
+      *out_topology = NativePrimTopology::kTriangleList;
+      return true;
+    case kPrimLineList:
+    case kPrimLineStrip:
+    case kPrimLineLoop:
+      *out_topology = NativePrimTopology::kLineList;
+      return true;
+    case kPrimPointList:
+      *out_topology = NativePrimTopology::kPointList;
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline uint16_t ReadBeU16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>((static_cast<uint32_t>(p[0]) << 8u) | static_cast<uint32_t>(p[1]));
+}
+
+inline void WriteBeF32(uint8_t* p, float f) noexcept {
+  const uint32_t u = std::bit_cast<uint32_t>(f);
+  p[0] = static_cast<uint8_t>((u >> 24u) & 0xFFu);
+  p[1] = static_cast<uint8_t>((u >> 16u) & 0xFFu);
+  p[2] = static_cast<uint8_t>((u >> 8u) & 0xFFu);
+  p[3] = static_cast<uint8_t>(u & 0xFFu);
+}
+
+inline void EmitTriIfNonDegenerate(std::vector<uint32_t>& out,
+                                   uint32_t a,
+                                   uint32_t b,
+                                   uint32_t c) {
+  if (a != b && b != c && a != c) {
+    out.push_back(a);
+    out.push_back(b);
+    out.push_back(c);
+  }
+}
+
+struct PrimListBuilder {
+  uint32_t prim_type = 0u;
+  uint32_t buf[4]{};
+  uint32_t count = 0u;
+  uint32_t first = 0u;
+  uint32_t prev = 0u;
+  std::vector<uint32_t>& out;
+
+  void Reset() noexcept { count = 0u; }
+
+  void Push(uint32_t idx) {
+    switch (prim_type) {
+      case kPrimTriangleList:
+        buf[count++] = idx;
+        if (count == 3u) {
+          EmitTriIfNonDegenerate(out, buf[0], buf[1], buf[2]);
+          count = 0u;
+        }
+        break;
+      case kPrimTriangleStrip:
+        if (count < 2u) {
+          buf[count++] = idx;
+          break;
+        }
+        // Swap (v1, v2) on odd triangles to keep consistent winding and preserve provoking v0.
+        if (((count - 2u) & 1u) == 0u) {
+          EmitTriIfNonDegenerate(out, buf[0], buf[1], idx);
+        } else {
+          EmitTriIfNonDegenerate(out, buf[0], idx, buf[1]);
+        }
+        buf[0] = buf[1];
+        buf[1] = idx;
+        ++count;
+        break;
+      case kPrimTriangleFan:
+        if (count == 0u) {
+          first = idx;
+          count = 1u;
+        } else if (count == 1u) {
+          prev = idx;
+          count = 2u;
+        } else {
+          EmitTriIfNonDegenerate(out, first, prev, idx);
+          prev = idx;
+          ++count;
+        }
+        break;
+      case kPrimQuadList:
+        buf[count++] = idx;
+        if (count == 4u) {
+          EmitTriIfNonDegenerate(out, buf[0], buf[1], buf[2]);
+          EmitTriIfNonDegenerate(out, buf[0], buf[2], buf[3]);
+          count = 0u;
+        }
+        break;
+      case kPrimQuadStrip:
+        buf[count++] = idx;
+        if (count == 4u) {
+          EmitTriIfNonDegenerate(out, buf[0], buf[1], buf[2]);
+          EmitTriIfNonDegenerate(out, buf[1], buf[3], buf[2]);
+          buf[0] = buf[2];
+          buf[1] = buf[3];
+          count = 2u;
+        }
+        break;
+      case kPrimLineList:
+        buf[count++] = idx;
+        if (count == 2u) {
+          out.push_back(buf[0]);
+          out.push_back(buf[1]);
+          count = 0u;
+        }
+        break;
+      case kPrimLineStrip:
+        if (count == 0u) {
+          prev = idx;
+          count = 1u;
+        } else {
+          out.push_back(prev);
+          out.push_back(idx);
+          prev = idx;
+          ++count;
+        }
+        break;
+      case kPrimLineLoop:
+        if (count == 0u) {
+          first = idx;
+          prev = idx;
+          count = 1u;
+        } else {
+          out.push_back(prev);
+          out.push_back(idx);
+          prev = idx;
+          ++count;
+        }
+        break;
+      case kPrimPointList:
+        out.push_back(idx);
+        break;
+      default:
+        break;
+    }
+  }
+
+  void Cut() {
+    if (prim_type == kPrimLineLoop && count >= 2u) {
+      out.push_back(prev);
+      out.push_back(first);
+    }
+    count = 0u;
+  }
+
+  void Finish() {
+    if (prim_type == kPrimLineLoop && count >= 2u) {
+      out.push_back(prev);
+      out.push_back(first);
+    }
+    count = 0u;
+  }
+};
+
+inline uint32_t FloatComponentCountForXenosVertexFormat(uint32_t fmt) noexcept {
+  switch (fmt) {
+    case 36u:  // k_32_FLOAT
+      return 1u;
+    case 37u:  // k_32_32_FLOAT
+      return 2u;
+    case 57u:  // k_32_32_32_FLOAT
+      return 3u;
+    case 38u:  // k_32_32_32_32_FLOAT
+      return 4u;
+    default:
+      return 0u;
+  }
+}
+
+inline void InferBeFloatOffset(const uint8_t* v0,
+                               const uint8_t* v1,
+                               const uint8_t* v2,
+                               uint8_t* v3,
+                               size_t byte_off) noexcept {
+  const float f0 = ReadBeF32(v0 + byte_off);
+  const float f1 = ReadBeF32(v1 + byte_off);
+  const float f2 = ReadBeF32(v2 + byte_off);
+  if (std::isfinite(f0) && std::isfinite(f1) && std::isfinite(f2)) {
+    WriteBeF32(v3 + byte_off, f1 + f2 - f0);
+  } else {
+    std::memcpy(v3 + byte_off, v0 + byte_off, 4u);
+  }
+}
+
+}  // namespace detail
+
+// Expands big-endian 16-bit or 32-bit guest indices to native TRIANGLELIST / LINELIST / POINTLIST
+// indices, handling primitive restart cuts, alternating strip winding, and degenerate culling.
+// Leaves out_topology and out_indices untouched when returning false.
+inline bool ExpandGuestIndicesToNativeList(uint32_t prim_type,
+                                           bool is_32bit,
+                                           bool reset_enabled,
+                                           uint32_t reset_index,
+                                           uint32_t start_index,
+                                           uint32_t index_count,
+                                           const uint8_t* guest_be_bytes,
+                                           size_t guest_byte_len,
+                                           NativePrimTopology* out_topology,
+                                           std::vector<uint32_t>& out_indices) {
+  if (guest_be_bytes == nullptr || out_topology == nullptr || index_count == 0u) {
+    return false;
+  }
+  NativePrimTopology topo = NativePrimTopology::kTriangleList;
+  if (!detail::PrimTypeToTopology(prim_type, &topo)) {
+    return false;
+  }
+  const size_t idx_bytes = is_32bit ? 4u : 2u;
+  const uint64_t end_index =
+      static_cast<uint64_t>(start_index) + static_cast<uint64_t>(index_count);
+  if (end_index > guest_byte_len / idx_bytes) {
+    return false;
+  }
+
+  const uint32_t effective_reset = is_32bit ? reset_index : (reset_index & 0xFFFFu);
+  std::vector<uint32_t> result;
+  result.reserve(static_cast<size_t>(index_count) * 2u);
+  detail::PrimListBuilder builder{prim_type, {}, 0u, 0u, 0u, result};
+  for (uint32_t i = 0u; i < index_count; ++i) {
+    const size_t off = (static_cast<size_t>(start_index) + i) * idx_bytes;
+    const uint32_t idx =
+        is_32bit ? detail::ReadBeU32(guest_be_bytes + off)
+                 : static_cast<uint32_t>(detail::ReadBeU16(guest_be_bytes + off));
+    if (reset_enabled && idx == effective_reset) {
+      builder.Cut();
+      continue;
+    }
+    builder.Push(idx);
+  }
+  builder.Finish();
+  *out_topology = topo;
+  out_indices = std::move(result);
+  return true;
+}
+
+// Generates sequential native list indices for auto-indexed draws.
+inline bool BuildAutoIndexList(uint32_t prim_type,
+                               uint32_t vertex_count,
+                               NativePrimTopology* out_topology,
+                               std::vector<uint32_t>& out_indices) {
+  if (out_topology == nullptr || vertex_count == 0u) {
+    return false;
+  }
+  NativePrimTopology topo = NativePrimTopology::kTriangleList;
+  if (!detail::PrimTypeToTopology(prim_type, &topo)) {
+    return false;
+  }
+  std::vector<uint32_t> result;
+  result.reserve(static_cast<size_t>(vertex_count) * 2u);
+  detail::PrimListBuilder builder{prim_type, {}, 0u, 0u, 0u, result};
+  for (uint32_t i = 0u; i < vertex_count; ++i) {
+    builder.Push(i);
+  }
+  builder.Finish();
+  *out_topology = topo;
+  out_indices = std::move(result);
+  return true;
+}
+
+// Expands raw big-endian RECTLIST vertices (3 per rectangle) into 4 BE vertices per rect with
+// inferred 4th vertex (v3 = v1 + v2 - v0 on float components) and 6 TRIANGLELIST indices
+// {0, 1, 2, 1, 3, 2} per rect. Leaves output vectors untouched when returning false.
+inline bool ExpandRectListRawVertices(uint32_t vertex_count,
+                                      uint32_t stride_bytes,
+                                      const GuestVertexDeclKey* decl,
+                                      const uint8_t* guest_be_bytes,
+                                      size_t guest_byte_len,
+                                      std::vector<uint8_t>& out_be_vertices,
+                                      std::vector<uint32_t>& out_indices) {
+  if (guest_be_bytes == nullptr || stride_bytes == 0u || (stride_bytes % 4u) != 0u) {
+    return false;
+  }
+  const uint32_t rect_count = vertex_count / 3u;
+  if (rect_count == 0u) {
+    return false;
+  }
+  const size_t stride_sz = static_cast<size_t>(stride_bytes);
+  if (static_cast<uint64_t>(rect_count) * 3u > guest_byte_len / stride_sz) {
+    return false;
+  }
+
+  std::vector<uint8_t> verts;
+  verts.resize(static_cast<size_t>(rect_count) * 4u * stride_sz);
+  std::vector<uint32_t> indices;
+  indices.reserve(static_cast<size_t>(rect_count) * 6u);
+
+  for (uint32_t r = 0u; r < rect_count; ++r) {
+    const uint8_t* src = guest_be_bytes + static_cast<size_t>(r) * 3u * stride_sz;
+    const uint8_t* v0 = src;
+    const uint8_t* v1 = src + stride_sz;
+    const uint8_t* v2 = src + 2u * stride_sz;
+
+    uint8_t* dst = verts.data() + static_cast<size_t>(r) * 4u * stride_sz;
+    std::memcpy(dst, src, 3u * stride_sz);
+    uint8_t* v3 = dst + 3u * stride_sz;
+    std::memcpy(v3, v0, stride_sz);
+
+    if (decl == nullptr) {
+      for (size_t off = 0u; off + 4u <= stride_sz; off += 4u) {
+        detail::InferBeFloatOffset(v0, v1, v2, v3, off);
+      }
+    } else {
+      const uint32_t elem_count = decl->element_count <= 32u ? decl->element_count : 32u;
+      for (uint32_t e_idx = 0u; e_idx < elem_count; ++e_idx) {
+        const GuestVertexElement& e = decl->elements[e_idx];
+        if (e.stream != 0u) {
+          continue;
+        }
+        const uint32_t comps = detail::FloatComponentCountForXenosVertexFormat(e.type);
+        for (uint32_t c = 0u; c < comps; ++c) {
+          const size_t off = static_cast<size_t>(e.offset) + static_cast<size_t>(c) * 4u;
+          if (off + 4u <= stride_sz) {
+            detail::InferBeFloatOffset(v0, v1, v2, v3, off);
+          }
+        }
+      }
+    }
+
+    const uint32_t base = r * 4u;
+    indices.push_back(base + 0u);
+    indices.push_back(base + 1u);
+    indices.push_back(base + 2u);
+    indices.push_back(base + 1u);
+    indices.push_back(base + 3u);
+    indices.push_back(base + 2u);
+  }
+
+  out_be_vertices = std::move(verts);
+  out_indices = std::move(indices);
+  return true;
+}
+
+struct BufferUploadCmd {
+  uint64_t key = 0;
+  uint32_t phys_addr = 0;
+  bool is_index = false;
+  std::vector<uint8_t> data;
+};
+
+// Merges incoming buffer uploads into pending, replacing matching keys with newer payloads while
+// preserving untouched earlier keys and insertion order (mirrors CoalesceTextureUploads).
+inline void CoalesceBufferUploads(std::vector<BufferUploadCmd>& pending,
+                                  std::vector<BufferUploadCmd>&& incoming) {
+  for (BufferUploadCmd& cmd : incoming) {
+    bool updated = false;
+    for (BufferUploadCmd& existing : pending) {
+      if (existing.key == cmd.key) {
+        existing = std::move(cmd);
+        updated = true;
+        break;
+      }
+    }
+    if (!updated) {
+      pending.push_back(std::move(cmd));
+    }
+  }
+  incoming.clear();
+}
+
+struct Draw3DVfSlot {
+  uint8_t vf_index = 0;
+  uint64_t vb_cache_key = 0;
+  uint32_t phys_addr = 0;
+  uint32_t byte_size = 0;
+  uint8_t endian = 0;
+};
+
+struct Draw3DTexBinding {
+  uint64_t tex_key = 0;
+  uint32_t rt_alias = 0;
+  bool is_depth_alias = false;
+  NativeSamplerKey sampler_key{};
+  uint8_t swizzle[4] = {0u, 1u, 2u, 3u};
+  uint8_t sign_mode[4] = {0u, 0u, 0u, 0u};
+  uint32_t dims[3] = {1u, 1u, 1u};
+  float lod_bias = 0.0f;
+};
+
+struct Draw3DCmd {
+  uint32_t vs_handle = 0;
+  uint32_t ps_handle = 0;
+  uint64_t decl_hash = 0;
+  GuestVertexDeclKey decl{};
+  NativeBlendKey blend_key{};
+  NativeDepthStencilKey ds_key{};
+  NativeRasterizerKey raster_key{};
+  NativePrimTopology topology = NativePrimTopology::kTriangleList;
+  uint8_t stencil_ref = 0;
+  float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+  float alpha_test[4] = {0.0f, 7.0f, 0.0f, 0.0f};  // {enable, func, ref, exp_bias}
+  float viewport[6] = {0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
+  bool scissor_enabled = false;
+  int32_t scissor[4] = {0, 0, 1280, 720};
+  uint32_t guest_rt_w = 1280u;
+  uint32_t guest_rt_h = 720u;
+  uint32_t vte_cntl = 0;
+  uint32_t pix_center = 0;
+  int32_t indx_offset = 0;
+  uint32_t index_count = 0;
+  uint32_t vertex_count = 0;
+  bool is_indexed = false;
+  uint64_t ib_cache_key = 0;
+  uint32_t inline_vb_offset = 0;
+  uint32_t inline_vb_size = 0;
+  uint32_t inline_ib_first = 0;
+  uint32_t inline_ib_count = 0;
+  Draw3DVfSlot vf_slots[8]{};
+  Draw3DTexBinding ps_textures[16]{};
+  Draw3DTexBinding vs_textures[4]{};
+  uint32_t vs_const_offset = 0;
+  uint32_t vs_const_count = 0;
+  uint32_t ps_const_offset = 0;
+  uint32_t ps_const_count = 0;
+  uint32_t vs_bools[4]{};
+  uint32_t ps_bools[4]{};
+  int32_t vs_ints[16]{};
+  int32_t ps_ints[16]{};
+  uint8_t param_gen_pos = 0;
+  bool has_param_gen = false;
+};
+
+struct Native3DFrameData {
+  std::vector<float> const_pool;
+  std::vector<uint8_t> inline_vb_bytes;
+  std::vector<uint32_t> inline_indices;
+  std::vector<Draw3DCmd> draws_3d;
+
+  void Clear() {
+    const_pool.clear();
+    inline_vb_bytes.clear();
+    inline_indices.clear();
+    draws_3d.clear();
+  }
+  bool Empty() const noexcept { return draws_3d.empty(); }
+};
+
+struct NativeFrameBundle {
+  NativeFrameCommands cmds;
+  Native3DFrameData d3d;
+
+  void Clear() {
+    cmds.Clear();
+    d3d.Clear();
+  }
+  bool Empty() const noexcept { return cmds.Empty(); }
+};
+
+}  // namespace doa4::native_render

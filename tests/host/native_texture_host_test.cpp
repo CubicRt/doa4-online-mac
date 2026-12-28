@@ -31,6 +31,7 @@ int g_failures = 0;
 using doa4::native_render::DecodedTextureInfo;
 using doa4::native_render::DecodeGuestTextureMip0;
 using doa4::native_render::DescribeGuestTexture;
+using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::TextureUploadCmd;
 
@@ -557,6 +558,386 @@ void TestDecodeInvalidAndOutOfBounds() {
   }
 }
 
+void TestDecodeHdrAndPackedAndCompressedExtFormats() {
+  // k_16_16_16_16_FLOAT linear (8 bytes/texel, k16in32 or k8in16).
+  {
+    constexpr uint32_t kW = 8u;
+    constexpr uint32_t kH = 2u;
+    constexpr uint32_t kGuestRowPitch = 256u;
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_16_16_16_16_FLOAT, kW, kH, 1u, false,
+        rex::xenos::Endian::k8in16, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(static_cast<size_t>(kH) * kGuestRowPitch, 0u);
+    const uint16_t vals[4] = {0x3C00u, 0x4000u, 0x3800u, 0xBC00u};  // 1.0, 2.0, 0.5, -1.0
+    for (uint32_t c = 0u; c < 4u; ++c) {
+      mem[c * 2u + 0u] = static_cast<uint8_t>((vals[c] >> 8u) & 0xFFu);
+      mem[c * 2u + 1u] = static_cast<uint8_t>(vals[c] & 0xFFu);
+    }
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.format == NativeTextureFormat::kR16G16B16A16Float);
+    CHECK(upload.dimension == NativeTextureDimension::k2D);
+    CHECK(upload.depth_or_layers == 1u);
+    CHECK(upload.row_pitch_bytes == kW * 8u);
+    CHECK(upload.pixels.size() == static_cast<size_t>(kW) * kH * 8u);
+    uint16_t out_vals[4]{};
+    std::memcpy(out_vals, upload.pixels.data(), sizeof(out_vals));
+    CHECK(out_vals[0] == 0x3C00u && out_vals[1] == 0x4000u && out_vals[2] == 0x3800u &&
+          out_vals[3] == 0xBC00u);
+  }
+
+  // k_16_16_16_16_FLOAT tiled (8 bytes/texel, k8in16).
+  {
+    constexpr uint32_t kW = 4u;
+    constexpr uint32_t kH = 4u;
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_16_16_16_16_FLOAT, kW, kH, 1u, true,
+        rex::xenos::Endian::k8in16, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    const uint32_t ub = rex::xenos::GetTiledAddressUpperBound2D(kW, kH, 32u, 3u);
+    std::vector<uint8_t> mem(ub, 0u);
+    for (uint32_t y = 0u; y < kH; ++y) {
+      for (uint32_t x = 0u; x < kW; ++x) {
+        const int32_t off =
+            rex::xenos::GetTiledOffset2D(static_cast<int32_t>(x), static_cast<int32_t>(y), 32u, 3u);
+        CHECK(off >= 0 && static_cast<uint32_t>(off) + 8u <= ub);
+        const uint16_t r = static_cast<uint16_t>(0x3C00u + x);
+        const uint16_t g = static_cast<uint16_t>(0x4000u + y);
+        uint8_t* p = mem.data() + off;
+        p[0] = static_cast<uint8_t>(r >> 8u);
+        p[1] = static_cast<uint8_t>(r & 0xFFu);
+        p[2] = static_cast<uint8_t>(g >> 8u);
+        p[3] = static_cast<uint8_t>(g & 0xFFu);
+      }
+    }
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.format == NativeTextureFormat::kR16G16B16A16Float);
+    uint16_t px[4]{};
+    std::memcpy(px, upload.pixels.data() + (static_cast<size_t>(2u) * kW + 3u) * 8u, sizeof(px));
+    CHECK(px[0] == 0x3C03u && px[1] == 0x4002u);
+  }
+
+  // k_32_FLOAT linear (k8in32).
+  {
+    constexpr uint32_t kW = 4u;
+    constexpr uint32_t kH = 2u;
+    constexpr uint32_t kGuestRowPitch = 256u;
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_32_FLOAT, kW, kH, 1u, false, rex::xenos::Endian::k8in32, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(static_cast<size_t>(kH) * kGuestRowPitch, 0u);
+    const uint32_t expected_bits = 0x3FC00000u;  // 1.5f
+    mem[0] = static_cast<uint8_t>((expected_bits >> 24u) & 0xFFu);
+    mem[1] = static_cast<uint8_t>((expected_bits >> 16u) & 0xFFu);
+    mem[2] = static_cast<uint8_t>((expected_bits >> 8u) & 0xFFu);
+    mem[3] = static_cast<uint8_t>(expected_bits & 0xFFu);
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.format == NativeTextureFormat::kR32Float);
+    CHECK(upload.row_pitch_bytes == kW * 4u);
+    uint32_t got_bits = 0u;
+    std::memcpy(&got_bits, upload.pixels.data(), sizeof(got_bits));
+    CHECK(got_bits == expected_bits);
+  }
+
+  // k_2_10_10_10 linear (k8in32) -> kR10G10B10A2Unorm.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_2_10_10_10, 4u, 1u, 1u, false, rex::xenos::Endian::k8in32, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    const uint32_t word = (0x3FFu << 0u) | (0x200u << 10u) | (0x100u << 20u) | (3u << 30u);
+    std::vector<uint8_t> mem(256u, 0u);
+    mem[0] = static_cast<uint8_t>((word >> 24u) & 0xFFu);
+    mem[1] = static_cast<uint8_t>((word >> 16u) & 0xFFu);
+    mem[2] = static_cast<uint8_t>((word >> 8u) & 0xFFu);
+    mem[3] = static_cast<uint8_t>(word & 0xFFu);
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.format == NativeTextureFormat::kR10G10B10A2Unorm);
+    uint32_t got = 0u;
+    std::memcpy(&got, upload.pixels.data(), sizeof(got));
+    CHECK(got == word);
+  }
+
+  // k_16_FLOAT, k_16_16_FLOAT, k_16_16, k_16_16_16_16, k_8_8_8_8_GAMMA_EDRAM mappings.
+  {
+    const struct {
+      rex::xenos::TextureFormat guest;
+      NativeTextureFormat native;
+      uint32_t bpp;
+    } cases[] = {
+        {rex::xenos::TextureFormat::k_16_FLOAT, NativeTextureFormat::kR16Float, 2u},
+        {rex::xenos::TextureFormat::k_16_16_FLOAT, NativeTextureFormat::kR16G16Float, 4u},
+        {rex::xenos::TextureFormat::k_16_16, NativeTextureFormat::kR16G16Unorm, 4u},
+        {rex::xenos::TextureFormat::k_16_16_16_16, NativeTextureFormat::kR16G16B16A16Unorm, 8u},
+        {rex::xenos::TextureFormat::k_8_8_8_8_GAMMA_EDRAM, NativeTextureFormat::kR8G8B8A8Unorm, 4u},
+    };
+    for (const auto& c : cases) {
+      rex::xenos::TextureFetch f =
+          MakeBase2DFetch(c.guest, 8u, 8u, 1u, false, rex::xenos::Endian::kNone, 0u);
+      uint32_t d[6]{};
+      PackFetch(f, d);
+      DecodedTextureInfo info;
+      CHECK(DescribeGuestTexture(d, &info));
+      CHECK(info.format == c.native);
+      CHECK(info.row_pitch_bytes == 8u * c.bpp);
+    }
+  }
+
+  // k_CTX1 -> kR8G8Unorm (4x4 block with endpoints g0=0, r0=255, g1=128, r1=0, selector=0/1).
+  // Also verifies k16in32 does not trigger SDK CopySwapBlock overflow.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_CTX1, 4u, 4u, 1u, false, rex::xenos::Endian::k8in16, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    // Logical host CTX1 bytes: {g0=0x20, r0=0xF0, g1=0x80, r1=0x30, xx=0x00000004 (texel 0->0, texel 1->1)}.
+    // Under k8in16 each 16-bit halfword is byte-swapped in guest RAM.
+    const uint8_t logical[8] = {0x20u, 0xF0u, 0x80u, 0x30u, 0x04u, 0x00u, 0x00u, 0x00u};
+    std::vector<uint8_t> mem(256u, 0u);
+    for (size_t i = 0u; i < 8u; ++i) {
+      mem[i] = logical[i ^ 1u];
+    }
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.format == NativeTextureFormat::kR8G8Unorm);
+    CHECK(upload.row_pitch_bytes == 8u);
+    CHECK(upload.pixels.size() == 32u);
+    CHECK(upload.pixels[0] == 0xF0u && upload.pixels[1] == 0x20u);  // texel 0: (r0, g0)
+    CHECK(upload.pixels[2] == 0x30u && upload.pixels[3] == 0x80u);  // texel 1: (r1, g1)
+
+    // Safe under k16in32 too (guards SDK CopySwapBlock bug).
+    f.endianness = rex::xenos::Endian::k16in32;
+    PackFetch(f, d);
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+  }
+
+  // k_DXT3A -> kR8Unorm (expand 4-bit alpha a -> (a << 4) | a).
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT3A, 4u, 4u, 1u, false, rex::xenos::Endian::k8in16, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    // Row 0 logical LE word = 0xF840 (texels: 0, 4, 8, 15). Under k8in16: bytes [0xF8, 0x40].
+    std::vector<uint8_t> mem(256u, 0u);
+    mem[0] = 0xF8u;
+    mem[1] = 0x40u;
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.format == NativeTextureFormat::kR8Unorm);
+    CHECK(upload.row_pitch_bytes == 4u);
+    CHECK(upload.pixels.size() == 16u);
+    CHECK(upload.pixels[0] == 0x00u);
+    CHECK(upload.pixels[1] == 0x44u);
+    CHECK(upload.pixels[2] == 0x88u);
+    CHECK(upload.pixels[3] == 0xFFu);
+  }
+}
+
+void TestDecodeCubeAnd3D() {
+  // Cube texture: 6 faces stacked contiguously with depth_or_layers == 6.
+  {
+    constexpr uint32_t kW = 4u;
+    constexpr uint32_t kH = 4u;
+    constexpr uint32_t kGuestRowPitch = 256u;
+    constexpr uint32_t kFaceStride = 256u * 32u;  // 8192 bytes (4KB aligned)
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8_8_8, kW, kH, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f.dimension = rex::xenos::DataDimension::kCube;
+    f.size_2d.stack_depth = 5u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    std::vector<uint8_t> mem(6u * kFaceStride, 0u);
+    for (uint32_t face = 0u; face < 6u; ++face) {
+      uint8_t* dst = mem.data() + static_cast<size_t>(face) * kFaceStride;
+      dst[0] = static_cast<uint8_t>(0x10u + face);
+      dst[1] = 0x22u;
+      dst[2] = 0x33u;
+      dst[3] = 0xFFu;
+      // Also write last pixel (3,3) of face 5 to verify full extent.
+      uint8_t* last = dst + 3u * kGuestRowPitch + 3u * 4u;
+      last[0] = static_cast<uint8_t>(0xA0u + face);
+      last[3] = 0xFFu;
+    }
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.dimension == NativeTextureDimension::kCube);
+    CHECK(upload.depth_or_layers == 6u);
+    CHECK(upload.slice_pitch_bytes == kW * kH * 4u);
+    CHECK(upload.pixels.size() == 6u * kW * kH * 4u);
+    CHECK(info.dimension == NativeTextureDimension::kCube);
+    CHECK(info.depth_or_layers == 6u);
+    for (uint32_t face = 0u; face < 6u; ++face) {
+      const uint8_t* px = upload.pixels.data() + static_cast<size_t>(face) * upload.slice_pitch_bytes;
+      CHECK(px[0] == static_cast<uint8_t>(0x10u + face) && px[1] == 0x22u && px[2] == 0x33u &&
+            px[3] == 0xFFu);
+      const uint8_t* last = px + (3u * kW + 3u) * 4u;
+      CHECK(last[0] == static_cast<uint8_t>(0xA0u + face) && last[3] == 0xFFu);
+    }
+
+    // Reject stack_depth != 5.
+    f.size_2d.stack_depth = 4u;
+    PackFetch(f, d);
+    CHECK(!DescribeGuestTexture(d, &info));
+    CHECK(!DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+  }
+
+  // 3D untiled 4x4x4 texture (11-bit width/height, 10-bit depth).
+  {
+    constexpr uint32_t kW = 4u;
+    constexpr uint32_t kH = 4u;
+    constexpr uint32_t kD = 4u;
+    constexpr uint32_t kGuestRowPitch = 256u;
+    constexpr uint32_t kZStride = 256u * 32u;
+    rex::xenos::TextureFetch f{};
+    f.type = rex::xenos::FetchConstantType::kTexture;
+    f.dimension = rex::xenos::DataDimension::k3D;
+    f.format = rex::xenos::TextureFormat::k_8_8_8_8;
+    f.tiled = 0u;
+    f.endianness = rex::xenos::Endian::kNone;
+    f.pitch = 1u;
+    f.base_address = 0u;
+    f.size_3d.width = kW - 1u;
+    f.size_3d.height = kH - 1u;
+    f.size_3d.depth = kD - 1u;
+    f.swizzle = REXGPU_SWIZZLE(R, G, B, A);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    std::vector<uint8_t> mem(static_cast<size_t>(kD) * kZStride, 0u);
+    for (uint32_t z = 0u; z < kD; ++z) {
+      for (uint32_t y = 0u; y < kH; ++y) {
+        for (uint32_t x = 0u; x < kW; ++x) {
+          uint8_t* p = mem.data() + static_cast<size_t>(z) * kZStride +
+                       static_cast<size_t>(y) * kGuestRowPitch + x * 4u;
+          p[0] = static_cast<uint8_t>(x * 40u);
+          p[1] = static_cast<uint8_t>(y * 40u);
+          p[2] = static_cast<uint8_t>(z * 40u);
+          p[3] = 0xFFu;
+        }
+      }
+    }
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.dimension == NativeTextureDimension::k3D);
+    CHECK(upload.width == kW && upload.height == kH && upload.depth_or_layers == kD);
+    CHECK(upload.slice_pitch_bytes == kW * kH * 4u);
+    CHECK(upload.pixels.size() == kW * kH * kD * 4u);
+    CHECK(info.dimension == NativeTextureDimension::k3D);
+    CHECK(info.depth_or_layers == kD);
+    for (uint32_t z = 0u; z < kD; ++z) {
+      for (uint32_t y = 0u; y < kH; ++y) {
+        for (uint32_t x = 0u; x < kW; ++x) {
+          const uint8_t* p = upload.pixels.data() +
+                             static_cast<size_t>(z) * upload.slice_pitch_bytes +
+                             (static_cast<size_t>(y) * kW + x) * 4u;
+          CHECK(p[0] == static_cast<uint8_t>(x * 40u) && p[1] == static_cast<uint8_t>(y * 40u) &&
+                p[2] == static_cast<uint8_t>(z * 40u) && p[3] == 0xFFu);
+        }
+      }
+    }
+
+    // Reject oversized 3D axis (> 256).
+    f.size_3d.width = 256u;  // 257 > 256
+    PackFetch(f, d);
+    CHECK(!DescribeGuestTexture(d, &info));
+  }
+
+  // 3D tiled 4x4x4 texture (k8in32).
+  {
+    constexpr uint32_t kW = 4u;
+    constexpr uint32_t kH = 4u;
+    constexpr uint32_t kD = 4u;
+    rex::xenos::TextureFetch f{};
+    f.type = rex::xenos::FetchConstantType::kTexture;
+    f.dimension = rex::xenos::DataDimension::k3D;
+    f.format = rex::xenos::TextureFormat::k_8_8_8_8;
+    f.tiled = 1u;
+    f.endianness = rex::xenos::Endian::k8in32;
+    f.pitch = 1u;
+    f.base_address = 0u;
+    f.size_3d.width = kW - 1u;
+    f.size_3d.height = kH - 1u;
+    f.size_3d.depth = kD - 1u;
+    f.swizzle = REXGPU_SWIZZLE(R, G, B, A);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    const uint32_t ub = rex::xenos::GetTiledAddressUpperBound3D(kW, kH, kD, 32u, 32u, 2u);
+    std::vector<uint8_t> mem(ub, 0u);
+    for (uint32_t z = 0u; z < kD; ++z) {
+      for (uint32_t y = 0u; y < kH; ++y) {
+        for (uint32_t x = 0u; x < kW; ++x) {
+          const int32_t off = rex::xenos::GetTiledOffset3D(
+              static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z), 32u, 32u,
+              2u);
+          CHECK(off >= 0 && static_cast<uint32_t>(off) + 4u <= ub);
+          uint8_t* p = mem.data() + off;
+          // BE word [A, B, G, R] -> k8in32 host [R, G, B, A].
+          p[0] = 0xFFu;
+          p[1] = static_cast<uint8_t>(z * 50u + 5u);
+          p[2] = static_cast<uint8_t>(y * 50u + 3u);
+          p[3] = static_cast<uint8_t>(x * 50u + 1u);
+        }
+      }
+    }
+
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.dimension == NativeTextureDimension::k3D);
+    CHECK(upload.depth_or_layers == kD);
+    for (uint32_t z = 0u; z < kD; ++z) {
+      for (uint32_t y = 0u; y < kH; ++y) {
+        for (uint32_t x = 0u; x < kW; ++x) {
+          const uint8_t* p = upload.pixels.data() +
+                             static_cast<size_t>(z) * upload.slice_pitch_bytes +
+                             (static_cast<size_t>(y) * kW + x) * 4u;
+          CHECK(p[0] == static_cast<uint8_t>(x * 50u + 1u) &&
+                p[1] == static_cast<uint8_t>(y * 50u + 3u) &&
+                p[2] == static_cast<uint8_t>(z * 50u + 5u) && p[3] == 0xFFu);
+        }
+      }
+    }
+  }
+
+  // Mipmapped 3D texture with mip_min_level == 0 and mip_max_level > 0 decodes mip 0 cleanly.
+  {
+    rex::xenos::TextureFetch f{};
+    f.type = rex::xenos::FetchConstantType::kTexture;
+    f.dimension = rex::xenos::DataDimension::k3D;
+    f.format = rex::xenos::TextureFormat::k_8_8_8_8;
+    f.tiled = 0u;
+    f.endianness = rex::xenos::Endian::kNone;
+    f.pitch = 1u;
+    f.base_address = 1u;
+    f.mip_address = 16u;
+    f.mip_min_level = 0u;
+    f.mip_max_level = 2u;
+    f.size_3d.width = 3u;
+    f.size_3d.height = 3u;
+    f.size_3d.depth = 3u;
+    f.swizzle = REXGPU_SWIZZLE(R, G, B, A);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(4096u + 4u * 256u * 32u, 0xABu);
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
+    CHECK(upload.pixels[0] == 0xABu);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -566,6 +947,8 @@ int main() {
   TestDecode16BitFormats();
   TestDescribeFormatMappingsAndKeys();
   TestDecodeInvalidAndOutOfBounds();
+  TestDecodeHdrAndPackedAndCompressedExtFormats();
+  TestDecodeCubeAnd3D();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

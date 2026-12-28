@@ -66,6 +66,20 @@ enum class NativeTextureFormat : uint8_t {
   kBc3RgbaUnorm,
   kBc4RUnorm,
   kBc5RgUnorm,
+  kR16Float,
+  kR16G16Float,
+  kR16G16B16A16Float,
+  kR32Float,
+  kR10G10B10A2Unorm,
+  kR16G16Unorm,
+  kR16G16B16A16Unorm,
+  kD24UnormS8Uint,
+};
+
+enum class NativeTextureDimension : uint8_t {
+  k2D = 0,
+  kCube = 1,
+  k3D = 2,
 };
 
 enum class NativeShaderKind : uint8_t {
@@ -405,6 +419,9 @@ struct TextureUploadCmd {
   uint32_t row_pitch_bytes = 0;
   NativeTextureFormat format = NativeTextureFormat::kUnknown;
   std::vector<uint8_t> pixels;
+  NativeTextureDimension dimension = NativeTextureDimension::k2D;
+  uint32_t depth_or_layers = 1;
+  uint32_t slice_pitch_bytes = 0;
 };
 
 // Merges incoming uploads into pending, replacing matching keys with newer payloads while
@@ -441,6 +458,28 @@ struct SetRenderTargetCmd {
   uint32_t width = 1280;
   uint32_t height = 720;
   bool is_main_rt = true;
+  NativeTextureFormat format = NativeTextureFormat::kR8G8B8A8Unorm;
+  bool has_color_target = true;
+};
+
+struct SetDepthStencilCmd {
+  uint32_t ds_guest_addr = 0;
+  uint32_t width = 1280;
+  uint32_t height = 720;
+  bool is_main_ds = true;
+  bool enabled = true;
+};
+
+struct EvictResourceCmd {
+  enum class Kind : uint8_t {
+    kTextureAddr,
+    kRtAddr,
+    kVertexBufPhys,
+    kIndexBufPhys,
+    kShaderHandle,
+  };
+  Kind kind = Kind::kTextureAddr;
+  uint32_t addr_or_handle = 0;
 };
 
 struct ResolveCmd {
@@ -453,6 +492,11 @@ struct ResolveCmd {
   int32_t src_rect[4] = {0, 0, 0, 0};
   bool has_dest_point = false;
   int32_t dest_point[2] = {0, 0};
+  bool is_depth = false;
+  uint32_t clear_flags = 0;
+  float clear_color[4] = {};
+  float clear_depth = 1.0f;
+  uint32_t clear_stencil = 0;
 };
 
 struct Draw2DCmd {
@@ -481,6 +525,9 @@ enum class NativeCmdType : uint8_t {
   kSetRt,
   kResolve,
   kDraw2D,
+  kSetDs,
+  kDraw3D,
+  kEvict,
 };
 
 struct NativeCmdEntry {
@@ -492,16 +539,20 @@ struct NativeFrameCommands {
   std::vector<Native2DVertex> vertices;
   std::vector<ClearCmd> clears;
   std::vector<SetRenderTargetCmd> set_rts;
+  std::vector<SetDepthStencilCmd> set_ds;
   std::vector<ResolveCmd> resolves;
   std::vector<Draw2DCmd> draws;
+  std::vector<EvictResourceCmd> evictions;
   std::vector<NativeCmdEntry> order;
 
   void Clear() {
     vertices.clear();
     clears.clear();
     set_rts.clear();
+    set_ds.clear();
     resolves.clear();
     draws.clear();
+    evictions.clear();
     order.clear();
   }
   bool Empty() const noexcept { return order.empty(); }

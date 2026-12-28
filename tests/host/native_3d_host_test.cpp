@@ -1,0 +1,666 @@
+// Host test for src/render/doa4_native_3d.h (pure 3D offsets, state decoders, index/rect
+// expanders, vertex decl hashing, buffer coalescing, and 3D frame command PODs).
+// Built and run by run_native_3d_test.bat (pure game-only, POSIX-compatible).
+
+#include "render/doa4_native_3d.h"
+
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using doa4::native_render::BufferUploadCmd;
+using doa4::native_render::BuildAutoIndexList;
+using doa4::native_render::CoalesceBufferUploads;
+using doa4::native_render::DecodeDepthStencilState;
+using doa4::native_render::DecodeRasterizerState;
+using doa4::native_render::DecodeXenosSurfaceFormat;
+using doa4::native_render::Draw3DCmd;
+using doa4::native_render::EvictResourceCmd;
+using doa4::native_render::ExpandGuestIndicesToNativeList;
+using doa4::native_render::ExpandRectListRawVertices;
+using doa4::native_render::GuestVaToPhys;
+using doa4::native_render::GuestVertexDeclKey;
+using doa4::native_render::GuestVertexElement;
+using doa4::native_render::kDevIndexBufferOffset;
+using doa4::native_render::kDevPaClVteCntlOffset;
+using doa4::native_render::kDevPaSuPolyOffsetFrontScaleOffset;
+using doa4::native_render::kDevPaSuVtxCntlOffset;
+using doa4::native_render::kDevPsBoolConstantsOffset;
+using doa4::native_render::kDevPsConstantsOffset;
+using doa4::native_render::kDevPsIntConstantsOffset;
+using doa4::native_render::kDevRbBcControlOffset;
+using doa4::native_render::kDevRbColorInfoOffset;
+using doa4::native_render::kDevRbDepthControlOffset;
+using doa4::native_render::kDevRbDepthInfoOffset;
+using doa4::native_render::kDevRbStencilRefMaskBfOffset;
+using doa4::native_render::kDevRbStencilRefMaskOffset;
+using doa4::native_render::kDevRecordFlagsOffset;
+using doa4::native_render::kDevStreamsOffset;
+using doa4::native_render::kDevStreamStridesOffset;
+using doa4::native_render::kDevTilingHeightOffset;
+using doa4::native_render::kDevTilingWidthOffset;
+using doa4::native_render::kDevVertexDeclOffset;
+using doa4::native_render::kDevVertexFetchOffset;
+using doa4::native_render::kDevVgtIndxOffset;
+using doa4::native_render::kDevVgtMultiPrimResetOffset;
+using doa4::native_render::kDevVsBoolConstantsOffset;
+using doa4::native_render::kDevVsIntConstantsOffset;
+using doa4::native_render::kPrimLineList;
+using doa4::native_render::kPrimLineLoop;
+using doa4::native_render::kPrimLineStrip;
+using doa4::native_render::kPrimPointList;
+using doa4::native_render::kPrimQuadList;
+using doa4::native_render::kPrimQuadStrip;
+using doa4::native_render::kPrimRectList;
+using doa4::native_render::kPrimTriangleFan;
+using doa4::native_render::kPrimTriangleList;
+using doa4::native_render::kPrimTriangleStrip;
+using doa4::native_render::kResCommonOffset;
+using doa4::native_render::kResTypeIb;
+using doa4::native_render::kResTypeMask;
+using doa4::native_render::kResTypeTex;
+using doa4::native_render::kResTypeVb;
+using doa4::native_render::Native3DFrameData;
+using doa4::native_render::NativeCmdEntry;
+using doa4::native_render::NativeCmdType;
+using doa4::native_render::NativeDepthStencilKey;
+using doa4::native_render::NativeFrameBundle;
+using doa4::native_render::NativePrimTopology;
+using doa4::native_render::NativeRasterizerKey;
+using doa4::native_render::NativeTextureDimension;
+using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::ResolveCmd;
+using doa4::native_render::SetDepthStencilCmd;
+using doa4::native_render::SetRenderTargetCmd;
+using doa4::native_render::TextureUploadCmd;
+
+// Compile-time offset and constexpr verification.
+static_assert(kDevVertexFetchOffset == 0x06F0u);
+static_assert(kDevPsConstantsOffset == 0x1780u);
+static_assert(kDevVsBoolConstantsOffset == 0x2780u);
+static_assert(kDevPsBoolConstantsOffset == 0x2790u);
+static_assert(kDevVsIntConstantsOffset == 0x27A0u);
+static_assert(kDevPsIntConstantsOffset == 0x27E0u);
+static_assert(kDevRbBcControlOffset == 0x28A0u);
+static_assert(kDevRecordFlagsOffset == 0x28C0u);
+static_assert(kDevVertexDeclOffset == 0x2C90u);
+static_assert(kDevRbColorInfoOffset == 0x2CC4u);
+static_assert(kDevRbDepthInfoOffset == 0x2CC8u);
+static_assert(kDevVgtIndxOffset == 0x2D14u);
+static_assert(kDevVgtMultiPrimResetOffset == 0x2D18u);
+static_assert(kDevRbStencilRefMaskBfOffset == 0x2D3Cu);
+static_assert(kDevRbStencilRefMaskOffset == 0x2D40u);
+static_assert(kDevRbDepthControlOffset == 0x2D74u);
+static_assert(kDevPaClVteCntlOffset == 0x2D8Cu);
+static_assert(kDevPaSuVtxCntlOffset == 0x2E00u);
+static_assert(kDevPaSuPolyOffsetFrontScaleOffset == 0x2E90u);
+static_assert(kDevIndexBufferOffset == 0x30F4u);
+static_assert(kDevStreamsOffset == 0x310Cu);
+static_assert(kDevStreamStridesOffset == 0x3190u);
+static_assert(kDevTilingWidthOffset == 0x34A4u);
+static_assert(kDevTilingHeightOffset == 0x34A8u);
+static_assert(kResCommonOffset == 0x00u);
+static_assert(kResTypeMask == 0x70000u);
+static_assert(kResTypeVb == 0x10000u);
+static_assert(kResTypeIb == 0x20000u);
+static_assert(kResTypeTex == 0x30000u);
+
+static_assert(GuestVaToPhys(0xA0123456u) == 0x00123456u);
+static_assert(GuestVaToPhys(0xC0ABCDEFu) == 0x00ABCDEFu);
+static_assert(GuestVaToPhys(0xE0001000u) == 0x00002000u);
+static_assert(GuestVaToPhys(0x00050000u) == 0x00050000u);
+
+constexpr bool ApproxEq(float a, float b, float eps = 1e-5f) noexcept {
+  const float d = a - b;
+  return d >= -eps && d <= eps;
+}
+
+void AppendBeU16(std::vector<uint8_t>& buf, uint16_t v) {
+  buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void AppendBeU32(std::vector<uint8_t>& buf, uint32_t v) {
+  buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void AppendBeF32(std::vector<uint8_t>& buf, float f) {
+  AppendBeU32(buf, std::bit_cast<uint32_t>(f));
+}
+
+float ReadBeF32(const uint8_t* p) {
+  const uint32_t u = (static_cast<uint32_t>(p[0]) << 24u) |
+                     (static_cast<uint32_t>(p[1]) << 16u) |
+                     (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+  return std::bit_cast<float>(u);
+}
+
+void TestGuestVaToPhys() {
+  CHECK(GuestVaToPhys(0xA0123456u) == 0x00123456u);
+  CHECK(GuestVaToPhys(0xC0ABCDEFu) == 0x00ABCDEFu);
+  CHECK(GuestVaToPhys(0xE0001000u) == 0x00002000u);
+  CHECK(GuestVaToPhys(0x00050000u) == 0x00050000u);
+}
+
+void TestDecodeDepthStencilState() {
+  // has_depth_target == false forces both depth and stencil disabled.
+  {
+    const NativeDepthStencilKey k = DecodeDepthStencilState(0xFFFFFFFFu, 0x00112233u, 0x00445566u, false);
+    CHECK(!k.enable_depth_test);
+    CHECK(!k.enable_depth_write);
+    CHECK(!k.enable_stencil_test);
+  }
+
+  // Z enable + write + LESS (1), LESSEQUAL (3), GREATER (4), ALWAYS (7).
+  for (uint32_t zfunc : {1u, 3u, 4u, 7u}) {
+    const uint32_t dc = (1u << 1u) | (1u << 2u) | (zfunc << 4u);
+    const NativeDepthStencilKey k = DecodeDepthStencilState(dc, 0u, 0u, true);
+    CHECK(k.enable_depth_test);
+    CHECK(k.enable_depth_write);
+    CHECK(k.depth_func == zfunc);
+    CHECK(!k.enable_stencil_test);
+  }
+
+  // Z disabled with z_write bit set forces enable_depth_write == false.
+  {
+    const uint32_t dc = (1u << 2u) | (3u << 4u);
+    const NativeDepthStencilKey k = DecodeDepthStencilState(dc, 0u, 0u, true);
+    CHECK(!k.enable_depth_test);
+    CHECK(!k.enable_depth_write);
+  }
+
+  // BACKFACE_ENABLE == 1: distinct front and back stencil ops, masks, and ref.
+  {
+    const uint32_t dc =
+        (1u << 0u) |   // stencil_enable
+        (1u << 1u) |   // z_enable
+        (3u << 4u) |   // zfunc = LESSEQUAL
+        (1u << 7u) |   // backface_enable
+        (2u << 8u) |   // front func = EQUAL
+        (1u << 11u) |  // front fail = ZERO
+        (2u << 14u) |  // front zpass = REPLACE
+        (3u << 17u) |  // front zfail = INC_CLAMP
+        (5u << 20u) |  // back func = NOTEQUAL
+        (4u << 23u) |  // back fail = DEC_CLAMP
+        (5u << 26u) |  // back zpass = INVERT
+        (6u << 29u);   // back zfail = INC_WRAP
+    const uint32_t ref_front = 0x00A53C7Eu;  // writeMask=0xA5, readMask=0x3C, ref=0x7E
+    const uint32_t ref_back = 0x005AC319u;   // writeMask=0x5A, readMask=0xC3, ref=0x19
+    const NativeDepthStencilKey k = DecodeDepthStencilState(dc, ref_front, ref_back, true);
+    CHECK(k.enable_depth_test);
+    CHECK(!k.enable_depth_write);
+    CHECK(k.depth_func == 3u);
+    CHECK(k.enable_stencil_test);
+    CHECK(k.front_stencil_func == 2u);
+    CHECK(k.front_fail_op == 1u);
+    CHECK(k.front_pass_op == 2u);
+    CHECK(k.front_depth_fail_op == 3u);
+    CHECK(k.stencil_ref == 0x7Eu);
+    CHECK(k.stencil_compare_mask == 0x3Cu);
+    CHECK(k.stencil_write_mask == 0xA5u);
+    CHECK(k.back_stencil_func == 5u);
+    CHECK(k.back_fail_op == 4u);
+    CHECK(k.back_pass_op == 5u);
+    CHECK(k.back_depth_fail_op == 6u);
+    CHECK(k.back_stencil_ref == 0x19u);
+    CHECK(k.back_stencil_compare_mask == 0xC3u);
+    CHECK(k.back_stencil_write_mask == 0x5Au);
+  }
+
+  // BACKFACE_ENABLE == 0 mirrors front stencil ops, masks, and ref onto back.
+  {
+    const uint32_t dc =
+        (1u << 0u) |   // stencil_enable
+        (0u << 7u) |   // backface_enable = 0
+        (3u << 8u) |   // front func = LESSEQUAL
+        (1u << 11u) |  // front fail
+        (2u << 14u) |  // front zpass
+        (7u << 17u) |  // front zfail
+        (5u << 20u) |  // ignored back func
+        (6u << 23u) |  // ignored back fail
+        (4u << 26u) |  // ignored back zpass
+        (3u << 29u);   // ignored back zfail
+    const uint32_t ref_front = 0x00F0AA12u;
+    const uint32_t ref_back = 0x000F5599u;
+    const NativeDepthStencilKey k = DecodeDepthStencilState(dc, ref_front, ref_back, true);
+    CHECK(k.back_stencil_func == 3u);
+    CHECK(k.back_fail_op == 1u);
+    CHECK(k.back_pass_op == 2u);
+    CHECK(k.back_depth_fail_op == 7u);
+    CHECK(k.back_stencil_ref == 0x12u);
+    CHECK(k.back_stencil_compare_mask == 0xAAu);
+    CHECK(k.back_stencil_write_mask == 0xF0u);
+  }
+}
+
+void TestDecodeRasterizerState() {
+  // Cull none, CCW, solid, no bias, depth clip enabled.
+  {
+    const NativeRasterizerKey r = DecodeRasterizerState(0u, 16.0f, 2.0f, false);
+    CHECK(r.cull_mode == 0u);
+    CHECK(!r.front_face_cw);
+    CHECK(!r.fill_wireframe);
+    CHECK(!r.enable_depth_bias);
+    CHECK(ApproxEq(r.slope_scale_depth_bias, 0.0f));
+    CHECK(ApproxEq(r.depth_bias_constant, 0.0f));
+    CHECK(r.enable_depth_clip);
+  }
+
+  // Cull front, CW, dual-mode wireframe on back face, front_scale = 16.0f -> 1.0f, clip_disable.
+  {
+    const uint32_t cntl =
+        (1u << 0u) |   // cull_front
+        (1u << 2u) |   // face = CW
+        (1u << 3u) |   // poly_mode = kDualMode
+        (2u << 5u) |   // front = triangles
+        (1u << 8u) |   // back = lines (wireframe)
+        (1u << 11u);   // poly_offset_front_enable
+    const NativeRasterizerKey r = DecodeRasterizerState(cntl, 16.0f, 3.5f, true);
+    CHECK(r.cull_mode == 1u);
+    CHECK(r.front_face_cw);
+    CHECK(r.fill_wireframe);
+    CHECK(r.enable_depth_bias);
+    CHECK(ApproxEq(r.slope_scale_depth_bias, 1.0f));
+    CHECK(ApproxEq(r.depth_bias_constant, 3.5f));
+    CHECK(!r.enable_depth_clip);
+  }
+
+  // Cull back, CCW, poly_mode = 2 (triangles, ignores ptype fields).
+  {
+    const uint32_t cntl =
+        (1u << 1u) |  // cull_back
+        (2u << 3u) |  // poly_mode = 2 (not kDualMode)
+        (1u << 5u);   // ignored front = lines
+    const NativeRasterizerKey r = DecodeRasterizerState(cntl, 0.0f, 0.0f, false);
+    CHECK(r.cull_mode == 2u);
+    CHECK(!r.front_face_cw);
+    CHECK(!r.fill_wireframe);
+    CHECK(r.enable_depth_clip);
+  }
+
+  // Dual-mode front wireframe when cull_mode != front.
+  {
+    const uint32_t cntl = (1u << 1u) | (1u << 3u) | (1u << 5u) | (2u << 8u);
+    const NativeRasterizerKey r = DecodeRasterizerState(cntl, 8.0f, 0.0f, false);
+    CHECK(r.cull_mode == 2u);
+    CHECK(r.fill_wireframe);
+  }
+}
+
+void TestExpandTristripWith0xffffRestartAndWinding() {
+  // Review Focus #1: BE 16-bit strip [0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7]
+  // expands to 4 TRIANGLELIST triangles: (0,1,2), (1,3,2), (4,5,6), (5,7,6).
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{0}, uint16_t{1}, uint16_t{2}, uint16_t{3}, uint16_t{0xFFFFu},
+                       uint16_t{4}, uint16_t{5}, uint16_t{6}, uint16_t{7}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo = NativePrimTopology::kPointList;
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimTriangleStrip, false, true, 0xFFFFu, 0u, 9u,
+                                         be.data(), be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kTriangleList);
+    const std::vector<uint32_t> expected = {0u, 1u, 2u, 1u, 3u, 2u, 4u, 5u, 6u, 5u, 7u, 6u};
+    CHECK(out == expected);
+  }
+
+  // Degenerate triangles (a,a,b) are culled while keeping strip parity intact.
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{0}, uint16_t{1}, uint16_t{1}, uint16_t{2}, uint16_t{3}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimTriangleStrip, false, false, 0xFFFFu, 0u, 5u,
+                                         be.data(), be.size(), &topo, out));
+    // (0,1,1) culled (count=2 even), (1,1,2) culled (count=3 odd), (1,2,3) emitted (count=4 even).
+    const std::vector<uint32_t> expected = {1u, 2u, 3u};
+    CHECK(out == expected);
+  }
+
+  // 32-bit BE strip with 0xFFFFFFFF cut and nonzero start_index.
+  {
+    std::vector<uint8_t> be;
+    AppendBeU32(be, 99u);  // skipped by start_index = 1
+    for (uint32_t v : {10u, 11u, 12u, 13u, 0xFFFFFFFFu, 20u, 21u, 22u, 23u}) {
+      AppendBeU32(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimTriangleStrip, true, true, 0xFFFFFFFFu, 1u, 9u,
+                                         be.data(), be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kTriangleList);
+    const std::vector<uint32_t> expected = {10u, 11u, 12u, 11u, 13u, 12u,
+                                            20u, 21u, 22u, 21u, 23u, 22u};
+    CHECK(out == expected);
+  }
+
+  // QUADLIST
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{0}, uint16_t{1}, uint16_t{2}, uint16_t{3}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimQuadList, false, false, 0xFFFFu, 0u, 4u, be.data(),
+                                         be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kTriangleList);
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 2u, 0u, 2u, 3u}));
+  }
+
+  // TRIANGLEFAN
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{0}, uint16_t{1}, uint16_t{2}, uint16_t{3}, uint16_t{0xFFFFu},
+                       uint16_t{5}, uint16_t{6}, uint16_t{7}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimTriangleFan, false, true, 0xFFFFu, 0u, 8u,
+                                         be.data(), be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kTriangleList);
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 2u, 0u, 2u, 3u, 5u, 6u, 7u}));
+  }
+
+  // QUADSTRIP
+  {
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(BuildAutoIndexList(kPrimQuadStrip, 6u, &topo, out));
+    CHECK(topo == NativePrimTopology::kTriangleList);
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 2u, 1u, 3u, 2u, 2u, 3u, 4u, 3u, 5u, 4u}));
+  }
+
+  // LINELIST
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{3}, uint16_t{4}, uint16_t{8}, uint16_t{9}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimLineList, false, false, 0xFFFFu, 0u, 4u, be.data(),
+                                         be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kLineList);
+    CHECK(out == (std::vector<uint32_t>{3u, 4u, 8u, 9u}));
+  }
+
+  // LINESTRIP with restart
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{0}, uint16_t{1}, uint16_t{2}, uint16_t{0xFFFFu}, uint16_t{5},
+                       uint16_t{6}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimLineStrip, false, true, 0xFFFFu, 0u, 6u, be.data(),
+                                         be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kLineList);
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 1u, 2u, 5u, 6u}));
+  }
+
+  // LINELOOP auto-index
+  {
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(BuildAutoIndexList(kPrimLineLoop, 3u, &topo, out));
+    CHECK(topo == NativePrimTopology::kLineList);
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 1u, 2u, 2u, 0u}));
+  }
+
+  // POINTLIST
+  {
+    std::vector<uint8_t> be;
+    for (uint16_t v : {uint16_t{2}, uint16_t{0xFFFFu}, uint16_t{7}}) {
+      AppendBeU16(be, v);
+    }
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(ExpandGuestIndicesToNativeList(kPrimPointList, false, true, 0xFFFFu, 0u, 3u, be.data(),
+                                         be.size(), &topo, out));
+    CHECK(topo == NativePrimTopology::kPointList);
+    CHECK(out == (std::vector<uint32_t>{2u, 7u}));
+  }
+
+  // Auto-index triangle list & strip
+  {
+    NativePrimTopology topo{};
+    std::vector<uint32_t> out;
+    CHECK(BuildAutoIndexList(kPrimTriangleList, 3u, &topo, out));
+    CHECK(topo == NativePrimTopology::kTriangleList);
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 2u}));
+    CHECK(BuildAutoIndexList(kPrimTriangleStrip, 4u, &topo, out));
+    CHECK(out == (std::vector<uint32_t>{0u, 1u, 2u, 1u, 3u, 2u}));
+  }
+
+  // Reject OOB / truncated / null / invalid prim_type without mutating out.
+  {
+    std::vector<uint8_t> be(4u, 0u);  // only 2 x u16
+    NativePrimTopology topo = NativePrimTopology::kPointList;
+    std::vector<uint32_t> out = {42u};
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimTriangleList, false, false, 0xFFFFu, 0u, 3u,
+                                          be.data(), be.size(), &topo, out));
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimTriangleList, false, false, 0xFFFFu, 1u, 2u,
+                                          be.data(), be.size(), &topo, out));
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimTriangleList, true, false, 0xFFFFFFFFu, 0u, 2u,
+                                          be.data(), be.size(), &topo, out));
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimTriangleList, false, false, 0xFFFFu, 0u, 1u,
+                                          nullptr, 16u, &topo, out));
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimTriangleList, false, false, 0xFFFFu, 0u, 1u,
+                                          be.data(), be.size(), nullptr, out));
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimRectList, false, false, 0xFFFFu, 0u, 3u,
+                                          be.data(), 16u, &topo, out));
+    CHECK(!ExpandGuestIndicesToNativeList(0x7Fu, false, false, 0xFFFFu, 0u, 1u, be.data(),
+                                          be.size(), &topo, out));
+    CHECK(!ExpandGuestIndicesToNativeList(kPrimTriangleList, false, false, 0xFFFFu, 0xFFFFFFFFu,
+                                          10u, be.data(), be.size(), &topo, out));
+    CHECK(!BuildAutoIndexList(kPrimRectList, 3u, &topo, out));
+    CHECK(!BuildAutoIndexList(kPrimTriangleList, 0u, &topo, out));
+    CHECK(!BuildAutoIndexList(kPrimTriangleList, 3u, nullptr, out));
+    CHECK(out == (std::vector<uint32_t>{42u}));
+  }
+}
+
+void TestExpandRectlistRawVertices() {
+  std::vector<uint8_t> be;
+  // v0: (0, 0, 0, 0, 0)
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 0.0f);
+  // v1: (1280, 0, 0, 1, 0)
+  AppendBeF32(be, 1280.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 1.0f);
+  AppendBeF32(be, 0.0f);
+  // v2: (0, 720, 0, 0, 1)
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 720.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 0.0f);
+  AppendBeF32(be, 1.0f);
+
+  // Test with decl == nullptr.
+  {
+    std::vector<uint8_t> out_verts;
+    std::vector<uint32_t> out_indices;
+    CHECK(ExpandRectListRawVertices(3u, 20u, nullptr, be.data(), be.size(), out_verts,
+                                    out_indices));
+    CHECK(out_verts.size() == 80u);
+    CHECK(out_indices == (std::vector<uint32_t>{0u, 1u, 2u, 1u, 3u, 2u}));
+    const uint8_t* v3 = out_verts.data() + 60u;
+    CHECK(ApproxEq(ReadBeF32(v3 + 0u), 1280.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 4u), 720.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 8u), 0.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 12u), 1.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 16u), 1.0f));
+  }
+
+  // Test with explicit FLOAT3 + FLOAT2 VertexDeclKey (Xenos VertexFormat values 57 and 37).
+  {
+    GuestVertexDeclKey decl{};
+    decl.element_count = 2u;
+    decl.elements[0] = GuestVertexElement{0u, 0u, 57u, 0u, 0u, 0u};   // FLOAT3 pos
+    decl.elements[1] = GuestVertexElement{0u, 12u, 37u, 0u, 5u, 0u};  // FLOAT2 uv
+    decl.stream_strides_dwords[0] = 5u;
+
+    std::vector<uint8_t> out_verts;
+    std::vector<uint32_t> out_indices;
+    CHECK(ExpandRectListRawVertices(3u, 20u, &decl, be.data(), be.size(), out_verts, out_indices));
+    CHECK(out_verts.size() == 80u);
+    const uint8_t* v3 = out_verts.data() + 60u;
+    CHECK(ApproxEq(ReadBeF32(v3 + 0u), 1280.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 4u), 720.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 8u), 0.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 12u), 1.0f));
+    CHECK(ApproxEq(ReadBeF32(v3 + 16u), 1.0f));
+  }
+
+  // Reject truncated / invalid inputs.
+  {
+    std::vector<uint8_t> out_verts;
+    std::vector<uint32_t> out_indices;
+    CHECK(!ExpandRectListRawVertices(2u, 20u, nullptr, be.data(), be.size(), out_verts,
+                                     out_indices));
+    CHECK(!ExpandRectListRawVertices(3u, 20u, nullptr, be.data(), be.size() - 1u, out_verts,
+                                     out_indices));
+    CHECK(!ExpandRectListRawVertices(3u, 0u, nullptr, be.data(), be.size(), out_verts,
+                                     out_indices));
+    CHECK(!ExpandRectListRawVertices(3u, 18u, nullptr, be.data(), be.size(), out_verts,
+                                     out_indices));
+    CHECK(!ExpandRectListRawVertices(3u, 20u, nullptr, nullptr, 60u, out_verts, out_indices));
+  }
+}
+
+void TestDecodeXenosSurfaceFormat() {
+  CHECK(DecodeXenosSurfaceFormat(6u) == NativeTextureFormat::kR8G8B8A8Unorm);       // k_8_8_8_8
+  CHECK(DecodeXenosSurfaceFormat(32u) == NativeTextureFormat::kR16G16B16A16Float);  // k_16_16_16_16_FLOAT
+  CHECK(DecodeXenosSurfaceFormat(31u) == NativeTextureFormat::kR16G16Float);        // k_16_16_FLOAT
+  CHECK(DecodeXenosSurfaceFormat(30u) == NativeTextureFormat::kR16Float);           // k_16_FLOAT
+  CHECK(DecodeXenosSurfaceFormat(36u) == NativeTextureFormat::kR32Float);           // k_32_FLOAT
+  CHECK(DecodeXenosSurfaceFormat(7u) == NativeTextureFormat::kR10G10B10A2Unorm);    // k_2_10_10_10
+  CHECK(DecodeXenosSurfaceFormat(25u) == NativeTextureFormat::kR16G16Unorm);        // k_16_16
+  CHECK(DecodeXenosSurfaceFormat(26u) == NativeTextureFormat::kR16G16B16A16Unorm);  // k_16_16_16_16
+  CHECK(DecodeXenosSurfaceFormat(22u) == NativeTextureFormat::kD24UnormS8Uint);     // k_24_8
+  CHECK(DecodeXenosSurfaceFormat(23u) == NativeTextureFormat::kD24UnormS8Uint);     // k_24_8_FLOAT
+  CHECK(DecodeXenosSurfaceFormat(60u) == NativeTextureFormat::kR8G8Unorm);          // k_CTX1
+  CHECK(DecodeXenosSurfaceFormat(58u) == NativeTextureFormat::kR8Unorm);            // k_DXT3A
+  CHECK(DecodeXenosSurfaceFormat(62u) == NativeTextureFormat::kR8G8B8A8Unorm);      // k_8_8_8_8_GAMMA_EDRAM
+  CHECK(DecodeXenosSurfaceFormat(1u) == NativeTextureFormat::kUnknown);             // k_1
+}
+
+void TestVertexDeclHashAndBufferCoalescingAndPods() {
+  GuestVertexDeclKey a{};
+  a.element_count = 2u;
+  a.elements[0] = GuestVertexElement{0u, 0u, 57u, 0u, 0u, 0u};
+  a.elements[1] = GuestVertexElement{0u, 12u, 37u, 0u, 5u, 0u};
+  a.stream_strides_dwords[0] = 5u;
+
+  GuestVertexDeclKey b = a;
+  CHECK(a.ComputeHash() == b.ComputeHash());
+  CHECK(a.ComputeHash() != 0u);
+  b.stream_strides_dwords[0] = 6u;
+  CHECK(a.ComputeHash() != b.ComputeHash());
+
+  // CoalesceBufferUploads replaces matching keys and preserves untouched keys & order.
+  std::vector<BufferUploadCmd> pending;
+  pending.push_back(BufferUploadCmd{10u, 0x1000u, false, {0x01u, 0x02u}});
+  pending.push_back(BufferUploadCmd{20u, 0x2000u, true, {0x03u}});
+
+  std::vector<BufferUploadCmd> incoming;
+  incoming.push_back(BufferUploadCmd{10u, 0x1000u, false, {0xAAu, 0xBBu, 0xCCu}});
+  incoming.push_back(BufferUploadCmd{30u, 0x3000u, true, {0xDDu}});
+
+  CoalesceBufferUploads(pending, std::move(incoming));
+  CHECK(incoming.empty());
+  CHECK(pending.size() == 3u);
+  CHECK(pending[0].key == 10u && pending[0].data == (std::vector<uint8_t>{0xAAu, 0xBBu, 0xCCu}));
+  CHECK(pending[1].key == 20u && pending[1].is_index);
+  CHECK(pending[2].key == 30u && pending[2].phys_addr == 0x3000u);
+
+  // Extended POD defaults & Clear().
+  TextureUploadCmd tex{};
+  CHECK(tex.dimension == NativeTextureDimension::k2D);
+  CHECK(tex.depth_or_layers == 1u);
+  CHECK(tex.slice_pitch_bytes == 0u);
+
+  SetRenderTargetCmd rt{};
+  CHECK(rt.format == NativeTextureFormat::kR8G8B8A8Unorm);
+  CHECK(rt.has_color_target);
+
+  ResolveCmd res{};
+  CHECK(!res.is_depth);
+  CHECK(res.clear_flags == 0u);
+  CHECK(ApproxEq(res.clear_depth, 1.0f));
+  CHECK(res.clear_stencil == 0u);
+
+  NativeFrameBundle bundle{};
+  CHECK(bundle.Empty());
+  bundle.cmds.set_ds.push_back(SetDepthStencilCmd{});
+  bundle.cmds.evictions.push_back(
+      EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x1234u});
+  bundle.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kSetDs, 0u});
+  bundle.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, 0u});
+  bundle.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kEvict, 0u});
+  bundle.d3d.const_pool.push_back(1.0f);
+  bundle.d3d.inline_vb_bytes.push_back(0xFFu);
+  bundle.d3d.inline_indices.push_back(0u);
+  bundle.d3d.draws_3d.push_back(Draw3DCmd{});
+  CHECK(!bundle.Empty());
+  bundle.Clear();
+  CHECK(bundle.Empty());
+  CHECK(bundle.cmds.set_ds.empty());
+  CHECK(bundle.cmds.evictions.empty());
+  CHECK(bundle.d3d.const_pool.empty());
+  CHECK(bundle.d3d.inline_vb_bytes.empty());
+  CHECK(bundle.d3d.inline_indices.empty());
+  CHECK(bundle.d3d.draws_3d.empty());
+}
+
+}  // namespace
+
+int main() {
+  TestGuestVaToPhys();
+  TestDecodeDepthStencilState();
+  TestDecodeRasterizerState();
+  TestExpandTristripWith0xffffRestartAndWinding();
+  TestExpandRectlistRawVertices();
+  TestDecodeXenosSurfaceFormat();
+  TestVertexDeclHashAndBufferCoalescingAndPods();
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}

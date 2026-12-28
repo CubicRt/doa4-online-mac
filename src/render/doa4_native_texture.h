@@ -17,6 +17,8 @@ struct DecodedTextureInfo {
   uint32_t row_pitch_bytes = 0;
   NativeTextureFormat format = NativeTextureFormat::kUnknown;
   uint8_t swizzle[4] = {0, 1, 2, 3};
+  NativeTextureDimension dimension = NativeTextureDimension::k2D;
+  uint32_t depth_or_layers = 1;
 };
 
 // Parses 6 host-endian Xenos TextureFetch dwords (already swapped from guest BE).
