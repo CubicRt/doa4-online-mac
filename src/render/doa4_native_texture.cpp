@@ -594,6 +594,7 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
   result.dimension = parsed.info.dimension;
   result.depth_or_layers = parsed.info.depth_or_layers;
   result.slice_pitch_bytes = static_cast<uint32_t>(parsed.slice_output_bytes);
+  result.phys_addr = parsed.info.phys_base;
   result.pixels.resize(static_cast<size_t>(parsed.output_total_bytes));
 
   const bool needs_unpack = (parsed.mapping.unpack != UnpackKind::kNone);

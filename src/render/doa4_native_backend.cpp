@@ -1657,6 +1657,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
   if (need_tex_uploads || need_vtx_upload || need_buf_uploads) {
     struct PlannedTexSlice {
       uint64_t key = 0u;
+      uint32_t phys_addr = 0u;
       SDL_GPUTexture* dst_tex = nullptr;
       uint32_t offset = 0u;
       uint32_t w = 0u;
@@ -1704,7 +1705,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
                                    uint8_t fb_kind, bool first, bool last) {
       const uint32_t off = AlignUpU32(tex_cursor, kTexTransferAlign);
       planned_tex.push_back(PlannedTexSlice{
-          0u, tex, off, 1u, 1u, fb_kind == 2u ? 6u : 1u, layer, z,
+          0u, 0u, tex, off, 1u, 1u, fb_kind == 2u ? 6u : 1u, layer, z,
           static_cast<int32_t>(kMainColorFormat),
           fb_kind == 2u ? NativeTextureDimension::kCube
                         : (fb_kind == 3u ? NativeTextureDimension::k3D
@@ -1859,6 +1860,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
         const uint8_t* slice_src = u.pixels.data() + static_cast<size_t>(s) * slice_pitch;
         planned_tex.push_back(PlannedTexSlice{
             u.key,
+            u.phys_addr,
             dst_tex,
             aligned_offset,
             tex_w,
@@ -2079,11 +2081,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
                         std::min(texture_cache_bytes_, it->second.approx_bytes);
                   }
                   texture_cache_[p.key] = CachedTexture{
-                      p.dst_tex, p.w, p.h, p.depth_or_layers, p.sdl_fmt, p.dim, 0u,
+                      p.dst_tex, p.w, p.h, p.depth_or_layers, p.sdl_fmt, p.dim, p.phys_addr,
                       p.approx_total_bytes, current_frame,
                   };
                   texture_cache_bytes_ += p.approx_total_bytes;
                 } else if (auto it = texture_cache_.find(p.key); it != texture_cache_.end()) {
+                  it->second.phys_addr = p.phys_addr;
                   it->second.last_used_frame = current_frame;
                 }
                 stats_.textures_uploaded += 1u;
@@ -2507,7 +2510,33 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
                 dst_w = static_cast<uint32_t>(dw);
                 dst_h = static_cast<uint32_t>(dh);
               }
-              if (dst_w > 0u && dst_h > 0u) {
+              uint32_t sx0 = 0u;
+              uint32_t sy0 = 0u;
+              uint32_t sw = active_depth_w;
+              uint32_t sh = active_depth_h;
+              if (res.has_src_rect) {
+                const uint32_t src_guest_w =
+                    (res.src_rt_w > 0u) ? res.src_rt_w : active_depth_guest_w;
+                const uint32_t src_guest_h =
+                    (res.src_rt_h > 0u) ? res.src_rt_h : active_depth_guest_h;
+                const ScaledRect sr = ScaleAndClampRect(res.src_rect, src_guest_w, src_guest_h,
+                                                        active_depth_w, active_depth_h);
+                sx0 = static_cast<uint32_t>(sr.x);
+                sy0 = static_cast<uint32_t>(sr.y);
+                sw = static_cast<uint32_t>(sr.w);
+                sh = static_cast<uint32_t>(sr.h);
+              }
+              if (sw > 0u && sh > 0u && dst_w > 0u && dst_h > 0u && alias_w > 0u && alias_h > 0u) {
+                const double scale_x = static_cast<double>(dst_w) / static_cast<double>(sw);
+                const double scale_y = static_cast<double>(dst_h) / static_cast<double>(sh);
+                const double px_left =
+                    static_cast<double>(dst_x) - static_cast<double>(sx0) * scale_x;
+                const double px_right = px_left + static_cast<double>(active_depth_w) * scale_x;
+                const double py_top =
+                    static_cast<double>(dst_y) - static_cast<double>(sy0) * scale_y;
+                const double py_bot = py_top + static_cast<double>(active_depth_h) * scale_y;
+                const double inv_aw = 1.0 / static_cast<double>(alias_w);
+                const double inv_ah = 1.0 / static_cast<double>(alias_h);
                 const bool full_dst =
                     (dst_x == 0u && dst_y == 0u && dst_w == alias_w && dst_h == alias_h);
                 SDL_GPUColorTargetInfo ct{};
@@ -2518,18 +2547,17 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer* cmd,
                 SDL_GPURenderPass* rpass = SDL_BeginGPURenderPass(cmd, &ct, 1u, nullptr);
                 if (rpass) {
                   SDL_BindGPUGraphicsPipeline(rpass, pipe);
-                  const SDL_GPUViewport vp{static_cast<float>(dst_x), static_cast<float>(dst_y),
-                                           static_cast<float>(dst_w), static_cast<float>(dst_h),
-                                           0.0f, 1.0f};
+                  const SDL_GPUViewport vp{0.0f, 0.0f, static_cast<float>(alias_w),
+                                           static_cast<float>(alias_h), 0.0f, 1.0f};
                   SDL_SetGPUViewport(rpass, &vp);
                   const SDL_Rect sc{static_cast<int>(dst_x), static_cast<int>(dst_y),
                                     static_cast<int>(dst_w), static_cast<int>(dst_h)};
                   SDL_SetGPUScissor(rpass, &sc);
                   ClearRectVsUniforms vs_u{};
-                  vs_u.rect_ndc[0] = -1.0f;
-                  vs_u.rect_ndc[1] = 1.0f;
-                  vs_u.rect_ndc[2] = 1.0f;
-                  vs_u.rect_ndc[3] = -1.0f;
+                  vs_u.rect_ndc[0] = static_cast<float>(2.0 * (px_left * inv_aw) - 1.0);
+                  vs_u.rect_ndc[1] = static_cast<float>(1.0 - 2.0 * (py_top * inv_ah));
+                  vs_u.rect_ndc[2] = static_cast<float>(2.0 * (px_right * inv_aw) - 1.0);
+                  vs_u.rect_ndc[3] = static_cast<float>(1.0 - 2.0 * (py_bot * inv_ah));
                   SDL_PushGPUVertexUniformData(cmd, 0u, &vs_u, static_cast<Uint32>(sizeof(vs_u)));
                   const SDL_GPUTextureSamplerBinding sb{active_depth_tex, point_clamp};
                   SDL_BindGPUFragmentSamplers(rpass, 0u, &sb, 1u);

@@ -422,6 +422,7 @@ struct TextureUploadCmd {
   NativeTextureDimension dimension = NativeTextureDimension::k2D;
   uint32_t depth_or_layers = 1;
   uint32_t slice_pitch_bytes = 0;
+  uint32_t phys_addr = 0;
 };
 
 // Merges incoming uploads into pending, replacing matching keys with newer payloads while

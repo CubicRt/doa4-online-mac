@@ -686,7 +686,7 @@ struct Draw3DCmd {
   NativePrimTopology topology = NativePrimTopology::kTriangleList;
   uint8_t stencil_ref = 0;
   float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-  float alpha_test[4] = {0.0f, 7.0f, 0.0f, 0.0f};  // {enable, func, ref, exp_bias}
+  float alpha_test[4] = {0.0f, 7.0f, 0.0f, 0.0f};  // {enable, func, ref, exp_bias_scale (ldexp(1.0f, exp_bias); 0.0f defaults to 1.0f)}
   float viewport[6] = {0.0f, 0.0f, 1280.0f, 720.0f, 0.0f, 1.0f};
   bool scissor_enabled = false;
   int32_t scissor[4] = {0, 0, 1280, 720};
