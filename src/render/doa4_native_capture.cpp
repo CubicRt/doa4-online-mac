@@ -1,12 +1,16 @@
 #include "render/doa4_native_capture.h"
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -16,9 +20,12 @@
 #include <rex/logging/logger.h>
 #include <rex/memory.h>
 #include <rex/savestate.h>
+#include <rex/xenos/ucode.h>
 
 #include "render/doa4_native_2d.h"
+#include "render/doa4_native_3d.h"
 #include "render/doa4_native_driver.h"
+#include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_texture.h"
 
 namespace doa4::native_render {
@@ -28,13 +35,48 @@ constexpr uint32_t kDefaultRtWidth = 1280u;
 constexpr uint32_t kDefaultRtHeight = 720u;
 constexpr uint32_t kPhysicalMemWindowBytes = 0x20000000u;
 constexpr uint32_t kTexBaseFlushCleanValue = 0xFFFF0000u;
-constexpr uint32_t kClearFlagColor = 0x01u;
+constexpr uint32_t kClearAnyMask = 0x3Fu;
+constexpr uint32_t kClearFullFlags = 0x3Fu;
+constexpr uint32_t kClearColorMask = 0x0Fu;
+constexpr uint32_t kClearDepthStencilMask = 0x30u;
 constexpr uint32_t kResolveTargetTypeMask = 0x07u;
+constexpr uint32_t kResolveTargetDepth = 0x04u;
+constexpr uint32_t kResolveClearColorBit = 0x100u;
+constexpr uint32_t kResolveClearDepthStencilBit = 0x200u;
+constexpr uint32_t kResolveClearMask = kResolveClearColorBit | kResolveClearDepthStencilBit;
+constexpr uint32_t kRbBcControlSkipResolveClearBit = 0x100u;
 constexpr uint32_t kVsConstMvpStart = 21u;
 constexpr uint32_t kVsConstUvScale = 200u;
 constexpr uint32_t kVsConstStrideBytes = 16u;
+constexpr uint32_t kShaderConstRegCount = 256u;
+constexpr uint32_t kShaderConstFloatCount = kShaderConstRegCount * 4u;
 constexpr uint32_t kTextureFetchStrideBytes = 24u;
+constexpr uint32_t kVertexFetchStrideBytes = 8u;
+constexpr uint32_t kVertexFetchSlotCount = 18u;
+constexpr uint32_t kVertexFetchSlotBase = 78u;
 constexpr uint32_t kMaxCaptureTexFailLogs = 5u;
+constexpr uint32_t kMaxShaderContainerSectionBytes = 65536u;
+constexpr uint32_t kMinShaderContainerHeaderBytes = 0x18u;
+
+// Additional verified DOA4 D3dDevice / resource offsets (re/ r25_all_asm, r29_W9, r29_N7).
+constexpr uint32_t kDevPaClClipCntlOffset = 0x2D84u;
+constexpr uint32_t kDevPaSuPolyOffsetFrontOffsetOffset = 0x2E94u;
+constexpr uint32_t kPaClClipCntlClipDisableBit = 1u << 16u;
+constexpr uint32_t kPaSuScModeCntlPrimResetEnableBit = 1u << 21u;
+constexpr uint32_t kTexFetchBaseAddrOffset = 0x14u;
+constexpr uint32_t kTexFetch5Offset = 0x24u;
+constexpr uint32_t kTexFetch5DimMask = 0x600u;
+constexpr uint32_t kTexFetch5Dim3D = 0x400u;
+constexpr uint32_t kTexFetch5DimCube = 0x600u;
+constexpr uint32_t kResVbFetchDw0Offset = 0x0Cu;
+constexpr uint32_t kResVbFetchDw1Offset = 0x10u;
+constexpr uint32_t kResIbAddressOffset = 0x0Cu;
+constexpr uint32_t kResSurfaceViewFlag = 0x02000000u;
+constexpr uint32_t kIbCommon32BitFlag = 0x80000000u;
+constexpr uint32_t kDeclElemCountOffset = 0x08u;
+constexpr uint32_t kDeclElementsOffset = 0x24u;
+constexpr uint32_t kDeclElementStrideBytes = 12u;
+constexpr uint32_t kEndianMode8In32 = 2u;
 
 std::atomic<uint64_t> g_capture_tex_failed{0u};
 std::atomic<uint32_t> g_capture_tex_fail_logged{0u};
@@ -50,30 +92,74 @@ void RecordCaptureTexFailure(const char* reason, uint32_t tex_addr, const uint32
   }
 }
 
+struct ShaderUsageSummary {
+  bool is_vs = false;
+  bool has_vfetch_patches = false;
+  uint32_t used_tex_mask = 0u;
+  uint32_t used_vf_mask = 0u;
+  uint32_t sq_program_cntl = 0u;
+  uint32_t sq_context_misc = 0u;
+};
+
+struct CachedVbSpan {
+  uint32_t phys_base = 0u;
+  uint32_t start = 0u;
+  uint32_t end = 0u;
+};
+
+struct CachedIbEntry {
+  uint32_t phys_base = 0u;
+  uint32_t start = 0u;
+  uint32_t end = 0u;
+  uint32_t expanded_count = 0u;
+  NativePrimTopology topology = NativePrimTopology::kTriangleList;
+};
+
 struct PendingImmediateDraw {
   bool active = false;
+  bool is_3d = false;
+  bool has_decl = false;
   uint32_t prim_type = 0u;
   uint32_t vertex_count = 0u;
   uint32_t stride = 0u;
   uint32_t vertex_ptr = 0u;
   Draw2DCmd cmd{};
+  Draw3DCmd draw3d{};
 };
 
 struct CaptureState {
   std::mutex mutex;
   NativeFrameCommands current_frame{};
+  Native3DFrameData current_d3d{};
   std::vector<TextureUploadCmd> pending_uploads{};
+  std::vector<BufferUploadCmd> pending_buf_uploads{};
   PendingImmediateDraw pending_draw{};
-  std::unordered_set<uint64_t> uploaded_tex_keys{};
+  std::unordered_map<uint64_t, uint32_t> uploaded_tex_keys{};
+  std::unordered_map<uint64_t, CachedVbSpan> uploaded_vb_keys{};
+  std::unordered_map<uint64_t, CachedIbEntry> uploaded_ib_keys{};
+  std::unordered_map<uint32_t, ShaderUsageSummary> registered_shaders{};
   std::unordered_set<uint32_t> dirty_tex_addrs{};
   std::unordered_set<uint32_t> rt_alias_addrs{};
+  std::unordered_set<uint32_t> depth_alias_addrs{};
   uint32_t current_rt_w = kDefaultRtWidth;
   uint32_t current_rt_h = kDefaultRtHeight;
+  uint32_t current_ds_w = kDefaultRtWidth;
+  uint32_t current_ds_h = kDefaultRtHeight;
+  bool has_color_rt = true;
+  bool has_depth_rt = true;
+  bool in_begin_frame_tiling = false;
+  bool suppress_internal_clears = false;
+  bool suppress_tiling_resolves = false;
+  bool tiling_active = false;
 };
 
 CaptureState& GetState() {
   static CaptureState state;
   return state;
+}
+
+inline uint16_t LoadBeU16(const uint8_t* ptr) noexcept {
+  return rex::memory::load_and_swap<uint16_t>(ptr);
 }
 
 inline uint32_t LoadBeU32(const uint8_t* ptr) noexcept {
@@ -95,6 +181,56 @@ inline const uint8_t* GuestConstPtr(uint8_t* base, uint32_t guest_addr) noexcept
   return rex::memory::GuestPtr(base, guest_addr);
 }
 
+inline bool IsPhysMappedGuestVa(uint32_t va) noexcept {
+  return va < kPhysicalMemWindowBytes || va >= 0xA0000000u;
+}
+
+inline uint64_t MixFnv1aU32(uint64_t h, uint32_t v) noexcept {
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    h ^= static_cast<uint64_t>((v >> (i * 8u)) & 0xFFu);
+    h *= 0x100000001B3ULL;
+  }
+  return h;
+}
+
+inline uint64_t ComputeVbKey(uint32_t phys, uint32_t byte_size, uint8_t endian) noexcept {
+  uint64_t h = 0xCBF29CE484222325ULL;
+  h = MixFnv1aU32(h, phys);
+  h = MixFnv1aU32(h, byte_size);
+  h = MixFnv1aU32(h, static_cast<uint32_t>(endian));
+  return h != 0u ? h : 1u;
+}
+
+inline uint64_t ComputeIbKey(uint32_t phys,
+                             uint32_t start_index,
+                             uint32_t index_count,
+                             bool is_32bit,
+                             uint32_t prim_type,
+                             bool reset_enabled,
+                             uint32_t reset_index) noexcept {
+  uint64_t h = 0xCBF29CE484222325ULL;
+  h = MixFnv1aU32(h, phys);
+  h = MixFnv1aU32(h, start_index);
+  h = MixFnv1aU32(h, index_count);
+  h = MixFnv1aU32(h, (is_32bit ? 1u : 0u) | (reset_enabled ? 2u : 0u) | (prim_type << 8u));
+  h = MixFnv1aU32(h, reset_index);
+  return h != 0u ? h : 1u;
+}
+
+void LoadClearColor(uint8_t* base, uint32_t color_addr, float out_color[4]) noexcept {
+  if (base != nullptr && color_addr != 0u) {
+    const uint8_t* color_ptr = rex::memory::GuestPtr(base, color_addr);
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      out_color[i] = LoadBeF32(color_ptr + i * 4u);
+    }
+  } else {
+    out_color[0] = 0.0f;
+    out_color[1] = 0.0f;
+    out_color[2] = 0.0f;
+    out_color[3] = 0.0f;
+  }
+}
+
 Known2DShaders ReadKnown2DShaders(uint8_t* base) noexcept {
   Known2DShaders known{};
   known.yuv_vs = LoadBeU32(rex::memory::GuestPtr(base, kGlobalYuvHandles + 0u));
@@ -112,11 +248,34 @@ Known2DShaders ReadKnown2DShaders(uint8_t* base) noexcept {
   return known;
 }
 
-void ReadGuestTexDims(uint8_t* base, uint32_t tex_addr, uint32_t& w, uint32_t& h) noexcept {
+void ReadGuestTexDims(uint8_t* base,
+                      uint32_t tex_addr,
+                      uint32_t& w,
+                      uint32_t& h,
+                      uint32_t* out_d = nullptr) noexcept {
   const uint32_t fetch_size =
       LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexFetchSizeOffset));
-  w = (fetch_size & 0x1FFFu) + 1u;
-  h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
+  const uint32_t fetch5 = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexFetch5Offset));
+  const uint32_t dim_bits = fetch5 & kTexFetch5DimMask;
+  if (dim_bits == kTexFetch5Dim3D) {
+    w = (fetch_size & 0x7FFu) + 1u;
+    h = ((fetch_size >> 11u) & 0x7FFu) + 1u;
+    if (out_d != nullptr) {
+      *out_d = ((fetch_size >> 22u) & 0x3FFu) + 1u;
+    }
+  } else if (dim_bits == kTexFetch5DimCube) {
+    w = (fetch_size & 0x1FFFu) + 1u;
+    h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
+    if (out_d != nullptr) {
+      *out_d = 6u;
+    }
+  } else {
+    w = (fetch_size & 0x1FFFu) + 1u;
+    h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
+    if (out_d != nullptr) {
+      *out_d = 1u;
+    }
+  }
 }
 
 void UpsertPendingUpload(std::vector<TextureUploadCmd>& pending, TextureUploadCmd&& upload) {
@@ -127,6 +286,558 @@ void UpsertPendingUpload(std::vector<TextureUploadCmd>& pending, TextureUploadCm
     }
   }
   pending.push_back(std::move(upload));
+}
+
+void UpsertPendingBufUpload(std::vector<BufferUploadCmd>& pending, BufferUploadCmd&& upload) {
+  for (BufferUploadCmd& existing : pending) {
+    if (existing.key == upload.key) {
+      existing = std::move(upload);
+      return;
+    }
+  }
+  pending.push_back(std::move(upload));
+}
+
+bool ExtractExecFields(const rex::xenos::ucode::ControlFlowInstruction& cf,
+                       uint32_t& out_addr,
+                       uint32_t& out_count,
+                       uint32_t& out_seq) noexcept {
+  using rex::xenos::ucode::ControlFlowOpcode;
+  const ControlFlowOpcode op = cf.GetOpcode();
+  if (!rex::xenos::ucode::IsControlFlowOpcodeExec(op)) {
+    return false;
+  }
+  if (op == ControlFlowOpcode::kExec || op == ControlFlowOpcode::kExecEnd) {
+    out_addr = cf.exec.GetAddress();
+    out_count = cf.exec.GetCount();
+    out_seq = cf.exec.GetSequence();
+  } else if (op == ControlFlowOpcode::kCondExecPred || op == ControlFlowOpcode::kCondExecPredEnd) {
+    out_addr = cf.cond_exec_pred.GetAddress();
+    out_count = cf.cond_exec_pred.GetCount();
+    out_seq = cf.cond_exec_pred.GetSequence();
+  } else {
+    out_addr = cf.cond_exec.GetAddress();
+    out_count = cf.cond_exec.GetCount();
+    out_seq = cf.cond_exec.GetSequence();
+  }
+  return true;
+}
+
+ShaderUsageSummary BuildShaderUsageSummary(const ParsedGuestShader& parsed) noexcept {
+  using rex::xenos::ucode::ControlFlowInstruction;
+  using rex::xenos::ucode::FetchInstruction;
+  using rex::xenos::ucode::FetchOpcode;
+  using rex::xenos::ucode::TextureFetchInstruction;
+  using rex::xenos::ucode::VertexFetchInstruction;
+
+  ShaderUsageSummary summary{};
+  summary.is_vs = (parsed.stage == XenosShaderStage::kVertex);
+  summary.has_vfetch_patches = !parsed.vfetch_patches.empty();
+  summary.sq_program_cntl = parsed.sq_program_cntl;
+  summary.sq_context_misc = parsed.sq_context_misc;
+
+  const uint32_t total_triples = static_cast<uint32_t>(parsed.host_ucode_dwords.size() / 3u);
+  uint32_t cf_bound = total_triples;
+  for (uint32_t i = 0u; i < cf_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    rex::xenos::ucode::UnpackControlFlowInstructions(
+        parsed.host_ucode_dwords.data() + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      if (ExtractExecFields(ab[j], exec_addr, exec_count, seq)) {
+        cf_bound = std::min(cf_bound, exec_addr);
+      }
+    }
+  }
+
+  for (uint32_t i = 0u; i < cf_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    rex::xenos::ucode::UnpackControlFlowInstructions(
+        parsed.host_ucode_dwords.data() + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      if (!ExtractExecFields(ab[j], exec_addr, exec_count, seq)) {
+        continue;
+      }
+      for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
+        if ((seq & 1u) == 0u) {
+          continue;
+        }
+        const uint32_t instr_idx = exec_addr + k;
+        if (instr_idx >= total_triples) {
+          break;
+        }
+        const uint32_t* ptr = parsed.host_ucode_dwords.data() + static_cast<size_t>(instr_idx) * 3u;
+        FetchInstruction fop{};
+        std::memcpy(&fop, ptr, sizeof(fop));
+        if (fop.GetOpcode() == FetchOpcode::kVertexFetch) {
+          const VertexFetchInstruction& vop = fop.GetVertexFetch();
+          if (!vop.IsMiniFetch()) {
+            const uint32_t vf_slot = vop.GetFetchConstantIndex();
+            if (vf_slot >= kVertexFetchSlotBase &&
+                vf_slot < kVertexFetchSlotBase + kVertexFetchSlotCount) {
+              summary.used_vf_mask |= (1u << (vf_slot - kVertexFetchSlotBase));
+            }
+          }
+        } else {
+          const TextureFetchInstruction& top = fop.GetTextureFetch();
+          const FetchOpcode fcode = top.GetOpcode();
+          if (fcode == FetchOpcode::kTextureFetch ||
+              fcode == FetchOpcode::kGetTextureComputedLOD ||
+              fcode == FetchOpcode::kGetTextureWeights) {
+            const uint32_t tex_slot = top.GetFetchConstantIndex();
+            if (tex_slot < 32u) {
+              summary.used_tex_mask |= (1u << tex_slot);
+            }
+          }
+        }
+      }
+    }
+  }
+  return summary;
+}
+
+bool EnsureShaderRegisteredLocked(CaptureState& state,
+                                  uint8_t* base,
+                                  uint32_t handle,
+                                  XenosShaderStage stage,
+                                  ShaderUsageSummary* out_summary) {
+  if (handle == 0u) {
+    return false;
+  }
+  if (auto it = state.registered_shaders.find(handle); it != state.registered_shaders.end()) {
+    if (out_summary != nullptr) {
+      *out_summary = it->second;
+    }
+    return true;
+  }
+  if (base == nullptr) {
+    return false;
+  }
+  ParsedGuestShader parsed{};
+  if (!ParseGuestShaderRuntimeObject(base, handle, stage, &parsed)) {
+    return false;
+  }
+  const ShaderUsageSummary summary = BuildShaderUsageSummary(parsed);
+  state.registered_shaders[handle] = summary;
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
+    drv->RegisterGuestShader(handle, std::move(parsed));
+  }
+  if (out_summary != nullptr) {
+    *out_summary = summary;
+  }
+  return true;
+}
+
+void RegisterShaderBlob(uint8_t* base,
+                        uint32_t blob_addr,
+                        uint32_t handle,
+                        XenosShaderStage expected_stage) {
+  if (base == nullptr || blob_addr == 0u || handle == 0u) {
+    return;
+  }
+  const uint8_t* blob = GuestConstPtr(base, blob_addr);
+  if (blob == nullptr) {
+    return;
+  }
+  const uint32_t header_size = LoadBeU32(blob + 0x04u);
+  const uint32_t microcode_size = LoadBeU32(blob + 0x08u);
+  if (header_size < kMinShaderContainerHeaderBytes ||
+      header_size > kMaxShaderContainerSectionBytes || microcode_size == 0u ||
+      microcode_size > kMaxShaderContainerSectionBytes) {
+    return;
+  }
+  const size_t max_bytes = static_cast<size_t>(header_size) + static_cast<size_t>(microcode_size);
+  ParsedGuestShader parsed{};
+  if (!ParseGuestShaderContainer(blob, max_bytes, &parsed) || parsed.stage != expected_stage) {
+    return;
+  }
+  const ShaderUsageSummary summary = BuildShaderUsageSummary(parsed);
+  {
+    CaptureState& state = GetState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.registered_shaders[handle] = summary;
+  }
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
+    drv->RegisterGuestShader(handle, std::move(parsed));
+  }
+}
+
+void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t byte_size) {
+  if (byte_size == 0u || phys_start >= kPhysicalMemWindowBytes) {
+    return;
+  }
+  const uint64_t s = static_cast<uint64_t>(phys_start);
+  const uint64_t e = std::min<uint64_t>(s + static_cast<uint64_t>(byte_size),
+                                        static_cast<uint64_t>(kPhysicalMemWindowBytes));
+  if (e <= s) {
+    return;
+  }
+  const uint32_t start = static_cast<uint32_t>(s);
+  const uint32_t end = static_cast<uint32_t>(e);
+  for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+    if (it->second.start < end && it->second.end > start) {
+      it = state.uploaded_vb_keys.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+    if (it->second.start < end && it->second.end > start) {
+      it = state.uploaded_ib_keys.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void EmitClearLocked(CaptureState& state,
+                     uint8_t* base,
+                     uint32_t flags,
+                     uint32_t rect_addr,
+                     uint32_t color_addr,
+                     float clear_z,
+                     uint32_t clear_stencil) {
+  ClearCmd clr{};
+  clr.flags = flags;
+  clr.depth = clear_z;
+  clr.stencil = clear_stencil;
+  LoadClearColor(base, color_addr, clr.color);
+  if (rect_addr != 0u) {
+    const uint8_t* rect_ptr = rex::memory::GuestPtr(base, rect_addr);
+    clr.has_rect = true;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      clr.rect[i] = LoadBeI32(rect_ptr + i * 4u);
+    }
+  }
+  const uint32_t clear_idx = static_cast<uint32_t>(state.current_frame.clears.size());
+  state.current_frame.clears.push_back(clr);
+  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kClear, clear_idx});
+}
+
+void CaptureTexSlotLocked(CaptureState& state,
+                          uint8_t* base,
+                          uint32_t dev,
+                          uint32_t guest_slot,
+                          std::span<const std::byte> phys_span,
+                          Draw3DTexBinding& out_tb) {
+  const uint32_t tex_addr =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTexturesOffset + guest_slot * 4u));
+  const uint8_t* fetch_ptr = rex::memory::GuestPtr(
+      base, dev + kDevTextureFetchOffset + guest_slot * kTextureFetchStrideBytes);
+  uint32_t fetch[6] = {};
+  for (uint32_t d = 0u; d < 6u; ++d) {
+    fetch[d] = LoadBeU32(fetch_ptr + d * 4u);
+  }
+  out_tb.sampler_key = DecodeSamplerKey(fetch[0], fetch[3]);
+  out_tb.lod_bias =
+      static_cast<float>(static_cast<int32_t>(fetch[4] << 10u) >> 22) * (1.0f / 32.0f);
+
+  if (tex_addr == 0u) {
+    return;
+  }
+  if (state.depth_alias_addrs.contains(tex_addr)) {
+    out_tb.rt_alias = tex_addr;
+    out_tb.is_depth_alias = true;
+    out_tb.tex_key = 0u;
+    ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
+    return;
+  }
+  if (state.rt_alias_addrs.contains(tex_addr)) {
+    out_tb.rt_alias = tex_addr;
+    out_tb.is_depth_alias = false;
+    out_tb.tex_key = 0u;
+    ReadGuestTexDims(base, tex_addr, out_tb.dims[0], out_tb.dims[1], &out_tb.dims[2]);
+    return;
+  }
+
+  for (uint32_t c = 0u; c < 4u; ++c) {
+    out_tb.swizzle[c] = DecodeSwizzleChannel(fetch[3], c);
+    out_tb.sign_mode[c] = static_cast<uint8_t>((fetch[0] >> (2u + c * 2u)) & 3u);
+  }
+
+  DecodedTextureInfo info{};
+  if (!DescribeGuestTexture(fetch, &info)) {
+    RecordCaptureTexFailure("describe", tex_addr, fetch);
+    return;
+  }
+  out_tb.dims[0] = info.width;
+  out_tb.dims[1] = info.height;
+  out_tb.dims[2] = info.depth_or_layers;
+
+  const uint32_t base_flush =
+      LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+  const bool dirty =
+      state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
+  if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
+    TextureUploadCmd upload{};
+    if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
+                               phys_span.size(), &upload, nullptr)) {
+      UpsertPendingUpload(state.pending_uploads, std::move(upload));
+      state.uploaded_tex_keys[info.key] = info.phys_base;
+    } else {
+      RecordCaptureTexFailure("decode", tex_addr, fetch);
+    }
+    state.dirty_tex_addrs.erase(tex_addr);
+  }
+  out_tb.tex_key = info.key;
+}
+
+bool PopulateDraw3DStateLocked(CaptureState& state,
+                               uint8_t* base,
+                               uint32_t dev,
+                               uint8_t override_stream0_stride_dwords,
+                               std::span<const std::byte> phys_span,
+                               Draw3DCmd& draw,
+                               bool& out_has_decl) {
+  out_has_decl = false;
+  draw = Draw3DCmd{};
+
+  const uint32_t vs_handle =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevActiveVertexShaderOffset));
+  if (vs_handle == 0u) {
+    return false;
+  }
+  ShaderUsageSummary vs_summary{};
+  const bool vs_meta_ok =
+      EnsureShaderRegisteredLocked(state, base, vs_handle, XenosShaderStage::kVertex, &vs_summary);
+  if (!vs_meta_ok) {
+    return false;
+  }
+
+  const uint32_t ps_handle = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPixelShaderOffset));
+  ShaderUsageSummary ps_summary{};
+  bool ps_meta_ok = false;
+  if (ps_handle != 0u) {
+    ps_meta_ok =
+        EnsureShaderRegisteredLocked(state, base, ps_handle, XenosShaderStage::kPixel, &ps_summary);
+    if (!ps_meta_ok) {
+      return false;
+    }
+    draw.has_param_gen = (ps_summary.sq_program_cntl & (1u << 17u)) != 0u;
+    draw.param_gen_pos = static_cast<uint8_t>((ps_summary.sq_context_misc >> 8u) & 0xFFu);
+  }
+
+  draw.vs_handle = vs_handle;
+  draw.ps_handle = ps_handle;
+
+  uint8_t stream_strides[16]{};
+  std::memcpy(stream_strides, rex::memory::GuestPtr(base, dev + kDevStreamStridesOffset), 16u);
+  if (override_stream0_stride_dwords != 0u) {
+    stream_strides[0] = override_stream0_stride_dwords;
+  }
+
+  const uint32_t decl_va = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevVertexDeclOffset));
+  if (decl_va != 0u) {
+    const uint8_t* decl_ptr = rex::memory::GuestPtr(base, decl_va);
+    const uint32_t elem_count =
+        std::min<uint32_t>(LoadBeU32(decl_ptr + kDeclElemCountOffset), 32u);
+    draw.decl.element_count = elem_count;
+    std::memcpy(draw.decl.stream_strides_dwords, stream_strides, 16u);
+    for (uint32_t i = 0u; i < elem_count; ++i) {
+      const uint8_t* e_ptr = decl_ptr + kDeclElementsOffset + i * kDeclElementStrideBytes;
+      GuestVertexElement& e = draw.decl.elements[i];
+      e.stream = LoadBeU16(e_ptr + 0u);
+      e.offset = LoadBeU16(e_ptr + 2u);
+      e.type = LoadBeU32(e_ptr + 4u);
+      e.method = e_ptr[8];
+      e.usage = e_ptr[9];
+      e.usage_index = e_ptr[10];
+    }
+    draw.decl_hash = draw.decl.ComputeHash();
+    out_has_decl = (elem_count > 0u);
+  }
+
+  const uint32_t blend_flags =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevBlendAndPresentFlagsOffset));
+  const uint32_t rb_blend0 =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbBlendControl0Offset));
+  const uint32_t rb_cmask = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbColorMaskOffset));
+  draw.blend_key = DecodeBlendState(blend_flags, rb_blend0, rb_cmask);
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    draw.blend_factor[i] =
+        LoadBeF32(rex::memory::GuestPtr(base, dev + kDevRbBlendRedOffset + i * 4u));
+  }
+
+  const uint32_t rb_colorctrl =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbColorControlOffset));
+  const float alpha_ref = LoadBeF32(rex::memory::GuestPtr(base, dev + kDevRbAlphaRefOffset));
+  const uint32_t rb_color_info = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbColorInfoOffset));
+  const uint32_t exp_bias_raw = (rb_color_info >> 20u) & 0x3Fu;
+  const int32_t exp_bias = static_cast<int32_t>(exp_bias_raw << 26u) >> 26;
+  const float exp_bias_scale = (exp_bias == 0) ? 1.0f : std::ldexp(1.0f, exp_bias);
+  draw.alpha_test[0] = (rb_colorctrl & 8u) != 0u ? 1.0f : 0.0f;
+  draw.alpha_test[1] = static_cast<float>(rb_colorctrl & 7u);
+  draw.alpha_test[2] = alpha_ref;
+  draw.alpha_test[3] = exp_bias_scale;
+
+  const bool has_depth = (LoadBeU32(rex::memory::GuestPtr(base, dev + kDevDepthStencilOffset)) != 0u);
+  const uint32_t rb_depthctrl =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbDepthControlOffset));
+  const uint32_t rb_stencil_ref_mask =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbStencilRefMaskOffset));
+  const uint32_t rb_stencil_ref_mask_bf =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbStencilRefMaskBfOffset));
+  draw.ds_key = DecodeDepthStencilState(rb_depthctrl, rb_stencil_ref_mask, rb_stencil_ref_mask_bf,
+                                        has_depth);
+  draw.stencil_ref = draw.ds_key.stencil_ref;
+
+  const uint32_t pa_su_sc_mode_cntl =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPaSuScModeCntlOffset));
+  const float front_scale =
+      LoadBeF32(rex::memory::GuestPtr(base, dev + kDevPaSuPolyOffsetFrontScaleOffset));
+  const float front_offset =
+      LoadBeF32(rex::memory::GuestPtr(base, dev + kDevPaSuPolyOffsetFrontOffsetOffset));
+  const uint32_t pa_cl_clip_cntl =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPaClClipCntlOffset));
+  draw.raster_key = DecodeRasterizerState(
+      pa_su_sc_mode_cntl, front_scale, front_offset,
+      (pa_cl_clip_cntl & kPaClClipCntlClipDisableBit) != 0u);
+
+  const uint8_t* vp_ptr = rex::memory::GuestPtr(base, dev + kDevViewportOffset);
+  draw.viewport[0] = static_cast<float>(LoadBeU32(vp_ptr + 0u));
+  draw.viewport[1] = static_cast<float>(LoadBeU32(vp_ptr + 4u));
+  draw.viewport[2] = static_cast<float>(LoadBeU32(vp_ptr + 8u));
+  draw.viewport[3] = static_cast<float>(LoadBeU32(vp_ptr + 12u));
+  draw.viewport[4] = LoadBeF32(vp_ptr + 16u);
+  draw.viewport[5] = LoadBeF32(vp_ptr + 20u);
+
+  draw.scissor_enabled =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevScissorTestEnableOffset)) != 0u;
+  const uint8_t* scissor_ptr = rex::memory::GuestPtr(base, dev + kDevScissorRectOffset);
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    draw.scissor[i] = LoadBeI32(scissor_ptr + i * 4u);
+  }
+
+  const bool has_color =
+      (LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRenderTargetsOffset)) != 0u) &&
+      state.has_color_rt;
+  draw.guest_rt_w = has_color ? state.current_rt_w : state.current_ds_w;
+  draw.guest_rt_h = has_color ? state.current_rt_h : state.current_ds_h;
+
+  draw.vte_cntl = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPaClVteCntlOffset));
+  draw.pix_center = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPaSuVtxCntlOffset));
+  draw.indx_offset = LoadBeI32(rex::memory::GuestPtr(base, dev + kDevVgtIndxOffset));
+
+  // Snapshot VS float constants (and PS float constants when PS is bound) into const_pool.
+  draw.vs_const_offset = static_cast<uint32_t>(state.current_d3d.const_pool.size());
+  draw.vs_const_count = kShaderConstFloatCount;
+  state.current_d3d.const_pool.resize(state.current_d3d.const_pool.size() + kShaderConstFloatCount);
+  const uint8_t* vs_const_ptr = rex::memory::GuestPtr(base, dev + kDevVsConstantsOffset);
+  float* vs_dst = state.current_d3d.const_pool.data() + draw.vs_const_offset;
+  for (uint32_t i = 0u; i < kShaderConstFloatCount; ++i) {
+    vs_dst[i] = LoadBeF32(vs_const_ptr + i * 4u);
+  }
+
+  if (ps_handle != 0u) {
+    draw.ps_const_offset = static_cast<uint32_t>(state.current_d3d.const_pool.size());
+    draw.ps_const_count = kShaderConstFloatCount;
+    state.current_d3d.const_pool.resize(state.current_d3d.const_pool.size() + kShaderConstFloatCount);
+    const uint8_t* ps_const_ptr = rex::memory::GuestPtr(base, dev + kDevPsConstantsOffset);
+    float* ps_dst = state.current_d3d.const_pool.data() + draw.ps_const_offset;
+    for (uint32_t i = 0u; i < kShaderConstFloatCount; ++i) {
+      ps_dst[i] = LoadBeF32(ps_const_ptr + i * 4u);
+    }
+  }
+
+  const uint8_t* vs_bool_ptr = rex::memory::GuestPtr(base, dev + kDevVsBoolConstantsOffset);
+  const uint8_t* ps_bool_ptr = rex::memory::GuestPtr(base, dev + kDevPsBoolConstantsOffset);
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    draw.vs_bools[i] = LoadBeU32(vs_bool_ptr + i * 4u);
+    draw.ps_bools[i] = LoadBeU32(ps_bool_ptr + i * 4u);
+  }
+  const uint8_t* vs_int_ptr = rex::memory::GuestPtr(base, dev + kDevVsIntConstantsOffset);
+  const uint8_t* ps_int_ptr = rex::memory::GuestPtr(base, dev + kDevPsIntConstantsOffset);
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    draw.vs_ints[i] = LoadBeI32(vs_int_ptr + i * 4u);
+    draw.ps_ints[i] = LoadBeI32(ps_int_ptr + i * 4u);
+  }
+
+  // Bind PS textures (0..15) and VS textures (16..19).
+  if (ps_handle != 0u) {
+    const uint32_t ps_tex_mask = ps_meta_ok ? (ps_summary.used_tex_mask & 0xFFFFu) : 0xFFFFu;
+    for (uint32_t s = 0u; s < 16u; ++s) {
+      if ((ps_tex_mask & (1u << s)) != 0u) {
+        CaptureTexSlotLocked(state, base, dev, s, phys_span, draw.ps_textures[s]);
+      }
+    }
+  }
+  const uint32_t vs_tex_mask = vs_meta_ok ? ((vs_summary.used_tex_mask >> 16u) & 0x0Fu) : 0x0Fu;
+  for (uint32_t s = 0u; s < 4u; ++s) {
+    if ((vs_tex_mask & (1u << s)) != 0u) {
+      CaptureTexSlotLocked(state, base, dev, 16u + s, phys_span, draw.vs_textures[s]);
+    }
+  }
+
+  // Bind active vertexFetch[0..17] (vf78..vf95), prioritizing stream 0 (vf95) downward.
+  uint32_t want_vf_mask = 0u;
+  if (vs_meta_ok && vs_summary.has_vfetch_patches && out_has_decl) {
+    for (uint32_t e_idx = 0u; e_idx < draw.decl.element_count; ++e_idx) {
+      const uint32_t stream = draw.decl.elements[e_idx].stream;
+      if (stream < 16u) {
+        const uint32_t vf_slot = 95u - stream;
+        if (vf_slot >= kVertexFetchSlotBase &&
+            vf_slot < kVertexFetchSlotBase + kVertexFetchSlotCount) {
+          want_vf_mask |= (1u << (vf_slot - kVertexFetchSlotBase));
+        }
+      }
+    }
+    want_vf_mask |= (1u << (95u - kVertexFetchSlotBase));
+  } else if (vs_meta_ok && vs_summary.used_vf_mask != 0u) {
+    want_vf_mask = vs_summary.used_vf_mask;
+  } else {
+    want_vf_mask = (1u << kVertexFetchSlotCount) - 1u;
+  }
+
+  uint32_t vf_out_idx = 0u;
+  const uint8_t* phys_bytes = reinterpret_cast<const uint8_t*>(phys_span.data());
+  for (int32_t i = static_cast<int32_t>(kVertexFetchSlotCount) - 1; i >= 0 && vf_out_idx < 8u;
+       --i) {
+    if (override_stream0_stride_dwords != 0u && i == 17) {
+      continue;  // Stream 0 (vf95) is supplied from inline_vb_bytes on flush.
+    }
+    if ((want_vf_mask & (1u << static_cast<uint32_t>(i))) == 0u) {
+      continue;
+    }
+    const uint8_t* vf_ptr = rex::memory::GuestPtr(
+        base, dev + kDevVertexFetchOffset + static_cast<uint32_t>(i) * kVertexFetchStrideBytes);
+    const uint32_t dw0 = LoadBeU32(vf_ptr + 0u);
+    const uint32_t dw1 = LoadBeU32(vf_ptr + 4u);
+    const uint32_t vb_addr = dw0 & ~3u;
+    const uint32_t byte_size = dw1 & 0x03FFFFFCu;
+    const uint8_t endian = static_cast<uint8_t>(dw1 & 3u);
+    if (vb_addr == 0u || byte_size == 0u) {
+      continue;
+    }
+    const uint32_t phys = GuestVaToPhys(vb_addr);
+    if (phys_bytes == nullptr || phys >= phys_span.size() ||
+        byte_size > phys_span.size() - phys) {
+      continue;
+    }
+    const uint64_t vb_key = ComputeVbKey(phys, byte_size, endian);
+    if (!state.uploaded_vb_keys.contains(vb_key)) {
+      BufferUploadCmd up{};
+      up.key = vb_key;
+      up.phys_addr = phys;
+      up.is_index = false;
+      up.data.resize(byte_size);
+      std::memcpy(up.data.data(), phys_bytes + phys, byte_size);
+      UpsertPendingBufUpload(state.pending_buf_uploads, std::move(up));
+      state.uploaded_vb_keys[vb_key] = CachedVbSpan{phys, phys, phys + byte_size};
+    }
+    Draw3DVfSlot& slot = draw.vf_slots[vf_out_idx++];
+    slot.vf_index = static_cast<uint8_t>(kVertexFetchSlotBase + static_cast<uint32_t>(i));
+    slot.vb_cache_key = vb_key;
+    slot.phys_addr = phys;
+    slot.byte_size = byte_size;
+    slot.endian = endian;
+  }
+
+  return true;
 }
 
 uint32_t SamplerCountForShader(NativeShaderKind kind) noexcept {
@@ -167,6 +878,92 @@ void FlushPendingImmediateDrawLocked(CaptureState& state, uint8_t* base) {
   if (vtx_src == nullptr) {
     return;
   }
+
+  if (state.pending_draw.is_3d) {
+    Draw3DCmd draw = state.pending_draw.draw3d;
+    auto& inline_vb = state.current_d3d.inline_vb_bytes;
+    auto& inline_ib = state.current_d3d.inline_indices;
+
+    // Align inline VB offset to 4 bytes for HLSL ByteAddressBuffer reads.
+    const size_t aligned_off = (inline_vb.size() + 3u) & ~size_t(3u);
+    if (aligned_off > std::numeric_limits<uint32_t>::max()) {
+      return;
+    }
+
+    if (state.pending_draw.prim_type == kPrimRectList) {
+      std::vector<uint8_t> expanded_verts;
+      std::vector<uint32_t> expanded_indices;
+      const GuestVertexDeclKey* decl_arg = state.pending_draw.has_decl ? &draw.decl : nullptr;
+      if (!ExpandRectListRawVertices(state.pending_draw.vertex_count, state.pending_draw.stride,
+                                     decl_arg, vtx_src, byte_len, expanded_verts,
+                                     expanded_indices) ||
+          expanded_verts.empty() || expanded_indices.empty()) {
+        return;
+      }
+      if (expanded_verts.size() > std::numeric_limits<uint32_t>::max() - aligned_off) {
+        return;
+      }
+      inline_vb.resize(aligned_off, 0u);
+      draw.inline_vb_offset = static_cast<uint32_t>(inline_vb.size());
+      draw.inline_vb_size = static_cast<uint32_t>(expanded_verts.size());
+      inline_vb.insert(inline_vb.end(), expanded_verts.begin(), expanded_verts.end());
+
+      draw.is_indexed = true;
+      draw.topology = NativePrimTopology::kTriangleList;
+      draw.inline_ib_first = static_cast<uint32_t>(inline_ib.size());
+      draw.inline_ib_count = static_cast<uint32_t>(expanded_indices.size());
+      draw.index_count = draw.inline_ib_count;
+      inline_ib.insert(inline_ib.end(), expanded_indices.begin(), expanded_indices.end());
+    } else {
+      if (byte_len > std::numeric_limits<uint32_t>::max() - aligned_off) {
+        return;
+      }
+      inline_vb.resize(aligned_off, 0u);
+      draw.inline_vb_offset = static_cast<uint32_t>(inline_vb.size());
+      draw.inline_vb_size = static_cast<uint32_t>(byte_len);
+      inline_vb.insert(inline_vb.end(), vtx_src, vtx_src + byte_len);
+
+      if (state.pending_draw.prim_type == kPrimTriangleList) {
+        draw.is_indexed = false;
+        draw.topology = NativePrimTopology::kTriangleList;
+        draw.vertex_count = state.pending_draw.vertex_count;
+      } else if (state.pending_draw.prim_type == kPrimLineList) {
+        draw.is_indexed = false;
+        draw.topology = NativePrimTopology::kLineList;
+        draw.vertex_count = state.pending_draw.vertex_count;
+      } else if (state.pending_draw.prim_type == kPrimPointList) {
+        draw.is_indexed = false;
+        draw.topology = NativePrimTopology::kPointList;
+        draw.vertex_count = state.pending_draw.vertex_count;
+      } else {
+        NativePrimTopology topo = NativePrimTopology::kTriangleList;
+        std::vector<uint32_t> expanded_indices;
+        if (!BuildAutoIndexList(state.pending_draw.prim_type, state.pending_draw.vertex_count,
+                                &topo, expanded_indices) ||
+            expanded_indices.empty()) {
+          return;
+        }
+        draw.is_indexed = true;
+        draw.topology = topo;
+        draw.inline_ib_first = static_cast<uint32_t>(inline_ib.size());
+        draw.inline_ib_count = static_cast<uint32_t>(expanded_indices.size());
+        draw.index_count = draw.inline_ib_count;
+        inline_ib.insert(inline_ib.end(), expanded_indices.begin(), expanded_indices.end());
+      }
+    }
+
+    // Bind inline VB at stream 0 (vf95) with k8in32 (2u), shifting any secondary streams right.
+    for (int32_t s = 7; s >= 1; --s) {
+      draw.vf_slots[s] = draw.vf_slots[s - 1];
+    }
+    draw.vf_slots[0] = Draw3DVfSlot{95u, 0u, 0u, draw.inline_vb_size, kEndianMode8In32};
+
+    const uint32_t draw_idx = static_cast<uint32_t>(state.current_d3d.draws_3d.size());
+    state.current_d3d.draws_3d.push_back(draw);
+    state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, draw_idx});
+    return;
+  }
+
   const uint32_t first_vtx = static_cast<uint32_t>(state.current_frame.vertices.size());
   const size_t emitted = UnpackImmediateVertices(
       state.pending_draw.prim_type, state.pending_draw.vertex_count, state.pending_draw.stride,
@@ -182,6 +979,19 @@ void FlushPendingImmediateDrawLocked(CaptureState& state, uint8_t* base) {
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kDraw2D, draw_idx});
 }
 
+std::span<const std::byte> AcquirePhysMemSpan() {
+  Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+  rex::IPhysicalMemory* phys = drv != nullptr ? drv->PhysicalMemory() : nullptr;
+  if (phys == nullptr) {
+    return {};
+  }
+  const auto span_res = phys->GetReadOnlyPhysicalSpan({0u, kPhysicalMemWindowBytes});
+  if (!span_res) {
+    return {};
+  }
+  return *span_res;
+}
+
 }  // namespace
 
 void CaptureBeginFrame(uint8_t* base) {
@@ -190,8 +1000,25 @@ void CaptureBeginFrame(uint8_t* base) {
   std::lock_guard<std::mutex> lock(state.mutex);
   state.pending_draw.active = false;
   state.current_frame.Clear();
+  state.current_d3d.Clear();
   state.current_rt_w = kDefaultRtWidth;
   state.current_rt_h = kDefaultRtHeight;
+  state.current_ds_w = kDefaultRtWidth;
+  state.current_ds_h = kDefaultRtHeight;
+  state.has_color_rt = true;
+  state.has_depth_rt = true;
+  state.in_begin_frame_tiling = false;
+  state.suppress_internal_clears = false;
+  state.suppress_tiling_resolves = false;
+  state.tiling_active = false;
+}
+
+void CaptureRegisterVertexShader(uint8_t* base, uint32_t blob_addr, uint32_t handle) {
+  RegisterShaderBlob(base, blob_addr, handle, XenosShaderStage::kVertex);
+}
+
+void CaptureRegisterPixelShader(uint8_t* base, uint32_t blob_addr, uint32_t handle) {
+  RegisterShaderBlob(base, blob_addr, handle, XenosShaderStage::kPixel);
 }
 
 void CaptureClearF(uint8_t* base,
@@ -205,34 +1032,13 @@ void CaptureClearF(uint8_t* base,
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
-  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || (flags & kClearFlagColor) == 0u) {
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || (flags & kClearAnyMask) == 0u) {
     return;
   }
-  ClearCmd clr{};
-  clr.flags = flags;
-  clr.depth = clear_z;
-  clr.stencil = clear_stencil;
-  if (color_addr != 0u) {
-    const uint8_t* color_ptr = rex::memory::GuestPtr(base, color_addr);
-    for (uint32_t i = 0u; i < 4u; ++i) {
-      clr.color[i] = LoadBeF32(color_ptr + i * 4u);
-    }
-  } else {
-    clr.color[0] = 0.0f;
-    clr.color[1] = 0.0f;
-    clr.color[2] = 0.0f;
-    clr.color[3] = 0.0f;
+  if (state.suppress_internal_clears || (state.in_begin_frame_tiling && state.tiling_active)) {
+    return;
   }
-  if (rect_addr != 0u) {
-    const uint8_t* rect_ptr = rex::memory::GuestPtr(base, rect_addr);
-    clr.has_rect = true;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-      clr.rect[i] = LoadBeI32(rect_ptr + i * 4u);
-    }
-  }
-  const uint32_t clear_idx = static_cast<uint32_t>(state.current_frame.clears.size());
-  state.current_frame.clears.push_back(clr);
-  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kClear, clear_idx});
+  EmitClearLocked(state, base, flags, rect_addr, color_addr, clear_z, clear_stencil);
 }
 
 void CaptureSetRenderTargetSlot(uint8_t* base, uint32_t dev, uint32_t slot, uint32_t target_addr) {
@@ -243,24 +1049,183 @@ void CaptureSetRenderTargetSlot(uint8_t* base, uint32_t dev, uint32_t slot, uint
   if (base == nullptr || rex::savestate::IsGpuDiscardActive() || slot != 0u) {
     return;
   }
+  if (target_addr == 0u) {
+    state.has_color_rt = false;
+    const uint32_t rt_idx = static_cast<uint32_t>(state.current_frame.set_rts.size());
+    state.current_frame.set_rts.push_back(SetRenderTargetCmd{
+        0u, state.current_ds_w, state.current_ds_h, false, NativeTextureFormat::kR8G8B8A8Unorm,
+        false});
+    state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetRt, rt_idx});
+    return;
+  }
   const uint32_t default_targets =
       LoadBeU32(rex::memory::GuestPtr(base, kGlobalDefaultTargetsPtr));
   const uint32_t main_color_surf =
       default_targets != 0u
           ? LoadBeU32(rex::memory::GuestPtr(base, default_targets + kFrameTargetColorSurfaceOffset))
           : 0u;
-  const bool is_main =
-      (target_addr == 0u) || (main_color_surf != 0u && target_addr == main_color_surf);
+  const bool is_main = (main_color_surf != 0u && target_addr == main_color_surf);
   uint32_t w = kDefaultRtWidth;
   uint32_t h = kDefaultRtHeight;
+  NativeTextureFormat fmt = NativeTextureFormat::kR8G8B8A8Unorm;
   if (!is_main) {
     ReadGuestTexDims(base, target_addr, w, h);
+    const uint32_t fetch1 =
+        LoadBeU32(rex::memory::GuestPtr(base, target_addr + kTexFetchBaseAddrOffset));
+    const NativeTextureFormat decoded = DecodeXenosSurfaceFormat(fetch1 & 0x3Fu);
+    if (decoded != NativeTextureFormat::kUnknown) {
+      fmt = decoded;
+    }
   }
+  state.has_color_rt = true;
   state.current_rt_w = w;
   state.current_rt_h = h;
   const uint32_t rt_idx = static_cast<uint32_t>(state.current_frame.set_rts.size());
-  state.current_frame.set_rts.push_back(SetRenderTargetCmd{target_addr, w, h, is_main});
+  state.current_frame.set_rts.push_back(SetRenderTargetCmd{target_addr, w, h, is_main, fmt, true});
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetRt, rt_idx});
+}
+
+void CaptureSetDepthStencilTarget(uint8_t* base, uint32_t dev, uint32_t ds_addr) {
+  (void)dev;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  if (ds_addr == 0u) {
+    state.has_depth_rt = false;
+    const uint32_t ds_idx = static_cast<uint32_t>(state.current_frame.set_ds.size());
+    state.current_frame.set_ds.push_back(SetDepthStencilCmd{0u, 0u, 0u, false, false});
+    state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetDs, ds_idx});
+    return;
+  }
+  const uint32_t default_targets =
+      LoadBeU32(rex::memory::GuestPtr(base, kGlobalDefaultTargetsPtr));
+  const uint32_t main_ds_surf =
+      default_targets != 0u
+          ? LoadBeU32(rex::memory::GuestPtr(base, default_targets + kFrameTargetDepthSurfaceOffset))
+          : 0u;
+  const bool is_main = (main_ds_surf != 0u && ds_addr == main_ds_surf);
+  uint32_t w = kDefaultRtWidth;
+  uint32_t h = kDefaultRtHeight;
+  if (!is_main) {
+    ReadGuestTexDims(base, ds_addr, w, h);
+  }
+  state.has_depth_rt = true;
+  state.current_ds_w = w;
+  state.current_ds_h = h;
+  const uint32_t ds_idx = static_cast<uint32_t>(state.current_frame.set_ds.size());
+  state.current_frame.set_ds.push_back(SetDepthStencilCmd{ds_addr, w, h, is_main, true});
+  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetDs, ds_idx});
+}
+
+void CaptureBeginFrameTilingBefore(uint8_t* base, uint32_t frame_target_addr) {
+  (void)frame_target_addr;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  state.in_begin_frame_tiling = true;
+}
+
+void CaptureBeginFrameTilingAfter(uint8_t* base, uint32_t frame_target_addr) {
+  (void)base;
+  (void)frame_target_addr;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.in_begin_frame_tiling = false;
+}
+
+void CaptureBeginTilingBefore(uint8_t* base,
+                              uint32_t dev,
+                              uint32_t clear_color_addr,
+                              float clear_z,
+                              uint32_t clear_stencil) {
+  (void)dev;
+  (void)clear_color_addr;
+  (void)clear_z;
+  (void)clear_stencil;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  state.suppress_internal_clears = true;
+}
+
+void CaptureBeginTilingAfter(uint8_t* base,
+                             uint32_t dev,
+                             uint32_t clear_color_addr,
+                             float clear_z,
+                             uint32_t clear_stencil) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.suppress_internal_clears = false;
+  state.tiling_active = true;
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u) {
+    return;
+  }
+  const uint32_t tiling_w = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTilingWidthOffset));
+  const uint32_t tiling_h = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTilingHeightOffset));
+  if (tiling_w > 0u && tiling_h > 0u) {
+    state.current_rt_w = tiling_w;
+    state.current_rt_h = tiling_h;
+  }
+  EmitClearLocked(state, base, kClearFullFlags, 0u, clear_color_addr, clear_z, clear_stencil);
+}
+
+void CaptureEndTilingBefore(uint8_t* base,
+                            uint32_t dev,
+                            uint32_t dest_tex_addr,
+                            uint32_t clear_color_addr,
+                            float clear_z,
+                            uint32_t clear_stencil) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  state.suppress_tiling_resolves = true;
+  state.suppress_internal_clears = true;
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u ||
+      dest_tex_addr == 0u) {
+    return;
+  }
+  uint32_t tiling_w = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTilingWidthOffset));
+  uint32_t tiling_h = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTilingHeightOffset));
+  if (tiling_w == 0u || tiling_h == 0u) {
+    tiling_w = state.current_rt_w;
+    tiling_h = state.current_rt_h;
+  }
+  ResolveCmd res{};
+  res.dest_tex_addr = dest_tex_addr;
+  res.src_rt_w = state.current_rt_w;
+  res.src_rt_h = state.current_rt_h;
+  ReadGuestTexDims(base, dest_tex_addr, res.dest_w, res.dest_h);
+  res.has_src_rect = true;
+  res.src_rect[0] = 0;
+  res.src_rect[1] = 0;
+  res.src_rect[2] = static_cast<int32_t>(tiling_w);
+  res.src_rect[3] = static_cast<int32_t>(tiling_h);
+  res.has_dest_point = true;
+  res.dest_point[0] = 0;
+  res.dest_point[1] = 0;
+  res.is_depth = false;
+
+  state.rt_alias_addrs.insert(dest_tex_addr);
+  state.depth_alias_addrs.erase(dest_tex_addr);
+  state.dirty_tex_addrs.erase(dest_tex_addr);
+  const uint32_t res_idx = static_cast<uint32_t>(state.current_frame.resolves.size());
+  state.current_frame.resolves.push_back(res);
+  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kResolve, res_idx});
+
+  EmitClearLocked(state, base, kClearFullFlags, 0u, clear_color_addr, clear_z, clear_stencil);
+}
+
+void CaptureEndTilingAfter(uint8_t* base, uint32_t dev) {
+  (void)base;
+  (void)dev;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.suppress_tiling_resolves = false;
+  state.suppress_internal_clears = false;
+  state.tiling_active = false;
 }
 
 void CaptureBeginVerticesBefore(uint8_t* base, uint32_t dev) {
@@ -286,6 +1251,27 @@ void CaptureBeginVerticesAfter(uint8_t* base,
   const uint32_t ps_handle = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPixelShaderOffset));
   const NativeShaderKind kind = Classify2DShader(ps_handle, ReadKnown2DShaders(base));
   if (kind == NativeShaderKind::kUnknown) {
+    if ((stride % 4u) != 0u || (stride >> 2u) == 0u || (stride >> 2u) > 255u) {
+      return;
+    }
+    const uint8_t override_stride_dwords = static_cast<uint8_t>(stride >> 2u);
+    const std::span<const std::byte> phys_span = AcquirePhysMemSpan();
+    const size_t saved_const_pool = state.current_d3d.const_pool.size();
+    Draw3DCmd draw3d{};
+    bool has_decl = false;
+    if (!PopulateDraw3DStateLocked(state, base, dev, override_stride_dwords, phys_span, draw3d,
+                                   has_decl)) {
+      state.current_d3d.const_pool.resize(saved_const_pool);
+      return;
+    }
+    state.pending_draw.active = true;
+    state.pending_draw.is_3d = true;
+    state.pending_draw.has_decl = has_decl;
+    state.pending_draw.prim_type = prim_type;
+    state.pending_draw.vertex_count = vertex_count;
+    state.pending_draw.stride = stride;
+    state.pending_draw.vertex_ptr = vertex_ptr;
+    state.pending_draw.draw3d = draw3d;
     return;
   }
 
@@ -365,6 +1351,8 @@ void CaptureBeginVerticesAfter(uint8_t* base,
   cmd.guest_rt_h = state.current_rt_h;
 
   const uint32_t sampler_count = SamplerCountForShader(kind);
+  const std::span<const std::byte> phys_span = sampler_count > 0u ? AcquirePhysMemSpan()
+                                                                  : std::span<const std::byte>{};
   for (uint32_t s = 0u; s < sampler_count; ++s) {
     const uint32_t tex_addr =
         LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTexturesOffset + s * 4u));
@@ -393,24 +1381,16 @@ void CaptureBeginVerticesAfter(uint8_t* base,
             LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
-        if (dirty || !state.uploaded_tex_keys.contains(info.key)) {
-          Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
-          rex::IPhysicalMemory* phys = drv != nullptr ? drv->PhysicalMemory() : nullptr;
-          if (phys != nullptr) {
-            const auto span_res = phys->GetReadOnlyPhysicalSpan({0u, kPhysicalMemWindowBytes});
-            if (span_res) {
-              const std::span<const std::byte> span = *span_res;
-              TextureUploadCmd upload{};
-              if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(span.data()),
-                                         span.size(), &upload, nullptr)) {
-                UpsertPendingUpload(state.pending_uploads, std::move(upload));
-                state.uploaded_tex_keys.insert(info.key);
-              } else {
-                RecordCaptureTexFailure("decode", tex_addr, fetch);
-              }
-              state.dirty_tex_addrs.erase(tex_addr);
-            }
+        if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
+          TextureUploadCmd upload{};
+          if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
+                                     phys_span.size(), &upload, nullptr)) {
+            UpsertPendingUpload(state.pending_uploads, std::move(upload));
+            state.uploaded_tex_keys[info.key] = info.phys_base;
+          } else {
+            RecordCaptureTexFailure("decode", tex_addr, fetch);
           }
+          state.dirty_tex_addrs.erase(tex_addr);
         }
         cmd.tex_keys[s] = info.key;
       } else {
@@ -420,6 +1400,8 @@ void CaptureBeginVerticesAfter(uint8_t* base,
   }
 
   state.pending_draw.active = true;
+  state.pending_draw.is_3d = false;
+  state.pending_draw.has_decl = false;
   state.pending_draw.prim_type = prim_type;
   state.pending_draw.vertex_count = vertex_count;
   state.pending_draw.stride = stride;
@@ -427,24 +1409,186 @@ void CaptureBeginVerticesAfter(uint8_t* base,
   state.pending_draw.cmd = cmd;
 }
 
+void CaptureDrawIndexedVerticesBefore(uint8_t* base, uint32_t dev) {
+  (void)dev;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+}
+
+void CaptureDrawIndexedVerticesAfter(uint8_t* base,
+                                     uint32_t dev,
+                                     uint32_t prim_type,
+                                     uint32_t start_index,
+                                     uint32_t index_count) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u || index_count == 0u) {
+    return;
+  }
+  const uint32_t ib_ptr = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevIndexBufferOffset));
+  if (ib_ptr == 0u) {
+    return;
+  }
+  const std::span<const std::byte> phys_span = AcquirePhysMemSpan();
+  if (phys_span.empty()) {
+    return;
+  }
+
+  const uint32_t ib_common = LoadBeU32(rex::memory::GuestPtr(base, ib_ptr + kResCommonOffset));
+  const uint32_t ib_addr = LoadBeU32(rex::memory::GuestPtr(base, ib_ptr + kResIbAddressOffset));
+  const bool is_32bit = (ib_common & kIbCommon32BitFlag) != 0u;
+  const uint32_t ib_phys = GuestVaToPhys(ib_addr);
+  const uint64_t idx_bytes = is_32bit ? 4ull : 2ull;
+  const uint64_t ib_start_byte =
+      static_cast<uint64_t>(ib_phys) + static_cast<uint64_t>(start_index) * idx_bytes;
+  const uint64_t ib_span_bytes = static_cast<uint64_t>(index_count) * idx_bytes;
+  if (ib_start_byte >= phys_span.size() || ib_span_bytes > phys_span.size() - ib_start_byte) {
+    return;
+  }
+
+  const uint32_t pa_su_sc_mode_cntl =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPaSuScModeCntlOffset));
+  const bool reset_enabled = (pa_su_sc_mode_cntl & kPaSuScModeCntlPrimResetEnableBit) != 0u;
+  const uint32_t reset_index =
+      LoadBeU32(rex::memory::GuestPtr(base, dev + kDevVgtMultiPrimResetOffset));
+
+  const uint64_t ib_key =
+      ComputeIbKey(ib_phys, start_index, index_count, is_32bit, prim_type, reset_enabled, reset_index);
+  CachedIbEntry ib_entry{};
+  if (auto it = state.uploaded_ib_keys.find(ib_key); it != state.uploaded_ib_keys.end()) {
+    ib_entry = it->second;
+    if (ib_entry.expanded_count == 0u) {
+      return;
+    }
+  } else {
+    NativePrimTopology topo = NativePrimTopology::kTriangleList;
+    std::vector<uint32_t> expanded;
+    const uint8_t* phys_bytes = reinterpret_cast<const uint8_t*>(phys_span.data());
+    if (!ExpandGuestIndicesToNativeList(prim_type, is_32bit, reset_enabled, reset_index,
+                                        start_index, index_count, phys_bytes + ib_phys,
+                                        phys_span.size() - ib_phys, &topo, expanded) ||
+        expanded.empty()) {
+      return;
+    }
+    BufferUploadCmd up{};
+    up.key = ib_key;
+    up.phys_addr = ib_phys;
+    up.is_index = true;
+    up.data.resize(expanded.size() * sizeof(uint32_t));
+    std::memcpy(up.data.data(), expanded.data(), up.data.size());
+    UpsertPendingBufUpload(state.pending_buf_uploads, std::move(up));
+
+    ib_entry.phys_base = ib_phys;
+    ib_entry.start = static_cast<uint32_t>(ib_start_byte);
+    ib_entry.end = static_cast<uint32_t>(ib_start_byte + ib_span_bytes);
+    ib_entry.expanded_count = static_cast<uint32_t>(expanded.size());
+    ib_entry.topology = topo;
+    state.uploaded_ib_keys[ib_key] = ib_entry;
+  }
+
+  const size_t saved_const_pool = state.current_d3d.const_pool.size();
+  Draw3DCmd draw{};
+  bool has_decl = false;
+  if (!PopulateDraw3DStateLocked(state, base, dev, 0u, phys_span, draw, has_decl)) {
+    state.current_d3d.const_pool.resize(saved_const_pool);
+    return;
+  }
+  draw.is_indexed = true;
+  draw.ib_cache_key = ib_key;
+  draw.index_count = ib_entry.expanded_count;
+  draw.topology = ib_entry.topology;
+
+  const uint32_t draw_idx = static_cast<uint32_t>(state.current_d3d.draws_3d.size());
+  state.current_d3d.draws_3d.push_back(draw);
+  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, draw_idx});
+}
+
+void CaptureDrawVerticesAutoIndexBefore(uint8_t* base, uint32_t dev) {
+  (void)dev;
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+}
+
+void CaptureDrawVerticesAutoIndexAfter(uint8_t* base,
+                                       uint32_t dev,
+                                       uint32_t prim_type,
+                                       uint32_t vertex_count) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u || vertex_count == 0u) {
+    return;
+  }
+  const std::span<const std::byte> phys_span = AcquirePhysMemSpan();
+  const size_t saved_const_pool = state.current_d3d.const_pool.size();
+  Draw3DCmd draw{};
+  bool has_decl = false;
+  if (!PopulateDraw3DStateLocked(state, base, dev, 0u, phys_span, draw, has_decl)) {
+    state.current_d3d.const_pool.resize(saved_const_pool);
+    return;
+  }
+
+  if (prim_type == kPrimTriangleList) {
+    draw.is_indexed = false;
+    draw.topology = NativePrimTopology::kTriangleList;
+    draw.vertex_count = vertex_count;
+  } else if (prim_type == kPrimLineList) {
+    draw.is_indexed = false;
+    draw.topology = NativePrimTopology::kLineList;
+    draw.vertex_count = vertex_count;
+  } else if (prim_type == kPrimPointList) {
+    draw.is_indexed = false;
+    draw.topology = NativePrimTopology::kPointList;
+    draw.vertex_count = vertex_count;
+  } else {
+    NativePrimTopology topo = NativePrimTopology::kTriangleList;
+    std::vector<uint32_t> indices;
+    if (!BuildAutoIndexList(prim_type, vertex_count, &topo, indices) || indices.empty()) {
+      state.current_d3d.const_pool.resize(saved_const_pool);
+      return;
+    }
+    auto& inline_ib = state.current_d3d.inline_indices;
+    draw.is_indexed = true;
+    draw.topology = topo;
+    draw.inline_ib_first = static_cast<uint32_t>(inline_ib.size());
+    draw.inline_ib_count = static_cast<uint32_t>(indices.size());
+    draw.index_count = draw.inline_ib_count;
+    inline_ib.insert(inline_ib.end(), indices.begin(), indices.end());
+  }
+
+  const uint32_t draw_idx = static_cast<uint32_t>(state.current_d3d.draws_3d.size());
+  state.current_d3d.draws_3d.push_back(draw);
+  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, draw_idx});
+}
+
 void CaptureResolve(uint8_t* base,
                     uint32_t dev,
                     uint32_t flags,
                     uint32_t src_rect_addr,
                     uint32_t dest_tex_addr,
-                    uint32_t dest_point_addr) {
-  (void)dev;
+                    uint32_t dest_point_addr,
+                    uint32_t clear_color_addr,
+                    float clear_z,
+                    uint32_t clear_stencil) {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
-  if (base == nullptr || rex::savestate::IsGpuDiscardActive() ||
-      (flags & kResolveTargetTypeMask) != 0u || dest_tex_addr == 0u) {
+  if (state.suppress_tiling_resolves || base == nullptr || rex::savestate::IsGpuDiscardActive() ||
+      dest_tex_addr == 0u) {
     return;
   }
+  const uint32_t target_type = flags & kResolveTargetTypeMask;
+  const bool is_depth = (target_type == kResolveTargetDepth);
+  if (!is_depth && target_type > 3u) {
+    return;
+  }
+
   ResolveCmd res{};
   res.dest_tex_addr = dest_tex_addr;
-  res.src_rt_w = state.current_rt_w;
-  res.src_rt_h = state.current_rt_h;
+  res.is_depth = is_depth;
+  res.src_rt_w = (is_depth || !state.has_color_rt) ? state.current_ds_w : state.current_rt_w;
+  res.src_rt_h = (is_depth || !state.has_color_rt) ? state.current_ds_h : state.current_rt_h;
   ReadGuestTexDims(base, dest_tex_addr, res.dest_w, res.dest_h);
   if (src_rect_addr != 0u) {
     const uint8_t* rect_ptr = rex::memory::GuestPtr(base, src_rect_addr);
@@ -459,46 +1603,186 @@ void CaptureResolve(uint8_t* base,
     res.dest_point[0] = LoadBeI32(pt_ptr + 0u);
     res.dest_point[1] = LoadBeI32(pt_ptr + 4u);
   }
-  state.rt_alias_addrs.insert(dest_tex_addr);
+
+  if ((flags & kResolveClearMask) != 0u && dev != 0u) {
+    const uint32_t rb_bc_control =
+        LoadBeU32(rex::memory::GuestPtr(base, dev + kDevRbBcControlOffset));
+    if ((rb_bc_control & kRbBcControlSkipResolveClearBit) == 0u) {
+      res.clear_flags = (((flags & kResolveClearColorBit) != 0u) ? kClearColorMask : 0u) |
+                        (((flags & kResolveClearDepthStencilBit) != 0u) ? kClearDepthStencilMask
+                                                                        : 0u);
+      LoadClearColor(base, clear_color_addr, res.clear_color);
+      res.clear_depth = clear_z;
+      res.clear_stencil = clear_stencil;
+    }
+  }
+
+  if (is_depth) {
+    state.depth_alias_addrs.insert(dest_tex_addr);
+    state.rt_alias_addrs.erase(dest_tex_addr);
+  } else {
+    state.rt_alias_addrs.insert(dest_tex_addr);
+    state.depth_alias_addrs.erase(dest_tex_addr);
+  }
   state.dirty_tex_addrs.erase(dest_tex_addr);
+
   const uint32_t res_idx = static_cast<uint32_t>(state.current_frame.resolves.size());
   state.current_frame.resolves.push_back(res);
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kResolve, res_idx});
+}
+
+bool CaptureSetSuppressInternalClears(bool suppress) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  const bool prev = state.suppress_internal_clears;
+  state.suppress_internal_clears = suppress;
+  return prev;
 }
 
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr) {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
-  if (tex_addr != 0u) {
+  if (base == nullptr || tex_addr == 0u) {
+    return;
+  }
+  const uint32_t common = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kResCommonOffset));
+  const uint32_t res_type = common & kResTypeMask;
+  if (res_type == kResTypeTex) {
     state.dirty_tex_addrs.insert(tex_addr);
     state.rt_alias_addrs.erase(tex_addr);
+    state.depth_alias_addrs.erase(tex_addr);
+  } else if (res_type == kResTypeVb) {
+    const uint32_t dw0 = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kResVbFetchDw0Offset));
+    const uint32_t dw1 = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kResVbFetchDw1Offset));
+    const uint32_t phys = GuestVaToPhys(dw0 & ~3u);
+    const uint32_t byte_size = dw1 & 0x03FFFFFCu;
+    if (byte_size > 0u) {
+      InvalidatePhysSpanLocked(state, phys, byte_size);
+    }
+  } else if (res_type == kResTypeIb) {
+    const uint32_t addr = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kResIbAddressOffset));
+    const uint32_t phys = GuestVaToPhys(addr);
+    for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+      if (it->second.phys_base == phys) {
+        it = state.uploaded_ib_keys.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+}
+
+void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size) {
+  (void)base;
+  if (region_size == 0u || !IsPhysMappedGuestVa(guest_va)) {
+    return;
+  }
+  const uint32_t phys = GuestVaToPhys(guest_va);
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  InvalidatePhysSpanLocked(state, phys, region_size);
+}
+
+void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  if (base == nullptr || res_addr == 0u) {
+    return;
+  }
+  const uint32_t common = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResCommonOffset));
+  const uint32_t res_type = common & kResTypeMask;
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+  auto emit_evict = [&](EvictResourceCmd::Kind kind, uint32_t target) {
+    if (discard || target == 0u) {
+      return;
+    }
+    const uint32_t ev_idx = static_cast<uint32_t>(state.current_frame.evictions.size());
+    state.current_frame.evictions.push_back(EvictResourceCmd{kind, target});
+    state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kEvict, ev_idx});
+  };
+
+  if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeVb) {
+    const uint32_t dw0 = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResVbFetchDw0Offset));
+    const uint32_t phys = GuestVaToPhys(dw0 & ~3u);
+    for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+      if (it->second.phys_base == phys) {
+        it = state.uploaded_vb_keys.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    emit_evict(EvictResourceCmd::Kind::kVertexBufPhys, phys);
+  } else if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeIb) {
+    const uint32_t addr = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResIbAddressOffset));
+    const uint32_t phys = GuestVaToPhys(addr);
+    for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+      if (it->second.phys_base == phys) {
+        it = state.uploaded_ib_keys.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    emit_evict(EvictResourceCmd::Kind::kIndexBufPhys, phys);
+  } else if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeTex) {
+    state.dirty_tex_addrs.erase(res_addr);
+    state.rt_alias_addrs.erase(res_addr);
+    state.depth_alias_addrs.erase(res_addr);
+    const uint32_t phys_base =
+        LoadBeU32(rex::memory::GuestPtr(base, res_addr + kTexFetchBaseAddrOffset)) & 0xFFFFF000u;
+    for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
+      if (it->second == phys_base) {
+        it = state.uploaded_tex_keys.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // Emit both kRtAddr (clears rt_aliases_/depth_aliases_ keyed by guest VA) and kTextureAddr
+    // (clears texture_cache_ entries matched by CachedTexture::phys_addr).
+    emit_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
+    emit_evict(EvictResourceCmd::Kind::kTextureAddr, phys_base);
+  } else {
+    state.rt_alias_addrs.erase(res_addr);
+    state.depth_alias_addrs.erase(res_addr);
+    emit_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
   }
 }
 
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active) {
-  NativeFrameCommands frame;
+  NativeFrameBundle bundle;
   std::vector<TextureUploadCmd> uploads;
+  std::vector<BufferUploadCmd> buf_uploads;
   {
     CaptureState& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
     FlushPendingImmediateDrawLocked(state, base);
-    frame = std::move(state.current_frame);
+    bundle.cmds = std::move(state.current_frame);
+    bundle.d3d = std::move(state.current_d3d);
     state.current_frame.Clear();
-    // Preserve pending uploads across discard swaps so uploaded_tex_keys stays consistent with GPU state.
+    state.current_d3d.Clear();
+    // Preserve pending uploads across discard swaps so uploaded_*_keys stays consistent with GPU state.
     if (!gpu_discard_active) {
       uploads = std::move(state.pending_uploads);
       state.pending_uploads.clear();
+      buf_uploads = std::move(state.pending_buf_uploads);
+      state.pending_buf_uploads.clear();
     }
   }
   if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
-    const bool accepted =
-        drv->SubmitNativeFrame(std::move(frame), std::move(uploads), gpu_discard_active);
-    if (!accepted && !uploads.empty()) {
+    const bool accepted = drv->SubmitNativeFrame(std::move(bundle), std::move(uploads),
+                                                 std::move(buf_uploads), gpu_discard_active);
+    if (!accepted && (!uploads.empty() || !buf_uploads.empty())) {
       CaptureState& state = GetState();
       std::lock_guard<std::mutex> lock(state.mutex);
-      CoalesceTextureUploads(uploads, std::move(state.pending_uploads));
-      state.pending_uploads = std::move(uploads);
+      if (!uploads.empty()) {
+        CoalesceTextureUploads(uploads, std::move(state.pending_uploads));
+        state.pending_uploads = std::move(uploads);
+      }
+      if (!buf_uploads.empty()) {
+        CoalesceBufferUploads(buf_uploads, std::move(state.pending_buf_uploads));
+        state.pending_buf_uploads = std::move(buf_uploads);
+      }
     }
   }
 }
@@ -507,13 +1791,29 @@ void CaptureReset() {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   state.current_frame.Clear();
+  state.current_d3d.Clear();
   state.pending_uploads.clear();
+  state.pending_buf_uploads.clear();
   state.pending_draw.active = false;
+  state.pending_draw.is_3d = false;
+  state.pending_draw.has_decl = false;
   state.uploaded_tex_keys.clear();
+  state.uploaded_vb_keys.clear();
+  state.uploaded_ib_keys.clear();
+  state.registered_shaders.clear();
   state.dirty_tex_addrs.clear();
   state.rt_alias_addrs.clear();
+  state.depth_alias_addrs.clear();
   state.current_rt_w = kDefaultRtWidth;
   state.current_rt_h = kDefaultRtHeight;
+  state.current_ds_w = kDefaultRtWidth;
+  state.current_ds_h = kDefaultRtHeight;
+  state.has_color_rt = true;
+  state.has_depth_rt = true;
+  state.in_begin_frame_tiling = false;
+  state.suppress_internal_clears = false;
+  state.suppress_tiling_resolves = false;
+  state.tiling_active = false;
   g_capture_tex_failed.store(0u, std::memory_order_relaxed);
   g_capture_tex_fail_logged.store(0u, std::memory_order_relaxed);
 }

@@ -58,6 +58,8 @@
 #include <rex/logging/log_category.h>
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
+#include "render/doa4_native_capture.h"
+#include "render/doa4_native_driver.h"
 #include <rex/ppc/hook.h>
 #include <rex/savestate.h>
 
@@ -370,6 +372,11 @@ void ResolveColor(PPCContext& ctx, uint8_t* base, uint32_t texture) {
   ctx.r8.u64 = 0;
   ctx.r9.u64 = 0;
   ctx.r10.u64 = color;
+  if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CaptureResolve(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
+                                        ctx.r7.u32, ctx.r10.u32, static_cast<float>(ctx.f1.f64),
+                                        Get32(base, frame.sp + 92));
+  }
   __imp__sub_8274FDD8(ctx, base);
 }
 

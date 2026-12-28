@@ -55,6 +55,8 @@
 #include "../rx12_dot_product.h"
 
 #include "../doa4_sdk.h"
+#include "../render/doa4_native_capture.h"
+#include "../render/doa4_native_driver.h"
 #include "rollback/rb_announce.h"
 #if defined(DOA4_ROLLBACK)
 #include <rex/kernel/savestate_glue.h>
@@ -3909,13 +3911,23 @@ REX_HOOK_RAW(sub_82792050) {
 REX_HOOK_RAW(sub_82751AF0) {
   const uint32_t bc = ctx.r3.u32;
   __imp__sub_82751AF0(ctx, base);
-  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 1u);
+  if (ctx.r3.u32 != 0) {
+    doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 1u);
+    if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+      doa4::native_render::CaptureRegisterVertexShader(base, bc, ctx.r3.u32);
+    }
+  }
 }
 
 REX_HOOK_RAW(sub_827517E8) {
   const uint32_t bc = ctx.r3.u32;
   __imp__sub_827517E8(ctx, base);
-  if (ctx.r3.u32 != 0) doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 2u);
+  if (ctx.r3.u32 != 0) {
+    doa4::np::NoteRbD3dResource(base, ctx.r3.u32, bc, 2u);
+    if (doa4::native_render::ActiveNativeDriver() != nullptr) {
+      doa4::native_render::CaptureRegisterPixelShader(base, bc, ctx.r3.u32);
+    }
+  }
 }
 
 REX_HOOK_RAW(sub_823074E0) {

@@ -1,4 +1,4 @@
-// Guest D3D9 ring/fence/tiling-replay hooks for the doa4_native graphics driver.
+// Guest D3D9 ring/fence/tiling-replay/draw/resource hooks for the doa4_native graphics driver.
 //
 // When ActiveNativeDriver() == nullptr (default Xenos path), every hook takes a
 // single-branch fast-path passthrough to __imp__sub_* with zero behavioral change.
@@ -20,11 +20,21 @@ REX_EXTERN(__imp__sub_82759980);
 REX_EXTERN(__imp__sub_8275BFB0);
 REX_EXTERN(__imp__sub_8274F0C0);
 REX_EXTERN(__imp__sub_82758A48);
+REX_EXTERN(__imp__sub_82758DB0);
 REX_EXTERN(__imp__sub_82750AC8);
+REX_EXTERN(__imp__sub_82750FA8);
+REX_EXTERN(__imp__sub_82750D68);
+REX_EXTERN(__imp__sub_82779F68);
+REX_EXTERN(__imp__sub_8278E7C8);
+REX_EXTERN(__imp__sub_8278EB70);
 REX_EXTERN(__imp__sub_8274FDD8);
 REX_EXTERN(__imp__sub_8274C840);
+REX_EXTERN(__imp__sub_8274C280);
+REX_EXTERN(__imp__sub_82791BD8);
 #if !defined(DOA4_ROLLBACK)
 REX_EXTERN(__imp__sub_824F0F78);
+REX_EXTERN(__imp__sub_82751AF0);
+REX_EXTERN(__imp__sub_827517E8);
 #endif
 }
 
@@ -119,6 +129,62 @@ REX_HOOK_RAW(sub_82758A48) {
   __imp__sub_82758A48(ctx, base);
 }
 
+// D3DDevice_SetDepthStencilSurface(dev=r3, dsAddr=r4).
+REX_HOOK_RAW(sub_82758DB0) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82758DB0(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureSetDepthStencilTarget(base, ctx.r3.u32, ctx.r4.u32);
+  __imp__sub_82758DB0(ctx, base);
+}
+
+// gfx_BeginFrameTiling(frameTarget=r3).
+REX_HOOK_RAW(sub_82779F68) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82779F68(ctx, base);
+    return;
+  }
+  const uint32_t frame_target = ctx.r3.u32;
+  doa4::native_render::CaptureBeginFrameTilingBefore(base, frame_target);
+  __imp__sub_82779F68(ctx, base);
+  doa4::native_render::CaptureBeginFrameTilingAfter(base, frame_target);
+}
+
+// D3DDevice_BeginTiling(dev=r3, flags=r4, count=r5, tileRects=r6, clearColor=r7, clearZ=f1,
+// clearStencil=r9).
+REX_HOOK_RAW(sub_8278E7C8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8278E7C8(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t clear_color = ctx.r7.u32;
+  const float clear_z = static_cast<float>(ctx.f1.f64);
+  const uint32_t clear_stencil = ctx.r9.u32;
+  doa4::native_render::CaptureBeginTilingBefore(base, dev, clear_color, clear_z, clear_stencil);
+  __imp__sub_8278E7C8(ctx, base);
+  doa4::native_render::CaptureBeginTilingAfter(base, dev, clear_color, clear_z, clear_stencil);
+}
+
+// D3DDevice_EndTiling(dev=r3, resolveFlags=r4, rects=r5, destTex=r6, clearColor=r7, clearZ=f1,
+// clearStencil=r9).
+REX_HOOK_RAW(sub_8278EB70) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8278EB70(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t dest_tex = ctx.r6.u32;
+  const uint32_t clear_color = ctx.r7.u32;
+  const float clear_z = static_cast<float>(ctx.f1.f64);
+  const uint32_t clear_stencil = ctx.r9.u32;
+  doa4::native_render::CaptureEndTilingBefore(base, dev, dest_tex, clear_color, clear_z,
+                                              clear_stencil);
+  __imp__sub_8278EB70(ctx, base);
+  doa4::native_render::CaptureEndTilingAfter(base, dev);
+}
+
 // D3DDevice_BeginVertices(dev=r3, primType=r4, vertexCount=r5, stride=r6) -> vertexPtr in r3.
 REX_HOOK_RAW(sub_82750AC8) {
   if (doa4::native_render::ActiveNativeDriver() == nullptr) {
@@ -135,18 +201,60 @@ REX_HOOK_RAW(sub_82750AC8) {
                                                  ctx.r3.u32);
 }
 
-// D3DDevice_Resolve(dev=r3, flags=r4, pSourceRect=r5, pDestTexture=r6, pDestPoint=r7, ...).
+// D3DDevice_DrawIndexedVertices(dev=r3, primType=r4, startIndex=r6, indexCount=r7).
+REX_HOOK_RAW(sub_82750FA8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82750FA8(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t prim_type = ctx.r4.u32;
+  const uint32_t start_index = ctx.r6.u32;
+  const uint32_t index_count = ctx.r7.u32;
+  doa4::native_render::CaptureDrawIndexedVerticesBefore(base, dev);
+  __imp__sub_82750FA8(ctx, base);
+  doa4::native_render::CaptureDrawIndexedVerticesAfter(base, dev, prim_type, start_index,
+                                                       index_count);
+}
+
+// D3DDevice_DrawVerticesAutoIndex(dev=r3, primType=r4, vertexCount=r6).
+REX_HOOK_RAW(sub_82750D68) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82750D68(ctx, base);
+    return;
+  }
+  const uint32_t dev = ctx.r3.u32;
+  const uint32_t prim_type = ctx.r4.u32;
+  const uint32_t vertex_count = ctx.r6.u32;
+  doa4::native_render::CaptureDrawVerticesAutoIndexBefore(base, dev);
+  __imp__sub_82750D68(ctx, base);
+  doa4::native_render::CaptureDrawVerticesAutoIndexAfter(base, dev, prim_type, vertex_count);
+}
+
+// D3DDevice_Resolve(dev=r3, flags=r4, pSourceRect=r5, pDestTexture=r6, pDestPoint=r7,
+// clearColor=r10, clearZ=f1, clearStencil=*(r1+92) per 8274FDD8.asm:6,279,854).
 REX_HOOK_RAW(sub_8274FDD8) {
   if (doa4::native_render::ActiveNativeDriver() == nullptr) {
     __imp__sub_8274FDD8(ctx, base);
     return;
   }
-  doa4::native_render::CaptureResolve(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32,
-                                      ctx.r7.u32);
-  __imp__sub_8274FDD8(ctx, base);
+  const uint32_t flags = ctx.r4.u32;
+  const uint32_t clear_stencil =
+      ctx.r1.u32 != 0u
+          ? rex::memory::load_and_swap<uint32_t>(rex::memory::GuestPtr(base, ctx.r1.u32 + 92u))
+          : 0u;
+  doa4::native_render::CaptureResolve(base, ctx.r3.u32, flags, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32,
+                                      ctx.r10.u32, static_cast<float>(ctx.f1.f64), clear_stencil);
+  if ((flags & 0x300u) != 0u) {
+    const bool prev = doa4::native_render::CaptureSetSuppressInternalClears(true);
+    __imp__sub_8274FDD8(ctx, base);
+    doa4::native_render::CaptureSetSuppressInternalClears(prev);
+  } else {
+    __imp__sub_8274FDD8(ctx, base);
+  }
 }
 
-// D3DBaseTexture_Unlock(pTexture=r3, ...).
+// D3DResource_Unlock(res=r3, ...).
 REX_HOOK_RAW(sub_8274C840) {
   if (doa4::native_render::ActiveNativeDriver() == nullptr) {
     __imp__sub_8274C840(ctx, base);
@@ -154,6 +262,30 @@ REX_HOOK_RAW(sub_8274C840) {
   }
   doa4::native_render::CaptureTextureUnlock(base, ctx.r3.u32);
   __imp__sub_8274C840(ctx, base);
+}
+
+// gfx_DestroyD3DResource(resAddr=r3): inspect guest descriptors before freeing guest RAM.
+REX_HOOK_RAW(sub_8274C280) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8274C280(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureDestroyD3DResource(base, ctx.r3.u32);
+  __imp__sub_8274C280(ctx, base);
+}
+
+// MmSetAddressProtect_thunk(guestVa=r3, regionSize=r4, protectBits=r5).
+REX_HOOK_RAW(sub_82791BD8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82791BD8(ctx, base);
+    return;
+  }
+  const uint32_t guest_va = ctx.r3.u32;
+  const uint32_t region_size = ctx.r4.u32;
+  __imp__sub_82791BD8(ctx, base);
+  if (region_size != 0u) {
+    doa4::native_render::CaptureMemoryProtectChanged(base, guest_va, region_size);
+  }
 }
 
 #if !defined(DOA4_ROLLBACK)
@@ -166,5 +298,23 @@ REX_HOOK_RAW(sub_824F0F78) {
   }
   doa4::native_render::CaptureBeginFrame(base);
   __imp__sub_824F0F78(ctx, base);
+}
+
+// Shader creation fallbacks when DOA4_ROLLBACK is disabled (rollback builds chain inside
+// src/net/np_session.cpp).
+REX_HOOK_RAW(sub_82751AF0) {
+  const uint32_t bc = ctx.r3.u32;
+  __imp__sub_82751AF0(ctx, base);
+  if (ctx.r3.u32 != 0u && doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CaptureRegisterVertexShader(base, bc, ctx.r3.u32);
+  }
+}
+
+REX_HOOK_RAW(sub_827517E8) {
+  const uint32_t bc = ctx.r3.u32;
+  __imp__sub_827517E8(ctx, base);
+  if (ctx.r3.u32 != 0u && doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CaptureRegisterPixelShader(base, bc, ctx.r3.u32);
+  }
 }
 #endif

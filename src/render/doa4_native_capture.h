@@ -1,4 +1,4 @@
-// Guest 2D/UI/video/clear/RT/resolve/unlock command capture for doa4_native.
+// Guest 2D/3D/UI/video/clear/RT/DS/tiling/resolve/buffer/eviction capture for doa4_native.
 #pragma once
 
 #include <cstdint>
@@ -6,6 +6,8 @@
 namespace doa4::native_render {
 
 void CaptureBeginFrame(uint8_t* base);
+void CaptureRegisterVertexShader(uint8_t* base, uint32_t blob_addr, uint32_t handle);
+void CaptureRegisterPixelShader(uint8_t* base, uint32_t blob_addr, uint32_t handle);
 void CaptureClearF(uint8_t* base,
                    uint32_t dev,
                    uint32_t flags,
@@ -14,6 +16,26 @@ void CaptureClearF(uint8_t* base,
                    float clear_z,
                    uint32_t clear_stencil);
 void CaptureSetRenderTargetSlot(uint8_t* base, uint32_t dev, uint32_t slot, uint32_t target_addr);
+void CaptureSetDepthStencilTarget(uint8_t* base, uint32_t dev, uint32_t ds_addr);
+void CaptureBeginFrameTilingBefore(uint8_t* base, uint32_t frame_target_addr);
+void CaptureBeginFrameTilingAfter(uint8_t* base, uint32_t frame_target_addr);
+void CaptureBeginTilingBefore(uint8_t* base,
+                              uint32_t dev,
+                              uint32_t clear_color_addr,
+                              float clear_z,
+                              uint32_t clear_stencil);
+void CaptureBeginTilingAfter(uint8_t* base,
+                             uint32_t dev,
+                             uint32_t clear_color_addr,
+                             float clear_z,
+                             uint32_t clear_stencil);
+void CaptureEndTilingBefore(uint8_t* base,
+                            uint32_t dev,
+                            uint32_t dest_tex_addr,
+                            uint32_t clear_color_addr,
+                            float clear_z,
+                            uint32_t clear_stencil);
+void CaptureEndTilingAfter(uint8_t* base, uint32_t dev);
 void CaptureBeginVerticesBefore(uint8_t* base, uint32_t dev);
 void CaptureBeginVerticesAfter(uint8_t* base,
                                uint32_t dev,
@@ -21,13 +43,30 @@ void CaptureBeginVerticesAfter(uint8_t* base,
                                uint32_t vertex_count,
                                uint32_t stride,
                                uint32_t vertex_ptr);
+void CaptureDrawIndexedVerticesBefore(uint8_t* base, uint32_t dev);
+void CaptureDrawIndexedVerticesAfter(uint8_t* base,
+                                     uint32_t dev,
+                                     uint32_t prim_type,
+                                     uint32_t start_index,
+                                     uint32_t index_count);
+void CaptureDrawVerticesAutoIndexBefore(uint8_t* base, uint32_t dev);
+void CaptureDrawVerticesAutoIndexAfter(uint8_t* base,
+                                       uint32_t dev,
+                                       uint32_t prim_type,
+                                       uint32_t vertex_count);
 void CaptureResolve(uint8_t* base,
                     uint32_t dev,
                     uint32_t flags,
                     uint32_t src_rect_addr,
                     uint32_t dest_tex_addr,
-                    uint32_t dest_point_addr);
+                    uint32_t dest_point_addr,
+                    uint32_t clear_color_addr,
+                    float clear_z,
+                    uint32_t clear_stencil);
+bool CaptureSetSuppressInternalClears(bool suppress);
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr);
+void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size);
+void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr);
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active);
 void CaptureReset();
 uint64_t CaptureGetTexFailedCount() noexcept;
