@@ -1,0 +1,970 @@
+// Guest Xbox 360 shader container/runtime parser, SHA-256 digest, runtime OS
+// d3dcompiler_47.dll compiler, and persistent D4SC disk cache for doa4_native Tier 2 shaders.
+// No C++14 digit separators are used in this file (tools/rollback_patch.py compatibility).
+
+#include "render/doa4_native_shader_cache.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <thread>
+
+#include <rex/memory.h>
+#include <rex/xenos/ucode.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace doa4::native_render {
+namespace {
+
+constexpr uint32_t kMaxMicrocodeBytes = 65536u;
+constexpr uint32_t kMaxHeaderBytes = 65536u;
+constexpr uint32_t kMinContainerHeaderBytes = 0x18u;
+constexpr uint32_t kMaxVertexFetchSlots = 32u;
+constexpr uint32_t kDiskCacheMagic = 0x43533444u;  // 'D4SC' little-endian bytes.
+constexpr uint32_t kDiskCacheHeaderBytes = 16u;
+constexpr uint32_t kMaxDiskCacheFileBytes = 64u * 1024u * 1024u;
+constexpr uint32_t kMaxCachedSamplers = 64u;
+constexpr uint32_t kMaxCachedVfetchBuffers = 32u;
+constexpr uint32_t kMaxCachedSemantics = 64u;
+
+constexpr uint32_t kVsObjMicrocodeOff = 0x28u;
+constexpr uint32_t kVsObjVfetchCountOff = 0x34u;
+constexpr uint32_t kVsObjVfetchDescsOff = 0x38u;
+constexpr uint32_t kVsObjOrigVfetchOff = 0xB8u;
+constexpr uint32_t kVsObjContainerHdrOff = 0x250u;
+constexpr uint32_t kPsObjMicrocodeOff = 0x0Cu;
+constexpr uint32_t kPsObjContainerHdrOff = 0x34u;
+
+uint32_t ReadBeU32(const uint8_t* p) noexcept {
+  return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
+         (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+}
+
+uint32_t ReadLeU32(const uint8_t* p) noexcept {
+  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+         (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+void AppendU8(std::vector<uint8_t>& out, uint8_t v) {
+  out.push_back(v);
+}
+
+void AppendU16Le(std::vector<uint8_t>& out, uint16_t v) {
+  out.push_back(static_cast<uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+}
+
+void AppendU32Le(std::vector<uint8_t>& out, uint32_t v) {
+  out.push_back(static_cast<uint8_t>(v & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+  out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+}
+
+uint32_t Rotr32(uint32_t x, uint32_t n) noexcept {
+  return (x >> n) | (x << (32u - n));
+}
+
+// Self-contained RFC 6234 SHA-256 incremental state for key hashing.
+struct Sha256State {
+  uint32_t h[8] = {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+                   0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u};
+  uint8_t block[64]{};
+  size_t buffered = 0;
+  uint64_t total_bytes = 0;
+
+  void Compress(const uint8_t* chunk) noexcept {
+    static constexpr uint32_t kK[64] = {
+        0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u, 0x3956C25Bu, 0x59F111F1u, 0x923F82A4u,
+        0xAB1C5ED5u, 0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u, 0x72BE5D74u, 0x80DEB1FEu,
+        0x9BDC06A7u, 0xC19BF174u, 0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu, 0x2DE92C6Fu,
+        0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu, 0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u,
+        0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u, 0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu,
+        0x53380D13u, 0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u, 0xA2BFE8A1u, 0xA81A664Bu,
+        0xC24B8B70u, 0xC76C51A3u, 0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u, 0x19A4C116u,
+        0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u, 0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+        0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u,
+        0xC67178F2u};
+
+    uint32_t w[64];
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      w[i] = ReadBeU32(chunk + i * 4u);
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+      const uint32_t s0 = Rotr32(w[i - 15u], 7u) ^ Rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+      const uint32_t s1 = Rotr32(w[i - 2u], 17u) ^ Rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+      w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+
+    uint32_t a = h[0];
+    uint32_t b = h[1];
+    uint32_t c = h[2];
+    uint32_t d = h[3];
+    uint32_t e = h[4];
+    uint32_t f = h[5];
+    uint32_t g = h[6];
+    uint32_t hh = h[7];
+    for (uint32_t i = 0u; i < 64u; ++i) {
+      const uint32_t s1 = Rotr32(e, 6u) ^ Rotr32(e, 11u) ^ Rotr32(e, 25u);
+      const uint32_t ch = (e & f) ^ ((~e) & g);
+      const uint32_t temp1 = hh + s1 + ch + kK[i] + w[i];
+      const uint32_t s0 = Rotr32(a, 2u) ^ Rotr32(a, 13u) ^ Rotr32(a, 22u);
+      const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      const uint32_t temp2 = s0 + maj;
+      hh = g;
+      g = f;
+      f = e;
+      e = d + temp1;
+      d = c;
+      c = b;
+      b = a;
+      a = temp1 + temp2;
+    }
+    h[0] += a;
+    h[1] += b;
+    h[2] += c;
+    h[3] += d;
+    h[4] += e;
+    h[5] += f;
+    h[6] += g;
+    h[7] += hh;
+  }
+
+  void Update(const void* data, size_t len) noexcept {
+    if (len == 0u || data == nullptr) {
+      return;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    total_bytes += static_cast<uint64_t>(len);
+    while (len > 0u) {
+      const size_t take = std::min(len, 64u - buffered);
+      std::memcpy(block + buffered, p, take);
+      buffered += take;
+      p += take;
+      len -= take;
+      if (buffered == 64u) {
+        Compress(block);
+        buffered = 0u;
+      }
+    }
+  }
+
+  Sha256Digest Finalize() noexcept {
+    const uint64_t bits = total_bytes * 8ull;
+    block[buffered++] = 0x80u;
+    if (buffered > 56u) {
+      while (buffered < 64u) {
+        block[buffered++] = 0x00u;
+      }
+      Compress(block);
+      buffered = 0u;
+    }
+    while (buffered < 56u) {
+      block[buffered++] = 0x00u;
+    }
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      block[56u + i] = static_cast<uint8_t>((bits >> (56u - i * 8u)) & 0xFFu);
+    }
+    Compress(block);
+
+    Sha256Digest out;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      out.bytes[i * 4u + 0u] = static_cast<uint8_t>((h[i] >> 24u) & 0xFFu);
+      out.bytes[i * 4u + 1u] = static_cast<uint8_t>((h[i] >> 16u) & 0xFFu);
+      out.bytes[i * 4u + 2u] = static_cast<uint8_t>((h[i] >> 8u) & 0xFFu);
+      out.bytes[i * 4u + 3u] = static_cast<uint8_t>(h[i] & 0xFFu);
+    }
+    return out;
+  }
+};
+
+uint32_t ComputeCrc32(const uint8_t* data, size_t len, uint32_t seed = 0xFFFFFFFFu) noexcept {
+  uint32_t crc = seed;
+  for (size_t i = 0u; i < len; ++i) {
+    crc ^= static_cast<uint32_t>(data[i]);
+    for (uint32_t b = 0u; b < 8u; ++b) {
+      const uint32_t mask = 0u - (crc & 1u);
+      crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+    }
+  }
+  return crc;
+}
+
+uint32_t FinalizeCrc32(uint32_t state) noexcept {
+  return ~state;
+}
+
+bool ValidateMicrocodeSize(uint32_t microcode_size) noexcept {
+  return microcode_size != 0u && microcode_size <= kMaxMicrocodeBytes &&
+         (microcode_size % 12u) == 0u;
+}
+
+// Parses big-endian Xbox 360 progHdr starting at hdr_base + prog_hdr_off, bounded by hdr_limit.
+bool ParseProgramHeader(const uint8_t* hdr_base,
+                        uint32_t hdr_limit,
+                        uint32_t prog_hdr_off,
+                        XenosShaderStage stage,
+                        uint32_t instr_count,
+                        bool extract_vfetch_table,
+                        ParsedGuestShader* result) {
+  if ((prog_hdr_off & 3u) != 0u || prog_hdr_off < kMinContainerHeaderBytes ||
+      prog_hdr_off > hdr_limit) {
+    return false;
+  }
+  const uint64_t avail = static_cast<uint64_t>(hdr_limit) - static_cast<uint64_t>(prog_hdr_off);
+  const uint8_t* ph = hdr_base + prog_hdr_off;
+
+  if (stage == XenosShaderStage::kVertex) {
+    if (avail < 0x28ull) {
+      return false;
+    }
+    const uint32_t io_summary = ReadBeU32(ph + 0x10u);
+    const uint32_t io_count = (io_summary >> 5u) & 0x1Fu;
+    const uint32_t v_in_count = ReadBeU32(ph + 0x18u);
+    const uint32_t v_fetch_count = ReadBeU32(ph + 0x1Cu);
+    if (v_fetch_count > kMaxVertexFetchSlots) {
+      return false;
+    }
+    const uint64_t table_bytes = (static_cast<uint64_t>(v_in_count) +
+                                  static_cast<uint64_t>(v_fetch_count) +
+                                  static_cast<uint64_t>(io_count)) *
+                                 4ull;
+    if (0x28ull + table_bytes > avail) {
+      return false;
+    }
+
+    result->stage = XenosShaderStage::kVertex;
+    result->sq_program_cntl = ReadBeU32(ph + 0x00u);
+    result->sq_context_misc = ReadBeU32(ph + 0x04u);
+    result->sq_interpolator_cntl = 0u;
+    result->no_remap = (io_summary & 0x40000u) != 0u;
+
+    const uint8_t* vf_ptr = ph + 0x28u + static_cast<size_t>(v_in_count) * 4u;
+    if (extract_vfetch_table) {
+      result->vfetch_patches.clear();
+      result->vfetch_patches.reserve(v_fetch_count);
+      for (uint32_t i = 0u; i < v_fetch_count; ++i) {
+        const uint32_t word = ReadBeU32(vf_ptr + i * 4u);
+        const uint16_t instr_index = static_cast<uint16_t>(word & 0xFFFu);
+        if (instr_index >= instr_count) {
+          return false;
+        }
+        XenosVfetchPatchSlot slot;
+        slot.instr_index = instr_index;
+        slot.usage = static_cast<uint8_t>((word >> 12u) & 0xFu);
+        slot.usage_index = static_cast<uint8_t>((word >> 16u) & 0xFu);
+        const size_t dw_off = static_cast<size_t>(instr_index) * 3u;
+        slot.orig_dwords[0] = result->host_ucode_dwords[dw_off + 0u];
+        slot.orig_dwords[1] = result->host_ucode_dwords[dw_off + 1u];
+        slot.orig_dwords[2] = result->host_ucode_dwords[dw_off + 2u];
+        result->vfetch_patches.push_back(slot);
+      }
+    }
+
+    const uint8_t* out_ptr = vf_ptr + static_cast<size_t>(v_fetch_count) * 4u;
+    result->interpolators.clear();
+    result->interpolators.reserve(io_count);
+    for (uint32_t i = 0u; i < io_count; ++i) {
+      const uint32_t word = ReadBeU32(out_ptr + i * 4u);
+      XenosInterpolatorBinding b;
+      b.semantic_id = static_cast<uint8_t>(word & 0xFFu);
+      b.reg_index = static_cast<uint8_t>((word >> 8u) & 0xFu);
+      b.comp_mask = static_cast<uint8_t>((word >> 12u) & 0xFu);
+      result->interpolators.push_back(b);
+    }
+    return true;
+  }
+
+  // Pixel shader progHdr.
+  if (avail < 0x20ull) {
+    return false;
+  }
+  const uint32_t io_summary = ReadBeU32(ph + 0x10u);
+  const uint32_t io_count = (io_summary >> 5u) & 0x1Fu;
+  if (0x20ull + static_cast<uint64_t>(io_count) * 4ull > avail) {
+    return false;
+  }
+  result->stage = XenosShaderStage::kPixel;
+  result->sq_program_cntl = ReadBeU32(ph + 0x00u);
+  result->sq_context_misc = ReadBeU32(ph + 0x04u);
+  result->sq_interpolator_cntl = ReadBeU32(ph + 0x18u);
+  result->no_remap = (io_summary & 0x20000u) != 0u;
+  result->vfetch_patches.clear();
+
+  const uint8_t* in_ptr = ph + 0x20u;
+  result->interpolators.clear();
+  result->interpolators.reserve(io_count);
+  for (uint32_t i = 0u; i < io_count; ++i) {
+    const uint32_t word = ReadBeU32(in_ptr + i * 4u);
+    XenosInterpolatorBinding b;
+    b.semantic_id = static_cast<uint8_t>(word & 0xFFu);
+    b.reg_index = static_cast<uint8_t>((word >> 8u) & 0xFu);
+    b.comp_mask = static_cast<uint8_t>((word >> 12u) & 0xFu);
+    result->interpolators.push_back(b);
+  }
+  return true;
+}
+
+uint32_t ComputeCfPairBound(const std::vector<uint32_t>& host_ucode_dwords) noexcept {
+  const uint32_t total_triples = static_cast<uint32_t>(host_ucode_dwords.size() / 3u);
+  uint32_t bound = total_triples;
+  for (uint32_t i = 0u; i < bound; ++i) {
+    rex::xenos::ucode::ControlFlowInstruction ab[2]{};
+    rex::xenos::ucode::UnpackControlFlowInstructions(
+        host_ucode_dwords.data() + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      if (rex::xenos::ucode::IsControlFlowOpcodeExec(ab[j].GetOpcode())) {
+        bound = std::min(bound, ab[j].exec.GetAddress());
+      }
+    }
+  }
+  return bound;
+}
+
+Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
+                               const GuestVertexDeclKey* decl,
+                               uint8_t override_stream0_stride_dwords,
+                               bool force_positional_interp,
+                               const std::vector<uint8_t>& extra_zero_sorted) noexcept {
+  std::vector<uint8_t> buf;
+  buf.reserve(256u + shader.interpolators.size() * 3u + shader.vfetch_patches.size() * 16u +
+              extra_zero_sorted.size());
+
+  AppendU32Le(buf, kTranslatorVersion);
+  AppendU8(buf, static_cast<uint8_t>(shader.stage));
+  AppendU8(buf, shader.no_remap ? 1u : 0u);
+  AppendU8(buf, force_positional_interp ? 1u : 0u);
+  AppendU8(buf, override_stream0_stride_dwords);
+
+  const Sha256Digest ucode_digest =
+      !shader.host_ucode_dwords.empty()
+          ? ComputeSha256(shader.host_ucode_dwords.data(),
+                          shader.host_ucode_dwords.size() * sizeof(uint32_t))
+          : shader.ucode_hash;
+  buf.insert(buf.end(), ucode_digest.bytes, ucode_digest.bytes + 32u);
+
+  AppendU32Le(buf, shader.sq_program_cntl);
+  AppendU32Le(buf, shader.sq_context_misc);
+  AppendU32Le(buf, shader.sq_interpolator_cntl);
+
+  AppendU32Le(buf, static_cast<uint32_t>(shader.interpolators.size()));
+  for (const XenosInterpolatorBinding& b : shader.interpolators) {
+    AppendU8(buf, b.reg_index);
+    AppendU8(buf, b.semantic_id);
+    AppendU8(buf, b.comp_mask);
+  }
+
+  AppendU32Le(buf, static_cast<uint32_t>(shader.vfetch_patches.size()));
+  for (const XenosVfetchPatchSlot& s : shader.vfetch_patches) {
+    AppendU16Le(buf, s.instr_index);
+    AppendU8(buf, s.usage);
+    AppendU8(buf, s.usage_index);
+    AppendU32Le(buf, s.orig_dwords[0]);
+    AppendU32Le(buf, s.orig_dwords[1]);
+    AppendU32Le(buf, s.orig_dwords[2]);
+  }
+
+  AppendU8(buf, decl != nullptr ? 1u : 0u);
+  if (decl != nullptr) {
+    const uint32_t count = std::min<uint32_t>(decl->element_count, 32u);
+    AppendU32Le(buf, count);
+    for (uint32_t i = 0u; i < count; ++i) {
+      const GuestVertexElement& e = decl->elements[i];
+      AppendU16Le(buf, e.stream);
+      AppendU16Le(buf, e.offset);
+      AppendU32Le(buf, e.type);
+      AppendU8(buf, e.method);
+      AppendU8(buf, e.usage);
+      AppendU8(buf, e.usage_index);
+    }
+    buf.insert(buf.end(), decl->stream_strides_dwords, decl->stream_strides_dwords + 16u);
+  }
+
+  AppendU32Le(buf, static_cast<uint32_t>(extra_zero_sorted.size()));
+  buf.insert(buf.end(), extra_zero_sorted.begin(), extra_zero_sorted.end());
+  return ComputeSha256(buf.data(), buf.size());
+}
+
+bool LoadFromDiskCache(const std::filesystem::path& path,
+                       XenosShaderStage expected_stage,
+                       CompiledTier2Shader* out) {
+  std::error_code ec;
+  const uint64_t fsize = std::filesystem::file_size(path, ec);
+  if (ec || fsize < kDiskCacheHeaderBytes || fsize > kMaxDiskCacheFileBytes) {
+    return false;
+  }
+
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  std::vector<uint8_t> raw(static_cast<size_t>(fsize));
+  if (!ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fsize))) {
+    return false;
+  }
+
+  const uint32_t magic = ReadLeU32(raw.data() + 0u);
+  const uint32_t version = ReadLeU32(raw.data() + 4u);
+  const uint32_t payload_size = ReadLeU32(raw.data() + 8u);
+  const uint32_t stored_crc = ReadLeU32(raw.data() + 12u);
+  if (magic != kDiskCacheMagic || version != kTranslatorVersion ||
+      static_cast<uint64_t>(kDiskCacheHeaderBytes) + static_cast<uint64_t>(payload_size) != fsize) {
+    return false;
+  }
+
+  uint32_t crc_state = ComputeCrc32(raw.data(), 12u);
+  crc_state = ComputeCrc32(raw.data() + kDiskCacheHeaderBytes, payload_size, crc_state);
+  if (FinalizeCrc32(crc_state) != stored_crc) {
+    return false;
+  }
+
+  const uint8_t* p = raw.data() + kDiskCacheHeaderBytes;
+  const uint8_t* const end = p + payload_size;
+  auto need = [&](size_t n) noexcept { return static_cast<size_t>(end - p) >= n; };
+  auto read_u8 = [&](uint8_t& v) noexcept {
+    if (!need(1u)) return false;
+    v = *p++;
+    return true;
+  };
+  auto read_u32 = [&](uint32_t& v) noexcept {
+    if (!need(4u)) return false;
+    v = ReadLeU32(p);
+    p += 4u;
+    return true;
+  };
+
+  CompiledTier2Shader loaded;
+  uint8_t stage_byte = 0u;
+  uint8_t writes_depth = 0u;
+  uint8_t uses_discard = 0u;
+  uint8_t uses_param_gen = 0u;
+  uint8_t reserved[3]{};
+  if (!read_u8(stage_byte) || !read_u8(writes_depth) || !read_u8(uses_discard) ||
+      !read_u8(uses_param_gen) || !read_u8(loaded.param_gen_pos) || !read_u8(reserved[0]) ||
+      !read_u8(reserved[1]) || !read_u8(reserved[2])) {
+    return false;
+  }
+  if (stage_byte != static_cast<uint8_t>(expected_stage)) {
+    return false;
+  }
+  loaded.writes_depth = (writes_depth != 0u);
+  loaded.uses_discard = (uses_discard != 0u);
+  loaded.uses_param_gen = (uses_param_gen != 0u);
+
+  if (!read_u32(loaded.num_samplers) || !read_u32(loaded.num_storage_buffers) ||
+      !read_u32(loaded.num_uniform_buffers)) {
+    return false;
+  }
+
+  uint32_t sampler_count = 0u;
+  if (!read_u32(sampler_count) || sampler_count > kMaxCachedSamplers) {
+    return false;
+  }
+  loaded.samplers.reserve(sampler_count);
+  for (uint32_t i = 0u; i < sampler_count; ++i) {
+    XenosUsedSamplerBinding b;
+    if (!read_u8(b.guest_slot) || !read_u8(b.host_register) || !read_u8(b.dimension)) {
+      return false;
+    }
+    loaded.samplers.push_back(b);
+  }
+
+  uint32_t vfetch_count = 0u;
+  if (!read_u32(vfetch_count) || vfetch_count > kMaxCachedVfetchBuffers) {
+    return false;
+  }
+  loaded.vfetch_buffers.reserve(vfetch_count);
+  for (uint32_t i = 0u; i < vfetch_count; ++i) {
+    XenosUsedVfetchBinding b;
+    if (!read_u8(b.vf_slot) || !read_u8(b.host_register)) {
+      return false;
+    }
+    loaded.vfetch_buffers.push_back(b);
+  }
+
+  uint32_t sem_count = 0u;
+  if (!read_u32(sem_count) || sem_count > kMaxCachedSemantics || !need(sem_count)) {
+    return false;
+  }
+  loaded.semantic_ids.assign(p, p + sem_count);
+  p += sem_count;
+
+  uint32_t dxbc_size = 0u;
+  if (!read_u32(dxbc_size) || dxbc_size < 4u || !need(dxbc_size)) {
+    return false;
+  }
+  if (std::memcmp(p, "DXBC", 4u) != 0) {
+    return false;
+  }
+  loaded.dxbc.assign(p, p + dxbc_size);
+  p += dxbc_size;
+  if (p != end) {
+    return false;
+  }
+
+  loaded.ok = true;
+  loaded.from_disk_cache = true;
+  *out = std::move(loaded);
+  return true;
+}
+
+void SaveToDiskCacheAtomic(const std::filesystem::path& final_path,
+                           XenosShaderStage stage,
+                           const CompiledTier2Shader& shader) {
+  std::vector<uint8_t> payload;
+  payload.reserve(64u + shader.samplers.size() * 3u + shader.vfetch_buffers.size() * 2u +
+                  shader.semantic_ids.size() + shader.dxbc.size());
+
+  AppendU8(payload, static_cast<uint8_t>(stage));
+  AppendU8(payload, shader.writes_depth ? 1u : 0u);
+  AppendU8(payload, shader.uses_discard ? 1u : 0u);
+  AppendU8(payload, shader.uses_param_gen ? 1u : 0u);
+  AppendU8(payload, shader.param_gen_pos);
+  AppendU8(payload, 0u);
+  AppendU8(payload, 0u);
+  AppendU8(payload, 0u);
+
+  AppendU32Le(payload, shader.num_samplers);
+  AppendU32Le(payload, shader.num_storage_buffers);
+  AppendU32Le(payload, shader.num_uniform_buffers);
+
+  AppendU32Le(payload, static_cast<uint32_t>(shader.samplers.size()));
+  for (const XenosUsedSamplerBinding& b : shader.samplers) {
+    AppendU8(payload, b.guest_slot);
+    AppendU8(payload, b.host_register);
+    AppendU8(payload, b.dimension);
+  }
+
+  AppendU32Le(payload, static_cast<uint32_t>(shader.vfetch_buffers.size()));
+  for (const XenosUsedVfetchBinding& b : shader.vfetch_buffers) {
+    AppendU8(payload, b.vf_slot);
+    AppendU8(payload, b.host_register);
+  }
+
+  AppendU32Le(payload, static_cast<uint32_t>(shader.semantic_ids.size()));
+  payload.insert(payload.end(), shader.semantic_ids.begin(), shader.semantic_ids.end());
+
+  AppendU32Le(payload, static_cast<uint32_t>(shader.dxbc.size()));
+  payload.insert(payload.end(), shader.dxbc.begin(), shader.dxbc.end());
+
+  std::vector<uint8_t> file_bytes;
+  file_bytes.reserve(kDiskCacheHeaderBytes + payload.size());
+  AppendU32Le(file_bytes, kDiskCacheMagic);
+  AppendU32Le(file_bytes, kTranslatorVersion);
+  AppendU32Le(file_bytes, static_cast<uint32_t>(payload.size()));
+  const uint32_t crc_hdr = ComputeCrc32(file_bytes.data(), 12u);
+  const uint32_t crc = FinalizeCrc32(ComputeCrc32(payload.data(), payload.size(), crc_hdr));
+  AppendU32Le(file_bytes, crc);
+  file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
+
+  static std::atomic<uint64_t> s_tmp_seq{0};
+  const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+  std::filesystem::path tmp_path = final_path;
+  tmp_path += ".tmp." + std::to_string(tid_hash) + "." + std::to_string(seq);
+
+  std::error_code ec;
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return;
+    }
+    ofs.write(reinterpret_cast<const char*>(file_bytes.data()),
+              static_cast<std::streamsize>(file_bytes.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+      ofs.close();
+      std::filesystem::remove(tmp_path, ec);
+      return;
+    }
+  }
+  std::filesystem::rename(tmp_path, final_path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+  }
+}
+
+#ifdef _WIN32
+struct D3dBlobVtbl;
+struct D3dBlob {
+  D3dBlobVtbl* vtbl;
+};
+struct D3dBlobVtbl {
+  HRESULT(STDMETHODCALLTYPE* QueryInterface)(D3dBlob*, const GUID*, void**);
+  ULONG(STDMETHODCALLTYPE* AddRef)(D3dBlob*);
+  ULONG(STDMETHODCALLTYPE* Release)(D3dBlob*);
+  void*(STDMETHODCALLTYPE* GetBufferPointer)(D3dBlob*);
+  SIZE_T(STDMETHODCALLTYPE* GetBufferSize)(D3dBlob*);
+};
+using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
+                                        SIZE_T src_data_size,
+                                        LPCSTR source_name,
+                                        const void* defines,
+                                        void* include,
+                                        LPCSTR entrypoint,
+                                        LPCSTR target,
+                                        UINT flags1,
+                                        UINT flags2,
+                                        D3dBlob** code,
+                                        D3dBlob** error_msgs);
+
+// D3DCOMPILE_OPTIMIZATION_LEVEL3 from Windows SDK d3dcompiler.h.
+constexpr UINT kD3dCompileOptimizationLevel3 = 1u << 15u;
+
+PFN_D3DCompile LoadOsD3dCompile() noexcept {
+  static std::once_flag s_once;
+  static PFN_D3DCompile s_fn = nullptr;
+  std::call_once(s_once, []() noexcept {
+    HMODULE dll = LoadLibraryA("d3dcompiler_47.dll");
+    if (dll != nullptr) {
+      s_fn = reinterpret_cast<PFN_D3DCompile>(GetProcAddress(dll, "D3DCompile"));
+    }
+  });
+  return s_fn;
+}
+#endif
+
+}  // namespace
+
+uint64_t Sha256Digest::Low64() const noexcept {
+  uint64_t v = 0u;
+  for (uint32_t i = 0u; i < 8u; ++i) {
+    v |= static_cast<uint64_t>(bytes[i]) << (i * 8u);
+  }
+  return v;
+}
+
+std::string Sha256Digest::Hex() const {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.resize(64u);
+  for (size_t i = 0u; i < 32u; ++i) {
+    out[i * 2u + 0u] = kHex[(bytes[i] >> 4u) & 0xFu];
+    out[i * 2u + 1u] = kHex[bytes[i] & 0xFu];
+  }
+  return out;
+}
+
+Sha256Digest ComputeSha256(const void* data, size_t len) noexcept {
+  Sha256State state;
+  state.Update(data, len);
+  return state.Finalize();
+}
+
+bool ParseGuestShaderContainer(const uint8_t* blob_be, size_t max_bytes, ParsedGuestShader* out) {
+  if (blob_be == nullptr || out == nullptr || max_bytes < kMinContainerHeaderBytes) {
+    return false;
+  }
+
+  const uint32_t version_and_type = ReadBeU32(blob_be + 0x00u);
+  const uint32_t header_size = ReadBeU32(blob_be + 0x04u);
+  const uint32_t microcode_size = ReadBeU32(blob_be + 0x08u);
+  const uint32_t prog_hdr_off = ReadBeU32(blob_be + 0x14u);
+
+  if ((header_size & 3u) != 0u || header_size < kMinContainerHeaderBytes ||
+      header_size > kMaxHeaderBytes || !ValidateMicrocodeSize(microcode_size)) {
+    return false;
+  }
+  if (static_cast<uint64_t>(header_size) + static_cast<uint64_t>(microcode_size) > max_bytes) {
+    return false;
+  }
+
+  const XenosShaderStage stage =
+      ((version_and_type & 0x7Fu) != 0u) ? XenosShaderStage::kVertex : XenosShaderStage::kPixel;
+  const uint32_t dword_count = microcode_size >> 2u;
+  const uint32_t instr_count = microcode_size / 12u;
+
+  ParsedGuestShader result;
+  result.host_ucode_dwords.resize(dword_count);
+  const uint8_t* ucode_be = blob_be + header_size;
+  for (uint32_t i = 0u; i < dword_count; ++i) {
+    result.host_ucode_dwords[i] = ReadBeU32(ucode_be + i * 4u);
+  }
+
+  if (!ParseProgramHeader(blob_be, header_size, prog_hdr_off, stage, instr_count, true, &result)) {
+    return false;
+  }
+  result.ucode_hash =
+      ComputeSha256(result.host_ucode_dwords.data(), result.host_ucode_dwords.size() * 4u);
+  *out = std::move(result);
+  return true;
+}
+
+bool ParseGuestShaderRuntimeObject(const uint8_t* guest_base,
+                                   uint32_t shader_obj_va,
+                                   XenosShaderStage stage,
+                                   ParsedGuestShader* out) {
+  if (guest_base == nullptr || shader_obj_va == 0u || out == nullptr) {
+    return false;
+  }
+
+  uint8_t* const base_mut = const_cast<uint8_t*>(guest_base);
+  const uint8_t* obj = rex::memory::GuestPtr<const uint8_t*>(base_mut, shader_obj_va);
+
+  const uint32_t microcode_va = (stage == XenosShaderStage::kVertex)
+                                    ? ReadBeU32(obj + kVsObjMicrocodeOff)
+                                    : ReadBeU32(obj + kPsObjMicrocodeOff);
+  if (microcode_va == 0u) {
+    return false;
+  }
+
+  const uint8_t* hdr = obj + ((stage == XenosShaderStage::kVertex) ? kVsObjContainerHdrOff
+                                                                   : kPsObjContainerHdrOff);
+  const uint32_t version_and_type = ReadBeU32(hdr + 0x00u);
+  const bool hdr_is_vs = (version_and_type & 0x7Fu) != 0u;
+  if (hdr_is_vs != (stage == XenosShaderStage::kVertex)) {
+    return false;
+  }
+
+  const uint32_t header_size = ReadBeU32(hdr + 0x04u);
+  const uint32_t microcode_size = ReadBeU32(hdr + 0x08u);
+  const uint32_t prog_hdr_off = ReadBeU32(hdr + 0x14u);
+  if ((header_size & 3u) != 0u || header_size < kMinContainerHeaderBytes ||
+      header_size > kMaxHeaderBytes || !ValidateMicrocodeSize(microcode_size)) {
+    return false;
+  }
+
+  const uint32_t dword_count = microcode_size >> 2u;
+  const uint32_t instr_count = microcode_size / 12u;
+  const uint8_t* ucode_be = rex::memory::GuestPtr<const uint8_t*>(base_mut, microcode_va);
+
+  ParsedGuestShader result;
+  result.host_ucode_dwords.resize(dword_count);
+  for (uint32_t i = 0u; i < dword_count; ++i) {
+    result.host_ucode_dwords[i] = ReadBeU32(ucode_be + i * 4u);
+  }
+
+  if (stage == XenosShaderStage::kVertex) {
+    const uint32_t vf_count = ReadBeU32(obj + kVsObjVfetchCountOff);
+    if (vf_count > kMaxVertexFetchSlots) {
+      return false;
+    }
+    result.vfetch_patches.reserve(vf_count);
+    for (uint32_t i = 0u; i < vf_count; ++i) {
+      const uint32_t desc = ReadBeU32(obj + kVsObjVfetchDescsOff + i * 4u);
+      const uint16_t instr_index = static_cast<uint16_t>(desc & 0xFFFu);
+      if (instr_index >= instr_count) {
+        return false;
+      }
+      const uint8_t* orig_be = obj + kVsObjOrigVfetchOff + i * 12u;
+      const uint32_t orig0 = ReadBeU32(orig_be + 0u);
+      const uint32_t orig1 = ReadBeU32(orig_be + 4u);
+      const uint32_t orig2 = ReadBeU32(orig_be + 8u);
+
+      const size_t dw_off = static_cast<size_t>(instr_index) * 3u;
+      result.host_ucode_dwords[dw_off + 0u] = orig0;
+      result.host_ucode_dwords[dw_off + 1u] = orig1;
+      result.host_ucode_dwords[dw_off + 2u] = orig2;
+
+      XenosVfetchPatchSlot slot;
+      slot.instr_index = instr_index;
+      slot.usage = static_cast<uint8_t>((desc >> 12u) & 0xFu);
+      slot.usage_index = static_cast<uint8_t>((desc >> 16u) & 0xFu);
+      slot.orig_dwords[0] = orig0;
+      slot.orig_dwords[1] = orig1;
+      slot.orig_dwords[2] = orig2;
+      result.vfetch_patches.push_back(slot);
+    }
+  }
+
+  // VS vfetch_patches were already restored from +0x38/+0xB8 above.
+  if (!ParseProgramHeader(hdr, header_size, prog_hdr_off, stage, instr_count, false, &result)) {
+    return false;
+  }
+  result.ucode_hash =
+      ComputeSha256(result.host_ucode_dwords.data(), result.host_ucode_dwords.size() * 4u);
+  *out = std::move(result);
+  return true;
+}
+
+void NativeShaderCache::SetCacheDirectory(std::filesystem::path dir) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (dir.empty()) {
+    cache_dir_.clear();
+    return;
+  }
+  cache_dir_ = dir / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+  std::error_code ec;
+  std::filesystem::create_directories(cache_dir_, ec);
+}
+
+bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
+                                          XenosShaderStage stage,
+                                          std::vector<uint8_t>& out_dxbc,
+                                          std::string& out_error) const {
+  out_dxbc.clear();
+  out_error.clear();
+#ifdef _WIN32
+  const PFN_D3DCompile compile_fn = LoadOsD3dCompile();
+  if (compile_fn == nullptr) {
+    out_error = "Failed to load OS d3dcompiler_47.dll (D3DCompile export unavailable)";
+    return false;
+  }
+
+  D3dBlob* code = nullptr;
+  D3dBlob* errors = nullptr;
+  const char* target = (stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
+  const HRESULT hr =
+      compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main", target,
+                 kD3dCompileOptimizationLevel3, 0u, &code, &errors);
+
+  if (FAILED(hr) || code == nullptr || code->vtbl == nullptr) {
+    if (errors != nullptr && errors->vtbl != nullptr && errors->vtbl->GetBufferPointer != nullptr) {
+      const char* msg = static_cast<const char*>(errors->vtbl->GetBufferPointer(errors));
+      const SIZE_T len = errors->vtbl->GetBufferSize(errors);
+      if (msg != nullptr && len > 0u) {
+        out_error.assign(msg, len);
+      }
+    }
+    if (out_error.empty()) {
+      char buf[64];
+      std::snprintf(buf, sizeof(buf), "D3DCompile(%s) failed: hr=0x%08lX", target,
+                    static_cast<unsigned long>(hr));
+      out_error = buf;
+    }
+    if (code != nullptr && code->vtbl != nullptr) {
+      code->vtbl->Release(code);
+    }
+    if (errors != nullptr && errors->vtbl != nullptr) {
+      errors->vtbl->Release(errors);
+    }
+    return false;
+  }
+
+  const auto* bytes = static_cast<const uint8_t*>(code->vtbl->GetBufferPointer(code));
+  const SIZE_T len = code->vtbl->GetBufferSize(code);
+  const bool valid_dxbc = (bytes != nullptr && len >= 4u && std::memcmp(bytes, "DXBC", 4u) == 0);
+  if (valid_dxbc) {
+    out_dxbc.assign(bytes, bytes + len);
+  } else {
+    out_error = "D3DCompile returned invalid DXBC payload";
+  }
+
+  code->vtbl->Release(code);
+  if (errors != nullptr && errors->vtbl != nullptr) {
+    errors->vtbl->Release(errors);
+  }
+  return valid_dxbc;
+#else
+  (void)hlsl;
+  (void)stage;
+  out_error = "Runtime HLSL-to-DXBC compilation requires Windows d3dcompiler_47.dll";
+  return false;
+#endif
+}
+
+CompiledTier2Shader NativeShaderCache::GetOrCompile(
+    const ParsedGuestShader& shader,
+    const GuestVertexDeclKey* decl,
+    uint8_t override_stream0_stride_dwords,
+    bool force_positional_interp,
+    const std::vector<uint8_t>& extra_zero_vs_semantics) {
+  std::vector<uint8_t> extra_sorted = extra_zero_vs_semantics;
+  std::sort(extra_sorted.begin(), extra_sorted.end());
+  extra_sorted.erase(std::unique(extra_sorted.begin(), extra_sorted.end()), extra_sorted.end());
+
+  const Sha256Digest key_digest = ComputeVariantKey(
+      shader, decl, override_stream0_stride_dwords, force_positional_interp, extra_sorted);
+  const std::string key_hex = key_digest.Hex();
+
+  std::filesystem::path disk_path;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = memory_cache_.find(key_hex);
+    if (it != memory_cache_.end()) {
+      return it->second;
+    }
+    if (!cache_dir_.empty()) {
+      disk_path = cache_dir_ / (key_hex + ".dxbc");
+    }
+  }
+
+  if (!disk_path.empty()) {
+    CompiledTier2Shader disk_loaded;
+    if (LoadFromDiskCache(disk_path, shader.stage, &disk_loaded)) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      memory_cache_[key_hex] = disk_loaded;
+      return disk_loaded;
+    }
+  }
+
+  CompiledTier2Shader compiled;
+  if (shader.host_ucode_dwords.empty() || (shader.host_ucode_dwords.size() % 3u) != 0u) {
+    compiled.error = "Parsed guest shader microcode is empty or misaligned";
+    return compiled;
+  }
+
+  XenosShaderTranslateInput in;
+  in.stage = shader.stage;
+  in.host_ucode_dwords = shader.host_ucode_dwords.data();
+  in.ucode_dword_count = static_cast<uint32_t>(shader.host_ucode_dwords.size());
+  in.sq_program_cntl = shader.sq_program_cntl;
+  in.sq_context_misc = shader.sq_context_misc;
+  in.no_remap = shader.no_remap;
+  in.force_positional_interp = force_positional_interp;
+  in.interpolators = shader.interpolators;
+  in.extra_zero_vs_semantics = extra_sorted;
+  in.vertex_decl = decl;
+  in.override_stream0_stride_dwords = override_stream0_stride_dwords;
+
+  if (shader.stage == XenosShaderStage::kVertex && !shader.vfetch_patches.empty()) {
+    const uint32_t cf_pair_bound = ComputeCfPairBound(shader.host_ucode_dwords);
+    in.vfetch_patches.reserve(shader.vfetch_patches.size());
+    for (const XenosVfetchPatchSlot& slot : shader.vfetch_patches) {
+      if (slot.instr_index < cf_pair_bound) {
+        continue;
+      }
+      XenosVfetchPatchSlot adj = slot;
+      adj.instr_index = static_cast<uint16_t>(slot.instr_index - cf_pair_bound);
+      in.vfetch_patches.push_back(adj);
+    }
+  }
+
+  const TranslatedHlslResult translated = TranslateXenosUcodeToHlsl(in);
+  if (!translated.ok) {
+    compiled.error = translated.error;
+    return compiled;
+  }
+
+  if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error)) {
+    return compiled;
+  }
+
+  compiled.ok = true;
+  compiled.from_disk_cache = false;
+  compiled.num_samplers = translated.num_samplers;
+  compiled.num_storage_buffers = translated.num_storage_buffers;
+  compiled.num_uniform_buffers = translated.num_uniform_buffers;
+  compiled.samplers = translated.samplers;
+  compiled.vfetch_buffers = translated.vfetch_buffers;
+  compiled.semantic_ids = translated.semantic_ids;
+  compiled.writes_depth = translated.writes_depth;
+  compiled.uses_discard = translated.uses_discard;
+  compiled.uses_param_gen = translated.uses_param_gen;
+  compiled.param_gen_pos = translated.param_gen_pos;
+
+  if (!disk_path.empty()) {
+    SaveToDiskCacheAtomic(disk_path, shader.stage, compiled);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    memory_cache_[key_hex] = compiled;
+  }
+  return compiled;
+}
+
+}  // namespace doa4::native_render

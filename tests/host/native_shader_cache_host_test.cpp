@@ -1,0 +1,662 @@
+// Host test for src/render/doa4_native_shader_cache.h/.cpp (container parser, SHA-256,
+// runtime OS d3dcompiler_47.dll compiler, and persistent D4SC disk cache).
+// Built and run by run_native_shader_cache_test.bat (uses rex headers from %REXSDK_DIR%).
+// Zero game bytes: all Xbox 360 shader containers and Xenos microcode are synthetic.
+
+#include "render/doa4_native_shader_cache.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <rex/xenos/fetch.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/ucode.h>
+
+namespace {
+
+int g_checks = 0;
+int g_failures = 0;
+
+#define CHECK(cond)                                               \
+  do {                                                            \
+    ++g_checks;                                                   \
+    if (!(cond)) {                                                \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      std::fflush(stdout);                                        \
+      ++g_failures;                                               \
+    }                                                             \
+  } while (0)
+
+using doa4::native_render::CompiledTier2Shader;
+using doa4::native_render::ComputeSha256;
+using doa4::native_render::GuestVertexDeclKey;
+using doa4::native_render::GuestVertexElement;
+using doa4::native_render::kTranslatorVersion;
+using doa4::native_render::NativeShaderCache;
+using doa4::native_render::ParsedGuestShader;
+using doa4::native_render::ParseGuestShaderContainer;
+using doa4::native_render::ParseGuestShaderRuntimeObject;
+using doa4::native_render::Sha256Digest;
+using doa4::native_render::XenosShaderStage;
+using rex::xenos::FetchOpDimension;
+using rex::xenos::SignedRepeatingFractionMode;
+using rex::xenos::VertexFormat;
+using rex::xenos::ucode::AluScalarOpcode;
+using rex::xenos::ucode::AluVectorOpcode;
+using rex::xenos::ucode::ControlFlowOpcode;
+using rex::xenos::ucode::ExportRegister;
+using rex::xenos::ucode::FetchDestinationSwizzle;
+using rex::xenos::ucode::FetchOpcode;
+
+struct RawCf {
+  uint32_t d0 = 0;
+  uint32_t d1 = 0;
+};
+
+struct RawInstr {
+  uint32_t d0 = 0;
+  uint32_t d1 = 0;
+  uint32_t d2 = 0;
+};
+
+void WriteBeU32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+  buf[off + 0u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+  buf[off + 1u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+  buf[off + 2u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+  buf[off + 3u] = static_cast<uint8_t>(v & 0xFFu);
+}
+
+void PushBeU32(std::vector<uint8_t>& buf, uint32_t v) {
+  buf.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+  buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+}
+
+void PackCfPair(const RawCf& a, const RawCf& b, uint32_t out[3]) {
+  out[0] = a.d0;
+  out[1] = (a.d1 & 0xFFFFu) | ((b.d0 & 0xFFFFu) << 16u);
+  out[2] = ((b.d0 >> 16u) & 0xFFFFu) | ((b.d1 & 0xFFFFu) << 16u);
+}
+
+std::vector<uint32_t> BuildShader(const std::vector<RawCf>& cfs,
+                                  const std::vector<RawInstr>& body) {
+  std::vector<RawCf> padded = cfs;
+  if ((padded.size() & 1u) != 0u) {
+    padded.push_back(RawCf{0u, static_cast<uint32_t>(ControlFlowOpcode::kNop) << 12u});
+  }
+  std::vector<uint32_t> out;
+  out.reserve((padded.size() / 2u + body.size()) * 3u);
+  for (size_t i = 0; i < padded.size(); i += 2u) {
+    uint32_t pair[3]{};
+    PackCfPair(padded[i], padded[i + 1u], pair);
+    out.push_back(pair[0]);
+    out.push_back(pair[1]);
+    out.push_back(pair[2]);
+  }
+  for (const RawInstr& ins : body) {
+    out.push_back(ins.d0);
+    out.push_back(ins.d1);
+    out.push_back(ins.d2);
+  }
+  return out;
+}
+
+RawCf MakeCfExec(uint32_t addr, uint32_t count, uint32_t seq, bool is_end) {
+  RawCf cf;
+  cf.d0 = (addr & 0xFFFu) | ((count & 0x7u) << 12u) | ((seq & 0xFFFu) << 16u);
+  const ControlFlowOpcode op = is_end ? ControlFlowOpcode::kExecEnd : ControlFlowOpcode::kExec;
+  cf.d1 = (1u << 9u) | (static_cast<uint32_t>(op) << 12u);
+  return cf;
+}
+
+uint32_t MakeSeq(std::initializer_list<bool> is_fetch) {
+  uint32_t seq = 0u;
+  uint32_t shift = 0u;
+  for (bool f : is_fetch) {
+    if (f) {
+      seq |= (1u << shift);
+    }
+    shift += 2u;
+  }
+  return seq;
+}
+
+uint32_t MakeFetchDstSwiz(FetchDestinationSwizzle x,
+                          FetchDestinationSwizzle y,
+                          FetchDestinationSwizzle z,
+                          FetchDestinationSwizzle w) {
+  return static_cast<uint32_t>(x) | (static_cast<uint32_t>(y) << 3u) |
+         (static_cast<uint32_t>(z) << 6u) | (static_cast<uint32_t>(w) << 9u);
+}
+
+RawInstr MakeVfetch(uint32_t vf_slot,
+                    uint32_t src_reg,
+                    uint32_t dst_reg,
+                    uint32_t dst_swiz,
+                    VertexFormat fmt,
+                    uint32_t stride_dwords,
+                    int32_t offset_dwords) {
+  const uint32_t const_index = vf_slot / 3u;
+  const uint32_t const_index_sel = vf_slot % 3u;
+  RawInstr ins;
+  ins.d0 = static_cast<uint32_t>(FetchOpcode::kVertexFetch) | ((src_reg & 0x3Fu) << 5u) |
+           ((dst_reg & 0x3Fu) << 12u) | (1u << 19u) | ((const_index & 0x1Fu) << 20u) |
+           ((const_index_sel & 0x3u) << 25u);
+  ins.d1 = (dst_swiz & 0xFFFu) |
+           (static_cast<uint32_t>(SignedRepeatingFractionMode::kZeroClampMinusOne) << 14u) |
+           (static_cast<uint32_t>(fmt) << 16u);
+  ins.d2 = (stride_dwords & 0xFFu) | ((static_cast<uint32_t>(offset_dwords) & 0x7FFFFFu) << 8u);
+  return ins;
+}
+
+RawInstr MakeTfetch2d(uint32_t tf_slot, uint32_t src_reg, uint32_t dst_reg, uint32_t dst_swiz) {
+  RawInstr ins;
+  const uint32_t src_swiz = 0u | (1u << 2u) | (2u << 4u);
+  ins.d0 = static_cast<uint32_t>(FetchOpcode::kTextureFetch) | ((src_reg & 0x3Fu) << 5u) |
+           ((dst_reg & 0x3Fu) << 12u) | (1u << 19u) | ((tf_slot & 0x1Fu) << 20u) |
+           ((src_swiz & 0x3Fu) << 26u);
+  ins.d1 = (dst_swiz & 0xFFFu) | (3u << 12u) | (3u << 14u) | (3u << 16u) | (7u << 18u) |
+           (7u << 21u) | (3u << 24u) | (3u << 26u);
+  ins.d2 = (static_cast<uint32_t>(FetchOpDimension::k2D) << 14u);
+  return ins;
+}
+
+RawInstr MakeAluExportMov(uint32_t exp_reg, uint32_t mask, uint32_t src_reg) {
+  RawInstr ins;
+  ins.d0 = (exp_reg & 0x3Fu) | (1u << 15u) | ((mask & 0xFu) << 16u) |
+           (static_cast<uint32_t>(AluScalarOpcode::kRetainPrev) << 26u);
+  ins.d1 = 0u;
+  ins.d2 = (src_reg & 0xFFu) | ((src_reg & 0xFFu) << 8u) | ((src_reg & 0xFFu) << 16u) |
+           (static_cast<uint32_t>(AluVectorOpcode::kMax) << 24u) | (1u << 29u) | (1u << 30u) |
+           (1u << 31u);
+  return ins;
+}
+
+std::vector<uint32_t> BuildSyntheticVsUcode() {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 3u, MakeSeq({true, false, false}), true),
+  };
+  std::vector<RawInstr> body = {
+      // Microcode instruction index 1 (body index 0): vfetch vf95 FLOAT3 -> r0
+      MakeVfetch(95u, 0u, 0u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, 8u, 0),
+      // Microcode instruction index 2: export oPos = r0
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+      // Microcode instruction index 3: export o0 = r0
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator0), 0xFu, 0u),
+  };
+  return BuildShader(cfs, body);
+}
+
+std::vector<uint32_t> BuildSyntheticPsUcode() {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+  };
+  std::vector<RawInstr> body = {
+      MakeTfetch2d(0u, 0u, 1u, dst_xyzw),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  return BuildShader(cfs, body);
+}
+
+std::vector<uint8_t> BuildSyntheticVsContainer(const std::vector<uint32_t>& ucode_le,
+                                               uint32_t sq_program_cntl,
+                                               uint32_t sq_context_misc,
+                                               bool no_remap,
+                                               uint32_t vfetch_instr_index,
+                                               uint8_t usage,
+                                               uint8_t usage_index,
+                                               const std::vector<uint32_t>& vs_outputs_packed) {
+  const uint32_t prog_hdr_off = 0x18u;
+  const uint32_t vertex_input_count = 1u;
+  const uint32_t vertex_fetch_count = 1u;
+  const uint32_t io_count = static_cast<uint32_t>(vs_outputs_packed.size());
+  const uint32_t prog_hdr_size =
+      0x28u + (vertex_input_count + vertex_fetch_count + io_count) * 4u;
+  const uint32_t header_size = prog_hdr_off + prog_hdr_size;
+  const uint32_t ucode_bytes = static_cast<uint32_t>(ucode_le.size() * 4u);
+
+  std::vector<uint8_t> blob;
+  blob.reserve(header_size + ucode_bytes);
+  PushBeU32(blob, 0x102A1101u);  // low 7 bits nonzero -> VS
+  PushBeU32(blob, header_size);
+  PushBeU32(blob, ucode_bytes);
+  PushBeU32(blob, 0u);  // defConstTableOffset
+  PushBeU32(blob, 0u);  // constantTableOffset
+  PushBeU32(blob, prog_hdr_off);
+
+  // progHdr
+  PushBeU32(blob, sq_program_cntl);
+  PushBeU32(blob, sq_context_misc);
+  PushBeU32(blob, 0u);  // +0x08
+  PushBeU32(blob, 0u);  // +0x0C
+  PushBeU32(blob, ((io_count & 0x1Fu) << 5u) | (no_remap ? 0x40000u : 0u));  // +0x10
+  PushBeU32(blob, 0u);  // +0x14
+  PushBeU32(blob, vertex_input_count);  // +0x18
+  PushBeU32(blob, vertex_fetch_count);  // +0x1C
+  PushBeU32(blob, io_count);            // +0x20
+  PushBeU32(blob, 0u);                  // +0x24
+  PushBeU32(blob, 0u);                  // vertexInput[0]
+  PushBeU32(blob, (vfetch_instr_index & 0xFFFu) | (static_cast<uint32_t>(usage & 0xFu) << 12u) |
+                      (static_cast<uint32_t>(usage_index & 0xFu) << 16u));  // vertexFetches[0]
+  for (uint32_t out_w : vs_outputs_packed) {
+    PushBeU32(blob, out_w);
+  }
+  for (uint32_t w : ucode_le) {
+    PushBeU32(blob, w);
+  }
+  return blob;
+}
+
+std::vector<uint8_t> BuildSyntheticPsContainer(const std::vector<uint32_t>& ucode_le,
+                                               uint32_t sq_program_cntl,
+                                               uint32_t sq_context_misc,
+                                               uint32_t sq_interpolator_cntl,
+                                               bool no_remap,
+                                               const std::vector<uint32_t>& ps_inputs_packed) {
+  const uint32_t prog_hdr_off = 0x18u;
+  const uint32_t io_count = static_cast<uint32_t>(ps_inputs_packed.size());
+  const uint32_t prog_hdr_size = 0x20u + io_count * 4u;
+  const uint32_t header_size = prog_hdr_off + prog_hdr_size;
+  const uint32_t ucode_bytes = static_cast<uint32_t>(ucode_le.size() * 4u);
+
+  std::vector<uint8_t> blob;
+  blob.reserve(header_size + ucode_bytes);
+  PushBeU32(blob, 0x102A1100u);  // low 7 bits == 0 -> PS
+  PushBeU32(blob, header_size);
+  PushBeU32(blob, ucode_bytes);
+  PushBeU32(blob, 0u);
+  PushBeU32(blob, 0u);
+  PushBeU32(blob, prog_hdr_off);
+
+  // progHdr
+  PushBeU32(blob, sq_program_cntl);
+  PushBeU32(blob, sq_context_misc);
+  PushBeU32(blob, 0u);
+  PushBeU32(blob, 0u);
+  PushBeU32(blob, ((io_count & 0x1Fu) << 5u) | (no_remap ? 0x20000u : 0u));
+  PushBeU32(blob, 0u);
+  PushBeU32(blob, sq_interpolator_cntl);
+  PushBeU32(blob, 0u);
+  for (uint32_t in_w : ps_inputs_packed) {
+    PushBeU32(blob, in_w);
+  }
+  for (uint32_t w : ucode_le) {
+    PushBeU32(blob, w);
+  }
+  return blob;
+}
+
+void TestSha256Vectors() {
+  const Sha256Digest empty = ComputeSha256("", 0u);
+  CHECK(empty.Hex() == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  CHECK(ComputeSha256(nullptr, 0u) == empty);
+  CHECK(empty.Low64() != 0u);
+
+  const Sha256Digest abc = ComputeSha256("abc", 3u);
+  CHECK(abc.Hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  CHECK(abc != empty);
+
+  const std::string multi(1000u, 'a');
+  const Sha256Digest d1000 = ComputeSha256(multi.data(), multi.size());
+  CHECK(d1000.Hex() == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+}
+
+void TestParseGuestShaderContainerVsAndPs() {
+  const std::vector<uint32_t> vs_ucode = BuildSyntheticVsUcode();
+  const std::vector<uint32_t> vs_outs = {
+      0x50u | (0u << 8u) | (0xFu << 12u),
+      0x51u | (1u << 8u) | (0x3u << 12u),
+  };
+  const std::vector<uint8_t> vs_blob =
+      BuildSyntheticVsContainer(vs_ucode, 0x00100003u, 0x00040000u, true, 1u, 5u, 2u, vs_outs);
+
+  ParsedGuestShader vs_parsed;
+  CHECK(ParseGuestShaderContainer(vs_blob.data(), vs_blob.size(), &vs_parsed));
+  CHECK(vs_parsed.stage == XenosShaderStage::kVertex);
+  CHECK(vs_parsed.sq_program_cntl == 0x00100003u);
+  CHECK(vs_parsed.sq_context_misc == 0x00040000u);
+  CHECK(vs_parsed.no_remap);
+  CHECK(vs_parsed.host_ucode_dwords == vs_ucode);
+  CHECK(vs_parsed.ucode_hash ==
+        ComputeSha256(vs_ucode.data(), vs_ucode.size() * sizeof(uint32_t)));
+  CHECK(vs_parsed.interpolators.size() == 2u);
+  CHECK(vs_parsed.interpolators[0].semantic_id == 0x50u);
+  CHECK(vs_parsed.interpolators[0].reg_index == 0u);
+  CHECK(vs_parsed.interpolators[0].comp_mask == 0xFu);
+  CHECK(vs_parsed.interpolators[1].semantic_id == 0x51u);
+  CHECK(vs_parsed.interpolators[1].reg_index == 1u);
+  CHECK(vs_parsed.interpolators[1].comp_mask == 0x3u);
+  CHECK(vs_parsed.vfetch_patches.size() == 1u);
+  CHECK(vs_parsed.vfetch_patches[0].instr_index == 1u);
+  CHECK(vs_parsed.vfetch_patches[0].usage == 5u);
+  CHECK(vs_parsed.vfetch_patches[0].usage_index == 2u);
+  CHECK(vs_parsed.vfetch_patches[0].orig_dwords[0] == vs_ucode[3u]);
+  CHECK(vs_parsed.vfetch_patches[0].orig_dwords[1] == vs_ucode[4u]);
+  CHECK(vs_parsed.vfetch_patches[0].orig_dwords[2] == vs_ucode[5u]);
+
+  // PS container
+  const std::vector<uint32_t> ps_ucode = BuildSyntheticPsUcode();
+  const std::vector<uint32_t> ps_ins = {
+      0x50u | (0u << 8u) | (0xFu << 12u),
+      0x52u | (2u << 8u) | (0x7u << 12u),
+  };
+  const std::vector<uint8_t> ps_blob =
+      BuildSyntheticPsContainer(ps_ucode, 0x00000200u, 0x00000100u, 0x0000ABCDu, false, ps_ins);
+
+  ParsedGuestShader ps_parsed;
+  CHECK(ParseGuestShaderContainer(ps_blob.data(), ps_blob.size(), &ps_parsed));
+  CHECK(ps_parsed.stage == XenosShaderStage::kPixel);
+  CHECK(ps_parsed.sq_program_cntl == 0x00000200u);
+  CHECK(ps_parsed.sq_context_misc == 0x00000100u);
+  CHECK(ps_parsed.sq_interpolator_cntl == 0x0000ABCDu);
+  CHECK(!ps_parsed.no_remap);
+  CHECK(ps_parsed.host_ucode_dwords == ps_ucode);
+  CHECK(ps_parsed.vfetch_patches.empty());
+  CHECK(ps_parsed.interpolators.size() == 2u);
+  CHECK(ps_parsed.interpolators[0].semantic_id == 0x50u);
+  CHECK(ps_parsed.interpolators[0].reg_index == 0u);
+  CHECK(ps_parsed.interpolators[0].comp_mask == 0xFu);
+  CHECK(ps_parsed.interpolators[1].semantic_id == 0x52u);
+  CHECK(ps_parsed.interpolators[1].reg_index == 2u);
+  CHECK(ps_parsed.interpolators[1].comp_mask == 0x7u);
+
+  // Reject malformed / truncated / overflowing blobs without clobbering `out`.
+  ParsedGuestShader sentinel = vs_parsed;
+  CHECK(!ParseGuestShaderContainer(nullptr, vs_blob.size(), &sentinel));
+  CHECK(!ParseGuestShaderContainer(vs_blob.data(), 0x17u, &sentinel));
+  CHECK(!ParseGuestShaderContainer(vs_blob.data(), vs_blob.size() - 1u, &sentinel));
+  CHECK(sentinel.sq_program_cntl == vs_parsed.sq_program_cntl);
+
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    WriteBeU32(bad, 0x08u, 0u);  // microcodeSize == 0
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    WriteBeU32(bad, 0x08u, 65544u);  // microcodeSize > 65536
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    WriteBeU32(bad, 0x08u, 16u);  // not multiple of 12
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    WriteBeU32(bad, 0x14u, 0xFFFFFFF0u);  // overflowing progHdr offset
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    WriteBeU32(bad, 0x04u, 0x1Au);  // unaligned headerSize
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    // vertexFetchCount == 33 (> 32)
+    WriteBeU32(bad, 0x18u + 0x1Cu, 33u);
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = vs_blob;
+    // vertexFetches[0] instr_index == 99 (>= instr_count)
+    WriteBeU32(bad, 0x18u + 0x2Cu, 99u | (5u << 12u));
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  {
+    std::vector<uint8_t> bad = ps_blob;
+    // io_count == 31 exceeding headerSize
+    WriteBeU32(bad, 0x18u + 0x10u, 31u << 5u);
+    CHECK(!ParseGuestShaderContainer(bad.data(), bad.size(), &sentinel));
+  }
+  CHECK(sentinel.sq_program_cntl == vs_parsed.sq_program_cntl);
+}
+
+void TestParseGuestShaderRuntimeObjectVsAndPs() {
+  const std::vector<uint32_t> vs_ucode = BuildSyntheticVsUcode();
+  const std::vector<uint32_t> vs_outs = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> vs_blob =
+      BuildSyntheticVsContainer(vs_ucode, 0x00000003u, 0u, false, 1u, 5u, 0u, vs_outs);
+
+  ParsedGuestShader vs_container;
+  CHECK(ParseGuestShaderContainer(vs_blob.data(), vs_blob.size(), &vs_container));
+
+  std::vector<uint8_t> guest_ram(0x8000u, 0u);
+  const uint32_t vs_obj_va = 0x1000u;
+  const uint32_t vs_ucode_va = 0x4000u;
+  const uint32_t vs_hdr_size = 0x18u + 0x28u + 3u * 4u;
+  std::memcpy(guest_ram.data() + vs_obj_va + 0x250u, vs_blob.data(), vs_hdr_size);
+  WriteBeU32(guest_ram, vs_obj_va + 0x28u, vs_ucode_va);
+  WriteBeU32(guest_ram, vs_obj_va + 0x34u, 1u);
+  WriteBeU32(guest_ram, vs_obj_va + 0x38u, 1u | (5u << 12u) | (0u << 16u));
+
+  // Copy microcode into guest RAM, then overwrite instruction 1 with bogus patched dwords.
+  for (size_t i = 0; i < vs_ucode.size(); ++i) {
+    WriteBeU32(guest_ram, vs_ucode_va + i * 4u, vs_ucode[i]);
+  }
+  WriteBeU32(guest_ram, vs_ucode_va + 12u, 0xDEADBEEFu);
+  WriteBeU32(guest_ram, vs_ucode_va + 16u, 0xCAFEBABEu);
+  WriteBeU32(guest_ram, vs_ucode_va + 20u, 0x12345678u);
+  // Original unpatched BE instruction stored at D3dVertexShader + 0xB8.
+  WriteBeU32(guest_ram, vs_obj_va + 0xB8u, vs_ucode[3u]);
+  WriteBeU32(guest_ram, vs_obj_va + 0xBCu, vs_ucode[4u]);
+  WriteBeU32(guest_ram, vs_obj_va + 0xC0u, vs_ucode[5u]);
+
+  ParsedGuestShader vs_runtime;
+  CHECK(ParseGuestShaderRuntimeObject(guest_ram.data(), vs_obj_va, XenosShaderStage::kVertex,
+                                      &vs_runtime));
+  CHECK(vs_runtime.ucode_hash == vs_container.ucode_hash);
+  CHECK(vs_runtime.host_ucode_dwords == vs_ucode);
+  CHECK(vs_runtime.vfetch_patches.size() == 1u);
+  CHECK(vs_runtime.vfetch_patches[0].instr_index == 1u);
+  CHECK(vs_runtime.vfetch_patches[0].usage == 5u);
+  CHECK(vs_runtime.vfetch_patches[0].usage_index == 0u);
+  CHECK(vs_runtime.vfetch_patches[0].orig_dwords[0] == vs_ucode[3u]);
+  CHECK(vs_runtime.vfetch_patches[0].orig_dwords[1] == vs_ucode[4u]);
+  CHECK(vs_runtime.vfetch_patches[0].orig_dwords[2] == vs_ucode[5u]);
+  CHECK(!ParseGuestShaderRuntimeObject(guest_ram.data(), vs_obj_va, XenosShaderStage::kPixel,
+                                       &vs_runtime));
+  CHECK(!ParseGuestShaderRuntimeObject(nullptr, vs_obj_va, XenosShaderStage::kVertex, &vs_runtime));
+  CHECK(!ParseGuestShaderRuntimeObject(guest_ram.data(), 0u, XenosShaderStage::kVertex,
+                                       &vs_runtime));
+
+  // Runtime D3dPixelShader at +0x0C / +0x34.
+  const std::vector<uint32_t> ps_ucode = BuildSyntheticPsUcode();
+  const std::vector<uint32_t> ps_ins = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> ps_blob =
+      BuildSyntheticPsContainer(ps_ucode, 0x00000200u, 0u, 0x55u, false, ps_ins);
+  ParsedGuestShader ps_container;
+  CHECK(ParseGuestShaderContainer(ps_blob.data(), ps_blob.size(), &ps_container));
+
+  const uint32_t ps_obj_va = 0x2000u;
+  const uint32_t ps_ucode_va = 0x5000u;
+  const uint32_t ps_hdr_size = 0x18u + 0x20u + 4u;
+  std::memcpy(guest_ram.data() + ps_obj_va + 0x34u, ps_blob.data(), ps_hdr_size);
+  WriteBeU32(guest_ram, ps_obj_va + 0x0Cu, ps_ucode_va);
+  for (size_t i = 0; i < ps_ucode.size(); ++i) {
+    WriteBeU32(guest_ram, ps_ucode_va + i * 4u, ps_ucode[i]);
+  }
+
+  ParsedGuestShader ps_runtime;
+  CHECK(ParseGuestShaderRuntimeObject(guest_ram.data(), ps_obj_va, XenosShaderStage::kPixel,
+                                      &ps_runtime));
+  CHECK(ps_runtime.ucode_hash == ps_container.ucode_hash);
+  CHECK(ps_runtime.host_ucode_dwords == ps_ucode);
+  CHECK(ps_runtime.sq_interpolator_cntl == 0x55u);
+}
+
+std::filesystem::path MakeUniqueTempDir() {
+  static std::atomic<uint64_t> seq{0};
+  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+  return std::filesystem::temp_directory_path() /
+         ("doa4_native_shader_cache_test_" + std::to_string(now) + "_" +
+          std::to_string(seq.fetch_add(1u)));
+}
+
+void TestDiskCacheRoundtripAndCorruption() {
+  const std::vector<uint32_t> vs_ucode = BuildSyntheticVsUcode();
+  const std::vector<uint32_t> vs_outs = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> vs_blob =
+      BuildSyntheticVsContainer(vs_ucode, 0x00000003u, 0u, false, 1u, 5u, 0u, vs_outs);
+  ParsedGuestShader vs_parsed;
+  CHECK(ParseGuestShaderContainer(vs_blob.data(), vs_blob.size(), &vs_parsed));
+
+  const std::vector<uint32_t> ps_ucode = BuildSyntheticPsUcode();
+  const std::vector<uint32_t> ps_ins = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> ps_blob =
+      BuildSyntheticPsContainer(ps_ucode, 0x00000200u, 0u, 0u, false, ps_ins);
+  ParsedGuestShader ps_parsed;
+  CHECK(ParseGuestShaderContainer(ps_blob.data(), ps_blob.size(), &ps_parsed));
+
+  GuestVertexDeclKey decl;
+  decl.element_count = 1u;
+  // usage=5 (TEXCOORD), usage_index=0, stream=2 -> vf93, offset=16, FLOAT4 (0x26), swiz X,Y,Z,1.
+  decl.elements[0] = GuestVertexElement{2u, 16u, 0x2C23A6u, 0u, 5u, 0u};
+  decl.stream_strides_dwords[2] = 6u;
+
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const std::filesystem::path version_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+
+  // Compile & persist with cache #1.
+  NativeShaderCache cache1;
+  cache1.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs1 = cache1.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  CHECK(vs1.ok);
+  CHECK(!vs1.from_disk_cache);
+  CHECK(vs1.dxbc.size() >= 4u && std::memcmp(vs1.dxbc.data(), "DXBC", 4u) == 0);
+  CHECK(vs1.num_storage_buffers == 1u);
+  CHECK(vs1.vfetch_buffers.size() == 1u);
+  // Verifies container-relative instr_index=1 matched body_idx=0 and remapped to stream 2 (vf93).
+  CHECK(vs1.vfetch_buffers[0].vf_slot == 93u);
+  CHECK(vs1.semantic_ids.size() == 1u && vs1.semantic_ids[0] == 0x50u);
+
+  const CompiledTier2Shader ps1 = cache1.GetOrCompile(ps_parsed, nullptr, 0u, false, {});
+  CHECK(ps1.ok);
+  CHECK(!ps1.from_disk_cache);
+  CHECK(ps1.dxbc.size() >= 4u && std::memcmp(ps1.dxbc.data(), "DXBC", 4u) == 0);
+  CHECK(ps1.num_samplers == 1u);
+  CHECK(ps1.samplers.size() == 1u && ps1.samplers[0].guest_slot == 0u);
+  CHECK(ps1.semantic_ids.size() == 1u && ps1.semantic_ids[0] == 0x50u);
+
+  std::vector<std::filesystem::path> cache_files;
+  for (const auto& entry : std::filesystem::directory_iterator(version_dir, ec)) {
+    if (entry.path().extension() == ".dxbc") {
+      cache_files.push_back(entry.path());
+    }
+  }
+  CHECK(cache_files.size() == 2u);
+  if (!cache_files.empty()) {
+    std::ifstream ifs(cache_files[0], std::ios::binary);
+    char magic[4]{};
+    ifs.read(magic, 4);
+    CHECK(ifs.gcount() == 4 && std::memcmp(magic, "D4SC", 4u) == 0);
+  }
+
+  // Fresh cache #2 hits disk cleanly with byte-identical DXBC + metadata.
+  NativeShaderCache cache2;
+  cache2.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs2 = cache2.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  CHECK(vs2.ok);
+  CHECK(vs2.from_disk_cache);
+  CHECK(vs2.dxbc == vs1.dxbc);
+  CHECK(vs2.num_storage_buffers == vs1.num_storage_buffers);
+  CHECK(vs2.vfetch_buffers.size() == 1u && vs2.vfetch_buffers[0].vf_slot == 93u);
+  CHECK(vs2.semantic_ids == vs1.semantic_ids);
+
+  const CompiledTier2Shader ps2 = cache2.GetOrCompile(ps_parsed, nullptr, 0u, false, {});
+  CHECK(ps2.ok);
+  CHECK(ps2.from_disk_cache);
+  CHECK(ps2.dxbc == ps1.dxbc);
+  CHECK(ps2.num_samplers == ps1.num_samplers);
+  CHECK(ps2.semantic_ids == ps1.semantic_ids);
+
+  // Corrupt all .dxbc files (flip one byte inside payload/CRC) -> clean fallback recompile.
+  for (const auto& path : cache_files) {
+    std::fstream fs(path, std::ios::in | std::ios::out | std::ios::binary);
+    CHECK(fs.is_open());
+    fs.seekg(0, std::ios::end);
+    const std::streamoff sz = fs.tellg();
+    CHECK(sz > 20);
+    const std::streamoff flip_pos = sz - 5;
+    fs.seekg(flip_pos);
+    char b = 0;
+    fs.read(&b, 1);
+    b = static_cast<char>(b ^ 0x5Au);
+    fs.seekp(flip_pos);
+    fs.write(&b, 1);
+  }
+
+  NativeShaderCache cache3;
+  cache3.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs3 = cache3.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  CHECK(vs3.ok);
+  CHECK(!vs3.from_disk_cache);
+  CHECK(vs3.dxbc == vs1.dxbc);
+
+  // Repair persisted: fresh cache #4 hits disk again.
+  NativeShaderCache cache4;
+  cache4.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs4 = cache4.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  CHECK(vs4.ok);
+  CHECK(vs4.from_disk_cache);
+  CHECK(vs4.dxbc == vs1.dxbc);
+
+  // Empty cache directory disables disk I/O cleanly.
+  NativeShaderCache cache_mem;
+  cache_mem.SetCacheDirectory({});
+  const CompiledTier2Shader vs_mem = cache_mem.GetOrCompile(vs_parsed, &decl, 0u, false, {});
+  CHECK(vs_mem.ok);
+  CHECK(!vs_mem.from_disk_cache);
+  CHECK(vs_mem.dxbc == vs1.dxbc);
+
+  // Invalid HLSL returns clean compile error.
+  std::vector<uint8_t> bad_dxbc;
+  std::string err;
+  CHECK(!cache_mem.CompileHlslToDxbc("definitely not valid hlsl!", XenosShaderStage::kPixel,
+                                     bad_dxbc, err));
+  CHECK(!err.empty());
+
+  // Empty shader fails gracefully.
+  ParsedGuestShader empty_shader;
+  const CompiledTier2Shader bad_res = cache_mem.GetOrCompile(empty_shader, nullptr, 0u, false, {});
+  CHECK(!bad_res.ok);
+  CHECK(!bad_res.error.empty());
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
+}  // namespace
+
+int main() {
+  TestSha256Vectors();
+  TestParseGuestShaderContainerVsAndPs();
+  TestParseGuestShaderRuntimeObjectVsAndPs();
+  TestDiskCacheRoundtripAndCorruption();
+  if (g_failures != 0) {
+    std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
+    return 1;
+  }
+  std::printf("PASSED: %d checks, 0 failures\n", g_checks);
+  return 0;
+}
