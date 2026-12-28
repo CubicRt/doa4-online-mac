@@ -113,6 +113,30 @@ static void TestFrameRatesAndUnlockedGate() {
   { auto x = s; x.retail_online = 1; x.fight_phase = 4; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.retail_online = 1; x.replay_flag = 1; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.retail_online = 1; x.freecam_active = true; CHECK(!SceneAllowsUnlocked(x)); }
+  // DOA ONLINE fullscreen spectator: fight_state=6, fight_phase=6, actual phase in received_phase (0x82FCC8E6).
+  {
+    auto sp = s;
+    sp.retail_online = 1;
+    sp.fight_state = kFightStateSpectate;
+    sp.fight_phase = kFightPhaseSpectate;
+    sp.received_phase = kFightPhaseActiveA;
+    CHECK(SceneAllowsUnlocked(sp));
+    sp.received_phase = kFightPhaseActiveB;
+    CHECK(SceneAllowsUnlocked(sp));
+    // Spectator stands down in intro/KO/outro/idle received phases, lobby PIP TV (scene_state=2), stalls, pause menu, slow-mo, or offline.
+    { auto x = sp; x.received_phase = 0; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.received_phase = 1; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.received_phase = 4; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.received_phase = 5; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.scene_state = 2; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.pause_flag = 1; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.pause_menu = 1; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.time_scale = 0.5f; CHECK(!SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.retail_online = 0; CHECK(!SceneAllowsUnlocked(x)); }
+    // Camera/presentation transiently swaps fight_phase 6 -> received_phase; still gated on received_phase 2/3.
+    { auto x = sp; x.fight_phase = kFightPhaseActiveA; CHECK(SceneAllowsUnlocked(x)); }
+    { auto x = sp; x.fight_phase = kFightPhaseActiveA; x.received_phase = 4; CHECK(!SceneAllowsUnlocked(x)); }
+  }
   { auto x = s; x.np_online = true; CHECK(SceneAllowsUnlocked(x)); }
   { auto x = s; x.time_scale = 0.5f; CHECK(!SceneAllowsUnlocked(x)); }
   { auto x = s; x.time_scale = std::nanf(""); CHECK(!SceneAllowsUnlocked(x)); }

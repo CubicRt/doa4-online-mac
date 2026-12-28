@@ -3684,6 +3684,7 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.scene_state = base[doa4::unlocked_fps::kSceneStateAddr];
     ss.fight_state = base[doa4::unlocked_fps::kFightStateAddr];
     ss.fight_phase = base[doa4::unlocked_fps::kFightPhaseAddr];
+    ss.received_phase = base[doa4::unlocked_fps::kReceivedPhaseAddr];
     ss.pause_flag = base[doa4::unlocked_fps::kPauseFlagAddr];
     ss.pause_menu = base[doa4::unlocked_fps::kPauseMenuStateAddr];
     ss.replay_flag = base[doa4::unlocked_fps::kReplayFlagAddr];
@@ -3702,13 +3703,14 @@ REX_HOOK_RAW(sub_824F4498) {
                            (uint64_t(ss.fight_phase) << 16) | (uint64_t(ss.pause_flag) << 24) |
                            (uint64_t(ss.replay_flag) << 32) | (uint64_t(ss.retail_online != 0) << 40) |
                            (uint64_t(ss.time_scale >= 0.99f) << 41) | (uint64_t(ss.np_online) << 42) |
-                           (uint64_t(allows) << 43) | (uint64_t(ss.pause_menu != 0) << 44);
+                           (uint64_t(allows) << 43) | (uint64_t(ss.pause_menu != 0) << 44) |
+                           (uint64_t(ss.received_phase) << 45);
       if (sig != prev_sig) {
         prev_sig = sig;
         REXLOG_INFO(
-            "[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} pause={} pmenu={} replay={} ronline={} tscale={:.3f} nponline={}",
-            uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.pause_flag, ss.pause_menu,
-            ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
+            "[doa4][UF] scene frame={} allows={} scene={} fstate={} fphase={} rphase={} pause={} pmenu={} replay={} ronline={} tscale={:.3f} nponline={}",
+            uf_scene_frame, allows, ss.scene_state, ss.fight_state, ss.fight_phase, ss.received_phase, ss.pause_flag,
+            ss.pause_menu, ss.replay_flag, ss.retail_online, ss.time_scale, ss.np_online);
       }
     }
     rex::gpu::unlocked::SetSceneAllows(allows, uf_scene_frame++);
