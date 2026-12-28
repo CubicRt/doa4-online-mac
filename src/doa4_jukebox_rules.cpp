@@ -55,17 +55,17 @@ Resolution PlaylistEngine::Resolve(const PlayContext& ctx, const Config& cfg,
     return ResolveSlot(cfg.menu_slot, ctx, cfg, catalog, rng_seed_step);
   }
 
-  // 4. Sparring / Training (with Crash Club exception on stage 0x13 mode 0x0A).
+  // 4. Zack's Shop always keeps retail audio (even if a stale sparring game_mode is set).
+  if (ctx.cue_id == kCueShop) {
+    return {Resolution::Action::kKeepRetail, {}};
+  }
+
+  // 5. Sparring / Training (with Crash Club exception on stage 0x13 mode 0x0A).
   if (IsSparringContext(ctx)) {
     if (ctx.stage_id == kStageCrashClub && ctx.game_mode == 0x0Au && cfg.keep_crash_club) {
       return {Resolution::Action::kKeepRetail, {}};
     }
     return ResolveSlot(cfg.sparring_slot, ctx, cfg, catalog, rng_seed_step);
-  }
-
-  // 5. Zack's Shop always keeps retail audio.
-  if (ctx.cue_id == kCueShop) {
-    return {Resolution::Action::kKeepRetail, {}};
   }
 
   // 6. Story / Time Attack.

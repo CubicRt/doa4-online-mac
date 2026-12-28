@@ -153,10 +153,15 @@ void TestPreviewCutsceneShop() {
     }
   }
 
-  // Zack's Shop (0x80000020) always keeps retail.
+  // Zack's Shop (0x80000020) always keeps retail, even with stale sparring game_mode.
   {
-    const PlayContext ctx{0x80000020u, 0, 0, false, false};
-    CHECK(engine.Resolve(ctx, cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
+    for (uint8_t mode : {uint8_t(0), uint8_t(9), uint8_t(10), uint8_t(0x1B)}) {
+      const PlayContext ctx{kCueShop, mode, 0, false, false};
+      cfg.sparring_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_ks"};
+      CHECK(engine.Resolve(ctx, cfg, env.catalog, 4).action == Resolution::Action::kKeepRetail);
+      cfg.sparring_slot = {SlotMode::kPlaylist, ""};
+      CHECK(engine.Resolve(ctx, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
+    }
   }
 }
 

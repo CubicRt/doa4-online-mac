@@ -309,13 +309,51 @@ void TestManifestAndCatalogLoad() {
   CHECK(!ReadGameManifest(doa2u_dir / "v2.json", doa2u_dir).has_value());
   CHECK(!ReadGameManifest(doa2u_dir / "nonexistent.json", doa2u_dir).has_value());
 
-  // Catalog::Load checks DOA4 XWB and DOA2U manifest.
+  // Unrecognized or non-string "format" entries are skipped; omitted "format" preserves
+  // curated DOAX2 MP3/WAV formats (and infers from extension for ReadGameManifest).
+  const fs::path doax2_dir = user_data / "jukebox" / "doax2";
+  CHECK(WriteTextFile(doax2_dir / "BWitched.mp3", "MP3"));
+  CHECK(WriteTextFile(doax2_dir / "bgm_ending.wav", "WAV"));
+  CHECK(WriteTextFile(doax2_dir / "bgm_poledance_full.bin", "WAV"));
+  CHECK(WriteTextFile(doax2_dir / "bad_fmt.ogg", "OGG"));
+  CHECK(WriteTextFile(doax2_dir / "manifest.json",
+                      R"({"version":1,"game":"doax2","tracks":[)"
+                      R"({"id":"doax2:bgm_rmx_hak","file":"bad_fmt.ogg","format":"ogg"},)"
+                      R"({"id":"doax2:BahaMen1","file":"bad_fmt.ogg","format":123},)"
+                      R"({"id":"doax2:BWitched","file":"BWitched.mp3"},)"
+                      R"({"id":"doax2:bgm_ending","file":"bgm_ending.wav"},)"
+                      R"({"id":"doax2:bgm_poledance_full","file":"bgm_poledance_full.bin"}]})"));
+  auto x2_read = ReadGameManifest(doax2_dir / "manifest.json", doax2_dir);
+  CHECK(x2_read.has_value());
+  if (x2_read) {
+    CHECK(x2_read->size() == 3u);
+    if (x2_read->size() == 3u) {
+      CHECK((*x2_read)[0].id == "doax2:BWitched");
+      CHECK((*x2_read)[0].format == AudioFormat::kMp3);
+      CHECK((*x2_read)[1].id == "doax2:bgm_ending");
+      CHECK((*x2_read)[1].format == AudioFormat::kWav);
+      CHECK((*x2_read)[2].id == "doax2:bgm_poledance_full");
+    }
+  }
+
+  // Catalog::Load checks DOA4 XWB, DOA2U manifest, and DOAX2 format preservation.
   Catalog catalog;
   catalog.Load(game_root, user_data);
   CHECK(catalog.ImportedCount(Game::kDoa4) == 46u);
   CHECK(catalog.ImportedCount(Game::kDoa2u) == 1u);
   CHECK(catalog.ImportedCount(Game::kDoa3) == 0u);
-  CHECK(catalog.ImportedCount(Game::kDoaX2) == 0u);
+  CHECK(catalog.ImportedCount(Game::kDoaX2) == 3u);
+
+  const TrackInfo* x2_mp3 = catalog.FindById("doax2:BWitched");
+  CHECK(x2_mp3 != nullptr && x2_mp3->available && x2_mp3->format == AudioFormat::kMp3);
+  const TrackInfo* x2_wav = catalog.FindById("doax2:bgm_ending");
+  CHECK(x2_wav != nullptr && x2_wav->available && x2_wav->format == AudioFormat::kWav);
+  const TrackInfo* x2_wav_bin = catalog.FindById("doax2:bgm_poledance_full");
+  CHECK(x2_wav_bin != nullptr && x2_wav_bin->available && x2_wav_bin->format == AudioFormat::kWav);
+  const TrackInfo* x2_bad_ogg = catalog.FindById("doax2:bgm_rmx_hak");
+  CHECK(x2_bad_ogg != nullptr && !x2_bad_ogg->available && x2_bad_ogg->format == AudioFormat::kWav);
+  const TrackInfo* x2_bad_num = catalog.FindById("doax2:BahaMen1");
+  CHECK(x2_bad_num != nullptr && !x2_bad_num->available && x2_bad_num->format == AudioFormat::kMp3);
 
   const TrackInfo* ks = catalog.FindById("doa2u:bgm_doa2_ks");
   CHECK(ks != nullptr);

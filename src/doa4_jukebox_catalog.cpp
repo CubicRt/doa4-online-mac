@@ -40,6 +40,27 @@ std::optional<AudioFormat> ParseFormat(std::string_view s) {
   return std::nullopt;
 }
 
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b);
+
+std::optional<AudioFormat> InferFormatFromExtension(std::string_view rel_path) {
+  const size_t slash = rel_path.find_last_of("/\\");
+  const size_t dot = rel_path.find_last_of('.');
+  if (dot == std::string_view::npos || (slash != std::string_view::npos && dot < slash)) {
+    return std::nullopt;
+  }
+  const std::string_view ext = rel_path.substr(dot);
+  if (EqualsIgnoreCaseAscii(ext, ".mp3")) return AudioFormat::kMp3;
+  if (EqualsIgnoreCaseAscii(ext, ".wav")) return AudioFormat::kWav;
+  if (EqualsIgnoreCaseAscii(ext, ".adx")) return AudioFormat::kAdx;
+  if (EqualsIgnoreCaseAscii(ext, ".xwb")) return AudioFormat::kDoa4Xwb;
+  return std::nullopt;
+}
+
+struct ParsedManifestEntry {
+  TrackInfo info;
+  bool has_explicit_format = false;
+};
+
 bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i) {
@@ -450,8 +471,10 @@ bool WriteGameManifest(const fs::path& path, Game game, const std::vector<TrackI
   return doa4::durable::WriteFile(path, out).empty();
 }
 
-std::optional<std::vector<TrackInfo>> ReadGameManifest(const fs::path& path,
-                                                       const fs::path& track_dir) {
+namespace {
+
+std::optional<std::vector<ParsedManifestEntry>> ReadGameManifestEntries(
+    const fs::path& path, const fs::path& track_dir) {
   std::error_code ec;
   if (!fs::is_regular_file(path, ec) || ec) return std::nullopt;
   const uint64_t fsz = fs::file_size(path, ec);
@@ -480,7 +503,7 @@ std::optional<std::vector<TrackInfo>> ReadGameManifest(const fs::path& path,
   const auto* tracks_v = root->Find("tracks");
   if (!tracks_v || !tracks_v->IsArray()) return std::nullopt;
 
-  std::vector<TrackInfo> result;
+  std::vector<ParsedManifestEntry> result;
   result.reserve(tracks_v->arr_val.size());
 
   for (const auto& item : tracks_v->arr_val) {
@@ -491,14 +514,21 @@ std::optional<std::vector<TrackInfo>> ReadGameManifest(const fs::path& path,
     if (!file_v || !file_v->IsString()) continue;
     if (!IsSafeRelativeManifestPath(file_v->str_val)) continue;
 
-    TrackInfo info;
+    ParsedManifestEntry parsed;
+    TrackInfo& info = parsed.info;
     info.id = id_v->str_val;
     info.game = *game;
     if (const auto* v = item.Find("title"); v && v->IsString()) info.title = v->str_val;
     if (const auto* v = item.Find("subtitle"); v && v->IsString()) info.subtitle = v->str_val;
     if (const auto* v = item.Find("category"); v && v->IsString()) info.category = v->str_val;
-    if (const auto* v = item.Find("format"); v && v->IsString()) {
-      if (const auto fmt = ParseFormat(v->str_val)) info.format = *fmt;
+    if (const auto* v = item.Find("format")) {
+      if (!v->IsString()) continue;
+      const auto fmt = ParseFormat(v->str_val);
+      if (!fmt) continue;
+      info.format = *fmt;
+      parsed.has_explicit_format = true;
+    } else if (const auto inferred = InferFormatFromExtension(file_v->str_val)) {
+      info.format = *inferred;
     } else {
       info.format = (*game == Game::kDoa4) ? AudioFormat::kDoa4Xwb : AudioFormat::kAdx;
     }
@@ -519,9 +549,23 @@ std::optional<std::vector<TrackInfo>> ReadGameManifest(const fs::path& path,
     info.file_path = track_dir / doa4::PathFromUtf8(file_v->str_val);
     ec.clear();
     info.available = fs::is_regular_file(info.file_path, ec) && !ec;
-    result.push_back(std::move(info));
+    result.push_back(std::move(parsed));
   }
 
+  return result;
+}
+
+}  // namespace
+
+std::optional<std::vector<TrackInfo>> ReadGameManifest(const fs::path& path,
+                                                       const fs::path& track_dir) {
+  auto entries = ReadGameManifestEntries(path, track_dir);
+  if (!entries) return std::nullopt;
+  std::vector<TrackInfo> result;
+  result.reserve(entries->size());
+  for (auto& entry : *entries) {
+    result.push_back(std::move(entry.info));
+  }
   return result;
 }
 
@@ -653,11 +697,12 @@ void Catalog::Load(const fs::path& game_root, const fs::path& user_data) {
     for (Game g : imported_games) {
       const fs::path game_dir = jb_root / GameKey(g);
       const fs::path manifest_path = game_dir / "manifest.json";
-      const auto manifest_tracks = ReadGameManifest(manifest_path, game_dir);
+      const auto manifest_tracks = ReadGameManifestEntries(manifest_path, game_dir);
       if (!manifest_tracks) continue;
 
       std::vector<TrackInfo> extras;
-      for (const TrackInfo& m : *manifest_tracks) {
+      for (const ParsedManifestEntry& entry : *manifest_tracks) {
+        const TrackInfo& m = entry.info;
         if (m.game != g) continue;
         const auto it = index_by_id_.find(m.id);
         if (it != index_by_id_.end() && tracks_[it->second].game == g) {
@@ -665,7 +710,7 @@ void Catalog::Load(const fs::path& game_root, const fs::path& user_data) {
           if (!m.title.empty()) dst.title = m.title;
           if (!m.subtitle.empty()) dst.subtitle = m.subtitle;
           if (!m.category.empty()) dst.category = m.category;
-          dst.format = m.format;
+          if (entry.has_explicit_format) dst.format = m.format;
           dst.file_path = m.file_path;
           dst.available = m.available;
           if (m.sample_rate > 0) dst.sample_rate = m.sample_rate;
