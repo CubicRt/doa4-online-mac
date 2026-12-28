@@ -17,6 +17,8 @@ struct DecodedTextureInfo {
   uint32_t row_pitch_bytes = 0;
   NativeTextureFormat format = NativeTextureFormat::kUnknown;
   uint8_t swizzle[4] = {0, 1, 2, 3};
+  uint8_t format_swizzle[4] = {0u, 1u, 2u, 3u};
+  uint8_t decoded_signed_mask = 0u;
   NativeTextureDimension dimension = NativeTextureDimension::k2D;
   uint32_t depth_or_layers = 1;
 };

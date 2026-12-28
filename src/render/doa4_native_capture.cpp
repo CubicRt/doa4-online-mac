@@ -365,26 +365,6 @@ uint32_t ReadTexBaseFlush(uint8_t* base, uint32_t tex_addr, uint32_t slot, const
   return kTexBaseFlushCleanValue;
 }
 
-constexpr bool IsFloatTextureFormat(NativeTextureFormat fmt) noexcept {
-  return fmt == NativeTextureFormat::kR16Float || fmt == NativeTextureFormat::kR16G16Float ||
-         fmt == NativeTextureFormat::kR16G16B16A16Float || fmt == NativeTextureFormat::kR32Float;
-}
-
-constexpr uint32_t SnormHardwareChannels(NativeTextureFormat fmt) noexcept {
-  switch (fmt) {
-    case NativeTextureFormat::kR8Snorm:
-      return 1u;
-    case NativeTextureFormat::kR8G8Snorm:
-    case NativeTextureFormat::kR16G16Snorm:
-      return 2u;
-    case NativeTextureFormat::kR8G8B8A8Snorm:
-    case NativeTextureFormat::kR16G16B16A16Snorm:
-      return 4u;
-    default:
-      return 0u;
-  }
-}
-
 bool ExtractExecFields(const rex::xenos::ucode::ControlFlowInstruction& cf,
                        uint32_t& out_addr,
                        uint32_t& out_count,
@@ -658,6 +638,7 @@ void CaptureTexSlotLocked(CaptureState& state,
   out_tb.sampler_key = DecodeSamplerKey(fetch[0], fetch[3]);
   out_tb.lod_bias =
       static_cast<float>(static_cast<int32_t>(fetch[4] << 10u) >> 22) * (1.0f / 32.0f);
+  out_tb.exp_adjust_scale = DecodeTextureExpAdjustScale(fetch[3]);
 
   if (tex_addr == 0u) {
     return;
@@ -677,9 +658,11 @@ void CaptureTexSlotLocked(CaptureState& state,
     return;
   }
 
+  uint8_t guest_swizzle[4]{};
+  uint8_t guest_sign_mode[4]{};
   for (uint32_t c = 0u; c < 4u; ++c) {
-    out_tb.swizzle[c] = DecodeSwizzleChannel(fetch[3], c);
-    out_tb.sign_mode[c] = static_cast<uint8_t>((fetch[0] >> (2u + c * 2u)) & 3u);
+    guest_swizzle[c] = DecodeSwizzleChannel(fetch[3], c);
+    guest_sign_mode[c] = static_cast<uint8_t>((fetch[0] >> (2u + c * 2u)) & 3u);
   }
 
   DecodedTextureInfo info{};
@@ -690,24 +673,10 @@ void CaptureTexSlotLocked(CaptureState& state,
   out_tb.dims[0] = info.width;
   out_tb.dims[1] = info.height;
   out_tb.dims[2] = info.depth_or_layers;
-  const uint32_t snorm_ch = SnormHardwareChannels(info.format);
-  if (snorm_ch > 0u) {
-    for (uint32_t c = 0u; c < snorm_ch; ++c) {
-      if (out_tb.sign_mode[c] == 1u) {
-        out_tb.sign_mode[c] = 0u;
-      }
-    }
-    out_tb.is_unorm_signed_int = false;
-  } else if (!IsFloatTextureFormat(info.format)) {
-    bool any_signed = false;
-    for (uint32_t c = 0u; c < 4u; ++c) {
-      if (out_tb.sign_mode[c] == 1u) {
-        any_signed = true;
-        break;
-      }
-    }
-    out_tb.is_unorm_signed_int = any_signed;
-  }
+  ResolveGuestTextureSwizzleAndSigns(guest_swizzle, guest_sign_mode, info.format_swizzle,
+                                     info.decoded_signed_mask, info.decoded_signed_mask == 0u,
+                                     out_tb.swizzle, out_tb.sign_mode,
+                                     out_tb.is_unorm_signed_int);
 
   const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, guest_slot, "3d");
   const bool dirty =

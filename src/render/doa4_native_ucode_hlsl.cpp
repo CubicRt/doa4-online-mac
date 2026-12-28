@@ -1014,20 +1014,24 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
        << "  else if (sel == 5u) r = 1.0;\n"
        << "  return r;\n"
        << "}\n"
-       << "float4 xe_apply_tex_swiz(float4 v, uint packed) {\n"
+       << "float4 xe_apply_tex_swiz(float4 v, uint4 swiz_pack) {\n"
        << "  float4 r = v;\n"
+       << "  uint packed = swiz_pack.x;\n"
        << "  if ((packed & 0x100000u) != 0u) {\n"
        << "    bool signed_int = (packed & 0x200000u) != 0u;\n"
-       << "    float4 s = float4(\n"
-       << "      xe_apply_sign(v.x, (packed >> 12u) & 3u, signed_int),\n"
-       << "      xe_apply_sign(v.y, (packed >> 14u) & 3u, signed_int),\n"
-       << "      xe_apply_sign(v.z, (packed >> 16u) & 3u, signed_int),\n"
-       << "      xe_apply_sign(v.w, (packed >> 18u) & 3u, signed_int));\n"
+       << "    float4 c = float4(\n"
+       << "      xe_sel_comp(v, (packed >> 0u) & 7u),\n"
+       << "      xe_sel_comp(v, (packed >> 3u) & 7u),\n"
+       << "      xe_sel_comp(v, (packed >> 6u) & 7u),\n"
+       << "      xe_sel_comp(v, (packed >> 9u) & 7u));\n"
        << "    r = float4(\n"
-       << "      xe_sel_comp(s, (packed >> 0u) & 7u),\n"
-       << "      xe_sel_comp(s, (packed >> 3u) & 7u),\n"
-       << "      xe_sel_comp(s, (packed >> 6u) & 7u),\n"
-       << "      xe_sel_comp(s, (packed >> 9u) & 7u));\n"
+       << "      xe_apply_sign(c.x, (packed >> 12u) & 3u, signed_int),\n"
+       << "      xe_apply_sign(c.y, (packed >> 14u) & 3u, signed_int),\n"
+       << "      xe_apply_sign(c.z, (packed >> 16u) & 3u, signed_int),\n"
+       << "      xe_apply_sign(c.w, (packed >> 18u) & 3u, signed_int));\n"
+       << "  }\n"
+       << "  if (swiz_pack.y != 0u) {\n"
+       << "    r *= asfloat(swiz_pack.y);\n"
        << "  }\n"
        << "  return r;\n"
        << "}\n";
@@ -1855,7 +1859,7 @@ void EmitTfetchInstruction(std::ostringstream& ss,
   const auto sit = st.sampler_key_to_host.find(key);
   const uint32_t host = (sit != st.sampler_key_to_host.end()) ? sit->second : 0u;
   const std::string dims_var = "tex_dims[" + std::to_string(host) + "]";
-  const std::string swiz_var = "tex_swiz[" + std::to_string(host) + "].x";
+  const std::string swiz_var = "tex_swiz[" + std::to_string(host) + "]";
   const std::string tex_var = "tex_" + std::to_string(host);
   const std::string smp_var = "smp_" + std::to_string(host);
 

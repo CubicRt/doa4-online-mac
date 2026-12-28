@@ -677,6 +677,62 @@ struct Draw3DVfSlot {
   uint8_t endian = 0;
 };
 
+// Xenos TextureFetch dword_3: exp_adjust is a 6-bit signed exponent at bits 13..18.
+constexpr float DecodeTextureExpAdjustScale(uint32_t fetch_dw3) noexcept {
+  const int32_t exp = static_cast<int32_t>(fetch_dw3 << 13u) >> 26;
+  if (exp == 0) {
+    return 1.0f;
+  }
+  float scale = 1.0f;
+  if (exp > 0) {
+    for (int32_t i = 0; i < exp; ++i) {
+      scale *= 2.0f;
+    }
+  } else {
+    for (int32_t i = 0; i < -exp; ++i) {
+      scale *= 0.5f;
+    }
+  }
+  return scale;
+}
+
+// Composes guest TextureFetch swizzle through a format's implicit swizzle (e.g. RRRR, RGGG, RGBB),
+// maps pre-swizzle guest sign modes onto the post-swizzle output lanes (forcing sign 0 on constant
+// 0/1 lanes), and clears sign_mode==1 on channels already decoded as signed SNORM/float texels.
+inline void ResolveGuestTextureSwizzleAndSigns(const uint8_t guest_swizzle[4],
+                                               const uint8_t guest_sign_mode[4],
+                                               const uint8_t format_swizzle[4],
+                                               uint8_t decoded_signed_mask,
+                                               bool is_unorm_fallback_int,
+                                               uint8_t out_swizzle[4],
+                                               uint8_t out_sign_mode[4],
+                                               bool& out_is_unorm_signed_int) noexcept {
+  bool any_unorm_signed = false;
+  for (uint32_t c = 0u; c < 4u; ++c) {
+    const uint8_t gs = guest_swizzle[c] >= 6u ? 5u : guest_swizzle[c];
+    if (gs >= 4u) {
+      out_swizzle[c] = gs;
+      out_sign_mode[c] = 0u;
+      continue;
+    }
+    const uint8_t fs = format_swizzle[gs] >= 6u ? 5u : format_swizzle[gs];
+    out_swizzle[c] = fs;
+    if (fs >= 4u) {
+      out_sign_mode[c] = 0u;
+      continue;
+    }
+    uint8_t sgn = guest_sign_mode[gs] & 0x03u;
+    if (sgn == 1u && (decoded_signed_mask & (1u << fs)) != 0u) {
+      sgn = 0u;
+    }
+    if (sgn == 1u && is_unorm_fallback_int) {
+      any_unorm_signed = true;
+    }
+    out_sign_mode[c] = sgn;
+  }
+  out_is_unorm_signed_int = is_unorm_fallback_int && any_unorm_signed;
+}
+
 struct Draw3DTexBinding {
   uint64_t tex_key = 0;
   uint32_t rt_alias = 0;
@@ -687,6 +743,7 @@ struct Draw3DTexBinding {
   uint8_t sign_mode[4] = {0u, 0u, 0u, 0u};
   uint32_t dims[3] = {1u, 1u, 1u};
   float lod_bias = 0.0f;
+  float exp_adjust_scale = 1.0f;
 };
 
 struct Draw3DCmd {

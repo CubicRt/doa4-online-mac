@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,14 @@ enum class UnpackKind : uint8_t {
   k4444,
   kCtx1,
   kDxt3a,
+  kDxt5aSigned,
+  kDxnSigned,
+  kDxnMixed,
+  kPromote8_8ToFp16,
+  kPromote8_8_8_8ToFp16,
+  kPromote16_16ToFp16,
+  kPromote16_16_16_16ToFp16,
+  kPromote2_10_10_10ToFp16,
 };
 
 struct FormatMapping {
@@ -91,28 +100,137 @@ constexpr FormatMapping MapTextureFormat(rex::xenos::TextureFormat fmt) noexcept
   }
 }
 
-constexpr NativeTextureFormat ApplySignedFormat(
-    rex::xenos::TextureFormat guest_fmt,
-    NativeTextureFormat base_fmt,
-    const rex::xenos::TextureFetch& fetch) noexcept {
+constexpr void MapFormatSwizzle(rex::xenos::TextureFormat fmt, uint8_t out[4]) noexcept {
+  switch (fmt) {
+    case rex::xenos::TextureFormat::k_8:
+    case rex::xenos::TextureFormat::k_DXT3A:
+    case rex::xenos::TextureFormat::k_DXT5A:
+    case rex::xenos::TextureFormat::k_16_FLOAT:
+    case rex::xenos::TextureFormat::k_32_FLOAT:
+      out[0] = 0u;
+      out[1] = 0u;
+      out[2] = 0u;
+      out[3] = 0u;
+      return;
+    case rex::xenos::TextureFormat::k_8_8:
+    case rex::xenos::TextureFormat::k_16_16:
+    case rex::xenos::TextureFormat::k_16_16_FLOAT:
+    case rex::xenos::TextureFormat::k_DXN:
+    case rex::xenos::TextureFormat::k_CTX1:
+      out[0] = 0u;
+      out[1] = 1u;
+      out[2] = 1u;
+      out[3] = 1u;
+      return;
+    case rex::xenos::TextureFormat::k_5_6_5:
+      out[0] = 0u;
+      out[1] = 1u;
+      out[2] = 2u;
+      out[3] = 2u;
+      return;
+    default:
+      out[0] = 0u;
+      out[1] = 1u;
+      out[2] = 2u;
+      out[3] = 3u;
+      return;
+  }
+}
+
+constexpr bool IsHardwareSignedOrFloatFormat(NativeTextureFormat fmt) noexcept {
+  switch (fmt) {
+    case NativeTextureFormat::kR8Snorm:
+    case NativeTextureFormat::kR8G8Snorm:
+    case NativeTextureFormat::kR8G8B8A8Snorm:
+    case NativeTextureFormat::kR16G16Snorm:
+    case NativeTextureFormat::kR16G16B16A16Snorm:
+    case NativeTextureFormat::kR16Float:
+    case NativeTextureFormat::kR16G16Float:
+    case NativeTextureFormat::kR16G16B16A16Float:
+    case NativeTextureFormat::kR32Float:
+      return true;
+    default:
+      return false;
+  }
+}
+
+constexpr FormatMapping ResolveFormatMapping(rex::xenos::TextureFormat guest_fmt,
+                                             FormatMapping base,
+                                             const rex::xenos::TextureFetch& fetch) noexcept {
   const bool sx = (fetch.sign_x == rex::xenos::TextureSign::kSigned);
   const bool sy = (fetch.sign_y == rex::xenos::TextureSign::kSigned);
   const bool sz = (fetch.sign_z == rex::xenos::TextureSign::kSigned);
   const bool sw = (fetch.sign_w == rex::xenos::TextureSign::kSigned);
   switch (guest_fmt) {
     case rex::xenos::TextureFormat::k_8:
-      return sx ? NativeTextureFormat::kR8Snorm : base_fmt;
+      if (sx) {
+        return {NativeTextureFormat::kR8Snorm, 1u, UnpackKind::kNone, false};
+      }
+      return base;
     case rex::xenos::TextureFormat::k_8_8:
-    case rex::xenos::TextureFormat::k_CTX1:
-      return (sx && sy) ? NativeTextureFormat::kR8G8Snorm : base_fmt;
+      if (sx && sy) {
+        return {NativeTextureFormat::kR8G8Snorm, 2u, UnpackKind::kNone, false};
+      }
+      if (sx || sy) {
+        return {NativeTextureFormat::kR16G16Float, 4u, UnpackKind::kPromote8_8ToFp16, false};
+      }
+      return base;
     case rex::xenos::TextureFormat::k_8_8_8_8:
-      return (sx && sy && sz && sw) ? NativeTextureFormat::kR8G8B8A8Snorm : base_fmt;
+    case rex::xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16:
+      if (sx && sy && sz && sw) {
+        return {NativeTextureFormat::kR8G8B8A8Snorm, 4u, UnpackKind::kNone, false};
+      }
+      if (sx || sy || sz || sw) {
+        return {NativeTextureFormat::kR16G16B16A16Float, 8u, UnpackKind::kPromote8_8_8_8ToFp16,
+                false};
+      }
+      return base;
     case rex::xenos::TextureFormat::k_16_16:
-      return (sx && sy) ? NativeTextureFormat::kR16G16Snorm : base_fmt;
+      if (sx && sy) {
+        return {NativeTextureFormat::kR16G16Snorm, 4u, UnpackKind::kNone, false};
+      }
+      if (sx || sy) {
+        return {NativeTextureFormat::kR16G16Float, 4u, UnpackKind::kPromote16_16ToFp16, false};
+      }
+      return base;
     case rex::xenos::TextureFormat::k_16_16_16_16:
-      return (sx && sy && sz && sw) ? NativeTextureFormat::kR16G16B16A16Snorm : base_fmt;
+      if (sx && sy && sz && sw) {
+        return {NativeTextureFormat::kR16G16B16A16Snorm, 8u, UnpackKind::kNone, false};
+      }
+      if (sx || sy || sz || sw) {
+        return {NativeTextureFormat::kR16G16B16A16Float, 8u, UnpackKind::kPromote16_16_16_16ToFp16,
+                false};
+      }
+      return base;
+    case rex::xenos::TextureFormat::k_2_10_10_10:
+      if (sx || sy || sz || sw) {
+        return {NativeTextureFormat::kR16G16B16A16Float, 8u, UnpackKind::kPromote2_10_10_10ToFp16,
+                false};
+      }
+      return base;
+    case rex::xenos::TextureFormat::k_CTX1:
+      if (sx && sy) {
+        return {NativeTextureFormat::kR8G8Snorm, 2u, UnpackKind::kCtx1, true};
+      }
+      if (sx || sy) {
+        return {NativeTextureFormat::kR16G16Float, 4u, UnpackKind::kCtx1, true};
+      }
+      return base;
+    case rex::xenos::TextureFormat::k_DXT5A:
+      if (sx) {
+        return {NativeTextureFormat::kR8Snorm, 1u, UnpackKind::kDxt5aSigned, true};
+      }
+      return base;
+    case rex::xenos::TextureFormat::k_DXN:
+      if (sx && sy) {
+        return {NativeTextureFormat::kR8G8Snorm, 2u, UnpackKind::kDxnSigned, true};
+      }
+      if (sx || sy) {
+        return {NativeTextureFormat::kR16G16Float, 4u, UnpackKind::kDxnMixed, true};
+      }
+      return base;
     default:
-      return base_fmt;
+      return base;
   }
 }
 
@@ -246,12 +364,79 @@ void Unpack16ToRgba8(UnpackKind kind,
   }
 }
 
+uint16_t FloatToHalfBits(float f) noexcept {
+  const uint32_t bits = std::bit_cast<uint32_t>(f);
+  const uint16_t sign = static_cast<uint16_t>((bits >> 16u) & 0x8000u);
+  const uint32_t raw_exp = (bits >> 23u) & 0xFFu;
+  uint32_t mant = bits & 0x7FFFFFu;
+  if (raw_exp == 0xFFu) {
+    return static_cast<uint16_t>(sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u));
+  }
+  const int32_t exp = static_cast<int32_t>(raw_exp) - 127 + 15;
+  if (exp <= 0) {
+    if (exp < -10) {
+      return sign;
+    }
+    mant |= 0x800000u;
+    const uint32_t shift = static_cast<uint32_t>(14 - exp);
+    const uint32_t half_bit = 1u << (shift - 1u);
+    const uint32_t rem_mask = (1u << shift) - 1u;
+    uint32_t res = mant >> shift;
+    const uint32_t rem = mant & rem_mask;
+    if (rem > half_bit || (rem == half_bit && (res & 1u) != 0u)) {
+      ++res;
+    }
+    return static_cast<uint16_t>(sign | res);
+  }
+  if (exp >= 31) {
+    return static_cast<uint16_t>(sign | 0x7C00u);
+  }
+  const uint32_t rem = mant & 0x1FFFu;
+  uint32_t res = (static_cast<uint32_t>(exp) << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (res & 1u) != 0u)) {
+    ++res;
+  }
+  return static_cast<uint16_t>(sign | res);
+}
+
+int8_t InterpSnorm8Thirds(int8_t a, int8_t b, int32_t wa, int32_t wb) noexcept {
+  const float val =
+      (static_cast<float>(wa) * static_cast<float>(a) +
+       static_cast<float>(wb) * static_cast<float>(b)) /
+      3.0f;
+  return static_cast<int8_t>(std::clamp<long>(std::lround(val), -128L, 127L));
+}
+
+void DecodeCtx1ChannelToFp16(uint8_t b0, uint8_t b1, bool is_signed, uint16_t out[4]) noexcept {
+  if (is_signed) {
+    const int8_t s0 = static_cast<int8_t>(b0);
+    const int8_t s1 = static_cast<int8_t>(b1);
+    const int8_t c[4] = {s0, s1, InterpSnorm8Thirds(s0, s1, 2, 1), InterpSnorm8Thirds(s0, s1, 1, 2)};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      out[i] = FloatToHalfBits(std::max(static_cast<float>(c[i]) / 127.0f, -1.0f));
+    }
+  } else {
+    const uint8_t c[4] = {
+        b0, b1,
+        static_cast<uint8_t>((2.0f / 3.0f) * static_cast<float>(b0) +
+                             (1.0f / 3.0f) * static_cast<float>(b1)),
+        static_cast<uint8_t>((1.0f / 3.0f) * static_cast<float>(b0) +
+                             (2.0f / 3.0f) * static_cast<float>(b1))};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      out[i] = FloatToHalfBits(static_cast<float>(c[i]) / 255.0f);
+    }
+  }
+}
+
 void UnpackCtx1Slice(const uint8_t* swapped_blocks,
                      uint64_t w_blk,
                      uint64_t h_blk,
                      uint32_t width,
                      uint32_t height,
                      uint32_t dst_row_pitch,
+                     bool is_signed_r,
+                     bool is_signed_g,
+                     bool to_fp16,
                      uint8_t* dst) {
   for (uint64_t by = 0u; by < h_blk; ++by) {
     const uint32_t copy_h =
@@ -259,19 +444,301 @@ void UnpackCtx1Slice(const uint8_t* swapped_blocks,
     for (uint64_t bx = 0u; bx < w_blk; ++bx) {
       const uint32_t copy_w =
           std::min<uint32_t>(4u, width - static_cast<uint32_t>(bx * 4u));
-      uint8_t block_out[4u * 4u * 2u]{};
-      // Pass kNone because swapped_blocks is already byte-swapped by SwapBytes (avoids SDK
-      // CopySwapBlock k16in32 overflow).
-      rex::xenos::ConvertTexelCTX1ToR8G8(
-          rex::xenos::Endian::kNone, block_out,
-          swapped_blocks + static_cast<size_t>((by * w_blk + bx) * 8u), 8u);
+      const uint8_t* blk = swapped_blocks + static_cast<size_t>((by * w_blk + bx) * 8u);
+      if (to_fp16) {
+        uint16_t cr[4]{};
+        uint16_t cg[4]{};
+        DecodeCtx1ChannelToFp16(blk[1], blk[3], is_signed_r, cr);
+        DecodeCtx1ChannelToFp16(blk[0], blk[2], is_signed_g, cg);
+        uint32_t xx = 0u;
+        std::memcpy(&xx, blk + 4u, sizeof(xx));
+        for (uint32_t oy = 0u; oy < copy_h; ++oy) {
+          uint8_t* out_row = dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch +
+                             static_cast<size_t>(bx * 4u) * 4u;
+          for (uint32_t ox = 0u; ox < copy_w; ++ox) {
+            const uint32_t sel = (xx >> ((ox + oy * 4u) * 2u)) & 3u;
+            const uint16_t rg[2] = {cr[sel], cg[sel]};
+            std::memcpy(out_row + static_cast<size_t>(ox) * 4u, rg, sizeof(rg));
+          }
+        }
+      } else if (is_signed_r && is_signed_g) {
+        const int8_t r0 = static_cast<int8_t>(blk[1]);
+        const int8_t r1 = static_cast<int8_t>(blk[3]);
+        const int8_t g0 = static_cast<int8_t>(blk[0]);
+        const int8_t g1 = static_cast<int8_t>(blk[2]);
+        const int8_t cr[4] = {r0, r1, InterpSnorm8Thirds(r0, r1, 2, 1),
+                              InterpSnorm8Thirds(r0, r1, 1, 2)};
+        const int8_t cg[4] = {g0, g1, InterpSnorm8Thirds(g0, g1, 2, 1),
+                              InterpSnorm8Thirds(g0, g1, 1, 2)};
+        uint32_t xx = 0u;
+        std::memcpy(&xx, blk + 4u, sizeof(xx));
+        for (uint32_t oy = 0u; oy < copy_h; ++oy) {
+          uint8_t* out_row = dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch +
+                             static_cast<size_t>(bx * 4u) * 2u;
+          for (uint32_t ox = 0u; ox < copy_w; ++ox) {
+            const uint32_t sel = (xx >> ((ox + oy * 4u) * 2u)) & 3u;
+            out_row[static_cast<size_t>(ox) * 2u + 0u] = static_cast<uint8_t>(cr[sel]);
+            out_row[static_cast<size_t>(ox) * 2u + 1u] = static_cast<uint8_t>(cg[sel]);
+          }
+        }
+      } else {
+        uint8_t block_out[4u * 4u * 2u]{};
+        // Pass kNone because swapped_blocks is already byte-swapped by SwapBytes (avoids SDK
+        // CopySwapBlock k16in32 overflow).
+        rex::xenos::ConvertTexelCTX1ToR8G8(rex::xenos::Endian::kNone, block_out, blk, 8u);
+        for (uint32_t oy = 0u; oy < copy_h; ++oy) {
+          std::memcpy(
+              dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch +
+                  static_cast<size_t>(bx * 4u) * 2u,
+              block_out + static_cast<size_t>(oy) * 8u,
+              static_cast<size_t>(copy_w) * 2u);
+        }
+      }
+    }
+  }
+}
+
+void UnpackBc4SignedBlock(const uint8_t blk[8], int8_t out[16]) noexcept {
+  const int32_t e0 = std::max<int32_t>(static_cast<int8_t>(blk[0]), -127);
+  const int32_t e1 = std::max<int32_t>(static_cast<int8_t>(blk[1]), -127);
+  int8_t palette[8]{};
+  palette[0] = static_cast<int8_t>(e0);
+  palette[1] = static_cast<int8_t>(e1);
+  if (e0 > e1) {
+    for (int32_t i = 0; i < 6; ++i) {
+      const float v = static_cast<float>((6 - i) * e0 + (1 + i) * e1) / 7.0f;
+      palette[2 + i] = static_cast<int8_t>(std::clamp<long>(std::lround(v), -127L, 127L));
+    }
+  } else {
+    for (int32_t i = 0; i < 4; ++i) {
+      const float v = static_cast<float>((4 - i) * e0 + (1 + i) * e1) / 5.0f;
+      palette[2 + i] = static_cast<int8_t>(std::clamp<long>(std::lround(v), -127L, 127L));
+    }
+    palette[6] = -127;
+    palette[7] = 127;
+  }
+  uint64_t idx_bits = 0u;
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    idx_bits |= static_cast<uint64_t>(blk[2u + i]) << (i * 8u);
+  }
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    out[i] = palette[(idx_bits >> (i * 3u)) & 0x07u];
+  }
+}
+
+void UnpackBc4UnsignedBlock(const uint8_t blk[8], uint8_t out[16]) noexcept {
+  const uint32_t e0 = blk[0];
+  const uint32_t e1 = blk[1];
+  uint8_t palette[8]{};
+  palette[0] = static_cast<uint8_t>(e0);
+  palette[1] = static_cast<uint8_t>(e1);
+  if (e0 > e1) {
+    for (uint32_t i = 0u; i < 6u; ++i) {
+      const float v = static_cast<float>((6u - i) * e0 + (1u + i) * e1) / 7.0f;
+      palette[2u + i] = static_cast<uint8_t>(std::clamp<long>(std::lround(v), 0L, 255L));
+    }
+  } else {
+    for (uint32_t i = 0u; i < 4u; ++i) {
+      const float v = static_cast<float>((4u - i) * e0 + (1u + i) * e1) / 5.0f;
+      palette[2u + i] = static_cast<uint8_t>(std::clamp<long>(std::lround(v), 0L, 255L));
+    }
+    palette[6] = 0u;
+    palette[7] = 255u;
+  }
+  uint64_t idx_bits = 0u;
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    idx_bits |= static_cast<uint64_t>(blk[2u + i]) << (i * 8u);
+  }
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    out[i] = palette[(idx_bits >> (i * 3u)) & 0x07u];
+  }
+}
+
+void UnpackDxt5aSignedSlice(const uint8_t* swapped_blocks,
+                            uint64_t w_blk,
+                            uint64_t h_blk,
+                            uint32_t width,
+                            uint32_t height,
+                            uint32_t dst_row_pitch,
+                            uint8_t* dst) noexcept {
+  for (uint64_t by = 0u; by < h_blk; ++by) {
+    const uint32_t copy_h =
+        std::min<uint32_t>(4u, height - static_cast<uint32_t>(by * 4u));
+    for (uint64_t bx = 0u; bx < w_blk; ++bx) {
+      const uint32_t copy_w =
+          std::min<uint32_t>(4u, width - static_cast<uint32_t>(bx * 4u));
+      const uint8_t* blk = swapped_blocks + static_cast<size_t>((by * w_blk + bx) * 8u);
+      int8_t block_out[16]{};
+      UnpackBc4SignedBlock(blk, block_out);
       for (uint32_t oy = 0u; oy < copy_h; ++oy) {
         std::memcpy(
-            dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch +
-                static_cast<size_t>(bx * 4u) * 2u,
-            block_out + static_cast<size_t>(oy) * 8u,
-            static_cast<size_t>(copy_w) * 2u);
+            dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch + static_cast<size_t>(bx * 4u),
+            block_out + static_cast<size_t>(oy) * 4u, copy_w);
       }
+    }
+  }
+}
+
+void UnpackDxnSignedSlice(const uint8_t* swapped_blocks,
+                          uint64_t w_blk,
+                          uint64_t h_blk,
+                          uint32_t width,
+                          uint32_t height,
+                          uint32_t dst_row_pitch,
+                          uint8_t* dst) noexcept {
+  for (uint64_t by = 0u; by < h_blk; ++by) {
+    const uint32_t copy_h =
+        std::min<uint32_t>(4u, height - static_cast<uint32_t>(by * 4u));
+    for (uint64_t bx = 0u; bx < w_blk; ++bx) {
+      const uint32_t copy_w =
+          std::min<uint32_t>(4u, width - static_cast<uint32_t>(bx * 4u));
+      const uint8_t* blk = swapped_blocks + static_cast<size_t>((by * w_blk + bx) * 16u);
+      int8_t r_out[16]{};
+      int8_t g_out[16]{};
+      UnpackBc4SignedBlock(blk, r_out);
+      UnpackBc4SignedBlock(blk + 8u, g_out);
+      for (uint32_t oy = 0u; oy < copy_h; ++oy) {
+        uint8_t* out_row = dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch +
+                           static_cast<size_t>(bx * 4u) * 2u;
+        for (uint32_t ox = 0u; ox < copy_w; ++ox) {
+          out_row[static_cast<size_t>(ox) * 2u + 0u] =
+              static_cast<uint8_t>(r_out[oy * 4u + ox]);
+          out_row[static_cast<size_t>(ox) * 2u + 1u] =
+              static_cast<uint8_t>(g_out[oy * 4u + ox]);
+        }
+      }
+    }
+  }
+}
+
+void UnpackDxnMixedSlice(const uint8_t* swapped_blocks,
+                         uint64_t w_blk,
+                         uint64_t h_blk,
+                         uint32_t width,
+                         uint32_t height,
+                         uint32_t dst_row_pitch,
+                         bool is_signed_r,
+                         bool is_signed_g,
+                         uint8_t* dst) noexcept {
+  for (uint64_t by = 0u; by < h_blk; ++by) {
+    const uint32_t copy_h =
+        std::min<uint32_t>(4u, height - static_cast<uint32_t>(by * 4u));
+    for (uint64_t bx = 0u; bx < w_blk; ++bx) {
+      const uint32_t copy_w =
+          std::min<uint32_t>(4u, width - static_cast<uint32_t>(bx * 4u));
+      const uint8_t* blk = swapped_blocks + static_cast<size_t>((by * w_blk + bx) * 16u);
+      int8_t rs[16]{};
+      uint8_t ru[16]{};
+      int8_t gs[16]{};
+      uint8_t gu[16]{};
+      if (is_signed_r) {
+        UnpackBc4SignedBlock(blk, rs);
+      } else {
+        UnpackBc4UnsignedBlock(blk, ru);
+      }
+      if (is_signed_g) {
+        UnpackBc4SignedBlock(blk + 8u, gs);
+      } else {
+        UnpackBc4UnsignedBlock(blk + 8u, gu);
+      }
+      for (uint32_t oy = 0u; oy < copy_h; ++oy) {
+        uint8_t* out_row = dst + static_cast<size_t>(by * 4u + oy) * dst_row_pitch +
+                           static_cast<size_t>(bx * 4u) * 4u;
+        for (uint32_t ox = 0u; ox < copy_w; ++ox) {
+          const uint32_t idx = oy * 4u + ox;
+          const float rf = is_signed_r ? std::max(static_cast<float>(rs[idx]) / 127.0f, -1.0f)
+                                       : (static_cast<float>(ru[idx]) / 255.0f);
+          const float gf = is_signed_g ? std::max(static_cast<float>(gs[idx]) / 127.0f, -1.0f)
+                                       : (static_cast<float>(gu[idx]) / 255.0f);
+          const uint16_t rg[2] = {FloatToHalfBits(rf), FloatToHalfBits(gf)};
+          std::memcpy(out_row + static_cast<size_t>(ox) * 4u, rg, sizeof(rg));
+        }
+      }
+    }
+  }
+}
+
+uint16_t Norm8ToHalf(uint8_t raw, bool is_signed) noexcept {
+  if (is_signed) {
+    return FloatToHalfBits(std::max(static_cast<float>(static_cast<int8_t>(raw)) / 127.0f, -1.0f));
+  }
+  return FloatToHalfBits(static_cast<float>(raw) / 255.0f);
+}
+
+uint16_t Norm16ToHalf(const uint8_t* p, bool is_signed) noexcept {
+  if (is_signed) {
+    int16_t s = 0;
+    std::memcpy(&s, p, sizeof(s));
+    return FloatToHalfBits(std::max(static_cast<float>(s) / 32767.0f, -1.0f));
+  }
+  uint16_t u = 0u;
+  std::memcpy(&u, p, sizeof(u));
+  return FloatToHalfBits(static_cast<float>(u) / 65535.0f);
+}
+
+uint16_t NormBitsToHalf(uint32_t raw, uint32_t width, bool is_signed) noexcept {
+  const uint32_t mask = (1u << width) - 1u;
+  const uint32_t u = raw & mask;
+  if (is_signed) {
+    const uint32_t shift = 32u - width;
+    const int32_t s = static_cast<int32_t>(u << shift) >> shift;
+    const float max_pos = static_cast<float>((1u << (width - 1u)) - 1u);
+    return FloatToHalfBits(std::max(static_cast<float>(s) / max_pos, -1.0f));
+  }
+  return FloatToHalfBits(static_cast<float>(u) / static_cast<float>(mask));
+}
+
+void UnpackMixedToFp16(UnpackKind kind,
+                       const uint8_t* src,
+                       uint8_t* dst,
+                       size_t texel_count,
+                       const rex::xenos::TextureFetch& fetch) noexcept {
+  const bool sx = (fetch.sign_x == rex::xenos::TextureSign::kSigned);
+  const bool sy = (fetch.sign_y == rex::xenos::TextureSign::kSigned);
+  const bool sz = (fetch.sign_z == rex::xenos::TextureSign::kSigned);
+  const bool sw = (fetch.sign_w == rex::xenos::TextureSign::kSigned);
+  for (size_t i = 0u; i < texel_count; ++i) {
+    switch (kind) {
+      case UnpackKind::kPromote8_8ToFp16: {
+        const uint8_t* p = src + i * 2u;
+        const uint16_t out[2] = {Norm8ToHalf(p[0], sx), Norm8ToHalf(p[1], sy)};
+        std::memcpy(dst + i * 4u, out, sizeof(out));
+        break;
+      }
+      case UnpackKind::kPromote8_8_8_8ToFp16: {
+        const uint8_t* p = src + i * 4u;
+        const uint16_t out[4] = {Norm8ToHalf(p[0], sx), Norm8ToHalf(p[1], sy),
+                                 Norm8ToHalf(p[2], sz), Norm8ToHalf(p[3], sw)};
+        std::memcpy(dst + i * 8u, out, sizeof(out));
+        break;
+      }
+      case UnpackKind::kPromote16_16ToFp16: {
+        const uint8_t* p = src + i * 4u;
+        const uint16_t out[2] = {Norm16ToHalf(p, sx), Norm16ToHalf(p + 2u, sy)};
+        std::memcpy(dst + i * 4u, out, sizeof(out));
+        break;
+      }
+      case UnpackKind::kPromote16_16_16_16ToFp16: {
+        const uint8_t* p = src + i * 8u;
+        const uint16_t out[4] = {Norm16ToHalf(p, sx), Norm16ToHalf(p + 2u, sy),
+                                 Norm16ToHalf(p + 4u, sz), Norm16ToHalf(p + 6u, sw)};
+        std::memcpy(dst + i * 8u, out, sizeof(out));
+        break;
+      }
+      case UnpackKind::kPromote2_10_10_10ToFp16: {
+        uint32_t word = 0u;
+        std::memcpy(&word, src + i * 4u, sizeof(word));
+        const uint16_t out[4] = {
+            NormBitsToHalf(word, 10u, sx),
+            NormBitsToHalf(word >> 10u, 10u, sy),
+            NormBitsToHalf(word >> 20u, 10u, sz),
+            NormBitsToHalf(word >> 30u, 2u, sw),
+        };
+        std::memcpy(dst + i * 8u, out, sizeof(out));
+        break;
+      }
+      default:
+        break;
     }
   }
 }
@@ -328,10 +795,11 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
     return false;
   }
 
-  const FormatMapping mapping = MapTextureFormat(fetch.format);
-  if (mapping.native == NativeTextureFormat::kUnknown) {
+  const FormatMapping base_mapping = MapTextureFormat(fetch.format);
+  if (base_mapping.native == NativeTextureFormat::kUnknown) {
     return false;
   }
+  const FormatMapping mapping = ResolveFormatMapping(fetch.format, base_mapping, fetch);
 
   // Guard against SDK REX_ASSERT traps on malformed descriptors before FromFetchConstant.
   NativeTextureDimension native_dim = NativeTextureDimension::k2D;
@@ -446,7 +914,9 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   info.width = width;
   info.height = height;
   info.row_pitch_bytes = static_cast<uint32_t>(output_row_pitch);
-  info.format = ApplySignedFormat(fetch.format, mapping.native, fetch);
+  info.format = mapping.native;
+  MapFormatSwizzle(fetch.format, info.format_swizzle);
+  info.decoded_signed_mask = IsHardwareSignedOrFloatFormat(info.format) ? 0x0Fu : 0u;
   info.dimension = native_dim;
   info.depth_or_layers = depth_or_layers;
   for (uint32_t i = 0u; i < 4u; ++i) {
@@ -692,6 +1162,8 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
     }
 
     if (needs_unpack) {
+      const bool sx = (parsed.fetch.sign_x == rex::xenos::TextureSign::kSigned);
+      const bool sy = (parsed.fetch.sign_y == rex::xenos::TextureSign::kSigned);
       switch (parsed.mapping.unpack) {
         case UnpackKind::k565:
         case UnpackKind::k1555:
@@ -701,11 +1173,32 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
           break;
         case UnpackKind::kCtx1:
           UnpackCtx1Slice(raw_slice.data(), w_blk, h_blk, parsed.info.width, parsed.info.height,
-                          result.row_pitch_bytes, slice_out);
+                          result.row_pitch_bytes, sx, sy,
+                          parsed.mapping.native == NativeTextureFormat::kR16G16Float, slice_out);
           break;
         case UnpackKind::kDxt3a:
           UnpackDxt3aSlice(raw_slice.data(), w_blk, h_blk, parsed.info.width, parsed.info.height,
                            result.row_pitch_bytes, slice_out);
+          break;
+        case UnpackKind::kDxt5aSigned:
+          UnpackDxt5aSignedSlice(raw_slice.data(), w_blk, h_blk, parsed.info.width,
+                                 parsed.info.height, result.row_pitch_bytes, slice_out);
+          break;
+        case UnpackKind::kDxnSigned:
+          UnpackDxnSignedSlice(raw_slice.data(), w_blk, h_blk, parsed.info.width,
+                               parsed.info.height, result.row_pitch_bytes, slice_out);
+          break;
+        case UnpackKind::kDxnMixed:
+          UnpackDxnMixedSlice(raw_slice.data(), w_blk, h_blk, parsed.info.width,
+                              parsed.info.height, result.row_pitch_bytes, sx, sy, slice_out);
+          break;
+        case UnpackKind::kPromote8_8ToFp16:
+        case UnpackKind::kPromote8_8_8_8ToFp16:
+        case UnpackKind::kPromote16_16ToFp16:
+        case UnpackKind::kPromote16_16_16_16ToFp16:
+        case UnpackKind::kPromote2_10_10_10ToFp16:
+          UnpackMixedToFp16(parsed.mapping.unpack, raw_slice.data(), slice_out,
+                            static_cast<size_t>(w_blk * h_blk), parsed.fetch);
           break;
         default:
           return false;

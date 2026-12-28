@@ -13,7 +13,7 @@
 namespace doa4::native_render {
 
 // Bumped whenever generated HLSL codegen or meta uniform ABI changes (invalidates disk cache).
-inline constexpr uint32_t kTranslatorVersion = 4u;
+inline constexpr uint32_t kTranslatorVersion = 5u;
 
 // Bit 20 of Native3DPsMetaUniforms::tex_swiz[k][0] marks explicit swizzle/sign data present;
 // when clear (zero-initialized struct), shader treats the texture as identity RGBA unsigned.
@@ -40,7 +40,7 @@ struct Native3DPsMetaUniforms {
   uint32_t bools[4]{};         // HLSL: uint4 bools;
   uint32_t loops[16]{};        // HLSL: uint4 loops[4]; (packed LoopConstant: count|start<<8|step<<16)
   float alpha_test[4]{};       // HLSL: float4 alpha_test; ({enable, func, ref, exp_bias_scale})
-  uint32_t tex_swiz[16][4]{};  // HLSL: uint4 tex_swiz[16]; ({packed_swiz|sign<<12|flags<<20, 0, 0, 0})
+  uint32_t tex_swiz[16][4]{};  // HLSL: uint4 tex_swiz[16]; ({packed_swiz|sign<<12|flags<<20, asuint(exp_adjust_scale), 0, 0})
   float tex_dims[16][4]{};     // HLSL: float4 tex_dims[16]; ({inv_w, inv_h, inv_d, lod_bias})
 };
 static_assert(sizeof(Native3DPsMetaUniforms) == 608u);

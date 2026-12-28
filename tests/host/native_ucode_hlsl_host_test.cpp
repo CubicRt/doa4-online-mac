@@ -1528,6 +1528,46 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
   RecordCompiled("vs_depth_only_pos_only", XenosShaderStage::kVertex, depth_res);
 }
 
+void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
+  CHECK(kTranslatorVersion == 5u);
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body = {
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kPixel;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u << 8u;
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  const size_t fn_pos = res.hlsl.find("float4 xe_apply_tex_swiz(float4 v, uint4 swiz_pack)");
+  CHECK(fn_pos != std::string::npos);
+  const size_t sel_pos = res.hlsl.find("xe_sel_comp(", fn_pos == std::string::npos ? 0u : fn_pos);
+  const size_t sgn_pos = res.hlsl.find("xe_apply_sign(", fn_pos == std::string::npos ? 0u : fn_pos);
+  const size_t exp_pos =
+      res.hlsl.find("asfloat(swiz_pack.y)", fn_pos == std::string::npos ? 0u : fn_pos);
+  CHECK(sel_pos != std::string::npos && sgn_pos != std::string::npos &&
+        exp_pos != std::string::npos);
+  CHECK(sel_pos < sgn_pos);
+  CHECK(sgn_pos < exp_pos);
+  CHECK(Contains(res.hlsl, "swiz_pack.y != 0u"));
+  CHECK(Contains(res.hlsl, ", tex_swiz[0])"));
+  CHECK(!Contains(res.hlsl, ", tex_swiz[0].x)"));
+  RecordCompiled("ps_tex_swiz_select_before_sign_exp", XenosShaderStage::kPixel, res);
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -1615,6 +1655,7 @@ int main() {
   TestPsStructuredLoopOuterTfetch();
   TestPsBoolLoopOffsetsAndSortedSignature();
   TestNonPrefixVsPsLinkageAndSignedIntFlag();
+  TestPsTexSwizSelectBeforeSignAndExpAdjust();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

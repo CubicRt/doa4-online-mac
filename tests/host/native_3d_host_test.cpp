@@ -35,8 +35,10 @@ using doa4::native_render::BuildAutoIndexList;
 using doa4::native_render::CoalesceBufferUploads;
 using doa4::native_render::DecodeDepthStencilState;
 using doa4::native_render::DecodeRasterizerState;
+using doa4::native_render::DecodeTextureExpAdjustScale;
 using doa4::native_render::DecodeXenosSurfaceFormat;
 using doa4::native_render::Draw3DCmd;
+using doa4::native_render::Draw3DTexBinding;
 using doa4::native_render::EvictResourceCmd;
 using doa4::native_render::ExpandGuestIndicesToNativeList;
 using doa4::native_render::ExpandRectListRawVertices;
@@ -93,6 +95,7 @@ using doa4::native_render::NativeRasterizerKey;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::ResolveCmd;
+using doa4::native_render::ResolveGuestTextureSwizzleAndSigns;
 using doa4::native_render::ScaleXenosDepthBiasConstantUnorm24;
 using doa4::native_render::SetDepthStencilCmd;
 using doa4::native_render::SetRenderTargetCmd;
@@ -721,6 +724,81 @@ void TestVertexDeclHashAndBufferCoalescingAndPods() {
   CHECK(bundle.d3d.draws_3d.empty());
 }
 
+void TestResolveGuestTextureSwizzleAndSigns() {
+  // k_8 (RRRR) with guest swizzle RGB1 and signs {2,2,2,2} -> out {0,0,0,5}, signs {2,2,2,0}.
+  {
+    const uint8_t guest_swiz[4] = {0u, 1u, 2u, 5u};
+    const uint8_t guest_sgn[4] = {2u, 2u, 2u, 2u};
+    const uint8_t fmt_swiz[4] = {0u, 0u, 0u, 0u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+    ResolveGuestTextureSwizzleAndSigns(guest_swiz, guest_sgn, fmt_swiz, 0u, true, out_swiz,
+                                       out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 0u && out_swiz[2] == 0u && out_swiz[3] == 5u);
+    CHECK(out_sgn[0] == 2u && out_sgn[1] == 2u && out_sgn[2] == 2u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // k_CTX1 (RGGG) decoded as SNORM (mask 0x0F) clears sign_mode==1 and unorm_signed flag.
+  {
+    const uint8_t guest_swiz[4] = {0u, 1u, 2u, 3u};
+    const uint8_t guest_sgn[4] = {1u, 1u, 1u, 1u};
+    const uint8_t fmt_swiz[4] = {0u, 1u, 1u, 1u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = true;
+    ResolveGuestTextureSwizzleAndSigns(guest_swiz, guest_sgn, fmt_swiz, 0x0Fu, false, out_swiz,
+                                       out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 1u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // Post-swizzle per-channel signs remain distinct even when format_swizzle aliases raw lanes.
+  {
+    const uint8_t guest_swiz[4] = {0u, 1u, 2u, 5u};
+    const uint8_t guest_sgn[4] = {1u, 2u, 3u, 1u};
+    const uint8_t fmt_swiz[4] = {0u, 1u, 1u, 1u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = false;
+    ResolveGuestTextureSwizzleAndSigns(guest_swiz, guest_sgn, fmt_swiz, 0x0Fu, false, out_swiz,
+                                       out_sgn, out_unorm_signed);
+    CHECK(out_swiz[0] == 0u && out_swiz[1] == 1u && out_swiz[2] == 1u && out_swiz[3] == 5u);
+    CHECK(out_sgn[0] == 0u && out_sgn[1] == 2u && out_sgn[2] == 3u && out_sgn[3] == 0u);
+    CHECK(!out_unorm_signed);
+  }
+
+  // UNORM fallback with sign_mode==1 sets out_is_unorm_signed_int == true.
+  {
+    const uint8_t guest_swiz[4] = {0u, 1u, 2u, 3u};
+    const uint8_t guest_sgn[4] = {1u, 0u, 0u, 0u};
+    const uint8_t fmt_swiz[4] = {0u, 1u, 2u, 3u};
+    uint8_t out_swiz[4]{};
+    uint8_t out_sgn[4]{};
+    bool out_unorm_signed = false;
+    ResolveGuestTextureSwizzleAndSigns(guest_swiz, guest_sgn, fmt_swiz, 0u, true, out_swiz,
+                                       out_sgn, out_unorm_signed);
+    CHECK(out_sgn[0] == 1u && out_sgn[1] == 0u && out_sgn[2] == 0u && out_sgn[3] == 0u);
+    CHECK(out_unorm_signed);
+  }
+}
+
+void TestDecodeTextureExpAdjustScale() {
+  auto make_dw3 = [](int32_t exp_adjust) -> uint32_t {
+    return 0xA55A0001u & ~(0x3Fu << 13u) | ((static_cast<uint32_t>(exp_adjust) & 0x3Fu) << 13u);
+  };
+  CHECK(DecodeTextureExpAdjustScale(make_dw3(0)) == 1.0f);
+  CHECK(DecodeTextureExpAdjustScale(make_dw3(1)) == 2.0f);
+  CHECK(DecodeTextureExpAdjustScale(make_dw3(2)) == 4.0f);
+  CHECK(DecodeTextureExpAdjustScale(make_dw3(-1)) == 0.5f);
+  CHECK(DecodeTextureExpAdjustScale(make_dw3(-32)) == std::ldexp(1.0f, -32));
+  CHECK(DecodeTextureExpAdjustScale(make_dw3(31)) == std::ldexp(1.0f, 31));
+  Draw3DTexBinding tb{};
+  CHECK(tb.exp_adjust_scale == 1.0f);
+}
+
 }  // namespace
 
 int main() {
@@ -731,6 +809,8 @@ int main() {
   TestExpandRectlistRawVertices();
   TestDecodeXenosSurfaceFormat();
   TestVertexDeclHashAndBufferCoalescingAndPods();
+  TestResolveGuestTextureSwizzleAndSigns();
+  TestDecodeTextureExpAdjustScale();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -3208,6 +3208,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             }
             ps_samplers[host] = SDL_GPUTextureSamplerBinding{tex, samp};
             ps_meta.tex_swiz[host][0] = PackPsTexSwizzle(tb);
+            ps_meta.tex_swiz[host][1] = std::bit_cast<uint32_t>(
+                tb.exp_adjust_scale == 0.0f ? 1.0f : tb.exp_adjust_scale);
             ps_meta.tex_dims[host][0] = 1.0f / static_cast<float>(dims[0]);
             ps_meta.tex_dims[host][1] = 1.0f / static_cast<float>(dims[1]);
             ps_meta.tex_dims[host][2] = 1.0f / static_cast<float>(dims[2]);

@@ -3,6 +3,7 @@
 
 #include "render/doa4_native_texture.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1077,7 +1078,7 @@ void TestSignedSnormFormatsAndKeys() {
     CHECK(s_info.key != u_info.key);
   }
 
-  // Mixed-channel signedness on k_8_8_8_8 stays UNORM (shader handles per-channel sign) with distinct key.
+  // Mixed-channel signedness on k_8_8_8_8 promotes to kR16G16B16A16Float with distinct key.
   {
     rex::xenos::TextureFetch f = MakeBase2DFetch(
         rex::xenos::TextureFormat::k_8_8_8_8, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
@@ -1093,7 +1094,9 @@ void TestSignedSnormFormatsAndKeys() {
     PackFetch(f, d);
     DecodedTextureInfo m_info;
     CHECK(DescribeGuestTexture(d, &m_info));
-    CHECK(m_info.format == NativeTextureFormat::kR8G8B8A8Unorm);
+    CHECK(m_info.format == NativeTextureFormat::kR16G16B16A16Float);
+    CHECK(m_info.decoded_signed_mask == 0x0Fu);
+    CHECK(m_info.row_pitch_bytes == 4u * 8u);
     CHECK(m_info.key != u_info.key);
   }
 
@@ -1116,6 +1119,392 @@ void TestSignedSnormFormatsAndKeys() {
   }
 }
 
+float HalfBitsToFloat(uint16_t h) {
+  const uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16u;
+  uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
+  uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+  uint32_t fbits = 0u;
+  if (exp == 0u) {
+    if (mant != 0u) {
+      exp = 127u - 14u;
+      while ((mant & 0x0400u) == 0u) {
+        mant <<= 1u;
+        --exp;
+      }
+      mant &= 0x03FFu;
+      fbits = sign | (exp << 23u) | (mant << 13u);
+    } else {
+      fbits = sign;
+    }
+  } else if (exp == 31u) {
+    fbits = sign | 0x7F800000u | (mant << 13u);
+  } else {
+    fbits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
+  }
+  float out = 0.0f;
+  std::memcpy(&out, &fbits, sizeof(out));
+  return out;
+}
+
+bool NearHalf(uint16_t h, float expected, float tol = 1e-3f) {
+  return std::fabs(HalfBitsToFloat(h) - expected) <= tol;
+}
+
+void PackBc4Indices(uint8_t blk[8], const uint8_t idx[16]) {
+  uint64_t bits = 0u;
+  for (uint32_t i = 0u; i < 16u; ++i) {
+    bits |= static_cast<uint64_t>(idx[i] & 0x07u) << (i * 3u);
+  }
+  for (uint32_t i = 0u; i < 6u; ++i) {
+    blk[2u + i] = static_cast<uint8_t>((bits >> (i * 8u)) & 0xFFu);
+  }
+}
+
+void TestSignedCtx1OppositeSignInterpolation() {
+  rex::xenos::TextureFetch f = MakeBase2DFetch(
+      rex::xenos::TextureFormat::k_CTX1, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+  f.sign_x = rex::xenos::TextureSign::kSigned;
+  f.sign_y = rex::xenos::TextureSign::kSigned;
+  uint32_t d[6]{};
+  PackFetch(f, d);
+
+  // {g0=-6 (0xFA), r0=-2 (0xFE), g1=+6 (0x06), r1=+2 (0x02), xx: indices 0,1,2,3}
+  std::vector<uint8_t> mem(256u, 0u);
+  mem[0] = 0xFAu;
+  mem[1] = 0xFEu;
+  mem[2] = 0x06u;
+  mem[3] = 0x02u;
+  mem[4] = 0xE4u;
+
+  TextureUploadCmd upload;
+  DecodedTextureInfo info;
+  CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+  CHECK(info.format == NativeTextureFormat::kR8G8Snorm);
+  CHECK(info.format_swizzle[0] == 0u && info.format_swizzle[1] == 1u &&
+        info.format_swizzle[2] == 1u && info.format_swizzle[3] == 1u);
+  CHECK(info.decoded_signed_mask == 0x0Fu);
+  CHECK(upload.row_pitch_bytes == 8u);
+  CHECK(upload.pixels.size() == 32u);
+
+  const auto* px = reinterpret_cast<const int8_t*>(upload.pixels.data());
+  CHECK(px[0] == -2 && px[1] == -6);  // idx 0
+  CHECK(px[2] == 2 && px[3] == 6);    // idx 1
+  CHECK(px[4] == -1 && px[5] == -2);  // idx 2 (NOT unsigned -86)
+  CHECK(px[6] == 1 && px[7] == 2);    // idx 3 (NOT unsigned +86)
+
+  // Mixed-sign k_CTX1 (Signed, Unsigned) promotes to kR16G16Float.
+  f.sign_y = rex::xenos::TextureSign::kUnsigned;
+  PackFetch(f, d);
+  TextureUploadCmd m_upload;
+  DecodedTextureInfo m_info;
+  CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &m_upload, &m_info));
+  CHECK(m_info.format == NativeTextureFormat::kR16G16Float);
+  CHECK(m_info.format_swizzle[0] == 0u && m_info.format_swizzle[1] == 1u &&
+        m_info.format_swizzle[2] == 1u && m_info.format_swizzle[3] == 1u);
+  CHECK(m_info.decoded_signed_mask == 0x0Fu);
+  CHECK(m_upload.row_pitch_bytes == 16u);
+  uint16_t rg[2]{};
+  std::memcpy(rg, m_upload.pixels.data() + 8u, sizeof(rg));  // idx 2
+  CHECK(NearHalf(rg[0], -1.0f / 127.0f));
+  CHECK(NearHalf(rg[1], 168.0f / 255.0f, 2e-3f));  // (2*250 + 6)/3 = 168
+}
+
+void TestSignedDxnAndDxt5aCpuDecode() {
+  const uint8_t seq_idx[16] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+  const int8_t exp_8level[8] = {4, -4, 3, 2, 1, -1, -2, -3};
+  const int8_t exp_6level[8] = {-4, 4, -2, -1, 1, 2, -127, 127};
+
+  // Unsigned k_DXT5A remains hardware kBc4RUnorm.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT5A, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    DecodedTextureInfo info;
+    CHECK(DescribeGuestTexture(d, &info));
+    CHECK(info.format == NativeTextureFormat::kBc4RUnorm);
+    CHECK(info.format_swizzle[0] == 0u && info.format_swizzle[1] == 0u &&
+          info.format_swizzle[2] == 0u && info.format_swizzle[3] == 0u);
+    CHECK(info.decoded_signed_mask == 0u);
+    CHECK(info.row_pitch_bytes == 8u);
+  }
+
+  // Signed k_DXT5A 8-level (+4, -4) and 6-level (-4, +4).
+  for (int mode = 0; mode < 2; ++mode) {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT5A, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(256u, 0u);
+    mem[0] = (mode == 0) ? 0x04u : 0xFCu;
+    mem[1] = (mode == 0) ? 0xFCu : 0x04u;
+    PackBc4Indices(mem.data(), seq_idx);
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(info.format == NativeTextureFormat::kR8Snorm);
+    CHECK(info.format_swizzle[0] == 0u && info.format_swizzle[1] == 0u &&
+          info.format_swizzle[2] == 0u && info.format_swizzle[3] == 0u);
+    CHECK(info.decoded_signed_mask == 0x0Fu);
+    CHECK(upload.row_pitch_bytes == 4u);
+    CHECK(upload.pixels.size() == 16u);
+    const auto* px = reinterpret_cast<const int8_t*>(upload.pixels.data());
+    const int8_t* expected = (mode == 0) ? exp_8level : exp_6level;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      CHECK(px[i] == expected[i]);
+    }
+  }
+
+  // Unsigned k_DXN remains hardware kBc5RgUnorm.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXN, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    DecodedTextureInfo info;
+    CHECK(DescribeGuestTexture(d, &info));
+    CHECK(info.format == NativeTextureFormat::kBc5RgUnorm);
+    CHECK(info.format_swizzle[0] == 0u && info.format_swizzle[1] == 1u &&
+          info.format_swizzle[2] == 1u && info.format_swizzle[3] == 1u);
+    CHECK(info.decoded_signed_mask == 0u);
+    CHECK(info.row_pitch_bytes == 16u);
+  }
+
+  // Signed k_DXN: R = 8-level (+4, -4), G = 6-level (-4, +4).
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXN, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kSigned;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(256u, 0u);
+    mem[0] = 0x04u;
+    mem[1] = 0xFCu;
+    PackBc4Indices(mem.data(), seq_idx);
+    mem[8] = 0xFCu;
+    mem[9] = 0x04u;
+    PackBc4Indices(mem.data() + 8u, seq_idx);
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(info.format == NativeTextureFormat::kR8G8Snorm);
+    CHECK(info.format_swizzle[0] == 0u && info.format_swizzle[1] == 1u &&
+          info.format_swizzle[2] == 1u && info.format_swizzle[3] == 1u);
+    CHECK(info.decoded_signed_mask == 0x0Fu);
+    CHECK(upload.row_pitch_bytes == 8u);
+    CHECK(upload.pixels.size() == 32u);
+    const auto* px = reinterpret_cast<const int8_t*>(upload.pixels.data());
+    for (uint32_t i = 0u; i < 8u; ++i) {
+      CHECK(px[i * 2u + 0u] == exp_8level[i]);
+      CHECK(px[i * 2u + 1u] == exp_6level[i]);
+    }
+
+    // Mixed-sign k_DXN (Signed, Unsigned) promotes to kR16G16Float.
+    // G bytes (0xFC, 0x04) are unsigned 252 > 4 (8-level mode): idx 6 -> 75/255, idx 7 -> 39/255.
+    f.sign_y = rex::xenos::TextureSign::kUnsigned;
+    PackFetch(f, d);
+    TextureUploadCmd m_upload;
+    DecodedTextureInfo m_info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &m_upload, &m_info));
+    CHECK(m_info.format == NativeTextureFormat::kR16G16Float);
+    CHECK(m_info.decoded_signed_mask == 0x0Fu);
+    CHECK(m_upload.row_pitch_bytes == 16u);
+    uint16_t rg[2]{};
+    std::memcpy(rg, m_upload.pixels.data() + 6u * 4u, sizeof(rg));  // idx 6
+    CHECK(NearHalf(rg[0], -2.0f / 127.0f));
+    CHECK(NearHalf(rg[1], 75.0f / 255.0f));
+    std::memcpy(rg, m_upload.pixels.data() + 7u * 4u, sizeof(rg));  // idx 7
+    CHECK(NearHalf(rg[0], -3.0f / 127.0f));
+    CHECK(NearHalf(rg[1], 39.0f / 255.0f));
+
+    // Also test unsigned 6-level mode (e0 <= e1) on G channel: idx 6 -> 0.0, idx 7 -> 1.0.
+    mem[8] = 0x10u;
+    mem[9] = 0xF0u;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &m_upload, &m_info));
+    std::memcpy(rg, m_upload.pixels.data() + 6u * 4u, sizeof(rg));
+    CHECK(NearHalf(rg[1], 0.0f));
+    std::memcpy(rg, m_upload.pixels.data() + 7u * 4u, sizeof(rg));
+    CHECK(NearHalf(rg[1], 1.0f));
+  }
+}
+
+void TestMixedSignFormatsPromoteToFloat16() {
+  // k_8_8_8_8 (Signed, Signed, Unsigned, Unsigned) -> kR16G16B16A16Float.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8_8_8, 4u, 1u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kSigned;
+    f.sign_z = rex::xenos::TextureSign::kUnsigned;
+    f.sign_w = rex::xenos::TextureSign::kUnsigned;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(256u, 0u);
+    mem[0] = 0x80u;  // -128 -> -1.0f
+    mem[1] = 0x7Fu;  // +127 -> +1.0f
+    mem[2] = 0x00u;  // 0 -> 0.0f
+    mem[3] = 0xFFu;  // 255 -> 1.0f
+    mem[4] = 0xC0u;  // -64 -> -64/127
+    mem[5] = 0x40u;  // +64 -> +64/127
+    mem[6] = 0x80u;  // 128 -> 128/255
+    mem[7] = 0x80u;  // 128 -> 128/255
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(info.format == NativeTextureFormat::kR16G16B16A16Float);
+    CHECK(info.decoded_signed_mask == 0x0Fu);
+    CHECK(upload.row_pitch_bytes == 32u);
+    uint16_t p[4]{};
+    std::memcpy(p, upload.pixels.data(), sizeof(p));
+    CHECK(NearHalf(p[0], -1.0f) && NearHalf(p[1], 1.0f) && NearHalf(p[2], 0.0f) &&
+          NearHalf(p[3], 1.0f));
+    std::memcpy(p, upload.pixels.data() + 8u, sizeof(p));
+    CHECK(NearHalf(p[0], -64.0f / 127.0f) && NearHalf(p[1], 64.0f / 127.0f) &&
+          NearHalf(p[2], 128.0f / 255.0f) && NearHalf(p[3], 128.0f / 255.0f));
+  }
+
+  // k_8_8_8_8_AS_16_16_16_16 mixed sign promotes identically.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16, 4u, 1u, 1u, false,
+        rex::xenos::Endian::kNone, 0u);
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kUnsigned;
+    f.sign_z = rex::xenos::TextureSign::kUnsigned;
+    f.sign_w = rex::xenos::TextureSign::kUnsigned;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    DecodedTextureInfo info;
+    CHECK(DescribeGuestTexture(d, &info));
+    CHECK(info.format == NativeTextureFormat::kR16G16B16A16Float);
+    CHECK(info.decoded_signed_mask == 0x0Fu);
+    CHECK(info.row_pitch_bytes == 32u);
+  }
+
+  // k_2_10_10_10 (Signed, Signed, Signed, Unsigned) -> kR16G16B16A16Float.
+  {
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_2_10_10_10, 4u, 1u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f.sign_x = rex::xenos::TextureSign::kSigned;
+    f.sign_y = rex::xenos::TextureSign::kSigned;
+    f.sign_z = rex::xenos::TextureSign::kSigned;
+    f.sign_w = rex::xenos::TextureSign::kUnsigned;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+    std::vector<uint8_t> mem(256u, 0u);
+    const uint32_t w0 = 0x200u | (0x1FFu << 10u) | (0x301u << 20u) | (3u << 30u);
+    const uint32_t w1 = 0x000u | (0x000u << 10u) | (0x000u << 20u) | (1u << 30u);
+    std::memcpy(mem.data(), &w0, sizeof(w0));
+    std::memcpy(mem.data() + 4u, &w1, sizeof(w1));
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(info.format == NativeTextureFormat::kR16G16B16A16Float);
+    CHECK(info.decoded_signed_mask == 0x0Fu);
+    CHECK(upload.row_pitch_bytes == 32u);
+    uint16_t p[4]{};
+    std::memcpy(p, upload.pixels.data(), sizeof(p));
+    CHECK(NearHalf(p[0], -1.0f) && NearHalf(p[1], 1.0f) &&
+          NearHalf(p[2], -255.0f / 511.0f) && NearHalf(p[3], 1.0f));
+    std::memcpy(p, upload.pixels.data() + 8u, sizeof(p));
+    CHECK(NearHalf(p[0], 0.0f) && NearHalf(p[1], 0.0f) && NearHalf(p[2], 0.0f) &&
+          NearHalf(p[3], 1.0f / 3.0f));
+  }
+
+  // k_8_8, k_16_16, and k_16_16_16_16 mixed sign promote to fp16 with exact signed/unsigned values.
+  {
+    rex::xenos::TextureFetch f88 = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8, 4u, 1u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f88.sign_x = rex::xenos::TextureSign::kSigned;
+    f88.sign_y = rex::xenos::TextureSign::kUnsigned;
+    uint32_t d[6]{};
+    PackFetch(f88, d);
+    std::vector<uint8_t> mem88(256u, 0u);
+    mem88[0] = 0x80u;
+    mem88[1] = 0xFFu;
+    TextureUploadCmd u88;
+    DecodedTextureInfo i88;
+    CHECK(DecodeGuestTextureMip0(d, mem88.data(), mem88.size(), &u88, &i88));
+    CHECK(i88.format == NativeTextureFormat::kR16G16Float && i88.decoded_signed_mask == 0x0Fu);
+    CHECK(u88.row_pitch_bytes == 16u);
+    uint16_t h2[2]{};
+    std::memcpy(h2, u88.pixels.data(), sizeof(h2));
+    CHECK(NearHalf(h2[0], -1.0f) && NearHalf(h2[1], 1.0f));
+
+    rex::xenos::TextureFetch f1616 = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_16_16, 4u, 1u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    f1616.sign_x = rex::xenos::TextureSign::kSigned;
+    f1616.sign_y = rex::xenos::TextureSign::kUnsigned;
+    PackFetch(f1616, d);
+    std::vector<uint8_t> mem1616(256u, 0u);
+    const int16_t s16 = -32768;
+    const uint16_t u16 = 65535u;
+    std::memcpy(mem1616.data(), &s16, sizeof(s16));
+    std::memcpy(mem1616.data() + 2u, &u16, sizeof(u16));
+    TextureUploadCmd u1616;
+    DecodedTextureInfo i1616;
+    CHECK(DecodeGuestTextureMip0(d, mem1616.data(), mem1616.size(), &u1616, &i1616));
+    CHECK(i1616.format == NativeTextureFormat::kR16G16Float && i1616.decoded_signed_mask == 0x0Fu);
+    CHECK(u1616.row_pitch_bytes == 16u);
+    std::memcpy(h2, u1616.pixels.data(), sizeof(h2));
+    CHECK(NearHalf(h2[0], -1.0f) && NearHalf(h2[1], 1.0f));
+
+    rex::xenos::TextureFetch f16x4 = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_16_16_16_16, 4u, 1u, 1u, false, rex::xenos::Endian::kNone,
+        0u);
+    f16x4.sign_x = rex::xenos::TextureSign::kSigned;
+    f16x4.sign_y = rex::xenos::TextureSign::kSigned;
+    f16x4.sign_z = rex::xenos::TextureSign::kUnsigned;
+    f16x4.sign_w = rex::xenos::TextureSign::kUnsigned;
+    PackFetch(f16x4, d);
+    std::vector<uint8_t> mem16x4(256u, 0u);
+    const int16_t sp = 32767;
+    const uint16_t uz = 0u;
+    std::memcpy(mem16x4.data() + 0u, &s16, sizeof(s16));
+    std::memcpy(mem16x4.data() + 2u, &sp, sizeof(sp));
+    std::memcpy(mem16x4.data() + 4u, &uz, sizeof(uz));
+    std::memcpy(mem16x4.data() + 6u, &u16, sizeof(u16));
+    TextureUploadCmd u16x4;
+    DecodedTextureInfo i16x4;
+    CHECK(DecodeGuestTextureMip0(d, mem16x4.data(), mem16x4.size(), &u16x4, &i16x4));
+    CHECK(i16x4.format == NativeTextureFormat::kR16G16B16A16Float &&
+          i16x4.decoded_signed_mask == 0x0Fu);
+    CHECK(u16x4.row_pitch_bytes == 32u);
+    uint16_t h4[4]{};
+    std::memcpy(h4, u16x4.pixels.data(), sizeof(h4));
+    CHECK(NearHalf(h4[0], -1.0f) && NearHalf(h4[1], 1.0f) && NearHalf(h4[2], 0.0f) &&
+          NearHalf(h4[3], 1.0f));
+  }
+
+  // Implicit format swizzles for k_8 (RRRR) and k_5_6_5 (RGBB).
+  {
+    rex::xenos::TextureFetch f8 = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8, 4u, 4u, 1u, false, rex::xenos::Endian::kNone, 0u);
+    uint32_t d[6]{};
+    PackFetch(f8, d);
+    DecodedTextureInfo info8;
+    CHECK(DescribeGuestTexture(d, &info8));
+    CHECK(info8.format_swizzle[0] == 0u && info8.format_swizzle[1] == 0u &&
+          info8.format_swizzle[2] == 0u && info8.format_swizzle[3] == 0u);
+    CHECK(info8.decoded_signed_mask == 0u);
+
+    rex::xenos::TextureFetch f565 = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_5_6_5, 4u, 4u, 1u, false, rex::xenos::Endian::k8in16, 0u);
+    PackFetch(f565, d);
+    DecodedTextureInfo info565;
+    CHECK(DescribeGuestTexture(d, &info565));
+    CHECK(info565.format_swizzle[0] == 0u && info565.format_swizzle[1] == 1u &&
+          info565.format_swizzle[2] == 2u && info565.format_swizzle[3] == 2u);
+    CHECK(info565.decoded_signed_mask == 0u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1128,6 +1517,9 @@ int main() {
   TestDecodeHdrAndPackedAndCompressedExtFormats();
   TestDecodeCubeAnd3D();
   TestSignedSnormFormatsAndKeys();
+  TestSignedCtx1OppositeSignInterpolation();
+  TestSignedDxnAndDxt5aCpuDecode();
+  TestMixedSignFormatsPromoteToFloat16();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
