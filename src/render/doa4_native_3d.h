@@ -39,6 +39,8 @@ inline constexpr uint32_t kDevRbDepthControlOffset = 0x2D74u;
 inline constexpr uint32_t kDevPaClVteCntlOffset = 0x2D8Cu;
 inline constexpr uint32_t kDevPaSuVtxCntlOffset = 0x2E00u;
 inline constexpr uint32_t kDevPaSuPolyOffsetFrontScaleOffset = 0x2E90u;
+inline constexpr uint32_t kDevPaSuPolyOffsetBackScaleOffset = 0x2E98u;
+inline constexpr uint32_t kDevPaSuPolyOffsetBackOffsetOffset = 0x2E9Cu;
 inline constexpr uint32_t kDevIndexBufferOffset = 0x30F4u;
 inline constexpr uint32_t kDevStreamsOffset = 0x310Cu;
 inline constexpr uint32_t kDevStreamStridesOffset = 0x3190u;
@@ -157,11 +159,13 @@ inline float ScaleXenosDepthBiasConstantUnorm24(float front_offset) noexcept {
 }
 
 // Decodes host-endian Xenos PA_SU_SC_MODE_CNTL, polygon offset registers, and clip_disable.
-// Divides front_scale by 16.0f (subpixel unit scale per 82757048.asm).
+// Divides slope scale by 16.0f (subpixel unit scale per 82757048.asm).
 constexpr NativeRasterizerKey DecodeRasterizerState(uint32_t pa_su_sc_mode_cntl,
                                                     float front_scale,
                                                     float front_offset,
-                                                    bool clip_disable) noexcept {
+                                                    bool clip_disable,
+                                                    float back_scale = 0.0f,
+                                                    float back_offset = 0.0f) noexcept {
   NativeRasterizerKey key;
   const bool cull_front = (pa_su_sc_mode_cntl & 1u) != 0u;
   const bool cull_back = (pa_su_sc_mode_cntl & (1u << 1u)) != 0u;
@@ -177,11 +181,27 @@ constexpr NativeRasterizerKey DecodeRasterizerState(uint32_t pa_su_sc_mode_cntl,
     key.fill_wireframe = (active_ptype == 1u);
   }
 
-  constexpr uint32_t kPolyOffsetMask = (1u << 11u) | (1u << 12u) | (1u << 13u);
-  key.enable_depth_bias = (pa_su_sc_mode_cntl & kPolyOffsetMask) != 0u;
-  if (key.enable_depth_bias) {
-    key.depth_bias_constant = front_offset;
-    key.slope_scale_depth_bias = front_scale * (1.0f / 16.0f);
+  const bool front_or_para = (pa_su_sc_mode_cntl & ((1u << 11u) | (1u << 13u))) != 0u;
+  const bool back_enable = (pa_su_sc_mode_cntl & (1u << 12u)) != 0u;
+  if (key.cull_mode == 1u && back_enable) {
+    key.enable_depth_bias = true;
+    key.depth_bias_constant = back_offset;
+    key.slope_scale_depth_bias = back_scale * (1.0f / 16.0f);
+  } else if (front_or_para) {
+    if (key.cull_mode == 0u && back_enable && front_scale == 0.0f && front_offset == 0.0f &&
+        (back_scale != 0.0f || back_offset != 0.0f)) {
+      key.enable_depth_bias = true;
+      key.depth_bias_constant = back_offset;
+      key.slope_scale_depth_bias = back_scale * (1.0f / 16.0f);
+    } else {
+      key.enable_depth_bias = true;
+      key.depth_bias_constant = front_offset;
+      key.slope_scale_depth_bias = front_scale * (1.0f / 16.0f);
+    }
+  } else if (back_enable && key.cull_mode != 2u) {
+    key.enable_depth_bias = true;
+    key.depth_bias_constant = back_offset;
+    key.slope_scale_depth_bias = back_scale * (1.0f / 16.0f);
   }
   key.enable_depth_clip = !clip_disable;
   return key;

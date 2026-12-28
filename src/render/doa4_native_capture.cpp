@@ -109,6 +109,10 @@ struct CachedTexSpan {
   uint32_t phys_base = 0u;
   uint32_t start = 0u;
   uint32_t end = 0u;
+  uint32_t mip_phys_base = 0u;
+  uint32_t mip_start = 0u;
+  uint32_t mip_end = 0u;
+  uint32_t mip_count = 1u;
 };
 
 struct CachedVbSpan {
@@ -371,6 +375,17 @@ void EraseEntriesForPhys(TMap& map, uint32_t phys_base) {
   }
 }
 
+void EraseEntriesForTexPhys(std::unordered_map<uint64_t, CachedTexSpan>& map, uint32_t phys_base) {
+  for (auto it = map.begin(); it != map.end();) {
+    if (it->second.phys_base == phys_base ||
+        (it->second.mip_phys_base != 0u && it->second.mip_phys_base == phys_base)) {
+      it = map.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void ErasePendingTexUploadsForPhysLocked(CaptureState& state, uint32_t phys_base) {
   if (phys_base == 0u || state.pending_uploads.empty()) {
     return;
@@ -379,7 +394,8 @@ void ErasePendingTexUploadsForPhysLocked(CaptureState& state, uint32_t phys_base
   state.pending_uploads.erase(
       std::remove_if(state.pending_uploads.begin(), state.pending_uploads.end(),
                      [phys_base](const TextureUploadCmd& u) noexcept {
-                       return u.phys_addr == phys_base;
+                       return u.phys_addr == phys_base ||
+                              (u.mip_phys_addr != 0u && u.mip_phys_addr == phys_base);
                      }),
       state.pending_uploads.end());
   if (state.pending_uploads.size() != old_size) {
@@ -770,6 +786,37 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
   }
   const uint32_t start = static_cast<uint32_t>(s);
   const uint32_t end = static_cast<uint32_t>(e);
+  std::unordered_set<uint32_t> dirty_tex_phys;
+  for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
+    const bool base_overlap = it->second.start < end && it->second.end > start;
+    const bool mip_overlap =
+        it->second.mip_end > it->second.mip_start &&
+        it->second.mip_start < end && it->second.mip_end > start;
+    if (base_overlap || mip_overlap) {
+      if (it->second.phys_base != 0u) {
+        dirty_tex_phys.insert(it->second.phys_base);
+      }
+      if (mip_overlap && it->second.mip_phys_base != 0u &&
+          it->second.mip_phys_base != it->second.phys_base) {
+        dirty_tex_phys.insert(it->second.mip_phys_base);
+      }
+      it = state.uploaded_tex_keys.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (uint32_t phys_base : dirty_tex_phys) {
+    if (state.frame_referenced_tex_phys.contains(phys_base) ||
+        state.pending_post_evict_tex_phys.contains(phys_base)) {
+      state.pending_post_evict_tex_phys.insert(phys_base);
+    } else {
+      EraseEntriesForTexPhys(state.uploaded_tex_keys, phys_base);
+      ErasePendingTexUploadsForPhysLocked(state, phys_base);
+      state.pending_evictions.push_back(
+          EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
+    }
+  }
+
   std::unordered_set<uint32_t> pre_evict_vb_phys;
   std::unordered_set<uint32_t> dirty_small_vb_phys;
   for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
@@ -900,10 +947,19 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
   const auto& dirty_ranges = state.dirty_watch_ranges_scratch;
   std::unordered_set<uint32_t> dirty_tex_phys;
   for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
-    if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
-                                                   dirty_ranges)) {
+    const bool base_dirty = PhysicalDirtyPageTracker::RangesOverlapAny(
+        it->second.start, it->second.end, dirty_ranges);
+    const bool mip_dirty =
+        (it->second.mip_end > it->second.mip_start) &&
+        PhysicalDirtyPageTracker::RangesOverlapAny(it->second.mip_start, it->second.mip_end,
+                                                   dirty_ranges);
+    if (base_dirty || mip_dirty) {
       if (it->second.phys_base != 0u) {
         dirty_tex_phys.insert(it->second.phys_base);
+      }
+      if (mip_dirty && it->second.mip_phys_base != 0u &&
+          it->second.mip_phys_base != it->second.phys_base) {
+        dirty_tex_phys.insert(it->second.mip_phys_base);
       }
       it = state.uploaded_tex_keys.erase(it);
     } else {
@@ -915,7 +971,7 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
         state.pending_post_evict_tex_phys.contains(phys_base)) {
       state.pending_post_evict_tex_phys.insert(phys_base);
     } else {
-      EraseEntriesForPhys(state.uploaded_tex_keys, phys_base);
+      EraseEntriesForTexPhys(state.uploaded_tex_keys, phys_base);
       ErasePendingTexUploadsForPhysLocked(state, phys_base);
       state.pending_evictions.push_back(
           EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
@@ -1043,7 +1099,7 @@ void CaptureTexSlotLocked(CaptureState& state,
   for (uint32_t d = 0u; d < 6u; ++d) {
     fetch[d] = LoadBeU32(fetch_ptr + d * 4u);
   }
-  out_tb.sampler_key = DecodeSamplerKey(fetch[0], fetch[3]);
+  out_tb.sampler_key = DecodeSamplerKey(fetch[0], fetch[3], 0u, false);
   out_tb.border_color = static_cast<uint8_t>(fetch[5] & 3u);
   out_tb.lod_bias =
       static_cast<float>(static_cast<int32_t>(fetch[4] << 10u) >> 22) * (1.0f / 32.0f);
@@ -1099,29 +1155,63 @@ void CaptureTexSlotLocked(CaptureState& state,
   const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, guest_slot, "3d");
   const bool dirty =
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
+  uint32_t effective_mip_count = info.mip_count;
+  uint32_t effective_mip_phys_base = info.mip_phys_base;
   if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
-    if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
-        drv != nullptr && info.phys_size_bytes > 0u) {
-      drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+    if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
+      if (info.phys_size_bytes > 0u) {
+        drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+      }
+      if (info.mip_phys_base != 0u && info.mip_phys_size_bytes > 0u) {
+        drv->WatchPhysicalRange(info.mip_phys_base, info.mip_phys_size_bytes);
+      }
     }
     TextureUploadCmd upload{};
     if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
-                               phys_span.size(), &upload, nullptr)) {
+                               phys_span.size(), &upload, &info)) {
       const uint32_t tex_end = static_cast<uint32_t>(std::min<uint64_t>(
           static_cast<uint64_t>(info.phys_base) + static_cast<uint64_t>(info.phys_size_bytes),
           static_cast<uint64_t>(kPhysicalMemWindowBytes)));
+      const uint32_t mip_end =
+          (info.mip_phys_base != 0u && info.mip_phys_size_bytes > 0u)
+              ? static_cast<uint32_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(info.mip_phys_base) +
+                        static_cast<uint64_t>(info.mip_phys_size_bytes),
+                    static_cast<uint64_t>(kPhysicalMemWindowBytes)))
+              : 0u;
+      effective_mip_count = info.mip_count;
+      effective_mip_phys_base = info.mip_phys_base;
       UpsertPendingUploadLocked(state, std::move(upload));
-      state.uploaded_tex_keys[info.key] = CachedTexSpan{info.phys_base, info.phys_base, tex_end};
+      state.uploaded_tex_keys[info.key] = CachedTexSpan{
+          info.phys_base, info.phys_base, tex_end, info.mip_phys_base, info.mip_phys_base, mip_end,
+          info.mip_count};
     } else {
       RecordCaptureTexFailure("decode", tex_addr, fetch);
     }
     state.dirty_tex_addrs.erase(tex_addr);
+  } else if (auto it = state.uploaded_tex_keys.find(info.key);
+             it != state.uploaded_tex_keys.end()) {
+    effective_mip_count = it->second.mip_count;
+    effective_mip_phys_base = it->second.mip_phys_base;
   }
+
+  const bool allow_mips = (effective_mip_count > 1u);
+  out_tb.sampler_key = DecodeSamplerKey(fetch[0], fetch[3], fetch[4], allow_mips);
+  if (allow_mips) {
+    const uint8_t max_valid_lod =
+        static_cast<uint8_t>(std::min<uint32_t>(effective_mip_count - 1u, 15u));
+    out_tb.sampler_key.max_lod = std::min(out_tb.sampler_key.max_lod, max_valid_lod);
+    out_tb.sampler_key.min_lod = std::min(out_tb.sampler_key.min_lod, out_tb.sampler_key.max_lod);
+  }
+
   out_tb.tex_key = info.key;
   if (info.key != 0u) {
     state.frame_referenced_tex_keys.insert(info.key);
     if (info.phys_base != 0u) {
       state.frame_referenced_tex_phys.insert(info.phys_base);
+    }
+    if (effective_mip_phys_base != 0u) {
+      state.frame_referenced_tex_phys.insert(effective_mip_phys_base);
     }
   }
 }
@@ -1232,11 +1322,15 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       LoadBeF32(rex::memory::GuestPtr(base, dev + kDevPaSuPolyOffsetFrontScaleOffset));
   const float front_offset =
       LoadBeF32(rex::memory::GuestPtr(base, dev + kDevPaSuPolyOffsetFrontOffsetOffset));
+  const float back_scale =
+      LoadBeF32(rex::memory::GuestPtr(base, dev + kDevPaSuPolyOffsetBackScaleOffset));
+  const float back_offset =
+      LoadBeF32(rex::memory::GuestPtr(base, dev + kDevPaSuPolyOffsetBackOffsetOffset));
   const uint32_t pa_cl_clip_cntl =
       LoadBeU32(rex::memory::GuestPtr(base, dev + kDevPaClClipCntlOffset));
   draw.raster_key = DecodeRasterizerState(
       pa_su_sc_mode_cntl, front_scale, front_offset,
-      (pa_cl_clip_cntl & kPaClClipCntlClipDisableBit) != 0u);
+      (pa_cl_clip_cntl & kPaClClipCntlClipDisableBit) != 0u, back_scale, back_offset);
 
   const uint8_t* vp_ptr = rex::memory::GuestPtr(base, dev + kDevViewportOffset);
   draw.viewport[0] = static_cast<float>(LoadBeU32(vp_ptr + 0u));
@@ -2015,7 +2109,7 @@ void CaptureBeginVerticesAfter(uint8_t* base,
     for (uint32_t d = 0u; d < 6u; ++d) {
       fetch[d] = LoadBeU32(fetch_ptr + d * 4u);
     }
-    cmd.samplers[s] = DecodeSamplerKey(fetch[0], fetch[3]);
+    cmd.samplers[s] = DecodeSamplerKey(fetch[0], fetch[3], 0u, false);
     if (tex_addr != 0u && state.rt_alias_addrs.contains(tex_addr)) {
       // Host RT aliases are already linear RGBA8_UNORM; keep identity swizzle to avoid double R/B swap.
       state.frame_referenced_rt_addrs.insert(tex_addr);
@@ -2034,30 +2128,50 @@ void CaptureBeginVerticesAfter(uint8_t* base,
         const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, s, "2d");
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
+        uint32_t effective_mip_phys_base = info.mip_phys_base;
         if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
-          if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
-              drv != nullptr && info.phys_size_bytes > 0u) {
-            drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+          if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
+            if (info.phys_size_bytes > 0u) {
+              drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+            }
+            if (info.mip_phys_base != 0u && info.mip_phys_size_bytes > 0u) {
+              drv->WatchPhysicalRange(info.mip_phys_base, info.mip_phys_size_bytes);
+            }
           }
           TextureUploadCmd upload{};
           if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
-                                     phys_span.size(), &upload, nullptr)) {
+                                     phys_span.size(), &upload, &info)) {
             const uint32_t tex_end = static_cast<uint32_t>(std::min<uint64_t>(
                 static_cast<uint64_t>(info.phys_base) + static_cast<uint64_t>(info.phys_size_bytes),
                 static_cast<uint64_t>(kPhysicalMemWindowBytes)));
+            const uint32_t mip_end =
+                (info.mip_phys_base != 0u && info.mip_phys_size_bytes > 0u)
+                    ? static_cast<uint32_t>(std::min<uint64_t>(
+                          static_cast<uint64_t>(info.mip_phys_base) +
+                              static_cast<uint64_t>(info.mip_phys_size_bytes),
+                          static_cast<uint64_t>(kPhysicalMemWindowBytes)))
+                    : 0u;
+            effective_mip_phys_base = info.mip_phys_base;
             UpsertPendingUploadLocked(state, std::move(upload));
-            state.uploaded_tex_keys[info.key] =
-                CachedTexSpan{info.phys_base, info.phys_base, tex_end};
+            state.uploaded_tex_keys[info.key] = CachedTexSpan{
+                info.phys_base, info.phys_base, tex_end, info.mip_phys_base, info.mip_phys_base,
+                mip_end, info.mip_count};
           } else {
             RecordCaptureTexFailure("decode", tex_addr, fetch);
           }
           state.dirty_tex_addrs.erase(tex_addr);
+        } else if (auto it = state.uploaded_tex_keys.find(info.key);
+                   it != state.uploaded_tex_keys.end()) {
+          effective_mip_phys_base = it->second.mip_phys_base;
         }
         cmd.tex_keys[s] = info.key;
         if (info.key != 0u) {
           state.frame_referenced_tex_keys.insert(info.key);
           if (info.phys_base != 0u) {
             state.frame_referenced_tex_phys.insert(info.phys_base);
+          }
+          if (effective_mip_phys_base != 0u) {
+            state.frame_referenced_tex_phys.insert(effective_mip_phys_base);
           }
         }
       } else {
@@ -2447,6 +2561,8 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     // Mask to the 512 MB Xbox 360 physical RAM range to match doa4_native_texture.cpp.
     const uint32_t phys_base =
         LoadBeU32(rex::memory::GuestPtr(base, res_addr + kTexFetchBaseAddrOffset)) & 0x1FFFF000u;
+    const uint32_t mip_phys_base =
+        LoadBeU32(rex::memory::GuestPtr(base, res_addr + kTexFetch5Offset)) & 0x1FFFF000u;
     const bool rt_ref = state.frame_referenced_rt_addrs.contains(res_addr) ||
                         state.pending_post_evict_rt_addrs.contains(res_addr);
     if (rt_ref) {
@@ -2454,15 +2570,16 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     } else {
       emit_pre_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
     }
-    if (phys_base != 0u) {
-      const bool tex_ref = state.frame_referenced_tex_phys.contains(phys_base) ||
-                           state.pending_post_evict_tex_phys.contains(phys_base);
-      EraseEntriesForPhys(state.uploaded_tex_keys, phys_base);
+    const uint32_t tex_evict_target = (phys_base != 0u) ? phys_base : mip_phys_base;
+    if (tex_evict_target != 0u) {
+      const bool tex_ref = state.frame_referenced_tex_phys.contains(tex_evict_target) ||
+                           state.pending_post_evict_tex_phys.contains(tex_evict_target);
+      EraseEntriesForTexPhys(state.uploaded_tex_keys, tex_evict_target);
       if (tex_ref) {
-        state.pending_post_evict_tex_phys.insert(phys_base);
+        state.pending_post_evict_tex_phys.insert(tex_evict_target);
       } else {
-        ErasePendingTexUploadsForPhysLocked(state, phys_base);
-        emit_pre_evict(EvictResourceCmd::Kind::kTextureAddr, phys_base);
+        ErasePendingTexUploadsForPhysLocked(state, tex_evict_target);
+        emit_pre_evict(EvictResourceCmd::Kind::kTextureAddr, tex_evict_target);
       }
     }
   } else {
@@ -2581,7 +2698,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
         CaptureState& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
         for (uint32_t phys : post_evicted_tex_phys) {
-          EraseEntriesForPhys(state.uploaded_tex_keys, phys);
+          EraseEntriesForTexPhys(state.uploaded_tex_keys, phys);
         }
         for (uint32_t phys : post_evicted_vb_phys) {
           EraseEntriesForPhys(state.uploaded_vb_keys, phys);
@@ -2604,7 +2721,9 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
         uploads.erase(
             std::remove_if(uploads.begin(), uploads.end(),
                            [&](const TextureUploadCmd& u) {
-                             return post_evicted_tex_phys.contains(u.phys_addr);
+                             return post_evicted_tex_phys.contains(u.phys_addr) ||
+                                    (u.mip_phys_addr != 0u &&
+                                     post_evicted_tex_phys.contains(u.mip_phys_addr));
                            }),
             uploads.end());
       }
@@ -2620,7 +2739,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
       CaptureState& state = GetState();
       std::lock_guard<std::mutex> lock(state.mutex);
       for (uint32_t phys : post_evicted_tex_phys) {
-        EraseEntriesForPhys(state.uploaded_tex_keys, phys);
+        EraseEntriesForTexPhys(state.uploaded_tex_keys, phys);
       }
       for (uint32_t phys : post_evicted_vb_phys) {
         EraseEntriesForPhys(state.uploaded_vb_keys, phys);

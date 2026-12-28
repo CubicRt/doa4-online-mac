@@ -582,6 +582,70 @@ void TestDecodeSamplerKey() {
     CHECK(s.clamp_w == 6u);
     CHECK(s.mag_linear == 1u);
     CHECK(s.min_linear == 0u);
+    // dword3 top bits have mip_filter=3 (kUseFetchConst->2) and aniso_filter=7 (kUseFetchConst->0).
+    CHECK(s.mip_filter == 2u);
+    CHECK(s.aniso_filter == 0u);
+    CHECK(s.min_lod == 0u);
+    CHECK(s.max_lod == 0u);
+  }
+
+  // Full 4-arg DecodeSamplerKey: mip_filter, aniso_filter, min_lod, max_lod, neighbor isolation.
+  {
+    const uint32_t dword0 = (0u << 10u) | (1u << 13u) | (2u << 16u);
+    for (uint32_t mf = 0u; mf <= 3u; ++mf) {
+      for (uint32_t af = 0u; af <= 7u; ++af) {
+        const uint32_t dword3 = (1u << 19u) | (1u << 21u) | (mf << 23u) | (af << 25u) | 0xF007FFFFu;
+        const uint32_t dword4 = 0xFFFFFC03u | (2u << 2u) | (9u << 6u);
+        const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3, dword4, true);
+        CHECK(s.mip_filter == (mf <= 2u ? mf : 2u));
+        CHECK(s.aniso_filter == (af <= 5u ? af : 0u));
+        CHECK(s.min_lod == 2u);
+        CHECK(s.max_lod == 9u);
+      }
+    }
+  }
+
+  // max_lod < min_lod clamps max_lod up to min_lod.
+  {
+    const uint32_t dword3 = (1u << 19u) | (1u << 21u) | (1u << 23u) | (4u << 25u);
+    const uint32_t dword4 = (7u << 2u) | (3u << 6u);
+    const NativeSamplerKey s = DecodeSamplerKey(0u, dword3, dword4, true);
+    CHECK(s.mip_filter == 1u);
+    CHECK(s.aniso_filter == 4u);
+    CHECK(s.min_lod == 7u);
+    CHECK(s.max_lod == 7u);
+  }
+
+  // allow_mips = false forces kBaseMap (2), aniso = 0, min_lod = 0, max_lod = 0.
+  {
+    const uint32_t dword0 = (2u << 10u) | (0u << 13u) | (1u << 16u);
+    const uint32_t dword3 = (1u << 19u) | (1u << 21u) | (1u << 23u) | (5u << 25u);
+    const uint32_t dword4 = (1u << 2u) | (11u << 6u);
+    const NativeSamplerKey s = DecodeSamplerKey(dword0, dword3, dword4, false);
+    CHECK(s.clamp_u == 2u && s.clamp_v == 0u && s.clamp_w == 1u);
+    CHECK(s.mag_linear == 1u && s.min_linear == 1u);
+    CHECK(s.mip_filter == 2u);
+    CHECK(s.aniso_filter == 0u);
+    CHECK(s.min_lod == 0u);
+    CHECK(s.max_lod == 0u);
+  }
+
+  // NativeSamplerKey equality distinguishes mip_filter, aniso_filter, min_lod, max_lod.
+  {
+    const NativeSamplerKey base{2u, 2u, 2u, 1u, 1u, 1u, 3u, 0u, 8u};
+    NativeSamplerKey a = base;
+    CHECK(a == base);
+    a.mip_filter = 0u;
+    CHECK(!(a == base));
+    a = base;
+    a.aniso_filter = 5u;
+    CHECK(!(a == base));
+    a = base;
+    a.min_lod = 1u;
+    CHECK(!(a == base));
+    a = base;
+    a.max_lod = 7u;
+    CHECK(!(a == base));
   }
 }
 
@@ -650,6 +714,35 @@ void TestCoalesceTextureUploads() {
           large_pending[39].pixels == (std::vector<uint8_t>{0xC1u}));
     CHECK(large_pending[44].pixels == (std::vector<uint8_t>{0xFEu}));
     CHECK(large_pending[54].pixels == (std::vector<uint8_t>{55u, 0x02u}));
+  }
+
+  // TextureUploadCmd mip metadata defaults & preservation through CoalesceTextureUploads.
+  {
+    TextureUploadCmd mipped{};
+    CHECK(mipped.mip_count == 1u);
+    CHECK(mipped.mip_phys_addr == 0u);
+    CHECK(mipped.mips.empty());
+    mipped.key = 77u;
+    mipped.width = 16u;
+    mipped.height = 16u;
+    mipped.row_pitch_bytes = 64u;
+    mipped.format = NativeTextureFormat::kR8G8B8A8Unorm;
+    mipped.mip_count = 2u;
+    mipped.mip_phys_addr = 0x5000u;
+    mipped.mips.push_back(TextureUploadCmd::MipSliceDesc{16u, 16u, 1u, 64u, 1024u, 0u});
+    mipped.mips.push_back(TextureUploadCmd::MipSliceDesc{8u, 8u, 1u, 32u, 256u, 1024u});
+    mipped.pixels.assign(1280u, 0xABu);
+
+    std::vector<TextureUploadCmd> dst;
+    std::vector<TextureUploadCmd> src;
+    src.push_back(std::move(mipped));
+    CoalesceTextureUploads(dst, std::move(src));
+    CHECK(dst.size() == 1u);
+    CHECK(dst[0].mip_count == 2u);
+    CHECK(dst[0].mip_phys_addr == 0x5000u);
+    CHECK(dst[0].mips.size() == 2u);
+    CHECK(dst[0].mips[1].width == 8u && dst[0].mips[1].height == 8u &&
+          dst[0].mips[1].data_offset == 1024u);
   }
 }
 

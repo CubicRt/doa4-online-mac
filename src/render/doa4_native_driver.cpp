@@ -612,7 +612,9 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
         pending_uploads_.erase(
             std::remove_if(pending_uploads_.begin(), pending_uploads_.end(),
                            [&](const TextureUploadCmd& u) {
-                             return obsolete_tex_phys.contains(u.phys_addr);
+                             return obsolete_tex_phys.contains(u.phys_addr) ||
+                                    (u.mip_phys_addr != 0u &&
+                                     obsolete_tex_phys.contains(u.mip_phys_addr));
                            }),
             pending_uploads_.end());
       }

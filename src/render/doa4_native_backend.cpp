@@ -18,6 +18,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
 
+#include "doa4_sdk.h"
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_shaders.h"
 #include "render/doa4_native_ucode_hlsl.h"
@@ -463,7 +464,8 @@ SDL_GPUTexture* CreateTextureWithType(SDL_GPUDevice* device,
                                       SDL_GPUTextureUsageFlags usage,
                                       uint32_t width,
                                       uint32_t height,
-                                      uint32_t layer_count_or_depth) {
+                                      uint32_t layer_count_or_depth,
+                                      uint32_t num_levels = 1u) {
   SDL_GPUTextureCreateInfo info{};
   info.type = type;
   info.format = format;
@@ -471,7 +473,7 @@ SDL_GPUTexture* CreateTextureWithType(SDL_GPUDevice* device,
   info.width = width;
   info.height = height;
   info.layer_count_or_depth = layer_count_or_depth;
-  info.num_levels = 1u;
+  info.num_levels = std::max(1u, num_levels);
   info.sample_count = SDL_GPU_SAMPLECOUNT_1;
   return SDL_CreateGPUTexture(device, &info);
 }
@@ -505,6 +507,10 @@ size_t Doa4NativeBackend::SamplerKeyHash::operator()(const NativeSamplerKey& k) 
   hash = Fnv1aByte(hash, k.clamp_w);
   hash = Fnv1aByte(hash, k.mag_linear);
   hash = Fnv1aByte(hash, k.min_linear);
+  hash = Fnv1aByte(hash, k.mip_filter);
+  hash = Fnv1aByte(hash, k.aniso_filter);
+  hash = Fnv1aByte(hash, k.min_lod);
+  hash = Fnv1aByte(hash, k.max_lod);
   return hash;
 }
 
@@ -561,6 +567,7 @@ size_t Doa4NativeBackend::Tier2PipelineKeyHash::operator()(
   hash = HashU32(hash, k.rast_key.slope_scale_depth_bias_bits);
   hash = Fnv1aByte(hash, static_cast<uint8_t>(k.rast_key.enable_depth_clip ? 1u : 0u));
   hash = Fnv1aByte(hash, static_cast<uint8_t>(k.topology));
+  hash = Fnv1aByte(hash, k.slope_bias_scale);
   return hash;
 }
 
@@ -1301,22 +1308,63 @@ Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
   return s;
 }
 
-SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& key) {
-  if (auto it = sampler_cache_.find(key); it != sampler_cache_.end()) {
+SDL_GPUSampler* Doa4NativeBackend::GetOrCreateSampler(const NativeSamplerKey& key,
+                                                      int32_t aniso_override) {
+  const bool mip_base_map = (key.mip_filter >= 2u);
+  const bool has_mips = !mip_base_map && (key.max_lod > key.min_lod);
+  const bool min_mag_linear = (key.min_linear != 0u) && (key.mag_linear != 0u);
+  const bool mip_bi_or_tri = (key.mip_filter == 0u || key.mip_filter == 1u);
+  uint8_t eff_aniso = (key.aniso_filter <= 5u) ? key.aniso_filter : 0u;
+  if (aniso_override >= 0 && aniso_override <= 5 && has_mips && min_mag_linear && mip_bi_or_tri) {
+    eff_aniso = static_cast<uint8_t>(aniso_override);
+  }
+
+  NativeSamplerKey resolved{};
+  resolved.clamp_u = key.clamp_u;
+  resolved.clamp_v = key.clamp_v;
+  resolved.clamp_w = key.clamp_w;
+  resolved.min_lod = key.min_lod;
+  resolved.max_lod = mip_base_map ? key.min_lod : std::max(key.min_lod, key.max_lod);
+  if (eff_aniso >= 1u) {
+    resolved.min_linear = 1u;
+    resolved.mag_linear = 1u;
+    resolved.mip_filter = 1u;
+    resolved.aniso_filter = (eff_aniso >= 2u) ? eff_aniso : 0u;
+  } else {
+    resolved.min_linear = key.min_linear != 0u ? 1u : 0u;
+    resolved.mag_linear = key.mag_linear != 0u ? 1u : 0u;
+    resolved.mip_filter = (key.mip_filter == 1u) ? 1u : 0u;
+    resolved.aniso_filter = 0u;
+  }
+
+  if (auto it = sampler_cache_.find(resolved); it != sampler_cache_.end()) {
     return it->second;
   }
 
   SDL_GPUSamplerCreateInfo info{};
-  info.min_filter = key.min_linear != 0u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-  info.mag_filter = key.mag_linear != 0u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
-  info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-  info.address_mode_u = ToSdlAddressMode(key.clamp_u);
-  info.address_mode_v = ToSdlAddressMode(key.clamp_v);
-  info.address_mode_w = ToSdlAddressMode(key.clamp_w);
+  info.min_filter = resolved.min_linear != 0u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+  info.mag_filter = resolved.mag_linear != 0u ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+  info.mipmap_mode = (resolved.mip_filter == 1u) ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR
+                                                 : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+  info.address_mode_u = ToSdlAddressMode(resolved.clamp_u);
+  info.address_mode_v = ToSdlAddressMode(resolved.clamp_v);
+  info.address_mode_w = ToSdlAddressMode(resolved.clamp_w);
+  info.mip_lod_bias = 0.0f;
+  info.enable_compare = false;
+  info.compare_op = SDL_GPU_COMPAREOP_NEVER;
+  if (resolved.aniso_filter >= 2u && resolved.aniso_filter <= 5u) {
+    info.enable_anisotropy = true;
+    info.max_anisotropy = static_cast<float>(1u << (resolved.aniso_filter - 1u));
+  } else {
+    info.enable_anisotropy = false;
+    info.max_anisotropy = 1.0f;
+  }
+  info.min_lod = static_cast<float>(resolved.min_lod);
+  info.max_lod = static_cast<float>(resolved.max_lod);
 
   SDL_GPUSampler* sampler = SDL_CreateGPUSampler(device_, &info);
   if (sampler) {
-    sampler_cache_.emplace(key, sampler);
+    sampler_cache_.emplace(resolved, sampler);
   }
   return sampler;
 }
@@ -1510,7 +1558,8 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2
           : 0.0f;
   info.rasterizer_state.depth_bias_slope_factor =
       key.rast_key.enable_depth_bias
-          ? std::bit_cast<float>(key.rast_key.slope_scale_depth_bias_bits)
+          ? (std::bit_cast<float>(key.rast_key.slope_scale_depth_bias_bits) *
+             static_cast<float>(std::max<uint8_t>(key.slope_bias_scale, 1u)))
           : 0.0f;
   info.rasterizer_state.depth_bias_clamp = 0.0f;
   info.rasterizer_state.enable_depth_clip = key.rast_key.enable_depth_clip;
@@ -1598,8 +1647,8 @@ SDL_GPUTexture* Doa4NativeBackend::GetOrCreateRenderTarget(
     }
     return nullptr;
   }
-  cache[key] = CachedTexture{tex, clamped_w, clamped_h, 1u, sdl_format,
-                             NativeTextureDimension::k2D, key, 0u, stats_.frames_executed};
+  cache[key] = CachedTexture{tex, clamped_w, clamped_h, 1u, 1u, sdl_format,
+                             NativeTextureDimension::k2D, key, 0u, 0u, stats_.frames_executed};
   if (out_w) *out_w = clamped_w;
   if (out_h) *out_h = clamped_h;
   return tex;
@@ -1906,7 +1955,8 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       }
       for (auto it = texture_cache_.begin(); it != texture_cache_.end();) {
         if (it->first == static_cast<uint64_t>(target) ||
-            (it->second.phys_addr != 0u && it->second.phys_addr == target)) {
+            (it->second.phys_addr != 0u && it->second.phys_addr == target) ||
+            (it->second.mip_phys_addr != 0u && it->second.mip_phys_addr == target)) {
           if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
           texture_cache_bytes_ -= std::min(texture_cache_bytes_, it->second.approx_bytes);
           it = texture_cache_.erase(it);
@@ -2084,6 +2134,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
+  int32_t aniso_override = -1;
+  if (!rex::cvar::GetFlagByName("anisotropic_override").empty()) {
+    aniso_override =
+        std::clamp<int32_t>(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5);
+  }
+
   // Execute evictions from superseded/overwritten frames BEFORE the copy pass so stale entries
   // at reused physical addresses are released before the new frame uploads replacements.
   for (const EvictResourceCmd& ev : prior_evictions) {
@@ -2115,11 +2171,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     struct PlannedTexSlice {
       uint64_t key = 0u;
       uint32_t phys_addr = 0u;
+      uint32_t mip_phys_addr = 0u;
       SDL_GPUTexture* dst_tex = nullptr;
       uint32_t offset = 0u;
+      uint32_t base_w = 0u;
+      uint32_t base_h = 0u;
+      uint32_t base_depth_or_layers = 1u;
+      uint32_t num_levels = 1u;
+      uint32_t mip_level = 0u;
       uint32_t w = 0u;
       uint32_t h = 0u;
-      uint32_t depth_or_layers = 1u;
       uint32_t layer = 0u;
       uint32_t z = 0u;
       int32_t sdl_fmt = 0;
@@ -2164,7 +2225,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                    uint8_t fb_kind, bool first, bool last) {
       const uint32_t off = AlignUpU32(tex_cursor, kTexTransferAlign);
       planned_tex.push_back(PlannedTexSlice{
-          0u, 0u, tex, off, 1u, 1u, fb_kind == 2u ? 6u : 1u, layer, z,
+          0u, 0u, 0u, tex, off, 1u, 1u, fb_kind == 2u ? 6u : 1u, 1u, 0u, 1u, 1u, layer, z,
           static_cast<int32_t>(kMainColorFormat),
           fb_kind == 2u ? NativeTextureDimension::kCube
                         : (fb_kind == 3u ? NativeTextureDimension::k3D
@@ -2229,62 +2290,145 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         continue;
       }
 
-      const uint32_t block_w = tex_w / block_dim;
-      const uint32_t block_h = tex_h / block_dim;
-      const uint32_t min_row_bytes = block_w * layout.bytes_per_block;
-      if (block_h == 0u || u.row_pitch_bytes < min_row_bytes || u.pixels.size() < min_row_bytes) {
-        stats_.textures_failed += 1u;
-        continue;
+      TextureUploadCmd::MipSliceDesc single_mip_fallback{};
+      const TextureUploadCmd::MipSliceDesc* mip_descs = nullptr;
+      uint32_t mip_count = 1u;
+      if (!u.mips.empty()) {
+        mip_descs = u.mips.data();
+        mip_count = static_cast<uint32_t>(u.mips.size());
+      } else {
+        single_mip_fallback.width = u.width;
+        single_mip_fallback.height = u.height;
+        single_mip_fallback.depth_or_layers = slices;
+        single_mip_fallback.row_pitch_bytes = u.row_pitch_bytes;
+        single_mip_fallback.slice_pitch_bytes = u.slice_pitch_bytes;
+        single_mip_fallback.data_offset = 0u;
+        mip_descs = &single_mip_fallback;
+        mip_count = 1u;
       }
-      if (static_cast<uint64_t>(block_h - 1u) >
-          (u.pixels.size() - min_row_bytes) / static_cast<size_t>(u.row_pitch_bytes)) {
-        stats_.textures_failed += 1u;
-        continue;
-      }
-      const uint64_t min_slice_needed =
-          static_cast<uint64_t>(block_h - 1u) * static_cast<uint64_t>(u.row_pitch_bytes) +
-          static_cast<uint64_t>(min_row_bytes);
-      const uint64_t slice_pitch =
-          (slices > 1u)
-              ? ((u.slice_pitch_bytes > 0u)
-                     ? static_cast<uint64_t>(u.slice_pitch_bytes)
-                     : static_cast<uint64_t>(u.row_pitch_bytes) * static_cast<uint64_t>(block_h))
-              : min_slice_needed;
-      if (slice_pitch < min_slice_needed) {
-        stats_.textures_failed += 1u;
-        continue;
-      }
-      if (slices > 1u &&
-          static_cast<uint64_t>(slices - 1u) >
-              (u.pixels.size() - static_cast<size_t>(min_slice_needed)) / slice_pitch) {
+
+      const uint32_t max_possible_dim = std::max(std::max(tex_w, tex_h), is_3d ? slices : 1u);
+      const uint32_t max_valid_levels =
+          static_cast<uint32_t>(std::bit_width(max_possible_dim));
+      if (mip_count == 0u || mip_count > max_valid_levels) {
         stats_.textures_failed += 1u;
         continue;
       }
 
-      const uint64_t dst_slice_bytes_64 =
-          static_cast<uint64_t>(min_row_bytes) * static_cast<uint64_t>(block_h);
-      if (dst_slice_bytes_64 == 0u ||
-          dst_slice_bytes_64 > std::numeric_limits<uint32_t>::max()) {
+      struct ValidatedMip {
+        uint32_t upload_w = 0u;
+        uint32_t upload_h = 0u;
+        uint32_t mip_slices = 1u;
+        uint32_t src_row_pitch = 0u;
+        uint32_t min_row_bytes = 0u;
+        uint32_t block_h = 0u;
+        uint64_t slice_pitch = 0u;
+        uint32_t slice_upload_bytes = 0u;
+        uint32_t data_offset = 0u;
+      };
+      std::array<ValidatedMip, 16u> validated_mips{};
+      if (mip_count > validated_mips.size()) {
         stats_.textures_failed += 1u;
         continue;
       }
-      const uint32_t slice_upload_bytes = static_cast<uint32_t>(dst_slice_bytes_64);
-      const uint64_t approx_total = dst_slice_bytes_64 * static_cast<uint64_t>(slices);
 
-      // Dry-run transfer buffer space for all slices before creating/modifying textures.
+      uint64_t approx_total = 0u;
+      bool mips_valid = true;
+      for (uint32_t m = 0u; m < mip_count; ++m) {
+        const TextureUploadCmd::MipSliceDesc& md = mip_descs[m];
+        if (md.width == 0u || md.height == 0u || md.data_offset >= u.pixels.size()) {
+          mips_valid = false;
+          break;
+        }
+        const uint32_t mip_upload_w = (block_dim == 4u) ? AlignUpU32(md.width, 4u) : md.width;
+        const uint32_t mip_upload_h = (block_dim == 4u) ? AlignUpU32(md.height, 4u) : md.height;
+        const uint32_t max_mip_w = (block_dim == 4u) ? AlignUpU32(std::max(1u, tex_w >> m), 4u)
+                                                     : std::max(1u, tex_w >> m);
+        const uint32_t max_mip_h = (block_dim == 4u) ? AlignUpU32(std::max(1u, tex_h >> m), 4u)
+                                                     : std::max(1u, tex_h >> m);
+        const uint32_t expected_slices = is_cube ? 6u : (is_3d ? std::max(1u, slices >> m) : 1u);
+        const uint32_t mip_slices = is_cube ? 6u : (is_3d ? md.depth_or_layers : 1u);
+        if (mip_upload_w == 0u || mip_upload_h == 0u || mip_upload_w > max_mip_w ||
+            mip_upload_h > max_mip_h || mip_slices == 0u || mip_slices > expected_slices) {
+          mips_valid = false;
+          break;
+        }
+
+        const uint32_t block_w = mip_upload_w / block_dim;
+        const uint32_t block_h = mip_upload_h / block_dim;
+        const uint32_t min_row_bytes = block_w * layout.bytes_per_block;
+        const size_t avail_bytes = u.pixels.size() - static_cast<size_t>(md.data_offset);
+        if (block_h == 0u || md.row_pitch_bytes < min_row_bytes || avail_bytes < min_row_bytes) {
+          mips_valid = false;
+          break;
+        }
+        if (static_cast<uint64_t>(block_h - 1u) >
+            (avail_bytes - min_row_bytes) / static_cast<size_t>(md.row_pitch_bytes)) {
+          mips_valid = false;
+          break;
+        }
+        const uint64_t min_slice_needed =
+            static_cast<uint64_t>(block_h - 1u) * static_cast<uint64_t>(md.row_pitch_bytes) +
+            static_cast<uint64_t>(min_row_bytes);
+        const uint64_t slice_pitch =
+            (mip_slices > 1u)
+                ? ((md.slice_pitch_bytes > 0u)
+                       ? static_cast<uint64_t>(md.slice_pitch_bytes)
+                       : static_cast<uint64_t>(md.row_pitch_bytes) * static_cast<uint64_t>(block_h))
+                : min_slice_needed;
+        if (slice_pitch < min_slice_needed) {
+          mips_valid = false;
+          break;
+        }
+        if (mip_slices > 1u &&
+            static_cast<uint64_t>(mip_slices - 1u) >
+                (avail_bytes - static_cast<size_t>(min_slice_needed)) / slice_pitch) {
+          mips_valid = false;
+          break;
+        }
+
+        const uint64_t dst_slice_bytes_64 =
+            static_cast<uint64_t>(min_row_bytes) * static_cast<uint64_t>(block_h);
+        if (dst_slice_bytes_64 == 0u ||
+            dst_slice_bytes_64 > std::numeric_limits<uint32_t>::max()) {
+          mips_valid = false;
+          break;
+        }
+        validated_mips[m] = ValidatedMip{
+            mip_upload_w,
+            mip_upload_h,
+            mip_slices,
+            md.row_pitch_bytes,
+            min_row_bytes,
+            block_h,
+            slice_pitch,
+            static_cast<uint32_t>(dst_slice_bytes_64),
+            md.data_offset,
+        };
+        approx_total += dst_slice_bytes_64 * static_cast<uint64_t>(mip_slices);
+      }
+      if (!mips_valid) {
+        stats_.textures_failed += 1u;
+        continue;
+      }
+
+      // Dry-run transfer buffer space for all mips and slices before creating/modifying textures.
       uint32_t sim_cursor = tex_cursor;
       bool fits = true;
-      for (uint32_t s = 0u; s < slices; ++s) {
-        if (sim_cursor > std::numeric_limits<uint32_t>::max() - (kTexTransferAlign - 1u)) {
-          fits = false;
-          break;
+      for (uint32_t m = 0u; fits && m < mip_count; ++m) {
+        const ValidatedMip& vm = validated_mips[m];
+        for (uint32_t s = 0u; s < vm.mip_slices; ++s) {
+          if (sim_cursor > std::numeric_limits<uint32_t>::max() - (kTexTransferAlign - 1u)) {
+            fits = false;
+            break;
+          }
+          const uint32_t off = AlignUpU32(sim_cursor, kTexTransferAlign);
+          if (off > std::numeric_limits<uint32_t>::max() - vm.slice_upload_bytes) {
+            fits = false;
+            break;
+          }
+          sim_cursor = off + vm.slice_upload_bytes;
         }
-        const uint32_t off = AlignUpU32(sim_cursor, kTexTransferAlign);
-        if (off > std::numeric_limits<uint32_t>::max() - slice_upload_bytes) {
-          fits = false;
-          break;
-        }
-        sim_cursor = off + slice_upload_bytes;
       }
       if (!fits) {
         tex_overflow_start = idx;
@@ -2297,14 +2441,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       bool is_new_tex = false;
       if (it != texture_cache_.end() && it->second.texture && it->second.width == tex_w &&
           it->second.height == tex_h && it->second.depth_or_layers == slices &&
-          it->second.format == sdl_fmt_int && it->second.dimension == u.dimension) {
+          it->second.num_levels == mip_count && it->second.format == sdl_fmt_int &&
+          it->second.dimension == u.dimension) {
         dst_tex = it->second.texture;
       } else {
         const SDL_GPUTextureType sdl_type =
             is_cube ? SDL_GPU_TEXTURETYPE_CUBE
                     : (is_3d ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D);
         dst_tex = CreateTextureWithType(device_, sdl_type, layout.sdl_format,
-                                        SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h, slices);
+                                        SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h, slices,
+                                        mip_count);
         if (!dst_tex) {
           stats_.textures_failed += 1u;
           continue;
@@ -2313,34 +2459,45 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       }
 
       // Upload Cube faces as separate layers (layer=0..5, d=1) and 3D slices one Z-slice at a time
-      // (z=slice, d=1), each 512B aligned and tightly packed (SDL_gpu_d3d12.c:6025-6087).
-      for (uint32_t s = 0u; s < slices; ++s) {
-        const uint32_t aligned_offset = AlignUpU32(tex_cursor, kTexTransferAlign);
-        const uint8_t* slice_src = u.pixels.data() + static_cast<size_t>(s) * slice_pitch;
-        planned_tex.push_back(PlannedTexSlice{
-            u.key,
-            u.phys_addr,
-            dst_tex,
-            aligned_offset,
-            tex_w,
-            tex_h,
-            slices,
-            is_cube ? s : 0u,
-            is_3d ? s : 0u,
-            sdl_fmt_int,
-            u.dimension,
-            slice_src,
-            u.row_pitch_bytes,
-            min_row_bytes,
-            block_h,
-            slice_upload_bytes,
-            approx_total,
-            0u,
-            is_new_tex,
-            s == 0u,
-            s + 1u == slices,
-        });
-        tex_cursor = aligned_offset + slice_upload_bytes;
+      // (z=slice, d=1) across every mip level, each 512B aligned and tightly packed.
+      for (uint32_t m = 0u; m < mip_count; ++m) {
+        const ValidatedMip& vm = validated_mips[m];
+        const uint8_t* mip_src = u.pixels.data() + static_cast<size_t>(vm.data_offset);
+        for (uint32_t s = 0u; s < vm.mip_slices; ++s) {
+          const uint32_t aligned_offset = AlignUpU32(tex_cursor, kTexTransferAlign);
+          const uint8_t* slice_src = mip_src + static_cast<size_t>(s) * vm.slice_pitch;
+          const bool is_first = (m == 0u && s == 0u);
+          const bool is_last = (m + 1u == mip_count && s + 1u == vm.mip_slices);
+          planned_tex.push_back(PlannedTexSlice{
+              u.key,
+              u.phys_addr,
+              u.mip_phys_addr,
+              dst_tex,
+              aligned_offset,
+              tex_w,
+              tex_h,
+              slices,
+              mip_count,
+              m,
+              vm.upload_w,
+              vm.upload_h,
+              is_cube ? s : 0u,
+              is_3d ? s : 0u,
+              sdl_fmt_int,
+              u.dimension,
+              slice_src,
+              vm.src_row_pitch,
+              vm.min_row_bytes,
+              vm.block_h,
+              vm.slice_upload_bytes,
+              approx_total,
+              0u,
+              is_new_tex,
+              is_first,
+              is_last,
+          });
+          tex_cursor = aligned_offset + vm.slice_upload_bytes;
+        }
       }
     }
 
@@ -2542,7 +2699,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
             SDL_GPUTextureRegion dst_region{};
             dst_region.texture = p.dst_tex;
-            dst_region.mip_level = 0u;
+            dst_region.mip_level = p.mip_level;
             dst_region.layer = p.layer;
             dst_region.x = 0u;
             dst_region.y = 0u;
@@ -2551,7 +2708,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             dst_region.h = p.h;
             dst_region.d = 1u;
 
-            // Only cycle on slice 0 so subsequent slices/faces never discard earlier ones.
+            // Only cycle on mip 0 / slice 0 so subsequent mips/slices/faces never discard earlier ones.
             SDL_UploadToGPUTexture(copy_pass, &src_info, &dst_region, p.is_first_slice);
             if (p.is_last_slice) {
               if (p.fallback_kind == 1u) {
@@ -2570,12 +2727,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                         std::min(texture_cache_bytes_, it->second.approx_bytes);
                   }
                   texture_cache_[p.key] = CachedTexture{
-                      p.dst_tex, p.w, p.h, p.depth_or_layers, p.sdl_fmt, p.dim, p.phys_addr,
-                      p.approx_total_bytes, current_frame,
+                      p.dst_tex, p.base_w, p.base_h, p.base_depth_or_layers, p.num_levels,
+                      p.sdl_fmt, p.dim, p.phys_addr, p.mip_phys_addr, p.approx_total_bytes,
+                      current_frame,
                   };
                   texture_cache_bytes_ += p.approx_total_bytes;
                 } else if (auto it = texture_cache_.find(p.key); it != texture_cache_.end()) {
                   it->second.phys_addr = p.phys_addr;
+                  it->second.mip_phys_addr = p.mip_phys_addr;
                   it->second.last_used_frame = current_frame;
                 }
                 stats_.textures_uploaded += 1u;
@@ -3518,6 +3677,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                 : 0u;
         pkey.rast_key.enable_depth_clip = draw.raster_key.enable_depth_clip;
         pkey.topology = draw.topology;
+        uint8_t slope_scale = 1u;
+        if (draw.raster_key.enable_depth_bias && has_depth && active_depth_tex == main_depth_) {
+          const uint32_t sx = active_depth_w / std::max<uint32_t>(active_depth_guest_w, 1u);
+          const uint32_t sy = active_depth_h / std::max<uint32_t>(active_depth_guest_h, 1u);
+          slope_scale = static_cast<uint8_t>(std::clamp<uint32_t>(std::max(sx, sy), 1u, 8u));
+        }
+        pkey.slope_bias_scale = slope_scale;
 
         SDL_GPUGraphicsPipeline* pipeline = GetOrCreateTier2Pipeline(pkey, vs_entry->shader, ps_gpu);
         if (!pipeline) {
@@ -3622,7 +3788,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           out_dims[0] = std::max(w, 1u);
           out_dims[1] = std::max(h, 1u);
           out_dims[2] = std::max(d, 1u);
-          *out_samp = GetOrCreateSampler(tb.sampler_key);
+          *out_samp = GetOrCreateSampler(tb.sampler_key, aniso_override);
           return tex;
         };
 

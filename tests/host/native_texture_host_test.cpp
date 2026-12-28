@@ -1937,6 +1937,359 @@ void TestDecodePackedMip0AndPhysSize() {
   }
 }
 
+void TestDecodeMipmapChains() {
+  // 1) Tiled DXT1 2D 64x64 with unpacked mips (packed_mips=0, 7 levels: 64..1) + mip_max_level
+  //    clamping (requesting 15 clamps to 6 without asserting).
+  {
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    constexpr uint32_t kBasePage = 1u;
+    constexpr uint32_t kMipPage = 4u;
+    constexpr uint32_t kPhysBase = kBasePage << 12u;
+    constexpr uint32_t kMipPhysBase = kMipPage << 12u;
+    constexpr uint32_t kBlockBytes = 8u;
+
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT1, kW, kH, 2u, true, rex::xenos::Endian::k8in16,
+        kBasePage);
+    f.packed_mips = 0u;
+    f.mip_address = kMipPage;
+    f.mip_min_level = 0u;
+    f.mip_max_level = 15u;  // intentionally > log2(64)=6 to verify safe clamping
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    const rex::xenos::GuestTextureLayout layout = rex::xenos::GetGuestTextureLayout(
+        rex::xenos::DataDimension::k2DOrStacked, 2u, kW, kH, 1u, true,
+        rex::xenos::TextureFormat::k_DXT1, false, true, 6u);
+    CHECK(layout.max_level == 6u);
+    CHECK(layout.packed_level == UINT32_MAX);
+    CHECK(layout.mips_total_extent_bytes > 0u);
+
+    const size_t total_mem =
+        static_cast<size_t>(kMipPhysBase) + static_cast<size_t>(layout.mips_total_extent_bytes);
+    std::vector<uint8_t> mem(total_mem, 0u);
+
+    auto block_byte = [](uint32_t level, uint32_t bx, uint32_t by, uint32_t i) -> uint8_t {
+      return static_cast<uint8_t>((level * 41u + by * 19u + bx * 7u + i * 3u + 5u) & 0xFFu);
+    };
+
+    // Write mip 0 (tiled, pitch=32 blocks).
+    for (uint32_t by = 0u; by < kH / 4u; ++by) {
+      for (uint32_t bx = 0u; bx < kW / 4u; ++bx) {
+        const int32_t off =
+            rex::xenos::GetTiledOffset2D(static_cast<int32_t>(bx), static_cast<int32_t>(by), 32u,
+                                         3u);
+        CHECK(off >= 0);
+        uint8_t* dst = mem.data() + kPhysBase + static_cast<size_t>(off);
+        for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+          dst[i] = block_byte(0u, bx, by, i);
+        }
+      }
+    }
+
+    // Write mips 1..6 (unpacked).
+    for (uint32_t level = 1u; level <= 6u; ++level) {
+      const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+      const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+      const uint32_t bx_cnt = (mw + 3u) / 4u;
+      const uint32_t by_cnt = (mh + 3u) / 4u;
+      const uint32_t pitch_blk = layout.mips[level].row_pitch_bytes / kBlockBytes;
+      uint8_t* level_base = mem.data() + kMipPhysBase + layout.mip_offsets_bytes[level];
+      for (uint32_t by = 0u; by < by_cnt; ++by) {
+        for (uint32_t bx = 0u; bx < bx_cnt; ++bx) {
+          const int32_t off = rex::xenos::GetTiledOffset2D(
+              static_cast<int32_t>(bx), static_cast<int32_t>(by), pitch_blk, 3u);
+          CHECK(off >= 0);
+          uint8_t* dst = level_base + static_cast<size_t>(off);
+          for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+            dst[i] = block_byte(level, bx, by, i);
+          }
+        }
+      }
+    }
+
+    DecodedTextureInfo desc_info;
+    CHECK(DescribeGuestTexture(d, &desc_info));
+    CHECK(desc_info.mip_count == 7u);
+    CHECK(desc_info.mip_phys_base == kMipPhysBase);
+    CHECK(desc_info.mip_phys_size_bytes == layout.mips_total_extent_bytes);
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo dec_info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &dec_info));
+    CHECK(upload.key == desc_info.key);
+    CHECK(dec_info.key == desc_info.key);
+    CHECK(upload.mip_count == 7u);
+    CHECK(upload.mip_phys_addr == kMipPhysBase);
+    CHECK(upload.mips.size() == 7u);
+    CHECK(dec_info.mip_count == 7u);
+
+    for (uint32_t level = 0u; level <= 6u; ++level) {
+      const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+      const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+      const uint32_t bx_cnt = (mw + 3u) / 4u;
+      const uint32_t by_cnt = (mh + 3u) / 4u;
+      const auto& md = upload.mips[level];
+      CHECK(md.width == mw);
+      CHECK(md.height == mh);
+      CHECK(md.depth_or_layers == 1u);
+      CHECK(md.row_pitch_bytes == bx_cnt * kBlockBytes);
+      CHECK(md.slice_pitch_bytes == bx_cnt * by_cnt * kBlockBytes);
+      const uint8_t* lvl_out = upload.pixels.data() + md.data_offset;
+      for (uint32_t by = 0u; by < by_cnt; ++by) {
+        for (uint32_t bx = 0u; bx < bx_cnt; ++bx) {
+          const uint8_t* blk = lvl_out + static_cast<size_t>(by * bx_cnt + bx) * kBlockBytes;
+          for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+            CHECK(blk[i] == block_byte(level, bx, by, i ^ 1u));
+          }
+        }
+      }
+    }
+
+    // 5) Graceful fallback to mip 0 when mip data is OOB (1 byte short of mip_phys_size_bytes).
+    {
+      TextureUploadCmd fb_upload;
+      DecodedTextureInfo fb_info;
+      CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size() - 1u, &fb_upload, &fb_info));
+      CHECK(fb_upload.key == desc_info.key);
+      CHECK(fb_info.key == desc_info.key);
+      CHECK(fb_upload.mip_count == 1u);
+      CHECK(fb_upload.mip_phys_addr == 0u);
+      CHECK(fb_upload.mips.size() == 1u);
+      CHECK(fb_upload.pixels.size() == (kW / 4u) * (kH / 4u) * kBlockBytes);
+      CHECK(fb_info.mip_count == 1u);
+      CHECK(fb_info.mip_phys_base == 0u);
+      CHECK(fb_info.mip_phys_size_bytes == 0u);
+      // Verify mip 0 data is still completely intact.
+      for (uint32_t by = 0u; by < kH / 4u; ++by) {
+        for (uint32_t bx = 0u; bx < kW / 4u; ++bx) {
+          const uint8_t* blk =
+              fb_upload.pixels.data() + static_cast<size_t>(by * (kW / 4u) + bx) * kBlockBytes;
+          for (uint32_t i = 0u; i < kBlockBytes; ++i) {
+            CHECK(blk[i] == block_byte(0u, bx, by, i ^ 1u));
+          }
+        }
+      }
+    }
+  }
+
+  // 2) Tiled RGBA8 2D 64x64 with packed mip tail (packed_mips=1: mip 1 unpacked, mips 2..6 packed).
+  {
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    constexpr uint32_t kBasePage = 1u;
+    constexpr uint32_t kMipPage = 8u;
+    constexpr uint32_t kPhysBase = kBasePage << 12u;
+    constexpr uint32_t kMipPhysBase = kMipPage << 12u;
+
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8_8_8, kW, kH, 2u, true, rex::xenos::Endian::k8in32,
+        kBasePage);
+    f.packed_mips = 1u;
+    f.mip_address = kMipPage;
+    f.mip_min_level = 0u;
+    f.mip_max_level = 6u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    const rex::xenos::GuestTextureLayout layout = rex::xenos::GetGuestTextureLayout(
+        rex::xenos::DataDimension::k2DOrStacked, 2u, kW, kH, 1u, true,
+        rex::xenos::TextureFormat::k_8_8_8_8, true, true, 6u);
+    CHECK(layout.max_level == 6u);
+    CHECK(layout.packed_level == 2u);
+
+    const size_t total_mem =
+        static_cast<size_t>(kMipPhysBase) + static_cast<size_t>(layout.mips_total_extent_bytes);
+    std::vector<uint8_t> mem(total_mem, 0u);
+
+    auto write_be_rgba = [](uint8_t* dst, uint32_t level, uint32_t x, uint32_t y) {
+      // Guest big-endian [A, B, G, R] -> after k8in32 swap: [R, G, B, A].
+      dst[0] = static_cast<uint8_t>(0xC0u | (level & 0x0Fu));
+      dst[1] = static_cast<uint8_t>((x * 5u + y * 3u + level) & 0xFFu);
+      dst[2] = static_cast<uint8_t>((y * 7u + level * 11u) & 0xFFu);
+      dst[3] = static_cast<uint8_t>((x * 13u + level * 29u + 1u) & 0xFFu);
+    };
+
+    // Write mip 0 (pitch = 64 blocks).
+    for (uint32_t y = 0u; y < kH; ++y) {
+      for (uint32_t x = 0u; x < kW; ++x) {
+        const int32_t off =
+            rex::xenos::GetTiledOffset2D(static_cast<int32_t>(x), static_cast<int32_t>(y), 64u,
+                                         2u);
+        write_be_rgba(mem.data() + kPhysBase + static_cast<size_t>(off), 0u, x, y);
+      }
+    }
+
+    // Write mips 1..6 (mip 1 unpacked; mips 2..6 inside the packed mip tail).
+    for (uint32_t level = 1u; level <= 6u; ++level) {
+      const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+      const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+      const uint32_t guest_lvl = (level >= layout.packed_level) ? layout.packed_level : level;
+      const uint32_t pitch_blk = layout.mips[guest_lvl].row_pitch_bytes / 4u;
+      uint32_t px = 0u;
+      uint32_t py = 0u;
+      uint32_t pz = 0u;
+      if (level >= layout.packed_level) {
+        CHECK(rex::xenos::GetPackedMipOffset(kW, kH, 1u, rex::xenos::TextureFormat::k_8_8_8_8,
+                                             level, px, py, pz));
+      }
+      uint8_t* level_base = mem.data() + kMipPhysBase + layout.mip_offsets_bytes[guest_lvl];
+      for (uint32_t y = 0u; y < mh; ++y) {
+        for (uint32_t x = 0u; x < mw; ++x) {
+          const int32_t off = rex::xenos::GetTiledOffset2D(
+              static_cast<int32_t>(px + x), static_cast<int32_t>(py + y), pitch_blk, 2u);
+          CHECK(off >= 0);
+          write_be_rgba(level_base + static_cast<size_t>(off), level, x, y);
+        }
+      }
+    }
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.mip_count == 7u);
+    CHECK(upload.mips.size() == 7u);
+    CHECK(upload.mip_phys_addr == kMipPhysBase);
+
+    for (uint32_t level = 0u; level <= 6u; ++level) {
+      const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+      const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+      const auto& md = upload.mips[level];
+      CHECK(md.width == mw && md.height == mh);
+      const uint8_t* lvl_out = upload.pixels.data() + md.data_offset;
+      for (uint32_t y = 0u; y < mh; ++y) {
+        for (uint32_t x = 0u; x < mw; ++x) {
+          const uint8_t* p = lvl_out + (static_cast<size_t>(y) * mw + x) * 4u;
+          CHECK(p[0] == static_cast<uint8_t>((x * 13u + level * 29u + 1u) & 0xFFu));
+          CHECK(p[1] == static_cast<uint8_t>((y * 7u + level * 11u) & 0xFFu));
+          CHECK(p[2] == static_cast<uint8_t>((x * 5u + y * 3u + level) & 0xFFu));
+          CHECK(p[3] == static_cast<uint8_t>(0xC0u | (level & 0x0Fu)));
+        }
+      }
+    }
+  }
+
+  // 3) Linear RGBA8 2D non-square 32x16 with 6 mip levels (32x16, 16x8, 8x4, 4x2, 2x1, 1x1).
+  {
+    constexpr uint32_t kW = 32u;
+    constexpr uint32_t kH = 16u;
+    constexpr uint32_t kBasePage = 1u;
+    constexpr uint32_t kMipPage = 4u;
+    constexpr uint32_t kPhysBase = kBasePage << 12u;
+    constexpr uint32_t kMipPhysBase = kMipPage << 12u;
+
+    rex::xenos::TextureFetch f = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_8_8_8_8, kW, kH, 1u, false, rex::xenos::Endian::k8in32,
+        kBasePage);
+    f.packed_mips = 0u;
+    f.mip_address = kMipPage;
+    f.mip_min_level = 0u;
+    f.mip_max_level = 5u;
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    const rex::xenos::GuestTextureLayout layout = rex::xenos::GetGuestTextureLayout(
+        rex::xenos::DataDimension::k2DOrStacked, 1u, kW, kH, 1u, false,
+        rex::xenos::TextureFormat::k_8_8_8_8, false, true, 5u);
+    CHECK(layout.max_level == 5u);
+
+    const size_t total_mem =
+        static_cast<size_t>(kMipPhysBase) + static_cast<size_t>(layout.mips_total_extent_bytes);
+    std::vector<uint8_t> mem(total_mem, 0u);
+
+    // Mip 0 linear pitch = 256 bytes (pitch=1 -> 32 texels -> 128B, rounded to 256B linear align).
+    constexpr uint32_t kBaseLinearPitch = 256u;
+    for (uint32_t y = 0u; y < kH; ++y) {
+      for (uint32_t x = 0u; x < kW; ++x) {
+        uint8_t* dst = mem.data() + kPhysBase + static_cast<size_t>(y) * kBaseLinearPitch +
+                       static_cast<size_t>(x) * 4u;
+        dst[0] = 0xAAu;
+        dst[1] = static_cast<uint8_t>(y);
+        dst[2] = static_cast<uint8_t>(x);
+        dst[3] = 0x10u;
+      }
+    }
+
+    for (uint32_t level = 1u; level <= 5u; ++level) {
+      const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+      const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+      const uint32_t row_pitch = layout.mips[level].row_pitch_bytes;
+      uint8_t* level_base = mem.data() + kMipPhysBase + layout.mip_offsets_bytes[level];
+      for (uint32_t y = 0u; y < mh; ++y) {
+        for (uint32_t x = 0u; x < mw; ++x) {
+          uint8_t* dst =
+              level_base + static_cast<size_t>(y) * row_pitch + static_cast<size_t>(x) * 4u;
+          dst[0] = static_cast<uint8_t>(0xAAu + level);
+          dst[1] = static_cast<uint8_t>(y);
+          dst[2] = static_cast<uint8_t>(x);
+          dst[3] = static_cast<uint8_t>(0x10u + level);
+        }
+      }
+    }
+
+    TextureUploadCmd upload;
+    DecodedTextureInfo info;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.mip_count == 6u);
+    CHECK(upload.mips.size() == 6u);
+    for (uint32_t level = 0u; level <= 5u; ++level) {
+      const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+      const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+      const auto& md = upload.mips[level];
+      CHECK(md.width == mw && md.height == mh);
+      const uint8_t* lvl_out = upload.pixels.data() + md.data_offset;
+      for (uint32_t y = 0u; y < mh; ++y) {
+        for (uint32_t x = 0u; x < mw; ++x) {
+          const uint8_t* p = lvl_out + (static_cast<size_t>(y) * mw + x) * 4u;
+          CHECK(p[0] == static_cast<uint8_t>(0x10u + level));
+          CHECK(p[1] == static_cast<uint8_t>(x));
+          CHECK(p[2] == static_cast<uint8_t>(y));
+          CHECK(p[3] == static_cast<uint8_t>(0xAAu + level));
+        }
+      }
+    }
+  }
+
+  // 4) ComputeTextureKey distinctness for different mip_address / mip_count.
+  {
+    rex::xenos::TextureFetch base = MakeBase2DFetch(
+        rex::xenos::TextureFormat::k_DXT1, 64u, 64u, 2u, true, rex::xenos::Endian::k8in16, 1u);
+    uint32_t d[6]{};
+    DecodedTextureInfo k_nomip, k_mip3_p4, k_mip6_p4, k_mip6_p9;
+
+    PackFetch(base, d);
+    CHECK(DescribeGuestTexture(d, &k_nomip));
+    CHECK(k_nomip.mip_count == 1u && k_nomip.mip_phys_base == 0u);
+
+    auto f1 = base;
+    f1.mip_address = 4u;
+    f1.mip_max_level = 3u;
+    PackFetch(f1, d);
+    CHECK(DescribeGuestTexture(d, &k_mip3_p4));
+    CHECK(k_mip3_p4.mip_count == 4u && k_mip3_p4.mip_phys_base == (4u << 12u));
+
+    auto f2 = base;
+    f2.mip_address = 4u;
+    f2.mip_max_level = 6u;
+    PackFetch(f2, d);
+    CHECK(DescribeGuestTexture(d, &k_mip6_p4));
+    CHECK(k_mip6_p4.mip_count == 7u && k_mip6_p4.mip_phys_base == (4u << 12u));
+
+    auto f3 = base;
+    f3.mip_address = 9u;
+    f3.mip_max_level = 6u;
+    PackFetch(f3, d);
+    CHECK(DescribeGuestTexture(d, &k_mip6_p9));
+    CHECK(k_mip6_p9.mip_count == 7u && k_mip6_p9.mip_phys_base == (9u << 12u));
+
+    CHECK(k_nomip.key != k_mip3_p4.key);
+    CHECK(k_nomip.key != k_mip6_p4.key);
+    CHECK(k_mip3_p4.key != k_mip6_p4.key);
+    CHECK(k_mip6_p4.key != k_mip6_p9.key);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1953,6 +2306,7 @@ int main() {
   TestSignedDxnAndDxt5aCpuDecode();
   TestMixedSignFormatsPromoteToFloat16();
   TestDecodePackedMip0AndPhysSize();
+  TestDecodeMipmapChains();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

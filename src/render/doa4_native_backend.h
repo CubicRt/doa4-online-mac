@@ -98,9 +98,11 @@ class Doa4NativeBackend {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t depth_or_layers = 1;
+    uint32_t num_levels = 1;
     int32_t format = 0;  // SDL_GPUTextureFormat
     NativeTextureDimension dimension = NativeTextureDimension::k2D;
     uint32_t phys_addr = 0;
+    uint32_t mip_phys_addr = 0;
     uint64_t approx_bytes = 0;
     uint64_t last_used_frame = 0;
   };
@@ -200,6 +202,7 @@ class Doa4NativeBackend {
     Tier2DepthStencilKey ds_key{};
     Tier2RasterizerKey rast_key{};
     NativePrimTopology topology = NativePrimTopology::kTriangleList;
+    uint8_t slope_bias_scale = 1u;
     bool operator==(const Tier2PipelineKey&) const noexcept = default;
   };
 
@@ -244,7 +247,7 @@ class Doa4NativeBackend {
   SDL_GPUShader* CreateShaderFromBytecode(const struct ShaderBytecode& bc, bool is_vertex);
   SDL_GPUShader* SelectFragmentShader(NativeShaderKind kind) const noexcept;
   SDL_GPUTexture* GetFallbackTextureForDim(uint8_t dim) const noexcept;
-  SDL_GPUSampler* GetOrCreateSampler(const NativeSamplerKey& key);
+  SDL_GPUSampler* GetOrCreateSampler(const NativeSamplerKey& key, int32_t aniso_override = -1);
   SDL_GPUGraphicsPipeline* GetOrCreatePipeline(NativeShaderKind kind,
                                                const NativeBlendKey& blend_key,
                                                int32_t sdl_format);

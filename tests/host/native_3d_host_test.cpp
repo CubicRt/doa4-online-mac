@@ -52,6 +52,8 @@ using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
 using doa4::native_render::kDevIndexBufferOffset;
 using doa4::native_render::kDevPaClVteCntlOffset;
+using doa4::native_render::kDevPaSuPolyOffsetBackOffsetOffset;
+using doa4::native_render::kDevPaSuPolyOffsetBackScaleOffset;
 using doa4::native_render::kDevPaSuPolyOffsetFrontScaleOffset;
 using doa4::native_render::kDevPaSuVtxCntlOffset;
 using doa4::native_render::kDevPsBoolConstantsOffset;
@@ -133,6 +135,8 @@ static_assert(kDevRbDepthControlOffset == 0x2D74u);
 static_assert(kDevPaClVteCntlOffset == 0x2D8Cu);
 static_assert(kDevPaSuVtxCntlOffset == 0x2E00u);
 static_assert(kDevPaSuPolyOffsetFrontScaleOffset == 0x2E90u);
+static_assert(kDevPaSuPolyOffsetBackScaleOffset == 0x2E98u);
+static_assert(kDevPaSuPolyOffsetBackOffsetOffset == 0x2E9Cu);
 static_assert(kDevIndexBufferOffset == 0x30F4u);
 static_assert(kDevStreamsOffset == 0x310Cu);
 static_assert(kDevStreamStridesOffset == 0x3190u);
@@ -326,6 +330,75 @@ void TestDecodeRasterizerState() {
     const NativeRasterizerKey r = DecodeRasterizerState(cntl, 8.0f, 0.0f, false);
     CHECK(r.cull_mode == 2u);
     CHECK(r.fill_wireframe);
+  }
+
+  // Back-face poly offset selection (PA_SU_POLY_OFFSET_BACK_SCALE/OFFSET, bit 12).
+  {
+    CHECK(kDevPaSuPolyOffsetBackScaleOffset == 0x2E98u);
+    CHECK(kDevPaSuPolyOffsetBackOffsetOffset == 0x2E9Cu);
+
+    // cull_front (cull_mode == 1) + back poly offset enabled (bit 12) selects back scale/offset,
+    // even if front poly offset (bit 11) is also set.
+    const uint32_t cull_front_both = (1u << 0u) | (1u << 11u) | (1u << 12u);
+    const NativeRasterizerKey r_bf =
+        DecodeRasterizerState(cull_front_both, 16.0f, 1.25f, false, 32.0f, -0.5f);
+    CHECK(r_bf.cull_mode == 1u);
+    CHECK(r_bf.enable_depth_bias);
+    CHECK(ApproxEq(r_bf.slope_scale_depth_bias, 2.0f));
+    CHECK(ApproxEq(r_bf.depth_bias_constant, -0.5f));
+
+    // cull_front + ONLY bit 12 enabled selects back scale/offset.
+    const uint32_t cull_front_back_only = (1u << 0u) | (1u << 12u);
+    const NativeRasterizerKey r_bf_only =
+        DecodeRasterizerState(cull_front_back_only, 16.0f, 1.25f, false, 8.0f, 0.25f);
+    CHECK(r_bf_only.enable_depth_bias);
+    CHECK(ApproxEq(r_bf_only.slope_scale_depth_bias, 0.5f));
+    CHECK(ApproxEq(r_bf_only.depth_bias_constant, 0.25f));
+
+    // cull_back (cull_mode == 2) + both bits 11 & 12 selects front scale/offset.
+    const uint32_t cull_back_both = (1u << 1u) | (1u << 11u) | (1u << 12u);
+    const NativeRasterizerKey r_ff =
+        DecodeRasterizerState(cull_back_both, 16.0f, 1.25f, false, 32.0f, -0.5f);
+    CHECK(r_ff.cull_mode == 2u);
+    CHECK(r_ff.enable_depth_bias);
+    CHECK(ApproxEq(r_ff.slope_scale_depth_bias, 1.0f));
+    CHECK(ApproxEq(r_ff.depth_bias_constant, 1.25f));
+
+    // cull_back + ONLY bit 12 enabled disables depth bias (back faces are culled).
+    const uint32_t cull_back_back_only = (1u << 1u) | (1u << 12u);
+    const NativeRasterizerKey r_cb_bo =
+        DecodeRasterizerState(cull_back_back_only, 16.0f, 1.25f, false, 32.0f, -0.5f);
+    CHECK(!r_cb_bo.enable_depth_bias);
+
+    // cull_none (cull_mode == 0) + ONLY bit 12 enabled selects back scale/offset.
+    const uint32_t cull_none_back_only = (1u << 12u);
+    const NativeRasterizerKey r_cn_bo =
+        DecodeRasterizerState(cull_none_back_only, 16.0f, 1.25f, false, 24.0f, 0.75f);
+    CHECK(r_cn_bo.enable_depth_bias);
+    CHECK(ApproxEq(r_cn_bo.slope_scale_depth_bias, 1.5f));
+    CHECK(ApproxEq(r_cn_bo.depth_bias_constant, 0.75f));
+
+    // cull_none + both bits 11 & 12: uses front when non-zero, falls back to back when front is 0.
+    const uint32_t cull_none_both = (1u << 11u) | (1u << 12u);
+    const NativeRasterizerKey r_cn_front =
+        DecodeRasterizerState(cull_none_both, 16.0f, 0.5f, false, 32.0f, 2.0f);
+    CHECK(r_cn_front.enable_depth_bias);
+    CHECK(ApproxEq(r_cn_front.slope_scale_depth_bias, 1.0f));
+    CHECK(ApproxEq(r_cn_front.depth_bias_constant, 0.5f));
+
+    const NativeRasterizerKey r_cn_fb =
+        DecodeRasterizerState(cull_none_both, 0.0f, 0.0f, false, 32.0f, 2.0f);
+    CHECK(r_cn_fb.enable_depth_bias);
+    CHECK(ApproxEq(r_cn_fb.slope_scale_depth_bias, 2.0f));
+    CHECK(ApproxEq(r_cn_fb.depth_bias_constant, 2.0f));
+
+    // poly_offset_para_enable (bit 13) uses front scale/offset.
+    const uint32_t para_only = (1u << 13u);
+    const NativeRasterizerKey r_para =
+        DecodeRasterizerState(para_only, 4.0f, 0.125f, false, 32.0f, 9.0f);
+    CHECK(r_para.enable_depth_bias);
+    CHECK(ApproxEq(r_para.slope_scale_depth_bias, 0.25f));
+    CHECK(ApproxEq(r_para.depth_bias_constant, 0.125f));
   }
 
   // Constant depth bias ULP scaling for D24_UNORM_S8_UINT (SDK draw_state.h:121,138-148).

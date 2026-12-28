@@ -71,7 +71,7 @@ void ApplyAlphaTest(float alpha) {
 
 float4 main(PsIn input) : SV_Target {
   float idx = tex0.Sample(samp0, input.uv0).r;
-  float4 pal = ApplySwizzle(tex1.Sample(samp1, float2(idx, 0.5)), swizzle1);
+  float4 pal = ApplySwizzle(tex1.Sample(samp1, float2((idx * 255.0 + 0.5) / 256.0, 0.5)), swizzle1);
   float4 c = pal * input.color;
   ApplyAlphaTest(c.a);
   // C9a: Xenos MIN/MAX blending applies SRC_ALPHA before comparing with dst; D3D12 ignores it.
