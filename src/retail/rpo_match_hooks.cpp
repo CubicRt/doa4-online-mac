@@ -798,8 +798,10 @@ REX_HOOK_RAW(sub_824395E0) {
     if (state_before == 5u) {
       key_before = MwLoad32(base, kSpectatorStream + 2440u);
       chunk_before = MwLoad32(base, kSpectatorStream + 4u);
-      sub_before = MwLoad32(base, kSpectatorStream + 8u);
-      track_jump = true;
+      if (rex::gpu::unlocked::ActiveRate() != 60) {
+        sub_before = MwLoad32(base, kSpectatorStream + 8u);
+        track_jump = true;
+      }
       const uint32_t pkt_kind = MwLoad32(base, pkt + 29u);
       const uint32_t kind_masked = pkt_kind & 0x7FFFFFFFu;
       if (kind_masked == 4u || kind_masked == 5u) {

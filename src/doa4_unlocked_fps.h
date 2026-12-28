@@ -1,5 +1,5 @@
 // Unlocked frame rate (60 / 120 / 240 / unlocked): game-side scene gate and F7 FPS readout.
-// Pure, header-only, no SDK headers; host-tested by tests/host/unlocked_fps_host_test.cpp.
+// Pure, header-only, no SDK headers; host-tested by tests/host/graphics_host_test.cpp.
 //
 // Guest RAM addresses verified against Ghidra decompiles (re/HANDOVER.md, re/notes/fight_state_map.md):
 //   0x830AD1B2 (u8)  current scene state (4 = active fight / fullscreen spectate scene 82403CE8; 2 = lobby room)
