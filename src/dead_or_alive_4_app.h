@@ -3377,13 +3377,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][UI] hotkey {} = {} (saved)", v.name, value);
       }
     }
-    if (!doa4::hotkeys::TomlSetsKey(text, "guide_button")) {
-      if (rex::cvar::SetFlagByName("guide_button", "true")) {
-        REXLOG_INFO("[doa4][UI] guide_button = true (the settings file does not set it; not saved)");
-      } else {
-        REXLOG_WARN("[doa4][UI] guide_button: could not set true");
-      }
-    }
+    // Note: on ReXGlue v0.13, GetRawPadState() always reports kPadGuide for PadTick()/GuideWatch regardless of
+    // hid.guide_button, whereas hid.guide_button only gates whether 0x0400 leaks into guest/netplay GetState() reads.
+    // Keep the SDK default (false) unless dead_or_alive_4.toml explicitly enables it.
     return text;
   }
 

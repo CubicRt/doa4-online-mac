@@ -455,6 +455,8 @@ void TestFightPadInputThresholds() {
   namespace oc = doa4::online_chat;
   CHECK(!oc::HasFightPadInput(0, 0, 0, 0, 0, 0, 0));
   CHECK(!oc::HasFightPadInput(0, 30, 30, 8000, -8000, 8000, -8000));
+  CHECK(!oc::HasFightPadInput(0x0400, 0, 0, 0, 0, 0, 0));  // Guide / Share / PS touchpad is never fight input
+  CHECK(oc::HasFightPadInput(0x0400 | 0x1000, 0, 0, 0, 0, 0, 0));
   CHECK(oc::HasFightPadInput(0x1000, 0, 0, 0, 0, 0, 0));
   CHECK(oc::HasFightPadInput(0, 31, 0, 0, 0, 0, 0));
   CHECK(oc::HasFightPadInput(0, 0, 31, 0, 0, 0, 0));

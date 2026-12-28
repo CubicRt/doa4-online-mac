@@ -99,7 +99,7 @@ void RestoreRollbackSnapshot(
     const ChatRollbackSnapshot& snap,
     const std::function<bool(uint32_t addr, const uint8_t* in, uint32_t len)>& write_guest);
 
-// True if local pad slot 0 has any active button, trigger > 30, or stick axis > 8000.
+// True if local pad slot 0 has any active button (excluding Guide 0x0400), trigger > 30, or stick axis > 8000.
 bool HasFightPadInput(uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry);
 
 // Context-sensitive Open / Close chat keybind helpers.

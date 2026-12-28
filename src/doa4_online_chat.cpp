@@ -293,7 +293,8 @@ void RestoreRollbackSnapshot(
 }
 
 bool HasFightPadInput(uint16_t buttons, uint8_t lt, uint8_t rt, int16_t lx, int16_t ly, int16_t rx, int16_t ry) {
-  if (buttons != 0u) return true;
+  constexpr uint16_t kGuideBit = 0x0400u;
+  if ((buttons & ~kGuideBit) != 0u) return true;
   if (lt > kPadTriggerThreshold || rt > kPadTriggerThreshold) return true;
   const auto over = [](int16_t v) { return std::abs(int(v)) > int(kPadStickDeadzone); };
   return over(lx) || over(ly) || over(rx) || over(ry);
