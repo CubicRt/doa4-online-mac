@@ -901,26 +901,125 @@ struct FrameEvictionQueues {
   std::vector<EvictResourceCmd> current_frame;
 };
 
-// Routes incoming evictions so evictions from overwritten frames run before the next frame's
-// copy pass (prior_frame), while the latest pending frame's evictions wait until after its
-// render passes close (current_frame).
+// Routes incoming evictions so evictions with run_before_copy == true or from overwritten frames
+// run before the next frame's copy pass (prior_frame), while post-render evictions for the latest
+// pending frame wait until after its render passes close (current_frame).
 inline void EnqueueFrameEvictions(FrameEvictionQueues& queues,
                                   bool has_existing_frame,
                                   bool incoming_is_discard,
                                   std::vector<EvictResourceCmd>&& incoming) {
-  if (incoming_is_discard) {
-    if (has_existing_frame) {
-      AppendEvictions(queues.current_frame, std::move(incoming));
-    } else {
-      AppendEvictions(queues.prior_frame, std::move(incoming));
-    }
-    return;
-  }
-  if (has_existing_frame) {
+  if (!incoming_is_discard && has_existing_frame) {
     AppendEvictions(queues.prior_frame, std::move(queues.current_frame));
   }
-  AppendEvictions(queues.current_frame, std::move(incoming));
+  for (const EvictResourceCmd& ev : incoming) {
+    if (ev.run_before_copy || (incoming_is_discard && !has_existing_frame)) {
+      queues.prior_frame.push_back(ev);
+    } else {
+      queues.current_frame.push_back(ev);
+    }
+  }
+  incoming.clear();
 }
+
+struct LruEvictCandidate {
+  uint64_t key = 0u;
+  uint64_t last_used_frame = 0u;
+  uint64_t bytes = 0u;
+};
+
+// Selects keys to evict oldest last_used_frame first until remaining bytes <= target_bytes.
+// Never selects entries with last_used_frame >= current_frame.
+inline std::vector<uint64_t> SelectLruEvictions(std::vector<LruEvictCandidate> candidates,
+                                                uint64_t current_frame,
+                                                uint64_t total_bytes,
+                                                uint64_t target_bytes) {
+  std::vector<uint64_t> evicted;
+  if (total_bytes <= target_bytes || candidates.empty()) {
+    return evicted;
+  }
+  candidates.erase(
+      std::remove_if(candidates.begin(), candidates.end(),
+                     [current_frame](const LruEvictCandidate& c) noexcept {
+                       return c.last_used_frame >= current_frame;
+                     }),
+      candidates.end());
+  std::sort(candidates.begin(), candidates.end(),
+            [](const LruEvictCandidate& a, const LruEvictCandidate& b) noexcept {
+              if (a.last_used_frame != b.last_used_frame) {
+                return a.last_used_frame < b.last_used_frame;
+              }
+              return a.key < b.key;
+            });
+  uint64_t remaining = total_bytes;
+  for (const LruEvictCandidate& c : candidates) {
+    if (remaining <= target_bytes) {
+      break;
+    }
+    evicted.push_back(c.key);
+    remaining -= std::min(remaining, c.bytes);
+  }
+  return evicted;
+}
+
+// Mutex-free core state for backend->capture eviction feedback (guarded externally by a mutex
+// and a release/acquire generation atomic in Doa4NativeBackend).
+struct BackendEvictionFeedback {
+  uint64_t generation = 0u;
+  std::vector<uint64_t> tex_keys;
+  std::vector<uint64_t> vb_keys;
+  std::vector<uint64_t> ib_keys;
+
+  void RecordTexture(uint64_t key) {
+    tex_keys.push_back(key);
+    ++generation;
+  }
+
+  void RecordVertexBuffer(uint64_t key) {
+    vb_keys.push_back(key);
+    ++generation;
+  }
+
+  void RecordIndexBuffer(uint64_t key) {
+    ib_keys.push_back(key);
+    ++generation;
+  }
+
+  void RecordBatch(const std::vector<uint64_t>& evicted_tex,
+                   const std::vector<uint64_t>& evicted_vb,
+                   const std::vector<uint64_t>& evicted_ib) {
+    if (evicted_tex.empty() && evicted_vb.empty() && evicted_ib.empty()) {
+      return;
+    }
+    tex_keys.insert(tex_keys.end(), evicted_tex.begin(), evicted_tex.end());
+    vb_keys.insert(vb_keys.end(), evicted_vb.begin(), evicted_vb.end());
+    ib_keys.insert(ib_keys.end(), evicted_ib.begin(), evicted_ib.end());
+    ++generation;
+  }
+
+  bool Drain(uint64_t& io_last_gen,
+             std::vector<uint64_t>& out_tex_keys,
+             std::vector<uint64_t>& out_vb_keys,
+             std::vector<uint64_t>& out_ib_keys) {
+    out_tex_keys.clear();
+    out_vb_keys.clear();
+    out_ib_keys.clear();
+    if (generation == io_last_gen) {
+      return false;
+    }
+    out_tex_keys.swap(tex_keys);
+    out_vb_keys.swap(vb_keys);
+    out_ib_keys.swap(ib_keys);
+    io_last_gen = generation;
+    return !out_tex_keys.empty() || !out_vb_keys.empty() || !out_ib_keys.empty();
+  }
+
+  void Clear() noexcept {
+    tex_keys.clear();
+    vb_keys.clear();
+    ib_keys.clear();
+    generation = 0u;
+  }
+};
 
 // Lock-free 4 KiB physical page dirty tracker covering the 512 MiB Xbox 360 physical RAM window.
 // Safe to call RecordWriteAndCheckOverlap from IPhysicalWriteListener under the SDK write-watch

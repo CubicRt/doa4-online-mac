@@ -354,7 +354,8 @@ void TestDescribeFormatMappingsAndKeys() {
     CHECK(info.phys_base == (2u << 12u));
   }
 
-  // Verify key changes when key fields change (format, dims, tiled, pitch, endianness, swizzle).
+  // Verify key changes when key fields change (format, dims, tiled, pitch, endianness),
+  // while descriptors differing ONLY in fetch.swizzle share the same key and preserve swizzle.
   rex::xenos::TextureFetch base = MakeBase2DFetch(
       rex::xenos::TextureFormat::k_8_8_8_8, 32u, 32u, 1u, true, rex::xenos::Endian::k8in32, 4u);
   uint32_t dwords[6]{};
@@ -400,7 +401,13 @@ void TestDescribeFormatMappingsAndKeys() {
   {
     auto a = base;
     a.swizzle = REXGPU_SWIZZLE(B, G, R, A);
-    check_diff(a);
+    PackFetch(a, dwords);
+    CHECK(DescribeGuestTexture(dwords, &k_alt));
+    CHECK(k_alt.key == k_base.key);
+    CHECK(k_base.swizzle[0] == 0u && k_base.swizzle[1] == 1u && k_base.swizzle[2] == 2u &&
+          k_base.swizzle[3] == 3u);
+    CHECK(k_alt.swizzle[0] == 2u && k_alt.swizzle[1] == 1u && k_alt.swizzle[2] == 0u &&
+          k_alt.swizzle[3] == 3u);
   }
 }
 

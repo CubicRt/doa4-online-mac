@@ -30,6 +30,7 @@ int g_failures = 0;
   } while (0)
 
 using doa4::native_render::AppendEvictions;
+using doa4::native_render::BackendEvictionFeedback;
 using doa4::native_render::BufferUploadCmd;
 using doa4::native_render::BuildAutoIndexList;
 using doa4::native_render::CoalesceBufferUploads;
@@ -87,6 +88,7 @@ using doa4::native_render::kResTypeMask;
 using doa4::native_render::kResTypeTex;
 using doa4::native_render::kResTypeVb;
 using doa4::native_render::kXenosDepthBiasUnorm24Factor;
+using doa4::native_render::LruEvictCandidate;
 using doa4::native_render::Native3DFrameData;
 using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
@@ -103,6 +105,7 @@ using doa4::native_render::ResolveCmd;
 using doa4::native_render::ResolveGuestTextureSwizzleAndSigns;
 using doa4::native_render::ResolveRtAliasSwizzleAndSigns;
 using doa4::native_render::ScaleXenosDepthBiasConstantUnorm24;
+using doa4::native_render::SelectLruEvictions;
 using doa4::native_render::SetDepthStencilCmd;
 using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::TextureUploadCmd;
@@ -852,6 +855,171 @@ void TestEnqueueFrameEvictionsCrossFrameOverwrite() {
   CHECK(idle_queues.current_frame.empty());
 }
 
+void TestEnqueueFrameEvictionsRunBeforeCopySplit() {
+  // Default brace initializer leaves run_before_copy == false.
+  const EvictResourceCmd def_ev{EvictResourceCmd::Kind::kTextureAddr, 0x100u};
+  CHECK(!def_ev.run_before_copy);
+
+  // Normal frame with no existing frame: run_before_copy==true -> prior_frame, false -> current_frame.
+  {
+    FrameEvictionQueues q;
+    std::vector<EvictResourceCmd> in = {
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x1000u, true},
+        EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, 0x2000u, false},
+        EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, 0x3000u, true},
+    };
+    EnqueueFrameEvictions(q, false, false, std::move(in));
+    CHECK(in.empty());
+    CHECK(q.prior_frame.size() == 2u);
+    CHECK(q.prior_frame[0].addr_or_handle == 0x1000u && q.prior_frame[0].run_before_copy);
+    CHECK(q.prior_frame[1].addr_or_handle == 0x3000u && q.prior_frame[1].run_before_copy);
+    CHECK(q.current_frame.size() == 1u);
+    CHECK(q.current_frame[0].addr_or_handle == 0x2000u && !q.current_frame[0].run_before_copy);
+
+    // Overwriting frame: previous current_frame (0x2000) moves to prior_frame FIRST, then new
+    // run_before_copy==true (0x4000) appends to prior_frame, and new false (0x5000) lands in current_frame.
+    std::vector<EvictResourceCmd> in2 = {
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x4000u, true},
+        EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, 0x5000u, false},
+    };
+    EnqueueFrameEvictions(q, true, false, std::move(in2));
+    CHECK(q.prior_frame.size() == 4u);
+    CHECK(q.prior_frame[0].addr_or_handle == 0x1000u);
+    CHECK(q.prior_frame[1].addr_or_handle == 0x3000u);
+    CHECK(q.prior_frame[2].addr_or_handle == 0x2000u);
+    CHECK(q.prior_frame[3].addr_or_handle == 0x4000u);
+    CHECK(q.current_frame.size() == 1u);
+    CHECK(q.current_frame[0].addr_or_handle == 0x5000u);
+
+    // Discard frame while has_existing_frame == true: run_before_copy==true STILL routes directly
+    // to prior_frame, while run_before_copy==false stays in current_frame.
+    std::vector<EvictResourceCmd> in_disc = {
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x6000u, true},
+        EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, 0x7000u, false},
+    };
+    EnqueueFrameEvictions(q, true, true, std::move(in_disc));
+    CHECK(q.prior_frame.size() == 5u);
+    CHECK(q.prior_frame[4].addr_or_handle == 0x6000u && q.prior_frame[4].run_before_copy);
+    CHECK(q.current_frame.size() == 2u);
+    CHECK(q.current_frame[0].addr_or_handle == 0x5000u);
+    CHECK(q.current_frame[1].addr_or_handle == 0x7000u && !q.current_frame[1].run_before_copy);
+  }
+
+  // Discard frame with no existing frame: both true and false go to prior_frame in FIFO order.
+  {
+    FrameEvictionQueues q;
+    std::vector<EvictResourceCmd> in = {
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x8000u, false},
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x9000u, true},
+    };
+    EnqueueFrameEvictions(q, false, true, std::move(in));
+    CHECK(q.prior_frame.size() == 2u);
+    CHECK(q.prior_frame[0].addr_or_handle == 0x8000u);
+    CHECK(q.prior_frame[1].addr_or_handle == 0x9000u);
+    CHECK(q.current_frame.empty());
+  }
+}
+
+void TestSelectLruEvictionsAndFeedback() {
+  // Already at or below target -> returns empty.
+  {
+    std::vector<LruEvictCandidate> cands = {
+        {1u, 1u, 100u},
+        {2u, 2u, 100u},
+    };
+    CHECK(SelectLruEvictions(cands, 10u, 200u, 200u).empty());
+    CHECK(SelectLruEvictions(cands, 10u, 150u, 200u).empty());
+    CHECK(SelectLruEvictions({}, 10u, 500u, 100u).empty());
+  }
+
+  // Evicts oldest last_used_frame first down to 85% target, protects current_frame and future.
+  {
+    constexpr uint64_t kCap = 1000u;
+    constexpr uint64_t kTarget = (kCap * 85ull) / 100ull;  // 850
+    std::vector<LruEvictCandidate> cands = {
+        {10u, 50u, 200u},  // current_frame (protected!)
+        {11u, 51u, 200u},  // > current_frame (protected!)
+        {20u, 30u, 100u},  // 3rd oldest
+        {30u, 5u, 150u},   // oldest -> 1200 -> 1050
+        {40u, 12u, 100u},  // tied 2nd oldest (key 40 > 35 -> after 35)
+        {35u, 12u, 150u},  // tied 2nd oldest (key 35 < 40 -> evicted 2nd: 1050 -> 900)
+        {50u, 45u, 300u},  // recent stale (should remain)
+    };
+    const std::vector<uint64_t> victims = SelectLruEvictions(cands, 50u, 1200u, kTarget);
+    // Need to shed 350 bytes: key 30 (150) + key 35 (150) + key 40 (100) = 400 -> 800 <= 850.
+    CHECK(victims == (std::vector<uint64_t>{30u, 35u, 40u}));
+  }
+
+  // When only current_frame entries exist, never evicts them even if over cap.
+  {
+    std::vector<LruEvictCandidate> cands = {
+        {1u, 100u, 600u},
+        {2u, 100u, 600u},
+    };
+    CHECK(SelectLruEvictions(cands, 100u, 1200u, 850u).empty());
+  }
+
+  // Handles candidate bytes larger than total_bytes without unsigned underflow.
+  {
+    std::vector<LruEvictCandidate> cands = {
+        {1u, 1u, 500u},
+        {2u, 2u, 500u},
+    };
+    const std::vector<uint64_t> victims = SelectLruEvictions(cands, 10u, 300u, 100u);
+    CHECK(victims == (std::vector<uint64_t>{1u}));
+  }
+
+  // BackendEvictionFeedback generation bump, accumulation, drain, and Clear().
+  {
+    BackendEvictionFeedback fb;
+    uint64_t seen_gen = 0u;
+    std::vector<uint64_t> out_tex;
+    std::vector<uint64_t> out_vb;
+    std::vector<uint64_t> out_ib;
+
+    CHECK(fb.generation == 0u);
+    CHECK(!fb.Drain(seen_gen, out_tex, out_vb, out_ib));
+    CHECK(seen_gen == 0u);
+
+    // Empty RecordBatch does not bump generation.
+    fb.RecordBatch({}, {}, {});
+    CHECK(fb.generation == 0u);
+
+    // Accumulate multiple batches and single-key records before draining once.
+    fb.RecordTexture(0x111u);
+    CHECK(fb.generation == 1u);
+    fb.RecordVertexBuffer(0x222u);
+    CHECK(fb.generation == 2u);
+    fb.RecordIndexBuffer(0x333u);
+    CHECK(fb.generation == 3u);
+    fb.RecordBatch({0x112u, 0x113u}, {0x223u}, {0x334u});
+    CHECK(fb.generation == 4u);
+
+    CHECK(fb.Drain(seen_gen, out_tex, out_vb, out_ib));
+    CHECK(seen_gen == 4u);
+    CHECK(out_tex == (std::vector<uint64_t>{0x111u, 0x112u, 0x113u}));
+    CHECK(out_vb == (std::vector<uint64_t>{0x222u, 0x223u}));
+    CHECK(out_ib == (std::vector<uint64_t>{0x333u, 0x334u}));
+
+    // Immediate re-drain returns false and clears output vectors.
+    CHECK(!fb.Drain(seen_gen, out_tex, out_vb, out_ib));
+    CHECK(seen_gen == 4u);
+    CHECK(out_tex.empty() && out_vb.empty() && out_ib.empty());
+
+    // Desynced consumer (e.g. after CaptureReset with seen_gen = 0) syncs generation cleanly.
+    uint64_t reset_gen = 0u;
+    CHECK(!fb.Drain(reset_gen, out_tex, out_vb, out_ib));
+    CHECK(reset_gen == 4u);
+
+    // Clear resets generation and empties pending keys.
+    fb.RecordTexture(0x999u);
+    CHECK(fb.generation == 5u);
+    fb.Clear();
+    CHECK(fb.generation == 0u);
+    CHECK(fb.tex_keys.empty() && fb.vb_keys.empty() && fb.ib_keys.empty());
+  }
+}
+
 void TestPhysicalDirtyPageTracker() {
   static_assert(PhysicalDirtyPageTracker::kPhysicalPageSize == 4096u);
   static_assert(PhysicalDirtyPageTracker::kPhysicalMemorySize == 0x20000000u);
@@ -1168,6 +1336,8 @@ int main() {
   TestResolveGuestTextureSwizzleAndSigns();
   TestDecodeTextureExpAdjustScale();
   TestEnqueueFrameEvictionsCrossFrameOverwrite();
+  TestEnqueueFrameEvictionsRunBeforeCopySplit();
+  TestSelectLruEvictionsAndFeedback();
   TestPhysicalDirtyPageTracker();
   TestResolveRtAliasSwizzleAndSigns();
   TestPackTexBorderFlags();

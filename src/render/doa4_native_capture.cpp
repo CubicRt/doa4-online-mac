@@ -155,13 +155,24 @@ struct CaptureState {
   std::unordered_map<uint64_t, CachedIbEntry> uploaded_ib_keys{};
   std::unordered_map<uint64_t, ActiveBufVersion> active_vb_version{};
   std::unordered_map<uint64_t, ActiveBufVersion> active_ib_version{};
+  std::unordered_set<uint64_t> frame_referenced_tex_keys{};
+  std::unordered_set<uint32_t> frame_referenced_tex_phys{};
   std::unordered_set<uint64_t> frame_referenced_vb_keys{};
+  std::unordered_set<uint32_t> frame_referenced_vb_phys{};
   std::unordered_set<uint64_t> frame_referenced_ib_keys{};
-  std::unordered_set<uint32_t> pending_evict_vb_phys{};
-  std::unordered_set<uint32_t> pending_evict_ib_phys{};
+  std::unordered_set<uint32_t> frame_referenced_ib_phys{};
+  std::unordered_set<uint32_t> frame_referenced_rt_addrs{};
+  std::unordered_set<uint32_t> pending_post_evict_tex_phys{};
+  std::unordered_set<uint32_t> pending_post_evict_vb_phys{};
+  std::unordered_set<uint32_t> pending_post_evict_ib_phys{};
+  std::unordered_set<uint32_t> pending_post_evict_rt_addrs{};
   uint64_t next_buf_version = 1u;
   uint64_t last_write_dirty_gen = 0u;
+  uint64_t last_evicted_feedback_gen = 0u;
   std::vector<std::pair<uint32_t, uint32_t>> dirty_watch_ranges_scratch{};
+  std::vector<uint64_t> evicted_tex_scratch{};
+  std::vector<uint64_t> evicted_vb_scratch{};
+  std::vector<uint64_t> evicted_ib_scratch{};
   std::unordered_map<uint32_t, ShaderUsageSummary> registered_shaders{};
   std::unordered_set<uint32_t> dirty_tex_addrs{};
   std::unordered_map<uint32_t, bool> rt_alias_addrs{};  // dest_tex_addr -> RB_COPY_DEST_INFO::copy_dest_swap
@@ -274,6 +285,89 @@ void EraseEntriesForPhys(TMap& map, uint32_t phys_base) {
       it = map.erase(it);
     } else {
       ++it;
+    }
+  }
+}
+
+void ErasePendingTexUploadsForPhys(std::vector<TextureUploadCmd>& pending, uint32_t phys_base) {
+  if (phys_base == 0u || pending.empty()) {
+    return;
+  }
+  pending.erase(std::remove_if(pending.begin(), pending.end(),
+                               [phys_base](const TextureUploadCmd& u) noexcept {
+                                 return u.phys_addr == phys_base;
+                               }),
+                pending.end());
+}
+
+void ErasePendingBufUploadsForPhys(std::vector<BufferUploadCmd>& pending,
+                                   uint32_t phys_base,
+                                   bool is_index) {
+  if (phys_base == 0u || pending.empty()) {
+    return;
+  }
+  pending.erase(std::remove_if(pending.begin(), pending.end(),
+                               [phys_base, is_index](const BufferUploadCmd& u) noexcept {
+                                 return u.is_index == is_index && u.phys_addr == phys_base;
+                               }),
+                pending.end());
+}
+
+void DrainBackendEvictionsLocked(CaptureState& state) {
+  Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+  if (drv == nullptr) {
+    return;
+  }
+  if (drv->EvictedFeedbackGen() == state.last_evicted_feedback_gen) {
+    return;
+  }
+  if (!drv->DrainEvictedFeedback(state.last_evicted_feedback_gen, state.evicted_tex_scratch,
+                                 state.evicted_vb_scratch, state.evicted_ib_scratch)) {
+    return;
+  }
+  for (uint64_t key : state.evicted_tex_scratch) {
+    state.uploaded_tex_keys.erase(key);
+  }
+  if (!state.evicted_vb_scratch.empty()) {
+    std::unordered_set<uint64_t> affected_base_keys;
+    for (uint64_t key : state.evicted_vb_scratch) {
+      if (auto it = state.uploaded_vb_keys.find(key); it != state.uploaded_vb_keys.end()) {
+        affected_base_keys.insert(it->second.base_key);
+        state.uploaded_vb_keys.erase(it);
+      }
+    }
+    if (!affected_base_keys.empty() && !state.active_vb_version.empty()) {
+      for (const auto& [k, span] : state.uploaded_vb_keys) {
+        (void)k;
+        affected_base_keys.erase(span.base_key);
+        if (affected_base_keys.empty()) {
+          break;
+        }
+      }
+      for (uint64_t base_key : affected_base_keys) {
+        state.active_vb_version.erase(base_key);
+      }
+    }
+  }
+  if (!state.evicted_ib_scratch.empty()) {
+    std::unordered_set<uint64_t> affected_base_keys;
+    for (uint64_t key : state.evicted_ib_scratch) {
+      if (auto it = state.uploaded_ib_keys.find(key); it != state.uploaded_ib_keys.end()) {
+        affected_base_keys.insert(it->second.base_key);
+        state.uploaded_ib_keys.erase(it);
+      }
+    }
+    if (!affected_base_keys.empty() && !state.active_ib_version.empty()) {
+      for (const auto& [k, entry] : state.uploaded_ib_keys) {
+        (void)k;
+        affected_base_keys.erase(entry.base_key);
+        if (affected_base_keys.empty()) {
+          break;
+        }
+      }
+      for (uint64_t base_key : affected_base_keys) {
+        state.active_ib_version.erase(base_key);
+      }
     }
   }
 }
@@ -544,6 +638,7 @@ void RegisterShaderBlob(uint8_t* base,
 }
 
 void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t byte_size) {
+  DrainBackendEvictionsLocked(state);
   if (byte_size == 0u || phys_start >= kPhysicalMemWindowBytes) {
     return;
   }
@@ -555,58 +650,114 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
   }
   const uint32_t start = static_cast<uint32_t>(s);
   const uint32_t end = static_cast<uint32_t>(e);
+  std::unordered_set<uint32_t> pre_evict_vb_phys;
   for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
     if (it->second.start < end && it->second.end > start) {
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
-      // Preserve any upload already queued/referenced this frame by versioning the next upload
-      // and scheduling a frame-end eviction so temporary versions never leak in vb_cache_.
-      if (state.frame_referenced_vb_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key, false)) {
-        state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
-        state.pending_evict_vb_phys.insert(phys_base);
+      const bool referenced = state.frame_referenced_vb_keys.contains(key) ||
+                              (phys_base != 0u &&
+                               (state.frame_referenced_vb_phys.contains(phys_base) ||
+                                state.pending_post_evict_vb_phys.contains(phys_base)));
+      if (referenced) {
+        // Preserve any upload already referenced this frame by versioning the next upload
+        // and scheduling a post-render eviction so temporary versions never leak in vb_cache_.
+        if (state.frame_referenced_vb_keys.contains(key) ||
+            HasPendingBufUpload(state.pending_buf_uploads, key, false)) {
+          state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        }
+        if (phys_base != 0u) {
+          state.pending_post_evict_vb_phys.insert(phys_base);
+        }
+      } else if (phys_base != 0u) {
+        pre_evict_vb_phys.insert(phys_base);
       }
       it = state.uploaded_vb_keys.erase(it);
     } else {
       ++it;
     }
   }
+  for (uint32_t phys_base : pre_evict_vb_phys) {
+    EraseEntriesForPhys(state.uploaded_vb_keys, phys_base);
+    EraseEntriesForPhys(state.active_vb_version, phys_base);
+    ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys_base, false);
+    state.pending_evictions.push_back(
+        EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys_base, true});
+  }
+
+  std::unordered_set<uint32_t> pre_evict_ib_phys;
   for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
     if (it->second.start < end && it->second.end > start) {
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
-      if (state.frame_referenced_ib_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
-        state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
-        state.pending_evict_ib_phys.insert(phys_base);
+      const bool referenced = state.frame_referenced_ib_keys.contains(key) ||
+                              (phys_base != 0u &&
+                               (state.frame_referenced_ib_phys.contains(phys_base) ||
+                                state.pending_post_evict_ib_phys.contains(phys_base)));
+      if (referenced) {
+        if (state.frame_referenced_ib_keys.contains(key) ||
+            HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
+          state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        }
+        if (phys_base != 0u) {
+          state.pending_post_evict_ib_phys.insert(phys_base);
+        }
+      } else if (phys_base != 0u) {
+        pre_evict_ib_phys.insert(phys_base);
       }
       it = state.uploaded_ib_keys.erase(it);
     } else {
       ++it;
     }
+  }
+  for (uint32_t phys_base : pre_evict_ib_phys) {
+    EraseEntriesForPhys(state.uploaded_ib_keys, phys_base);
+    EraseEntriesForPhys(state.active_ib_version, phys_base);
+    ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys_base, true);
+    state.pending_evictions.push_back(
+        EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys_base, true});
   }
 }
 
 void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
+  DrainBackendEvictionsLocked(state);
+  bool erased_any = false;
+  const bool referenced = phys_base != 0u &&
+                          (state.frame_referenced_ib_phys.contains(phys_base) ||
+                           state.pending_post_evict_ib_phys.contains(phys_base));
   for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
     if (it->second.phys_base == phys_base) {
+      erased_any = true;
       const uint64_t key = it->first;
       const uint64_t base_key = it->second.base_key;
-      if (state.frame_referenced_ib_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
-        state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
-        state.pending_evict_ib_phys.insert(phys_base);
+      if (referenced) {
+        if (state.frame_referenced_ib_keys.contains(key) ||
+            HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
+          state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        }
       }
       it = state.uploaded_ib_keys.erase(it);
     } else {
       ++it;
     }
   }
+  if (!erased_any || phys_base == 0u) {
+    return;
+  }
+  if (referenced) {
+    state.pending_post_evict_ib_phys.insert(phys_base);
+  } else {
+    EraseEntriesForPhys(state.active_ib_version, phys_base);
+    ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys_base, true);
+    state.pending_evictions.push_back(
+        EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys_base, true});
+  }
 }
 
 void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
+  DrainBackendEvictionsLocked(state);
   Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
   if (drv == nullptr) {
     return;
@@ -619,45 +770,98 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
     return;
   }
   const auto& dirty_ranges = state.dirty_watch_ranges_scratch;
+  std::unordered_set<uint32_t> dirty_tex_phys;
   for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
     if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
                                                    dirty_ranges)) {
+      if (it->second.phys_base != 0u) {
+        dirty_tex_phys.insert(it->second.phys_base);
+      }
       it = state.uploaded_tex_keys.erase(it);
     } else {
       ++it;
     }
   }
+  for (uint32_t phys_base : dirty_tex_phys) {
+    if (state.frame_referenced_tex_phys.contains(phys_base) ||
+        state.pending_post_evict_tex_phys.contains(phys_base)) {
+      state.pending_post_evict_tex_phys.insert(phys_base);
+    } else {
+      EraseEntriesForPhys(state.uploaded_tex_keys, phys_base);
+      ErasePendingTexUploadsForPhys(state.pending_uploads, phys_base);
+      state.pending_evictions.push_back(
+          EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
+    }
+  }
+
+  std::unordered_set<uint32_t> pre_evict_vb_phys;
   for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
     if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
                                                    dirty_ranges)) {
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
-      if (state.frame_referenced_vb_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key, false)) {
-        state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
-        state.pending_evict_vb_phys.insert(phys_base);
+      const bool referenced = state.frame_referenced_vb_keys.contains(key) ||
+                              (phys_base != 0u &&
+                               (state.frame_referenced_vb_phys.contains(phys_base) ||
+                                state.pending_post_evict_vb_phys.contains(phys_base)));
+      if (referenced) {
+        if (state.frame_referenced_vb_keys.contains(key) ||
+            HasPendingBufUpload(state.pending_buf_uploads, key, false)) {
+          state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        }
+        if (phys_base != 0u) {
+          state.pending_post_evict_vb_phys.insert(phys_base);
+        }
+      } else if (phys_base != 0u) {
+        pre_evict_vb_phys.insert(phys_base);
       }
       it = state.uploaded_vb_keys.erase(it);
     } else {
       ++it;
     }
   }
+  for (uint32_t phys_base : pre_evict_vb_phys) {
+    EraseEntriesForPhys(state.uploaded_vb_keys, phys_base);
+    EraseEntriesForPhys(state.active_vb_version, phys_base);
+    ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys_base, false);
+    state.pending_evictions.push_back(
+        EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys_base, true});
+  }
+
+  std::unordered_set<uint32_t> pre_evict_ib_phys;
   for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
     if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
                                                    dirty_ranges)) {
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
-      if (state.frame_referenced_ib_keys.contains(key) ||
-          HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
-        state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
-        state.pending_evict_ib_phys.insert(phys_base);
+      const bool referenced = state.frame_referenced_ib_keys.contains(key) ||
+                              (phys_base != 0u &&
+                               (state.frame_referenced_ib_phys.contains(phys_base) ||
+                                state.pending_post_evict_ib_phys.contains(phys_base)));
+      if (referenced) {
+        if (state.frame_referenced_ib_keys.contains(key) ||
+            HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
+          state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        }
+        if (phys_base != 0u) {
+          state.pending_post_evict_ib_phys.insert(phys_base);
+        }
+      } else if (phys_base != 0u) {
+        pre_evict_ib_phys.insert(phys_base);
       }
       it = state.uploaded_ib_keys.erase(it);
     } else {
       ++it;
     }
+  }
+  for (uint32_t phys_base : pre_evict_ib_phys) {
+    EraseEntriesForPhys(state.uploaded_ib_keys, phys_base);
+    EraseEntriesForPhys(state.active_ib_version, phys_base);
+    ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys_base, true);
+    state.pending_evictions.push_back(
+        EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys_base, true});
   }
 }
 
@@ -718,6 +922,7 @@ void CaptureTexSlotLocked(CaptureState& state,
   }
 
   if (state.depth_alias_addrs.contains(tex_addr)) {
+    state.frame_referenced_rt_addrs.insert(tex_addr);
     out_tb.rt_alias = tex_addr;
     out_tb.is_depth_alias = true;
     out_tb.tex_key = 0u;
@@ -728,6 +933,7 @@ void CaptureTexSlotLocked(CaptureState& state,
     return;
   }
   if (auto rt_it = state.rt_alias_addrs.find(tex_addr); rt_it != state.rt_alias_addrs.end()) {
+    state.frame_referenced_rt_addrs.insert(tex_addr);
     out_tb.rt_alias = tex_addr;
     out_tb.is_depth_alias = false;
     out_tb.tex_key = 0u;
@@ -751,6 +957,7 @@ void CaptureTexSlotLocked(CaptureState& state,
                                      out_tb.swizzle, out_tb.sign_mode,
                                      out_tb.is_unorm_signed_int);
 
+  DrainBackendEvictionsLocked(state);
   const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, guest_slot, "3d");
   const bool dirty =
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
@@ -773,6 +980,12 @@ void CaptureTexSlotLocked(CaptureState& state,
     state.dirty_tex_addrs.erase(tex_addr);
   }
   out_tb.tex_key = info.key;
+  if (info.key != 0u) {
+    state.frame_referenced_tex_keys.insert(info.key);
+    if (info.phys_base != 0u) {
+      state.frame_referenced_tex_phys.insert(info.phys_base);
+    }
+  }
 }
 
 bool PopulateDraw3DStateLocked(CaptureState& state,
@@ -1008,6 +1221,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
         byte_size > phys_span.size() - phys) {
       continue;
     }
+    DrainBackendEvictionsLocked(state);
     const uint64_t vb_base_key = ComputeVbKey(phys, byte_size, endian);
     uint64_t vb_version = 0u;
     if (auto vit = state.active_vb_version.find(vb_base_key);
@@ -1029,6 +1243,9 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       state.uploaded_vb_keys[vb_key] = CachedVbSpan{phys, phys, phys + byte_size, vb_base_key};
     }
     state.frame_referenced_vb_keys.insert(vb_key);
+    if (phys != 0u) {
+      state.frame_referenced_vb_phys.insert(phys);
+    }
     Draw3DVfSlot& slot = draw.vf_slots[vf_out_idx++];
     slot.vf_index = static_cast<uint8_t>(kVertexFetchSlotBase + static_cast<uint32_t>(i));
     slot.vb_cache_key = vb_key;
@@ -1198,11 +1415,17 @@ void CaptureBeginFrame(uint8_t* base) {
   (void)base;
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
+  DrainBackendEvictionsLocked(state);
   state.pending_draw.active = false;
   state.current_frame.Clear();
   state.current_d3d.Clear();
+  state.frame_referenced_tex_keys.clear();
+  state.frame_referenced_tex_phys.clear();
   state.frame_referenced_vb_keys.clear();
+  state.frame_referenced_vb_phys.clear();
   state.frame_referenced_ib_keys.clear();
+  state.frame_referenced_ib_phys.clear();
+  state.frame_referenced_rt_addrs.clear();
   state.current_rt_w = kDefaultRtWidth;
   state.current_rt_h = kDefaultRtHeight;
   state.current_ds_w = kDefaultRtWidth;
@@ -1282,6 +1505,7 @@ void CaptureSetRenderTargetSlot(uint8_t* base, uint32_t dev, uint32_t slot, uint
   state.has_color_rt = true;
   state.current_rt_w = w;
   state.current_rt_h = h;
+  state.frame_referenced_rt_addrs.insert(target_addr);
   const uint32_t rt_idx = static_cast<uint32_t>(state.current_frame.set_rts.size());
   state.current_frame.set_rts.push_back(SetRenderTargetCmd{target_addr, w, h, is_main, fmt, true});
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetRt, rt_idx});
@@ -1317,6 +1541,7 @@ void CaptureSetDepthStencilTarget(uint8_t* base, uint32_t dev, uint32_t ds_addr)
   state.has_depth_rt = true;
   state.current_ds_w = w;
   state.current_ds_h = h;
+  state.frame_referenced_rt_addrs.insert(ds_addr);
   const uint32_t ds_idx = static_cast<uint32_t>(state.current_frame.set_ds.size());
   state.current_frame.set_ds.push_back(SetDepthStencilCmd{ds_addr, w, h, is_main, true});
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetDs, ds_idx});
@@ -1413,6 +1638,7 @@ void CaptureEndTilingBefore(uint8_t* base,
   const uint32_t dest_fetch3 =
       LoadBeU32(rex::memory::GuestPtr(base, dest_tex_addr + kTexFetch3Offset));
   const bool copy_dest_swap = (DecodeSwizzleChannel(dest_fetch3, 0u) != 0u);
+  state.frame_referenced_rt_addrs.insert(dest_tex_addr);
   state.rt_alias_addrs[dest_tex_addr] = copy_dest_swap;
   state.depth_alias_addrs.erase(dest_tex_addr);
   state.dirty_tex_addrs.erase(dest_tex_addr);
@@ -1573,6 +1799,7 @@ void CaptureBeginVerticesAfter(uint8_t* base,
     cmd.samplers[s] = DecodeSamplerKey(fetch[0], fetch[3]);
     if (tex_addr != 0u && state.rt_alias_addrs.contains(tex_addr)) {
       // Host RT aliases are already linear RGBA8_UNORM; keep identity swizzle to avoid double R/B swap.
+      state.frame_referenced_rt_addrs.insert(tex_addr);
       cmd.tex_rt_aliases[s] = tex_addr;
       cmd.tex_keys[s] = 0u;
       cmd.swizzles[s][0] = 0u;
@@ -1585,6 +1812,7 @@ void CaptureBeginVerticesAfter(uint8_t* base,
       }
       DecodedTextureInfo info{};
       if (DescribeGuestTexture(fetch, &info)) {
+        DrainBackendEvictionsLocked(state);
         const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, s, "2d");
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
@@ -1608,6 +1836,12 @@ void CaptureBeginVerticesAfter(uint8_t* base,
           state.dirty_tex_addrs.erase(tex_addr);
         }
         cmd.tex_keys[s] = info.key;
+        if (info.key != 0u) {
+          state.frame_referenced_tex_keys.insert(info.key);
+          if (info.phys_base != 0u) {
+            state.frame_referenced_tex_phys.insert(info.phys_base);
+          }
+        }
       } else {
         RecordCaptureTexFailure("describe", tex_addr, fetch);
       }
@@ -1669,6 +1903,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
   const uint32_t reset_index =
       LoadBeU32(rex::memory::GuestPtr(base, dev + kDevVgtMultiPrimResetOffset));
 
+  DrainBackendEvictionsLocked(state);
   const uint64_t ib_base_key =
       ComputeIbKey(ib_phys, start_index, index_count, is_32bit, prim_type, reset_enabled, reset_index);
   uint64_t ib_version = 0u;
@@ -1715,6 +1950,9 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
     state.uploaded_ib_keys[ib_key] = ib_entry;
   }
   state.frame_referenced_ib_keys.insert(ib_key);
+  if (ib_phys != 0u) {
+    state.frame_referenced_ib_phys.insert(ib_phys);
+  }
 
   const size_t saved_const_pool = state.current_d3d.const_pool.size();
   Draw3DCmd draw{};
@@ -1848,6 +2086,7 @@ void CaptureResolve(uint8_t* base,
     }
   }
 
+  state.frame_referenced_rt_addrs.insert(dest_tex_addr);
   if (is_depth) {
     state.depth_alias_addrs.insert(dest_tex_addr);
     state.rt_alias_addrs.erase(dest_tex_addr);
@@ -1921,47 +2160,102 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
   }
   const uint32_t common = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResCommonOffset));
   const uint32_t res_type = common & kResTypeMask;
-  auto emit_evict = [&](EvictResourceCmd::Kind kind, uint32_t target) {
+  auto emit_pre_evict = [&](EvictResourceCmd::Kind kind, uint32_t target) {
     if (target == 0u) {
       return;
     }
-    state.pending_evictions.push_back(EvictResourceCmd{kind, target});
+    state.pending_evictions.push_back(EvictResourceCmd{kind, target, true});
   };
 
   if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeVb) {
     const uint32_t dw0 = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResVbFetchDw0Offset));
     const uint32_t phys = GuestVaToPhys(dw0 & ~3u);
-    EraseEntriesForPhys(state.uploaded_vb_keys, phys);
-    EraseEntriesForPhys(state.active_vb_version, phys);
-    state.pending_evict_vb_phys.erase(phys);
-    emit_evict(EvictResourceCmd::Kind::kVertexBufPhys, phys);
+    if (phys != 0u) {
+      const bool referenced = state.frame_referenced_vb_phys.contains(phys) ||
+                              state.pending_post_evict_vb_phys.contains(phys);
+      if (referenced) {
+        for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+          if (it->second.phys_base == phys) {
+            if (state.frame_referenced_vb_keys.contains(it->first) ||
+                HasPendingBufUpload(state.pending_buf_uploads, it->first, false)) {
+              state.active_vb_version[it->second.base_key] =
+                  ActiveBufVersion{phys, state.next_buf_version++};
+            }
+            it = state.uploaded_vb_keys.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        state.pending_post_evict_vb_phys.insert(phys);
+      } else {
+        EraseEntriesForPhys(state.uploaded_vb_keys, phys);
+        EraseEntriesForPhys(state.active_vb_version, phys);
+        ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys, false);
+        emit_pre_evict(EvictResourceCmd::Kind::kVertexBufPhys, phys);
+      }
+    }
   } else if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeIb) {
     const uint32_t addr = LoadBeU32(rex::memory::GuestPtr(base, res_addr + kResIbAddressOffset));
     const uint32_t phys = GuestVaToPhys(addr);
-    EraseEntriesForPhys(state.uploaded_ib_keys, phys);
-    EraseEntriesForPhys(state.active_ib_version, phys);
-    state.pending_evict_ib_phys.erase(phys);
-    emit_evict(EvictResourceCmd::Kind::kIndexBufPhys, phys);
+    if (phys != 0u) {
+      const bool referenced = state.frame_referenced_ib_phys.contains(phys) ||
+                              state.pending_post_evict_ib_phys.contains(phys);
+      if (referenced) {
+        for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+          if (it->second.phys_base == phys) {
+            if (state.frame_referenced_ib_keys.contains(it->first) ||
+                HasPendingBufUpload(state.pending_buf_uploads, it->first, true)) {
+              state.active_ib_version[it->second.base_key] =
+                  ActiveBufVersion{phys, state.next_buf_version++};
+            }
+            it = state.uploaded_ib_keys.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        state.pending_post_evict_ib_phys.insert(phys);
+      } else {
+        EraseEntriesForPhys(state.uploaded_ib_keys, phys);
+        EraseEntriesForPhys(state.active_ib_version, phys);
+        ErasePendingBufUploadsForPhys(state.pending_buf_uploads, phys, true);
+        emit_pre_evict(EvictResourceCmd::Kind::kIndexBufPhys, phys);
+      }
+    }
   } else if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeTex) {
     state.dirty_tex_addrs.erase(res_addr);
     state.rt_alias_addrs.erase(res_addr);
     state.depth_alias_addrs.erase(res_addr);
-    // Mask to the 512 MB Xbox 360 physical RAM range to match doa4_native_texture.cpp:405.
+    // Mask to the 512 MB Xbox 360 physical RAM range to match doa4_native_texture.cpp.
     const uint32_t phys_base =
         LoadBeU32(rex::memory::GuestPtr(base, res_addr + kTexFetchBaseAddrOffset)) & 0x1FFFF000u;
-    if (phys_base != 0u) {
-      EraseEntriesForPhys(state.uploaded_tex_keys, phys_base);
+    const bool rt_ref = state.frame_referenced_rt_addrs.contains(res_addr) ||
+                        state.pending_post_evict_rt_addrs.contains(res_addr);
+    if (rt_ref) {
+      state.pending_post_evict_rt_addrs.insert(res_addr);
+    } else {
+      emit_pre_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
     }
-    // Emit both kRtAddr (clears rt_aliases_/depth_aliases_ keyed by guest VA) and kTextureAddr
-    // (clears texture_cache_ entries matched by CachedTexture::phys_addr).
-    emit_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
     if (phys_base != 0u) {
-      emit_evict(EvictResourceCmd::Kind::kTextureAddr, phys_base);
+      const bool tex_ref = state.frame_referenced_tex_phys.contains(phys_base) ||
+                           state.pending_post_evict_tex_phys.contains(phys_base);
+      EraseEntriesForPhys(state.uploaded_tex_keys, phys_base);
+      if (tex_ref) {
+        state.pending_post_evict_tex_phys.insert(phys_base);
+      } else {
+        ErasePendingTexUploadsForPhys(state.pending_uploads, phys_base);
+        emit_pre_evict(EvictResourceCmd::Kind::kTextureAddr, phys_base);
+      }
     }
   } else {
     state.rt_alias_addrs.erase(res_addr);
     state.depth_alias_addrs.erase(res_addr);
-    emit_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
+    const bool rt_ref = state.frame_referenced_rt_addrs.contains(res_addr) ||
+                        state.pending_post_evict_rt_addrs.contains(res_addr);
+    if (rt_ref) {
+      state.pending_post_evict_rt_addrs.insert(res_addr);
+    } else {
+      emit_pre_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
+    }
   }
 }
 
@@ -1973,8 +2267,10 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
   std::vector<TextureUploadCmd> uploads;
   std::vector<BufferUploadCmd> buf_uploads;
   std::vector<EvictResourceCmd> evictions;
-  std::unordered_set<uint32_t> evicted_vb_phys;
-  std::unordered_set<uint32_t> evicted_ib_phys;
+  std::unordered_set<uint32_t> post_evicted_tex_phys;
+  std::unordered_set<uint32_t> post_evicted_vb_phys;
+  std::unordered_set<uint32_t> post_evicted_ib_phys;
+  std::unordered_set<uint32_t> post_evicted_rt_addrs;
   {
     CaptureState& state = GetState();
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -1982,28 +2278,47 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     if (!effective_discard && drv != nullptr) {
       evictions = std::move(state.pending_evictions);
       state.pending_evictions.clear();
-      for (uint32_t phys : state.pending_evict_vb_phys) {
+      for (uint32_t phys : state.pending_post_evict_tex_phys) {
         if (phys != 0u) {
-          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys});
+          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys, false});
         }
       }
-      for (uint32_t phys : state.pending_evict_ib_phys) {
+      for (uint32_t phys : state.pending_post_evict_vb_phys) {
         if (phys != 0u) {
-          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys});
+          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys, false});
         }
       }
-      evicted_vb_phys = std::move(state.pending_evict_vb_phys);
-      evicted_ib_phys = std::move(state.pending_evict_ib_phys);
-      state.pending_evict_vb_phys.clear();
-      state.pending_evict_ib_phys.clear();
+      for (uint32_t phys : state.pending_post_evict_ib_phys) {
+        if (phys != 0u) {
+          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys, false});
+        }
+      }
+      for (uint32_t addr : state.pending_post_evict_rt_addrs) {
+        if (addr != 0u) {
+          evictions.push_back(EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, addr, false});
+        }
+      }
+      post_evicted_tex_phys = std::move(state.pending_post_evict_tex_phys);
+      post_evicted_vb_phys = std::move(state.pending_post_evict_vb_phys);
+      post_evicted_ib_phys = std::move(state.pending_post_evict_ib_phys);
+      post_evicted_rt_addrs = std::move(state.pending_post_evict_rt_addrs);
+      state.pending_post_evict_tex_phys.clear();
+      state.pending_post_evict_vb_phys.clear();
+      state.pending_post_evict_ib_phys.clear();
+      state.pending_post_evict_rt_addrs.clear();
     }
     bundle.cmds = std::move(state.current_frame);
     bundle.cmds.front_buffer_addr = front_buffer_addr;
     bundle.d3d = std::move(state.current_d3d);
     state.current_frame.Clear();
     state.current_d3d.Clear();
+    state.frame_referenced_tex_keys.clear();
+    state.frame_referenced_tex_phys.clear();
     state.frame_referenced_vb_keys.clear();
+    state.frame_referenced_vb_phys.clear();
     state.frame_referenced_ib_keys.clear();
+    state.frame_referenced_ib_phys.clear();
+    state.frame_referenced_rt_addrs.clear();
     // Preserve pending uploads and evictions across discard swaps (or absent driver).
     if (!effective_discard && drv != nullptr) {
       uploads = std::move(state.pending_uploads);
@@ -2016,23 +2331,66 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     const bool accepted =
         drv->SubmitNativeFrame(std::move(bundle), std::move(uploads), std::move(buf_uploads),
                                std::move(evictions), effective_discard);
+    const bool any_post_evicted = !post_evicted_tex_phys.empty() || !post_evicted_vb_phys.empty() ||
+                                  !post_evicted_ib_phys.empty() || !post_evicted_rt_addrs.empty();
     if (accepted) {
-      if (!evicted_vb_phys.empty() || !evicted_ib_phys.empty()) {
+      if (any_post_evicted) {
         CaptureState& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
-        for (uint32_t phys : evicted_vb_phys) {
+        for (uint32_t phys : post_evicted_tex_phys) {
+          EraseEntriesForPhys(state.uploaded_tex_keys, phys);
+        }
+        for (uint32_t phys : post_evicted_vb_phys) {
           EraseEntriesForPhys(state.uploaded_vb_keys, phys);
           EraseEntriesForPhys(state.active_vb_version, phys);
         }
-        for (uint32_t phys : evicted_ib_phys) {
+        for (uint32_t phys : post_evicted_ib_phys) {
           EraseEntriesForPhys(state.uploaded_ib_keys, phys);
           EraseEntriesForPhys(state.active_ib_version, phys);
         }
+        for (uint32_t addr : post_evicted_rt_addrs) {
+          state.rt_alias_addrs.erase(addr);
+          state.depth_alias_addrs.erase(addr);
+        }
       }
-    } else if (!uploads.empty() || !buf_uploads.empty() || !evicted_vb_phys.empty() ||
-               !evicted_ib_phys.empty()) {
+    } else if (any_post_evicted || !uploads.empty() || !buf_uploads.empty()) {
+      // SubmitNativeFrame already consumed any non-empty evictions even on a concurrent discard,
+      // so never re-queue post_evicted_* (prevents discard double-eviction). Still clear matching
+      // capture upload state so Frame N+1 cleanly re-uploads evicted resources.
+      if (!post_evicted_tex_phys.empty()) {
+        uploads.erase(
+            std::remove_if(uploads.begin(), uploads.end(),
+                           [&](const TextureUploadCmd& u) {
+                             return post_evicted_tex_phys.contains(u.phys_addr);
+                           }),
+            uploads.end());
+      }
+      if (!post_evicted_vb_phys.empty() || !post_evicted_ib_phys.empty()) {
+        buf_uploads.erase(
+            std::remove_if(buf_uploads.begin(), buf_uploads.end(),
+                           [&](const BufferUploadCmd& u) {
+                             return u.is_index ? post_evicted_ib_phys.contains(u.phys_addr)
+                                               : post_evicted_vb_phys.contains(u.phys_addr);
+                           }),
+            buf_uploads.end());
+      }
       CaptureState& state = GetState();
       std::lock_guard<std::mutex> lock(state.mutex);
+      for (uint32_t phys : post_evicted_tex_phys) {
+        EraseEntriesForPhys(state.uploaded_tex_keys, phys);
+      }
+      for (uint32_t phys : post_evicted_vb_phys) {
+        EraseEntriesForPhys(state.uploaded_vb_keys, phys);
+        EraseEntriesForPhys(state.active_vb_version, phys);
+      }
+      for (uint32_t phys : post_evicted_ib_phys) {
+        EraseEntriesForPhys(state.uploaded_ib_keys, phys);
+        EraseEntriesForPhys(state.active_ib_version, phys);
+      }
+      for (uint32_t addr : post_evicted_rt_addrs) {
+        state.rt_alias_addrs.erase(addr);
+        state.depth_alias_addrs.erase(addr);
+      }
       if (!uploads.empty()) {
         CoalesceTextureUploads(uploads, std::move(state.pending_uploads));
         state.pending_uploads = std::move(uploads);
@@ -2041,8 +2399,6 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
         CoalesceBufferUploads(buf_uploads, std::move(state.pending_buf_uploads));
         state.pending_buf_uploads = std::move(buf_uploads);
       }
-      state.pending_evict_vb_phys.insert(evicted_vb_phys.begin(), evicted_vb_phys.end());
-      state.pending_evict_ib_phys.insert(evicted_ib_phys.begin(), evicted_ib_phys.end());
     }
   }
 }
@@ -2063,13 +2419,24 @@ void CaptureReset() {
   state.uploaded_ib_keys.clear();
   state.active_vb_version.clear();
   state.active_ib_version.clear();
+  state.frame_referenced_tex_keys.clear();
+  state.frame_referenced_tex_phys.clear();
   state.frame_referenced_vb_keys.clear();
+  state.frame_referenced_vb_phys.clear();
   state.frame_referenced_ib_keys.clear();
-  state.pending_evict_vb_phys.clear();
-  state.pending_evict_ib_phys.clear();
+  state.frame_referenced_ib_phys.clear();
+  state.frame_referenced_rt_addrs.clear();
+  state.pending_post_evict_tex_phys.clear();
+  state.pending_post_evict_vb_phys.clear();
+  state.pending_post_evict_ib_phys.clear();
+  state.pending_post_evict_rt_addrs.clear();
   state.next_buf_version = 1u;
   state.last_write_dirty_gen = 0u;
+  state.last_evicted_feedback_gen = 0u;
   state.dirty_watch_ranges_scratch.clear();
+  state.evicted_tex_scratch.clear();
+  state.evicted_vb_scratch.clear();
+  state.evicted_ib_scratch.clear();
   state.registered_shaders.clear();
   state.dirty_tex_addrs.clear();
   state.rt_alias_addrs.clear();

@@ -70,6 +70,13 @@ class Doa4NativeBackend {
   void EvictGuestShader(uint32_t handle);
   void ClearGuestShaders();
 
+  // Thread-safe backend->capture cache cap eviction feedback.
+  uint64_t EvictedFeedbackGen() const noexcept;
+  bool DrainEvictedFeedback(uint64_t& io_last_gen,
+                            std::vector<uint64_t>& out_tex_keys,
+                            std::vector<uint64_t>& out_vb_keys,
+                            std::vector<uint64_t>& out_ib_keys);
+
   // May submit and replace `cmd` mid-frame to stay below SDL3 D3D12's descriptor heap limits;
   // callers must pass a dedicated non-swapchain command buffer and submit it if non-null on return.
   void ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
@@ -368,6 +375,10 @@ class Doa4NativeBackend {
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_ps_cache_;
   uint64_t next_tier2_shader_id_ = 1u;
   NativeShaderCache shader_cache_;
+
+  std::mutex evicted_feedback_mutex_;
+  std::atomic<uint64_t> evicted_feedback_gen_{0u};
+  BackendEvictionFeedback evicted_feedback_{};
 
   Stats stats_{};
 };

@@ -64,6 +64,13 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void RegisterGuestShader(uint32_t handle, ParsedGuestShader shader);
   void EvictGuestShader(uint32_t handle);
 
+  // Thread-safe backend->capture cache cap eviction feedback.
+  uint64_t EvictedFeedbackGen() const noexcept;
+  bool DrainEvictedFeedback(uint64_t& io_last_gen,
+                            std::vector<uint64_t>& out_tex_keys,
+                            std::vector<uint64_t>& out_vb_keys,
+                            std::vector<uint64_t>& out_ib_keys);
+
   // Phase 1C bundled 2D+3D frame submission.
   bool SubmitNativeFrame(NativeFrameBundle&& bundle,
                          std::vector<TextureUploadCmd>&& tex_uploads,

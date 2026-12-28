@@ -252,7 +252,6 @@ constexpr uint64_t ComputeTextureKey(uint32_t phys_base,
                                      uint32_t tiled_and_packed,
                                      uint32_t pitch,
                                      uint32_t endianness,
-                                     uint32_t swizzle_raw,
                                      uint32_t sign_bits) noexcept {
   uint64_t hash = 0xCBF29CE484222325ULL;
   hash = Fnv1aMixU32(hash, phys_base);
@@ -264,7 +263,6 @@ constexpr uint64_t ComputeTextureKey(uint32_t phys_base,
   hash = Fnv1aMixU32(hash, tiled_and_packed);
   hash = Fnv1aMixU32(hash, pitch);
   hash = Fnv1aMixU32(hash, endianness);
-  hash = Fnv1aMixU32(hash, swizzle_raw);
   hash = Fnv1aMixU32(hash, sign_bits);
   return hash;
 }
@@ -1051,12 +1049,12 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
     info.swizzle[i] = DecodeSwizzleChannel(fetch_dwords[3], i);
   }
   // Hash the guest Xenos format and channel signedness so distinct guest formats/SNORM variants
-  // that share dimensions never collide.
+  // that share dimensions never collide. Swizzle is applied solely in shaders (DecodeGuestTextureMip0
+  // produces unswizzled texels), so omit fetch.swizzle to avoid duplicate GPU texture uploads.
   info.key = ComputeTextureKey(phys_base, static_cast<uint32_t>(fetch.format),
                                static_cast<uint32_t>(native_dim), width, height, depth_or_layers,
                                tiled_and_packed, static_cast<uint32_t>(fetch.pitch),
-                               static_cast<uint32_t>(fetch.endianness),
-                               static_cast<uint32_t>(fetch.swizzle), sign_bits);
+                               static_cast<uint32_t>(fetch.endianness), sign_bits);
 
   out->info = info;
   out->fetch = fetch;

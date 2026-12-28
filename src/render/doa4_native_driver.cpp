@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <string>
+#include <unordered_set>
 
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_video.h>
@@ -553,6 +554,17 @@ void Doa4NativeGraphicsDriver::EvictGuestShader(uint32_t handle) {
   backend_.EvictGuestShader(handle);
 }
 
+uint64_t Doa4NativeGraphicsDriver::EvictedFeedbackGen() const noexcept {
+  return backend_.EvictedFeedbackGen();
+}
+
+bool Doa4NativeGraphicsDriver::DrainEvictedFeedback(uint64_t& io_last_gen,
+                                                    std::vector<uint64_t>& out_tex_keys,
+                                                    std::vector<uint64_t>& out_vb_keys,
+                                                    std::vector<uint64_t>& out_ib_keys) {
+  return backend_.DrainEvictedFeedback(io_last_gen, out_tex_keys, out_vb_keys, out_ib_keys);
+}
+
 bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  std::vector<TextureUploadCmd>&& tex_uploads,
                                                  std::vector<BufferUploadCmd>&& buf_uploads,
@@ -563,6 +575,50 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
     // Review Focus #1: coalesce texture & buffer uploads and always retain evictions
     // independently of overwriting latest_bundle_ or discard swaps.
     std::lock_guard<std::mutex> lock(frame_mutex_);
+    if (!discard && (!pending_uploads_.empty() || !pending_buf_uploads_.empty())) {
+      std::unordered_set<uint32_t> obsolete_tex_phys;
+      std::unordered_set<uint32_t> obsolete_vb_phys;
+      std::unordered_set<uint32_t> obsolete_ib_phys;
+      auto record_obsolete = [&](const EvictResourceCmd& ev) {
+        if (ev.addr_or_handle == 0u) {
+          return;
+        }
+        if (ev.kind == EvictResourceCmd::Kind::kTextureAddr) {
+          obsolete_tex_phys.insert(ev.addr_or_handle);
+        } else if (ev.kind == EvictResourceCmd::Kind::kVertexBufPhys) {
+          obsolete_vb_phys.insert(ev.addr_or_handle);
+        } else if (ev.kind == EvictResourceCmd::Kind::kIndexBufPhys) {
+          obsolete_ib_phys.insert(ev.addr_or_handle);
+        }
+      };
+      if (has_latest_frame_) {
+        for (const EvictResourceCmd& ev : pending_evictions_.current_frame) {
+          record_obsolete(ev);
+        }
+      }
+      for (const EvictResourceCmd& ev : evictions) {
+        if (ev.run_before_copy) {
+          record_obsolete(ev);
+        }
+      }
+      if (!obsolete_tex_phys.empty()) {
+        pending_uploads_.erase(
+            std::remove_if(pending_uploads_.begin(), pending_uploads_.end(),
+                           [&](const TextureUploadCmd& u) {
+                             return obsolete_tex_phys.contains(u.phys_addr);
+                           }),
+            pending_uploads_.end());
+      }
+      if (!obsolete_vb_phys.empty() || !obsolete_ib_phys.empty()) {
+        pending_buf_uploads_.erase(
+            std::remove_if(pending_buf_uploads_.begin(), pending_buf_uploads_.end(),
+                           [&](const BufferUploadCmd& u) {
+                             return u.is_index ? obsolete_ib_phys.contains(u.phys_addr)
+                                               : obsolete_vb_phys.contains(u.phys_addr);
+                           }),
+            pending_buf_uploads_.end());
+      }
+    }
     EnqueueFrameEvictions(pending_evictions_, has_latest_frame_, discard, std::move(evictions));
     if (!discard) {
       CoalesceTextureUploads(pending_uploads_, std::move(tex_uploads));

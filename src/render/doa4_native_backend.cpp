@@ -701,6 +701,24 @@ void Doa4NativeBackend::ClearGuestShaders() {
   }
 }
 
+uint64_t Doa4NativeBackend::EvictedFeedbackGen() const noexcept {
+  return evicted_feedback_gen_.load(std::memory_order_acquire);
+}
+
+bool Doa4NativeBackend::DrainEvictedFeedback(uint64_t& io_last_gen,
+                                             std::vector<uint64_t>& out_tex_keys,
+                                             std::vector<uint64_t>& out_vb_keys,
+                                             std::vector<uint64_t>& out_ib_keys) {
+  if (evicted_feedback_gen_.load(std::memory_order_acquire) == io_last_gen) {
+    out_tex_keys.clear();
+    out_vb_keys.clear();
+    out_ib_keys.clear();
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(evicted_feedback_mutex_);
+  return evicted_feedback_.Drain(io_last_gen, out_tex_keys, out_vb_keys, out_ib_keys);
+}
+
 void Doa4NativeBackend::StartPrewarmWorkers() {
   StopPrewarmWorkers();
   const unsigned hw = std::thread::hardware_concurrency();
@@ -975,6 +993,12 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
     return false;
   }
 
+  {
+    std::lock_guard<std::mutex> lock(evicted_feedback_mutex_);
+    evicted_feedback_.Clear();
+    evicted_feedback_gen_.store(0u, std::memory_order_release);
+  }
+
   device_ = device;
   render_w_ = render_w;
   render_h_ = render_h;
@@ -1155,6 +1179,32 @@ void Doa4NativeBackend::Shutdown() {
     for (auto& [key, entry] : texture_cache_) {
       (void)key;
       if (entry.texture) SDL_ReleaseGPUTexture(device_, entry.texture);
+    }
+  }
+
+  {
+    std::vector<uint64_t> evicted_tex;
+    std::vector<uint64_t> evicted_vb;
+    std::vector<uint64_t> evicted_ib;
+    evicted_tex.reserve(texture_cache_.size());
+    for (const auto& [key, entry] : texture_cache_) {
+      (void)entry;
+      evicted_tex.push_back(key);
+    }
+    evicted_vb.reserve(vb_cache_.size());
+    for (const auto& [key, entry] : vb_cache_) {
+      (void)entry;
+      evicted_vb.push_back(key);
+    }
+    evicted_ib.reserve(ib_cache_.size());
+    for (const auto& [key, entry] : ib_cache_) {
+      (void)entry;
+      evicted_ib.push_back(key);
+    }
+    if (!evicted_tex.empty() || !evicted_vb.empty() || !evicted_ib.empty()) {
+      std::lock_guard<std::mutex> lock(evicted_feedback_mutex_);
+      evicted_feedback_.RecordBatch(evicted_tex, evicted_vb, evicted_ib);
+      evicted_feedback_gen_.store(evicted_feedback_.generation, std::memory_order_release);
     }
   }
 
@@ -1897,36 +1947,75 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
   if (!device_) {
     return;
   }
-  auto trim_buf_cache = [&](std::unordered_map<uint64_t, CachedBuffer>& cache, uint64_t& bytes) {
+  constexpr uint64_t kBufTargetBytes = (kMaxBufferCacheBytes * 85ull) / 100ull;
+  constexpr uint64_t kTexTargetBytes = (kMaxTextureCacheBytes * 85ull) / 100ull;
+
+  std::vector<uint64_t> evicted_tex;
+  std::vector<uint64_t> evicted_vb;
+  std::vector<uint64_t> evicted_ib;
+
+  auto trim_buf_cache = [&](std::unordered_map<uint64_t, CachedBuffer>& cache, uint64_t& bytes,
+                            std::vector<uint64_t>& evicted_keys) {
     if (bytes <= kMaxBufferCacheBytes) {
       return;
     }
-    for (auto it = cache.begin(); it != cache.end() && bytes > kMaxBufferCacheBytes;) {
-      if (it->second.last_used_frame < current_frame) {
-        if (it->second.buffer) SDL_ReleaseGPUBuffer(device_, it->second.buffer);
-        bytes -= std::min<uint64_t>(bytes, it->second.size);
-        it = cache.erase(it);
-        stats_.evictions_executed += 1u;
-      } else {
-        ++it;
+    std::vector<LruEvictCandidate> candidates;
+    candidates.reserve(cache.size());
+    for (const auto& [key, entry] : cache) {
+      if (entry.last_used_frame < current_frame) {
+        candidates.push_back(LruEvictCandidate{key, entry.last_used_frame, entry.size});
       }
+    }
+    const std::vector<uint64_t> victim_keys =
+        SelectLruEvictions(std::move(candidates), current_frame, bytes, kBufTargetBytes);
+    evicted_keys.reserve(victim_keys.size());
+    for (uint64_t key : victim_keys) {
+      auto it = cache.find(key);
+      if (it == cache.end()) {
+        continue;
+      }
+      if (it->second.buffer) {
+        SDL_ReleaseGPUBuffer(device_, it->second.buffer);
+      }
+      bytes -= std::min<uint64_t>(bytes, it->second.size);
+      cache.erase(it);
+      evicted_keys.push_back(key);
+      stats_.evictions_executed += 1u;
     }
   };
-  trim_buf_cache(vb_cache_, vb_cache_bytes_);
-  trim_buf_cache(ib_cache_, ib_cache_bytes_);
+  trim_buf_cache(vb_cache_, vb_cache_bytes_, evicted_vb);
+  trim_buf_cache(ib_cache_, ib_cache_bytes_, evicted_ib);
 
   if (texture_cache_bytes_ > kMaxTextureCacheBytes) {
-    for (auto it = texture_cache_.begin();
-         it != texture_cache_.end() && texture_cache_bytes_ > kMaxTextureCacheBytes;) {
-      if (it->second.last_used_frame < current_frame) {
-        if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
-        texture_cache_bytes_ -= std::min(texture_cache_bytes_, it->second.approx_bytes);
-        it = texture_cache_.erase(it);
-        stats_.evictions_executed += 1u;
-      } else {
-        ++it;
+    std::vector<LruEvictCandidate> candidates;
+    candidates.reserve(texture_cache_.size());
+    for (const auto& [key, entry] : texture_cache_) {
+      if (entry.last_used_frame < current_frame) {
+        candidates.push_back(LruEvictCandidate{key, entry.last_used_frame, entry.approx_bytes});
       }
     }
+    const std::vector<uint64_t> victim_keys = SelectLruEvictions(
+        std::move(candidates), current_frame, texture_cache_bytes_, kTexTargetBytes);
+    evicted_tex.reserve(victim_keys.size());
+    for (uint64_t key : victim_keys) {
+      auto it = texture_cache_.find(key);
+      if (it == texture_cache_.end()) {
+        continue;
+      }
+      if (it->second.texture) {
+        SDL_ReleaseGPUTexture(device_, it->second.texture);
+      }
+      texture_cache_bytes_ -= std::min(texture_cache_bytes_, it->second.approx_bytes);
+      texture_cache_.erase(it);
+      evicted_tex.push_back(key);
+      stats_.evictions_executed += 1u;
+    }
+  }
+
+  if (!evicted_tex.empty() || !evicted_vb.empty() || !evicted_ib.empty()) {
+    std::lock_guard<std::mutex> lock(evicted_feedback_mutex_);
+    evicted_feedback_.RecordBatch(evicted_tex, evicted_vb, evicted_ib);
+    evicted_feedback_gen_.store(evicted_feedback_.generation, std::memory_order_release);
   }
 }
 

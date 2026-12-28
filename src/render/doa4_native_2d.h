@@ -488,6 +488,7 @@ struct EvictResourceCmd {
   };
   Kind kind = Kind::kTextureAddr;
   uint32_t addr_or_handle = 0;
+  bool run_before_copy = false;
 };
 
 // Appends incoming eviction commands in FIFO order without dropping prior entries.
