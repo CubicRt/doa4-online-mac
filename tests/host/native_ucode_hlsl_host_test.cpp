@@ -144,6 +144,15 @@ RawCf MakeCfCondExec(uint32_t addr,
   return cf;
 }
 
+RawCf MakeCfCondExecPred(uint32_t addr, uint32_t count, uint32_t seq, bool cond, bool is_end) {
+  RawCf cf;
+  cf.d0 = (addr & 0xFFFu) | ((count & 0x7u) << 12) | ((seq & 0xFFFu) << 16);
+  const ControlFlowOpcode op =
+      is_end ? ControlFlowOpcode::kCondExecPredEnd : ControlFlowOpcode::kCondExecPred;
+  cf.d1 = ((cond ? 1u : 0u) << 10) | (static_cast<uint32_t>(op) << 12);
+  return cf;
+}
+
 RawCf MakeCfLoopStart(uint32_t skip_addr, uint32_t loop_id, bool is_repeat = false) {
   RawCf cf;
   cf.d0 = (skip_addr & 0x1FFFu) | ((is_repeat ? 1u : 0u) << 13) | ((loop_id & 0x1Fu) << 16);
@@ -1851,6 +1860,197 @@ void TestIrreducibleBackwardJumpFallsBackCleanly() {
   RecordCompiled("irreducible_backward_jmp_o0", XenosShaderStage::kVertex, res, 0u, true);
 }
 
+void TestUncondCondCallEarlyReturnResetsVfetchState() {
+  // 8 CFs (4 pairs, body starts at addr 4):
+  // 0: exec: vfetch_full vf93 (host 0), stride 8 -> r1
+  // 1: ccall uncond -> 4
+  // 2: exec: vfetch_mini offset=3 (+12 bytes) -> r2
+  // 3: exec_end: export oPos = r1
+  // 4: cjmp !b0 -> 6
+  // 5: ret (early return leaving vf_byte_addr at vf93)
+  // 6: exec: vfetch_full vf95 (host 1), stride 6 -> r3
+  // 7: ret
+  std::vector<RawCf> cfs = {
+      MakeCfExec(4u, 1u, MakeSeq({true}), false),
+      MakeCfCondCall(4u, true),
+      MakeCfExec(5u, 1u, MakeSeq({true}), false),
+      MakeCfExec(6u, 1u, MakeSeq({false}), true),
+      MakeCfCondJmp(6u, false, false, 0u, false),
+      MakeCfReturn(),
+      MakeCfExec(7u, 1u, MakeSeq({true}), false),
+      MakeCfReturn(),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawInstr> body = {
+      MakeVfetch(false, 93u, 0u, 0u, 1u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+      MakeVfetch(true, 0u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 3),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+      MakeVfetch(false, 95u, 0u, 0u, 3u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                 SignedRepeatingFractionMode::kZeroClampMinusOne, false, 6u, 0),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 4u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(!res.used_cf_state_machine);
+  CHECK(res.vfetch_buffers.size() == 2u);
+  CHECK(res.vfetch_buffers[0].vf_slot == 93u && res.vfetch_buffers[0].host_register == 0u);
+  CHECK(res.vfetch_buffers[1].vf_slot == 95u && res.vfetch_buffers[1].host_register == 1u);
+  const size_t mini_pos = res.hlsl.find("int vf_off = vf_byte_addr + 12;");
+  CHECK(mini_pos != std::string::npos);
+  const size_t mini_end =
+      mini_pos == std::string::npos ? std::string::npos : res.hlsl.find('}', mini_pos);
+  CHECK(mini_end != std::string::npos);
+  if (mini_pos != std::string::npos && mini_end != std::string::npos) {
+    const std::string mini_block = res.hlsl.substr(mini_pos, mini_end - mini_pos);
+    CHECK(!Contains(mini_block, "vf_info[1]"));
+    CHECK(!Contains(mini_block, "vb_1.Load("));
+  }
+  RecordCompiled("uncond_call_early_ret_resets_vfetch", XenosShaderStage::kVertex, res);
+}
+
+void TestPredicatedEarlyExitTaintsSampleLevel() {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  auto make_ps_input = [](const std::vector<uint32_t>& ucode, uint32_t num_regs) {
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = num_regs << 8u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+    return in;
+  };
+
+  // A: Structured uniform cjmp wrapping predicated kCondExecPredEnd -> outer tfetch must use SampleLevel.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(2u, false, false, 128u, false),
+        MakeCfCondExecPred(2u, 1u, MakeSeq({false}), true, true),
+        MakeCfExec(3u, 1u, MakeSeq({true}), false),
+        MakeCfExec(4u, 1u, MakeSeq({false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_input(ucode, 2u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(Contains(res.hlsl, "tex_0.SampleLevel("));
+    CHECK(!Contains(res.hlsl, "tex_0.SampleBias("));
+    RecordCompiled("pred_exec_end_in_uniform_if_sample_level", XenosShaderStage::kPixel, res);
+  }
+
+  // B: Predicated early kReturn inside subroutine taints post-return tfetch inside callee (SampleLevel)
+  // without leaking past the callee's do { } while (false); into caller's uniform tfetch (SampleBias).
+  {
+    // 8 CFs (4 pairs, body starts at addr 4):
+    // 0: ccall b0 -> 3
+    // 1: exec: tfetch2D r2, r0.xy, tf2 (caller after reconvergence)
+    // 2: exec_end: r1 = r1 + r2; export oC0 = r1
+    // 3: cjmp !p0 -> 5 (if (p0) return;)
+    // 4: ret
+    // 5: exec: tfetch2D r1, r0.xy, tf1 (after divergent return inside callee)
+    // 6: ret
+    // 7: nop
+    std::vector<RawCf> cfs = {
+        MakeCfCondCall(3u, false, false, 128u, true),
+        MakeCfExec(4u, 1u, MakeSeq({true}), false),
+        MakeCfExec(5u, 2u, MakeSeq({false, false}), true),
+        MakeCfCondJmp(5u, false, true, 0u, false),
+        MakeCfReturn(),
+        MakeCfExec(7u, 1u, MakeSeq({true}), false),
+        MakeCfReturn(),
+    };
+    AluSpec add_tex;
+    add_tex.vec_op = AluVectorOpcode::kAdd;
+    add_tex.vec_dst = 1u;
+    add_tex.vec_mask = 0xFu;
+    add_tex.s1_temp = true;
+    add_tex.s1_reg = 1u;
+    add_tex.s2_temp = true;
+    add_tex.s2_reg = 2u;
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 2u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+        MakeAlu(add_tex),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_input(ucode, 3u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(Contains(res.hlsl, "tex_1.SampleLevel("));
+    CHECK(!Contains(res.hlsl, "tex_1.SampleBias("));
+    CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
+    CHECK(!Contains(res.hlsl, "tex_0.SampleLevel("));
+    RecordCompiled("pred_early_ret_in_sub_sample_level", XenosShaderStage::kPixel, res);
+  }
+
+  // C: Uniform bool kCondExecEnd inside uniform cjmp does NOT diverge, keeping SampleBias.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondJmp(2u, false, false, 128u, false),
+        MakeCfCondExec(2u, 1u, MakeSeq({false}), 129u, true, true, false),
+        MakeCfExec(3u, 1u, MakeSeq({true}), false),
+        MakeCfExec(4u, 1u, MakeSeq({false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_input(ucode, 2u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
+    CHECK(!Contains(res.hlsl, "tex_0.SampleLevel("));
+    RecordCompiled("uniform_exec_end_keeps_sample_bias", XenosShaderStage::kPixel, res);
+  }
+
+  // D: Standalone straight-line kCondExecPredEnd taints subsequent tfetch2D to SampleLevel.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfCondExecPred(2u, 1u, MakeSeq({false}), true, true),
+        MakeCfExec(3u, 1u, MakeSeq({true}), false),
+        MakeCfExec(4u, 1u, MakeSeq({false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(make_ps_input(ucode, 2u));
+    CHECK(res.ok);
+    CHECK(!res.used_cf_state_machine);
+    CHECK(Contains(res.hlsl, "tex_0.SampleLevel("));
+    CHECK(!Contains(res.hlsl, "tex_0.SampleBias("));
+    RecordCompiled("straightline_pred_exec_end_sample_level", XenosShaderStage::kPixel, res);
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -1888,7 +2088,7 @@ void TestWindowsD3dcompileSmoke() {
     return;
   }
 
-  CHECK(g_compiled_shaders.size() >= 19u);
+  CHECK(g_compiled_shaders.size() >= 24u);
   for (const CompiledShaderCase& sc : g_compiled_shaders) {
     FakeBlob* code = nullptr;
     FakeBlob* errors = nullptr;
@@ -1948,6 +2148,8 @@ int main() {
   TestStructuredNonRecursiveCondCallAndReturn();
   TestStructuredPredicatedBranchUsesSampleLevel();
   TestIrreducibleBackwardJumpFallsBackCleanly();
+  TestUncondCondCallEarlyReturnResetsVfetchState();
+  TestPredicatedEarlyExitTaintsSampleLevel();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

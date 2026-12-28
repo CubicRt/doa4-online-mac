@@ -2118,6 +2118,8 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
                               uint32_t call_depth,
                               uint32_t branch_depth,
                               RawVfetchState& prev_full,
+                              bool& out_any_exit,
+                              bool& out_pred_exit,
                               std::ostringstream& out) {
   const uint32_t cf_count = static_cast<uint32_t>(ctx.cfs.size());
   if (total_loop_depth > 4u || call_depth > 4u || ctx.emitted_nodes > 512u ||
@@ -2130,6 +2132,7 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
     if (++ctx.emitted_nodes > 512u) {
       return false;
     }
+    const bool cur_varying = in_varying_branch || out_pred_exit;
     const ControlFlowInstruction& cf = ctx.cfs[pos];
     const ControlFlowOpcode op = cf.GetOpcode();
     if (IsIgnorableCfOpcode(op)) {
@@ -2144,7 +2147,7 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
     if (ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
       const bool is_pred = (op == ControlFlowOpcode::kCondExecPred ||
                             op == ControlFlowOpcode::kCondExecPredEnd);
-      const bool in_dyn = (total_loop_depth > 0u || in_varying_branch || is_pred);
+      const bool in_dyn = (total_loop_depth > 0u || cur_varying || is_pred);
       bool has_cond = false;
       const std::string cond = FormatExecCond(cf, has_cond);
       if (is_end) {
@@ -2161,6 +2164,10 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
           out << ind << "}\n";
           prev_full = saved_prev;
           ctx.uses_early_exit = true;
+          out_any_exit = true;
+          if (is_pred || cur_varying) {
+            out_pred_exit = true;
+          }
           ++pos;
           continue;
         }
@@ -2169,6 +2176,10 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
         if (branch_depth > 0u) {
           out << ind << "break;\n";
           ctx.uses_early_exit = true;
+          out_any_exit = true;
+          if (cur_varying) {
+            out_pred_exit = true;
+          }
         }
         pos = end;
         continue;
@@ -2236,9 +2247,11 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
 
       const RawVfetchState saved_prev = prev_full;
       RawVfetchState body_prev = saved_prev;
+      bool body_any_exit = false;
+      bool body_pred_exit = false;
       if (!TryEmitStructuredCfRange(ctx, body, le, ind + "      ", total_loop_depth + 1u,
                                     sub_loop_depth + 1u, true, skip, in_subroutine, call_depth,
-                                    branch_depth, body_prev, out)) {
+                                    branch_depth, body_prev, body_any_exit, body_pred_exit, out)) {
         return false;
       }
       if (ctx.cfs[le].loop_end.IsPredicatedBreak()) {
@@ -2279,7 +2292,7 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
       }
 
       const std::string cond = FormatCfBranchCond(cf.cond_jmp);
-      const bool branch_varying = in_varying_branch || cf.cond_jmp.IsPredicated();
+      const bool branch_varying = cur_varying || cf.cond_jmp.IsPredicated();
       bool has_else = false;
       uint32_t merge = 0u;
       if (target > pos + 1u &&
@@ -2294,20 +2307,25 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
       // Xenos `cjmp cond -> target` jumps when `cond` is true, so fallthrough executes on `!(cond)`.
       const RawVfetchState saved_prev = prev_full;
       RawVfetchState then_prev = saved_prev;
+      bool then_any_exit = false;
+      bool then_pred_exit = false;
       out << ind << "[branch] if (!(" << cond << ")) {\n";
       const uint32_t then_end = has_else ? (target - 1u) : target;
       if (!TryEmitStructuredCfRange(ctx, pos + 1u, then_end, ind + "  ", total_loop_depth,
                                     sub_loop_depth, branch_varying, active_loop_break_target,
-                                    in_subroutine, call_depth, branch_depth + 1u, then_prev, out)) {
+                                    in_subroutine, call_depth, branch_depth + 1u, then_prev,
+                                    then_any_exit, then_pred_exit, out)) {
         return false;
       }
       if (has_else) {
         RawVfetchState else_prev = saved_prev;
+        bool else_any_exit = false;
+        bool else_pred_exit = false;
         out << ind << "} else {\n";
         if (!TryEmitStructuredCfRange(ctx, target, merge, ind + "  ", total_loop_depth,
                                       sub_loop_depth, branch_varying, active_loop_break_target,
                                       in_subroutine, call_depth, branch_depth + 1u, else_prev,
-                                      out)) {
+                                      else_any_exit, else_pred_exit, out)) {
           return false;
         }
         out << ind << "}\n";
@@ -2315,12 +2333,17 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
             !SameRawVfetchState(else_prev, saved_prev)) {
           prev_full = RawVfetchState{};
         }
+        out_any_exit = out_any_exit || then_any_exit || else_any_exit;
+        out_pred_exit = out_pred_exit || then_pred_exit || else_pred_exit ||
+                        (branch_varying && (then_any_exit || else_any_exit));
         pos = merge;
       } else {
         out << ind << "}\n";
         if (!SameRawVfetchState(then_prev, saved_prev)) {
           prev_full = RawVfetchState{};
         }
+        out_any_exit = out_any_exit || then_any_exit;
+        out_pred_exit = out_pred_exit || then_pred_exit || (branch_varying && then_any_exit);
         pos = target;
       }
       continue;
@@ -2342,7 +2365,7 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
       }
 
       const bool is_uncond = cf.cond_call.IsUnconditional();
-      const bool callee_varying = in_varying_branch || (total_loop_depth > 0u) ||
+      const bool callee_varying = cur_varying || (total_loop_depth > 0u) ||
                                   (!is_uncond && cf.cond_call.IsPredicated());
       std::string call_ind = ind;
       if (!is_uncond) {
@@ -2356,10 +2379,13 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
       }
       const RawVfetchState saved_prev = prev_full;
       RawVfetchState call_prev = saved_prev;
+      bool sub_any_exit = false;
+      bool sub_pred_exit = false;
       ctx.call_stack_targets.push_back(callee);
       const bool sub_ok = TryEmitStructuredCfRange(
           ctx, callee, sub_end, body_ind, total_loop_depth, 0u, callee_varying, 0xFFFFFFFFu, true,
-          call_depth + 1u, branch_depth + (is_uncond ? 0u : 1u), call_prev, out);
+          call_depth + 1u, branch_depth + (is_uncond ? 0u : 1u), call_prev, sub_any_exit,
+          sub_pred_exit, out);
       ctx.call_stack_targets.pop_back();
       if (!sub_ok) {
         return false;
@@ -2371,7 +2397,8 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
         out << ind << "}\n";
       }
       if (!SameRawVfetchState(call_prev, saved_prev)) {
-        prev_full = is_uncond ? call_prev : RawVfetchState{};
+        // Early returns can skip post-return vfetch_full updates, so reset prev_full conservatively.
+        prev_full = (is_uncond && !has_early_return) ? call_prev : RawVfetchState{};
       }
       ++pos;
       continue;
@@ -2385,6 +2412,10 @@ bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
       }
       if (sub_loop_depth == 0u) {
         out << ind << "break;\n";
+        out_any_exit = true;
+        if (cur_varying) {
+          out_pred_exit = true;
+        }
         pos = end;
         continue;
       }
@@ -2578,6 +2609,7 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
     std::string ind = wrap_do ? "    " : "  ";
     std::vector<uint32_t> active_loops;
     bool ended = false;
+    bool pred_exit = false;
     for (uint32_t i = 0; i < st.cf_pair_bound && !ended; ++i) {
       ControlFlowInstruction ab[2]{};
       UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
@@ -2626,7 +2658,9 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
         if (!ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
           continue;
         }
-        const bool in_dyn_loop = !active_loops.empty();
+        const bool is_pred = (cf_op == ControlFlowOpcode::kCondExecPred ||
+                              cf_op == ControlFlowOpcode::kCondExecPredEnd);
+        const bool in_dyn_loop = !active_loops.empty() || pred_exit || is_pred;
         bool has_cond = false;
         const std::string cond = FormatExecCond(cf, has_cond);
         if (has_cond) {
@@ -2635,6 +2669,9 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
                        in_dyn_loop);
           if (is_end) {
             ss << ind << "  break;\n";
+            if (is_pred) {
+              pred_exit = true;
+            }
           }
           ss << ind << "}\n";
         } else {
@@ -2660,9 +2697,12 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
     }
     StructuredCfContext sctx{input, patch_map, st, cfs};
     RawVfetchState struct_prev_full;
+    bool top_any_exit = false;
+    bool top_pred_exit = false;
     std::ostringstream struct_ss;
     if (TryEmitStructuredCfRange(sctx, 0u, static_cast<uint32_t>(cfs.size()), "  ", 0u, 0u, false,
-                                 0xFFFFFFFFu, false, 0u, 0u, struct_prev_full, struct_ss)) {
+                                 0xFFFFFFFFu, false, 0u, 0u, struct_prev_full, top_any_exit,
+                                 top_pred_exit, struct_ss)) {
       res.used_cf_state_machine = false;
       if (sctx.uses_early_exit) {
         ss << "  do {\n" << struct_ss.str() << "  } while (false);\n";
