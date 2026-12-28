@@ -99,6 +99,10 @@ class JukeboxPlayer {
   // Synchronously closes any open streaming file handles belonging to `game` on the decoder
   // thread before an atomic music-folder swap (Game::kCount releases all games).
   void ReleaseFilesForGame(Game game);
+  // Atomically blocks new Play() calls for `game` under `cmd_mu_` and synchronously releases
+  // any open/queued handles for `game` (paired with EndGameSwap).
+  void BeginGameSwap(Game game);
+  void EndGameSwap(Game game);
 
   // Lock-free state queries and live gain controls.
   bool IsHostTrackActive() const noexcept { return host_active_.load(std::memory_order_acquire); }
@@ -154,6 +158,8 @@ class JukeboxPlayer {
   void SetDecoderTrackOpen(bool open, Game game) noexcept;
   bool HasPendingReleaseLocked(Game game) const noexcept;
   bool AnyPendingReleaseLocked() const noexcept;
+  bool IsGameSwappingLocked(Game game) const noexcept;
+  void ReleaseFilesLocked(std::unique_lock<std::mutex>& lk, Game game);
   void DecoderMain();
   bool WaitForFadeOut(uint32_t slot_idx, uint64_t observed_cmd_gen);
   void WaitForReaderDrain(uint32_t slot_idx) noexcept;
@@ -196,6 +202,7 @@ class JukeboxPlayer {
   std::optional<StopCmd> pending_stop_;
   std::array<uint64_t, kNumGames> release_req_seq_{};
   std::array<uint64_t, kNumGames> release_ack_seq_{};
+  std::array<uint32_t, kNumGames> swapping_count_{};
   bool decoder_track_open_ = false;
   Game decoder_open_game_ = Game::kDoa4;
   std::thread decoder_thread_;

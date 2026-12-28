@@ -269,10 +269,11 @@ void Runtime::BeginGameSwap(Game game) {
       preview_active_ = false;
     }
   }
-  player_.ReleaseFilesForGame(game);
+  player_.BeginGameSwap(game);
 }
 
 void Runtime::EndGameSwap(Game game) {
+  player_.EndGameSwap(game);
   std::lock_guard<std::mutex> lk(mu_);
   if (game == Game::kCount) {
     swapping_games_.fill(false);

@@ -196,6 +196,11 @@ bool JukeboxPlayer::AnyPendingReleaseLocked() const noexcept {
   return false;
 }
 
+bool JukeboxPlayer::IsGameSwappingLocked(Game game) const noexcept {
+  const size_t idx = static_cast<size_t>(game);
+  return idx < kNumGames && swapping_count_[idx] > 0u;
+}
+
 void JukeboxPlayer::Start() {
   std::lock_guard<std::mutex> lk(cmd_mu_);
   if (running_) return;
@@ -237,7 +242,10 @@ bool JukeboxPlayer::Play(const TrackInfo& track, const fs::path& game_root,
     return false;
   }
   std::lock_guard<std::mutex> lk(cmd_mu_);
-  if (!running_) return false;
+  if (!running_ || static_cast<size_t>(track.game) >= kNumGames ||
+      IsGameSwappingLocked(track.game)) {
+    return false;
+  }
   pending_stop_.reset();
   pending_play_ = PlayCmd{track, game_root, std::move(on_open_failed), ++cmd_gen_};
   const uint32_t cur = active_ring_.load(std::memory_order_acquire);
@@ -266,8 +274,7 @@ void JukeboxPlayer::Stop(bool fade_out) {
   cv_.notify_all();
 }
 
-void JukeboxPlayer::ReleaseFilesForGame(Game game) {
-  std::unique_lock<std::mutex> lk(cmd_mu_);
+void JukeboxPlayer::ReleaseFilesLocked(std::unique_lock<std::mutex>& lk, Game game) {
   if (!running_) return;
   std::array<uint64_t, kNumGames> want{};
   if (game == Game::kCount) {
@@ -299,6 +306,39 @@ void JukeboxPlayer::ReleaseFilesForGame(Game game) {
     }
     return true;
   });
+}
+
+void JukeboxPlayer::ReleaseFilesForGame(Game game) {
+  std::unique_lock<std::mutex> lk(cmd_mu_);
+  ReleaseFilesLocked(lk, game);
+}
+
+void JukeboxPlayer::BeginGameSwap(Game game) {
+  std::unique_lock<std::mutex> lk(cmd_mu_);
+  if (game == Game::kCount) {
+    for (size_t i = 0; i < kNumGames; ++i) {
+      ++swapping_count_[i];
+    }
+  } else {
+    const size_t idx = static_cast<size_t>(game);
+    if (idx >= kNumGames) return;
+    ++swapping_count_[idx];
+  }
+  ReleaseFilesLocked(lk, game);
+}
+
+void JukeboxPlayer::EndGameSwap(Game game) {
+  std::lock_guard<std::mutex> lk(cmd_mu_);
+  if (game == Game::kCount) {
+    for (size_t i = 0; i < kNumGames; ++i) {
+      if (swapping_count_[i] > 0u) --swapping_count_[i];
+    }
+  } else {
+    const size_t idx = static_cast<size_t>(game);
+    if (idx < kNumGames && swapping_count_[idx] > 0u) {
+      --swapping_count_[idx];
+    }
+  }
 }
 
 void JukeboxPlayer::MixIntoPlanar(std::span<float, kPlayerPlanarFrameSamples> planar) noexcept {
@@ -534,7 +574,9 @@ void JukeboxPlayer::DecoderMain() {
 
       {
         std::lock_guard<std::mutex> lk(cmd_mu_);
-        if (stop_thread_ || cmd_gen_ > seen_cmd_gen || HasPendingReleaseLocked(play_cmd->track.game)) {
+        if (stop_thread_ || cmd_gen_ > seen_cmd_gen ||
+            HasPendingReleaseLocked(play_cmd->track.game) ||
+            IsGameSwappingLocked(play_cmd->track.game)) {
           if (!pending_play_.has_value()) {
             SetHostActiveLocked(false);
           }
@@ -617,8 +659,9 @@ void JukeboxPlayer::DecoderMain() {
       bool superseded = false;
       {
         std::lock_guard<std::mutex> lk(cmd_mu_);
-        superseded =
-            stop_thread_ || cmd_gen_ > seen_cmd_gen || HasPendingReleaseLocked(play_cmd->track.game);
+        superseded = stop_thread_ || cmd_gen_ > seen_cmd_gen ||
+                     HasPendingReleaseLocked(play_cmd->track.game) ||
+                     IsGameSwappingLocked(play_cmd->track.game);
         if (!superseded) {
           active_ring_.store(next_idx, std::memory_order_seq_cst);
           SetHostActiveLocked(true);

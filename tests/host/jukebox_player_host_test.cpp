@@ -425,6 +425,76 @@ void TestConcurrencyAndReleaseRegressions(const fs::path& tmp) {
   CHECK(WaitUntil([&] { return !player.IsHostTrackActive(); }));
   CHECK(g_cb_active.load(std::memory_order_acquire) == player.IsHostTrackActive());
 
+  // Direct JukeboxPlayer::BeginGameSwap / EndGameSwap TOCTOU regression:
+  // Even if Play(track_of_swapping_game) is called directly (simulating preemption between
+  // Runtime unlocking mu_ and calling player_.Play), Play MUST return false, keep host_active_
+  // false, open no file handle, and allow immediate fs::rename of the swapping file.
+  {
+    JukeboxPlayer p;
+    p.SetActiveChangedCallback(&TestActiveChangedCb);
+    g_cb_active.store(false, std::memory_order_relaxed);
+    p.Start();
+    p.SetGuestBgmVolume(1.0f);
+
+    const fs::path swap_wav = tmp / "player_swap_direct.wav";
+    const fs::path swap_moved = tmp / "player_swap_direct.moved.wav";
+    WriteConstantPcm16Wav(swap_wav, 48000u, 9600u, 11000, 11000);
+    const TrackInfo t_swap = MakeWavTrack(Game::kDoa2u, "doa2u:direct_swap", swap_wav, 1.0f);
+    const TrackInfo t_other = MakeWavTrack(Game::kDoa3, "doa3:direct_other", wav3, 1.0f);
+
+    p.BeginGameSwap(Game::kDoa2u);
+    CHECK(!p.Play(t_swap, {}));
+    CHECK(!p.IsHostTrackActive());
+    CHECK(!g_cb_active.load(std::memory_order_acquire));
+    std::error_code ec;
+    fs::rename(swap_wav, swap_moved, ec);
+    CHECK(!ec);
+    ec.clear();
+    fs::rename(swap_moved, swap_wav, ec);
+    CHECK(!ec);
+
+    // Unrelated game plays fine while DOA2U is swapping.
+    CHECK(p.Play(t_other, {}));
+    CHECK(WaitUntil([&] { return p.IsHostTrackActive(); }));
+    // Nested BeginGameSwap(kDoa2u) keeps kDoa2u locked until matching EndGameSwap calls finish.
+    p.BeginGameSwap(Game::kDoa2u);
+    p.EndGameSwap(Game::kDoa2u);
+    CHECK(!p.Play(t_swap, {}));
+    p.EndGameSwap(Game::kDoa2u);
+    CHECK(p.Play(t_swap, {}));
+
+    // Multi-threaded Play / BeginGameSwap / EndGameSwap stress:
+    // Whenever BeginGameSwap(kDoa2u) returns, swap_wav MUST be safely renamable!
+    std::atomic<bool> stop_stress{false};
+    std::atomic<bool> rename_ok{true};
+    std::thread play_thr([&] {
+      while (!stop_stress.load(std::memory_order_acquire)) {
+        p.Play(t_swap, {});
+      }
+    });
+    std::thread swap_thr([&] {
+      for (int i = 0; i < 25; ++i) {
+        p.BeginGameSwap(Game::kDoa2u);
+        std::error_code rec;
+        fs::rename(swap_wav, swap_moved, rec);
+        if (rec) rename_ok.store(false, std::memory_order_release);
+        rec.clear();
+        fs::rename(swap_moved, swap_wav, rec);
+        if (rec) rename_ok.store(false, std::memory_order_release);
+        p.EndGameSwap(Game::kDoa2u);
+      }
+      stop_stress.store(true, std::memory_order_release);
+    });
+    swap_thr.join();
+    play_thr.join();
+    CHECK(rename_ok.load(std::memory_order_acquire));
+
+    p.Stop(false);
+    CHECK(WaitUntil([&] { return !p.IsHostTrackActive(); }));
+    CHECK(g_cb_active.load(std::memory_order_acquire) == p.IsHostTrackActive());
+    p.Shutdown();
+  }
+
   player.Shutdown();
 }
 
