@@ -5,7 +5,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <vector>
 
 namespace doa4::jukebox::loudness {
@@ -18,8 +17,12 @@ inline constexpr float kMinGainDb = -24.0f;
 inline constexpr float kMaxGainDb = 12.0f;
 inline constexpr float kPeakCeiling = 0.89f;
 
+inline constexpr double kAbsoluteGateLufs = -70.0;
+
 struct Measurement {
-  double integrated_lufs = -std::numeric_limits<double>::infinity();
+  // Defaults to the BS.1770 absolute gate floor (-70 LUFS) so invalid/silent
+  // measurements never emit non-finite values into callers or JSON manifests.
+  double integrated_lufs = kAbsoluteGateLufs;
   float sample_peak = 0.0f;
   bool valid = false;
 };

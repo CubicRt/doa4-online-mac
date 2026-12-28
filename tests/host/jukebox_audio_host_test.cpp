@@ -270,7 +270,7 @@ void TestLoudnessMeterCalibration() {
     CHECK(!g.peak_clamped);
   }
 
-  // Silent all-zero input returns valid=false and linear_gain=1.0f / gain_db=0.0f without NaN/Inf.
+  // Silent all-zero input returns valid=false, finite -70.0 LUFS sentinel, and unity gain without NaN/Inf.
   {
     loudness::Meter meter;
     meter.Reset(48000u, 2u);
@@ -278,6 +278,9 @@ void TestLoudnessMeterCalibration() {
     meter.Feed(zeros.data(), 48000u);
     const auto m = meter.Finish();
     CHECK(!m.valid);
+    CHECK(std::isfinite(m.integrated_lufs));
+    CHECK(m.integrated_lufs == -70.0);
+    CHECK(std::isfinite(m.sample_peak));
     CHECK(m.sample_peak == 0.0f);
     const auto g = loudness::ComputeCalibratedGain(m, -18.0);
     CHECK(std::isfinite(g.gain_db));
@@ -285,6 +288,31 @@ void TestLoudnessMeterCalibration() {
     CHECK(g.gain_db == 0.0f);
     CHECK(g.linear_gain == 1.0f);
     CHECK(!g.peak_clamped);
+  }
+
+  // Short (<400 ms) input returns valid=false with finite integrated_lufs and sample_peak.
+  {
+    loudness::Meter meter;
+    meter.Reset(48000u, 2u);
+    std::vector<float> short_buf(4800u * 2u, 0.25f);  // 100 ms
+    meter.Feed(short_buf.data(), 4800u);
+    const auto m = meter.Finish();
+    CHECK(!m.valid);
+    CHECK(std::isfinite(m.integrated_lufs));
+    CHECK(m.integrated_lufs == -70.0);
+    CHECK(std::isfinite(m.sample_peak));
+    CHECK(std::fabs(m.sample_peak - 0.25f) <= 1e-6f);
+  }
+
+  // Invalid sample rate returns valid=false with finite integrated_lufs and sample_peak.
+  {
+    loudness::Meter meter;
+    meter.Reset(0u, 2u);
+    const auto m = meter.Finish();
+    CHECK(!m.valid);
+    CHECK(std::isfinite(m.integrated_lufs));
+    CHECK(m.integrated_lufs == -70.0);
+    CHECK(std::isfinite(m.sample_peak));
   }
 
   // Non-finite input samples do not poison the meter into NaN/Inf.
@@ -296,6 +324,8 @@ void TestLoudnessMeterCalibration() {
     meter.Feed(bad.data(), 48000u);
     const auto m = meter.Finish();
     CHECK(!m.valid);
+    CHECK(std::isfinite(m.integrated_lufs));
+    CHECK(m.integrated_lufs == -70.0);
     CHECK(std::isfinite(m.sample_peak));
     const auto g = loudness::ComputeCalibratedGain(m, -18.0);
     CHECK(std::isfinite(g.linear_gain) && g.linear_gain == 1.0f);
@@ -330,11 +360,14 @@ void TestLoudnessMeterCalibration() {
     CHECK(!g.peak_clamped);
   }
 
-  // Invalid / non-finite reference_lufs or peak returns unity gain safely.
+  // Invalid / non-finite reference_lufs or externally supplied non-finite integrated_lufs returns unity gain safely.
   {
     const loudness::Measurement valid_m{-18.0, 0.5f, true};
     const auto g = loudness::ComputeCalibratedGain(valid_m, std::numeric_limits<double>::quiet_NaN());
     CHECK(g.linear_gain == 1.0f && g.gain_db == 0.0f && !g.peak_clamped);
+    const loudness::Measurement inf_m{-std::numeric_limits<double>::infinity(), 0.5f, true};
+    const auto g2 = loudness::ComputeCalibratedGain(inf_m, -18.0);
+    CHECK(std::isfinite(g2.linear_gain) && g2.linear_gain == 1.0f && g2.gain_db == 0.0f && !g2.peak_clamped);
   }
 }
 

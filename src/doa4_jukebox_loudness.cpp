@@ -8,7 +8,6 @@ namespace doa4::jukebox::loudness {
 namespace {
 
 constexpr double kPi = 3.1415926535897932384626433832795;
-constexpr double kAbsoluteGateLufs = -70.0;
 constexpr double kRelativeGateOffsetLu = -10.0;
 constexpr double kLufsOffset = -0.691;
 constexpr uint32_t kMinMeterSampleRate = 4000u;
