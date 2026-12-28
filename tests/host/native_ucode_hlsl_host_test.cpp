@@ -66,6 +66,8 @@ struct CompiledShaderCase {
   std::string name;
   XenosShaderStage stage;
   std::string hlsl;
+  size_t max_dxbc_bytes = 0u;
+  bool use_opt_level_0 = false;
 };
 
 std::vector<CompiledShaderCase> g_compiled_shaders;
@@ -382,9 +384,14 @@ RawInstr MakeAluConstRegScalar(AluScalarOpcode op,
   return MakeAlu(s);
 }
 
-void RecordCompiled(const char* name, XenosShaderStage stage, const TranslatedHlslResult& res) {
+void RecordCompiled(const char* name,
+                    XenosShaderStage stage,
+                    const TranslatedHlslResult& res,
+                    size_t max_dxbc_bytes = 0u,
+                    bool use_opt_level_0 = false) {
   if (res.ok) {
-    g_compiled_shaders.push_back(CompiledShaderCase{name, stage, res.hlsl});
+    g_compiled_shaders.push_back(
+        CompiledShaderCase{name, stage, res.hlsl, max_dxbc_bytes, use_opt_level_0});
   }
 }
 
@@ -956,11 +963,13 @@ void TestCfLoopAndCondExecEnd() {
 
   const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
   CHECK(res.ok);
-  CHECK(Contains(res.hlsl, "[branch] if (pc <"));
+  CHECK(!res.used_cf_state_machine);
+  CHECK(!Contains(res.hlsl, "[branch] if (pc <"));
   CHECK(!Contains(res.hlsl, "switch (pc)"));
+  CHECK(!Contains(res.hlsl, "call_stack"));
+  CHECK(Contains(res.hlsl, "[loop] for ("));
   CHECK(Contains(res.hlsl, "loops["));
   CHECK(Contains(res.hlsl, "aL"));
-  CHECK(Contains(res.hlsl, "call_stack"));
   CHECK(Contains(res.hlsl, "bools["));
   RecordCompiled("cf_loop_and_call", XenosShaderStage::kVertex, res);
 
@@ -1386,13 +1395,15 @@ void TestPsBoolLoopOffsetsAndSortedSignature() {
   sw_in.ucode_dword_count = static_cast<uint32_t>(sw_ucode.size());
   const TranslatedHlslResult sw_res = TranslateXenosUcodeToHlsl(sw_in);
   CHECK(sw_res.ok);
-  CHECK(Contains(sw_res.hlsl, "[branch] if (pc <"));
+  CHECK(!sw_res.used_cf_state_machine);
+  CHECK(!Contains(sw_res.hlsl, "[branch] if (pc <"));
   CHECK(!Contains(sw_res.hlsl, "switch (pc)"));
+  CHECK(Contains(sw_res.hlsl, "[loop] for ("));
   CHECK(Contains(sw_res.hlsl, "loops[3][3]"));
   CHECK(Contains(sw_res.hlsl, "bools[1] >> 0u"));
   CHECK(!Contains(sw_res.hlsl, "loops[7]"));
   CHECK(!Contains(sw_res.hlsl, "bools[5]"));
-  RecordCompiled("ps_high_bool_loop_switch", XenosShaderStage::kPixel, sw_res);
+  RecordCompiled("ps_high_bool_loop_structured_call", XenosShaderStage::kPixel, sw_res);
 
   // VSOut filtered to exact PS semantics (including zero-filled 95) must be sorted by semantic_id.
   std::vector<RawCf> vs_cfs = {
@@ -1438,9 +1449,10 @@ void TestPsBoolLoopOffsetsAndSortedSignature() {
   big_in.ucode_dword_count = static_cast<uint32_t>(big_ucode.size());
   const TranslatedHlslResult big_res = TranslateXenosUcodeToHlsl(big_in);
   CHECK(big_res.ok);
+  CHECK(big_res.used_cf_state_machine);
   CHECK(Contains(big_res.hlsl, "[branch] if (pc <"));
   CHECK(!Contains(big_res.hlsl, "switch (pc)"));
-  RecordCompiled("ps_large_cf_dispatch_tree", XenosShaderStage::kPixel, big_res);
+  RecordCompiled("ps_large_cf_dispatch_tree", XenosShaderStage::kPixel, big_res, 0u, true);
 }
 
 void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
@@ -1568,6 +1580,277 @@ void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
   RecordCompiled("ps_tex_swiz_select_before_sign_exp", XenosShaderStage::kPixel, res);
 }
 
+void TestStructuredForwardIfAndIfElse() {
+  // 6 CFs (3 pairs, body starts at addr 3):
+  // 0: cjmp !b0 -> 3 (L_else)
+  // 1: exec(A): r1 = r0 + c0
+  // 2: jmp 4 (L_end)
+  // 3: exec(B): r1 = r0 + c1
+  // 4: exec_end(C): export oPos = r1
+  // 5: nop
+  std::vector<RawCf> cfs = {
+      MakeCfCondJmp(3u, false, false, 0u, false),
+      MakeCfExec(3u, 1u, MakeSeq({false}), false),
+      MakeCfCondJmp(4u, true),
+      MakeCfExec(4u, 1u, MakeSeq({false}), false),
+      MakeCfExec(5u, 1u, MakeSeq({false}), true),
+  };
+  AluSpec add_a;
+  add_a.vec_op = AluVectorOpcode::kAdd;
+  add_a.vec_dst = 1u;
+  add_a.vec_mask = 0xFu;
+  add_a.s1_temp = true;
+  add_a.s1_reg = 0u;
+  add_a.s2_temp = false;
+  add_a.s2_reg = 0u;
+
+  AluSpec add_b = add_a;
+  add_b.s2_reg = 1u;
+
+  std::vector<RawInstr> body = {
+      MakeAlu(add_a),
+      MakeAlu(add_b),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(!res.used_cf_state_machine);
+  CHECK(Contains(res.hlsl, "[branch] if"));
+  CHECK(Contains(res.hlsl, "} else {"));
+  CHECK(!Contains(res.hlsl, "while (pc != 0xFFFFFFFFu)"));
+  // cjmp !b0 -> L_else means fallthrough (A / c[0]) executes when !(!b0) is true.
+  const size_t if_pos = res.hlsl.find("[branch] if");
+  const size_t else_pos = res.hlsl.find("} else {");
+  const size_t c0_pos = res.hlsl.find("c[0]");
+  const size_t c1_pos = res.hlsl.find("c[1]");
+  CHECK(if_pos != std::string::npos && else_pos != std::string::npos);
+  CHECK(c0_pos != std::string::npos && c1_pos != std::string::npos);
+  CHECK(if_pos < c0_pos && c0_pos < else_pos && else_pos < c1_pos);
+  RecordCompiled("structured_forward_if_else", XenosShaderStage::kVertex, res, 8192u);
+}
+
+void TestStructuredLoopWithBreakAndNopPadding() {
+  // 6 CFs (3 pairs, body starts at addr 3):
+  // 0: loop_start skip=5, loop_id=0
+  // 1: cnop
+  // 2: exec(body): r1 = r1 + c[aL+0]
+  // 3: cjmp p0 -> 5
+  // 4: loop_end body=2, loop_id=0
+  // 5: exec_end: export oPos = r1
+  std::vector<RawCf> cfs = {
+      MakeCfLoopStart(5u, 0u, false),
+      RawCf{0u, static_cast<uint32_t>(ControlFlowOpcode::kNop) << 12u},
+      MakeCfExec(3u, 1u, MakeSeq({false}), false),
+      MakeCfCondJmp(5u, false, true, 0u, true),
+      MakeCfLoopEnd(2u, 0u, false, false),
+      MakeCfExec(4u, 1u, MakeSeq({false}), true),
+  };
+  AluSpec acc;
+  acc.vec_op = AluVectorOpcode::kAdd;
+  acc.vec_dst = 1u;
+  acc.vec_mask = 0xFu;
+  acc.s1_temp = true;
+  acc.s1_reg = 1u;
+  acc.s2_temp = false;
+  acc.s2_reg = 0u;
+  acc.const0_rel = true;
+  acc.const_addr_a0 = false;
+  std::vector<RawInstr> body = {
+      MakeAlu(acc),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(!res.used_cf_state_machine);
+  CHECK(Contains(res.hlsl, "[loop] for"));
+  CHECK(Contains(res.hlsl, "if (p0) break;"));
+  CHECK(!Contains(res.hlsl, "while (pc != 0xFFFFFFFFu)"));
+  RecordCompiled("structured_loop_break_nop_pad", XenosShaderStage::kVertex, res);
+}
+
+void TestStructuredNonRecursiveCondCallAndReturn() {
+  // 4 CFs (2 pairs, body starts at addr 2):
+  // 0: ccall b1 -> 2
+  // 1: exec_end: export oPos = r1
+  // 2: exec(sub_body): r1 = r0 + c0
+  // 3: ret
+  std::vector<RawCf> cfs = {
+      MakeCfCondCall(2u, false, false, 1u, true),
+      MakeCfExec(3u, 1u, MakeSeq({false}), true),
+      MakeCfExec(2u, 1u, MakeSeq({false}), false),
+      MakeCfReturn(),
+  };
+  AluSpec sub_add;
+  sub_add.vec_op = AluVectorOpcode::kAdd;
+  sub_add.vec_dst = 1u;
+  sub_add.vec_mask = 0xFu;
+  sub_add.s1_temp = true;
+  sub_add.s1_reg = 0u;
+  sub_add.s2_temp = false;
+  sub_add.s2_reg = 0u;
+  std::vector<RawInstr> body = {
+      MakeAlu(sub_add),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(!res.used_cf_state_machine);
+  CHECK(Contains(res.hlsl, "[branch] if"));
+  CHECK(!Contains(res.hlsl, "call_stack"));
+  CHECK(!Contains(res.hlsl, "while (pc != 0xFFFFFFFFu)"));
+  RecordCompiled("structured_cond_call_return", XenosShaderStage::kVertex, res);
+
+  // Two sequential calls to a subroutine containing a loop + early return must generate unique
+  // loop variable names so FXC compiles cleanly with no redeclaration errors.
+  std::vector<RawCf> dup_cfs = {
+      MakeCfCondCall(3u, false, false, 1u, true),
+      MakeCfCondCall(3u, false, false, 2u, true),
+      MakeCfExec(6u, 1u, MakeSeq({false}), true),
+      MakeCfCondJmp(5u, false, false, 3u, false),
+      MakeCfReturn(),
+      MakeCfLoopStart(8u, 0u, false),
+      MakeCfExec(5u, 1u, MakeSeq({false}), false),
+      MakeCfLoopEnd(6u, 0u, false, false),
+      MakeCfReturn(),
+  };
+  AluSpec acc;
+  acc.vec_op = AluVectorOpcode::kAdd;
+  acc.vec_dst = 1u;
+  acc.vec_mask = 0xFu;
+  acc.s1_temp = true;
+  acc.s1_reg = 1u;
+  acc.s2_temp = false;
+  acc.s2_reg = 0u;
+  acc.const0_rel = true;
+  acc.const_addr_a0 = false;
+  std::vector<RawInstr> dup_body = {
+      MakeAlu(acc),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> dup_ucode = BuildShader(dup_cfs, dup_body);
+  XenosShaderTranslateInput dup_in = in;
+  dup_in.host_ucode_dwords = dup_ucode.data();
+  dup_in.ucode_dword_count = static_cast<uint32_t>(dup_ucode.size());
+  const TranslatedHlslResult dup_res = TranslateXenosUcodeToHlsl(dup_in);
+  CHECK(dup_res.ok);
+  CHECK(!dup_res.used_cf_state_machine);
+  CHECK(Contains(dup_res.hlsl, "lc_0"));
+  CHECK(Contains(dup_res.hlsl, "lc_1"));
+  CHECK(Contains(dup_res.hlsl, "do {"));
+  CHECK(!Contains(dup_res.hlsl, "call_stack"));
+  RecordCompiled("structured_double_call_loop_early_ret", XenosShaderStage::kVertex, dup_res);
+}
+
+void TestStructuredPredicatedBranchUsesSampleLevel() {
+  // 6 CFs (3 pairs, body starts at addr 3):
+  // 0: cjmp !b0 -> 2 (uniform bool branch)
+  // 1: exec: tfetch2D r1, r0.xy, tf0
+  // 2: cjmp !p0 -> 4 (predicated branch)
+  // 3: exec: tfetch2D r2, r0.xy, tf1
+  // 4: exec_end: r1 = r1 + r2; export oC0 = r1
+  // 5: nop
+  std::vector<RawCf> cfs = {
+      MakeCfCondJmp(2u, false, false, 128u, false),
+      MakeCfExec(3u, 1u, MakeSeq({true}), false),
+      MakeCfCondJmp(4u, false, true, 0u, false),
+      MakeCfExec(4u, 1u, MakeSeq({true}), false),
+      MakeCfExec(5u, 2u, MakeSeq({false, false}), true),
+  };
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  AluSpec add_tex;
+  add_tex.vec_op = AluVectorOpcode::kAdd;
+  add_tex.vec_dst = 1u;
+  add_tex.vec_mask = 0xFu;
+  add_tex.s1_temp = true;
+  add_tex.s1_reg = 1u;
+  add_tex.s2_temp = true;
+  add_tex.s2_reg = 2u;
+  std::vector<RawInstr> body = {
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+      MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+      MakeAlu(add_tex),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kPixel;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 3u << 8u;
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(!res.used_cf_state_machine);
+  CHECK(Contains(res.hlsl, "tex_0.SampleBias("));
+  CHECK(Contains(res.hlsl, "tex_1.SampleLevel("));
+  CHECK(!Contains(res.hlsl, "while (pc != 0xFFFFFFFFu)"));
+  RecordCompiled("structured_pred_branch_sample_level", XenosShaderStage::kPixel, res);
+}
+
+void TestIrreducibleBackwardJumpFallsBackCleanly() {
+  // 4 CFs (2 pairs, body starts at addr 2):
+  // 0: exec: r1 = r0 + c0
+  // 1: cjmp p0 -> 0 (backward jump -> irreducible CFG fallback)
+  // 2: exec_end: export oPos = r1
+  // 3: nop
+  std::vector<RawCf> cfs = {
+      MakeCfExec(2u, 1u, MakeSeq({false}), false),
+      MakeCfCondJmp(0u, false, true, 0u, true),
+      MakeCfExec(3u, 1u, MakeSeq({false}), true),
+  };
+  AluSpec add_op;
+  add_op.vec_op = AluVectorOpcode::kAdd;
+  add_op.vec_dst = 1u;
+  add_op.vec_mask = 0xFu;
+  add_op.s1_temp = true;
+  add_op.s1_reg = 0u;
+  add_op.s2_temp = false;
+  add_op.s2_reg = 0u;
+  std::vector<RawInstr> body = {
+      MakeAlu(add_op),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u;
+
+  const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+  CHECK(res.ok);
+  CHECK(res.used_cf_state_machine);
+  CHECK(Contains(res.hlsl, "while (pc != 0xFFFFFFFFu"));
+  RecordCompiled("irreducible_backward_jmp_o0", XenosShaderStage::kVertex, res, 0u, true);
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -1605,13 +1888,14 @@ void TestWindowsD3dcompileSmoke() {
     return;
   }
 
-  CHECK(g_compiled_shaders.size() >= 14u);
+  CHECK(g_compiled_shaders.size() >= 19u);
   for (const CompiledShaderCase& sc : g_compiled_shaders) {
     FakeBlob* code = nullptr;
     FakeBlob* errors = nullptr;
     const char* target = (sc.stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
+    const UINT flags1 = sc.use_opt_level_0 ? (1u << 14u) : 0u;
     const HRESULT hr = d3d_compile(sc.hlsl.data(), sc.hlsl.size(), sc.name.c_str(), nullptr,
-                                   nullptr, "main", target, 0u, 0u, &code, &errors);
+                                   nullptr, "main", target, flags1, 0u, &code, &errors);
     if (FAILED(hr)) {
       std::printf("D3DCompile FAILED for %s (%s) hr=0x%08lX\n", sc.name.c_str(), target,
                   static_cast<unsigned long>(hr));
@@ -1629,6 +1913,9 @@ void TestWindowsD3dcompileSmoke() {
       const auto* bytes = static_cast<const uint8_t*>(code->vtbl->GetBufferPointer(code));
       const SIZE_T len = code->vtbl->GetBufferSize(code);
       CHECK(len >= 4u && std::memcmp(bytes, "DXBC", 4u) == 0);
+      if (sc.max_dxbc_bytes > 0u) {
+        CHECK(len < sc.max_dxbc_bytes);
+      }
       code->vtbl->Release(code);
     }
     if (errors && errors->vtbl) {
@@ -1656,6 +1943,11 @@ int main() {
   TestPsBoolLoopOffsetsAndSortedSignature();
   TestNonPrefixVsPsLinkageAndSignedIntFlag();
   TestPsTexSwizSelectBeforeSignAndExpAdjust();
+  TestStructuredForwardIfAndIfElse();
+  TestStructuredLoopWithBreakAndNopPadding();
+  TestStructuredNonRecursiveCondCallAndReturn();
+  TestStructuredPredicatedBranchUsesSampleLevel();
+  TestIrreducibleBackwardJumpFallsBackCleanly();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

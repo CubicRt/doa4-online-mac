@@ -117,6 +117,18 @@ RawCf MakeCfExec(uint32_t addr, uint32_t count, uint32_t seq, bool is_end) {
   return cf;
 }
 
+RawCf MakeCfCondJmp(uint32_t target,
+                    bool uncond,
+                    bool predicated = false,
+                    uint32_t bool_addr = 0u,
+                    bool cond = true) {
+  RawCf cf;
+  cf.d0 = (target & 0x1FFFu) | ((uncond ? 1u : 0u) << 13u) | ((predicated ? 1u : 0u) << 14u);
+  cf.d1 = ((bool_addr & 0xFFu) << 2u) | ((cond ? 1u : 0u) << 10u) |
+          (static_cast<uint32_t>(ControlFlowOpcode::kCondJmp) << 12u);
+  return cf;
+}
+
 uint32_t MakeSeq(std::initializer_list<bool> is_fetch) {
   uint32_t seq = 0u;
   uint32_t shift = 0u;
@@ -661,6 +673,43 @@ void TestDiskCacheRoundtripAndCorruption() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+void TestIrreducibleOptLevel0Fallback() {
+  std::vector<RawCf> cfs = {
+      MakeCfExec(2u, 1u, MakeSeq({false}), false),
+      MakeCfCondJmp(0u, false, true, 0u, true),
+      MakeCfExec(2u, 1u, MakeSeq({false}), true),
+  };
+  std::vector<RawInstr> body = {
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  doa4::native_render::XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 1u;
+  const doa4::native_render::TranslatedHlslResult tr =
+      doa4::native_render::TranslateXenosUcodeToHlsl(in);
+  CHECK(tr.ok);
+  CHECK(tr.used_cf_state_machine);
+
+  NativeShaderCache cache;
+  cache.SetCacheDirectory({});
+  std::vector<uint8_t> dxbc_o0;
+  std::string err;
+  CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_o0, err, true));
+  CHECK(dxbc_o0.size() >= 4u && std::memcmp(dxbc_o0.data(), "DXBC", 4u) == 0);
+
+  ParsedGuestShader parsed;
+  parsed.stage = XenosShaderStage::kVertex;
+  parsed.host_ucode_dwords = ucode;
+  parsed.ucode_hash = ComputeSha256(ucode.data(), ucode.size() * sizeof(uint32_t));
+  parsed.sq_program_cntl = 1u;
+  const CompiledTier2Shader compiled = cache.GetOrCompile(parsed, nullptr, 0u, false, false, {});
+  CHECK(compiled.ok);
+  CHECK(compiled.dxbc == dxbc_o0);
+}
+
 }  // namespace
 
 int main() {
@@ -668,6 +717,7 @@ int main() {
   TestParseGuestShaderContainerVsAndPs();
   TestParseGuestShaderRuntimeObjectVsAndPs();
   TestDiskCacheRoundtripAndCorruption();
+  TestIrreducibleOptLevel0Fallback();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

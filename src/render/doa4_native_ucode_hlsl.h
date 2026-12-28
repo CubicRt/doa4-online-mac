@@ -105,6 +105,7 @@ struct TranslatedHlslResult {
   bool uses_discard = false;
   bool uses_param_gen = false;
   uint8_t param_gen_pos = 0;
+  bool used_cf_state_machine = false;
 };
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input);

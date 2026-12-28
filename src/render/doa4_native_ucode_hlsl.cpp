@@ -2020,6 +2020,382 @@ std::string FormatExecCond(const ControlFlowInstruction& cf, bool& out_has_cond)
   return "";
 }
 
+bool SameRawVfetchState(const RawVfetchState& a, const RawVfetchState& b) {
+  return a.valid == b.valid && a.instr_idx == b.instr_idx && a.has_memory == b.has_memory &&
+         a.vf_slot == b.vf_slot && a.src_reg == b.src_reg && a.src_rel == b.src_rel &&
+         a.src_swiz == b.src_swiz && a.is_index_rounded == b.is_index_rounded &&
+         a.stride_dwords == b.stride_dwords;
+}
+
+bool IsIgnorableCfOpcode(ControlFlowOpcode op) {
+  return op == ControlFlowOpcode::kNop || op == ControlFlowOpcode::kAlloc ||
+         op == ControlFlowOpcode::kMarkVSFetchDone;
+}
+
+template <typename CfInst>
+std::string FormatCfBranchCond(const CfInst& inst) {
+  if (inst.IsUnconditional()) {
+    return "true";
+  }
+  if (inst.IsPredicated()) {
+    return inst.GetCondition() ? "p0" : "!p0";
+  }
+  return FormatBoolCond(inst.GetBoolAddress(), inst.GetCondition());
+}
+
+bool FindSubroutineEnd(const std::vector<ControlFlowInstruction>& cfs,
+                       uint32_t callee,
+                       uint32_t& out_sub_end,
+                       bool& out_has_early_return) {
+  out_sub_end = 0u;
+  out_has_early_return = false;
+  const uint32_t cf_count = static_cast<uint32_t>(cfs.size());
+  if (callee >= cf_count) {
+    return false;
+  }
+  uint32_t loop_nesting = 0u;
+  uint32_t max_target = callee;
+  for (uint32_t idx = callee; idx < cf_count; ++idx) {
+    const ControlFlowInstruction& cf = cfs[idx];
+    const ControlFlowOpcode op = cf.GetOpcode();
+    if (op == ControlFlowOpcode::kLoopStart) {
+      const uint32_t skip = cf.loop_start.GetAddress();
+      if (skip <= idx || skip > cf_count) {
+        return false;
+      }
+      ++loop_nesting;
+      if (skip > max_target) {
+        max_target = skip;
+      }
+    } else if (op == ControlFlowOpcode::kLoopEnd) {
+      if (loop_nesting == 0u) {
+        return false;
+      }
+      --loop_nesting;
+    } else if (op == ControlFlowOpcode::kCondJmp) {
+      const uint32_t target = cf.cond_jmp.GetAddress();
+      if (target <= idx || target > cf_count) {
+        return false;
+      }
+      if (target > max_target) {
+        max_target = target;
+      }
+    } else if (op == ControlFlowOpcode::kReturn) {
+      if (loop_nesting > 0u) {
+        return false;
+      }
+      if (idx < max_target) {
+        out_has_early_return = true;
+      } else {
+        out_sub_end = idx;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+struct StructuredCfContext {
+  const XenosShaderTranslateInput& input;
+  const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*>& patch_map;
+  const PreScanState& st;
+  const std::vector<ControlFlowInstruction>& cfs;
+  uint32_t emitted_nodes = 0u;
+  uint32_t next_loop_uid = 0u;
+  bool uses_early_exit = false;
+  std::vector<uint32_t> call_stack_targets;
+};
+
+bool TryEmitStructuredCfRange(StructuredCfContext& ctx,
+                              uint32_t start,
+                              uint32_t end,
+                              const std::string& ind,
+                              uint32_t total_loop_depth,
+                              uint32_t sub_loop_depth,
+                              bool in_varying_branch,
+                              uint32_t active_loop_break_target,
+                              bool in_subroutine,
+                              uint32_t call_depth,
+                              uint32_t branch_depth,
+                              RawVfetchState& prev_full,
+                              std::ostringstream& out) {
+  const uint32_t cf_count = static_cast<uint32_t>(ctx.cfs.size());
+  if (total_loop_depth > 4u || call_depth > 4u || ctx.emitted_nodes > 512u ||
+      start > end || end > cf_count) {
+    return false;
+  }
+
+  uint32_t pos = start;
+  while (pos < end) {
+    if (++ctx.emitted_nodes > 512u) {
+      return false;
+    }
+    const ControlFlowInstruction& cf = ctx.cfs[pos];
+    const ControlFlowOpcode op = cf.GetOpcode();
+    if (IsIgnorableCfOpcode(op)) {
+      ++pos;
+      continue;
+    }
+
+    uint32_t exec_addr = 0u;
+    uint32_t exec_count = 0u;
+    uint32_t seq = 0u;
+    bool is_end = false;
+    if (ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+      const bool is_pred = (op == ControlFlowOpcode::kCondExecPred ||
+                            op == ControlFlowOpcode::kCondExecPredEnd);
+      const bool in_dyn = (total_loop_depth > 0u || in_varying_branch || is_pred);
+      bool has_cond = false;
+      const std::string cond = FormatExecCond(cf, has_cond);
+      if (is_end) {
+        if (in_subroutine || total_loop_depth > 0u) {
+          return false;
+        }
+        if (has_cond) {
+          const RawVfetchState saved_prev = prev_full;
+          RawVfetchState cond_prev = saved_prev;
+          out << ind << "if (" << cond << ") {\n";
+          EmitExecBody(out, ind + "  ", ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count,
+                       seq, cond_prev, in_dyn);
+          out << ind << "  break;\n";
+          out << ind << "}\n";
+          prev_full = saved_prev;
+          ctx.uses_early_exit = true;
+          ++pos;
+          continue;
+        }
+        EmitExecBody(out, ind, ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count, seq,
+                     prev_full, in_dyn);
+        if (branch_depth > 0u) {
+          out << ind << "break;\n";
+          ctx.uses_early_exit = true;
+        }
+        pos = end;
+        continue;
+      }
+
+      if (has_cond) {
+        const RawVfetchState saved_prev = prev_full;
+        RawVfetchState cond_prev = saved_prev;
+        out << ind << "if (" << cond << ") {\n";
+        EmitExecBody(out, ind + "  ", ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count, seq,
+                     cond_prev, in_dyn);
+        out << ind << "}\n";
+        if (!SameRawVfetchState(cond_prev, saved_prev)) {
+          prev_full = RawVfetchState{};
+        }
+      } else {
+        EmitExecBody(out, ind, ctx.input, ctx.patch_map, ctx.st, exec_addr, exec_count, seq,
+                     prev_full, in_dyn);
+      }
+      ++pos;
+      continue;
+    }
+
+    if (op == ControlFlowOpcode::kLoopStart) {
+      if (total_loop_depth >= 4u) {
+        return false;
+      }
+      const uint32_t skip = cf.loop_start.GetAddress();
+      if (skip == 0u || skip > end) {
+        return false;
+      }
+      const uint32_t le = skip - 1u;
+      if (le <= pos || le >= end) {
+        return false;
+      }
+      if (ctx.cfs[le].GetOpcode() != ControlFlowOpcode::kLoopEnd ||
+          ctx.cfs[le].loop_end.GetLoopID() != cf.loop_start.GetLoopID()) {
+        return false;
+      }
+      const uint32_t body = ctx.cfs[le].loop_end.GetAddress();
+      if (body <= pos || body > le) {
+        return false;
+      }
+      for (uint32_t p = pos + 1u; p < body; ++p) {
+        if (!IsIgnorableCfOpcode(ctx.cfs[p].GetOpcode())) {
+          return false;
+        }
+      }
+
+      // Xenos loop constants span 0..15 (VS) and 16..31 (PS); each stage holds 16 (4 uint4).
+      const uint32_t lid = cf.loop_start.GetLoopID() & 15u;
+      const std::string tag = std::to_string(ctx.next_loop_uid++);
+      out << ind << "{\n"
+          << ind << "  uint lc_" << tag << " = loops[" << (lid >> 2u) << "][" << (lid & 3u)
+          << "];\n"
+          << ind << "  uint lcnt_" << tag << " = lc_" << tag << " & 0xFFu;\n"
+          << ind << "  int lstep_" << tag << " = ((int)(lc_" << tag << " << 8u)) >> 24;\n"
+          << ind << "  int saved_aL_" << tag << " = aL;\n"
+          << ind << "  if (lcnt_" << tag << " > 0u) {\n";
+      if (!cf.loop_start.IsRepeat()) {
+        out << ind << "    aL = (int)((lc_" << tag << " >> 8u) & 0xFFu);\n";
+      }
+      out << ind << "    [loop] for (uint li_" << tag << " = 0u; li_" << tag << " < lcnt_" << tag
+          << "; ++li_" << tag << ") {\n";
+
+      const RawVfetchState saved_prev = prev_full;
+      RawVfetchState body_prev = saved_prev;
+      if (!TryEmitStructuredCfRange(ctx, body, le, ind + "      ", total_loop_depth + 1u,
+                                    sub_loop_depth + 1u, true, skip, in_subroutine, call_depth,
+                                    branch_depth, body_prev, out)) {
+        return false;
+      }
+      if (ctx.cfs[le].loop_end.IsPredicatedBreak()) {
+        out << ind << "      if (" << (ctx.cfs[le].loop_end.GetCondition() ? "p0" : "!p0")
+            << ") break;\n";
+      }
+      out << ind << "      aL += lstep_" << tag << ";\n"
+          << ind << "    }\n"
+          << ind << "    aL = saved_aL_" << tag << ";\n"
+          << ind << "  }\n"
+          << ind << "}\n";
+      if (!SameRawVfetchState(body_prev, saved_prev)) {
+        prev_full = RawVfetchState{};
+      }
+      pos = skip;
+      continue;
+    }
+
+    if (op == ControlFlowOpcode::kCondJmp) {
+      const uint32_t target = cf.cond_jmp.GetAddress();
+      // Check loop break before `target > end` because active_loop_break_target is `skip = le + 1`.
+      if (sub_loop_depth > 0u && target == active_loop_break_target) {
+        if (cf.cond_jmp.IsUnconditional()) {
+          out << ind << "break;\n";
+          pos = end;
+        } else {
+          out << ind << "if (" << FormatCfBranchCond(cf.cond_jmp) << ") break;\n";
+          ++pos;
+        }
+        continue;
+      }
+      if (target <= pos || target > end) {
+        return false;
+      }
+      if (cf.cond_jmp.IsUnconditional()) {
+        pos = (target == end) ? end : target;
+        continue;
+      }
+
+      const std::string cond = FormatCfBranchCond(cf.cond_jmp);
+      const bool branch_varying = in_varying_branch || cf.cond_jmp.IsPredicated();
+      bool has_else = false;
+      uint32_t merge = 0u;
+      if (target > pos + 1u &&
+          ctx.cfs[target - 1u].GetOpcode() == ControlFlowOpcode::kCondJmp &&
+          ctx.cfs[target - 1u].cond_jmp.IsUnconditional()) {
+        merge = ctx.cfs[target - 1u].cond_jmp.GetAddress();
+        if (merge > target && merge <= end) {
+          has_else = true;
+        }
+      }
+
+      // Xenos `cjmp cond -> target` jumps when `cond` is true, so fallthrough executes on `!(cond)`.
+      const RawVfetchState saved_prev = prev_full;
+      RawVfetchState then_prev = saved_prev;
+      out << ind << "[branch] if (!(" << cond << ")) {\n";
+      const uint32_t then_end = has_else ? (target - 1u) : target;
+      if (!TryEmitStructuredCfRange(ctx, pos + 1u, then_end, ind + "  ", total_loop_depth,
+                                    sub_loop_depth, branch_varying, active_loop_break_target,
+                                    in_subroutine, call_depth, branch_depth + 1u, then_prev, out)) {
+        return false;
+      }
+      if (has_else) {
+        RawVfetchState else_prev = saved_prev;
+        out << ind << "} else {\n";
+        if (!TryEmitStructuredCfRange(ctx, target, merge, ind + "  ", total_loop_depth,
+                                      sub_loop_depth, branch_varying, active_loop_break_target,
+                                      in_subroutine, call_depth, branch_depth + 1u, else_prev,
+                                      out)) {
+          return false;
+        }
+        out << ind << "}\n";
+        if (!SameRawVfetchState(then_prev, saved_prev) ||
+            !SameRawVfetchState(else_prev, saved_prev)) {
+          prev_full = RawVfetchState{};
+        }
+        pos = merge;
+      } else {
+        out << ind << "}\n";
+        if (!SameRawVfetchState(then_prev, saved_prev)) {
+          prev_full = RawVfetchState{};
+        }
+        pos = target;
+      }
+      continue;
+    }
+
+    if (op == ControlFlowOpcode::kCondCall) {
+      const uint32_t callee = cf.cond_call.GetAddress();
+      if (callee >= cf_count || call_depth >= 4u) {
+        return false;
+      }
+      if (std::find(ctx.call_stack_targets.begin(), ctx.call_stack_targets.end(), callee) !=
+          ctx.call_stack_targets.end()) {
+        return false;
+      }
+      uint32_t sub_end = 0u;
+      bool has_early_return = false;
+      if (!FindSubroutineEnd(ctx.cfs, callee, sub_end, has_early_return)) {
+        return false;
+      }
+
+      const bool is_uncond = cf.cond_call.IsUnconditional();
+      const bool callee_varying = in_varying_branch || (total_loop_depth > 0u) ||
+                                  (!is_uncond && cf.cond_call.IsPredicated());
+      std::string call_ind = ind;
+      if (!is_uncond) {
+        out << ind << "[branch] if (" << FormatCfBranchCond(cf.cond_call) << ") {\n";
+        call_ind += "  ";
+      }
+      std::string body_ind = call_ind;
+      if (has_early_return) {
+        out << call_ind << "do {\n";
+        body_ind += "  ";
+      }
+      const RawVfetchState saved_prev = prev_full;
+      RawVfetchState call_prev = saved_prev;
+      ctx.call_stack_targets.push_back(callee);
+      const bool sub_ok = TryEmitStructuredCfRange(
+          ctx, callee, sub_end, body_ind, total_loop_depth, 0u, callee_varying, 0xFFFFFFFFu, true,
+          call_depth + 1u, branch_depth + (is_uncond ? 0u : 1u), call_prev, out);
+      ctx.call_stack_targets.pop_back();
+      if (!sub_ok) {
+        return false;
+      }
+      if (has_early_return) {
+        out << call_ind << "} while (false);\n";
+      }
+      if (!is_uncond) {
+        out << ind << "}\n";
+      }
+      if (!SameRawVfetchState(call_prev, saved_prev)) {
+        prev_full = is_uncond ? call_prev : RawVfetchState{};
+      }
+      ++pos;
+      continue;
+    }
+
+    if (op == ControlFlowOpcode::kReturn) {
+      if (!in_subroutine) {
+        // Skipping a return outside a function call is a well-defined no-op on Xenos.
+        ++pos;
+        continue;
+      }
+      if (sub_loop_depth == 0u) {
+        out << ind << "break;\n";
+        pos = end;
+        continue;
+      }
+      return false;
+    }
+
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input) {
@@ -2274,7 +2650,28 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
       ss << "  } while (false);\n";
     }
   } else {
-    ss << "  uint pc = 0u;\n"
+    std::vector<ControlFlowInstruction> cfs;
+    cfs.reserve(st.cf_count);
+    for (uint32_t i = 0; i < st.cf_pair_bound; ++i) {
+      ControlFlowInstruction ab[2]{};
+      UnpackControlFlowInstructions(input.host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+      cfs.push_back(ab[0]);
+      cfs.push_back(ab[1]);
+    }
+    StructuredCfContext sctx{input, patch_map, st, cfs};
+    RawVfetchState struct_prev_full;
+    std::ostringstream struct_ss;
+    if (TryEmitStructuredCfRange(sctx, 0u, static_cast<uint32_t>(cfs.size()), "  ", 0u, 0u, false,
+                                 0xFFFFFFFFu, false, 0u, 0u, struct_prev_full, struct_ss)) {
+      res.used_cf_state_machine = false;
+      if (sctx.uses_early_exit) {
+        ss << "  do {\n" << struct_ss.str() << "  } while (false);\n";
+      } else {
+        ss << struct_ss.str();
+      }
+    } else {
+      res.used_cf_state_machine = true;
+      ss << "  uint pc = 0u;\n"
        << "  uint call_stack[4] = {0u, 0u, 0u, 0u};\n"
        << "  uint call_sp = 0u;\n"
        << "  int loop_cnt[4] = {0, 0, 0, 0};\n"
@@ -2417,6 +2814,7 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
     };
     emit_tree(emit_tree, 0u, cf_bodies.size(), "    ");
     ss << "  }\n";
+    }
   }
 
   // Stage epilogue.

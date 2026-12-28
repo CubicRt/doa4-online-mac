@@ -641,9 +641,11 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
                                         D3dBlob** code,
                                         D3dBlob** error_msgs);
 
-// D3DCOMPILE_OPTIMIZATION_LEVEL1 from Windows SDK d3dcompiler.h (default FXC level; avoids
-// multi-second /O3 stalls on runtime-translated CF dispatch trees during cold shader compiles).
-constexpr UINT kD3dCompileOptimizationLevel1 = 1u << 14u;
+// D3DCOMPILE_OPTIMIZATION_LEVEL0/1 from Windows SDK d3dcompiler.h:
+// LEVEL1 (0u) is the default FXC optimization level; LEVEL0 (1u << 14u) avoids multi-second
+// stalls on irreducible while(pc) state-machine fallbacks during cold shader compiles.
+constexpr UINT kD3dCompileOptimizationLevel0 = 1u << 14u;
+constexpr UINT kD3dCompileOptimizationLevel1 = 0u;
 
 PFN_D3DCompile LoadOsD3dCompile() noexcept {
   static std::once_flag s_once;
@@ -825,7 +827,8 @@ void NativeShaderCache::SetCacheDirectory(std::filesystem::path dir) {
 bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
                                           XenosShaderStage stage,
                                           std::vector<uint8_t>& out_dxbc,
-                                          std::string& out_error) const {
+                                          std::string& out_error,
+                                          bool use_opt_level_0) const {
   out_dxbc.clear();
   out_error.clear();
 #ifdef _WIN32
@@ -838,9 +841,10 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
   D3dBlob* code = nullptr;
   D3dBlob* errors = nullptr;
   const char* target = (stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
-  const HRESULT hr =
-      compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main", target,
-                 kD3dCompileOptimizationLevel1, 0u, &code, &errors);
+  const UINT opt_flags =
+      use_opt_level_0 ? kD3dCompileOptimizationLevel0 : kD3dCompileOptimizationLevel1;
+  const HRESULT hr = compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main",
+                                target, opt_flags, 0u, &code, &errors);
 
   if (FAILED(hr) || code == nullptr || code->vtbl == nullptr) {
     if (errors != nullptr && errors->vtbl != nullptr && errors->vtbl->GetBufferPointer != nullptr) {
@@ -886,6 +890,7 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
 #else
   (void)hlsl;
   (void)stage;
+  (void)use_opt_level_0;
   out_error = "Runtime HLSL-to-DXBC compilation requires Windows d3dcompiler_47.dll";
   return false;
 #endif
@@ -973,7 +978,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     return compiled;
   }
 
-  if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error)) {
+  if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
+                         translated.used_cf_state_machine)) {
     return compiled;
   }
 
