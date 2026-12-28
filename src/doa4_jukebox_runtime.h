@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -99,6 +100,8 @@ class Runtime {
 
 // Decoupled global hook-bridge functions called by doa4_jukebox_hooks.cpp & doa4_music_mute_hooks.cpp.
 void SetActiveRuntime(Runtime* runtime);
+void SetOpenUiCallback(std::function<void()> cb);
+void RequestOpenUi();
 bool IsHostTrackActive() noexcept;
 void SetGuestBgmVolume(float vol) noexcept;
 void SetMusicMuted(bool muted) noexcept;

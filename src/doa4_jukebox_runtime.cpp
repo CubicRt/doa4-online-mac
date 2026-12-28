@@ -34,6 +34,7 @@ namespace {
 
 std::mutex g_runtime_mu;
 Runtime* g_active_runtime = nullptr;
+std::function<void()> g_open_ui_cb;
 std::atomic<bool> g_host_track_active{false};
 std::atomic<float> g_guest_bgm_vol{0.8f};
 std::atomic<bool> g_music_muted{false};
@@ -339,6 +340,20 @@ void SetActiveRuntime(Runtime* runtime) {
   if (!runtime) {
     g_host_track_active.store(false, std::memory_order_release);
   }
+}
+
+void SetOpenUiCallback(std::function<void()> cb) {
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  g_open_ui_cb = std::move(cb);
+}
+
+void RequestOpenUi() {
+  std::function<void()> cb;
+  {
+    std::lock_guard<std::mutex> lk(g_runtime_mu);
+    cb = g_open_ui_cb;
+  }
+  if (cb) cb();
 }
 
 bool IsHostTrackActive() noexcept {

@@ -102,6 +102,7 @@
 #include "doa4_jukebox_containers.h"
 #include "doa4_jukebox_import.h"
 #include "doa4_jukebox_import_gate.h"
+#include "doa4_jukebox_overlay.h"
 #include "doa4_jukebox_runtime.h"
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
@@ -291,6 +292,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!u || !u->HasWindow()) return false;
     return u->IsExclusiveInputActive() &&
            !menu_open_.load(std::memory_order_acquire) &&
+           !jukebox_open_.load(std::memory_order_acquire) &&
            !setup_open_.load(std::memory_order_acquire) &&
            !chat_typing_.load(std::memory_order_acquire) &&
            !u->IsAnyOverlayVisible();
@@ -343,7 +345,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Online chat: Open chat key opens typing anywhere in an online room (including 3D avatar lobby,
     // character/stage select, fights, spectating, and post-match) when no modal is open and Always hide is off.
     if (e.type == rex::InputEvent::Type::kKeyDown && !e.repeat && !typing &&
-        !menu_open_.load(std::memory_order_acquire) && !setup_open_.load(std::memory_order_acquire) &&
+        !menu_open_.load(std::memory_order_acquire) &&
+        !jukebox_open_.load(std::memory_order_acquire) &&
+        !setup_open_.load(std::memory_order_acquire) &&
         !IsXamDialogOpen() && !rex::cvar::Query<bool>("doa4_chat_always_hide")) {
       rex::ui::IUISystem* ui = FindUI();
       if (ui && !ui->IsAnyOverlayVisible()) {
@@ -374,6 +378,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     // Free Camera keyboard & right-mouse-drag capture (active, offline, menu closed, not typing).
     if (doa4::freecam::runtime::Active() && !menu_open_.load(std::memory_order_acquire) &&
+        !jukebox_open_.load(std::memory_order_acquire) &&
         !setup_open_.load(std::memory_order_acquire) && !typing) {
       if (e.type == rex::InputEvent::Type::kKeyDown || e.type == rex::InputEvent::Type::kKeyUp) {
         // Global hotkeys (Esc menu, F1 free-cam toggle, F12 photo, F11 fullscreen, etc.) always take precedence.
@@ -1601,6 +1606,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!jukebox_runtime_) jukebox_runtime_ = std::make_unique<doa4::jukebox::Runtime>();
     jukebox_runtime_->Initialize(SuitsGameRoot(), UserData(), REX_INTERFACE(rex::apu::IAudioSystem));
     doa4::jukebox::SetActiveRuntime(jukebox_runtime_.get());
+    doa4::jukebox::SetOpenUiCallback([this] { PostToUI([this] { OpenJukebox(); }); });
     doa4_file_readers_log("start-up");
     doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
                                           rex::cvar::Query<bool>("doa4_friends_online_notices"));
@@ -1706,6 +1712,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     menu_.Reset();
     // Disarm & stop music runners before shutting down Jukebox runtime and costume flows they can chain into.
     EndJukeboxImports();
+    doa4::jukebox::SetOpenUiCallback(nullptr);
+    jukebox_dialog_.Reset();
+    jukebox_open_.store(false, std::memory_order_release);
     doa4::jukebox::SetActiveRuntime(nullptr);
     if (jukebox_runtime_) {
       jukebox_runtime_->Shutdown();
@@ -2442,7 +2451,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // IInputSystem::GetState(0): what XamInputGetState returns for user 0 (the session's local pad without a test script).
   // GetState applies both UI blocks and SetUserNeutralHold(0, ...), so a held slot 0 is sent as a neutral pad.
   bool ReadLocalPad(doa4::np::Pad* pad) {
-    if (menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire)) return false;
+    if (menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire) ||
+        setup_open_.load(std::memory_order_acquire)) return false;
     rex::hid::IInputSystem* input = Input();
     if (!input) return false;
     auto reading = input->GetState(0);
@@ -3360,7 +3371,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::display::CursorInputs in;
     in.focused = ui->IsFocused();
     if (freecam_rmb_down_) return;
-    in.menu_open = menu_open_.load(std::memory_order_acquire);
+    in.menu_open = menu_open_.load(std::memory_order_acquire) ||
+                   jukebox_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
     in.sdk_overlay_open = ui->IsAnyOverlayVisible();
     in.mnk_mode = CachedMnkMode();
@@ -4012,6 +4024,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
     if (setup_ || portable_dialog_) return;  // a pre-launch screen is up: nothing else to show yet
+    if (jukebox_dialog_) {
+      // Esc cancels Track Picker / disarms Reset before saving and closing Jukebox.
+      if (!pad_slot) jukebox_dialog_->HandleCancelKey();
+      return;
+    }
     if (menu_) {
       CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
@@ -4312,6 +4329,55 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
   }
 
+  void OpenJukebox() {
+    if (jukebox_dialog_ || menu_ || setup_ || portable_dialog_ || !HasUIWindow() || !jukebox_runtime_) {
+      return;
+    }
+    rex::ui::IUISystem* ui = FindUI();
+    close_hold_.Clear();
+    PublishCloseHold();
+    doa4::jukebox_ui::JukeboxHost host;
+    host.runtime = jukebox_runtime_.get();
+    host.hid = [] { return HidControl(); };
+    host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    host.close = [this](bool arm_release_guard, std::optional<doa4::jukebox_ui::PadPress> press) {
+      CloseJukebox(arm_release_guard, press);
+    };
+    jukebox_dialog_.Attach(ui, std::make_unique<doa4::jukebox_ui::JukeboxDialog>(ui, std::move(host)));
+    jukebox_open_.store(true, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(true);
+    SetFreeCamMouseLock(false);
+    REXLOG_INFO("[doa4][JUKEBOX] UI opened");
+  }
+
+  void CloseJukebox(bool arm_release_guard, std::optional<doa4::jukebox_ui::PadPress> pad_press) {
+    if (!jukebox_dialog_) return;
+    std::optional<int> slot;
+    uint16_t buttons = 0;
+    if (arm_release_guard) {
+      if (!pad_press) pad_press = jukebox_dialog_->PadPressNow();
+      if (pad_press && pad_press->slot >= 0 && pad_press->slot < 4) {
+        slot = pad_press->slot;
+        buttons = pad_press->buttons;
+      }
+    }
+    close_hold_.Start(slot ? doa4::pad_menu::CloseBy::kPad : doa4::pad_menu::CloseBy::kKeyboardOrMouse,
+                      slot, buttons);
+    PublishCloseHold();
+    if (!slot) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
+    jukebox_open_.store(false, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(false);
+    jukebox_dialog_.Reset();
+    if (slot && close_hold_.Holds(*slot)) {
+      REXLOG_INFO("[doa4][JUKEBOX] UI closed (pad slot {} held neutral until buttons 0x{:04X} are up)",
+                  *slot, buttons);
+    } else {
+      REXLOG_INFO("[doa4][JUKEBOX] UI closed");
+    }
+  }
+
   void PublishCloseHold() {
     if (rex::netplay::IHidTitleControl* hid = HidControl()) {
       const bool fc = doa4::freecam::runtime::Active();
@@ -4339,7 +4405,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleFreeCam() {
-    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    if (setup_ || portable_dialog_ || !guest_ready_ ||
+        menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire)) return;
     doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     (void)doa4::freecam::runtime::ToggleFromHotkey();
     if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
@@ -4349,7 +4417,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void SyncFreeCamOverlay() {
     const auto snap = doa4::freecam::runtime::GetHudSnapshot();
-    const bool want = snap.active && snap.hud_visible && !menu_open_.load(std::memory_order_acquire) && HasUIWindow();
+    const bool want = snap.active && snap.hud_visible &&
+                      !menu_open_.load(std::memory_order_acquire) &&
+                      !jukebox_open_.load(std::memory_order_acquire) && HasUIWindow();
     if (!want) {
       if (freecam_overlay_) freecam_overlay_.Reset();
       return;
@@ -4537,7 +4607,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
     const bool menu_or_setup =
-        menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
+        menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire) ||
+        setup_open_.load(std::memory_order_acquire);
     const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
     if (!snap.in_room) {
       chat_sender_colors_.Reset();
@@ -4782,6 +4854,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool doa3_notes_ready_ = false;
   doa4::MenuHost::Doa3ImportInfo doa3_info_;
   std::unique_ptr<doa4::jukebox::Runtime> jukebox_runtime_;
+  ManagedDialog<doa4::jukebox_ui::JukeboxDialog> jukebox_dialog_;
+  std::atomic<bool> jukebox_open_{false};
   doa4::jukebox_import::Runner doax2_music_runner_;
   doa4::jukebox_import::Runner doa2u_music_runner_;
   doa4::jukebox_import::Runner doa3_music_runner_;

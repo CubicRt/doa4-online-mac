@@ -205,6 +205,8 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_jukebox_import.cpp
     src/doa4_jukebox_player.cpp
     src/doa4_jukebox_runtime.cpp
+    src/doa4_jukebox_ui_state.cpp
+    src/doa4_jukebox_overlay.cpp
     src/doa4_jukebox_hooks.cpp
     # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
     # below) and the game's pin and deps.
