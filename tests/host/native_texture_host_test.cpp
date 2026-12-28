@@ -936,6 +936,62 @@ void TestDecodeCubeAnd3D() {
     CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload));
     CHECK(upload.pixels[0] == 0xABu);
   }
+
+  // Linear k3D with depth == 1 (size_3d.depth == 0) must not divide by zero.
+  {
+    constexpr uint32_t kW = 4u;
+    constexpr uint32_t kH = 4u;
+    constexpr uint32_t kD = 1u;
+    constexpr uint32_t kGuestRowPitch = 256u;
+    constexpr size_t kNeeded = static_cast<size_t>(kH - 1u) * kGuestRowPitch + kW * 4u;
+    rex::xenos::TextureFetch f{};
+    f.type = rex::xenos::FetchConstantType::kTexture;
+    f.dimension = rex::xenos::DataDimension::k3D;
+    f.format = rex::xenos::TextureFormat::k_8_8_8_8;
+    f.tiled = 0u;
+    f.endianness = rex::xenos::Endian::kNone;
+    f.pitch = 1u;
+    f.base_address = 0u;
+    f.size_3d.width = kW - 1u;
+    f.size_3d.height = kH - 1u;
+    f.size_3d.depth = 0u;
+    f.swizzle = REXGPU_SWIZZLE(R, G, B, A);
+    uint32_t d[6]{};
+    PackFetch(f, d);
+
+    std::vector<uint8_t> mem(kNeeded, 0u);
+    for (uint32_t y = 0u; y < kH; ++y) {
+      for (uint32_t x = 0u; x < kW; ++x) {
+        uint8_t* p = mem.data() + static_cast<size_t>(y) * kGuestRowPitch + x * 4u;
+        p[0] = static_cast<uint8_t>(x * 31u + 7u);
+        p[1] = static_cast<uint8_t>(y * 47u + 11u);
+        p[2] = static_cast<uint8_t>(x ^ y);
+        p[3] = 0xFEu;
+      }
+    }
+
+    DecodedTextureInfo info;
+    CHECK(DescribeGuestTexture(d, &info));
+    CHECK(info.dimension == NativeTextureDimension::k3D);
+    CHECK(info.width == kW && info.height == kH && info.depth_or_layers == kD);
+    CHECK(info.row_pitch_bytes == kW * 4u);
+
+    TextureUploadCmd upload;
+    CHECK(DecodeGuestTextureMip0(d, mem.data(), mem.size(), &upload, &info));
+    CHECK(upload.dimension == NativeTextureDimension::k3D);
+    CHECK(upload.width == kW && upload.height == kH && upload.depth_or_layers == kD);
+    CHECK(upload.slice_pitch_bytes == kW * kH * 4u);
+    CHECK(upload.pixels.size() == kW * kH * 4u);
+    for (uint32_t y = 0u; y < kH; ++y) {
+      for (uint32_t x = 0u; x < kW; ++x) {
+        const uint8_t* p = upload.pixels.data() + (static_cast<size_t>(y) * kW + x) * 4u;
+        CHECK(p[0] == static_cast<uint8_t>(x * 31u + 7u) &&
+              p[1] == static_cast<uint8_t>(y * 47u + 11u) &&
+              p[2] == static_cast<uint8_t>(x ^ y) && p[3] == 0xFEu);
+      }
+    }
+    CHECK(!DecodeGuestTextureMip0(d, mem.data(), mem.size() - 1u, &upload, &info));
+  }
 }
 
 }  // namespace

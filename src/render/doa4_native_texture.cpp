@@ -564,11 +564,15 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
         }
         guest_slice_stride = (guest_slice_stride + align_mask) & ~align_mask;
       }
-      if (guest_slice_stride >
-          (std::numeric_limits<uint64_t>::max() - single_slice_needed) / (depth_or_layers - 1u)) {
-        return false;
+      if (depth_or_layers > 1u) {
+        if (guest_slice_stride >
+            (std::numeric_limits<uint64_t>::max() - single_slice_needed) / (depth_or_layers - 1u)) {
+          return false;
+        }
+        needed_bytes = guest_slice_stride * (depth_or_layers - 1u) + single_slice_needed;
+      } else {
+        needed_bytes = single_slice_needed;
       }
-      needed_bytes = guest_slice_stride * (depth_or_layers - 1u) + single_slice_needed;
     } else {
       needed_bytes = single_slice_needed;
     }
