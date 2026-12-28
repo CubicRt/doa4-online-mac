@@ -180,11 +180,12 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
                                                         rex::IPhysicalWriteWatch& watch,
                                                         rex::IGuestInterrupts& interrupts) {
   (void)info;
-  (void)watch;
   // Clean re-attach safety if AttachTitle is called again without an intervening DetachTitle.
   DetachTitle();
 
   physical_memory_.store(&memory, std::memory_order_release);
+  write_watch_guard_ = watch.AddWriteListener(write_listener_);
+  write_watch_.store(&watch, std::memory_order_release);
   backend_.SetShaderCacheDir(REX_PATHS().cache_root.Get());
   guest_interrupts_ = &interrupts;
   rex::IGuestInterrupts* const interrupts_ptr = &interrupts;
@@ -211,6 +212,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
       });
   if (!thread) {
     vsync_running_.store(false, std::memory_order_release);
+    write_watch_.store(nullptr, std::memory_order_release);
+    write_watch_guard_ = rex::ScopeGuard{};
+    write_tracker_.Reset();
     physical_memory_.store(nullptr, std::memory_order_release);
     guest_interrupts_ = nullptr;
     return rex::Err(std::move(thread.error()));
@@ -222,6 +226,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
 void Doa4NativeGraphicsDriver::DetachTitle() {
   vsync_running_.store(false, std::memory_order_release);
   vsync_thread_ = rex::ScopeGuard{};
+  write_watch_.store(nullptr, std::memory_order_release);
+  write_watch_guard_ = rex::ScopeGuard{};
+  write_tracker_.Reset();
   physical_memory_.store(nullptr, std::memory_order_release);
   guest_interrupts_ = nullptr;
   detached_tex_failed_cap_.fetch_add(CaptureGetTexFailedCount(), std::memory_order_relaxed);
@@ -517,6 +524,25 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active) {
 
 rex::IPhysicalMemory* Doa4NativeGraphicsDriver::PhysicalMemory() const noexcept {
   return physical_memory_.load(std::memory_order_acquire);
+}
+
+void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t length) noexcept {
+  if (length == 0u || phys_addr >= PhysicalDirtyPageTracker::kPhysicalMemorySize) {
+    return;
+  }
+  const uint32_t clamped_len =
+      std::min<uint32_t>(length, PhysicalDirtyPageTracker::kPhysicalMemorySize - phys_addr);
+  if (clamped_len == 0u) {
+    return;
+  }
+  rex::IPhysicalWriteWatch* w = write_watch_.load(std::memory_order_acquire);
+  if (w == nullptr) {
+    return;
+  }
+  // Mark watched bitmap BEFORE arming the OS write watch so any concurrent write immediately
+  // after WatchPhysicalWrites is guaranteed to observe the watched bit.
+  write_tracker_.MarkWatchedRange(phys_addr, clamped_len);
+  w->WatchPhysicalWrites(rex::PhysicalRange{phys_addr, clamped_len});
 }
 
 void Doa4NativeGraphicsDriver::RegisterGuestShader(uint32_t handle, ParsedGuestShader shader) {

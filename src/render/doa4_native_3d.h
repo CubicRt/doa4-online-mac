@@ -3,6 +3,8 @@
 // Standalone C++23 header with zero SDK, SDL, or Win32 dependencies; POSIX-testable.
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -840,5 +842,177 @@ inline void EnqueueFrameEvictions(FrameEvictionQueues& queues,
   }
   AppendEvictions(queues.current_frame, std::move(incoming));
 }
+
+// Lock-free 4 KiB physical page dirty tracker covering the 512 MiB Xbox 360 physical RAM window.
+// Safe to call RecordWriteAndCheckOverlap from IPhysicalWriteListener under the SDK write-watch
+// lock without acquiring any capture/driver mutex (eliminates AB-BA lock inversion).
+class PhysicalDirtyPageTracker {
+ public:
+  static constexpr uint32_t kPhysicalPageSize = 4096u;
+  static constexpr uint32_t kPhysicalPageShift = 12u;
+  static constexpr uint32_t kPhysicalMemorySize = 0x20000000u;
+  static constexpr uint32_t kPhysicalPageCount = kPhysicalMemorySize >> kPhysicalPageShift;
+  static constexpr uint32_t kPhysicalBitmapWords = kPhysicalPageCount >> 6u;
+
+  void Reset() noexcept {
+    for (uint32_t i = 0u; i < kPhysicalBitmapWords; ++i) {
+      watched_pages_[i].store(0u, std::memory_order_relaxed);
+      dirty_pages_[i].store(0u, std::memory_order_relaxed);
+    }
+    dirty_gen_.store(0u, std::memory_order_release);
+  }
+
+  void MarkWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
+    uint32_t first_page = 0u;
+    uint32_t last_page = 0u;
+    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6u;
+    const uint32_t last_word = last_page >> 6u;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      watched_pages_[w].fetch_or(mask, std::memory_order_release);
+    }
+  }
+
+  bool RecordWriteAndCheckOverlap(uint32_t phys_addr, uint32_t length) noexcept {
+    uint32_t first_page = 0u;
+    uint32_t last_page = 0u;
+    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
+      return false;
+    }
+    const uint32_t first_word = first_page >> 6u;
+    const uint32_t last_word = last_page >> 6u;
+    bool overlapped = false;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      if ((watched_pages_[w].load(std::memory_order_acquire) & mask) != 0u) {
+        overlapped = true;
+        break;
+      }
+    }
+    if (!overlapped) {
+      return false;
+    }
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      dirty_pages_[w].fetch_or(mask, std::memory_order_acq_rel);
+    }
+    dirty_gen_.fetch_add(1u, std::memory_order_release);
+    return true;
+  }
+
+  uint64_t DirtyGen() const noexcept { return dirty_gen_.load(std::memory_order_acquire); }
+
+  bool DrainDirtyPages(uint64_t& io_last_gen,
+                       std::vector<std::pair<uint32_t, uint32_t>>& out_ranges) {
+    out_ranges.clear();
+    const uint64_t cur_gen = dirty_gen_.load(std::memory_order_acquire);
+    if (cur_gen == io_last_gen) {
+      return false;
+    }
+    bool in_run = false;
+    uint32_t run_start_page = 0u;
+    uint32_t run_end_page = 0u;
+    for (uint32_t w = 0u; w < kPhysicalBitmapWords; ++w) {
+      if (dirty_pages_[w].load(std::memory_order_relaxed) == 0u) {
+        if (in_run) {
+          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                                  run_end_page << kPhysicalPageShift);
+          in_run = false;
+        }
+        continue;
+      }
+      uint64_t bits = dirty_pages_[w].exchange(0u, std::memory_order_acq_rel);
+      if (bits == 0u) {
+        if (in_run) {
+          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                                  run_end_page << kPhysicalPageShift);
+          in_run = false;
+        }
+        continue;
+      }
+      const uint32_t base_page = w << 6u;
+      while (bits != 0u) {
+        const uint32_t tz = static_cast<uint32_t>(std::countr_zero(bits));
+        const uint32_t page = base_page + tz;
+        bits &= (bits - 1u);
+        if (!in_run) {
+          run_start_page = page;
+          run_end_page = page + 1u;
+          in_run = true;
+        } else if (page == run_end_page) {
+          ++run_end_page;
+        } else {
+          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                                  run_end_page << kPhysicalPageShift);
+          run_start_page = page;
+          run_end_page = page + 1u;
+        }
+      }
+    }
+    if (in_run) {
+      out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                              run_end_page << kPhysicalPageShift);
+    }
+    io_last_gen = cur_gen;
+    return !out_ranges.empty();
+  }
+
+  static bool RangesOverlapAny(
+      uint32_t start,
+      uint32_t end,
+      const std::vector<std::pair<uint32_t, uint32_t>>& sorted_ranges) noexcept {
+    if (start >= end || sorted_ranges.empty()) {
+      return false;
+    }
+    size_t lo = 0u;
+    size_t hi = sorted_ranges.size();
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo) / 2u;
+      if (sorted_ranges[mid].second <= start) {
+        lo = mid + 1u;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo < sorted_ranges.size() && sorted_ranges[lo].first < end;
+  }
+
+ private:
+  static bool ComputePageBounds(uint32_t phys_addr,
+                                uint32_t length,
+                                uint32_t& out_first_page,
+                                uint32_t& out_last_page) noexcept {
+    if (length == 0u || phys_addr >= kPhysicalMemorySize) {
+      return false;
+    }
+    const uint64_t start = static_cast<uint64_t>(phys_addr);
+    const uint64_t end =
+        std::min<uint64_t>(start + static_cast<uint64_t>(length),
+                           static_cast<uint64_t>(kPhysicalMemorySize));
+    if (end <= start) {
+      return false;
+    }
+    out_first_page = static_cast<uint32_t>(start >> kPhysicalPageShift);
+    out_last_page = static_cast<uint32_t>((end - 1u) >> kPhysicalPageShift);
+    return true;
+  }
+
+  static constexpr uint64_t WordMask(uint32_t word_idx,
+                                     uint32_t first_word,
+                                     uint32_t last_word,
+                                     uint32_t first_page,
+                                     uint32_t last_page) noexcept {
+    const uint32_t lo = (word_idx == first_word) ? (first_page & 63u) : 0u;
+    const uint32_t hi = (word_idx == last_word) ? (last_page & 63u) : 63u;
+    return (~uint64_t{0u} >> (63u - (hi - lo))) << lo;
+  }
+
+  std::atomic<uint64_t> watched_pages_[kPhysicalBitmapWords]{};
+  std::atomic<uint64_t> dirty_pages_[kPhysicalBitmapWords]{};
+  std::atomic<uint64_t> dirty_gen_{0u};
+};
 
 }  // namespace doa4::native_render

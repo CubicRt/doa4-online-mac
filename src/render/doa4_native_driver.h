@@ -57,6 +57,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
+  void WatchPhysicalRange(uint32_t phys_addr, uint32_t length) noexcept;
+  PhysicalDirtyPageTracker& WriteTracker() noexcept { return write_tracker_; }
 
   // Thread-safe guest shader registration and eviction handoff.
   void RegisterGuestShader(uint32_t handle, ParsedGuestShader shader);
@@ -86,6 +88,20 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool GetGpuTimingStats(rex::pace_stats::GpuTimingStats* out) const override;
 
  private:
+  class WriteWatchListener final : public rex::IPhysicalWriteListener {
+   public:
+    explicit WriteWatchListener(PhysicalDirtyPageTracker* tracker) noexcept : tracker_(tracker) {}
+    rex::PhysicalRange OnPhysicalWrite(rex::PhysicalRange range, bool /*exact*/) override {
+      if (tracker_ != nullptr && tracker_->RecordWriteAndCheckOverlap(range.address, range.length)) {
+        return range;
+      }
+      return rex::PhysicalRange{0u, 0xFFFFFFFFu};
+    }
+
+   private:
+    PhysicalDirtyPageTracker* tracker_ = nullptr;
+  };
+
   void ReleaseSurfaceResources();
 
   SDL_GPUDevice* device_ = nullptr;
@@ -127,6 +143,10 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   FrameEvictionQueues pending_evictions_{};
   bool has_latest_frame_ = false;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
+  PhysicalDirtyPageTracker write_tracker_{};
+  WriteWatchListener write_listener_{&write_tracker_};
+  std::atomic<rex::IPhysicalWriteWatch*> write_watch_{nullptr};
+  rex::ScopeGuard write_watch_guard_{};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;
   std::atomic<bool> vsync_running_{false};
   rex::ScopeGuard vsync_thread_{};

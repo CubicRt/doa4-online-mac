@@ -249,7 +249,7 @@ constexpr uint64_t ComputeTextureKey(uint32_t phys_base,
                                      uint32_t width,
                                      uint32_t height,
                                      uint32_t depth_or_layers,
-                                     uint32_t tiled,
+                                     uint32_t tiled_and_packed,
                                      uint32_t pitch,
                                      uint32_t endianness,
                                      uint32_t swizzle_raw,
@@ -261,7 +261,7 @@ constexpr uint64_t ComputeTextureKey(uint32_t phys_base,
   hash = Fnv1aMixU32(hash, width);
   hash = Fnv1aMixU32(hash, height);
   hash = Fnv1aMixU32(hash, depth_or_layers);
-  hash = Fnv1aMixU32(hash, tiled);
+  hash = Fnv1aMixU32(hash, tiled_and_packed);
   hash = Fnv1aMixU32(hash, pitch);
   hash = Fnv1aMixU32(hash, endianness);
   hash = Fnv1aMixU32(hash, swizzle_raw);
@@ -780,6 +780,14 @@ struct ParsedGuestTexture {
   uint32_t bytes_per_block = 0;
   uint64_t visible_width_blocks = 0;
   uint64_t visible_height_blocks = 0;
+  uint32_t packed_x_blk = 0;
+  uint32_t packed_y_blk = 0;
+  uint32_t packed_z = 0;
+  uint64_t needed_bytes = 0;
+  uint64_t guest_row_bytes = 0;
+  uint64_t visible_row_bytes = 0;
+  uint64_t guest_slice_stride = 0;
+  uint32_t bpb_log2 = 0;
   uint64_t slice_output_bytes = 0;
   uint64_t output_total_bytes = 0;
 };
@@ -877,8 +885,125 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   if (tex_info.extent.block_pitch_h == 0u) {
     return false;
   }
+
+  const bool is_3d = (native_dim == NativeTextureDimension::k3D);
+  const bool is_cube = (native_dim == NativeTextureDimension::kCube);
+
+  uint32_t packed_x_blk = 0u;
+  uint32_t packed_y_blk = 0u;
+  uint32_t packed_z = 0u;
+  if (fetch.packed_mips != 0u && fetch.dimension != rex::xenos::DataDimension::k1D) {
+    (void)rex::xenos::GetPackedMipOffset(
+        width, height, is_3d ? static_cast<uint32_t>(depth_or_layers) : 1u, fetch.format, 0u,
+        packed_x_blk, packed_y_blk, packed_z);
+  }
+
+  const uint64_t end_x_blk = static_cast<uint64_t>(packed_x_blk) + visible_width_blocks;
+  const uint64_t end_y_blk = static_cast<uint64_t>(packed_y_blk) + visible_height_blocks;
+  const uint64_t end_z = static_cast<uint64_t>(packed_z) + depth_or_layers;
   if (fetch.dimension != rex::xenos::DataDimension::k1D &&
-      visible_width_blocks > tex_info.extent.block_pitch_h) {
+      (visible_width_blocks > tex_info.extent.block_pitch_h ||
+       end_x_blk > tex_info.extent.block_pitch_h)) {
+    return false;
+  }
+
+  const uint64_t bpb = bytes_per_block;
+  const uint64_t guest_pitch_blk = tex_info.extent.block_pitch_h;
+  const uint64_t guest_height_blk = tex_info.extent.block_pitch_v;
+  uint64_t needed_bytes = 0u;
+  uint64_t guest_row_bytes = 0u;
+  uint64_t visible_row_bytes = 0u;
+  uint64_t guest_slice_stride = 0u;
+  uint32_t bpb_log2 = 0u;
+
+  if (tex_info.is_tiled) {
+    if (end_x_blk > std::numeric_limits<uint32_t>::max() ||
+        end_y_blk > std::numeric_limits<uint32_t>::max() ||
+        end_z > std::numeric_limits<uint32_t>::max()) {
+      return false;
+    }
+    bpb_log2 = static_cast<uint32_t>(std::countr_zero(bytes_per_block));
+    if (is_3d) {
+      const uint64_t aligned_depth = rex::RoundUpPow2(static_cast<uint32_t>(end_z), 4u);
+      const uint64_t height_depth_factor =
+          std::max<uint64_t>(guest_height_blk * std::max<uint64_t>(aligned_depth, 1u), 1u);
+      if (guest_pitch_blk > (0x7FFFFFFFULL / bpb) / height_depth_factor) {
+        return false;
+      }
+      needed_bytes = rex::xenos::GetTiledAddressUpperBound3D(
+          static_cast<uint32_t>(end_x_blk), static_cast<uint32_t>(end_y_blk),
+          static_cast<uint32_t>(end_z), static_cast<uint32_t>(guest_pitch_blk),
+          static_cast<uint32_t>(guest_height_blk), bpb_log2);
+      if (needed_bytes == 0u) {
+        return false;
+      }
+    } else {
+      const uint32_t padded_h = rex::RoundUpPow2(static_cast<uint32_t>(end_y_blk), 32u);
+      if (guest_pitch_blk > (0x7FFFFFFFULL / bpb) / std::max<uint32_t>(padded_h, 1u)) {
+        return false;
+      }
+      const uint64_t single_face_needed = rex::xenos::GetTiledAddressUpperBound2D(
+          static_cast<uint32_t>(end_x_blk), static_cast<uint32_t>(end_y_blk),
+          static_cast<uint32_t>(guest_pitch_blk), bpb_log2);
+      if (single_face_needed == 0u) {
+        return false;
+      }
+      if (is_cube) {
+        guest_slice_stride = rex::RoundUpPow2(
+            guest_pitch_blk * bpb * static_cast<uint64_t>(padded_h),
+            static_cast<uint64_t>(rex::xenos::kTextureSubresourceAlignmentBytes));
+        if (guest_slice_stride >
+            (std::numeric_limits<uint64_t>::max() - single_face_needed) / (depth_or_layers - 1u)) {
+          return false;
+        }
+        needed_bytes = guest_slice_stride * (depth_or_layers - 1u) + single_face_needed;
+      } else {
+        needed_bytes = single_face_needed;
+      }
+    }
+  } else {
+    if (guest_pitch_blk > std::numeric_limits<uint64_t>::max() / bpb ||
+        end_x_blk > std::numeric_limits<uint64_t>::max() / bpb) {
+      return false;
+    }
+    guest_row_bytes = guest_pitch_blk * bpb;
+    visible_row_bytes = visible_width_blocks * bpb;
+    const uint64_t end_row_bytes = end_x_blk * bpb;
+    if (end_y_blk - 1u > (std::numeric_limits<uint64_t>::max() - end_row_bytes) /
+                             std::max<uint64_t>(guest_row_bytes, 1u)) {
+      return false;
+    }
+    const uint64_t single_slice_needed = (end_y_blk - 1u) * guest_row_bytes + end_row_bytes;
+    if (is_3d || is_cube) {
+      if (guest_height_blk == 0u ||
+          guest_row_bytes > std::numeric_limits<uint64_t>::max() / guest_height_blk) {
+        return false;
+      }
+      guest_slice_stride = guest_row_bytes * guest_height_blk;
+      if (is_cube) {
+        const uint64_t align_mask =
+            static_cast<uint64_t>(rex::xenos::kTextureSubresourceAlignmentBytes) - 1u;
+        if (guest_slice_stride > std::numeric_limits<uint64_t>::max() - align_mask) {
+          return false;
+        }
+        guest_slice_stride = (guest_slice_stride + align_mask) & ~align_mask;
+      }
+      const uint64_t slice_end = is_3d ? end_z : static_cast<uint64_t>(depth_or_layers);
+      if (slice_end > 1u) {
+        if (guest_slice_stride >
+            (std::numeric_limits<uint64_t>::max() - single_slice_needed) / (slice_end - 1u)) {
+          return false;
+        }
+        needed_bytes = guest_slice_stride * (slice_end - 1u) + single_slice_needed;
+      } else {
+        needed_bytes = single_slice_needed;
+      }
+    } else {
+      needed_bytes = single_slice_needed;
+    }
+  }
+
+  if (needed_bytes == 0u || needed_bytes > std::numeric_limits<uint32_t>::max()) {
     return false;
   }
 
@@ -908,6 +1033,8 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   const uint32_t sign_bits =
       static_cast<uint32_t>(fetch.sign_x) | (static_cast<uint32_t>(fetch.sign_y) << 2u) |
       (static_cast<uint32_t>(fetch.sign_z) << 4u) | (static_cast<uint32_t>(fetch.sign_w) << 6u);
+  const uint32_t tiled_and_packed =
+      static_cast<uint32_t>(fetch.tiled) | (static_cast<uint32_t>(fetch.packed_mips) << 1u);
 
   DecodedTextureInfo info;
   info.phys_base = phys_base;
@@ -919,6 +1046,7 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   info.decoded_signed_mask = IsHardwareSignedOrFloatFormat(info.format) ? 0x0Fu : 0u;
   info.dimension = native_dim;
   info.depth_or_layers = depth_or_layers;
+  info.phys_size_bytes = static_cast<uint32_t>(needed_bytes);
   for (uint32_t i = 0u; i < 4u; ++i) {
     info.swizzle[i] = DecodeSwizzleChannel(fetch_dwords[3], i);
   }
@@ -926,8 +1054,7 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   // that share dimensions never collide.
   info.key = ComputeTextureKey(phys_base, static_cast<uint32_t>(fetch.format),
                                static_cast<uint32_t>(native_dim), width, height, depth_or_layers,
-                               static_cast<uint32_t>(fetch.tiled),
-                               static_cast<uint32_t>(fetch.pitch),
+                               tiled_and_packed, static_cast<uint32_t>(fetch.pitch),
                                static_cast<uint32_t>(fetch.endianness),
                                static_cast<uint32_t>(fetch.swizzle), sign_bits);
 
@@ -939,6 +1066,14 @@ bool ParseGuestTexture(const uint32_t fetch_dwords[6], ParsedGuestTexture* out) 
   out->bytes_per_block = bytes_per_block;
   out->visible_width_blocks = visible_width_blocks;
   out->visible_height_blocks = visible_height_blocks;
+  out->packed_x_blk = packed_x_blk;
+  out->packed_y_blk = packed_y_blk;
+  out->packed_z = packed_z;
+  out->needed_bytes = needed_bytes;
+  out->guest_row_bytes = guest_row_bytes;
+  out->visible_row_bytes = visible_row_bytes;
+  out->guest_slice_stride = guest_slice_stride;
+  out->bpb_log2 = bpb_log2;
   out->slice_output_bytes = slice_output_bytes;
   out->output_total_bytes = output_total_bytes;
   return true;
@@ -993,13 +1128,11 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
   const uint64_t guest_height_blk = parsed.tex_info.extent.block_pitch_v;
   const rex::xenos::Endian endian = parsed.tex_info.endianness;
   const bool is_3d = (parsed.info.dimension == NativeTextureDimension::k3D);
-  const bool is_cube = (parsed.info.dimension == NativeTextureDimension::kCube);
-
-  uint64_t needed_bytes = 0u;
-  uint64_t guest_row_bytes = 0u;
-  uint64_t visible_row_bytes = 0u;
-  uint64_t guest_slice_stride = 0u;
-  uint32_t bpb_log2 = 0u;
+  const uint64_t needed_bytes = parsed.needed_bytes;
+  const uint64_t guest_row_bytes = parsed.guest_row_bytes;
+  const uint64_t visible_row_bytes = parsed.visible_row_bytes;
+  const uint64_t guest_slice_stride = parsed.guest_slice_stride;
+  const uint32_t bpb_log2 = parsed.bpb_log2;
 
   if (parsed.tex_info.is_tiled) {
     // Untile invokes SwapBytes per block, so reject sub-word endian swaps wider than a block.
@@ -1007,87 +1140,6 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
         ((endian == rex::xenos::Endian::k8in32 || endian == rex::xenos::Endian::k16in32) &&
          bpb < 4u)) {
       return false;
-    }
-    if (w_blk > std::numeric_limits<uint32_t>::max() ||
-        h_blk > std::numeric_limits<uint32_t>::max()) {
-      return false;
-    }
-    bpb_log2 = static_cast<uint32_t>(std::countr_zero(parsed.bytes_per_block));
-    if (is_3d) {
-      const uint64_t aligned_depth = rex::RoundUpPow2(static_cast<uint32_t>(depth_or_layers), 4u);
-      const uint64_t height_depth_factor =
-          std::max<uint64_t>(guest_height_blk * std::max<uint64_t>(aligned_depth, 1u), 1u);
-      if (guest_pitch_blk > (0x7FFFFFFFULL / bpb) / height_depth_factor) {
-        return false;
-      }
-      needed_bytes = rex::xenos::GetTiledAddressUpperBound3D(
-          static_cast<uint32_t>(w_blk), static_cast<uint32_t>(h_blk),
-          static_cast<uint32_t>(depth_or_layers), static_cast<uint32_t>(guest_pitch_blk),
-          static_cast<uint32_t>(guest_height_blk), bpb_log2);
-      if (needed_bytes == 0u) {
-        return false;
-      }
-    } else {
-      const uint32_t padded_h = rex::RoundUpPow2(static_cast<uint32_t>(h_blk), 32u);
-      if (guest_pitch_blk > (0x7FFFFFFFULL / bpb) / std::max<uint32_t>(padded_h, 1u)) {
-        return false;
-      }
-      const uint64_t single_face_needed = rex::xenos::GetTiledAddressUpperBound2D(
-          static_cast<uint32_t>(w_blk), static_cast<uint32_t>(h_blk),
-          static_cast<uint32_t>(guest_pitch_blk), bpb_log2);
-      if (single_face_needed == 0u) {
-        return false;
-      }
-      if (is_cube) {
-        guest_slice_stride = rex::RoundUpPow2(
-            guest_pitch_blk * bpb * static_cast<uint64_t>(padded_h),
-            static_cast<uint64_t>(rex::xenos::kTextureSubresourceAlignmentBytes));
-        if (guest_slice_stride >
-            (std::numeric_limits<uint64_t>::max() - single_face_needed) / (depth_or_layers - 1u)) {
-          return false;
-        }
-        needed_bytes = guest_slice_stride * (depth_or_layers - 1u) + single_face_needed;
-      } else {
-        needed_bytes = single_face_needed;
-      }
-    }
-  } else {
-    if (guest_pitch_blk > std::numeric_limits<uint64_t>::max() / bpb ||
-        w_blk > std::numeric_limits<uint64_t>::max() / bpb) {
-      return false;
-    }
-    guest_row_bytes = guest_pitch_blk * bpb;
-    visible_row_bytes = w_blk * bpb;
-    if (h_blk - 1u > (std::numeric_limits<uint64_t>::max() - visible_row_bytes) /
-                         std::max<uint64_t>(guest_row_bytes, 1u)) {
-      return false;
-    }
-    const uint64_t single_slice_needed = (h_blk - 1u) * guest_row_bytes + visible_row_bytes;
-    if (is_3d || is_cube) {
-      if (guest_height_blk == 0u ||
-          guest_row_bytes > std::numeric_limits<uint64_t>::max() / guest_height_blk) {
-        return false;
-      }
-      guest_slice_stride = guest_row_bytes * guest_height_blk;
-      if (is_cube) {
-        const uint64_t align_mask =
-            static_cast<uint64_t>(rex::xenos::kTextureSubresourceAlignmentBytes) - 1u;
-        if (guest_slice_stride > std::numeric_limits<uint64_t>::max() - align_mask) {
-          return false;
-        }
-        guest_slice_stride = (guest_slice_stride + align_mask) & ~align_mask;
-      }
-      if (depth_or_layers > 1u) {
-        if (guest_slice_stride >
-            (std::numeric_limits<uint64_t>::max() - single_slice_needed) / (depth_or_layers - 1u)) {
-          return false;
-        }
-        needed_bytes = guest_slice_stride * (depth_or_layers - 1u) + single_slice_needed;
-      } else {
-        needed_bytes = single_slice_needed;
-      }
-    } else {
-      needed_bytes = single_slice_needed;
     }
   }
 
@@ -1127,7 +1179,9 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
         uint8_t* dst_row = decode_dst + static_cast<size_t>(by * decode_row_bytes);
         for (uint64_t bx = 0u; bx < w_blk; ++bx) {
           const int32_t off = rex::xenos::GetTiledOffset3D(
-              static_cast<int32_t>(bx), static_cast<int32_t>(by), static_cast<int32_t>(slice),
+              static_cast<int32_t>(parsed.packed_x_blk + bx),
+              static_cast<int32_t>(parsed.packed_y_blk + by),
+              static_cast<int32_t>(parsed.packed_z + slice),
               static_cast<uint32_t>(guest_pitch_blk), static_cast<uint32_t>(guest_height_blk),
               bpb_log2);
           if (off < 0 || static_cast<uint64_t>(off) + bpb > needed_bytes) {
@@ -1140,8 +1194,8 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
     } else if (parsed.tex_info.is_tiled) {
       const uint8_t* src_slice = src_base + static_cast<size_t>(slice * guest_slice_stride);
       rex::xenos::UntileRegion region{};
-      region.offset_x = 0u;
-      region.offset_y = 0u;
+      region.offset_x = parsed.packed_x_blk;
+      region.offset_y = parsed.packed_y_blk;
       region.width = static_cast<uint32_t>(w_blk);
       region.height = static_cast<uint32_t>(h_blk);
       region.input_pitch = static_cast<uint32_t>(guest_pitch_blk);
@@ -1153,10 +1207,17 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
       };
       rex::xenos::Untile(decode_dst, src_slice, &region);
     } else {
-      const uint8_t* src_slice = src_base + static_cast<size_t>(slice * guest_slice_stride);
+      const uint64_t src_slice_idx =
+          is_3d ? (static_cast<uint64_t>(parsed.packed_z) + slice) : slice;
+      const uint8_t* src_slice = src_base + static_cast<size_t>(src_slice_idx * guest_slice_stride);
+      const size_t packed_x_bytes =
+          static_cast<size_t>(parsed.packed_x_blk) * static_cast<size_t>(bpb);
       for (uint64_t y = 0u; y < h_blk; ++y) {
         SwapBytes(endian, decode_dst + static_cast<size_t>(y * decode_row_bytes),
-                  src_slice + static_cast<size_t>(y * guest_row_bytes),
+                  src_slice +
+                      static_cast<size_t>((static_cast<uint64_t>(parsed.packed_y_blk) + y) *
+                                          guest_row_bytes) +
+                      packed_x_bytes,
                   static_cast<size_t>(visible_row_bytes));
       }
     }

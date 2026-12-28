@@ -2051,6 +2051,167 @@ void TestPredicatedEarlyExitTaintsSampleLevel() {
   }
 }
 
+void TestScalarClampedPsPatchedMiniAndXenosF16() {
+  // 1) Bug #3: Clamped scalar ALU writes saturate(sca_raw) to destination, unclamped sca_raw to ps.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 4u, MakeSeq({false, false, false, false}), true),
+    };
+    AluSpec clamped_add;
+    clamped_add.sca_op = AluScalarOpcode::kAdds;
+    clamped_add.sca_dst = 1u;
+    clamped_add.sca_mask = 0x1u;  // r1.x
+    clamped_add.sca_clamp = true;
+    clamped_add.s3_temp = true;
+    clamped_add.s3_reg = 0u;
+    clamped_add.s3_swiz = MakeScaSwiz(0u, 1u);
+
+    AluSpec retain_ps;
+    retain_ps.sca_op = AluScalarOpcode::kRetainPrev;
+    retain_ps.sca_dst = 1u;
+    retain_ps.sca_mask = 0x2u;  // r1.y = ps (unclamped!)
+
+    AluSpec unclamped_add;
+    unclamped_add.sca_op = AluScalarOpcode::kAdds;
+    unclamped_add.sca_dst = 1u;
+    unclamped_add.sca_mask = 0x4u;  // r1.z
+    unclamped_add.sca_clamp = false;
+    unclamped_add.s3_temp = true;
+    unclamped_add.s3_reg = 0u;
+    unclamped_add.s3_swiz = MakeScaSwiz(2u, 3u);
+
+    std::vector<RawInstr> body = {
+        MakeAlu(clamped_add),
+        MakeAlu(retain_ps),
+        MakeAlu(unclamped_add),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 2u;
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(Contains(res.hlsl, "float sca_raw = (r[0].x + r[0].y);"));
+    CHECK(Contains(res.hlsl, "float sca_res = saturate(sca_raw);"));
+    CHECK(Contains(res.hlsl, "r[1].x = sca_res;"));
+    CHECK(Contains(res.hlsl, "ps = sca_raw;"));
+    // Unclamped scalar op still assigns ps = sca_res without sca_raw.
+    CHECK(Contains(res.hlsl, "r[1].z = sca_res;"));
+    CHECK(Contains(res.hlsl, "ps = sca_res;"));
+    RecordCompiled("alu_clamped_scalar_ps_unclamped", XenosShaderStage::kVertex, res);
+  }
+
+  // 2) Bug #6a: ResolveVertexFetch derives r.is_mini from patch.orig_dwords (not raw_op).
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 4u, MakeSeq({true, true, true, false}), true),
+    };
+    const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::kZ,
+                                               FetchDestinationSwizzle::kW);
+    // Body instr 1 is encoded as vfetch_full in raw ucode, but patch.orig_dwords carries vfetch_mini!
+    const RawInstr orig_mini = MakeVfetch(
+        true, 0u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+        SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 0);
+    std::vector<RawInstr> body = {
+        // 0: vfetch_full vf95, src r0.x, stride 8 -> r1
+        MakeVfetch(false, 95u, 0u, 0u, 1u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+        // 1: raw ucode has is_mini=false on vf94, patched via orig_dwords carrying is_mini=true!
+        MakeVfetch(false, 94u, 3u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 6u, 0),
+        // 2: unpatched vfetch_mini -> must inherit vf_byte_addr from instr 0 (vf95), NOT clobbered by instr 1!
+        MakeVfetch(true, 0u, 0u, 0u, 3u, dst_xyzw, VertexFormat::k_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 4),
+        // 3: export oPos = r1
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+
+    GuestVertexDeclKey decl;
+    decl.element_count = 1u;
+    // stream 2 -> vf93, offset 16 (4 dwords), k_32_32_FLOAT
+    decl.elements[0] = GuestVertexElement{2u, 16u, 0x2C23A5u, 0u, 5u, 0u};
+    decl.stream_strides_dwords[2] = 9u;
+
+    XenosVfetchPatchSlot patch;
+    patch.instr_index = 1u;
+    patch.usage = 5u;
+    patch.usage_index = 0u;
+    patch.orig_dwords[0] = orig_mini.d0;
+    patch.orig_dwords[1] = orig_mini.d1;
+    patch.orig_dwords[2] = orig_mini.d2;
+
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 4u;
+    in.vfetch_patches = {patch};
+    in.vertex_decl = &decl;
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(res.vfetch_buffers.size() == 2u);
+    CHECK(res.vfetch_buffers[0].vf_slot == 93u && res.vfetch_buffers[0].host_register == 0u);
+    CHECK(res.vfetch_buffers[1].vf_slot == 95u && res.vfetch_buffers[1].host_register == 1u);
+    // Instr 1 must treat orig_dwords as mini (compute vf_local_base using r[0].x, NOT overwrite vf_byte_addr).
+    CHECK(Contains(res.hlsl, "int vf_local_base = (int)vf_info[0].x + vf_idx * 36;"));
+    CHECK(!Contains(res.hlsl, "vf_byte_addr = (int)vf_info[0].x"));
+    // Instr 2 (unpatched mini at offset +16) must read from vb_1 (vf95) using vf_byte_addr!
+    const size_t mini2_pos = res.hlsl.find("int vf_off = vf_byte_addr + 16;");
+    CHECK(mini2_pos != std::string::npos);
+    if (mini2_pos != std::string::npos) {
+      const size_t mini2_end = res.hlsl.find('}', mini2_pos);
+      CHECK(mini2_end != std::string::npos);
+      if (mini2_end != std::string::npos) {
+        const std::string mini2_blk = res.hlsl.substr(mini2_pos, mini2_end - mini2_pos);
+        CHECK(Contains(mini2_blk, "vb_1.Load("));
+        CHECK(!Contains(mini2_blk, "vb_0.Load("));
+      }
+    }
+    RecordCompiled("vfetch_patch_orig_is_mini", XenosShaderStage::kVertex, res);
+  }
+
+  // 3) Bug #6b: Xenos f16 non-Inf/NaN exponent-31 helper xe_f16_to_f32 for k_16_16_FLOAT & k_16_16_16_16_FLOAT.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 3u, MakeSeq({true, true, false}), true),
+    };
+    const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::kZ,
+                                               FetchDestinationSwizzle::kW);
+    std::vector<RawInstr> body = {
+        MakeVfetch(false, 95u, 0u, 0u, 1u, dst_xyzw, VertexFormat::k_16_16_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 4u, 0),
+        MakeVfetch(true, 0u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_16_16_16_16_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 1),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 3u;
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(Contains(res.hlsl, "float xe_f16_to_f32(uint h)"));
+    CHECK(Contains(res.hlsl, "((31u + 112u) << 23u)"));
+    CHECK(Contains(res.hlsl, "((u & 0x7C00u) == 0x7C00u) ? asfloat(hi) : f16tof32(u)"));
+    CHECK(Contains(res.hlsl, "xe_f16_to_f32(w & 0xFFFFu)"));
+    CHECK(Contains(res.hlsl, "xe_f16_to_f32(w1 >> 16u)"));
+    RecordCompiled("vfetch_xenos_f16_non_inf_nan", XenosShaderStage::kVertex, res);
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -2150,6 +2311,7 @@ int main() {
   TestIrreducibleBackwardJumpFallsBackCleanly();
   TestUncondCondCallEarlyReturnResetsVfetchState();
   TestPredicatedEarlyExitTaintsSampleLevel();
+  TestScalarClampedPsPatchedMiniAndXenosF16();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

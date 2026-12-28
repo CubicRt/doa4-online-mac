@@ -96,6 +96,7 @@ using doa4::native_render::NativePrimTopology;
 using doa4::native_render::NativeRasterizerKey;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::PhysicalDirtyPageTracker;
 using doa4::native_render::ResolveCmd;
 using doa4::native_render::ResolveGuestTextureSwizzleAndSigns;
 using doa4::native_render::ScaleXenosDepthBiasConstantUnorm24;
@@ -848,6 +849,98 @@ void TestEnqueueFrameEvictionsCrossFrameOverwrite() {
   CHECK(idle_queues.current_frame.empty());
 }
 
+void TestPhysicalDirtyPageTracker() {
+  static_assert(PhysicalDirtyPageTracker::kPhysicalPageSize == 4096u);
+  static_assert(PhysicalDirtyPageTracker::kPhysicalMemorySize == 0x20000000u);
+  static_assert(PhysicalDirtyPageTracker::kPhysicalPageCount == 131072u);
+  static_assert(PhysicalDirtyPageTracker::kPhysicalBitmapWords == 2048u);
+
+  PhysicalDirtyPageTracker tracker;
+  uint64_t last_gen = 0u;
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+
+  // Fresh tracker: zero-length / OOB / unwatched writes do nothing.
+  CHECK(tracker.DirtyGen() == 0u);
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x00001000u, 0u));
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x20000000u, 4096u));
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x30000000u, 4096u));
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x00001000u, 4096u));
+  CHECK(tracker.DirtyGen() == 0u);
+  CHECK(!tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(ranges.empty());
+
+  // Zero-length and OOB MarkWatchedRange are safe no-ops.
+  tracker.MarkWatchedRange(0x00001000u, 0u);
+  tracker.MarkWatchedRange(0x20000000u, 4096u);
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x00001000u, 4096u));
+
+  // Watch pages 1..2 ([0x1000, 0x3000)) and pages 63..64 (crosses 64-bit word boundary!).
+  tracker.MarkWatchedRange(0x00001234u, 0x00001100u);  // touches pages 1 and 2
+  tracker.MarkWatchedRange(63u * 4096u, 8192u);        // pages 63 and 64
+
+  // Non-overlapping writes return false and do not bump DirtyGen.
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x00000000u, 4096u));  // page 0
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x00003000u, 4096u));  // page 3
+  CHECK(!tracker.RecordWriteAndCheckOverlap(62u * 4096u, 4096u));  // page 62
+  CHECK(!tracker.RecordWriteAndCheckOverlap(65u * 4096u, 4096u));  // page 65
+  CHECK(tracker.DirtyGen() == 0u);
+
+  // Overlapping writes mark dirty, bump DirtyGen, and coalesce contiguous ranges across words.
+  CHECK(tracker.RecordWriteAndCheckOverlap(0x00001000u, 4096u));  // page 1
+  CHECK(tracker.RecordWriteAndCheckOverlap(0x00002000u, 4096u));  // page 2 (adjacent -> coalesces!)
+  CHECK(tracker.RecordWriteAndCheckOverlap(63u * 4096u, 8192u));  // pages 63..64 (word 0..1)
+  CHECK(tracker.DirtyGen() == 3u);
+
+  CHECK(tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(last_gen == 3u);
+  CHECK(ranges.size() == 2u);
+  CHECK(ranges[0].first == 0x00001000u && ranges[0].second == 0x00003000u);
+  CHECK(ranges[1].first == 63u * 4096u && ranges[1].second == 65u * 4096u);
+
+  // Immediate re-drain hits fast path (nothing dirty).
+  CHECK(!tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(ranges.empty());
+
+  // Repeated write/drain/re-arm cycle works.
+  tracker.MarkWatchedRange(0x00100000u, 4096u);
+  CHECK(tracker.RecordWriteAndCheckOverlap(0x00100500u, 64u));
+  CHECK(tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(last_gen == 4u);
+  CHECK(ranges.size() == 1u);
+  CHECK(ranges[0].first == 0x00100000u && ranges[0].second == 0x00101000u);
+
+  // 512 MiB clamp and uint32 overflow safety near top of physical RAM.
+  tracker.MarkWatchedRange(0x1FFFF000u, 0xFFFFFFFFu);
+  CHECK(tracker.RecordWriteAndCheckOverlap(0x1FFFF800u, 0xFFFFFFFFu));
+  CHECK(tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(ranges.size() == 1u);
+  CHECK(ranges[0].first == 0x1FFFF000u && ranges[0].second == 0x20000000u);
+
+  // RangesOverlapAny edge cases.
+  const std::vector<std::pair<uint32_t, uint32_t>> test_ranges = {
+      {0x00001000u, 0x00003000u},
+      {0x00010000u, 0x00012000u},
+      {0x1FFFF000u, 0x20000000u},
+  };
+  CHECK(!PhysicalDirtyPageTracker::RangesOverlapAny(0x00001000u, 0x00001000u, test_ranges));
+  CHECK(!PhysicalDirtyPageTracker::RangesOverlapAny(0x00002000u, 0x00001000u, test_ranges));
+  CHECK(!PhysicalDirtyPageTracker::RangesOverlapAny(0x00000000u, 0x00001000u, test_ranges));
+  CHECK(PhysicalDirtyPageTracker::RangesOverlapAny(0x00000000u, 0x00001001u, test_ranges));
+  CHECK(PhysicalDirtyPageTracker::RangesOverlapAny(0x00002FFFu, 0x00004000u, test_ranges));
+  CHECK(!PhysicalDirtyPageTracker::RangesOverlapAny(0x00003000u, 0x00010000u, test_ranges));
+  CHECK(PhysicalDirtyPageTracker::RangesOverlapAny(0x0000F000u, 0x00010001u, test_ranges));
+  CHECK(PhysicalDirtyPageTracker::RangesOverlapAny(0x00002000u, 0x00020000u, test_ranges));
+  CHECK(!PhysicalDirtyPageTracker::RangesOverlapAny(0x00012000u, 0x1FFFF000u, test_ranges));
+  CHECK(PhysicalDirtyPageTracker::RangesOverlapAny(0x1FFFF800u, 0x20000000u, test_ranges));
+  CHECK(!PhysicalDirtyPageTracker::RangesOverlapAny(0x00000000u, 0x20000000u, {}));
+
+  // Reset clears watched pages, dirty pages, and generation.
+  tracker.Reset();
+  CHECK(tracker.DirtyGen() == 0u);
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x00001000u, 4096u));
+  CHECK(!tracker.RecordWriteAndCheckOverlap(0x1FFFF000u, 4096u));
+}
+
 }  // namespace
 
 int main() {
@@ -861,6 +954,7 @@ int main() {
   TestResolveGuestTextureSwizzleAndSigns();
   TestDecodeTextureExpAdjustScale();
   TestEnqueueFrameEvictionsCrossFrameOverwrite();
+  TestPhysicalDirtyPageTracker();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

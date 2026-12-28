@@ -102,6 +102,12 @@ struct ShaderUsageSummary {
   uint32_t sq_context_misc = 0u;
 };
 
+struct CachedTexSpan {
+  uint32_t phys_base = 0u;
+  uint32_t start = 0u;
+  uint32_t end = 0u;
+};
+
 struct CachedVbSpan {
   uint32_t phys_base = 0u;
   uint32_t start = 0u;
@@ -143,7 +149,7 @@ struct CaptureState {
   std::vector<BufferUploadCmd> pending_buf_uploads{};
   std::vector<EvictResourceCmd> pending_evictions{};
   PendingImmediateDraw pending_draw{};
-  std::unordered_map<uint64_t, uint32_t> uploaded_tex_keys{};
+  std::unordered_map<uint64_t, CachedTexSpan> uploaded_tex_keys{};
   std::unordered_map<uint64_t, CachedVbSpan> uploaded_vb_keys{};
   std::unordered_map<uint64_t, CachedIbEntry> uploaded_ib_keys{};
   std::unordered_map<uint64_t, ActiveBufVersion> active_vb_version{};
@@ -153,6 +159,8 @@ struct CaptureState {
   std::unordered_set<uint32_t> pending_evict_vb_phys{};
   std::unordered_set<uint32_t> pending_evict_ib_phys{};
   uint64_t next_buf_version = 1u;
+  uint64_t last_write_dirty_gen = 0u;
+  std::vector<std::pair<uint32_t, uint32_t>> dirty_watch_ranges_scratch{};
   std::unordered_map<uint32_t, ShaderUsageSummary> registered_shaders{};
   std::unordered_set<uint32_t> dirty_tex_addrs{};
   std::unordered_set<uint32_t> rt_alias_addrs{};
@@ -597,6 +605,61 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
   }
 }
 
+void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
+  Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+  if (drv == nullptr) {
+    return;
+  }
+  PhysicalDirtyPageTracker& tracker = drv->WriteTracker();
+  if (tracker.DirtyGen() == state.last_write_dirty_gen) {
+    return;
+  }
+  if (!tracker.DrainDirtyPages(state.last_write_dirty_gen, state.dirty_watch_ranges_scratch)) {
+    return;
+  }
+  const auto& dirty_ranges = state.dirty_watch_ranges_scratch;
+  for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
+    if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                   dirty_ranges)) {
+      it = state.uploaded_tex_keys.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+    if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                   dirty_ranges)) {
+      const uint64_t key = it->first;
+      const uint32_t phys_base = it->second.phys_base;
+      const uint64_t base_key = it->second.base_key;
+      if (state.frame_referenced_vb_keys.contains(key) ||
+          HasPendingBufUpload(state.pending_buf_uploads, key, false)) {
+        state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        state.pending_evict_vb_phys.insert(phys_base);
+      }
+      it = state.uploaded_vb_keys.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+    if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                   dirty_ranges)) {
+      const uint64_t key = it->first;
+      const uint32_t phys_base = it->second.phys_base;
+      const uint64_t base_key = it->second.base_key;
+      if (state.frame_referenced_ib_keys.contains(key) ||
+          HasPendingBufUpload(state.pending_buf_uploads, key, true)) {
+        state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        state.pending_evict_ib_phys.insert(phys_base);
+      }
+      it = state.uploaded_ib_keys.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void EmitClearLocked(CaptureState& state,
                      uint8_t* base,
                      uint32_t flags,
@@ -627,6 +690,7 @@ void CaptureTexSlotLocked(CaptureState& state,
                           uint32_t guest_slot,
                           std::span<const std::byte> phys_span,
                           Draw3DTexBinding& out_tb) {
+  DrainPhysicalWriteWatchesLocked(state);
   const uint32_t tex_addr =
       LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTexturesOffset + guest_slot * 4u));
   const uint8_t* fetch_ptr = rex::memory::GuestPtr(
@@ -682,11 +746,18 @@ void CaptureTexSlotLocked(CaptureState& state,
   const bool dirty =
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
   if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
+    if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+        drv != nullptr && info.phys_size_bytes > 0u) {
+      drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+    }
     TextureUploadCmd upload{};
     if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
                                phys_span.size(), &upload, nullptr)) {
+      const uint32_t tex_end = static_cast<uint32_t>(std::min<uint64_t>(
+          static_cast<uint64_t>(info.phys_base) + static_cast<uint64_t>(info.phys_size_bytes),
+          static_cast<uint64_t>(kPhysicalMemWindowBytes)));
       UpsertPendingUpload(state.pending_uploads, std::move(upload));
-      state.uploaded_tex_keys[info.key] = info.phys_base;
+      state.uploaded_tex_keys[info.key] = CachedTexSpan{info.phys_base, info.phys_base, tex_end};
     } else {
       RecordCaptureTexFailure("decode", tex_addr, fetch);
     }
@@ -702,6 +773,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
                                std::span<const std::byte> phys_span,
                                Draw3DCmd& draw,
                                bool& out_has_decl) {
+  DrainPhysicalWriteWatchesLocked(state);
   out_has_decl = false;
   draw = Draw3DCmd{};
 
@@ -935,6 +1007,9 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     }
     const uint64_t vb_key = ApplyBufVersion(vb_base_key, vb_version);
     if (!state.uploaded_vb_keys.contains(vb_key)) {
+      if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
+        drv->WatchPhysicalRange(phys, byte_size);
+      }
       BufferUploadCmd up{};
       up.key = vb_key;
       up.phys_addr = phys;
@@ -1469,6 +1544,9 @@ void CaptureBeginVerticesAfter(uint8_t* base,
   cmd.guest_rt_h = state.current_rt_h;
 
   const uint32_t sampler_count = SamplerCountForShader(kind);
+  if (sampler_count > 0u) {
+    DrainPhysicalWriteWatchesLocked(state);
+  }
   const std::span<const std::byte> phys_span = sampler_count > 0u ? AcquirePhysMemSpan()
                                                                   : std::span<const std::byte>{};
   for (uint32_t s = 0u; s < sampler_count; ++s) {
@@ -1499,11 +1577,19 @@ void CaptureBeginVerticesAfter(uint8_t* base,
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
         if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
+          if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+              drv != nullptr && info.phys_size_bytes > 0u) {
+            drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+          }
           TextureUploadCmd upload{};
           if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
                                      phys_span.size(), &upload, nullptr)) {
+            const uint32_t tex_end = static_cast<uint32_t>(std::min<uint64_t>(
+                static_cast<uint64_t>(info.phys_base) + static_cast<uint64_t>(info.phys_size_bytes),
+                static_cast<uint64_t>(kPhysicalMemWindowBytes)));
             UpsertPendingUpload(state.pending_uploads, std::move(upload));
-            state.uploaded_tex_keys[info.key] = info.phys_base;
+            state.uploaded_tex_keys[info.key] =
+                CachedTexSpan{info.phys_base, info.phys_base, tex_end};
           } else {
             RecordCaptureTexFailure("decode", tex_addr, fetch);
           }
@@ -1551,6 +1637,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
   if (phys_span.empty()) {
     return;
   }
+  DrainPhysicalWriteWatchesLocked(state);
 
   const uint32_t ib_common = LoadBeU32(rex::memory::GuestPtr(base, ib_ptr + kResCommonOffset));
   const uint32_t ib_addr = LoadBeU32(rex::memory::GuestPtr(base, ib_ptr + kResIbAddressOffset));
@@ -1585,6 +1672,11 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
       return;
     }
   } else {
+    if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+        drv != nullptr && ib_span_bytes > 0u) {
+      drv->WatchPhysicalRange(static_cast<uint32_t>(ib_start_byte),
+                              static_cast<uint32_t>(ib_span_bytes));
+    }
     NativePrimTopology topo = NativePrimTopology::kTriangleList;
     std::vector<uint32_t> expanded;
     const uint8_t* phys_bytes = reinterpret_cast<const uint8_t*>(phys_span.data());
@@ -1843,13 +1935,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     const uint32_t phys_base =
         LoadBeU32(rex::memory::GuestPtr(base, res_addr + kTexFetchBaseAddrOffset)) & 0x1FFFF000u;
     if (phys_base != 0u) {
-      for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
-        if (it->second == phys_base) {
-          it = state.uploaded_tex_keys.erase(it);
-        } else {
-          ++it;
-        }
-      }
+      EraseEntriesForPhys(state.uploaded_tex_keys, phys_base);
     }
     // Emit both kRtAddr (clears rt_aliases_/depth_aliases_ keyed by guest VA) and kTextureAddr
     // (clears texture_cache_ entries matched by CachedTexture::phys_addr).
@@ -1967,6 +2053,8 @@ void CaptureReset() {
   state.pending_evict_vb_phys.clear();
   state.pending_evict_ib_phys.clear();
   state.next_buf_version = 1u;
+  state.last_write_dirty_gen = 0u;
+  state.dirty_watch_ranges_scratch.clear();
   state.registered_shaders.clear();
   state.dirty_tex_addrs.clear();
   state.rt_alias_addrs.clear();

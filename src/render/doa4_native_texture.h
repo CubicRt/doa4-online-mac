@@ -21,6 +21,7 @@ struct DecodedTextureInfo {
   uint8_t decoded_signed_mask = 0u;
   NativeTextureDimension dimension = NativeTextureDimension::k2D;
   uint32_t depth_or_layers = 1;
+  uint32_t phys_size_bytes = 0u;
 };
 
 // Parses 6 host-endian Xenos TextureFetch dwords (already swapped from guest BE).

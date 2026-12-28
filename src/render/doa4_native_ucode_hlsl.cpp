@@ -280,6 +280,7 @@ ResolvedVfetch ResolveVertexFetch(const VertexFetchInstruction& raw_op,
     if (has_orig) {
       std::memcpy(&base_op, patch.orig_dwords, sizeof(base_op));
     }
+    r.is_mini = base_op.IsMiniFetch();
     r.dst_reg = base_op.GetDest();
     r.dst_rel = base_op.IsDestRelative();
     r.dst_swiz = base_op.GetDestSwizzle();
@@ -1100,15 +1101,22 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
        << "                xe_unpack_bits(w1, 0u, 16u, s, i, rf), xe_unpack_bits(w1, 16u, 16u, s, i, rf));\n"
        << "}\n";
   }
+  if (has_fmt(VertexFormat::k_16_16_FLOAT) || has_fmt(VertexFormat::k_16_16_16_16_FLOAT)) {
+    ss << "float xe_f16_to_f32(uint h) {\n"
+       << "  uint u = h & 0xFFFFu;\n"
+       << "  uint hi = ((u & 0x8000u) << 16u) | ((31u + 112u) << 23u) | ((u & 0x3FFu) << 13u);\n"
+       << "  return ((u & 0x7C00u) == 0x7C00u) ? asfloat(hi) : f16tof32(u);\n"
+       << "}\n";
+  }
   if (has_fmt(VertexFormat::k_16_16_FLOAT)) {
     ss << "float4 xe_unpack_16_16_float(uint w) {\n"
-       << "  return float4(f16tof32(w & 0xFFFFu), f16tof32(w >> 16u), 0.0, 0.0);\n"
+       << "  return float4(xe_f16_to_f32(w & 0xFFFFu), xe_f16_to_f32(w >> 16u), 0.0, 0.0);\n"
        << "}\n";
   }
   if (has_fmt(VertexFormat::k_16_16_16_16_FLOAT)) {
     ss << "float4 xe_unpack_16_16_16_16_float(uint w0, uint w1) {\n"
-       << "  return float4(f16tof32(w0 & 0xFFFFu), f16tof32(w0 >> 16u),\n"
-       << "                f16tof32(w1 & 0xFFFFu), f16tof32(w1 >> 16u));\n"
+       << "  return float4(xe_f16_to_f32(w0 & 0xFFFFu), xe_f16_to_f32(w0 >> 16u),\n"
+       << "                xe_f16_to_f32(w1 & 0xFFFFu), xe_f16_to_f32(w1 >> 16u));\n"
        << "}\n";
   }
   if (has_fmt(VertexFormat::k_32) || has_fmt(VertexFormat::k_32_32) ||
@@ -1530,8 +1538,13 @@ void EmitAluInstruction(std::ostringstream& ss,
        << (op.IsVectorClamped() ? ("saturate(" + vec_expr + ")") : vec_expr) << ";\n";
   }
   if (do_sca) {
-    ss << inner << "float sca_res = "
-       << (op.IsScalarClamped() ? ("saturate(" + sca_expr + ")") : sca_expr) << ";\n";
+    if (op.IsScalarClamped() && ScaOpUpdatesPs(sop)) {
+      ss << inner << "float sca_raw = " << sca_expr << ";\n";
+      ss << inner << "float sca_res = saturate(sca_raw);\n";
+    } else {
+      ss << inner << "float sca_res = "
+         << (op.IsScalarClamped() ? ("saturate(" + sca_expr + ")") : sca_expr) << ";\n";
+    }
   }
   if (!side_eff.empty()) {
     ss << inner << side_eff << "\n";
@@ -1585,7 +1598,7 @@ void EmitAluInstruction(std::ostringstream& ss,
   }
 
   if (ScaOpUpdatesPs(sop)) {
-    ss << inner << "ps = sca_res;\n";
+    ss << inner << "ps = " << (op.IsScalarClamped() ? "sca_raw" : "sca_res") << ";\n";
   }
   if (st.uses_p0) {
     ss << inner << "if (has_next_p0) p0 = next_p0;\n";
