@@ -284,6 +284,8 @@ src/doa4_texture_guard_hooks.cpp
     src/render/doa4_native_texture.cpp
     src/render/doa4_native_backend.cpp
     src/render/doa4_native_capture.cpp
+    src/render/doa4_native_ucode_hlsl.cpp
+    src/render/doa4_native_shader_cache.cpp
 )
 
 # The platform parts behind doa4_photo_win.h and doa4_setup_win.h: Windows' own, or SDL3's elsewhere.
@@ -474,7 +476,11 @@ if(WIN32)
         ${DOA4_NATIVE_SHADER_DIR}/blit_untextured_ps.hlsl
         ${DOA4_NATIVE_SHADER_DIR}/blit_textured_ps.hlsl
         ${DOA4_NATIVE_SHADER_DIR}/blit_paletted_ps.hlsl
-        ${DOA4_NATIVE_SHADER_DIR}/yuv_video_ps.hlsl)
+        ${DOA4_NATIVE_SHADER_DIR}/yuv_video_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/dummy_depth_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/depth_resolve_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/clear_rect_vs.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/clear_rect_ps.hlsl)
     add_custom_command(
         OUTPUT ${DOA4_NATIVE_SHADER_HEADER}
         COMMAND ${Python3_EXECUTABLE} -I ${DOA4_NATIVE_SHADER_TOOL}

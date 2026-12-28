@@ -33,6 +33,17 @@ struct Blit2DPsUniforms {
 };
 static_assert(sizeof(Blit2DPsUniforms) == 64);
 
+struct ClearRectVsUniforms {
+  float rect_ndc[4];   // {left_x, top_y, right_x, bottom_y} in D3D12 NDC
+  float depth_val[4];  // [0]=clear depth Z (0.0f for depth-resolve)
+};
+static_assert(sizeof(ClearRectVsUniforms) == 32);
+
+struct ClearRectPsUniforms {
+  float clear_color[4];
+};
+static_assert(sizeof(ClearRectPsUniforms) == 16);
+
 inline ShaderBytecode GetTier1VertexShaderDxbc() noexcept {
 #ifdef _WIN32
   return {dxbc::kBlit2dVsDxbc, sizeof(dxbc::kBlit2dVsDxbc), 0u, 1u};
@@ -60,6 +71,38 @@ inline ShaderBytecode GetTier1PixelShaderDxbc(NativeShaderKind kind) noexcept {
   }
 #else
   (void)kind;
+  return {nullptr, 0u, 0u, 0u};
+#endif
+}
+
+inline ShaderBytecode GetTier1DummyDepthPixelShaderDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kDummyDepthPsDxbc, sizeof(dxbc::kDummyDepthPsDxbc), 0u, 0u};
+#else
+  return {nullptr, 0u, 0u, 0u};
+#endif
+}
+
+inline ShaderBytecode GetTier1DepthResolvePixelShaderDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kDepthResolvePsDxbc, sizeof(dxbc::kDepthResolvePsDxbc), 1u, 0u};
+#else
+  return {nullptr, 0u, 0u, 0u};
+#endif
+}
+
+inline ShaderBytecode GetTier1ClearRectVertexShaderDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kClearRectVsDxbc, sizeof(dxbc::kClearRectVsDxbc), 0u, 1u};
+#else
+  return {nullptr, 0u, 0u, 0u};
+#endif
+}
+
+inline ShaderBytecode GetTier1ClearRectPixelShaderDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kClearRectPsDxbc, sizeof(dxbc::kClearRectPsDxbc), 0u, 1u};
+#else
   return {nullptr, 0u, 0u, 0u};
 #endif
 }
