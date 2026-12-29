@@ -1529,7 +1529,7 @@ void MenuDialog::DrawVideoSettings() {
         }
       }
     }
-  } else {
+  } else if (host_.saved_scale) {
     int& saved_scale = *host_.saved_scale;
     const int clamped_scale = std::clamp(saved_scale, 1, int(graphics::kRenderScales.size()));
     ImGui::SetNextItemWidth(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
@@ -1705,17 +1705,17 @@ void MenuDialog::DrawVideoSettings() {
     ImGui::PushID("native_quality");
     bool shadows = rex::cvar::Query<bool>("doa4_native_shadows");
     if (ImGui::Checkbox(kNativeShadowsLabel, &shadows)) {
-      SaveThenSet("doa4_native_shadows", shadows ? "true" : "false", false);
+      SetPresentationSetting("doa4_native_shadows", shadows ? "true" : "false", false);
     }
     ImGui::SameLine();
     bool dof = rex::cvar::Query<bool>("doa4_native_dof");
     if (ImGui::Checkbox(kNativeDofLabel, &dof)) {
-      SaveThenSet("doa4_native_dof", dof ? "true" : "false", false);
+      SetPresentationSetting("doa4_native_dof", dof ? "true" : "false", false);
     }
     ImGui::SameLine();
     bool bloom = rex::cvar::Query<bool>("doa4_native_bloom");
     if (ImGui::Checkbox(kNativeBloomLabel, &bloom)) {
-      SaveThenSet("doa4_native_bloom", bloom ? "true" : "false", false);
+      SetPresentationSetting("doa4_native_bloom", bloom ? "true" : "false", false);
     }
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(kNativeFurLabel);
@@ -1724,7 +1724,7 @@ void MenuDialog::DrawVideoSettings() {
     for (int i = 0; i < int(graphics::kNativeFurChoices.size()); ++i) {
       if (i) ImGui::SameLine();
       if (ImGui::RadioButton(graphics::kNativeFurChoices[i].label, fur_idx == i) && fur_idx != i) {
-        SaveThenSet("doa4_native_fur", graphics::kNativeFurChoices[i].value, false);
+        SetPresentationSetting("doa4_native_fur", graphics::kNativeFurChoices[i].value, false);
       }
     }
     ImGui::TextDisabled("%s", kNativeQualityNote);
