@@ -88,6 +88,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
                          bool gpu_discard_active);
 
   // Title-control / telemetry overrides
+  void SetPostEffect(NativePostEffect effect) noexcept;
+  NativePostEffect GetPostEffect() const noexcept;
   rex::u64 GetSwapCount() const override;
   rex::u32 GetLastGuestSwap(rex::i64* qpc_out) const override;
   rex::savestate::GpuDrain DrainGpu(rex::u32 timeout_ms) override;
@@ -148,6 +150,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   SDL_GPUTexture* swapchain_tex_ = nullptr;
   rex::u32 swap_w_ = 0;
   rex::u32 swap_h_ = 0;
+  int32_t swapchain_fmt_ = 0;
   rex::u32 surface_w_ = 0;
   rex::u32 surface_h_ = 0;
 
@@ -162,6 +165,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::vector<SDL_GPUTexture*> overlay_tex_snapshot_;
 
   std::atomic<bool> frame_ready_{false};
+  std::atomic<uint8_t> post_effect_{static_cast<uint8_t>(NativePostEffect::kNone)};
   std::atomic<bool> gpu_discard_active_{false};
   std::atomic<rex::u64> gpu_discard_frames_{0};
   std::atomic<rex::u64> gpu_discard_draws_{0};

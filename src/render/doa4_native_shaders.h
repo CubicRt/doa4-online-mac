@@ -44,6 +44,11 @@ struct ClearRectPsUniforms {
 };
 static_assert(sizeof(ClearRectPsUniforms) == 16);
 
+struct FxaaPresentPsUniforms {
+  float inv_size_and_mode[4];
+};
+static_assert(sizeof(FxaaPresentPsUniforms) == 16);
+
 inline ShaderBytecode GetTier1VertexShaderDxbc() noexcept {
 #ifdef _WIN32
   return {dxbc::kBlit2dVsDxbc, sizeof(dxbc::kBlit2dVsDxbc), 0u, 1u};
@@ -102,6 +107,14 @@ inline ShaderBytecode GetTier1ClearRectVertexShaderDxbc() noexcept {
 inline ShaderBytecode GetTier1ClearRectPixelShaderDxbc() noexcept {
 #ifdef _WIN32
   return {dxbc::kClearRectPsDxbc, sizeof(dxbc::kClearRectPsDxbc), 0u, 1u};
+#else
+  return {nullptr, 0u, 0u, 0u};
+#endif
+}
+
+inline ShaderBytecode GetTier1FxaaPresentPixelShaderDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kFxaaPresentPsDxbc, sizeof(dxbc::kFxaaPresentPsDxbc), 1u, 1u};
 #else
   return {nullptr, 0u, 0u, 0u};
 #endif

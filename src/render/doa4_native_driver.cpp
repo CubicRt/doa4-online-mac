@@ -56,6 +56,18 @@ constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept 
   return SDL_GPU_SHADERFORMAT_DXBC;
 }
 
+constexpr const char* PostEffectName(NativePostEffect effect) noexcept {
+  switch (effect) {
+    case NativePostEffect::kFxaa:
+      return "fxaa";
+    case NativePostEffect::kFxaaExtreme:
+      return "fxaa_extreme";
+    case NativePostEffect::kNone:
+    default:
+      return "none";
+  }
+}
+
 int64_t SteadyNowNs() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -121,6 +133,7 @@ std::string_view Doa4NativeGraphicsDriver::GetName() const {
 rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& context) {
   (void)context;
   frame_ready_.store(false, std::memory_order_release);
+  SetPostEffect(ParseSwapPostEffect(rex::cvar::Query<std::string>("swap_post_effect")));
   gpu_discard_active_.store(false, std::memory_order_release);
   gpu_discard_frames_.store(0, std::memory_order_release);
   gpu_discard_draws_.store(0, std::memory_order_release);
@@ -206,12 +219,17 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     surface_h_ = static_cast<rex::u32>(px_h);
   }
 
+  SetPostEffect(ParseSwapPostEffect(rex::cvar::Query<std::string>("swap_post_effect")));
+  const SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(device_, window_);
+  swapchain_fmt_ = static_cast<int32_t>(swap_fmt);
+
   if (!logged_backend_) {
     logged_backend_ = true;
     const char* backend_name = SDL_GetGPUDeviceDriver(device_);
-    const SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(device_, window_);
-    REXLOG_INFO("[doa4][NATIVE] SDL_GPU backend='{}' swapchain_format={} debug={} msaa=1",
-                backend_name ? backend_name : "unknown", static_cast<int>(swap_fmt), debug_mode);
+    REXLOG_INFO(
+        "[doa4][NATIVE] SDL_GPU backend='{}' swapchain_format={} debug={} msaa=1 post_effect={}",
+        backend_name ? backend_name : "unknown", static_cast<int>(swap_fmt), debug_mode,
+        PostEffectName(GetPostEffect()));
   }
 
   {
@@ -341,7 +359,7 @@ void Doa4NativeGraphicsDriver::ServicePendingCaptureOnUiThread() {
   uint32_t w = 0u;
   uint32_t h = 0u;
   std::vector<uint8_t> data;
-  const bool ok = backend_.CapturePresentOutput(w, h, data);
+  const bool ok = backend_.CapturePresentOutput(w, h, data, GetPostEffect());
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     req->width = w;
@@ -454,7 +472,12 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   ServicePendingCaptureOnUiThread();
 
   const bool letterbox = rex::cvar::Query<bool>("present_letterbox");
-  if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, letterbox)) {
+  const int32_t swap_fmt =
+      (swapchain_fmt_ != 0)
+          ? swapchain_fmt_
+          : static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
+  if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt, letterbox,
+                                GetPostEffect())) {
     // Phase 0 fallback clear pass before the first native frame executes.
     SDL_GPUColorTargetInfo color_target{};
     color_target.texture = swapchain_tex_;
@@ -974,6 +997,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     device_ = nullptr;
   }
 
+  swapchain_fmt_ = 0;
   surface_w_ = 0;
   surface_h_ = 0;
   logged_backend_ = false;
@@ -984,6 +1008,14 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   Doa4NativeGraphicsDriver* expected = this;
   g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   ReleaseSurfaceResources();
+}
+
+void Doa4NativeGraphicsDriver::SetPostEffect(NativePostEffect effect) noexcept {
+  post_effect_.store(static_cast<uint8_t>(effect), std::memory_order_relaxed);
+}
+
+NativePostEffect Doa4NativeGraphicsDriver::GetPostEffect() const noexcept {
+  return static_cast<NativePostEffect>(post_effect_.load(std::memory_order_relaxed));
 }
 
 rex::u64 Doa4NativeGraphicsDriver::GetSwapCount() const {
@@ -1056,7 +1088,7 @@ bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) 
     uint32_t w = 0u;
     uint32_t h = 0u;
     std::vector<uint8_t> data;
-    if (!backend_.CapturePresentOutput(w, h, data)) {
+    if (!backend_.CapturePresentOutput(w, h, data, GetPostEffect())) {
       return false;
     }
     out.width = w;

@@ -15,6 +15,7 @@
 
 #include "render/doa4_native_2d.h"
 #include "render/doa4_native_3d.h"
+#include "render/doa4_native_config.h"
 #include "render/doa4_native_shader_cache.h"
 
 struct SDL_GPUBuffer;
@@ -98,10 +99,15 @@ class Doa4NativeBackend {
                        SDL_GPUTexture* swapchain,
                        uint32_t swap_w,
                        uint32_t swap_h,
-                       bool letterbox);
+                       int32_t swap_fmt,
+                       bool letterbox,
+                       NativePostEffect post_effect = NativePostEffect::kNone);
   // Reads back the current present output texture on the UI/present thread as tightly packed
   // R8G8B8X8 pixels (alpha forced to 0xFF). Leaves outputs unchanged on failure.
-  bool CapturePresentOutput(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgbx);
+  bool CapturePresentOutput(uint32_t& out_w,
+                            uint32_t& out_h,
+                            std::vector<uint8_t>& out_rgbx,
+                            NativePostEffect post_effect = NativePostEffect::kNone);
   Stats GetStats() const noexcept;
 
  private:
@@ -273,6 +279,16 @@ class Doa4NativeBackend {
                                                const NativeBlendKey& blend_key,
                                                int32_t sdl_format);
   SDL_GPUGraphicsPipeline* GetOrCreateHelperPipeline(const HelperPipelineKey& key);
+  SDL_GPUGraphicsPipeline* GetOrCreateFxaaPipeline(int32_t dst_fmt);
+  bool RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
+                      SDL_GPUTexture* src_tex,
+                      uint32_t src_w,
+                      uint32_t src_h,
+                      SDL_GPUTexture* dst_tex,
+                      int32_t dst_fmt,
+                      const PresentRect& dst_rect,
+                      bool clear_dst,
+                      NativePostEffect effect);
   SDL_GPUGraphicsPipeline* GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
                                                     SDL_GPUShader* vs,
                                                     SDL_GPUShader* ps);
@@ -351,6 +367,7 @@ class Doa4NativeBackend {
   SDL_GPUShader* vs_clear_rect_ = nullptr;
   SDL_GPUShader* ps_clear_rect_ = nullptr;
   SDL_GPUShader* ps_depth_resolve_ = nullptr;
+  SDL_GPUShader* ps_fxaa_present_ = nullptr;
   SDL_GPUShader* ps_dummy_depth_ = nullptr;
   bool logged_missing_shaders_ = false;
   bool logged_pipeline_failure_ = false;
@@ -393,6 +410,7 @@ class Doa4NativeBackend {
   std::unordered_map<PipelineKey, SDL_GPUGraphicsPipeline*, PipelineKeyHash> pipeline_cache_;
   std::unordered_map<HelperPipelineKey, SDL_GPUGraphicsPipeline*, HelperPipelineKeyHash>
       helper_pipeline_cache_;
+  std::unordered_map<int32_t, SDL_GPUGraphicsPipeline*> fxaa_pipelines_;
   std::unordered_map<Tier2PipelineKey, SDL_GPUGraphicsPipeline*, Tier2PipelineKeyHash>
       tier2_pipeline_cache_;
 

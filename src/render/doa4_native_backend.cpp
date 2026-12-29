@@ -1117,6 +1117,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   vs_clear_rect_ = CreateShaderFromBytecode(GetTier1ClearRectVertexShaderDxbc(), true);
   ps_clear_rect_ = CreateShaderFromBytecode(GetTier1ClearRectPixelShaderDxbc(), false);
   ps_depth_resolve_ = CreateShaderFromBytecode(GetTier1DepthResolvePixelShaderDxbc(), false);
+  ps_fxaa_present_ = CreateShaderFromBytecode(GetTier1FxaaPresentPixelShaderDxbc(), false);
   ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShaderDxbc(), false);
 
   StartPrewarmWorkers();
@@ -1134,6 +1135,12 @@ void Doa4NativeBackend::Shutdown() {
     }
     for (auto& [key, pipeline] : helper_pipeline_cache_) {
       (void)key;
+      if (pipeline) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
+      }
+    }
+    for (auto& [fmt, pipeline] : fxaa_pipelines_) {
+      (void)fmt;
       if (pipeline) {
         SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
       }
@@ -1170,6 +1177,7 @@ void Doa4NativeBackend::Shutdown() {
     if (vs_clear_rect_) SDL_ReleaseGPUShader(device_, vs_clear_rect_);
     if (ps_clear_rect_) SDL_ReleaseGPUShader(device_, ps_clear_rect_);
     if (ps_depth_resolve_) SDL_ReleaseGPUShader(device_, ps_depth_resolve_);
+    if (ps_fxaa_present_) SDL_ReleaseGPUShader(device_, ps_fxaa_present_);
     if (ps_dummy_depth_) SDL_ReleaseGPUShader(device_, ps_dummy_depth_);
 
     if (vertex_buf_) SDL_ReleaseGPUBuffer(device_, vertex_buf_);
@@ -1253,6 +1261,7 @@ void Doa4NativeBackend::Shutdown() {
 
   pipeline_cache_.clear();
   helper_pipeline_cache_.clear();
+  fxaa_pipelines_.clear();
   tier2_pipeline_cache_.clear();
   tier2_vs_cache_.clear();
   tier2_ps_cache_.clear();
@@ -1280,6 +1289,7 @@ void Doa4NativeBackend::Shutdown() {
   vs_clear_rect_ = nullptr;
   ps_clear_rect_ = nullptr;
   ps_depth_resolve_ = nullptr;
+  ps_fxaa_present_ = nullptr;
   ps_dummy_depth_ = nullptr;
 
   vertex_buf_ = nullptr;
@@ -1328,8 +1338,8 @@ bool Doa4NativeBackend::HasExecutedFrame() const noexcept {
 }
 
 void Doa4NativeBackend::UpdatePipelineCount() noexcept {
-  stats_.pipeline_count =
-      pipeline_cache_.size() + helper_pipeline_cache_.size() + tier2_pipeline_cache_.size();
+  stats_.pipeline_count = pipeline_cache_.size() + helper_pipeline_cache_.size() +
+                          fxaa_pipelines_.size() + tier2_pipeline_cache_.size();
 }
 
 Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
@@ -1339,8 +1349,8 @@ Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
   s.offscreen_rts = offscreen_rts_.size() + offscreen_depths_.size();
   s.vbs_cached = vb_cache_.size();
   s.ibs_cached = ib_cache_.size();
-  s.pipeline_count =
-      pipeline_cache_.size() + helper_pipeline_cache_.size() + tier2_pipeline_cache_.size();
+  s.pipeline_count = pipeline_cache_.size() + helper_pipeline_cache_.size() +
+                     fxaa_pipelines_.size() + tier2_pipeline_cache_.size();
   return s;
 }
 
@@ -1560,6 +1570,124 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateHelperPipeline(
   helper_pipeline_cache_.emplace(key, pipeline);
   UpdatePipelineCount();
   return pipeline;
+}
+
+SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateFxaaPipeline(int32_t dst_fmt) {
+  if (!device_ || !vs_clear_rect_ || !ps_fxaa_present_ ||
+      dst_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_INVALID)) {
+    return nullptr;
+  }
+  if (auto it = fxaa_pipelines_.find(dst_fmt); it != fxaa_pipelines_.end()) {
+    return it->second;
+  }
+
+  SDL_GPUColorTargetDescription color_desc{};
+  color_desc.format = static_cast<SDL_GPUTextureFormat>(dst_fmt);
+  NativeBlendKey no_blend{};
+  no_blend.enable_blend = false;
+  no_blend.write_mask = 0x0Fu;
+  FillBlendStateDesc(color_desc.blend_state, no_blend);
+
+  SDL_GPUGraphicsPipelineCreateInfo info{};
+  info.vertex_shader = vs_clear_rect_;
+  info.fragment_shader = ps_fxaa_present_;
+  info.vertex_input_state = {};
+  info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+  info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+  info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+  info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+  info.rasterizer_state.enable_depth_clip = true;
+  info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+  info.depth_stencil_state.enable_depth_test = false;
+  info.depth_stencil_state.enable_depth_write = false;
+  info.depth_stencil_state.enable_stencil_test = false;
+  info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
+  FillDefaultStencilOps(info.depth_stencil_state.front_stencil_state);
+  FillDefaultStencilOps(info.depth_stencil_state.back_stencil_state);
+  info.target_info.color_target_descriptions = &color_desc;
+  info.target_info.num_color_targets = 1u;
+  info.target_info.has_depth_stencil_target = false;
+  info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+
+  SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+  if (!pipeline) {
+    if (!logged_pipeline_failure_) {
+      logged_pipeline_failure_ = true;
+      REXLOG_WARN("[doa4][NATIVE] FXAA SDL_CreateGPUGraphicsPipeline failed (fmt={}): {}",
+                  dst_fmt, SDL_GetError());
+    }
+    return nullptr;
+  }
+  fxaa_pipelines_.emplace(dst_fmt, pipeline);
+  UpdatePipelineCount();
+  return pipeline;
+}
+
+bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
+                                       SDL_GPUTexture* src_tex,
+                                       uint32_t src_w,
+                                       uint32_t src_h,
+                                       SDL_GPUTexture* dst_tex,
+                                       int32_t dst_fmt,
+                                       const PresentRect& dst_rect,
+                                       bool clear_dst,
+                                       NativePostEffect effect) {
+  if (!device_ || !cmd || !src_tex || !dst_tex || src_w == 0u || src_h == 0u ||
+      dst_rect.x < 0 || dst_rect.y < 0 || dst_rect.w <= 0 || dst_rect.h <= 0 ||
+      effect == NativePostEffect::kNone) {
+    return false;
+  }
+
+  SDL_GPUGraphicsPipeline* pipeline = GetOrCreateFxaaPipeline(dst_fmt);
+  if (!pipeline) {
+    return false;
+  }
+  SDL_GPUSampler* linear_clamp =
+      GetOrCreateSampler(NativeSamplerKey{2u, 2u, 2u, 1u, 1u, 2u, 0u, 0u, 0u});
+  if (!linear_clamp) {
+    return false;
+  }
+
+  SDL_GPUColorTargetInfo ct{};
+  ct.texture = dst_tex;
+  ct.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+  ct.load_op = clear_dst ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_DONT_CARE;
+  ct.store_op = SDL_GPU_STOREOP_STORE;
+  ct.cycle = false;
+
+  SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &ct, 1u, nullptr);
+  if (!pass) {
+    return false;
+  }
+
+  SDL_BindGPUGraphicsPipeline(pass, pipeline);
+  const SDL_GPUViewport vp{static_cast<float>(dst_rect.x), static_cast<float>(dst_rect.y),
+                           static_cast<float>(dst_rect.w), static_cast<float>(dst_rect.h),
+                           0.0f, 1.0f};
+  SDL_SetGPUViewport(pass, &vp);
+  const SDL_Rect sc{dst_rect.x, dst_rect.y, dst_rect.w, dst_rect.h};
+  SDL_SetGPUScissor(pass, &sc);
+
+  const SDL_GPUTextureSamplerBinding sb{src_tex, linear_clamp};
+  SDL_BindGPUFragmentSamplers(pass, 0u, &sb, 1u);
+
+  ClearRectVsUniforms vs_u{};
+  vs_u.rect_ndc[0] = -1.0f;
+  vs_u.rect_ndc[1] = 1.0f;
+  vs_u.rect_ndc[2] = 1.0f;
+  vs_u.rect_ndc[3] = -1.0f;
+  SDL_PushGPUVertexUniformData(cmd, 0u, &vs_u, static_cast<Uint32>(sizeof(vs_u)));
+
+  FxaaPresentPsUniforms ps_u{};
+  ps_u.inv_size_and_mode[0] = 1.0f / static_cast<float>(src_w);
+  ps_u.inv_size_and_mode[1] = 1.0f / static_cast<float>(src_h);
+  ps_u.inv_size_and_mode[2] = (effect == NativePostEffect::kFxaaExtreme) ? 1.0f : 0.0f;
+  ps_u.inv_size_and_mode[3] = 0.0f;
+  SDL_PushGPUFragmentUniformData(cmd, 0u, &ps_u, static_cast<Uint32>(sizeof(ps_u)));
+
+  SDL_DrawGPUPrimitives(pass, 6u, 1u, 0u, 0u);
+  SDL_EndGPURenderPass(pass);
+  return true;
 }
 
 SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
@@ -4277,7 +4405,9 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
                                         SDL_GPUTexture* swapchain,
                                         uint32_t swap_w,
                                         uint32_t swap_h,
-                                        bool letterbox) {
+                                        int32_t swap_fmt,
+                                        bool letterbox,
+                                        NativePostEffect post_effect) {
   if (!cmd || !swapchain || swap_w == 0u || swap_h == 0u || stats_.frames_executed == 0u) {
     return false;
   }
@@ -4297,26 +4427,34 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
     return false;
   }
 
-  SDL_GPUBlitInfo blit{};
-  blit.source.texture = src.texture;
-  blit.source.x = 0u;
-  blit.source.y = 0u;
-  blit.source.w = src.width;
-  blit.source.h = src.height;
+  bool presented = false;
+  if (post_effect != NativePostEffect::kNone) {
+    presented = RenderFxaaPass(cmd, src.texture, src.width, src.height, swapchain, swap_fmt, dst,
+                               /*clear_dst=*/true, post_effect);
+  }
+  if (!presented) {
+    SDL_GPUBlitInfo blit{};
+    blit.source.texture = src.texture;
+    blit.source.x = 0u;
+    blit.source.y = 0u;
+    blit.source.w = src.width;
+    blit.source.h = src.height;
 
-  blit.destination.texture = swapchain;
-  blit.destination.x = static_cast<uint32_t>(dst.x);
-  blit.destination.y = static_cast<uint32_t>(dst.y);
-  blit.destination.w = static_cast<uint32_t>(dst.w);
-  blit.destination.h = static_cast<uint32_t>(dst.h);
+    blit.destination.texture = swapchain;
+    blit.destination.x = static_cast<uint32_t>(dst.x);
+    blit.destination.y = static_cast<uint32_t>(dst.y);
+    blit.destination.w = static_cast<uint32_t>(dst.w);
+    blit.destination.h = static_cast<uint32_t>(dst.h);
 
-  blit.load_op = SDL_GPU_LOADOP_CLEAR;
-  blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
-  blit.flip_mode = SDL_FLIP_NONE;
-  blit.filter = SDL_GPU_FILTER_LINEAR;
-  blit.cycle = false;
+    blit.load_op = SDL_GPU_LOADOP_CLEAR;
+    blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 1.0f};
+    blit.flip_mode = SDL_FLIP_NONE;
+    blit.filter = SDL_GPU_FILTER_LINEAR;
+    blit.cycle = false;
 
-  SDL_BlitGPUTexture(cmd, &blit);
+    SDL_BlitGPUTexture(cmd, &blit);
+  }
+
   const auto blit_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - blit_t0)
                                 .count();
@@ -4328,7 +4466,8 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
 
 bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
                                              uint32_t& out_h,
-                                             std::vector<uint8_t>& out_rgbx) {
+                                             std::vector<uint8_t>& out_rgbx,
+                                             NativePostEffect post_effect) {
   if (!device_ || stats_.frames_executed == 0u) {
     return false;
   }
@@ -4350,10 +4489,12 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
     return false;
   }
 
-  const bool needs_convert =
+  const bool apply_fxaa = (post_effect != NativePostEffect::kNone);
+  const bool needs_intermediate =
+      apply_fxaa ||
       (static_cast<SDL_GPUTextureFormat>(src.format) != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
   SDL_GPUTexture* download_tex = src.texture;
-  if (needs_convert) {
+  if (needs_intermediate) {
     if (!capture_rgba8_ || capture_rgba8_w_ != src.width || capture_rgba8_h_ != src.height) {
       if (capture_rgba8_) {
         SDL_ReleaseGPUTexture(device_, capture_rgba8_);
@@ -4401,23 +4542,34 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
     return false;
   }
 
-  if (needs_convert) {
-    SDL_GPUBlitInfo blit{};
-    blit.source.texture = src.texture;
-    blit.source.x = 0u;
-    blit.source.y = 0u;
-    blit.source.w = src.width;
-    blit.source.h = src.height;
-    blit.destination.texture = capture_rgba8_;
-    blit.destination.x = 0u;
-    blit.destination.y = 0u;
-    blit.destination.w = src.width;
-    blit.destination.h = src.height;
-    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    blit.flip_mode = SDL_FLIP_NONE;
-    blit.filter = SDL_GPU_FILTER_NEAREST;
-    blit.cycle = false;
-    SDL_BlitGPUTexture(dl_cmd, &blit);
+  if (needs_intermediate) {
+    bool fxaa_rendered = false;
+    if (apply_fxaa) {
+      const PresentRect full_rect{0, 0, static_cast<int32_t>(src.width),
+                                  static_cast<int32_t>(src.height)};
+      fxaa_rendered = RenderFxaaPass(
+          dl_cmd, src.texture, src.width, src.height, capture_rgba8_,
+          static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM), full_rect,
+          /*clear_dst=*/false, post_effect);
+    }
+    if (!fxaa_rendered) {
+      SDL_GPUBlitInfo blit{};
+      blit.source.texture = src.texture;
+      blit.source.x = 0u;
+      blit.source.y = 0u;
+      blit.source.w = src.width;
+      blit.source.h = src.height;
+      blit.destination.texture = capture_rgba8_;
+      blit.destination.x = 0u;
+      blit.destination.y = 0u;
+      blit.destination.w = src.width;
+      blit.destination.h = src.height;
+      blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+      blit.flip_mode = SDL_FLIP_NONE;
+      blit.filter = SDL_GPU_FILTER_NEAREST;
+      blit.cycle = false;
+      SDL_BlitGPUTexture(dl_cmd, &blit);
+    }
   }
 
   SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(dl_cmd);

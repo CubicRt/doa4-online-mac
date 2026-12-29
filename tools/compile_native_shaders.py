@@ -21,6 +21,7 @@ SHADERS: tuple[tuple[str, str, str], ...] = (
     ("depth_resolve_ps.hlsl", "ps_5_1", "kDepthResolvePsDxbc"),
     ("clear_rect_vs.hlsl", "vs_5_1", "kClearRectVsDxbc"),
     ("clear_rect_ps.hlsl", "ps_5_1", "kClearRectPsDxbc"),
+    ("fxaa_present_ps.hlsl", "ps_5_1", "kFxaaPresentPsDxbc"),
 )
 
 WIN_KITS_BIN = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")

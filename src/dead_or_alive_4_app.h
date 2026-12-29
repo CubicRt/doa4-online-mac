@@ -120,6 +120,7 @@
 #include "doa4_update_notice.h"
 #include "doa4_launcher.h"
 #include "render/doa4_native_config.h"
+#include "render/doa4_native_driver.h"
 #include "render/doa4_native_provider.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
@@ -3561,12 +3562,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (index < 0 || index >= int(doa4::graphics::kAntiAliasing.size())) return;
     const char* value = doa4::graphics::kAntiAliasing[index].value;
     auto* xenos = REX_INTERFACE(rex::gpu::IXenosTitleControl);
-    if (!xenos) {
+    auto* native_drv = doa4::native_render::ActiveNativeDriver();
+    if (!xenos && !native_drv) {
       REXLOG_WARN("[doa4][GFX] post effect -> {}: no graphics system; applies at the next start",
                   value);
       return;
     }
-    xenos->SetSwapPostEffect(value);
+    if (xenos) {
+      xenos->SetSwapPostEffect(value);
+    }
+    if (native_drv) {
+      native_drv->SetPostEffect(doa4::native_render::ParseSwapPostEffect(value));
+    }
     REXLOG_INFO("[doa4][GFX] post effect -> {}", value);
   }
 
