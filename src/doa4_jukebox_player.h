@@ -63,6 +63,12 @@ inline constexpr size_t kPlayerPlanarFrameSamples = 6u * kPlayerPlanarChannelSam
 // where tbl[k] = 10^(6/20) * (k/255)^2 (exact match to DAT_8203b0d8 / DAT_8203bca8).
 float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept;
 
+// Splits a single-stream 2048-byte XMA1 packet containing > 60 subframes (e.g. quiet intros/outros
+// like DOA4's bgm_amazing) into valid sub-packets of <= 60 frames each so FFmpeg's 64-frame
+// xma_decode_packet buffer never overflows. Returns false when no split is needed.
+bool SplitOversizedXma1Packet(std::span<const uint8_t> pkt,
+                              std::vector<std::vector<uint8_t>>& out_subpackets);
+
 struct PlaybackTiming {
   double position_sec = 0.0;
   double duration_sec = 0.0;

@@ -31,7 +31,7 @@ constexpr uint32_t kMaxTexDim = 4096u;
 constexpr uint64_t kMaxAfsEntryBytes = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxXbeBytes = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxXtImageBytes = 1024ull * 1024ull;
-constexpr char kArtRevisionTag[] = "doa4_art_rev\0" "3";
+constexpr char kArtRevisionTag[] = "doa4_art_rev\0" "4";
 constexpr size_t kArtRevisionTagLen = sizeof(kArtRevisionTag) - 1u;
 
 uint16_t ReadLe16(const uint8_t* p) noexcept {
@@ -1498,9 +1498,22 @@ std::optional<RgbaImage> ComposeDoa3(ArtSource& src) {
   std::optional<RgbaImage> card_opt;
   const auto loadfile = src.FindFile({"loadfile.afs", "DOA3/loadfile.afs"});
 
-  // Primary backdrop: DOA3 loadfile.afs slot 24 TEX[0] (1024x512 P8, active 720x480 high-res
-  // sunset Kasumi key art; crop centered 480x480 square around Kasumi).
-  if (loadfile) {
+  // Primary backdrop: 3-G Kasumi Golden Leaf (CG) from mv_ks.sfd at t=11.7s
+  // (720x480 anamorphic 16:9 MPEG-1 I-frame -> 854x480 -> 480x480 square at x_bias=0.72).
+  if (const auto ks_sfd = src.FindFile({"mv_ks.sfd", "DOA3/mv_ks.sfd"})) {
+    if (const auto frame = ExtractSfdIFrameAt(src, *ks_sfd, 11.7)) {
+      RgbaImage wide =
+          (frame->width == 720 && frame->height == 480) ? ResizeImage(*frame, 854, 480) : *frame;
+      const int sq = std::min(wide.width, wide.height);
+      const int x0 = std::clamp(static_cast<int>(std::lround((wide.width - sq) * 0.72f)), 0,
+                                wide.width - sq);
+      card_opt = ResizeImage(CropImage(wide, {x0, 0, sq, sq}), kCardSize, kCardSize);
+      ForceOpaque(*card_opt);
+    }
+  }
+
+  // Fallback 1: DOA3 loadfile.afs slot 24 TEX[0] (1024x512 P8, active 720x480 sunset Kasumi art).
+  if (!card_opt && loadfile) {
     if (const auto s24 = src.ReadAfsEntryBySlot(*loadfile, 24u)) {
       if (const auto tex = DecodeXpr0Texture(*s24, 0u);
           tex && tex->width == 1024 && tex->height == 512) {
@@ -1511,7 +1524,7 @@ std::optional<RgbaImage> ComposeDoa3(ArtSource& src) {
     }
   }
 
-  // Fallback backdrop: Default.xbe $$XTIMAGE (128x128 DXT1 sunset Kasumi).
+  // Fallback 2: Default.xbe $$XTIMAGE (128x128 DXT1 sunset Kasumi).
   if (!card_opt) {
     if (const auto xbe = src.FindFile({"Default.xbe", "default.xbe", "DOA3/default.xbe"}, true)) {
       if (const auto bytes = src.ReadBlobAll(*xbe, kMaxXbeBytes)) {

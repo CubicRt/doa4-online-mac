@@ -2793,13 +2793,13 @@ void MenuDialog::DrawSuitsImport() {
   std::string why;
   const bool choosing = flow.stage() == suits_import::Stage::kChoose;
   const bool enabled = SuitsImportEnabled(&why);
+  hooks.costumes_enabled = enabled;
+  hooks.costumes_disabled_text = why;
   const bool has_music = host_.suits_music.runner && host_.suits_music.want_costumes && host_.suits_music.want_music;
   if (has_music) {
     const bool session_locked = Locked(online_view::Control::kExtras);
     hooks.want_costumes = host_.suits_music.want_costumes;
     hooks.want_music = host_.suits_music.want_music;
-    hooks.costumes_enabled = enabled;
-    hooks.costumes_disabled_text = why;
     hooks.music_enabled = !session_locked;
     hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
     auto* mr = host_.suits_music.runner;

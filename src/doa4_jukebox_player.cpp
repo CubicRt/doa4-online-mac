@@ -175,6 +175,109 @@ float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept {
   return kBankRec0BgmVol * kCategoryScale * (kXactCurveScale * u * u);
 }
 
+bool SplitOversizedXma1Packet(std::span<const uint8_t> pkt,
+                              std::vector<std::vector<uint8_t>>& out_subpackets) {
+  out_subpackets.clear();
+  if (pkt.size() != kXmaPacketSize) return false;
+
+  const uint32_t hdr = (uint32_t(pkt[0]) << 24) | (uint32_t(pkt[1]) << 16) |
+                       (uint32_t(pkt[2]) << 8) | uint32_t(pkt[3]);
+  const uint32_t skip_bits = (hdr >> 11) & 0x7FFFu;
+  const uint32_t skip_pkts = hdr & 0xFFu;
+  constexpr uint32_t kTotalBits = static_cast<uint32_t>(kXmaPacketSize * 8u);
+  if (skip_pkts != 0u || 32u + skip_bits >= kTotalBits) return false;
+
+  auto read_be_bits15 = [&](uint32_t bp) -> uint32_t {
+    const uint32_t byte_pos = bp >> 3;
+    const uint32_t shift = bp & 7u;
+    const uint32_t b0 = pkt[byte_pos];
+    const uint32_t b1 = (byte_pos + 1u < pkt.size()) ? pkt[byte_pos + 1u] : 0u;
+    const uint32_t b2 = (byte_pos + 2u < pkt.size()) ? pkt[byte_pos + 2u] : 0u;
+    const uint32_t raw24 = (b0 << 16) | (b1 << 8) | b2;
+    return (raw24 >> (9u - shift)) & 0x7FFFu;
+  };
+
+  std::vector<uint32_t> frame_starts;
+  frame_starts.reserve(80u);
+  uint32_t bp = 32u + skip_bits;
+  while (bp + 15u <= kTotalBits) {
+    const uint32_t fsz = read_be_bits15(bp);
+    if (fsz == 0u || fsz == 0x7FFFu || bp + fsz > kTotalBits) break;
+    frame_starts.push_back(bp);
+    bp += fsz;
+  }
+
+  const size_t n = frame_starts.size();
+  const size_t total_frames = n + (skip_bits > 0u ? 1u : 0u);
+  constexpr size_t kMaxSubFrames = 60u;
+  if (total_frames <= kMaxSubFrames || n < 2u) return false;
+
+  auto write_be32 = [](uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    dst[3] = static_cast<uint8_t>(v & 0xFFu);
+  };
+
+  auto emit_bit_slice = [&](uint32_t sub_hdr, uint32_t src_start, uint32_t src_end) {
+    const uint32_t bit_count = src_end - src_start;
+    // Append 2 bytes of 0xFF (0x7FFF end-of-packet sentinel) so FFmpeg sees packet_done = 1
+    // and flushes all decoded subframes before advancing to the next sub-packet.
+    const size_t total_bytes =
+        std::min<size_t>(kXmaPacketSize, 4u + static_cast<size_t>((bit_count + 7u) / 8u) + 2u);
+    std::vector<uint8_t> sub(total_bytes, 0xFFu);
+    write_be32(sub.data(), sub_hdr);
+    for (uint32_t k = 0; k < bit_count; ++k) {
+      const uint32_t sb = src_start + k;
+      const uint8_t bit = static_cast<uint8_t>((pkt[sb >> 3] >> (7u - (sb & 7u))) & 1u);
+      const size_t db = 32u + k;
+      if (bit != 0u) {
+        sub[db >> 3] |= static_cast<uint8_t>(1u << (7u - (db & 7u)));
+      } else {
+        sub[db >> 3] &= static_cast<uint8_t>(~(1u << (7u - (db & 7u))));
+      }
+    }
+    out_subpackets.push_back(std::move(sub));
+  };
+
+  // Pick a byte-aligned boundary for the final sub-packet so any trailing partial frame at the end
+  // of the 2048-byte packet stays bit-exact (zero extra padding bits) for the following packet.
+  const size_t min_last = (n > kMaxSubFrames) ? (n - kMaxSubFrames) : 1u;
+  size_t last_idx = n;
+  for (size_t i = min_last; i < n; ++i) {
+    if ((frame_starts[i] & 7u) == 0u) {
+      last_idx = i;
+      break;
+    }
+  }
+  const bool exact_tail = (last_idx < n);
+  if (!exact_tail) {
+    last_idx = min_last;
+  }
+
+  constexpr size_t kChunkFrames = 56u;
+  for (size_t idx = 0u; idx < last_idx;) {
+    const size_t next_idx = std::min(last_idx, idx + kChunkFrames);
+    const uint32_t sub_hdr = (idx == 0u) ? (hdr & ~0xFFu) : 0x08000000u;
+    const uint32_t src_start = (idx == 0u) ? 32u : frame_starts[idx];
+    const uint32_t src_end = frame_starts[next_idx];
+    emit_bit_slice(sub_hdr, src_start, src_end);
+    idx = next_idx;
+  }
+
+  if (exact_tail) {
+    const size_t byte_start = static_cast<size_t>(frame_starts[last_idx] >> 3);
+    const size_t payload_bytes = pkt.size() - byte_start;
+    std::vector<uint8_t> tail(4u + payload_bytes);
+    write_be32(tail.data(), 0x08000000u);
+    std::memcpy(tail.data() + 4u, pkt.data() + byte_start, payload_bytes);
+    out_subpackets.push_back(std::move(tail));
+  } else {
+    emit_bit_slice(0x08000000u, frame_starts[last_idx], bp);
+  }
+  return !out_subpackets.empty();
+}
+
 JukeboxPlayer::~JukeboxPlayer() {
   Shutdown();
 }
@@ -1039,8 +1142,21 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
     xwb_wave_pos_ += want;
 
     decode_scratch_.clear();
-    auto res = xma_dec_.DecodePacket(std::span<const uint8_t>(io_buf_.data(), want), decode_scratch_);
-    if (!res) {
+    const std::span<const uint8_t> pkt_span(io_buf_.data(), want);
+    bool dec_ok = true;
+    std::vector<std::vector<uint8_t>> subpackets;
+    if (want == kXmaPacketSize && active.channels <= 2u &&
+        SplitOversizedXma1Packet(pkt_span, subpackets)) {
+      for (const auto& sub : subpackets) {
+        if (!xma_dec_.DecodePacket(sub, decode_scratch_)) {
+          dec_ok = false;
+          break;
+        }
+      }
+    } else {
+      dec_ok = static_cast<bool>(xma_dec_.DecodePacket(pkt_span, decode_scratch_));
+    }
+    if (!dec_ok) {
       // Tolerate isolated corrupt padding at wave end only if we already looped/decoded; fail hard otherwise.
       if (xwb_wave_pos_ >= active.length) continue;
       return false;

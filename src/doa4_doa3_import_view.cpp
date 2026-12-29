@@ -29,6 +29,14 @@ void WrappedDisabled(const std::string& text) {
   Wrapped(text, &muted);
 }
 
+// Highlighted emerald CTA button colors shown once a source is selected and ready to import.
+void PushReadyImportColors() {
+  ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.13f, 0.52f, 0.23f, 1.00f));
+  ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.64f, 0.30f, 1.00f));
+  ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.10f, 0.41f, 0.18f, 1.00f));
+  ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.00f, 1.00f, 1.00f, 1.00f));
+}
+
 void DrawMusicStatus(const DrawHooks& hooks, const ImVec4& green, const ImVec4& amber, const ImVec4& red) {
   if (hooks.music_busy) {
     if (hooks.music_progress) {
@@ -105,10 +113,13 @@ void DrawDoa3Import(Flow& flow, const DrawHooks& hooks) {
         const bool legacy_enabled = hooks.enabled && hooks.costumes_enabled;
         Section(flow, hooks, legacy_enabled);
         if (hooks.start_import) {
-          ImGui::BeginDisabled(!legacy_enabled || flow.source().empty());
+          const bool ready_to_import = legacy_enabled && !flow.source().empty();
+          ImGui::BeginDisabled(!ready_to_import);
+          if (ready_to_import) PushReadyImportColors();
           const std::string label =
               (hooks.import_label.empty() ? std::string("Import") : hooks.import_label) + "##doa3";
           if (ImGui::Button(label.c_str())) hooks.defer(hooks.start_import);
+          if (ready_to_import) ImGui::PopStyleColor(4);
           ImGui::EndDisabled();
         }
         if (!legacy_enabled) {
@@ -148,9 +159,12 @@ void DrawDoa3Import(Flow& flow, const DrawHooks& hooks) {
       }
 
       if (hooks.start_import) {
-        ImGui::BeginDisabled(!gate.start_enabled);
+        const bool ready_to_import = gate.start_enabled;
+        ImGui::BeginDisabled(!ready_to_import);
+        if (ready_to_import) PushReadyImportColors();
         const std::string label = gate.button_label + "##doa3";
         if (ImGui::Button(label.c_str())) hooks.defer(hooks.start_import);
+        if (ready_to_import) ImGui::PopStyleColor(4);
         ImGui::EndDisabled();
         if (!gate.start_enabled && !gate.start_why.empty()) {
           const std::string start_why =

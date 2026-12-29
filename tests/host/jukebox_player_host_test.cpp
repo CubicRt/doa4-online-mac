@@ -777,6 +777,101 @@ void TestPlaybackTiming(const fs::path& tmp) {
   rt.Shutdown();
 }
 
+void TestSplitOversizedXma1Packet() {
+  // Helper to pack N synthetic frames of `frame_bits` bits each after `skip_bits` into a 2048B XMA1 packet.
+  auto build_xma1_pkt = [](uint32_t skip_bits, size_t n_frames, uint32_t frame_bits,
+                           uint32_t trailing_bits) {
+    std::vector<uint8_t> pkt(2048u, 0xFFu);
+    const uint32_t hdr = 0x08000000u | ((skip_bits & 0x7FFFu) << 11);
+    pkt[0] = static_cast<uint8_t>((hdr >> 24) & 0xFFu);
+    pkt[1] = static_cast<uint8_t>((hdr >> 16) & 0xFFu);
+    pkt[2] = static_cast<uint8_t>((hdr >> 8) & 0xFFu);
+    pkt[3] = static_cast<uint8_t>(hdr & 0xFFu);
+    auto write_bits = [&](uint32_t bp, uint32_t val, int nbits) {
+      for (int i = nbits - 1; i >= 0; --i) {
+        const uint32_t b = bp + static_cast<uint32_t>(nbits - 1 - i);
+        if ((val >> i) & 1u) {
+          pkt[b >> 3] |= static_cast<uint8_t>(1u << (7u - (b & 7u)));
+        } else {
+          pkt[b >> 3] &= static_cast<uint8_t>(~(1u << (7u - (b & 7u))));
+        }
+      }
+    };
+    uint32_t bp = 32u;
+    for (uint32_t i = 0; i < skip_bits; ++i) write_bits(bp++, (i & 1u), 1);
+    for (size_t f = 0; f < n_frames; ++f) {
+      write_bits(bp, frame_bits, 15);
+      for (uint32_t k = 15u; k + 1u < frame_bits; ++k) {
+        write_bits(bp + k, static_cast<uint32_t>((f + k) & 1u), 1);
+      }
+      write_bits(bp + frame_bits - 1u, 1u, 1);  // more_frames = 1
+      bp += frame_bits;
+    }
+    if (trailing_bits > 0u && bp + 15u <= 16384u) {
+      // Partial cross-packet frame whose length exceeds remaining bits in the 2048B packet.
+      const uint32_t partial_len = std::min<uint32_t>(0x7FFEu, (16384u - bp) + trailing_bits);
+      write_bits(bp, partial_len, 15);
+    }
+    return pkt;
+  };
+
+  auto count_sub_frames = [](const std::vector<uint8_t>& sub) {
+    const uint32_t hdr = (uint32_t(sub[0]) << 24) | (uint32_t(sub[1]) << 16) |
+                         (uint32_t(sub[2]) << 8) | uint32_t(sub[3]);
+    const uint32_t skip = (hdr >> 11) & 0x7FFFu;
+    const uint32_t total_bits = static_cast<uint32_t>(sub.size() * 8u);
+    uint32_t bp = 32u + skip;
+    size_t count = (skip > 0u) ? 1u : 0u;
+    while (bp + 15u <= total_bits) {
+      const uint32_t byte_pos = bp >> 3;
+      const uint32_t shift = bp & 7u;
+      const uint32_t raw24 = (uint32_t(sub[byte_pos]) << 16) |
+                             (byte_pos + 1u < sub.size() ? uint32_t(sub[byte_pos + 1u]) << 8 : 0u) |
+                             (byte_pos + 2u < sub.size() ? uint32_t(sub[byte_pos + 2u]) : 0u);
+      const uint32_t fsz = (raw24 >> (9u - shift)) & 0x7FFFu;
+      if (fsz == 0u || fsz == 0x7FFFu || bp + fsz > total_bits) break;
+      ++count;
+      bp += fsz;
+    }
+    return count;
+  };
+
+  // Normal 40-frame packet does NOT split.
+  std::vector<std::vector<uint8_t>> subs;
+  CHECK(!SplitOversizedXma1Packet(build_xma1_pkt(0u, 40u, 128u, 0u), subs));
+  CHECK(subs.empty());
+
+  // 73-frame quiet packet (like bgm_amazing pkt 0: skip=0, 62-bit frames + trailing partial frame)
+  // splits cleanly into <= 60-frame sub-packets preserving total frame count and exact trailing bytes.
+  const auto pkt73 = build_xma1_pkt(0u, 73u, 62u, 145u);
+  CHECK(SplitOversizedXma1Packet(pkt73, subs));
+  CHECK(subs.size() >= 2u);
+  size_t sum = 0u;
+  for (const auto& s : subs) {
+    CHECK(s.size() >= 4u && s.size() <= 2048u);
+    const size_t c = count_sub_frames(s);
+    CHECK(c > 0u && c <= 60u);
+    sum += c;
+  }
+  CHECK(sum == 73u);
+  // Final sub-packet payload ends identically to the original 2048-byte packet (cross-packet tail exact).
+  CHECK(subs.back().size() > 24u);
+  CHECK(std::memcmp(subs.back().data() + subs.back().size() - 20u,
+                    pkt73.data() + pkt73.size() - 20u, 20u) == 0);
+
+  // 64 complete frames + nonzero skip_bits = 65 total frames (like bgm_amazing pkt 3141).
+  const auto pkt65 = build_xma1_pkt(589u, 64u, 62u, 100u);
+  CHECK(SplitOversizedXma1Packet(pkt65, subs));
+  CHECK(subs.size() >= 2u);
+  size_t sum65 = 0u;
+  for (const auto& s : subs) {
+    const size_t c = count_sub_frames(s);
+    CHECK(c > 0u && c <= 60u);
+    sum65 += c;
+  }
+  CHECK(sum65 == 65u);
+}
+
 }  // namespace
 
 int main() {
@@ -791,6 +886,7 @@ int main() {
   TestRuntimeSwapWindowGuard(tmp);
   TestImportAfterSwapRaii(tmp);
   TestPlaybackTiming(tmp);
+  TestSplitOversizedXma1Packet();
 
   fs::remove_all(tmp, ec);
 

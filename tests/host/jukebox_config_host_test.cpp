@@ -132,7 +132,11 @@ void TestCatalogCountsAndAliases() {
   if (const TrackInfo* t = catalog.FindById("doa2u:dreamon")) CHECK(!t->default_in_pool);
   if (const TrackInfo* t = catalog.FindById("doa2u:ups")) CHECK(!t->default_in_pool);
   if (const TrackInfo* t = catalog.FindById("doa2u:tgs2004")) CHECK(!t->default_in_pool);
-  CHECK(count_defaults(Game::kDoa3) == 21u);
+  CHECK(count_defaults(Game::kDoa3) == 17u);
+  if (const TrackInfo* t = catalog.FindById("doa3:tgs_sng")) CHECK(!t->default_in_pool);
+  if (const TrackInfo* t = catalog.FindById("doa3:amazing")) CHECK(!t->default_in_pool);
+  if (const TrackInfo* t = catalog.FindById("doa3:hometonight")) CHECK(!t->default_in_pool);
+  if (const TrackInfo* t = catalog.FindById("doa3:ninelives")) CHECK(!t->default_in_pool);
   CHECK(count_defaults(Game::kDoaX2) == 20u);
 
   std::set<std::string> ids;
