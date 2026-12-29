@@ -15,6 +15,7 @@
 #include <imgui.h>
 
 #include <rex/chrono.h>
+#include <rex/driver_context.h>
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
 #include <rex/path_settings.h>
@@ -131,9 +132,18 @@ std::string_view Doa4NativeGraphicsDriver::GetName() const {
 }
 
 rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& context) {
-  (void)context;
+  if (settings_registry_ == nullptr) {
+    if (auto reg = context.GetSettingsRegistry().Register(compat_settings_); !reg) {
+      return rex::Err(rex::ErrorCategory::kConfig,
+                      std::format("doa4_native gpu.xenos settings: {}", reg.error().message));
+    }
+    settings_registry_ = &context.GetSettingsRegistry();
+    post_effect_watch_ = compat_settings_.swap_post_effect.Bind(
+        [this](const std::string& val) { SetPostEffect(ParseSwapPostEffect(val)); });
+  } else {
+    SetPostEffect(ParseSwapPostEffect(compat_settings_.swap_post_effect.Get()));
+  }
   frame_ready_.store(false, std::memory_order_release);
-  SetPostEffect(ParseSwapPostEffect(rex::cvar::Query<std::string>("swap_post_effect")));
   gpu_discard_active_.store(false, std::memory_order_release);
   gpu_discard_frames_.store(0, std::memory_order_release);
   gpu_discard_draws_.store(0, std::memory_order_release);
@@ -219,9 +229,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     surface_h_ = static_cast<rex::u32>(px_h);
   }
 
-  SetPostEffect(ParseSwapPostEffect(rex::cvar::Query<std::string>("swap_post_effect")));
   const SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(device_, window_);
-  swapchain_fmt_ = static_cast<int32_t>(swap_fmt);
 
   if (!logged_backend_) {
     logged_backend_ = true;
@@ -471,11 +479,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   // BlitToSwapchain / RenderOverlays so the newest guest frame is captured with zero overlays.
   ServicePendingCaptureOnUiThread();
 
-  const bool letterbox = rex::cvar::Query<bool>("present_letterbox");
-  const int32_t swap_fmt =
-      (swapchain_fmt_ != 0)
-          ? swapchain_fmt_
-          : static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
+  const bool letterbox = compat_settings_.present_letterbox.Get();
+  const int32_t swap_fmt = static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
   if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt, letterbox,
                                 GetPostEffect())) {
     // Phase 0 fallback clear pass before the first native frame executes.
@@ -997,7 +1002,6 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     device_ = nullptr;
   }
 
-  swapchain_fmt_ = 0;
   surface_w_ = 0;
   surface_h_ = 0;
   logged_backend_ = false;
@@ -1008,6 +1012,11 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   Doa4NativeGraphicsDriver* expected = this;
   g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   ReleaseSurfaceResources();
+  post_effect_watch_ = rex::ScopeGuard{};
+  if (settings_registry_ != nullptr) {
+    settings_registry_->Unregister(compat_settings_);
+    settings_registry_ = nullptr;
+  }
 }
 
 void Doa4NativeGraphicsDriver::SetPostEffect(NativePostEffect effect) noexcept {

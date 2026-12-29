@@ -1632,8 +1632,8 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
                                        const PresentRect& dst_rect,
                                        bool clear_dst,
                                        NativePostEffect effect) {
-  if (!device_ || !cmd || !src_tex || !dst_tex || src_w == 0u || src_h == 0u ||
-      dst_rect.x < 0 || dst_rect.y < 0 || dst_rect.w <= 0 || dst_rect.h <= 0 ||
+  if (!device_ || !cmd || !src_tex || !dst_tex || src_tex == dst_tex || src_w == 0u ||
+      src_h == 0u || dst_rect.x < 0 || dst_rect.y < 0 || dst_rect.w <= 0 || dst_rect.h <= 0 ||
       effect == NativePostEffect::kNone) {
     return false;
   }

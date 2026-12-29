@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
@@ -14,6 +15,8 @@
 #include <rex/gpu/graphics_driver.h>
 #include <rex/guest.h>
 #include <rex/result.h>
+#include <rex/setting.h>
+#include <rex/settings_registry.h>
 #include <rex/types.h>
 #include <rex/utility.h>
 
@@ -133,6 +136,14 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
     std::atomic<uint64_t>* write_faults_total_ = nullptr;
   };
 
+  class NativeCompatSettings final : public rex::SettingOwner {
+   public:
+    NativeCompatSettings() : rex::SettingOwner("gpu.xenos") {}
+    REX_SETTING(bool, present_letterbox, true, "Keep the title's aspect ratio when presenting");
+    REX_SETTING(std::string, swap_post_effect, "none", "Swap post effect",
+                rex::Allowed("none", "fxaa", "fxaa_extreme"));
+  };
+
   struct PendingCapture {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -150,7 +161,6 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   SDL_GPUTexture* swapchain_tex_ = nullptr;
   rex::u32 swap_w_ = 0;
   rex::u32 swap_h_ = 0;
-  int32_t swapchain_fmt_ = 0;
   rex::u32 surface_w_ = 0;
   rex::u32 surface_h_ = 0;
 
@@ -217,6 +227,9 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;
   std::atomic<bool> vsync_running_{false};
   rex::ScopeGuard vsync_thread_{};
+  NativeCompatSettings compat_settings_{};
+  rex::ISettingsRegistry* settings_registry_ = nullptr;
+  rex::ScopeGuard post_effect_watch_{};
 };
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();
