@@ -249,3 +249,17 @@ REXCVAR_DEFINE_BOOL(online_alpha152_notice_seen, false, "DOA4",
 // Level 3 accessory picker or rendering accessories.
 REXCVAR_DEFINE_BOOL(doa4_doax2_accessories, true, "DOA4",
                     "Enable DOAX2 swimsuit accessories picker and rendering (offline)");
+// Video tab, Native renderer (doa4_native): internal render scale percentage & host-side low-spec visual quality toggles.
+// Host-only, never carried into a session (zero guest RAM writes; 100% rollback VSM hash identical).
+REXCVAR_DEFINE_INT32(doa4_native_scale_pct, 0, "DOA4",
+                     "Native renderer internal resolution scale percentage (0 = follow resolution_scale; 50-400)")
+    .range(0, 400);
+REXCVAR_DEFINE_BOOL(doa4_native_shadows, true, "DOA4",
+                    "Native renderer: render dynamic shadows (host-only, live)");
+REXCVAR_DEFINE_BOOL(doa4_native_dof, true, "DOA4",
+                    "Native renderer: render gameplay depth of field (host-only, live)");
+REXCVAR_DEFINE_BOOL(doa4_native_bloom, true, "DOA4",
+                    "Native renderer: render bloom post-processing (host-only, live)");
+REXCVAR_DEFINE_INT32(doa4_native_fur, 2, "DOA4",
+                     "Native renderer: stage and character fur shell quality (0 = Off, 1 = Half, 2 = Full; host-only, live)")
+    .range(0, 2);

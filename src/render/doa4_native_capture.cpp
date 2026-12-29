@@ -27,6 +27,7 @@
 #include "doa4_sdk.h"
 #include "render/doa4_native_2d.h"
 #include "render/doa4_native_3d.h"
+#include "render/doa4_native_config.h"
 #include "render/doa4_native_driver.h"
 #include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_texture.h"
@@ -103,10 +104,26 @@ constexpr uint32_t kGlobalPhotoFocusAnchorX = 0x831013C8u;
 constexpr uint32_t kGlobalSaveThumbnailTexture = 0x831A4F18u;
 constexpr uint32_t kGlobalSceneDepthTexture = 0x831A6090u;
 constexpr uint32_t kGlobalPhotoFocusDepthReadPending = 0x831A60CCu;
+constexpr uint32_t kGlobalPostPassRequestWord0 = 0x831A62A0u;
 constexpr uint32_t kGlobalSubframeAccumTexture = 0x831A636Cu;
+constexpr uint32_t kGlobalScreenTextures = 0x8357A138u;      // D3dTexture*[2]
+constexpr uint32_t kGlobalScreenTextureIndex = 0x8357A140u;  // uint (0 or 1)
 
 std::atomic<uint64_t> g_capture_tex_failed{0u};
 std::atomic<uint32_t> g_capture_tex_fail_logged{0u};
+std::atomic<bool> g_low_spec_shadows{true};
+std::atomic<bool> g_low_spec_dof{true};
+std::atomic<bool> g_low_spec_bloom{true};
+std::atomic<int32_t> g_low_spec_fur{2};
+
+void RefreshLowSpecOptionsSnapshot() noexcept {
+  g_low_spec_shadows.store(rex::cvar::Query<bool>("doa4_native_shadows"),
+                           std::memory_order_relaxed);
+  g_low_spec_dof.store(rex::cvar::Query<bool>("doa4_native_dof"), std::memory_order_relaxed);
+  g_low_spec_bloom.store(rex::cvar::Query<bool>("doa4_native_bloom"), std::memory_order_relaxed);
+  g_low_spec_fur.store(NormalizeNativeFurMode(rex::cvar::Query<int32_t>("doa4_native_fur")),
+                       std::memory_order_relaxed);
+}
 
 void RecordCaptureTexFailure(const char* reason, uint32_t tex_addr, const uint32_t fetch[6]) {
   g_capture_tex_failed.fetch_add(1u, std::memory_order_relaxed);
@@ -370,8 +387,60 @@ struct CaptureState {
   bool suppress_internal_clears = false;
   bool suppress_tiling_resolves = false;
   bool tiling_active = false;
+  uint32_t suppress_draw_depth = 0u;
+  uint32_t suppress_resolve_count = 0u;
+  uint64_t suppress_resolve_mask = 0u;  // bit i = 1 iff nesting level i suppresses resolves
+  uint32_t shadow_pass_suppress_depth = 0u;
+  bool fur_filter_active = false;
+  int32_t fur_filter_mode = 2;
+  uint32_t fur_shell_index = 0u;
   CaptureTelemetry telemetry{};
 };
+
+void ResetSuppressionStateLocked(CaptureState& state) noexcept {
+  state.suppress_draw_depth = 0u;
+  state.suppress_resolve_count = 0u;
+  state.suppress_resolve_mask = 0u;
+  state.shadow_pass_suppress_depth = 0u;
+  state.fur_filter_active = false;
+  state.fur_filter_mode = 2;
+  state.fur_shell_index = 0u;
+}
+
+inline bool IsSuppressingDrawsLocked(const CaptureState& state) noexcept {
+  return state.suppress_draw_depth > 0u;
+}
+
+void PushSuppressDrawsLocked(CaptureState& state, bool suppress_resolves) noexcept {
+  if (state.suppress_draw_depth < 64u) {
+    const uint64_t bit = uint64_t{1u} << state.suppress_draw_depth;
+    if (suppress_resolves) {
+      state.suppress_resolve_mask |= bit;
+      ++state.suppress_resolve_count;
+    } else {
+      state.suppress_resolve_mask &= ~bit;
+    }
+  } else if (suppress_resolves) {
+    ++state.suppress_resolve_count;
+  }
+  ++state.suppress_draw_depth;
+}
+
+void PopSuppressDrawsLocked(CaptureState& state) noexcept {
+  if (state.suppress_draw_depth == 0u) {
+    return;
+  }
+  --state.suppress_draw_depth;
+  if (state.suppress_draw_depth < 64u) {
+    const uint64_t bit = uint64_t{1u} << state.suppress_draw_depth;
+    if ((state.suppress_resolve_mask & bit) != 0u) {
+      state.suppress_resolve_mask &= ~bit;
+      if (state.suppress_resolve_count > 0u) {
+        --state.suppress_resolve_count;
+      }
+    }
+  }
+}
 
 CaptureState& GetState() {
   static CaptureState state;
@@ -2202,6 +2271,7 @@ std::span<const std::byte> AcquirePhysMemSpan() {
 
 void CaptureBeginFrame(uint8_t* base) {
   (void)base;
+  RefreshLowSpecOptionsSnapshot();
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   DrainBackendEvictionsLocked(state);
@@ -2230,6 +2300,7 @@ void CaptureBeginFrame(uint8_t* base) {
   state.suppress_internal_clears = false;
   state.suppress_tiling_resolves = false;
   state.tiling_active = false;
+  ResetSuppressionStateLocked(state);
 }
 
 void CaptureRegisterVertexShader(uint8_t* base, uint32_t blob_addr, uint32_t handle) {
@@ -2471,8 +2542,8 @@ void CaptureBeginVerticesAfter(uint8_t* base,
                                uint32_t vertex_ptr) {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
-  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u || vertex_ptr == 0u ||
-      vertex_count == 0u || stride == 0u) {
+  if (IsSuppressingDrawsLocked(state) || base == nullptr || rex::savestate::IsGpuDiscardActive() ||
+      dev == 0u || vertex_ptr == 0u || vertex_count == 0u || stride == 0u) {
     return;
   }
 
@@ -2716,8 +2787,15 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
                                      uint32_t index_count) {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
-  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u || index_count == 0u) {
+  if (IsSuppressingDrawsLocked(state) || base == nullptr || rex::savestate::IsGpuDiscardActive() ||
+      dev == 0u || index_count == 0u) {
     return;
+  }
+  if (state.fur_filter_active) {
+    const uint32_t shell_idx = state.fur_shell_index++;
+    if (!ShouldEmitNativeFurShell(state.fur_filter_mode, shell_idx)) {
+      return;
+    }
   }
   const uint32_t ib_ptr = LoadBeU32(rex::memory::GuestPtr(base, dev + kDevIndexBufferOffset));
   if (ib_ptr == 0u) {
@@ -2967,7 +3045,8 @@ void CaptureDrawVerticesAutoIndexAfter(uint8_t* base,
                                        uint32_t vertex_count) {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
-  if (base == nullptr || rex::savestate::IsGpuDiscardActive() || dev == 0u || vertex_count == 0u) {
+  if (IsSuppressingDrawsLocked(state) || base == nullptr || rex::savestate::IsGpuDiscardActive() ||
+      dev == 0u || vertex_count == 0u) {
     return;
   }
   const std::span<const std::byte> phys_span = AcquirePhysMemSpan();
@@ -3025,8 +3104,8 @@ void CaptureResolve(uint8_t* base,
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
-  if (state.suppress_tiling_resolves || base == nullptr || rex::savestate::IsGpuDiscardActive() ||
-      dest_tex_addr == 0u) {
+  if (state.suppress_tiling_resolves || state.suppress_resolve_count > 0u || base == nullptr ||
+      rex::savestate::IsGpuDiscardActive() || dest_tex_addr == 0u) {
     return;
   }
   const uint32_t target_type = flags & kResolveTargetTypeMask;
@@ -3093,6 +3172,130 @@ bool CaptureSetSuppressInternalClears(bool suppress) {
   const bool prev = state.suppress_internal_clears;
   state.suppress_internal_clears = suppress;
   return prev;
+}
+
+CaptureLowSpecOptions CaptureGetLowSpecOptions() noexcept {
+  CaptureLowSpecOptions opts{};
+  opts.shadows = g_low_spec_shadows.load(std::memory_order_relaxed);
+  opts.dof = g_low_spec_dof.load(std::memory_order_relaxed);
+  opts.bloom = g_low_spec_bloom.load(std::memory_order_relaxed);
+  opts.fur_mode = g_low_spec_fur.load(std::memory_order_relaxed);
+  return opts;
+}
+
+void CapturePushSuppressDraws(bool suppress_resolves) noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  PushSuppressDrawsLocked(state, suppress_resolves);
+}
+
+void CapturePopSuppressDraws() noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  PopSuppressDrawsLocked(state);
+}
+
+void CaptureBeginShadowPassSuppression(uint8_t* base) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  ++state.shadow_pass_suppress_depth;
+  PushSuppressDrawsLocked(state, false);
+}
+
+void CaptureEndShadowPassSuppression() noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.shadow_pass_suppress_depth == 0u) {
+    return;
+  }
+  --state.shadow_pass_suppress_depth;
+  PopSuppressDrawsLocked(state);
+}
+
+void CaptureSetFurShellFilter(bool active, int32_t fur_mode) noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (active) {
+    state.fur_filter_active = true;
+    state.fur_filter_mode = NormalizeNativeFurMode(fur_mode);
+    state.fur_shell_index = 0u;
+  } else {
+    state.fur_filter_active = false;
+    state.fur_filter_mode = 2;
+    state.fur_shell_index = 0u;
+  }
+}
+
+void CaptureEnsurePostDofTargetPopulated(uint8_t* base) {
+  if (base == nullptr || rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  // When gfx_RunPostProcessPassesByMask ran (mask != 0), g_d3d_SavedRenderTarget already holds
+  // this frame's scene copy; only when mask == 0 did DoF alone set resolveBeforePostPasses = 1.
+  const uint32_t post_mask = LoadBeU32(rex::memory::GuestPtr(base, kGlobalPostPassRequestWord0));
+  if (post_mask != 0u) {
+    return;
+  }
+  const uint32_t screen_idx =
+      LoadBeU32(rex::memory::GuestPtr(base, kGlobalScreenTextureIndex)) & 1u;
+  const uint32_t screen_tex =
+      LoadBeU32(rex::memory::GuestPtr(base, kGlobalScreenTextures + screen_idx * 4u));
+  if (screen_tex == 0u) {
+    return;
+  }
+
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  if (IsSuppressingDrawsLocked(state) || !state.has_color_rt || state.current_rt_w == 0u ||
+      state.current_rt_h == 0u || !state.rt_alias_addrs.contains(screen_tex)) {
+    return;
+  }
+
+  const uint32_t first_vtx = static_cast<uint32_t>(state.current_frame.vertices.size());
+  constexpr Native2DVertex kQuadVerts[6] = {
+      {{-1.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}},
+      {{1.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}},
+      {{-1.0f, -1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}},
+      {{1.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}},
+      {{1.0f, -1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f}, {0.0f, 0.0f}},
+      {{-1.0f, -1.0f, 0.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}},
+  };
+  state.current_frame.vertices.insert(state.current_frame.vertices.end(), kQuadVerts,
+                                      kQuadVerts + 6);
+
+  Draw2DCmd cmd{};
+  cmd.shader_kind = NativeShaderKind::kBlitTextured;
+  cmd.blend_key = NativeBlendKey{};
+  cmd.first_vertex = first_vtx;
+  cmd.vertex_count = 6u;
+  cmd.mvp_rows[0] = 1.0f;
+  cmd.mvp_rows[5] = 1.0f;
+  cmd.mvp_rows[10] = 1.0f;
+  cmd.mvp_rows[15] = 1.0f;
+  cmd.uv_scale[0] = 1.0f;
+  cmd.uv_scale[1] = 1.0f;
+  cmd.tex_rt_aliases[0] = screen_tex;
+  cmd.samplers[0] = NativeSamplerKey{2u, 2u, 2u, 0u, 0u, 2u, 0u, 0u, 0u};
+  cmd.swizzles[0][0] = 0u;
+  cmd.swizzles[0][1] = 1u;
+  cmd.swizzles[0][2] = 2u;
+  cmd.swizzles[0][3] = 3u;
+  cmd.guest_rt_w = state.current_rt_w;
+  cmd.guest_rt_h = state.current_rt_h;
+  cmd.viewport[0] = 0.0f;
+  cmd.viewport[1] = 0.0f;
+  cmd.viewport[2] = static_cast<float>(state.current_rt_w);
+  cmd.viewport[3] = static_cast<float>(state.current_rt_h);
+  cmd.viewport[4] = 0.0f;
+  cmd.viewport[5] = 1.0f;
+  cmd.scissor_enabled = false;
+
+  state.frame_referenced_rt_addrs.insert(screen_tex);
+  const uint32_t draw_idx = static_cast<uint32_t>(state.current_frame.draws.size());
+  state.current_frame.draws.push_back(cmd);
+  state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kDraw2D, draw_idx});
 }
 
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr) {
@@ -3356,6 +3559,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     state.last_vs_const_offset = 0u;
     state.last_ps_const_floats = 0u;
     state.last_ps_const_offset = 0u;
+    ResetSuppressionStateLocked(state);
     ++state.ref_epoch;
     if (!effective_discard) {
       state.telemetry.capture_frames += 1u;
@@ -3580,6 +3784,8 @@ void CaptureReset() {
   state.suppress_internal_clears = false;
   state.suppress_tiling_resolves = false;
   state.tiling_active = false;
+  ResetSuppressionStateLocked(state);
+  RefreshLowSpecOptionsSnapshot();
   state.telemetry = {};
   g_capture_tex_failed.store(0u, std::memory_order_relaxed);
   g_capture_tex_fail_logged.store(0u, std::memory_order_relaxed);

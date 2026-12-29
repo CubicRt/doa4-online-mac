@@ -64,6 +64,59 @@ void CaptureResolve(uint8_t* base,
                     float clear_z,
                     uint32_t clear_stencil);
 bool CaptureSetSuppressInternalClears(bool suppress);
+struct CaptureLowSpecOptions {
+  bool shadows = true;
+  bool dof = true;
+  bool bloom = true;
+  int32_t fur_mode = 2;
+};
+CaptureLowSpecOptions CaptureGetLowSpecOptions() noexcept;
+void CapturePushSuppressDraws(bool suppress_resolves) noexcept;
+void CapturePopSuppressDraws() noexcept;
+void CaptureBeginShadowPassSuppression(uint8_t* base);
+void CaptureEndShadowPassSuppression() noexcept;
+void CaptureSetFurShellFilter(bool active, int32_t fur_mode) noexcept;
+void CaptureEnsurePostDofTargetPopulated(uint8_t* base);
+
+struct ScopedCaptureSuppress {
+  explicit ScopedCaptureSuppress(bool suppress_resolves) noexcept : active_(true) {
+    CapturePushSuppressDraws(suppress_resolves);
+  }
+  ScopedCaptureSuppress(bool enabled, bool suppress_resolves) noexcept : active_(enabled) {
+    if (active_) {
+      CapturePushSuppressDraws(suppress_resolves);
+    }
+  }
+  ~ScopedCaptureSuppress() noexcept {
+    if (active_) {
+      CapturePopSuppressDraws();
+    }
+  }
+  ScopedCaptureSuppress(const ScopedCaptureSuppress&) = delete;
+  ScopedCaptureSuppress& operator=(const ScopedCaptureSuppress&) = delete;
+
+ private:
+  bool active_ = false;
+};
+
+struct ScopedFurShellFilter {
+  ScopedFurShellFilter(bool enabled, int32_t fur_mode) noexcept : active_(enabled) {
+    if (active_) {
+      CaptureSetFurShellFilter(true, fur_mode);
+    }
+  }
+  ~ScopedFurShellFilter() noexcept {
+    if (active_) {
+      CaptureSetFurShellFilter(false, 2);
+    }
+  }
+  ScopedFurShellFilter(const ScopedFurShellFilter&) = delete;
+  ScopedFurShellFilter& operator=(const ScopedFurShellFilter&) = delete;
+
+ private:
+  bool active_ = false;
+};
+
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr);
 void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size);
 void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr);

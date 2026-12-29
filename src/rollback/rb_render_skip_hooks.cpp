@@ -333,7 +333,17 @@ REX_HOOK_RAW(sub_82451F20) {
   const bool discard = rex::savestate::IsGpuDiscardActive();
   rsh::ScopedPhase prof(rs::Phase::kPostProcess, discard);
   if (rs::ShouldSkip(rsh::ActiveSkipMask(), rs::kPostProcess, discard)) return;
-  __imp__sub_82451F20(ctx, base);
+  auto* const native_drv = doa4::native_render::ActiveNativeDriver();
+  const bool suppress_dof =
+      !discard && native_drv != nullptr && !native_drv->IsGpuDiscardActive() &&
+      !doa4::native_render::CaptureGetLowSpecOptions().dof;
+  {
+    doa4::native_render::ScopedCaptureSuppress suppress(suppress_dof, true);
+    __imp__sub_82451F20(ctx, base);
+  }
+  if (suppress_dof) {
+    doa4::native_render::CaptureEnsurePostDofTargetPopulated(base);
+  }
 }
 
 REX_HOOK_RAW(sub_824524A8) {

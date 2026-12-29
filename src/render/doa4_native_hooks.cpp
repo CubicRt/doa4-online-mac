@@ -8,6 +8,7 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/savestate.h>
 
 #include "render/doa4_native_capture.h"
 #include "render/doa4_native_driver.h"
@@ -33,7 +34,13 @@ REX_EXTERN(__imp__sub_8274C280);
 REX_EXTERN(__imp__sub_82791BD8);
 REX_EXTERN(__imp__sub_82535150);
 REX_EXTERN(__imp__sub_82453C30);
+REX_EXTERN(__imp__sub_8247D6F8);
+REX_EXTERN(__imp__sub_8247E0A8);
+REX_EXTERN(__imp__sub_824595F8);
+REX_EXTERN(__imp__sub_82456B50);
+REX_EXTERN(__imp__sub_82456ED8);
 #if !defined(DOA4_ROLLBACK)
+REX_EXTERN(__imp__sub_82451F20);
 REX_EXTERN(__imp__sub_824524A8);
 REX_EXTERN(__imp__sub_824F0F78);
 REX_EXTERN(__imp__sub_82751AF0);
@@ -315,7 +322,96 @@ REX_HOOK_RAW(sub_82453C30) {
   __imp__sub_82453C30(ctx, base);
 }
 
+// gfx_SetupScenePassView: when doa4_native_shadows == false, suppress host shadow-caster draws
+// (while letting the preceding white/1.0 shadow clear and final resolve execute normally).
+REX_HOOK_RAW(sub_8247D6F8) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr) {
+    __imp__sub_8247D6F8(ctx, base);
+    return;
+  }
+  __imp__sub_8247D6F8(ctx, base);
+  if (!drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() &&
+      !doa4::native_render::CaptureGetLowSpecOptions().shadows) {
+    doa4::native_render::CaptureBeginShadowPassSuppression(base);
+  }
+}
+
+// gfx_EndScenePassResolve: resolves the cleared white shadow RT into the shadow texture(s)
+// while shadow blur draws stay suppressed, then releases shadow draw suppression on exit.
+REX_HOOK_RAW(sub_8247E0A8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_8247E0A8(ctx, base);
+    return;
+  }
+  __imp__sub_8247E0A8(ctx, base);
+  doa4::native_render::CaptureEndShadowPassSuppression();
+}
+
+// gfx_RunBloomBlur: when doa4_native_bloom == false, suppress host bloom draws & resolves
+// while letting guest bookkeeping run unchanged (zero guest RAM divergence).
+REX_HOOK_RAW(sub_824595F8) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr) {
+    __imp__sub_824595F8(ctx, base);
+    return;
+  }
+  const bool suppress_bloom =
+      !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() &&
+      !doa4::native_render::CaptureGetLowSpecOptions().bloom;
+  doa4::native_render::ScopedCaptureSuppress suppress(suppress_bloom, true);
+  __imp__sub_824595F8(ctx, base);
+}
+
+// gfx_DrawStageFurShellsCallback: filter 8-shell stage fur draws on the host side (Off/Half/Full).
+REX_HOOK_RAW(sub_82456B50) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr) {
+    __imp__sub_82456B50(ctx, base);
+    return;
+  }
+  const int32_t fur_mode = doa4::native_render::CaptureGetLowSpecOptions().fur_mode;
+  const bool filter =
+      !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() && fur_mode < 2;
+  doa4::native_render::ScopedFurShellFilter guard(filter, fur_mode);
+  __imp__sub_82456B50(ctx, base);
+}
+
+// gfx_DrawModelSlotFurShellsCallback: filter 8-shell character fur draws on the host side.
+REX_HOOK_RAW(sub_82456ED8) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr) {
+    __imp__sub_82456ED8(ctx, base);
+    return;
+  }
+  const int32_t fur_mode = doa4::native_render::CaptureGetLowSpecOptions().fur_mode;
+  const bool filter =
+      !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() && fur_mode < 2;
+  doa4::native_render::ScopedFurShellFilter guard(filter, fur_mode);
+  __imp__sub_82456ED8(ctx, base);
+}
+
 #if !defined(DOA4_ROLLBACK)
+// gfx_RunDepthOfFieldPass fallback when DOA4_ROLLBACK is disabled (rollback builds chain
+// inside src/rollback/rb_render_skip_hooks.cpp).
+REX_HOOK_RAW(sub_82451F20) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr) {
+    __imp__sub_82451F20(ctx, base);
+    return;
+  }
+  const bool suppress_dof =
+      !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() &&
+      !doa4::native_render::CaptureGetLowSpecOptions().dof;
+  {
+    doa4::native_render::ScopedCaptureSuppress suppress(suppress_dof, true);
+    __imp__sub_82451F20(ctx, base);
+  }
+  if (suppress_dof) {
+    doa4::native_render::CaptureEnsurePostDofTargetPopulated(base);
+  }
+}
+
 // gfx_RunPhotoDepthOfFieldPass fallback when DOA4_ROLLBACK is disabled (rollback builds chain
 // inside src/rollback/rb_render_skip_hooks.cpp).
 REX_HOOK_RAW(sub_824524A8) {

@@ -215,9 +215,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   device_ = device;
   window_ = sdl_window;
 
-  const int32_t scale = std::clamp(rex::cvar::Query<int32_t>("resolution_scale"), 1, 4);
-  const uint32_t render_w = static_cast<uint32_t>(1280 * scale);
-  const uint32_t render_h = static_cast<uint32_t>(720 * scale);
+  const RenderExtent extent = ComputeNativeRenderExtent(
+      rex::cvar::Query<int32_t>("resolution_scale"),
+      rex::cvar::Query<int32_t>("doa4_native_scale_pct"));
+  const uint32_t render_w = extent.width;
+  const uint32_t render_h = extent.height;
   const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
   if (!backend_.Initialize(device_, render_w, render_h, shader_cache_dir)) {
     REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
@@ -237,9 +239,10 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     logged_backend_ = true;
     const char* backend_name = SDL_GetGPUDeviceDriver(device_);
     REXLOG_INFO(
-        "[doa4][NATIVE] SDL_GPU backend='{}' swapchain_format={} debug={} msaa=1 post_effect={}",
-        backend_name ? backend_name : "unknown", static_cast<int>(swap_fmt), debug_mode,
-        PostEffectName(GetPostEffect()));
+        "[doa4][NATIVE] SDL_GPU backend='{}' render={}x{} swapchain_format={} debug={} msaa=1 "
+        "post_effect={}",
+        backend_name ? backend_name : "unknown", render_w, render_h, static_cast<int>(swap_fmt),
+        debug_mode, PostEffectName(GetPostEffect()));
   }
 
   {

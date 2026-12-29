@@ -109,4 +109,55 @@ constexpr bool ShouldShutdownImGuiBackend(bool imgui_initialized,
   return imgui_initialized && has_imgui_ctx;
 }
 
+struct RenderExtent {
+  uint32_t width;
+  uint32_t height;
+  constexpr bool operator==(const RenderExtent&) const noexcept = default;
+};
+
+// Computes the native internal render target extent from resolution_scale (1..5) and
+// explicit doa4_native_scale_pct (0 = follow resolution_scale; >0 clamps to [50, 400]
+// with even dimensions).
+constexpr RenderExtent ComputeNativeRenderExtent(int32_t resolution_scale,
+                                                 int32_t scale_pct) noexcept {
+  if (scale_pct <= 0) {
+    const int32_t clamped_scale =
+        resolution_scale < 1 ? 1 : (resolution_scale > 5 ? 5 : resolution_scale);
+    return RenderExtent{
+        1280u * static_cast<uint32_t>(clamped_scale),
+        720u * static_cast<uint32_t>(clamped_scale),
+    };
+  }
+  const int32_t clamped_pct = scale_pct < 50 ? 50 : (scale_pct > 400 ? 400 : scale_pct);
+  const uint32_t pct = static_cast<uint32_t>(clamped_pct);
+  uint32_t width = (1280u * pct + 50u) / 100u;
+  uint32_t height = (720u * pct + 50u) / 100u;
+  width = (width + 1u) & ~1u;
+  height = (height + 1u) & ~1u;
+  return RenderExtent{width, height};
+}
+
+// Normalizes doa4_native_fur into [0, 2] (0 = Off, 1 = Half, 2 = Full).
+constexpr int32_t NormalizeNativeFurMode(int32_t raw) noexcept {
+  if (raw < 0) {
+    return 0;
+  }
+  if (raw > 2) {
+    return 2;
+  }
+  return raw;
+}
+
+// Returns whether a fur shell draw (shell_index 0..7) should be emitted on the host side.
+constexpr bool ShouldEmitNativeFurShell(int32_t fur_mode, uint32_t shell_index) noexcept {
+  const int32_t mode = NormalizeNativeFurMode(fur_mode);
+  if (mode == 0) {
+    return false;
+  }
+  if (mode == 1) {
+    return (shell_index & 1u) == 0u;
+  }
+  return true;
+}
+
 }  // namespace doa4::native_render

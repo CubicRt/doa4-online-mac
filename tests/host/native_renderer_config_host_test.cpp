@@ -21,20 +21,28 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::ComputeNativeRenderExtent;
 using doa4::native_render::ComputePresentRect;
 using doa4::native_render::DefaultShaderFormat;
 using doa4::native_render::IsNativeDriverName;
 using doa4::native_render::IsSwapchainDrawable;
 using doa4::native_render::kDriverName;
+using doa4::native_render::NormalizeNativeFurMode;
 using doa4::native_render::Platform;
 using doa4::native_render::PresentRect;
+using doa4::native_render::RenderExtent;
 using doa4::native_render::ShaderFormatKind;
+using doa4::native_render::ShouldEmitNativeFurShell;
 using doa4::native_render::ShouldShutdownImGuiBackend;
 using doa4::native_render::ShouldStanddownUnlockedFps;
 using doa4::native_render::ShowUnlockedFpsRestartPrompt;
 
 constexpr bool RectEq(PresentRect a, PresentRect b) noexcept {
   return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+}
+
+constexpr bool ExtentEq(RenderExtent a, RenderExtent b) noexcept {
+  return a.width == b.width && a.height == b.height;
 }
 
 // Compile-time constexpr verification.
@@ -79,6 +87,35 @@ static_assert(ShouldShutdownImGuiBackend(true, true));
 static_assert(!ShouldShutdownImGuiBackend(false, true));
 static_assert(!ShouldShutdownImGuiBackend(true, false));
 static_assert(!ShouldShutdownImGuiBackend(false, false));
+
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 0), {1280u, 720u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(2, 0), {2560u, 1440u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(5, 0), {6400u, 3600u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(0, 0), {1280u, 720u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(9, 0), {6400u, 3600u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(2, 50), {640u, 360u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 75), {960u, 540u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 100), {1280u, 720u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 200), {2560u, 1440u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 300), {3840u, 2160u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 400), {5120u, 2880u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 10), {640u, 360u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 999), {5120u, 2880u}));
+
+static_assert(NormalizeNativeFurMode(-1) == 0);
+static_assert(NormalizeNativeFurMode(0) == 0);
+static_assert(NormalizeNativeFurMode(1) == 1);
+static_assert(NormalizeNativeFurMode(2) == 2);
+static_assert(NormalizeNativeFurMode(7) == 2);
+
+static_assert(!ShouldEmitNativeFurShell(0, 0u));
+static_assert(!ShouldEmitNativeFurShell(0, 1u));
+static_assert(ShouldEmitNativeFurShell(1, 0u));
+static_assert(!ShouldEmitNativeFurShell(1, 1u));
+static_assert(ShouldEmitNativeFurShell(1, 6u));
+static_assert(!ShouldEmitNativeFurShell(1, 7u));
+static_assert(ShouldEmitNativeFurShell(2, 0u));
+static_assert(ShouldEmitNativeFurShell(2, 7u));
 
 void TestIsNativeDriverName() {
   CHECK(kDriverName == "doa4_native");
@@ -150,6 +187,57 @@ void TestShouldShutdownImGuiBackend() {
   CHECK(ShouldShutdownImGuiBackend(false, false) == false);
 }
 
+void TestComputeNativeRenderExtent() {
+  // scale_pct == 0 follows resolution_scale clamped to [1, 5].
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 0), {1280u, 720u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(2, 0), {2560u, 1440u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(3, 0), {3840u, 2160u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(4, 0), {5120u, 2880u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(5, 0), {6400u, 3600u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(0, 0), {1280u, 720u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(-3, 0), {1280u, 720u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(9, 0), {6400u, 3600u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(2, -50), {2560u, 1440u}));
+
+  // Explicit scale_pct overrides resolution_scale and clamps to [50, 400].
+  CHECK(ExtentEq(ComputeNativeRenderExtent(4, 50), {640u, 360u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 75), {960u, 540u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(3, 100), {1280u, 720u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 150), {1920u, 1080u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 200), {2560u, 1440u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 300), {3840u, 2160u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 400), {5120u, 2880u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(2, 10), {640u, 360u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(2, 49), {640u, 360u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 401), {5120u, 2880u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 999), {5120u, 2880u}));
+
+  // Arbitrary intermediate scale percentages always produce positive even dimensions.
+  for (int32_t pct = 50; pct <= 400; ++pct) {
+    const RenderExtent e = ComputeNativeRenderExtent(1, pct);
+    CHECK(e.width >= 640u && e.width <= 5120u && (e.width & 1u) == 0u);
+    CHECK(e.height >= 360u && e.height <= 2880u && (e.height & 1u) == 0u);
+  }
+}
+
+void TestFurShellPolicy() {
+  CHECK(NormalizeNativeFurMode(-100) == 0);
+  CHECK(NormalizeNativeFurMode(-1) == 0);
+  CHECK(NormalizeNativeFurMode(0) == 0);
+  CHECK(NormalizeNativeFurMode(1) == 1);
+  CHECK(NormalizeNativeFurMode(2) == 2);
+  CHECK(NormalizeNativeFurMode(3) == 2);
+  CHECK(NormalizeNativeFurMode(99) == 2);
+
+  for (uint32_t shell = 0u; shell < 8u; ++shell) {
+    CHECK(!ShouldEmitNativeFurShell(0, shell));
+    CHECK(!ShouldEmitNativeFurShell(-5, shell));
+    CHECK(ShouldEmitNativeFurShell(1, shell) == ((shell & 1u) == 0u));
+    CHECK(ShouldEmitNativeFurShell(2, shell));
+    CHECK(ShouldEmitNativeFurShell(9, shell));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -160,6 +248,8 @@ int main() {
   TestComputePresentRect();
   TestIsSwapchainDrawable();
   TestShouldShutdownImGuiBackend();
+  TestComputeNativeRenderExtent();
+  TestFurShellPolicy();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
