@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <format>
+#include <span>
 #include <string>
 #include <unordered_set>
 
@@ -77,6 +78,22 @@ bool IsEnvFlagEnabled(const char* name) noexcept {
 #endif
 }
 
+bool IsEnvFlagDefaultTrue(const char* name) noexcept {
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&value, &len, name) != 0 || value == nullptr) {
+    return true;
+  }
+  const bool disabled = (value[0] == '0' && value[1] == '\0');
+  std::free(value);
+  return !disabled;
+#else
+  const char* value = std::getenv(name);
+  return !(value != nullptr && value[0] == '0' && value[1] == '\0');
+#endif
+}
+
 class ScopedImGuiContext {
  public:
   explicit ScopedImGuiContext(ImGuiContext* ctx) : previous_(ImGui::GetCurrentContext()) {
@@ -114,9 +131,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   last_swap_ordinal_.store(0, std::memory_order_release);
   detached_tex_failed_cap_.store(0, std::memory_order_release);
   watch_arms_.store(0u, std::memory_order_release);
+  soft_watch_hits_.store(0u, std::memory_order_release);
   write_faults_.store(0u, std::memory_order_release);
   write_faults_total_.store(0u, std::memory_order_release);
   backend_frames_executed_.store(0u, std::memory_order_release);
+  soft_watch_enabled_ = IsEnvFlagDefaultTrue("DOA4_SOFT_WATCH");
   timing_window_.Reset();
   {
     std::lock_guard<std::mutex> lock(timing_stats_mutex_);
@@ -242,7 +261,13 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   vsync_thread_ = rex::ScopeGuard{};
   write_watch_.store(nullptr, std::memory_order_release);
   write_watch_guard_ = rex::ScopeGuard{};
-  write_tracker_.Reset();
+  {
+    std::lock_guard<std::mutex> watch_lock(watch_range_mutex_);
+    write_tracker_.Reset();
+    soft_ranges_scratch_.clear();
+    hard_promote_scratch_.clear();
+    hard_promote_ranges_scratch_.clear();
+  }
   physical_memory_.store(nullptr, std::memory_order_release);
   guest_interrupts_ = nullptr;
   detached_tex_failed_cap_.fetch_add(CaptureGetTexFailedCount(), std::memory_order_relaxed);
@@ -575,21 +600,60 @@ void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t l
   if (clamped_len == 0u) {
     return;
   }
-  rex::IPhysicalWriteWatch* w = write_watch_.load(std::memory_order_acquire);
-  if (w == nullptr) {
+  if (write_watch_.load(std::memory_order_acquire) == nullptr) {
     return;
   }
-  // Serialize MarkWatchedRange + WatchPhysicalWrites across callers so a second caller never
+  // Serialize MarkWatchedRange + WatchPhysicalWrites[Soft] across callers so a second caller never
   // observes already-watched=true before the OS write watch is actually armed. Lock order is
   // strictly watch_range_mutex_ -> SDK watch_mutex_ (OnPhysicalWrite never takes this mutex).
   // A concurrent sibling-page unwatch between MarkWatchedRange and WatchPhysicalWrites can only
   // fail safe (setting dirty_pages_ and re-arming PAGE_READONLY conservatively).
   std::lock_guard<std::mutex> watch_lock(watch_range_mutex_);
+  rex::IPhysicalWriteWatch* w = write_watch_.load(std::memory_order_acquire);
+  if (w == nullptr) {
+    return;
+  }
   if (!write_tracker_.MarkWatchedRange(phys_addr, clamped_len)) {
     return;
   }
   watch_arms_.fetch_add(1u, std::memory_order_relaxed);
-  w->WatchPhysicalWrites(rex::PhysicalRange{phys_addr, clamped_len});
+  const rex::PhysicalRange range{phys_addr, clamped_len};
+  if (soft_watch_enabled_) {
+    soft_ranges_scratch_.clear();
+    w->WatchPhysicalWritesSoft(std::span<const rex::PhysicalRange>(&range, 1u),
+                               soft_ranges_scratch_);
+    if (!soft_ranges_scratch_.empty()) {
+      for (const rex::PhysicalRange& sr : soft_ranges_scratch_) {
+        write_tracker_.NoteSoftWatchedRange(sr.address, sr.length);
+      }
+      soft_watch_hits_.fetch_add(static_cast<uint64_t>(soft_ranges_scratch_.size()),
+                                 std::memory_order_relaxed);
+    }
+  } else {
+    w->WatchPhysicalWrites(range);
+  }
+}
+
+void Doa4NativeGraphicsDriver::EndSoftWatchFrame() {
+  if (!soft_watch_enabled_) {
+    return;
+  }
+  std::lock_guard<std::mutex> watch_lock(watch_range_mutex_);
+  rex::IPhysicalWriteWatch* w = write_watch_.load(std::memory_order_acquire);
+  if (w == nullptr) {
+    return;
+  }
+  write_tracker_.EndSoftWatchFrame(hard_promote_scratch_);
+  if (!hard_promote_scratch_.empty()) {
+    hard_promote_ranges_scratch_.clear();
+    hard_promote_ranges_scratch_.reserve(hard_promote_scratch_.size());
+    for (const auto& [addr, len] : hard_promote_scratch_) {
+      hard_promote_ranges_scratch_.push_back(rex::PhysicalRange{addr, len});
+    }
+    watch_arms_.fetch_add(static_cast<uint64_t>(hard_promote_ranges_scratch_.size()),
+                          std::memory_order_relaxed);
+    w->WatchPhysicalWrites(std::span<const rex::PhysicalRange>(hard_promote_ranges_scratch_));
+  }
 }
 
 void Doa4NativeGraphicsDriver::RegisterGuestShader(uint32_t handle, ParsedGuestShader shader) {
@@ -711,6 +775,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   }
   cap_tel.Accumulate(CaptureGetTelemetry());
   const uint64_t watch_arms = watch_arms_.exchange(0u, std::memory_order_relaxed);
+  const uint64_t soft_hits = soft_watch_hits_.exchange(0u, std::memory_order_relaxed);
   const uint64_t write_faults = write_faults_.exchange(0u, std::memory_order_relaxed);
   const uint64_t write_faults_total = write_faults_total_.exchange(0u, std::memory_order_relaxed);
   if (device_) {
@@ -736,16 +801,17 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         ComputeNativeAvgKbPerFrame(cap_tel.inline_vb_bytes_total, cap_tel.capture_frames);
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} untile_ms={:.1f} watch_arms={} "
-        "write_faults={}/{} evict_kind=tex:{}/vb:{}/ib:{}/rt:{}/sh:{} "
+        "soft_hits={} write_faults={}/{} evict_kind=tex:{}/vb:{}/ib:{}/rt:{}/sh:{} "
         "destroy_evict=vb:{}/ib:{}/tex:{}/rt:{} dirty=vb_big:{}(max={}B)/ib:{}/tex:{} "
-        "stream_vb=hits:{}/prom:{}/dem:{} avg_kb=const:{:.1f}/inline_vb:{:.1f}",
-        exec_cpu_ms, untile_ms, watch_arms, write_faults, write_faults_total, stats.evictions_tex,
-        stats.evictions_vb, stats.evictions_ib, stats.evictions_rt, stats.evictions_shader,
-        cap_tel.destroy_vb_evicts, cap_tel.destroy_ib_evicts, cap_tel.destroy_tex_evicts,
-        cap_tel.destroy_rt_evicts, cap_tel.dirty_vb_over_cap_count, cap_tel.max_dirty_vb_bytes,
-        cap_tel.dirty_ib_count, cap_tel.dirty_tex_count, cap_tel.stream_vb_hits,
-        cap_tel.stream_vb_promotions, cap_tel.stream_vb_demotions, avg_const_kb,
-        avg_inline_vb_kb);
+        "stream_vb=hits:{}/prom:{}/dem:{} midmut={}(max={}B) avg_kb=const:{:.1f}/inline_vb:{:.1f}",
+        exec_cpu_ms, untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
+        stats.evictions_tex, stats.evictions_vb, stats.evictions_ib, stats.evictions_rt,
+        stats.evictions_shader, cap_tel.destroy_vb_evicts, cap_tel.destroy_ib_evicts,
+        cap_tel.destroy_tex_evicts, cap_tel.destroy_rt_evicts, cap_tel.dirty_vb_over_cap_count,
+        cap_tel.max_dirty_vb_bytes, cap_tel.dirty_ib_count, cap_tel.dirty_tex_count,
+        cap_tel.stream_vb_hits, cap_tel.stream_vb_promotions, cap_tel.stream_vb_demotions,
+        cap_tel.stream_vb_midframe_mutations, cap_tel.max_stream_vb_midframe_mut_bytes,
+        avg_const_kb, avg_inline_vb_kb);
     backend_.Shutdown();
     for (const auto& [tex, info] : overlay_textures_) {
       (void)info;

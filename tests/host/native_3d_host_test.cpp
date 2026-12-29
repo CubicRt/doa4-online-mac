@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,7 @@ int g_failures = 0;
   } while (0)
 
 using doa4::native_render::AppendEvictions;
+using doa4::native_render::ApplyBufVersion;
 using doa4::native_render::BackendEvictionFeedback;
 using doa4::native_render::BufferArenaAlloc;
 using doa4::native_render::BufferUploadCmd;
@@ -1734,11 +1736,14 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   CHECK(bad_win.RecordSample(1000001000LL, 1000u, 1u, 1u));
   CHECK(bad_win.Snapshot().window_frames == 3u);
 
-  // CaptureTelemetry::Accumulate sums counters and takes max of max_dirty_vb_bytes.
+  // CaptureTelemetry::Accumulate sums counters and takes max of max_dirty_vb_bytes
+  // and max_stream_vb_midframe_mut_bytes.
   CaptureTelemetry a{};
   a.stream_vb_hits = 10u;
   a.stream_vb_promotions = 2u;
   a.stream_vb_demotions = 1u;
+  a.stream_vb_midframe_mutations = 4u;
+  a.max_stream_vb_midframe_mut_bytes = 32768u;
   a.max_dirty_vb_bytes = 512000u;
   a.dirty_vb_over_cap_count = 3u;
   a.dirty_ib_count = 4u;
@@ -1756,6 +1761,8 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   b.stream_vb_hits = 20u;
   b.stream_vb_promotions = 3u;
   b.stream_vb_demotions = 2u;
+  b.stream_vb_midframe_mutations = 6u;
+  b.max_stream_vb_midframe_mut_bytes = 16384u;  // smaller than a -> keep a's max
   b.max_dirty_vb_bytes = 262144u;  // smaller than a -> keep a's max
   b.dirty_vb_over_cap_count = 1u;
   b.dirty_ib_count = 2u;
@@ -1773,6 +1780,8 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   CHECK(a.stream_vb_hits == 30u);
   CHECK(a.stream_vb_promotions == 5u);
   CHECK(a.stream_vb_demotions == 3u);
+  CHECK(a.stream_vb_midframe_mutations == 10u);
+  CHECK(a.max_stream_vb_midframe_mut_bytes == 32768u);
   CHECK(a.max_dirty_vb_bytes == 512000u);
   CHECK(a.dirty_vb_over_cap_count == 4u);
   CHECK(a.dirty_ib_count == 6u);
@@ -1788,8 +1797,270 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
 
   CaptureTelemetry c{};
   c.max_dirty_vb_bytes = 1048576u;  // larger than a -> update max
+  c.max_stream_vb_midframe_mut_bytes = 65536u;
   a.Accumulate(c);
   CHECK(a.max_dirty_vb_bytes == 1048576u);
+  CHECK(a.max_stream_vb_midframe_mut_bytes == 65536u);
+}
+
+void TestPhysicalDirtyPageTrackerSoftWatch() {
+  static_assert(PhysicalDirtyPageTracker::kSoftWatchFrames == 8u);
+
+  PhysicalDirtyPageTracker tracker;
+  uint64_t soft_gen = 0u;
+  uint64_t hard_gen = 0u;
+  std::vector<std::pair<uint32_t, uint32_t>> promote;
+  std::vector<std::pair<uint32_t, uint32_t>> soft_dirty;
+  std::vector<std::pair<uint32_t, uint32_t>> hard_dirty;
+
+  // Fresh tracker: zero-length / OOB NoteSoftWatchedRange are safe no-ops; empty EndSoftWatchFrame
+  // emits no promotions and no soft dirty ranges.
+  CHECK(tracker.SoftDirtyGen() == 0u);
+  CHECK(!tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+  tracker.NoteSoftWatchedRange(0x1000u, 0u);
+  tracker.NoteSoftWatchedRange(0x20000000u, 4096u);
+  tracker.EndSoftWatchFrame(promote);
+  CHECK(promote.empty());
+  CHECK(tracker.SoftDirtyGen() == 0u);
+  CHECK(!tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+  tracker.Reset();
+
+  // Set up pages spanning word 0 and word 1:
+  // - kPageP (page 16): stays watched all 16 frames -> promotes to hard watch at frame 16.
+  // - kPageQ (page 18): watched frames 1..8, stopped using frames 9..16 -> NOT promoted at frame 16.
+  // - kPageR (page 22): watched frames 1..16, but rewritten on frame 10 via RecordWriteAndUnwatch
+  //   -> soft_pages_[0|1] cleared, stays soft at frame 16 (NOT promoted).
+  // - kPageS (page 20): first watched on frame 9 -> only ages to soft_pages_[1] at frame 16 (NOT promoted).
+  // - kPageCross (pages 63..64): contiguous across 64-bit word boundary -> coalesces to 8 KiB promote.
+  constexpr uint32_t kPageP = 16u * 4096u;
+  constexpr uint32_t kPageQ = 18u * 4096u;
+  constexpr uint32_t kPageS = 20u * 4096u;
+  constexpr uint32_t kPageR = 22u * 4096u;
+  constexpr uint32_t kPageCross = 63u * 4096u;
+
+  // Frames 1..7: each EndSoftWatchFrame produces soft dirty ranges for defensive refresh,
+  // clears watched_pages_, and emits no hard promotions. Repeated NoteSoftWatchedRange calls
+  // must NOT reset page age.
+  for (uint32_t frame = 1u; frame <= 7u; ++frame) {
+    CHECK(tracker.MarkWatchedRange(kPageP, 4096u));
+    tracker.NoteSoftWatchedRange(kPageP, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageQ, 4096u));
+    tracker.NoteSoftWatchedRange(kPageQ, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageR, 4096u));
+    tracker.NoteSoftWatchedRange(kPageR, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageCross, 8192u));
+    tracker.NoteSoftWatchedRange(kPageCross, 8192u);
+
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 4u);
+    CHECK(soft_dirty[0].first == kPageP && soft_dirty[0].second == kPageP + 4096u);
+    CHECK(soft_dirty[1].first == kPageQ && soft_dirty[1].second == kPageQ + 4096u);
+    CHECK(soft_dirty[2].first == kPageR && soft_dirty[2].second == kPageR + 4096u);
+    CHECK(soft_dirty[3].first == kPageCross && soft_dirty[3].second == kPageCross + 8192u);
+    CHECK(!tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+  }
+
+  // Frame 8: ages soft_pages_[0] -> soft_pages_[1], still no hard promotion yet, still soft-dirty.
+  {
+    CHECK(tracker.MarkWatchedRange(kPageP, 4096u));
+    tracker.NoteSoftWatchedRange(kPageP, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageQ, 4096u));
+    tracker.NoteSoftWatchedRange(kPageQ, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageR, 4096u));
+    tracker.NoteSoftWatchedRange(kPageR, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageCross, 8192u));
+    tracker.NoteSoftWatchedRange(kPageCross, 8192u);
+
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 4u);
+  }
+
+  // Frames 9..15:
+  // - P & Cross remain watched (NoteSoftWatchedRange must keep them in soft_pages_[1]).
+  // - Q is no longer watched (simulates stopped-using resource).
+  // - S is newly added on frame 9 into soft_pages_[0].
+  // - R gets a real write via RecordWriteAndUnwatch on frame 10, clearing soft_pages_[0] & [1]
+  //   so its subsequent NoteSoftWatchedRange starts fresh in soft_pages_[0].
+  for (uint32_t frame = 9u; frame <= 15u; ++frame) {
+    CHECK(tracker.MarkWatchedRange(kPageP, 4096u));
+    tracker.NoteSoftWatchedRange(kPageP, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageS, 4096u));
+    tracker.NoteSoftWatchedRange(kPageS, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageR, 4096u));
+    tracker.NoteSoftWatchedRange(kPageR, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageCross, 8192u));
+    tracker.NoteSoftWatchedRange(kPageCross, 8192u);
+
+    if (frame == 10u) {
+      uint32_t u_addr = 0u;
+      uint32_t u_len = 0u;
+      CHECK(tracker.RecordWriteAndUnwatch(kPageR, 4096u, true, u_addr, u_len));
+      CHECK(u_addr == kPageR && u_len == 4096u);
+      CHECK(tracker.DrainDirtyPages(hard_gen, hard_dirty));
+      CHECK(hard_dirty.size() == 1u && hard_dirty[0].first == kPageR);
+      // Re-watch R after the write -> enters soft_pages_[0] fresh!
+      CHECK(tracker.MarkWatchedRange(kPageR, 4096u));
+      tracker.NoteSoftWatchedRange(kPageR, 4096u);
+    }
+
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    // P, S, R, Cross (Q is unwatched and must NOT appear).
+    CHECK(soft_dirty.size() == 4u);
+    CHECK(soft_dirty[0].first == kPageP && soft_dirty[0].second == kPageP + 4096u);
+    CHECK(soft_dirty[1].first == kPageS && soft_dirty[1].second == kPageS + 4096u);
+    CHECK(soft_dirty[2].first == kPageR && soft_dirty[2].second == kPageR + 4096u);
+    CHECK(soft_dirty[3].first == kPageCross && soft_dirty[3].second == kPageCross + 8192u);
+  }
+
+  // Frame 16: promotes ONLY still-watched aged pages (kPageP and coalesced kPageCross).
+  // Q (unwatched), S (added frame 9), and R (rewritten frame 10) must NOT promote!
+  {
+    CHECK(tracker.MarkWatchedRange(kPageP, 4096u));
+    tracker.NoteSoftWatchedRange(kPageP, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageS, 4096u));
+    tracker.NoteSoftWatchedRange(kPageS, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageR, 4096u));
+    tracker.NoteSoftWatchedRange(kPageR, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageCross, 8192u));
+    tracker.NoteSoftWatchedRange(kPageCross, 8192u);
+
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.size() == 2u);
+    CHECK(promote[0].first == kPageP && promote[0].second == 4096u);
+    CHECK(promote[1].first == kPageCross && promote[1].second == 8192u);
+
+    // Promoted pages stay marked watched so host hard-watch state matches watched_pages_,
+    // while still-soft S & R and unwatched Q are not marked watched.
+    CHECK(!tracker.MarkWatchedRange(kPageP, 4096u));
+    CHECK(!tracker.MarkWatchedRange(kPageCross, 8192u));
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 4u);
+  }
+
+  // Frame 17 (without re-watching S/R): promoted pages P & Cross have exited soft_pages_,
+  // so EndSoftWatchFrame produces zero promotions and zero soft dirty ranges.
+  {
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(!tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+
+    // Hard write to promoted kPageP still triggers RecordWriteAndUnwatch -> DrainDirtyPages!
+    uint32_t u_addr = 0u;
+    uint32_t u_len = 0u;
+    CHECK(tracker.RecordWriteAndUnwatch(kPageP, 4096u, true, u_addr, u_len));
+    CHECK(u_addr == kPageP && u_len == 4096u);
+    CHECK(tracker.DrainDirtyPages(hard_gen, hard_dirty));
+    CHECK(hard_dirty.size() == 1u && hard_dirty[0].first == kPageP);
+  }
+
+  // Widened !exact RecordWriteAndUnwatch clears soft_pages_ across the enclosing 64 KiB block.
+  {
+    tracker.Reset();
+    soft_gen = 0u;
+    constexpr uint32_t kBlockPage = 32u * 4096u;  // page 32 (block 2: pages 32..47)
+    for (uint32_t frame = 1u; frame <= 8u; ++frame) {
+      CHECK(tracker.MarkWatchedRange(kBlockPage, 4096u));
+      tracker.NoteSoftWatchedRange(kBlockPage, 4096u);
+      tracker.EndSoftWatchFrame(promote);
+      CHECK(promote.empty());
+      (void)tracker.DrainSoftDirtyPages(soft_gen, soft_dirty);
+    }
+    // Page 32 is now in soft_pages_[1]. Write to sibling page 35 with exact=false -> clears block 2!
+    CHECK(tracker.MarkWatchedRange(kBlockPage, 4096u));
+    tracker.NoteSoftWatchedRange(kBlockPage, 4096u);
+    uint32_t u_addr = 0u;
+    uint32_t u_len = 0u;
+    CHECK(tracker.RecordWriteAndUnwatch(35u * 4096u, 4096u, false, u_addr, u_len));
+    CHECK(u_addr == kBlockPage && u_len == 64u * 1024u);
+    // Re-watch for frames 9..16 -> must NOT promote at frame 16 because age was cleared!
+    for (uint32_t frame = 9u; frame <= 16u; ++frame) {
+      CHECK(tracker.MarkWatchedRange(kBlockPage, 4096u));
+      tracker.NoteSoftWatchedRange(kBlockPage, 4096u);
+      tracker.EndSoftWatchFrame(promote);
+      CHECK(promote.empty());
+      (void)tracker.DrainSoftDirtyPages(soft_gen, soft_dirty);
+    }
+  }
+
+  // Reset clears soft_pages_, soft_dirty_pages_, soft_dirty_gen_, and frame counter.
+  {
+    CHECK(tracker.MarkWatchedRange(kPageP, 4096u));
+    tracker.NoteSoftWatchedRange(kPageP, 4096u);
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(tracker.SoftDirtyGen() > 0u);
+    tracker.Reset();
+    CHECK(tracker.SoftDirtyGen() == 0u);
+    soft_gen = 0u;
+    CHECK(!tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(tracker.SoftDirtyGen() == 0u);
+  }
+}
+
+void TestApplyBufVersionAndFallbackKeyUniqueness() {
+  static_assert(ApplyBufVersion(0x123456789ABCDEF0ULL, 0u) == 0x123456789ABCDEF0ULL);
+  static_assert(ApplyBufVersion(0x123456789ABCDEF0ULL, 1u) != 0x123456789ABCDEF0ULL);
+  static_assert(ApplyBufVersion(0x123456789ABCDEF0ULL, 1u) !=
+                ApplyBufVersion(0x123456789ABCDEF0ULL, 2u));
+
+  // Verify monotonic per-draw fallback keys never collide with base_key, 0, or each other.
+  const uint64_t base_keys[] = {
+      0u,
+      1u,
+      0xCBF29CE484222325ULL,
+      0x0123456789ABCDEFULL,
+      0xFFFFFFFFFFFFFFFFULL,
+  };
+  for (uint64_t base_key : base_keys) {
+    CHECK(ApplyBufVersion(base_key, 0u) == base_key);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(256u);
+    for (uint64_t ver = 1u; ver <= 256u; ++ver) {
+      const uint64_t k = ApplyBufVersion(base_key, ver);
+      CHECK(k != 0u);
+      CHECK(k != base_key);
+      CHECK(seen.insert(k).second);
+    }
+  }
+
+  // Distinct base keys under the same version produce distinct keys.
+  CHECK(ApplyBufVersion(0x1111u, 7u) != ApplyBufVersion(0x2222u, 7u));
+
+  // Simulate multiple mid-frame mutations of the same streaming VB and IB hitting inline cap
+  // fallback: each draw allocates ApplyBufVersion(base_key, next_ver++), so CoalesceBufferUploads
+  // retains every draw's distinct snapshot instead of overwriting earlier draws.
+  uint64_t next_ver = 1u;
+  constexpr uint64_t kVbBase = 0xAABBCCDDEEFF0011ULL;
+  constexpr uint64_t kIbBase = 0x1122334455667788ULL;
+  std::vector<BufferUploadCmd> pending;
+  std::vector<uint64_t> vb_keys;
+  std::vector<uint64_t> ib_keys;
+  for (uint32_t d = 0u; d < 24u; ++d) {
+    const uint64_t vk = ApplyBufVersion(kVbBase, next_ver++);
+    const uint64_t ik = ApplyBufVersion(kIbBase, next_ver++);
+    vb_keys.push_back(vk);
+    ib_keys.push_back(ik);
+    std::vector<BufferUploadCmd> draw_in;
+    draw_in.push_back(BufferUploadCmd{vk, 0x01000000u, false, {static_cast<uint8_t>(d), 0xAAu}});
+    draw_in.push_back(BufferUploadCmd{ik, 0x02000000u, true, {static_cast<uint8_t>(d), 0xBBu}});
+    CoalesceBufferUploads(pending, std::move(draw_in));
+  }
+  CHECK(pending.size() == 48u);
+  for (uint32_t d = 0u; d < 24u; ++d) {
+    const BufferUploadCmd& vb_cmd = pending[static_cast<size_t>(d) * 2u];
+    const BufferUploadCmd& ib_cmd = pending[static_cast<size_t>(d) * 2u + 1u];
+    CHECK(!vb_cmd.is_index && vb_cmd.key == vb_keys[d] && vb_cmd.phys_addr == 0x01000000u &&
+          vb_cmd.data[0] == static_cast<uint8_t>(d));
+    CHECK(ib_cmd.is_index && ib_cmd.key == ib_keys[d] && ib_cmd.phys_addr == 0x02000000u &&
+          ib_cmd.data[0] == static_cast<uint8_t>(d));
+  }
 }
 
 }  // namespace
@@ -1813,6 +2084,8 @@ int main() {
   TestResolveRtAliasSwizzleAndSigns();
   TestPackTexBorderFlags();
   TestNativeFrameTimingWindowAndTelemetryHelpers();
+  TestPhysicalDirtyPageTrackerSoftWatch();
+  TestApplyBufVersionAndFallbackKeyUniqueness();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

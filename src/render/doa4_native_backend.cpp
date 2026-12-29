@@ -2965,11 +2965,6 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       has_vs_c0 = false;
       has_ps_c0 = false;
     }
-
-    void ResetCmdUniforms() noexcept {
-      has_vs_c0 = false;
-      has_ps_c0 = false;
-    }
   };
   PassBindState pass_state{};
 
@@ -3059,7 +3054,6 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       return true;
     }
     end_pass();
-    pass_state.ResetCmdUniforms();
     if (!SDL_SubmitGPUCommandBuffer(cmd)) {
       cmd = nullptr;
       return false;

@@ -72,6 +72,8 @@ struct CaptureTelemetry {
   uint64_t stream_vb_hits = 0u;
   uint64_t stream_vb_promotions = 0u;
   uint64_t stream_vb_demotions = 0u;
+  uint64_t stream_vb_midframe_mutations = 0u;
+  uint64_t max_stream_vb_midframe_mut_bytes = 0u;
   uint64_t max_dirty_vb_bytes = 0u;
   uint64_t dirty_vb_over_cap_count = 0u;
   uint64_t dirty_ib_count = 0u;
@@ -89,6 +91,10 @@ struct CaptureTelemetry {
     stream_vb_hits += other.stream_vb_hits;
     stream_vb_promotions += other.stream_vb_promotions;
     stream_vb_demotions += other.stream_vb_demotions;
+    stream_vb_midframe_mutations += other.stream_vb_midframe_mutations;
+    if (other.max_stream_vb_midframe_mut_bytes > max_stream_vb_midframe_mut_bytes) {
+      max_stream_vb_midframe_mut_bytes = other.max_stream_vb_midframe_mut_bytes;
+    }
     if (other.max_dirty_vb_bytes > max_dirty_vb_bytes) {
       max_dirty_vb_bytes = other.max_dirty_vb_bytes;
     }

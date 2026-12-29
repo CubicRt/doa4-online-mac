@@ -672,6 +672,22 @@ struct BufferUploadCmd {
   std::vector<uint8_t> data;
 };
 
+// Derives a distinct non-zero buffer cache key for versioned or per-draw overflow fallback
+// uploads from a stable base_key and monotonic version counter (version 0 returns base_key).
+constexpr uint64_t ApplyBufVersion(uint64_t base_key, uint64_t version) noexcept {
+  if (version == 0u) {
+    return base_key;
+  }
+  uint64_t h = base_key ^ (version * 0x9E3779B97F4A7C15ULL);
+  h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+  h = (h ^ (h >> 27u)) * 0x94D049BB133111EBULL;
+  h = h ^ (h >> 31u);
+  if (h == 0u || h == base_key) {
+    h ^= 0x517CC1B727220A95ULL;
+  }
+  return h != 0u ? h : 1u;
+}
+
 // Merges incoming buffer uploads into pending, replacing matching keys with newer payloads while
 // preserving untouched earlier keys and insertion order (mirrors CoalesceTextureUploads).
 inline void CoalesceBufferUploads(std::vector<BufferUploadCmd>& pending,
@@ -1238,13 +1254,19 @@ class PhysicalDirtyPageTracker {
   static constexpr uint32_t kPhysicalMemorySize = 0x20000000u;
   static constexpr uint32_t kPhysicalPageCount = kPhysicalMemorySize >> kPhysicalPageShift;
   static constexpr uint32_t kPhysicalBitmapWords = kPhysicalPageCount >> 6u;
+  static constexpr uint32_t kSoftWatchFrames = 8u;
 
   void Reset() noexcept {
     for (uint32_t i = 0u; i < kPhysicalBitmapWords; ++i) {
       watched_pages_[i].store(0u, std::memory_order_relaxed);
       dirty_pages_[i].store(0u, std::memory_order_relaxed);
+      soft_pages_[0][i].store(0u, std::memory_order_relaxed);
+      soft_pages_[1][i].store(0u, std::memory_order_relaxed);
+      soft_dirty_pages_[i].store(0u, std::memory_order_relaxed);
     }
     dirty_gen_.store(0u, std::memory_order_release);
+    soft_dirty_gen_.store(0u, std::memory_order_release);
+    soft_watch_frames_ = 0u;
   }
 
   // Marks all 4 KiB pages covering [phys_addr, phys_addr + length) as watched.
@@ -1268,9 +1290,32 @@ class PhysicalDirtyPageTracker {
     return newly_watched;
   }
 
+  // Records pages returned as soft-watched by IPhysicalWriteWatch::WatchPhysicalWritesSoft.
+  // Pages already tracked in soft_pages_[0] | soft_pages_[1] keep their existing age so
+  // repeated frame-end refreshes do not postpone promotion to hard watches.
+  void NoteSoftWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
+    uint32_t first_page = 0u;
+    uint32_t last_page = 0u;
+    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6u;
+    const uint32_t last_word = last_page >> 6u;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      const uint64_t existing = soft_pages_[0][w].load(std::memory_order_acquire) |
+                                soft_pages_[1][w].load(std::memory_order_acquire);
+      const uint64_t add = mask & ~existing;
+      if (add != 0u) {
+        soft_pages_[0][w].fetch_or(add, std::memory_order_acq_rel);
+      }
+    }
+  }
+
   // Atomically clears watched bits across the write range (widened to enclosing 64 KiB / 16-page
-  // blocks when !exact), records any previously-watched pages into dirty_pages_, and outputs the
-  // aligned physical range for the SDK write watch to unprotect.
+  // blocks when !exact), clears soft-watch bits so actively rewritten pages remain soft-watched,
+  // records any previously-watched pages into dirty_pages_, and outputs the aligned physical
+  // range for the SDK write watch to unprotect.
   bool RecordWriteAndUnwatch(uint32_t phys_addr,
                              uint32_t length,
                              bool exact,
@@ -1293,6 +1338,8 @@ class PhysicalDirtyPageTracker {
     for (uint32_t w = first_word; w <= last_word; ++w) {
       const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
       const uint64_t prev = watched_pages_[w].fetch_and(~mask, std::memory_order_acq_rel);
+      soft_pages_[0][w].fetch_and(~mask, std::memory_order_acq_rel);
+      soft_pages_[1][w].fetch_and(~mask, std::memory_order_acq_rel);
       const uint64_t hit = prev & mask;
       if (hit != 0u) {
         dirty_pages_[w].fetch_or(hit, std::memory_order_acq_rel);
@@ -1307,6 +1354,70 @@ class PhysicalDirtyPageTracker {
     return overlapped;
   }
 
+  // Advances the soft-watch frame counter, invalidates currently soft-watched pages for next-frame
+  // defensive refresh via soft_dirty_pages_, and every kSoftWatchFrames ages soft_pages_[0] -> [1]
+  // while promoting still-watched aged pages to hard watches in out_promote_to_hard_ranges as
+  // coalesced ascending (phys_addr, byte_len) pairs.
+  void EndSoftWatchFrame(std::vector<std::pair<uint32_t, uint32_t>>& out_promote_to_hard_ranges) {
+    out_promote_to_hard_ranges.clear();
+    const bool age = (++soft_watch_frames_ % kSoftWatchFrames) == 0u;
+    bool any_soft_dirty = false;
+    for (uint32_t w = 0u; w < kPhysicalBitmapWords; ++w) {
+      const uint64_t s0 = soft_pages_[0][w].load(std::memory_order_relaxed);
+      const uint64_t s1 = soft_pages_[1][w].load(std::memory_order_relaxed);
+      if ((s0 | s1) == 0u) {
+        continue;
+      }
+      if (age) {
+        const uint64_t old = soft_pages_[1][w].exchange(0u, std::memory_order_acq_rel);
+        const uint64_t cur = soft_pages_[0][w].exchange(0u, std::memory_order_acq_rel);
+        if (cur != 0u) {
+          soft_pages_[1][w].fetch_or(cur, std::memory_order_acq_rel);
+        }
+        const uint64_t watched = watched_pages_[w].load(std::memory_order_acquire);
+        const uint64_t promote = old & watched;
+        if (promote != 0u) {
+          const uint32_t base_page = w << 6u;
+          uint64_t bits = promote;
+          while (bits != 0u) {
+            const uint32_t tz = static_cast<uint32_t>(std::countr_zero(bits));
+            const uint32_t page_addr = (base_page + tz) << kPhysicalPageShift;
+            bits &= (bits - 1u);
+            if (!out_promote_to_hard_ranges.empty() &&
+                out_promote_to_hard_ranges.back().first +
+                        out_promote_to_hard_ranges.back().second ==
+                    page_addr) {
+              out_promote_to_hard_ranges.back().second += kPhysicalPageSize;
+            } else {
+              out_promote_to_hard_ranges.emplace_back(page_addr, kPhysicalPageSize);
+            }
+          }
+          watched_pages_[w].fetch_or(promote, std::memory_order_acq_rel);
+          soft_dirty_pages_[w].fetch_or(promote, std::memory_order_acq_rel);
+          any_soft_dirty = true;
+        }
+        const uint64_t still_soft = (cur & ~old) & watched;
+        if (still_soft != 0u) {
+          watched_pages_[w].fetch_and(~still_soft, std::memory_order_acq_rel);
+          soft_dirty_pages_[w].fetch_or(still_soft, std::memory_order_acq_rel);
+          any_soft_dirty = true;
+        }
+      } else {
+        const uint64_t soft = s0 | s1;
+        const uint64_t watched = watched_pages_[w].load(std::memory_order_acquire);
+        const uint64_t still_soft = soft & watched;
+        if (still_soft != 0u) {
+          watched_pages_[w].fetch_and(~still_soft, std::memory_order_acq_rel);
+          soft_dirty_pages_[w].fetch_or(still_soft, std::memory_order_acq_rel);
+          any_soft_dirty = true;
+        }
+      }
+    }
+    if (any_soft_dirty) {
+      soft_dirty_gen_.fetch_add(1u, std::memory_order_release);
+    }
+  }
+
   bool RecordWriteAndCheckOverlap(uint32_t phys_addr, uint32_t length) noexcept {
     uint32_t dummy_addr = 0u;
     uint32_t dummy_len = 0u;
@@ -1317,57 +1428,16 @@ class PhysicalDirtyPageTracker {
 
   bool DrainDirtyPages(uint64_t& io_last_gen,
                        std::vector<std::pair<uint32_t, uint32_t>>& out_ranges) {
-    out_ranges.clear();
-    const uint64_t cur_gen = dirty_gen_.load(std::memory_order_acquire);
-    if (cur_gen == io_last_gen) {
-      return false;
-    }
-    bool in_run = false;
-    uint32_t run_start_page = 0u;
-    uint32_t run_end_page = 0u;
-    for (uint32_t w = 0u; w < kPhysicalBitmapWords; ++w) {
-      if (dirty_pages_[w].load(std::memory_order_relaxed) == 0u) {
-        if (in_run) {
-          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
-                                  run_end_page << kPhysicalPageShift);
-          in_run = false;
-        }
-        continue;
-      }
-      uint64_t bits = dirty_pages_[w].exchange(0u, std::memory_order_acq_rel);
-      if (bits == 0u) {
-        if (in_run) {
-          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
-                                  run_end_page << kPhysicalPageShift);
-          in_run = false;
-        }
-        continue;
-      }
-      const uint32_t base_page = w << 6u;
-      while (bits != 0u) {
-        const uint32_t tz = static_cast<uint32_t>(std::countr_zero(bits));
-        const uint32_t page = base_page + tz;
-        bits &= (bits - 1u);
-        if (!in_run) {
-          run_start_page = page;
-          run_end_page = page + 1u;
-          in_run = true;
-        } else if (page == run_end_page) {
-          ++run_end_page;
-        } else {
-          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
-                                  run_end_page << kPhysicalPageShift);
-          run_start_page = page;
-          run_end_page = page + 1u;
-        }
-      }
-    }
-    if (in_run) {
-      out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
-                              run_end_page << kPhysicalPageShift);
-    }
-    io_last_gen = cur_gen;
-    return !out_ranges.empty();
+    return DrainBitmapPages(dirty_pages_, dirty_gen_, io_last_gen, out_ranges);
+  }
+
+  uint64_t SoftDirtyGen() const noexcept {
+    return soft_dirty_gen_.load(std::memory_order_acquire);
+  }
+
+  bool DrainSoftDirtyPages(uint64_t& io_last_gen,
+                           std::vector<std::pair<uint32_t, uint32_t>>& out_ranges) {
+    return DrainBitmapPages(soft_dirty_pages_, soft_dirty_gen_, io_last_gen, out_ranges);
   }
 
   static bool RangesOverlapAny(
@@ -1420,9 +1490,70 @@ class PhysicalDirtyPageTracker {
     return (~uint64_t{0u} >> (63u - (hi - lo))) << lo;
   }
 
+  static bool DrainBitmapPages(std::atomic<uint64_t> (&pages)[kPhysicalBitmapWords],
+                               const std::atomic<uint64_t>& gen,
+                               uint64_t& io_last_gen,
+                               std::vector<std::pair<uint32_t, uint32_t>>& out_ranges) {
+    out_ranges.clear();
+    const uint64_t cur_gen = gen.load(std::memory_order_acquire);
+    if (cur_gen == io_last_gen) {
+      return false;
+    }
+    bool in_run = false;
+    uint32_t run_start_page = 0u;
+    uint32_t run_end_page = 0u;
+    for (uint32_t w = 0u; w < kPhysicalBitmapWords; ++w) {
+      if (pages[w].load(std::memory_order_relaxed) == 0u) {
+        if (in_run) {
+          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                                  run_end_page << kPhysicalPageShift);
+          in_run = false;
+        }
+        continue;
+      }
+      uint64_t bits = pages[w].exchange(0u, std::memory_order_acq_rel);
+      if (bits == 0u) {
+        if (in_run) {
+          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                                  run_end_page << kPhysicalPageShift);
+          in_run = false;
+        }
+        continue;
+      }
+      const uint32_t base_page = w << 6u;
+      while (bits != 0u) {
+        const uint32_t tz = static_cast<uint32_t>(std::countr_zero(bits));
+        const uint32_t page = base_page + tz;
+        bits &= (bits - 1u);
+        if (!in_run) {
+          run_start_page = page;
+          run_end_page = page + 1u;
+          in_run = true;
+        } else if (page == run_end_page) {
+          ++run_end_page;
+        } else {
+          out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                                  run_end_page << kPhysicalPageShift);
+          run_start_page = page;
+          run_end_page = page + 1u;
+        }
+      }
+    }
+    if (in_run) {
+      out_ranges.emplace_back(run_start_page << kPhysicalPageShift,
+                              run_end_page << kPhysicalPageShift);
+    }
+    io_last_gen = cur_gen;
+    return !out_ranges.empty();
+  }
+
   std::atomic<uint64_t> watched_pages_[kPhysicalBitmapWords]{};
   std::atomic<uint64_t> dirty_pages_[kPhysicalBitmapWords]{};
   std::atomic<uint64_t> dirty_gen_{0u};
+  std::atomic<uint64_t> soft_pages_[2][kPhysicalBitmapWords]{};
+  std::atomic<uint64_t> soft_dirty_pages_[kPhysicalBitmapWords]{};
+  std::atomic<uint64_t> soft_dirty_gen_{0u};
+  uint32_t soft_watch_frames_ = 0u;
 };
 
 // Pure telemetry formatting helpers (POSIX-testable).

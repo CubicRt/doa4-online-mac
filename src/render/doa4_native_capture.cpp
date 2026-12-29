@@ -312,6 +312,7 @@ struct CaptureState {
   std::unordered_set<uint32_t> pending_post_evict_rt_addrs{};
   uint64_t next_buf_version = 1u;
   uint64_t last_write_dirty_gen = 0u;
+  uint64_t last_soft_dirty_gen = 0u;
   uint64_t last_evicted_feedback_gen = 0u;
   std::vector<std::pair<uint32_t, uint32_t>> dirty_watch_ranges_scratch{};
   std::vector<uint64_t> evicted_tex_scratch{};
@@ -404,20 +405,6 @@ inline uint64_t ComputeIbKey(uint32_t phys,
   h = MixFnv1aU32(h, index_count);
   h = MixFnv1aU32(h, (is_32bit ? 1u : 0u) | (reset_enabled ? 2u : 0u) | (prim_type << 8u));
   h = MixFnv1aU32(h, reset_index);
-  return h != 0u ? h : 1u;
-}
-
-inline uint64_t ApplyBufVersion(uint64_t base_key, uint64_t version) noexcept {
-  if (version == 0u) {
-    return base_key;
-  }
-  uint64_t h = base_key ^ (version * 0x9E3779B97F4A7C15ULL);
-  h = (h ^ (h >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-  h = (h ^ (h >> 27u)) * 0x94D049BB133111EBULL;
-  h = h ^ (h >> 31u);
-  if (h == 0u || h == base_key) {
-    h ^= 0x517CC1B727220A95ULL;
-  }
   return h != 0u ? h : 1u;
 }
 
@@ -958,6 +945,41 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
   }
   const uint32_t start = static_cast<uint32_t>(s);
   const uint32_t end = static_cast<uint32_t>(e);
+  if (!state.frame_streaming_vb_slices.empty()) {
+    for (auto it = state.frame_streaming_vb_slices.begin();
+         it != state.frame_streaming_vb_slices.end();) {
+      const uint64_t sl_start = static_cast<uint64_t>(it->first.phys);
+      const uint64_t sl_end = sl_start + static_cast<uint64_t>(it->first.byte_size);
+      if (sl_start < e && sl_end > s) {
+        if (auto sit = state.streaming_vb_phys.find(it->first.phys);
+            sit != state.streaming_vb_phys.end()) {
+          sit->second.unchanged_frames = 0u;
+        }
+        it = state.frame_streaming_vb_slices.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (!state.frame_streaming_ib_slices.empty()) {
+    for (auto it = state.frame_streaming_ib_slices.begin();
+         it != state.frame_streaming_ib_slices.end();) {
+      const uint64_t idx_bytes = (it->first.flags & 1u) != 0u ? 4ull : 2ull;
+      const uint64_t sl_start = static_cast<uint64_t>(it->first.phys) +
+                                static_cast<uint64_t>(it->first.start_index) * idx_bytes;
+      const uint64_t sl_end =
+          sl_start + static_cast<uint64_t>(it->first.index_count) * idx_bytes;
+      if (sl_start < e && sl_end > s) {
+        if (auto sit = state.streaming_ib_phys.find(it->first.phys);
+            sit != state.streaming_ib_phys.end()) {
+          sit->second.unchanged_frames = 0u;
+        }
+        it = state.frame_streaming_ib_slices.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   std::unordered_set<uint32_t> dirty_tex_phys;
   for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
     const bool base_overlap = it->second.start < end && it->second.end > start;
@@ -1088,6 +1110,16 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
   if (auto sit = state.streaming_ib_phys.find(phys_base); sit != state.streaming_ib_phys.end()) {
     sit->second.unchanged_frames = 0u;
   }
+  if (!state.frame_streaming_ib_slices.empty()) {
+    for (auto it = state.frame_streaming_ib_slices.begin();
+         it != state.frame_streaming_ib_slices.end();) {
+      if (it->first.phys == phys_base) {
+        it = state.frame_streaming_ib_slices.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   bool erased_any = false;
   bool any_small_ib = false;
   const bool referenced = phys_base != 0u &&
@@ -1131,20 +1163,9 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
   }
 }
 
-void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
-  DrainBackendEvictionsLocked(state);
-  Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
-  if (drv == nullptr) {
-    return;
-  }
-  PhysicalDirtyPageTracker& tracker = drv->WriteTracker();
-  if (tracker.DirtyGen() == state.last_write_dirty_gen) {
-    return;
-  }
-  if (!tracker.DrainDirtyPages(state.last_write_dirty_gen, state.dirty_watch_ranges_scratch)) {
-    return;
-  }
-  const auto& dirty_ranges = state.dirty_watch_ranges_scratch;
+void ApplyDirtyWatchRangesLocked(CaptureState& state,
+                                 const std::vector<std::pair<uint32_t, uint32_t>>& dirty_ranges,
+                                 bool allow_stream_promotion) {
   std::unordered_set<uint32_t> dirty_tex_phys;
   for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
     const bool base_dirty = PhysicalDirtyPageTracker::RangesOverlapAny(
@@ -1192,7 +1213,7 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
       }
       if (vb_bytes > kMaxStreamingVbBytes) {
         state.telemetry.dirty_vb_over_cap_count += 1u;
-      } else if (phys_base != 0u && vb_bytes > 0u) {
+      } else if (allow_stream_promotion && phys_base != 0u && vb_bytes > 0u) {
         dirty_small_vb_phys.insert(phys_base);
       }
       const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
@@ -1237,7 +1258,8 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
       const uint64_t base_key = it->second.base_key;
       const uint32_t ib_bytes =
           (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (phys_base != 0u && ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
+      if (allow_stream_promotion && phys_base != 0u && ib_bytes > 0u &&
+          ib_bytes <= kMaxStreamingIbBytes) {
         dirty_small_ib_phys.insert(phys_base);
       }
       const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
@@ -1269,6 +1291,23 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
     ErasePendingBufUploadsForPhysLocked(state, phys_base, true);
     state.pending_evictions.push_back(
         EvictResourceCmd{EvictResourceCmd::Kind::kIndexBufPhys, phys_base, true});
+  }
+}
+
+void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
+  DrainBackendEvictionsLocked(state);
+  Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+  if (drv == nullptr) {
+    return;
+  }
+  PhysicalDirtyPageTracker& tracker = drv->WriteTracker();
+  if (tracker.DirtyGen() != state.last_write_dirty_gen &&
+      tracker.DrainDirtyPages(state.last_write_dirty_gen, state.dirty_watch_ranges_scratch)) {
+    ApplyDirtyWatchRangesLocked(state, state.dirty_watch_ranges_scratch, true);
+  }
+  if (tracker.SoftDirtyGen() != state.last_soft_dirty_gen &&
+      tracker.DrainSoftDirtyPages(state.last_soft_dirty_gen, state.dirty_watch_ranges_scratch)) {
+    ApplyDirtyWatchRangesLocked(state, state.dirty_watch_ranges_scratch, false);
   }
 }
 
@@ -1766,7 +1805,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       if (auto sit = state.streaming_vb_phys.find(phys); sit != state.streaming_vb_phys.end()) {
         StreamingVbEntry& sentry = sit->second;
         sentry.last_used_frame = state.frame_counter;
-        if (sentry.last_hash_frame != state.frame_counter) {
+        if ((state.frame_counter & 15u) == 0u && sentry.last_hash_frame != state.frame_counter) {
           const uint64_t content_hash = HashBufferBytes64(phys_bytes + phys, byte_size);
           if (sentry.last_hash_frame != std::numeric_limits<uint64_t>::max() &&
               sentry.last_byte_size == byte_size && sentry.last_content_hash == content_hash) {
@@ -1794,6 +1833,10 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
           } else {
             // Mutated within the same frame: keep marked active so demotion never triggers.
             sentry.unchanged_frames = 0u;
+            state.telemetry.stream_vb_midframe_mutations += 1u;
+            if (byte_size > state.telemetry.max_stream_vb_midframe_mut_bytes) {
+              state.telemetry.max_stream_vb_midframe_mut_bytes = byte_size;
+            }
           }
         }
         if (reused) {
@@ -1830,19 +1873,11 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     }
 
     const uint64_t vb_base_key = ComputeVbKey(phys, byte_size, endian);
-    uint64_t vb_version = 0u;
-    if (auto vit = state.active_vb_version.find(vb_base_key);
-        vit != state.active_vb_version.end()) {
-      vb_version = vit->second.version;
-    }
-    const uint64_t vb_key = ApplyBufVersion(vb_base_key, vb_version);
-    auto vb_it = state.uploaded_vb_keys.find(vb_key);
-    if (vb_it == state.uploaded_vb_keys.end()) {
-      if (!streaming_cap_fallback) {
-        if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
-          drv->WatchPhysicalRange(phys, byte_size);
-        }
-      }
+    uint64_t vb_key = 0u;
+    if (streaming_cap_fallback) {
+      // Unique per-draw fallback key: bypass uploaded_vb_keys lookup/insert so mid-frame
+      // mutations under inline-cap overflow never collide or silently reuse stale data.
+      vb_key = ApplyBufVersion(vb_base_key, state.next_buf_version++);
       BufferUploadCmd up{};
       up.key = vb_key;
       up.phys_addr = phys;
@@ -1850,21 +1885,40 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       up.data.resize(byte_size);
       std::memcpy(up.data.data(), phys_bytes + phys, byte_size);
       UpsertPendingBufUploadLocked(state, std::move(up));
-      state.uploaded_vb_keys.emplace(
-          vb_key, CachedVbSpan{phys, phys, phys + byte_size, vb_base_key, state.ref_epoch});
       if (phys != 0u) {
         state.frame_referenced_vb_phys.insert(phys);
+        state.pending_post_evict_vb_phys.insert(phys);
       }
-    } else if (vb_it->second.last_ref_epoch != state.ref_epoch) {
-      vb_it->second.last_ref_epoch = state.ref_epoch;
-      if (phys != 0u) {
-        state.frame_referenced_vb_phys.insert(phys);
+    } else {
+      uint64_t vb_version = 0u;
+      if (auto vit = state.active_vb_version.find(vb_base_key);
+          vit != state.active_vb_version.end()) {
+        vb_version = vit->second.version;
       }
-    }
-    if (streaming_cap_fallback && phys != 0u) {
-      // Temporary overflow fallback for a streaming VB: evict right after this frame's render
-      // passes so no orphaned static vb_cache_ entry or write-watch lingers on subsequent frames.
-      state.pending_post_evict_vb_phys.insert(phys);
+      vb_key = ApplyBufVersion(vb_base_key, vb_version);
+      auto vb_it = state.uploaded_vb_keys.find(vb_key);
+      if (vb_it == state.uploaded_vb_keys.end()) {
+        if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
+          drv->WatchPhysicalRange(phys, byte_size);
+        }
+        BufferUploadCmd up{};
+        up.key = vb_key;
+        up.phys_addr = phys;
+        up.is_index = false;
+        up.data.resize(byte_size);
+        std::memcpy(up.data.data(), phys_bytes + phys, byte_size);
+        UpsertPendingBufUploadLocked(state, std::move(up));
+        state.uploaded_vb_keys.emplace(
+            vb_key, CachedVbSpan{phys, phys, phys + byte_size, vb_base_key, state.ref_epoch});
+        if (phys != 0u) {
+          state.frame_referenced_vb_phys.insert(phys);
+        }
+      } else if (vb_it->second.last_ref_epoch != state.ref_epoch) {
+        vb_it->second.last_ref_epoch = state.ref_epoch;
+        if (phys != 0u) {
+          state.frame_referenced_vb_phys.insert(phys);
+        }
+      }
     }
     Draw3DVfSlot& slot = draw.vf_slots[vf_out_idx++];
     slot.vf_index = static_cast<uint8_t>(kVertexFetchSlotBase + static_cast<uint32_t>(i));
@@ -2592,7 +2646,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
       sentry.last_used_frame = state.frame_counter;
       const uint32_t span_u32 = static_cast<uint32_t>(ib_span_bytes);
       const uint32_t start_u32 = static_cast<uint32_t>(ib_start_byte);
-      if (sentry.last_hash_frame != state.frame_counter) {
+      if ((state.frame_counter & 15u) == 0u && sentry.last_hash_frame != state.frame_counter) {
         const uint64_t content_hash = HashBufferBytes64(phys_bytes + ib_start_byte, span_u32);
         if (sentry.last_hash_frame != std::numeric_limits<uint64_t>::max() &&
             sentry.last_hash_start == start_u32 && sentry.last_byte_size == span_u32 &&
@@ -2679,64 +2733,82 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
   if (!used_streaming_ib) {
     const uint64_t ib_base_key =
         ComputeIbKey(ib_phys, start_index, index_count, is_32bit, prim_type, reset_enabled, reset_index);
-    uint64_t ib_version = 0u;
-    if (auto vit = state.active_ib_version.find(ib_base_key);
-        vit != state.active_ib_version.end()) {
-      ib_version = vit->second.version;
-    }
-    ib_key = ApplyBufVersion(ib_base_key, ib_version);
-    auto ib_it = state.uploaded_ib_keys.find(ib_key);
-    if (ib_it != state.uploaded_ib_keys.end()) {
-      ib_entry = ib_it->second;
-      if (ib_entry.expanded_count == 0u) {
-        return;
-      }
-      if (ib_it->second.last_ref_epoch != state.ref_epoch) {
-        ib_it->second.last_ref_epoch = state.ref_epoch;
-        if (ib_phys != 0u) {
-          state.frame_referenced_ib_phys.insert(ib_phys);
-        }
-      }
-    } else {
-      if (!streaming_ib_cap_fallback) {
-        if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
-            drv != nullptr && ib_span_bytes > 0u) {
-          drv->WatchPhysicalRange(static_cast<uint32_t>(ib_start_byte),
-                                  static_cast<uint32_t>(ib_span_bytes));
-        }
-      }
-      NativePrimTopology topo = streaming_topo;
-      std::vector<uint32_t> expanded;
-      if (streaming_ib_cap_fallback) {
-        expanded = std::move(fallback_expanded);
-      } else if (!ExpandGuestIndicesToNativeList(prim_type, is_32bit, reset_enabled, reset_index,
-                                                 start_index, index_count, phys_bytes + ib_phys,
-                                                 phys_span.size() - ib_phys, &topo, expanded) ||
-                 expanded.empty()) {
-        return;
-      }
+    if (streaming_ib_cap_fallback) {
+      // Unique per-draw fallback key: bypass uploaded_ib_keys lookup/insert so mid-frame
+      // mutations under inline-cap overflow never collide or silently reuse stale data.
+      ib_key = ApplyBufVersion(ib_base_key, state.next_buf_version++);
       BufferUploadCmd up{};
       up.key = ib_key;
       up.phys_addr = ib_phys;
       up.is_index = true;
-      up.data.resize(expanded.size() * sizeof(uint32_t));
-      std::memcpy(up.data.data(), expanded.data(), up.data.size());
+      up.data.resize(fallback_expanded.size() * sizeof(uint32_t));
+      std::memcpy(up.data.data(), fallback_expanded.data(), up.data.size());
       UpsertPendingBufUploadLocked(state, std::move(up));
 
       ib_entry.phys_base = ib_phys;
       ib_entry.start = static_cast<uint32_t>(ib_start_byte);
       ib_entry.end = static_cast<uint32_t>(ib_start_byte + ib_span_bytes);
       ib_entry.base_key = ib_base_key;
-      ib_entry.expanded_count = static_cast<uint32_t>(expanded.size());
-      ib_entry.topology = topo;
+      ib_entry.expanded_count = static_cast<uint32_t>(fallback_expanded.size());
+      ib_entry.topology = streaming_topo;
       ib_entry.last_ref_epoch = state.ref_epoch;
-      state.uploaded_ib_keys[ib_key] = ib_entry;
       if (ib_phys != 0u) {
         state.frame_referenced_ib_phys.insert(ib_phys);
+        state.pending_post_evict_ib_phys.insert(ib_phys);
       }
-    }
-    if (streaming_ib_cap_fallback && ib_phys != 0u) {
-      state.pending_post_evict_ib_phys.insert(ib_phys);
+    } else {
+      uint64_t ib_version = 0u;
+      if (auto vit = state.active_ib_version.find(ib_base_key);
+          vit != state.active_ib_version.end()) {
+        ib_version = vit->second.version;
+      }
+      ib_key = ApplyBufVersion(ib_base_key, ib_version);
+      auto ib_it = state.uploaded_ib_keys.find(ib_key);
+      if (ib_it != state.uploaded_ib_keys.end()) {
+        ib_entry = ib_it->second;
+        if (ib_entry.expanded_count == 0u) {
+          return;
+        }
+        if (ib_it->second.last_ref_epoch != state.ref_epoch) {
+          ib_it->second.last_ref_epoch = state.ref_epoch;
+          if (ib_phys != 0u) {
+            state.frame_referenced_ib_phys.insert(ib_phys);
+          }
+        }
+      } else {
+        if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+            drv != nullptr && ib_span_bytes > 0u) {
+          drv->WatchPhysicalRange(static_cast<uint32_t>(ib_start_byte),
+                                  static_cast<uint32_t>(ib_span_bytes));
+        }
+        NativePrimTopology topo = NativePrimTopology::kTriangleList;
+        std::vector<uint32_t> expanded;
+        if (!ExpandGuestIndicesToNativeList(prim_type, is_32bit, reset_enabled, reset_index,
+                                            start_index, index_count, phys_bytes + ib_phys,
+                                            phys_span.size() - ib_phys, &topo, expanded) ||
+            expanded.empty()) {
+          return;
+        }
+        BufferUploadCmd up{};
+        up.key = ib_key;
+        up.phys_addr = ib_phys;
+        up.is_index = true;
+        up.data.resize(expanded.size() * sizeof(uint32_t));
+        std::memcpy(up.data.data(), expanded.data(), up.data.size());
+        UpsertPendingBufUploadLocked(state, std::move(up));
+
+        ib_entry.phys_base = ib_phys;
+        ib_entry.start = static_cast<uint32_t>(ib_start_byte);
+        ib_entry.end = static_cast<uint32_t>(ib_start_byte + ib_span_bytes);
+        ib_entry.base_key = ib_base_key;
+        ib_entry.expanded_count = static_cast<uint32_t>(expanded.size());
+        ib_entry.topology = topo;
+        ib_entry.last_ref_epoch = state.ref_epoch;
+        state.uploaded_ib_keys[ib_key] = ib_entry;
+        if (ib_phys != 0u) {
+          state.frame_referenced_ib_phys.insert(ib_phys);
+        }
+      }
     }
   }
 
@@ -2968,6 +3040,16 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     if (phys != 0u) {
       state.streaming_vb_phys.erase(phys);
       state.vb_dirty_history.erase(phys);
+      if (!state.frame_streaming_vb_slices.empty()) {
+        for (auto it = state.frame_streaming_vb_slices.begin();
+             it != state.frame_streaming_vb_slices.end();) {
+          if (it->first.phys == phys) {
+            it = state.frame_streaming_vb_slices.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
       const bool referenced = state.frame_referenced_vb_phys.contains(phys) ||
                               state.pending_post_evict_vb_phys.contains(phys);
       if (referenced) {
@@ -3000,6 +3082,16 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     if (phys != 0u) {
       state.streaming_ib_phys.erase(phys);
       state.ib_dirty_history.erase(phys);
+      if (!state.frame_streaming_ib_slices.empty()) {
+        for (auto it = state.frame_streaming_ib_slices.begin();
+             it != state.frame_streaming_ib_slices.end();) {
+          if (it->first.phys == phys) {
+            it = state.frame_streaming_ib_slices.erase(it);
+          } else {
+            ++it;
+          }
+        }
+      }
       const bool referenced = state.frame_referenced_ib_phys.contains(phys) ||
                               state.pending_post_evict_ib_phys.contains(phys);
       if (referenced) {
@@ -3156,8 +3248,8 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
       ++state.frame_counter;
       if ((state.frame_counter % 60u) == 0u) {
         for (auto it = state.streaming_vb_phys.begin(); it != state.streaming_vb_phys.end();) {
-          if (state.frame_counter > it->second.last_used_frame + 120u ||
-              it->second.unchanged_frames > 120u) {
+          if (state.frame_counter > it->second.last_used_frame + 180u ||
+              it->second.unchanged_frames > 16u) {
             state.vb_dirty_history.erase(it->first);
             it = state.streaming_vb_phys.erase(it);
             state.telemetry.stream_vb_demotions += 1u;
@@ -3173,8 +3265,8 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
           }
         }
         for (auto it = state.streaming_ib_phys.begin(); it != state.streaming_ib_phys.end();) {
-          if (state.frame_counter > it->second.last_used_frame + 120u ||
-              it->second.unchanged_frames > 120u) {
+          if (state.frame_counter > it->second.last_used_frame + 180u ||
+              it->second.unchanged_frames > 16u) {
             state.ib_dirty_history.erase(it->first);
             it = state.streaming_ib_phys.erase(it);
           } else {
@@ -3226,6 +3318,9 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
           state.depth_alias_addrs.erase(addr);
         }
       }
+      // Advance soft-watch frame aging outside state.mutex (EndSoftWatchFrame takes
+      // watch_range_mutex_ -> SDK watch_mutex_).
+      drv->EndSoftWatchFrame();
     } else if (any_post_evicted || !uploads.empty() || !buf_uploads.empty()) {
       // SubmitNativeFrame already consumed any non-empty evictions even on a concurrent discard,
       // so never re-queue post_evicted_* (prevents discard double-eviction). Still clear matching
@@ -3317,6 +3412,7 @@ void CaptureReset() {
   state.pending_post_evict_rt_addrs.clear();
   state.next_buf_version = 1u;
   state.last_write_dirty_gen = 0u;
+  state.last_soft_dirty_gen = 0u;
   state.last_evicted_feedback_gen = 0u;
   state.dirty_watch_ranges_scratch.clear();
   state.evicted_tex_scratch.clear();

@@ -282,8 +282,10 @@ REX_HOOK_RAW(sub_82791BD8) {
   }
   const uint32_t guest_va = ctx.r3.u32;
   const uint32_t region_size = ctx.r4.u32;
+  const uint32_t protect_bits = ctx.r5.u32;
   __imp__sub_82791BD8(ctx, base);
-  if (region_size != 0u) {
+  constexpr uint32_t kXPageWritableMask = 0x04u | 0x08u | 0x40u | 0x80u;
+  if (region_size != 0u && (protect_bits & kXPageWritableMask) != 0u) {
     doa4::native_render::CaptureMemoryProtectChanged(base, guest_va, region_size);
   }
 }

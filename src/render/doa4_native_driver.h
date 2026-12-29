@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <rex/gpu/graphics_driver.h>
@@ -59,6 +60,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void OnGuestSwap(bool gpu_discard_active);
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
   void WatchPhysicalRange(uint32_t phys_addr, uint32_t length);
+  void EndSoftWatchFrame();
   PhysicalDirtyPageTracker& WriteTracker() noexcept { return write_tracker_; }
 
   // Thread-safe guest shader registration and eviction handoff.
@@ -159,6 +161,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::u32> last_swap_ordinal_{0};
   std::atomic<rex::u64> detached_tex_failed_cap_{0};
   std::atomic<uint64_t> watch_arms_{0};
+  std::atomic<uint64_t> soft_watch_hits_{0};
   std::atomic<uint64_t> write_faults_{0};
   std::atomic<uint64_t> write_faults_total_{0};
   std::atomic<uint64_t> backend_frames_executed_{0};
@@ -178,6 +181,10 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool has_latest_frame_ = false;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   std::mutex watch_range_mutex_;
+  bool soft_watch_enabled_ = true;
+  std::vector<rex::PhysicalRange> soft_ranges_scratch_{};
+  std::vector<std::pair<uint32_t, uint32_t>> hard_promote_scratch_{};
+  std::vector<rex::PhysicalRange> hard_promote_ranges_scratch_{};
   PhysicalDirtyPageTracker write_tracker_{};
   WriteWatchListener write_listener_{&write_tracker_, &write_faults_, &write_faults_total_};
   std::atomic<rex::IPhysicalWriteWatch*> write_watch_{nullptr};
