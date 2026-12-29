@@ -22,6 +22,33 @@ inline constexpr uint16_t kPadButtonR3 = 0x0080u;
 inline constexpr uint16_t kPadL3R3Mask = kPadButtonL3 | kPadButtonR3;
 inline constexpr uint32_t kL3R3ChordGraceFrames = 5u;
 
+// Synchronous guest-pad exit-release guard (sub_82792040): keeps a slot zeroed
+// after leaving Free Camera flying mode until any held button/trigger is released
+// (or kExitReleaseMaxFrames elapse), preventing Back/custom binds from leaking
+// into DOA4 (e.g. Sparring reset) between OnFrameHead and PadTick.
+inline constexpr uint32_t kExitReleaseMaxFrames = 30u;
+inline constexpr uint8_t kExitReleaseTriggerThreshold = 30u;
+
+class PadExitReleaseGuard {
+ public:
+  static constexpr size_t kPadSlotCount = 4u;
+
+  void ArmAll();
+  void ClearSlot(uint32_t user);
+  void ClearAll();
+  bool ShouldZeroPad(uint32_t user, uint16_t buttons, uint8_t lt, uint8_t rt, uint32_t frame);
+
+ private:
+  struct Slot {
+    bool armed = false;
+    bool has_frame = false;
+    uint32_t last_frame = 0u;
+    uint32_t frames_held = 0u;
+    bool last_zeroed = false;
+  };
+  std::array<Slot, kPadSlotCount> slots_{};
+};
+
 struct PadChordFilterResult {
   uint16_t buttons = 0u;
   bool trigger_toggle = false;
@@ -130,8 +157,17 @@ struct SceneSnapshot {
 // Eligible offline 3D scene with an active camera view and no online session.
 bool SceneAllowsFreeCam(const SceneSnapshot& s);
 
+enum class SessionMode : uint8_t {
+  kOff = 0,
+  kFlying = 1,
+  kPinned = 2,
+};
+
 struct FrameActions {
   bool active = false;
+  bool camera_override = false;
+  bool pinned = false;
+  bool pinned_now = false;
   bool write_pause = false;
   uint8_t pause_value = 0;
   bool freeze_timers = false;
@@ -142,12 +178,14 @@ struct FrameActions {
   bool double_step = false;
   bool hide_game_hud = false;
   bool exited_now = false;
+  bool exited_from_pinned = false;
 };
 
 class SessionState {
  public:
   bool TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev,
                 bool pause_on_enter = false);
+  void RequestPinAndPlay();
   void RequestExit();
   void TogglePause();
   void RequestStepFrame();
@@ -161,7 +199,10 @@ class SessionState {
                          uint8_t guest_pause_now, float guest_time_scale_now,
                          bool fighter_moved_now = false);
 
-  bool active() const { return active_; }
+  SessionMode mode() const { return mode_; }
+  bool active() const { return mode_ == SessionMode::kFlying; }
+  bool pinned() const { return mode_ == SessionMode::kPinned; }
+  bool camera_override() const { return mode_ != SessionMode::kOff; }
   bool paused() const { return paused_; }
   SpeedTier speed() const { return speed_; }
   bool hud_visible() const { return hud_visible_; }
@@ -171,9 +212,10 @@ class SessionState {
   InputDevice last_device() const { return last_device_; }
 
  private:
-  bool active_ = false;
-  bool was_active_ = false;
+  SessionMode mode_ = SessionMode::kOff;
+  bool was_override_ = false;
   bool exit_requested_ = false;
+  bool pin_requested_ = false;
   bool paused_ = false;
   bool step_pending_ = false;
   bool pause_written_ = false;

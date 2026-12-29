@@ -794,6 +794,267 @@ void TestPadToggleChordFilter() {
   }
 }
 
+void TestPinAndPlayStateTransitions() {
+  const SceneSnapshot fight = OfflineFight();
+
+  // 1. Flying (paused + 0.50x + clean HUD) -> RequestPinAndPlay -> Pinned (unpaused, 1x, HUD preserved)
+  //    -> steady Pinned (ignores native pause/KO slow-mo) -> re-enter Flying -> normal Exit -> Off.
+  {
+    SessionState st;
+    CHECK(st.mode() == SessionMode::kOff);
+    CHECK(!st.pinned());
+    CHECK(!st.camera_override());
+    // RequestPinAndPlay while Off is a no-op.
+    st.RequestPinAndPlay();
+    CHECK(st.mode() == SessionMode::kOff);
+
+    CHECK(st.TryEnter(fight, true, 1, InputDevice::kController, /*pause_on_enter=*/true));
+    CHECK(st.mode() == SessionMode::kFlying);
+    CHECK(st.active() && !st.pinned() && st.camera_override());
+    st.StepSpeed(-1);  // 0.50x
+    st.ToggleGameHud();
+
+    FrameActions a = st.StepFrame(fight, true, /*guest_pause_now=*/0u, /*guest_time_scale_now=*/1.0f);
+    CHECK(a.active && a.camera_override && !a.pinned && !a.pinned_now);
+    CHECK(a.write_pause && a.pause_value == 1u);
+    CHECK(a.write_time_scale && Near(a.time_scale, 0.50f));
+    CHECK(a.freeze_timers && a.audio_paused && a.hide_game_hud);
+
+    // Pin camera and resume fighting: unpauses, resets speed to 1x, preserves game_hud_hidden.
+    st.RequestPinAndPlay();
+    a = st.StepFrame(fight, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.50f);
+    CHECK(!a.active);
+    CHECK(a.camera_override);
+    CHECK(a.pinned);
+    CHECK(a.pinned_now);
+    CHECK(!a.exited_now);
+    CHECK(!a.exited_from_pinned);
+    CHECK(a.write_pause && a.pause_value == 0u);
+    CHECK(a.write_time_scale && Near(a.time_scale, 1.0f));
+    CHECK(!a.freeze_timers && !a.audio_paused && !a.step_frame_now && !a.double_step);
+    CHECK(a.hide_game_hud);
+    CHECK(!st.active() && st.pinned() && st.camera_override() && st.mode() == SessionMode::kPinned);
+    CHECK(!st.paused() && st.speed() == SpeedTier::kNormal && st.game_hud_hidden());
+
+    // RequestPinAndPlay while already Pinned is a no-op.
+    st.RequestPinAndPlay();
+
+    // Steady-state Pinned tick writes neither pause nor time_scale and keeps camera_override + hide_game_hud.
+    a = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(!a.active && a.camera_override && a.pinned && !a.pinned_now && !a.exited_now);
+    CHECK(!a.write_pause && !a.write_time_scale && !a.freeze_timers && !a.audio_paused && !a.double_step);
+    CHECK(a.hide_game_hud);
+
+    // Native pause menu and KO slow-motion during Pinned are left completely untouched.
+    a = st.StepFrame(fight, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && a.camera_override && a.pinned && !a.pinned_now && !a.exited_now);
+    CHECK(!a.write_pause && !a.write_time_scale && !a.freeze_timers && !a.audio_paused);
+
+    // Re-entering Free Camera from Pinned preserves game_hud_hidden_, shows Controls HUD, resets speed to 1x.
+    CHECK(st.TryEnter(fight, true, 2, InputDevice::kKeyboard, /*pause_on_enter=*/false));
+    CHECK(st.active() && !st.pinned() && st.camera_override() && st.mode() == SessionMode::kFlying);
+    CHECK(st.game_hud_hidden());
+    CHECK(st.hud_visible());
+    CHECK(st.speed() == SpeedTier::kNormal);
+    CHECK(st.pad_slot() == 2);
+    CHECK(st.last_device() == InputDevice::kKeyboard);
+
+    a = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(a.active && a.camera_override && !a.pinned && a.hide_game_hud);
+
+    // Normal Exit from Flying clears everything back to Off (exited_from_pinned = false).
+    st.RequestExit();
+    a = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(!a.active && !a.camera_override && !a.pinned && !a.pinned_now);
+    CHECK(a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.hide_game_hud);
+    CHECK(st.mode() == SessionMode::kOff && !st.game_hud_hidden());
+  }
+
+  // 2. Guest-owned pause (native pause menu already holding 0x82FCCC3F=1) is NOT clobbered on Pin.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kController, /*pause_on_enter=*/true));
+    FrameActions a = st.StepFrame(fight, true, /*guest_pause_now=*/1u, 1.0f);
+    CHECK(a.active && a.freeze_timers && a.audio_paused && !a.write_pause);
+
+    st.RequestPinAndPlay();
+    a = st.StepFrame(fight, true, /*guest_pause_now=*/1u, 1.0f);
+    CHECK(!a.active && a.camera_override && a.pinned && a.pinned_now);
+    CHECK(!a.write_pause);
+    CHECK(!a.freeze_timers && !a.audio_paused);
+  }
+
+  // 3. 2x speed while Flying is reset to 1x (double_step=false) on Pin.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/false));
+    st.StepSpeed(+1);  // 2x
+    FrameActions a = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(a.active && a.double_step);
+
+    st.RequestPinAndPlay();
+    a = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(!a.active && a.camera_override && a.pinned && a.pinned_now);
+    CHECK(!a.double_step);
+    CHECK(st.speed() == SpeedTier::kNormal);
+  }
+
+  // 4. RequestPinAndPlay followed by RequestExit before StepFrame honors Exit over Pin.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    (void)st.StepFrame(fight, true, 0u, 1.0f);
+
+    st.RequestPinAndPlay();
+    st.RequestExit();
+    FrameActions a = st.StepFrame(fight, true, 1u, 1.0f);
+    CHECK(!a.active && !a.camera_override && !a.pinned && !a.pinned_now);
+    CHECK(a.exited_now && !a.exited_from_pinned);
+    CHECK(a.write_pause && a.pause_value == 0u);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+}
+
+void TestPinnedForcedClearAndDiscontinuity() {
+  const SceneSnapshot fight = OfflineFight();
+  auto EnterAndPin = [&]() {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kController, /*pause_on_enter=*/false));
+    st.ToggleGameHud();
+    (void)st.StepFrame(fight, true, 0u, 1.0f);
+    st.RequestPinAndPlay();
+    const FrameActions pinned = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(pinned.pinned_now && pinned.camera_override && pinned.hide_game_hud);
+    return st;
+  };
+
+  auto CheckClearedFromPinned = [&](SessionState& st, const FrameActions& a, const SceneSnapshot& next_scene,
+                                    bool next_enabled) {
+    CHECK(!a.active && !a.camera_override && !a.pinned && !a.pinned_now);
+    CHECK(a.exited_now && a.exited_from_pinned);
+    CHECK(!a.hide_game_hud && !a.write_pause && !a.write_time_scale);
+    CHECK(st.mode() == SessionMode::kOff && !st.pinned() && !st.camera_override() && !st.game_hud_hidden());
+    // Subsequent idle tick does not re-emit exited_now / exited_from_pinned.
+    const FrameActions idle = st.StepFrame(next_scene, next_enabled, 0u, 1.0f);
+    CHECK(!idle.active && !idle.camera_override && !idle.exited_now && !idle.exited_from_pinned);
+  };
+
+  // 1. Scene exit to menu (scene_state = 3).
+  {
+    SessionState st = EnterAndPin();
+    SceneSnapshot menu = fight;
+    menu.scene_state = 3u;
+    CheckClearedFromPinned(st, st.StepFrame(menu, true, 0u, 1.0f), menu, true);
+  }
+
+  // 2. Loading / no active camera view (any_view_active = false).
+  {
+    SessionState st = EnterAndPin();
+    SceneSnapshot loading = fight;
+    loading.any_view_active = false;
+    CheckClearedFromPinned(st, st.StepFrame(loading, true, 0u, 1.0f), loading, true);
+  }
+
+  // 3. Online session lock (np_active, session_locked, retail_online).
+  {
+    SessionState st = EnterAndPin();
+    SceneSnapshot online = fight;
+    online.np_active = true;
+    CheckClearedFromPinned(st, st.StepFrame(online, true, 0u, 1.0f), online, true);
+  }
+  {
+    SessionState st = EnterAndPin();
+    SceneSnapshot online = fight;
+    online.session_locked = true;
+    CheckClearedFromPinned(st, st.StepFrame(online, true, 0u, 1.0f), online, true);
+  }
+  {
+    SessionState st = EnterAndPin();
+    SceneSnapshot online = fight;
+    online.retail_online = 1u;
+    CheckClearedFromPinned(st, st.StepFrame(online, true, 0u, 1.0f), online, true);
+  }
+
+  // 4. Disabling Free Camera in Esc menu while Pinned.
+  {
+    SessionState st = EnterAndPin();
+    CheckClearedFromPinned(st, st.StepFrame(fight, /*feature_enabled=*/false, 0u, 1.0f), fight, false);
+  }
+
+  // 5. Explicit RequestExit while Pinned (e.g. Shutdown / settings reload).
+  {
+    SessionState st = EnterAndPin();
+    st.RequestExit();
+    CheckClearedFromPinned(st, st.StepFrame(fight, true, 0u, 1.0f), fight, true);
+  }
+}
+
+void TestPadExitReleaseGuard() {
+  constexpr uint16_t kBack = 0x0020u;
+
+  // 1. Unarmed slot never zeroes even when buttons/triggers are held.
+  {
+    PadExitReleaseGuard g;
+    CHECK(!g.ShouldZeroPad(0u, kBack, 255u, 255u, 1u));
+    CHECK(!g.ShouldZeroPad(4u, kBack, 255u, 255u, 1u));  // out-of-range user safe
+  }
+
+  // 2. ArmAll zeroes held slot across frames, caches same-frame duplicate polls, immediately disarms idle slots,
+  //    and disarms the held slot once released.
+  {
+    PadExitReleaseGuard g;
+    g.ArmAll();
+
+    // Idle slot 2 disarms immediately with zero latency.
+    CHECK(!g.ShouldZeroPad(2u, 0u, 0u, 0u, 10u));
+    CHECK(!g.ShouldZeroPad(2u, kBack, 0u, 0u, 11u));
+
+    // Slot 0 holds Back across frames 10..12; duplicate frame-10 poll stays zeroed without double counting.
+    CHECK(g.ShouldZeroPad(0u, kBack, 0u, 0u, 10u));
+    CHECK(g.ShouldZeroPad(0u, kBack, 0u, 0u, 10u));
+    CHECK(g.ShouldZeroPad(0u, kBack, 0u, 0u, 11u));
+    CHECK(g.ShouldZeroPad(0u, kBack, 0u, 0u, 12u));
+
+    // Released on frame 13 -> disarms; pressing Back again on frame 14 passes through to DOA4.
+    CHECK(!g.ShouldZeroPad(0u, 0u, 0u, 0u, 13u));
+    CHECK(!g.ShouldZeroPad(0u, kBack, 0u, 0u, 14u));
+  }
+
+  // 3. Analog trigger (> kExitReleaseTriggerThreshold) stays zeroed until released <= threshold.
+  {
+    PadExitReleaseGuard g;
+    g.ArmAll();
+    CHECK(g.ShouldZeroPad(1u, 0u, 128u, 0u, 20u));
+    CHECK(g.ShouldZeroPad(1u, 0u, 40u, 0u, 21u));
+    CHECK(!g.ShouldZeroPad(1u, 0u, kExitReleaseTriggerThreshold, 0u, 22u));
+    CHECK(!g.ShouldZeroPad(1u, 0u, 200u, 0u, 23u));
+  }
+
+  // 4. Safety cap: continuously held button expires after kExitReleaseMaxFrames distinct frames.
+  {
+    PadExitReleaseGuard g;
+    g.ArmAll();
+    for (uint32_t i = 0; i < kExitReleaseMaxFrames; ++i) {
+      CHECK(g.ShouldZeroPad(0u, kBack, 0u, 0u, 100u + i));
+      // Duplicate same-frame poll must not consume extra budget.
+      CHECK(g.ShouldZeroPad(0u, kBack, 0u, 0u, 100u + i));
+    }
+    CHECK(!g.ShouldZeroPad(0u, kBack, 0u, 0u, 100u + kExitReleaseMaxFrames));
+  }
+
+  // 5. ClearSlot and ClearAll disarm immediately.
+  {
+    PadExitReleaseGuard g;
+    g.ArmAll();
+    g.ClearSlot(0u);
+    CHECK(!g.ShouldZeroPad(0u, kBack, 0u, 0u, 200u));
+    CHECK(g.ShouldZeroPad(1u, kBack, 0u, 0u, 200u));
+    g.ClearAll();
+    CHECK(!g.ShouldZeroPad(1u, kBack, 0u, 0u, 201u));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -812,6 +1073,9 @@ int main() {
   TestSuppressPausedFxSpawn();
   TestPauseDefersSettleFrameWhenFighterMoved();
   TestPadToggleChordFilter();
+  TestPinAndPlayStateTransitions();
+  TestPinnedForcedClearAndDiscontinuity();
+  TestPadExitReleaseGuard();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
