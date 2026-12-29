@@ -1,12 +1,20 @@
 name: Build macOS ARM64 release
-# Read-only reusable build job. Upstream may call this from netplay-release.yml
-# with its existing release tag and private generated-source deploy key.
+# Read-only reusable build job. Called by macos-attach.yml with an existing release
+# tag, target ref, runner label, and the private generated-source deploy key.
 on:
   workflow_call:
     inputs:
       tag:
         required: true
         type: string
+      ref:
+        required: false
+        type: string
+        default: ''
+      runner:
+        required: false
+        type: string
+        default: 'macos-latest'
     secrets:
       GENERATED_READ_KEY:
         required: true
@@ -16,11 +24,12 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - name: Check generated code pin
         id: generated-pin
@@ -52,14 +61,18 @@ jobs:
           DOA4_RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          bash tools/build_macos_release.sh 2>&1 | tee macos-build.log
+          PORT_COMMIT="$(git rev-parse HEAD)"
+          GITHUB_SHA="$PORT_COMMIT" bash tools/build_macos_release.sh 2>&1 | tee macos-build.log
       - name: Stage verified release
         shell: bash
         env:
           TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          PORT_COMMIT="$(git rev-parse HEAD)"
+          SDK_COMMIT="$(sed -n 's/^commit=//p' netplay_sdk.txt | tr -d '[:space:]')"
           python3 tools/release_stage_macos.py --out staging-macos --tag "$TAG" \
-            --port-commit "$GITHUB_SHA" --sdk-commit "$(sed -n 's/^commit=//p' netplay_sdk.txt)"
+            --port-commit "$PORT_COMMIT" --sdk-commit "$SDK_COMMIT"
           (cd staging-macos && shasum -a 256 -c SHA256SUMS-macos.txt)
       - uses: actions/upload-artifact@v4
         with:

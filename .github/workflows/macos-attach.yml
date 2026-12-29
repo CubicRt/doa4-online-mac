@@ -1,0 +1,123 @@
+name: Attach macOS ARM64 release
+# Non-blocking macOS Apple Silicon release builder and uploader.
+# Runs automatically when a release is published, or manually via workflow_dispatch
+# (allowing retries or choosing another Apple Silicon runner label if one pool is backed up).
+# Keeps macos-build.yml read-only (never sees a write token) and attach isolated from GENERATED_READ_KEY.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach macOS assets to (e.g. alpha-v0.4.49)"
+        required: true
+        type: string
+      runner:
+        description: "GitHub-hosted Apple Silicon runner label"
+        required: false
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15
+          - macos-14
+          - macos-26
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-attach-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.repository == 'Dwreckgg/doa4-online' || vars.PUBLISH_RELEASES == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.target.outputs.tag }}
+      ref: ${{ steps.target.outputs.ref }}
+      runner: ${{ steps.target.outputs.runner }}
+    steps:
+      - name: Resolve release target
+        id: target
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_RUNNER: ${{ inputs.runner }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ ! "$TAG" =~ ^alpha-v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing unsupported release tag: $TAG"
+            exit 1
+          fi
+          RUNNER="${INPUT_RUNNER:-macos-latest}"
+          case "$RUNNER" in
+            macos-latest|macos-15|macos-14|macos-26) ;;
+            *)
+              echo "Refusing unsupported runner label: $RUNNER"
+              exit 1
+              ;;
+          esac
+          IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          if [ "$IS_DRAFT" = "true" ]; then
+            TARGET="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)"
+          else
+            TARGET="$TAG"
+          fi
+          if [ -z "$TARGET" ]; then
+            echo "Release $TAG has no target commit"
+            exit 1
+          fi
+          REF="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET" --jq .sha)"
+          if [[ ! "$REF" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "Failed to resolve commit SHA for $TARGET: $REF"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
+          echo "Resolved $TAG -> commit $REF (runner $RUNNER)"
+
+  build-macos:
+    needs: resolve
+    uses: ./.github/workflows/macos-build.yml
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      ref: ${{ needs.resolve.outputs.ref }}
+      runner: ${{ needs.resolve.outputs.runner }}
+    secrets:
+      GENERATED_READ_KEY: ${{ secrets.GENERATED_READ_KEY }}
+
+  attach:
+    needs: [resolve, build-macos]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download staged macOS release
+        uses: actions/download-artifact@v4
+        with:
+          name: release-staging-macos
+          path: staging-macos
+      - name: Verify and upload macOS assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ARCHIVE="DOA4-${TAG}-macOS-arm64.tar.gz"
+          SUMS="SHA256SUMS-macos.txt"
+          ls -la staging-macos
+          (cd staging-macos && sha256sum -c "$SUMS")
+          test -f "staging-macos/$ARCHIVE"
+          test -f "staging-macos/$SUMS"
+          gh release upload "$TAG" "staging-macos/$ARCHIVE" "staging-macos/$SUMS" \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Attached $ARCHIVE and $SUMS to release $TAG"

@@ -3970,10 +3970,12 @@ def test_generated_is_not_in_this_repository(root):
 
 def test_workflows_take_generated_from_the_pin(root):
     macos_workflow = os.path.join(REPO, ".github", "workflows", "macos-build.yml")
+    macos_attach = os.path.join(REPO, ".github", "workflows", "macos-attach.yml")
     for path, jobs, gen_path, reusable_forwards in (
-            (WORKFLOW, 5, "doa4-recomp/generated", 1),
+            (WORKFLOW, 5, "doa4-recomp/generated", 0),
             (LINUX_WORKFLOW, 1, "doa4-recomp/generated", 0),
-            (macos_workflow, 1, "generated", 0)):
+            (macos_workflow, 1, "generated", 0),
+            (macos_attach, 0, None, 1)):
         t = read(path).decode("utf-8").replace("\r\n", "\n")
         name = os.path.basename(path)
         steps = workflow_steps(t)
@@ -6501,6 +6503,14 @@ def test_netplay_release_linux_job(root):
     pj = m_pub.group(1) if m_pub else ""
     check("build-linux" in pj and "release-staging-linux" in pj and "staging-linux" in pj,
           "netplay-release publish: needs build-linux, downloads release-staging-linux, and uploads staging-linux")
+    check("build-macos" not in pj and "build-macos:" not in t,
+          "netplay-release: does not block Windows/Linux releases on GitHub macOS runner queue (handled by macos-attach.yml)")
+    # macos-attach.yml handles macOS release builds non-blockingly and verifies SHA256SUMS before upload
+    ma = read(os.path.join(REPO, ".github", "workflows", "macos-attach.yml")).decode("utf-8").replace("\r\n", "\n")
+    check("types: [published]" in ma and "workflow_dispatch:" in ma,
+          "macos-attach: runs automatically on published releases and supports manual workflow_dispatch retries")
+    check("sha256sum -c" in ma and "gh release upload" in ma and "--clobber" in ma,
+          "macos-attach: verifies SHA256SUMS-macos.txt before uploading assets with --clobber")
 
 
 def test_cloth_fast_reference(root):
