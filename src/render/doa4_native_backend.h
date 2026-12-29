@@ -49,6 +49,14 @@ class Doa4NativeBackend {
     uint64_t vbs_cached = 0;
     uint64_t ibs_cached = 0;
     uint64_t evictions_executed = 0;
+    uint64_t evictions_tex = 0;
+    uint64_t evictions_vb = 0;
+    uint64_t evictions_ib = 0;
+    uint64_t evictions_rt = 0;
+    uint64_t evictions_shader = 0;
+    uint64_t exec_frames_timed = 0;
+    uint64_t exec_cpu_us_total = 0;
+    uint64_t blit_cpu_us_total = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -64,6 +72,7 @@ class Doa4NativeBackend {
   void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
   void Shutdown();
   bool HasExecutedFrame() const noexcept;
+  uint64_t FramesExecuted() const noexcept { return stats_.frames_executed; }
 
   // Thread-safe guest-to-UI shader registration and eviction handoff.
   void RegisterGuestShader(uint32_t handle, ParsedGuestShader shader);

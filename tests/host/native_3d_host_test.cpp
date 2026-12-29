@@ -3,6 +3,7 @@
 // Built and run by run_native_3d_test.bat (pure game-only, POSIX-compatible).
 
 #include "render/doa4_native_3d.h"
+#include "render/doa4_native_capture.h"
 
 #include <bit>
 #include <cmath>
@@ -34,7 +35,10 @@ using doa4::native_render::BackendEvictionFeedback;
 using doa4::native_render::BufferArenaAlloc;
 using doa4::native_render::BufferUploadCmd;
 using doa4::native_render::BuildAutoIndexList;
+using doa4::native_render::CaptureTelemetry;
 using doa4::native_render::CoalesceBufferUploads;
+using doa4::native_render::ComputeNativeAvgKbPerFrame;
+using doa4::native_render::ComputeNativeExecCpuMs;
 using doa4::native_render::DecodeDepthStencilState;
 using doa4::native_render::DecodeRasterizerState;
 using doa4::native_render::DecodeTextureExpAdjustScale;
@@ -99,11 +103,13 @@ using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
 using doa4::native_render::NativeDepthStencilKey;
 using doa4::native_render::NativeFrameBundle;
+using doa4::native_render::NativeFrameTimingWindow;
 using doa4::native_render::NativePrimTopology;
 using doa4::native_render::NativeRasterizerKey;
 using doa4::native_render::NativeSamplerKey;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::NativeTimingWindowSnapshot;
 using doa4::native_render::PackTexBorderFlags;
 using doa4::native_render::PhysicalDirtyPageTracker;
 using doa4::native_render::ResolveCmd;
@@ -1650,6 +1656,133 @@ void TestPackTexBorderFlags() {
   }
 }
 
+void TestNativeFrameTimingWindowAndTelemetryHelpers() {
+  static_assert(ComputeNativeExecCpuMs(5000u, 1000u, 0u) == 0.0);
+  static_assert(ComputeNativeAvgKbPerFrame(2048u, 0u) == 0.0);
+
+  CHECK(ApproxEq(static_cast<float>(ComputeNativeExecCpuMs(120000u, 30000u, 60u)), 2.5f));
+  CHECK(ApproxEq(static_cast<float>(ComputeNativeAvgKbPerFrame(61440u, 60u)), 1.0f));
+
+  // Rolling 1-second window accumulation and rollover.
+  NativeFrameTimingWindow win;
+  CHECK(win.Snapshot().window_frames == 0u);
+  CHECK(win.Snapshot().window_seconds == 0.0);
+  CHECK(win.Snapshot().gpu_thread_cpu_ms == 0.0);
+
+  const int64_t t0 = 10000000000LL;
+  // First sample anchors window at t0.
+  CHECK(!win.RecordSample(t0, 2000u, 1u, 1u));
+  // 59 more samples across 983 ms -> still under 1 second.
+  for (int i = 1; i < 60; ++i) {
+    CHECK(!win.RecordSample(t0 + static_cast<int64_t>(i) * 16000000LL, 2000u, 1u, 1u));
+  }
+  CHECK(win.Snapshot().window_frames == 0u);
+  // Sample at t0 + 1.0 s triggers rollover with 61 frames @ 2.0 ms avg.
+  CHECK(win.RecordSample(t0 + 1000000000LL, 2000u, 1u, 1u));
+  const NativeTimingWindowSnapshot s1 = win.Snapshot();
+  CHECK(s1.window_frames == 61u);
+  CHECK(s1.window_submissions == 61u);
+  CHECK(ApproxEq(static_cast<float>(s1.window_seconds), 1.0f));
+  CHECK(ApproxEq(static_cast<float>(s1.gpu_thread_cpu_ms), 2.0f));
+
+  // Second window: mix of executed frames (1) and blit-only presents (0) totals 4 frames, 12 ms CPU.
+  CHECK(!win.RecordSample(t0 + 1250000000LL, 2500u, 1u, 1u));
+  CHECK(!win.RecordSample(t0 + 1500000000LL, 500u, 0u, 0u));
+  CHECK(!win.RecordSample(t0 + 1750000000LL, 3000u, 1u, 1u));
+  CHECK(win.RecordSample(t0 + 2000000000LL, 6000u, 2u, 2u));
+  const NativeTimingWindowSnapshot s2 = win.Snapshot();
+  CHECK(s2.window_frames == 4u);
+  CHECK(s2.window_submissions == 4u);
+  CHECK(ApproxEq(static_cast<float>(s2.window_seconds), 1.0f));
+  CHECK(ApproxEq(static_cast<float>(s2.gpu_thread_cpu_ms), 3.0f));
+
+  // Idle window (0 executed frames over 1.5 s) reports 0.0 ms/frame without divide-by-zero.
+  CHECK(win.RecordSample(t0 + 3500000000LL, 400u, 0u, 0u));
+  const NativeTimingWindowSnapshot s3 = win.Snapshot();
+  CHECK(s3.window_frames == 0u);
+  CHECK(s3.window_submissions == 0u);
+  CHECK(ApproxEq(static_cast<float>(s3.window_seconds), 1.5f));
+  CHECK(s3.gpu_thread_cpu_ms == 0.0);
+
+  // Backwards clock jump re-anchors without clearing previous snapshot or crashing.
+  CHECK(!win.RecordSample(t0 + 1000000000LL, 4000u, 1u, 1u));
+  CHECK(win.Snapshot().window_seconds == s3.window_seconds);
+  CHECK(win.RecordSample(t0 + 2000000000LL, 6000u, 1u, 1u));
+  const NativeTimingWindowSnapshot s4 = win.Snapshot();
+  CHECK(s4.window_frames == 2u);
+  CHECK(ApproxEq(static_cast<float>(s4.gpu_thread_cpu_ms), 5.0f));
+
+  // Reset clears snapshot and anchor.
+  win.Reset();
+  CHECK(win.Snapshot().window_frames == 0u);
+  CHECK(win.Snapshot().window_seconds == 0.0);
+  CHECK(win.Snapshot().gpu_thread_cpu_ms == 0.0);
+
+  // Non-positive window_ns falls back safely to 1 s default.
+  NativeFrameTimingWindow bad_win(0);
+  CHECK(!bad_win.RecordSample(1000LL, 1000u, 1u, 1u));
+  CHECK(!bad_win.RecordSample(500000000LL, 1000u, 1u, 1u));
+  CHECK(bad_win.RecordSample(1000001000LL, 1000u, 1u, 1u));
+  CHECK(bad_win.Snapshot().window_frames == 3u);
+
+  // CaptureTelemetry::Accumulate sums counters and takes max of max_dirty_vb_bytes.
+  CaptureTelemetry a{};
+  a.stream_vb_hits = 10u;
+  a.stream_vb_promotions = 2u;
+  a.stream_vb_demotions = 1u;
+  a.max_dirty_vb_bytes = 512000u;
+  a.dirty_vb_over_cap_count = 3u;
+  a.dirty_ib_count = 4u;
+  a.dirty_tex_count = 5u;
+  a.destroy_vb_evicts = 6u;
+  a.destroy_ib_evicts = 7u;
+  a.destroy_tex_evicts = 8u;
+  a.destroy_rt_evicts = 9u;
+  a.untile_us_total = 12345u;
+  a.const_pool_bytes_total = 40960u;
+  a.inline_vb_bytes_total = 81920u;
+  a.capture_frames = 100u;
+
+  CaptureTelemetry b{};
+  b.stream_vb_hits = 20u;
+  b.stream_vb_promotions = 3u;
+  b.stream_vb_demotions = 2u;
+  b.max_dirty_vb_bytes = 262144u;  // smaller than a -> keep a's max
+  b.dirty_vb_over_cap_count = 1u;
+  b.dirty_ib_count = 2u;
+  b.dirty_tex_count = 3u;
+  b.destroy_vb_evicts = 4u;
+  b.destroy_ib_evicts = 5u;
+  b.destroy_tex_evicts = 6u;
+  b.destroy_rt_evicts = 7u;
+  b.untile_us_total = 54321u;
+  b.const_pool_bytes_total = 10240u;
+  b.inline_vb_bytes_total = 20480u;
+  b.capture_frames = 50u;
+
+  a.Accumulate(b);
+  CHECK(a.stream_vb_hits == 30u);
+  CHECK(a.stream_vb_promotions == 5u);
+  CHECK(a.stream_vb_demotions == 3u);
+  CHECK(a.max_dirty_vb_bytes == 512000u);
+  CHECK(a.dirty_vb_over_cap_count == 4u);
+  CHECK(a.dirty_ib_count == 6u);
+  CHECK(a.dirty_tex_count == 8u);
+  CHECK(a.destroy_vb_evicts == 10u);
+  CHECK(a.destroy_ib_evicts == 12u);
+  CHECK(a.destroy_tex_evicts == 14u);
+  CHECK(a.destroy_rt_evicts == 16u);
+  CHECK(a.untile_us_total == 66666u);
+  CHECK(a.const_pool_bytes_total == 51200u);
+  CHECK(a.inline_vb_bytes_total == 102400u);
+  CHECK(a.capture_frames == 150u);
+
+  CaptureTelemetry c{};
+  c.max_dirty_vb_bytes = 1048576u;  // larger than a -> update max
+  a.Accumulate(c);
+  CHECK(a.max_dirty_vb_bytes == 1048576u);
+}
+
 }  // namespace
 
 int main() {
@@ -1670,6 +1803,7 @@ int main() {
   TestPhysicalDirtyPageTrackerUnwatchAndWidening();
   TestResolveRtAliasSwizzleAndSigns();
   TestPackTexBorderFlags();
+  TestNativeFrameTimingWindowAndTelemetryHelpers();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

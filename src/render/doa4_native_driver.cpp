@@ -113,6 +113,19 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   last_swap_qpc_.store(0, std::memory_order_release);
   last_swap_ordinal_.store(0, std::memory_order_release);
   detached_tex_failed_cap_.store(0, std::memory_order_release);
+  watch_arms_.store(0u, std::memory_order_release);
+  write_faults_.store(0u, std::memory_order_release);
+  write_faults_total_.store(0u, std::memory_order_release);
+  backend_frames_executed_.store(0u, std::memory_order_release);
+  timing_window_.Reset();
+  {
+    std::lock_guard<std::mutex> lock(timing_stats_mutex_);
+    timing_snapshot_ = {};
+  }
+  {
+    std::lock_guard<std::mutex> lock(capture_telemetry_mutex_);
+    detached_capture_telemetry_ = {};
+  }
   logged_backend_ = false;
   g_active_driver.store(this, std::memory_order_release);
   return rex::Ok();
@@ -234,6 +247,10 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   guest_interrupts_ = nullptr;
   detached_tex_failed_cap_.fetch_add(CaptureGetTexFailedCount(), std::memory_order_relaxed);
   {
+    std::lock_guard<std::mutex> lock(capture_telemetry_mutex_);
+    detached_capture_telemetry_.Accumulate(CaptureGetTelemetry());
+  }
+  {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     pending_evictions_.prior_frame.clear();
     pending_evictions_.current_frame.clear();
@@ -276,6 +293,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     swap_h_ = 0;
     return false;
   }
+
+  const auto present_work_t0 = std::chrono::steady_clock::now();
+  const uint64_t frames_before = backend_.FramesExecuted();
 
   NativeFrameBundle local_bundle;
   std::vector<TextureUploadCmd> local_tex_uploads;
@@ -354,6 +374,25 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     // End the clear pass immediately so RenderOverlays can call ImGui_ImplSDLGPU3_PrepareDrawData
     // (which opens a copy pass) outside any active render pass.
     SDL_EndGPURenderPass(pass);
+  }
+
+  const uint64_t frames_after = backend_.FramesExecuted();
+  const uint64_t executed_delta =
+      frames_after >= frames_before ? (frames_after - frames_before) : 0u;
+  if (executed_delta > 0u) {
+    backend_frames_executed_.store(frames_after, std::memory_order_release);
+  }
+  const auto present_work_t1 = std::chrono::steady_clock::now();
+  const int64_t work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              present_work_t1 - present_work_t0)
+                              .count();
+  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             present_work_t1.time_since_epoch())
+                             .count();
+  if (timing_window_.RecordSample(now_ns, work_us > 0 ? static_cast<uint64_t>(work_us) : 0u,
+                                  executed_delta, executed_delta)) {
+    std::lock_guard<std::mutex> lock(timing_stats_mutex_);
+    timing_snapshot_ = timing_window_.Snapshot();
   }
   return true;
 }
@@ -549,6 +588,7 @@ void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t l
   if (!write_tracker_.MarkWatchedRange(phys_addr, clamped_len)) {
     return;
   }
+  watch_arms_.fetch_add(1u, std::memory_order_relaxed);
   w->WatchPhysicalWrites(rex::PhysicalRange{phys_addr, clamped_len});
 }
 
@@ -663,6 +703,16 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   const uint64_t tex_failed_cap =
       detached_tex_failed_cap_.exchange(0u, std::memory_order_relaxed) +
       CaptureGetTexFailedCount();
+  CaptureTelemetry cap_tel{};
+  {
+    std::lock_guard<std::mutex> lock(capture_telemetry_mutex_);
+    cap_tel = detached_capture_telemetry_;
+    detached_capture_telemetry_ = {};
+  }
+  cap_tel.Accumulate(CaptureGetTelemetry());
+  const uint64_t watch_arms = watch_arms_.exchange(0u, std::memory_order_relaxed);
+  const uint64_t write_faults = write_faults_.exchange(0u, std::memory_order_relaxed);
+  const uint64_t write_faults_total = write_faults_total_.exchange(0u, std::memory_order_relaxed);
   if (device_) {
     SDL_WaitForGPUIdle(device_);
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
@@ -677,6 +727,25 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         stats.rt_aliases, stats.offscreen_rts, stats.pipeline_count, stats.shaders_tier2_compiled,
         stats.shaders_tier2_cached, stats.shaders_tier2_failed, stats.vbs_cached, stats.ibs_cached,
         stats.evictions_executed);
+    const double exec_cpu_ms = ComputeNativeExecCpuMs(
+        stats.exec_cpu_us_total, stats.blit_cpu_us_total, stats.exec_frames_timed);
+    const double untile_ms = static_cast<double>(cap_tel.untile_us_total) * 1e-3;
+    const double avg_const_kb =
+        ComputeNativeAvgKbPerFrame(cap_tel.const_pool_bytes_total, cap_tel.capture_frames);
+    const double avg_inline_vb_kb =
+        ComputeNativeAvgKbPerFrame(cap_tel.inline_vb_bytes_total, cap_tel.capture_frames);
+    REXLOG_INFO(
+        "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} untile_ms={:.1f} watch_arms={} "
+        "write_faults={}/{} evict_kind=tex:{}/vb:{}/ib:{}/rt:{}/sh:{} "
+        "destroy_evict=vb:{}/ib:{}/tex:{}/rt:{} dirty=vb_big:{}(max={}B)/ib:{}/tex:{} "
+        "stream_vb=hits:{}/prom:{}/dem:{} avg_kb=const:{:.1f}/inline_vb:{:.1f}",
+        exec_cpu_ms, untile_ms, watch_arms, write_faults, write_faults_total, stats.evictions_tex,
+        stats.evictions_vb, stats.evictions_ib, stats.evictions_rt, stats.evictions_shader,
+        cap_tel.destroy_vb_evicts, cap_tel.destroy_ib_evicts, cap_tel.destroy_tex_evicts,
+        cap_tel.destroy_rt_evicts, cap_tel.dirty_vb_over_cap_count, cap_tel.max_dirty_vb_bytes,
+        cap_tel.dirty_ib_count, cap_tel.dirty_tex_count, cap_tel.stream_vb_hits,
+        cap_tel.stream_vb_promotions, cap_tel.stream_vb_demotions, avg_const_kb,
+        avg_inline_vb_kb);
     backend_.Shutdown();
     for (const auto& [tex, info] : overlay_textures_) {
       (void)info;
@@ -686,6 +755,12 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     backend_.Shutdown();
   }
   CaptureReset();
+  backend_frames_executed_.store(0u, std::memory_order_release);
+  timing_window_.Reset();
+  {
+    std::lock_guard<std::mutex> lock(timing_stats_mutex_);
+    timing_snapshot_ = {};
+  }
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     latest_bundle_.Clear();
@@ -797,7 +872,17 @@ bool Doa4NativeGraphicsDriver::GetGpuTimingStats(rex::pace_stats::GpuTimingStats
   if (!out) {
     return false;
   }
+  NativeTimingWindowSnapshot snap{};
+  {
+    std::lock_guard<std::mutex> lock(timing_stats_mutex_);
+    snap = timing_snapshot_;
+  }
   rex::pace_stats::GpuTimingStats stats{};
+  stats.gpu_thread_cpu_ms = snap.gpu_thread_cpu_ms;
+  stats.window_seconds = snap.window_seconds;
+  stats.window_frames = snap.window_frames;
+  stats.window_submissions = snap.window_submissions;
+  stats.command_submissions = backend_frames_executed_.load(std::memory_order_acquire);
   stats.guest_swap_count = swap_count_.load(std::memory_order_acquire);
   stats.host_present_count = present_count_.load(std::memory_order_acquire);
   stats.gpu_timestamps_valid = false;

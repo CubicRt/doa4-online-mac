@@ -17,6 +17,7 @@
 #include "render/doa4_native_2d.h"
 #include "render/doa4_native_3d.h"
 #include "render/doa4_native_backend.h"
+#include "render/doa4_native_capture.h"
 #include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_sync.h"
 
@@ -97,19 +98,33 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
  private:
   class WriteWatchListener final : public rex::IPhysicalWriteListener {
    public:
-    explicit WriteWatchListener(PhysicalDirtyPageTracker* tracker) noexcept : tracker_(tracker) {}
+    WriteWatchListener(PhysicalDirtyPageTracker* tracker,
+                       std::atomic<uint64_t>* write_faults,
+                       std::atomic<uint64_t>* write_faults_total) noexcept
+        : tracker_(tracker),
+          write_faults_(write_faults),
+          write_faults_total_(write_faults_total) {}
     rex::PhysicalRange OnPhysicalWrite(rex::PhysicalRange range, bool exact) override {
+      if (write_faults_total_ != nullptr) {
+        write_faults_total_->fetch_add(1u, std::memory_order_relaxed);
+      }
       if (tracker_ == nullptr) {
         return rex::PhysicalRange{0u, 0xFFFFFFFFu};
       }
       uint32_t u_addr = 0u;
       uint32_t u_len = 0xFFFFFFFFu;
-      (void)tracker_->RecordWriteAndUnwatch(range.address, range.length, exact, u_addr, u_len);
+      const bool hit =
+          tracker_->RecordWriteAndUnwatch(range.address, range.length, exact, u_addr, u_len);
+      if (hit && write_faults_ != nullptr) {
+        write_faults_->fetch_add(1u, std::memory_order_relaxed);
+      }
       return rex::PhysicalRange{u_addr, u_len};
     }
 
    private:
     PhysicalDirtyPageTracker* tracker_ = nullptr;
+    std::atomic<uint64_t>* write_faults_ = nullptr;
+    std::atomic<uint64_t>* write_faults_total_ = nullptr;
   };
 
   void ReleaseSurfaceResources();
@@ -143,6 +158,15 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::i64> last_swap_qpc_{0};
   std::atomic<rex::u32> last_swap_ordinal_{0};
   std::atomic<rex::u64> detached_tex_failed_cap_{0};
+  std::atomic<uint64_t> watch_arms_{0};
+  std::atomic<uint64_t> write_faults_{0};
+  std::atomic<uint64_t> write_faults_total_{0};
+  std::atomic<uint64_t> backend_frames_executed_{0};
+  NativeFrameTimingWindow timing_window_{};
+  mutable std::mutex timing_stats_mutex_;
+  NativeTimingWindowSnapshot timing_snapshot_{};
+  std::mutex capture_telemetry_mutex_;
+  CaptureTelemetry detached_capture_telemetry_{};
 
   FramePacer60Hz swap_pacer_{};
   Doa4NativeBackend backend_{};
@@ -155,7 +179,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   std::mutex watch_range_mutex_;
   PhysicalDirtyPageTracker write_tracker_{};
-  WriteWatchListener write_listener_{&write_tracker_};
+  WriteWatchListener write_listener_{&write_tracker_, &write_faults_, &write_faults_total_};
   std::atomic<rex::IPhysicalWriteWatch*> write_watch_{nullptr};
   rex::ScopeGuard write_watch_guard_{};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;

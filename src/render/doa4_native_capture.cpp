@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -261,6 +262,7 @@ struct CaptureState {
   bool suppress_internal_clears = false;
   bool suppress_tiling_resolves = false;
   bool tiling_active = false;
+  CaptureTelemetry telemetry{};
 };
 
 CaptureState& GetState() {
@@ -441,7 +443,9 @@ void RecordVbDirtyAndMaybePromoteLocked(CaptureState& state, uint32_t phys_base)
   if (it->second.streak >= 3u) {
     auto [sit, sinserted] =
         state.streaming_vb_phys.emplace(phys_base, StreamingVbEntry{state.frame_counter});
-    if (!sinserted) {
+    if (sinserted) {
+      state.telemetry.stream_vb_promotions += 1u;
+    } else {
       sit->second.last_used_frame = state.frame_counter;
       sit->second.unchanged_frames = 0u;
     }
@@ -773,6 +777,23 @@ void RegisterShaderBlob(uint8_t* base,
   }
 }
 
+bool DecodeGuestTextureTimedLocked(CaptureState& state,
+                                   const uint32_t fetch[6],
+                                   const uint8_t* phys_data,
+                                   size_t phys_size,
+                                   TextureUploadCmd* out_upload,
+                                   DecodedTextureInfo* out_info) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool ok = DecodeGuestTextureMip0(fetch, phys_data, phys_size, out_upload, out_info);
+  const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  if (dt > 0) {
+    state.telemetry.untile_us_total += static_cast<uint64_t>(dt);
+  }
+  return ok;
+}
+
 void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t byte_size) {
   DrainBackendEvictionsLocked(state);
   if (byte_size == 0u || phys_start >= kPhysicalMemWindowBytes) {
@@ -793,6 +814,7 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
         it->second.mip_end > it->second.mip_start &&
         it->second.mip_start < end && it->second.mip_end > start;
     if (base_overlap || mip_overlap) {
+      state.telemetry.dirty_tex_count += 1u;
       const uint32_t evict_phys =
           (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
       if (evict_phys != 0u) {
@@ -822,8 +844,14 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
-      if (phys_base != 0u && it->second.end > it->second.start &&
-          (it->second.end - it->second.start) <= kMaxStreamingVbBytes) {
+      const uint32_t vb_bytes =
+          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+      if (vb_bytes > state.telemetry.max_dirty_vb_bytes) {
+        state.telemetry.max_dirty_vb_bytes = vb_bytes;
+      }
+      if (vb_bytes > kMaxStreamingVbBytes) {
+        state.telemetry.dirty_vb_over_cap_count += 1u;
+      } else if (phys_base != 0u && vb_bytes > 0u) {
         dirty_small_vb_phys.insert(phys_base);
       }
       const bool referenced = state.frame_referenced_vb_keys.contains(key) ||
@@ -862,6 +890,7 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
   std::unordered_set<uint32_t> pre_evict_ib_phys;
   for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
     if (it->second.start < end && it->second.end > start) {
+      state.telemetry.dirty_ib_count += 1u;
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
@@ -903,6 +932,7 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
   for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
     if (it->second.phys_base == phys_base) {
       erased_any = true;
+      state.telemetry.dirty_ib_count += 1u;
       const uint64_t key = it->first;
       const uint64_t base_key = it->second.base_key;
       if (referenced) {
@@ -952,6 +982,7 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
         PhysicalDirtyPageTracker::RangesOverlapAny(it->second.mip_start, it->second.mip_end,
                                                    dirty_ranges);
     if (base_dirty || mip_dirty) {
+      state.telemetry.dirty_tex_count += 1u;
       const uint32_t evict_phys =
           (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
       if (evict_phys != 0u) {
@@ -982,8 +1013,14 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
-      if (phys_base != 0u && it->second.end > it->second.start &&
-          (it->second.end - it->second.start) <= kMaxStreamingVbBytes) {
+      const uint32_t vb_bytes =
+          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+      if (vb_bytes > state.telemetry.max_dirty_vb_bytes) {
+        state.telemetry.max_dirty_vb_bytes = vb_bytes;
+      }
+      if (vb_bytes > kMaxStreamingVbBytes) {
+        state.telemetry.dirty_vb_over_cap_count += 1u;
+      } else if (phys_base != 0u && vb_bytes > 0u) {
         dirty_small_vb_phys.insert(phys_base);
       }
       const bool referenced = state.frame_referenced_vb_keys.contains(key) ||
@@ -1021,6 +1058,7 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
   for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
     if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
                                                    dirty_ranges)) {
+      state.telemetry.dirty_ib_count += 1u;
       const uint64_t key = it->first;
       const uint32_t phys_base = it->second.phys_base;
       const uint64_t base_key = it->second.base_key;
@@ -1153,7 +1191,11 @@ void CaptureTexSlotLocked(CaptureState& state,
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
   uint32_t effective_mip_count = info.mip_count;
   uint32_t effective_mip_phys_base = info.mip_phys_base;
-  if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
+  const bool already_uploaded = state.uploaded_tex_keys.contains(info.key);
+  if ((dirty || !already_uploaded) && !phys_span.empty()) {
+    if (dirty && already_uploaded) {
+      state.telemetry.dirty_tex_count += 1u;
+    }
     if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
       if (info.phys_size_bytes > 0u) {
         drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
@@ -1163,8 +1205,9 @@ void CaptureTexSlotLocked(CaptureState& state,
       }
     }
     TextureUploadCmd upload{};
-    if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
-                               phys_span.size(), &upload, &info)) {
+    if (DecodeGuestTextureTimedLocked(state, fetch,
+                                      reinterpret_cast<const uint8_t*>(phys_span.data()),
+                                      phys_span.size(), &upload, &info)) {
       const uint32_t tex_end = static_cast<uint32_t>(std::min<uint64_t>(
           static_cast<uint64_t>(info.phys_base) + static_cast<uint64_t>(info.phys_size_bytes),
           static_cast<uint64_t>(kPhysicalMemWindowBytes)));
@@ -1507,6 +1550,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
           }
         }
         if (used_streaming) {
+          state.telemetry.stream_vb_hits += 1u;
           Draw3DVfSlot& slot = draw.vf_slots[vf_out_idx++];
           slot.vf_index = static_cast<uint8_t>(kVertexFetchSlotBase + static_cast<uint32_t>(i));
           slot.vb_cache_key = 0u;
@@ -2125,7 +2169,11 @@ void CaptureBeginVerticesAfter(uint8_t* base,
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
         uint32_t effective_mip_phys_base = info.mip_phys_base;
-        if ((dirty || !state.uploaded_tex_keys.contains(info.key)) && !phys_span.empty()) {
+        const bool already_uploaded = state.uploaded_tex_keys.contains(info.key);
+        if ((dirty || !already_uploaded) && !phys_span.empty()) {
+          if (dirty && already_uploaded) {
+            state.telemetry.dirty_tex_count += 1u;
+          }
           if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
             if (info.phys_size_bytes > 0u) {
               drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
@@ -2135,8 +2183,9 @@ void CaptureBeginVerticesAfter(uint8_t* base,
             }
           }
           TextureUploadCmd upload{};
-          if (DecodeGuestTextureMip0(fetch, reinterpret_cast<const uint8_t*>(phys_span.data()),
-                                     phys_span.size(), &upload, &info)) {
+          if (DecodeGuestTextureTimedLocked(state, fetch,
+                                            reinterpret_cast<const uint8_t*>(phys_span.data()),
+                                            phys_span.size(), &upload, &info)) {
             const uint32_t tex_end = static_cast<uint32_t>(std::min<uint64_t>(
                 static_cast<uint64_t>(info.phys_base) + static_cast<uint64_t>(info.phys_size_bytes),
                 static_cast<uint64_t>(kPhysicalMemWindowBytes)));
@@ -2515,12 +2564,15 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
             ++it;
           }
         }
-        state.pending_post_evict_vb_phys.insert(phys);
+        if (state.pending_post_evict_vb_phys.insert(phys).second) {
+          state.telemetry.destroy_vb_evicts += 1u;
+        }
       } else {
         EraseEntriesForPhys(state.uploaded_vb_keys, phys);
         EraseEntriesForPhys(state.active_vb_version, phys);
         ErasePendingBufUploadsForPhysLocked(state, phys, false);
         emit_pre_evict(EvictResourceCmd::Kind::kVertexBufPhys, phys);
+        state.telemetry.destroy_vb_evicts += 1u;
       }
     }
   } else if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeIb) {
@@ -2542,12 +2594,15 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
             ++it;
           }
         }
-        state.pending_post_evict_ib_phys.insert(phys);
+        if (state.pending_post_evict_ib_phys.insert(phys).second) {
+          state.telemetry.destroy_ib_evicts += 1u;
+        }
       } else {
         EraseEntriesForPhys(state.uploaded_ib_keys, phys);
         EraseEntriesForPhys(state.active_ib_version, phys);
         ErasePendingBufUploadsForPhysLocked(state, phys, true);
         emit_pre_evict(EvictResourceCmd::Kind::kIndexBufPhys, phys);
+        state.telemetry.destroy_ib_evicts += 1u;
       }
     }
   } else if ((common & kResSurfaceViewFlag) == 0u && res_type == kResTypeTex) {
@@ -2562,9 +2617,12 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     const bool rt_ref = state.frame_referenced_rt_addrs.contains(res_addr) ||
                         state.pending_post_evict_rt_addrs.contains(res_addr);
     if (rt_ref) {
-      state.pending_post_evict_rt_addrs.insert(res_addr);
+      if (state.pending_post_evict_rt_addrs.insert(res_addr).second) {
+        state.telemetry.destroy_rt_evicts += 1u;
+      }
     } else {
       emit_pre_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
+      state.telemetry.destroy_rt_evicts += 1u;
     }
     const uint32_t tex_evict_target = (phys_base != 0u) ? phys_base : mip_phys_base;
     if (tex_evict_target != 0u) {
@@ -2572,10 +2630,13 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
                            state.pending_post_evict_tex_phys.contains(tex_evict_target);
       EraseEntriesForTexPhys(state.uploaded_tex_keys, tex_evict_target);
       if (tex_ref) {
-        state.pending_post_evict_tex_phys.insert(tex_evict_target);
+        if (state.pending_post_evict_tex_phys.insert(tex_evict_target).second) {
+          state.telemetry.destroy_tex_evicts += 1u;
+        }
       } else {
         ErasePendingTexUploadsForPhysLocked(state, tex_evict_target);
         emit_pre_evict(EvictResourceCmd::Kind::kTextureAddr, tex_evict_target);
+        state.telemetry.destroy_tex_evicts += 1u;
       }
     }
   } else {
@@ -2584,9 +2645,12 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     const bool rt_ref = state.frame_referenced_rt_addrs.contains(res_addr) ||
                         state.pending_post_evict_rt_addrs.contains(res_addr);
     if (rt_ref) {
-      state.pending_post_evict_rt_addrs.insert(res_addr);
+      if (state.pending_post_evict_rt_addrs.insert(res_addr).second) {
+        state.telemetry.destroy_rt_evicts += 1u;
+      }
     } else {
       emit_pre_evict(EvictResourceCmd::Kind::kRtAddr, res_addr);
+      state.telemetry.destroy_rt_evicts += 1u;
     }
   }
 }
@@ -2653,6 +2717,11 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     state.frame_referenced_ib_phys.clear();
     state.frame_referenced_rt_addrs.clear();
     if (!effective_discard) {
+      state.telemetry.capture_frames += 1u;
+      state.telemetry.const_pool_bytes_total +=
+          static_cast<uint64_t>(bundle.d3d.const_pool.size()) * sizeof(float);
+      state.telemetry.inline_vb_bytes_total +=
+          static_cast<uint64_t>(bundle.d3d.inline_vb_bytes.size());
       ++state.frame_counter;
       if ((state.frame_counter % 60u) == 0u) {
         for (auto it = state.streaming_vb_phys.begin(); it != state.streaming_vb_phys.end();) {
@@ -2660,6 +2729,7 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
               it->second.unchanged_frames > 120u) {
             state.vb_dirty_history.erase(it->first);
             it = state.streaming_vb_phys.erase(it);
+            state.telemetry.stream_vb_demotions += 1u;
           } else {
             ++it;
           }
@@ -2817,12 +2887,19 @@ void CaptureReset() {
   state.suppress_internal_clears = false;
   state.suppress_tiling_resolves = false;
   state.tiling_active = false;
+  state.telemetry = {};
   g_capture_tex_failed.store(0u, std::memory_order_relaxed);
   g_capture_tex_fail_logged.store(0u, std::memory_order_relaxed);
 }
 
 uint64_t CaptureGetTexFailedCount() noexcept {
   return g_capture_tex_failed.load(std::memory_order_relaxed);
+}
+
+CaptureTelemetry CaptureGetTelemetry() noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  return state.telemetry;
 }
 
 }  // namespace doa4::native_render

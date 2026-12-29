@@ -68,7 +68,46 @@ void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr);
 void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size);
 void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr);
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr = 0u);
+struct CaptureTelemetry {
+  uint64_t stream_vb_hits = 0u;
+  uint64_t stream_vb_promotions = 0u;
+  uint64_t stream_vb_demotions = 0u;
+  uint64_t max_dirty_vb_bytes = 0u;
+  uint64_t dirty_vb_over_cap_count = 0u;
+  uint64_t dirty_ib_count = 0u;
+  uint64_t dirty_tex_count = 0u;
+  uint64_t destroy_vb_evicts = 0u;
+  uint64_t destroy_ib_evicts = 0u;
+  uint64_t destroy_tex_evicts = 0u;
+  uint64_t destroy_rt_evicts = 0u;
+  uint64_t untile_us_total = 0u;
+  uint64_t const_pool_bytes_total = 0u;
+  uint64_t inline_vb_bytes_total = 0u;
+  uint64_t capture_frames = 0u;
+
+  constexpr void Accumulate(const CaptureTelemetry& other) noexcept {
+    stream_vb_hits += other.stream_vb_hits;
+    stream_vb_promotions += other.stream_vb_promotions;
+    stream_vb_demotions += other.stream_vb_demotions;
+    if (other.max_dirty_vb_bytes > max_dirty_vb_bytes) {
+      max_dirty_vb_bytes = other.max_dirty_vb_bytes;
+    }
+    dirty_vb_over_cap_count += other.dirty_vb_over_cap_count;
+    dirty_ib_count += other.dirty_ib_count;
+    dirty_tex_count += other.dirty_tex_count;
+    destroy_vb_evicts += other.destroy_vb_evicts;
+    destroy_ib_evicts += other.destroy_ib_evicts;
+    destroy_tex_evicts += other.destroy_tex_evicts;
+    destroy_rt_evicts += other.destroy_rt_evicts;
+    untile_us_total += other.untile_us_total;
+    const_pool_bytes_total += other.const_pool_bytes_total;
+    inline_vb_bytes_total += other.inline_vb_bytes_total;
+    capture_frames += other.capture_frames;
+  }
+};
+
 void CaptureReset();
 uint64_t CaptureGetTexFailedCount() noexcept;
+CaptureTelemetry CaptureGetTelemetry() noexcept;
 
 }  // namespace doa4::native_render

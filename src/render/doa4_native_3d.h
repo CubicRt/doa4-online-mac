@@ -1425,4 +1425,106 @@ class PhysicalDirtyPageTracker {
   std::atomic<uint64_t> dirty_gen_{0u};
 };
 
+// Pure telemetry formatting helpers (POSIX-testable).
+constexpr double ComputeNativeExecCpuMs(uint64_t exec_cpu_us_total,
+                                        uint64_t blit_cpu_us_total,
+                                        uint64_t exec_frames_timed) noexcept {
+  if (exec_frames_timed == 0u) {
+    return 0.0;
+  }
+  const double total_us =
+      static_cast<double>(exec_cpu_us_total) + static_cast<double>(blit_cpu_us_total);
+  return total_us / (static_cast<double>(exec_frames_timed) * 1000.0);
+}
+
+constexpr double ComputeNativeAvgKbPerFrame(uint64_t total_bytes, uint64_t frames) noexcept {
+  if (frames == 0u) {
+    return 0.0;
+  }
+  return static_cast<double>(total_bytes) / (static_cast<double>(frames) * 1024.0);
+}
+
+struct NativeTimingWindowSnapshot {
+  double gpu_thread_cpu_ms = 0.0;
+  double window_seconds = 0.0;
+  uint64_t window_frames = 0u;
+  uint64_t window_submissions = 0u;
+};
+
+// Rolling 1-second window accumulator for native BeginPresent (ExecuteFrame + BlitToSwapchain)
+// CPU time. Standalone pure policy with backwards clock-jump guard (POSIX-testable).
+class NativeFrameTimingWindow {
+ public:
+  static constexpr int64_t kDefaultWindowNs = 1000000000LL;
+
+  explicit constexpr NativeFrameTimingWindow(int64_t window_ns = kDefaultWindowNs) noexcept
+      : window_ns_(window_ns > 0 ? window_ns : kDefaultWindowNs) {}
+
+  void Reset() noexcept {
+    anchored_ = false;
+    window_start_ns_ = 0;
+    last_now_ns_ = 0;
+    accum_cpu_us_ = 0u;
+    accum_frames_ = 0u;
+    accum_submissions_ = 0u;
+    snapshot_ = {};
+  }
+
+  // Records one BeginPresent sample at monotonic timestamp `now_ns`.
+  // Returns true iff a rolling window completed and Snapshot() was updated.
+  bool RecordSample(int64_t now_ns,
+                    uint64_t cpu_us,
+                    uint64_t executed_frames,
+                    uint64_t submissions) noexcept {
+    if (!anchored_ || now_ns < last_now_ns_) {
+      anchored_ = true;
+      window_start_ns_ = now_ns;
+      last_now_ns_ = now_ns;
+      accum_cpu_us_ = cpu_us;
+      accum_frames_ = executed_frames;
+      accum_submissions_ = submissions;
+      return false;
+    }
+    last_now_ns_ = now_ns;
+    accum_cpu_us_ += cpu_us;
+    accum_frames_ += executed_frames;
+    accum_submissions_ += submissions;
+
+    const uint64_t elapsed_ns =
+        static_cast<uint64_t>(now_ns) - static_cast<uint64_t>(window_start_ns_);
+    if (elapsed_ns < static_cast<uint64_t>(window_ns_)) {
+      return false;
+    }
+
+    NativeTimingWindowSnapshot next{};
+    next.window_seconds = static_cast<double>(elapsed_ns) * 1e-9;
+    next.window_frames = accum_frames_;
+    next.window_submissions = accum_submissions_;
+    if (accum_frames_ > 0u) {
+      next.gpu_thread_cpu_ms =
+          (static_cast<double>(accum_cpu_us_) * 1e-3) / static_cast<double>(accum_frames_);
+    } else {
+      next.gpu_thread_cpu_ms = 0.0;
+    }
+    snapshot_ = next;
+    window_start_ns_ = now_ns;
+    accum_cpu_us_ = 0u;
+    accum_frames_ = 0u;
+    accum_submissions_ = 0u;
+    return true;
+  }
+
+  constexpr const NativeTimingWindowSnapshot& Snapshot() const noexcept { return snapshot_; }
+
+ private:
+  int64_t window_ns_ = kDefaultWindowNs;
+  bool anchored_ = false;
+  int64_t window_start_ns_ = 0;
+  int64_t last_now_ns_ = 0;
+  uint64_t accum_cpu_us_ = 0u;
+  uint64_t accum_frames_ = 0u;
+  uint64_t accum_submissions_ = 0u;
+  NativeTimingWindowSnapshot snapshot_{};
+};
+
 }  // namespace doa4::native_render

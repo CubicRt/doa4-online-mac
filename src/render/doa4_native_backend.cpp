@@ -4,6 +4,7 @@
 #include <array>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1971,6 +1972,7 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
           ++it;
         }
       }
+      stats_.evictions_tex += 1u;
       stats_.evictions_executed += 1u;
       break;
     }
@@ -1988,6 +1990,7 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       erase_rt(offscreen_depths_);
       erase_rt(rt_aliases_);
       erase_rt(depth_aliases_);
+      stats_.evictions_rt += 1u;
       stats_.evictions_executed += 1u;
       break;
     }
@@ -2001,6 +2004,7 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
           ++it;
         }
       }
+      stats_.evictions_vb += 1u;
       stats_.evictions_executed += 1u;
       break;
     }
@@ -2014,12 +2018,14 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
           ++it;
         }
       }
+      stats_.evictions_ib += 1u;
       stats_.evictions_executed += 1u;
       break;
     }
     case EvictResourceCmd::Kind::kShaderHandle: {
       EvictGuestShader(target);
       DrainPendingShaderEvictions();
+      stats_.evictions_shader += 1u;
       stats_.evictions_executed += 1u;
       break;
     }
@@ -2061,6 +2067,11 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
       ReleaseCachedBuffer(it->second, is_index);
       cache.erase(it);
       evicted_keys.push_back(key);
+      if (is_index) {
+        stats_.evictions_ib += 1u;
+      } else {
+        stats_.evictions_vb += 1u;
+      }
       stats_.evictions_executed += 1u;
     }
   };
@@ -2100,6 +2111,7 @@ void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
       texture_cache_bytes_ -= std::min(texture_cache_bytes_, it->second.approx_bytes);
       texture_cache_.erase(it);
       evicted_tex.push_back(key);
+      stats_.evictions_tex += 1u;
       stats_.evictions_executed += 1u;
     }
   }
@@ -2139,6 +2151,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     return;
   }
 
+  const auto exec_t0 = std::chrono::steady_clock::now();
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
   int32_t aniso_override = -1;
@@ -2863,6 +2876,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     }
     post_evictions.clear();
     DrainPendingShaderEvictions();
+    const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - exec_t0)
+                                  .count();
+    if (exec_elapsed > 0) {
+      stats_.exec_cpu_us_total += static_cast<uint64_t>(exec_elapsed);
+    }
     return;
   }
 
@@ -4060,6 +4079,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     present_alias_addr_ = 0u;
   }
   stats_.frames_executed = current_frame;
+  const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - exec_t0)
+                                .count();
+  if (exec_elapsed > 0) {
+    stats_.exec_cpu_us_total += static_cast<uint64_t>(exec_elapsed);
+  }
+  stats_.exec_frames_timed += 1u;
 }
 
 bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
@@ -4071,6 +4097,8 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
       stats_.frames_executed == 0u) {
     return false;
   }
+
+  const auto blit_t0 = std::chrono::steady_clock::now();
 
   SDL_GPUTexture* src_tex = main_color_;
   uint32_t src_w = render_w_;
@@ -4112,6 +4140,12 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
   blit.cycle = false;
 
   SDL_BlitGPUTexture(cmd, &blit);
+  const auto blit_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - blit_t0)
+                                .count();
+  if (blit_elapsed > 0) {
+    stats_.blit_cpu_us_total += static_cast<uint64_t>(blit_elapsed);
+  }
   return true;
 }
 
