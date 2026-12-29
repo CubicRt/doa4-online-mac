@@ -1354,8 +1354,9 @@ func (t *Table) removeMember(r *room, number uint32) Snapshot {
 }
 
 // evictHost removes r.members[0] from a multi-player hosted room, releases its
-// perAddr slot, marks the room hostAbsent, resets r.last to now, and returns
-// the snapshot for remaining members.
+// perAddr slot, marks the room hostAbsent, clears any optional-room
+// activeSharedStages lock, resets r.last to now, and returns the snapshot for
+// remaining members.
 func (t *Table) evictHost(r *room, now time.Time) Snapshot {
 	hostNum := r.members[0].Number
 	r.members = append(r.members[:0:0], r.members[1:]...)
@@ -1367,6 +1368,7 @@ func (t *Table) evictHost(r *room, now time.Time) Snapshot {
 	}
 	r.addrKey = ""
 	r.hostAbsent = true
+	r.activeSharedStages = nil
 	r.last = now
 	return t.changed(r)
 }

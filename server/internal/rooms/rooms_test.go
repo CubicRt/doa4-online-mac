@@ -2453,3 +2453,101 @@ func TestCreateWhyDoa2uStagesValidationAndClaimPreservation(t *testing.T) {
 	mk(5, false, false) // normal #2
 	g.wantOrder("normal ahead of alpha/doa2u", 99, 25, 3, 5, 1, 2, 4)
 }
+
+func TestEvictHostAndClaimWhyClearActiveSharedStages(t *testing.T) {
+	stA := makeTestStage("aquarium", 1, 0x10)
+	stB := makeTestStage("frozen_peaks", 1, 0x20)
+
+	f := newFixture(t, Config{Cap: 4, Expiry: 10 * time.Second})
+
+	// 1. Optional room locked mid-bout: host departs (Delete -> evictHost), guest claims via ClaimWhy.
+	sOpt := sidOf(60)
+	h1 := mem(1, "b")
+	h1.Stages = []wire.StageEntry{stA, stB}
+	g1 := mem(2, "b")
+	g1.Stages = []wire.StageEntry{stA, stB}
+	if _, st, why := f.tab.CreateWhy(h1, "a1", sOpt, 4, 0, nil, nil, nil, h1.Stages); st != StatusDone || why != "" {
+		t.Fatalf("optional CreateWhy: (%d, %q)", st, why)
+	}
+	f.join(g1, sOpt, StatusDone)
+	if st := f.tab.StartWithStages(h1.Number, sOpt, [][]wire.StageEntry{h1.Stages, g1.Stages}); st != StatusDone {
+		t.Fatalf("StartWithStages: %d", st)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); len(got) != 2 || got[0] != stA || got[1] != stB {
+		t.Fatalf("JoinStageRequirements pre-evict = %+v, want [A, B]", got)
+	}
+	nonImp := mem(3, "b")
+	f.join(nonImp, sOpt, StatusDoa2uStagesRequired)
+
+	if st, _, _ := f.tab.Delete(h1.Number, sOpt); st != StatusDone {
+		t.Fatalf("Delete host: %d", st)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); got != nil {
+		t.Fatalf("JoinStageRequirements while hostAbsent = %+v, want nil", got)
+	}
+	if _, st, why := f.tab.ClaimWhy(g1, "a2", sOpt, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy optional: (%d, %q)", st, why)
+	}
+	if info, ok := f.tab.PlayerRoom(g1.Number); !ok || !info.Started {
+		t.Fatalf("ClaimWhy altered Started: (%+v, %v), want Started=true", info, ok)
+	}
+	if got := f.tab.ActiveSharedStages(sOpt); got != nil {
+		t.Fatalf("ActiveSharedStages post-ClaimWhy = %+v, want nil", got)
+	}
+	if got := f.tab.JoinStageRequirements(sOpt); got != nil {
+		t.Fatalf("JoinStageRequirements post-ClaimWhy = %+v, want nil", got)
+	}
+	f.join(nonImp, sOpt, StatusDone)
+
+	// 2. Host expiry eviction also clears optional activeSharedStages.
+	g := newFixture(t, Config{Cap: 4, Expiry: 10 * time.Second})
+	sExp := sidOf(61)
+	h2 := mem(10, "b")
+	h2.Stages = []wire.StageEntry{stA}
+	g2 := mem(11, "b")
+	g2.Stages = []wire.StageEntry{stA}
+	if _, st, why := g.tab.CreateWhy(h2, "a10", sExp, 4, 0, nil, nil, nil, h2.Stages); st != StatusDone || why != "" {
+		t.Fatalf("expiry optional CreateWhy: (%d, %q)", st, why)
+	}
+	g.join(g2, sExp, StatusDone)
+	if st := g.tab.StartWithStages(h2.Number, sExp, [][]wire.StageEntry{h2.Stages, g2.Stages}); st != StatusDone {
+		t.Fatalf("expiry StartWithStages: %d", st)
+	}
+	g.clk.advance(10 * time.Second)
+	res := g.tab.Expire()
+	if len(res.EvictedHosts) != 1 || res.EvictedHosts[0].Sid != sExp {
+		t.Fatalf("Expire evicted = %+v, want host of sExp", res.EvictedHosts)
+	}
+	if _, st, why := g.tab.ClaimWhy(g2, "a11", sExp, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy after expiry: (%d, %q)", st, why)
+	}
+	if got := g.tab.JoinStageRequirements(sExp); got != nil {
+		t.Fatalf("JoinStageRequirements after expiry ClaimWhy = %+v, want nil", got)
+	}
+	g.join(mem(12, "b"), sExp, StatusDone)
+
+	// 3. Required room still preserves requiredStages across evictHost + ClaimWhy.
+	sReq := sidOf(62)
+	h3 := mem(20, "b")
+	h3.Stages = []wire.StageEntry{stA, stB}
+	g3 := mem(21, "b")
+	g3.Stages = []wire.StageEntry{stA, stB}
+	if _, st, why := f.tab.CreateWhy(h3, "a20", sReq, 4, 0, nil,
+		mustEncodeRecord(t, map[string]string{"rpo_doa2u_stages": "1"}), nil, h3.Stages); st != StatusDone || why != "" {
+		t.Fatalf("required CreateWhy: (%d, %q)", st, why)
+	}
+	f.join(g3, sReq, StatusDone)
+	if st := f.tab.StartWithStages(h3.Number, sReq, [][]wire.StageEntry{h3.Stages, g3.Stages}); st != StatusDone {
+		t.Fatalf("required StartWithStages: %d", st)
+	}
+	if st, _, _ := f.tab.Delete(h3.Number, sReq); st != StatusDone {
+		t.Fatalf("Delete required host: %d", st)
+	}
+	if _, st, why := f.tab.ClaimWhy(g3, "a21", sReq, 4, 0, nil, nil); st != StatusDone || why != "" {
+		t.Fatalf("ClaimWhy required: (%d, %q)", st, why)
+	}
+	if got := f.tab.JoinStageRequirements(sReq); !f.tab.IsDoa2uStagesRequired(sReq) || len(got) != 2 || got[0] != stA || got[1] != stB {
+		t.Fatalf("required room lost requirements across ClaimWhy: req=%v stages=%+v", f.tab.IsDoa2uStagesRequired(sReq), got)
+	}
+	f.join(mem(22, "b"), sReq, StatusDoa2uStagesRequired)
+}
