@@ -5915,15 +5915,22 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
   SetGl1CliffRimWallsEnabled(base, true);
   const guards::WallSource source{g_active_dat_ptr, block_ptr, ne, p3, p4};
   RestoreAllPropWalls(base);
-  if (p3 != g_walls.p3 || p4 != g_walls.p4 || ne != g_walls.ne ||
-      !guards::WallSourceStillLoaded(base, g_walls.source, IsGuestRwMapped)) {
+  const bool prev_source_valid = guards::WallSourceStillLoaded(base, g_walls.source, IsGuestRwMapped);
+  const bool source_changed = (p3 != g_walls.p3 || p4 != g_walls.p4 || ne != g_walls.ne || !prev_source_valid);
+  if (source_changed) {
+    if (g_walls.source.dat_ptr != source.dat_ptr || !prev_source_valid) {
+      g_walls.ClearPropCache();
+    } else {
+      g_walls.CacheActiveProps();
+    }
     g_walls.ForgetProps();
   }
-  const bool need_snapshot = (p3 != g_walls.p3 || p4 != g_walls.p4 || ne != g_walls.ne);
   g_walls.source = source;
   g_walls.p3 = p3;
   g_walls.p4 = p4;
   g_walls.ne = ne;
+  const bool restored_from_cache = source_changed && g_walls.RestoreCachedProps(source);
+  const bool need_snapshot = source_changed && !restored_from_cache;
   StoreBe32(base, kWallsObj + 0x04u, ne);
   StoreBe32(base, kWallsObj + 0x08u, p3);
   StoreBe32(base, kWallsObj + 0x0Cu, p4);
@@ -5981,19 +5988,35 @@ void InstallD2ucCollisionBlock(PPCContext& ctx, uint8_t* base, uint32_t block_pt
   if (g_active_stage_kind == 1u && g_active_tier == 0u && ne >= 6u) {
     if (need_snapshot || g_walls.snowman.orig_verts.empty()) {
       snapshot_prop(g_walls.snowman, ne - 6u, 6u);
+      g_walls.CacheActiveProps();
     }
     if (!g_gl1_snowman_present || g_gl1_snowman_broken) {
       SetPropWallEnabled(base, g_walls.snowman, false);
+    } else if (restored_from_cache) {
+      if (!g_walls.PropMatchesGuest(base, g_walls.snowman, true, IsGuestRwMapped)) {
+        SetPropWallEnabled(base, g_walls.snowman, true);
+      } else {
+        g_walls.snowman.off = false;
+      }
     }
   } else if (g_active_stage_kind == 1u && g_active_tier == 1u && ne >= 30u) {
+    bool snapped_any = false;
     for (uint32_t ci = 0; ci < 5u; ++ci) {
       if (need_snapshot || g_walls.crystals[ci].orig_verts.empty()) {
         snapshot_prop(g_walls.crystals[ci], ne - 30u + ci * 6u, 6u);
+        snapped_any = true;
       }
       if (g_gl2_crystal_broken[ci]) {
         SetPropWallEnabled(base, g_walls.crystals[ci], false);
+      } else if (restored_from_cache) {
+        if (!g_walls.PropMatchesGuest(base, g_walls.crystals[ci], true, IsGuestRwMapped)) {
+          SetPropWallEnabled(base, g_walls.crystals[ci], true);
+        } else {
+          g_walls.crystals[ci].off = false;
+        }
       }
     }
+    if (snapped_any) g_walls.CacheActiveProps();
   }
 
   ctx = saved;
@@ -6013,6 +6036,7 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
     g_active_stage_kind = 0u;
     g_active_tier = 0u;
     g_active_dat_ptr = 0u;
+    g_walls.ClearPropCache();
     SetAquCliffVtable(ctx, base, false);
     ClearFadeOccluders();
     return;
@@ -6078,6 +6102,7 @@ void RestoreTatami(uint8_t* base) {
       g_active_stage_kind = 0u;
       g_active_tier = 0u;
       g_active_dat_ptr = 0u;
+      g_walls.ClearPropCache();
     }
   }
   if (done.Any()) {

@@ -649,6 +649,131 @@ void SyncWallsAcrossTierRollback() {
   CHECK(w.base[p4 + 0u * 12u + 7u] == 0x21u && w.base[p4 + 0u * 12u + 11u] == 0x21u);
 }
 
+// Fix Round 1 (#1): Switching GL1 <-> GL2 must preserve immutable original PropWall backups
+// across ForgetProps() within the same D2UC buffer so re-installing a tier whose snowman or
+// crystal was disabled/parked does not overwrite orig_mat11/orig_verts with 0 / {9999,-500,9999}.
+void PropBackupSurvivesTierSwitch() {
+  World w;
+  const uint32_t dat = kData[0];
+  const uint32_t tier1_off = 0x1000u;
+  const uint32_t blk1 = dat + tier1_off;
+  auto init_d2uc_block = [&](uint32_t blk, uint32_t ne, uint32_t mat_base) {
+    const uint32_t sec = blk + 0x100u, p3 = sec + 0x40u, p4 = sec + 0x200u;
+    g::WriteBe32(w.base, blk + 0x04u, g::kD2ucMagic);
+    g::WriteBe32(w.base, blk + 0x08u, 0x100u);
+    g::WriteBe32(w.base, blk + 0x14u, ne);
+    g::WriteBe32(w.base, blk + 0x34u, blk == dat ? tier1_off : 0u);
+    g::WriteBe32(w.base, blk + 0x38u, g::kKindFrozenPeaks);
+    g::WriteBe32(w.base, sec + 0x0Cu, 0x40u);
+    g::WriteBe32(w.base, sec + 0x10u, 0x200u);
+    for (uint32_t i = 0; i < ne * 3u; ++i) {
+      g::WriteBeFloat(w.base, p3 + i * 4u, float(i) * 0.25f + float(mat_base) * 0.01f);
+    }
+    for (uint32_t i = 0; i < ne; ++i) {
+      w.base[p4 + i * 12u + 7u] = uint8_t(mat_base + i);
+      w.base[p4 + i * 12u + 11u] = uint8_t(mat_base + i);
+    }
+    return guards::WallSource{dat, blk, ne, p3, p4};
+  };
+  auto snap_prop = [&](PropWall& pw, const guards::WallSource& src, uint32_t e0, uint32_t ec) {
+    pw.edge_start = pw.vert_start = e0;
+    pw.edge_count = pw.vert_count = ec;
+    pw.orig_mat11.resize(ec);
+    pw.orig_verts.resize(ec * 3u);
+    for (uint32_t i = 0; i < ec; ++i) {
+      pw.orig_mat11[i] = w.base[src.p4 + (e0 + i) * 12u + 11u];
+      for (uint32_t k = 0; k < 3u; ++k) {
+        pw.orig_verts[i * 3u + k] = g::ReadBeFloat(w.base, src.p3 + (e0 + i) * 12u + k * 4u);
+      }
+    }
+  };
+  auto bind_source = [&](const guards::WallSource& src) {
+    w.walls.source = src;
+    w.walls.p3 = src.p3;
+    w.walls.p4 = src.p4;
+    w.walls.ne = src.n_edges;
+  };
+
+  // 1. Load GL1 with intact snowman (6 edges at ne - 6), save expected originals, then park snowman (15/16 rounds).
+  const guards::WallSource s_gl1 = init_d2uc_block(dat, 12u, 0x21u);
+  const guards::WallSource s_gl2 = init_d2uc_block(blk1, 30u, 0x41u);
+  bind_source(s_gl1);
+  snap_prop(w.walls.snowman, s_gl1, 6u, 6u);
+  const std::vector<uint8_t> sm_mat = w.walls.snowman.orig_mat11;
+  const std::vector<float> sm_verts = w.walls.snowman.orig_verts;
+  CHECK(sm_mat[0] == 0x27u);
+  CHECK(w.walls.Set(w.base, w.walls.snowman, false, Mapped));
+  CHECK(w.base[s_gl1.p4 + 6u * 12u + 11u] == 0u);
+  CHECK(g::ReadBeFloat(w.base, s_gl1.p3 + 6u * 12u) == 9999.0f);
+
+  // 2. Switch GL1 -> GL2: cache GL1 props before ForgetProps(), snapshot intact GL2 crystals, then break crystal[0].
+  w.walls.CacheActiveProps();
+  w.walls.ForgetProps();
+  bind_source(s_gl2);
+  CHECK(!w.walls.RestoreCachedProps(s_gl2));
+  for (uint32_t ci = 0; ci < 5u; ++ci) snap_prop(w.walls.crystals[ci], s_gl2, ci * 6u, 6u);
+  const std::vector<uint8_t> c0_mat = w.walls.crystals[0].orig_mat11;
+  const std::vector<float> c0_verts = w.walls.crystals[0].orig_verts;
+  CHECK(c0_mat[0] == 0x41u);
+  CHECK(w.walls.Set(w.base, w.walls.crystals[0], false, Mapped));
+  CHECK(w.base[s_gl2.p4 + 11u] == 0u);
+  CHECK(g::ReadBeFloat(w.base, s_gl2.p3) == 9999.0f);
+
+  // 3. Roll back GL2 -> GL1 while GL1 snowman guest RAM is STILL parked.
+  w.walls.CacheActiveProps();
+  w.walls.ForgetProps();
+  bind_source(s_gl1);
+  CHECK(w.walls.RestoreCachedProps(s_gl1));
+  CHECK(w.walls.snowman.orig_mat11 == sm_mat);
+  CHECK(w.walls.snowman.orig_verts == sm_verts);
+  RollbackSnap gl1_off_snap{};
+  gl1_off_snap.active = true;
+  gl1_off_snap.active_stage_kind = 1u;
+  gl1_off_snap.active_tier = 0u;
+  gl1_off_snap.walls_snowman_off = true;
+  w.walls.SyncFromSnap(w.base, gl1_off_snap, Mapped);
+  CHECK(w.walls.snowman.off && w.base[s_gl1.p4 + 6u * 12u + 11u] == 0u);
+
+  // 4. Round 2 spawns snowman: restoring it MUST put back original non-zero mat11 and vertices!
+  CHECK(w.walls.Set(w.base, w.walls.snowman, true, Mapped));
+  CHECK(!w.walls.snowman.off);
+  for (uint32_t i = 0; i < 6u; ++i) {
+    CHECK(w.base[s_gl1.p4 + (6u + i) * 12u + 11u] == sm_mat[i]);
+    for (uint32_t k = 0; k < 3u; ++k) {
+      CHECK(g::ReadBeFloat(w.base, s_gl1.p3 + (6u + i) * 12u + k * 4u) == sm_verts[i * 3u + k]);
+    }
+  }
+
+  // 5. Symmetric check: re-install GL2 while crystal[0] guest RAM is STILL parked.
+  w.walls.CacheActiveProps();
+  w.walls.ForgetProps();
+  bind_source(s_gl2);
+  CHECK(w.walls.RestoreCachedProps(s_gl2));
+  CHECK(w.walls.crystals[0].orig_mat11 == c0_mat);
+  CHECK(w.walls.crystals[0].orig_verts == c0_verts);
+  RollbackSnap gl2_off_snap{};
+  gl2_off_snap.active = true;
+  gl2_off_snap.active_stage_kind = 1u;
+  gl2_off_snap.active_tier = 1u;
+  gl2_off_snap.walls_crystal_off = {true, false, false, false, false};
+  w.walls.SyncFromSnap(w.base, gl2_off_snap, Mapped);
+  CHECK(w.walls.crystals[0].off && w.base[s_gl2.p4 + 11u] == 0u);
+  CHECK(w.walls.Set(w.base, w.walls.crystals[0], true, Mapped));
+  CHECK(!w.walls.crystals[0].off);
+  for (uint32_t i = 0; i < 6u; ++i) {
+    CHECK(w.base[s_gl2.p4 + i * 12u + 11u] == c0_mat[i]);
+    for (uint32_t k = 0; k < 3u; ++k) {
+      CHECK(g::ReadBeFloat(w.base, s_gl2.p3 + i * 12u + k * 4u) == c0_verts[i * 3u + k]);
+    }
+  }
+
+  // 6. Clearing the prop cache (stage unload / new dat_ptr) drops cached backups.
+  w.walls.ClearPropCache();
+  w.walls.ForgetProps();
+  CHECK(!w.walls.RestoreCachedProps(s_gl1));
+  CHECK(!w.walls.RestoreCachedProps(s_gl2));
+}
+
 }  // namespace
 
 int main() {
@@ -669,6 +794,7 @@ int main() {
   NoReplayOfOurStage();
   OurLightOnlyForOurStage();
   SyncWallsAcrossTierRollback();
+  PropBackupSurvivesTierSwitch();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }

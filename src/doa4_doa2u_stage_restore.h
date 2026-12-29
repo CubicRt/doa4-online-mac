@@ -71,6 +71,68 @@ struct StageWalls {
   std::vector<RimEdge> rim;
   bool rim_off = false;
 
+  // Immutable original PropWall backups preserved across GL1 <-> GL2 tier switches within the same D2UC load.
+  guards::WallSource gl1_cache_source{};
+  PropWall gl1_snowman_cache{};
+  guards::WallSource gl2_cache_source{};
+  PropWall gl2_crystals_cache[5]{};
+
+  static bool SameWallSource(const guards::WallSource& a, const guards::WallSource& b) {
+    return a.dat_ptr == b.dat_ptr && a.block_ptr == b.block_ptr &&
+           a.n_edges == b.n_edges && a.p3 == b.p3 && a.p4 == b.p4;
+  }
+
+  void CacheActiveProps() {
+    if (source.dat_ptr == 0u || p3 == 0u || p4 == 0u) return;
+    if (!snowman.orig_verts.empty() &&
+        (gl1_snowman_cache.orig_verts.empty() || !SameWallSource(gl1_cache_source, source))) {
+      gl1_cache_source = source;
+      gl1_snowman_cache = snowman;
+      gl1_snowman_cache.off = false;
+    }
+    const bool new_gl2 = !SameWallSource(gl2_cache_source, source);
+    for (size_t ci = 0; ci < 5u; ++ci) {
+      if (!crystals[ci].orig_verts.empty() && (new_gl2 || gl2_crystals_cache[ci].orig_verts.empty())) {
+        if (new_gl2 && ci == 0u) {
+          for (PropWall& w : gl2_crystals_cache) w = PropWall{};
+        }
+        gl2_cache_source = source;
+        gl2_crystals_cache[ci] = crystals[ci];
+        gl2_crystals_cache[ci].off = false;
+      }
+    }
+  }
+
+  // Restores immutable original PropWall backups for `new_source` if previously cached.
+  // Leaves `.off = true` on restored entries so callers either park them or verify/restore intact guest bytes.
+  bool RestoreCachedProps(const guards::WallSource& new_source) {
+    bool restored = false;
+    if (!gl1_snowman_cache.orig_verts.empty() && SameWallSource(gl1_cache_source, new_source)) {
+      snowman = gl1_snowman_cache;
+      snowman.off = true;
+      restored = true;
+    }
+    if (SameWallSource(gl2_cache_source, new_source)) {
+      bool any = false;
+      for (size_t ci = 0; ci < 5u; ++ci) {
+        if (!gl2_crystals_cache[ci].orig_verts.empty()) {
+          crystals[ci] = gl2_crystals_cache[ci];
+          crystals[ci].off = true;
+          any = true;
+        }
+      }
+      restored = restored || any;
+    }
+    return restored;
+  }
+
+  void ClearPropCache() {
+    gl1_cache_source = {};
+    gl1_snowman_cache = PropWall{};
+    gl2_cache_source = {};
+    for (PropWall& w : gl2_crystals_cache) w = PropWall{};
+  }
+
   // True when it wrote. A wall that is on is not written again; one that is off is, as the game works its edges out anew.
   template <typename MappedFn>
   bool Set(uint8_t* base, PropWall& w, bool on, MappedFn mapped) {

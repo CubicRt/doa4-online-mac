@@ -640,6 +640,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
   }
   const uint32_t pre_load_adxf =
       (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
+  const uint8_t pre_load_tier = doa4::doa2u_stages::ActiveTierForRollback();
   const HostSnap snap = *snap_ptr;
   struct ApplyCtx {
     const HostSnap* snap;
@@ -685,6 +686,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
       REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on rollback {} -> {} (restored=0x{:08X})",
                   pre_load_adxf, current_np, target_np, post_load_adxf);
     }
+    doa4::doa2u_stages::SyncRestoredGuestStage(ctx, base, pre_load_tier, snap.doa2u_stage);
   }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {
     *why = RbLoadName(r);
