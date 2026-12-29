@@ -294,18 +294,42 @@ constexpr bool BlendKeyUsesFactorPair(const NativeBlendKey& key,
   return false;
 }
 
-void ApplyBlendConstants(SDL_GPURenderPass* pass,
-                         const NativeBlendKey& blend_key,
-                         const float blend_factor[4]) noexcept {
+void ApplyBlendConstantsFiltered(SDL_GPURenderPass* pass,
+                                 const NativeBlendKey& blend_key,
+                                 const float blend_factor[4],
+                                 bool& has_bound,
+                                 float bound[4]) noexcept {
   const bool uses_const_alpha = BlendKeyUsesFactorPair(blend_key, 14u, 15u);
   const bool uses_const_color = BlendKeyUsesFactorPair(blend_key, 12u, 13u);
+  if (!uses_const_color && !uses_const_alpha) {
+    return;
+  }
+  float vals[4];
   if (uses_const_alpha && !uses_const_color) {
     const float a = blend_factor[3];
-    SDL_SetGPUBlendConstants(pass, SDL_FColor{a, a, a, a});
-  } else if (uses_const_color || uses_const_alpha) {
-    SDL_SetGPUBlendConstants(
-        pass, SDL_FColor{blend_factor[0], blend_factor[1], blend_factor[2], blend_factor[3]});
+    vals[0] = a;
+    vals[1] = a;
+    vals[2] = a;
+    vals[3] = a;
+  } else {
+    vals[0] = blend_factor[0];
+    vals[1] = blend_factor[1];
+    vals[2] = blend_factor[2];
+    vals[3] = blend_factor[3];
   }
+  if (has_bound &&
+      std::bit_cast<uint32_t>(bound[0]) == std::bit_cast<uint32_t>(vals[0]) &&
+      std::bit_cast<uint32_t>(bound[1]) == std::bit_cast<uint32_t>(vals[1]) &&
+      std::bit_cast<uint32_t>(bound[2]) == std::bit_cast<uint32_t>(vals[2]) &&
+      std::bit_cast<uint32_t>(bound[3]) == std::bit_cast<uint32_t>(vals[3])) {
+    return;
+  }
+  SDL_SetGPUBlendConstants(pass, SDL_FColor{vals[0], vals[1], vals[2], vals[3]});
+  has_bound = true;
+  bound[0] = vals[0];
+  bound[1] = vals[1];
+  bound[2] = vals[2];
+  bound[3] = vals[3];
 }
 
 constexpr SDL_GPUSamplerAddressMode ToSdlAddressMode(uint8_t clamp_mode) noexcept {
@@ -1753,6 +1777,9 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   created.failed = false;
   created.num_samplers = compiled.num_samplers;
   created.num_storage_buffers = compiled.num_storage_buffers;
+  created.const_vec4_count = ComputeShaderConstVec4Count(
+      entry.parsed->host_ucode_dwords.data(),
+      static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
   created.samplers = compiled.samplers;
   created.vfetch_buffers = compiled.vfetch_buffers;
   created.semantic_ids = compiled.semantic_ids;
@@ -2908,6 +2935,99 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   bool pass_has_depth = false;
   SDL_GPUTexture* pass_depth_tex = nullptr;
 
+  struct PassBindState {
+    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    bool has_vp = false;
+    SDL_GPUViewport vp{};
+    bool has_scissor = false;
+    SDL_Rect scissor{};
+    bool has_stencil_ref = false;
+    uint8_t stencil_ref = 0u;
+    bool has_blend_factor = false;
+    float blend_factor[4]{};
+    SDL_GPUBuffer* ib = nullptr;
+    uint32_t ib_off = 0u;
+    bool has_vs_c0 = false;
+    uint32_t vs_c0_off = 0u;
+    uint32_t vs_c0_bytes = 0u;
+    bool has_ps_c0 = false;
+    uint32_t ps_c0_off = 0u;
+    uint32_t ps_c0_bytes = 0u;
+
+    void ResetPass() noexcept {
+      pipeline = nullptr;
+      has_vp = false;
+      has_scissor = false;
+      has_stencil_ref = false;
+      has_blend_factor = false;
+      ib = nullptr;
+      ib_off = 0u;
+      has_vs_c0 = false;
+      has_ps_c0 = false;
+    }
+
+    void ResetCmdUniforms() noexcept {
+      has_vs_c0 = false;
+      has_ps_c0 = false;
+    }
+  };
+  PassBindState pass_state{};
+
+  auto bind_pipeline = [&](SDL_GPUGraphicsPipeline* p) {
+    if (pass_state.pipeline != p) {
+      SDL_BindGPUGraphicsPipeline(pass, p);
+      pass_state.pipeline = p;
+    }
+  };
+
+  auto set_viewport = [&](const SDL_GPUViewport& vp) {
+    if (!pass_state.has_vp ||
+        std::bit_cast<uint32_t>(pass_state.vp.x) != std::bit_cast<uint32_t>(vp.x) ||
+        std::bit_cast<uint32_t>(pass_state.vp.y) != std::bit_cast<uint32_t>(vp.y) ||
+        std::bit_cast<uint32_t>(pass_state.vp.w) != std::bit_cast<uint32_t>(vp.w) ||
+        std::bit_cast<uint32_t>(pass_state.vp.h) != std::bit_cast<uint32_t>(vp.h) ||
+        std::bit_cast<uint32_t>(pass_state.vp.min_depth) !=
+            std::bit_cast<uint32_t>(vp.min_depth) ||
+        std::bit_cast<uint32_t>(pass_state.vp.max_depth) !=
+            std::bit_cast<uint32_t>(vp.max_depth)) {
+      SDL_SetGPUViewport(pass, &vp);
+      pass_state.vp = vp;
+      pass_state.has_vp = true;
+    }
+  };
+
+  auto set_scissor = [&](const SDL_Rect& sc) {
+    if (!pass_state.has_scissor || pass_state.scissor.x != sc.x ||
+        pass_state.scissor.y != sc.y || pass_state.scissor.w != sc.w ||
+        pass_state.scissor.h != sc.h) {
+      SDL_SetGPUScissor(pass, &sc);
+      pass_state.scissor = sc;
+      pass_state.has_scissor = true;
+    }
+  };
+
+  auto set_stencil_ref = [&](uint8_t ref) {
+    if (!pass_state.has_stencil_ref || pass_state.stencil_ref != ref) {
+      SDL_SetGPUStencilReference(pass, ref);
+      pass_state.stencil_ref = ref;
+      pass_state.has_stencil_ref = true;
+    }
+  };
+
+  auto apply_blend_constants = [&](const NativeBlendKey& blend_key, const float blend_factor[4]) {
+    ApplyBlendConstantsFiltered(pass, blend_key, blend_factor, pass_state.has_blend_factor,
+                                pass_state.blend_factor);
+  };
+
+  auto bind_index_buffer = [&](SDL_GPUBuffer* buf, uint32_t off) {
+    if (pass_state.ib != buf || pass_state.ib_off != off) {
+      const SDL_GPUBufferBinding ib_binding{buf, off};
+      SDL_BindGPUIndexBuffer(pass, &ib_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+      pass_state.ib = buf;
+      pass_state.ib_off = off;
+    }
+  };
+
   auto end_pass = [&]() {
     if (pass) {
       SDL_EndGPURenderPass(pass);
@@ -2917,6 +3037,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       pass_has_depth = false;
       pass_depth_tex = nullptr;
     }
+    pass_state.ResetPass();
   };
 
   // Work around upstream SDL_gpu_d3d12.c:5041 off-by-count descriptor overflow check
@@ -2938,6 +3059,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       return true;
     }
     end_pass();
+    pass_state.ResetCmdUniforms();
     if (!SDL_SubmitGPUCommandBuffer(cmd)) {
       cmd = nullptr;
       return false;
@@ -2995,6 +3117,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     pass_color_tex = want_color ? active_rt : nullptr;
     pass_has_depth = want_depth;
     pass_depth_tex = want_depth ? active_depth_tex : nullptr;
+    pass_state.ResetPass();
     return true;
   };
 
@@ -3086,14 +3209,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
-        SDL_BindGPUGraphicsPipeline(pass, pipe);
+        bind_pipeline(pipe);
         const SDL_GPUViewport vp{0.0f, 0.0f, static_cast<float>(target_w),
                                  static_cast<float>(target_h), 0.0f, 1.0f};
-        SDL_SetGPUViewport(pass, &vp);
+        set_viewport(vp);
         const SDL_Rect scissor{sc.x, sc.y, sc.w, sc.h};
-        SDL_SetGPUScissor(pass, &scissor);
+        set_scissor(scissor);
         if (do_stencil) {
-          SDL_SetGPUStencilReference(pass, static_cast<Uint8>(clr.stencil & 0xFFu));
+          set_stencil_ref(static_cast<Uint8>(clr.stencil & 0xFFu));
         }
 
         ClearRectVsUniforms vs_u{};
@@ -3103,10 +3226,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         vs_u.rect_ndc[3] = -1.0f;
         vs_u.depth_val[0] = std::clamp(clr.depth, 0.0f, 1.0f);
         SDL_PushGPUVertexUniformData(cmd, 0u, &vs_u, static_cast<Uint32>(sizeof(vs_u)));
+        pass_state.has_vs_c0 = false;
         if (want_color) {
           ClearRectPsUniforms ps_u{};
           std::memcpy(ps_u.clear_color, clr.color, sizeof(ps_u.clear_color));
           SDL_PushGPUFragmentUniformData(cmd, 0u, &ps_u, static_cast<Uint32>(sizeof(ps_u)));
+          pass_state.has_ps_c0 = false;
         }
         SDL_DrawGPUPrimitives(pass, 6u, 1u, 0u, 0u);
         break;
@@ -3307,6 +3432,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                   vs_u.rect_ndc[2] = static_cast<float>(2.0 * (px_right * inv_aw) - 1.0);
                   vs_u.rect_ndc[3] = static_cast<float>(1.0 - 2.0 * (py_bot * inv_ah));
                   SDL_PushGPUVertexUniformData(cmd, 0u, &vs_u, static_cast<Uint32>(sizeof(vs_u)));
+                  pass_state.has_vs_c0 = false;
                   const SDL_GPUTextureSamplerBinding sb{active_depth_tex, point_clamp};
                   SDL_BindGPUFragmentSamplers(rpass, 0u, &sb, 1u);
                   SDL_DrawGPUPrimitives(rpass, 6u, 1u, 0u, 0u);
@@ -3480,7 +3606,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
-        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        bind_pipeline(pipeline);
         const SDL_GPUBufferBinding vb_binding{vertex_buf_, 0u};
         SDL_BindGPUVertexBuffers(pass, 0u, &vb_binding, 1u);
 
@@ -3502,14 +3628,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
         vp.min_depth = std::clamp(draw.viewport[4], 0.0f, 1.0f);
         vp.max_depth = std::clamp(draw.viewport[5], 0.0f, 1.0f);
-        SDL_SetGPUViewport(pass, &vp);
-        SDL_SetGPUScissor(pass, &scissor);
-        ApplyBlendConstants(pass, draw.blend_key, draw.blend_factor);
+        set_viewport(vp);
+        set_scissor(scissor);
+        apply_blend_constants(draw.blend_key, draw.blend_factor);
 
         Blit2DVsUniforms vs_u{};
         std::memcpy(vs_u.mvp_rows, draw.mvp_rows, sizeof(vs_u.mvp_rows));
         std::memcpy(vs_u.uv_scale, draw.uv_scale, sizeof(vs_u.uv_scale));
         SDL_PushGPUVertexUniformData(cmd, 0u, &vs_u, static_cast<Uint32>(sizeof(vs_u)));
+        pass_state.has_vs_c0 = false;
 
         if (draw.shader_kind != NativeShaderKind::kYuvVideo) {
           Blit2DPsUniforms ps_u{};
@@ -3539,6 +3666,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             }
           }
           SDL_PushGPUFragmentUniformData(cmd, 0u, &ps_u, static_cast<Uint32>(sizeof(ps_u)));
+          pass_state.has_ps_c0 = false;
         }
 
         if (num_samplers > 0u) {
@@ -3935,7 +4063,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
-        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        bind_pipeline(pipeline);
 
         const float sx =
             (guest_w > 0u) ? static_cast<float>(target_w) / static_cast<float>(guest_w) : 1.0f;
@@ -3959,13 +4087,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           std::swap(vp.min_depth, vp.max_depth);
           reverse_z = true;
         }
-        SDL_SetGPUViewport(pass, &vp);
-        SDL_SetGPUScissor(pass, &scissor);
+        set_viewport(vp);
+        set_scissor(scissor);
         if (has_depth && draw.ds_key.enable_stencil_test) {
-          SDL_SetGPUStencilReference(pass, draw.stencil_ref);
+          set_stencil_ref(draw.stencil_ref);
         }
         if (pass_color) {
-          ApplyBlendConstants(pass, draw.blend_key, draw.blend_factor);
+          apply_blend_constants(draw.blend_key, draw.blend_factor);
         }
 
         // Populate VsMeta (b1, space1).
@@ -3998,31 +4126,66 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         vs_meta.flags[2] = draw.pix_center;
         vs_meta.flags[3] = 0u;
 
-        // Push VS b0 (float4 c[256]) and b1 (VsMeta).
-        float vs_consts[kVsConstMaxFloats]{};
-        if (draw.vs_const_count > 0u && draw.vs_const_offset < d3d.const_pool.size()) {
-          const size_t avail = d3d.const_pool.size() - draw.vs_const_offset;
-          const size_t copy_floats = std::min<size_t>(
-              std::min<size_t>(draw.vs_const_count, kVsConstMaxFloats), avail);
-          std::memcpy(vs_consts, d3d.const_pool.data() + draw.vs_const_offset,
-                      copy_floats * sizeof(float));
-        }
-        SDL_PushGPUVertexUniformData(cmd, 0u, vs_consts, static_cast<Uint32>(sizeof(vs_consts)));
-        SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
-
-        if (!depth_only) {
-          // Push PS b0 (float4 c[256]) and b1 (PsMeta).
-          float ps_consts[kPsConstMaxFloats]{};
-          if (draw.ps_const_count > 0u && draw.ps_const_offset < d3d.const_pool.size()) {
-            const size_t avail = d3d.const_pool.size() - draw.ps_const_offset;
+        // Push VS b0 (trimmed float4 c[N]) and b1 (VsMeta).
+        const uint32_t vs_need_floats =
+            std::clamp<uint32_t>(vs_entry->const_vec4_count * 4u, 64u, kVsConstMaxFloats);
+        const uint32_t vs_need_bytes = vs_need_floats * static_cast<uint32_t>(sizeof(float));
+        if (draw.vs_const_count >= vs_need_floats &&
+            draw.vs_const_offset <= d3d.const_pool.size() &&
+            vs_need_floats <= d3d.const_pool.size() - draw.vs_const_offset) {
+          if (!pass_state.has_vs_c0 || pass_state.vs_c0_off != draw.vs_const_offset ||
+              pass_state.vs_c0_bytes != vs_need_bytes) {
+            SDL_PushGPUVertexUniformData(cmd, 0u, d3d.const_pool.data() + draw.vs_const_offset,
+                                         vs_need_bytes);
+            pass_state.has_vs_c0 = true;
+            pass_state.vs_c0_off = draw.vs_const_offset;
+            pass_state.vs_c0_bytes = vs_need_bytes;
+          }
+        } else {
+          float vs_consts[kVsConstMaxFloats]{};
+          if (draw.vs_const_count > 0u && draw.vs_const_offset < d3d.const_pool.size()) {
+            const size_t avail = d3d.const_pool.size() - draw.vs_const_offset;
             const size_t copy_floats = std::min<size_t>(
-                std::min<size_t>(draw.ps_const_count, kPsConstMaxFloats), avail);
-            std::memcpy(ps_consts, d3d.const_pool.data() + draw.ps_const_offset,
+                std::min<size_t>(draw.vs_const_count, vs_need_floats), avail);
+            std::memcpy(vs_consts, d3d.const_pool.data() + draw.vs_const_offset,
                         copy_floats * sizeof(float));
           }
-          SDL_PushGPUFragmentUniformData(cmd, 0u, ps_consts,
-                                         static_cast<Uint32>(sizeof(ps_consts)));
+          SDL_PushGPUVertexUniformData(cmd, 0u, vs_consts, vs_need_bytes);
+          pass_state.has_vs_c0 = false;
+        }
+        SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
+
+        if (!depth_only && ps_entry) {
+          // Push PS b0 (trimmed float4 c[N]) and b1 (PsMeta).
+          const uint32_t ps_need_floats =
+              std::clamp<uint32_t>(ps_entry->const_vec4_count * 4u, 64u, kPsConstMaxFloats);
+          const uint32_t ps_need_bytes = ps_need_floats * static_cast<uint32_t>(sizeof(float));
+          if (draw.ps_const_count >= ps_need_floats &&
+              draw.ps_const_offset <= d3d.const_pool.size() &&
+              ps_need_floats <= d3d.const_pool.size() - draw.ps_const_offset) {
+            if (!pass_state.has_ps_c0 || pass_state.ps_c0_off != draw.ps_const_offset ||
+                pass_state.ps_c0_bytes != ps_need_bytes) {
+              SDL_PushGPUFragmentUniformData(cmd, 0u, d3d.const_pool.data() + draw.ps_const_offset,
+                                             ps_need_bytes);
+              pass_state.has_ps_c0 = true;
+              pass_state.ps_c0_off = draw.ps_const_offset;
+              pass_state.ps_c0_bytes = ps_need_bytes;
+            }
+          } else {
+            float ps_consts[kPsConstMaxFloats]{};
+            if (draw.ps_const_count > 0u && draw.ps_const_offset < d3d.const_pool.size()) {
+              const size_t avail = d3d.const_pool.size() - draw.ps_const_offset;
+              const size_t copy_floats = std::min<size_t>(
+                  std::min<size_t>(draw.ps_const_count, ps_need_floats), avail);
+              std::memcpy(ps_consts, d3d.const_pool.data() + draw.ps_const_offset,
+                          copy_floats * sizeof(float));
+            }
+            SDL_PushGPUFragmentUniformData(cmd, 0u, ps_consts, ps_need_bytes);
+            pass_state.has_ps_c0 = false;
+          }
           SDL_PushGPUFragmentUniformData(cmd, 1u, &ps_meta, static_cast<Uint32>(sizeof(ps_meta)));
+        } else {
+          pass_state.has_ps_c0 = false;
         }
 
         if (num_vs_samps > 0u) {
@@ -4036,8 +4199,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
 
         if (draw.is_indexed) {
-          const SDL_GPUBufferBinding ib_binding{index_buf, index_buf_offset};
-          SDL_BindGPUIndexBuffer(pass, &ib_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+          bind_index_buffer(index_buf, index_buf_offset);
           SDL_DrawGPUIndexedPrimitives(pass, draw_count, 1u, first_index, 0, 0u);
         } else {
           SDL_DrawGPUPrimitives(pass, draw_count, 1u, 0u, 0u);

@@ -13,7 +13,7 @@
 namespace doa4::native_render {
 
 // Bumped whenever generated HLSL codegen or meta uniform ABI changes (invalidates disk cache).
-inline constexpr uint32_t kTranslatorVersion = 6u;
+inline constexpr uint32_t kTranslatorVersion = 7u;
 
 // Bit 20 of Native3DPsMetaUniforms::tex_swiz[k][0] marks explicit swizzle/sign data present;
 // when clear (zero-initialized struct), shader treats the texture as identity RGBA unsigned.
@@ -98,6 +98,7 @@ struct TranslatedHlslResult {
   uint32_t num_samplers = 0;
   uint32_t num_storage_buffers = 0;
   uint32_t num_uniform_buffers = 2;  // b0 float consts + b1 meta
+  uint32_t const_vec4_count = 256u;
   std::vector<XenosUsedSamplerBinding> samplers;
   std::vector<XenosUsedVfetchBinding> vfetch_buffers;
   std::vector<uint8_t> semantic_ids;  // Sorted unique VS exported or PS required semantic IDs.
@@ -107,6 +108,12 @@ struct TranslatedHlslResult {
   uint8_t param_gen_pos = 0;
   bool used_cf_state_machine = false;
 };
+
+// Computes a conservative 16-vec4-aligned constant register count in [16, 256] covering every
+// float4 constant register `c[k]` reachable by ALU instructions in `host_ucode_dwords`.
+// Returns 256 whenever any ALU instruction uses relative constant addressing (a0/aL).
+uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
+                                     uint32_t ucode_dword_count) noexcept;
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input);
 

@@ -40,6 +40,7 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::ComputeShaderConstVec4Count;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
 using doa4::native_render::kTexSwizSignedIntFlag;
@@ -1550,7 +1551,7 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
 }
 
 void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
-  CHECK(kTranslatorVersion == 6u);
+  CHECK(kTranslatorVersion == 7u);
   std::vector<RawCf> cfs = {
       MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
   };
@@ -2627,6 +2628,177 @@ void TestAcyclicDagCfAndBranchlessTexSwiz() {
   }
 }
 
+void TestComputeShaderConstVec4Count() {
+  CHECK(ComputeShaderConstVec4Count(nullptr, 0u) == 256u);
+  const uint32_t short_buf[2] = {0u, 0u};
+  CHECK(ComputeShaderConstVec4Count(short_buf, 2u) == 256u);
+
+  auto run_vs = [](const std::vector<RawInstr>& body) -> TranslatedHlslResult {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, static_cast<uint32_t>(body.size()), MakeSeq({false, false, false, false}),
+                   true),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 3u;
+    const uint32_t direct_cnt =
+        ComputeShaderConstVec4Count(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(res.const_vec4_count == direct_cnt);
+    return res;
+  };
+
+  auto run_ps = [](const std::vector<RawInstr>& body) -> TranslatedHlslResult {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, static_cast<uint32_t>(body.size()), MakeSeq({false, false, false, false}),
+                   true),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 3u << 8u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+    const uint32_t direct_cnt =
+        ComputeShaderConstVec4Count(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(res.const_vec4_count == direct_cnt);
+    return res;
+  };
+
+  // 1) Zero constant reads -> minimum 16 vec4s.
+  {
+    const TranslatedHlslResult res = run_vs({
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(res.const_vec4_count == 16u);
+    CHECK(Contains(res.hlsl, "float4 c[16];"));
+    CHECK(!Contains(res.hlsl, "float4 c[256];"));
+    RecordCompiled("const_range_zero_reads_16", XenosShaderStage::kVertex, res);
+  }
+
+  // 2) Direct constant reads c0..c5 -> 16 vec4s (both VS and PS).
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 0u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = false;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = 5u;
+    const TranslatedHlslResult vs_res = run_vs({
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(vs_res.const_vec4_count == 16u);
+    CHECK(Contains(vs_res.hlsl, "float4 c[16];"));
+    RecordCompiled("const_range_vs_c0_c5_16", XenosShaderStage::kVertex, vs_res);
+
+    const TranslatedHlslResult ps_res = run_ps({
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+    });
+    CHECK(ps_res.const_vec4_count == 16u);
+    CHECK(Contains(ps_res.hlsl, "float4 c[16];"));
+    RecordCompiled("const_range_ps_c0_c5_16", XenosShaderStage::kPixel, ps_res);
+  }
+
+  // 3) Direct constant reads c0..c17 -> 32 vec4s.
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 0u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = false;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = 17u;
+    const TranslatedHlslResult res = run_vs({
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(res.const_vec4_count == 32u);
+    CHECK(Contains(res.hlsl, "float4 c[32];"));
+    RecordCompiled("const_range_c0_c17_32", XenosShaderStage::kVertex, res);
+  }
+
+  // 4) Direct constant read c200 (vector operand and scalar const-reg mulsc0 with temp_reg=2) -> 208.
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kMul;
+    s.vec_dst = 0u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = 200u;
+    const TranslatedHlslResult vec_res = run_vs({
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(vec_res.const_vec4_count == 208u);
+    CHECK(Contains(vec_res.hlsl, "float4 c[208];"));
+    RecordCompiled("const_range_vec_c200_208", XenosShaderStage::kVertex, vec_res);
+
+    const TranslatedHlslResult sca_res = run_ps({
+        MakeAluConstRegScalar(AluScalarOpcode::kMulsc0, 0u, 0x1u, 200u, 2u, 0u, 0u),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+    });
+    CHECK(sca_res.const_vec4_count == 208u);
+    CHECK(Contains(sca_res.hlsl, "float4 c[208];"));
+    RecordCompiled("const_range_mulsc0_c200_208", XenosShaderStage::kPixel, sca_res);
+  }
+
+  // 5) Relative constant addressing via IsConst0Addressed -> 256 vec4s.
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kMul;
+    s.vec_dst = 0u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = true;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = 2u;
+    s.const0_rel = true;
+    s.const_addr_a0 = true;
+    const TranslatedHlslResult res = run_vs({
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(res.const_vec4_count == 256u);
+    CHECK(Contains(res.hlsl, "float4 c[256];"));
+    RecordCompiled("const_range_rel_const0_256", XenosShaderStage::kVertex, res);
+  }
+
+  // 6) Relative constant addressing via IsConst1Addressed -> 256 vec4s.
+  {
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 0u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = false;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = 4u;
+    s.const1_rel = true;
+    s.const_addr_a0 = false;
+    const TranslatedHlslResult res = run_vs({
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(res.const_vec4_count == 256u);
+    CHECK(Contains(res.hlsl, "float4 c[256];"));
+    RecordCompiled("const_range_rel_const1_256", XenosShaderStage::kVertex, res);
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -2729,6 +2901,7 @@ int main() {
   TestScalarClampedPsPatchedMiniAndXenosF16();
   TestPsClampToBorderEmulation();
   TestAcyclicDagCfAndBranchlessTexSwiz();
+  TestComputeShaderConstVec4Count();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

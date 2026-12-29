@@ -2833,6 +2833,92 @@ bool TryEmitAcyclicDagCf(
 
 }  // namespace
 
+uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
+                                     uint32_t ucode_dword_count) noexcept {
+  if (host_ucode_dwords == nullptr || ucode_dword_count < 3u) {
+    return 256u;
+  }
+  const uint32_t total_triples = ucode_dword_count / 3u;
+  uint32_t cf_pair_bound = total_triples;
+  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      bool is_end = false;
+      if (ExtractExecFields(ab[j], exec_addr, exec_count, seq, is_end) && exec_count > 0u) {
+        cf_pair_bound = std::min(cf_pair_bound, exec_addr);
+      }
+    }
+  }
+  if (cf_pair_bound == 0u) {
+    return 256u;
+  }
+
+  bool has_const = false;
+  uint32_t max_reg = 0u;
+  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      bool is_end = false;
+      if (!ExtractExecFields(ab[j], exec_addr, exec_count, seq, is_end)) {
+        continue;
+      }
+      for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
+        const uint32_t instr_idx = exec_addr + k;
+        if (instr_idx >= total_triples) {
+          return 256u;
+        }
+        if ((seq & 1u) != 0u) {
+          continue;
+        }
+        const uint32_t* ptr = host_ucode_dwords + static_cast<size_t>(instr_idx) * 3u;
+        AluInstruction aop{};
+        std::memcpy(&aop, ptr, sizeof(aop));
+        if (aop.IsConst0Addressed() || aop.IsConst1Addressed()) {
+          return 256u;
+        }
+        const AluVectorOpcode vop = aop.GetVectorOpcode();
+        const AluScalarOpcode sop = aop.GetScalarOpcode();
+        const bool do_vec = (aop.GetVectorWriteMask() != 0u) || VecOpChangesState(vop);
+        const bool do_sca = (aop.GetScalarWriteMask() != 0u) || ScaOpUpdatesPs(sop);
+        if (do_vec) {
+          const uint32_t vcnt = GetVecOpCount(vop);
+          for (uint32_t s = 1u; s <= vcnt; ++s) {
+            if (!aop.IsSrcTemp(s)) {
+              const uint32_t reg = aop.GetSrcReg(s) & 0xFFu;
+              has_const = true;
+              if (reg > max_reg) {
+                max_reg = reg;
+              }
+            }
+          }
+        }
+        if (do_sca && sop != AluScalarOpcode::kRetainPrev && sop != AluScalarOpcode::kSetpClr) {
+          if (ScaOpIsConstReg(sop) || !aop.IsSrcTemp(3u)) {
+            const uint32_t reg = aop.GetSrcReg(3u) & 0xFFu;
+            has_const = true;
+            if (reg > max_reg) {
+              max_reg = reg;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (!has_const) {
+    return 16u;
+  }
+  const uint32_t rounded = ((max_reg + 1u) + 15u) & ~15u;
+  return std::clamp<uint32_t>(rounded, 16u, 256u);
+}
+
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input) {
   TranslatedHlslResult res;
   if (input.host_ucode_dwords == nullptr || input.ucode_dword_count < 3u) {
@@ -2850,6 +2936,8 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
     return res;
   }
 
+  const uint32_t const_vec4_count =
+      ComputeShaderConstVec4Count(input.host_ucode_dwords, input.ucode_dword_count);
   const bool is_vs = (input.stage == XenosShaderStage::kVertex);
   std::ostringstream ss;
 
@@ -2870,7 +2958,7 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
          << (ns + static_cast<uint32_t>(vb.host_register)) << ", space0);\n";
     }
     ss << "cbuffer VsConsts : register(b0, space1) {\n"
-       << "  float4 c[256];\n"
+       << "  float4 c[" << const_vec4_count << "];\n"
        << "};\n"
        << "cbuffer VsMeta : register(b1, space1) {\n"
        << "  uint4 bools;\n"
@@ -2891,7 +2979,7 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
          << static_cast<uint32_t>(sb.host_register) << ", space2);\n";
     }
     ss << "cbuffer PsConsts : register(b0, space3) {\n"
-       << "  float4 c[256];\n"
+       << "  float4 c[" << const_vec4_count << "];\n"
        << "};\n"
        << "cbuffer PsMeta : register(b1, space3) {\n"
        << "  uint4 bools;\n"
@@ -3314,6 +3402,7 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
   res.num_samplers = static_cast<uint32_t>(st.samplers.size());
   res.num_storage_buffers = static_cast<uint32_t>(st.vfetch_buffers.size());
   res.num_uniform_buffers = 2u;
+  res.const_vec4_count = const_vec4_count;
   res.samplers = std::move(st.samplers);
   res.vfetch_buffers = std::move(st.vfetch_buffers);
   res.semantic_ids = std::move(st.semantic_ids);

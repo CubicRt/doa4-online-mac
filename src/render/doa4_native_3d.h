@@ -1268,7 +1268,7 @@ class PhysicalDirtyPageTracker {
     return newly_watched;
   }
 
-  // Atomically clears watched bits across the write range (widened to enclosing 256 KiB / 64-page
+  // Atomically clears watched bits across the write range (widened to enclosing 64 KiB / 16-page
   // blocks when !exact), records any previously-watched pages into dirty_pages_, and outputs the
   // aligned physical range for the SDK write watch to unprotect.
   bool RecordWriteAndUnwatch(uint32_t phys_addr,
@@ -1284,8 +1284,8 @@ class PhysicalDirtyPageTracker {
       return false;
     }
     if (!exact) {
-      first_page = first_page & ~63u;
-      last_page = std::min<uint32_t>(last_page | 63u, kPhysicalPageCount - 1u);
+      first_page = first_page & ~15u;
+      last_page = std::min<uint32_t>(last_page | 15u, kPhysicalPageCount - 1u);
     }
     const uint32_t first_word = first_page >> 6u;
     const uint32_t last_word = last_page >> 6u;

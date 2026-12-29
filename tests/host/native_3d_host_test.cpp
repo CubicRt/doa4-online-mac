@@ -1416,33 +1416,42 @@ void TestPhysicalDirtyPageTrackerUnwatchAndWidening() {
   CHECK(u_addr == 0u && u_len == 0xFFFFFFFFu);
   CHECK(tracker.DirtyGen() == 1u);
 
-  // exact = false widens to enclosing 256 KiB (64-page) block, clears all 64 watched bits,
+  // exact = false widens to enclosing 64 KiB (16-page) block, clears all 16 watched bits,
   // and dirties ONLY the pages that were actually watched!
   tracker.Reset();
   last_gen = 0u;
-  CHECK(tracker.MarkWatchedRange(10u * 4096u, 4096u));  // page 10 in block 0 (pages 0..63)
-  CHECK(tracker.MarkWatchedRange(70u * 4096u, 4096u));  // page 70 in block 1 (pages 64..127)
+  CHECK(tracker.MarkWatchedRange(10u * 4096u, 4096u));  // page 10 in block 0 (pages 0..15)
+  CHECK(tracker.MarkWatchedRange(20u * 4096u, 4096u));  // page 20 in block 1 (pages 16..31, same 64b word!)
 
-  // Write to unwatched page 12 in block 0 with exact=false: widens to pages 0..63, hits page 10.
+  // Write to unwatched page 12 in block 0 with exact=false: widens to pages 0..15, hits page 10 only.
   CHECK(tracker.RecordWriteAndUnwatch(12u * 4096u + 128u, 32u, false, u_addr, u_len));
-  CHECK(u_addr == 0u && u_len == 256u * 1024u);
+  CHECK(u_addr == 0u && u_len == 64u * 1024u);
   CHECK(tracker.DirtyGen() == 1u);
   CHECK(tracker.DrainDirtyPages(last_gen, ranges));
   CHECK(ranges.size() == 1u);
   CHECK(ranges[0].first == 10u * 4096u && ranges[0].second == 11u * 4096u);
 
-  // Page 10 is now unwatched (MarkWatchedRange returns true), while page 70 stays watched!
-  CHECK(!tracker.MarkWatchedRange(70u * 4096u, 4096u));
+  // Page 10 is now unwatched (MarkWatchedRange returns true), while page 20 stays watched!
+  CHECK(!tracker.MarkWatchedRange(20u * 4096u, 4096u));
   // Writing block 0 again when no pages are watched: returns false, no DirtyGen bump, widened range.
   CHECK(!tracker.RecordWriteAndUnwatch(12u * 4096u, 4096u, false, u_addr, u_len));
-  CHECK(u_addr == 0u && u_len == 256u * 1024u);
+  CHECK(u_addr == 0u && u_len == 64u * 1024u);
   CHECK(tracker.DirtyGen() == 1u);
   CHECK(tracker.MarkWatchedRange(10u * 4096u, 4096u));
 
-  // Top-of-RAM !exact widening clamps safely to the last 256 KiB block [0x1FFC0000, 0x20000000).
+  // Cross-block !exact write spanning pages 15..16 widens to [0, 128 KiB) and hits pages 10 and 20.
+  CHECK(tracker.RecordWriteAndUnwatch(15u * 4096u + 2048u, 4096u, false, u_addr, u_len));
+  CHECK(u_addr == 0u && u_len == 128u * 1024u);
+  CHECK(tracker.DirtyGen() == 2u);
+  CHECK(tracker.DrainDirtyPages(last_gen, ranges));
+  CHECK(ranges.size() == 2u);
+  CHECK(ranges[0].first == 10u * 4096u && ranges[0].second == 11u * 4096u);
+  CHECK(ranges[1].first == 20u * 4096u && ranges[1].second == 21u * 4096u);
+
+  // Top-of-RAM !exact widening clamps safely to the last 64 KiB block [0x1FFF0000, 0x20000000).
   CHECK(tracker.MarkWatchedRange(0x1FFFF000u, 4096u));
   CHECK(tracker.RecordWriteAndUnwatch(0x1FFFF800u, 64u, false, u_addr, u_len));
-  CHECK(u_addr == 0x1FFC0000u && u_len == 256u * 1024u);
+  CHECK(u_addr == 0x1FFF0000u && u_len == 64u * 1024u);
 }
 
 void TestResolveRtAliasSwizzleAndSigns() {

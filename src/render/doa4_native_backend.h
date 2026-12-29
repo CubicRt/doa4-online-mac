@@ -232,6 +232,7 @@ class Doa4NativeBackend {
     bool failed = false;
     uint32_t num_samplers = 0u;
     uint32_t num_storage_buffers = 0u;
+    uint32_t const_vec4_count = 256u;
     std::vector<XenosUsedSamplerBinding> samplers;
     std::vector<XenosUsedVfetchBinding> vfetch_buffers;
     std::vector<uint8_t> semantic_ids;
