@@ -152,6 +152,14 @@ struct VbDirtyHistory {
   uint8_t streak = 0u;
 };
 
+constexpr uint64_t kSoftEvictedTtlFrames = 16u;
+
+struct SoftEvictedSpan {
+  uint32_t start = 0u;
+  uint32_t end = 0u;
+  uint64_t evicted_frame = 0u;
+};
+
 struct StreamingVbEntry {
   uint64_t last_used_frame = 0u;
   uint64_t last_hash_frame = std::numeric_limits<uint64_t>::max();
@@ -302,10 +310,11 @@ struct CaptureState {
   std::unordered_map<StreamingIbSliceKey, StreamingIbSliceVal, StreamingIbSliceKeyHash>
       frame_streaming_ib_slices{};
   std::vector<uint8_t> frame_streaming_ib_raw{};
-  // 1-frame bridge tracking small VBs/IBs soft-evicted on Draw 1 so subsequent same-frame
-  // hard write faults or MmSetAddressProtect(READWRITE) invalidations still promote them.
-  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> recent_soft_evicted_vbs{};
-  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> recent_soft_evicted_ibs{};
+  // 16-frame TTL bridge tracking small VBs/IBs soft-evicted on a prior draw so subsequent
+  // hard write faults or MmSetAddressProtect(READWRITE) invalidations (including across
+  // double-buffered even/odd frames) still promote them.
+  std::unordered_map<uint32_t, SoftEvictedSpan> recent_soft_evicted_vbs{};
+  std::unordered_map<uint32_t, SoftEvictedSpan> recent_soft_evicted_ibs{};
   std::unordered_set<uint32_t> frame_referenced_tex_phys{};
   std::unordered_set<uint32_t> frame_referenced_vb_phys{};
   std::unordered_set<uint32_t> frame_referenced_ib_phys{};
@@ -1056,7 +1065,9 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
   if (!state.recent_soft_evicted_vbs.empty()) {
     for (auto it = state.recent_soft_evicted_vbs.begin();
          it != state.recent_soft_evicted_vbs.end();) {
-      if (it->second.first < end && it->second.second > start) {
+      if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
+        it = state.recent_soft_evicted_vbs.erase(it);
+      } else if (it->second.start < end && it->second.end > start) {
         dirty_small_vb_phys.insert(it->first);
         it = state.recent_soft_evicted_vbs.erase(it);
       } else {
@@ -1111,7 +1122,9 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
   if (!state.recent_soft_evicted_ibs.empty()) {
     for (auto it = state.recent_soft_evicted_ibs.begin();
          it != state.recent_soft_evicted_ibs.end();) {
-      if (it->second.first < end && it->second.second > start) {
+      if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
+        it = state.recent_soft_evicted_ibs.erase(it);
+      } else if (it->second.start < end && it->second.end > start) {
         dirty_small_ib_phys.insert(it->first);
         it = state.recent_soft_evicted_ibs.erase(it);
       } else {
@@ -1173,8 +1186,14 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
       ++it;
     }
   }
-  if (phys_base != 0u && state.recent_soft_evicted_ibs.erase(phys_base) > 0u) {
-    any_small_ib = true;
+  if (phys_base != 0u) {
+    if (auto it = state.recent_soft_evicted_ibs.find(phys_base);
+        it != state.recent_soft_evicted_ibs.end()) {
+      if (state.frame_counter <= it->second.evicted_frame + kSoftEvictedTtlFrames) {
+        any_small_ib = true;
+      }
+      state.recent_soft_evicted_ibs.erase(it);
+    }
   }
   if (any_small_ib && phys_base != 0u) {
     RecordIbDirtyAndMaybePromoteLocked(state, phys_base);
@@ -1247,10 +1266,11 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
           dirty_small_vb_phys.insert(phys_base);
         } else {
           auto [rit, rinserted] = state.recent_soft_evicted_vbs.emplace(
-              phys_base, std::make_pair(it->second.start, it->second.end));
+              phys_base, SoftEvictedSpan{it->second.start, it->second.end, state.frame_counter});
           if (!rinserted) {
-            rit->second.first = std::min(rit->second.first, it->second.start);
-            rit->second.second = std::max(rit->second.second, it->second.end);
+            rit->second.start = std::min(rit->second.start, it->second.start);
+            rit->second.end = std::max(rit->second.end, it->second.end);
+            rit->second.evicted_frame = state.frame_counter;
           }
         }
       }
@@ -1277,8 +1297,10 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
   if (allow_stream_promotion && !state.recent_soft_evicted_vbs.empty()) {
     for (auto it = state.recent_soft_evicted_vbs.begin();
          it != state.recent_soft_evicted_vbs.end();) {
-      if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.first, it->second.second,
-                                                     dirty_ranges)) {
+      if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
+        it = state.recent_soft_evicted_vbs.erase(it);
+      } else if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                            dirty_ranges)) {
         dirty_small_vb_phys.insert(it->first);
         it = state.recent_soft_evicted_vbs.erase(it);
       } else {
@@ -1313,10 +1335,11 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
           dirty_small_ib_phys.insert(phys_base);
         } else {
           auto [rit, rinserted] = state.recent_soft_evicted_ibs.emplace(
-              phys_base, std::make_pair(it->second.start, it->second.end));
+              phys_base, SoftEvictedSpan{it->second.start, it->second.end, state.frame_counter});
           if (!rinserted) {
-            rit->second.first = std::min(rit->second.first, it->second.start);
-            rit->second.second = std::max(rit->second.second, it->second.end);
+            rit->second.start = std::min(rit->second.start, it->second.start);
+            rit->second.end = std::max(rit->second.end, it->second.end);
+            rit->second.evicted_frame = state.frame_counter;
           }
         }
       }
@@ -1343,8 +1366,10 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
   if (allow_stream_promotion && !state.recent_soft_evicted_ibs.empty()) {
     for (auto it = state.recent_soft_evicted_ibs.begin();
          it != state.recent_soft_evicted_ibs.end();) {
-      if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.first, it->second.second,
-                                                     dirty_ranges)) {
+      if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
+        it = state.recent_soft_evicted_ibs.erase(it);
+      } else if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                            dirty_ranges)) {
         dirty_small_ib_phys.insert(it->first);
         it = state.recent_soft_evicted_ibs.erase(it);
       } else {
@@ -3307,8 +3332,6 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     state.frame_streaming_vb_slices.clear();
     state.frame_streaming_ib_slices.clear();
     state.frame_streaming_ib_raw.clear();
-    state.recent_soft_evicted_vbs.clear();
-    state.recent_soft_evicted_ibs.clear();
     state.frame_referenced_tex_phys.clear();
     state.frame_referenced_vb_phys.clear();
     state.frame_referenced_ib_phys.clear();
@@ -3355,6 +3378,22 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
         for (auto it = state.ib_dirty_history.begin(); it != state.ib_dirty_history.end();) {
           if (state.frame_counter > it->second.last_dirty_frame + 120u) {
             it = state.ib_dirty_history.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        for (auto it = state.recent_soft_evicted_vbs.begin();
+             it != state.recent_soft_evicted_vbs.end();) {
+          if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
+            it = state.recent_soft_evicted_vbs.erase(it);
+          } else {
+            ++it;
+          }
+        }
+        for (auto it = state.recent_soft_evicted_ibs.begin();
+             it != state.recent_soft_evicted_ibs.end();) {
+          if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
+            it = state.recent_soft_evicted_ibs.erase(it);
           } else {
             ++it;
           }

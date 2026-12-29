@@ -288,7 +288,9 @@ inline void SwapBytes(rex::xenos::Endian endian, void* dst, const void* src, siz
   const auto* s = static_cast<const uint8_t*>(src);
   switch (endian) {
     case rex::xenos::Endian::kNone:
-      std::memcpy(d, s, len);
+      if (d != s) {
+        std::memmove(d, s, len);
+      }
       return;
     case rex::xenos::Endian::k8in16: {
       size_t i = 0u;
@@ -325,7 +327,9 @@ inline void SwapBytes(rex::xenos::Endian endian, void* dst, const void* src, siz
         i += 4u;
       }
       if (i < len) {
-        std::memcpy(d + i, s + i, len - i);
+        if (d != s) {
+          std::memmove(d + i, s + i, len - i);
+        }
       }
       return;
     }
@@ -345,12 +349,16 @@ inline void SwapBytes(rex::xenos::Endian endian, void* dst, const void* src, siz
         i += 4u;
       }
       if (i < len) {
-        std::memcpy(d + i, s + i, len - i);
+        if (d != s) {
+          std::memmove(d + i, s + i, len - i);
+        }
       }
       return;
     }
     default:
-      std::memcpy(d, s, len);
+      if (d != s) {
+        std::memmove(d, s, len);
+      }
       return;
   }
 }
@@ -483,6 +491,32 @@ bool Untile2DFastDispatch(uint32_t bpb_log2,
     return true;
   }
   if (dst == nullptr || src == nullptr) {
+    return false;
+  }
+  if (static_cast<size_t>(width) > (std::numeric_limits<size_t>::max() >> bpb_log2)) {
+    return false;
+  }
+  const size_t min_row_bytes = static_cast<size_t>(width) << bpb_log2;
+  if (dst_row_bytes < min_row_bytes) {
+    return false;
+  }
+  const uint64_t pitch_tiles =
+      static_cast<uint64_t>(input_pitch >> 5u) + ((input_pitch & 31u) != 0u ? 1u : 0u);
+  if (pitch_tiles == 0u) {
+    return false;
+  }
+  const uint64_t end_x = static_cast<uint64_t>(offset_x) + static_cast<uint64_t>(width);
+  const uint64_t end_y = static_cast<uint64_t>(offset_y) + static_cast<uint64_t>(height);
+  if (end_x > std::numeric_limits<uint32_t>::max() ||
+      end_y > std::numeric_limits<uint32_t>::max() ||
+      end_x > pitch_tiles * 32ULL) {
+    return false;
+  }
+  const uint64_t max_macro_idx =
+      ((end_x - 1u) >> 5u) + ((end_y - 1u) >> 5u) * pitch_tiles;
+  // Matches i32 GetTiledOffset2D / ParseGuestTexture's 0x7FFFFFFF bound and prevents
+  // uint32_t wraparound in macro_y, offset, and byte_off + kBpb.
+  if (max_macro_idx >= (uint64_t{1u} << (21u - bpb_log2))) {
     return false;
   }
   switch (bpb_log2) {

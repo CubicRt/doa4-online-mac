@@ -41,6 +41,8 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
 
 // Linearly copies `len` bytes from `src` to `dst` applying Xenos endian mode
 // (0 = kNone, 1 = k8in16, 2 = k8in32, 3 = k16in32; any trailing partial word is copied verbatim).
+// `dst` and `src` must either be disjoint or identical (`dst == src`); partial overlap is not
+// supported.
 void CopySwapXenosBytes(uint32_t endian_mode, void* dst, const void* src, size_t len) noexcept;
 
 // Untiles a 2D block region from Xenos tiled layout (`src`) into linear rows (`dst`)

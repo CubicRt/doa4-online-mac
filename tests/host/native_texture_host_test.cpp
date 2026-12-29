@@ -2388,6 +2388,13 @@ void TestCopySwapXenosBytesParity() {
     CopySwapXenosBytes(99u, got.data(), src_storage.data(), len);
     CHECK(len == 0u || std::memcmp(got.data(), src_storage.data(), len) == 0);
 
+    {
+      std::vector<uint8_t> inplace_unknown(src_storage.begin(), src_storage.begin() + len);
+      std::vector<uint8_t> expected_unknown(src_storage.begin(), src_storage.begin() + len);
+      CopySwapXenosBytes(99u, inplace_unknown.data(), inplace_unknown.data(), len);
+      CHECK(inplace_unknown == expected_unknown);
+    }
+
     for (rex::xenos::Endian endian : endians) {
       std::vector<uint8_t> inplace(src_storage.begin(), src_storage.begin() + len);
       std::vector<uint8_t> expected(len, 0u);
@@ -2453,6 +2460,59 @@ void TestUntile2DFastDifferentialParity() {
     CHECK(Untile2DBlocksFast(2u, 0u, nullptr, 0u, nullptr, 0u, 0u, 4u, 0u, 32u));
     CHECK(!Untile2DBlocksFast(2u, 0u, nullptr, 16u, dummy, 0u, 0u, 4u, 4u, 32u));
     CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 16u, nullptr, 0u, 0u, 4u, 4u, 32u));
+    // dst_row_bytes < width * bpb must be rejected.
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 15u, dummy, 0u, 0u, 4u, 1u, 32u));
+    CHECK(!Untile2DBlocksFast(4u, 0u, dummy, 31u, dummy, 0u, 0u, 2u, 1u, 32u));
+    // input_pitch == 0 must be rejected.
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 16u, dummy, 0u, 0u, 4u, 1u, 0u));
+    // offset_x + width or offset_y + height uint32_t wraparound must be rejected.
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 32u, dummy, 0xFFFFFFFCu, 0u, 8u, 1u, 32u));
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 16u, dummy, 0u, 0xFFFFFFFCu, 4u, 8u, 32u));
+    // offset_x + width exceeding rounded pitch_tiles * 32 must be rejected.
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 64u, dummy, 24u, 0u, 16u, 1u, 32u));
+    CHECK(!Untile2DBlocksFast(0u, 0u, dummy, 33u, dummy, 0u, 0u, 33u, 1u, 32u));
+    CHECK(!Untile2DBlocksFast(0u, 0u, dummy, 33u, dummy, 32u, 0u, 33u, 1u, 40u));
+    // Large-pitch / large-offset uint32_t overflow (max_macro_idx >= 1 << (21 - bpb_log2)).
+    CHECK(!Untile2DBlocksFast(4u, 0u, dummy, 16u, dummy, 0u, 2048u, 1u, 1u, 65536u));
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 4u, dummy, 0u, 2048u, 1u, 1u, 262144u));
+    CHECK(!Untile2DBlocksFast(0u, 0u, dummy, 1u, dummy, 0u, 2048u, 1u, 1u, 1048576u));
+    CHECK(!Untile2DBlocksFast(0u, 0u, dummy, 1u, dummy, 0u, 32u, 1u, 1u, 0xFFFFFFFFu));
+
+    // Non-multiple-of-32 input_pitch parity directly against rex::xenos::GetTiledOffset2D
+    // across all bpb_log2 in {0..4}.
+    for (const FormatSpec& fs : formats) {
+      constexpr uint32_t kNonAlignedPitch = 40u;  // rounds up to 2 macro-tile columns (64 blocks)
+      constexpr uint32_t kOffX = 5u;
+      constexpr uint32_t kOffY = 7u;
+      constexpr uint32_t kW = 45u;
+      constexpr uint32_t kH = 39u;
+      const uint32_t ub = rex::xenos::GetTiledAddressUpperBound2D(
+          kOffX + kW, kOffY + kH, kNonAlignedPitch, fs.bpb_log2);
+      std::vector<uint8_t> src(ub, 0u);
+      FillDeterministicPattern(src, 0x5100u + fs.bpb_log2 * 131u);
+      for (rex::xenos::Endian e : all_endians) {
+        if (!is_valid_endian_for_bpb(fs.bpb, e)) {
+          continue;
+        }
+        const size_t row_bytes = static_cast<size_t>(kW) * fs.bpb;
+        std::vector<uint8_t> ref(static_cast<size_t>(kH) * row_bytes, 0x55u);
+        for (uint32_t y = 0u; y < kH; ++y) {
+          for (uint32_t x = 0u; x < kW; ++x) {
+            const int32_t tiled_off = rex::xenos::GetTiledOffset2D(
+                static_cast<int32_t>(kOffX + x), static_cast<int32_t>(kOffY + y),
+                kNonAlignedPitch, fs.bpb_log2);
+            CHECK(tiled_off >= 0 && static_cast<uint32_t>(tiled_off) + fs.bpb <= ub);
+            RefSwapBytesSdk(e, ref.data() + static_cast<size_t>(y) * row_bytes +
+                                   static_cast<size_t>(x) * fs.bpb,
+                            src.data() + static_cast<uint32_t>(tiled_off), fs.bpb);
+          }
+        }
+        std::vector<uint8_t> fast(static_cast<size_t>(kH) * row_bytes, 0xAAu);
+        CHECK(Untile2DBlocksFast(fs.bpb_log2, static_cast<uint32_t>(e), fast.data(), row_bytes,
+                                 src.data(), kOffX, kOffY, kW, kH, kNonAlignedPitch));
+        CHECK(fast == ref);
+      }
+    }
 
     struct OffsetCase {
       uint32_t off_x;
