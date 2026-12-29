@@ -979,4 +979,60 @@ bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms) {
   return cls == StepClass::kTable && v.end_armed == 0 && cap_ms > 0;
 }
 
+bool RoomPhaseQueryRetry::Eligible(bool menu_transition, bool in_roster, bool leaving, uint32_t room_phase,
+                                   uint32_t room_prev_phase, uint64_t local_xuid, uint64_t leader_xuid) {
+  return !menu_transition && in_roster && !leaving && room_phase == 1u && room_prev_phase == 1u && local_xuid != 0u &&
+         leader_xuid != 0u && leader_xuid != local_xuid;
+}
+
+void RoomPhaseQueryRetry::Reset() {
+  waiting_ = false;
+  last_send_ms_ = 0;
+  retries_ = 0;
+}
+
+RoomPhaseQueryRetry::Act RoomPhaseQueryRetry::ShouldRetryBeforeStep(uint64_t now_ms, bool menu_transition,
+                                                                    bool in_roster, bool leaving, uint32_t room_phase,
+                                                                    uint32_t room_prev_phase, uint64_t local_xuid,
+                                                                    uint64_t leader_xuid) {
+  if (!waiting_) return Act::kNone;
+  if (!Eligible(menu_transition, in_roster, leaving, room_phase, room_prev_phase, local_xuid, leader_xuid)) {
+    Reset();
+    return Act::kNone;
+  }
+  if (now_ms < last_send_ms_ || (now_ms - last_send_ms_) < kPhaseQueryRetryMs) {
+    return Act::kNone;
+  }
+  if (retries_ >= kPhaseQueryMaxRetries) {
+    Reset();
+    return Act::kGaveUp;
+  }
+  ++retries_;
+  last_send_ms_ = now_ms;
+  return Act::kRetry;
+}
+
+void RoomPhaseQueryRetry::ObserveAfterStep(uint64_t now_ms, bool menu_transition, bool prev_in_roster,
+                                           bool after_in_roster, bool leaving, uint32_t room_phase,
+                                           uint32_t room_prev_phase, uint64_t local_xuid, uint64_t leader_xuid) {
+  if (!Eligible(menu_transition, after_in_roster, leaving, room_phase, room_prev_phase, local_xuid, leader_xuid)) {
+    Reset();
+    return;
+  }
+  if (!prev_in_roster) {
+    waiting_ = true;
+    last_send_ms_ = now_ms;
+    retries_ = 0;
+  }
+}
+
+std::optional<uint32_t> RoomPhaseQueryRetry::OnPhaseReply(uint64_t sender_xuid, uint64_t expected_leader_xuid) {
+  if (!waiting_ || sender_xuid == 0u || sender_xuid != expected_leader_xuid) {
+    return std::nullopt;
+  }
+  const uint32_t used = retries_;
+  Reset();
+  return used;
+}
+
 }  // namespace doa4::rpo::match

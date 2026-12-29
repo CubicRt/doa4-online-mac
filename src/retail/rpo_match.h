@@ -920,4 +920,52 @@ bool ShouldStepInScope(int scope_cvar, bool fight, uint32_t delay);
 // safe in both fight and select scenes whenever cap_ms > 0 and end_armed == 0 (never blocks).
 bool ShouldTakeArrived(StepClass cls, const NetmatchView& v, int cap_ms);
 
+// 11. Mid-match join-queue phase-query retry (sub_824AE640 / sub_8243C6E0):
+//     When a follower joins the room participant queue (page->localInRoster 0 -> 1), retail
+//     ui_RoomLobbyPerFrameStep (sub_824AE640) stops the Lobby TV and sends ONE unacked, unretried
+//     type-8 sub-kind 0x03 phase query to participants[0] (expecting a single unretried sub-kind
+//     0x02 reply carrying g_net_RoomPhase). If either UDP datagram is dropped, g_net_RoomPhase and
+//     g_net_RoomPrevPhase stay 1 and the player remains stuck in the avatar lobby instead of
+//     transitioning to fullscreen spectate (or char select / match start).
+//     Retrying sub-kind 0x03 every kPhaseQueryRetryMs while still waiting in the avatar lobby
+//     recovers unilaterally even against unpatched room leaders (each 0x03 elicits a fresh 0x02
+//     carrying the leader's current phase, avoiding any stale-phase overwrite).
+inline constexpr uint64_t kPhaseQueryRetryMs = 500u;
+inline constexpr uint32_t kPhaseQueryMaxRetries = 40u;  // 20s ceiling matching DOA4's peer timeout
+
+class RoomPhaseQueryRetry {
+ public:
+  enum class Act : uint8_t { kNone = 0, kRetry = 1, kGaveUp = 2 };
+
+  void Reset();
+
+  // Called before __imp__sub_824AE640. Returns kRetry when the hook should clear page->localInRoster
+  // for this call so retail executes its native type-8 sub-kind 0x03 send path again.
+  Act ShouldRetryBeforeStep(uint64_t now_ms, bool menu_transition, bool in_roster, bool leaving,
+                            uint32_t room_phase, uint32_t room_prev_phase, uint64_t local_xuid,
+                            uint64_t leader_xuid);
+
+  // Called after __imp__sub_824AE640. Arms when localInRoster just flipped 0 -> 1 without an
+  // immediate phase change, and disarms if the player left the roster, started leaving, became
+  // leader, transitioned phase, or started a menu transition.
+  void ObserveAfterStep(uint64_t now_ms, bool menu_transition, bool prev_in_roster, bool after_in_roster,
+                        bool leaving, uint32_t room_phase, uint32_t room_prev_phase, uint64_t local_xuid,
+                        uint64_t leader_xuid);
+
+  // Called from sub_8243C6E0 when a type-8 sub-kind 0x02 reply arrives from the room leader.
+  // Returns the number of retries performed if this reply resolved an active wait (0 if zero-loss).
+  std::optional<uint32_t> OnPhaseReply(uint64_t sender_xuid, uint64_t expected_leader_xuid);
+
+  bool waiting() const { return waiting_; }
+  uint32_t retries() const { return retries_; }
+
+ private:
+  static bool Eligible(bool menu_transition, bool in_roster, bool leaving, uint32_t room_phase,
+                       uint32_t room_prev_phase, uint64_t local_xuid, uint64_t leader_xuid);
+
+  bool waiting_ = false;
+  uint64_t last_send_ms_ = 0;
+  uint32_t retries_ = 0;
+};
+
 }  // namespace doa4::rpo::match

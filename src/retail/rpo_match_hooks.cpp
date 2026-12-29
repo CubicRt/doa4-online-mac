@@ -103,6 +103,8 @@ REX_EXTERN(__imp__sub_824F5F48);
 REX_EXTERN(__imp__sub_824F60B8);
 REX_EXTERN(__imp__sub_824395E0);
 REX_EXTERN(__imp__sub_8243ADF8);
+REX_EXTERN(__imp__sub_8243C6E0);
+REX_EXTERN(__imp__sub_824AE640);
 REX_EXTERN(sub_823EB618);
 REX_EXTERN(sub_823EB758);
 REX_EXTERN(__imp__sub_82965258);
@@ -160,6 +162,10 @@ std::atomic<bool> g_spec_discontinuity{false};
 // Online lobby departure reconciliation (guarded by g_depart_mu; never held across guest calls).
 std::mutex g_depart_mu;
 mt::MemberDepartureTracker g_depart_tracker;
+
+// Mid-match join-queue phase-query retry (guarded by g_phase_query_mu; never held across guest calls or logs).
+std::mutex g_phase_query_mu;
+mt::RoomPhaseQueryRetry g_phase_query;
 
 // Send-before-wait state used inside sub_8242F6E0 (guarded by g_step_mu for pure state reads/writes only, never held
 // across WaitForOthers or guest calls).
@@ -232,6 +238,13 @@ void MwStore32(uint8_t* base, uint32_t address, uint32_t value) {
 uint64_t MwLocalId(const uint8_t* base) {
   const std::optional<uint32_t> at = mt::LocalIdAt(MwLoad32(base, mt::kLocalIdPointer));
   return at ? MwLoad64(base, *at) : 0;
+}
+
+// Room phase authority XUID: participants[0] when the participant queue is non-empty, else member table entry 0
+// (matches sub_8243C6E0 case 0x02 at recomp.131.cpp:4478-4530 and sub_824AE640 at recomp.138.cpp:6407-6449).
+uint64_t MwRoomLeaderXuid(const uint8_t* base) {
+  if (MwLoad32(base, 0x833FBFA2u) != 0u) return MwLoad64(base, 0x833FBFA6u);
+  return MwLoad32(base, 0x833F9A90u) != 0u ? MwLoad64(base, 0x833F81E2u) : 0u;
 }
 
 void MwLog(const std::string& text) { REXLOG_INFO("[doa4][RPO] {}", text); }
@@ -831,6 +844,87 @@ REX_HOOK_RAW(sub_824395E0) {
   }
 }
 
+// Generic type-8 packet handler (sub_8243C6E0, recomp.131.cpp:4336): observe accepted sub-kind 0x02 phase replies
+// from the current room leader to disarm RoomPhaseQueryRetry as soon as a response arrives.
+REX_HOOK_RAW(sub_8243C6E0) {
+  const uint32_t pkt = ctx.r3.u32;
+  std::optional<uint32_t> recovered_retries;
+  uint32_t reply_phase = 0;
+  uint64_t sender_xuid = 0;
+  if (g_in_room.load(std::memory_order_relaxed) && pkt != 0u && base[pkt + 21u] == 2u) {
+    sender_xuid = MwLoad64(base, pkt + 13u);
+    const uint64_t expected_leader = MwRoomLeaderXuid(base);
+    reply_phase = MwLoad32(base, pkt + 22u);
+    std::lock_guard<std::mutex> lk(g_phase_query_mu);
+    recovered_retries = g_phase_query.OnPhaseReply(sender_xuid, expected_leader);
+  }
+  __imp__sub_8243C6E0(ctx, base);
+  if (recovered_retries && *recovered_retries > 0u) {
+    REXLOG_INFO("[doa4][RPO] room phase query 0x03 recovered after {} retry(s) from {:#018x} (phase={})",
+                *recovered_retries, sender_xuid, reply_phase);
+  }
+}
+
+// Avatar room lobby per-frame step (sub_824AE640, recomp.138.cpp:5781): retail only sends its unacked type-8 sub-kind
+// 0x03 phase query on the single edge frame where page->localInRoster (+40) flips 0 -> 1. If 0x03 or the leader's
+// 0x02 reply drops on UDP, the player stays stuck in the avatar lobby instead of entering fullscreen spectate.
+// Periodically re-arming page+40 = 0 before __imp__sub_824AE640 (read only into r29 at recomp.138.cpp:5814 and
+// overwritten with live roster_Contains at :5844) makes retail resend its native 0x03 until 0x02 arrives.
+REX_HOOK_RAW(sub_824AE640) {
+  const uint32_t page = ctx.r3.u32;
+  if (!g_in_room.load(std::memory_order_relaxed) || page == 0u) {
+    __imp__sub_824AE640(ctx, base);
+    return;
+  }
+  const uint64_t now_ms = static_cast<uint64_t>(MwNowUs() / 1000);
+  const bool prev_transition = MwLoad32(base, 0x830CA810u) != 0u;
+  const bool prev_in_roster = base[page + 40u] != 0u;
+  const bool prev_leaving = MwLoad32(base, 0x833FC2F8u) == 2u;
+  const uint32_t prev_phase = MwLoad32(base, 0x833FC300u);
+  const uint32_t prev_prev_phase = MwLoad32(base, 0x833FC304u);
+  const uint64_t prev_local = MwLocalId(base);
+  const uint64_t prev_leader = MwRoomLeaderXuid(base);
+
+  mt::RoomPhaseQueryRetry::Act act = mt::RoomPhaseQueryRetry::Act::kNone;
+  uint32_t retry_num = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_phase_query_mu);
+    act = g_phase_query.ShouldRetryBeforeStep(now_ms, prev_transition, prev_in_roster, prev_leaving, prev_phase,
+                                              prev_prev_phase, prev_local, prev_leader);
+    retry_num = g_phase_query.retries();
+  }
+  if (act == mt::RoomPhaseQueryRetry::Act::kRetry) {
+    if (retry_num == 1u) {
+      REXLOG_INFO("[doa4][RPO] room phase query 0x03 timed out; retrying against leader {:#018x}", prev_leader);
+    }
+    DOA4_RB_ANNOUNCE(base + page + 40u, 1);
+    base[page + 40u] = 0u;
+  } else if (act == mt::RoomPhaseQueryRetry::Act::kGaveUp) {
+    REXLOG_WARN("[doa4][RPO] room phase query 0x03 gave up after {} retries (leader {:#018x})",
+                mt::kPhaseQueryMaxRetries, prev_leader);
+  }
+
+  __imp__sub_824AE640(ctx, base);
+
+  const bool after_transition = MwLoad32(base, 0x830CA810u) != 0u;
+  if (act == mt::RoomPhaseQueryRetry::Act::kRetry && after_transition && base[page + 40u] == 0u) {
+    // sub_824A7E50 started a menu transition so sub_824AE640 returned at :5810 before rewriting page+40.
+    DOA4_RB_ANNOUNCE(base + page + 40u, 1);
+    base[page + 40u] = 1u;
+  }
+  const bool after_in_roster = base[page + 40u] != 0u;
+  const bool after_leaving = MwLoad32(base, 0x833FC2F8u) == 2u;
+  const uint32_t after_phase = MwLoad32(base, 0x833FC300u);
+  const uint32_t after_prev_phase = MwLoad32(base, 0x833FC304u);
+  const uint64_t after_local = MwLocalId(base);
+  const uint64_t after_leader = MwRoomLeaderXuid(base);
+  {
+    std::lock_guard<std::mutex> lk(g_phase_query_mu);
+    g_phase_query.ObserveAfterStep(now_ms, after_transition, prev_in_roster, after_in_roster, after_leaving,
+                                   after_phase, after_prev_phase, after_local, after_leader);
+  }
+}
+
 // The scheduler: take and wait now happen directly inside sub_8242F6E0 (after pre-sending local T + delay), so the
 // scheduler no longer pays an extra 14.6 KB ReadNetmatch copy every frame.
 REX_HOOK_RAW(sub_824F31E8) {
@@ -1094,6 +1188,10 @@ void OnFrameTop(uint8_t* base, uint32_t /*now_ms: too coarse for the wait figure
     {
       std::lock_guard<std::mutex> lk(g_spec_mu);
       g_spec_tracker.Reset();
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_phase_query_mu);
+      g_phase_query.Reset();
     }
     g_spec_discontinuity.store(false, std::memory_order_relaxed);
     std::optional<SceneGenSummary> finished_scene_gen;
