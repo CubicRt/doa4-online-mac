@@ -42,6 +42,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_alpha_colours_hooks.cpp
     src/doa4_teleport_light_hooks.cpp
     src/doa4_kyoto_reflection_hooks.cpp
+    src/doa4_water_reflection_edge_hooks.cpp
     src/doa4_stage11_headlight_hooks.cpp
     src/doa4_heliport_danger_hooks.cpp
     src/doa4_stage_seam_weld.cpp
