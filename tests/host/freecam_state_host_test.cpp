@@ -1268,6 +1268,40 @@ void TestOnlineSpectatorTimeControlsBlockedAndPin() {
     CHECK(a.write_time_scale && Near(a.time_scale, 1.0f));
     CHECK(st.mode() == SessionMode::kOff);
   }
+
+  // 4. Exiting directly from kFlying in kOnlineSpectator (explicit exit and forced stream close)
+  //    never touches pause or time_scale even under guest stall (pause=1) and KO slow-mo (0.25x).
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    (void)st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    st.RequestExit();
+    const FrameActions a = st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.write_pause && !a.write_time_scale && !a.freeze_timers && !a.audio_paused && !a.double_step);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kController, /*pause_on_enter=*/true));
+    (void)st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    SceneSnapshot ended = spec;
+    ended.spectator_stream_state = 0u;
+    const FrameActions a = st.StepFrame(ended, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.write_pause && !a.write_time_scale && !a.freeze_timers && !a.audio_paused && !a.double_step);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+
+  // 5. Reverse direct policy mismatch (kOnlineSpectator -> kOfflineFull while kFlying) forces clean exit without mutating pause/scale.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    (void)st.StepFrame(spec, true, 1u, 0.25f);
+    const FrameActions a = st.StepFrame(OfflineFight(), true, 1u, 0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.write_pause && !a.write_time_scale && st.mode() == SessionMode::kOff);
+  }
 }
 
 void TestChatAndMenuSuspendIndependent() {
@@ -1300,6 +1334,32 @@ void TestShouldHideGameHudNowRespectsPauseMenu() {
   CHECK(!ShouldHideGameHudNow(true, 2u));
 }
 
+void TestOnlineLeaderQueryAndHudOverlayGuards() {
+  constexpr uint32_t kValidMgr = 0x83001000u;
+  CHECK(ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, kValidMgr));
+  // Null or out-of-range g_net_OnlineManager pointer must block calling sub_8243C3B0.
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0u));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0x0000FFFFu));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0xFFFFF000u));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0xFFFFFFFFu));
+  // PC netplay or RPO rollback active must skip calling sub_8243C3B0.
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, true, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, true, kValidMgr));
+  // Non-spectator scene/fight/retail/stream values skip the guest call.
+  CHECK(!ShouldQueryOnlineLeaderState(2u, 6u, 1u, 5u, false, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 2u, 1u, 5u, false, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 0u, 5u, false, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 0u, false, false, kValidMgr));
+
+  // Controls HUD overlay hides whenever Esc menu OR online chat typing suspends Free Camera.
+  CHECK(ShouldShowFreeCamHudOverlay(true, true, false, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(false, true, false, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, false, false, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, true, true, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, true, false, true));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, true, true, true));
+}
+
 }  // namespace
 
 int main() {
@@ -1327,6 +1387,7 @@ int main() {
   TestOnlineSpectatorTimeControlsBlockedAndPin();
   TestChatAndMenuSuspendIndependent();
   TestShouldHideGameHudNowRespectsPauseMenu();
+  TestOnlineLeaderQueryAndHudOverlayGuards();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

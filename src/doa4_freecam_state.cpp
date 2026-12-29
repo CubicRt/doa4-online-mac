@@ -313,6 +313,20 @@ bool ShouldHideGameHudNow(bool hide_game_hud, uint8_t pause_menu_active) {
   return hide_game_hud && pause_menu_active == 0u;
 }
 
+bool ShouldQueryOnlineLeaderState(uint8_t scene_state, uint8_t fight_state,
+                                  uint32_t retail_online, uint32_t spectator_stream_state,
+                                  bool np_active, bool rpo_rollback_active,
+                                  uint32_t online_mgr_ptr) {
+  if (np_active || rpo_rollback_active) return false;
+  if (online_mgr_ptr < 0x00010000u || online_mgr_ptr >= 0xFFFFF000u) return false;
+  return scene_state == kSceneFight && fight_state == kFightStateSpectate &&
+         retail_online != 0u && spectator_stream_state == kSpectatorStreamActive;
+}
+
+bool ShouldShowFreeCamHudOverlay(bool active, bool hud_visible, bool menu_open, bool chat_typing) {
+  return active && hud_visible && !menu_open && !chat_typing;
+}
+
 bool SessionState::TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev,
                             bool pause_on_enter) {
   const ScenePolicy policy = SceneFreeCamPolicy(s);

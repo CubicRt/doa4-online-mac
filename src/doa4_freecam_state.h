@@ -195,6 +195,18 @@ bool SceneAllowsFreeCam(const SceneSnapshot& s);
 // so players and online spectators can always see the pause/leave-match menu.
 bool ShouldHideGameHudNow(bool hide_game_hud, uint8_t pause_menu_active);
 
+// Returns true only when calling DOA4's sub_8243C3B0 (room_GetLocalLeaderState) is both
+// needed (fast RAM checks indicate fullscreen online spectating) and safe (g_net_OnlineManager
+// pointer at 0x82E6EC10 is a valid guest pointer and neither PC netplay nor RPO rollback is active).
+bool ShouldQueryOnlineLeaderState(uint8_t scene_state, uint8_t fight_state,
+                                  uint32_t retail_online, uint32_t spectator_stream_state,
+                                  bool np_active, bool rpo_rollback_active,
+                                  uint32_t online_mgr_ptr);
+
+// Returns true when the Free Camera Controls HUD overlay should be visible (hidden whenever
+// the Esc menu or online chat typing suspends Free Camera input).
+bool ShouldShowFreeCamHudOverlay(bool active, bool hud_visible, bool menu_open, bool chat_typing);
+
 enum class SessionMode : uint8_t {
   kOff = 0,
   kFlying = 1,

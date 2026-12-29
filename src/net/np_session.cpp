@@ -3666,7 +3666,7 @@ REX_HOOK_RAW(sub_824F4498) {
                                  doa4::np::det::On(doa4::np::det::kAudio));
   }
   doa4::np::g_last_fight_state.store(base[doa4::np::kFightState], std::memory_order_relaxed);  // LastFightState()
-  // Free Camera frame-head step: checks offline scene eligibility, applies pause/time-scale/audio, restores on exit.
+  // Free Camera frame-head step: checks offline/online-spectator eligibility, applies pause/time-scale/audio offline, restores on exit.
   doa4::freecam::runtime::OnFrameHead(ctx, base);
   doa4::intro_skip::CountFrame();  // the movie log's frame clock (doa4_intro_skip.h), host-only
 #if defined(DOA4_ROLLBACK)

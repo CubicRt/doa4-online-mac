@@ -62,6 +62,7 @@ constexpr uint32_t kFightStateAddr = 0x830ACF85u;
 constexpr uint32_t kPauseFlagAddr = 0x82FCCC3Fu;
 constexpr uint32_t kReplayFlagAddr = 0x83036A30u;
 constexpr uint32_t kRetailOnlineAddr = 0x8310B784u;
+constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;
 constexpr uint32_t kSpectatorStreamStateAddr = 0x833F9F00u;
 constexpr uint32_t kTimeScaleAddr = 0x830B8CBCu;
 constexpr uint32_t kHudEnableAddr = 0x8303B574u;
@@ -275,7 +276,8 @@ int32_t CallLocalLeaderState(PPCContext& ctx, uint8_t* base) {
 }
 
 SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked,
-                                      int32_t leader_state, bool rpo_rollback_active) {
+                                      int32_t leader_state, bool np_active,
+                                      bool rpo_rollback_active) {
   SceneSnapshot s{};
   s.scene_state = base[kSceneStateAddr];
   s.replay_flag = base[kReplayFlagAddr];
@@ -283,7 +285,7 @@ SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked,
   s.fight_state = base[kFightStateAddr];
   s.spectator_stream_state = LoadBeU32(base, kSpectatorStreamStateAddr);
   s.leader_state = leader_state;
-  s.np_active = doa4::np::Active();
+  s.np_active = np_active;
   s.session_locked = session_locked;
   s.rpo_rollback_active = rpo_rollback_active;
   for (uint32_t i = 0; i < kCameraCount; ++i) {
@@ -620,7 +622,8 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
     if (Edge(PadAction::kPinCam)) {
       g_rt.session.RequestPinAndPlay();
       ClearHeldInputsLocked();
-      REXLOG_INFO("[doa4][FREECAM] set camera & play requested (slot={})", slot);
+      REXLOG_INFO("[doa4][FREECAM] set camera requested (slot={}, spectator={})", slot,
+                  !g_rt.session.time_controls_allowed());
     }
 
     // Step +1 frame with hold-to-repeat.
@@ -663,7 +666,8 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
       if (act == KeyAction::kPinCam) {
         g_rt.session.RequestPinAndPlay();
         ClearHeldInputsLocked();
-        REXLOG_INFO("[doa4][FREECAM] set camera & play requested (kbd)");
+        REXLOG_INFO("[doa4][FREECAM] set camera requested (kbd, spectator={})",
+                    !g_rt.session.time_controls_allowed());
       }
     } else if (down && repeat && act == KeyAction::kStepFrame) {
       g_rt.session.RequestStepFrame();
@@ -731,14 +735,17 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
   g_render_frame.fetch_add(1, std::memory_order_relaxed);
 
   // Query DOA ONLINE room leader state outside g_rt.mu, and only when the fast
-  // memory checks indicate fullscreen online spectating.
+  // memory checks indicate fullscreen online spectating and g_net_OnlineManager is valid.
+  const bool np_active = doa4::np::Active();
+  const bool rpo_rb_active = doa4::rpo::rollback::Active();
   int32_t leader_state = 0;
-  if (base[kSceneStateAddr] == 4u && base[kFightStateAddr] == 6u &&
-      LoadBeU32(base, kRetailOnlineAddr) != 0u &&
-      LoadBeU32(base, kSpectatorStreamStateAddr) == 5u) {
+  if (ShouldQueryOnlineLeaderState(base[kSceneStateAddr], base[kFightStateAddr],
+                                   LoadBeU32(base, kRetailOnlineAddr),
+                                   LoadBeU32(base, kSpectatorStreamStateAddr),
+                                   np_active, rpo_rb_active,
+                                   LoadBeU32(base, kOnlineMgrPtrAddr))) {
     leader_state = CallLocalLeaderState(ctx, base);
   }
-  const bool rpo_rb_active = doa4::rpo::rollback::Active();
 
   bool do_pause_sfx = false;
   bool do_resume_sfx = false;
@@ -748,7 +755,7 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
 
   {
     std::lock_guard<std::mutex> lk(g_rt.mu);
-    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked, leader_state, rpo_rb_active);
+    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked, leader_state, np_active, rpo_rb_active);
 
     const uint8_t pause_now = base[kPauseFlagAddr];
     const float scale_now = LoadBeF32(base, kTimeScaleAddr);
@@ -816,8 +823,9 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
     if (act.pinned_now) {
       g_rt.exit_guard.ArmAll();
       ClearHeldInputsLocked();
-      REXLOG_INFO("[doa4][FREECAM] camera set & play resumed (pause={} scale={:.2f} hud_hidden={})",
-                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr), act.hide_game_hud);
+      REXLOG_INFO("[doa4][FREECAM] camera set & resumed (spectator={} pause={} scale={:.2f} hud_hidden={})",
+                  !g_rt.session.time_controls_allowed(), base[kPauseFlagAddr],
+                  LoadBeF32(base, kTimeScaleAddr), act.hide_game_hud);
     }
 
     if (act.exited_now) {
