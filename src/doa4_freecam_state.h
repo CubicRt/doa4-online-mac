@@ -166,16 +166,34 @@ enum class InputDevice : uint8_t {
 };
 
 struct SceneSnapshot {
-  uint8_t scene_state = 0;    // 0x830AD1B2 (4 = fight/training/victory, 1 = replay)
-  uint8_t replay_flag = 0;    // 0x83036A30
-  uint32_t retail_online = 0; // 0x8310B784
-  bool np_active = false;     // doa4::np::Active()
+  uint8_t scene_state = 0;           // 0x830AD1B2 (4 = fight/training/victory/fullscreen spectate, 1 = replay, 2 = 3D lobby)
+  uint8_t replay_flag = 0;           // 0x83036A30
+  uint32_t retail_online = 0;        // 0x8310B784
+  uint8_t fight_state = 0;           // 0x830ACF85 (2 = active fight round, 6 = online spectator playback 823EA4E8)
+  uint32_t spectator_stream_state = 0;  // 0x833F9F00 (5 = active spectator chunk ring)
+  int32_t leader_state = 0;          // sub_8243C3B0() (-1 = spectator, 0 = fighter, 1 = leader fighter)
+  bool np_active = false;            // doa4::np::Active()
   bool session_locked = false;
+  bool rpo_rollback_active = false;  // doa4::rpo::rollback::Active()
   bool any_view_active = false;
 };
 
-// Eligible offline 3D scene with an active camera view and no online session.
+enum class ScenePolicy : uint8_t {
+  kBlocked = 0,
+  kOfflineFull = 1,
+  kOnlineSpectator = 2,
+};
+
+// Returns kOfflineFull for eligible offline 3D scenes, kOnlineSpectator for fullscreen DOA ONLINE
+// spectating (camera-only, no pause/step/speed), or kBlocked otherwise.
+ScenePolicy SceneFreeCamPolicy(const SceneSnapshot& s);
+
+// Eligible offline 3D scene or fullscreen DOA ONLINE spectating with an active camera view.
 bool SceneAllowsFreeCam(const SceneSnapshot& s);
+
+// Suppresses Clean-view 2D HUD hiding while DOA4's native pause/quit menu (0x83033A7B != 0) is open
+// so players and online spectators can always see the pause/leave-match menu.
+bool ShouldHideGameHudNow(bool hide_game_hud, uint8_t pause_menu_active);
 
 enum class SessionMode : uint8_t {
   kOff = 0,
@@ -213,6 +231,7 @@ class SessionState {
   void ToggleHud();
   void ToggleGameHud();
   void SetMenuSuspended(bool suspended);
+  void SetChatSuspended(bool suspended);
   void NoteDevice(InputDevice dev);
 
   FrameActions StepFrame(const SceneSnapshot& s, bool feature_enabled,
@@ -223,11 +242,14 @@ class SessionState {
   bool active() const { return mode_ == SessionMode::kFlying; }
   bool pinned() const { return mode_ == SessionMode::kPinned; }
   bool camera_override() const { return mode_ != SessionMode::kOff; }
+  bool time_controls_allowed() const { return time_controls_allowed_; }
   bool paused() const { return paused_; }
   SpeedTier speed() const { return speed_; }
   bool hud_visible() const { return hud_visible_; }
   bool game_hud_hidden() const { return game_hud_hidden_; }
   bool menu_suspended() const { return menu_suspended_; }
+  bool chat_suspended() const { return chat_suspended_; }
+  bool input_suspended() const { return menu_suspended_ || chat_suspended_; }
   int pad_slot() const { return pad_slot_; }
   InputDevice last_device() const { return last_device_; }
 
@@ -236,6 +258,7 @@ class SessionState {
   bool was_override_ = false;
   bool exit_requested_ = false;
   bool pin_requested_ = false;
+  bool time_controls_allowed_ = true;
   bool paused_ = false;
   bool step_pending_ = false;
   bool pause_written_ = false;
@@ -246,6 +269,7 @@ class SessionState {
   bool hud_visible_ = true;
   bool game_hud_hidden_ = false;
   bool menu_suspended_ = false;
+  bool chat_suspended_ = false;
   int pad_slot_ = 0;
   InputDevice last_device_ = InputDevice::kController;
 };
