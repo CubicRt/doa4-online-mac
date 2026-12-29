@@ -13,7 +13,7 @@
 - **Longer ready-up timer:** Raised the DOA ONLINE challenger ready-up timer to 20 seconds.
 
 ### Fixed
-- **Water reflections:** Fixed warped water reflections, edge smear, and flickering trees on water stages and cutscenes (including Jann Lee's cutscene).
+- **Water reflections:** Fixed warped water reflections, edge smear, and flickering trees on water stages and cutscenes (including the Jann Lee cutscene in Hitomi's Story Mode).
 - **Joining an online lobby mid-match:** Joining a room while a match is already underway now puts you into spectating reliably instead of getting stuck.
 - **Online rematch smoothness:** Reduced lag spikes and stuttering during online rematches and multi-player rooms.
 - **Online ready-up & connection icons:** Pressing **Back** on the ready-up screen no longer backs you out when opening chat, and Wired / Wi-Fi icons now hide cleanly with the rest of the fight HUD.
