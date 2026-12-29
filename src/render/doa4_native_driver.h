@@ -59,8 +59,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
-  void WatchPhysicalRange(uint32_t phys_addr, uint32_t length);
-  void EndSoftWatchFrame();
+  void WatchPhysicalRange(uint32_t phys_addr, uint32_t length, bool allow_soft_watch = true);
+  void EndSoftWatchFrame(bool advance_age = true);
   PhysicalDirtyPageTracker& WriteTracker() noexcept { return write_tracker_; }
 
   // Thread-safe guest shader registration and eviction handoff.

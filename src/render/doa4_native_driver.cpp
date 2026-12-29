@@ -591,7 +591,9 @@ rex::IPhysicalMemory* Doa4NativeGraphicsDriver::PhysicalMemory() const noexcept 
   return physical_memory_.load(std::memory_order_acquire);
 }
 
-void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t length) {
+void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr,
+                                                  uint32_t length,
+                                                  bool allow_soft_watch) {
   if (length == 0u || phys_addr >= PhysicalDirtyPageTracker::kPhysicalMemorySize) {
     return;
   }
@@ -613,28 +615,40 @@ void Doa4NativeGraphicsDriver::WatchPhysicalRange(uint32_t phys_addr, uint32_t l
   if (w == nullptr) {
     return;
   }
-  if (!write_tracker_.MarkWatchedRange(phys_addr, clamped_len)) {
+  const bool use_soft = soft_watch_enabled_ && allow_soft_watch;
+  const bool newly_watched = write_tracker_.MarkWatchedRange(phys_addr, clamped_len);
+  const bool promote_soft_to_hard =
+      !newly_watched && !use_soft && soft_watch_enabled_ &&
+      write_tracker_.HasSoftWatchedRange(phys_addr, clamped_len);
+  if (!newly_watched && !promote_soft_to_hard) {
     return;
   }
   watch_arms_.fetch_add(1u, std::memory_order_relaxed);
   const rex::PhysicalRange range{phys_addr, clamped_len};
-  if (soft_watch_enabled_) {
+  if (use_soft) {
     soft_ranges_scratch_.clear();
     w->WatchPhysicalWritesSoft(std::span<const rex::PhysicalRange>(&range, 1u),
                                soft_ranges_scratch_);
     if (!soft_ranges_scratch_.empty()) {
-      for (const rex::PhysicalRange& sr : soft_ranges_scratch_) {
-        write_tracker_.NoteSoftWatchedRange(sr.address, sr.length);
+      {
+        rex::ScopeGuard sdk_lock = w->LockWriteWatches();
+        for (const rex::PhysicalRange& sr : soft_ranges_scratch_) {
+          write_tracker_.NoteSoftWatchedRange(sr.address, sr.length);
+        }
       }
       soft_watch_hits_.fetch_add(static_cast<uint64_t>(soft_ranges_scratch_.size()),
                                  std::memory_order_relaxed);
     }
   } else {
     w->WatchPhysicalWrites(range);
+    if (soft_watch_enabled_) {
+      rex::ScopeGuard sdk_lock = w->LockWriteWatches();
+      write_tracker_.ForgetSoftWatchedRange(phys_addr, clamped_len);
+    }
   }
 }
 
-void Doa4NativeGraphicsDriver::EndSoftWatchFrame() {
+void Doa4NativeGraphicsDriver::EndSoftWatchFrame(bool advance_age) {
   if (!soft_watch_enabled_) {
     return;
   }
@@ -643,7 +657,10 @@ void Doa4NativeGraphicsDriver::EndSoftWatchFrame() {
   if (w == nullptr) {
     return;
   }
-  write_tracker_.EndSoftWatchFrame(hard_promote_scratch_);
+  {
+    rex::ScopeGuard sdk_lock = w->LockWriteWatches();
+    write_tracker_.EndSoftWatchFrame(hard_promote_scratch_, advance_age);
+  }
   if (!hard_promote_scratch_.empty()) {
     hard_promote_ranges_scratch_.clear();
     hard_promote_ranges_scratch_.reserve(hard_promote_scratch_.size());
@@ -908,6 +925,7 @@ void Doa4NativeGraphicsDriver::BeginGpuDiscard() {
 
 void Doa4NativeGraphicsDriver::EndGpuDiscard() {
   gpu_discard_active_.store(false, std::memory_order_release);
+  EndSoftWatchFrame(false);
 }
 
 void Doa4NativeGraphicsDriver::ResetGpuDiscard() {

@@ -2002,6 +2002,185 @@ void TestPhysicalDirtyPageTrackerSoftWatch() {
     CHECK(promote.empty());
     CHECK(tracker.SoftDirtyGen() == 0u);
   }
+
+  // 1) NoteSoftWatchedRange ignores pages cleared by RecordWriteAndUnwatch (Race 2b guard).
+  {
+    tracker.Reset();
+    soft_gen = 0u;
+    hard_gen = 0u;
+    constexpr uint32_t kPageA = 40u * 4096u;
+    constexpr uint32_t kPageB = 41u * 4096u;
+    CHECK(tracker.MarkWatchedRange(kPageA, 8192u));
+    uint32_t u_addr = 0u;
+    uint32_t u_len = 0u;
+    CHECK(tracker.RecordWriteAndUnwatch(kPageA, 4096u, true, u_addr, u_len));
+    CHECK(u_addr == kPageA && u_len == 4096u);
+    CHECK(tracker.DrainDirtyPages(hard_gen, hard_dirty));
+    CHECK(hard_dirty.size() == 1u && hard_dirty[0].first == kPageA);
+
+    // Delayed NoteSoftWatchedRange across [kPageA, kPageB]: kPageA is no longer watched so it must
+    // NOT be resurrected in soft_pages_, while still-watched kPageB enters soft_pages_[0].
+    tracker.NoteSoftWatchedRange(kPageA, 8192u);
+    CHECK(!tracker.HasSoftWatchedRange(kPageA, 4096u));
+    CHECK(tracker.HasSoftWatchedRange(kPageB, 4096u));
+
+    // Re-watching kPageA hard (without NoteSoftWatchedRange) must leave kPageA out of soft_dirty.
+    CHECK(tracker.MarkWatchedRange(kPageA, 4096u));
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 1u);
+    CHECK(soft_dirty[0].first == kPageB && soft_dirty[0].second == kPageB + 4096u);
+    // kPageA stayed hard-watched, whereas kPageB was unwatched by EndSoftWatchFrame.
+    CHECK(!tracker.MarkWatchedRange(kPageA, 4096u));
+    CHECK(tracker.MarkWatchedRange(kPageB, 4096u));
+  }
+
+  // 2) EndSoftWatchFrame(promote, /*advance_age=*/false) flushes still_soft pages to
+  //    soft_dirty_pages_ and clears watched_pages_ WITHOUT advancing age or promoting.
+  {
+    tracker.Reset();
+    soft_gen = 0u;
+    constexpr uint32_t kPageDiscard = 48u * 4096u;
+
+    // 20 consecutive advance_age=false flushes never age or promote, yet always flush soft_dirty
+    // and clear watched_pages_.
+    for (uint32_t i = 0u; i < 20u; ++i) {
+      CHECK(tracker.MarkWatchedRange(kPageDiscard, 4096u));
+      tracker.NoteSoftWatchedRange(kPageDiscard, 4096u);
+      const uint64_t prev_soft_gen = tracker.SoftDirtyGen();
+      tracker.EndSoftWatchFrame(promote, false);
+      CHECK(promote.empty());
+      CHECK(tracker.SoftDirtyGen() == prev_soft_gen + 1u);
+      CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+      CHECK(soft_dirty.size() == 1u);
+      CHECK(soft_dirty[0].first == kPageDiscard && soft_dirty[0].second == kPageDiscard + 4096u);
+    }
+
+    // Now run 15 accepted frames (advance_age=true): still no promotion (proves the 20 discard
+    // flushes did not increment soft_watch_frames_).
+    for (uint32_t frame = 1u; frame <= 15u; ++frame) {
+      CHECK(tracker.MarkWatchedRange(kPageDiscard, 4096u));
+      tracker.NoteSoftWatchedRange(kPageDiscard, 4096u);
+      tracker.EndSoftWatchFrame(promote, true);
+      CHECK(promote.empty());
+      CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+      CHECK(soft_dirty.size() == 1u && soft_dirty[0].first == kPageDiscard);
+    }
+
+    // An advance_age=false flush right before frame 16 still flushes without promoting.
+    CHECK(tracker.MarkWatchedRange(kPageDiscard, 4096u));
+    tracker.NoteSoftWatchedRange(kPageDiscard, 4096u);
+    tracker.EndSoftWatchFrame(promote, false);
+    CHECK(promote.empty());
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 1u && soft_dirty[0].first == kPageDiscard);
+
+    // Accepted frame 16 promotes kPageDiscard to hard watch right on schedule.
+    CHECK(tracker.MarkWatchedRange(kPageDiscard, 4096u));
+    tracker.NoteSoftWatchedRange(kPageDiscard, 4096u);
+    tracker.EndSoftWatchFrame(promote, true);
+    CHECK(promote.size() == 1u);
+    CHECK(promote[0].first == kPageDiscard && promote[0].second == 4096u);
+  }
+
+  // 3) RecordWriteAndUnwatch on a soft-watched page whose watched_pages_ bit was already cleared
+  //    by EndSoftWatchFrame STILL returns overlapped==true, sets dirty_pages_, and clears
+  //    soft_pages_[0|1] (covers both fresh soft_pages_[0] and aged soft_pages_[1]).
+  {
+    tracker.Reset();
+    soft_gen = 0u;
+    hard_gen = 0u;
+    constexpr uint32_t kPageDyn0 = 52u * 4096u;
+    constexpr uint32_t kPageDyn1 = 54u * 4096u;
+
+    // Age kPageDyn1 into soft_pages_[1] over 8 frames.
+    for (uint32_t frame = 1u; frame <= 8u; ++frame) {
+      CHECK(tracker.MarkWatchedRange(kPageDyn1, 4096u));
+      tracker.NoteSoftWatchedRange(kPageDyn1, 4096u);
+      tracker.EndSoftWatchFrame(promote);
+      CHECK(promote.empty());
+      (void)tracker.DrainSoftDirtyPages(soft_gen, soft_dirty);
+    }
+    // Frame 9: put kPageDyn0 in soft_pages_[0] and flush via EndSoftWatchFrame (clears watched_pages_).
+    CHECK(tracker.MarkWatchedRange(kPageDyn0, 4096u));
+    tracker.NoteSoftWatchedRange(kPageDyn0, 4096u);
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    (void)tracker.DrainSoftDirtyPages(soft_gen, soft_dirty);
+
+    // Neither kPageDyn0 (soft_pages_[0]) nor kPageDyn1 (soft_pages_[1]) has watched_pages_ set now,
+    // yet both are tracked in soft_pages_. A real write callback must record hard dirty_pages_!
+    CHECK(tracker.HasSoftWatchedRange(kPageDyn0, 4096u));
+    CHECK(tracker.HasSoftWatchedRange(kPageDyn1, 4096u));
+    uint32_t u_addr = 0u;
+    uint32_t u_len = 0u;
+    CHECK(tracker.RecordWriteAndUnwatch(kPageDyn0, 4096u, true, u_addr, u_len));
+    CHECK(u_addr == kPageDyn0 && u_len == 4096u);
+    CHECK(!tracker.HasSoftWatchedRange(kPageDyn0, 4096u));
+    CHECK(tracker.RecordWriteAndUnwatch(kPageDyn1, 4096u, true, u_addr, u_len));
+    CHECK(u_addr == kPageDyn1 && u_len == 4096u);
+    CHECK(!tracker.HasSoftWatchedRange(kPageDyn1, 4096u));
+
+    CHECK(tracker.DrainDirtyPages(hard_gen, hard_dirty));
+    CHECK(hard_dirty.size() == 2u);
+    CHECK(hard_dirty[0].first == kPageDyn0 && hard_dirty[0].second == kPageDyn0 + 4096u);
+    CHECK(hard_dirty[1].first == kPageDyn1 && hard_dirty[1].second == kPageDyn1 + 4096u);
+
+    // Subsequent write with neither watched_pages_ nor soft_pages_ set returns false & no bump.
+    const uint64_t gen_after = tracker.DirtyGen();
+    CHECK(!tracker.RecordWriteAndUnwatch(kPageDyn0, 4096u, true, u_addr, u_len));
+    CHECK(!tracker.RecordWriteAndUnwatch(kPageDyn1, 4096u, true, u_addr, u_len));
+    CHECK(tracker.DirtyGen() == gen_after);
+  }
+
+  // 4) ForgetSoftWatchedRange clears both soft_pages_[0] and aged soft_pages_[1] cleanly.
+  {
+    tracker.Reset();
+    soft_gen = 0u;
+    constexpr uint32_t kPageTex0 = 70u * 4096u;
+    constexpr uint32_t kPageTex1 = 71u * 4096u;
+    constexpr uint32_t kPageKeep = 72u * 4096u;
+
+    // Zero-length / OOB calls are safe no-ops.
+    tracker.ForgetSoftWatchedRange(kPageTex0, 0u);
+    tracker.ForgetSoftWatchedRange(0x20000000u, 4096u);
+    CHECK(!tracker.HasSoftWatchedRange(kPageTex0, 0u));
+    CHECK(!tracker.HasSoftWatchedRange(0x20000000u, 4096u));
+
+    // Age kPageTex1 into soft_pages_[1].
+    for (uint32_t frame = 1u; frame <= 8u; ++frame) {
+      CHECK(tracker.MarkWatchedRange(kPageTex1, 4096u));
+      tracker.NoteSoftWatchedRange(kPageTex1, 4096u);
+      tracker.EndSoftWatchFrame(promote);
+      (void)tracker.DrainSoftDirtyPages(soft_gen, soft_dirty);
+    }
+    // Put kPageTex0 and kPageKeep into soft_pages_[0], and re-mark kPageTex1 watched.
+    CHECK(tracker.MarkWatchedRange(kPageTex0, 4096u));
+    tracker.NoteSoftWatchedRange(kPageTex0, 4096u);
+    CHECK(tracker.MarkWatchedRange(kPageTex1, 4096u));
+    CHECK(tracker.MarkWatchedRange(kPageKeep, 4096u));
+    tracker.NoteSoftWatchedRange(kPageKeep, 4096u);
+
+    CHECK(tracker.HasSoftWatchedRange(kPageTex0, 8192u));
+    CHECK(tracker.HasSoftWatchedRange(kPageKeep, 4096u));
+
+    // Forget soft-watch tracking on [kPageTex0, kPageTex1] (hard-watched textures).
+    tracker.ForgetSoftWatchedRange(kPageTex0, 8192u);
+    CHECK(!tracker.HasSoftWatchedRange(kPageTex0, 4096u));
+    CHECK(!tracker.HasSoftWatchedRange(kPageTex1, 4096u));
+    CHECK(tracker.HasSoftWatchedRange(kPageKeep, 4096u));
+
+    // EndSoftWatchFrame only flushes kPageKeep; hard-watched Tex0 & Tex1 stay watched and clean.
+    tracker.EndSoftWatchFrame(promote);
+    CHECK(promote.empty());
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 1u);
+    CHECK(soft_dirty[0].first == kPageKeep && soft_dirty[0].second == kPageKeep + 4096u);
+    CHECK(!tracker.MarkWatchedRange(kPageTex0, 4096u));
+    CHECK(!tracker.MarkWatchedRange(kPageTex1, 4096u));
+    CHECK(tracker.MarkWatchedRange(kPageKeep, 4096u));
+  }
 }
 
 void TestApplyBufVersionAndFallbackKeyUniqueness() {

@@ -1419,10 +1419,11 @@ void CaptureTexSlotLocked(CaptureState& state,
     }
     if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
       if (info.phys_size_bytes > 0u) {
-        drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+        drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes, /*allow_soft_watch=*/false);
       }
       if (info.mip_phys_base != 0u && info.mip_phys_size_bytes > 0u) {
-        drv->WatchPhysicalRange(info.mip_phys_base, info.mip_phys_size_bytes);
+        drv->WatchPhysicalRange(info.mip_phys_base, info.mip_phys_size_bytes,
+                                /*allow_soft_watch=*/false);
       }
     }
     TextureUploadCmd upload{};
@@ -2508,10 +2509,12 @@ void CaptureBeginVerticesAfter(uint8_t* base,
           }
           if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
             if (info.phys_size_bytes > 0u) {
-              drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes);
+              drv->WatchPhysicalRange(info.phys_base, info.phys_size_bytes,
+                                      /*allow_soft_watch=*/false);
             }
             if (info.mip_phys_base != 0u && info.mip_phys_size_bytes > 0u) {
-              drv->WatchPhysicalRange(info.mip_phys_base, info.mip_phys_size_bytes);
+              drv->WatchPhysicalRange(info.mip_phys_base, info.mip_phys_size_bytes,
+                                      /*allow_soft_watch=*/false);
             }
           }
           TextureUploadCmd upload{};
@@ -3318,9 +3321,6 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
           state.depth_alias_addrs.erase(addr);
         }
       }
-      // Advance soft-watch frame aging outside state.mutex (EndSoftWatchFrame takes
-      // watch_range_mutex_ -> SDK watch_mutex_).
-      drv->EndSoftWatchFrame();
     } else if (any_post_evicted || !uploads.empty() || !buf_uploads.empty()) {
       // SubmitNativeFrame already consumed any non-empty evictions even on a concurrent discard,
       // so never re-queue post_evicted_* (prevents discard double-eviction). Still clear matching
@@ -3372,6 +3372,10 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
         RebuildPendingBufUploadIndicesLocked(state);
       }
     }
+    // Flush soft-watched pages into soft_dirty_pages_ on every swap (advancing age only on
+    // accepted non-discard frames) outside state.mutex (EndSoftWatchFrame takes
+    // watch_range_mutex_ -> SDK watch_mutex_).
+    drv->EndSoftWatchFrame(accepted);
   }
 }
 

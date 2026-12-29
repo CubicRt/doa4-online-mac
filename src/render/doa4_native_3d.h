@@ -1291,8 +1291,9 @@ class PhysicalDirtyPageTracker {
   }
 
   // Records pages returned as soft-watched by IPhysicalWriteWatch::WatchPhysicalWritesSoft.
-  // Pages already tracked in soft_pages_[0] | soft_pages_[1] keep their existing age so
-  // repeated frame-end refreshes do not postpone promotion to hard watches.
+  // Masks against watched_pages_ so a page unwatched concurrently cannot be resurrected in
+  // soft_pages_, while pages already tracked in soft_pages_[0] | soft_pages_[1] keep their
+  // existing age so repeated frame-end refreshes do not postpone promotion to hard watches.
   void NoteSoftWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
     uint32_t first_page = 0u;
     uint32_t last_page = 0u;
@@ -1303,19 +1304,57 @@ class PhysicalDirtyPageTracker {
     const uint32_t last_word = last_page >> 6u;
     for (uint32_t w = first_word; w <= last_word; ++w) {
       const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      const uint64_t watched = watched_pages_[w].load(std::memory_order_acquire);
       const uint64_t existing = soft_pages_[0][w].load(std::memory_order_acquire) |
                                 soft_pages_[1][w].load(std::memory_order_acquire);
-      const uint64_t add = mask & ~existing;
+      const uint64_t add = (mask & watched) & ~existing;
       if (add != 0u) {
         soft_pages_[0][w].fetch_or(add, std::memory_order_acq_rel);
       }
     }
   }
 
-  // Atomically clears watched bits across the write range (widened to enclosing 64 KiB / 16-page
-  // blocks when !exact), clears soft-watch bits so actively rewritten pages remain soft-watched,
-  // records any previously-watched pages into dirty_pages_, and outputs the aligned physical
-  // range for the SDK write watch to unprotect.
+  // Clears soft-watch tracking bits for [phys_addr, phys_addr + length) when arming an explicit
+  // hard watch so EndSoftWatchFrame never treats a newly hard-watched page as soft-watched.
+  void ForgetSoftWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
+    uint32_t first_page = 0u;
+    uint32_t last_page = 0u;
+    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
+      return;
+    }
+    const uint32_t first_word = first_page >> 6u;
+    const uint32_t last_word = last_page >> 6u;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      soft_pages_[0][w].fetch_and(~mask, std::memory_order_acq_rel);
+      soft_pages_[1][w].fetch_and(~mask, std::memory_order_acq_rel);
+    }
+  }
+
+  // Returns true if any 4 KiB page covering [phys_addr, phys_addr + length) is currently tracked
+  // in soft_pages_[0] | soft_pages_[1].
+  bool HasSoftWatchedRange(uint32_t phys_addr, uint32_t length) const noexcept {
+    uint32_t first_page = 0u;
+    uint32_t last_page = 0u;
+    if (!ComputePageBounds(phys_addr, length, first_page, last_page)) {
+      return false;
+    }
+    const uint32_t first_word = first_page >> 6u;
+    const uint32_t last_word = last_page >> 6u;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
+      const uint64_t soft = soft_pages_[0][w].load(std::memory_order_acquire) |
+                            soft_pages_[1][w].load(std::memory_order_acquire);
+      if ((soft & mask) != 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Atomically clears watched and soft-watch bits across the write range (widened to enclosing
+  // 64 KiB / 16-page blocks when !exact), records any previously watched or soft-watched pages
+  // into dirty_pages_, and outputs the aligned physical range for the SDK write watch to unprotect.
   bool RecordWriteAndUnwatch(uint32_t phys_addr,
                              uint32_t length,
                              bool exact,
@@ -1337,10 +1376,10 @@ class PhysicalDirtyPageTracker {
     bool overlapped = false;
     for (uint32_t w = first_word; w <= last_word; ++w) {
       const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
-      const uint64_t prev = watched_pages_[w].fetch_and(~mask, std::memory_order_acq_rel);
-      soft_pages_[0][w].fetch_and(~mask, std::memory_order_acq_rel);
-      soft_pages_[1][w].fetch_and(~mask, std::memory_order_acq_rel);
-      const uint64_t hit = prev & mask;
+      const uint64_t prev_watched = watched_pages_[w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t prev_s0 = soft_pages_[0][w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t prev_s1 = soft_pages_[1][w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t hit = (prev_watched | prev_s0 | prev_s1) & mask;
       if (hit != 0u) {
         dirty_pages_[w].fetch_or(hit, std::memory_order_acq_rel);
         overlapped = true;
@@ -1354,13 +1393,14 @@ class PhysicalDirtyPageTracker {
     return overlapped;
   }
 
-  // Advances the soft-watch frame counter, invalidates currently soft-watched pages for next-frame
-  // defensive refresh via soft_dirty_pages_, and every kSoftWatchFrames ages soft_pages_[0] -> [1]
-  // while promoting still-watched aged pages to hard watches in out_promote_to_hard_ranges as
-  // coalesced ascending (phys_addr, byte_len) pairs.
-  void EndSoftWatchFrame(std::vector<std::pair<uint32_t, uint32_t>>& out_promote_to_hard_ranges) {
+  // Flushes currently soft-watched pages for next-frame defensive refresh via soft_dirty_pages_,
+  // and when advance_age is true advances the soft-watch frame counter so every kSoftWatchFrames
+  // ages soft_pages_[0] -> [1] while promoting still-watched aged pages to hard watches in
+  // out_promote_to_hard_ranges as coalesced ascending (phys_addr, byte_len) pairs.
+  void EndSoftWatchFrame(std::vector<std::pair<uint32_t, uint32_t>>& out_promote_to_hard_ranges,
+                         bool advance_age = true) {
     out_promote_to_hard_ranges.clear();
-    const bool age = (++soft_watch_frames_ % kSoftWatchFrames) == 0u;
+    const bool age = advance_age && ((++soft_watch_frames_ % kSoftWatchFrames) == 0u);
     bool any_soft_dirty = false;
     for (uint32_t w = 0u; w < kPhysicalBitmapWords; ++w) {
       const uint64_t s0 = soft_pages_[0][w].load(std::memory_order_relaxed);
