@@ -48,6 +48,11 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat);
 bool HandleMouseDrag(float dx, float dy, bool rmb_down);
 
 bool Active();
+bool Pinned();
+bool CameraOverride();
+// Consumes a 1-frame unlocked-FPS discontinuity armed when a pinned camera clears outside Flying
+// mode (e.g. disabling Free Camera in the Esc menu) so GPU extrapolation never blends across a snap.
+bool TakeCameraDiscontinuity();
 int DrivingPadSlot();
 LiveHudSnapshot GetHudSnapshot();
 PadBindTable GetPadBinds();

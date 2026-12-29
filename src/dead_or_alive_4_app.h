@@ -3246,20 +3246,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                               fc_right.x, fc_right.y, focus);
       }
       const bool freecam_now = doa4::freecam::runtime::Active();
-      if (freecam_now != freecam_was_active_) {
-        if (freecam_was_active_ && !freecam_now) {
-          for (int slot = 0; slot < 4; ++slot) {
-            if (slot_input_down[slot]) {
-              freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
-            }
+      const doa4::freecam::FreeCamHoldTransition tr =
+          freecam_hold_sync_.OnPadTick(freecam_now, exit_hold_changed);
+      if (tr.exited_flying) {
+        for (int slot = 0; slot < 4; ++slot) {
+          if (slot_input_down[slot]) {
+            freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
           }
-          SetFreeCamMouseLock(false);
         }
-        freecam_was_active_ = freecam_now;
-        PublishCloseHold();
-      } else if (exit_hold_changed) {
-        PublishCloseHold();
       }
+      if (tr.release_mouse_lock) SetFreeCamMouseLock(false);
+      if (tr.hold_keys_down) hid->HoldKeysDownNow();
+      if (tr.publish_hold) PublishCloseHold();
     }
     SyncFreeCamOverlay();
     TestSwitchTick(hid);
@@ -4084,8 +4082,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
     doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     (void)doa4::freecam::runtime::ToggleFromHotkey();
-    if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
-    PublishCloseHold();
+    const doa4::freecam::FreeCamHoldTransition tr =
+        freecam_hold_sync_.OnHotkeyToggle(doa4::freecam::runtime::Active());
+    if (tr.release_mouse_lock) SetFreeCamMouseLock(false);
+    if (tr.hold_keys_down) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
+    if (tr.publish_hold) PublishCloseHold();
     SyncFreeCamOverlay();
   }
 
@@ -4547,7 +4550,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::online_chat::FightToastState chat_fight_toast_;
   doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
   doa4::online_chat::SenderColorPalette chat_sender_colors_;
-  bool freecam_was_active_ = false;
+  doa4::freecam::FreeCamHoldSync freecam_hold_sync_;
   bool freecam_rmb_down_ = false;
   bool freecam_has_mouse_pos_ = false;
   float freecam_last_mx_ = 0.0f;

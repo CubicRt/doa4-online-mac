@@ -59,6 +59,74 @@ bool ShouldSuppressPausedFxSpawn(bool freeze_timers, uint8_t stage_pause_byte) {
   return freeze_timers || stage_pause_byte != 0u;
 }
 
+void PadExitReleaseGuard::ArmAll() {
+  for (Slot& s : slots_) {
+    s = Slot{};
+    s.armed = true;
+  }
+}
+
+void PadExitReleaseGuard::ClearSlot(uint32_t user) {
+  if (user < kPadSlotCount) slots_[user] = Slot{};
+}
+
+void PadExitReleaseGuard::ClearAll() {
+  slots_.fill(Slot{});
+}
+
+bool PadExitReleaseGuard::ShouldZeroPad(uint32_t user, uint16_t buttons, uint8_t lt, uint8_t rt,
+                                        uint32_t frame) {
+  if (user >= kPadSlotCount) return false;
+  Slot& s = slots_[user];
+  if (!s.armed) return false;
+  if (s.has_frame && s.last_frame == frame) {
+    return s.last_zeroed;
+  }
+
+  const bool held = buttons != 0u || lt > kExitReleaseTriggerThreshold ||
+                    rt > kExitReleaseTriggerThreshold;
+  s.has_frame = true;
+  s.last_frame = frame;
+  if (!held || s.frames_held >= kExitReleaseMaxFrames) {
+    s.armed = false;
+    s.last_zeroed = false;
+    return false;
+  }
+  ++s.frames_held;
+  s.last_zeroed = true;
+  return true;
+}
+
+FreeCamHoldTransition FreeCamHoldSync::OnHotkeyToggle(bool active_now) {
+  FreeCamHoldTransition out{};
+  out.publish_hold = true;
+  if (was_active_ && !active_now) {
+    out.exited_flying = true;
+    out.hold_keys_down = true;
+    out.release_mouse_lock = true;
+  } else if (!active_now) {
+    out.release_mouse_lock = true;
+  }
+  was_active_ = active_now;
+  return out;
+}
+
+FreeCamHoldTransition FreeCamHoldSync::OnPadTick(bool active_now, bool exit_hold_changed) {
+  FreeCamHoldTransition out{};
+  if (active_now != was_active_) {
+    if (was_active_ && !active_now) {
+      out.exited_flying = true;
+      out.hold_keys_down = true;
+      out.release_mouse_lock = true;
+    }
+    was_active_ = active_now;
+    out.publish_hold = true;
+  } else if (exit_hold_changed) {
+    out.publish_hold = true;
+  }
+  return out;
+}
+
 void PadToggleChordFilter::ClearSlot(uint32_t user) {
   if (user < kPadSlotCount) slots_[user] = Slot{};
 }
@@ -228,48 +296,59 @@ bool SceneAllowsFreeCam(const SceneSnapshot& s) {
 bool SessionState::TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev,
                             bool pause_on_enter) {
   if (!feature_enabled || !SceneAllowsFreeCam(s)) return false;
-  active_ = true;
+  const bool from_pinned = (mode_ == SessionMode::kPinned);
+  mode_ = SessionMode::kFlying;
   exit_requested_ = false;
+  pin_requested_ = false;
   paused_ = pause_on_enter;
   step_pending_ = false;
   pause_settle_frames_ = 0u;
   speed_ = SpeedTier::kNormal;
   hud_visible_ = true;
-  game_hud_hidden_ = false;
+  if (!from_pinned) game_hud_hidden_ = false;
   pad_slot_ = std::clamp(pad_slot, 0, 3);
   last_device_ = dev;
   return true;
 }
 
+void SessionState::RequestPinAndPlay() {
+  if (mode_ == SessionMode::kFlying && !exit_requested_) {
+    pin_requested_ = true;
+  }
+}
+
 void SessionState::RequestExit() {
-  if (active_) exit_requested_ = true;
+  if (mode_ != SessionMode::kOff) {
+    exit_requested_ = true;
+    pin_requested_ = false;
+  }
 }
 
 void SessionState::TogglePause() {
-  if (!active_) return;
+  if (mode_ != SessionMode::kFlying) return;
   paused_ = !paused_;
   pause_settle_frames_ = 0u;
   if (!paused_) step_pending_ = false;
 }
 
 void SessionState::RequestStepFrame() {
-  if (!active_ || !paused_) return;
+  if (mode_ != SessionMode::kFlying || !paused_) return;
   step_pending_ = true;
 }
 
 void SessionState::StepSpeed(int delta) {
-  if (!active_ || delta == 0) return;
+  if (mode_ != SessionMode::kFlying || delta == 0) return;
   const int next = std::clamp(int(speed_) + delta, int(SpeedTier::kQuarter), int(SpeedTier::kDouble));
   speed_ = static_cast<SpeedTier>(next);
 }
 
 void SessionState::ToggleHud() {
-  if (!active_) return;
+  if (mode_ != SessionMode::kFlying) return;
   hud_visible_ = !hud_visible_;
 }
 
 void SessionState::ToggleGameHud() {
-  if (!active_) return;
+  if (mode_ != SessionMode::kFlying) return;
   game_hud_hidden_ = !game_hud_hidden_;
 }
 
@@ -286,10 +365,32 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
                                      bool fighter_moved_now) {
   FrameActions out{};
 
-  const bool must_exit = active_ && (exit_requested_ || !feature_enabled || !SceneAllowsFreeCam(s));
+  auto RestorePauseAndSpeed = [&]() {
+    if (pause_written_ && saved_guest_pause_ == 0u && guest_pause_now != 0u) {
+      out.write_pause = true;
+      out.pause_value = 0u;
+    }
+    if (time_scale_modified_ && FloatDiffers(guest_time_scale_now, 1.0f)) {
+      out.write_time_scale = true;
+      out.time_scale = 1.0f;
+    }
+    out.double_step = false;
+    out.freeze_timers = false;
+    out.audio_paused = false;
+    out.step_frame_now = false;
+    pause_written_ = false;
+    saved_guest_pause_ = 0u;
+    pause_settle_frames_ = 0u;
+    time_scale_modified_ = false;
+  };
+
+  const bool was_pinned = (mode_ == SessionMode::kPinned);
+  const bool must_exit =
+      mode_ != SessionMode::kOff && (exit_requested_ || !feature_enabled || !SceneAllowsFreeCam(s));
   if (must_exit) {
-    active_ = false;
+    mode_ = SessionMode::kOff;
     exit_requested_ = false;
+    pin_requested_ = false;
     paused_ = false;
     step_pending_ = false;
     pause_settle_frames_ = 0u;
@@ -298,33 +399,54 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     hud_visible_ = true;
   }
 
-  if (!active_) {
-    if (was_active_ || must_exit) {
+  if (mode_ == SessionMode::kOff) {
+    if (was_override_ || must_exit) {
       out.exited_now = true;
-      if (pause_written_ && saved_guest_pause_ == 0u && guest_pause_now != 0u) {
-        out.write_pause = true;
-        out.pause_value = 0u;
-      }
-      if (time_scale_modified_ || FloatDiffers(guest_time_scale_now, 1.0f)) {
-        out.write_time_scale = true;
-        out.time_scale = 1.0f;
+      out.exited_from_pinned = was_pinned;
+      if (!was_pinned) {
+        RestorePauseAndSpeed();
+      } else {
+        pause_written_ = false;
+        saved_guest_pause_ = 0u;
+        pause_settle_frames_ = 0u;
+        time_scale_modified_ = false;
       }
       out.hide_game_hud = false;
-      out.double_step = false;
-      out.freeze_timers = false;
-      out.audio_paused = false;
-      out.step_frame_now = false;
-      pause_written_ = false;
-      saved_guest_pause_ = 0u;
-      pause_settle_frames_ = 0u;
-      time_scale_modified_ = false;
-      was_active_ = false;
+      was_override_ = false;
     }
     return out;
   }
 
-  was_active_ = true;
+  if (mode_ == SessionMode::kFlying && pin_requested_) {
+    mode_ = SessionMode::kPinned;
+    pin_requested_ = false;
+    paused_ = false;
+    step_pending_ = false;
+    pause_settle_frames_ = 0u;
+    speed_ = SpeedTier::kNormal;
+    hud_visible_ = true;
+    was_override_ = true;
+    RestorePauseAndSpeed();
+    out.active = false;
+    out.camera_override = true;
+    out.pinned = true;
+    out.pinned_now = true;
+    out.hide_game_hud = game_hud_hidden_;
+    return out;
+  }
+
+  if (mode_ == SessionMode::kPinned) {
+    was_override_ = true;
+    out.active = false;
+    out.camera_override = true;
+    out.pinned = true;
+    out.hide_game_hud = game_hud_hidden_;
+    return out;
+  }
+
+  was_override_ = true;
   out.active = true;
+  out.camera_override = true;
   out.hide_game_hud = game_hud_hidden_;
 
   // Pause, 1-frame step, and fighter-teleport settle frame.
