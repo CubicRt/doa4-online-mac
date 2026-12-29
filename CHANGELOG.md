@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.50 (2026-12-29)
+
+### Added
+- **Set Camera & Play in Free Camera (`#59`):** Position a camera in offline Free Camera, lock it in place (`Back` on controller / `L` on keyboard, remappable in **Esc -> Controls**), and return control to keep playing from that angle. Press the Free Camera toggle (`L3+R3` / `F1`) to readjust or clear back to DOA4's default camera.
+- **Camera-only Free Camera while spectating DOA ONLINE:** Free Camera (including **Set Camera & Watch**) now works during fullscreen online spectating, with pause, frame-step, and speed controls disabled online.
+- **macOS first-launch setup prompt (`#83`):** Opening `Play DOA4 macOS.command` now verifies bundled signatures and offers a one-time approval prompt to clear download quarantine on only the game binary, its dylibs, and the launch script, avoiding repeated Gatekeeper popups. Thanks to [CubicRt](https://github.com/CubicRt)!
+
+### Changed
+- **macOS native 2x MSAA default (`#83`):** Fresh macOS installations now default to native 2x MSAA again following recent Metal renderer optimizations (still toggleable via **Disable 2x MSAA** in **Esc -> Game -> Video**; saved settings are unchanged). Thanks to [CubicRt](https://github.com/CubicRt)!
+
+### Fixed
+- **First human avatar purchase in DOA ONLINE:** Buying your first human avatar in Zack's Shop no longer fails on the server due to the 41 starter appearance items unlocked in one purchase.
+- **Zack imported DOA2U/DOA3 Alien suits:** Replaced the baked stage placeholder textures on Silver and Gold Alien suits with proper metallic chrome reflections while keeping DOA3 Zack's belly TV screen intact.
+- **Ayane DOAX2 skirted outfit lighting:** Toned down blown-out specular highlights on Ayane's imported DOAX2 `vay_sk_d` outfit under stage lighting.
+- **Savannah Safari dust clouds:** Buffalo stampede dust clouds now fade in and out smoothly instead of popping.
+
 ## 0.4.49 (2026-12-29)
 
 ### Added
