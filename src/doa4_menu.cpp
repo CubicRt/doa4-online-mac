@@ -1189,7 +1189,8 @@ void MenuDialog::DrawQuitConfirm() {
   }
   const bool any_music_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
                               (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
-                              (host_.doa3_music.runner && host_.doa3_music.runner->busy());
+                              (host_.doa3_music.runner && host_.doa3_music.runner->busy()) ||
+                              (host_.music_compact.runner && host_.music_compact.runner->busy());
   if (any_music_busy) {
     ImGui::TextUnformatted("A music import is in progress and will be cancelled.");
   }
@@ -2772,6 +2773,7 @@ void MenuDialog::DrawExtrasTab() {
     DrawSuitsImport();
     DrawDoa2uImport();
     DrawDoa3Import();
+    DrawMusicCompact();
   }
 }
 
@@ -2983,6 +2985,78 @@ void MenuDialog::StartDoa3Import() {
   }
   REXLOG_INFO("[doa4][DOA3-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
   host_.doa3_import->Start(info.game_root, info.user_data, info.exe_folder);
+}
+
+void MenuDialog::DrawMusicCompact() {
+  if (!host_.music_compact.runner || !host_.music_compact.inspect || !host_.music_compact.start) {
+    return;
+  }
+  auto* cr = host_.music_compact.runner;
+  const bool busy = cr->busy();
+  const auto res = cr->result();
+  const jukebox_import::LegacyMusicSummary summary = busy ? jukebox_import::LegacyMusicSummary{}
+                                                          : host_.music_compact.inspect();
+  if (!busy && summary.legacy_tracks == 0 && !res.has_value()) {
+    return;
+  }
+
+  ImGui::Spacing();
+  ImGui::SeparatorText("Jukebox music storage");
+  if (busy) {
+    const auto prog = cr->progress();
+    const std::string overlay =
+        (prog.total > 0)
+            ? fmt::format("{} ({}/{})", prog.phase.empty() ? "Optimizing" : prog.phase, prog.done,
+                          prog.total)
+            : (prog.phase.empty() ? std::string("Optimizing...") : prog.phase);
+    ImGui::ProgressBar(prog.fraction, ImVec2(-1.0f, 0.0f), overlay.c_str());
+    if (ImGui::Button("Cancel optimization")) {
+      cr->Cancel();
+    }
+    return;
+  }
+
+  if (summary.legacy_tracks > 0) {
+    const double cur_mb = static_cast<double>(summary.legacy_bytes) / (1024.0 * 1024.0);
+    const double est_mb = cur_mb * 0.25;
+    ImGui::TextWrapped(
+        "You have %zu imported track%s in legacy formats (%.0f MB). Convert to 96 kbps Opus "
+        "(~%.0f MB, ~4x smaller) without needing your original game discs.",
+        summary.legacy_tracks, summary.legacy_tracks == 1 ? "" : "s", cur_mb, est_mb);
+
+    const bool other_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+                            (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
+                            (host_.doa3_music.runner && host_.doa3_music.runner->busy());
+    const bool locked = Locked(online_view::Control::kExtras);
+    const bool disabled = other_busy || locked;
+    ImGui::BeginDisabled(disabled);
+    if (!disabled) {
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.56f, 0.30f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.68f, 0.37f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.11f, 0.45f, 0.24f, 1.0f));
+    }
+    const std::string btn =
+        fmt::format("Optimize imported music to Opus 96 kbps ({:.0f} MB -> ~{:.0f} MB)", cur_mb, est_mb);
+    if (ImGui::Button(btn.c_str())) {
+      host_.music_compact.start();
+    }
+    if (!disabled) {
+      ImGui::PopStyleColor(3);
+    }
+    ImGui::EndDisabled();
+    if (locked) ImGui::TextDisabled("%s", online_view::kLockedText);
+  }
+
+  if (res.has_value()) {
+    if (res->outcome == jukebox_import::MusicOutcome::kReady) {
+      ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.55f, 1.0f), "%s",
+                         res->detail.empty() ? "Music optimization complete." : res->detail.c_str());
+    } else if (res->outcome == jukebox_import::MusicOutcome::kCancelled) {
+      ImGui::TextDisabled("Music optimization cancelled.");
+    } else {
+      ImGui::TextColored(kErrorColor, "Music optimization failed: %s", res->detail.c_str());
+    }
+  }
 }
 
 void MenuDialog::DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked) {

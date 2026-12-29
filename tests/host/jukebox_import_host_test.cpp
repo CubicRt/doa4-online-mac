@@ -22,6 +22,7 @@
 #include "../../src/doa4_jukebox_import.h"
 #include "../../src/doa4_jukebox_import_gate.h"
 #include "../../src/doa4_jukebox_loudness.h"
+#include "../../src/doa4_jukebox_opus.h"
 #include "../../src/doa4_xdvdfs.h"
 
 namespace {
@@ -93,12 +94,6 @@ void WriteText(const fs::path& path, const std::string& text) {
 std::string ReadText(const fs::path& path) {
   std::ifstream ifs(path, std::ios::binary);
   return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-}
-
-std::vector<uint8_t> ReadBytes(const fs::path& path) {
-  std::ifstream ifs(path, std::ios::binary);
-  return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
-                              std::istreambuf_iterator<char>());
 }
 
 struct ScopedTempDir {
@@ -465,21 +460,27 @@ void TestDoa2uAndDoa3FolderExtraction() {
 
     const fs::path out_dir = ud / "jukebox" / "doa2u";
     CHECK(fs::is_regular_file(out_dir / "manifest.json"));
-    CHECK(fs::is_regular_file(out_dir / "bgm_doa2_ks.adx"));
-    CHECK(fs::is_regular_file(out_dir / "bgm_doa2_he_end.adx"));
+    CHECK(fs::is_regular_file(out_dir / "bgm_doa2_ks.opus"));
+    CHECK(fs::is_regular_file(out_dir / "bgm_doa2_he_end.opus"));
+    CHECK(!fs::exists(out_dir / "bgm_doa2_ks.adx"));
     CHECK(!fs::exists(out_dir / "dummy.adx"));
     CHECK(!fs::exists(ud / "jukebox" / "doa2u.new"));
     CHECK(!fs::exists(ud / "jukebox" / "doa2u.old"));
+
+    const uint32_t expected_total_48k = opus::ScaleFramesTo48k(26460u, 44100u);
+    const uint32_t expected_ls_48k = opus::ScaleFramesTo48k(320u, 44100u);
+    const uint32_t expected_le_48k = opus::ScaleFramesTo48k(24000u, 44100u);
 
     const auto raw_manifest = ReadGameManifest(out_dir / "manifest.json", out_dir);
     CHECK(raw_manifest.has_value() && raw_manifest->size() == 2u);
     if (raw_manifest && !raw_manifest->empty()) {
       const TrackInfo& m0 = (*raw_manifest)[0];
       CHECK(m0.id == "doa2u:bgm_doa2_ks");
-      CHECK(m0.sample_rate == 44100u);
+      CHECK(m0.format == AudioFormat::kOpus);
+      CHECK(m0.sample_rate == 48000u);
       CHECK(m0.channels == 2u);
-      CHECK(m0.total_frames == 26460u);
-      CHECK(m0.loop_start == 320u && m0.loop_end == 24000u);
+      CHECK(m0.total_frames == expected_total_48k);
+      CHECK(m0.loop_start == expected_ls_48k && m0.loop_end == expected_le_48k);
     }
 
     Catalog cat;
@@ -489,12 +490,13 @@ void TestDoa2uAndDoa3FolderExtraction() {
     CHECK(ks != nullptr && ks->available);
     if (ks) {
       CHECK(ks->title == "Kasumi Theme");
+      CHECK(ks->format == AudioFormat::kOpus);
       CHECK(ks->default_in_pool);
-      CHECK(ks->sample_rate == 44100u);
+      CHECK(ks->sample_rate == 48000u);
       CHECK(ks->channels == 2u);
-      CHECK(ks->total_frames == 26460u);
-      CHECK(ks->loop_start == 320u);
-      CHECK(ks->loop_end == 24000u);
+      CHECK(ks->total_frames == expected_total_48k);
+      CHECK(ks->loop_start == expected_ls_48k);
+      CHECK(ks->loop_end == expected_le_48k);
       CHECK(std::isfinite(ks->linear_gain) && ks->linear_gain > 0.0f);
       CHECK(std::isfinite(ks->gain_db));
       CHECK(std::isfinite(ks->lufs) && ks->lufs > loudness::kAbsoluteGateLufs);
@@ -535,7 +537,9 @@ void TestDoa2uAndDoa3FolderExtraction() {
     const TrackInfo* ks = cat.FindById("doa3:ks_sng");
     CHECK(ks != nullptr && ks->available && ks->title == "Eternity");
     if (ks) {
-      CHECK(ks->loop_start == 64u && ks->loop_end == 20000u);
+      CHECK(ks->format == AudioFormat::kOpus && ks->sample_rate == 48000u);
+      CHECK(ks->loop_start == opus::ScaleFramesTo48k(64u, 44100u) &&
+            ks->loop_end == opus::ScaleFramesTo48k(20000u, 44100u));
       CHECK(std::isfinite(ks->linear_gain) && ks->linear_gain > 0.0f);
     }
     const TrackInfo* sel = cat.FindById("doa3:sel_sng");
@@ -592,18 +596,24 @@ void TestDoaX2FolderExtraction() {
   CHECK(xma_calls == 3);
 
   const fs::path out_dir = ud / "jukebox" / "doax2";
-  CHECK(ReadBytes(out_dir / "BWitched.mp3") == bwitched);
-  CHECK(ReadBytes(out_dir / "BahaMen1.mp3") == bahamen);
-  CHECK(fs::is_regular_file(out_dir / "bgm_poledance_full.wav"));
-  CHECK(fs::is_regular_file(out_dir / "bgm_rmx_hak.wav"));
-  CHECK(fs::is_regular_file(out_dir / "bgm_ending.wav"));
+  CHECK(fs::is_regular_file(out_dir / "BWitched.opus"));
+  CHECK(fs::is_regular_file(out_dir / "BahaMen1.opus"));
+  CHECK(fs::is_regular_file(out_dir / "bgm_poledance_full.opus"));
+  CHECK(fs::is_regular_file(out_dir / "bgm_rmx_hak.opus"));
+  CHECK(fs::is_regular_file(out_dir / "bgm_ending.opus"));
+  CHECK(!fs::exists(out_dir / "BWitched.mp3"));
+  CHECK(!fs::exists(out_dir / "bgm_rmx_hak.wav"));
   CHECK(!fs::exists(ud / "jukebox" / "doax2.new"));
 
-  // Confirm WAV files are readable by WavStreamReader.
-  containers::WavStreamReader wr;
-  CHECK(wr.Open(out_dir / "bgm_rmx_hak.wav", 1000u, 11000u));
-  CHECK(wr.sample_rate() == 44100u && wr.channels() == 2u && wr.total_frames() == 26460u);
-  wr.Close();
+  // Confirm Opus files are readable by OpusStreamDecoder with embedded 48 kHz loop bounds.
+  const uint32_t expected_rmx_total = opus::ScaleFramesTo48k(26460u, 44100u);
+  const uint32_t expected_rmx_ls = opus::ScaleFramesTo48k(1000u, 44100u);
+  const uint32_t expected_rmx_le = opus::ScaleFramesTo48k(11000u, 44100u);
+  opus::OpusStreamDecoder od;
+  CHECK(od.Open(out_dir / "bgm_rmx_hak.opus"));
+  CHECK(od.sample_rate() == 48000u && od.channels() == 2u && od.total_frames() == expected_rmx_total);
+  CHECK(od.loop_start() == expected_rmx_ls && od.loop_end() == expected_rmx_le);
+  od.Close();
 
   Catalog cat;
   cat.Load({}, ud);
@@ -614,7 +624,8 @@ void TestDoaX2FolderExtraction() {
   if (bw) {
     CHECK(bw->title == "Custom Fit");
     CHECK(bw->subtitle == "Custom Artist");
-    CHECK(bw->format == AudioFormat::kMp3);
+    CHECK(bw->format == AudioFormat::kOpus);
+    CHECK(bw->sample_rate == 48000u);
     CHECK(std::isfinite(bw->linear_gain) && bw->linear_gain > 0.0f);
     CHECK(bw->lufs > loudness::kAbsoluteGateLufs);
   }
@@ -627,18 +638,21 @@ void TestDoaX2FolderExtraction() {
   const TrackInfo* pole = cat.FindById("doax2:bgm_poledance_full");
   CHECK(pole != nullptr && pole->available && pole->default_in_pool);
   if (pole) {
-    CHECK(pole->format == AudioFormat::kWav && pole->sample_rate == 48000u);
+    CHECK(pole->format == AudioFormat::kOpus && pole->sample_rate == 48000u);
   }
   const TrackInfo* rmx = cat.FindById("doax2:bgm_rmx_hak");
   CHECK(rmx != nullptr && rmx->available && rmx->default_in_pool);
   if (rmx) {
-    CHECK(rmx->loop_start == 1000u && rmx->loop_end == 11000u);
+    CHECK(rmx->format == AudioFormat::kOpus);
+    CHECK(rmx->loop_start == expected_rmx_ls && rmx->loop_end == expected_rmx_le);
     CHECK(std::isfinite(rmx->linear_gain) && rmx->linear_gain > 0.0f);
   }
   const TrackInfo* end = cat.FindById("doax2:bgm_ending");
   CHECK(end != nullptr && end->available && !end->default_in_pool);
   if (end) {
-    CHECK(end->loop_start == 384u && end->loop_end == 26460u);
+    CHECK(end->format == AudioFormat::kOpus);
+    CHECK(end->loop_start == opus::ScaleFramesTo48k(384u, 44100u) &&
+          end->loop_end == expected_rmx_total);
   }
 }
 
@@ -756,8 +770,63 @@ void TestXdvdfsIsoExtraction() {
   CHECK(ry != nullptr && ry->available);
   if (ry) {
     CHECK(ry->title == "Ryu Hayabusa Theme");
-    CHECK(ry->loop_start == 128u && ry->loop_end == 18000u);
+    CHECK(ry->format == AudioFormat::kOpus && ry->sample_rate == 48000u);
+    CHECK(ry->loop_start == opus::ScaleFramesTo48k(128u, 44100u) &&
+          ry->loop_end == opus::ScaleFramesTo48k(18000u, 44100u));
     CHECK(std::isfinite(ry->linear_gain) && ry->linear_gain > 0.0f);
+  }
+}
+
+void TestCompactLegacyMusicToOpus() {
+  ScopedTempDir tmp("compact_legacy");
+  const fs::path ud = tmp.path / "ud";
+  const fs::path d2_dir = ud / "jukebox" / "doa2u";
+  const auto ks_adx = BuildAdxV3(44100u, 2u, 26460u, true, 320u, 24000u);
+  WriteBytes(d2_dir / "bgm_doa2_ks.adx", ks_adx);
+
+  TrackInfo legacy;
+  legacy.id = "doa2u:bgm_doa2_ks";
+  legacy.title = "Kasumi Theme";
+  legacy.subtitle = "DOA2 Ultimate";
+  legacy.category = "Character";
+  legacy.game = Game::kDoa2u;
+  legacy.format = AudioFormat::kAdx;
+  legacy.default_in_pool = true;
+  legacy.available = true;
+  legacy.file_path = "bgm_doa2_ks.adx";
+  legacy.sample_rate = 44100u;
+  legacy.channels = 2u;
+  legacy.total_frames = 26460u;
+  legacy.loop_start = 320u;
+  legacy.loop_end = 24000u;
+  CHECK(WriteGameManifest(d2_dir / "manifest.json", Game::kDoa2u, {legacy}));
+
+  const auto before = InspectLegacyMusic(ud);
+  CHECK(before.legacy_tracks == 1u);
+  CHECK(before.legacy_bytes == ks_adx.size());
+  CHECK(before.games.size() == 1u && before.games[0] == Game::kDoa2u);
+
+  int releases = 0;
+  DecodeCallbacks decoders;
+  const auto res = CompactGameMusicToOpus(
+      Game::kDoa2u, ud, -18.0, decoders, {}, {}, [&](Game) { ++releases; });
+  CHECK(res.outcome == MusicOutcome::kReady);
+  CHECK(res.tracks_imported == 1);
+  CHECK(releases == 1);
+  CHECK(fs::is_regular_file(d2_dir / "bgm_doa2_ks.opus"));
+  CHECK(!fs::exists(d2_dir / "bgm_doa2_ks.adx"));
+
+  const auto after = InspectLegacyMusic(ud);
+  CHECK(after.legacy_tracks == 0u && after.games.empty());
+
+  Catalog cat;
+  cat.Load({}, ud);
+  const TrackInfo* ks = cat.FindById("doa2u:bgm_doa2_ks");
+  CHECK(ks != nullptr && ks->available && ks->format == AudioFormat::kOpus);
+  if (ks) {
+    CHECK(ks->sample_rate == 48000u);
+    CHECK(ks->loop_start == opus::ScaleFramesTo48k(320u, 44100u));
+    CHECK(ks->loop_end == opus::ScaleFramesTo48k(24000u, 44100u));
   }
 }
 
@@ -1003,6 +1072,7 @@ int main() {
   TestBeforeSwapReleaseCalledOnReimport();
   TestWrongSourceAndCancel();
   TestXdvdfsIsoExtraction();
+  TestCompactLegacyMusicToOpus();
   TestRunnerLifecycle();
   TestRunnerThrowingCallbacksDoNotTerminate();
   TestCancelBeforeSwapSkipsReleaseAndPreservesExisting();

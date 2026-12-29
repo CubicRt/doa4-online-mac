@@ -29,6 +29,7 @@ const char* FormatToString(AudioFormat fmt) {
     case AudioFormat::kAdx: return "adx";
     case AudioFormat::kMp3: return "mp3";
     case AudioFormat::kWav: return "wav";
+    case AudioFormat::kOpus: return "opus";
   }
   return "adx";
 }
@@ -38,6 +39,7 @@ std::optional<AudioFormat> ParseFormat(std::string_view s) {
   if (s == "adx") return AudioFormat::kAdx;
   if (s == "mp3") return AudioFormat::kMp3;
   if (s == "wav") return AudioFormat::kWav;
+  if (s == "opus") return AudioFormat::kOpus;
   return std::nullopt;
 }
 
@@ -53,6 +55,7 @@ std::optional<AudioFormat> InferFormatFromExtension(std::string_view rel_path) {
   if (EqualsIgnoreCaseAscii(ext, ".mp3")) return AudioFormat::kMp3;
   if (EqualsIgnoreCaseAscii(ext, ".wav")) return AudioFormat::kWav;
   if (EqualsIgnoreCaseAscii(ext, ".adx")) return AudioFormat::kAdx;
+  if (EqualsIgnoreCaseAscii(ext, ".opus")) return AudioFormat::kOpus;
   if (EqualsIgnoreCaseAscii(ext, ".xwb")) return AudioFormat::kDoa4Xwb;
   return std::nullopt;
 }

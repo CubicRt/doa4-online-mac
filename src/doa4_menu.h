@@ -180,6 +180,12 @@ struct MenuHost {
   MusicImportHooks suits_music;
   MusicImportHooks doa2u_music;
   MusicImportHooks doa3_music;
+  struct MusicCompactHooks {
+    jukebox_import::Runner* runner = nullptr;
+    std::function<jukebox_import::LegacyMusicSummary()> inspect;
+    std::function<void()> start;
+  };
+  MusicCompactHooks music_compact;
   std::filesystem::path save_dir;  // the ups.dat save package folder, or empty
   // Where the one-time save backup goes: outside the folder the game lists
   // its saves from.
@@ -315,6 +321,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawDoa3Import();
   bool Doa3ImportEnabled(std::string* why) const;
   void StartDoa3Import();
+  void DrawMusicCompact();
   // host_.defer, but a call queued before this menu was destroyed does nothing. The import flow is destroyed only after the
   // menu (OnShutdown), so a call that passes this check still has its flow.
   std::function<void(std::function<void()>)> GuardedDefer();

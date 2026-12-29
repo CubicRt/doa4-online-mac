@@ -18,6 +18,7 @@
 #include "doa4_durable.h"
 #include "doa4_jukebox_adx.h"
 #include "doa4_jukebox_containers.h"
+#include "doa4_jukebox_opus.h"
 #include "doa4_utf8.h"
 #include "doa4_xdvdfs.h"
 
@@ -27,6 +28,7 @@ namespace fs = std::filesystem;
 namespace adx = doa4::jukebox::adx;
 namespace containers = doa4::jukebox::containers;
 namespace loudness = doa4::jukebox::loudness;
+namespace opus = doa4::jukebox::opus;
 using doa4::jukebox::AudioFormat;
 using doa4::jukebox::Catalog;
 using doa4::jukebox::GameKey;
@@ -49,10 +51,19 @@ struct Doax2WaveTarget {
 };
 
 constexpr Doax2WaveTarget kDoax2XwbWaves[] = {
-    {8u, "doax2:bgm_poledance_full", "bgm_poledance_full.wav"},
-    {72u, "doax2:bgm_rmx_hak", "bgm_rmx_hak.wav"},
-    {111u, "doax2:bgm_ending", "bgm_ending.wav"},
+    {8u, "doax2:bgm_poledance_full", "bgm_poledance_full.opus"},
+    {72u, "doax2:bgm_rmx_hak", "bgm_rmx_hak.opus"},
+    {111u, "doax2:bgm_ending", "bgm_ending.opus"},
 };
+
+uint32_t DeterministicSerial(std::string_view key) noexcept {
+  uint32_t h = 2166136261u;
+  for (unsigned char c : key) {
+    h ^= c;
+    h *= 16777619u;
+  }
+  return h != 0u ? h : 0x34414F44u;
+}
 
 std::string ToLowerAscii(std::string_view s) {
   std::string out;
@@ -333,7 +344,8 @@ MusicOutcome OpenSource(const fs::path& source, SourceHandle& out, std::string& 
 
 MusicOutcome CopyRangeToFile(const containers::ReadAtFn& read_at, uint64_t start_off, uint64_t size,
                              const fs::path& dst, doa4::durable::Patience& patience,
-                             const std::function<bool()>& cancelled, std::string& detail) {
+                             const std::function<bool()>& cancelled, std::string& detail,
+                             bool flush_durable = true) {
   std::ofstream ofs(dst, std::ios::binary | std::ios::trunc);
   if (!ofs.is_open()) {
     detail = "Cannot create output file " + doa4::Utf8(dst.filename());
@@ -365,10 +377,12 @@ MusicOutcome CopyRangeToFile(const containers::ReadAtFn& read_at, uint64_t start
     detail = "Failed flushing staged audio file " + doa4::Utf8(dst.filename());
     return MusicOutcome::kNoWriteAccess;
   }
-  const std::string flush_err = doa4::durable::FlushFile(dst, &patience);
-  if (!flush_err.empty()) {
-    detail = flush_err;
-    return MusicOutcome::kNoWriteAccess;
+  if (flush_durable) {
+    const std::string flush_err = doa4::durable::FlushFile(dst, &patience);
+    if (!flush_err.empty()) {
+      detail = flush_err;
+      return MusicOutcome::kNoWriteAccess;
+    }
   }
   return MusicOutcome::kReady;
 }
@@ -407,50 +421,271 @@ void ApplyMeasurement(TrackInfo& track, const loudness::Measurement& m, double r
   track.linear_gain = gain.linear_gain;
 }
 
-MusicOutcome MeasureAdxFile(const fs::path& adx_path, TrackInfo& track, double reference_lufs,
-                            const std::function<bool()>& cancelled, std::string& detail) {
+MusicOutcome TranscodeAdxToOpus(const fs::path& adx_path, const fs::path& opus_path,
+                                std::string_view out_filename, TrackInfo& track,
+                                double reference_lufs, doa4::durable::Patience& patience,
+                                const std::function<bool()>& cancelled, std::string& detail) {
   adx::StreamDecoder dec;
   if (!dec.Open(adx_path)) {
     detail = "Invalid ADX v3 stream";
     return MusicOutcome::kReadError;
   }
   const adx::Header hdr = dec.header();
-  loudness::Meter meter;
-  meter.Reset(hdr.sample_rate, 2u);  // StreamDecoder emits interleaved stereo float.
+  uint32_t loop_start_48k = 0u;
+  uint32_t loop_end_48k = 0u;
+  if (hdr.loop_enabled && hdr.total_samples > 0u && hdr.loop_start_sample < hdr.total_samples) {
+    const uint32_t src_end = std::min(hdr.loop_end_sample, hdr.total_samples);
+    if (src_end > hdr.loop_start_sample) {
+      loop_start_48k = opus::ScaleFramesTo48k(hdr.loop_start_sample, hdr.sample_rate);
+      loop_end_48k = opus::ScaleFramesTo48k(src_end, hdr.sample_rate);
+    }
+  }
 
+  opus::WriteOptions wopts;
+  wopts.input_sample_rate = hdr.sample_rate;
+  wopts.input_channels = 2u;  // StreamDecoder always emits stereo float.
+  wopts.bitrate_bps = opus::kDefaultBitrateBps;
+  wopts.complexity = opus::kDefaultComplexity;
+  wopts.serial_number = DeterministicSerial(track.id);
+  wopts.loop_start_48k = loop_start_48k;
+  wopts.loop_end_48k = loop_end_48k;
+  wopts.title = track.title;
+  wopts.artist = track.subtitle;
+  wopts.album = doa4::jukebox::GameDisplayName(track.game);
+
+  opus::OpusFileWriter writer;
+  if (!writer.Open(opus_path, wopts)) {
+    dec.Close();
+    detail = "Failed opening Opus output " + std::string(out_filename);
+    return MusicOutcome::kNoWriteAccess;
+  }
+
+  loudness::Meter meter;
+  meter.Reset(hdr.sample_rate, 2u);
   std::vector<float> pcm(kMeterChunkFrames * 2u);
-  uint64_t decoded_frames = 0u;
   for (;;) {
-    if (IsCancelled(cancelled)) return MusicOutcome::kCancelled;
+    if (IsCancelled(cancelled)) {
+      writer.Abort();
+      dec.Close();
+      return MusicOutcome::kCancelled;
+    }
     const size_t n = dec.ReadStereoFloat(pcm.data(), kMeterChunkFrames, false);
     if (n == 0u) break;
     meter.Feed(pcm.data(), n);
-    decoded_frames += n;
+    if (!writer.WriteFloat(pcm.data(), n)) {
+      writer.Abort();
+      dec.Close();
+      detail = "Failed encoding Opus audio " + std::string(out_filename);
+      return MusicOutcome::kNoWriteAccess;
+    }
   }
   dec.Close();
 
-  const uint64_t total_frames64 = (hdr.total_samples > 0u) ? uint64_t(hdr.total_samples) : decoded_frames;
-  const uint32_t total_frames = static_cast<uint32_t>(
-      std::min<uint64_t>(total_frames64, std::numeric_limits<uint32_t>::max()));
+  uint32_t total_frames_48k = 0u;
+  if (!writer.Finish(&total_frames_48k) || total_frames_48k == 0u) {
+    detail = "Failed finalizing Opus audio " + std::string(out_filename);
+    return MusicOutcome::kNoWriteAccess;
+  }
+  const std::string flush_err = doa4::durable::FlushFile(opus_path, &patience);
+  if (!flush_err.empty()) {
+    detail = flush_err;
+    return MusicOutcome::kNoWriteAccess;
+  }
 
-  track.sample_rate = hdr.sample_rate;
-  track.channels = hdr.channels;
-  track.total_frames = total_frames;
-  if (hdr.loop_enabled && hdr.loop_start_sample < total_frames) {
-    const uint32_t loop_end =
-        (total_frames > 0u) ? std::min(hdr.loop_end_sample, total_frames) : hdr.loop_end_sample;
-    if (loop_end > hdr.loop_start_sample) {
-      track.loop_start = hdr.loop_start_sample;
-      track.loop_end = loop_end;
-    } else {
-      track.loop_start = 0u;
-      track.loop_end = 0u;
-    }
+  track.format = AudioFormat::kOpus;
+  track.file_path = doa4::PathFromUtf8(out_filename);
+  track.sample_rate = opus::kOpusSampleRate;
+  track.channels = opus::kOpusChannels;
+  track.total_frames = total_frames_48k;
+  if (loop_end_48k > loop_start_48k && loop_start_48k < total_frames_48k) {
+    track.loop_start = loop_start_48k;
+    track.loop_end = std::min(loop_end_48k, total_frames_48k);
   } else {
     track.loop_start = 0u;
     track.loop_end = 0u;
   }
+  ApplyMeasurement(track, meter.Finish(), reference_lufs);
+  return MusicOutcome::kReady;
+}
 
+MusicOutcome TranscodeWavToOpus(const fs::path& wav_path, const fs::path& opus_path,
+                                std::string_view out_filename, TrackInfo& track,
+                                double reference_lufs, doa4::durable::Patience& patience,
+                                const std::function<bool()>& cancelled, std::string& detail) {
+  containers::WavStreamReader dec;
+  if (!dec.Open(wav_path, track.loop_start, track.loop_end)) {
+    detail = "Invalid WAV stream";
+    return MusicOutcome::kReadError;
+  }
+  const uint32_t src_sr = dec.sample_rate();
+  const uint32_t src_total = dec.total_frames();
+  uint32_t loop_start_48k = 0u;
+  uint32_t loop_end_48k = 0u;
+  if (track.loop_end > track.loop_start && src_total > 0u && track.loop_start < src_total) {
+    const uint32_t clamped_end = std::min(track.loop_end, src_total);
+    if (clamped_end > track.loop_start) {
+      loop_start_48k = opus::ScaleFramesTo48k(track.loop_start, src_sr);
+      loop_end_48k = opus::ScaleFramesTo48k(clamped_end, src_sr);
+    }
+  }
+
+  opus::WriteOptions wopts;
+  wopts.input_sample_rate = src_sr;
+  wopts.input_channels = 2u;  // WavStreamReader always emits stereo float.
+  wopts.bitrate_bps = opus::kDefaultBitrateBps;
+  wopts.complexity = opus::kDefaultComplexity;
+  wopts.serial_number = DeterministicSerial(track.id);
+  wopts.loop_start_48k = loop_start_48k;
+  wopts.loop_end_48k = loop_end_48k;
+  wopts.title = track.title;
+  wopts.artist = track.subtitle;
+  wopts.album = doa4::jukebox::GameDisplayName(track.game);
+
+  opus::OpusFileWriter writer;
+  if (!writer.Open(opus_path, wopts)) {
+    dec.Close();
+    detail = "Failed opening Opus output " + std::string(out_filename);
+    return MusicOutcome::kNoWriteAccess;
+  }
+
+  loudness::Meter meter;
+  meter.Reset(src_sr, 2u);
+  std::vector<float> pcm(kMeterChunkFrames * 2u);
+  for (;;) {
+    if (IsCancelled(cancelled)) {
+      writer.Abort();
+      dec.Close();
+      return MusicOutcome::kCancelled;
+    }
+    const size_t n = dec.ReadStereoFloat(pcm.data(), kMeterChunkFrames, false);
+    if (n == 0u) break;
+    meter.Feed(pcm.data(), n);
+    if (!writer.WriteFloat(pcm.data(), n)) {
+      writer.Abort();
+      dec.Close();
+      detail = "Failed encoding Opus audio " + std::string(out_filename);
+      return MusicOutcome::kNoWriteAccess;
+    }
+  }
+  dec.Close();
+
+  uint32_t total_frames_48k = 0u;
+  if (!writer.Finish(&total_frames_48k) || total_frames_48k == 0u) {
+    detail = "Failed finalizing Opus audio " + std::string(out_filename);
+    return MusicOutcome::kNoWriteAccess;
+  }
+  const std::string flush_err = doa4::durable::FlushFile(opus_path, &patience);
+  if (!flush_err.empty()) {
+    detail = flush_err;
+    return MusicOutcome::kNoWriteAccess;
+  }
+
+  track.format = AudioFormat::kOpus;
+  track.file_path = doa4::PathFromUtf8(out_filename);
+  track.sample_rate = opus::kOpusSampleRate;
+  track.channels = opus::kOpusChannels;
+  track.total_frames = total_frames_48k;
+  if (loop_end_48k > loop_start_48k && loop_start_48k < total_frames_48k) {
+    track.loop_start = loop_start_48k;
+    track.loop_end = std::min(loop_end_48k, total_frames_48k);
+  } else {
+    track.loop_start = 0u;
+    track.loop_end = 0u;
+  }
+  ApplyMeasurement(track, meter.Finish(), reference_lufs);
+  return MusicOutcome::kReady;
+}
+
+MusicOutcome TranscodeMp3ToOpus(const fs::path& mp3_path, const fs::path& opus_path,
+                                std::string_view out_filename, TrackInfo& track,
+                                double reference_lufs, const DecodeCallbacks& decoders,
+                                doa4::durable::Patience& patience,
+                                const std::function<bool()>& cancelled, std::string& detail) {
+  if (!decoders.decode_mp3) {
+    detail = "MP3 decoder callback is not configured";
+    return MusicOutcome::kFailed;
+  }
+
+  loudness::Meter meter;
+  opus::OpusFileWriter writer;
+  bool init = false;
+  bool format_error = false;
+  bool write_error = false;
+  uint32_t sample_rate = 0u;
+  uint32_t channels = 0u;
+
+  PcmFloatSink sink = [&](const float* interleaved, size_t frames, uint32_t sr,
+                          uint32_t ch) -> bool {
+    if (IsCancelled(cancelled)) return false;
+    if (frames == 0u) return true;
+    if (!interleaved || sr == 0u || ch == 0u || ch > 8u) {
+      format_error = true;
+      return false;
+    }
+    if (!init) {
+      sample_rate = sr;
+      channels = ch;
+      meter.Reset(sr, ch);
+      opus::WriteOptions wopts;
+      wopts.input_sample_rate = sr;
+      wopts.input_channels = ch;
+      wopts.bitrate_bps = opus::kDefaultBitrateBps;
+      wopts.complexity = opus::kDefaultComplexity;
+      wopts.serial_number = DeterministicSerial(track.id);
+      wopts.title = track.title;
+      wopts.artist = track.subtitle;
+      wopts.album = doa4::jukebox::GameDisplayName(track.game);
+      if (!writer.Open(opus_path, wopts)) {
+        write_error = true;
+        return false;
+      }
+      init = true;
+    } else if (sr != sample_rate || ch != channels) {
+      format_error = true;
+      return false;
+    }
+    meter.Feed(interleaved, frames);
+    if (!writer.WriteFloat(interleaved, frames)) {
+      write_error = true;
+      return false;
+    }
+    return true;
+  };
+
+  const bool decoded_ok = decoders.decode_mp3(mp3_path, sink);
+  if (IsCancelled(cancelled)) {
+    writer.Abort();
+    return MusicOutcome::kCancelled;
+  }
+  if (write_error) {
+    writer.Abort();
+    detail = "Failed encoding Opus audio " + std::string(out_filename);
+    return MusicOutcome::kNoWriteAccess;
+  }
+  if (!decoded_ok || format_error || !init) {
+    writer.Abort();
+    detail = "Failed decoding MP3 " + doa4::Utf8(mp3_path.filename());
+    return MusicOutcome::kReadError;
+  }
+
+  uint32_t total_frames_48k = 0u;
+  if (!writer.Finish(&total_frames_48k) || total_frames_48k == 0u) {
+    detail = "Failed finalizing Opus audio " + std::string(out_filename);
+    return MusicOutcome::kNoWriteAccess;
+  }
+  const std::string flush_err = doa4::durable::FlushFile(opus_path, &patience);
+  if (!flush_err.empty()) {
+    detail = flush_err;
+    return MusicOutcome::kNoWriteAccess;
+  }
+
+  track.format = AudioFormat::kOpus;
+  track.file_path = doa4::PathFromUtf8(out_filename);
+  track.sample_rate = opus::kOpusSampleRate;
+  track.channels = opus::kOpusChannels;
+  track.total_frames = total_frames_48k;
+  track.loop_start = 0u;
+  track.loop_end = 0u;
   ApplyMeasurement(track, meter.Finish(), reference_lufs);
   return MusicOutcome::kReady;
 }
@@ -544,7 +779,7 @@ MusicOutcome ExtractAfsGame(Game game, SourceHandle& source, const fs::path& jb_
     const std::string id = curated ? curated->id : (prefix + ToLowerAscii(stem));
     if (!seen_ids.insert(id).second) continue;  // deduplicates DOA2U slot 34 & any duplicate entries
 
-    std::string filename = stem + ".adx";
+    std::string filename = stem + ".opus";
     if (!IsSafeSingleFilename(filename)) continue;
 
     PlannedEntry p;
@@ -554,9 +789,13 @@ MusicOutcome ExtractAfsGame(Game game, SourceHandle& source, const fs::path& jb_
     p.id = id;
     p.stem = stem;
     p.filename = std::move(filename);
-    required_bytes += e.size;
+    // 96 kbps Opus is ~4x smaller than 397 kbps ADX; reserve 1/3 + single-track scratch headroom.
+    required_bytes += (e.size / 3u) + 65536u;
     plan.push_back(std::move(p));
   }
+  uint64_t max_entry_bytes = 0u;
+  for (const auto& p : plan) max_entry_bytes = std::max<uint64_t>(max_entry_bytes, p.entry->size);
+  required_bytes += max_entry_bytes;
 
   if (plan.empty()) {
     detail = "No usable audio entries found in bgm.afs";
@@ -584,10 +823,14 @@ MusicOutcome ExtractAfsGame(Game game, SourceHandle& source, const fs::path& jb_
     const float frac = 0.05f + 0.90f * (static_cast<float>(i) / static_cast<float>(total));
     EmitProgress(progress, "Extracting", i, total, frac);
 
-    const fs::path dst = stage_dir / doa4::PathFromUtf8(p.filename);
-    const auto copy_res = CopyRangeToFile(read_at, p.entry->offset, p.entry->size, dst, patience,
-                                          cancelled, detail);
-    if (copy_res != MusicOutcome::kReady) return copy_res;
+    const fs::path tmp_adx = stage_dir / doa4::PathFromUtf8(p.stem + ".adx.tmp");
+    const fs::path dst_opus = stage_dir / doa4::PathFromUtf8(p.filename);
+    const auto copy_res = CopyRangeToFile(read_at, p.entry->offset, p.entry->size, tmp_adx,
+                                          patience, cancelled, detail, /*flush_durable=*/false);
+    if (copy_res != MusicOutcome::kReady) {
+      doa4::durable::Remove(tmp_adx);
+      return copy_res;
+    }
 
     TrackInfo track;
     if (p.curated) {
@@ -598,24 +841,30 @@ MusicOutcome ExtractAfsGame(Game game, SourceHandle& source, const fs::path& jb_
       track.subtitle = doa4::jukebox::GameDisplayName(game);
       track.category = "Character";
       track.game = game;
-      track.format = AudioFormat::kAdx;
+      track.format = AudioFormat::kOpus;
       track.default_in_pool = true;
     }
     track.available = true;
     track.file_path = doa4::PathFromUtf8(p.filename);
 
-    std::string adx_detail;
-    const auto meas_res = MeasureAdxFile(dst, track, reference_lufs, cancelled, adx_detail);
-    if (meas_res == MusicOutcome::kCancelled) return MusicOutcome::kCancelled;
-    if (meas_res != MusicOutcome::kReady) {
+    std::string enc_detail;
+    const auto enc_res = TranscodeAdxToOpus(tmp_adx, dst_opus, p.filename, track, reference_lufs,
+                                            patience, cancelled, enc_detail);
+    doa4::durable::Remove(tmp_adx);
+    if (enc_res == MusicOutcome::kCancelled) return MusicOutcome::kCancelled;
+    if (enc_res == MusicOutcome::kNoWriteAccess) {
+      detail = enc_detail;
+      return enc_res;
+    }
+    if (enc_res != MusicOutcome::kReady) {
       // Skip non-ADX dummy/padding entries gracefully.
-      doa4::durable::Remove(dst);
+      doa4::durable::Remove(dst_opus);
       continue;
     }
 
     out_tracks.push_back(std::move(track));
     const float done_frac = 0.05f + 0.90f * (static_cast<float>(i + 1) / static_cast<float>(total));
-    EmitProgress(progress, "Extracting", i + 1, total, done_frac);
+    EmitProgress(progress, "Encoding Opus", i + 1, total, done_frac);
   }
 
   if (out_tracks.empty()) {
@@ -682,7 +931,12 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
   containers::ReadAtFn xwb_read_at;
   std::optional<containers::XwbInfo> xwb_info;
   uint64_t required_bytes = kSpaceMarginBytes;
-  for (const auto& m : mp3s) required_bytes += m.size;
+  uint64_t max_mp3_bytes = 0u;
+  for (const auto& m : mp3s) {
+    required_bytes += (m.size * 2u) / 3u + 65536u;
+    max_mp3_bytes = std::max<uint64_t>(max_mp3_bytes, m.size);
+  }
+  required_bytes += max_mp3_bytes;
 
   if (xwb_blob) {
     if (!source.OpenBlobReader(*xwb_blob, xwb_file, xwb_read_at)) {
@@ -701,8 +955,9 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
         return MusicOutcome::kReadError;
       }
       const auto& we = xwb_info->entries[target.wave_index];
-      const uint64_t est_wav = uint64_t(we.duration_samples) * uint64_t(std::max<uint8_t>(1u, we.channels)) * 2u;
-      required_bytes += std::max<uint64_t>(est_wav, uint64_t(we.play_length) * 4u);
+      const uint64_t est_opus =
+          (we.sample_rate > 0u) ? (uint64_t(we.duration_samples) * 16000u / we.sample_rate) : 0u;
+      required_bytes += std::max<uint64_t>(est_opus, 4u * 1024u * 1024u);
     }
   }
 
@@ -735,11 +990,11 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
   out_tracks.clear();
   out_tracks.reserve(static_cast<size_t>(total));
 
-  // 1. Copy and calibrate licensed MP3 songs.
+  // 1. Extract licensed MP3 songs, read ID3 tags, calibrate BS.1770-4, and encode 96 kbps Opus.
   for (const auto& blob : mp3s) {
     if (IsCancelled(cancelled)) return MusicOutcome::kCancelled;
     const float frac = 0.05f + 0.90f * (static_cast<float>(done) / static_cast<float>(total));
-    EmitProgress(progress, "Extracting", done, total, frac);
+    EmitProgress(progress, "Encoding Opus", done, total, frac);
 
     std::ifstream mp3_file;
     containers::ReadAtFn mp3_read_at;
@@ -748,19 +1003,25 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
       return MusicOutcome::kReadError;
     }
 
-    const fs::path dst = stage_dir / doa4::PathFromUtf8(blob.filename);
-    const auto copy_res =
-        CopyRangeToFile(mp3_read_at, 0u, blob.size, dst, patience, cancelled, detail);
+    const std::string stem = StripExtension(blob.filename);
+    const std::string opus_name = stem + ".opus";
+    const fs::path tmp_mp3 = stage_dir / doa4::PathFromUtf8(stem + ".mp3.tmp");
+    const fs::path dst_opus = stage_dir / doa4::PathFromUtf8(opus_name);
+    const auto copy_res = CopyRangeToFile(mp3_read_at, 0u, blob.size, tmp_mp3, patience, cancelled,
+                                          detail, /*flush_durable=*/false);
     mp3_file.close();
-    if (copy_res != MusicOutcome::kReady) return copy_res;
+    if (copy_res != MusicOutcome::kReady) {
+      doa4::durable::Remove(tmp_mp3);
+      return copy_res;
+    }
 
     containers::Id3Tags tags;
-    if (const auto id3_res = ReadId3FromStagedMp3(dst, tags); id3_res != MusicOutcome::kReady) {
+    if (const auto id3_res = ReadId3FromStagedMp3(tmp_mp3, tags); id3_res != MusicOutcome::kReady) {
+      doa4::durable::Remove(tmp_mp3);
       detail = "Failed reading MP3 metadata for " + blob.filename;
       return id3_res;
     }
 
-    const std::string stem = StripExtension(blob.filename);
     const TrackInfo* curated = nullptr;
     if (const auto it = curated_by_stem.find(ToLowerAscii(stem)); it != curated_by_stem.end()) {
       curated = it->second;
@@ -775,71 +1036,34 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
       track.subtitle = "DOAX2";
       track.category = "Song";
       track.game = Game::kDoaX2;
-      track.format = AudioFormat::kMp3;
+      track.format = AudioFormat::kOpus;
       track.default_in_pool = true;
     }
     if (!tags.title.empty()) track.title = tags.title;
     if (!tags.artist.empty()) track.subtitle = tags.artist;
     track.available = true;
-    track.file_path = doa4::PathFromUtf8(blob.filename);
+    track.file_path = doa4::PathFromUtf8(opus_name);
     track.loop_start = 0u;
     track.loop_end = 0u;
 
-    loudness::Meter meter;
-    bool meter_init = false;
-    bool format_error = false;
-    uint32_t sample_rate = 0u;
-    uint32_t channels = 0u;
-    uint64_t total_frames64 = 0u;
-
-    PcmFloatSink sink = [&](const float* interleaved, size_t frames, uint32_t sr,
-                            uint32_t ch) -> bool {
-      if (IsCancelled(cancelled)) return false;
-      if (frames == 0u) return true;
-      if (!interleaved || sr == 0u || ch == 0u || ch > 8u) {
-        format_error = true;
-        return false;
-      }
-      if (!meter_init) {
-        sample_rate = sr;
-        channels = ch;
-        meter.Reset(sr, ch);
-        meter_init = true;
-      } else if (sr != sample_rate || ch != channels) {
-        format_error = true;
-        return false;
-      }
-      meter.Feed(interleaved, frames);
-      total_frames64 += frames;
-      return true;
-    };
-
-    const bool decoded_ok = decoders.decode_mp3(dst, sink);
-    if (IsCancelled(cancelled)) return MusicOutcome::kCancelled;
-    if (!decoded_ok || format_error || !meter_init) {
-      detail = "Failed decoding MP3 " + blob.filename;
-      return MusicOutcome::kReadError;
-    }
-
-    track.sample_rate = sample_rate;
-    track.channels = channels;
-    track.total_frames = static_cast<uint32_t>(
-        std::min<uint64_t>(total_frames64, std::numeric_limits<uint32_t>::max()));
-    ApplyMeasurement(track, meter.Finish(), reference_lufs);
+    const auto enc_res = TranscodeMp3ToOpus(tmp_mp3, dst_opus, opus_name, track, reference_lufs,
+                                            decoders, patience, cancelled, detail);
+    doa4::durable::Remove(tmp_mp3);
+    if (enc_res != MusicOutcome::kReady) return enc_res;
 
     out_tracks.push_back(std::move(track));
     ++done;
     const float done_frac = 0.05f + 0.90f * (static_cast<float>(done) / static_cast<float>(total));
-    EmitProgress(progress, "Extracting", done, total, done_frac);
+    EmitProgress(progress, "Encoding Opus", done, total, done_frac);
   }
 
-  // 2. Decode original XMA2 BGM waves (8, 72, 111) to 16-bit PCM WAV and calibrate.
+  // 2. Decode original XMA2 BGM waves (8, 72, 111), calibrate, and encode 96 kbps Opus with loops.
   if (xwb_blob && xwb_info) {
     std::vector<float> meter_buf;
     for (const auto& target : kDoax2XwbWaves) {
       if (IsCancelled(cancelled)) return MusicOutcome::kCancelled;
       const float frac = 0.05f + 0.90f * (static_cast<float>(done) / static_cast<float>(total));
-      EmitProgress(progress, "Extracting", done, total, frac);
+      EmitProgress(progress, "Encoding Opus", done, total, frac);
 
       const auto& we = xwb_info->entries[target.wave_index];
       const uint64_t wave_off = uint64_t(xwb_info->data_segment_offset) + uint64_t(we.play_offset);
@@ -866,40 +1090,11 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
 
       const size_t total_frames_sz = decoded->samples.size() / decoded->channels;
       if (total_frames_sz > std::numeric_limits<uint32_t>::max()) {
-        detail = "Decoded WAV exceeds 32-bit frame limit";
+        detail = "Decoded XMA2 exceeds 32-bit frame limit";
         return MusicOutcome::kFailed;
       }
+      const uint32_t src_total = static_cast<uint32_t>(total_frames_sz);
 
-      const fs::path wav_path = stage_dir / doa4::PathFromUtf8(target.out_filename);
-      if (!containers::WriteWavPcm16(wav_path, decoded->samples.data(), total_frames_sz,
-                                     decoded->sample_rate, decoded->channels)) {
-        detail = "Failed writing WAV file " + std::string(target.out_filename);
-        return MusicOutcome::kNoWriteAccess;
-      }
-      const std::string flush_err = doa4::durable::FlushFile(wav_path, &patience);
-      if (!flush_err.empty()) {
-        detail = flush_err;
-        return MusicOutcome::kNoWriteAccess;
-      }
-
-      loudness::Meter meter;
-      meter.Reset(decoded->sample_rate, decoded->channels);
-      const size_t ch = decoded->channels;
-      meter_buf.resize(std::min<size_t>(kMeterChunkFrames, std::max<size_t>(1u, total_frames_sz)) * ch);
-      size_t frame_pos = 0u;
-      while (frame_pos < total_frames_sz) {
-        if (IsCancelled(cancelled)) return MusicOutcome::kCancelled;
-        const size_t take = std::min<size_t>(kMeterChunkFrames, total_frames_sz - frame_pos);
-        const int16_t* src_pcm = decoded->samples.data() + frame_pos * ch;
-        const size_t sample_count = take * ch;
-        for (size_t s = 0; s < sample_count; ++s) {
-          meter_buf[s] = static_cast<float>(src_pcm[s]) / 32768.0f;
-        }
-        meter.Feed(meter_buf.data(), take);
-        frame_pos += take;
-      }
-
-      const uint32_t total_frames = static_cast<uint32_t>(total_frames_sz);
       TrackInfo track;
       if (const auto it = curated_by_id.find(target.id); it != curated_by_id.end()) {
         track = *it->second;
@@ -909,34 +1104,202 @@ MusicOutcome ExtractDoax2(SourceHandle& source, const fs::path& jb_root, const f
         track.subtitle = "DOAX2 Original";
         track.category = "Bonus";
         track.game = Game::kDoaX2;
-        track.format = AudioFormat::kWav;
+        track.format = AudioFormat::kOpus;
         track.default_in_pool = (target.wave_index != 111u);
       }
-      track.available = true;
-      track.file_path = doa4::PathFromUtf8(target.out_filename);
-      track.sample_rate = decoded->sample_rate;
-      track.channels = decoded->channels;
-      track.total_frames = total_frames;
-      track.loop_start = 0u;
-      track.loop_end = 0u;
-      if (we.loop_length > 0u && total_frames > 0u && we.loop_start < total_frames) {
+
+      uint32_t loop_start_48k = 0u;
+      uint32_t loop_end_48k = 0u;
+      if (we.loop_length > 0u && src_total > 0u && we.loop_start < src_total) {
         const uint64_t raw_end = uint64_t(we.loop_start) + uint64_t(we.loop_length);
-        const uint32_t clamped_end = static_cast<uint32_t>(std::min<uint64_t>(raw_end, total_frames));
+        const uint32_t clamped_end = static_cast<uint32_t>(std::min<uint64_t>(raw_end, src_total));
         if (clamped_end > we.loop_start) {
-          track.loop_start = we.loop_start;
-          track.loop_end = clamped_end;
+          loop_start_48k = opus::ScaleFramesTo48k(we.loop_start, decoded->sample_rate);
+          loop_end_48k = opus::ScaleFramesTo48k(clamped_end, decoded->sample_rate);
         }
+      }
+
+      const fs::path opus_path = stage_dir / doa4::PathFromUtf8(target.out_filename);
+      opus::WriteOptions wopts;
+      wopts.input_sample_rate = decoded->sample_rate;
+      wopts.input_channels = decoded->channels;
+      wopts.bitrate_bps = opus::kDefaultBitrateBps;
+      wopts.complexity = opus::kDefaultComplexity;
+      wopts.serial_number = DeterministicSerial(track.id);
+      wopts.loop_start_48k = loop_start_48k;
+      wopts.loop_end_48k = loop_end_48k;
+      wopts.title = track.title;
+      wopts.artist = track.subtitle;
+      wopts.album = "DOAX2";
+
+      opus::OpusFileWriter writer;
+      if (!writer.Open(opus_path, wopts)) {
+        detail = "Failed creating Opus file " + std::string(target.out_filename);
+        return MusicOutcome::kNoWriteAccess;
+      }
+
+      loudness::Meter meter;
+      meter.Reset(decoded->sample_rate, decoded->channels);
+      const size_t ch = decoded->channels;
+      meter_buf.resize(std::min<size_t>(kMeterChunkFrames, std::max<size_t>(1u, total_frames_sz)) * ch);
+      size_t frame_pos = 0u;
+      while (frame_pos < total_frames_sz) {
+        if (IsCancelled(cancelled)) {
+          writer.Abort();
+          return MusicOutcome::kCancelled;
+        }
+        const size_t take = std::min<size_t>(kMeterChunkFrames, total_frames_sz - frame_pos);
+        const int16_t* src_pcm = decoded->samples.data() + frame_pos * ch;
+        const size_t sample_count = take * ch;
+        for (size_t s = 0; s < sample_count; ++s) {
+          meter_buf[s] = static_cast<float>(src_pcm[s]) / 32768.0f;
+        }
+        meter.Feed(meter_buf.data(), take);
+        if (!writer.WriteFloat(meter_buf.data(), take)) {
+          writer.Abort();
+          detail = "Failed encoding Opus file " + std::string(target.out_filename);
+          return MusicOutcome::kNoWriteAccess;
+        }
+        frame_pos += take;
+      }
+
+      uint32_t total_frames_48k = 0u;
+      if (!writer.Finish(&total_frames_48k) || total_frames_48k == 0u) {
+        detail = "Failed finalizing Opus file " + std::string(target.out_filename);
+        return MusicOutcome::kNoWriteAccess;
+      }
+      const std::string flush_err = doa4::durable::FlushFile(opus_path, &patience);
+      if (!flush_err.empty()) {
+        detail = flush_err;
+        return MusicOutcome::kNoWriteAccess;
+      }
+
+      track.available = true;
+      track.format = AudioFormat::kOpus;
+      track.file_path = doa4::PathFromUtf8(target.out_filename);
+      track.sample_rate = opus::kOpusSampleRate;
+      track.channels = opus::kOpusChannels;
+      track.total_frames = total_frames_48k;
+      if (loop_end_48k > loop_start_48k && loop_start_48k < total_frames_48k) {
+        track.loop_start = loop_start_48k;
+        track.loop_end = std::min(loop_end_48k, total_frames_48k);
+      } else {
+        track.loop_start = 0u;
+        track.loop_end = 0u;
       }
       ApplyMeasurement(track, meter.Finish(), reference_lufs);
 
       out_tracks.push_back(std::move(track));
       ++done;
       const float done_frac = 0.05f + 0.90f * (static_cast<float>(done) / static_cast<float>(total));
-      EmitProgress(progress, "Extracting", done, total, done_frac);
+      EmitProgress(progress, "Encoding Opus", done, total, done_frac);
     }
   }
 
   return MusicOutcome::kReady;
+}
+
+MusicResult CommitStagedMusic(Game game, const fs::path& jb_root, const fs::path& stage_dir,
+                              const fs::path& final_dir, const fs::path& old_dir,
+                              const std::vector<TrackInfo>& tracks,
+                              const std::function<bool()>& cancelled,
+                              const std::function<void(const MusicProgress&)>& progress,
+                              const std::function<void(Game)>& before_swap_release,
+                              const std::function<void(Game)>& after_swap) {
+  MusicResult res;
+  auto cleanup_stage = [&]() { RemoveDirQuiet(stage_dir); };
+
+  if (IsCancelled(cancelled)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kCancelled;
+    res.detail = "Import cancelled";
+    return res;
+  }
+
+  const int track_count = static_cast<int>(tracks.size());
+  EmitProgress(progress, "Writing manifest", track_count, track_count, 0.96f);
+  if (!doa4::jukebox::WriteGameManifest(stage_dir / "manifest.json", game, tracks)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kNoWriteAccess;
+    res.detail = "Failed writing manifest.json";
+    return res;
+  }
+  doa4::durable::FlushDir(stage_dir);
+
+  if (IsCancelled(cancelled)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kCancelled;
+    res.detail = "Import cancelled";
+    return res;
+  }
+
+  EmitProgress(progress, "Swapping", track_count, track_count, 0.98f);
+  if (IsCancelled(cancelled)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kCancelled;
+    res.detail = "Import cancelled";
+    return res;
+  }
+
+  struct SwapGuard {
+    Game game;
+    const std::function<void(Game)>* fn = nullptr;
+    ~SwapGuard() {
+      if (fn && *fn) (*fn)(game);
+    }
+  } swap_guard{game, nullptr};
+  if (after_swap) {
+    swap_guard.fn = &after_swap;
+  }
+  if (before_swap_release) {
+    before_swap_release(game);
+  }
+  if (IsCancelled(cancelled)) {
+    cleanup_stage();
+    res.outcome = MusicOutcome::kCancelled;
+    res.detail = "Import cancelled";
+    return res;
+  }
+
+  RemoveDirQuiet(old_dir);
+  std::error_code ec;
+  const bool had_existing = fs::exists(final_dir, ec) && !ec;
+  if (had_existing) {
+    const std::string move_old_err = doa4::durable::Rename(final_dir, old_dir);
+    if (!move_old_err.empty()) {
+      cleanup_stage();
+      res.outcome = MusicOutcome::kFailed;
+      res.detail = move_old_err;
+      return res;
+    }
+  }
+
+  const std::string swap_err = doa4::durable::Rename(stage_dir, final_dir);
+  if (!swap_err.empty()) {
+    std::string rollback_note;
+    if (had_existing) {
+      const std::string rollback_err = doa4::durable::Rename(old_dir, final_dir);
+      if (!rollback_err.empty()) {
+        rollback_note = " (rollback failed; previous music kept in " + std::string(GameKey(game)) +
+                        ".old: " + rollback_err + ")";
+      }
+    }
+    cleanup_stage();
+    res.outcome = MusicOutcome::kFailed;
+    res.detail = swap_err + rollback_note;
+    return res;
+  }
+
+  if (had_existing) {
+    RemoveDirQuiet(old_dir);
+  }
+  doa4::durable::FlushDir(jb_root);
+
+  EmitProgress(progress, "Done", track_count, track_count, 1.0f);
+  res.outcome = MusicOutcome::kReady;
+  res.tracks_imported = track_count;
+  res.detail.clear();
+  return res;
 }
 
 }  // namespace
@@ -1018,98 +1381,164 @@ MusicResult ImportGameMusic(Game game, const fs::path& source, const fs::path& u
     return res;
   }
 
-  if (IsCancelled(cancelled)) {
-    cleanup_stage();
-    res.outcome = MusicOutcome::kCancelled;
-    res.detail = "Import cancelled";
-    return res;
-  }
+  return CommitStagedMusic(game, jb_root, stage_dir, final_dir, old_dir, tracks, cancelled,
+                           progress, before_swap_release, after_swap);
+}
 
-  const int track_count = static_cast<int>(tracks.size());
-  EmitProgress(progress, "Writing manifest", track_count, track_count, 0.96f);
-  if (!doa4::jukebox::WriteGameManifest(stage_dir / "manifest.json", game, tracks)) {
-    cleanup_stage();
-    res.outcome = MusicOutcome::kNoWriteAccess;
-    res.detail = "Failed writing manifest.json";
-    return res;
-  }
-  doa4::durable::FlushDir(stage_dir);
-
-  if (IsCancelled(cancelled)) {
-    cleanup_stage();
-    res.outcome = MusicOutcome::kCancelled;
-    res.detail = "Import cancelled";
-    return res;
-  }
-
-  EmitProgress(progress, "Swapping", track_count, track_count, 0.98f);
-  if (IsCancelled(cancelled)) {
-    cleanup_stage();
-    res.outcome = MusicOutcome::kCancelled;
-    res.detail = "Import cancelled";
-    return res;
-  }
-  // Release open playback handles on the existing <game> folder BEFORE moving it,
-  // and guarantee `after_swap` fires on every exit path once `before_swap_release` has run.
-  struct SwapGuard {
-    Game game;
-    const std::function<void(Game)>* fn = nullptr;
-    ~SwapGuard() {
-      if (fn && *fn) (*fn)(game);
+LegacyMusicSummary InspectLegacyMusic(const fs::path& user_data) {
+  LegacyMusicSummary out;
+  if (user_data.empty()) return out;
+  const fs::path jb_root = user_data / "jukebox";
+  constexpr std::array<Game, 3> kGames = {Game::kDoa2u, Game::kDoa3, Game::kDoaX2};
+  for (Game g : kGames) {
+    const fs::path dir = jb_root / GameKey(g);
+    const auto tracks = doa4::jukebox::ReadGameManifest(dir / "manifest.json", dir);
+    if (!tracks) continue;
+    bool game_has_legacy = false;
+    for (const TrackInfo& t : *tracks) {
+      if (!t.available || t.format == AudioFormat::kOpus) continue;
+      game_has_legacy = true;
+      ++out.legacy_tracks;
+      std::error_code ec;
+      const uint64_t fsz = fs::file_size(t.file_path, ec);
+      if (!ec) out.legacy_bytes += fsz;
     }
-  } swap_guard{game, nullptr};
-  if (after_swap) {
-    swap_guard.fn = &after_swap;
+    if (game_has_legacy) out.games.push_back(g);
   }
-  if (before_swap_release) {
-    before_swap_release(game);
+  return out;
+}
+
+MusicResult CompactGameMusicToOpus(Game game, const fs::path& user_data, double reference_lufs,
+                                   const DecodeCallbacks& decoders,
+                                   const std::function<bool()>& cancelled,
+                                   const std::function<void(const MusicProgress&)>& progress,
+                                   const std::function<void(Game)>& before_swap_release,
+                                   const std::function<void(Game)>& after_swap) {
+  MusicResult res;
+  if (game != Game::kDoa2u && game != Game::kDoa3 && game != Game::kDoaX2) {
+    res.outcome = MusicOutcome::kFailed;
+    res.detail = "Unsupported game for compaction";
+    return res;
   }
-  if (IsCancelled(cancelled)) {
-    cleanup_stage();
-    res.outcome = MusicOutcome::kCancelled;
-    res.detail = "Import cancelled";
+  if (user_data.empty()) {
+    res.outcome = MusicOutcome::kNoWriteAccess;
+    res.detail = "User data directory is empty";
     return res;
   }
 
-  RemoveDirQuiet(old_dir);
+  const fs::path jb_root = user_data / "jukebox";
+  const std::string key = GameKey(game);
+  const fs::path final_dir = jb_root / key;
+  const fs::path stage_dir = jb_root / (key + ".new");
+  const fs::path old_dir = jb_root / (key + ".old");
+
+  const auto existing = doa4::jukebox::ReadGameManifest(final_dir / "manifest.json", final_dir);
+  if (!existing || existing->empty()) {
+    res.outcome = MusicOutcome::kWrongSource;
+    res.detail = "No imported music manifest found for " + key;
+    return res;
+  }
+
+  uint64_t required_bytes = kSpaceMarginBytes;
+  bool any_legacy = false;
+  for (const TrackInfo& t : *existing) {
+    if (!t.available) continue;
+    std::error_code ec;
+    const uint64_t fsz = fs::file_size(t.file_path, ec);
+    if (t.format == AudioFormat::kOpus) {
+      required_bytes += ec ? 0u : fsz;
+    } else {
+      any_legacy = true;
+      required_bytes += ec ? (4u * 1024u * 1024u) : std::max<uint64_t>(fsz / 2u, 256u * 1024u);
+    }
+  }
+  if (!any_legacy) {
+    res.outcome = MusicOutcome::kReady;
+    res.tracks_imported = static_cast<int>(existing->size());
+    return res;
+  }
+
+  const auto preflight = CheckSpaceAndWriteAccess(jb_root, game, required_bytes, res.detail);
+  if (preflight != MusicOutcome::kReady) {
+    res.outcome = preflight;
+    return res;
+  }
+
+  RemoveDirQuiet(stage_dir);
   std::error_code ec;
-  const bool had_existing = fs::exists(final_dir, ec) && !ec;
-  if (had_existing) {
-    const std::string move_old_err = doa4::durable::Rename(final_dir, old_dir);
-    if (!move_old_err.empty()) {
-      cleanup_stage();
-      res.outcome = MusicOutcome::kFailed;
-      res.detail = move_old_err;
+  fs::create_directories(stage_dir, ec);
+  if (ec) {
+    res.outcome = MusicOutcome::kNoWriteAccess;
+    res.detail = "Cannot create staging directory";
+    return res;
+  }
+
+  doa4::durable::Patience patience;
+  std::vector<TrackInfo> out_tracks;
+  out_tracks.reserve(existing->size());
+  const int total = static_cast<int>(existing->size());
+
+  for (int i = 0; i < total; ++i) {
+    if (IsCancelled(cancelled)) {
+      RemoveDirQuiet(stage_dir);
+      res.outcome = MusicOutcome::kCancelled;
+      res.detail = "Optimization cancelled";
       return res;
     }
+    TrackInfo t = (*existing)[static_cast<size_t>(i)];
+    if (!t.available) continue;
+
+    const float frac = 0.05f + 0.90f * (static_cast<float>(i) / static_cast<float>(total));
+    EmitProgress(progress, "Optimizing Opus", i, total, frac);
+
+    const std::string base = doa4::Utf8(t.file_path.filename());
+    const std::string stem = StripExtension(base);
+    const std::string opus_name = stem + ".opus";
+    if (!IsSafeSingleFilename(opus_name)) continue;
+    const fs::path dst_opus = stage_dir / doa4::PathFromUtf8(opus_name);
+
+    MusicOutcome step_res = MusicOutcome::kFailed;
+    if (t.format == AudioFormat::kOpus) {
+      std::error_code cec;
+      fs::copy_file(t.file_path, dst_opus, fs::copy_options::overwrite_existing, cec);
+      if (cec) {
+        RemoveDirQuiet(stage_dir);
+        res.outcome = MusicOutcome::kNoWriteAccess;
+        res.detail = "Failed copying existing Opus file " + base;
+        return res;
+      }
+      t.file_path = doa4::PathFromUtf8(opus_name);
+      step_res = MusicOutcome::kReady;
+    } else if (t.format == AudioFormat::kAdx) {
+      step_res = TranscodeAdxToOpus(t.file_path, dst_opus, opus_name, t, reference_lufs, patience,
+                                    cancelled, res.detail);
+    } else if (t.format == AudioFormat::kWav) {
+      step_res = TranscodeWavToOpus(t.file_path, dst_opus, opus_name, t, reference_lufs, patience,
+                                    cancelled, res.detail);
+    } else if (t.format == AudioFormat::kMp3) {
+      step_res = TranscodeMp3ToOpus(t.file_path, dst_opus, opus_name, t, reference_lufs, decoders,
+                                    patience, cancelled, res.detail);
+    }
+
+    if (step_res != MusicOutcome::kReady) {
+      RemoveDirQuiet(stage_dir);
+      res.outcome = step_res;
+      return res;
+    }
+    out_tracks.push_back(std::move(t));
+    const float done_frac = 0.05f + 0.90f * (static_cast<float>(i + 1) / static_cast<float>(total));
+    EmitProgress(progress, "Optimizing Opus", i + 1, total, done_frac);
   }
 
-  const std::string swap_err = doa4::durable::Rename(stage_dir, final_dir);
-  if (!swap_err.empty()) {
-    std::string rollback_note;
-    if (had_existing) {
-      const std::string rollback_err = doa4::durable::Rename(old_dir, final_dir);
-      if (!rollback_err.empty()) {
-        rollback_note = " (rollback failed; previous music kept in " + std::string(GameKey(game)) +
-                        ".old: " + rollback_err + ")";
-      }
-    }
-    cleanup_stage();
-    res.outcome = MusicOutcome::kFailed;
-    res.detail = swap_err + rollback_note;
+  if (out_tracks.empty()) {
+    RemoveDirQuiet(stage_dir);
+    res.outcome = MusicOutcome::kWrongSource;
+    res.detail = "No tracks found to optimize";
     return res;
   }
 
-  if (had_existing) {
-    RemoveDirQuiet(old_dir);
-  }
-  doa4::durable::FlushDir(jb_root);
-
-  EmitProgress(progress, "Done", track_count, track_count, 1.0f);
-  res.outcome = MusicOutcome::kReady;
-  res.tracks_imported = track_count;
-  res.detail.clear();
-  return res;
+  return CommitStagedMusic(game, jb_root, stage_dir, final_dir, old_dir, out_tracks, cancelled,
+                           progress, before_swap_release, after_swap);
 }
 
 // ---- Runner ------------------------------------------------------------------------------------
@@ -1160,6 +1589,7 @@ bool Runner::Start(RunRequest request) {
   };
 
   const Game game = request.game;
+  const bool compact_all = request.compact_all_legacy;
   fs::path source = std::move(request.source);
   fs::path user_data = std::move(request.user_data);
   const double ref_lufs = request.reference_lufs;
@@ -1167,42 +1597,97 @@ bool Runner::Start(RunRequest request) {
   auto before_swap = std::move(request.before_swap_release);
   auto after_swap = std::move(request.after_swap);
 
-  worker_ = std::thread([state, dispatch, game, source = std::move(source),
+  worker_ = std::thread([state, dispatch, game, compact_all, source = std::move(source),
                          user_data = std::move(user_data), ref_lufs,
                          decoders = std::move(decoders),
                          before_swap = std::move(before_swap),
                          after_swap = std::move(after_swap)]() mutable {
     MusicResult res;
     bool before_ran = false;
+    auto cancel_fn = [&state]() { return state->cancel.load(std::memory_order_acquire); };
+    auto report_progress = [&state, &dispatch](const MusicProgress& p) {
+      {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->progress = p;
+      }
+      if (state->on_progress) {
+        dispatch(state, [state, p]() {
+          if (state->on_progress) state->on_progress(p);
+        });
+      }
+    };
+    auto before_fn = [&state, &before_swap, &before_ran](Game g) {
+      if (state->disarmed.load(std::memory_order_acquire) ||
+          state->cancel.load(std::memory_order_acquire)) {
+        return;
+      }
+      before_ran = true;
+      if (before_swap) before_swap(g);
+    };
+    auto after_fn = [&state, &after_swap, &before_ran](Game g) {
+      if (!before_ran || state->disarmed.load(std::memory_order_acquire)) {
+        return;
+      }
+      before_ran = false;
+      if (after_swap) after_swap(g);
+    };
+
     try {
-      res = ImportGameMusic(
-          game, source, user_data, ref_lufs, decoders,
-          [&state]() { return state->cancel.load(std::memory_order_acquire); },
-          [&state, &dispatch](const MusicProgress& p) {
-            {
-              std::lock_guard<std::mutex> lk(state->mu);
-              state->progress = p;
+      if (compact_all) {
+        const LegacyMusicSummary before_sum = InspectLegacyMusic(user_data);
+        if (before_sum.games.empty()) {
+          res.outcome = MusicOutcome::kReady;
+          res.tracks_imported = 0;
+          res.detail = "All imported music is already Opus 96 kbps.";
+        } else {
+          int total_done = 0;
+          const size_t total_games = before_sum.games.size();
+          res.outcome = MusicOutcome::kReady;
+          for (size_t gi = 0; gi < total_games; ++gi) {
+            const Game g = before_sum.games[gi];
+            const std::string gname = doa4::jukebox::GameDisplayName(g);
+            auto game_prog = [&](const MusicProgress& gp) {
+              MusicProgress agg = gp;
+              agg.phase = "Optimizing " + gname;
+              agg.fraction = (static_cast<float>(gi) + std::clamp(gp.fraction, 0.0f, 1.0f)) /
+                             static_cast<float>(total_games);
+              report_progress(agg);
+            };
+            const MusicResult gr = CompactGameMusicToOpus(
+                g, user_data, ref_lufs, decoders, cancel_fn, game_prog, before_fn, after_fn);
+            if (gr.outcome != MusicOutcome::kReady) {
+              res = gr;
+              break;
             }
-            if (state->on_progress) {
-              dispatch(state, [state, p]() {
-                if (state->on_progress) state->on_progress(p);
-              });
+            total_done += gr.tracks_imported;
+          }
+          if (res.outcome == MusicOutcome::kReady) {
+            uint64_t after_bytes = 0u;
+            const fs::path jb_root = user_data / "jukebox";
+            for (Game g : before_sum.games) {
+              const fs::path dir = jb_root / GameKey(g);
+              if (const auto manifest = doa4::jukebox::ReadGameManifest(dir / "manifest.json", dir)) {
+                for (const auto& t : *manifest) {
+                  std::error_code ec;
+                  const uint64_t fsz = fs::file_size(t.file_path, ec);
+                  if (!ec) after_bytes += fsz;
+                }
+              }
             }
-          },
-          [&state, &before_swap, &before_ran](Game g) {
-            if (state->disarmed.load(std::memory_order_acquire) ||
-                state->cancel.load(std::memory_order_acquire)) {
-              return;
-            }
-            before_ran = true;
-            if (before_swap) before_swap(g);
-          },
-          [&state, &after_swap, &before_ran](Game g) {
-            if (!before_ran || state->disarmed.load(std::memory_order_acquire)) {
-              return;
-            }
-            if (after_swap) after_swap(g);
-          });
+            const auto mb = [](uint64_t b) {
+              char buf[32];
+              std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(b) / (1024.0 * 1024.0));
+              return std::string(buf);
+            };
+            res.tracks_imported = total_done;
+            res.detail = "Optimized " + std::to_string(total_done) + " tracks (" +
+                         mb(before_sum.legacy_bytes) + " -> " + mb(after_bytes) + ")";
+          }
+        }
+      } else {
+        res = ImportGameMusic(game, source, user_data, ref_lufs, decoders, cancel_fn,
+                              report_progress, before_fn, after_fn);
+      }
     } catch (const std::exception& ex) {
       res.outcome = MusicOutcome::kFailed;
       res.detail = ex.what();

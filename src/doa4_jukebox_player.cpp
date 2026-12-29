@@ -798,6 +798,19 @@ void JukeboxPlayer::DecoderMain() {
           loop_end_48k = total_48k;
           break;
         }
+        case AudioFormat::kOpus: {
+          const uint32_t opus_total =
+              opus_dec_.total_frames() > 0u ? opus_dec_.total_frames() : play_cmd->track.total_frames;
+          total_48k = opus_total;
+          if (opus_dec_.loop_end() > opus_dec_.loop_start() && opus_dec_.loop_end() <= opus_total) {
+            loop_start_48k = opus_dec_.loop_start();
+            loop_end_48k = opus_dec_.loop_end();
+          } else {
+            loop_start_48k = 0u;
+            loop_end_48k = total_48k;
+          }
+          break;
+        }
       }
       if (total_48k == 0u && play_cmd->track.total_frames > 0u &&
           play_cmd->track.sample_rate > 0u) {
@@ -952,6 +965,9 @@ bool JukeboxPlayer::OpenTrack(const TrackInfo& track, const fs::path& game_root)
     case AudioFormat::kWav:
       ok = OpenWav(track);
       break;
+    case AudioFormat::kOpus:
+      ok = OpenOpus(track);
+      break;
   }
   if (!ok) {
     CloseCurrentTrack();
@@ -1075,6 +1091,14 @@ bool JukeboxPlayer::OpenWav(const TrackInfo& track) {
   return src_sample_rate_ > 0u;
 }
 
+bool JukeboxPlayer::OpenOpus(const TrackInfo& track) {
+  if (track.file_path.empty()) return false;
+  if (!opus_dec_.Open(track.file_path, track.loop_start, track.loop_end)) return false;
+  src_sample_rate_ = opus::kOpusSampleRate;
+  src_channels_ = 2u;  // OpusStreamDecoder always emits 48 kHz stereo float
+  return true;
+}
+
 void JukeboxPlayer::CloseCurrentTrack() {
   track_open_ = false;
   SetDecoderTrackOpen(false, open_game_);
@@ -1094,6 +1118,7 @@ void JukeboxPlayer::CloseCurrentTrack() {
   mp3_dec_ = rex::apu::Mp3StreamDecoder{};
 
   wav_dec_.Close();
+  opus_dec_.Close();
 
   pending_raw_.clear();
   pending_raw_pos_ = 0u;
@@ -1250,6 +1275,14 @@ bool JukeboxPlayer::DecodeRawChunk(std::vector<float>& raw_stereo, size_t& out_f
     case AudioFormat::kWav: {
       raw_stereo.resize(kDecodeBatchFrames * 2u);
       const size_t got = wav_dec_.ReadStereoFloat(raw_stereo.data(), kDecodeBatchFrames, true);
+      if (got == 0u) return false;
+      raw_stereo.resize(got * 2u);
+      out_frames = got;
+      return true;
+    }
+    case AudioFormat::kOpus: {
+      raw_stereo.resize(kDecodeBatchFrames * 2u);
+      const size_t got = opus_dec_.ReadStereoFloat(raw_stereo.data(), kDecodeBatchFrames, true);
       if (got == 0u) return false;
       raw_stereo.resize(got * 2u);
       out_frames = got;

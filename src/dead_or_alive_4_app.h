@@ -1224,6 +1224,47 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     stop_one("DOAX2", doax2_music_runner_);
     stop_one("DOA2U", doa2u_music_runner_);
     stop_one("DOA3", doa3_music_runner_);
+    stop_one("Compactor", music_compact_runner_);
+  }
+
+  void StartMusicCompaction() {
+    if (music_compact_runner_.busy() || doax2_music_runner_.busy() || doa2u_music_runner_.busy() ||
+        doa3_music_runner_.busy()) {
+      return;
+    }
+    const std::filesystem::path ud = UserData();
+    if (ud.empty()) return;
+    doa4::jukebox_import::Runner::RunRequest req;
+    req.compact_all_legacy = true;
+    req.user_data = ud;
+    req.decoders = MakeJukeboxDecoders();
+    req.before_swap_release = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
+    req.after_swap = [this](doa4::jukebox::Game g) { AfterMusicSwap(g); };
+    req.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    req.on_result = [this](const doa4::jukebox_import::MusicResult& res) {
+      if (res.outcome == doa4::jukebox_import::MusicOutcome::kReady) {
+        REXLOG_INFO("[doa4][JUKEBOX] {}", res.detail);
+        legacy_music_cache_valid_ = false;
+        OnMusicCatalogReloaded();
+      } else if (res.outcome == doa4::jukebox_import::MusicOutcome::kCancelled) {
+        REXLOG_INFO("[doa4][JUKEBOX] music compaction cancelled");
+      } else {
+        REXLOG_WARN("[doa4][JUKEBOX] music compaction failed: {}", res.detail);
+      }
+    };
+    if (music_compact_runner_.Start(std::move(req))) {
+      REXLOG_INFO("[doa4][JUKEBOX] started legacy music Opus compaction");
+    }
+  }
+
+  doa4::jukebox_import::LegacyMusicSummary CachedLegacyMusicSummary() {
+    const uint64_t now = ReadyNowMs();
+    if (!legacy_music_cache_valid_ || (now - legacy_music_cache_ms_) > 1500u) {
+      legacy_music_cache_ = doa4::jukebox_import::InspectLegacyMusic(UserData());
+      legacy_music_cache_ms_ = now;
+      legacy_music_cache_valid_ = true;
+    }
+    return legacy_music_cache_;
   }
 
   // The start-up section is over (UI thread, after a frame): close the screen, end the import flow, resume the start.
@@ -4248,6 +4289,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa3_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
       StartDoa3FromMenu(do_costumes, do_music, source);
     };
+    host.music_compact.runner = &music_compact_runner_;
+    host.music_compact.inspect = [this] { return CachedLegacyMusicSummary(); };
+    host.music_compact.start = [this] { StartMusicCompaction(); };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
@@ -5012,6 +5056,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::jukebox_import::Runner doax2_music_runner_;
   doa4::jukebox_import::Runner doa2u_music_runner_;
   doa4::jukebox_import::Runner doa3_music_runner_;
+  doa4::jukebox_import::Runner music_compact_runner_;
+  doa4::jukebox_import::LegacyMusicSummary legacy_music_cache_;
+  uint64_t legacy_music_cache_ms_ = 0;
+  bool legacy_music_cache_valid_ = false;
   bool doax2_want_costumes_ = true;
   bool doax2_want_music_ = true;
   bool doa2u_want_costumes_ = true;

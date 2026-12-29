@@ -77,12 +77,33 @@ MusicResult ImportGameMusic(Game game, const std::filesystem::path& source,
                             const std::function<void(Game)>& before_swap_release,
                             const std::function<void(Game)>& after_swap = {});
 
+struct LegacyMusicSummary {
+  size_t legacy_tracks = 0;
+  uint64_t legacy_bytes = 0;
+  std::vector<Game> games;
+};
+
+// Scans <user_data>/jukebox/{doa2u,doa3,doax2}/manifest.json for legacy (.adx/.mp3/.wav) tracks
+// that can be compacted in-place to 96 kbps VBR Ogg Opus without needing the original ISOs.
+LegacyMusicSummary InspectLegacyMusic(const std::filesystem::path& user_data);
+
+// Compacts an already-imported game's legacy (.adx/.mp3/.wav) tracks in-place into 96 kbps VBR
+// Ogg Opus (.opus), preserving metadata, loop points, and BS.1770-4 loudness calibration, and
+// atomically swaps <user_data>/jukebox/<game>/.
+MusicResult CompactGameMusicToOpus(Game game, const std::filesystem::path& user_data,
+                                   double reference_lufs, const DecodeCallbacks& decoders,
+                                   const std::function<bool()>& cancelled,
+                                   const std::function<void(const MusicProgress&)>& progress,
+                                   const std::function<void(Game)>& before_swap_release,
+                                   const std::function<void(Game)>& after_swap = {});
+
 // Background-thread wrapper around ImportGameMusic with cancellation, bounded shutdown,
 // and optional UI-thread callback marshaling via `post`.
 class Runner {
  public:
   struct RunRequest {
     Game game = Game::kDoa2u;
+    bool compact_all_legacy = false;
     std::filesystem::path source;
     std::filesystem::path user_data;
     double reference_lufs = doa4::jukebox::loudness::kDoa4ReferenceBgmLufs;

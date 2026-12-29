@@ -48,6 +48,7 @@ class Mp3StreamDecoder {
 #include "doa4_jukebox_catalog.h"
 #include "doa4_jukebox_containers.h"
 #include "doa4_jukebox_loudness.h"
+#include "doa4_jukebox_opus.h"
 
 namespace doa4::jukebox {
 
@@ -189,6 +190,7 @@ class JukeboxPlayer {
   bool OpenAdx(const TrackInfo& track);
   bool OpenMp3(const TrackInfo& track);
   bool OpenWav(const TrackInfo& track);
+  bool OpenOpus(const TrackInfo& track);
   void CloseCurrentTrack();
 
   // Decodes up to `max_frames` stereo 48 kHz frames into `out_stereo`.
@@ -263,6 +265,7 @@ class JukeboxPlayer {
   rex::apu::Mp3StreamDecoder mp3_dec_;
 
   containers::WavStreamReader wav_dec_;
+  opus::OpusStreamDecoder opus_dec_;
 };
 
 }  // namespace doa4::jukebox

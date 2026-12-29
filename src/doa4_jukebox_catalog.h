@@ -28,6 +28,7 @@ enum class AudioFormat : uint8_t {
   kAdx,
   kMp3,
   kWav,
+  kOpus,
 };
 
 const char* GameKey(Game game);

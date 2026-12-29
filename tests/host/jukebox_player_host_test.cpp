@@ -872,6 +872,75 @@ void TestSplitOversizedXma1Packet() {
   CHECK(sum65 == 65u);
 }
 
+void TestOpusPlaybackAndTiming(const fs::path& tmp) {
+  const fs::path opus_path = tmp / "player_loop.opus";
+  constexpr uint32_t kFrames = 48000u;  // 1.0 s @ 48 kHz
+  std::vector<float> pcm(size_t(kFrames) * 2u);
+  for (uint32_t i = 0; i < kFrames; ++i) {
+    const float s = 0.5f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / 48000.0f);
+    pcm[i * 2u + 0u] = s;
+    pcm[i * 2u + 1u] = s;
+  }
+
+  opus::WriteOptions wopts;
+  wopts.input_sample_rate = 48000u;
+  wopts.input_channels = 2u;
+  wopts.loop_start_48k = 12000u;
+  wopts.loop_end_48k = 36000u;
+  opus::OpusFileWriter writer;
+  CHECK(writer.Open(opus_path, wopts));
+  CHECK(writer.WriteFloat(pcm.data(), kFrames));
+  uint32_t total = 0u;
+  CHECK(writer.Finish(&total));
+  CHECK(total == kFrames);
+
+  TrackInfo tr;
+  tr.id = "doa2u:opus_test";
+  tr.title = "Opus Loop Test";
+  tr.game = Game::kDoa2u;
+  tr.format = AudioFormat::kOpus;
+  tr.available = true;
+  tr.file_path = opus_path;
+  tr.sample_rate = 48000u;
+  tr.channels = 2u;
+  tr.total_frames = kFrames;
+  tr.loop_start = 12000u;
+  tr.loop_end = 36000u;
+  tr.linear_gain = 1.0f;
+
+  JukeboxPlayer player;
+  player.Start();
+  player.SetGuestBgmVolume(1.0f);
+  CHECK(player.Play(tr, {}));
+
+  std::array<float, kPlayerPlanarFrameSamples> planar{};
+  bool mixed_any = false;
+  float peak = 0.0f;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (std::chrono::steady_clock::now() < deadline && !mixed_any) {
+    planar.fill(0.0f);
+    if (player.MixIntoPlanar(planar)) {
+      for (size_t i = 0; i < 512u; ++i) {
+        CHECK(std::isfinite(planar[i]));
+        peak = std::max(peak, std::fabs(planar[i]));
+      }
+      if (peak > 0.05f) mixed_any = true;
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  }
+  CHECK(mixed_any);
+  CHECK(peak > 0.05f);
+
+  const PlaybackTiming timing = player.GetTiming();
+  CHECK(timing.active);
+  CHECK(std::fabs(timing.duration_sec - 1.0) < 0.02);
+  CHECK(timing.position_sec >= 0.0 && timing.position_sec <= 1.0);
+
+  player.Stop(false);
+  player.Shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -887,6 +956,7 @@ int main() {
   TestImportAfterSwapRaii(tmp);
   TestPlaybackTiming(tmp);
   TestSplitOversizedXma1Packet();
+  TestOpusPlaybackAndTiming(tmp);
 
   fs::remove_all(tmp, ec);
 

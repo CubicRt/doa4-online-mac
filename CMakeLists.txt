@@ -197,6 +197,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa3_import_view.cpp
     # Jukebox (Tasks 3-7): pure audio decoders, loudness meter, container parsers, catalog, config, rules, importer, player, runtime, and hooks.
     src/doa4_jukebox_adx.cpp
+    src/doa4_jukebox_opus.cpp
     src/doa4_jukebox_art.cpp
     src/doa4_jukebox_loudness.cpp
     src/doa4_jukebox_containers.cpp
@@ -736,6 +737,45 @@ add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-
 target_include_directories(monocypher PUBLIC ${DOA4_MONO})
 target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
 target_link_libraries(dead_or_alive_4_common PRIVATE monocypher)
+
+# Jukebox audio codec: libopus 1.5.2 (BSD 3-Clause, third_party/opus/VERSION.txt) for compact 96 kbps VBR Ogg Opus
+# encoding and sample-accurate streaming playback of imported music tracks.
+set(DOA4_OPUS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/opus)
+file(GLOB DOA4_OPUS_SRC_C   "${DOA4_OPUS}/src/*.c")
+file(GLOB DOA4_OPUS_CELT_C  "${DOA4_OPUS}/celt/*.c")
+file(GLOB DOA4_OPUS_SILK_C  "${DOA4_OPUS}/silk/*.c")
+file(GLOB DOA4_OPUS_FLOAT_C "${DOA4_OPUS}/silk/float/*.c")
+set(DOA4_OPUS_SOURCES ${DOA4_OPUS_SRC_C} ${DOA4_OPUS_CELT_C} ${DOA4_OPUS_SILK_C} ${DOA4_OPUS_FLOAT_C})
+set(DOA4_OPUS_DEFS OPUS_BUILD PACKAGE_VERSION="1.5.2" ENABLE_HARDENING DISABLE_DEBUG_FLOAT HAVE_LRINT HAVE_LRINTF)
+if(MSVC)
+    list(APPEND DOA4_OPUS_DEFS USE_ALLOCA _CRT_SECURE_NO_WARNINGS)
+else()
+    list(APPEND DOA4_OPUS_DEFS VAR_ARRAYS)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
+    list(APPEND DOA4_OPUS_SOURCES
+        ${DOA4_OPUS}/celt/x86/pitch_sse.c
+        ${DOA4_OPUS}/celt/x86/pitch_sse2.c
+        ${DOA4_OPUS}/celt/x86/vq_sse2.c)
+    list(APPEND DOA4_OPUS_DEFS
+        OPUS_X86_MAY_HAVE_SSE OPUS_X86_PRESUME_SSE
+        OPUS_X86_MAY_HAVE_SSE2 OPUS_X86_PRESUME_SSE2)
+endif()
+add_library(doa4_opus STATIC ${DOA4_OPUS_SOURCES})
+target_include_directories(doa4_opus
+    PUBLIC  ${DOA4_OPUS}/include
+    PRIVATE ${DOA4_OPUS} ${DOA4_OPUS}/celt ${DOA4_OPUS}/silk ${DOA4_OPUS}/silk/float)
+target_compile_definitions(doa4_opus PRIVATE ${DOA4_OPUS_DEFS})
+if(MSVC)
+    target_compile_options(doa4_opus PRIVATE /w $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    target_compile_options(doa4_opus PRIVATE -w $<$<NOT:$<CONFIG:Debug>>:-O2>)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(doa4_opus PUBLIC m)
+endif()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_opus)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_opus)
 
 # v0.12.0 SDK: ImGui is exported by rexbase (IMGUI_API=REX_API) and its headers sit in the SDK include / imgui target.
 if(TARGET imgui)
