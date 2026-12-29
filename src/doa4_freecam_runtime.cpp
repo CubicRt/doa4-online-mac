@@ -478,6 +478,9 @@ void FilterGuestPadInput(uint32_t user, uint8_t* gamepad_be12, uint32_t frame) {
   const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(gamepad_be12);
   const uint8_t lt = gamepad_be12[2];
   const uint8_t rt = gamepad_be12[3];
+  // Two-layer pad-release handoff: PublishCloseHold/freecam_exit_hold_ continuously holds
+  // SetUserNeutralHold for hardware controllers until physical buttons release, while
+  // exit_guard synchronously zeroes any guest pad read if SetUserNeutralHold is not engaged.
   if (g_rt.exit_guard.ShouldZeroPad(user, buttons, lt, rt, frame)) {
     g_rt.chord_filter.ClearSlot(user);
     ZeroPad();

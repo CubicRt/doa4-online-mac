@@ -1055,6 +1055,101 @@ void TestPadExitReleaseGuard() {
   }
 }
 
+void TestNativeKoSlowMoPreservedOnPinAndExit() {
+  const SceneSnapshot fight = OfflineFight();
+
+  // 1. Entering during DOA4's native KO slow-motion (0.25f) without touching Free Cam speed
+  //    and pressing Set Camera & Play must NOT overwrite 0x830B8CBC to 1.0f.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/false));
+    FrameActions a = st.StepFrame(fight, true, 0u, /*guest_time_scale_now=*/0.25f);
+    CHECK(a.active && !a.write_time_scale);
+
+    st.RequestPinAndPlay();
+    a = st.StepFrame(fight, true, 0u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && a.camera_override && a.pinned && a.pinned_now);
+    CHECK(!a.write_time_scale);
+  }
+
+  // 2. Same for normal Exit when Free Cam never modified speed.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/false));
+    FrameActions a = st.StepFrame(fight, true, 0u, /*guest_time_scale_now=*/0.25f);
+    CHECK(a.active && !a.write_time_scale);
+
+    st.RequestExit();
+    a = st.StepFrame(fight, true, 0u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now);
+    CHECK(!a.write_time_scale);
+  }
+
+  // 3. When Free Cam DID modify speed (0.50x), Pin MUST restore 1.0f.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/false));
+    st.StepSpeed(-1);  // 0.50x
+    FrameActions a = st.StepFrame(fight, true, 0u, 1.0f);
+    CHECK(a.write_time_scale && Near(a.time_scale, 0.50f));
+
+    st.RequestPinAndPlay();
+    a = st.StepFrame(fight, true, 0u, 0.50f);
+    CHECK(a.pinned_now && a.write_time_scale && Near(a.time_scale, 1.0f));
+  }
+}
+
+void TestFreeCamHoldSyncFastHotkeyPin() {
+  // 1. Fast F1 -> L within a single 16 ms PadTick: ToggleFreeCam activates (active_now=true),
+  //    then OnFrameHead pins (active_now=false) before the next PadTick runs.
+  //    PadTick MUST still see exited_flying, release neutral hold, unlock RMB, and hold down mnk keys.
+  {
+    FreeCamHoldSync sync;
+    CHECK(!sync.was_active());
+
+    const FreeCamHoldTransition t_enter = sync.OnHotkeyToggle(/*active_now=*/true);
+    CHECK(t_enter.publish_hold);
+    CHECK(!t_enter.exited_flying);
+    CHECK(!t_enter.hold_keys_down);
+    CHECK(!t_enter.release_mouse_lock);
+    CHECK(sync.was_active());
+
+    const FreeCamHoldTransition t_tick = sync.OnPadTick(/*active_now=*/false, /*exit_hold_changed=*/false);
+    CHECK(t_tick.publish_hold);
+    CHECK(t_tick.exited_flying);
+    CHECK(t_tick.hold_keys_down);
+    CHECK(t_tick.release_mouse_lock);
+    CHECK(!sync.was_active());
+
+    // Subsequent idle tick does nothing unless exit_hold_changed.
+    const FreeCamHoldTransition t_idle = sync.OnPadTick(/*active_now=*/false, /*exit_hold_changed=*/false);
+    CHECK(!t_idle.publish_hold && !t_idle.exited_flying && !t_idle.hold_keys_down && !t_idle.release_mouse_lock);
+
+    const FreeCamHoldTransition t_hold_done = sync.OnPadTick(/*active_now=*/false, /*exit_hold_changed=*/true);
+    CHECK(t_hold_done.publish_hold && !t_hold_done.exited_flying && !t_hold_done.hold_keys_down);
+  }
+
+  // 2. Pad entry & exit/pin through PadTick.
+  {
+    FreeCamHoldSync sync;
+    const FreeCamHoldTransition t_pad_enter = sync.OnPadTick(/*active_now=*/true, false);
+    CHECK(t_pad_enter.publish_hold && !t_pad_enter.exited_flying && !t_pad_enter.hold_keys_down);
+    CHECK(sync.was_active());
+
+    const FreeCamHoldTransition t_pad_pin = sync.OnPadTick(/*active_now=*/false, false);
+    CHECK(t_pad_pin.publish_hold && t_pad_pin.exited_flying && t_pad_pin.hold_keys_down && t_pad_pin.release_mouse_lock);
+    CHECK(!sync.was_active());
+  }
+
+  // 3. Hotkey toggle while inactive (e.g. ignored on menu) keeps was_active=false and releases mouse lock safely.
+  {
+    FreeCamHoldSync sync;
+    const FreeCamHoldTransition t_noop = sync.OnHotkeyToggle(/*active_now=*/false);
+    CHECK(t_noop.publish_hold && !t_noop.exited_flying && !t_noop.hold_keys_down && t_noop.release_mouse_lock);
+    CHECK(!sync.was_active());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1076,6 +1171,8 @@ int main() {
   TestPinAndPlayStateTransitions();
   TestPinnedForcedClearAndDiscontinuity();
   TestPadExitReleaseGuard();
+  TestNativeKoSlowMoPreservedOnPinAndExit();
+  TestFreeCamHoldSyncFastHotkeyPin();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

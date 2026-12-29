@@ -49,6 +49,26 @@ class PadExitReleaseGuard {
   std::array<Slot, kPadSlotCount> slots_{};
 };
 
+struct FreeCamHoldTransition {
+  bool publish_hold = false;
+  bool exited_flying = false;
+  bool hold_keys_down = false;
+  bool release_mouse_lock = false;
+};
+
+// Synchronizes UI-thread Free Camera active transitions across ToggleFreeCam() and PadTick()
+// so a fast F1 -> L (Set Camera & Play) within one 16 ms PadTick still detects flying -> non-flying,
+// releases SetUserNeutralHold, unlocks RMB, and calls HoldKeysDownNow() for mnk_mode.
+class FreeCamHoldSync {
+ public:
+  FreeCamHoldTransition OnHotkeyToggle(bool active_now);
+  FreeCamHoldTransition OnPadTick(bool active_now, bool exit_hold_changed = false);
+  bool was_active() const { return was_active_; }
+
+ private:
+  bool was_active_ = false;
+};
+
 struct PadChordFilterResult {
   uint16_t buttons = 0u;
   bool trigger_toggle = false;

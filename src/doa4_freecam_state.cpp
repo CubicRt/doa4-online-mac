@@ -97,6 +97,36 @@ bool PadExitReleaseGuard::ShouldZeroPad(uint32_t user, uint16_t buttons, uint8_t
   return true;
 }
 
+FreeCamHoldTransition FreeCamHoldSync::OnHotkeyToggle(bool active_now) {
+  FreeCamHoldTransition out{};
+  out.publish_hold = true;
+  if (was_active_ && !active_now) {
+    out.exited_flying = true;
+    out.hold_keys_down = true;
+    out.release_mouse_lock = true;
+  } else if (!active_now) {
+    out.release_mouse_lock = true;
+  }
+  was_active_ = active_now;
+  return out;
+}
+
+FreeCamHoldTransition FreeCamHoldSync::OnPadTick(bool active_now, bool exit_hold_changed) {
+  FreeCamHoldTransition out{};
+  if (active_now != was_active_) {
+    if (was_active_ && !active_now) {
+      out.exited_flying = true;
+      out.hold_keys_down = true;
+      out.release_mouse_lock = true;
+    }
+    was_active_ = active_now;
+    out.publish_hold = true;
+  } else if (exit_hold_changed) {
+    out.publish_hold = true;
+  }
+  return out;
+}
+
 void PadToggleChordFilter::ClearSlot(uint32_t user) {
   if (user < kPadSlotCount) slots_[user] = Slot{};
 }
@@ -340,7 +370,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
       out.write_pause = true;
       out.pause_value = 0u;
     }
-    if (time_scale_modified_ || FloatDiffers(guest_time_scale_now, 1.0f)) {
+    if (time_scale_modified_ && FloatDiffers(guest_time_scale_now, 1.0f)) {
       out.write_time_scale = true;
       out.time_scale = 1.0f;
     }
