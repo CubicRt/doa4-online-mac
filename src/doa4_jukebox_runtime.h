@@ -76,6 +76,7 @@ class Runtime {
   std::vector<TrackInfo> GetAllCatalogTracks() const;
   size_t ImportedCount(Game game) const;
   std::optional<NowPlayingInfo> NowPlaying() const;
+  std::filesystem::path UserDataDir() const;
 
  private:
   bool IsGameSwappingLocked(Game game) const noexcept;

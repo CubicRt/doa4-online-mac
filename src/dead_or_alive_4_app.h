@@ -99,6 +99,7 @@
 #include "doa4_graphics.h"
 #include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
+#include "doa4_jukebox_art.h"
 #include "doa4_jukebox_containers.h"
 #include "doa4_jukebox_import.h"
 #include "doa4_jukebox_import_gate.h"
@@ -829,6 +830,54 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   // ---- Jukebox music import runners & runtime controller (Tasks 6-7) ----------------------------------
+  void StartJukeboxArtBackfill() {
+    StopJukeboxArtBackfill();
+    jukebox_art_stop_.store(false, std::memory_order_release);
+    const std::filesystem::path game_root = SuitsGameRoot();
+    const std::filesystem::path user_data = UserData();
+    if (user_data.empty()) return;
+    struct Job {
+      doa4::jukebox::Game game;
+      std::filesystem::path source;
+    };
+    std::vector<Job> jobs;
+    if (!game_root.empty()) {
+      jobs.push_back({doa4::jukebox::Game::kDoa4, game_root});
+    }
+    auto add_remembered = [&](doa4::jukebox::Game g, const char* cvar_name) {
+      const std::string saved = rex::cvar::Query<std::string>(cvar_name);
+      if (saved.empty()) return;
+      const std::filesystem::path p = doa4::PathFromUtf8(saved);
+      std::error_code ec;
+      if (std::filesystem::exists(p, ec) && !ec) {
+        jobs.push_back({g, p});
+      }
+    };
+    add_remembered(doa4::jukebox::Game::kDoa2u, "doa4_doa2u_source");
+    add_remembered(doa4::jukebox::Game::kDoa3, "doa4_doa3_source");
+    add_remembered(doa4::jukebox::Game::kDoaX2, "doa4_suits_source");
+    if (jobs.empty()) return;
+
+    jukebox_art_worker_ = std::thread([this, user_data, jobs = std::move(jobs)] {
+      for (const Job& job : jobs) {
+        if (jukebox_art_stop_.load(std::memory_order_acquire)) break;
+        const bool ok = doa4::jukebox_art::EnsureGameSplashArtCached(job.game, job.source,
+                                                                     user_data, false);
+        if (ok) {
+          REXLOG_INFO("[doa4][JUKEBOX] splash art ready for {}",
+                      doa4::jukebox::GameDisplayName(job.game));
+        }
+      }
+    });
+  }
+
+  void StopJukeboxArtBackfill() {
+    jukebox_art_stop_.store(true, std::memory_order_release);
+    if (jukebox_art_worker_.joinable()) {
+      jukebox_art_worker_.join();
+    }
+  }
+
   void BeforeMusicSwapRelease(doa4::jukebox::Game game) {
     if (jukebox_runtime_) jukebox_runtime_->BeginGameSwap(game);
   }
@@ -1000,7 +1049,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       req.decoders = MakeJukeboxDecoders();
     }
     req.before_swap_release = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
-    req.after_swap = [this](doa4::jukebox::Game g) { AfterMusicSwap(g); };
+    req.after_swap = [this, art_src = source, art_ud = user_data](doa4::jukebox::Game g) {
+      AfterMusicSwap(g);
+      // Best-effort copyright-safe splash art refresh from the user's own local source.
+      doa4::jukebox_art::EnsureGameSplashArtCached(g, art_src, art_ud, true);
+    };
     req.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     req.on_result = [this, name, on_done = std::move(on_done_not_cancelled)](
                         const doa4::jukebox_import::MusicResult& res) {
@@ -1684,6 +1737,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     SetUpSuits(title);
     if (!jukebox_runtime_) jukebox_runtime_ = std::make_unique<doa4::jukebox::Runtime>();
     jukebox_runtime_->Initialize(SuitsGameRoot(), UserData(), REX_INTERFACE(rex::apu::IAudioSystem));
+    StartJukeboxArtBackfill();
     doa4::jukebox::SetActiveRuntime(jukebox_runtime_.get());
     doa4::jukebox::SetOpenUiCallback([this] { PostToUI([this] { OpenJukebox(); }); });
     doa4::jukebox::SetSettingsRowVisibilityCallback([this](bool want) {
@@ -1793,6 +1847,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     net_overlay_.Reset();
     menu_.Reset();
     // Disarm & stop music runners before shutting down Jukebox runtime and costume flows they can chain into.
+    StopJukeboxArtBackfill();
     EndJukeboxImports();
     doa4::jukebox::SetOpenUiCallback(nullptr);
     doa4::jukebox::SetSettingsRowVisibilityCallback(nullptr);
@@ -4949,6 +5004,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool doa3_notes_ready_ = false;
   doa4::MenuHost::Doa3ImportInfo doa3_info_;
   std::unique_ptr<doa4::jukebox::Runtime> jukebox_runtime_;
+  std::thread jukebox_art_worker_;
+  std::atomic<bool> jukebox_art_stop_{false};
   ManagedDialog<doa4::jukebox_ui::JukeboxDialog> jukebox_dialog_;
   ManagedDialog<doa4::jukebox_ui::SettingsLabelOverlayDialog> jukebox_settings_label_overlay_;
   std::atomic<bool> jukebox_open_{false};

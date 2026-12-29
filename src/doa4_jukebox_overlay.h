@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -67,6 +68,8 @@ class JukeboxDialog : public doa4::ui::ImGuiDialog {
   void OnDraw(ImGuiIO& io) override;
 
  private:
+  struct ArtTextureCache;
+
   void DrivePad(double now_sec);
   void HandleKeyboard(double now_sec);
   void ApplyStepResult(const StepResult& res);
@@ -76,6 +79,7 @@ class JukeboxDialog : public doa4::ui::ImGuiDialog {
   JukeboxHost host_;
   UiState state_;
   pad_menu::NavFeed nav_feed_;
+  std::unique_ptr<ArtTextureCache> art_cache_;
 
   std::optional<int> drive_slot_;
   std::array<pad_menu::PadSample, 4> claim_last_{};

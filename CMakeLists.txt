@@ -197,6 +197,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa3_import_view.cpp
     # Jukebox (Tasks 3-7): pure audio decoders, loudness meter, container parsers, catalog, config, rules, importer, player, runtime, and hooks.
     src/doa4_jukebox_adx.cpp
+    src/doa4_jukebox_art.cpp
     src/doa4_jukebox_loudness.cpp
     src/doa4_jukebox_containers.cpp
     src/doa4_jukebox_catalog.cpp

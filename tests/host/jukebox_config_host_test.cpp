@@ -125,7 +125,8 @@ void TestCatalogCountsAndAliases() {
     }
     return n;
   };
-  CHECK(count_defaults(Game::kDoa4) == 39u);
+  CHECK(count_defaults(Game::kDoa4) == 38u);
+  if (const TrackInfo* t = catalog.FindById("doa4:bgm_amazing")) CHECK(!t->default_in_pool);
   CHECK(count_defaults(Game::kDoa2u) == 33u);
   if (const TrackInfo* t = catalog.FindById("doa2u:bgm_doa2_online")) CHECK(!t->default_in_pool);
   if (const TrackInfo* t = catalog.FindById("doa2u:dreamon")) CHECK(!t->default_in_pool);

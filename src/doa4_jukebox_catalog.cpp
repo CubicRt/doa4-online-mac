@@ -159,7 +159,7 @@ struct Doa4Seed {
 // bgm_stream.xsb v31, and SOUND/bgm_stream.xwb v23 (86 entries).
 constexpr Doa4Seed kDoa4Seeds[] = {
     {"doa4:bgm_alp", "Alpha-152", "Alpha-152 Theme", "Character", true, 0x80000000u, 2, 3, 143, 48000, 2, 17267456},
-    {"doa4:bgm_amazing", "Amazing", "Aerosmith", "Bonus", true, 0x80000001u, -1, 0, 143, 48000, 2, 17076480},
+    {"doa4:bgm_amazing", "Amazing", "Aerosmith", "Bonus", false, 0x80000001u, -1, 0, 143, 48000, 2, 17076480},
     {"doa4:bgm_aya", "Shade", "Ayane Theme", "Character", true, 0x80000002u, 4, 5, 135, 48000, 2, 15119616},
     {"doa4:bgm_bas", "Steel Horse Rider", "Bass Theme", "Character", true, 0x80000003u, 6, 7, 153, 48000, 2, 10394240},
     {"doa4:bgm_bay", "Bayman Theme", "Bayman", "Character", true, 0x80000006u, 8, 9, 151, 48000, 2, 8129920},

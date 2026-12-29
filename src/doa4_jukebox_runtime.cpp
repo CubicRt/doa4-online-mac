@@ -420,6 +420,11 @@ std::optional<NowPlayingInfo> Runtime::NowPlaying() const {
   return out;
 }
 
+std::filesystem::path Runtime::UserDataDir() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return user_data_;
+}
+
 void SetActiveRuntime(Runtime* runtime) {
   std::lock_guard<std::mutex> lk(g_runtime_mu);
   g_active_runtime = runtime;

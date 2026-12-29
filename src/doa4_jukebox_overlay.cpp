@@ -1,6 +1,7 @@
 #include "doa4_jukebox_overlay.h"
 
 #include <imgui.h>
+#include <imgui_internal.h>
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,9 +22,11 @@
 #include <rex/logging/log_category.h>
 #include <rex/netplay/hid_control.h>
 
+#include "doa4_achievements.h"
 #include "doa4_button_prompts.h"
 #include "doa4_costume_filter_overlay.h"
 #include "doa4_hitboxes.h"
+#include "doa4_jukebox_art.h"
 #include "doa4_jukebox_runtime.h"
 
 namespace doa4::jukebox_ui {
@@ -517,9 +521,21 @@ void DrawMusicNoteSilhouette(const Canvas& c, float cx, float cy, float sz, floa
                       c.Pt(lsx - stem_w * 0.5f, top_l + beam_h), col);
 }
 
+struct CarouselArtTextures {
+  std::array<ImTextureData*, static_cast<size_t>(Game::kCount)> games{};
+
+  ImTextureData* Get(Game g) const noexcept {
+    const size_t idx = static_cast<size_t>(g);
+    return (idx < games.size()) ? games[idx] : nullptr;
+  }
+};
+
 // Draws one Tekken 8-inspired square album cover card for the Jukebox carousel.
-void DrawCarouselCardArt(const Canvas& c, const UiState& st, CarouselCard card, float x, float y,
-                         float sz, float alpha, bool focused, bool active, float pulse) {
+// Uses locally extracted user game art when cached under <user_data>/jukebox/art/, falling back
+// cleanly to procedural series artwork whenever a game hasn't been extracted yet.
+void DrawCarouselCardArt(const Canvas& c, const UiState& st, const CarouselArtTextures& art,
+                         CarouselCard card, float x, float y, float sz, float alpha, bool focused,
+                         bool active, float pulse) {
   const float x0 = std::floor(c.Px(x));
   const float y0 = std::floor(c.Py(y));
   const float x1 = std::ceil(c.Px(x + sz));
@@ -539,45 +555,55 @@ void DrawCarouselCardArt(const Canvas& c, const UiState& st, CarouselCard card, 
   c.dl->PushClipRect(ImVec2(x0, y0), ImVec2(x1, y1), true);
 
   if (card == CarouselCard::kAllGames) {
-    // Tekken 8 "All" style 2x2 series mosaic card!
+    // Tekken 8 "All" style 2x2 series mosaic card using real local cover textures per quadrant
+    // whenever available, falling back per quadrant to crisp procedural series tiles.
     const float mx = (x0 + x1) * 0.5f;
     const float my = (y0 + y1) * 0.5f;
-    c.dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(mx, my), Col(34, 52, 108, art_a),
-                                  Col(62, 92, 168, art_a), Col(40, 62, 128, art_a),
-                                  Col(22, 34, 72, art_a));
-    c.dl->AddRectFilledMultiColor(ImVec2(mx, y0), ImVec2(x1, my), Col(142, 34, 48, art_a),
-                                  Col(92, 22, 34, art_a), Col(128, 36, 48, art_a),
-                                  Col(168, 52, 62, art_a));
-    c.dl->AddRectFilledMultiColor(ImVec2(x0, my), ImVec2(mx, y1), Col(20, 64, 118, art_a),
-                                  Col(36, 98, 168, art_a), Col(20, 56, 104, art_a),
-                                  Col(12, 34, 68, art_a));
-    c.dl->AddRectFilledMultiColor(ImVec2(mx, my), ImVec2(x1, y1), Col(22, 128, 148, art_a),
-                                  Col(216, 118, 74, art_a), Col(184, 88, 58, art_a),
-                                  Col(18, 92, 114, art_a));
-
-    // Crisp miniature titles inside each quadrant.
-    const float qfs = sz * 0.088f;
-    const auto draw_quad_lbl = [&](float qcx, float qcy, const char* lbl) {
-      const float lw = c.MeasureText(qfs, lbl, true);
-      c.DrawTextShadow(qcx - lw * 0.5f, qcy - qfs * 0.55f, qfs, Col(246, 250, 255, 0.94f * art_a),
-                       lbl, true);
+    const auto draw_quad = [&](Game g, float qx0, float qy0, float qx1, float qy1, float qcx,
+                               float qcy, const char* lbl, ImU32 tl, ImU32 tr, ImU32 br,
+                               ImU32 bl) {
+      const bool q_dim = (g != Game::kDoa4 && st.ImportedCount(g) == 0);
+      const float qa = q_dim ? (art_a * 0.58f) : art_a;
+      if (ImTextureData* qtex = art.Get(g)) {
+        const ImU32 tint =
+            IM_COL32(255, 255, 255, static_cast<int>(std::clamp(qa * 255.0f, 0.0f, 255.0f)));
+        c.dl->AddImage(qtex->GetTexRef(), ImVec2(qx0, qy0), ImVec2(qx1, qy1), ImVec2(0.0f, 0.0f),
+                       ImVec2(1.0f, 1.0f), tint);
+        if (q_dim) {
+          c.dl->AddRectFilled(ImVec2(qx0, qy0), ImVec2(qx1, qy1), Col(8, 12, 20, 0.42f * art_a));
+        }
+      } else {
+        c.dl->AddRectFilledMultiColor(ImVec2(qx0, qy0), ImVec2(qx1, qy1), tl, tr, br, bl);
+        const float qfs = sz * 0.088f;
+        const float lw = c.MeasureText(qfs, lbl, true);
+        c.DrawTextShadow(qcx - lw * 0.5f, qcy - qfs * 0.55f, qfs,
+                         Col(246, 250, 255, 0.94f * qa), lbl, true);
+      }
     };
-    draw_quad_lbl(x + sz * 0.25f, y + sz * 0.25f, "DOA4");
-    draw_quad_lbl(x + sz * 0.75f, y + sz * 0.25f, "DOA2U");
-    draw_quad_lbl(x + sz * 0.25f, y + sz * 0.75f, "DOA3");
-    draw_quad_lbl(x + sz * 0.75f, y + sz * 0.75f, "DOAX2");
+    draw_quad(Game::kDoa4, x0, y0, mx, my, x + sz * 0.25f, y + sz * 0.25f, "DOA4",
+              Col(34, 52, 108, art_a), Col(62, 92, 168, art_a), Col(40, 62, 128, art_a),
+              Col(22, 34, 72, art_a));
+    draw_quad(Game::kDoa2u, mx, y0, x1, my, x + sz * 0.75f, y + sz * 0.25f, "DOA2U",
+              Col(142, 34, 48, art_a), Col(92, 22, 34, art_a), Col(128, 36, 48, art_a),
+              Col(168, 52, 62, art_a));
+    draw_quad(Game::kDoa3, x0, my, mx, y1, x + sz * 0.25f, y + sz * 0.75f, "DOA3",
+              Col(20, 64, 118, art_a), Col(36, 98, 168, art_a), Col(20, 56, 104, art_a),
+              Col(12, 34, 68, art_a));
+    draw_quad(Game::kDoaX2, mx, my, x1, y1, x + sz * 0.75f, y + sz * 0.75f, "DOAX2",
+              Col(22, 128, 148, art_a), Col(216, 118, 74, art_a), Col(184, 88, 58, art_a),
+              Col(18, 92, 114, art_a));
 
     // Subtle divider cross + centered frosted emblem badge.
-    c.dl->AddLine(ImVec2(mx, y0), ImVec2(mx, y1), Col(240, 246, 255, 0.28f * art_a), 1.0f);
-    c.dl->AddLine(ImVec2(x0, my), ImVec2(x1, my), Col(240, 246, 255, 0.28f * art_a), 1.0f);
+    c.dl->AddLine(ImVec2(mx, y0), ImVec2(mx, y1), Col(240, 246, 255, 0.34f * art_a), 1.0f);
+    c.dl->AddLine(ImVec2(x0, my), ImVec2(x1, my), Col(240, 246, 255, 0.34f * art_a), 1.0f);
     const float bw = sz * 0.44f;
     const float bh = sz * 0.22f;
     c.dl->AddRectFilled(c.Pt(x + (sz - bw) * 0.5f, y + (sz - bh) * 0.5f),
                         c.Pt(x + (sz + bw) * 0.5f, y + (sz + bh) * 0.5f),
-                        Col(14, 18, 28, 0.84f * art_a), 3.0f * c.s);
+                        Col(14, 18, 28, 0.86f * art_a), 3.0f * c.s);
     c.dl->AddRect(c.Pt(x + (sz - bw) * 0.5f, y + (sz - bh) * 0.5f),
                   c.Pt(x + (sz + bw) * 0.5f, y + (sz + bh) * 0.5f),
-                  Col(230, 240, 255, 0.78f * art_a), 3.0f * c.s, 0, std::max(1.0f, c.s));
+                  Col(230, 240, 255, 0.82f * art_a), 3.0f * c.s, 0, std::max(1.0f, c.s));
     const float afs = sz * 0.13f;
     const float aw = c.MeasureText(afs, "ALL", true);
     c.DrawTextShadow(x + (sz - aw) * 0.5f, y + sz * 0.5f - afs * 0.56f, afs,
@@ -608,71 +634,89 @@ void DrawCarouselCardArt(const Canvas& c, const UiState& st, CarouselCard card, 
                              : Col(184, 194, 210, 0.72f * alpha),
                      sub);
   } else {
-    // Series Game Tiles (DOA4, DOA2U, DOA3, DOAX2) with iconic per-title palettes & bold emblem!
-    ImU32 c_tl = 0, c_tr = 0, c_br = 0, c_bl = 0, accent = 0;
-    const char* top_line = "DEAD OR ALIVE";
-    const char* big_num = "4";
-    const char* sub_tag = "ORIGINAL SOUNDTRACK";
-    if (card == CarouselCard::kDoa4) {
-      c_tl = Col(28, 42, 86, art_a);
-      c_tr = Col(66, 94, 168, art_a);
-      c_br = Col(24, 34, 64, art_a);
-      c_bl = Col(16, 22, 42, art_a);
-      accent = Col(168, 196, 255, 0.34f * art_a);
-      big_num = "4";
-      sub_tag = "XBOX 360 - 2005";
-    } else if (card == CarouselCard::kDoa2u) {
-      c_tl = Col(118, 26, 38, art_a);
-      c_tr = Col(178, 52, 58, art_a);
-      c_br = Col(72, 18, 28, art_a);
-      c_bl = Col(36, 10, 18, art_a);
-      accent = Col(255, 208, 128, 0.34f * art_a);
-      big_num = "2U";
-      sub_tag = "ULTIMATE";
-    } else if (card == CarouselCard::kDoa3) {
-      c_tl = Col(18, 52, 98, art_a);
-      c_tr = Col(42, 114, 186, art_a);
-      c_br = Col(16, 44, 82, art_a);
-      c_bl = Col(10, 24, 48, art_a);
-      accent = Col(154, 224, 255, 0.34f * art_a);
-      big_num = "3";
-      sub_tag = "ORIGINAL SOUNDTRACK";
+    // Series Game Tiles (DOA4, DOA2U, DOA3, DOAX2): render locally extracted official splash art
+    // when cached, otherwise fall back to iconic procedural palettes & typography.
+    const Game card_game = (card == CarouselCard::kDoa4) ? Game::kDoa4
+                           : (card == CarouselCard::kDoa2u) ? Game::kDoa2u
+                           : (card == CarouselCard::kDoa3)  ? Game::kDoa3
+                                                            : Game::kDoaX2;
+    if (ImTextureData* tex = art.Get(card_game)) {
+      const ImU32 tint =
+          IM_COL32(255, 255, 255, static_cast<int>(std::clamp(art_a * 255.0f, 0.0f, 255.0f)));
+      c.dl->AddImage(tex->GetTexRef(), ImVec2(x0, y0), ImVec2(x1, y1), ImVec2(0.0f, 0.0f),
+                     ImVec2(1.0f, 1.0f), tint);
+      // Subtle top glass sheen tying the artwork into DOA4's frosted-glass UI.
+      c.dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y0 + (y1 - y0) * 0.22f),
+                                    Col(255, 255, 255, 0.11f * art_a),
+                                    Col(255, 255, 255, 0.06f * art_a),
+                                    Col(255, 255, 255, 0.0f), Col(255, 255, 255, 0.0f));
+      if (not_imported) {
+        c.dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x1, y1), Col(8, 12, 20, 0.42f * alpha));
+      }
     } else {
-      c_tl = Col(16, 118, 146, art_a);
-      c_tr = Col(48, 174, 186, art_a);
-      c_br = Col(218, 112, 68, art_a);
-      c_bl = Col(20, 76, 104, art_a);
-      accent = Col(255, 236, 168, 0.36f * art_a);
-      top_line = "DOA XTREME";
-      big_num = "2";
-      sub_tag = "ZACK ISLAND";
+      ImU32 c_tl = 0, c_tr = 0, c_br = 0, c_bl = 0, accent = 0;
+      const char* top_line = "DEAD OR ALIVE";
+      const char* big_num = "4";
+      const char* sub_tag = "ORIGINAL SOUNDTRACK";
+      if (card == CarouselCard::kDoa4) {
+        c_tl = Col(28, 42, 86, art_a);
+        c_tr = Col(66, 94, 168, art_a);
+        c_br = Col(24, 34, 64, art_a);
+        c_bl = Col(16, 22, 42, art_a);
+        accent = Col(168, 196, 255, 0.34f * art_a);
+        big_num = "4";
+        sub_tag = "XBOX 360 - 2005";
+      } else if (card == CarouselCard::kDoa2u) {
+        c_tl = Col(118, 26, 38, art_a);
+        c_tr = Col(178, 52, 58, art_a);
+        c_br = Col(72, 18, 28, art_a);
+        c_bl = Col(36, 10, 18, art_a);
+        accent = Col(255, 208, 128, 0.34f * art_a);
+        big_num = "2U";
+        sub_tag = "ULTIMATE";
+      } else if (card == CarouselCard::kDoa3) {
+        c_tl = Col(18, 52, 98, art_a);
+        c_tr = Col(42, 114, 186, art_a);
+        c_br = Col(16, 44, 82, art_a);
+        c_bl = Col(10, 24, 48, art_a);
+        accent = Col(154, 224, 255, 0.34f * art_a);
+        big_num = "3";
+        sub_tag = "ORIGINAL SOUNDTRACK";
+      } else {
+        c_tl = Col(16, 118, 146, art_a);
+        c_tr = Col(48, 174, 186, art_a);
+        c_br = Col(218, 112, 68, art_a);
+        c_bl = Col(20, 76, 104, art_a);
+        accent = Col(255, 236, 168, 0.36f * art_a);
+        top_line = "DOA XTREME";
+        big_num = "2";
+        sub_tag = "ZACK ISLAND";
+      }
+
+      c.dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1), c_tl, c_tr, c_br, c_bl);
+      c.dl->AddQuadFilled(ImVec2(x0, y0), ImVec2(x0 + (x1 - x0) * 0.65f, y0),
+                          ImVec2(x0 + (x1 - x0) * 0.25f, y1), ImVec2(x0, y1),
+                          Col(255, 255, 255, 0.08f * art_a));
+      c.dl->AddLine(c.Pt(x + sz * 0.14f, y + sz * 0.28f), c.Pt(x + sz * 0.86f, y + sz * 0.28f),
+                    accent, std::max(1.0f, 1.5f * c.s));
+      c.dl->AddLine(c.Pt(x + sz * 0.14f, y + sz * 0.78f), c.Pt(x + sz * 0.86f, y + sz * 0.78f),
+                    accent, std::max(1.0f, 1.5f * c.s));
+
+      const float head_fs = sz * 0.088f;
+      const float hw = c.MeasureText(head_fs, top_line, true);
+      c.DrawTextShadow(x + (sz - hw) * 0.5f, y + sz * 0.15f, head_fs,
+                       Col(244, 248, 255, 0.96f * art_a), top_line, true);
+
+      const float num_fs = sz * 0.38f;
+      const float nw = c.MeasureText(num_fs, big_num, true);
+      c.DrawTextShadow(x + (sz - nw) * 0.5f, y + sz * 0.31f, num_fs,
+                       Col(255, 255, 255, 0.98f * art_a), big_num, true);
+
+      const float sub_fs = sz * 0.068f;
+      const float sw = c.MeasureText(sub_fs, sub_tag, true);
+      c.DrawTextShadow(x + (sz - sw) * 0.5f, y + sz * 0.82f, sub_fs,
+                       Col(228, 238, 252, 0.88f * art_a), sub_tag, true);
     }
-
-    c.dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1), c_tl, c_tr, c_br, c_bl);
-    // Subtle diagonal glass highlight sweep.
-    c.dl->AddQuadFilled(ImVec2(x0, y0), ImVec2(x0 + (x1 - x0) * 0.65f, y0),
-                        ImVec2(x0 + (x1 - x0) * 0.25f, y1), ImVec2(x0, y1),
-                        Col(255, 255, 255, 0.08f * art_a));
-    // Crisp horizontal chrome accent rules.
-    c.dl->AddLine(c.Pt(x + sz * 0.14f, y + sz * 0.28f), c.Pt(x + sz * 0.86f, y + sz * 0.28f),
-                  accent, std::max(1.0f, 1.5f * c.s));
-    c.dl->AddLine(c.Pt(x + sz * 0.14f, y + sz * 0.78f), c.Pt(x + sz * 0.86f, y + sz * 0.78f),
-                  accent, std::max(1.0f, 1.5f * c.s));
-
-    const float head_fs = sz * 0.088f;
-    const float hw = c.MeasureText(head_fs, top_line, true);
-    c.DrawTextShadow(x + (sz - hw) * 0.5f, y + sz * 0.15f, head_fs,
-                     Col(244, 248, 255, 0.96f * art_a), top_line, true);
-
-    const float num_fs = sz * 0.38f;
-    const float nw = c.MeasureText(num_fs, big_num, true);
-    c.DrawTextShadow(x + (sz - nw) * 0.5f, y + sz * 0.31f, num_fs,
-                     Col(255, 255, 255, 0.98f * art_a), big_num, true);
-
-    const float sub_fs = sz * 0.068f;
-    const float sw = c.MeasureText(sub_fs, sub_tag, true);
-    c.DrawTextShadow(x + (sz - sw) * 0.5f, y + sz * 0.82f, sub_fs,
-                     Col(228, 238, 252, 0.88f * art_a), sub_tag, true);
 
     if (not_imported) {
       c.dl->AddRectFilled(c.Pt(x, y + sz * 0.74f), c.Pt(x + sz, y + sz),
@@ -790,13 +834,14 @@ void AddSettingsLabelFont(ImFontAtlas* atlas) {
   if (!atlas) return;
   static constexpr ImWchar kAsciiRanges[] = {0x0020, 0x007E, 0};
 
-  // Native 720p texel density (18 px, 1x1 oversampling) matching retail spOption.xpr WARNING/EXIT.
+  // Native 720p texel density (20 px, 1x1 oversampling) matching retail spOption.xpr WARNING/EXIT
+  // stroke weight (4 px bold stems at 1440p) and squared uppercase proportions.
   static constexpr std::array<const char*, 4> kSettingsCandidates = {{
 #if defined(_WIN32)
-      "C:\\Windows\\Fonts\\YuGothB.ttc",
       "C:\\Windows\\Fonts\\tahomabd.ttf",
       "C:\\Windows\\Fonts\\arialbd.ttf",
-      "C:\\Windows\\Fonts\\seguisb.ttf",
+      "C:\\Windows\\Fonts\\segoeuib.ttf",
+      "C:\\Windows\\Fonts\\YuGothB.ttc",
 #else
       "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
       "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -804,7 +849,7 @@ void AddSettingsLabelFont(ImFontAtlas* atlas) {
       "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 #endif
   }};
-  g_settings_label_font = TryLoadFont(atlas, kSettingsCandidates, 18.0f, 1, 1, false, kAsciiRanges,
+  g_settings_label_font = TryLoadFont(atlas, kSettingsCandidates, 20.0f, 1, 1, false, kAsciiRanges,
                                       "settings label");
 
   // Smooth anti-aliased UI font matching the ESC menu (Segoe UI / Arial / Calibri, 2x2 oversampling).
@@ -865,11 +910,11 @@ void SettingsLabelOverlayDialog::OnDraw(ImGuiIO& io) {
   if (!font) return;
 
   const float right_px = vp.x + 419.0f * sx;
-  const float center_y_px = vp.y + 387.5f * sy;
-  const float target_h_px = 13.8f * sy;
-  constexpr float base_font_px = 18.0f;
-  const float tracking_px = 2.2f;
-  constexpr float kStretchX = 1.12f;
+  const float center_y_px = vp.y + 386.8f * sy;
+  const float target_h_px = 15.2f * sy;
+  constexpr float base_font_px = 20.0f;
+  const float tracking_px = 1.75f;
+  constexpr float kStretchX = 1.14f;
   constexpr const char* kLabel = "JUKEBOX";
 
   ImDrawList* dl = ImGui::GetBackgroundDrawList();
@@ -919,8 +964,76 @@ void SettingsLabelOverlayDialog::OnDraw(ImGuiIO& io) {
   dl->PopClipRect();
 }
 
+struct JukeboxDialog::ArtTextureCache {
+  struct Slot {
+    std::unique_ptr<ImTextureData> tex;
+    std::filesystem::file_time_type mtime{};
+    bool loaded = false;
+  };
+  std::array<Slot, static_cast<size_t>(Game::kCount)> slots{};
+  double last_poll_sec = -10.0;
+
+  ~ArtTextureCache() {
+    if (ImGui::GetCurrentContext()) {
+      for (Slot& slot : slots) {
+        if (slot.tex) ImGui::UnregisterUserTexture(slot.tex.get());
+      }
+    }
+  }
+
+  void Poll(const std::filesystem::path& user_data, double now_sec) {
+    if (user_data.empty()) return;
+    if (last_poll_sec >= 0.0 && (now_sec - last_poll_sec) < 1.0) return;
+    last_poll_sec = now_sec;
+
+    for (size_t i = 0; i < slots.size(); ++i) {
+      const Game g = static_cast<Game>(i);
+      const std::filesystem::path p = jukebox_art::ArtFilePath(user_data, g);
+      if (p.empty()) continue;
+      std::error_code ec;
+      if (!std::filesystem::is_regular_file(p, ec) || ec) continue;
+      const auto mt = std::filesystem::last_write_time(p, ec);
+      if (ec) continue;
+      if (slots[i].loaded && slots[i].mtime == mt) continue;
+
+      std::ifstream in(p, std::ios::binary | std::ios::ate);
+      if (!in.is_open()) continue;
+      const std::streamoff sz = in.tellg();
+      if (sz <= 64 || sz > 4 * 1024 * 1024) continue;
+      std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+      in.seekg(0, std::ios::beg);
+      in.read(reinterpret_cast<char*>(bytes.data()), sz);
+      if (in.gcount() != sz) continue;
+
+      const auto decoded = achievements::DecodePngRgba(bytes);
+      if (!decoded || decoded->width <= 0 || decoded->height <= 0) continue;
+
+      if (slots[i].tex && ImGui::GetCurrentContext()) {
+        ImGui::UnregisterUserTexture(slots[i].tex.get());
+      }
+      auto tex = std::make_unique<ImTextureData>();
+      tex->Create(ImTextureFormat_RGBA32, decoded->width, decoded->height);
+      std::memcpy(tex->GetPixels(), decoded->pixels.data(), decoded->pixels.size());
+      tex->UseColors = true;
+      ImGui::RegisterUserTexture(tex.get());
+      slots[i].tex = std::move(tex);
+      slots[i].mtime = mt;
+      slots[i].loaded = true;
+    }
+  }
+
+  CarouselArtTextures Snapshot() const noexcept {
+    CarouselArtTextures out{};
+    for (size_t i = 0; i < slots.size(); ++i) {
+      out.games[i] = slots[i].tex.get();
+    }
+    return out;
+  }
+};
+
 JukeboxDialog::JukeboxDialog(rex::ui::IUISystem* ui_sys, JukeboxHost host)
-    : doa4::ui::ImGuiDialog(ui_sys), host_(std::move(host)) {
+    : doa4::ui::ImGuiDialog(ui_sys), host_(std::move(host)),
+      art_cache_(std::make_unique<ArtTextureCache>()) {
   last_focused_track_.fill(-1);
   if (host_.runtime) {
     state_.Init(host_.runtime->GetConfig(), host_.runtime->GetAllCatalogTracks());
@@ -942,6 +1055,7 @@ JukeboxDialog::JukeboxDialog(rex::ui::IUISystem* ui_sys, JukeboxHost host)
 }
 
 JukeboxDialog::~JukeboxDialog() {
+  art_cache_.reset();
   nav_feed_.Stop();
 }
 
@@ -1281,6 +1395,12 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
   }
   const bool input_enabled = !paused && !just_resumed;
 
+  if (host_.runtime && art_cache_) {
+    art_cache_->Poll(host_.runtime->UserDataDir(), now_sec);
+  }
+  const CarouselArtTextures art_textures =
+      art_cache_ ? art_cache_->Snapshot() : CarouselArtTextures{};
+
   if (host_.runtime && (now_sec - last_catalog_poll_sec_) >= 1.5) {
     last_catalog_poll_sec_ = now_sec;
     state_.RefreshTracks(host_.runtime->GetAllCatalogTracks());
@@ -1501,7 +1621,8 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       const CarouselCard card = static_cast<CarouselCard>(dc.idx);
       const bool focused = (dc.idx == state_.carousel_index());
       const bool active = state_.IsCardActive(card);
-      DrawCarouselCardArt(c, state_, card, card_x, card_y, sz, alpha, focused, active, pulse);
+      DrawCarouselCardArt(c, state_, art_textures, card, card_x, card_y, sz, alpha, focused,
+                          active, pulse);
 
       if (!state_.popup_open() && left_click && c.Hovered(card_x, card_y, sz, sz, mp)) {
         clicked_card = dc.idx;
