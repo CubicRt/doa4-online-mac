@@ -72,10 +72,16 @@ inline constexpr bool kExclusiveFullscreenSupported = false;
 struct MenuHost {
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
+  // Graphics renderer (gpu_driver / gpu.driver): read once at start, saved for next start.
+  std::string running_renderer = "d3d12";
+  std::string* saved_renderer = nullptr;
   int running_scale = 1;              // resolution_scale the game started with
   // resolution_scale saved for the next start; owned by the app so it survives
   // the menu being closed and reopened. Changed only after a successful save.
   int* saved_scale = nullptr;
+  // Native renderer internal render scale percentage (doa4_native_scale_pct; 0 = follow resolution_scale).
+  int32_t running_native_scale_pct = 0;
+  int32_t* saved_native_scale_pct = nullptr;
   // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked): read once at start, saved for next start.
   int running_frame_rate = 60;
   int* saved_frame_rate = nullptr;

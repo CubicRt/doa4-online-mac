@@ -276,9 +276,20 @@ constexpr std::array<UnlockRow, 5> kUnlockRows = {{
 // Texts drawn without wrapping, named so the window width (MenuDialog::WidestRow) measures exactly what is drawn.
 constexpr std::array<const char*, 3> kDisplayModes = {"Windowed", "Borderless fullscreen",
                                                       "Exclusive fullscreen (experimental)"};
+constexpr float kRendererComboWidth = 290.0f;
 constexpr float kDisplayModeComboWidth = 290.0f;
 constexpr float kRenderScaleComboWidth = 290.0f;
 constexpr float kFrameRateComboWidth = 290.0f;
+constexpr const char* kRendererNote =
+    "Xenos is the default renderer; Native is an experimental SDL_GPU backend.";
+constexpr const char* kNativeUnlockedFpsNote =
+    "Native renderer currently runs at 60 FPS (high-refresh interpolation coming later).";
+constexpr const char* kNativeShadowsLabel = "Shadows";
+constexpr const char* kNativeDofLabel = "Depth of Field";
+constexpr const char* kNativeBloomLabel = "Bloom";
+constexpr const char* kNativeFurLabel = "Stage fur";
+constexpr const char* kNativeQualityNote =
+    "Applies live with zero effect on online play or rollback determinism.";
 constexpr const char* kDisplayModeNote = "Experimental: measured no lower input lag than borderless fullscreen.";
 constexpr const char* kVsyncNote =
     "Removes tearing on monitors without G-Sync/FreeSync; can add up to one screen refresh of input lag.";
@@ -1212,6 +1223,11 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   };
   std::vector<float> w;
   // Game
+  w.push_back(display::MenuPx(kRendererComboWidth, ImGui::GetFontSize()));
+  w.push_back(text(kRendererNote));
+  for (const auto& c : graphics::kRenderers) {
+    w.push_back(text(fmt::format("Applies after a restart (running on {}).", c.label)));
+  }
   w.push_back(display::MenuPx(kDisplayModeComboWidth, ImGui::GetFontSize()));
   for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote,
                         kSkippableEndingsNote, kAspectMatchNote}) {
@@ -1233,8 +1249,12 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
               display::MenuPx(14.0f, ImGui::GetFontSize()));
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
                    display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
+  w.push_back(text(kNativeUnlockedFpsNote));
   w.push_back(text("VSync has no effect at 120+ FPS. Active in offline fights."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
+  for (int i = 0; i < int(graphics::kNativeRenderScales.size()); ++i) {
+    w.push_back(text(fmt::format("Applies after a restart (running at {}).", graphics::NativeScaleShortName(i))));
+  }
   w.push_back(button("Restart now"));
   {
     std::vector<std::string> aa, tf, sp;
@@ -1256,6 +1276,13 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   for (const char* t : kTextureFilteringNote) w.push_back(text(t));
   w.push_back(toggle(kGpuUploadsLabel));
   for (const char* t : kGpuUploadsNote) w.push_back(text(t));
+  w.push_back(row({toggle(kNativeShadowsLabel), toggle(kNativeDofLabel), toggle(kNativeBloomLabel)}));
+  {
+    std::vector<float> fur_row = {text(kNativeFurLabel)};
+    for (const auto& c : graphics::kNativeFurChoices) fur_row.push_back(toggle(c.label));
+    w.push_back(row(fur_row));
+  }
+  w.push_back(text(kNativeQualityNote));
   for (const char* t : kSpeakersNote) w.push_back(text(t));
   w.push_back(text(kVolumeSessionNote));
   w.push_back(toggle(kFollowSpeedLabel));
@@ -1390,50 +1417,160 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   return widest;
 }
 
-// The Game tab's first part: display mode, resolution (render scale), aspect ratio, frame rate + Show FPS, anti-aliasing, texture filtering, performance.
+// The Game tab's first part: graphics renderer, display mode, resolution (render scale), aspect ratio, frame rate + Show FPS, anti-aliasing, texture filtering, performance / native quality.
 void MenuDialog::DrawVideoSettings() {
+  if (host_.saved_renderer) {
+    ImGui::SeparatorText("Graphics renderer");
+    std::string& saved_renderer = *host_.saved_renderer;
+    const int cur_idx = graphics::RendererIndex(saved_renderer);
+    const int running_idx = graphics::RendererIndex(host_.running_renderer);
+    ImGui::PushID("renderer");
+    ImGui::SetNextItemWidth(display::MenuPx(kRendererComboWidth, ImGui::GetFontSize()));
+    if (ImGui::BeginCombo("##gpu_driver", graphics::kRenderers[cur_idx].label)) {
+      for (int i = 0; i < int(graphics::kRenderers.size()); ++i) {
+        const bool selected = cur_idx == i;
+        if (ImGui::Selectable(graphics::kRenderers[i].label, selected) && !selected) {
+          std::string error =
+              SaveTomlKey(host_.config_path, "gpu_driver", TomlString(graphics::kRenderers[i].value));
+          if (error.empty()) {
+            saved_renderer = graphics::kRenderers[i].value;
+            status_.clear();
+          } else {
+            status_ = "Could not save settings: " + error;
+          }
+        }
+        if (selected) ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::PopID();
+    ImGui::TextDisabled("%s", kRendererNote);
+    if (cur_idx != running_idx) {
+      ImGui::TextColored(kNoteColor, "Applies after a restart (running on %s).",
+                         graphics::kRenderers[running_idx].label);
+      ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+      if (ImGui::Button("Restart now##renderer")) {
+        Restart(online_view::Control::kVideoRestart);
+      }
+      ImGui::EndDisabled();
+      if (Locked(online_view::Control::kVideoRestart)) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      }
+      if (host_.extras) {
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
+      }
+    }
+  }
+
   ImGui::SeparatorText("Display mode");
   DrawDisplayRows();
 
   ImGui::SeparatorText("Resolution (Render Scale)");
-  int& saved_scale = *host_.saved_scale;
-  const int clamped_scale = std::clamp(saved_scale, 1, int(graphics::kRenderScales.size()));
-  ImGui::SetNextItemWidth(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
-  if (ImGui::BeginCombo("##render_scale", graphics::kRenderScales[clamped_scale - 1])) {
-    for (int scale = 1; scale <= int(graphics::kRenderScales.size()); ++scale) {
-      const bool selected = saved_scale == scale;
-      if (ImGui::Selectable(graphics::kRenderScales[scale - 1], selected) && !selected) {
-        // resolution_scale is read once at start-up: save it for the next start
-        // without changing the running value.
-        std::string error =
-            SaveTomlKey(host_.config_path, "resolution_scale", std::to_string(scale));
-        if (error.empty()) {
-          saved_scale = scale;
-          status_.clear();
-        } else {
-          status_ = "Could not save settings: " + error;
+  if (host_.native_renderer && host_.saved_native_scale_pct) {
+    int32_t& saved_pct = *host_.saved_native_scale_pct;
+    const auto running_extent =
+        doa4::native_render::ComputeNativeRenderExtent(host_.running_scale, host_.running_native_scale_pct);
+    const auto saved_extent =
+        doa4::native_render::ComputeNativeRenderExtent(host_.running_scale, saved_pct);
+    const int cur_idx = graphics::NativeScaleIndex(host_.running_scale, saved_pct);
+    const int running_idx =
+        graphics::NativeScaleIndex(host_.running_scale, host_.running_native_scale_pct);
+    const auto cur_preset_extent = doa4::native_render::ComputeNativeRenderExtent(
+        1, graphics::NativeScalePercentForIndex(cur_idx));
+    const std::string preview = (saved_extent == cur_preset_extent)
+                                    ? std::string(graphics::kNativeRenderScales[cur_idx].label)
+                                    : fmt::format("{}x{}", saved_extent.width, saved_extent.height);
+    ImGui::SetNextItemWidth(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
+    if (ImGui::BeginCombo("##render_scale", preview.c_str())) {
+      for (int i = 0; i < int(graphics::kNativeRenderScales.size()); ++i) {
+        const auto choice_extent = doa4::native_render::ComputeNativeRenderExtent(
+            1, graphics::NativeScalePercentForIndex(i));
+        const bool selected = (saved_extent == choice_extent);
+        if (ImGui::Selectable(graphics::kNativeRenderScales[i].label, selected) && !selected) {
+          // doa4_native_scale_pct is read once at start-up: save it for the next start
+          // without changing the running value.
+          std::string error =
+              SaveTomlKey(host_.config_path, "doa4_native_scale_pct", graphics::kNativeRenderScales[i].value);
+          if (error.empty()) {
+            saved_pct = graphics::NativeScalePercentForIndex(i);
+            status_.clear();
+          } else {
+            status_ = "Could not save settings: " + error;
+          }
+        }
+        if (selected) ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Internal");
+    if (saved_extent != running_extent) {
+      const auto running_preset_extent = doa4::native_render::ComputeNativeRenderExtent(
+          1, graphics::NativeScalePercentForIndex(running_idx));
+      const std::string running_label =
+          (running_extent == running_preset_extent)
+              ? std::string(graphics::NativeScaleShortName(running_idx))
+              : fmt::format("{}x{}", running_extent.width, running_extent.height);
+      ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).", running_label.c_str());
+      ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+      if (ImGui::Button("Restart now")) {
+        Restart(online_view::Control::kVideoRestart);
+      }
+      ImGui::EndDisabled();
+      if (Locked(online_view::Control::kVideoRestart)) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      }
+      if (host_.extras) {
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
         }
       }
-      if (selected) ImGui::SetItemDefaultFocus();
     }
-    ImGui::EndCombo();
-  }
-  ImGui::SameLine();
-  ImGui::AlignTextToFramePadding();
-  ImGui::TextDisabled("Internal");
-  if (saved_scale != host_.running_scale) {
-    ImGui::TextColored(kNoteColor, "Applies after a restart (running at x%d).",
-                       host_.running_scale);
-    ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
-    if (ImGui::Button("Restart now")) {
-      Restart(online_view::Control::kVideoRestart);
+  } else {
+    int& saved_scale = *host_.saved_scale;
+    const int clamped_scale = std::clamp(saved_scale, 1, int(graphics::kRenderScales.size()));
+    ImGui::SetNextItemWidth(display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()));
+    if (ImGui::BeginCombo("##render_scale", graphics::kRenderScales[clamped_scale - 1])) {
+      for (int scale = 1; scale <= int(graphics::kRenderScales.size()); ++scale) {
+        const bool selected = saved_scale == scale;
+        if (ImGui::Selectable(graphics::kRenderScales[scale - 1], selected) && !selected) {
+          // resolution_scale is read once at start-up: save it for the next start
+          // without changing the running value.
+          std::string error =
+              SaveTomlKey(host_.config_path, "resolution_scale", std::to_string(scale));
+          if (error.empty()) {
+            saved_scale = scale;
+            status_.clear();
+          } else {
+            status_ = "Could not save settings: " + error;
+          }
+        }
+        if (selected) ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
     }
-    ImGui::EndDisabled();
-    if (Locked(online_view::Control::kVideoRestart)) {
-      ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
-    }
-    if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
-      ImGui::TextColored(kErrorColor, "%s", warning);
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Internal");
+    if (saved_scale != host_.running_scale) {
+      ImGui::TextColored(kNoteColor, "Applies after a restart (running at x%d).",
+                         host_.running_scale);
+      ImGui::BeginDisabled(Locked(online_view::Control::kVideoRestart));
+      if (ImGui::Button("Restart now")) {
+        Restart(online_view::Control::kVideoRestart);
+      }
+      ImGui::EndDisabled();
+      if (Locked(online_view::Control::kVideoRestart)) {
+        ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+      }
+      if (host_.extras) {
+        if (const char* warning = UnsavedUnlocksWarning(*host_.extras)) {
+          ImGui::TextColored(kErrorColor, "%s", warning);
+        }
+      }
     }
   }
 
@@ -1473,8 +1610,7 @@ void MenuDialog::DrawVideoSettings() {
     ImGui::SameLine(0.0f, display::MenuPx(14.0f, ImGui::GetFontSize()));
     draw_show_fps();
     if (doa4::native_render::ShouldStanddownUnlockedFps(host_.native_renderer, saved_fps)) {
-      ImGui::TextColored(kNoteColor,
-                         "Native renderer currently runs at 60 FPS (high-refresh interpolation coming later).");
+      ImGui::TextColored(kNoteColor, "%s", kNativeUnlockedFpsNote);
     } else if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
       ImGui::TextColored(kNoteColor, "VSync has no effect at 120+ FPS. Active in offline fights.");
     } else if (saved_fps != 60) {
@@ -1513,7 +1649,7 @@ void MenuDialog::DrawVideoSettings() {
   }
   ImGui::PopID();
   for (const char* line : kAntiAliasingNote) ImGui::TextDisabled("%s", line);
-  if (host_.saved_force_1x_msaa) {
+  if (!host_.native_renderer && host_.saved_force_1x_msaa) {
     bool& saved_1x = *host_.saved_force_1x_msaa;
     bool want_1x = saved_1x;
     if (ImGui::Checkbox(kForce1xMsaaLabel, &want_1x) && want_1x != saved_1x) {
@@ -1564,21 +1700,52 @@ void MenuDialog::DrawVideoSettings() {
   }
   for (const char* line : kTextureFilteringNote) ImGui::TextDisabled("%s", line);
 
-  // gpu_upload_prefetch is read by the SDK at every swap: no further call needed. The hand-off carries the host's value to
-  // the joiner, so in a session the box shows the value in effect and is locked (drawn disabled; no other menu code acts on
-  // kGpuUploads). The SDK's F4 settings overlay and the DOA4_GX test switch can still set the cvar in a session.
-  ImGui::SeparatorText("Performance");
-  bool prefetch = rex::cvar::Query<bool>("gpu_upload_prefetch");
-  const bool uploads_locked = Locked(online_view::Control::kGpuUploads);
-  ImGui::BeginDisabled(uploads_locked);
-  if (ImGui::Checkbox(kGpuUploadsLabel, &prefetch)) {
-    SaveThenSet("gpu_upload_prefetch", prefetch ? "true" : "false", false);
+  if (host_.native_renderer) {
+    ImGui::SeparatorText("Visual effects (Low-spec)");
+    ImGui::PushID("native_quality");
+    bool shadows = rex::cvar::Query<bool>("doa4_native_shadows");
+    if (ImGui::Checkbox(kNativeShadowsLabel, &shadows)) {
+      SaveThenSet("doa4_native_shadows", shadows ? "true" : "false", false);
+    }
+    ImGui::SameLine();
+    bool dof = rex::cvar::Query<bool>("doa4_native_dof");
+    if (ImGui::Checkbox(kNativeDofLabel, &dof)) {
+      SaveThenSet("doa4_native_dof", dof ? "true" : "false", false);
+    }
+    ImGui::SameLine();
+    bool bloom = rex::cvar::Query<bool>("doa4_native_bloom");
+    if (ImGui::Checkbox(kNativeBloomLabel, &bloom)) {
+      SaveThenSet("doa4_native_bloom", bloom ? "true" : "false", false);
+    }
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kNativeFurLabel);
+    ImGui::SameLine();
+    const int fur_idx = graphics::NativeFurIndex(rex::cvar::Query<int32_t>("doa4_native_fur"));
+    for (int i = 0; i < int(graphics::kNativeFurChoices.size()); ++i) {
+      if (i) ImGui::SameLine();
+      if (ImGui::RadioButton(graphics::kNativeFurChoices[i].label, fur_idx == i) && fur_idx != i) {
+        SaveThenSet("doa4_native_fur", graphics::kNativeFurChoices[i].value, false);
+      }
+    }
+    ImGui::TextDisabled("%s", kNativeQualityNote);
+    ImGui::PopID();
+  } else {
+    // gpu_upload_prefetch is read by the SDK at every swap: no further call needed. The hand-off carries the host's value to
+    // the joiner, so in a session the box shows the value in effect and is locked (drawn disabled; no other menu code acts on
+    // kGpuUploads). The SDK's F4 settings overlay and the DOA4_GX test switch can still set the cvar in a session.
+    ImGui::SeparatorText("Performance");
+    bool prefetch = rex::cvar::Query<bool>("gpu_upload_prefetch");
+    const bool uploads_locked = Locked(online_view::Control::kGpuUploads);
+    ImGui::BeginDisabled(uploads_locked);
+    if (ImGui::Checkbox(kGpuUploadsLabel, &prefetch)) {
+      SaveThenSet("gpu_upload_prefetch", prefetch ? "true" : "false", false);
+    }
+    ImGui::EndDisabled();
+    if (uploads_locked) {
+      ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
+    }
+    for (const char* line : kGpuUploadsNote) ImGui::TextDisabled("%s", line);
   }
-  ImGui::EndDisabled();
-  if (uploads_locked) {
-    ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
-  }
-  for (const char* line : kGpuUploadsNote) ImGui::TextDisabled("%s", line);
 }
 
 // The Game tab's speakers part: the Speakers choice (its own separator) and the Output device block.

@@ -3118,10 +3118,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       SetFrameDataMode(fd_mode);
     }
 
+    running_renderer_ = GetGraphics().GetDriverName();
+    saved_renderer_ = rex::cvar::Query<std::string>("gpu_driver");
+    if (saved_renderer_.empty() || saved_renderer_ == "any") {
+      saved_renderer_ = running_renderer_;
+    }
     running_scale_ = rex::cvar::Query<int32_t>("resolution_scale");
     saved_scale_ = running_scale_;
+    running_native_scale_pct_ = rex::cvar::Query<int32_t>("doa4_native_scale_pct");
+    saved_native_scale_pct_ = running_native_scale_pct_;
     saved_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
-    const bool native_gfx = doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName());
+    const bool native_gfx = doa4::native_render::IsNativeDriverName(running_renderer_);
     running_frame_rate_ =
         doa4::native_render::ShouldStanddownUnlockedFps(native_gfx, saved_frame_rate_)
             ? 60
@@ -3130,9 +3137,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     saved_force_1x_msaa_ = running_force_1x_msaa_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
     saved_speakers_ = running_speakers_;
-    REXLOG_INFO("[doa4][UI] resolution_scale {} fullscreen {} swap_post_effect {} "
-                "anisotropic_override {} force_1x_msaa {}",
-                running_scale_, rex::cvar::Query<bool>("fullscreen"),
+    REXLOG_INFO("[doa4][UI] gpu_driver {} resolution_scale {} doa4_native_scale_pct {} fullscreen {} "
+                "swap_post_effect {} anisotropic_override {} force_1x_msaa {}",
+                running_renderer_, running_scale_, running_native_scale_pct_,
+                rex::cvar::Query<bool>("fullscreen"),
                 rex::cvar::Query<std::string>("swap_post_effect"),
                 rex::cvar::Query<int32_t>("anisotropic_override"), running_force_1x_msaa_);
 
@@ -3660,11 +3668,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.opened_by_pad = pad_slot;
     host.dialog_owner = OwnerWindow();
     host.config_path = ConfigPath();
+    host.running_renderer = running_renderer_;
+    host.saved_renderer = &saved_renderer_;
     host.running_scale = running_scale_;
     host.saved_scale = &saved_scale_;
+    host.running_native_scale_pct = running_native_scale_pct_;
+    host.saved_native_scale_pct = &saved_native_scale_pct_;
     host.running_frame_rate = running_frame_rate_;
     host.saved_frame_rate = &saved_frame_rate_;
-    host.native_renderer = doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName());
+    host.native_renderer = doa4::native_render::IsNativeDriverName(running_renderer_);
     host.running_force_1x_msaa = running_force_1x_msaa_;
     host.saved_force_1x_msaa = &saved_force_1x_msaa_;
     host.running_speakers = running_speakers_;
@@ -4473,8 +4485,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> test_inject_on_{false};
   int test_inject_reads_logged_ = 0;
   int test_guide_bits_logged_ = 0;
+  std::string running_renderer_ = "d3d12";
+  std::string saved_renderer_ = "d3d12";
   int running_scale_ = 1;
   int saved_scale_ = 1;  // what the menu last saved for the next start
+  int32_t running_native_scale_pct_ = 0;
+  int32_t saved_native_scale_pct_ = 0;
   int running_frame_rate_ = 60;
   int saved_frame_rate_ = 60;
   doa4::native_render::Doa4NativeGraphicsProvider native_graphics_provider_;

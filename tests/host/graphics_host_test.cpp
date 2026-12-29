@@ -69,6 +69,96 @@ static void TestRenderScales() {
   CHECK(std::string(kRenderScales[4]).find("6400x3600") != std::string::npos);
 }
 
+static void TestRenderers() {
+  CHECK(kRenderers.size() == 2);
+  CHECK(std::string(kRenderers[0].label) == "Xenos (D3D12)");
+  CHECK(std::string(kRenderers[0].value) == "d3d12");
+  CHECK(std::string(kRenderers[1].label) == "Native (SDL_GPU, Experimental)");
+  CHECK(std::string(kRenderers[1].value) == "doa4_native");
+  CHECK(RendererIndex("d3d12") == 0);
+  CHECK(RendererIndex("any") == 0);
+  CHECK(RendererIndex("") == 0);
+  CHECK(RendererIndex("vulkan") == 0);
+  CHECK(RendererIndex("unknown") == 0);
+  CHECK(RendererIndex("DOA4_NATIVE") == 0);
+  CHECK(RendererIndex("doa4_native") == 1);
+}
+
+static void TestNativeRenderScales() {
+  CHECK(kNativeRenderScales.size() == 6);
+  CHECK(std::string(kNativeRenderScales[0].label) == "50% (640x360, Low-Spec)");
+  CHECK(std::string(kNativeRenderScales[0].value) == "50");
+  CHECK(std::string(kNativeRenderScales[1].label) == "75% (960x540, Low-Spec)");
+  CHECK(std::string(kNativeRenderScales[1].value) == "75");
+  CHECK(std::string(kNativeRenderScales[2].label) == "100% (1280x720, Native)");
+  CHECK(std::string(kNativeRenderScales[2].value) == "100");
+  CHECK(std::string(kNativeRenderScales[3].label) == "200% (2560x1440)");
+  CHECK(std::string(kNativeRenderScales[3].value) == "200");
+  CHECK(std::string(kNativeRenderScales[4].label) == "300% (3840x2160)");
+  CHECK(std::string(kNativeRenderScales[4].value) == "300");
+  CHECK(std::string(kNativeRenderScales[5].label) == "400% (5120x2880)");
+  CHECK(std::string(kNativeRenderScales[5].value) == "400");
+
+  CHECK(NativeScalePercentForIndex(0) == 50);
+  CHECK(NativeScalePercentForIndex(1) == 75);
+  CHECK(NativeScalePercentForIndex(2) == 100);
+  CHECK(NativeScalePercentForIndex(3) == 200);
+  CHECK(NativeScalePercentForIndex(4) == 300);
+  CHECK(NativeScalePercentForIndex(5) == 400);
+  CHECK(NativeScalePercentForIndex(-1) == 100);
+  CHECK(NativeScalePercentForIndex(6) == 100);
+
+  CHECK(std::string(NativeScaleShortName(0)) == "50% (640x360)");
+  CHECK(std::string(NativeScaleShortName(1)) == "75% (960x540)");
+  CHECK(std::string(NativeScaleShortName(2)) == "100% (1280x720)");
+  CHECK(std::string(NativeScaleShortName(3)) == "200% (2560x1440)");
+  CHECK(std::string(NativeScaleShortName(4)) == "300% (3840x2160)");
+  CHECK(std::string(NativeScaleShortName(5)) == "400% (5120x2880)");
+  CHECK(std::string(NativeScaleShortName(-1)) == "100% (1280x720)");
+  CHECK(std::string(NativeScaleShortName(6)) == "100% (1280x720)");
+
+  // Explicit scale_pct overrides resolution_scale.
+  CHECK(NativeScaleIndex(1, 50) == 0);
+  CHECK(NativeScaleIndex(3, 50) == 0);
+  CHECK(NativeScaleIndex(1, 75) == 1);
+  CHECK(NativeScaleIndex(2, 100) == 2);
+  CHECK(NativeScaleIndex(1, 200) == 3);
+  CHECK(NativeScaleIndex(1, 300) == 4);
+  CHECK(NativeScaleIndex(1, 400) == 5);
+  // Clamping / nearest-preset behavior for hand-edited positive values.
+  CHECK(NativeScaleIndex(1, 10) == 0);
+  CHECK(NativeScaleIndex(1, 60) == 0);
+  CHECK(NativeScaleIndex(1, 85) == 1);
+  CHECK(NativeScaleIndex(1, 125) == 2);
+  CHECK(NativeScaleIndex(1, 260) == 4);
+  CHECK(NativeScaleIndex(1, 999) == 5);
+  // scale_pct <= 0 falls back to resolution_scale.
+  CHECK(NativeScaleIndex(-1, 0) == 2);
+  CHECK(NativeScaleIndex(0, 0) == 2);
+  CHECK(NativeScaleIndex(1, 0) == 2);
+  CHECK(NativeScaleIndex(2, 0) == 3);
+  CHECK(NativeScaleIndex(3, 0) == 4);
+  CHECK(NativeScaleIndex(4, 0) == 5);
+  CHECK(NativeScaleIndex(5, 0) == 5);
+  CHECK(NativeScaleIndex(2, -10) == 3);
+}
+
+static void TestNativeFurChoices() {
+  CHECK(kNativeFurChoices.size() == 3);
+  CHECK(std::string(kNativeFurChoices[0].label) == "Off");
+  CHECK(std::string(kNativeFurChoices[0].value) == "0");
+  CHECK(std::string(kNativeFurChoices[1].label) == "Half (4 shells)");
+  CHECK(std::string(kNativeFurChoices[1].value) == "1");
+  CHECK(std::string(kNativeFurChoices[2].label) == "Full (8 shells)");
+  CHECK(std::string(kNativeFurChoices[2].value) == "2");
+  CHECK(NativeFurIndex(-5) == 0);
+  CHECK(NativeFurIndex(0) == 0);
+  CHECK(NativeFurIndex(1) == 1);
+  CHECK(NativeFurIndex(2) == 2);
+  CHECK(NativeFurIndex(3) == 2);
+  CHECK(NativeFurIndex(99) == 2);
+}
+
 static void TestFrameRatesAndUnlockedGate() {
   CHECK(kFrameRates.size() == 4);
   CHECK(FrameRateIndex(60) == 0);
@@ -126,6 +216,9 @@ int main() {
   TestAntiAliasing();
   TestTextureFiltering();
   TestRenderScales();
+  TestRenderers();
+  TestNativeRenderScales();
+  TestNativeFurChoices();
   TestFrameRatesAndUnlockedGate();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
