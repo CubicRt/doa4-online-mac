@@ -268,10 +268,10 @@ constexpr ImportedSeed kDoa2uSeeds[] = {
     {"doa2u:rmx_ei", "Ein Remix", "DOA2 Ultimate", "Remix", AudioFormat::kAdx, true, 44100, 2, 4565088, 1058976, 4545468},
     {"doa2u:rmx_by", "Bayman Remix", "DOA2 Ultimate", "Remix", AudioFormat::kAdx, true, 44100, 2, 2837780, 648576, 2766297},
     {"doa2u:rmx_ko", "Hitomi / Kokoro Remix", "DOA2 Ultimate", "Remix", AudioFormat::kAdx, true, 44100, 2, 8990732, 1341056, 8984990},
-    {"doa2u:bgm_doa2_online", "DOA Online Lobby", "DOA2 Ultimate", "Bonus", AudioFormat::kAdx, true, 44100, 2, 5983096, 1125184, 5963578},
-    {"doa2u:dreamon", "Dream On", "Aerosmith", "Bonus", AudioFormat::kAdx, true, 44100, 2, 11662602, 0, 0},
-    {"doa2u:ups", "Upside Down", "DOA2 Ultimate", "Bonus", AudioFormat::kAdx, true, 44100, 2, 6000409, 666720, 5500477},
-    {"doa2u:tgs2004", "TGS 2004 Trailer", "DOA2 Ultimate", "Bonus", AudioFormat::kAdx, true, 44100, 2, 11030959, 0, 0},
+    {"doa2u:bgm_doa2_online", "DOA Online Lobby", "DOA2 Ultimate", "Bonus", AudioFormat::kAdx, false, 44100, 2, 5983096, 1125184, 5963578},
+    {"doa2u:dreamon", "Dream On", "Aerosmith", "Bonus", AudioFormat::kAdx, false, 44100, 2, 11662602, 0, 0},
+    {"doa2u:ups", "Upside Down", "DOA2 Ultimate", "Bonus", AudioFormat::kAdx, false, 44100, 2, 6000409, 666720, 5500477},
+    {"doa2u:tgs2004", "TGS 2004 Trailer", "DOA2 Ultimate", "Bonus", AudioFormat::kAdx, false, 44100, 2, 11030959, 0, 0},
 };
 
 // 26 DOA3 ADX v3 tracks verified slot-for-slot against Default.xbe pointer table

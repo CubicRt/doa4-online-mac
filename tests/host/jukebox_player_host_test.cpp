@@ -668,23 +668,31 @@ void TestPlaybackTiming(const fs::path& tmp) {
   CHECK(std::fabs(t0.duration_sec - 1.0) <= 1e-4);
   CHECK(std::fabs(t0.position_sec - 0.0) <= 1e-4);
 
-  // Mix 50 blocks (12,800 frames) -> wait for refill between batches so every block takes 256 frames.
+  // Mix 50 blocks (12,800 frames) waiting for decoder refills so no block underruns on slow timer ticks.
   std::array<float, kPlayerPlanarFrameSamples> planar{};
-  for (int b = 0; b < 50; ++b) {
-    planar.fill(0.0f);
-    CHECK(player.MixIntoPlanar(planar));
-    if ((b % 16) == 15) std::this_thread::sleep_for(std::chrono::milliseconds(15));
-  }
+  auto pump_blocks = [&](int count) {
+    for (int b = 0; b < count; ++b) {
+      const double before = player.GetTiming().position_sec;
+      bool advanced = false;
+      for (int tries = 0; tries < 40; ++tries) {
+        planar.fill(0.0f);
+        CHECK(player.MixIntoPlanar(planar));
+        if (std::fabs(player.GetTiming().position_sec - before) > 1e-6) {
+          advanced = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      CHECK(advanced);
+    }
+  };
+  pump_blocks(50);
   const PlaybackTiming t1 = player.GetTiming();
   CHECK(t1.active);
   CHECK(t1.position_sec > 0.20 && t1.position_sec < 0.35);
 
   // Mix 100 more blocks (total 38,400 frames -> past loop_end 36,000, wrapped back into [0.25, 0.75)).
-  for (int b = 0; b < 100; ++b) {
-    planar.fill(0.0f);
-    CHECK(player.MixIntoPlanar(planar));
-    if ((b % 12) == 11) std::this_thread::sleep_for(std::chrono::milliseconds(15));
-  }
+  pump_blocks(100);
   const PlaybackTiming t2 = player.GetTiming();
   CHECK(t2.active);
   CHECK(t2.position_sec >= 0.25 - 1e-3 && t2.position_sec < 0.75);
@@ -751,11 +759,20 @@ void TestPlaybackTiming(const fs::path& tmp) {
   // keeps the active Main Menu track playing seamlessly without dropping it.
   cfg.menu_slot = {SlotMode::kPinned, "doax2:bgm_ending"};
   cfg.char_select_slot = {SlotMode::kDefault, ""};
+  cfg.online_slot = {SlotMode::kPinned, "doax2:bgm_ending"};
   CHECK(rt.UpdateConfig(cfg, false));
   rt.OnGuestPlayBgm(kCueMainMenu, 0, 0, false, MenuZone::kMainMenu);
   CHECK(rt.NowPlaying().has_value() && rt.NowPlaying()->track_id == "doax2:bgm_ending");
   rt.OnGuestMenuZoneChanged(MenuZone::kCharSelect);
   CHECK(rt.NowPlaying().has_value() && rt.NowPlaying()->track_id == "doax2:bgm_ending");
+
+  // Online Lobby (kOnlineLobby) always keeps retail audio (neither online_slot nor menu_slot).
+  rt.OnGuestPlayBgm(kCueMainMenu, 0, 0, false, MenuZone::kOnlineLobby);
+  CHECK(!rt.NowPlaying().has_value());
+  rt.OnGuestMenuZoneChanged(MenuZone::kOnlineMenu);
+  CHECK(rt.NowPlaying().has_value() && rt.NowPlaying()->track_id == "doax2:bgm_ending");
+  rt.OnGuestMenuZoneChanged(MenuZone::kOnlineLobby);
+  CHECK(!rt.NowPlaying().has_value());
 
   rt.Shutdown();
 }

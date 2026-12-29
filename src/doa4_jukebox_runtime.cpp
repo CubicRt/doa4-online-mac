@@ -59,6 +59,9 @@ float SanitizeVolume(float vol) noexcept {
 }
 
 const SlotConfig* EffectiveMenuSlot(const Config& cfg, MenuZone zone) noexcept {
+  if (zone == MenuZone::kOnlineLobby) {
+    return nullptr;  // Online lobbies always preserve retail audio.
+  }
   if (zone == MenuZone::kCharSelect && cfg.char_select_slot.mode != SlotMode::kDefault) {
     return &cfg.char_select_slot;
   }
@@ -70,7 +73,8 @@ const SlotConfig* EffectiveMenuSlot(const Config& cfg, MenuZone zone) noexcept {
 
 bool MenuSlotsEquivalent(const SlotConfig* a, const SlotConfig* b) noexcept {
   if (a == b) return true;
-  if (!a || !b) return false;
+  if (!a) return b->mode == SlotMode::kDefault;
+  if (!b) return a->mode == SlotMode::kDefault;
   if (a->mode != b->mode) return false;
   if (a->mode == SlotMode::kDefault) return true;
   if (a->mode == SlotMode::kPinned) return a->track_id == b->track_id;
@@ -228,7 +232,7 @@ void Runtime::OnGuestMenuZoneChanged(MenuZone menu_zone) {
   if (!initialized_ || preview_active_) return;
   if (!has_last_guest_ctx_) {
     const SlotConfig* next_slot = EffectiveMenuSlot(config_, menu_zone);
-    if (next_slot == &config_.menu_slot) return;
+    if (!next_slot || next_slot == &config_.menu_slot) return;
     last_guest_ctx_ = PlayContext{kCueMainMenu, 0u, 0u, false, false, menu_zone};
     has_last_guest_ctx_ = true;
   } else {
@@ -518,25 +522,6 @@ void HideSettingsRow() noexcept {
 SettingsRowState SnapshotSettingsRowState() noexcept {
   std::lock_guard<std::mutex> lk(g_settings_row_mu);
   return g_settings_row;
-}
-
-const SlotConfig* EffectiveMenuSlot(const Config& cfg, MenuZone zone) noexcept {
-  if (zone == MenuZone::kCharSelect && cfg.char_select_slot.mode != SlotMode::kDefault) {
-    return &cfg.char_select_slot;
-  }
-  if (zone == MenuZone::kOnlineMenu && cfg.online_slot.mode != SlotMode::kDefault) {
-    return &cfg.online_slot;
-  }
-  return &cfg.menu_slot;
-}
-
-bool MenuSlotsEquivalent(const SlotConfig* a, const SlotConfig* b) noexcept {
-  if (a == b) return true;
-  if (!a || !b) return false;
-  if (a->mode != b->mode) return false;
-  if (a->mode == SlotMode::kDefault) return true;
-  if (a->mode == SlotMode::kPinned) return a->track_id == b->track_id;
-  return false;  // Separate playlist slots intentionally advance on transition.
 }
 
 }  // namespace doa4::jukebox

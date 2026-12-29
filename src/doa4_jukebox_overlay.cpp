@@ -88,18 +88,18 @@ struct LeftRowLayout {
 };
 
 constexpr std::array<LeftRowLayout, 11> kLeftRows = {{
-    {LeftRow::kPreset, 144.0f, 32.0f, "Preset", nullptr},
-    {LeftRow::kPlayOrder, 180.0f, 32.0f, "Play Order", nullptr},
-    {LeftRow::kFightBgm, 235.0f, 32.0f, "Fight BGM",
+    {LeftRow::kPreset, 146.0f, 34.0f, "Preset", nullptr},
+    {LeftRow::kPlayOrder, 184.0f, 34.0f, "Play Order", nullptr},
+    {LeftRow::kFightBgm, 242.0f, 34.0f, "Fight BGM",
      "VERSUS / ONLINE / SURVIVAL / TEAM / WATCH / REPLAYS"},
-    {LeftRow::kKeepCrashClub, 271.0f, 32.0f, "Keep Crash Club BGM", nullptr},
-    {LeftRow::kKeepHaloStage, 307.0f, 32.0f, "Keep Nassau Station (Halo)", nullptr},
-    {LeftRow::kStoryBgm, 362.0f, 32.0f, "Mode BGM", "STORY / TIME ATTACK"},
-    {LeftRow::kMainMenu, 417.0f, 38.0f, "Main Menu", "MENUS & SPARRING"},
-    {LeftRow::kCharSelect, 459.0f, 38.0f, "Character Select", nullptr},
-    {LeftRow::kOnlineMenu, 501.0f, 38.0f, "DOA Online", nullptr},
-    {LeftRow::kSparring, 543.0f, 38.0f, "Sparring", nullptr},
-    {LeftRow::kReset, 592.0f, 34.0f, "Reset to Default", nullptr},
+    {LeftRow::kKeepCrashClub, 280.0f, 34.0f, "Keep Crash Club BGM", nullptr},
+    {LeftRow::kKeepHaloStage, 318.0f, 34.0f, "Keep Nassau Station (Halo)", nullptr},
+    {LeftRow::kStoryBgm, 376.0f, 34.0f, "Mode BGM", "STORY / TIME ATTACK"},
+    {LeftRow::kMainMenu, 434.0f, 34.0f, "Main Menu", "MENUS & SPARRING"},
+    {LeftRow::kCharSelect, 472.0f, 34.0f, "Character Select", nullptr},
+    {LeftRow::kOnlineMenu, 510.0f, 34.0f, "DOA Online", nullptr},
+    {LeftRow::kSparring, 548.0f, 34.0f, "Sparring", nullptr},
+    {LeftRow::kReset, 594.0f, 36.0f, "Reset to Default", nullptr},
 }};
 
 ImU32 Col(uint8_t r, uint8_t g, uint8_t b, float a = 1.0f) {
@@ -1583,10 +1583,22 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
         case LeftRow::kKeepCrashClub: return cfg.keep_crash_club ? "ON" : "OFF";
         case LeftRow::kKeepHaloStage: return cfg.keep_halo_stage ? "ON" : "OFF";
         case LeftRow::kStoryBgm: return StoryModeLabel(cfg.story_time_attack_mode);
-        case LeftRow::kMainMenu: return SlotModeLabel(cfg.menu_slot.mode);
-        case LeftRow::kCharSelect: return InheritSlotModeLabel(cfg.char_select_slot.mode);
-        case LeftRow::kOnlineMenu: return InheritSlotModeLabel(cfg.online_slot.mode);
-        case LeftRow::kSparring: return SlotModeLabel(cfg.sparring_slot.mode);
+        case LeftRow::kMainMenu:
+          return (cfg.menu_slot.mode == SlotMode::kPinned)
+                     ? FormatSlotSummary(state_, cfg.menu_slot)
+                     : SlotModeLabel(cfg.menu_slot.mode);
+        case LeftRow::kCharSelect:
+          return (cfg.char_select_slot.mode == SlotMode::kPinned)
+                     ? FormatSlotSummary(state_, cfg.char_select_slot)
+                     : InheritSlotModeLabel(cfg.char_select_slot.mode);
+        case LeftRow::kOnlineMenu:
+          return (cfg.online_slot.mode == SlotMode::kPinned)
+                     ? FormatSlotSummary(state_, cfg.online_slot)
+                     : InheritSlotModeLabel(cfg.online_slot.mode);
+        case LeftRow::kSparring:
+          return (cfg.sparring_slot.mode == SlotMode::kPinned)
+                     ? FormatSlotSummary(state_, cfg.sparring_slot)
+                     : SlotModeLabel(cfg.sparring_slot.mode);
         case LeftRow::kReset:
           return state_.reset_armed() ? "Press A again to reset" : "Reset All Settings";
         case LeftRow::kCount: return {};
@@ -1643,9 +1655,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
         const float val_zone_w = 194.0f;
         const float val_zone_x = rx + rw - val_zone_w - 8.0f;
         const float label_max_w = std::max(0.0f, (val_zone_x - (rx + 12.0f)) - 6.0f);
-        const bool is_slot_row = (rl.row == LeftRow::kMainMenu || rl.row == LeftRow::kCharSelect ||
-                                  rl.row == LeftRow::kOnlineMenu || rl.row == LeftRow::kSparring);
-        const float text_y = is_slot_row ? (rl.y + 4.5f) : (rl.y + 8.5f);
+        const float text_y = rl.y + (rl.h - 14.0f) * 0.5f;
         const std::string label_disp = c.FitText(14.0f, rl.label, label_max_w);
         if (focused) {
           dl->AddText(c.font, c.FontPx(14.0f), c.Pt(rx + 12.0f, text_y), label_col,
@@ -1672,22 +1682,6 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
           c.DrawChevron(val_zone_x + 10.0f, rl.y + rl.h * 0.5f, 5.2f, false, chev_col, chev_a);
           c.DrawChevron(val_zone_x + val_zone_w - 10.0f, rl.y + rl.h * 0.5f, 5.2f, true, chev_col,
                         chev_a);
-        }
-
-        if (is_slot_row) {
-          const SlotConfig& slot = (rl.row == LeftRow::kMainMenu)     ? cfg.menu_slot
-                                   : (rl.row == LeftRow::kCharSelect) ? cfg.char_select_slot
-                                   : (rl.row == LeftRow::kOnlineMenu) ? cfg.online_slot
-                                                                      : cfg.sparring_slot;
-          const std::string sub =
-              (slot.mode == SlotMode::kPinned)    ? ("Pinned: " + FormatSlotSummary(state_, slot))
-              : (rl.row == LeftRow::kMainMenu)    ? "Main Menu & Settings"
-              : (rl.row == LeftRow::kCharSelect)  ? "Fighter & Stage Select"
-              : (rl.row == LeftRow::kOnlineMenu)  ? "DOA Online menus & lobbies"
-                                                  : "Free Training & Sparring";
-          const ImU32 sub_col = focused ? Col(52, 66, 86, 0.90f) : Col(148, 166, 190, 0.85f);
-          dl->AddText(c.font, c.FontPx(10.5f), c.Pt(rx + 12.0f, rl.y + 21.5f), sub_col,
-                      c.FitText(10.5f, sub, label_max_w).c_str());
         }
       }
 

@@ -25,6 +25,7 @@ enum class MenuZone : uint8_t {
   kMainMenu = 0,
   kCharSelect = 1,
   kOnlineMenu = 2,
+  kOnlineLobby = 3,
 };
 
 struct PlayContext {

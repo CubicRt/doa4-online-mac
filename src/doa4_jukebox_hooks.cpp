@@ -58,8 +58,12 @@ REX_EXTERN(__imp__sub_827719C0);
 REX_EXTERN(__imp__sub_82771050);
 REX_EXTERN(__imp__sub_82778618);
 REX_EXTERN(__imp__sub_8242A2C8);
+REX_EXTERN(__imp__sub_824A51A8);
+REX_EXTERN(__imp__sub_824A52C8);
 REX_EXTERN(__imp__sub_824A59B0);
+REX_EXTERN(__imp__sub_824AE3A0);
 REX_EXTERN(__imp__sub_824AE570);
+REX_EXTERN(__imp__sub_824AEC78);
 REX_EXTERN(__imp__sub_8253D960);
 REX_EXTERN(__imp__sub_82536558);
 REX_EXTERN(__imp__sub_825367A8);
@@ -86,6 +90,17 @@ constexpr uint32_t kGameModeAddr = 0x83035CC0u;        // u8: g_fight_GameMode_2
 constexpr uint32_t kActiveStageIdxAddr = 0x82FCC967u;  // u8: g_stage_ActiveStageIndex (0 or 1)
 constexpr uint32_t kActiveStageSlotsAddr = 0x83035CC4u;  // u8[2]: g_stage_SlotStageIds
 constexpr uint32_t kRtmActiveAddr = 0x83036A30u;       // u8: g_script_Vm.active / replay flag
+constexpr uint32_t kPostMatchChoiceAddr = 0x83036816u;  // u8: g_fight_PostMatchChoice (3 = post-online match)
+constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;     // u32 BE: g_net_OnlineManager
+constexpr uint32_t kOnlineMgrPhaseOff = 0x10u;          // u32 BE: phase (10 = in lobby room)
+constexpr uint32_t kOnlineMgrInviteXuidOff = 0x1208u;   // u64 BE: acceptedInvite.inviteeXuid
+constexpr uint32_t kOnlineRequestedPageAddr = 0x830CA80Cu;  // u32 BE: g_ui_MenuRequestedPage
+constexpr uint32_t kRoomLobbyPageAddr = 0x82E74694u;
+constexpr uint32_t kTeamLobbyPageAddr = 0x82E746C0u;
+constexpr uint32_t kLobbySubPageAddr = 0x82E746F0u;
+constexpr uint32_t kPostMatchLobbyPage0Addr = 0x82E74718u;
+constexpr uint32_t kPostMatchLobbyPage1Addr = 0x82E74740u;
+constexpr uint32_t kMatchStartPageAddr = 0x82E74768u;
 
 // ---- Settings menu guest addresses (verified from recomp.36 / recomp.97 / recomp.16) -----------
 constexpr uint32_t kOptionsStackDepthAddr = 0x831A649Cu;         // s16: g_ui_OptionsStackDepth
@@ -176,6 +191,26 @@ int16_t LoadS16(const uint8_t* base, uint32_t addr) {
 
 uint32_t LoadU32(const uint8_t* base, uint32_t addr) {
   return rex::memory::load_and_swap<uint32_t>(base + addr);
+}
+
+uint64_t LoadU64(const uint8_t* base, uint32_t addr) {
+  return rex::memory::load_and_swap<uint64_t>(base + addr);
+}
+
+bool IsOnlineLobbyPage(uint32_t page_addr) noexcept {
+  return page_addr == kRoomLobbyPageAddr || page_addr == kTeamLobbyPageAddr ||
+         page_addr == kLobbySubPageAddr || page_addr == kPostMatchLobbyPage0Addr ||
+         page_addr == kPostMatchLobbyPage1Addr || page_addr == kMatchStartPageAddr;
+}
+
+bool IsOnlineManagerInRoom(const uint8_t* base, bool include_invite) noexcept {
+  if (!base) return false;
+  const uint32_t mgr_ptr = LoadU32(base, kOnlineMgrPtrAddr);
+  if (mgr_ptr < 0x80000000u || mgr_ptr > 0x9FFFD000u) return false;
+  const uint32_t phase = LoadU32(base, mgr_ptr + kOnlineMgrPhaseOff);
+  if (phase == 10u) return true;
+  if (include_invite && LoadU64(base, mgr_ptr + kOnlineMgrInviteXuidOff) != 0u) return true;
+  return false;
 }
 
 float LoadFloat(const uint8_t* base, uint32_t addr) {
@@ -279,14 +314,45 @@ REX_HOOK_RAW(sub_82542038) {
   }
 }
 
+REX_HOOK_RAW(sub_824A51A8) {
+  SetMenuZone(IsOnlineManagerInRoom(base, false) ? doa4::jukebox::MenuZone::kOnlineLobby
+                                                 : doa4::jukebox::MenuZone::kOnlineMenu,
+              false);
+  __imp__sub_824A51A8(ctx, base);
+}
+
+REX_HOOK_RAW(sub_824A52C8) {
+  SetMenuZone(IsOnlineManagerInRoom(base, false) ? doa4::jukebox::MenuZone::kOnlineLobby
+                                                 : doa4::jukebox::MenuZone::kOnlineMenu,
+              false);
+  __imp__sub_824A52C8(ctx, base);
+}
+
 REX_HOOK_RAW(sub_824A59B0) {
-  SetMenuZone(doa4::jukebox::MenuZone::kOnlineMenu, false);
+  const bool post_online_match = base && (base[kPostMatchChoiceAddr] == 3u);
+  const bool returning_to_lobby = post_online_match && IsOnlineManagerInRoom(base, true);
+  SetMenuZone(returning_to_lobby ? doa4::jukebox::MenuZone::kOnlineLobby
+                                 : doa4::jukebox::MenuZone::kOnlineMenu,
+              false);
   __imp__sub_824A59B0(ctx, base);
 }
 
+REX_HOOK_RAW(sub_824AE3A0) {
+  SetMenuZone(doa4::jukebox::MenuZone::kOnlineLobby, false);
+  __imp__sub_824AE3A0(ctx, base);
+}
+
 REX_HOOK_RAW(sub_824AE570) {
-  SetMenuZone(doa4::jukebox::MenuZone::kOnlineMenu, false);
+  const uint32_t requested_page = base ? LoadU32(base, kOnlineRequestedPageAddr) : 0u;
+  SetMenuZone(IsOnlineLobbyPage(requested_page) ? doa4::jukebox::MenuZone::kOnlineLobby
+                                                : doa4::jukebox::MenuZone::kOnlineMenu,
+              false);
   __imp__sub_824AE570(ctx, base);
+}
+
+REX_HOOK_RAW(sub_824AEC78) {
+  SetMenuZone(doa4::jukebox::MenuZone::kOnlineLobby, false);
+  __imp__sub_824AEC78(ctx, base);
 }
 
 REX_HOOK_RAW(sub_8253D960) {

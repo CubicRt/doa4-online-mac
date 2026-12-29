@@ -223,8 +223,8 @@ void TestMenuAndSparringSlots() {
     r = engine.Resolve(char_sel, cfg, env.catalog, 11);
     CHECK(r.action == Resolution::Action::kPlayHostTrack);
 
-    // DOA Online menu / lobby slot (MenuZone::kOnlineMenu):
-    // kDefault falls back to menu_slot; kPinned / kPlaylist override DOA Online independently.
+    // DOA Online menu slot (MenuZone::kOnlineMenu): menus only, never online lobbies.
+    // kDefault falls back to menu_slot; kPinned / kPlaylist override DOA Online menus independently.
     const PlayContext online_menu{0x8000001fu, 0, 0, false, false, MenuZone::kOnlineMenu};
     cfg.menu_slot = {SlotMode::kPinned, "doa2u:bgm_doa2_tg"};
     cfg.online_slot = {SlotMode::kDefault, ""};
@@ -241,9 +241,16 @@ void TestMenuAndSparringSlots() {
     CHECK(r.action == Resolution::Action::kPlayHostTrack);
     CHECK(r.track_id == "doa2u:bgm_doa2_tg");
 
+    // Online Lobby (MenuZone::kOnlineLobby) ALWAYS keeps retail audio (neither online_slot nor menu_slot).
+    const PlayContext online_lobby{0x8000001fu, 0, 0, false, false, MenuZone::kOnlineLobby};
+    CHECK(engine.Resolve(online_lobby, cfg, env.catalog, 145).action ==
+          Resolution::Action::kKeepRetail);
+
     cfg.online_slot = {SlotMode::kPlaylist, ""};
     r = engine.Resolve(online_menu, cfg, env.catalog, 15);
     CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(engine.Resolve(online_lobby, cfg, env.catalog, 155).action ==
+          Resolution::Action::kKeepRetail);
     // Zack's Shop inside DOA Online still keeps retail.
     const PlayContext online_shop{kCueShop, 0, 0, false, false, MenuZone::kOnlineMenu};
     CHECK(engine.Resolve(online_shop, cfg, env.catalog, 16).action ==
