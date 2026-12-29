@@ -2884,6 +2884,8 @@ void TestTile2DBlocksFastAndPackers() {
       CHECK(!Tile2DBlocksFast(4u, 0u, dummy, sizeof(dummy), dummy, 16u, 1u, 2049u, 65536u));
       CHECK(!Tile2DBlocksFast(2u, 0u, dummy, sizeof(dummy), dummy, 4u, 1u, 2049u, 262144u));
       CHECK(!Tile2DBlocksFast(0u, 0u, dummy, sizeof(dummy), dummy, 1u, 1u, 33u, 0xFFFFFFFFu));
+      CHECK(!Tile2DBlocksFast(0u, 0u, dummy, sizeof(dummy), dummy, 1u, 1u, 1u, 0xFFFFFFFFu));
+      CHECK(!Tile2DBlocksFast(2u, 0u, dummy, sizeof(dummy), dummy, 4u, 1u, 1u, 0xFFFFFFE1u));
     }
   }
 

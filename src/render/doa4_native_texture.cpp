@@ -639,6 +639,9 @@ bool Tile2DFastDispatch(uint32_t bpb_log2,
           (std::numeric_limits<size_t>::max() - min_row_bytes) / src_row_bytes) {
     return false;
   }
+  if (tiled_pitch_texels > 0xFFFFFFE0u) {
+    return false;
+  }
   const uint64_t pitch_tiles =
       static_cast<uint64_t>(tiled_pitch_texels >> 5u) + ((tiled_pitch_texels & 31u) != 0u ? 1u : 0u);
   if (pitch_tiles == 0u || static_cast<uint64_t>(width) > pitch_tiles * 32ULL) {

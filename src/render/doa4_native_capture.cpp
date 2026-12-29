@@ -3597,8 +3597,7 @@ void CapturePhotoSaveMenuReadback(uint8_t* base, uint32_t menu_va, uint32_t stat
   if (driver->IsGpuDiscardActive() || rex::savestate::IsGpuDiscardActive()) {
     return;
   }
-  rex::IPhysicalMemory* phys = driver->PhysicalMemory();
-  if (phys == nullptr || !doa4::sdk::IsGuestMapped(menu_va, 0x18u, false)) {
+  if (driver->PhysicalMemory() == nullptr || !doa4::sdk::IsGuestMapped(menu_va, 0x18u, false)) {
     return;
   }
   const int32_t build_save_image =
@@ -3610,6 +3609,11 @@ void CapturePhotoSaveMenuReadback(uint8_t* base, uint32_t menu_va, uint32_t stat
   }
 
   auto readback_argb8888_tex = [&](uint32_t tex_va, uint32_t fallback_w, uint32_t fallback_h) {
+    Doa4NativeGraphicsDriver* cur_driver = ActiveNativeDriver();
+    if (cur_driver == nullptr || cur_driver->IsGpuDiscardActive() ||
+        rex::savestate::IsGpuDiscardActive()) {
+      return;
+    }
     if (tex_va == 0u || !doa4::sdk::IsGuestMapped(tex_va, 0x28u, false)) {
       return;
     }
@@ -3631,14 +3635,23 @@ void CapturePhotoSaveMenuReadback(uint8_t* base, uint32_t menu_va, uint32_t stat
       return;
     }
     std::vector<uint8_t> rgba8;
-    if (!driver->ReadbackRtAliasToRgba8(tex_va, w, h, rgba8)) {
+    if (!cur_driver->ReadbackRtAliasToRgba8(tex_va, w, h, rgba8)) {
+      return;
+    }
+    cur_driver = ActiveNativeDriver();
+    if (cur_driver == nullptr || cur_driver->IsGpuDiscardActive() ||
+        rex::savestate::IsGpuDiscardActive()) {
+      return;
+    }
+    rex::IPhysicalMemory* cur_phys = cur_driver->PhysicalMemory();
+    if (cur_phys == nullptr) {
       return;
     }
     std::vector<uint8_t> tiled(tiled_bytes, 0u);
     if (!PackRgba8ToXenosArgb8888Tiled(rgba8.data(), w, h, tiled.data(), tiled.size())) {
       return;
     }
-    auto span = phys->GetWritablePhysicalSpan(
+    auto span = cur_phys->GetWritablePhysicalSpan(
         rex::PhysicalRange{phys_base, static_cast<uint32_t>(tiled.size())});
     if (!span) {
       return;
@@ -3685,6 +3698,15 @@ void CapturePhotoAutofocusReadback(uint8_t* base) {
   std::vector<float> values;
   if (!driver->ReadbackRtAliasR32FBatch(tex_addrs, values) ||
       values.size() != kPhotoAutofocusPointCount) {
+    return;
+  }
+  driver = ActiveNativeDriver();
+  if (driver == nullptr || driver->IsGpuDiscardActive() ||
+      rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  phys = driver->PhysicalMemory();
+  if (phys == nullptr) {
     return;
   }
 
@@ -3747,6 +3769,15 @@ void CapturePhotoFocusDepthReadback(uint8_t* base) {
 
   float depth_val = 1.0f;
   if (!driver->ReadbackDepthSampleR32F(scene_depth_va, u, v, depth_val)) {
+    return;
+  }
+  driver = ActiveNativeDriver();
+  if (driver == nullptr || driver->IsGpuDiscardActive() ||
+      rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  phys = driver->PhysicalMemory();
+  if (phys == nullptr) {
     return;
   }
   auto span = phys->GetWritablePhysicalSpan(rex::PhysicalRange{phys_base, 4u});

@@ -3385,10 +3385,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           active_fmt = static_cast<int32_t>(kMainColorFormat);
         } else {
           const SDL_GPUTextureFormat sdl_fmt = ToSdlColorTargetFormat(device_, rt.format);
+          uint32_t target_rt_w = 0u;
+          uint32_t target_rt_h = 0u;
+          ComputeScaledAliasDims(rt.width, rt.height, render_w_, render_h_, target_rt_w,
+                                 target_rt_h);
           uint32_t new_w = 0u;
           uint32_t new_h = 0u;
           SDL_GPUTexture* off = GetOrCreateRenderTarget(
-              offscreen_rts_, rt.rt_guest_addr, rt.width, rt.height, static_cast<int32_t>(sdl_fmt),
+              offscreen_rts_, rt.rt_guest_addr, target_rt_w, target_rt_h,
+              static_cast<int32_t>(sdl_fmt),
               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &new_w, &new_h);
           if (off) {
             active_has_color = true;
@@ -3427,10 +3432,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           active_depth_guest_w = (ds.width > 0u) ? ds.width : 1280u;
           active_depth_guest_h = (ds.height > 0u) ? ds.height : 720u;
         } else {
+          uint32_t target_ds_w = 0u;
+          uint32_t target_ds_h = 0u;
+          ComputeScaledAliasDims(ds.width, ds.height, render_w_, render_h_, target_ds_w,
+                                 target_ds_h);
           uint32_t new_w = 0u;
           uint32_t new_h = 0u;
           SDL_GPUTexture* off_ds = GetOrCreateRenderTarget(
-              offscreen_depths_, ds.ds_guest_addr, ds.width, ds.height,
+              offscreen_depths_, ds.ds_guest_addr, target_ds_w, target_ds_h,
               static_cast<int32_t>(kMainDepthFormat),
               SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &new_w,
               &new_h);
@@ -3938,7 +3947,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         pkey.rast_key.enable_depth_clip = draw.raster_key.enable_depth_clip;
         pkey.topology = draw.topology;
         uint8_t slope_scale = 1u;
-        if (draw.raster_key.enable_depth_bias && has_depth && active_depth_tex == main_depth_) {
+        if (draw.raster_key.enable_depth_bias && has_depth &&
+            (active_depth_w > active_depth_guest_w || active_depth_h > active_depth_guest_h)) {
           const uint32_t sx = active_depth_w / std::max<uint32_t>(active_depth_guest_w, 1u);
           const uint32_t sy = active_depth_h / std::max<uint32_t>(active_depth_guest_h, 1u);
           slope_scale = static_cast<uint8_t>(std::clamp<uint32_t>(std::max(sx, sy), 1u, 8u));
