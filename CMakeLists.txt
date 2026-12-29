@@ -40,6 +40,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_stage_tiers_hooks.cpp
     src/doa4_doa2u_stages.cpp
     src/doa4_doa2u_stage_library.cpp
+    src/doa4_doa2u_stage_select.cpp
     src/doa4_doa2u_stage_motion.cpp
     src/doa4_doa2u_stage_tables.cpp
     src/doa4_host_sfx.cpp

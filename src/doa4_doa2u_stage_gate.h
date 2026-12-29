@@ -11,15 +11,17 @@
 namespace doa4::doa2u_stages {
 
 struct StageGateInput {
-  bool np_online = false;          // a direct-netplay session: doa4::np::Online()
-  bool rpo_in_room = false;        // inside a DOA ONLINE room: doa4::rpo::gate::InRoom()
-  bool vanilla = false;            // the unmodified game was asked for: doa4::vanilla::Running()
-  bool lobby_process = false;      // StageProcess below, fixed when the game starts
-  uint32_t guest_online_word = 0;  // the game's own word, not 0 while it is in one of its online modes
+  bool np_online = false;           // a direct-netplay session: doa4::np::Online()
+  bool rpo_in_room = false;         // inside a DOA ONLINE room: doa4::rpo::gate::InRoom()
+  bool rpo_room_stages_ok = false;  // inside that room, every member shares matching DOA2U stages
+  bool vanilla = false;             // the unmodified game was asked for: doa4::vanilla::Running()
+  bool lobby_process = false;       // StageProcess below, fixed when the game starts
+  uint32_t guest_online_word = 0;   // the game's own word, not 0 while it is in one of its online modes
 };
 
 constexpr bool StagesAllowed(const StageGateInput& g) {
-  return g.lobby_process && !g.np_online && !g.rpo_in_room && !g.vanilla && g.guest_online_word == 0u;
+  return g.lobby_process && !g.np_online && !g.vanilla &&
+         ((!g.rpo_in_room && g.guest_online_word == 0u) || (g.rpo_in_room && g.rpo_room_stages_ok));
 }
 
 // Test builds only (CMake option DOA4_STAGES_TEST_NP, never in a release): the variable DOA4_STAGES_TEST_NP=1 lets a

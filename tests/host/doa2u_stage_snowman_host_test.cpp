@@ -18,6 +18,7 @@ int checks = 0, failures = 0;
   } while (0)
 
 using doa4::doa2u_stages::SnowmanDice;
+using doa4::doa2u_stages::SnowmanOnlineRound;
 
 constexpr uint8_t kVersus = 7u;
 
@@ -92,6 +93,42 @@ void Modes() {
   for (int r = 0; r < 200; ++r) CHECK(a.NextRound(kVersus) == b.NextRound(kVersus));
 }
 
+void OnlineRoundHash() {
+  // Deterministic across identical (match_id, round_index, mode).
+  for (uint64_t mid : {uint64_t(0), uint64_t(1), uint64_t(0x123456789ABCDEF0ull)}) {
+    for (uint32_t r = 0; r < 32u; ++r) {
+      const bool first = SnowmanOnlineRound(mid, r, kVersus);
+      CHECK(first == SnowmanOnlineRound(mid, r, kVersus));
+      // Story (3), Sparring (9), and Command Training (10) never spawn a snowman.
+      CHECK(!SnowmanOnlineRound(mid, r, 3u));
+      CHECK(!SnowmanOnlineRound(mid, r, 9u));
+      CHECK(!SnowmanOnlineRound(mid, r, 10u));
+      // Time Attack (4) and Survival (6) match Versus.
+      CHECK(SnowmanOnlineRound(mid, r, 4u) == first);
+      CHECK(SnowmanOnlineRound(mid, r, 6u) == first);
+    }
+  }
+  // Exact SplitMix64 reference check for one sample.
+  {
+    const uint64_t mid = 0xDEADBEEFCAFEC0DEull;
+    const uint32_t r = 7u;
+    uint64_t v = mid ^ (static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ull);
+    v += 0x9E3779B97F4A7C15ull;
+    v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ull;
+    v = (v ^ (v >> 27)) * 0x94D049BB133111EBull;
+    const uint64_t h = v ^ (v >> 31);
+    CHECK(SnowmanOnlineRound(mid, r, kVersus) == ((h & 0xFu) == 0u));
+  }
+  // ~1/16 across 4096 (match_id, round) inputs: expected 256, stddev 15.5, ±5 sigma = [178, 334].
+  int hits = 0;
+  for (uint32_t m = 0; m < 512u; ++m) {
+    for (uint32_t r = 0; r < 8u; ++r) {
+      hits += SnowmanOnlineRound(0x50000000ull + m, r, kVersus) ? 1 : 0;
+    }
+  }
+  CHECK(hits > 178 && hits < 334);
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +140,7 @@ int main() {
   ManyRounds();
   ScriptedRunsAreAllTheSame();
   Modes();
+  OnlineRoundHash();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }

@@ -75,6 +75,18 @@ void TheTestSwitchKeepsTheRest() {
   CHECK(!StagesAllowed({.lobby_process = own, .guest_online_word = 1u}));
 }
 
+void OnlineRoomWithSharedStages() {
+  CHECK(StagesAllowed({.rpo_in_room = true, .rpo_room_stages_ok = true, .lobby_process = true}));
+  CHECK(StagesAllowed(
+      {.rpo_in_room = true, .rpo_room_stages_ok = true, .lobby_process = true, .guest_online_word = 1u}));
+  CHECK(!StagesAllowed({.rpo_in_room = true, .rpo_room_stages_ok = false, .lobby_process = true}));
+  CHECK(!StagesAllowed({.np_online = true, .rpo_in_room = true, .rpo_room_stages_ok = true, .lobby_process = true}));
+  CHECK(!StagesAllowed({.rpo_in_room = true, .rpo_room_stages_ok = true, .vanilla = true, .lobby_process = true}));
+  CHECK(!StagesAllowed({.rpo_in_room = true, .rpo_room_stages_ok = true, .lobby_process = false}));
+  CHECK(!StagesAllowed(
+      {.rpo_in_room = false, .rpo_room_stages_ok = true, .lobby_process = true, .guest_online_word = 1u}));
+}
+
 }  // namespace
 
 int main() {
@@ -83,6 +95,7 @@ int main() {
   TheTestSwitch();
   WhichProcessListsStages();
   TheTestSwitchKeepsTheRest();
+  OnlineRoomWithSharedStages();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }
