@@ -141925,27 +141925,6 @@ index 4a381ac5..5546a779 100644
    if (!Enable(setup)) {
      return false;
    }
-diff --git a/src/gpu/xenos/xenos_settings.h b/src/gpu/xenos/xenos_settings.h
-index 8c988aaf..f95d761d 100644
---- a/src/gpu/xenos/xenos_settings.h
-+++ b/src/gpu/xenos/xenos_settings.h
-@@ -12,6 +12,7 @@
- 
- #include <string>
- 
-+#include <rex/platform.h>
- #include <rex/setting.h>
- #include <rex/types.h>
- 
-@@ -95,7 +96,7 @@ class XenosSettings : public SettingOwner {
-       "stutter but may cause brief visual artifacts while pipelines are being prepared");
-   REX_SETTING(bool, native_2x_msaa, true, "Enable native 2x MSAA");
-   REX_SETTING(
--      bool, force_1x_msaa, false,
-+      bool, force_1x_msaa, bool(REX_PLATFORM_MAC),
-       "Draw guest 2x MSAA render targets as 1x (faster on lower-end GPUs; rougher 3D edges)",
-       kRequiresRestart);
-   REX_SETTING(bool, depth_float24_round, false, "Round float24 depth values");
 diff --git a/src/hid/input_system.cpp b/src/hid/input_system.cpp
 index 5f42dfe7..200243b9 100644
 --- a/src/hid/input_system.cpp

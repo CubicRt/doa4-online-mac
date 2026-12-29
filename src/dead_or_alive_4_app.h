@@ -1024,10 +1024,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
-    #if defined(__APPLE__)
-    (void)settings.SetText(rex::SettingLayer::kTitle,
-                           "gpu.xenos.force_1x_msaa", "true");
-    #endif
     // Metal allocates and resolves all attachments at the draw scale.
     // Keep the shared pitch and clear calculations in the same units.
 #if defined(__APPLE__)

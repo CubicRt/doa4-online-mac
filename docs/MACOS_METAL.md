@@ -375,7 +375,7 @@ XE_METAL_SCENE_STRIPS=0 XE_METAL_RGBA8_STRIP=0 ./tools/run_macos.sh
 ```
 
 Set render scale to 2× in Graphics and restart for 2560×1440. Fresh Mac
-installations default to single sampling. To enable 2× MSAA, uncheck
+installations default to native 2× MSAA. To reduce GPU load, check
 “Disable 2x MSAA” in Game → Video → Anti-aliasing and restart. Saved
 choices take precedence over this default.
 
