@@ -11,6 +11,7 @@
 #include <fstream>
 #include <functional>
 #include <thread>
+#include <unordered_set>
 
 #include <rex/memory.h>
 #include <rex/xenos/ucode.h>
@@ -39,6 +40,13 @@ constexpr uint32_t kMaxCachedSamplers = 64u;
 constexpr uint32_t kMaxCachedVfetchBuffers = 32u;
 constexpr uint32_t kMaxCachedSemantics = 64u;
 
+constexpr uint32_t kVariantManifestMagic = 0x4D563444u;  // 'D4VM' little-endian bytes.
+constexpr uint32_t kVariantManifestFormatVersion = 1u;
+constexpr uint32_t kVariantManifestHeaderBytes = 24u;
+constexpr uint32_t kMaxVariantManifestFileBytes = 16u * 1024u * 1024u;
+constexpr uint32_t kMaxVariantManifestElements = 32u;
+constexpr uint32_t kMaxVariantManifestSemantics = 32u;
+
 constexpr uint32_t kVsObjMicrocodeOff = 0x28u;
 constexpr uint32_t kVsObjVfetchCountOff = 0x34u;
 constexpr uint32_t kVsObjVfetchDescsOff = 0x38u;
@@ -50,6 +58,11 @@ constexpr uint32_t kPsObjContainerHdrOff = 0x34u;
 uint32_t ReadBeU32(const uint8_t* p) noexcept {
   return (static_cast<uint32_t>(p[0]) << 24u) | (static_cast<uint32_t>(p[1]) << 16u) |
          (static_cast<uint32_t>(p[2]) << 8u) | static_cast<uint32_t>(p[3]);
+}
+
+uint16_t ReadLeU16(const uint8_t* p) noexcept {
+  return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) |
+                               (static_cast<uint32_t>(p[1]) << 8u));
 }
 
 uint32_t ReadLeU32(const uint8_t* p) noexcept {
@@ -540,6 +553,105 @@ bool LoadFromDiskCache(const std::filesystem::path& path,
   return true;
 }
 
+bool WriteFileAtomic(const std::filesystem::path& final_path,
+                     const std::vector<uint8_t>& file_bytes) {
+  static std::atomic<uint64_t> s_tmp_seq{0};
+#ifdef _WIN32
+  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+  const unsigned long pid = 0ul;
+#endif
+  const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
+  const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+  std::filesystem::path tmp_path = final_path;
+  tmp_path += ".tmp." + std::to_string(pid) + "." + std::to_string(tid_hash) + "." +
+              std::to_string(seq);
+
+  std::error_code ec;
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return false;
+    }
+    if (!file_bytes.empty()) {
+      ofs.write(reinterpret_cast<const char*>(file_bytes.data()),
+                static_cast<std::streamsize>(file_bytes.size()));
+    }
+    ofs.flush();
+    if (!ofs.good()) {
+      ofs.close();
+      std::filesystem::remove(tmp_path, ec);
+      return false;
+    }
+  }
+  std::filesystem::rename(tmp_path, final_path, ec);
+  if (ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    return false;
+  }
+  return true;
+}
+
+bool CanonicalizeVariantEntry(const ShaderVariantManifestEntry& in,
+                              ShaderVariantManifestEntry& out) {
+  ShaderVariantManifestEntry norm{};
+  norm.ucode_hash = in.ucode_hash;
+  norm.has_decl = in.has_decl;
+  if (in.has_decl) {
+    if (in.decl.element_count > kMaxVariantManifestElements) {
+      return false;
+    }
+    norm.decl.element_count = in.decl.element_count;
+    for (uint32_t i = 0u; i < in.decl.element_count; ++i) {
+      norm.decl.elements[i] = in.decl.elements[i];
+    }
+    std::memcpy(norm.decl.stream_strides_dwords, in.decl.stream_strides_dwords,
+                sizeof(norm.decl.stream_strides_dwords));
+  }
+  norm.force_positional_interp = in.force_positional_interp;
+  norm.filter_vs_to_ps_semantics = in.filter_vs_to_ps_semantics;
+  if (in.filter_vs_to_ps_semantics) {
+    norm.ps_required_semantics = in.ps_required_semantics;
+    std::sort(norm.ps_required_semantics.begin(), norm.ps_required_semantics.end());
+    norm.ps_required_semantics.erase(
+        std::unique(norm.ps_required_semantics.begin(), norm.ps_required_semantics.end()),
+        norm.ps_required_semantics.end());
+    if (norm.ps_required_semantics.size() > kMaxVariantManifestSemantics) {
+      return false;
+    }
+  }
+  out = std::move(norm);
+  return true;
+}
+
+struct VariantManifestEntryHash {
+  size_t operator()(const ShaderVariantManifestEntry& e) const noexcept {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    auto mix_u8 = [&h](uint8_t b) noexcept {
+      h ^= static_cast<uint64_t>(b);
+      h *= 0x100000001B3ULL;
+    };
+    auto mix_u64 = [&mix_u8](uint64_t v) noexcept {
+      for (uint32_t i = 0u; i < 8u; ++i) {
+        mix_u8(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+      }
+    };
+    mix_u64(e.ucode_hash.Low64());
+    mix_u8(static_cast<uint8_t>((e.has_decl ? 1u : 0u) |
+                                (e.force_positional_interp ? 2u : 0u) |
+                                (e.filter_vs_to_ps_semantics ? 4u : 0u)));
+    if (e.has_decl) {
+      mix_u64(e.decl.ComputeHash());
+    }
+    mix_u8(static_cast<uint8_t>(e.ps_required_semantics.size()));
+    for (uint8_t sem : e.ps_required_semantics) {
+      mix_u8(sem);
+    }
+    return static_cast<size_t>(h);
+  }
+};
+
 void SaveToDiskCacheAtomic(const std::filesystem::path& final_path,
                            XenosShaderStage stage,
                            const CompiledTier2Shader& shader) {
@@ -589,38 +701,7 @@ void SaveToDiskCacheAtomic(const std::filesystem::path& final_path,
   AppendU32Le(file_bytes, crc);
   file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
 
-  static std::atomic<uint64_t> s_tmp_seq{0};
-#ifdef _WIN32
-  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-#else
-  const unsigned long pid = 0ul;
-#endif
-  const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
-  const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-  std::filesystem::path tmp_path = final_path;
-  tmp_path += ".tmp." + std::to_string(pid) + "." + std::to_string(tid_hash) + "." +
-              std::to_string(seq);
-
-  std::error_code ec;
-  {
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-      return;
-    }
-    ofs.write(reinterpret_cast<const char*>(file_bytes.data()),
-              static_cast<std::streamsize>(file_bytes.size()));
-    ofs.flush();
-    if (!ofs.good()) {
-      ofs.close();
-      std::filesystem::remove(tmp_path, ec);
-      return;
-    }
-  }
-  std::filesystem::rename(tmp_path, final_path, ec);
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-  }
+  (void)WriteFileAtomic(final_path, file_bytes);
 }
 
 #ifdef _WIN32
@@ -819,6 +900,210 @@ bool ParseGuestShaderRuntimeObject(const uint8_t* guest_base,
   return true;
 }
 
+bool SaveShaderVariantManifest(const std::filesystem::path& path,
+                               std::span<const ShaderVariantManifestEntry> entries) {
+  if (path.empty()) {
+    return false;
+  }
+
+  std::vector<ShaderVariantManifestEntry> unique_entries;
+  unique_entries.reserve(std::min<size_t>(entries.size(), kMaxVariantManifestEntries));
+  std::unordered_set<ShaderVariantManifestEntry, VariantManifestEntryHash> seen;
+  seen.reserve(std::min<size_t>(entries.size(), kMaxVariantManifestEntries));
+
+  for (const ShaderVariantManifestEntry& raw_entry : entries) {
+    ShaderVariantManifestEntry norm{};
+    if (!CanonicalizeVariantEntry(raw_entry, norm)) {
+      return false;
+    }
+    if (unique_entries.size() >= kMaxVariantManifestEntries) {
+      continue;
+    }
+    if (seen.insert(norm).second) {
+      unique_entries.push_back(std::move(norm));
+    }
+  }
+
+  std::vector<uint8_t> payload;
+  payload.reserve(unique_entries.size() * 64u);
+  for (const ShaderVariantManifestEntry& e : unique_entries) {
+    payload.insert(payload.end(), e.ucode_hash.bytes, e.ucode_hash.bytes + 32u);
+    const uint8_t flags = static_cast<uint8_t>((e.has_decl ? 0x01u : 0u) |
+                                               (e.force_positional_interp ? 0x02u : 0u) |
+                                               (e.filter_vs_to_ps_semantics ? 0x04u : 0u));
+    const uint8_t elem_count =
+        e.has_decl ? static_cast<uint8_t>(e.decl.element_count) : static_cast<uint8_t>(0u);
+    const uint8_t sem_count = static_cast<uint8_t>(e.ps_required_semantics.size());
+    AppendU8(payload, flags);
+    AppendU8(payload, elem_count);
+    AppendU8(payload, sem_count);
+    AppendU8(payload, 0u);
+    if (e.has_decl) {
+      payload.insert(payload.end(), e.decl.stream_strides_dwords,
+                     e.decl.stream_strides_dwords + 16u);
+      for (uint32_t i = 0u; i < e.decl.element_count; ++i) {
+        const GuestVertexElement& el = e.decl.elements[i];
+        AppendU16Le(payload, el.stream);
+        AppendU16Le(payload, el.offset);
+        AppendU32Le(payload, el.type);
+        AppendU8(payload, el.method);
+        AppendU8(payload, el.usage);
+        AppendU8(payload, el.usage_index);
+      }
+    }
+    if (sem_count > 0u) {
+      payload.insert(payload.end(), e.ps_required_semantics.begin(),
+                     e.ps_required_semantics.end());
+    }
+  }
+
+  if (payload.size() > kMaxVariantManifestFileBytes - kVariantManifestHeaderBytes) {
+    return false;
+  }
+
+  std::vector<uint8_t> file_bytes;
+  file_bytes.reserve(kVariantManifestHeaderBytes + payload.size());
+  AppendU32Le(file_bytes, kVariantManifestMagic);
+  AppendU32Le(file_bytes, kVariantManifestFormatVersion);
+  AppendU32Le(file_bytes, kTranslatorVersion);
+  AppendU32Le(file_bytes, static_cast<uint32_t>(unique_entries.size()));
+  AppendU32Le(file_bytes, static_cast<uint32_t>(payload.size()));
+  const uint32_t crc_hdr = ComputeCrc32(file_bytes.data(), 20u);
+  const uint32_t crc = FinalizeCrc32(ComputeCrc32(payload.data(), payload.size(), crc_hdr));
+  AppendU32Le(file_bytes, crc);
+  file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
+
+  if (!path.parent_path().empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+  }
+  return WriteFileAtomic(path, file_bytes);
+}
+
+bool LoadShaderVariantManifest(const std::filesystem::path& path,
+                               std::vector<ShaderVariantManifestEntry>& out_entries) {
+  if (path.empty()) {
+    return false;
+  }
+  std::error_code ec;
+  const uint64_t fsize = std::filesystem::file_size(path, ec);
+  if (ec || fsize < kVariantManifestHeaderBytes || fsize > kMaxVariantManifestFileBytes) {
+    return false;
+  }
+
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  std::vector<uint8_t> raw(static_cast<size_t>(fsize));
+  if (!ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(fsize))) {
+    return false;
+  }
+
+  const uint32_t magic = ReadLeU32(raw.data() + 0u);
+  const uint32_t format_version = ReadLeU32(raw.data() + 4u);
+  const uint32_t translator_version = ReadLeU32(raw.data() + 8u);
+  const uint32_t entry_count = ReadLeU32(raw.data() + 12u);
+  const uint32_t payload_size = ReadLeU32(raw.data() + 16u);
+  const uint32_t stored_crc = ReadLeU32(raw.data() + 20u);
+  if (magic != kVariantManifestMagic || format_version != kVariantManifestFormatVersion ||
+      translator_version != kTranslatorVersion || entry_count > kMaxVariantManifestEntries ||
+      static_cast<uint64_t>(kVariantManifestHeaderBytes) + static_cast<uint64_t>(payload_size) !=
+          fsize) {
+    return false;
+  }
+
+  uint32_t crc_state = ComputeCrc32(raw.data(), 20u);
+  crc_state = ComputeCrc32(raw.data() + kVariantManifestHeaderBytes, payload_size, crc_state);
+  if (FinalizeCrc32(crc_state) != stored_crc) {
+    return false;
+  }
+
+  const uint8_t* p = raw.data() + kVariantManifestHeaderBytes;
+  const uint8_t* const end = p + payload_size;
+  auto need = [&](size_t n) noexcept { return static_cast<size_t>(end - p) >= n; };
+
+  std::vector<ShaderVariantManifestEntry> loaded;
+  loaded.reserve(entry_count);
+  std::unordered_set<ShaderVariantManifestEntry, VariantManifestEntryHash> seen;
+  seen.reserve(entry_count);
+
+  for (uint32_t idx = 0u; idx < entry_count; ++idx) {
+    if (!need(36u)) {
+      return false;
+    }
+    ShaderVariantManifestEntry raw_entry{};
+    std::memcpy(raw_entry.ucode_hash.bytes, p, 32u);
+    p += 32u;
+    const uint8_t flags = p[0];
+    const uint8_t elem_count = p[1];
+    const uint8_t sem_count = p[2];
+    const uint8_t reserved = p[3];
+    p += 4u;
+
+    if ((flags & ~0x07u) != 0u || reserved != 0u) {
+      return false;
+    }
+    raw_entry.has_decl = (flags & 0x01u) != 0u;
+    raw_entry.force_positional_interp = (flags & 0x02u) != 0u;
+    raw_entry.filter_vs_to_ps_semantics = (flags & 0x04u) != 0u;
+
+    if (!raw_entry.has_decl) {
+      if (elem_count != 0u) {
+        return false;
+      }
+    } else {
+      if (elem_count > kMaxVariantManifestElements) {
+        return false;
+      }
+      const size_t decl_bytes = 16u + static_cast<size_t>(elem_count) * 11u;
+      if (!need(decl_bytes)) {
+        return false;
+      }
+      std::memcpy(raw_entry.decl.stream_strides_dwords, p, 16u);
+      p += 16u;
+      raw_entry.decl.element_count = elem_count;
+      for (uint32_t e = 0u; e < elem_count; ++e) {
+        GuestVertexElement& el = raw_entry.decl.elements[e];
+        el.stream = ReadLeU16(p + 0u);
+        el.offset = ReadLeU16(p + 2u);
+        el.type = ReadLeU32(p + 4u);
+        el.method = p[8];
+        el.usage = p[9];
+        el.usage_index = p[10];
+        p += 11u;
+      }
+    }
+
+    if (!raw_entry.filter_vs_to_ps_semantics) {
+      if (sem_count != 0u) {
+        return false;
+      }
+    } else {
+      if (sem_count > kMaxVariantManifestSemantics || !need(sem_count)) {
+        return false;
+      }
+      raw_entry.ps_required_semantics.assign(p, p + sem_count);
+      p += sem_count;
+    }
+
+    ShaderVariantManifestEntry norm{};
+    if (!CanonicalizeVariantEntry(raw_entry, norm)) {
+      return false;
+    }
+    if (seen.insert(norm).second) {
+      loaded.push_back(std::move(norm));
+    }
+  }
+
+  if (p != end) {
+    return false;
+  }
+
+  out_entries = std::move(loaded);
+  return true;
+}
+
 void NativeShaderCache::SetCacheDirectory(std::filesystem::path dir) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (dir.empty()) {
@@ -828,6 +1113,11 @@ void NativeShaderCache::SetCacheDirectory(std::filesystem::path dir) {
   cache_dir_ = dir / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
   std::error_code ec;
   std::filesystem::create_directories(cache_dir_, ec);
+}
+
+std::filesystem::path NativeShaderCache::GetCacheDirectory() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return cache_dir_;
 }
 
 bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,

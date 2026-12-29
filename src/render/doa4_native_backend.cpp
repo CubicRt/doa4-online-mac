@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -20,7 +19,6 @@
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
 
-#include "doa4_sdk.h"
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_shaders.h"
 #include "render/doa4_native_ucode_hlsl.h"
@@ -42,7 +40,7 @@ constexpr uint32_t kMaxVsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
-constexpr size_t kMaxPrewarmQueueSize = 256u;
+constexpr size_t kMaxPrewarmQueueSize = 1024u;
 constexpr uint64_t kMaxBufferCacheBytes = 512ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTextureCacheBytes = 512ull * 1024ull * 1024ull;
 constexpr uint32_t kClearColorMask = 0x0Fu;
@@ -604,6 +602,15 @@ size_t Doa4NativeBackend::Tier2ShaderKeyHash::operator()(const Tier2ShaderKey& k
   return hash;
 }
 
+size_t Doa4NativeBackend::ReadyDrawShaderKeyHash::operator()(
+    const ReadyDrawShaderKey& k) const noexcept {
+  size_t hash = Fnv1aInit();
+  hash = HashU32(hash, k.vs_handle);
+  hash = HashU32(hash, k.ps_handle);
+  hash = HashU64(hash, k.decl_hash);
+  return hash;
+}
+
 Doa4NativeBackend::~Doa4NativeBackend() {
   Shutdown();
 }
@@ -666,8 +673,124 @@ SDL_GPUTexture* Doa4NativeBackend::GetFallbackTextureForDim(uint8_t dim) const n
   return white_tex_;
 }
 
+void Doa4NativeBackend::SetAnisoOverride(int32_t aniso_override) noexcept {
+  aniso_override_.store(std::clamp<int32_t>(aniso_override, -1, 5), std::memory_order_relaxed);
+}
+
 void Doa4NativeBackend::SetShaderCacheDir(const std::filesystem::path& shader_cache_dir) {
   shader_cache_.SetCacheDirectory(shader_cache_dir);
+  const std::filesystem::path version_dir = shader_cache_.GetCacheDirectory();
+  if (version_dir.empty()) {
+    std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+    variant_manifest_path_.clear();
+    variant_manifest_loaded_ = false;
+    return;
+  }
+
+  const std::filesystem::path manifest_path = version_dir / "variants.bin";
+  {
+    std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+    if (variant_manifest_loaded_ && variant_manifest_path_ == manifest_path) {
+      return;
+    }
+  }
+
+  std::vector<ShaderVariantManifestEntry> loaded;
+  (void)LoadShaderVariantManifest(manifest_path, loaded);
+
+  std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+  variant_manifest_path_ = manifest_path;
+  variant_manifest_loaded_ = true;
+  for (ShaderVariantManifestEntry& entry : loaded) {
+    if (variant_manifest_total_entries_ >= kMaxVariantManifestEntries) {
+      break;
+    }
+    auto& vec = variant_manifest_[entry.ucode_hash];
+    bool dup = false;
+    for (const ShaderVariantManifestEntry& existing : vec) {
+      if (existing == entry) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) {
+      vec.push_back(std::move(entry));
+      ++variant_manifest_total_entries_;
+    }
+  }
+}
+
+void Doa4NativeBackend::RecordObservedVsVariant(const Sha256Digest& ucode_hash,
+                                                const GuestVertexDeclKey* decl,
+                                                bool force_positional_interp,
+                                                bool filter_vs_to_ps_semantics,
+                                                const std::vector<uint8_t>& ps_required_sems) {
+  ShaderVariantManifestEntry entry{};
+  entry.ucode_hash = ucode_hash;
+  entry.has_decl = (decl != nullptr);
+  if (decl != nullptr) {
+    if (decl->element_count > 32u) {
+      return;
+    }
+    entry.decl.element_count = decl->element_count;
+    for (uint32_t i = 0u; i < decl->element_count; ++i) {
+      entry.decl.elements[i] = decl->elements[i];
+    }
+    std::memcpy(entry.decl.stream_strides_dwords, decl->stream_strides_dwords,
+                sizeof(entry.decl.stream_strides_dwords));
+  }
+  entry.force_positional_interp = force_positional_interp;
+  entry.filter_vs_to_ps_semantics = filter_vs_to_ps_semantics;
+  if (filter_vs_to_ps_semantics) {
+    entry.ps_required_semantics = ps_required_sems;
+    std::sort(entry.ps_required_semantics.begin(), entry.ps_required_semantics.end());
+    entry.ps_required_semantics.erase(
+        std::unique(entry.ps_required_semantics.begin(), entry.ps_required_semantics.end()),
+        entry.ps_required_semantics.end());
+    if (entry.ps_required_semantics.size() > 32u) {
+      return;
+    }
+  }
+
+  std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+  auto& vec = variant_manifest_[ucode_hash];
+  for (const ShaderVariantManifestEntry& existing : vec) {
+    if (existing == entry) {
+      return;
+    }
+  }
+  if (variant_manifest_total_entries_ >= kMaxVariantManifestEntries) {
+    return;
+  }
+  vec.push_back(std::move(entry));
+  ++variant_manifest_total_entries_;
+  variant_manifest_dirty_ = true;
+}
+
+void Doa4NativeBackend::FlushVariantManifest() {
+  std::filesystem::path path;
+  std::vector<ShaderVariantManifestEntry> entries;
+  {
+    std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+    if (!variant_manifest_dirty_ || variant_manifest_path_.empty()) {
+      return;
+    }
+    path = variant_manifest_path_;
+    entries.reserve(variant_manifest_total_entries_);
+    for (const auto& [hash, vec] : variant_manifest_) {
+      (void)hash;
+      for (const ShaderVariantManifestEntry& e : vec) {
+        entries.push_back(e);
+      }
+    }
+    variant_manifest_dirty_ = false;
+  }
+  if (!SaveShaderVariantManifest(path, entries)) {
+    std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+    if (variant_manifest_path_ == path) {
+      variant_manifest_dirty_ = true;
+    }
+  }
 }
 
 void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader shader) {
@@ -682,6 +805,7 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
       pending_shader_evictions_.push_back(handle);
     }
     guest_shaders_[handle] = GuestShaderEntry{ptr, gen};
+    guest_shaders_version_.fetch_add(1u, std::memory_order_release);
   }
   if (ptr->stage == XenosShaderStage::kPixel) {
     bool notify = false;
@@ -699,6 +823,43 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
     if (notify) {
       prewarm_cv_.notify_one();
     }
+  } else if (ptr->stage == XenosShaderStage::kVertex) {
+    std::vector<ShaderVariantManifestEntry> variants;
+    {
+      std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+      if (auto it = variant_manifest_.find(ptr->ucode_hash); it != variant_manifest_.end()) {
+        variants = it->second;
+      }
+    }
+    if (!variants.empty()) {
+      size_t pushed = 0u;
+      {
+        std::lock_guard<std::mutex> lock(prewarm_mutex_);
+        if (!prewarm_stop_ && !prewarm_workers_.empty()) {
+          for (const ShaderVariantManifestEntry& v : variants) {
+            if (prewarm_queue_.size() >= kMaxPrewarmQueueSize) {
+              break;
+            }
+            PrewarmJob job;
+            job.parsed = ptr;
+            job.has_decl = v.has_decl;
+            if (v.has_decl) {
+              job.decl = v.decl;
+            }
+            job.force_positional_interp = v.force_positional_interp;
+            job.filter_vs_to_ps_semantics = v.filter_vs_to_ps_semantics;
+            job.ps_required_sems = v.ps_required_semantics;
+            prewarm_queue_.push_back(std::move(job));
+            ++pushed;
+          }
+        }
+      }
+      if (pushed == 1u) {
+        prewarm_cv_.notify_one();
+      } else if (pushed > 1u) {
+        prewarm_cv_.notify_all();
+      }
+    }
   }
 }
 
@@ -709,6 +870,7 @@ void Doa4NativeBackend::EvictGuestShader(uint32_t handle) {
   std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
   guest_shaders_.erase(handle);
   pending_shader_evictions_.push_back(handle);
+  guest_shaders_version_.fetch_add(1u, std::memory_order_release);
 }
 
 void Doa4NativeBackend::ClearGuestShaders() {
@@ -719,6 +881,7 @@ void Doa4NativeBackend::ClearGuestShaders() {
       pending_shader_evictions_.push_back(handle);
     }
     guest_shaders_.clear();
+    guest_shaders_version_.fetch_add(1u, std::memory_order_release);
   }
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
@@ -819,8 +982,12 @@ void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
 
   if (job.parsed) {
     const GuestVertexDeclKey* decl_ptr = job.has_decl ? &job.decl : nullptr;
-    (void)shader_cache_.GetOrCompile(*job.parsed, decl_ptr, 0u, job.force_positional_interp,
-                                     job.filter_vs_to_ps_semantics, job.ps_required_sems);
+    const CompiledTier2Shader res =
+        shader_cache_.GetOrCompile(*job.parsed, decl_ptr, 0u, job.force_positional_interp,
+                                   job.filter_vs_to_ps_semantics, job.ps_required_sems);
+    if (job.out_ok != nullptr) {
+      *job.out_ok = (res.ok && !res.dxbc.empty()) ? 1u : 0u;
+    }
   }
 }
 
@@ -875,6 +1042,36 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
   if (d3d.draws_3d.empty()) {
     return;
   }
+
+  auto make_ready_key = [](const Draw3DCmd& draw) noexcept -> ReadyDrawShaderKey {
+    const uint64_t eff_decl_hash =
+        (draw.decl_hash != 0u && draw.decl.element_count > 0u) ? draw.decl_hash : 0u;
+    return ReadyDrawShaderKey{draw.vs_handle, draw.ps_handle, eff_decl_hash};
+  };
+
+  // Warm-frame O(1) fast-path: invalidate on any guest shader register/evict/clear, then
+  // skip all mutexes, allocations, and sorting when every draw combo is already ready.
+  const uint64_t cur_ver = guest_shaders_version_.load(std::memory_order_acquire);
+  if (cur_ver != ready_shader_combos_version_) {
+    ready_draw_shader_combos_.clear();
+    ready_shader_combos_version_ = cur_ver;
+  }
+  if (!ready_draw_shader_combos_.empty()) {
+    bool all_ready = true;
+    for (const Draw3DCmd& draw : d3d.draws_3d) {
+      if (draw.raster_key.cull_mode == 3u) {
+        continue;
+      }
+      if (!ready_draw_shader_combos_.contains(make_ready_key(draw))) {
+        all_ready = false;
+        break;
+      }
+    }
+    if (all_ready) {
+      return;
+    }
+  }
+
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
     if (prewarm_workers_.empty()) {
@@ -901,9 +1098,11 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
   std::unordered_set<Tier2ShaderKey, Tier2ShaderKeyHash> seen_ps;
   std::vector<PrewarmJob> ps_jobs;
   std::vector<PsToMaterialize> ps_to_materialize;
+  uint64_t snapshot_ver = 0u;
 
   {
     std::lock_guard<std::mutex> lock(guest_shaders_mutex_);
+    snapshot_ver = guest_shaders_version_.load(std::memory_order_relaxed);
     for (const Draw3DCmd& draw : d3d.draws_3d) {
       if (draw.raster_key.cull_mode == 3u) {
         continue;
@@ -959,8 +1158,24 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
     (void)GetOrCompileTier2Shader(item.handle, item.guest, nullptr, 0u, item.force_pos, false, {});
   }
 
-  std::unordered_set<Tier2ShaderKey, Tier2ShaderKeyHash> seen_vs;
+  struct PendingReadyCombo {
+    ReadyDrawShaderKey key{};
+    int32_t vs_job_index = -1;  // -1 = already valid in tier2_vs_cache_
+  };
+  struct VsBatchVariantRecord {
+    Sha256Digest ucode_hash{};
+    bool has_decl = false;
+    GuestVertexDeclKey decl{};
+    bool force_pos = false;
+    std::vector<uint8_t> ps_required_sems;
+  };
+
+  std::unordered_map<Tier2ShaderKey, int32_t, Tier2ShaderKeyHash> seen_vs_job;
   std::vector<PrewarmJob> vs_jobs;
+  std::vector<VsBatchVariantRecord> vs_job_records;
+  std::vector<PendingReadyCombo> candidate_ready;
+  candidate_ready.reserve(resolved.size());
+
   for (const ResolvedDraw& rd : resolved) {
     std::vector<uint8_t> req_sorted;
     if (!rd.depth_only) {
@@ -991,22 +1206,75 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
     vs_key.filter_vs_to_ps_semantics = true;
     vs_key.ps_required_sems = req_sorted;
 
-    if (!tier2_vs_cache_.contains(vs_key) && seen_vs.insert(vs_key).second) {
-      PrewarmJob job;
-      job.parsed = rd.vs_guest.parsed;
-      if (decl_ptr != nullptr) {
-        job.has_decl = true;
-        job.decl = *decl_ptr;
+    const ReadyDrawShaderKey ready_key = make_ready_key(*rd.draw);
+    if (auto vit = tier2_vs_cache_.find(vs_key); vit != tier2_vs_cache_.end()) {
+      if (!vit->second.failed && vit->second.shader != nullptr) {
+        candidate_ready.push_back(PendingReadyCombo{ready_key, -1});
       }
-      job.force_positional_interp = rd.force_pos;
-      job.filter_vs_to_ps_semantics = true;
-      job.ps_required_sems = std::move(req_sorted);
-      vs_jobs.push_back(std::move(job));
+      continue;
+    }
+
+    if (auto sit = seen_vs_job.find(vs_key); sit != seen_vs_job.end()) {
+      candidate_ready.push_back(PendingReadyCombo{ready_key, sit->second});
+      continue;
+    }
+
+    const int32_t job_idx = static_cast<int32_t>(vs_jobs.size());
+    seen_vs_job.emplace(std::move(vs_key), job_idx);
+
+    VsBatchVariantRecord rec{};
+    rec.ucode_hash = rd.vs_guest.parsed->ucode_hash;
+    rec.has_decl = (decl_ptr != nullptr);
+    if (decl_ptr != nullptr) {
+      rec.decl = *decl_ptr;
+    }
+    rec.force_pos = rd.force_pos;
+    rec.ps_required_sems = req_sorted;
+    vs_job_records.push_back(std::move(rec));
+
+    PrewarmJob job;
+    job.parsed = rd.vs_guest.parsed;
+    if (decl_ptr != nullptr) {
+      job.has_decl = true;
+      job.decl = *decl_ptr;
+    }
+    job.force_positional_interp = rd.force_pos;
+    job.filter_vs_to_ps_semantics = true;
+    job.ps_required_sems = std::move(req_sorted);
+    vs_jobs.push_back(std::move(job));
+    candidate_ready.push_back(PendingReadyCombo{ready_key, job_idx});
+  }
+
+  std::vector<uint8_t> vs_job_ok;
+  bool ran_vs_batch = false;
+  if (vs_jobs.size() >= 2u) {
+    vs_job_ok.assign(vs_jobs.size(), 0u);
+    for (size_t i = 0u; i < vs_jobs.size(); ++i) {
+      vs_jobs[i].out_ok = &vs_job_ok[i];
+    }
+    RunBatchJobs(std::move(vs_jobs));
+    ran_vs_batch = true;
+    for (size_t i = 0u; i < vs_job_ok.size(); ++i) {
+      if (vs_job_ok[i] != 0u) {
+        const VsBatchVariantRecord& rec = vs_job_records[i];
+        RecordObservedVsVariant(rec.ucode_hash, rec.has_decl ? &rec.decl : nullptr, rec.force_pos,
+                                true, rec.ps_required_sems);
+      }
     }
   }
 
-  if (vs_jobs.size() >= 2u) {
-    RunBatchJobs(std::move(vs_jobs));
+  if (guest_shaders_version_.load(std::memory_order_acquire) == snapshot_ver) {
+    if (snapshot_ver != ready_shader_combos_version_) {
+      ready_draw_shader_combos_.clear();
+      ready_shader_combos_version_ = snapshot_ver;
+    }
+    for (const PendingReadyCombo& cand : candidate_ready) {
+      if (cand.vs_job_index < 0 ||
+          (ran_vs_batch && static_cast<size_t>(cand.vs_job_index) < vs_job_ok.size() &&
+           vs_job_ok[static_cast<size_t>(cand.vs_job_index)] != 0u)) {
+        ready_draw_shader_combos_.insert(cand.key);
+      }
+    }
   }
 }
 
@@ -1032,7 +1300,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   render_h_ = render_h;
 
   if (!shader_cache_dir.empty()) {
-    shader_cache_.SetCacheDirectory(shader_cache_dir);
+    SetShaderCacheDir(shader_cache_dir);
   }
 
   main_color_ = CreateTexture2D(
@@ -1119,6 +1387,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
 
 void Doa4NativeBackend::Shutdown() {
   StopPrewarmWorkers();
+  FlushVariantManifest();
   if (device_) {
     for (auto& [key, pipeline] : pipeline_cache_) {
       (void)key;
@@ -1259,6 +1528,8 @@ void Doa4NativeBackend::Shutdown() {
   tier2_pipeline_cache_.clear();
   tier2_vs_cache_.clear();
   tier2_ps_cache_.clear();
+  ready_draw_shader_combos_.clear();
+  ready_shader_combos_version_ = 0u;
   sampler_cache_.clear();
   offscreen_rts_.clear();
   offscreen_depths_.clear();
@@ -1874,6 +2145,10 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   } else {
     stats_.shaders_tier2_compiled += 1u;
   }
+  if (is_vs) {
+    RecordObservedVsVariant(entry.parsed->ucode_hash, decl, force_positional_interp, filter_vs,
+                            req_sorted);
+  }
 
   SDL_GPUShaderCreateInfo info{};
   info.code_size = compiled.dxbc.size();
@@ -2047,6 +2322,7 @@ void Doa4NativeBackend::EvictShaderHandleOnUiThread(uint32_t handle) {
   if (!device_ || handle == 0u) {
     return;
   }
+  ready_draw_shader_combos_.clear();
   std::unordered_set<uint64_t> dead_ids;
   auto erase_from = [&](auto& cache) {
     for (auto it = cache.begin(); it != cache.end();) {
@@ -2312,18 +2588,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   const auto exec_t0 = std::chrono::steady_clock::now();
   const uint64_t current_frame = stats_.frames_executed + 1u;
 
-  int32_t aniso_override = -1;
-  {
-    const std::string aniso_str = rex::cvar::GetFlagByName("anisotropic_override");
-    if (!aniso_str.empty()) {
-      int32_t parsed_aniso = -1;
-      const auto [ptr, ec] =
-          std::from_chars(aniso_str.data(), aniso_str.data() + aniso_str.size(), parsed_aniso);
-      if (ec == std::errc{} && ptr == aniso_str.data() + aniso_str.size()) {
-        aniso_override = std::clamp<int32_t>(parsed_aniso, -1, 5);
-      }
-    }
-  }
+  const int32_t aniso_override = aniso_override_.load(std::memory_order_relaxed);
 
   // Execute evictions from superseded/overwritten frames BEFORE the copy pass so stale entries
   // at reused physical addresses are released before the new frame uploads replacements.

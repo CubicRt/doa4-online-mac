@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -40,12 +41,16 @@ using doa4::native_render::CompiledTier2Shader;
 using doa4::native_render::ComputeSha256;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
+using doa4::native_render::kMaxVariantManifestEntries;
 using doa4::native_render::kTranslatorVersion;
+using doa4::native_render::LoadShaderVariantManifest;
 using doa4::native_render::NativeShaderCache;
 using doa4::native_render::ParsedGuestShader;
 using doa4::native_render::ParseGuestShaderContainer;
 using doa4::native_render::ParseGuestShaderRuntimeObject;
+using doa4::native_render::SaveShaderVariantManifest;
 using doa4::native_render::Sha256Digest;
+using doa4::native_render::ShaderVariantManifestEntry;
 using doa4::native_render::XenosShaderStage;
 using rex::xenos::FetchOpDimension;
 using rex::xenos::SignedRepeatingFractionMode;
@@ -863,6 +868,376 @@ void TestConcurrentGetOrCompileDistinctShadersParallel() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+uint32_t TestComputeCrc32(const uint8_t* data, size_t len, uint32_t seed = 0xFFFFFFFFu) noexcept {
+  uint32_t crc = seed;
+  for (size_t i = 0u; i < len; ++i) {
+    crc ^= static_cast<uint32_t>(data[i]);
+    for (uint32_t b = 0u; b < 8u; ++b) {
+      const uint32_t mask = 0u - (crc & 1u);
+      crc = (crc >> 1u) ^ (0xEDB88320u & mask);
+    }
+  }
+  return crc;
+}
+
+void WriteLeU32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+  buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+  buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+  buf[off + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+  buf[off + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+void PatchManifestCrc(std::vector<uint8_t>& raw) {
+  if (raw.size() < 24u) {
+    return;
+  }
+  const uint32_t payload_sz = static_cast<uint32_t>(raw.size() - 24u);
+  WriteLeU32(raw, 16u, payload_sz);
+  uint32_t crc = TestComputeCrc32(raw.data(), 20u);
+  crc = TestComputeCrc32(raw.data() + 24u, payload_sz, crc);
+  WriteLeU32(raw, 20u, ~crc);
+}
+
+bool WriteRawFile(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
+  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+  if (!ofs.is_open()) {
+    return false;
+  }
+  if (!data.empty()) {
+    ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+  }
+  return ofs.good();
+}
+
+bool ReadRawFile(const std::filesystem::path& path, std::vector<uint8_t>& out) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs.is_open()) {
+    return false;
+  }
+  const std::streamoff sz = ifs.tellg();
+  if (sz < 0) {
+    return false;
+  }
+  out.resize(static_cast<size_t>(sz));
+  ifs.seekg(0, std::ios::beg);
+  if (sz > 0) {
+    ifs.read(reinterpret_cast<char*>(out.data()), sz);
+  }
+  return ifs.good();
+}
+
+void TestShaderVariantManifestRoundtripAndGuards() {
+  CHECK(kMaxVariantManifestEntries == 8192u);
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+  const std::filesystem::path manifest_path = tmp_root / "variants.bin";
+
+  // Missing file fails without modifying out_entries.
+  ShaderVariantManifestEntry sentinel{};
+  sentinel.ucode_hash = ComputeSha256("sentinel", 8u);
+  sentinel.force_positional_interp = true;
+  std::vector<ShaderVariantManifestEntry> loaded = {sentinel};
+  CHECK(!LoadShaderVariantManifest(manifest_path, loaded));
+  CHECK(loaded.size() == 1u && loaded[0] == sentinel);
+
+  // Empty path rejected on save.
+  CHECK(!SaveShaderVariantManifest({}, std::span<const ShaderVariantManifestEntry>{}));
+
+  // Empty manifest round-trip clears existing out_entries.
+  CHECK(SaveShaderVariantManifest(manifest_path,
+                                  std::span<const ShaderVariantManifestEntry>{}));
+  CHECK(LoadShaderVariantManifest(manifest_path, loaded));
+  CHECK(loaded.empty());
+
+  // Single VS entry without decl.
+  ShaderVariantManifestEntry e0{};
+  e0.ucode_hash = ComputeSha256("vs_zero", 7u);
+  e0.has_decl = false;
+  e0.force_positional_interp = true;
+  e0.filter_vs_to_ps_semantics = false;
+  CHECK(SaveShaderVariantManifest(manifest_path, std::span<const ShaderVariantManifestEntry>(&e0, 1u)));
+  loaded.clear();
+  CHECK(LoadShaderVariantManifest(manifest_path, loaded));
+  CHECK(loaded.size() == 1u);
+  CHECK(loaded[0] == e0);
+
+  // Verify exact "D4VM" magic on disk.
+  std::vector<uint8_t> raw_single;
+  CHECK(ReadRawFile(manifest_path, raw_single));
+  CHECK(raw_single.size() >= 24u);
+  CHECK(std::memcmp(raw_single.data(), "D4VM", 4u) == 0);
+
+  // Multiple VS entries with/without decls, semantic lists, and duplicate/unnormalized inputs.
+  ShaderVariantManifestEntry e1{};
+  e1.ucode_hash = ComputeSha256("vs_one", 6u);
+  e1.has_decl = true;
+  e1.decl.element_count = 2u;
+  e1.decl.elements[0] = GuestVertexElement{0u, 0u, 0x2C23A6u, 0u, 0u, 0u};
+  e1.decl.elements[1] = GuestVertexElement{2u, 16u, 0x001A22u, 1u, 5u, 1u};
+  e1.decl.stream_strides_dwords[0] = 8u;
+  e1.decl.stream_strides_dwords[2] = 6u;
+  e1.force_positional_interp = false;
+  e1.filter_vs_to_ps_semantics = true;
+  e1.ps_required_semantics = {0x52u, 0x50u, 0x52u, 0x10u};
+
+  ShaderVariantManifestEntry e1_dup = e1;
+  e1_dup.ps_required_semantics = {0x10u, 0x50u, 0x52u};
+  // Dirty unused element slot beyond element_count must canonicalize to equal e1.
+  e1_dup.decl.elements[5] = GuestVertexElement{9u, 99u, 0xDEADBEEFu, 3u, 4u, 7u};
+
+  ShaderVariantManifestEntry e0_dup = e0;
+  // Dirty decl when has_decl == false and dirty semantics when filter == false must canonicalize.
+  e0_dup.decl.element_count = 3u;
+  e0_dup.decl.stream_strides_dwords[1] = 12u;
+  e0_dup.ps_required_semantics = {0x99u};
+
+  ShaderVariantManifestEntry e2{};
+  e2.ucode_hash = e1.ucode_hash;  // Same VS, different decl + depth-only empty semantic list.
+  e2.has_decl = true;
+  e2.decl.element_count = 1u;
+  e2.decl.elements[0] = GuestVertexElement{0u, 4u, 0x2C23A6u, 0u, 0u, 0u};
+  e2.decl.stream_strides_dwords[0] = 4u;
+  e2.force_positional_interp = false;
+  e2.filter_vs_to_ps_semantics = true;
+  e2.ps_required_semantics = {};
+
+  const std::vector<ShaderVariantManifestEntry> multi_in = {e0, e1, e1_dup, e0_dup, e2, e2};
+  CHECK(SaveShaderVariantManifest(manifest_path, multi_in));
+
+  // Verify no leftover .tmp.* files after atomic overwrite.
+  size_t tmp_files = 0u;
+  for (const auto& entry : std::filesystem::directory_iterator(tmp_root, ec)) {
+    if (entry.path().filename().string().find(".tmp.") != std::string::npos) {
+      ++tmp_files;
+    }
+  }
+  CHECK(tmp_files == 0u);
+
+  loaded.clear();
+  CHECK(LoadShaderVariantManifest(manifest_path, loaded));
+  CHECK(loaded.size() == 3u);
+  if (loaded.size() == 3u) {
+    CHECK(loaded[0] == e0);
+    ShaderVariantManifestEntry e1_expected = e1;
+    e1_expected.ps_required_semantics = {0x10u, 0x50u, 0x52u};
+    CHECK(loaded[1] == e1_expected);
+    CHECK(loaded[2] == e2);
+  }
+
+  // Save rejects invalid oversized element_count / semantic list.
+  {
+    ShaderVariantManifestEntry bad_elem = e1;
+    bad_elem.decl.element_count = 33u;
+    CHECK(!SaveShaderVariantManifest(manifest_path,
+                                     std::span<const ShaderVariantManifestEntry>(&bad_elem, 1u)));
+  }
+  {
+    ShaderVariantManifestEntry bad_sem = e1;
+    bad_sem.ps_required_semantics.clear();
+    for (uint8_t i = 0u; i < 33u; ++i) {
+      bad_sem.ps_required_semantics.push_back(i);
+    }
+    CHECK(!SaveShaderVariantManifest(manifest_path,
+                                     std::span<const ShaderVariantManifestEntry>(&bad_sem, 1u)));
+  }
+
+  // Capture valid multi-entry file bytes for targeted corruption tests.
+  std::vector<uint8_t> valid_raw;
+  CHECK(ReadRawFile(manifest_path, valid_raw));
+  CHECK(valid_raw.size() > 24u);
+
+  const std::filesystem::path bad_path = tmp_root / "bad_variants.bin";
+  auto expect_load_fail = [&](const std::vector<uint8_t>& bytes) {
+    CHECK(WriteRawFile(bad_path, bytes));
+    std::vector<ShaderVariantManifestEntry> guard = {sentinel};
+    CHECK(!LoadShaderVariantManifest(bad_path, guard));
+    CHECK(guard.size() == 1u && guard[0] == sentinel);
+  };
+
+  // Truncated header / empty file.
+  expect_load_fail({});
+  expect_load_fail(std::vector<uint8_t>(valid_raw.begin(), valid_raw.begin() + 23));
+
+  // Bad magic (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    bad[3] = 'X';
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Wrong format version (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    WriteLeU32(bad, 4u, 99u);
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Wrong kTranslatorVersion (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    WriteLeU32(bad, 8u, kTranslatorVersion + 1u);
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Corrupted payload byte (CRC mismatch).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    bad.back() ^= 0x5Au;
+    expect_load_fail(bad);
+  }
+
+  // Truncated payload (without and with recomputed CRC).
+  {
+    std::vector<uint8_t> bad(valid_raw.begin(), valid_raw.end() - 1);
+    expect_load_fail(bad);
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Trailing garbage byte (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    bad.push_back(0x00u);
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Oversized entry_count (> kMaxVariantManifestEntries, with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = raw_single;
+    WriteLeU32(bad, 12u, kMaxVariantManifestEntries + 1u);
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Oversized element_count (> 32) inside a single-entry manifest with matching size & CRC.
+  {
+    std::vector<uint8_t> bad(24u + 32u + 4u + 16u + 33u * 11u, 0u);
+    std::memcpy(bad.data(), "D4VM", 4u);
+    WriteLeU32(bad, 4u, 1u);
+    WriteLeU32(bad, 8u, kTranslatorVersion);
+    WriteLeU32(bad, 12u, 1u);
+    bad[24u + 32u + 0u] = 0x01u;  // has_decl = true
+    bad[24u + 32u + 1u] = 33u;    // elem_count = 33 (> 32)
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Oversized ps_required_semantics (> 32) with matching size & CRC.
+  {
+    std::vector<uint8_t> bad(24u + 32u + 4u + 33u, 0u);
+    std::memcpy(bad.data(), "D4VM", 4u);
+    WriteLeU32(bad, 4u, 1u);
+    WriteLeU32(bad, 8u, kTranslatorVersion);
+    WriteLeU32(bad, 12u, 1u);
+    bad[24u + 32u + 0u] = 0x04u;  // filter_vs_to_ps_semantics = true
+    bad[24u + 32u + 2u] = 33u;    // sem_count = 33 (> 32)
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Unknown flags bits rejected (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = raw_single;
+    bad[24u + 32u + 0u] |= 0x80u;
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Nonzero elem_count when has_decl == false rejected (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = raw_single;
+    bad[24u + 32u + 1u] = 1u;
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Nonzero sem_count when filter_vs_to_ps_semantics == false rejected (with recomputed CRC).
+  {
+    std::vector<uint8_t> bad = raw_single;
+    bad[24u + 32u + 2u] = 1u;
+    bad.push_back(0x50u);
+    PatchManifestCrc(bad);
+    expect_load_fail(bad);
+  }
+
+  // Save caps unique entries at kMaxVariantManifestEntries (8192) cleanly.
+  {
+    std::vector<ShaderVariantManifestEntry> many;
+    many.reserve(kMaxVariantManifestEntries + 5u);
+    for (uint32_t i = 0u; i < kMaxVariantManifestEntries + 5u; ++i) {
+      ShaderVariantManifestEntry e{};
+      e.ucode_hash = ComputeSha256(&i, sizeof(i));
+      e.force_positional_interp = (i & 1u) != 0u;
+      many.push_back(e);
+    }
+    const std::filesystem::path cap_path = tmp_root / "cap_variants.bin";
+    CHECK(SaveShaderVariantManifest(cap_path, many));
+    std::vector<ShaderVariantManifestEntry> cap_loaded;
+    CHECK(LoadShaderVariantManifest(cap_path, cap_loaded));
+    CHECK(cap_loaded.size() == kMaxVariantManifestEntries);
+  }
+
+  // End-to-end check: a manifest entry saved to GetCacheDirectory()/variants.bin reproduces
+  // the exact disk-cache key in a fresh NativeShaderCache with 0 compiles.
+  {
+    const std::vector<uint32_t> vs_ucode = BuildSyntheticVsUcode();
+    const std::vector<uint32_t> vs_outs = {0x50u | (0u << 8u) | (0xFu << 12u)};
+    const std::vector<uint8_t> vs_blob =
+        BuildSyntheticVsContainer(vs_ucode, 0x00000003u, 0u, false, 1u, 5u, 0u, vs_outs);
+    ParsedGuestShader vs_parsed;
+    CHECK(ParseGuestShaderContainer(vs_blob.data(), vs_blob.size(), &vs_parsed));
+
+    GuestVertexDeclKey decl{};
+    decl.element_count = 1u;
+    decl.elements[0] = GuestVertexElement{2u, 16u, 0x2C23A6u, 0u, 5u, 0u};
+    decl.stream_strides_dwords[2] = 6u;
+
+    const std::filesystem::path e2e_root = tmp_root / "e2e_cache";
+    NativeShaderCache cache1;
+    cache1.SetCacheDirectory(e2e_root);
+    const std::filesystem::path version_dir = cache1.GetCacheDirectory();
+    CHECK(!version_dir.empty());
+
+    const std::vector<uint8_t> req_sems = {0x50u};
+    const CompiledTier2Shader vs1 =
+        cache1.GetOrCompile(vs_parsed, &decl, 0u, false, true, req_sems);
+    CHECK(vs1.ok);
+    CHECK(!vs1.from_disk_cache);
+
+    ShaderVariantManifestEntry rec{};
+    rec.ucode_hash = vs_parsed.ucode_hash;
+    rec.decl = decl;
+    rec.has_decl = true;
+    rec.force_positional_interp = false;
+    rec.filter_vs_to_ps_semantics = true;
+    rec.ps_required_semantics = req_sems;
+    const std::filesystem::path vbin = version_dir / "variants.bin";
+    CHECK(SaveShaderVariantManifest(vbin, std::span<const ShaderVariantManifestEntry>(&rec, 1u)));
+
+    std::vector<ShaderVariantManifestEntry> reloaded;
+    CHECK(LoadShaderVariantManifest(vbin, reloaded));
+    CHECK(reloaded.size() == 1u);
+
+    NativeShaderCache cache2;
+    cache2.SetCacheDirectory(e2e_root);
+    const ShaderVariantManifestEntry& entry = reloaded[0];
+    const CompiledTier2Shader vs2 = cache2.GetOrCompile(
+        vs_parsed, entry.has_decl ? &entry.decl : nullptr, 0u, entry.force_positional_interp,
+        entry.filter_vs_to_ps_semantics, entry.ps_required_semantics);
+    CHECK(vs2.ok);
+    CHECK(vs2.from_disk_cache);
+    CHECK(cache2.GetCompileCount() == 0u);
+    CHECK(vs2.dxbc == vs1.dxbc);
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -873,6 +1248,7 @@ int main() {
   TestIrreducibleOptLevel0Fallback();
   TestConcurrentGetOrCompileDeduplicatesSameKey();
   TestConcurrentGetOrCompileDistinctShadersParallel();
+  TestShaderVariantManifestRoundtripAndGuards();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

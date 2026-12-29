@@ -12,6 +12,7 @@
 #include <span>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "render/doa4_native_2d.h"
@@ -72,6 +73,7 @@ class Doa4NativeBackend {
                   uint32_t render_h,
                   const std::filesystem::path& shader_cache_dir = {});
   void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
+  void SetAnisoOverride(int32_t aniso_override) noexcept;
   void Shutdown();
   bool HasExecutedFrame() const noexcept;
   uint64_t FramesExecuted() const noexcept { return stats_.frames_executed; }
@@ -180,6 +182,7 @@ class Doa4NativeBackend {
     bool filter_vs_to_ps_semantics = false;
     std::vector<uint8_t> ps_required_sems;
     std::shared_ptr<BatchLatch> latch;
+    uint8_t* out_ok = nullptr;
   };
 
   struct PipelineKey {
@@ -282,6 +285,20 @@ class Doa4NativeBackend {
   struct Tier2ShaderKeyHash {
     size_t operator()(const Tier2ShaderKey& k) const noexcept;
   };
+  struct ReadyDrawShaderKey {
+    uint32_t vs_handle = 0u;
+    uint32_t ps_handle = 0u;
+    uint64_t decl_hash = 0u;
+    bool operator==(const ReadyDrawShaderKey&) const noexcept = default;
+  };
+  struct ReadyDrawShaderKeyHash {
+    size_t operator()(const ReadyDrawShaderKey& k) const noexcept;
+  };
+  struct Sha256DigestHash {
+    size_t operator()(const Sha256Digest& d) const noexcept {
+      return static_cast<size_t>(d.Low64());
+    }
+  };
 
   SDL_GPUShader* CreateShaderFromBytecode(const struct ShaderBytecode& bc, bool is_vertex);
   PresentSource ResolvePresentSource() const noexcept;
@@ -348,6 +365,12 @@ class Doa4NativeBackend {
   void ExecutePrewarmJob(const PrewarmJob& job);
   void RunBatchJobs(std::vector<PrewarmJob> jobs);
   void PrecompileFrameShaders(const Native3DFrameData& d3d);
+  void RecordObservedVsVariant(const Sha256Digest& ucode_hash,
+                               const GuestVertexDeclKey* decl,
+                               bool force_positional_interp,
+                               bool filter_vs_to_ps_semantics,
+                               const std::vector<uint8_t>& ps_required_sems);
+  void FlushVariantManifest();
 
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
@@ -437,6 +460,7 @@ class Doa4NativeBackend {
   std::unordered_map<uint32_t, GuestShaderEntry> guest_shaders_;
   std::vector<uint32_t> pending_shader_evictions_;
   uint64_t next_guest_shader_gen_ = 1u;
+  std::atomic<uint64_t> guest_shaders_version_{0u};
 
   std::mutex prewarm_mutex_;
   std::condition_variable prewarm_cv_;
@@ -447,8 +471,20 @@ class Doa4NativeBackend {
 
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_vs_cache_;
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_ps_cache_;
+  uint64_t ready_shader_combos_version_ = 0u;
+  std::unordered_set<ReadyDrawShaderKey, ReadyDrawShaderKeyHash> ready_draw_shader_combos_;
   uint64_t next_tier2_shader_id_ = 1u;
   NativeShaderCache shader_cache_;
+
+  std::mutex variant_manifest_mutex_;
+  std::filesystem::path variant_manifest_path_;
+  bool variant_manifest_loaded_ = false;
+  bool variant_manifest_dirty_ = false;
+  size_t variant_manifest_total_entries_ = 0u;
+  std::unordered_map<Sha256Digest, std::vector<ShaderVariantManifestEntry>, Sha256DigestHash>
+      variant_manifest_;
+
+  std::atomic<int32_t> aniso_override_{-1};
 
   std::mutex evicted_feedback_mutex_;
   std::atomic<uint64_t> evicted_feedback_gen_{0u};

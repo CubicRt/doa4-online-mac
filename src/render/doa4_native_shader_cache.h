@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -74,11 +75,36 @@ struct CompiledTier2Shader {
   std::string error;
 };
 
+inline constexpr uint32_t kMaxVariantManifestEntries = 8192u;
+
+struct ShaderVariantManifestEntry {
+  Sha256Digest ucode_hash{};
+  GuestVertexDeclKey decl{};
+  bool has_decl = false;
+  bool force_positional_interp = false;
+  bool filter_vs_to_ps_semantics = false;
+  std::vector<uint8_t> ps_required_semantics;
+
+  bool operator==(const ShaderVariantManifestEntry&) const noexcept = default;
+};
+
+// Atomically persists deduplicated VS variant manifest entries tagged with kTranslatorVersion.
+// Returns false on empty path, invalid element/semantic counts (> 32), or I/O error.
+bool SaveShaderVariantManifest(const std::filesystem::path& path,
+                               std::span<const ShaderVariantManifestEntry> entries);
+
+// Loads and validates a VS variant manifest file. Rejects missing files, bad magic/version/
+// translator version, CRC mismatch, truncated/trailing payloads, or oversized counts (> 8192
+// entries, > 32 elements, > 32 semantics). Leaves out_entries untouched on failure.
+bool LoadShaderVariantManifest(const std::filesystem::path& path,
+                               std::vector<ShaderVariantManifestEntry>& out_entries);
+
 class NativeShaderCache {
  public:
   // Empty path disables disk persistence. Non-empty creates
   // <dir>/doa4_native_shaders/v<kTranslatorVersion>/.
   void SetCacheDirectory(std::filesystem::path dir);
+  std::filesystem::path GetCacheDirectory() const;
 
   // Dynamically loads OS d3dcompiler_47.dll once via std::call_once on Windows and compiles
   // SM5_1 HLSL ("vs_5_1"/"ps_5_1", entry "main") to DXBC using D3DCOMPILE_OPTIMIZATION_LEVEL1

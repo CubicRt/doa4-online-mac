@@ -143,6 +143,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   } else {
     SetPostEffect(ParseSwapPostEffect(compat_settings_.swap_post_effect.Get()));
   }
+  BindOrRefreshAnisoOverride();
   frame_ready_.store(false, std::memory_order_release);
   gpu_discard_active_.store(false, std::memory_order_release);
   gpu_discard_frames_.store(0, std::memory_order_release);
@@ -221,6 +222,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   if (!backend_.Initialize(device_, render_w, render_h, shader_cache_dir)) {
     REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
   }
+  BindOrRefreshAnisoOverride();
 
   int px_w = 0;
   int px_h = 0;
@@ -897,6 +899,29 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
                            std::move(empty_evictions), gpu_discard_active);
 }
 
+void Doa4NativeGraphicsDriver::BindOrRefreshAnisoOverride() {
+  if (!aniso_watch_bound_ && settings_registry_ != nullptr) {
+    auto aniso_res = settings_registry_->Find("gpu.anisotropic_override");
+    if (aniso_res && *aniso_res != nullptr && (*aniso_res)->GetType() == rex::SettingType::kI32) {
+      auto* aniso_setting = static_cast<rex::Setting<rex::i32>*>(*aniso_res);
+      aniso_watch_ = aniso_setting->Bind([this](const rex::i32& val) {
+        backend_.SetAnisoOverride(std::clamp<int32_t>(val, -1, 5));
+      });
+      aniso_watch_bound_ = true;
+      return;
+    }
+  }
+  if (!aniso_watch_bound_) {
+    const std::string raw = rex::cvar::GetFlagByName("anisotropic_override");
+    if (!raw.empty()) {
+      backend_.SetAnisoOverride(
+          std::clamp<int32_t>(rex::cvar::Query<int32_t>("anisotropic_override"), -1, 5));
+    } else {
+      backend_.SetAnisoOverride(-1);
+    }
+  }
+}
+
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
@@ -1032,6 +1057,8 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   Doa4NativeGraphicsDriver* expected = this;
   g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   ReleaseSurfaceResources();
+  aniso_watch_ = rex::ScopeGuard{};
+  aniso_watch_bound_ = false;
   post_effect_watch_ = rex::ScopeGuard{};
   if (settings_registry_ != nullptr) {
     settings_registry_->Unregister(compat_settings_);

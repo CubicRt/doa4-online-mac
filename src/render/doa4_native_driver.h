@@ -177,6 +177,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
 
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
   void ServicePendingCaptureOnUiThread();
+  void BindOrRefreshAnisoOverride();
   void ReleaseSurfaceResources();
 
   SDL_GPUDevice* device_ = nullptr;
@@ -254,6 +255,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativeCompatSettings compat_settings_{};
   rex::ISettingsRegistry* settings_registry_ = nullptr;
   rex::ScopeGuard post_effect_watch_{};
+  rex::ScopeGuard aniso_watch_{};
+  bool aniso_watch_bound_ = false;
 };
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();
