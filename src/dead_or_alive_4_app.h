@@ -1435,6 +1435,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
         title.GetMembase().TranslateVirtual<uint8_t*>(0), [this] { return InstalledStages(); });
     stages_swap_done_ = true;  // whatever the outcome
+    doa4::rpo::live::SetLocalDoa2uStages(doa4::doa2u_stages::LocalStageDigests());
     SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();

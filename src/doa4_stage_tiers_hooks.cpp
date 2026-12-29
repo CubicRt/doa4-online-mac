@@ -446,7 +446,7 @@ REX_HOOK_RAW(sub_82538A88) {
   const int dir = PollUpDownDirectionForActivePicker(base);
   if (dir == 0) return;
 
-  if (doa4::doa2u_stages::ToggleHoveredStageTier(ctx, base, dir)) {
+  if (doa4::doa2u_stages::HandleStageSelectUpDown(ctx, base, dir)) {
     PlaySfx(ctx, base, kSfxMove);
     return;
   }
@@ -496,7 +496,28 @@ REX_HOOK_RAW(sub_82538438) {
 
   const uint32_t scene_obj = ctx.r3.u32;
   const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
-  const uint32_t norm_stage = st::NormalizeForStageList(raw_stage);
+  uint32_t norm_stage = st::NormalizeForStageList(raw_stage);
+  if (norm_stage < 0x100u) {
+    const uint8_t s = static_cast<uint8_t>(norm_stage);
+    if (doa4::doa2u_stages::IsDoa2uMatchStageId(s)) {
+      const uint8_t base_id = doa4::doa2u_stages::BaseDoa2uStageId(s);
+      bool found_in_list = false;
+      const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
+      const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
+      if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 48u &&
+          Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
+        for (uint32_t i = 0u; i < table_cnt; ++i) {
+          if (base[table_ptr + i * 16u] == base_id && Be32(base, table_ptr + i * 16u + 0xCu) != 0u) {
+            found_in_list = true;
+            break;
+          }
+        }
+      }
+      norm_stage = found_in_list ? base_id : doa4::doa2u_stages::StageSelectBannerProxy(s);
+    } else {
+      norm_stage = doa4::doa2u_stages::StageSelectBannerProxy(s);
+    }
+  }
   if (norm_stage != raw_stage) {
     StoreBe32(base, kSelectedStageAddr, norm_stage);
   }
@@ -509,8 +530,9 @@ REX_HOOK_RAW(sub_82538438) {
     const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
     const auto role = ComputeViewerRole(ctx, base);
     auto badge = st::BadgeForStage(stage_byte, role);
-    if (const char16_t* doa2u_label = doa4::doa2u_stages::HoveredStageLabel(base)) {
-      badge = st::TierBadge{doa2u_label, true};
+    if (const char16_t* doa2u_label =
+            doa4::doa2u_stages::StageSelectPillLabel(base, stage_byte, role == st::SelectViewerRole::kPicker)) {
+      badge = st::TierBadge{doa2u_label, stage_byte != 0xFFu};
     }
     int32_t blink_frame = 0;
     if (Mapped(scene_obj + 0x30u, 4u, rex::memory::PageAccess::kReadOnly)) {
@@ -518,7 +540,8 @@ REX_HOOK_RAW(sub_82538438) {
     }
     std::optional<st::ThumbnailArrowLayout> arrows;
     if (st::ShouldBlinkArrowsVisible(blink_frame)) {
-      const uint8_t arrow_stage = doa4::doa2u_stages::HoveredStageHasTiers(base) ? uint8_t(0x0Eu) : stage_byte;
+      const uint8_t arrow_stage =
+          doa4::doa2u_stages::StageSelectShowArrows(base, stage_byte) ? uint8_t(0x0Eu) : stage_byte;
       arrows = st::ComputeThumbnailArrows(arrow_stage, role, base[kCarouselVisibleCountAddr],
                                           Be32(base, kCarouselVisibleSlotAddr),
                                           LoadFloat(base, kCarouselStrideXAddr),
@@ -534,15 +557,22 @@ REX_HOOK_RAW(sub_825382A8) {
   if (!doa4::np::Online()) {
     const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
     const bool mode2_early = (Be32(base, kSelectOnlineAddr) != 0u && CallSelectMode(ctx, base) == 2u);
-    if (!mode2_early && raw_stage < 0x100u && st::IsAlternateStage(static_cast<uint8_t>(raw_stage))) {
-      const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
-      const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
-      if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 32u &&
-          Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
-        const std::span<const uint8_t> table(base + table_ptr, table_cnt * 16u);
-        if (st::StageTableHasEnabledParent(table, static_cast<uint8_t>(raw_stage))) {
-          ctx.r3.u64 = raw_stage;
-          return;
+    if (!mode2_early && raw_stage < 0x100u) {
+      const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
+      if (const auto resolved = doa4::doa2u_stages::ResolveStageSelectConfirm(ctx, base, stage_byte)) {
+        ctx.r3.u64 = *resolved;
+        return;
+      }
+      if (st::IsAlternateStage(stage_byte)) {
+        const uint32_t table_ptr = Be32(base, kStageTablePtrAddr);
+        const uint32_t table_cnt = Be32(base, kStageTableCountAddr);
+        if (table_ptr != 0u && table_cnt > 0u && table_cnt <= 32u &&
+            Mapped(table_ptr, table_cnt * 16u, rex::memory::PageAccess::kReadOnly)) {
+          const std::span<const uint8_t> table(base + table_ptr, table_cnt * 16u);
+          if (st::StageTableHasEnabledParent(table, stage_byte)) {
+            ctx.r3.u64 = raw_stage;
+            return;
+          }
         }
       }
     }
@@ -574,7 +604,9 @@ REX_HOOK_RAW(sub_825382A8) {
 // ---- 4b. Live 3D Stage Select Preview Resolution & Instant Variant Reset ----
 
 REX_HOOK_RAW(sub_8252C2A8) {
-  doa4::doa2u_stages::OnStagePreview(ctx, base);
+  if (doa4::doa2u_stages::OnStagePreview(ctx, base)) {
+    return;
+  }
   if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
     const uint8_t req = static_cast<uint8_t>(ctx.r3.u32);
     const auto new_var = st::StoryVariantForStage(req);

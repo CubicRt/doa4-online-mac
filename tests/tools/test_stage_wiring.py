@@ -149,7 +149,7 @@ class StageWiring(unittest.TestCase):
 
     def test_what_was_listed_is_answered(self):
         text = code("doa4_doa2u_stages.cpp")
-        install = text[text.index("ListedStages Install("):text.index("namespace { void ShowOurCards(")]
+        install = text[text.index("ListedStages Install("):text.index("namespace { uint32_t BuildDoa2uRowBuffer(")]
         after = install[install.index("ListedStages listed;"):]
         self.assertEqual(after.count("listed.names"), 1)
         # the stages that have a place, which a failure takes away again: that path and every other early one name none
@@ -160,29 +160,46 @@ class StageWiring(unittest.TestCase):
         self.assertLess(after.index("listed.custom = "), after.index("installed_set()"))
 
     def test_an_imported_stage_looks_like_the_folder_it_replaces(self):
-        """Card, label, tiers and preview go by parts of the stage's name: each such condition must answer the same for both names."""
+        """Card thumbnails and virtual ID lookup must answer the same for imported and legacy folder names."""
+        ids = code("doa4_doa2u_stage_ids.h")
+        fn = body(ids, "inline std::optional<uint8_t> BaseIdForSlotName(std::string_view slot_name) {")
+        conds = []
+        for m in re.finditer(r"if \(([^)]*lower\.find\([^)]*\).*?)\) return (\w+);", fn):
+            expr = re.sub(r'lower\.find\(("[^"]+")\) (!=|==) std::string::npos',
+                          lambda x: "(%s %s name)" % (x[1], "in" if x[2] == "!=" else "not in"), m[1])
+            conds.append((expr.replace("&&", "and").replace("||", "or"), m[2]))
+        self.assertEqual(len(conds), 3)
+
+        def base_of(name):
+            for expr, ret in conds:
+                if eval(expr, {"name": name}):
+                    return ret
+            return None
+
         text = code("doa4_doa2u_stages.cpp")
-        conditions = []
+        thumb_conds = []
         for start in (m.end() for m in re.finditer(r"\b(?:if|return) \(", text)):
             end, depth = start, 1
             while depth:
                 depth += {"(": 1, ")": -1}.get(text[end], 0)
                 end += 1
             if "lname.find(" in text[start:end]:
-                expr = re.sub(r'lname\.find\(("\w+")\) (!=|==) std::string::npos', lambda m: "(%s %s name)" % (m[1], "in" if m[2] == "!=" else "not in"),
+                expr = re.sub(r'lname\.find\(("\w+")\) (!=|==) std::string::npos',
+                              lambda m: "(%s %s name)" % (m[1], "in" if m[2] == "!=" else "not in"),
                               text[start:end - 1])
-                conditions.append(re.sub(r"\bhas_\w+", "True", expr.replace("&&", "and").replace("||", "or")))
-        self.assertEqual(text.count("lname.find("), sum(c.count("name)") for c in conditions))
-        self.assertGreaterEqual(len(conditions), 9)
+                thumb_conds.append(re.sub(r"\bhas_\w+", "True", expr.replace("&&", "and").replace("||", "or")))
+        self.assertEqual(text.count("lname.find("), sum(c.count("name)") for c in thumb_conds))
+        self.assertGreaterEqual(len(thumb_conds), 2)
 
         def answers(name):
-            return [eval(c, {"name": name}) for c in conditions]
+            return (base_of(name), tuple(eval(c, {"name": name}) for c in thumb_conds))
+
         pairs = {"frozen_peaks": "01_frozen_peaks", "new_zack_island": "02_new_zack_island_bc", "aquarium": "03_aquarium_sea"}
         names = re.search(r"kStageNames = \{([^}]*)\};", code("doa4_doa2u_stage_names.h"))[1]
         self.assertEqual(re.findall(r'"(\w+)"', names), list(pairs))  # and this is their order in the list
         for new, old in pairs.items():
             self.assertEqual(answers(new), answers(old), new)
-        self.assertEqual(len({tuple(answers(n)) for n in [*pairs, "other_gl1", "other_gl2", "other"]}), 6)
+        self.assertEqual(len({base_of(n) for n in [*pairs, "other"]}), 4)
 
     def test_no_path_goes_through_the_code_page(self):
         files = sorted(os.path.basename(p) for pattern in ("doa4_doa2u_stage*", "doa4_doa2u_sfx_pause*", "doa4_doa2u_vbuf_ring*",
@@ -221,7 +238,7 @@ class StageWiring(unittest.TestCase):
 
     def test_no_stage_is_listed_when_its_files_cannot_be_served(self):
         text = code("doa4_doa2u_stages.cpp")
-        install = text[text.index("ListedStages Install("):text.index("namespace { void ShowOurCards(")]
+        install = text[text.index("ListedStages Install("):text.index("namespace { uint32_t BuildDoa2uRowBuffer(")]
         end = install[install.index("Overlay::Build("):]
         self.assertRegex(end, r"^Overlay::Build\(orig, std::move\(replacements\), &err\); "
                               r"if \(overlay\) err = doa4::afs::InstallOverlays\([^;]*; "
@@ -277,7 +294,7 @@ class StageWiring(unittest.TestCase):
     def test_the_sounds_end_before_the_games_audio(self):
         text, app = code("doa4_doa2u_stages.cpp"), code("dead_or_alive_4_app.h")
         self.assertEqual(text.count("HoldSfxAudio("), 2)
-        install = text[text.index("ListedStages Install("):text.index("namespace { void ShowOurCards(")]
+        install = text[text.index("ListedStages Install("):text.index("namespace { uint32_t BuildDoa2uRowBuffer(")]
         self.assertRegex(install, r"if \(!NoStages\(\)\) HoldSounds\(\); for \([^;]*; return listed; \}\s*$")
         self.assertRegex(text, r"void HoldSounds\(\) \{ const std::string why = doa4::host_sfx::HoldSfxAudio\(true\); "
                                r"if \(why\.empty\(\)\) return; SfxMixerThread\(\)\.Stop\(\); REXLOG_WARN\([^;]*why\); \}")
@@ -301,11 +318,12 @@ class StageWiring(unittest.TestCase):
                      "sub_82580060", "sub_8255AB40", "sub_823E1B30", "sub_82403200"}
     HOOKS_ASK = {"sub_82580350", "sub_82580788", "sub_825C9E08", "sub_824F7EE8", "sub_824FAE10", "sub_824FABF8", "sub_824F8FE8",
                  "sub_824F8F30", "sub_824F9048", "sub_82559C50", "sub_82427020", "sub_825568A0", "sub_825005F8", "sub_827830B0",
-                 "sub_827835F8", "sub_82567D78", "sub_823F74C8"}
+                 "sub_827835F8", "sub_82567D78", "sub_823F74C8", "sub_82401268", "sub_82401300"}
     HOOKS_ALWAYS_RESTORE = {"sub_823EF9C0"}
-    FUNCTIONS_RESTORE = {"OnStageListInit", "OnStagePageOpen", "OnFightStageLoad", "OnStagePreview", "OnSparringReset"}
-    FUNCTIONS_ASK = {"HoveredStageLabel", "HoveredStageHasTiers", "ToggleHoveredStageTier", "IsCustomStageActive",
-                     "ComputeCustomPreviewCamera", "ApplyCustomFightCamera"}
+    FUNCTIONS_RESTORE = {"OnStageListInit", "OnStagePageOpen", "OnFightStageLoad", "OnStagePreview", "OnSparringReset",
+                         "OnOnlineRoomSelectionBegin"}
+    FUNCTIONS_ASK = {"HandleStageSelectUpDown", "ResolveStageSelectConfirm", "StageSelectPillLabel", "StageSelectShowArrows",
+                     "IsCustomStageActive", "ComputeCustomPreviewCamera", "ApplyCustomFightCamera", "IsDoa2uMatchStage"}
 
     # A hook asks the gate right after the NoStages() exit; closed, it runs the game's own function and nothing else.
     # The special ones do something more with the gate closed, each for the reason its comment in the source gives.
@@ -318,7 +336,7 @@ class StageWiring(unittest.TestCase):
             "sub_824019F8": slot, "sub_82401A48": slot, "sub_82401390": slot,
             "sub_82580350": tile, "sub_82580788": tile,
             "sub_823E1B30": "if (!%sGateOpen(base)) { %sg_in_stage_select = false; %s return; }" % (ns, ns, call),
-            "sub_823EF9C0": "%sRestoreTatami(base); {" % ns,
+            "sub_823EF9C0": "{ using namespace %s; const uint8_t room_stage = InOnlineRoom() ? (base[kRoomMatchStageAddr] & 0x7Fu) : uint8_t(0xFFu);" % ns[:-2],
         }
         ask = "GateOpen" if name in self.HOOKS_RESTORE else "StagesAllowedNow"
         return special.get(name, "if (!%s%s(base)) { %s return; }" % (ns, ask, call)), name in special
@@ -328,7 +346,7 @@ class StageWiring(unittest.TestCase):
         parts = re.split(r"REX_HOOK_RAW\((\w+)\) \{ ", text)[1:]
         found = dict(zip(parts[::2], parts[1::2]))
         self.assertEqual(len(found) * 2, len(parts))
-        self.assertGreaterEqual(len(found), 29)
+        self.assertGreaterEqual(len(found), 31)
         return found
 
     def test_every_hook_asks_the_gate_first(self):
@@ -355,20 +373,28 @@ class StageWiring(unittest.TestCase):
                 if "doa2u_stages" in raw:
                     for fn in re.findall(r"doa2u_stages::(\w+)\(", re.sub(r"//[^\n]*", "", raw)):
                         used.setdefault(fn, set()).add(name)
-        # start-up and the import, the volume, which only a sound of ours hears, and the end of the program
-        free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "SetHostSeVolume", "StopSounds",
-                "LoadStageSet", "ReadStageManifest", "StageTexturesOf"}
+        # start-up and the import, pure ID proxy, restore of saved byte, volume, and end of the program
+        free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "LocalStageDigests",
+                "ComputeRoomSharedStages", "BaseDoa2uStageId", "IsDoa2uMatchStageId",
+                "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd",
+                "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf"}
         gated = set(used) - free
         self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
-        self.assertEqual(declared - gated, {"Install", "SetStageProcess", "RestoreTatami", "SetHostSeVolume", "StopSounds"})
-        self.assertRegex(text, r"bool HoveredStageHasTiers\(const uint8_t\* base\) \{ return IsHoveredDualTierSlot\(base\); \}")
-        for fn in gated - {"HoveredStageHasTiers"} | {"IsHoveredDualTierSlot"}:
-            found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,220})" % fn, text)
+        self.assertEqual(declared - gated, {"Install", "SetStageProcess", "LocalStageDigests", "RestoreTatami",
+                                            "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume", "StopSounds"})
+        self.assertRegex(text, r"void OnOnlineRoomSelectionEnd\(uint8_t\* base, uint8_t saved_raw_stage\) \{ "
+                               r"if \(base == nullptr \|\| NoStages\(\) \|\| !IsDoa2uMatchStageId\(saved_raw_stage & 0x7Fu\)\) return;")
+        for fn in gated:
+            found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,240})" % fn, text)
             self.assertEqual(len(found), 1, fn)
             ask = r"!GateOpen\(base\)" if fn in self.FUNCTIONS_RESTORE else r"!StagesAllowedNow\(base\)"
             first = r"if \((?:base == nullptr \|\| )?NoStages\(\) \|\| (?:!g_swap\.valid \|\| )?%s(?: \|\| [^;{]*)?\) (?:\{ )?return[^;]*;" % ask
             if fn == "OnStagePreview":  # closed, it may still have to free Tatami's own preview from a slot of ours
-                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{ if \(g_swap\.AnySlotIsOurs\(base\) &&"
+                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return false; const uint8_t req = .*?if \(!GateOpen\(base\)\) \{ if \(g_swap\.AnySlotIsOurs\(base\) &&"
+            elif fn == "OnStageListInit":  # closed, it must still normalize any stale virtual stage ID back to 0xFF
+                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{"
+            elif fn == "OnStagePageOpen":  # closed, it must still normalize any stale virtual stage ID back to 0xFF
+                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{"
             elif fn == "IsCustomStageActive":
                 first = r"return !NoStages\(\) && StagesAllowedNow\(base\) && \w+\(base\); \}"
             self.assertRegex(found[0], "^" + first, fn)
@@ -377,8 +403,11 @@ class StageWiring(unittest.TestCase):
         files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(SRC, "doa4_doa2u_stage*")))
         self.assertGreaterEqual(len(files), 9)
         whole = " ".join(code(name) for name in files)
-        gate = ("return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(), .rpo_in_room = doa4::rpo::gate::InRoom(), "
-                ".vanilla = doa4::vanilla::Running(), .lobby_process = g_stage_process, "
+        self.assertEqual(whole.count("bool InOnlineRoom() { return doa4::rpo::gate::InRoom(); }"), 1)
+        gate = ("const bool in_room = InOnlineRoom(); "
+                "const bool room_ok = in_room && !doa4::rpo::live::RoomSharedDoa2uStages().empty(); "
+                "return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(), .rpo_in_room = in_room, "
+                ".rpo_room_stages_ok = room_ok, .vanilla = doa4::vanilla::Running(), .lobby_process = g_stage_process, "
                 ".guest_online_word = LoadBe32(base, kOnlineWordAddr)}); }")
         self.assertEqual(whole.count(gate), 1)
         for once in ("np::Online(", "gate::InRoom(", "vanilla::Running("):
@@ -400,7 +429,11 @@ class StageWiring(unittest.TestCase):
     def test_who_may_list_stages(self):
         app = code("dead_or_alive_4_app.h")
         self.assertEqual(app.count("doa2u_stages::Install("), 1)
-        self.assertEqual(app.count("SetUpStageProcess(); CompleteStageSwap(); stages_listed_ = doa4::doa2u_stages::Install("), 1)
+        self.assertIn("SetUpStageProcess(); CompleteStageSwap(); stages_listed_ = doa4::doa2u_stages::Install(", app)
+        self.assertLess(app.index("stages_listed_ = doa4::doa2u_stages::Install("),
+                        app.index("doa4::rpo::live::SetLocalDoa2uStages(doa4::doa2u_stages::LocalStageDigests());"))
+        self.assertLess(app.index("doa4::rpo::live::SetLocalDoa2uStages(doa4::doa2u_stages::LocalStageDigests());"),
+                        app.index("doa4::rp::OnlineStart("))
         self.assertEqual(app.count("SetStageProcess("), 1)
         self.assertLess(app.index("kind_ = doa4::colour_costumes::KindOf(session_.has_value(), np_mode"), app.index("SetUpStageProcess();"))
         self.assertLess(app.index("StartNetplaySession(title);"), app.index("SetUpStageProcess();"))
@@ -420,23 +453,34 @@ class StageWiring(unittest.TestCase):
         for name, address in (("kSceneStateAddr", "0x830318FBu"), ("kNextStageAddr", "0x830AD0BDu")):
             self.assertEqual(re.findall(r"\b%s = (\w+);" % name, text), [address], name)
         self.assertIn("const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];", hooks["sub_82403200"])
-        self.assertIn("const uint8_t first = base[kNextStageAddr], second = base[kNextStageAddr + 1u];", text)
-        # the stage page left with a pick: only one of ours keeps its files
-        self.assertRegex(hooks["sub_825381A0"], r"const int32_t idx = doa4::doa2u_stages::HoveredEntry\(base\); "
-                         r"if \(idx >= 0 && static_cast<uint32_t>\(idx\) >= doa4::doa2u_stages::g_retail_count\) \{ "
-                         r"doa4::doa2u_stages::ApplyAquFilesForEntry\(base, idx, false\); \} else \{ doa4::doa2u_stages::RestoreTatami\(base\); \} "
+        self.assertIn("const uint8_t req = base[kNextStageAddr]; const uint8_t second = base[kNextStageAddr + 1u];", text)
+        # the stage page left with a pick: only a concrete DOA2U virtual ID keeps its files
+        self.assertRegex(hooks["sub_825381A0"],
+                         r"const uint8_t selected = static_cast<uint8_t>\(doa4::doa2u_stages::LoadBe32\(base, doa4::doa2u_stages::kSelectedStageAddr\) & 0xFFu\); "
+                         r"if \(doa4::doa2u_stages::IsDoa2uMatchStageId\(selected\)\) \{ "
+                         r"doa4::doa2u_stages::ActivateVirtualStageFiles\(base, selected, false\); \} "
+                         r"else \{ doa4::doa2u_stages::RestoreTatami\(base\); \} "
                          r"__imp__sub_825381A0\(ctx, base\); \}")
         # the stage page and the character page left with B, always
         for name in ("sub_82538178", "sub_82522F30"):
             self.assertTrue(hooks[name].startswith("if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } %s "
                                                    "doa4::doa2u_stages::RestoreTatami(base); __imp__%s(ctx, base); }"
                                                    % (name, self.closed_gate(name)[0], name)), name)
-        # a new choice begins; a fight somewhere else; the title and the online menus; a replay
-        self.assertRegex(text, r"void OnStageListInit\([^)]*\) \{ [^{}]*return; RestoreTatami\(base\); ")
-        self.assertIn("if (first != 0xFFu && first != g_aqu_stage_id && second != g_aqu_stage_id) RestoreTatami(base); }", text)
+        # a new choice begins; a fight somewhere else; the title and the online menus; a replay vs online spectator join
+        self.assertRegex(text, r"void OnStageListInit\([^)]*\) \{ [^{}]*return; .*?RestoreTatami\(base\); ")
+        self.assertIn("if (req != 0xFFu && req != g_aqu_stage_id && second != g_aqu_stage_id)", text)
         self.assertIn("(scene == 1u || scene == 2u)) doa4::doa2u_stages::RestoreTatami(base);", hooks["sub_82403200"])
         replay = hooks["sub_823EF9C0"]
+        self.assertIn("if (IsDoa2uMatchStageId(room_stage) && StagesAllowedNow(base) && ActivateVirtualStageFiles(base, room_stage, false))", replay)
+        self.assertIn("base[kStageIdTableAddr + slot] = g_aqu_stage_id;", replay)
+        self.assertIn("} else { RestoreTatami(base);", replay)
         self.assertLess(replay.index("RestoreTatami(base);"), replay.rindex("__imp__sub_823EF9C0(ctx, base);"))
+        # Online Stage Select also runs OnStageListInit, and sub_823E8AF8 wraps virtual room stage IDs safely
+        suits = code("doa4_suits_hooks.cpp")
+        self.assertEqual(suits.count("doa4::doa2u_stages::OnStageListInit(ctx, base);"), 2)
+        self.assertIn("const uint8_t saved_raw_stage = doa4::doa2u_stages::OnOnlineRoomSelectionBegin(base); "
+                      "__imp__sub_823E8AF8(ctx, base); "
+                      "doa4::doa2u_stages::OnOnlineRoomSelectionEnd(base, saved_raw_stage);", suits)
         # and the two callers, before the game's own function
         self.assertIn("REX_HOOK_RAW(sub_823E45F8) { doa4::doa2u_stages::OnFightStageLoad(base); ", tiers)
         self.assertIn("doa4::doa2u_stages::OnStagePageOpen(ctx, base); __imp__sub_825379D0(ctx, base); }", tiers)

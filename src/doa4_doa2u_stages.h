@@ -17,10 +17,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
+#include <vector>
 
 #include <rex/filesystem/file_system.h>
 #include <rex/ppc/context.h>
 
+#include "doa4_doa2u_stage_ids.h"
 #include "doa4_doa2u_stage_library.h"
 
 namespace doa4::doa2u_stages {
@@ -33,22 +36,30 @@ void SetStageProcess(bool stage_process, bool scripted);
 ListedStages Install(rex::filesystem::IFileSystem& vfs, const std::filesystem::path& game_root, uint8_t* guest_base,
                      const std::function<StageSet()>& installed_set);
 
+// Returns sorted (name, stages_version, fingerprint) digests for stages mounted by Install.
+std::vector<StageDigest> LocalStageDigests();
+
 // Puts everything back that the stages changed in the game's memory, so that Tatami is Tatami again. Writes nothing when
 // nothing of ours is there. Main thread only.
 void RestoreTatami(uint8_t* base);
 
-// Called from the game's other hooks for Stage Select, the fight's start and the cameras.
+// Called from the game's other hooks for Stage Select, online room setup, the fight's start, and the cameras.
 void OnStageListInit(PPCContext& ctx, uint8_t* base);
 void OnStagePageOpen(PPCContext& ctx, uint8_t* base);
-void OnStagePreview(PPCContext& ctx, uint8_t* base);
+bool HandleStageSelectUpDown(PPCContext& ctx, uint8_t* base, int dir);
+std::optional<uint8_t> ResolveStageSelectConfirm(PPCContext& ctx, uint8_t* base, uint8_t raw_stage);
+bool OnStagePreview(PPCContext& ctx, uint8_t* base);
+const char16_t* StageSelectPillLabel(const uint8_t* base, uint8_t raw_stage, bool is_picker);
+bool StageSelectShowArrows(const uint8_t* base, uint8_t raw_stage);
+uint8_t StageSelectBannerProxy(uint8_t raw_stage);
+uint8_t OnOnlineRoomSelectionBegin(uint8_t* base);
+void OnOnlineRoomSelectionEnd(uint8_t* base, uint8_t saved_raw_stage);
 void OnFightStageLoad(uint8_t* base);
-const char16_t* HoveredStageLabel(const uint8_t* base);
-bool HoveredStageHasTiers(const uint8_t* base);
-bool ToggleHoveredStageTier(PPCContext& ctx, uint8_t* base, int dir);
 bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3], float target[3], float& fov_rad);
 void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr);
 void OnSparringReset(PPCContext& ctx, uint8_t* base);
 bool IsCustomStageActive(const uint8_t* base);
+bool IsDoa2uMatchStage(const uint8_t* base);
 // The game's own effects volume (0 to 1), which the stages' sounds follow.
 void SetHostSeVolume(float vol);
 // Ends the stages' sounds for good, before the program ends its own audio. Main thread only; a second call does nothing.

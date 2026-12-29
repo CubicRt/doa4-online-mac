@@ -1018,9 +1018,13 @@ REX_HOOK_RAW(sub_82537458) {
     ctx.r3.u64 = doa4::stage_tiers::NormalizeForStageList(ctx.r3.u32);
   }
   const Fixed fixed = FixedIf(gate::RetailOnly());
+  const uint32_t init_stage_arg = ctx.r3.u32;
   if (!fixed) {
     __imp__sub_82537458(ctx, base);
+    const uint32_t ret_r3 = ctx.r3.u32;
+    ctx.r3.u64 = init_stage_arg;
     doa4::doa2u_stages::OnStageListInit(ctx, base);
+    ctx.r3.u64 = ret_r3;
     return;
   }
   if (Be32(base, kOnlineWord) == 0) {
@@ -1049,6 +1053,12 @@ REX_HOOK_RAW(sub_82537458) {
   const std::array<uint8_t, kTagStages> found = allowed;
   gate::CloseTagWindow(allowed, opened);
   scatter(found, allowed);
+  {
+    const uint32_t ret_r3 = ctx.r3.u32;
+    ctx.r3.u64 = init_stage_arg;
+    doa4::doa2u_stages::OnStageListInit(ctx, base);
+    ctx.r3.u64 = ret_r3;
+  }
   static std::atomic<int> logs{0};
   if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
     REXLOG_INFO("[doa4][RPO] stage list: all stages in Tag ({} were closed) thread={}", std::popcount(opened),
@@ -2360,7 +2370,9 @@ REX_HOOK_RAW(sub_823E8AF8) {
     DOA4_RB_ANNOUNCE(base + kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u, 1);
     base[kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u] = res.local_models[s];
   }
+  const uint8_t saved_raw_stage = doa4::doa2u_stages::OnOnlineRoomSelectionBegin(base);
   __imp__sub_823E8AF8(ctx, base);
+  doa4::doa2u_stages::OnOnlineRoomSelectionEnd(base, saved_raw_stage);
   for (uint32_t s = 0; s < num_slots; ++s) {
     DOA4_RB_ANNOUNCE(base + kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u, 1);
     base[kRoomBase + kRoomActiveFightersOffset + s * 2u + 1u] = slots[s].owner_model;

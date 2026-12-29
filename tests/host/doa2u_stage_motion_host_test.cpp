@@ -4,6 +4,7 @@
 // SHA-256, so the Python writer and this reader agree on the format. A failed check prints "FAIL <file>:<line>: <expr>".
 // Prints "PASSED: N checks, 0 failures" (or FAILED) as its last line.
 
+#include "../../src/doa4_doa2u_stage_digest.h"
 #include "../../src/doa4_doa2u_stage_motion.h"
 #include "../../src/doa4_sha256.h"
 
@@ -249,6 +250,26 @@ void TestHeaderBits() {
   CHECK(read > 0);
 }
 
+void TestStageContentFingerprint() {
+  const Bytes dat = {0x44, 0x32, 0x55, 0x43, 0x00, 0x01, 0x02, 0x03};
+  const Bytes motion = Sample();
+  Bytes combined = dat;
+  combined.insert(combined.end(), motion.begin(), motion.end());
+  const auto expected = doa4::Sha256(combined);
+  const auto got = doa4::doa2u_stages::ComputeStageContentFingerprint(dat, motion);
+  CHECK(got == expected);
+  CHECK(Hex(got).size() == 64u);
+  // Order matters: stage_dat.bin MUST precede motion.bin to match manifest.txt (tools/doa2u_importer/stages/run.py).
+  CHECK(got != doa4::doa2u_stages::ComputeStageContentFingerprint(motion, dat));
+  // Empty inputs hash cleanly via streaming Sha256Hasher.
+  CHECK(doa4::doa2u_stages::ComputeStageContentFingerprint({}, {}) == doa4::Sha256({}));
+  CHECK(doa4::doa2u_stages::IsCanonicalStageName("frozen_peaks"));
+  CHECK(doa4::doa2u_stages::IsCanonicalStageName("new_zack_island"));
+  CHECK(doa4::doa2u_stages::IsCanonicalStageName("aquarium"));
+  CHECK(!doa4::doa2u_stages::IsCanonicalStageName("01_frozen_peaks"));
+  CHECK(!doa4::doa2u_stages::IsCanonicalStageName("custom_dev_stage"));
+}
+
 }  // namespace
 
 int main() {
@@ -256,6 +277,7 @@ int main() {
   TestDamage();
   TestCutAnywhere();
   TestHeaderBits();
+  TestStageContentFingerprint();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }
