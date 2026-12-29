@@ -1056,10 +1056,10 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   DetachTitle();
   Doa4NativeGraphicsDriver* expected = this;
   g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
-  ReleaseSurfaceResources();
   aniso_watch_ = rex::ScopeGuard{};
   aniso_watch_bound_ = false;
   post_effect_watch_ = rex::ScopeGuard{};
+  ReleaseSurfaceResources();
   if (settings_registry_ != nullptr) {
     settings_registry_->Unregister(compat_settings_);
     settings_registry_ = nullptr;
