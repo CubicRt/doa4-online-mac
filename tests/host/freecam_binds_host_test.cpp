@@ -249,6 +249,49 @@ void TestPinCamLegacyConflictAndHud() {
   CHECK(found_key_pin);
 }
 
+void TestBuildHudViewSpectatorCameraOnly() {
+  const PadBindTable pad = DefaultPadBinds();
+  const KeyBindTable keys = DefaultKeyBinds();
+
+  // Controller spectator HUD: camera-only status line, no Pause/Step/Speed rows, "Set Camera & Watch".
+  const HudView pad_hud = BuildHudView(InputDevice::kController, pad, keys, "F1", "F12",
+                                       /*paused=*/true, SpeedTier::kHalf, 45.0f, -12.0f,
+                                       /*game_hud_hidden=*/true, /*time_controls_allowed=*/false);
+  CHECK(pad_hud.status_line.find("FREE CAM (SPECTATOR)") != std::string::npos);
+  CHECK(pad_hud.status_line.find("PAUSED") == std::string::npos);
+  CHECK(pad_hud.status_line.find("0.50x") == std::string::npos);
+  CHECK(pad_hud.status_line.find("1x") == std::string::npos);
+  CHECK(pad_hud.status_line.find("CLEAN") != std::string::npos);
+  bool found_pad_watch = false, found_pad_photo = false, found_pad_ghud = false, found_pad_exit = false;
+  for (const HudRow& r : pad_hud.rows) {
+    CHECK(r.action.find("Pause") == std::string::npos);
+    CHECK(r.action.find("Step") == std::string::npos);
+    CHECK(r.action.find("Speed") == std::string::npos);
+    if (r.control == "Back" && r.action == "Set Camera & Watch") found_pad_watch = true;
+    if (r.control == "X" && r.action == "Take Photo") found_pad_photo = true;
+    if (r.control == "L3" && r.action == "Hide / Show Game HUD") found_pad_ghud = true;
+    if (r.control == "L3+R3" && r.action == "Exit Free Cam") found_pad_exit = true;
+  }
+  CHECK(found_pad_watch && found_pad_photo && found_pad_ghud && found_pad_exit);
+
+  // Keyboard spectator HUD: camera-only status line without CLEAN, no time rows, "Set Camera & Watch".
+  const HudView key_hud = BuildHudView(InputDevice::kKeyboard, pad, keys, "F1", "F12",
+                                       /*paused=*/false, SpeedTier::kDouble, 60.0f, 0.0f,
+                                       /*game_hud_hidden=*/false, /*time_controls_allowed=*/false);
+  CHECK(key_hud.status_line.find("FREE CAM (SPECTATOR)") != std::string::npos);
+  CHECK(key_hud.status_line.find("2x") == std::string::npos);
+  CHECK(key_hud.status_line.find("CLEAN") == std::string::npos);
+  bool found_key_watch = false, found_key_exit = false;
+  for (const HudRow& r : key_hud.rows) {
+    CHECK(r.action.find("Pause") == std::string::npos);
+    CHECK(r.action.find("Step") == std::string::npos);
+    CHECK(r.action.find("Speed") == std::string::npos);
+    if (r.control == "L" && r.action == "Set Camera & Watch") found_key_watch = true;
+    if (r.control == "F1" && r.action == "Exit Free Cam") found_key_exit = true;
+  }
+  CHECK(found_key_watch && found_key_exit);
+}
+
 }  // namespace
 
 int main() {
@@ -258,6 +301,7 @@ int main() {
   TestEvalPadTokenDigitalAndAnalog();
   TestBuildHudViewReflectsCustomBindsAndStatus();
   TestPinCamLegacyConflictAndHud();
+  TestBuildHudViewSpectatorCameraOnly();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
