@@ -49,6 +49,7 @@ using doa4::rpo::kDoa2uStagesRefusalText;
 using doa4::rpo::kJoinNoticePageAddr;
 using doa4::rpo::kJoinSearchLostNoticePageAddr;
 using doa4::rpo::kLrApplyMessageToWidgets;
+using doa4::rpo::kQuickMatchNoticePageAddr;
 using doa4::rpo::kRecordKeyAlpha152;
 using doa4::rpo::kRecordKeyDoa2uCompat;
 using doa4::rpo::kRecordKeyDoa2uStages;
@@ -725,6 +726,7 @@ void TestQuickMatchResults() {
     for (size_t at = 0; at + 0x88 <= out.size(); at += 0x88) ids.push_back(out[at + 7]);
     return ids;
   };
+  CHECK(kQuickMatchNoticePageAddr == 0x82E6FD40u);
   // Incompatible room is hard-excluded even when it is the ONLY room.
   CHECK(kept_doa2u({free2}, kNone, {}, {2}, {}).empty());
   CHECK(kept_doa2u({full, full3}, kNone, {}, {1, 3}, {}).empty());

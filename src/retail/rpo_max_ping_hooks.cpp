@@ -57,6 +57,7 @@ REXCVAR_DECLARE(int32_t, online_create_max_ping);
 REXCVAR_DECLARE(bool, online_alpha152_notice_seen);
 
 extern "C" {
+REX_EXTERN(__imp__sub_824AAC60);
 REX_EXTERN(__imp__sub_824AAE80);
 REX_EXTERN(__imp__sub_824AC270);
 REX_EXTERN(__imp__sub_824AC578);
@@ -635,25 +636,43 @@ bool TakePendingAlphaNoticeSave() {
   return g_pending_save_alpha_notice.exchange(false, std::memory_order_relaxed);
 }
 
+bool FilterQuickMatchSearchResults(uint8_t* base) {
+  const uint32_t mgr = doa4::rpo::live::Online() ? LoadU32(base, kMgrPtrAddr) : 0u;
+  if (mgr == 0u || !doa4::sdk::IsGuestMapped(mgr, kMgrSearchCountOff + 4u, true)) return true;
+  const uint32_t count = std::min(LoadU32(base, mgr + kMgrSearchCountOff), 25u);
+  const size_t bytes = count * doa4::rpo::kSearchResultBytes;
+  if (bytes == 0u) return false;
+  const std::vector<uint8_t> kept = doa4::rpo::QuickMatchResults(
+      {base + mgr + kMgrSearchResultsOff, bytes}, doa4::rpo::live::InvitedTo, doa4::rpo::live::RoomHasAlpha152,
+      doa4::rpo::live::RoomIsDoa2uIncompat, doa4::rpo::live::RoomHasDoa2uStagesRequired);
+  if (kept.size() < bytes) {
+    if (!kept.empty()) CopyGuest(base, mgr + kMgrSearchResultsOff, kept.data(), kept.size());
+    StoreU32(base, mgr + kMgrSearchCountOff, static_cast<uint32_t>(kept.size() / doa4::rpo::kSearchResultBytes));
+  }
+  return !kept.empty();
+}
+
 }  // namespace doa4::rpo::max_ping_hooks
+
+// Quick Match's notice page (0x82E6FD40) calls sub_824AAC60 (vtbl+0x2C getOutcome) before sub_824AAE80:
+// outcome 1 opens the room view via sub_824AAE80 (which does NOT check count == 0), whereas outcome 2 fades out and
+// calls sub_824AACB8 ("No game session can currently be played."). Filter before committing to outcome 1 so an
+// all-incompatible result set cleanly reports no session instead of opening a blank room view.
+REX_HOOK_RAW(sub_824AAC60) {
+  const uint32_t page = ctx.r3.u32;
+  __imp__sub_824AAC60(ctx, base);
+  if (ctx.r3.u32 == 1u && doa4::rpo::live::Online() && page == doa4::rpo::kQuickMatchNoticePageAddr) {
+    if (!doa4::rpo::max_ping_hooks::FilterQuickMatchSearchResults(base)) {
+      ctx.r3.u64 = 2u;
+    }
+  }
+}
 
 // Quick Match's search is done: sub_824AAE80 shows the first result on the room page, whose confirm joins it. It stands
 // in the method table of Quick Match's notice page 0x82E6FD40 only (slot 13; the custom search's page 0x82E745BC has
 // sub_824AACA0 there), and sub_82447020 has dropped the hosts without a ping and sorted the rest by then.
 REX_HOOK_RAW(sub_824AAE80) {
-  const uint32_t mgr = doa4::rpo::live::Online() ? LoadU32(base, kMgrPtrAddr) : 0u;
-  if (mgr != 0u && doa4::sdk::IsGuestMapped(mgr, kMgrSearchCountOff + 4u, true)) {
-    const size_t bytes = std::min(LoadU32(base, mgr + kMgrSearchCountOff), 25u) * doa4::rpo::kSearchResultBytes;
-    if (bytes > 0u) {
-      const std::vector<uint8_t> kept = doa4::rpo::QuickMatchResults(
-          {base + mgr + kMgrSearchResultsOff, bytes}, doa4::rpo::live::InvitedTo, doa4::rpo::live::RoomHasAlpha152,
-          doa4::rpo::live::RoomIsDoa2uIncompat, doa4::rpo::live::RoomHasDoa2uStagesRequired);
-      if (kept.size() < bytes) {
-        CopyGuest(base, mgr + kMgrSearchResultsOff, kept.data(), kept.size());
-        StoreU32(base, mgr + kMgrSearchCountOff, static_cast<uint32_t>(kept.size() / doa4::rpo::kSearchResultBytes));
-      }
-    }
-  }
+  doa4::rpo::max_ping_hooks::FilterQuickMatchSearchResults(base);
   __imp__sub_824AAE80(ctx, base);
 }
 

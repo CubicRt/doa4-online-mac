@@ -101,6 +101,7 @@ std::string FormatPingRefusalMessage(uint16_t measured_rtt_ms, uint16_t max_ping
 
 // Create Lobby ("UiRoomSettingsPage", 0x82E6FDE4) row-16 ("Max Ping") constants & verified dialog addresses.
 inline constexpr uint32_t kCreateLobbyPageAddr = 0x82E6FDE4u;
+inline constexpr uint32_t kQuickMatchNoticePageAddr = 0x82E6FD40u;      // Quick Match notice page (sub_824AAC60 / sub_824AAE80)
 inline constexpr uint32_t kJoinNoticePageAddr = 0x82E7462Cu;            // ui_NoticeDisconnectedShowMessageOnce
 inline constexpr uint32_t kJoinSearchLostNoticePageAddr = 0x82E745F4u;  // ui_NoticeSearchLostRetryStep
 inline constexpr uint32_t kLrApplyMessageToWidgets = 0x824A4484u;       // sub_824A43D8 -> bl sub_823B2578
