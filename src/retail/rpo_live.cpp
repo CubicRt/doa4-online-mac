@@ -42,6 +42,7 @@ struct StashedPreflight {
   uint32_t expires_at_ms = 0;
 };
 void ResetRoomsForTest();  // Task 14 (below): ResetForTest's part for the rooms
+void RefreshRoomHasSharedDoa2uStages();
 void ResetBoardsForTest();               // Task 16b (below): ResetForTest's part for the boards
 void ResetFriendsForTest();              // Friends, presence & invites: full reset for host tests
 void ResetFriendsAtPostSetup();          // Friends, presence & invites: per-start reset (preserves notice prefs)
@@ -133,6 +134,7 @@ std::function<ConnType(uint32_t, uint16_t)>& ConnDetectSeamFn() {
 std::atomic<uint16_t> g_create_max_ping{0};
 std::atomic<bool> g_create_alpha152{false};
 std::atomic<bool> g_create_doa2u_stages{false};
+std::atomic<bool> g_room_has_shared_doa2u_stages{false};
 std::atomic<bool> g_suppress_stats_write{false};
 
 std::vector<wire::StageEntry> ToWireStages(const std::vector<doa4::doa2u_stages::StageDigest>& stages) {
@@ -705,6 +707,7 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     say("start: offline: " + p.report.text);
   }
   p.start.store(int(p.report.start), std::memory_order_release);
+  RefreshRoomHasSharedDoa2uStages();
   return p.report;
 }
 
@@ -1152,6 +1155,29 @@ bool HasHeldClaimLocked(const Rooms& r, uint64_t sid) {
   return false;
 }
 
+// Strict lock order: RM().mu (held by caller) -> leaf P().stages_mu.
+void RefreshRoomHasSharedDoa2uStagesLocked(const Rooms& r) {
+  bool has_shared = false;
+  if (r.sid != 0 && (r.hosting || r.member) && r.members) {
+    std::vector<uint32_t> others;
+    others.reserve(r.members->members.size());
+    const uint32_t own = Number();
+    for (const wire::Member& m : r.members->members) {
+      if (m.number != 0 && m.number != own) others.push_back(m.number);
+    }
+    Process& p = P();
+    std::lock_guard<std::mutex> sl(p.stages_mu);
+    has_shared = !doa4::doa2u_stages::ComputeRoomSharedStages(
+        p.local_stages, others,
+        [&](uint32_t num) -> std::optional<std::vector<doa4::doa2u_stages::StageDigest>> {
+          const auto it = r.member_stages.find(num);
+          if (it == r.member_stages.end()) return std::nullopt;
+          return it->second;
+        }).empty();
+  }
+  g_room_has_shared_doa2u_stages.store(has_shared, std::memory_order_release);
+}
+
 // The current sid ends (a failed Finish, an Abandon, a leave or a delete). Under mu.
 void EndRoomLocked(Rooms& r, uint64_t sid) {
   if (sid == 0 || r.sid != sid) return;
@@ -1168,6 +1194,7 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.in_match = false;
   r.current_room_alpha152 = false;
   r.doa2u_stages_required = false;
+  RefreshRoomHasSharedDoa2uStagesLocked(r);
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
     g_peer_rb_windows.clear();
@@ -1229,6 +1256,7 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
       r.member_catalogs[mc.number] = std::move(*decoded);
     }
   }
+  bool stages_dirty = false;
   wire::MemberStages ms;
   while (c.TakeMemberStages(&ms)) {
     if (r.sid == 0 || SidValue(ms.sid) != r.sid) {
@@ -1243,6 +1271,7 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     }
     if (r.member_stages.contains(ms.number) || r.member_stages.size() < 64) {
       r.member_stages[ms.number] = std::move(digests);
+      stages_dirty = true;
     }
   }
   std::set<uint32_t> seen_members;
@@ -1297,10 +1326,14 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
                                        [num = it->first](const wire::Member& x) { return x.number == num; });
       if (!present) {
         it = r.member_stages.erase(it);
+        stages_dirty = true;
       } else {
         ++it;
       }
     }
+  }
+  if (stages_dirty || accepted_members) {
+    RefreshRoomHasSharedDoa2uStagesLocked(r);
   }
   wire::RoomGone g;
   while (c.TakeRoomGone(&g)) {
@@ -1398,10 +1431,17 @@ void ResetRoomsForTest() {
   r.in_match = false;
   r.current_room_alpha152 = false;
   r.doa2u_stages_required = false;
+  RefreshRoomHasSharedDoa2uStagesLocked(r);
   {
     std::lock_guard<std::mutex> gl(CG().mu);
     CG().ready.clear();
   }
+}
+
+void RefreshRoomHasSharedDoa2uStages() {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  RefreshRoomHasSharedDoa2uStagesLocked(r);
 }
 
 void SetClockForTest(std::function<uint32_t()> now_ms) {
@@ -1485,6 +1525,7 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
     r.rejoin = r.rejoin_now = false;
     r.current_room_alpha152 = false;
     r.doa2u_stages_required = false;
+    RefreshRoomHasSharedDoa2uStagesLocked(r);
   }
   if (fire) RunRoomStartedHook();
   return t;
@@ -1634,6 +1675,7 @@ uint32_t BeginJoin(uint64_t sid) {
     r.rejoin = r.rejoin_now = false;
     r.current_room_alpha152 = false;
     r.doa2u_stages_required = false;
+    RefreshRoomHasSharedDoa2uStagesLocked(r);
   }
   if (fire) RunRoomStartedHook();
   return t;
@@ -1708,6 +1750,7 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.in_match = false;
         r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
         r.doa2u_stages_required = ReadRecordDoa2uStages(r.room.record);
+        RefreshRoomHasSharedDoa2uStagesLocked(r);
         result = 0;
         GateOnLocked(r, "create ok", r.sid, true, lines);  // Task 21: the game hosts a DOA ONLINE room from here
       } else {
@@ -1776,6 +1819,7 @@ uint32_t FinishClaim(uint32_t ticket) {
       r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
       r.doa2u_stages_required = ReadRecordDoa2uStages(r.room.record);
       DrainPushesLocked(r, *c, lines);
+      RefreshRoomHasSharedDoa2uStagesLocked(r);
       result = 0;
       GateOnLocked(r, fallback ? "create ok" : "claim ok", r.sid, true, lines);
     } else {
@@ -1945,6 +1989,7 @@ uint32_t FinishJoin(uint32_t ticket) {
         r.doa2u_stages_required = false;
       }
       r.in_match = false;
+      RefreshRoomHasSharedDoa2uStagesLocked(r);
       joined_sid = h.sid;
       result = 0;
       GateOnLocked(r, "join ok", h.sid, false, lines);  // Task 21: the game is a member of a DOA ONLINE room from here
@@ -2283,6 +2328,7 @@ void OnFrame(uint32_t now) {
       r.sid = h.fallback_sid;
       r.hosting = r.member = false;
       r.rejoin = r.rejoin_now = false;
+      RefreshRoomHasSharedDoa2uStagesLocked(r);
       lines.push_back("rooms: claim refused: falling back to fresh create");
     };
     bool claim_active_for_sid = false;
@@ -2948,6 +2994,7 @@ void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages) {
     std::lock_guard<std::mutex> l(p.stages_mu);
     p.local_stages = std::move(stages);
   }
+  RefreshRoomHasSharedDoa2uStages();
   if (Client* c = TheClient()) c->SetLocalStages(std::move(wire_entries));
 }
 
@@ -2964,6 +3011,10 @@ std::optional<std::vector<doa4::doa2u_stages::StageDigest>> MemberStagesCopy(uin
   const auto it = r.member_stages.find(number);
   if (it == r.member_stages.end()) return std::nullopt;
   return it->second;
+}
+
+bool RoomHasSharedDoa2uStages() {
+  return g_room_has_shared_doa2u_stages.load(std::memory_order_acquire);
 }
 
 std::vector<std::string> RoomSharedDoa2uStages() {

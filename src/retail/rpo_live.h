@@ -597,6 +597,7 @@ bool AnyRemoteOutfits();
 void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages);
 bool HasLocalDoa2uStages();
 std::optional<std::vector<doa4::doa2u_stages::StageDigest>> MemberStagesCopy(uint32_t number);
+bool RoomHasSharedDoa2uStages();
 std::vector<std::string> RoomSharedDoa2uStages();
 std::vector<std::string> RoomSharedDoa2uStagesForMembers(std::span<const uint32_t> other_member_numbers);
 

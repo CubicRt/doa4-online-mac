@@ -6015,14 +6015,17 @@ void SetStageProcess(bool stage_process, bool scripted) {
 }
 
 bool StagesAllowedNow(const uint8_t* base) {
+  if (base == nullptr) return false;
   const bool in_room = InOnlineRoom();
-  const bool room_ok = in_room && !doa4::rpo::live::RoomSharedDoa2uStages().empty();
-  return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(),
-                                           .rpo_in_room = in_room,
-                                           .rpo_room_stages_ok = room_ok,
-                                           .vanilla = doa4::vanilla::Running(),
-                                           .lobby_process = g_stage_process,
-                                           .guest_online_word = LoadBe32(base, kOnlineWordAddr)});
+  const bool room_ok = in_room && (doa4::rpo::live::RoomHasSharedDoa2uStages() ||
+                                   (IsDoa2uMatchStageId(g_active_virtual_stage_id) && g_swap.valid &&
+                                    g_swap.OurStageLoaded(base, IsGuestRwMapped)));
+  return StagesAllowed({.np_online = doa4::np::Online(),
+                        .rpo_in_room = in_room,
+                        .rpo_room_stages_ok = room_ok,
+                        .vanilla = doa4::vanilla::Running(),
+                        .lobby_process = g_stage_process,
+                        .guest_online_word = LoadBe32(base, kOnlineWordAddr)});
 }
 
 void RestoreTatami(uint8_t* base) {
@@ -6704,12 +6707,26 @@ void OnFightStageLoad(uint8_t* base) {
     base[kNextStageAddr] = g_aqu_stage_id;
     return;
   }
-  if (req == 0xFFu && LoadBe32(base, kOnlineWordAddr) != 0u) {
+  if (InOnlineRoom()) {
     const uint8_t room_stage = base[kRoomMatchStageAddr] & 0x7Fu;
-    if (IsDoa2uMatchStageId(room_stage) && ActivateVirtualStageFiles(base, room_stage, false)) {
-      g_active_virtual_stage_id = room_stage;
+    if (req == 0xFFu) {
+      if (IsDoa2uMatchStageId(room_stage) && ActivateVirtualStageFiles(base, room_stage, false)) {
+        g_active_virtual_stage_id = room_stage;
+      } else {
+        RestoreTatami(base);
+      }
       return;
     }
+    if (req == g_aqu_stage_id) {
+      if (!IsDoa2uMatchStageId(room_stage)) {
+        RestoreTatami(base);
+      }
+      return;
+    }
+    if (second != g_aqu_stage_id) {
+      RestoreTatami(base);
+    }
+    return;
   }
   if (req != 0xFFu && req != g_aqu_stage_id && second != g_aqu_stage_id) {
     RestoreTatami(base);
@@ -6722,6 +6739,10 @@ bool OnStagePreview(PPCContext& ctx, uint8_t* base) {
   if (NoStages() || !g_swap.valid) return false;
   const uint8_t req = static_cast<uint8_t>(ctx.r3.u32 & 0xFFu);
   if (!GateOpen(base)) {
+    if (IsDoa2uVirtualStageId(req)) {
+      g_last_preview_virtual_id = 0u;
+      return true;
+    }
     // A slot that still holds our stage would stop Tatami's preview here too.
     if (g_swap.AnySlotIsOurs(base) && req == g_aqu_stage_id) ReloadStaleSlot(ctx, base);
     return false;

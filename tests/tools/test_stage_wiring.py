@@ -385,12 +385,12 @@ class StageWiring(unittest.TestCase):
         self.assertRegex(text, r"void OnOnlineRoomSelectionEnd\(uint8_t\* base, uint8_t saved_raw_stage\) \{ "
                                r"if \(base == nullptr \|\| NoStages\(\) \|\| !IsDoa2uMatchStageId\(saved_raw_stage & 0x7Fu\)\) return;")
         for fn in gated:
-            found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,240})" % fn, text)
+            found = re.findall(r"(?<![:\w])%s\([^)]*\) \{ (.{0,300})" % fn, text)
             self.assertEqual(len(found), 1, fn)
             ask = r"!GateOpen\(base\)" if fn in self.FUNCTIONS_RESTORE else r"!StagesAllowedNow\(base\)"
             first = r"if \((?:base == nullptr \|\| )?NoStages\(\) \|\| (?:!g_swap\.valid \|\| )?%s(?: \|\| [^;{]*)?\) (?:\{ )?return[^;]*;" % ask
-            if fn == "OnStagePreview":  # closed, it may still have to free Tatami's own preview from a slot of ours
-                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return false; const uint8_t req = .*?if \(!GateOpen\(base\)\) \{ if \(g_swap\.AnySlotIsOurs\(base\) &&"
+            if fn == "OnStagePreview":  # closed, skip virtual IDs and free Tatami's own preview from a slot of ours
+                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return false; const uint8_t req = .*?if \(!GateOpen\(base\)\) \{ if \(IsDoa2uVirtualStageId\(req\)\) \{ g_last_preview_virtual_id = 0u; return true; \} if \(g_swap\.AnySlotIsOurs\(base\) &&"
             elif fn == "OnStageListInit":  # closed, it must still normalize any stale virtual stage ID back to 0xFF
                 first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{"
             elif fn == "OnStagePageOpen":  # closed, it must still normalize any stale virtual stage ID back to 0xFF
@@ -404,9 +404,11 @@ class StageWiring(unittest.TestCase):
         self.assertGreaterEqual(len(files), 9)
         whole = " ".join(code(name) for name in files)
         self.assertEqual(whole.count("bool InOnlineRoom() { return doa4::rpo::gate::InRoom(); }"), 1)
-        gate = ("const bool in_room = InOnlineRoom(); "
-                "const bool room_ok = in_room && !doa4::rpo::live::RoomSharedDoa2uStages().empty(); "
-                "return base != nullptr && StagesAllowed({.np_online = doa4::np::Online(), .rpo_in_room = in_room, "
+        gate = ("if (base == nullptr) return false; "
+                "const bool in_room = InOnlineRoom(); "
+                "const bool room_ok = in_room && (doa4::rpo::live::RoomHasSharedDoa2uStages() || "
+                "(IsDoa2uMatchStageId(g_active_virtual_stage_id) && g_swap.valid && g_swap.OurStageLoaded(base, IsGuestRwMapped))); "
+                "return StagesAllowed({.np_online = doa4::np::Online(), .rpo_in_room = in_room, "
                 ".rpo_room_stages_ok = room_ok, .vanilla = doa4::vanilla::Running(), .lobby_process = g_stage_process, "
                 ".guest_online_word = LoadBe32(base, kOnlineWordAddr)}); }")
         self.assertEqual(whole.count(gate), 1)

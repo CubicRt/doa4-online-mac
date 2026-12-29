@@ -256,7 +256,7 @@ static void InitialValues() {
   CHECK(!live::CreateAlpha152() && !live::CurrentRoomAlpha152() && !live::RoomHasAlpha152(kRoomSid));
   CHECK(!live::CreateDoa2uStages() && !live::CurrentRoomDoa2uStagesRequired() &&
         !live::RoomHasDoa2uStagesRequired(kRoomSid) && !live::RoomIsDoa2uIncompat(kRoomSid));
-  CHECK(!live::HasLocalDoa2uStages() && live::RoomSharedDoa2uStages().empty());
+  CHECK(!live::HasLocalDoa2uStages() && !live::RoomHasSharedDoa2uStages() && live::RoomSharedDoa2uStages().empty());
   const live::RoomCounters c = live::Counters();
   CHECK(c.late_deleted == 0 && c.expired == 0 && c.heartbeats == 0 && c.set_tickets == 0 && c.rtt_reports == 0);
   CHECK(!live::Ready(1) && live::BeginSearch() == 0 && live::HeldUntil(1) == 0);
@@ -5335,10 +5335,21 @@ static void Doa2uStagesSyncIntersectionRefusalAndCompat() {
     }, 500));
     CHECK(live::Counters().stages_dropped == 1);
     CHECK(live::RoomSharedDoa2uStages() == (std::vector<std::string>{"frozen_peaks"}));
+    CHECK(live::RoomHasSharedDoa2uStages());
     const uint32_t only_a[1] = {kPeerA};
     CHECK(live::RoomSharedDoa2uStagesForMembers(only_a) == (std::vector<std::string>{"frozen_peaks", "aquarium"}));
     const uint32_t with_missing[2] = {kPeerA, 0x0A0B99};
     CHECK(live::RoomSharedDoa2uStagesForMembers(with_missing).empty());
+
+    // Mid-room MEMBER_STAGES update with empty/mismatching stages clears RoomHasSharedDoa2uStages().
+    fake.PushMemberStages(wire::MemberStages{live::SidBytes(c.sid), kPeerB, {}});
+    CHECK(WaitUntil([&] {
+      Frame(1015);
+      const auto mb = live::MemberStagesCopy(kPeerB);
+      return mb.has_value() && mb->empty();
+    }, 500));
+    CHECK(live::RoomSharedDoa2uStages().empty());
+    CHECK(!live::RoomHasSharedDoa2uStages());
 
     // Departing kPeerB in MEMBERS prunes kPeerB's cached stages, widening intersection to frozen_peaks + aquarium.
     ms.members = {M(0x010203, "ME", 1), M(kPeerA, "A", 0)};
@@ -5350,12 +5361,22 @@ static void Doa2uStagesSyncIntersectionRefusalAndCompat() {
     }, 500));
     CHECK(!live::MemberStagesCopy(kPeerB).has_value());
     CHECK(live::RoomSharedDoa2uStages() == (std::vector<std::string>{"frozen_peaks", "aquarium"}));
+    CHECK(live::RoomHasSharedDoa2uStages());
 
-    // Leaving room clears member_stages and CurrentRoomDoa2uStagesRequired().
+    // Mismatching SetLocalDoa2uStages clears RoomHasSharedDoa2uStages(), restoring it brings it back.
+    live::SetLocalDoa2uStages({mk_digest("frozen_peaks", 1, 0x99)});
+    CHECK(live::RoomSharedDoa2uStages().empty());
+    CHECK(!live::RoomHasSharedDoa2uStages());
+    live::SetLocalDoa2uStages(local);
+    CHECK(live::RoomSharedDoa2uStages() == (std::vector<std::string>{"frozen_peaks", "aquarium"}));
+    CHECK(live::RoomHasSharedDoa2uStages());
+
+    // Leaving room clears member_stages, RoomHasSharedDoa2uStages(), and CurrentRoomDoa2uStagesRequired().
     live::Report(wire::kTypeRoomDelete, c.sid);
     CHECK(!live::CurrentRoomDoa2uStagesRequired());
     CHECK(!live::MemberStagesCopy(kPeerA).has_value());
     CHECK(live::RoomSharedDoa2uStages().empty());
+    CHECK(!live::RoomHasSharedDoa2uStages());
 
     // Search populates RoomHasDoa2uStagesRequired and RoomIsDoa2uIncompat.
     const uint32_t st = live::BeginSearch();
@@ -5406,7 +5427,50 @@ static void Doa2uStagesSyncIntersectionRefusalAndCompat() {
     CHECK(live::FinishJoin(jr) == live::kRefusedResult);
     const auto ref = live::TakeJoinRefusal();
     CHECK(ref.has_value() && ref->doa2u_stages_required);
+
+    // ROOM_GONE (reason 2 = host deleted) clears CurrentRoomDoa2uStagesRequired() while keeping the D20 cache
+    // until RoomDelete; RoomHasSharedDoa2uStages() stays exact (== !RoomSharedDoa2uStages().empty()) across both.
+    live::SetCreateDoa2uStages(true);
+    At(3100);
+    const auto cg = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xD203, 0x33);
+    CHECK(cg.ticket != 0 && WaitUntil([&] { return live::Ready(cg.ticket); }, 500));
+    CHECK(live::FinishGameCreate(cg.ticket) == 0 && live::CurrentRoomDoa2uStagesRequired());
+    wire::Members g_ms;
+    g_ms.sid = live::SidBytes(cg.sid);
+    g_ms.token = Tok77();
+    g_ms.members = {M(0x010203, "ME", 1)};
+    fake.PushMembers(g_ms);
+    CHECK(WaitUntil([&] {
+      Frame(3110);
+      return live::RoomHasSharedDoa2uStages();
+    }, 500));
+    fake.PushRoomGone(live::SidBytes(cg.sid), 2);
+    CHECK(WaitUntil([&] {
+      Frame(3120);
+      return !live::CurrentRoomDoa2uStagesRequired();
+    }, 500));
+    CHECK(live::RoomHasSharedDoa2uStages() == !live::RoomSharedDoa2uStages().empty());
+    live::Report(wire::kTypeRoomDelete, cg.sid);
+    CHECK(!live::RoomHasSharedDoa2uStages());
+    CHECK(live::RoomSharedDoa2uStages().empty());
+
+    // ResetForTest clears RoomHasSharedDoa2uStages() even while a room held shared stages.
+    At(3200);
+    const auto cg2 = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xD204, 0x44);
+    CHECK(cg2.ticket != 0 && WaitUntil([&] { return live::Ready(cg2.ticket); }, 500));
+    CHECK(live::FinishGameCreate(cg2.ticket) == 0);
+    wire::Members g_ms2;
+    g_ms2.sid = live::SidBytes(cg2.sid);
+    g_ms2.token = Tok77();
+    g_ms2.members = {M(0x010203, "ME", 1)};
+    fake.PushMembers(g_ms2);
+    CHECK(WaitUntil([&] {
+      Frame(3210);
+      return live::RoomHasSharedDoa2uStages();
+    }, 500));
     live::ResetForTest();
+    CHECK(!live::RoomHasSharedDoa2uStages());
+    CHECK(live::RoomSharedDoa2uStages().empty());
   }
 
   // 2. PollFriends on ROOM_LOOKUP_RESULT status 5 and ROOM_PROBE_GRANT status 13 shows toast,
