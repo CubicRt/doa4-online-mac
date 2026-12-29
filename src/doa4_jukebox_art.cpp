@@ -31,7 +31,7 @@ constexpr uint32_t kMaxTexDim = 4096u;
 constexpr uint64_t kMaxAfsEntryBytes = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxXbeBytes = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxXtImageBytes = 1024ull * 1024ull;
-constexpr char kArtRevisionTag[] = "doa4_art_rev\0" "2";
+constexpr char kArtRevisionTag[] = "doa4_art_rev\0" "3";
 constexpr size_t kArtRevisionTagLen = sizeof(kArtRevisionTag) - 1u;
 
 uint16_t ReadLe16(const uint8_t* p) noexcept {
@@ -1430,17 +1430,21 @@ std::optional<RgbaImage> ComposeDoa2u(ArtSource& src) {
   std::optional<RgbaImage> card_opt;
   const auto datahdd = src.FindFile({"datahdd.afs", "DOA2/datahdd.afs"});
 
-  // Primary backdrop: official Classic Blue Kasumi portrait from default.xbe / DOA2.xbe $$XTIMAGE.
-  if (const auto xbe = src.FindFile({"default.xbe", "DOA2.xbe", "DOA2/DOA2.xbe"}, true)) {
-    if (const auto bytes = src.ReadBlobAll(*xbe, kMaxXbeBytes)) {
-      if (const auto icon = DecodeXbeXtImage(*bytes)) {
-        card_opt = ResizeImage(*icon, kCardSize, kCardSize);
-        ForceOpaque(*card_opt);
-      }
+  // Primary backdrop: Ayane Moonlight Blade (HD) from doa2_op.sfd at t=184.0s
+  // (720x480 anamorphic 16:9 MPEG-1 I-frame -> 854x480 -> centered 480x480 square).
+  if (const auto op_sfd = src.FindFile({"doa2_op.sfd", "DOA2/doa2_op.sfd"})) {
+    if (const auto frame = ExtractSfdIFrameAt(src, *op_sfd, 184.0)) {
+      RgbaImage wide =
+          (frame->width == 720 && frame->height == 480) ? ResizeImage(*frame, 854, 480) : *frame;
+      const int sq = std::min(wide.width, wide.height);
+      const int x0 = std::clamp(static_cast<int>(std::lround((wide.width - sq) * 0.50f)), 0,
+                                wide.width - sq);
+      card_opt = ResizeImage(CropImage(wide, {x0, 0, sq, sq}), kCardSize, kCardSize);
+      ForceOpaque(*card_opt);
     }
   }
 
-  // Fallback backdrop if XBE is absent (e.g., user copied only the DOA2 subfolder): spEnd.xpr Ayane.
+  // Fallback 1: datahdd.afs -> spEnd.xpr (Hooded Ayane).
   if (!card_opt && datahdd) {
     if (const auto end_blob = src.ReadAfsEntryByName(*datahdd, "spEnd.xpr")) {
       if (const auto tex = DecodeXpr0Texture(*end_blob, 0u);
@@ -1448,6 +1452,18 @@ std::optional<RgbaImage> ComposeDoa2u(ArtSource& src) {
         RgbaImage sq = CropImage(*tex, {140, 4, 182, 182});
         card_opt = ResizeImage(sq, kCardSize, kCardSize);
         ForceOpaque(*card_opt);
+      }
+    }
+  }
+
+  // Fallback 2: default.xbe / DOA2.xbe $$XTIMAGE.
+  if (!card_opt) {
+    if (const auto xbe = src.FindFile({"default.xbe", "DOA2.xbe", "DOA2/DOA2.xbe"}, true)) {
+      if (const auto bytes = src.ReadBlobAll(*xbe, kMaxXbeBytes)) {
+        if (const auto icon = DecodeXbeXtImage(*bytes)) {
+          card_opt = ResizeImage(*icon, kCardSize, kCardSize);
+          ForceOpaque(*card_opt);
+        }
       }
     }
   }
