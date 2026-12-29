@@ -365,7 +365,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (!e.repeat) ToggleMenu();
       return;
     }
-    // Free Camera keyboard & right-mouse-drag capture (active, offline, menu closed, not typing).
+    // Free Camera keyboard & right-mouse-drag capture (active, menu closed, not typing).
     if (doa4::freecam::runtime::Active() && !menu_open_.load(std::memory_order_acquire) &&
         !setup_open_.load(std::memory_order_acquire) && !typing) {
       if (e.type == rex::InputEvent::Type::kKeyDown || e.type == rex::InputEvent::Type::kKeyUp) {
@@ -4079,7 +4079,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleFreeCam() {
-    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire) ||
+        chat_typing_.load(std::memory_order_acquire)) {
+      return;
+    }
     doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     (void)doa4::freecam::runtime::ToggleFromHotkey();
     const doa4::freecam::FreeCamHoldTransition tr =
@@ -4236,6 +4239,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                   [this] {
                     // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
                     if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
+                      doa4::freecam::runtime::SetChatSuspended(false);
                       chat_opening_char_.Disarm();
                       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
                       PostToUI([this] {
@@ -4253,6 +4257,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void OpenOnlineChatTyping(std::string_view open_key) {
     if (!HasUIWindow() || chat_typing_.load(std::memory_order_acquire)) return;
+    SetFreeCamMouseLock(false);
+    doa4::freecam::runtime::SetChatSuspended(true);
     chat_opening_char_.Arm(open_key, int64_t(ReadyNowMs()));
     chat_typing_.store(true, std::memory_order_release);
     EnsureChatOverlayAttached();
@@ -4267,6 +4273,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void CloseOnlineChatTyping() {
     chat_opening_char_.Disarm();
     const bool was_typing = chat_typing_.exchange(false, std::memory_order_acq_rel);
+    doa4::freecam::runtime::SetChatSuspended(false);
     if (chat_overlay_) chat_overlay_->EndTyping();
     if (was_typing) {
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();

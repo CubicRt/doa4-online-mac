@@ -1357,7 +1357,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(row({text("Keyboard is"), toggle("P1##kbd"), toggle("P2##kbd"), toggle("P3##kbd"), toggle("P4##kbd")}));
   w.push_back(button("Reset keyboard"));
   // Free Camera section in Controls tab.
-  w.push_back(row({toggle("Enable Free Camera (offline only)"), text("(disabled during online sessions)")}));
+  w.push_back(row({toggle("Enable Free Camera (offline & online spectating)"), text("(disabled during online sessions)")}));
+  w.push_back(toggle("Pause match on Free Camera activation (offline only)"));
   w.push_back(row({text("Look sensitivity"), display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()),
                    button("Reset")}));
   {
@@ -2223,7 +2224,7 @@ void MenuDialog::DrawFreeCameraSection() {
   const bool online_locked = SessionLocked();
   bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
   ImGui::BeginDisabled(online_locked);
-  if (ImGui::Checkbox("Enable Free Camera (offline only)", &enabled)) {
+  if (ImGui::Checkbox("Enable Free Camera (offline & online spectating)", &enabled)) {
     if (SetPresentationSetting("doa4_freecam_enabled", enabled ? "true" : "false", false)) {
       freecam::runtime::ReloadSettingsFromCvars();
       REXLOG_INFO("[doa4][FREECAM] doa4_freecam_enabled = {}", enabled);
@@ -2237,7 +2238,7 @@ void MenuDialog::DrawFreeCameraSection() {
 
   bool pause_on_enter = rex::cvar::Query<bool>("doa4_freecam_pause_on_enter");
   ImGui::BeginDisabled(online_locked);
-  if (ImGui::Checkbox("Pause match on Free Camera activation", &pause_on_enter)) {
+  if (ImGui::Checkbox("Pause match on Free Camera activation (offline only)", &pause_on_enter)) {
     if (SetPresentationSetting("doa4_freecam_pause_on_enter", pause_on_enter ? "true" : "false", false)) {
       freecam::runtime::ReloadSettingsFromCvars();
       REXLOG_INFO("[doa4][FREECAM] doa4_freecam_pause_on_enter = {}", pause_on_enter);

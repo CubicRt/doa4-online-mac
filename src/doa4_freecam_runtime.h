@@ -20,6 +20,7 @@ namespace doa4::freecam::runtime {
 struct LiveHudSnapshot {
   bool active = false;
   bool hud_visible = false;
+  bool time_controls_allowed = true;
   bool paused = false;
   bool game_hud_hidden = false;
   SpeedTier speed = SpeedTier::kNormal;
@@ -32,6 +33,7 @@ void SetPhotoCallback(std::function<void()> cb);
 void SetSessionLocked(bool locked);
 void SetWindowFocused(bool focused);
 void SetMenuSuspended(bool suspended);
+void SetChatSuspended(bool suspended);
 void ReloadSettingsFromCvars();
 
 bool FeatureEnabled();
