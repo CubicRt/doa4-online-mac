@@ -2,9 +2,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -129,6 +131,15 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
     std::atomic<uint64_t>* write_faults_total_ = nullptr;
   };
 
+  struct PendingCapture {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    std::vector<uint8_t> data;
+    bool done = false;
+    bool ok = false;
+  };
+
+  void ServicePendingCaptureOnUiThread();
   void ReleaseSurfaceResources();
 
   SDL_GPUDevice* device_ = nullptr;
@@ -170,6 +181,16 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativeTimingWindowSnapshot timing_snapshot_{};
   std::mutex capture_telemetry_mutex_;
   CaptureTelemetry detached_capture_telemetry_{};
+
+  std::mutex capture_caller_mutex_;
+  std::mutex capture_mutex_;
+  std::condition_variable capture_cv_;
+  std::atomic<bool> capture_pending_{false};
+  std::thread::id ui_thread_id_{};
+  bool capture_device_ready_ = false;
+  bool capture_shutdown_ = false;
+  bool in_present_ = false;  // UI-thread-only flag set during BeginPresent..EndPresent.
+  std::shared_ptr<PendingCapture> active_capture_;
 
   FramePacer60Hz swap_pacer_{};
   Doa4NativeBackend backend_{};

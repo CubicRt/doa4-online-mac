@@ -77,9 +77,12 @@ using doa4::native_render::NativeBlendKey;
 using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
 using doa4::native_render::NativeFrameCommands;
+using doa4::native_render::NativePostEffect;
 using doa4::native_render::NativeSamplerKey;
 using doa4::native_render::NativeShaderKind;
 using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::PackRgba8ToRgbx8;
+using doa4::native_render::ParseSwapPostEffect;
 using doa4::native_render::ResolveCmd;
 using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::TextureUploadCmd;
@@ -125,6 +128,11 @@ static_assert(kPrimTriangleStrip == 0x06u);
 static_assert(kPrimRectList == 0x08u);
 static_assert(kPrimQuadList == 0x0Du);
 static_assert(DecodeSwizzleChannel(0xFFFFFFFFu, 4u) <= 5u);
+static_assert(ParseSwapPostEffect("none") == NativePostEffect::kNone);
+static_assert(ParseSwapPostEffect("") == NativePostEffect::kNone);
+static_assert(ParseSwapPostEffect("fxaa") == NativePostEffect::kFxaa);
+static_assert(ParseSwapPostEffect("fxaa_extreme") == NativePostEffect::kFxaaExtreme);
+static_assert(ParseSwapPostEffect("unknown") == NativePostEffect::kNone);
 
 constexpr bool ApproxEq(float a, float b, float eps = 1e-5f) noexcept {
   const float d = a - b;
@@ -746,6 +754,104 @@ void TestCoalesceTextureUploads() {
   }
 }
 
+void TestParseSwapPostEffect() {
+  CHECK(ParseSwapPostEffect("none") == NativePostEffect::kNone);
+  CHECK(ParseSwapPostEffect("") == NativePostEffect::kNone);
+  CHECK(ParseSwapPostEffect("fxaa") == NativePostEffect::kFxaa);
+  CHECK(ParseSwapPostEffect("fxaa_extreme") == NativePostEffect::kFxaaExtreme);
+  CHECK(ParseSwapPostEffect("FXAA") == NativePostEffect::kNone);
+  CHECK(ParseSwapPostEffect("fxaa_ultra") == NativePostEffect::kNone);
+  CHECK(ParseSwapPostEffect("smaa") == NativePostEffect::kNone);
+  CHECK(ParseSwapPostEffect(" fxaa ") == NativePostEffect::kNone);
+}
+
+void TestPackRgba8ToRgbx8() {
+  // 1. Tightly packed 2x2: preserves RGB, forces every alpha byte to 0xFF.
+  {
+    const uint8_t src[16] = {
+        0x10u, 0x20u, 0x30u, 0x00u,  // (0, 0)
+        0x40u, 0x50u, 0x60u, 0x12u,  // (1, 0)
+        0x70u, 0x80u, 0x90u, 0x7Fu,  // (0, 1)
+        0xA0u, 0xB0u, 0xC0u, 0xFEu,  // (1, 1)
+    };
+    std::vector<uint8_t> out(40u, 0x55u);
+    CHECK(PackRgba8ToRgbx8(src, 8u, 2u, 2u, out));
+    const std::vector<uint8_t> expected = {
+        0x10u, 0x20u, 0x30u, 0xFFu,
+        0x40u, 0x50u, 0x60u, 0xFFu,
+        0x70u, 0x80u, 0x90u, 0xFFu,
+        0xA0u, 0xB0u, 0xC0u, 0xFFu,
+    };
+    CHECK(out == expected);
+  }
+
+  // 2. Padded row pitch (src_row_pitch > width * 4): strips row padding and forces alpha to 0xFF.
+  {
+    const uint32_t w = 3u;
+    const uint32_t h = 2u;
+    const uint32_t pitch = 20u;  // 12 active bytes + 8 padding bytes per row
+    std::vector<uint8_t> src(pitch * h, 0xDEu);
+    // Row 0 pixels
+    const uint8_t row0[12] = {
+        0x01u, 0x02u, 0x03u, 0x04u,
+        0x11u, 0x12u, 0x13u, 0x00u,
+        0x21u, 0x22u, 0x23u, 0x80u,
+    };
+    // Row 1 pixels
+    const uint8_t row1[12] = {
+        0x31u, 0x32u, 0x33u, 0x01u,
+        0x41u, 0x42u, 0x43u, 0xAAu,
+        0x51u, 0x52u, 0x53u, 0xFFu,
+    };
+    std::memcpy(src.data(), row0, sizeof(row0));
+    std::memcpy(src.data() + pitch, row1, sizeof(row1));
+
+    std::vector<uint8_t> out;
+    CHECK(PackRgba8ToRgbx8(src.data(), pitch, w, h, out));
+    const std::vector<uint8_t> expected = {
+        0x01u, 0x02u, 0x03u, 0xFFu,
+        0x11u, 0x12u, 0x13u, 0xFFu,
+        0x21u, 0x22u, 0x23u, 0xFFu,
+        0x31u, 0x32u, 0x33u, 0xFFu,
+        0x41u, 0x42u, 0x43u, 0xFFu,
+        0x51u, 0x52u, 0x53u, 0xFFu,
+    };
+    CHECK(out == expected);
+  }
+
+  // 3. Invalid inputs return false and leave `out_rgbx` completely untouched.
+  {
+    const uint8_t dummy[16] = {};
+    const std::vector<uint8_t> sentinel = {0xAAu, 0xBBu, 0xCCu};
+    std::vector<uint8_t> out = sentinel;
+
+    CHECK(!PackRgba8ToRgbx8(nullptr, 8u, 2u, 2u, out));
+    CHECK(out == sentinel);
+
+    CHECK(!PackRgba8ToRgbx8(dummy, 8u, 0u, 2u, out));
+    CHECK(out == sentinel);
+
+    CHECK(!PackRgba8ToRgbx8(dummy, 8u, 2u, 0u, out));
+    CHECK(out == sentinel);
+
+    CHECK(!PackRgba8ToRgbx8(dummy, 0u, 0u, 0u, out));
+    CHECK(out == sentinel);
+
+    CHECK(!PackRgba8ToRgbx8(dummy, 7u, 2u, 2u, out));
+    CHECK(out == sentinel);
+
+    CHECK(!PackRgba8ToRgbx8(dummy, 0u, 1u, 1u, out));
+    CHECK(out == sentinel);
+
+    // Overflow dims (row_bytes > uint32_t / src_row_pitch, and huge width * height).
+    CHECK(!PackRgba8ToRgbx8(dummy, 0xFFFFFFFFu, 0x40000000u, 1u, out));
+    CHECK(out == sentinel);
+
+    CHECK(!PackRgba8ToRgbx8(dummy, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, out));
+    CHECK(out == sentinel);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -756,6 +862,8 @@ int main() {
   TestDecodeSwizzle();
   TestDecodeSamplerKey();
   TestCoalesceTextureUploads();
+  TestParseSwapPostEffect();
+  TestPackRgba8ToRgbx8();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

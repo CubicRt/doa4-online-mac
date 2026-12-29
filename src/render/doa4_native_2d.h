@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -639,5 +641,62 @@ struct NativeFrameCommands {
   }
   bool Empty() const noexcept { return order.empty(); }
 };
+
+enum class NativePostEffect : uint8_t {
+  kNone = 0,
+  kFxaa = 1,
+  kFxaaExtreme = 2,
+};
+
+constexpr NativePostEffect ParseSwapPostEffect(std::string_view value) noexcept {
+  if (value == "fxaa") {
+    return NativePostEffect::kFxaa;
+  }
+  if (value == "fxaa_extreme") {
+    return NativePostEffect::kFxaaExtreme;
+  }
+  return NativePostEffect::kNone;
+}
+
+// Packs tightly or row-padded RGBA8 pixels into tightly packed R8G8B8X8 pixels (alpha forced to
+// 0xFF) matching rex::gpu::CapturedFrame. Leaves `out_rgbx` untouched on failure.
+inline bool PackRgba8ToRgbx8(const uint8_t* src,
+                             uint32_t src_row_pitch,
+                             uint32_t width,
+                             uint32_t height,
+                             std::vector<uint8_t>& out_rgbx) {
+  if (src == nullptr || width == 0u || height == 0u) {
+    return false;
+  }
+  const uint64_t row_bytes = static_cast<uint64_t>(width) * 4ull;
+  if (static_cast<uint64_t>(src_row_pitch) < row_bytes) {
+    return false;
+  }
+  const uint64_t max_u64 = std::numeric_limits<uint64_t>::max();
+  if (static_cast<uint64_t>(height) > max_u64 / row_bytes) {
+    return false;
+  }
+  const uint64_t total_bytes = row_bytes * static_cast<uint64_t>(height);
+  const uint64_t max_size = static_cast<uint64_t>(std::numeric_limits<size_t>::max());
+  if (total_bytes > max_size) {
+    return false;
+  }
+  if (static_cast<uint64_t>(height) > max_size / static_cast<uint64_t>(src_row_pitch)) {
+    return false;
+  }
+
+  const size_t dst_row_bytes = static_cast<size_t>(row_bytes);
+  const size_t pitch = static_cast<size_t>(src_row_pitch);
+  out_rgbx.resize(static_cast<size_t>(total_bytes));
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint8_t* src_row = src + static_cast<size_t>(y) * pitch;
+    uint8_t* dst_row = out_rgbx.data() + static_cast<size_t>(y) * dst_row_bytes;
+    std::memcpy(dst_row, src_row, dst_row_bytes);
+    for (uint32_t x = 0u; x < width; ++x) {
+      dst_row[static_cast<size_t>(x) * 4u + 3u] = 0xFFu;
+    }
+  }
+  return true;
+}
 
 }  // namespace doa4::native_render

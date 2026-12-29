@@ -145,6 +145,15 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     std::lock_guard<std::mutex> lock(capture_telemetry_mutex_);
     detached_capture_telemetry_ = {};
   }
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    ui_thread_id_ = std::thread::id{};
+    capture_device_ready_ = false;
+    capture_shutdown_ = false;
+    active_capture_.reset();
+    capture_pending_.store(false, std::memory_order_release);
+  }
+  in_present_ = false;
   logged_backend_ = false;
   g_active_driver.store(this, std::memory_order_release);
   return rex::Ok();
@@ -205,6 +214,16 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
                 backend_name ? backend_name : "unknown", static_cast<int>(swap_fmt), debug_mode);
   }
 
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    ui_thread_id_ = std::this_thread::get_id();
+    capture_device_ready_ = true;
+    capture_shutdown_ = false;
+    active_capture_.reset();
+    capture_pending_.store(false, std::memory_order_release);
+  }
+  in_present_ = false;
+
   return rex::Ok();
 }
 
@@ -253,10 +272,23 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
     return rex::Err(std::move(thread.error()));
   }
   vsync_thread_ = std::move(*thread);
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    if (capture_device_ready_) {
+      capture_shutdown_ = false;
+    }
+  }
   return rex::Ok();
 }
 
 void Doa4NativeGraphicsDriver::DetachTitle() {
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    capture_shutdown_ = true;
+    active_capture_.reset();
+    capture_pending_.store(false, std::memory_order_release);
+  }
+  capture_cv_.notify_all();
   vsync_running_.store(false, std::memory_order_release);
   vsync_thread_ = rex::ScopeGuard{};
   write_watch_.store(nullptr, std::memory_order_release);
@@ -286,7 +318,42 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
 
 rex::gpu::FrameStatus Doa4NativeGraphicsDriver::WaitForFrame(rex::u32 timeout_ms) {
   (void)timeout_ms;
-  return rex::gpu::FrameStatus{.new_frame = frame_ready_.exchange(false, std::memory_order_acq_rel)};
+  const bool new_frame = frame_ready_.exchange(false, std::memory_order_acq_rel);
+  if (capture_pending_.load(std::memory_order_acquire)) {
+    return rex::gpu::FrameStatus{.new_frame = true};
+  }
+  return rex::gpu::FrameStatus{.new_frame = new_frame};
+}
+
+void Doa4NativeGraphicsDriver::ServicePendingCaptureOnUiThread() {
+  if (!capture_pending_.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::shared_ptr<PendingCapture> req;
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    req = active_capture_;
+    capture_pending_.store(false, std::memory_order_release);
+  }
+  if (!req) {
+    return;
+  }
+  uint32_t w = 0u;
+  uint32_t h = 0u;
+  std::vector<uint8_t> data;
+  const bool ok = backend_.CapturePresentOutput(w, h, data);
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    req->width = w;
+    req->height = h;
+    req->data = std::move(data);
+    req->ok = ok;
+    req->done = true;
+    if (active_capture_ == req) {
+      active_capture_.reset();
+    }
+  }
+  capture_cv_.notify_all();
 }
 
 void Doa4NativeGraphicsDriver::ResizeSurface(rex::u32 width, rex::u32 height) {
@@ -298,8 +365,10 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (!device_ || !window_) {
     return false;
   }
+  in_present_ = true;
   cmd_ = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd_) {
+    in_present_ = false;
     return false;
   }
 
@@ -316,6 +385,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     swapchain_tex_ = nullptr;
     swap_w_ = 0;
     swap_h_ = 0;
+    ServicePendingCaptureOnUiThread();
+    in_present_ = false;
     return false;
   }
 
@@ -378,6 +449,10 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     }
   }
 
+  // Service any cross-thread CaptureGuestOutput request right after ExecuteFrame and before
+  // BlitToSwapchain / RenderOverlays so the newest guest frame is captured with zero overlays.
+  ServicePendingCaptureOnUiThread();
+
   const bool letterbox = rex::cvar::Query<bool>("present_letterbox");
   if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, letterbox)) {
     // Phase 0 fallback clear pass before the first native frame executes.
@@ -394,6 +469,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       swapchain_tex_ = nullptr;
       swap_w_ = 0;
       swap_h_ = 0;
+      in_present_ = false;
       return false;
     }
     // End the clear pass immediately so RenderOverlays can call ImGui_ImplSDLGPU3_PrepareDrawData
@@ -551,6 +627,7 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
 }
 
 void Doa4NativeGraphicsDriver::EndPresent() {
+  in_present_ = false;
   if (!cmd_) {
     return;
   }
@@ -773,6 +850,17 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameCommands&& frame,
 }
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    capture_shutdown_ = true;
+    capture_device_ready_ = false;
+    ui_thread_id_ = std::thread::id{};
+    active_capture_.reset();
+    capture_pending_.store(false, std::memory_order_release);
+  }
+  capture_cv_.notify_all();
+  in_present_ = false;
+
   if (cmd_) {
     SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
@@ -948,8 +1036,66 @@ rex::savestate::GpuDiscardStats Doa4NativeGraphicsDriver::GetGpuDiscardStats() c
 }
 
 bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) {
-  (void)out;
-  return false;
+  bool is_ui_thread = false;
+  bool ready = false;
+  {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    is_ui_thread = (ui_thread_id_ != std::thread::id{} &&
+                    std::this_thread::get_id() == ui_thread_id_);
+    ready = capture_device_ready_ && !capture_shutdown_;
+  }
+  if (!ready) {
+    return false;
+  }
+
+  if (is_ui_thread) {
+    // Only accessed on the UI thread; reject re-entrant calls inside BeginPresent..EndPresent.
+    if (in_present_ || !device_) {
+      return false;
+    }
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    std::vector<uint8_t> data;
+    if (!backend_.CapturePresentOutput(w, h, data)) {
+      return false;
+    }
+    out.width = w;
+    out.height = h;
+    out.stride = static_cast<size_t>(w) * 4u;
+    out.data = std::move(data);
+    return true;
+  }
+
+  std::lock_guard<std::mutex> caller_lock(capture_caller_mutex_);
+  auto req = std::make_shared<PendingCapture>();
+  {
+    std::unique_lock<std::mutex> lock(capture_mutex_);
+    if (capture_shutdown_ || !capture_device_ready_) {
+      return false;
+    }
+    active_capture_ = req;
+    capture_pending_.store(true, std::memory_order_release);
+    capture_cv_.wait_for(lock, std::chrono::milliseconds(2000),
+                         [&]() { return req->done || capture_shutdown_; });
+    if (!req->done) {
+      if (active_capture_ == req) {
+        active_capture_.reset();
+        capture_pending_.store(false, std::memory_order_release);
+      }
+      return false;
+    }
+  }
+
+  if (!req->ok || req->width == 0u || req->height == 0u ||
+      req->data.size() !=
+          static_cast<size_t>(req->width) * static_cast<size_t>(req->height) * 4u) {
+    return false;
+  }
+  out.width = req->width;
+  out.height = req->height;
+  out.stride = static_cast<size_t>(req->width) * 4u;
+  out.data = std::move(req->data);
+  return true;
 }
 
 bool Doa4NativeGraphicsDriver::GetGpuTimingStats(rex::pace_stats::GpuTimingStats* out) const {

@@ -99,9 +99,19 @@ class Doa4NativeBackend {
                        uint32_t swap_w,
                        uint32_t swap_h,
                        bool letterbox);
+  // Reads back the current present output texture on the UI/present thread as tightly packed
+  // R8G8B8X8 pixels (alpha forced to 0xFF). Leaves outputs unchanged on failure.
+  bool CapturePresentOutput(uint32_t& out_w, uint32_t& out_h, std::vector<uint8_t>& out_rgbx);
   Stats GetStats() const noexcept;
 
  private:
+  struct PresentSource {
+    SDL_GPUTexture* texture = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int32_t format = 0;  // SDL_GPUTextureFormat
+  };
+
   struct CachedTexture {
     SDL_GPUTexture* texture = nullptr;
     uint32_t width = 0;
@@ -255,6 +265,7 @@ class Doa4NativeBackend {
   };
 
   SDL_GPUShader* CreateShaderFromBytecode(const struct ShaderBytecode& bc, bool is_vertex);
+  PresentSource ResolvePresentSource() const noexcept;
   SDL_GPUShader* SelectFragmentShader(NativeShaderKind kind) const noexcept;
   SDL_GPUTexture* GetFallbackTextureForDim(uint8_t dim) const noexcept;
   SDL_GPUSampler* GetOrCreateSampler(const NativeSamplerKey& key, int32_t aniso_override = -1);
@@ -320,6 +331,11 @@ class Doa4NativeBackend {
   SDL_GPUTexture* main_color_ = nullptr;
   SDL_GPUTexture* main_depth_ = nullptr;
   uint32_t present_alias_addr_ = 0u;
+  SDL_GPUTexture* capture_rgba8_ = nullptr;
+  uint32_t capture_rgba8_w_ = 0u;
+  uint32_t capture_rgba8_h_ = 0u;
+  SDL_GPUTransferBuffer* capture_download_buf_ = nullptr;
+  uint32_t capture_download_capacity_ = 0u;
   SDL_GPUTexture* white_tex_ = nullptr;
   SDL_GPUTexture* white_cube_ = nullptr;
   SDL_GPUTexture* white_3d_ = nullptr;
