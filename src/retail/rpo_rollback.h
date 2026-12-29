@@ -212,6 +212,11 @@ int64_t ProactiveResendCooldownUs(uint32_t max_rtt_ms);
 // Combined with kMaxStallBurst (4 ticks per burst), caps single-peer stall resend load at <= 80 reqs/s, staying well
 // below d4ro's 240/s per-player UDP rate limit even when multiple Tag peers stall simultaneously.
 inline constexpr size_t kMaxStallBurst = 4;
+// Minimum wall-clock silence since a remote peer last advanced its frontier (max_remote_frame) before requesting a
+// trailing-head resend (is_gap == false). Confirmed out-of-order gaps (max_remote_frame > earliest_missing) bypass
+// this gate completely; slow-FPS peers streaming sequentially (e.g. 20..55 FPS) stay below 80 ms and stop spamming
+// futile both-paths resends, while real 60 FPS blackouts exceed 80 ms before or right as the rollback window fills.
+inline constexpr int64_t kTrailingHeadQuietUs = 80000;
 int64_t StallResendCooldownUs(uint32_t max_rtt_ms);
 uint32_t ProactiveResendMinAgeTicks(uint32_t max_rtt_ms, uint32_t delay, bool is_gap);
 
@@ -257,7 +262,10 @@ class RollbackEngine {
   uint32_t LocalSentMaxTick() const { return local_sent_max_tick_; }
 
   // Remote input arrival (accepts late ticks <= simulated_tick and compares against any prediction used).
-  void OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes);
+  // Optional monotonic `now_us` (> 0) records when this participant's frontier (max_remote_frame) advanced so
+  // trailing-head resend gates can distinguish an actively streaming slow-FPS peer from a silent blackout.
+  void OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes,
+                     int64_t now_us = 0);
 
   // Checks if a misprediction occurred for any tick <= current_tick.
   std::optional<RollbackPlan> CheckRollback(uint32_t current_tick) const;
@@ -313,14 +321,20 @@ class RollbackEngine {
   // Returns true (and updates per-participant resend cooldown) if a remote participant is missing
   // a tick <= current_tick that is at least `min_age_ticks` old (or `stall_min_age_ticks` when no newer
   // frame beyond that tick has arrived from that participant yet) and past `cooldown_us`.
+  // For trailing-head misses (`!is_gap`), suppresses futile resends while `trailing_quiet_us > 0` and the
+  // participant's frontier (`max_remote_frame`) advanced less than `trailing_quiet_us` ago.
   bool NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us, int64_t cooldown_us,
-                            uint32_t* out_participant_idx, uint32_t* out_tick, uint32_t stall_min_age_ticks = 0);
+                            uint32_t* out_participant_idx, uint32_t* out_tick, uint32_t stall_min_age_ticks = 0,
+                            int64_t trailing_quiet_us = kTrailingHeadQuietUs);
 
   // Collects missing ticks in [confirmed_tick_ + 1 .. current_tick] (capped to kMaxWindow ticks per peer) for remote
   // participants whose stall resend cooldown has elapsed. Updates per-participant resend timestamp and increments
   // summary_.proactive_resends for each emitted request.
+  // For trailing-head misses (`max_remote_frame <= earliest_missing`), suppresses bursts while `trailing_quiet_us > 0`
+  // and the participant's frontier advanced less than `trailing_quiet_us` ago.
   size_t CollectMissingTicksForStall(uint32_t current_tick, int64_t now_us, int64_t cooldown_us,
-                                     std::span<StallResendReq> out, bool* out_any_gap = nullptr);
+                                     std::span<StallResendReq> out, bool* out_any_gap = nullptr,
+                                     int64_t trailing_quiet_us = kTrailingHeadQuietUs);
 
   // Read-only inspection of the earliest missing remote tick blocking confirmation at `current_tick`.
   std::optional<StallDiag> DiagnoseWindowStall(uint32_t current_tick) const;
@@ -350,6 +364,7 @@ class RollbackEngine {
     uint32_t last_confirmed_tick = 0;
     InputBytes last_confirmed_bytes{};
     uint32_t max_remote_frame = 0;
+    int64_t last_remote_advance_us = 0;
     uint32_t last_resend_tick = 0;
     int64_t last_resend_us = 0;
     uint32_t last_stall_resend_tick = 0;

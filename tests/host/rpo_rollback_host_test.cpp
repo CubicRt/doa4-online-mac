@@ -1642,6 +1642,119 @@ void TestProactiveResendDoesNotStarveStallBurst() {
   CHECK(eng.CollectMissingTicksForStall(16u, 1070000, 50000, reqs, &any_gap) == kMaxStallBurst);
 }
 
+void TestTrailingHeadSlowFpsSuppressesResends() {
+  // Regression for 0.4.48/0.4.49 Match 4 (45 FPS peer, 0% packet loss, gap=0):
+  // When a peer is streaming sequential ticks slower than 60 Hz (e.g. 22 ms/tick = 45 FPS), its frontier
+  // (max_remote_frame) keeps advancing steadily without gaps. Trailing-head resends (both CollectMissingTicksForStall
+  // and NeedsProactiveResend) MUST stay suppressed while silence < kTrailingHeadQuietUs (80 ms), yet still rescue:
+  //   1) real trailing-head blackouts once silence >= kTrailingHeadQuietUs (and duplicates must not reset silence),
+  //   2) confirmed out-of-order gaps (is_gap == true) immediately,
+  //   3) another silent peer in a multi-peer Tag room, and
+  //   4) match startup before any remote tick has arrived.
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+
+  // 1) Steady 45 FPS peer (1 tick every 22 ms) pinned at window edge for 10 ticks -> 0 resends!
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB10u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    int64_t now = 1000000;
+    for (uint32_t t = 1; t <= 125; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) eng.OnRemoteInput(0xBB10u, 0x2222u, t, MakeInput(2), now);
+    CHECK(eng.ConfirmedTick() == 100u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    uint32_t p_idx = 99u, req_t = 0u;
+    for (uint32_t step = 0; step < 10; ++step) {
+      const uint32_t confirmed = 100u + step;
+      // 16 ms after previous tick arrived: local is 7..8 ticks ahead, peer's next tick arrives in 6 ms.
+      const int64_t check_us = now + 16000;
+      CHECK(!eng.NeedsProactiveResend(confirmed + 7u, 2u, check_us, 60000, &p_idx, &req_t, 6u));
+      CHECK(eng.CollectMissingTicksForStall(confirmed + 8u, check_us, 50000, reqs, &any_gap) == 0u);
+      CHECK(!any_gap);
+      now += 22000;  // 45 FPS arrival
+      eng.OnRemoteInput(0xBB10u, 0x2222u, confirmed + 1u, MakeInput(2), now);
+    }
+    CHECK(eng.ConfirmedTick() == 110u);
+    CHECK(eng.Summary().proactive_resends == 0u);
+
+    // 2) Duplicate / old packet arriving mid-blackout MUST NOT refresh last_remote_advance_us.
+    eng.OnRemoteInput(0xBB10u, 0x2222u, 110u, MakeInput(2), now + 50000);
+    eng.OnRemoteInput(0xBB10u, 0x2222u, 109u, MakeInput(2), now + 60000);
+
+    // Still < kTrailingHeadQuietUs (79.999 ms since tick 110 advanced frontier): suppressed.
+    CHECK(!eng.NeedsProactiveResend(117u, 2u, now + kTrailingHeadQuietUs - 1, 60000, &p_idx, &req_t, 6u));
+    CHECK(eng.CollectMissingTicksForStall(118u, now + kTrailingHeadQuietUs - 1, 50000, reqs, &any_gap) == 0u);
+
+    // Once >= kTrailingHeadQuietUs (80 ms) of frontier silence elapses: BOTH rescue paths fire!
+    CHECK(eng.NeedsProactiveResend(117u, 2u, now + kTrailingHeadQuietUs, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 111u);
+    const size_t n = eng.CollectMissingTicksForStall(118u, now + kTrailingHeadQuietUs, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(!any_gap);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 111u);
+  }
+
+  // 3) Out-of-order gap (is_gap == true) fires IMMEDIATELY even if frontier advanced 10 ms ago.
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB11u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 120; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) eng.OnRemoteInput(0xBB11u, 0x2222u, t, MakeInput(2), 2000000);
+    // Tick 101 dropped, tick 102 arrives 22 ms later -> frontier advances to 102, opening a confirmed gap at 101!
+    eng.OnRemoteInput(0xBB11u, 0x2222u, 102u, MakeInput(2), 2022000);
+
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(103u, 2u, 2032000, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 101u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(108u, 2032000, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(any_gap == true);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 101u);
+    CHECK(reqs[1].tick == 103u);  // tick 102 already present
+  }
+
+  // 4) 3-player Tag: a slow-FPS Peer 1 must not suppress resends for a blacked-out Peer 2.
+  {
+    RollbackEngine eng;
+    const uint64_t tag_xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0x3333u, 0};
+    eng.SyncMatch(0xBB12u, 3u, 3u, tag_xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 120; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) {
+      eng.OnRemoteInput(0xBB12u, 0x2222u, t, MakeInput(2), 3000000);  // Peer 1: active 16 ms ago
+      eng.OnRemoteInput(0xBB12u, 0x3333u, t, MakeInput(3), 2900000);  // Peer 2: silent 116 ms ago
+    }
+    const int64_t check_us = 3016000;
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(107u, 2u, check_us, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 2u && req_t == 101u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(108u, check_us, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(reqs[0].participant_idx == 2u && reqs[0].tick == 101u);
+  }
+
+  // 5) Startup (no remote tick ever arrived -> last_remote_advance_us == 0): NOT suppressed.
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB13u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 12; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(7u, 2u, 4000000, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 1u);
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(8u, 4000000, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 1u);
+  }
+}
+
 void TestLeadModelSpeed() {
   // 1 frame for the fight at 1.5 frames one way: the intro waits on every step. With a lead of 2 it does not.
   LeadModel slow(1), fast(1), one_sided(1);
@@ -1694,6 +1807,7 @@ int main() {
   TestPerPeerFramePaceMixedPingTag();
   TestStallResendRangeCooldownAndDiag();
   TestProactiveResendDoesNotStarveStallBurst();
+  TestTrailingHeadSlowFpsSuppressesResends();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

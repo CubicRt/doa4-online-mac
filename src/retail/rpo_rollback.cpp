@@ -290,13 +290,17 @@ bool RollbackEngine::GetLocalInput(uint32_t tick, InputBytes* out) const {
   return true;
 }
 
-void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes) {
+void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes,
+                                   int64_t now_us) {
   if (!active_ || match_id != match_id_) return;
   const int idx = FindParticipant(sender_xuid);
   if (idx < 0 || static_cast<uint32_t>(idx) == local_index_) return;
 
   Participant& p = participants_[static_cast<size_t>(idx)];
-  if (tick > p.max_remote_frame) p.max_remote_frame = tick;
+  if (tick > p.max_remote_frame) {
+    p.max_remote_frame = tick;
+    if (now_us > 0) p.last_remote_advance_us = now_us;
+  }
 
   Slot& s = p.ring[tick & kHistoryMask];
   if (s.has_real && s.real_tick >= tick) return;  // already received, or a packet so late that its slot holds a newer tick
@@ -553,7 +557,7 @@ void RollbackEngine::ClearRoundFallback() {
 
 bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us,
                                           int64_t cooldown_us, uint32_t* out_participant_idx, uint32_t* out_tick,
-                                          uint32_t stall_min_age_ticks) {
+                                          uint32_t stall_min_age_ticks, int64_t trailing_quiet_us) {
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_) return false;
   // At the rollback window edge, yield to CollectMissingTicksForStall (OnMatchStepPre) so it issues a
   // multi-tick both-paths burst instead of OnFrameHead sending a single-tick single-path request first.
@@ -574,6 +578,10 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
       const bool is_gap = p.max_remote_frame > t;
       const uint32_t req_age = is_gap ? min_age_ticks : effective_stall_age;
       if (current_tick < t + req_age) break;
+      if (!is_gap && trailing_quiet_us > 0 && p.last_remote_advance_us > 0 &&
+          (now_us <= p.last_remote_advance_us || (now_us - p.last_remote_advance_us) < trailing_quiet_us)) {
+        break;  // peer frontier is actively advancing sequentially (slow-FPS stream, not a blackout)
+      }
       if (p.last_resend_tick == t && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
         break;  // already requested this participant's earliest missing tick recently
       }
@@ -589,7 +597,8 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
 }
 
 size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_t now_us, int64_t cooldown_us,
-                                                   std::span<StallResendReq> out, bool* out_any_gap) {
+                                                   std::span<StallResendReq> out, bool* out_any_gap,
+                                                   int64_t trailing_quiet_us) {
   if (out_any_gap) *out_any_gap = false;
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_ || out.empty()) return 0;
   const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
@@ -607,7 +616,12 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
       }
     }
     if (earliest_missing == 0) continue;
-    if (out_any_gap && p.max_remote_frame > earliest_missing) *out_any_gap = true;
+    const bool is_gap = p.max_remote_frame > earliest_missing;
+    if (out_any_gap && is_gap) *out_any_gap = true;
+    if (!is_gap && trailing_quiet_us > 0 && p.last_remote_advance_us > 0 &&
+        (now_us <= p.last_remote_advance_us || (now_us - p.last_remote_advance_us) < trailing_quiet_us)) {
+      continue;  // peer frontier is actively advancing sequentially (slow-FPS stream, not a blackout)
+    }
     if (p.last_stall_resend_tick == earliest_missing && p.last_stall_resend_us > 0 &&
         (now_us - p.last_stall_resend_us) < cooldown_us) {
       continue;

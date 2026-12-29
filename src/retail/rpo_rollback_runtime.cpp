@@ -308,13 +308,15 @@ void DrainCarrierInputsLocked(RuntimeState& s, uint64_t match_id) {
   if (!carrier || match_id == 0) return;
   std::vector<uint8_t> d;
   uint32_t from_num = 0;
+  int64_t now_us = 0;
   for (int i = 0; i < 64; ++i) {
     if (!carrier->RecvInputForGame(match_id, &d, &from_num)) break;
     const auto info = mt::ParseInput(d);
     if (!info || info->match_id != match_id || d.size() != 25 + rb_core::kInputBytes) continue;
+    if (now_us == 0) now_us = NowUs();
     rb_core::InputBytes payload{};
     std::memcpy(payload.data(), d.data() + 25, rb_core::kInputBytes);
-    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload);
+    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload, now_us);
   }
 }
 
@@ -890,8 +892,9 @@ bool OnType9Receive(uint8_t* base, uint32_t pkt_addr, uint32_t from_addr) {
     // Plain type-9 input data frame: record into 128-tick history even if raw_frame < tick + 1.
     rb_core::InputBytes payload{};
     std::memcpy(payload.data(), base + pkt_addr + 25u, rb_core::kInputBytes);
+    const int64_t recv_us = NowUs();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload);
+    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload, recv_us);
     return false;
   }
 
@@ -1122,6 +1125,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
       std::memcpy(packed.data(), base + addr, rb_core::kInputBytes);
       s.eng.RecordLocalInput(t, packed);
     }
+    int64_t ring_now_us = 0;
     for (uint32_t t = start_t; t <= next_tick; ++t) {
       const uint32_t slot = t & 0x1Fu;
       const uint8_t bits = base[kNetmatch + mt::kNmBits + slot];
@@ -1129,10 +1133,11 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
         if (i == local_idx) continue;
         if ((bits & static_cast<uint8_t>(1u << i)) == 0u) continue;
         if (s.eng.HasRealInput(i, t)) continue;
+        if (ring_now_us == 0) ring_now_us = NowUs();
         rb_core::InputBytes packed{};
         const uint32_t addr = kInputRing + i * kRingPlayerStride + slot * kRingSlotStride;
         std::memcpy(packed.data(), base + addr, rb_core::kInputBytes);
-        s.eng.OnRemoteInput(v.match_id, v.ids[i], t, packed);
+        s.eng.OnRemoteInput(v.match_id, v.ids[i], t, packed, ring_now_us);
       }
     }
   }
