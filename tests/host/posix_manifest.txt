@@ -170,6 +170,7 @@ suit_pack | tests/host/suit_pack_host_test.cpp src/doa4_suit_pack.cpp src/doa4_a
 suits_bust | tests/host/suits_bust_test.cpp | -I src
 suits_import_flow | tests/host/suits_import_flow_host_test.cpp src/doa4_suits_import_flow.cpp |
 suits_manifest | tests/host/suits_manifest_host_test.cpp src/doa4_suits_manifest.cpp |
+suits_material_fix | tests/host/suits_material_fix_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 ta_tag_all | tests/host/ta_tag_all_host_test.cpp src/doa4_ta_tag_all.cpp | -D_GLIBCXX_ASSERTIONS
 texture_guard | tests/host/texture_guard_host_test.cpp |
 thread_init | tests/host/thread_init_host_test.cpp | -D_GLIBCXX_ASSERTIONS
