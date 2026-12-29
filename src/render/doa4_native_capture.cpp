@@ -302,6 +302,10 @@ struct CaptureState {
   std::unordered_map<StreamingIbSliceKey, StreamingIbSliceVal, StreamingIbSliceKeyHash>
       frame_streaming_ib_slices{};
   std::vector<uint8_t> frame_streaming_ib_raw{};
+  // 1-frame bridge tracking small VBs/IBs soft-evicted on Draw 1 so subsequent same-frame
+  // hard write faults or MmSetAddressProtect(READWRITE) invalidations still promote them.
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> recent_soft_evicted_vbs{};
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> recent_soft_evicted_ibs{};
   std::unordered_set<uint32_t> frame_referenced_tex_phys{};
   std::unordered_set<uint32_t> frame_referenced_vb_phys{};
   std::unordered_set<uint32_t> frame_referenced_ib_phys{};
@@ -1049,6 +1053,17 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       ++it;
     }
   }
+  if (!state.recent_soft_evicted_vbs.empty()) {
+    for (auto it = state.recent_soft_evicted_vbs.begin();
+         it != state.recent_soft_evicted_vbs.end();) {
+      if (it->second.first < end && it->second.second > start) {
+        dirty_small_vb_phys.insert(it->first);
+        it = state.recent_soft_evicted_vbs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
   for (uint32_t phys_base : dirty_small_vb_phys) {
     RecordVbDirtyAndMaybePromoteLocked(state, phys_base);
   }
@@ -1091,6 +1106,17 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       it = state.uploaded_ib_keys.erase(it);
     } else {
       ++it;
+    }
+  }
+  if (!state.recent_soft_evicted_ibs.empty()) {
+    for (auto it = state.recent_soft_evicted_ibs.begin();
+         it != state.recent_soft_evicted_ibs.end();) {
+      if (it->second.first < end && it->second.second > start) {
+        dirty_small_ib_phys.insert(it->first);
+        it = state.recent_soft_evicted_ibs.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
   for (uint32_t phys_base : dirty_small_ib_phys) {
@@ -1146,6 +1172,9 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
     } else {
       ++it;
     }
+  }
+  if (phys_base != 0u && state.recent_soft_evicted_ibs.erase(phys_base) > 0u) {
+    any_small_ib = true;
   }
   if (any_small_ib && phys_base != 0u) {
     RecordIbDirtyAndMaybePromoteLocked(state, phys_base);
@@ -1213,8 +1242,17 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
       }
       if (vb_bytes > kMaxStreamingVbBytes) {
         state.telemetry.dirty_vb_over_cap_count += 1u;
-      } else if (allow_stream_promotion && phys_base != 0u && vb_bytes > 0u) {
-        dirty_small_vb_phys.insert(phys_base);
+      } else if (phys_base != 0u && vb_bytes > 0u) {
+        if (allow_stream_promotion) {
+          dirty_small_vb_phys.insert(phys_base);
+        } else {
+          auto [rit, rinserted] = state.recent_soft_evicted_vbs.emplace(
+              phys_base, std::make_pair(it->second.start, it->second.end));
+          if (!rinserted) {
+            rit->second.first = std::min(rit->second.first, it->second.start);
+            rit->second.second = std::max(rit->second.second, it->second.end);
+          }
+        }
       }
       const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
       const bool referenced = key_ref ||
@@ -1234,6 +1272,18 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
       it = state.uploaded_vb_keys.erase(it);
     } else {
       ++it;
+    }
+  }
+  if (allow_stream_promotion && !state.recent_soft_evicted_vbs.empty()) {
+    for (auto it = state.recent_soft_evicted_vbs.begin();
+         it != state.recent_soft_evicted_vbs.end();) {
+      if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.first, it->second.second,
+                                                     dirty_ranges)) {
+        dirty_small_vb_phys.insert(it->first);
+        it = state.recent_soft_evicted_vbs.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
   for (uint32_t phys_base : dirty_small_vb_phys) {
@@ -1258,9 +1308,17 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
       const uint64_t base_key = it->second.base_key;
       const uint32_t ib_bytes =
           (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (allow_stream_promotion && phys_base != 0u && ib_bytes > 0u &&
-          ib_bytes <= kMaxStreamingIbBytes) {
-        dirty_small_ib_phys.insert(phys_base);
+      if (phys_base != 0u && ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
+        if (allow_stream_promotion) {
+          dirty_small_ib_phys.insert(phys_base);
+        } else {
+          auto [rit, rinserted] = state.recent_soft_evicted_ibs.emplace(
+              phys_base, std::make_pair(it->second.start, it->second.end));
+          if (!rinserted) {
+            rit->second.first = std::min(rit->second.first, it->second.start);
+            rit->second.second = std::max(rit->second.second, it->second.end);
+          }
+        }
       }
       const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
       const bool referenced = key_ref ||
@@ -1280,6 +1338,18 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
       it = state.uploaded_ib_keys.erase(it);
     } else {
       ++it;
+    }
+  }
+  if (allow_stream_promotion && !state.recent_soft_evicted_ibs.empty()) {
+    for (auto it = state.recent_soft_evicted_ibs.begin();
+         it != state.recent_soft_evicted_ibs.end();) {
+      if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.first, it->second.second,
+                                                     dirty_ranges)) {
+        dirty_small_ib_phys.insert(it->first);
+        it = state.recent_soft_evicted_ibs.erase(it);
+      } else {
+        ++it;
+      }
     }
   }
   for (uint32_t phys_base : dirty_small_ib_phys) {
@@ -1912,6 +1982,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
         state.uploaded_vb_keys.emplace(
             vb_key, CachedVbSpan{phys, phys, phys + byte_size, vb_base_key, state.ref_epoch});
         if (phys != 0u) {
+          state.recent_soft_evicted_vbs.erase(phys);
           state.frame_referenced_vb_phys.insert(phys);
         }
       } else if (vb_it->second.last_ref_epoch != state.ref_epoch) {
@@ -2809,6 +2880,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
         ib_entry.last_ref_epoch = state.ref_epoch;
         state.uploaded_ib_keys[ib_key] = ib_entry;
         if (ib_phys != 0u) {
+          state.recent_soft_evicted_ibs.erase(ib_phys);
           state.frame_referenced_ib_phys.insert(ib_phys);
         }
       }
@@ -3043,6 +3115,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     if (phys != 0u) {
       state.streaming_vb_phys.erase(phys);
       state.vb_dirty_history.erase(phys);
+      state.recent_soft_evicted_vbs.erase(phys);
       if (!state.frame_streaming_vb_slices.empty()) {
         for (auto it = state.frame_streaming_vb_slices.begin();
              it != state.frame_streaming_vb_slices.end();) {
@@ -3085,6 +3158,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     if (phys != 0u) {
       state.streaming_ib_phys.erase(phys);
       state.ib_dirty_history.erase(phys);
+      state.recent_soft_evicted_ibs.erase(phys);
       if (!state.frame_streaming_ib_slices.empty()) {
         for (auto it = state.frame_streaming_ib_slices.begin();
              it != state.frame_streaming_ib_slices.end();) {
@@ -3233,6 +3307,8 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
     state.frame_streaming_vb_slices.clear();
     state.frame_streaming_ib_slices.clear();
     state.frame_streaming_ib_raw.clear();
+    state.recent_soft_evicted_vbs.clear();
+    state.recent_soft_evicted_ibs.clear();
     state.frame_referenced_tex_phys.clear();
     state.frame_referenced_vb_phys.clear();
     state.frame_referenced_ib_phys.clear();
@@ -3406,6 +3482,8 @@ void CaptureReset() {
   state.streaming_ib_phys.clear();
   state.frame_streaming_ib_slices.clear();
   state.frame_streaming_ib_raw.clear();
+  state.recent_soft_evicted_vbs.clear();
+  state.recent_soft_evicted_ibs.clear();
   state.frame_referenced_tex_phys.clear();
   state.frame_referenced_vb_phys.clear();
   state.frame_referenced_ib_phys.clear();

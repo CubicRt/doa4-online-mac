@@ -13,7 +13,6 @@
 
 #include <rex/bit.h>
 #include <rex/math.h>
-#include <rex/memory/endian.h>
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
 #include <rex/xenos/texture.h>
@@ -281,52 +280,234 @@ constexpr uint8_t Expand6To8(uint32_t v) noexcept {
   return static_cast<uint8_t>((v * 255u + 31u) / 63u);
 }
 
-void SwapBytes(rex::xenos::Endian endian, void* dst, const void* src, size_t len) noexcept {
+inline void SwapBytes(rex::xenos::Endian endian, void* dst, const void* src, size_t len) noexcept {
   if (len == 0u) {
     return;
   }
+  auto* d = static_cast<uint8_t*>(dst);
+  const auto* s = static_cast<const uint8_t*>(src);
   switch (endian) {
     case rex::xenos::Endian::kNone:
-      std::memcpy(dst, src, len);
+      std::memcpy(d, s, len);
       return;
     case rex::xenos::Endian::k8in16: {
-      const size_t aligned = len & ~size_t(1u);
-      if (aligned != 0u) {
-        rex::xenos::CopySwapBlock(endian, dst, src, aligned);
+      size_t i = 0u;
+      for (; i + 8u <= len; i += 8u) {
+        uint64_t v = 0u;
+        std::memcpy(&v, s + i, sizeof(v));
+        v = ((v & 0x00FF00FF00FF00FFULL) << 8u) | ((v & 0xFF00FF00FF00FF00ULL) >> 8u);
+        std::memcpy(d + i, &v, sizeof(v));
       }
-      if (aligned < len) {
-        static_cast<uint8_t*>(dst)[aligned] = static_cast<const uint8_t*>(src)[aligned];
+      for (; i + 2u <= len; i += 2u) {
+        uint16_t v = 0u;
+        std::memcpy(&v, s + i, sizeof(v));
+        v = std::byteswap(v);
+        std::memcpy(d + i, &v, sizeof(v));
+      }
+      if (i < len) {
+        d[i] = s[i];
       }
       return;
     }
     case rex::xenos::Endian::k8in32: {
-      const size_t aligned = len & ~size_t(3u);
-      if (aligned != 0u) {
-        rex::xenos::CopySwapBlock(endian, dst, src, aligned);
+      size_t i = 0u;
+      for (; i + 8u <= len; i += 8u) {
+        uint64_t v = 0u;
+        std::memcpy(&v, s + i, sizeof(v));
+        v = std::rotl(std::byteswap(v), 32);
+        std::memcpy(d + i, &v, sizeof(v));
       }
-      if (aligned < len) {
-        std::memcpy(static_cast<uint8_t*>(dst) + aligned,
-                    static_cast<const uint8_t*>(src) + aligned, len - aligned);
+      if (i + 4u <= len) {
+        uint32_t v = 0u;
+        std::memcpy(&v, s + i, sizeof(v));
+        v = std::byteswap(v);
+        std::memcpy(d + i, &v, sizeof(v));
+        i += 4u;
+      }
+      if (i < len) {
+        std::memcpy(d + i, s + i, len - i);
       }
       return;
     }
     case rex::xenos::Endian::k16in32: {
-      // Call copy_and_swap_16_in_32_unaligned directly with element count (len / 4);
-      // rex::xenos::CopySwapBlock passes byte length instead of u32 count for k16in32.
-      const size_t words = len / 4u;
-      const size_t aligned = words * 4u;
-      if (words != 0u) {
-        rex::memory::copy_and_swap_16_in_32_unaligned(dst, src, words);
+      size_t i = 0u;
+      for (; i + 8u <= len; i += 8u) {
+        uint64_t v = 0u;
+        std::memcpy(&v, s + i, sizeof(v));
+        v = ((v & 0x0000FFFF0000FFFFULL) << 16u) | ((v & 0xFFFF0000FFFF0000ULL) >> 16u);
+        std::memcpy(d + i, &v, sizeof(v));
       }
-      if (aligned < len) {
-        std::memcpy(static_cast<uint8_t*>(dst) + aligned,
-                    static_cast<const uint8_t*>(src) + aligned, len - aligned);
+      if (i + 4u <= len) {
+        uint32_t v = 0u;
+        std::memcpy(&v, s + i, sizeof(v));
+        v = std::rotl(v, 16);
+        std::memcpy(d + i, &v, sizeof(v));
+        i += 4u;
+      }
+      if (i < len) {
+        std::memcpy(d + i, s + i, len - i);
       }
       return;
     }
     default:
-      std::memcpy(dst, src, len);
+      std::memcpy(d, s, len);
       return;
+  }
+}
+
+template <uint32_t kBpb, rex::xenos::Endian kEndian>
+inline void CopySwapFixedBlock(uint8_t* dst, const uint8_t* src) noexcept {
+  if constexpr (kBpb == 1u) {
+    dst[0] = src[0];
+  } else if constexpr (kBpb == 2u) {
+    uint16_t v = 0u;
+    std::memcpy(&v, src, sizeof(v));
+    if constexpr (kEndian == rex::xenos::Endian::k8in16) {
+      v = std::byteswap(v);
+    }
+    std::memcpy(dst, &v, sizeof(v));
+  } else if constexpr (kBpb == 4u) {
+    uint32_t v = 0u;
+    std::memcpy(&v, src, sizeof(v));
+    if constexpr (kEndian == rex::xenos::Endian::k8in16) {
+      v = ((v & 0x00FF00FFu) << 8u) | ((v & 0xFF00FF00u) >> 8u);
+    } else if constexpr (kEndian == rex::xenos::Endian::k8in32) {
+      v = std::byteswap(v);
+    } else if constexpr (kEndian == rex::xenos::Endian::k16in32) {
+      v = std::rotl(v, 16);
+    }
+    std::memcpy(dst, &v, sizeof(v));
+  } else if constexpr (kBpb == 8u) {
+    uint64_t v = 0u;
+    std::memcpy(&v, src, sizeof(v));
+    if constexpr (kEndian == rex::xenos::Endian::k8in16) {
+      v = ((v & 0x00FF00FF00FF00FFULL) << 8u) | ((v & 0xFF00FF00FF00FF00ULL) >> 8u);
+    } else if constexpr (kEndian == rex::xenos::Endian::k8in32) {
+      v = std::rotl(std::byteswap(v), 32);
+    } else if constexpr (kEndian == rex::xenos::Endian::k16in32) {
+      v = ((v & 0x0000FFFF0000FFFFULL) << 16u) | ((v & 0xFFFF0000FFFF0000ULL) >> 16u);
+    }
+    std::memcpy(dst, &v, sizeof(v));
+  } else if constexpr (kBpb == 16u) {
+    if constexpr (kEndian == rex::xenos::Endian::kNone) {
+      std::memcpy(dst, src, 16u);
+    } else {
+      CopySwapFixedBlock<8u, kEndian>(dst, src);
+      CopySwapFixedBlock<8u, kEndian>(dst + 8u, src + 8u);
+    }
+  }
+}
+
+template <uint32_t kBpbLog2, rex::xenos::Endian kEndian>
+void Untile2DFast(uint8_t* dst,
+                  size_t dst_row_bytes,
+                  const uint8_t* src,
+                  uint32_t offset_x,
+                  uint32_t offset_y,
+                  uint32_t width,
+                  uint32_t height,
+                  uint32_t input_pitch) noexcept {
+  constexpr uint32_t kBpb = 1u << kBpbLog2;
+  const uint32_t pitch_tiles = (input_pitch >> 5u) + ((input_pitch & 31u) != 0u ? 1u : 0u);
+
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint32_t gy = offset_y + y;
+    const uint32_t macro_y = (gy >> 5u) * pitch_tiles;
+    const uint32_t micro_y = ((gy & 6u) << 2u) << kBpbLog2;
+    const uint32_t row_base = (macro_y << (kBpbLog2 + 7u)) + ((micro_y & ~0xFu) << 1u) +
+                              (micro_y & 0xFu) + ((gy & 8u) << (3u + kBpbLog2)) + ((gy & 1u) << 4u);
+    const uint32_t y16_off = (gy & 16u) << 7u;
+    const uint32_t y8_shift = (gy & 8u) >> 2u;
+    uint8_t* dst_row = dst + static_cast<size_t>(y) * dst_row_bytes;
+
+    for (uint32_t x = 0u; x < width; ++x) {
+      const uint32_t gx = offset_x + x;
+      const uint32_t macro_x = (gx >> 5u) << (kBpbLog2 + 7u);
+      const uint32_t micro_x = (gx & 7u) << kBpbLog2;
+      const uint32_t offset = row_base + macro_x + ((micro_x & ~0xFu) << 1u) + (micro_x & 0xFu);
+      const uint32_t byte_off = ((offset & ~0x1FFu) << 3u) + ((offset & 0x1C0u) << 2u) +
+                                (offset & 0x3Fu) + y16_off + (((y8_shift + (gx >> 3u)) & 3u) << 6u);
+      CopySwapFixedBlock<kBpb, kEndian>(dst_row + static_cast<size_t>(x) * kBpb, src + byte_off);
+    }
+  }
+}
+
+template <uint32_t kBpbLog2>
+void Untile2DFastByEndian(rex::xenos::Endian endian,
+                          uint8_t* dst,
+                          size_t dst_row_bytes,
+                          const uint8_t* src,
+                          uint32_t offset_x,
+                          uint32_t offset_y,
+                          uint32_t width,
+                          uint32_t height,
+                          uint32_t input_pitch) noexcept {
+  switch (endian) {
+    case rex::xenos::Endian::kNone:
+      Untile2DFast<kBpbLog2, rex::xenos::Endian::kNone>(
+          dst, dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
+      return;
+    case rex::xenos::Endian::k8in16:
+      Untile2DFast<kBpbLog2, rex::xenos::Endian::k8in16>(
+          dst, dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
+      return;
+    case rex::xenos::Endian::k8in32:
+      Untile2DFast<kBpbLog2, rex::xenos::Endian::k8in32>(
+          dst, dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
+      return;
+    case rex::xenos::Endian::k16in32:
+      Untile2DFast<kBpbLog2, rex::xenos::Endian::k16in32>(
+          dst, dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
+      return;
+    default:
+      Untile2DFast<kBpbLog2, rex::xenos::Endian::kNone>(
+          dst, dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
+      return;
+  }
+}
+
+bool Untile2DFastDispatch(uint32_t bpb_log2,
+                          rex::xenos::Endian endian,
+                          uint8_t* dst,
+                          size_t dst_row_bytes,
+                          const uint8_t* src,
+                          uint32_t offset_x,
+                          uint32_t offset_y,
+                          uint32_t width,
+                          uint32_t height,
+                          uint32_t input_pitch) noexcept {
+  if (bpb_log2 > 4u) {
+    return false;
+  }
+  if (width == 0u || height == 0u) {
+    return true;
+  }
+  if (dst == nullptr || src == nullptr) {
+    return false;
+  }
+  switch (bpb_log2) {
+    case 0u:
+      Untile2DFastByEndian<0u>(endian, dst, dst_row_bytes, src, offset_x, offset_y, width, height,
+                               input_pitch);
+      return true;
+    case 1u:
+      Untile2DFastByEndian<1u>(endian, dst, dst_row_bytes, src, offset_x, offset_y, width, height,
+                               input_pitch);
+      return true;
+    case 2u:
+      Untile2DFastByEndian<2u>(endian, dst, dst_row_bytes, src, offset_x, offset_y, width, height,
+                               input_pitch);
+      return true;
+    case 3u:
+      Untile2DFastByEndian<3u>(endian, dst, dst_row_bytes, src, offset_x, offset_y, width, height,
+                               input_pitch);
+      return true;
+    case 4u:
+      Untile2DFastByEndian<4u>(endian, dst, dst_row_bytes, src, offset_x, offset_y, width, height,
+                               input_pitch);
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -1213,20 +1394,18 @@ bool DecodeTextureLevel(const ParsedGuestTexture& parsed,
         }
       }
     } else if (parsed.tex_info.is_tiled) {
-      const uint8_t* src_slice = src_base + static_cast<size_t>(slice * guest_slice_stride);
-      rex::xenos::UntileRegion region{};
-      region.offset_x = packed_x_blk;
-      region.offset_y = packed_y_blk;
-      region.width = static_cast<uint32_t>(w_blk);
-      region.height = static_cast<uint32_t>(h_blk);
-      region.input_pitch = static_cast<uint32_t>(guest_pitch_blk);
-      region.output_pitch = static_cast<uint32_t>(w_blk);
-      region.input_format_info = parsed.fmt_info;
-      region.output_format_info = parsed.fmt_info;
-      region.copy_callback = [endian](void* dst, const void* src, size_t len) {
-        SwapBytes(endian, dst, src, len);
-      };
-      rex::xenos::Untile(decode_dst, src_slice, &region);
+      const uint64_t slice_off = slice * guest_slice_stride;
+      if (slice_off > src_avail_bytes) {
+        return false;
+      }
+      const uint8_t* src_slice = src_base + static_cast<size_t>(slice_off);
+      if (!Untile2DFastDispatch(parsed.bpb_log2, endian, decode_dst,
+                                static_cast<size_t>(decode_row_bytes), src_slice, packed_x_blk,
+                                packed_y_blk, static_cast<uint32_t>(w_blk),
+                                static_cast<uint32_t>(h_blk),
+                                static_cast<uint32_t>(guest_pitch_blk))) {
+        return false;
+      }
     } else {
       const uint64_t src_slice_idx = is_3d ? (static_cast<uint64_t>(packed_z) + slice) : slice;
       const uint8_t* src_slice = src_base + static_cast<size_t>(src_slice_idx * guest_slice_stride);
@@ -1572,6 +1751,27 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
     *out_info = parsed.info;
   }
   return true;
+}
+
+void CopySwapXenosBytes(uint32_t endian_mode, void* dst, const void* src, size_t len) noexcept {
+  if (len == 0u || dst == nullptr || src == nullptr) {
+    return;
+  }
+  SwapBytes(static_cast<rex::xenos::Endian>(endian_mode), dst, src, len);
+}
+
+bool Untile2DBlocksFast(uint32_t bpb_log2,
+                        uint32_t endian_mode,
+                        uint8_t* dst,
+                        size_t dst_row_bytes,
+                        const uint8_t* src,
+                        uint32_t offset_x,
+                        uint32_t offset_y,
+                        uint32_t width,
+                        uint32_t height,
+                        uint32_t input_pitch) noexcept {
+  return Untile2DFastDispatch(bpb_log2, static_cast<rex::xenos::Endian>(endian_mode), dst,
+                              dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
 }
 
 }  // namespace doa4::native_render

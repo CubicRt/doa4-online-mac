@@ -1316,6 +1316,8 @@ class PhysicalDirtyPageTracker {
 
   // Clears soft-watch tracking bits for [phys_addr, phys_addr + length) when arming an explicit
   // hard watch so EndSoftWatchFrame never treats a newly hard-watched page as soft-watched.
+  // Any previously soft-watched pages upgraded to hard are also recorded into soft_dirty_pages_
+  // so a same-frame soft->hard upgrade on a shared 4 KiB page flushes cleanly.
   void ForgetSoftWatchedRange(uint32_t phys_addr, uint32_t length) noexcept {
     uint32_t first_page = 0u;
     uint32_t last_page = 0u;
@@ -1324,10 +1326,19 @@ class PhysicalDirtyPageTracker {
     }
     const uint32_t first_word = first_page >> 6u;
     const uint32_t last_word = last_page >> 6u;
+    bool any_soft_cleared = false;
     for (uint32_t w = first_word; w <= last_word; ++w) {
       const uint64_t mask = WordMask(w, first_word, last_word, first_page, last_page);
-      soft_pages_[0][w].fetch_and(~mask, std::memory_order_acq_rel);
-      soft_pages_[1][w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t prev_s0 = soft_pages_[0][w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t prev_s1 = soft_pages_[1][w].fetch_and(~mask, std::memory_order_acq_rel);
+      const uint64_t cleared = (prev_s0 | prev_s1) & mask;
+      if (cleared != 0u) {
+        soft_dirty_pages_[w].fetch_or(cleared, std::memory_order_acq_rel);
+        any_soft_cleared = true;
+      }
+    }
+    if (any_soft_cleared) {
+      soft_dirty_gen_.fetch_add(1u, std::memory_order_release);
     }
   }
 

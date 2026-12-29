@@ -2142,9 +2142,12 @@ void TestPhysicalDirtyPageTrackerSoftWatch() {
     constexpr uint32_t kPageTex1 = 71u * 4096u;
     constexpr uint32_t kPageKeep = 72u * 4096u;
 
-    // Zero-length / OOB calls are safe no-ops.
+    // Zero-length / OOB / never-soft calls are safe no-ops and do not bump SoftDirtyGen().
+    const uint64_t gen_before_noop = tracker.SoftDirtyGen();
     tracker.ForgetSoftWatchedRange(kPageTex0, 0u);
     tracker.ForgetSoftWatchedRange(0x20000000u, 4096u);
+    tracker.ForgetSoftWatchedRange(kPageTex0, 4096u);
+    CHECK(tracker.SoftDirtyGen() == gen_before_noop);
     CHECK(!tracker.HasSoftWatchedRange(kPageTex0, 0u));
     CHECK(!tracker.HasSoftWatchedRange(0x20000000u, 4096u));
 
@@ -2165,11 +2168,25 @@ void TestPhysicalDirtyPageTrackerSoftWatch() {
     CHECK(tracker.HasSoftWatchedRange(kPageTex0, 8192u));
     CHECK(tracker.HasSoftWatchedRange(kPageKeep, 4096u));
 
-    // Forget soft-watch tracking on [kPageTex0, kPageTex1] (hard-watched textures).
+    // Forget soft-watch tracking on [kPageTex0, kPageTex1] (hard-watched textures):
+    // both previously-soft pages (one from soft_pages_[0], one from soft_pages_[1]) are OR'd
+    // into soft_dirty_pages_ and bump SoftDirtyGen() so same-frame soft->hard upgrades on a
+    // shared 4 KiB page flush cleanly.
+    const uint64_t gen_before_forget = tracker.SoftDirtyGen();
     tracker.ForgetSoftWatchedRange(kPageTex0, 8192u);
     CHECK(!tracker.HasSoftWatchedRange(kPageTex0, 4096u));
     CHECK(!tracker.HasSoftWatchedRange(kPageTex1, 4096u));
     CHECK(tracker.HasSoftWatchedRange(kPageKeep, 4096u));
+    CHECK(tracker.SoftDirtyGen() == gen_before_forget + 1u);
+    CHECK(tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
+    CHECK(soft_dirty.size() == 1u);
+    CHECK(soft_dirty[0].first == kPageTex0 && soft_dirty[0].second == kPageTex1 + 4096u);
+
+    // Repeating ForgetSoftWatchedRange on already-cleared pages must NOT bump SoftDirtyGen().
+    const uint64_t gen_after_forget = tracker.SoftDirtyGen();
+    tracker.ForgetSoftWatchedRange(kPageTex0, 8192u);
+    CHECK(tracker.SoftDirtyGen() == gen_after_forget);
+    CHECK(!tracker.DrainSoftDirtyPages(soft_gen, soft_dirty));
 
     // EndSoftWatchFrame only flushes kPageKeep; hard-watched Tex0 & Tex1 stay watched and clean.
     tracker.EndSoftWatchFrame(promote);

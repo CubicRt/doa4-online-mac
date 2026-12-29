@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 
+#include <rex/memory/endian.h>
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
 #include <rex/xenos/texture.h>
@@ -29,12 +30,14 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::CopySwapXenosBytes;
 using doa4::native_render::DecodedTextureInfo;
 using doa4::native_render::DecodeGuestTextureMip0;
 using doa4::native_render::DescribeGuestTexture;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::TextureUploadCmd;
+using doa4::native_render::Untile2DBlocksFast;
 
 void PackFetch(const rex::xenos::TextureFetch& fetch, uint32_t out[6]) {
   std::memcpy(out, &fetch, sizeof(fetch));
@@ -2290,6 +2293,448 @@ void TestDecodeMipmapChains() {
   }
 }
 
+void RefSwapBytesSdk(rex::xenos::Endian endian, void* dst, const void* src, size_t len) {
+  if (len == 0u) {
+    return;
+  }
+  switch (endian) {
+    case rex::xenos::Endian::kNone:
+      std::memcpy(dst, src, len);
+      return;
+    case rex::xenos::Endian::k8in16: {
+      const size_t aligned = len & ~size_t(1u);
+      if (aligned != 0u) {
+        rex::xenos::CopySwapBlock(endian, dst, src, aligned);
+      }
+      if (aligned < len) {
+        static_cast<uint8_t*>(dst)[aligned] = static_cast<const uint8_t*>(src)[aligned];
+      }
+      return;
+    }
+    case rex::xenos::Endian::k8in32: {
+      const size_t aligned = len & ~size_t(3u);
+      if (aligned != 0u) {
+        rex::xenos::CopySwapBlock(endian, dst, src, aligned);
+      }
+      if (aligned < len) {
+        std::memcpy(static_cast<uint8_t*>(dst) + aligned,
+                    static_cast<const uint8_t*>(src) + aligned, len - aligned);
+      }
+      return;
+    }
+    case rex::xenos::Endian::k16in32: {
+      const size_t words = len / 4u;
+      const size_t aligned = words * 4u;
+      if (words != 0u) {
+        rex::memory::copy_and_swap_16_in_32_unaligned(dst, src, words);
+      }
+      if (aligned < len) {
+        std::memcpy(static_cast<uint8_t*>(dst) + aligned,
+                    static_cast<const uint8_t*>(src) + aligned, len - aligned);
+      }
+      return;
+    }
+    default:
+      std::memcpy(dst, src, len);
+      return;
+  }
+}
+
+void FillDeterministicPattern(std::vector<uint8_t>& buf, uint32_t seed) {
+  uint32_t state = seed ^ 0x9E3779B9u;
+  for (size_t i = 0u; i < buf.size(); ++i) {
+    state ^= state << 13u;
+    state ^= state >> 17u;
+    state ^= state << 5u;
+    buf[i] = static_cast<uint8_t>((state + static_cast<uint32_t>(i * 29u)) & 0xFFu);
+  }
+}
+
+void TestCopySwapXenosBytesParity() {
+  constexpr size_t kBufSize = 96u;
+  constexpr size_t kCanaryBytes = 16u;
+  std::vector<uint8_t> src_storage(kBufSize + 16u, 0u);
+  FillDeterministicPattern(src_storage, 0x13572468u);
+
+  const rex::xenos::Endian endians[] = {
+      rex::xenos::Endian::kNone,
+      rex::xenos::Endian::k8in16,
+      rex::xenos::Endian::k8in32,
+      rex::xenos::Endian::k16in32,
+  };
+  const size_t ptr_offsets[] = {0u, 1u, 2u, 3u, 5u, 7u};
+
+  for (rex::xenos::Endian endian : endians) {
+    for (size_t src_off : ptr_offsets) {
+      for (size_t dst_off : ptr_offsets) {
+        for (size_t len = 0u; len <= 67u; ++len) {
+          std::vector<uint8_t> got_buf(kCanaryBytes + dst_off + len + kCanaryBytes, 0xA5u);
+          std::vector<uint8_t> ref_buf(kCanaryBytes + dst_off + len + kCanaryBytes, 0xA5u);
+          const uint8_t* s = src_storage.data() + src_off;
+          uint8_t* g = got_buf.data() + kCanaryBytes + dst_off;
+          uint8_t* r = ref_buf.data() + kCanaryBytes + dst_off;
+
+          CopySwapXenosBytes(static_cast<uint32_t>(endian), g, s, len);
+          RefSwapBytesSdk(endian, r, s, len);
+          CHECK(got_buf == ref_buf);
+        }
+      }
+    }
+  }
+
+  // Unknown endian mode falls back to verbatim copy, and in-place dst == src works safely.
+  for (size_t len : {size_t(0u), size_t(1u), size_t(3u), size_t(7u), size_t(16u), size_t(35u)}) {
+    std::vector<uint8_t> got(len, 0u);
+    CopySwapXenosBytes(99u, got.data(), src_storage.data(), len);
+    CHECK(len == 0u || std::memcmp(got.data(), src_storage.data(), len) == 0);
+
+    for (rex::xenos::Endian endian : endians) {
+      std::vector<uint8_t> inplace(src_storage.begin(), src_storage.begin() + len);
+      std::vector<uint8_t> expected(len, 0u);
+      RefSwapBytesSdk(endian, expected.data(), src_storage.data(), len);
+      CopySwapXenosBytes(static_cast<uint32_t>(endian), inplace.data(), inplace.data(), len);
+      CHECK(inplace == expected);
+    }
+  }
+}
+
+void TestUntile2DFastDifferentialParity() {
+  struct FormatSpec {
+    rex::xenos::TextureFormat fmt;
+    uint32_t bpb_log2;
+    uint32_t bpb;
+  };
+  const FormatSpec formats[] = {
+      {rex::xenos::TextureFormat::k_8, 0u, 1u},
+      {rex::xenos::TextureFormat::k_8_8, 1u, 2u},
+      {rex::xenos::TextureFormat::k_8_8_8_8, 2u, 4u},
+      {rex::xenos::TextureFormat::k_DXT1, 3u, 8u},
+      {rex::xenos::TextureFormat::k_DXT4_5, 4u, 16u},
+  };
+  const rex::xenos::Endian all_endians[] = {
+      rex::xenos::Endian::kNone,
+      rex::xenos::Endian::k8in16,
+      rex::xenos::Endian::k8in32,
+      rex::xenos::Endian::k16in32,
+  };
+  auto is_valid_endian_for_bpb = [](uint32_t bpb, rex::xenos::Endian e) -> bool {
+    if (e == rex::xenos::Endian::k8in16) {
+      return bpb >= 2u;
+    }
+    if (e == rex::xenos::Endian::k8in32 || e == rex::xenos::Endian::k16in32) {
+      return bpb >= 4u;
+    }
+    return true;
+  };
+
+  auto ref_untile_2d = [](const rex::xenos::FormatInfo* fmt_info, rex::xenos::Endian endian,
+                          uint8_t* dst, const uint8_t* src, uint32_t off_x, uint32_t off_y,
+                          uint32_t w_blk, uint32_t h_blk, uint32_t pitch_blk) {
+    rex::xenos::UntileRegion region{};
+    region.offset_x = off_x;
+    region.offset_y = off_y;
+    region.width = w_blk;
+    region.height = h_blk;
+    region.input_pitch = pitch_blk;
+    region.output_pitch = w_blk;
+    region.input_format_info = fmt_info;
+    region.output_format_info = fmt_info;
+    region.copy_callback = [endian](void* d, const void* s, size_t len) {
+      RefSwapBytesSdk(endian, d, s, len);
+    };
+    rex::xenos::Untile(dst, src, &region);
+  };
+
+  // 1) Guard checks + direct Untile2DBlocksFast vs rex::xenos::Untile with non-zero offsets & padded stride.
+  {
+    uint8_t dummy[64]{};
+    CHECK(!Untile2DBlocksFast(5u, 0u, dummy, 16u, dummy, 0u, 0u, 4u, 4u, 32u));
+    CHECK(Untile2DBlocksFast(2u, 0u, nullptr, 0u, nullptr, 0u, 0u, 0u, 4u, 32u));
+    CHECK(Untile2DBlocksFast(2u, 0u, nullptr, 0u, nullptr, 0u, 0u, 4u, 0u, 32u));
+    CHECK(!Untile2DBlocksFast(2u, 0u, nullptr, 16u, dummy, 0u, 0u, 4u, 4u, 32u));
+    CHECK(!Untile2DBlocksFast(2u, 0u, dummy, 16u, nullptr, 0u, 0u, 4u, 4u, 32u));
+
+    struct OffsetCase {
+      uint32_t off_x;
+      uint32_t off_y;
+      uint32_t w;
+      uint32_t h;
+      uint32_t pitch;
+    };
+    const OffsetCase off_cases[] = {
+        {0u, 0u, 13u, 17u, 32u},
+        {16u, 0u, 16u, 16u, 32u},
+        {0u, 16u, 8u, 16u, 32u},
+        {8u, 4u, 9u, 11u, 32u},
+        {4u, 12u, 37u, 29u, 64u},
+    };
+    for (const FormatSpec& fs : formats) {
+      const rex::xenos::FormatInfo* fi = rex::xenos::FormatInfo::Get(fs.fmt);
+      CHECK(fi != nullptr);
+      for (const OffsetCase& oc : off_cases) {
+        const uint32_t ub = rex::xenos::GetTiledAddressUpperBound2D(
+            oc.off_x + oc.w, oc.off_y + oc.h, oc.pitch, fs.bpb_log2);
+        std::vector<uint8_t> src(ub, 0u);
+        FillDeterministicPattern(src, 0x2000u + fs.bpb * 31u + oc.off_x * 7u + oc.off_y * 13u);
+        for (rex::xenos::Endian e : all_endians) {
+          if (!is_valid_endian_for_bpb(fs.bpb, e)) {
+            continue;
+          }
+          const size_t tight_row = static_cast<size_t>(oc.w) * fs.bpb;
+          const size_t pad_row = tight_row + 13u;
+          std::vector<uint8_t> ref(static_cast<size_t>(oc.h) * tight_row, 0x55u);
+          std::vector<uint8_t> fast_tight(static_cast<size_t>(oc.h) * tight_row, 0xAAu);
+          std::vector<uint8_t> fast_padded(static_cast<size_t>(oc.h) * pad_row, 0xCCu);
+
+          ref_untile_2d(fi, e, ref.data(), src.data(), oc.off_x, oc.off_y, oc.w, oc.h, oc.pitch);
+          CHECK(Untile2DBlocksFast(fs.bpb_log2, static_cast<uint32_t>(e), fast_tight.data(),
+                                   tight_row, src.data(), oc.off_x, oc.off_y, oc.w, oc.h,
+                                   oc.pitch));
+          CHECK(fast_tight == ref);
+
+          CHECK(Untile2DBlocksFast(fs.bpb_log2, static_cast<uint32_t>(e), fast_padded.data(),
+                                   pad_row, src.data(), oc.off_x, oc.off_y, oc.w, oc.h, oc.pitch));
+          for (uint32_t y = 0u; y < oc.h; ++y) {
+            const uint8_t* got_row = fast_padded.data() + static_cast<size_t>(y) * pad_row;
+            const uint8_t* ref_row = ref.data() + static_cast<size_t>(y) * tight_row;
+            CHECK(std::memcmp(got_row, ref_row, tight_row) == 0);
+            for (size_t p = tight_row; p < pad_row; ++p) {
+              CHECK(got_row[p] == 0xCCu);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2) End-to-end DecodeGuestTextureMip0 vs rex::xenos::Untile across all 5 bpb x all valid
+  //    endians x small/non-pow2 and multi-macro-tile dimensions.
+  {
+    struct DimCase {
+      uint32_t w;
+      uint32_t h;
+    };
+    const DimCase dims[] = {
+        {13u, 17u},
+        {36u, 28u},
+        {100u, 68u},
+        {160u, 160u},
+        {256u, 128u},
+        {260u, 260u},
+    };
+    for (const FormatSpec& fs : formats) {
+      const rex::xenos::FormatInfo* fi = rex::xenos::FormatInfo::Get(fs.fmt);
+      CHECK(fi != nullptr);
+      for (const DimCase& dc : dims) {
+        const uint32_t pitch_div_32 = (dc.w + 31u) / 32u;
+        const uint32_t w_blk = (dc.w + fi->block_width - 1u) / fi->block_width;
+        const uint32_t h_blk = (dc.h + fi->block_height - 1u) / fi->block_height;
+        const uint32_t guest_pitch_blk =
+            ((pitch_div_32 * 32u + fi->block_width - 1u) / fi->block_width + 31u) & ~31u;
+        const uint32_t ub =
+            rex::xenos::GetTiledAddressUpperBound2D(w_blk, h_blk, guest_pitch_blk, fs.bpb_log2);
+        constexpr uint32_t kBasePage = 1u;
+        constexpr uint32_t kPhysBase = kBasePage << 12u;
+        std::vector<uint8_t> phys_mem(static_cast<size_t>(kPhysBase) + ub, 0u);
+        FillDeterministicPattern(phys_mem, 0x7000u + fs.bpb * 97u + dc.w * 11u + dc.h * 5u);
+
+        for (rex::xenos::Endian e : all_endians) {
+          if (!is_valid_endian_for_bpb(fs.bpb, e)) {
+            continue;
+          }
+          rex::xenos::TextureFetch f =
+              MakeBase2DFetch(fs.fmt, dc.w, dc.h, pitch_div_32, true, e, kBasePage);
+          uint32_t d[6]{};
+          PackFetch(f, d);
+
+          TextureUploadCmd upload;
+          CHECK(DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload));
+          const size_t expected_bytes = static_cast<size_t>(w_blk) * h_blk * fs.bpb;
+          CHECK(upload.pixels.size() == expected_bytes);
+
+          std::vector<uint8_t> expected(expected_bytes, 0u);
+          ref_untile_2d(fi, e, expected.data(), phys_mem.data() + kPhysBase, 0u, 0u, w_blk, h_blk,
+                        guest_pitch_blk);
+          CHECK(upload.pixels == expected);
+        }
+      }
+    }
+  }
+
+  // 3) Packed mip chains (packed_mips = 1) verifying non-zero (offset_x, offset_y) tail offsets
+  //    across all 5 block sizes.
+  {
+    uint32_t nonzero_packed_levels_tested = 0u;
+    for (const FormatSpec& fs : formats) {
+      const rex::xenos::FormatInfo* fi = rex::xenos::FormatInfo::Get(fs.fmt);
+      CHECK(fi != nullptr);
+      const rex::xenos::Endian endian =
+          (fs.bpb == 1u) ? rex::xenos::Endian::kNone
+                         : ((fs.bpb == 2u) ? rex::xenos::Endian::k8in16
+                                           : ((fs.bpb == 4u) ? rex::xenos::Endian::k8in32
+                                                             : rex::xenos::Endian::k16in32));
+      constexpr uint32_t kW = 128u;
+      constexpr uint32_t kH = 64u;
+      constexpr uint32_t kMaxLevel = 6u;
+      constexpr uint32_t kBasePage = 1u;
+      constexpr uint32_t kPhysBase = kBasePage << 12u;
+
+      const rex::xenos::GuestTextureLayout layout = rex::xenos::GetGuestTextureLayout(
+          rex::xenos::DataDimension::k2DOrStacked, kW / 32u, kW, kH, 1u, true, fs.fmt, true, true,
+          kMaxLevel);
+      CHECK(layout.max_level == kMaxLevel);
+      const uint32_t base_ub = rex::xenos::GetTiledAddressUpperBound2D(
+          (kW + fi->block_width - 1u) / fi->block_width,
+          (kH + fi->block_height - 1u) / fi->block_height,
+          layout.base.row_pitch_bytes / fs.bpb, fs.bpb_log2);
+      const uint32_t mip_page = kBasePage + ((base_ub + 4095u) >> 12u) + 1u;
+      const uint32_t mip_phys_base = mip_page << 12u;
+
+      std::vector<uint8_t> phys_mem(
+          static_cast<size_t>(mip_phys_base) + layout.mips_total_extent_bytes, 0u);
+      FillDeterministicPattern(phys_mem, 0xB000u + fs.bpb * 53u);
+
+      rex::xenos::TextureFetch f =
+          MakeBase2DFetch(fs.fmt, kW, kH, kW / 32u, true, endian, kBasePage);
+      f.packed_mips = 1u;
+      f.mip_address = mip_page;
+      f.mip_min_level = 0u;
+      f.mip_max_level = kMaxLevel;
+      uint32_t d[6]{};
+      PackFetch(f, d);
+
+      TextureUploadCmd upload;
+      CHECK(DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload));
+      CHECK(upload.mip_count == kMaxLevel + 1u);
+      CHECK(upload.mips.size() == kMaxLevel + 1u);
+
+      for (uint32_t level = 0u; level <= kMaxLevel; ++level) {
+        const uint32_t mw = (kW >> level) > 0u ? (kW >> level) : 1u;
+        const uint32_t mh = (kH >> level) > 0u ? (kH >> level) : 1u;
+        const uint32_t mw_blk = (mw + fi->block_width - 1u) / fi->block_width;
+        const uint32_t mh_blk = (mh + fi->block_height - 1u) / fi->block_height;
+        uint32_t px_blk = 0u;
+        uint32_t py_blk = 0u;
+        uint32_t pz = 0u;
+        const uint8_t* lvl_src = nullptr;
+        uint32_t lvl_pitch_blk = 0u;
+        if (level == 0u) {
+          lvl_src = phys_mem.data() + kPhysBase;
+          lvl_pitch_blk = layout.base.row_pitch_bytes / fs.bpb;
+        } else {
+          const uint32_t guest_lvl = (level < layout.packed_level) ? level : layout.packed_level;
+          lvl_src = phys_mem.data() + mip_phys_base + layout.mip_offsets_bytes[guest_lvl];
+          lvl_pitch_blk = layout.mips[guest_lvl].row_pitch_bytes / fs.bpb;
+          if (level >= layout.packed_level) {
+            (void)rex::xenos::GetPackedMipOffset(kW, kH, 1u, fs.fmt, level, px_blk, py_blk, pz);
+            if (px_blk != 0u || py_blk != 0u) {
+              ++nonzero_packed_levels_tested;
+            }
+          }
+        }
+        std::vector<uint8_t> expected(static_cast<size_t>(mw_blk) * mh_blk * fs.bpb, 0u);
+        ref_untile_2d(fi, endian, expected.data(), lvl_src, px_blk, py_blk, mw_blk, mh_blk,
+                      lvl_pitch_blk);
+        const auto& md = upload.mips[level];
+        CHECK(md.width == mw && md.height == mh);
+        CHECK(std::memcmp(upload.pixels.data() + md.data_offset, expected.data(),
+                          expected.size()) == 0);
+      }
+    }
+    CHECK(nonzero_packed_levels_tested > 0u);
+  }
+
+  // 4) Tiled Cube Map (6 faces) + packed mip chain vs rex::xenos::Untile.
+  {
+    const FormatSpec cube_specs[] = {
+        {rex::xenos::TextureFormat::k_8_8_8_8, 2u, 4u},
+        {rex::xenos::TextureFormat::k_DXT1, 3u, 8u},
+    };
+    const rex::xenos::Endian cube_endians[] = {
+        rex::xenos::Endian::k8in32,
+        rex::xenos::Endian::k8in16,
+    };
+    for (size_t idx = 0u; idx < 2u; ++idx) {
+      const FormatSpec& fs = cube_specs[idx];
+      const rex::xenos::Endian endian = cube_endians[idx];
+      const rex::xenos::FormatInfo* fi = rex::xenos::FormatInfo::Get(fs.fmt);
+      CHECK(fi != nullptr);
+
+      constexpr uint32_t kSize = 64u;
+      constexpr uint32_t kMaxLevel = 5u;
+      constexpr uint32_t kBasePage = 1u;
+      constexpr uint32_t kPhysBase = kBasePage << 12u;
+
+      const rex::xenos::GuestTextureLayout layout = rex::xenos::GetGuestTextureLayout(
+          rex::xenos::DataDimension::kCube, kSize / 32u, kSize, kSize, 6u, true, fs.fmt, true, true,
+          kMaxLevel);
+      CHECK(layout.max_level == kMaxLevel);
+      const uint32_t mip_page =
+          kBasePage + ((layout.base.level_data_extent_bytes + 4095u) >> 12u) + 2u;
+      const uint32_t mip_phys_base = mip_page << 12u;
+
+      std::vector<uint8_t> phys_mem(
+          static_cast<size_t>(mip_phys_base) + layout.mips_total_extent_bytes, 0u);
+      FillDeterministicPattern(phys_mem, 0xD000u + static_cast<uint32_t>(idx) * 199u);
+
+      rex::xenos::TextureFetch f =
+          MakeBase2DFetch(fs.fmt, kSize, kSize, kSize / 32u, true, endian, kBasePage);
+      f.dimension = rex::xenos::DataDimension::kCube;
+      f.size_2d.stack_depth = 5u;  // 6 faces - 1
+      f.packed_mips = 1u;
+      f.mip_address = mip_page;
+      f.mip_min_level = 0u;
+      f.mip_max_level = kMaxLevel;
+      uint32_t d[6]{};
+      PackFetch(f, d);
+
+      TextureUploadCmd upload;
+      CHECK(DecodeGuestTextureMip0(d, phys_mem.data(), phys_mem.size(), &upload));
+      CHECK(upload.dimension == NativeTextureDimension::kCube);
+      CHECK(upload.depth_or_layers == 6u);
+      CHECK(upload.mip_count == kMaxLevel + 1u);
+
+      for (uint32_t level = 0u; level <= kMaxLevel; ++level) {
+        const uint32_t ms = (kSize >> level) > 0u ? (kSize >> level) : 1u;
+        const uint32_t ms_blk = (ms + fi->block_width - 1u) / fi->block_width;
+        uint32_t px_blk = 0u;
+        uint32_t py_blk = 0u;
+        uint32_t pz = 0u;
+        const uint8_t* lvl_src = nullptr;
+        uint32_t lvl_pitch_blk = 0u;
+        uint32_t face_stride = 0u;
+        if (level == 0u) {
+          lvl_src = phys_mem.data() + kPhysBase;
+          lvl_pitch_blk = layout.base.row_pitch_bytes / fs.bpb;
+          face_stride = layout.base.array_layer_stride_bytes;
+        } else {
+          const uint32_t guest_lvl = (level < layout.packed_level) ? level : layout.packed_level;
+          lvl_src = phys_mem.data() + mip_phys_base + layout.mip_offsets_bytes[guest_lvl];
+          lvl_pitch_blk = layout.mips[guest_lvl].row_pitch_bytes / fs.bpb;
+          face_stride = layout.mips[guest_lvl].array_layer_stride_bytes;
+          if (level >= layout.packed_level) {
+            (void)rex::xenos::GetPackedMipOffset(kSize, kSize, 1u, fs.fmt, level, px_blk, py_blk,
+                                                 pz);
+          }
+        }
+        const auto& md = upload.mips[level];
+        CHECK(md.width == ms && md.height == ms && md.depth_or_layers == 6u);
+        const size_t face_out_bytes = static_cast<size_t>(ms_blk) * ms_blk * fs.bpb;
+        CHECK(md.slice_pitch_bytes == face_out_bytes);
+        std::vector<uint8_t> expected(face_out_bytes, 0u);
+        for (uint32_t face = 0u; face < 6u; ++face) {
+          ref_untile_2d(fi, endian, expected.data(),
+                        lvl_src + static_cast<size_t>(face) * face_stride, px_blk, py_blk, ms_blk,
+                        ms_blk, lvl_pitch_blk);
+          const uint8_t* got_face =
+              upload.pixels.data() + md.data_offset + static_cast<size_t>(face) * face_out_bytes;
+          CHECK(std::memcmp(got_face, expected.data(), face_out_bytes) == 0);
+        }
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2307,6 +2752,8 @@ int main() {
   TestMixedSignFormatsPromoteToFloat16();
   TestDecodePackedMip0AndPhysSize();
   TestDecodeMipmapChains();
+  TestCopySwapXenosBytesParity();
+  TestUntile2DFastDifferentialParity();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

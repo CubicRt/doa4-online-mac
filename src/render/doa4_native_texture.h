@@ -39,4 +39,21 @@ bool DecodeGuestTextureMip0(const uint32_t fetch_dwords[6],
                             TextureUploadCmd* out_upload,
                             DecodedTextureInfo* out_info = nullptr);
 
+// Linearly copies `len` bytes from `src` to `dst` applying Xenos endian mode
+// (0 = kNone, 1 = k8in16, 2 = k8in32, 3 = k16in32; any trailing partial word is copied verbatim).
+void CopySwapXenosBytes(uint32_t endian_mode, void* dst, const void* src, size_t len) noexcept;
+
+// Untiles a 2D block region from Xenos tiled layout (`src`) into linear rows (`dst`)
+// with byte-swapping applied per block (`bpb_log2` in 0..4 for 1/2/4/8/16 bytes/block).
+bool Untile2DBlocksFast(uint32_t bpb_log2,
+                        uint32_t endian_mode,
+                        uint8_t* dst,
+                        size_t dst_row_bytes,
+                        const uint8_t* src,
+                        uint32_t offset_x,
+                        uint32_t offset_y,
+                        uint32_t width,
+                        uint32_t height,
+                        uint32_t input_pitch) noexcept;
+
 }  // namespace doa4::native_render
