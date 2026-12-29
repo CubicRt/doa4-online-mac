@@ -56,6 +56,10 @@ void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint3
 // path on synthetic XPR2 buffers without embedding retail texture bytes.
 void SetAyaneC20VisorHashesForTest(const std::array<uint8_t, 32>& base_hash,
                                    const std::array<uint8_t, 32>& env_hash);
+// Host-test only: overrides the SHA-256 digests used to identify Zack's DOA2U/DOA3 alien suit TX2D[0] placeholder
+// textures (Silver Beach placeholder and Gold DOA3 cliff placeholder) on synthetic XPR2 buffers.
+void SetZackAlienChromeHashesForTest(const std::array<uint8_t, 32>& silver_hash,
+                                     const std::array<uint8_t, 32>& gold_hash);
 }  // namespace doa4::doa2u
 namespace doa4 {
 void ReportDoa2uSurface();

@@ -55,6 +55,12 @@ struct HeadChainRule {uint32_t source;std::vector<uint8_t> signature;};
 struct AccessoryRule {uint32_t source,kind;std::vector<uint8_t> signature;};
 struct MaterialRule {uint32_t offset,kind;};
 struct Package;
+enum class ChromeReflectKind : uint8_t {
+  kNone = 0,
+  kAyaneC20Visor = 1,
+  kZackSilverAlien = 2,
+  kZackGoldAlien = 3,
+};
 struct Instance {
   std::shared_ptr<const Package> package;
   uint32_t resource=0, generation=0;
@@ -72,9 +78,10 @@ struct Instance {
   uint32_t sec4_checked_ptr=0;
   uint8_t sec4_kind=0;  // 0=unchecked, 1=valid_proxy, 2=extruded_prism, 3=empty
   std::vector<uint32_t> paired_hair_infos;  // Relocated ObjInfo addresses of paired two-layer hair (MAIN + ALT)
+  ChromeReflectKind chrome_reflect_kind=ChromeReflectKind::kNone;
   uint32_t visor_tx_base_idx=UINT32_MAX,visor_tx_base_desc=0;
   uint32_t visor_tx_env_idx=UINT32_MAX,visor_tx_env_desc=0;
-  std::vector<uint32_t> visor_reflect_submeshes;  // Sorted guest addresses of Ayane C20 visor submeshes using sh=12
+  std::vector<uint32_t> visor_reflect_submeshes;  // Sorted guest addresses of promoted sh=12 reflection submeshes
 };
 struct Package {
   std::vector<std::string> names;  // every PackageFiles entry that named this model with these role files
@@ -129,6 +136,9 @@ uint64_t paired_hair_alpharef_fixes=0;      // DOA4 Online: paired two-layer DOA
 uint64_t ayane_c20_visor_fixes=0;           // DOA4 Online (issue #77): Ayane DOA2U C20 visor reflection fixes
 uint64_t ayane_c20_visor_material_fixes=0;  // DOA4 Online (issue #77): Ayane DOA2U C20 visor material fixes
 uint64_t ayane_c20_visor_shader_bindings=0; // DOA4 Online (issue #77): Ayane DOA2U C20 sh=12 visor shader binds
+uint64_t zack_alien_chrome_fixes=0;         // DOA4 Online: Zack DOA2U/DOA3 alien suit chrome reflection fixes
+uint64_t zack_alien_chrome_material_fixes=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit chrome material fixes
+uint64_t zack_alien_chrome_shader_bindings=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit sh=12 shader binds
 // Snapshot of active bound DOA2U resource ranges and paired two-layer hair ObjInfo pointers for Pass-8 draw ordering.
 // Rebuilt under registry_mutex -> pass8_sort_mutex on bind/retire; read under pass8_sort_mutex in AdjustPass8SortKeys.
 struct Pass8SortState {
@@ -531,6 +541,7 @@ bool prepare_ayane_c20_visor_textures(uint8_t* base,uint32_t resource,uint32_t b
   }
   if(base_desc==0u) return false;
   paint_ayane_c20_visor_base_rgba(REX_RAW_ADDR(base_px));
+  inst.chrome_reflect_kind=ChromeReflectKind::kAyaneC20Visor;
   inst.visor_tx_base_idx=base_idx;
   inst.visor_tx_base_desc=base_desc;
   if(env_desc!=0u) {
@@ -595,7 +606,7 @@ uint32_t fix_ayane_c20_visor_material(uint8_t* base,uint32_t resource,uint32_t b
 }
 uint32_t fix_ayane_c20_visor_reflection(uint8_t* base,uint32_t resource,uint32_t bytes,Instance& inst) {
   inst.visor_reflect_submeshes.clear();
-  if(!inst.visor_tx_base_desc || !inst.visor_tx_env_desc) return 0u;
+  if(inst.chrome_reflect_kind!=ChromeReflectKind::kAyaneC20Visor || !inst.visor_tx_base_desc || !inst.visor_tx_env_desc) return 0u;
   if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
   const uint32_t hdr_sz=REX_LOAD_U32(resource+4u);
   const uint32_t payload=12u+hdr_sz;
@@ -684,6 +695,345 @@ uint32_t fix_ayane_c20_visor_reflection(uint8_t* base,uint32_t resource,uint32_t
   inst.visor_reflect_submeshes=std::move(targets);
   return uint32_t(inst.visor_reflect_submeshes.size());
 }
+// DOA4 Online: Zack's DOA2U/DOA3 Alien suits (DOA2U zac02 Silver, DOA2U zac06 Gold, DOA3 zac02 Silver) originally
+// rendered live stage reflections into their metallic armor via OG Xbox .cat opcode 13, overwriting TX2D[0] each
+// frame. Team Ninja baked a 256x256 placeholder stage image into TX2D[0] (the DOA2U Beach stage on Silver zac02, and
+// a DOA3 cliff promo screenshot on Gold zac06). Unlike Ayane C20, Zack's Alien suits have no unused second texture
+// slot, so TX2D[0]'s 256x256 (256 KB) linear RGBA8 payload is split cleanly into two 128x128 (64 KB) textures inside
+// its own GPU-readable buffer:
+// 1. Before sub_8277E158 marks payload read-only, match ONLY TX2D[0] (cur_tx == 0; DOA3 zac02 legitimately uses the
+//    DOA3 cliff promo screenshot on TX2D[25] for his belly TV screen) by exact SHA-256 of its 256x256 RGBA8 payload,
+//    shrink TX2D[0]'s descriptor to 128x128 linear RGBA8, paint a dark metallic base (charcoal-silver or warm gold) at
+//    +0x00000, and paint a studio-chrome sphere reflection map at +0x10000 (4 KB aligned).
+// 2. After sub_8277E158 relocates the XPR2 header and TX2D[0]'s base address, reserve 192 zeroed bytes in the header
+//    padding gap for a shared 128-byte 2-stage texture table plus a synthetic 40-byte D3DTexture descriptor pointing
+//    at base + 0x10000, promote all sh=2 TX2D[0] submeshes to 2 stages with sub+0x3C=1 (sphere-map RefMode=0, matching
+//    retail DOA4 zac02.tpr) while keeping sub+0x30=2 for planar floor/glass reflections, and bind declaration-based
+//    sh12_VS + sh12_PS in material() on normal color passes.
+// 3. Neutralize the chrome suit material tiers (both after bind and after model_init's CAT 0x01000400 restore) to
+//    retail DOA4 zac02's sh=12 range while preserving Silver's blue cuffs/accents and Gold's warm specular tint.
+constexpr std::array<uint8_t,32> kZac02BeachPlaceholderHash={
+    0x85,0x6d,0x09,0x94,0xaf,0xeb,0x73,0x02,0xf0,0x91,0xf7,0x88,0x53,0x1c,0x23,0x89,
+    0xa8,0x2d,0x22,0xdb,0x79,0xcb,0xdf,0xc5,0x5c,0x13,0xdc,0x30,0x19,0x16,0xb7,0xcf};
+constexpr std::array<uint8_t,32> kZac06CliffPlaceholderHash={
+    0x59,0x2e,0xf8,0xda,0x21,0x9e,0x9f,0xe6,0xc9,0x8e,0x57,0xb3,0x32,0xe1,0xbd,0x3c,
+    0x59,0x75,0xd1,0xaf,0x69,0x46,0xfd,0x20,0xee,0x95,0x52,0x5d,0xb1,0x86,0x27,0x37};
+std::array<uint8_t,32> zack_alien_silver_hash=kZac02BeachPlaceholderHash;
+std::array<uint8_t,32> zack_alien_gold_hash=kZac06CliffPlaceholderHash;
+
+void paint_zack_alien_base_rgba(uint8_t* rgba,bool gold) {
+  constexpr float kPi=3.14159265358979323846f;
+  for(uint32_t y=0u;y<128u;++y) {
+    const float v=(float(y)+0.5f)/128.0f;
+    const float band=std::exp(-((v-0.48f)/0.24f)*((v-0.48f)/0.24f));
+    for(uint32_t x=0u;x<128u;++x) {
+      const float u=(float(x)+0.5f)/128.0f;
+      const float sheen=0.03f*std::cos((u-0.5f)*kPi);
+      const float lum=(gold?0.30f:0.28f)-0.05f*band+0.03f*(1.0f-v)+sheen;
+      uint8_t* px=rgba+(y*128u+x)*4u;
+      if(gold) {
+        px[0]=clamp_u8(lum*1.12f*255.0f);
+        px[1]=clamp_u8(lum*0.82f*255.0f);
+        px[2]=clamp_u8(lum*0.30f*255.0f);
+      } else {
+        px[0]=clamp_u8(lum*0.97f*255.0f);
+        px[1]=clamp_u8(lum*0.99f*255.0f);
+        px[2]=clamp_u8(lum*1.02f*255.0f);
+      }
+      px[3]=255u;
+    }
+  }
+}
+void paint_zack_alien_env_rgba(uint8_t* rgba,bool gold) {
+  constexpr float kTwoPi=6.28318530717958647692f;
+  auto smoothstep=[](float e0,float e1,float x)->float {
+    const float t=std::clamp((x-e0)/(e1-e0),0.0f,1.0f);
+    return t*t*(3.0f-2.0f*t);
+  };
+  for(uint32_t y=0u;y<128u;++y) {
+    const float v=(float(y)+0.5f)/128.0f;
+    const float upper=1.0f-smoothstep(0.42f,0.53f,v);
+    const float lower=smoothstep(0.51f,0.62f,v);
+    const float horizon_dip=std::exp(-((v-0.525f)/0.048f)*((v-0.525f)/0.048f));
+    const float horizon_rim=std::exp(-((v-0.445f)/0.065f)*((v-0.445f)/0.065f));
+    for(uint32_t x=0u;x<128u;++x) {
+      const float u=(float(x)+0.5f)/128.0f;
+      const float dx1=(u-0.32f)/0.14f,dy1=(v-0.25f)/0.16f;
+      const float lobe1=std::exp(-(dx1*dx1+dy1*dy1));
+      const float dx2=(u-0.74f)/0.13f,dy2=(v-0.28f)/0.15f;
+      const float lobe2=std::exp(-(dx2*dx2+dy2*dy2));
+      const float diag=0.05f*std::sin((u*1.25f+v*0.65f)*kTwoPi);
+      float lum=upper*(0.66f+0.14f*(1.0f-v)+0.26f*lobe1+0.22f*lobe2+0.16f*horizon_rim)
+                +lower*(0.36f+0.08f*(v-0.52f)+diag)
+                -0.28f*horizon_dip;
+      lum=std::clamp(lum,0.10f,0.98f);
+      const float alpha=std::clamp(0.32f+0.50f*lum+0.10f*(lobe1+lobe2),0.28f,0.86f);
+      uint8_t* px=rgba+(y*128u+x)*4u;
+      if(gold) {
+        const float hi=smoothstep(0.76f,0.98f,lum);
+        px[0]=clamp_u8(std::min(1.0f,lum*1.10f)*255.0f);
+        px[1]=clamp_u8(std::min(1.0f,lum*(0.86f+0.10f*hi))*255.0f);
+        px[2]=clamp_u8(std::min(1.0f,lum*(0.38f+0.34f*hi))*255.0f);
+      } else {
+        px[0]=clamp_u8(lum*0.97f*255.0f);
+        px[1]=clamp_u8(lum*0.98f*255.0f);
+        px[2]=clamp_u8(std::min(1.0f,lum*1.02f)*255.0f);
+      }
+      px[3]=clamp_u8(alpha*255.0f);
+    }
+  }
+}
+bool prepare_zack_alien_chrome_textures(uint8_t* base,uint32_t resource,uint32_t bytes,Instance& inst) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return false;
+  const uint32_t hdr_sz=REX_LOAD_U32(resource+4u);
+  const uint32_t payload=12u+hdr_sz;
+  if(payload<32u || payload>bytes) return false;
+  const uint32_t res_cnt=REX_LOAD_U32(resource+12u);
+  if(res_cnt==0u || res_cnt>4096u || uint64_t(16u)+uint64_t(res_cnt)*16u>payload) return false;
+
+  constexpr uint32_t kTagTx2d=0x54583244u;
+  constexpr uint32_t kTex256Bytes=256u*256u*4u;
+  constexpr uint32_t kTex128Bytes=128u*128u*4u;
+  for(uint32_t i=0u;i<res_cnt;++i) {
+    const uint32_t ent=resource+16u+i*16u;
+    if(REX_LOAD_U32(ent)!=kTagTx2d) continue;
+    // Only inspect TX2D[0]: DOA3 zac02 legitimately carries the DOA3 cliff promo image in TX2D[25] for his belly TV.
+    const uint32_t off=REX_LOAD_U32(ent+4u),sz=REX_LOAD_U32(ent+8u);
+    if(sz<40u || uint64_t(12u)+off+40u>payload) return false;
+    const uint32_t desc=resource+12u+off;
+    const uint32_t w4=REX_LOAD_U32(desc+16u);
+    const uint32_t w5=REX_LOAD_U32(desc+20u);
+    const uint32_t w6=REX_LOAD_U32(desc+24u);
+    const uint32_t w8=REX_LOAD_U32(desc+32u);
+    const uint32_t tiled=(w4>>31)&1u;
+    const uint32_t pitch_texels=((w4>>22)&0x1ffu)*32u;
+    const uint32_t fmt=w5&0x3fu;
+    const uint32_t width=(w6&0x1fffu)+1u;
+    const uint32_t height=((w6>>13)&0x1fffu)+1u;
+    if(tiled!=0u || pitch_texels!=256u || fmt!=6u || width!=256u || height!=256u || w8!=0u) return false;
+    const uint32_t data_off=w5&0xfffff000u;
+    if(uint64_t(payload)+data_off+kTex256Bytes>bytes) return false;
+    const uint32_t px_addr=resource+payload+data_off;
+    const auto digest=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(px_addr),kTex256Bytes));
+    ChromeReflectKind kind=ChromeReflectKind::kNone;
+    if(digest==zack_alien_silver_hash) kind=ChromeReflectKind::kZackSilverAlien;
+    else if(digest==zack_alien_gold_hash) kind=ChromeReflectKind::kZackGoldAlien;
+    else return false;
+
+    const bool gold=(kind==ChromeReflectKind::kZackGoldAlien);
+    const uint32_t new_w4=(w4&~(0x1ffu<<22u))|(4u<<22u);  // tiled=0, pitch=4*32=128 texels
+    REX_STORE_U32(desc+16u,new_w4);
+    REX_STORE_U32(desc+24u,0x000fe07fu);                   // 128x128
+    paint_zack_alien_base_rgba(REX_RAW_ADDR(px_addr),gold);
+    paint_zack_alien_env_rgba(REX_RAW_ADDR(px_addr+kTex128Bytes),gold);
+    inst.chrome_reflect_kind=kind;
+    inst.visor_tx_base_idx=0u;
+    inst.visor_tx_base_desc=desc;
+    return true;
+  }
+  return false;
+}
+uint32_t fix_zack_alien_chrome_reflection(uint8_t* base,uint32_t resource,uint32_t bytes,Instance& inst) {
+  inst.visor_reflect_submeshes.clear();
+  if((inst.chrome_reflect_kind!=ChromeReflectKind::kZackSilverAlien &&
+      inst.chrome_reflect_kind!=ChromeReflectKind::kZackGoldAlien) ||
+     !inst.visor_tx_base_desc) return 0u;
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  const uint32_t hdr_sz=REX_LOAD_U32(resource+4u);
+  const uint32_t payload=12u+hdr_sz;
+  if(payload<64u || payload>bytes) return 0u;
+  const uint32_t res_cnt=REX_LOAD_U32(resource+12u);
+  if(res_cnt<3u || res_cnt>4096u || uint64_t(16u)+uint64_t(res_cnt)*16u>payload) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser) return 0u;
+
+  uint64_t max_res_end=16u+uint64_t(res_cnt)*16u;
+  for(uint32_t i=0u;i<res_cnt;++i) {
+    const uint32_t ent=resource+16u+i*16u;
+    const uint32_t off=REX_LOAD_U32(ent+4u),sz=REX_LOAD_U32(ent+8u),name_off=REX_LOAD_U32(ent+12u);
+    const uint64_t end=12u+uint64_t(off)+uint64_t(sz);
+    if(end<=payload && end>max_res_end) max_res_end=end;
+    if(name_off && 12u+uint64_t(name_off)<payload) {
+      uint64_t p=12u+uint64_t(name_off);
+      while(p<payload && REX_LOAD_U8(resource+uint32_t(p))!=0u) ++p;
+      if(p<payload && p+1u>max_res_end) max_res_end=p+1u;
+    }
+  }
+  // Reserve 192 bytes: [0..127] shared 2-stage texture table, [128..167] synthetic 40-byte env D3DTexture descriptor.
+  const uint64_t slot_off=(max_res_end+15u)&~uint64_t(15u);
+  if(slot_off+192u>payload) return 0u;
+  const uint32_t stage_table=resource+uint32_t(slot_off);
+  const uint8_t* raw_slot=REX_RAW_ADDR(stage_table);
+  for(uint32_t b=0u;b<192u;++b) {
+    if(raw_slot[b]!=0u) return 0u;
+  }
+
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  if(!in_bounds(inst.visor_tx_base_desc,40u)) return 0u;
+  const uint32_t base_w5=REX_LOAD_U32(inst.visor_tx_base_desc+20u);
+  const uint32_t base_addr=base_w5&0xfffff000u;
+  constexpr uint32_t kTex128Bytes=128u*128u*4u;
+  if(base_addr==0u || base_addr>0xffff0000u-kTex128Bytes) return 0u;
+
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u);
+  if(uint64_t(user1_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u);
+  if(obj_count==0u || obj_count>256u) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u)) return 0u;
+
+  std::vector<uint32_t> targets;
+  uint32_t template_stage0=0u;
+  for(uint32_t oi=0u;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    if(!in_bounds(geo,64u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u);
+    if(sub_count==0u || sub_count>256u) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u)) continue;
+    for(uint32_t si=0u;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u) || sub>=stage_table) continue;
+      if(REX_LOAD_U32(sub+0x30u)!=2u || REX_LOAD_U32(sub+0x18u)!=1u) continue;
+      const uint32_t tex_rel=REX_LOAD_U32(sub+0x1cu);
+      if(!tex_rel) continue;
+      const uint32_t st0=sub+tex_rel;
+      if(!in_bounds(st0,0x40u)) continue;
+      if(REX_LOAD_U32(st0+0x08u)!=inst.visor_tx_base_idx) continue;
+      const uint32_t st0_desc=REX_LOAD_U32(st0+0x0cu);
+      if(st0_desc!=0u && st0_desc!=inst.visor_tx_base_desc) continue;
+      if(!template_stage0) template_stage0=st0;
+      targets.push_back(sub);
+    }
+  }
+  if(targets.empty() || !template_stage0) return 0u;
+
+  const uint32_t env_desc=stage_table+128u;
+  for(uint32_t w=0u;w<10u;++w) {
+    REX_STORE_U32(env_desc+w*4u,REX_LOAD_U32(inst.visor_tx_base_desc+w*4u));
+  }
+  REX_STORE_U32(env_desc+20u,(base_addr+kTex128Bytes)|(base_w5&0xfffu));
+
+  for(uint32_t w=0u;w<16u;++w) {
+    const uint32_t val=REX_LOAD_U32(template_stage0+w*4u);
+    REX_STORE_U32(stage_table+w*4u,val);
+    REX_STORE_U32(stage_table+0x40u+w*4u,val);
+  }
+  if(REX_LOAD_U32(stage_table+0x0cu)==0u) REX_STORE_U32(stage_table+0x0cu,inst.visor_tx_base_desc);
+  REX_STORE_U32(stage_table+0x40u+0x00u,1u);
+  REX_STORE_U32(stage_table+0x40u+0x04u,5u);
+  REX_STORE_U32(stage_table+0x40u+0x08u,inst.visor_tx_base_idx);
+  REX_STORE_U32(stage_table+0x40u+0x0cu,env_desc);
+
+  for(const uint32_t sub:targets) {
+    REX_STORE_U32(sub+0x18u,2u);
+    REX_STORE_U32(sub+0x1cu,stage_table-sub);
+    REX_STORE_U32(sub+0x3cu,1u);
+  }
+  std::sort(targets.begin(),targets.end());
+  targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
+  inst.visor_tx_env_idx=inst.visor_tx_base_idx;
+  inst.visor_tx_env_desc=env_desc;
+  inst.visor_reflect_submeshes=std::move(targets);
+  return uint32_t(inst.visor_reflect_submeshes.size());
+}
+uint32_t fix_zack_alien_chrome_material(uint8_t* base,uint32_t resource,uint32_t bytes,const Instance& inst) {
+  if((inst.chrome_reflect_kind!=ChromeReflectKind::kZackSilverAlien &&
+      inst.chrome_reflect_kind!=ChromeReflectKind::kZackGoldAlien) ||
+     inst.visor_reflect_submeshes.empty()) return 0u;
+  if(!resource || bytes<64u) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const auto load_f32=[&](uint32_t addr)->float { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  const auto store_f32=[&](uint32_t addr,float v) { REX_STORE_U32(addr,std::bit_cast<uint32_t>(v)); };
+  const auto approx=[](float a,float b,float eps)->bool { return std::fabs(a-b)<eps; };
+
+  const bool gold=(inst.chrome_reflect_kind==ChromeReflectKind::kZackGoldAlien);
+  uint32_t patched=0u;
+  for(const uint32_t sub:inst.visor_reflect_submeshes) {
+    if(!in_bounds(sub,0x74u)) continue;
+    const uint32_t mat_rel=REX_LOAD_U32(sub+0x20u);
+    if(!mat_rel) continue;
+    const uint32_t mat=sub+mat_rel;
+    if(!in_bounds(mat,52u)) continue;
+    const float ar=load_f32(mat+0x00u),ag=load_f32(mat+0x04u),ab=load_f32(mat+0x08u);
+    const float dr=load_f32(mat+0x10u),dg=load_f32(mat+0x14u),db=load_f32(mat+0x18u);
+    const float sr=load_f32(mat+0x20u),sg=load_f32(mat+0x24u),sb=load_f32(mat+0x28u);
+    const float pw=load_f32(mat+0x30u);
+
+    if(!gold) {
+      const bool main_doa2u=
+          approx(ar,0.5f,0.02f) && approx(ag,0.5f,0.02f) && approx(ab,0.5f,0.02f) &&
+          approx(dr,0.45f,0.02f) && approx(dg,0.45f,0.02f) && approx(db,0.45f,0.02f) &&
+          approx(sr,8.99f,0.10f) && approx(sg,8.99f,0.10f) && approx(sb,8.99f,0.10f) &&
+          approx(pw,50.0f,1.0f);
+      const bool main_doa3=
+          approx(ar,1.0f,0.02f) && approx(ag,1.0f,0.02f) && approx(ab,1.0f,0.02f) &&
+          approx(dr,0.5f,0.02f) && approx(dg,0.5f,0.02f) && approx(db,0.5f,0.02f) &&
+          ((approx(sr,8.99f,0.10f) && approx(sg,8.99f,0.10f) && approx(sb,8.99f,0.10f) && approx(pw,50.0f,1.0f)) ||
+           (sr<0.35f && sg<0.35f && sb<0.35f && pw>=15.0f && pw<=35.0f));
+      if(main_doa2u || main_doa3) {
+        store_f32(mat+0x00u,1.0f);  store_f32(mat+0x04u,1.0f);  store_f32(mat+0x08u,1.0f);
+        store_f32(mat+0x10u,0.5f);  store_f32(mat+0x14u,0.5f);  store_f32(mat+0x18u,0.5f);
+        store_f32(mat+0x20u,0.99f); store_f32(mat+0x24u,0.99f); store_f32(mat+0x28u,0.99f);
+        store_f32(mat+0x30u,40.0f);
+        ++patched;
+      } else if(approx(ar,0.3f,0.02f) && approx(ag,0.5f,0.02f) && approx(ab,0.9f,0.02f) &&
+                approx(dr,0.4f,0.02f) && approx(dg,0.25f,0.02f) && approx(db,0.25f,0.02f) &&
+                approx(sr,5.93f,0.10f) && approx(sg,5.93f,0.10f) && approx(sb,5.93f,0.10f) &&
+                approx(pw,25.0f,1.0f)) {
+        store_f32(mat+0x00u,0.55f); store_f32(mat+0x04u,0.75f); store_f32(mat+0x08u,1.00f);
+        store_f32(mat+0x10u,0.40f); store_f32(mat+0x14u,0.35f); store_f32(mat+0x18u,0.45f);
+        store_f32(mat+0x20u,1.10f); store_f32(mat+0x24u,1.15f); store_f32(mat+0x28u,1.30f);
+        store_f32(mat+0x30u,25.0f);
+        ++patched;
+      } else if(approx(ar,1.2f,0.02f) && approx(ag,1.2f,0.02f) && approx(ab,1.2f,0.02f) &&
+                approx(dr,0.6f,0.02f) && approx(dg,0.6f,0.02f) && approx(db,0.15f,0.02f) &&
+                approx(sr,5.92f,0.10f) && approx(sg,5.92f,0.10f) && approx(sb,5.92f,0.10f) &&
+                approx(pw,15.0f,1.0f)) {
+        store_f32(mat+0x00u,1.00f); store_f32(mat+0x04u,1.00f); store_f32(mat+0x08u,0.95f);
+        store_f32(mat+0x10u,0.55f); store_f32(mat+0x14u,0.55f); store_f32(mat+0x18u,0.25f);
+        store_f32(mat+0x20u,1.20f); store_f32(mat+0x24u,1.20f); store_f32(mat+0x28u,1.05f);
+        store_f32(mat+0x30u,15.0f);
+        ++patched;
+      }
+    } else {
+      if(approx(ar,0.4f,0.02f) && approx(ag,0.3f,0.02f) && approx(ab,0.2f,0.02f) &&
+         approx(dr,0.45f,0.02f) && approx(dg,0.3f,0.02f) && approx(db,0.05f,0.02f) &&
+         approx(sr,8.95f,0.15f) && approx(sg,5.95f,0.15f) && approx(sb,3.95f,0.15f) &&
+         (approx(pw,50.0f,1.0f) || approx(pw,30.0f,1.0f))) {
+        store_f32(mat+0x00u,1.00f); store_f32(mat+0x04u,0.86f); store_f32(mat+0x08u,0.56f);
+        store_f32(mat+0x10u,0.55f); store_f32(mat+0x14u,0.40f); store_f32(mat+0x18u,0.12f);
+        store_f32(mat+0x20u,1.25f); store_f32(mat+0x24u,0.88f); store_f32(mat+0x28u,0.48f);
+        store_f32(mat+0x30u,approx(pw,30.0f,1.0f)?30.0f:40.0f);
+        ++patched;
+      } else if(approx(ar,0.3f,0.02f) && approx(ag,0.3f,0.02f) && approx(ab,0.7f,0.02f) &&
+                approx(dr,0.4f,0.02f) && approx(dg,0.15f,0.02f) && approx(db,0.15f,0.02f) &&
+                approx(sr,5.93f,0.10f) && approx(sg,5.73f,0.10f) && approx(sb,2.73f,0.10f) &&
+                approx(pw,25.0f,1.0f)) {
+        store_f32(mat+0x00u,0.55f); store_f32(mat+0x04u,0.55f); store_f32(mat+0x08u,0.95f);
+        store_f32(mat+0x10u,0.45f); store_f32(mat+0x14u,0.25f); store_f32(mat+0x18u,0.22f);
+        store_f32(mat+0x20u,1.15f); store_f32(mat+0x24u,1.05f); store_f32(mat+0x28u,0.52f);
+        store_f32(mat+0x30u,25.0f);
+        ++patched;
+      } else if(approx(ar,1.2f,0.02f) && approx(ag,1.2f,0.02f) && approx(ab,1.2f,0.02f) &&
+                approx(dr,0.6f,0.02f) && approx(dg,0.6f,0.02f) && approx(db,0.15f,0.02f) &&
+                approx(sr,5.92f,0.10f) && approx(sg,5.92f,0.10f) && approx(sb,5.92f,0.10f) &&
+                approx(pw,15.0f,1.0f)) {
+        store_f32(mat+0x00u,1.00f); store_f32(mat+0x04u,0.96f); store_f32(mat+0x08u,0.78f);
+        store_f32(mat+0x10u,0.55f); store_f32(mat+0x14u,0.50f); store_f32(mat+0x18u,0.20f);
+        store_f32(mat+0x20u,1.20f); store_f32(mat+0x24u,1.08f); store_f32(mat+0x28u,0.75f);
+        store_f32(mat+0x30u,15.0f);
+        ++patched;
+      }
+    }
+  }
+  return patched;
+}
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
     if(begin) {
@@ -699,7 +1049,9 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
         if(selected!=packages.end()) {
           auto instance=std::make_shared<Instance>(); instance->resource=resource;
           instance->package=*selected;
-          prepare_ayane_c20_visor_textures(base,resource,(*selected)->bytes,*instance);
+          if(!prepare_ayane_c20_visor_textures(base,resource,(*selected)->bytes,*instance)) {
+            prepare_zack_alien_chrome_textures(base,resource,(*selected)->bytes,*instance);
+          }
           std::lock_guard lock(registry_mutex);
           instance->generation=++next_generation; registry[object]=instance;
           return;
@@ -732,11 +1084,23 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       eyelash_blend_fixes+=eyelash_fixed;
       const uint32_t dress_mat_fixed=fix_kasumi_c14_white_dress_material(base,resource,found->second->package->bytes);
       kasumi_c14_dress_material_fixes+=dress_mat_fixed;
-      const uint32_t visor_ref_fixed=fix_ayane_c20_visor_reflection(
-          base,resource,found->second->package->bytes,*found->second);
+      const bool is_ayane_visor=(found->second->chrome_reflect_kind==ChromeReflectKind::kAyaneC20Visor);
+      const bool is_zack_chrome=(found->second->chrome_reflect_kind==ChromeReflectKind::kZackSilverAlien ||
+                                 found->second->chrome_reflect_kind==ChromeReflectKind::kZackGoldAlien);
+      const uint32_t visor_ref_fixed=is_ayane_visor
+          ? fix_ayane_c20_visor_reflection(base,resource,found->second->package->bytes,*found->second)
+          : 0u;
       ayane_c20_visor_fixes+=visor_ref_fixed;
       const uint32_t visor_mat_fixed=fix_ayane_c20_visor_material(base,resource,found->second->package->bytes);
       ayane_c20_visor_material_fixes+=visor_mat_fixed;
+      const uint32_t zack_ref_fixed=is_zack_chrome
+          ? fix_zack_alien_chrome_reflection(base,resource,found->second->package->bytes,*found->second)
+          : 0u;
+      zack_alien_chrome_fixes+=zack_ref_fixed;
+      const uint32_t zack_mat_fixed=is_zack_chrome
+          ? fix_zack_alien_chrome_material(base,resource,found->second->package->bytes,*found->second)
+          : 0u;
+      zack_alien_chrome_material_fixes+=zack_mat_fixed;
       found->second->ready=true; ++total_bindings;
       rebuild_pass8_sort_state_locked();
       REXLOG_INFO("DOA2U surface bound: model={:08X} resource={:08X} generation={} objects={}",
@@ -747,9 +1111,13 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       if(dress_mat_fixed) {
         REXLOG_INFO("DOA2U Kasumi C14 white-dress material neutralized: model={:08X} submeshes={}",object,dress_mat_fixed);
       }
-      if(visor_ref_fixed || found->second->visor_tx_base_desc) {
+      if(visor_ref_fixed || is_ayane_visor) {
         REXLOG_INFO("DOA2U Ayane C20 visor reflection patched: model={:08X} submeshes={} material_submeshes={}",
                     object,visor_ref_fixed,visor_mat_fixed);
+      }
+      if(zack_ref_fixed || is_zack_chrome) {
+        REXLOG_INFO("DOA2U Zack alien chrome reflection patched: model={:08X} submeshes={} material_submeshes={}",
+                    object,zack_ref_fixed,zack_mat_fixed);
       }
       if(hair_ar_fixed) {
         REXLOG_INFO("DOA2U paired hair ALPHAREF raised: model={:08X} submeshes={} paired_objs={}",
@@ -935,7 +1303,11 @@ void material(PPCContext& ctx,uint8_t* base,uint32_t submesh){
           REX_STORE_U32(decl+28u,0u);
           ctx.r3.u64=shaders;ctx.r4.u64=sh12_ps;sub_827687A8(ctx,base);
           std::lock_guard lock(registry_mutex);
-          ++ayane_c20_visor_shader_bindings;
+          if(selected_instance->chrome_reflect_kind==ChromeReflectKind::kAyaneC20Visor) {
+            ++ayane_c20_visor_shader_bindings;
+          } else {
+            ++zack_alien_chrome_shader_bindings;
+          }
         }
       }
       return;
@@ -1272,6 +1644,12 @@ void model_init(PPCContext& ctx,uint8_t* base,uint32_t slot) {
           ayane_c20_visor_material_fixes+=visor_fixed;
           REXLOG_INFO("DOA2U Ayane C20 visor material re-neutralized after CAT init: model={:08X} submeshes={}",
                       reg_model,visor_fixed);
+        }
+        const uint32_t zack_fixed=fix_zack_alien_chrome_material(base,inst->resource,inst->package->bytes,*inst);
+        if(zack_fixed) {
+          zack_alien_chrome_material_fixes+=zack_fixed;
+          REXLOG_INFO("DOA2U Zack alien chrome material re-neutralized after CAT init: model={:08X} submeshes={}",
+                      reg_model,zack_fixed);
         }
       }
     }
@@ -2518,6 +2896,11 @@ void SetAyaneC20VisorHashesForTest(const std::array<uint8_t, 32>& base_hash,
   ayane_c20_visor_base_hash=base_hash;
   ayane_c20_visor_env_hash=env_hash;
 }
+void SetZackAlienChromeHashesForTest(const std::array<uint8_t, 32>& silver_hash,
+                                     const std::array<uint8_t, 32>& gold_hash) {
+  zack_alien_silver_hash=silver_hash;
+  zack_alien_gold_hash=gold_hash;
+}
 void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
 bool Active() { return active.load(std::memory_order_acquire); }
 
@@ -2755,5 +3138,7 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U paired hair ALPHAREF summary: submeshes={}",paired_hair_alpharef_fixes);
   REXLOG_INFO("DOA2U Ayane C20 visor summary: submeshes={} material_submeshes={} shader_binds={}",
               ayane_c20_visor_fixes,ayane_c20_visor_material_fixes,ayane_c20_visor_shader_bindings);
+  REXLOG_INFO("DOA2U Zack alien chrome summary: submeshes={} material_submeshes={} shader_binds={}",
+              zack_alien_chrome_fixes,zack_alien_chrome_material_fixes,zack_alien_chrome_shader_bindings);
 }
 }  // namespace doa4
