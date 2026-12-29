@@ -32,6 +32,17 @@ SceneSnapshot OfflineFight() {
   return s;
 }
 
+SceneSnapshot OnlineSpectator() {
+  SceneSnapshot s{};
+  s.scene_state = 4;
+  s.retail_online = 1;
+  s.fight_state = 6;
+  s.spectator_stream_state = 5;
+  s.leader_state = -1;
+  s.any_view_active = true;
+  return s;
+}
+
 void TestSceneEligibility() {
   SceneSnapshot s = OfflineFight();
   CHECK(SceneAllowsFreeCam(s));
@@ -1150,6 +1161,205 @@ void TestFreeCamHoldSyncFastHotkeyPin() {
   }
 }
 
+void TestOnlineSpectatorEligibilityAndLockout() {
+  CHECK(SceneFreeCamPolicy(OfflineFight()) == ScenePolicy::kOfflineFull);
+  CHECK(SceneAllowsFreeCam(OfflineFight()));
+
+  const SceneSnapshot spec = OnlineSpectator();
+  CHECK(SceneFreeCamPolicy(spec) == ScenePolicy::kOnlineSpectator);
+  CHECK(SceneAllowsFreeCam(spec));
+
+  // Mutating any single online-spectator requirement must strictly block Free Camera.
+  auto CheckBlocked = [](SceneSnapshot s) {
+    CHECK(SceneFreeCamPolicy(s) == ScenePolicy::kBlocked);
+    CHECK(!SceneAllowsFreeCam(s));
+  };
+
+  { SceneSnapshot s = spec; s.scene_state = 2; CheckBlocked(s); }             // 3D lobby PIP TV
+  { SceneSnapshot s = spec; s.scene_state = 3; CheckBlocked(s); }             // menus / select
+  { SceneSnapshot s = spec; s.fight_state = 2; CheckBlocked(s); }             // active fight round (fighter)
+  { SceneSnapshot s = spec; s.spectator_stream_state = 0; CheckBlocked(s); }  // match ended / stream closed
+  { SceneSnapshot s = spec; s.leader_state = 0; CheckBlocked(s); }            // non-leader fighter
+  { SceneSnapshot s = spec; s.leader_state = 1; CheckBlocked(s); }            // leader fighter
+  { SceneSnapshot s = spec; s.rpo_rollback_active = true; CheckBlocked(s); }  // fighter rollback active
+  { SceneSnapshot s = spec; s.np_active = true; CheckBlocked(s); }            // PC netplay
+  { SceneSnapshot s = spec; s.session_locked = true; CheckBlocked(s); }       // PC netplay session lock
+  { SceneSnapshot s = spec; s.any_view_active = false; CheckBlocked(s); }     // loading / no active view
+}
+
+void TestOnlineSpectatorTimeControlsBlockedAndPin() {
+  const SceneSnapshot spec = OnlineSpectator();
+
+  // 1. Entering with pause_on_enter=true ignores pause online; pause/step/speed are no-ops;
+  //    StepFrame never touches pause/time_scale/audio/timers/double_step even under guest stalls/KO slow-mo;
+  //    Pinning works cleanly and preserves Game HUD hidden state; match end auto-clears from Pinned.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kController, /*pause_on_enter=*/true));
+    CHECK(st.active() && !st.time_controls_allowed());
+    CHECK(!st.paused());
+    CHECK(st.speed() == SpeedTier::kNormal);
+
+    st.TogglePause();
+    st.RequestStepFrame();
+    st.StepSpeed(-1);
+    st.StepSpeed(+1);
+    CHECK(!st.paused());
+    CHECK(st.speed() == SpeedTier::kNormal);
+
+    FrameActions a = st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(a.active && a.camera_override && !a.pinned);
+    CHECK(!a.write_pause && !a.write_time_scale);
+    CHECK(!a.freeze_timers && !a.audio_paused && !a.step_frame_now && !a.double_step);
+
+    // Toggle Game HUD and pin camera while spectating online.
+    st.ToggleGameHud();
+    st.RequestPinAndPlay();
+    a = st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && a.camera_override && a.pinned && a.pinned_now);
+    CHECK(a.hide_game_hud);
+    CHECK(!a.write_pause && !a.write_time_scale);
+    CHECK(!a.freeze_timers && !a.audio_paused && !a.step_frame_now && !a.double_step);
+
+    // Re-enter from Pinned with pause_on_enter=true still ignores pause and preserves game_hud_hidden.
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    CHECK(st.active() && !st.paused() && !st.time_controls_allowed() && st.game_hud_hidden());
+
+    // Pin again, then stream closes (match ends) -> forced clear from Pinned without touching pause/scale.
+    st.RequestPinAndPlay();
+    (void)st.StepFrame(spec, true, 0u, 1.0f);
+    SceneSnapshot ended = spec;
+    ended.spectator_stream_state = 0u;
+    a = st.StepFrame(ended, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && !a.camera_override && !a.pinned);
+    CHECK(a.exited_now && a.exited_from_pinned);
+    CHECK(!a.hide_game_hud && !a.write_pause && !a.write_time_scale);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+
+  // 2. Spectator becomes a fighter (leader_state=0, fight_state=2) while Pinned -> forced clear.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kController, false));
+    (void)st.StepFrame(spec, true, 0u, 1.0f);
+    st.RequestPinAndPlay();
+    (void)st.StepFrame(spec, true, 0u, 1.0f);
+
+    SceneSnapshot fighter = spec;
+    fighter.fight_state = 2u;
+    fighter.leader_state = 0;
+    const FrameActions a = st.StepFrame(fighter, true, 0u, 1.0f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && a.exited_from_pinned);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+
+  // 3. Direct policy mismatch (kOfflineFull -> kOnlineSpectator without intermediate kBlocked) forces clean exit.
+  {
+    SessionState st;
+    const SceneSnapshot off = OfflineFight();
+    CHECK(st.TryEnter(off, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    st.StepSpeed(-1);
+    (void)st.StepFrame(off, true, 0u, 1.0f);
+    CHECK(st.time_controls_allowed());
+
+    const FrameActions a = st.StepFrame(spec, true, 1u, 0.50f);
+    CHECK(!a.active && !a.camera_override && a.exited_now);
+    CHECK(a.write_pause && a.pause_value == 0u);
+    CHECK(a.write_time_scale && Near(a.time_scale, 1.0f));
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+
+  // 4. Exiting directly from kFlying in kOnlineSpectator (explicit exit and forced stream close)
+  //    never touches pause or time_scale even under guest stall (pause=1) and KO slow-mo (0.25x).
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    (void)st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    st.RequestExit();
+    const FrameActions a = st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.write_pause && !a.write_time_scale && !a.freeze_timers && !a.audio_paused && !a.double_step);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kController, /*pause_on_enter=*/true));
+    (void)st.StepFrame(spec, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    SceneSnapshot ended = spec;
+    ended.spectator_stream_state = 0u;
+    const FrameActions a = st.StepFrame(ended, true, /*guest_pause_now=*/1u, /*guest_time_scale_now=*/0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.write_pause && !a.write_time_scale && !a.freeze_timers && !a.audio_paused && !a.double_step);
+    CHECK(st.mode() == SessionMode::kOff);
+  }
+
+  // 5. Reverse direct policy mismatch (kOnlineSpectator -> kOfflineFull while kFlying) forces clean exit without mutating pause/scale.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(spec, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    (void)st.StepFrame(spec, true, 1u, 0.25f);
+    const FrameActions a = st.StepFrame(OfflineFight(), true, 1u, 0.25f);
+    CHECK(!a.active && !a.camera_override && a.exited_now && !a.exited_from_pinned);
+    CHECK(!a.write_pause && !a.write_time_scale && st.mode() == SessionMode::kOff);
+  }
+}
+
+void TestChatAndMenuSuspendIndependent() {
+  SessionState st;
+  CHECK(!st.menu_suspended() && !st.chat_suspended() && !st.input_suspended());
+
+  st.SetMenuSuspended(true);
+  CHECK(st.menu_suspended() && !st.chat_suspended() && st.input_suspended());
+
+  st.SetChatSuspended(true);
+  CHECK(st.menu_suspended() && st.chat_suspended() && st.input_suspended());
+
+  // Closing chat while Esc menu is still open keeps input_suspended true.
+  st.SetChatSuspended(false);
+  CHECK(st.menu_suspended() && !st.chat_suspended() && st.input_suspended());
+
+  // Closing menu while chat is open keeps input_suspended true.
+  st.SetChatSuspended(true);
+  st.SetMenuSuspended(false);
+  CHECK(!st.menu_suspended() && st.chat_suspended() && st.input_suspended());
+
+  st.SetChatSuspended(false);
+  CHECK(!st.menu_suspended() && !st.chat_suspended() && !st.input_suspended());
+}
+
+void TestShouldHideGameHudNowRespectsPauseMenu() {
+  CHECK(!ShouldHideGameHudNow(false, 0u));
+  CHECK(ShouldHideGameHudNow(true, 0u));
+  CHECK(!ShouldHideGameHudNow(true, 1u));
+  CHECK(!ShouldHideGameHudNow(true, 2u));
+}
+
+void TestOnlineLeaderQueryAndHudOverlayGuards() {
+  constexpr uint32_t kValidMgr = 0x83001000u;
+  CHECK(ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, kValidMgr));
+  // Null or out-of-range g_net_OnlineManager pointer must block calling sub_8243C3B0.
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0u));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0x0000FFFFu));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0xFFFFF000u));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, false, 0xFFFFFFFFu));
+  // PC netplay or RPO rollback active must skip calling sub_8243C3B0.
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, true, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 5u, false, true, kValidMgr));
+  // Non-spectator scene/fight/retail/stream values skip the guest call.
+  CHECK(!ShouldQueryOnlineLeaderState(2u, 6u, 1u, 5u, false, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 2u, 1u, 5u, false, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 0u, 5u, false, false, kValidMgr));
+  CHECK(!ShouldQueryOnlineLeaderState(4u, 6u, 1u, 0u, false, false, kValidMgr));
+
+  // Controls HUD overlay hides whenever Esc menu OR online chat typing suspends Free Camera.
+  CHECK(ShouldShowFreeCamHudOverlay(true, true, false, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(false, true, false, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, false, false, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, true, true, false));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, true, false, true));
+  CHECK(!ShouldShowFreeCamHudOverlay(true, true, true, true));
+}
+
 }  // namespace
 
 int main() {
@@ -1173,6 +1383,11 @@ int main() {
   TestPadExitReleaseGuard();
   TestNativeKoSlowMoPreservedOnPinAndExit();
   TestFreeCamHoldSyncFastHotkeyPin();
+  TestOnlineSpectatorEligibilityAndLockout();
+  TestOnlineSpectatorTimeControlsBlockedAndPin();
+  TestChatAndMenuSuspendIndependent();
+  TestShouldHideGameHudNowRespectsPauseMenu();
+  TestOnlineLeaderQueryAndHudOverlayGuards();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

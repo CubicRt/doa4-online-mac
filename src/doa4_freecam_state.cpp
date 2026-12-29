@@ -9,6 +9,8 @@ namespace {
 
 constexpr uint8_t kSceneReplay = 1u;
 constexpr uint8_t kSceneFight = 4u;
+constexpr uint8_t kFightStateSpectate = 6u;
+constexpr uint32_t kSpectatorStreamActive = 5u;
 
 bool FloatDiffers(float a, float b) {
   return !std::isfinite(a) || std::fabs(a - b) > 1e-4f;
@@ -287,20 +289,55 @@ const char* SpeedLabel(SpeedTier t) {
   return "1x";
 }
 
+ScenePolicy SceneFreeCamPolicy(const SceneSnapshot& s) {
+  if (s.np_active || s.session_locked || !s.any_view_active) return ScenePolicy::kBlocked;
+  if (s.retail_online == 0u) {
+    if (s.scene_state == kSceneFight || s.scene_state == kSceneReplay || s.replay_flag != 0u) {
+      return ScenePolicy::kOfflineFull;
+    }
+    return ScenePolicy::kBlocked;
+  }
+  if (!s.rpo_rollback_active && s.scene_state == kSceneFight &&
+      s.fight_state == kFightStateSpectate && s.spectator_stream_state == kSpectatorStreamActive &&
+      s.leader_state == -1) {
+    return ScenePolicy::kOnlineSpectator;
+  }
+  return ScenePolicy::kBlocked;
+}
+
 bool SceneAllowsFreeCam(const SceneSnapshot& s) {
-  if (s.np_active || s.session_locked || s.retail_online != 0u) return false;
-  if (!s.any_view_active) return false;
-  return s.scene_state == kSceneFight || s.scene_state == kSceneReplay || s.replay_flag != 0u;
+  return SceneFreeCamPolicy(s) != ScenePolicy::kBlocked;
+}
+
+bool ShouldHideGameHudNow(bool hide_game_hud, uint8_t pause_menu_active) {
+  return hide_game_hud && pause_menu_active == 0u;
+}
+
+bool ShouldQueryOnlineLeaderState(uint8_t scene_state, uint8_t fight_state,
+                                  uint32_t retail_online, uint32_t spectator_stream_state,
+                                  bool np_active, bool rpo_rollback_active,
+                                  uint32_t online_mgr_ptr) {
+  if (np_active || rpo_rollback_active) return false;
+  if (online_mgr_ptr < 0x00010000u || online_mgr_ptr >= 0xFFFFF000u) return false;
+  return scene_state == kSceneFight && fight_state == kFightStateSpectate &&
+         retail_online != 0u && spectator_stream_state == kSpectatorStreamActive;
+}
+
+bool ShouldShowFreeCamHudOverlay(bool active, bool hud_visible, bool menu_open, bool chat_typing) {
+  return active && hud_visible && !menu_open && !chat_typing;
 }
 
 bool SessionState::TryEnter(const SceneSnapshot& s, bool feature_enabled, int pad_slot, InputDevice dev,
                             bool pause_on_enter) {
-  if (!feature_enabled || !SceneAllowsFreeCam(s)) return false;
-  const bool from_pinned = (mode_ == SessionMode::kPinned);
+  const ScenePolicy policy = SceneFreeCamPolicy(s);
+  if (!feature_enabled || policy == ScenePolicy::kBlocked) return false;
+  const bool allow_time = (policy == ScenePolicy::kOfflineFull);
+  const bool from_pinned = (mode_ == SessionMode::kPinned) && (time_controls_allowed_ == allow_time);
   mode_ = SessionMode::kFlying;
+  time_controls_allowed_ = allow_time;
   exit_requested_ = false;
   pin_requested_ = false;
-  paused_ = pause_on_enter;
+  paused_ = allow_time ? pause_on_enter : false;
   step_pending_ = false;
   pause_settle_frames_ = 0u;
   speed_ = SpeedTier::kNormal;
@@ -325,19 +362,19 @@ void SessionState::RequestExit() {
 }
 
 void SessionState::TogglePause() {
-  if (mode_ != SessionMode::kFlying) return;
+  if (mode_ != SessionMode::kFlying || !time_controls_allowed_) return;
   paused_ = !paused_;
   pause_settle_frames_ = 0u;
   if (!paused_) step_pending_ = false;
 }
 
 void SessionState::RequestStepFrame() {
-  if (mode_ != SessionMode::kFlying || !paused_) return;
+  if (mode_ != SessionMode::kFlying || !time_controls_allowed_ || !paused_) return;
   step_pending_ = true;
 }
 
 void SessionState::StepSpeed(int delta) {
-  if (mode_ != SessionMode::kFlying || delta == 0) return;
+  if (mode_ != SessionMode::kFlying || !time_controls_allowed_ || delta == 0) return;
   const int next = std::clamp(int(speed_) + delta, int(SpeedTier::kQuarter), int(SpeedTier::kDouble));
   speed_ = static_cast<SpeedTier>(next);
 }
@@ -354,6 +391,10 @@ void SessionState::ToggleGameHud() {
 
 void SessionState::SetMenuSuspended(bool suspended) {
   menu_suspended_ = suspended;
+}
+
+void SessionState::SetChatSuspended(bool suspended) {
+  chat_suspended_ = suspended;
 }
 
 void SessionState::NoteDevice(InputDevice dev) {
@@ -384,13 +425,18 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     time_scale_modified_ = false;
   };
 
+  const ScenePolicy policy = SceneFreeCamPolicy(s);
   const bool was_pinned = (mode_ == SessionMode::kPinned);
-  const bool must_exit =
-      mode_ != SessionMode::kOff && (exit_requested_ || !feature_enabled || !SceneAllowsFreeCam(s));
+  const bool was_time_allowed = time_controls_allowed_;
+  const bool policy_mismatch = (policy == ScenePolicy::kOfflineFull) != time_controls_allowed_;
+  const bool must_exit = mode_ != SessionMode::kOff &&
+                         (exit_requested_ || !feature_enabled || policy == ScenePolicy::kBlocked ||
+                          policy_mismatch);
   if (must_exit) {
     mode_ = SessionMode::kOff;
     exit_requested_ = false;
     pin_requested_ = false;
+    time_controls_allowed_ = true;
     paused_ = false;
     step_pending_ = false;
     pause_settle_frames_ = 0u;
@@ -403,7 +449,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     if (was_override_ || must_exit) {
       out.exited_now = true;
       out.exited_from_pinned = was_pinned;
-      if (!was_pinned) {
+      if (!was_pinned && was_time_allowed) {
         RestorePauseAndSpeed();
       } else {
         pause_written_ = false;
@@ -426,7 +472,14 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     speed_ = SpeedTier::kNormal;
     hud_visible_ = true;
     was_override_ = true;
-    RestorePauseAndSpeed();
+    if (time_controls_allowed_) {
+      RestorePauseAndSpeed();
+    } else {
+      pause_written_ = false;
+      saved_guest_pause_ = 0u;
+      pause_settle_frames_ = 0u;
+      time_scale_modified_ = false;
+    }
     out.active = false;
     out.camera_override = true;
     out.pinned = true;
@@ -448,6 +501,10 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
   out.active = true;
   out.camera_override = true;
   out.hide_game_hud = game_hud_hidden_;
+
+  if (!time_controls_allowed_) {
+    return out;
+  }
 
   // Pause, 1-frame step, and fighter-teleport settle frame.
   // DOA4 only clears g_fight_FighterRecords[0..1].movedFlag (0x83033B63 / 0x83033BFF) in

@@ -49,9 +49,9 @@ REXCVAR_DEFINE_BOOL(doa4_frame_data_tint, true, "DOA4",
 
 // Controls tab: Free Camera mode enable toggle, pause-on-activation toggle, look sensitivity, and remappable controller/keyboard binds. Host-only: never carried.
 REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, true, "DOA4",
-                    "Enable Free Camera mode keybinds (offline only; disabled during online play)");
+                    "Enable Free Camera mode keybinds (offline & online spectating)");
 REXCVAR_DEFINE_BOOL(doa4_freecam_pause_on_enter, false, "DOA4",
-                    "Automatically pause the match when Free Camera mode is activated");
+                    "Automatically pause the match when Free Camera mode is activated (offline only)");
 REXCVAR_DEFINE_INT32(doa4_freecam_look_sens, 100, "DOA4",
                      "Free Camera look sensitivity percentage (25-300; 100 = default)")
     .range(25, 300);

@@ -19,6 +19,7 @@
 #include "doa4_sdk.h"
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
+#include "retail/rpo_rollback_runtime.h"
 #include "rollback/rb_render_skip_hooks.h"
 #if defined(DOA4_ROLLBACK)
 #include <rex/savestate.h>
@@ -36,6 +37,7 @@ REX_EXTERN(__imp__sub_8237C4D0);
 REX_EXTERN(__imp__sub_8237CAE8);
 REX_EXTERN(sub_82986C98);
 REX_EXTERN(sub_82986C70);
+REX_EXTERN(sub_8243C3B0);
 }
 
 namespace doa4::freecam::runtime {
@@ -56,9 +58,12 @@ constexpr uint32_t kCameraRollOffset = 0xDCu;
 constexpr uint32_t kActiveViewIndexAddr = 0x8321AF6Du;
 
 constexpr uint32_t kSceneStateAddr = 0x830AD1B2u;
+constexpr uint32_t kFightStateAddr = 0x830ACF85u;
 constexpr uint32_t kPauseFlagAddr = 0x82FCCC3Fu;
 constexpr uint32_t kReplayFlagAddr = 0x83036A30u;
 constexpr uint32_t kRetailOnlineAddr = 0x8310B784u;
+constexpr uint32_t kOnlineMgrPtrAddr = 0x82E6EC10u;
+constexpr uint32_t kSpectatorStreamStateAddr = 0x833F9F00u;
 constexpr uint32_t kTimeScaleAddr = 0x830B8CBCu;
 constexpr uint32_t kHudEnableAddr = 0x8303B574u;
 constexpr uint32_t kPauseMenuActiveAddr = 0x83033A7Bu;
@@ -260,13 +265,29 @@ void SetXactCategoryPaused(PPCContext& ctx, uint8_t* base, uint32_t cat_name_add
   ctx.lr = saved_lr;
 }
 
-SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked) {
+int32_t CallLocalLeaderState(PPCContext& ctx, uint8_t* base) {
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  PPCContext saved = ctx;
+  sub_8243C3B0(ctx, base);
+  const int32_t role = ctx.r3.s32;
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
+  return role;
+}
+
+SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked,
+                                      int32_t leader_state, bool np_active,
+                                      bool rpo_rollback_active) {
   SceneSnapshot s{};
   s.scene_state = base[kSceneStateAddr];
   s.replay_flag = base[kReplayFlagAddr];
-  s.retail_online = rex::memory::load_and_swap<uint32_t>(base + kRetailOnlineAddr);
-  s.np_active = doa4::np::Active();
+  s.retail_online = LoadBeU32(base, kRetailOnlineAddr);
+  s.fight_state = base[kFightStateAddr];
+  s.spectator_stream_state = LoadBeU32(base, kSpectatorStreamStateAddr);
+  s.leader_state = leader_state;
+  s.np_active = np_active;
   s.session_locked = session_locked;
+  s.rpo_rollback_active = rpo_rollback_active;
   for (uint32_t i = 0; i < kCameraCount; ++i) {
     if (base[kCameraBase + i * kCameraStride + kCameraActiveOffset] != 0u) {
       s.any_view_active = true;
@@ -278,7 +299,7 @@ SceneSnapshot ReadSceneSnapshotLocked(const uint8_t* base, bool session_locked) 
 
 CameraInput BuildCombinedInputLocked() {
   CameraInput in{};
-  if (g_rt.session.menu_suspended()) {
+  if (g_rt.session.input_suspended()) {
     g_rt.pending_mouse_yaw = 0.0f;
     g_rt.pending_mouse_pitch = 0.0f;
     return in;
@@ -345,9 +366,12 @@ bool TryToggleLocked(int slot, InputDevice dev) {
   if (!g_rt.feature_enabled) return false;
   const bool was_pinned = g_rt.session.pinned();
   if (!g_rt.session.TryEnter(g_rt.last_scene, g_rt.feature_enabled, slot, dev, g_rt.pause_on_enter)) {
-    REXLOG_INFO("[doa4][FREECAM] toggle ignored (scene={} replay={} online={} np={} locked={} views={})",
-                g_rt.last_scene.scene_state, g_rt.last_scene.replay_flag, g_rt.last_scene.retail_online,
-                g_rt.last_scene.np_active, g_rt.last_scene.session_locked, g_rt.last_scene.any_view_active);
+    REXLOG_INFO(
+        "[doa4][FREECAM] toggle ignored (scene={} fight={} replay={} online={} stream={} role={} np={} locked={} rb={} views={})",
+        g_rt.last_scene.scene_state, g_rt.last_scene.fight_state, g_rt.last_scene.replay_flag,
+        g_rt.last_scene.retail_online, g_rt.last_scene.spectator_stream_state, g_rt.last_scene.leader_state,
+        g_rt.last_scene.np_active, g_rt.last_scene.session_locked, g_rt.last_scene.rpo_rollback_active,
+        g_rt.last_scene.any_view_active);
     return false;
   }
   if (!was_pinned) {
@@ -362,9 +386,9 @@ bool TryToggleLocked(int slot, InputDevice dev) {
   g_pinned.store(false, std::memory_order_release);
   g_camera_override.store(true, std::memory_order_release);
   g_active.store(true, std::memory_order_release);
-  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={}, from_pinned={})",
+  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={}, spectator={}, from_pinned={})",
               g_rt.session.pad_slot(), dev == InputDevice::kController ? "pad" : "kbd",
-              g_rt.session.paused(), was_pinned);
+              g_rt.session.paused(), !g_rt.session.time_controls_allowed(), was_pinned);
   return true;
 }
 
@@ -406,6 +430,15 @@ void SetWindowFocused(bool focused) {
 void SetMenuSuspended(bool suspended) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.session.SetMenuSuspended(suspended);
+  if (suspended) {
+    g_rt.chord_filter.ClearAll();
+    ClearHeldInputsLocked();
+  }
+}
+
+void SetChatSuspended(bool suspended) {
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  g_rt.session.SetChatSuspended(suspended);
   if (suspended) {
     g_rt.chord_filter.ClearAll();
     ClearHeldInputsLocked();
@@ -489,7 +522,7 @@ void FilterGuestPadInput(uint32_t user, uint8_t* gamepad_be12, uint32_t frame) {
 
   const PadToken toggle_tok = g_rt.pad_binds.bind[size_t(PadAction::kToggleFreeCam)];
   const bool eligible = g_rt.feature_enabled && SceneAllowsFreeCam(g_rt.last_scene) &&
-                        !g_rt.session.menu_suspended() && g_rt.has_focus &&
+                        !g_rt.session.input_suspended() && g_rt.has_focus &&
                         toggle_tok != PadToken::kNone;
 
   PadLive& p = g_rt.pads[user];
@@ -542,12 +575,12 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
     p.rx = rx;
     p.ry = ry;
 
-    const bool menu_open = g_rt.session.menu_suspended();
+    const bool input_suspended = g_rt.session.input_suspended();
     const bool toggle_down = EvalPadTokenDigital(
         g_rt.pad_binds.bind[size_t(PadAction::kToggleFreeCam)], buttons, lt, rt);
     if (!toggle_down) {
       p.toggle_armed = true;
-    } else if (p.toggle_armed && has_focus && !menu_open) {
+    } else if (p.toggle_armed && has_focus && !input_suspended) {
       p.toggle_armed = false;
       TryToggleLocked(slot, InputDevice::kController);
       // Seed prev_down so the toggle press doesn't immediately trigger another action.
@@ -557,7 +590,7 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
       return;
     }
 
-    if (!g_rt.session.active() || menu_open || !has_focus || slot != g_rt.session.pad_slot()) {
+    if (!g_rt.session.active() || input_suspended || !has_focus || slot != g_rt.session.pad_slot()) {
       for (size_t i = 0; i < size_t(PadAction::kCount); ++i) {
         p.prev_down[i] = EvalPadTokenDigital(g_rt.pad_binds.bind[i], buttons, lt, rt);
       }
@@ -589,7 +622,8 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
     if (Edge(PadAction::kPinCam)) {
       g_rt.session.RequestPinAndPlay();
       ClearHeldInputsLocked();
-      REXLOG_INFO("[doa4][FREECAM] set camera & play requested (slot={})", slot);
+      REXLOG_INFO("[doa4][FREECAM] set camera requested (slot={}, spectator={})", slot,
+                  !g_rt.session.time_controls_allowed());
     }
 
     // Step +1 frame with hold-to-repeat.
@@ -614,7 +648,7 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
 
 bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
-  if (!g_rt.session.active() || g_rt.session.menu_suspended()) return false;
+  if (!g_rt.session.active() || g_rt.session.input_suspended()) return false;
   if (down) g_rt.session.NoteDevice(InputDevice::kKeyboard);
 
   for (size_t i = 0; i < size_t(KeyAction::kCount); ++i) {
@@ -632,7 +666,8 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
       if (act == KeyAction::kPinCam) {
         g_rt.session.RequestPinAndPlay();
         ClearHeldInputsLocked();
-        REXLOG_INFO("[doa4][FREECAM] set camera & play requested (kbd)");
+        REXLOG_INFO("[doa4][FREECAM] set camera requested (kbd, spectator={})",
+                    !g_rt.session.time_controls_allowed());
       }
     } else if (down && repeat && act == KeyAction::kStepFrame) {
       g_rt.session.RequestStepFrame();
@@ -643,7 +678,7 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
 
 bool HandleMouseDrag(float dx, float dy, bool rmb_down) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
-  if (!g_rt.session.active() || g_rt.session.menu_suspended() || !rmb_down) return false;
+  if (!g_rt.session.active() || g_rt.session.input_suspended() || !rmb_down) return false;
   g_rt.session.NoteDevice(InputDevice::kKeyboard);
   g_rt.pending_mouse_yaw += dx * kMouseRadiansPerPixel;
   g_rt.pending_mouse_pitch -= dy * kMouseRadiansPerPixel;
@@ -675,6 +710,7 @@ LiveHudSnapshot GetHudSnapshot() {
   LiveHudSnapshot s{};
   s.active = g_rt.session.active();
   s.hud_visible = g_rt.session.hud_visible();
+  s.time_controls_allowed = g_rt.session.time_controls_allowed();
   s.paused = g_rt.session.paused();
   s.game_hud_hidden = g_rt.session.game_hud_hidden();
   s.speed = g_rt.session.speed();
@@ -698,6 +734,19 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
   if (!base) return;
   g_render_frame.fetch_add(1, std::memory_order_relaxed);
 
+  // Query DOA ONLINE room leader state outside g_rt.mu, and only when the fast
+  // memory checks indicate fullscreen online spectating and g_net_OnlineManager is valid.
+  const bool np_active = doa4::np::Active();
+  const bool rpo_rb_active = doa4::rpo::rollback::Active();
+  int32_t leader_state = 0;
+  if (ShouldQueryOnlineLeaderState(base[kSceneStateAddr], base[kFightStateAddr],
+                                   LoadBeU32(base, kRetailOnlineAddr),
+                                   LoadBeU32(base, kSpectatorStreamStateAddr),
+                                   np_active, rpo_rb_active,
+                                   LoadBeU32(base, kOnlineMgrPtrAddr))) {
+    leader_state = CallLocalLeaderState(ctx, base);
+  }
+
   bool do_pause_sfx = false;
   bool do_resume_sfx = false;
   bool do_pause_music = false;
@@ -706,7 +755,7 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
 
   {
     std::lock_guard<std::mutex> lk(g_rt.mu);
-    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked);
+    g_rt.last_scene = ReadSceneSnapshotLocked(base, g_rt.session_locked, leader_state, np_active, rpo_rb_active);
 
     const uint8_t pause_now = base[kPauseFlagAddr];
     const float scale_now = LoadBeF32(base, kTimeScaleAddr);
@@ -774,8 +823,9 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
     if (act.pinned_now) {
       g_rt.exit_guard.ArmAll();
       ClearHeldInputsLocked();
-      REXLOG_INFO("[doa4][FREECAM] camera set & play resumed (pause={} scale={:.2f} hud_hidden={})",
-                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr), act.hide_game_hud);
+      REXLOG_INFO("[doa4][FREECAM] camera set & resumed (spectator={} pause={} scale={:.2f} hud_hidden={})",
+                  !g_rt.session.time_controls_allowed(), base[kPauseFlagAddr],
+                  LoadBeF32(base, kTimeScaleAddr), act.hide_game_hud);
     }
 
     if (act.exited_now) {
@@ -1048,8 +1098,10 @@ void OnRenderHudFrame(PPCContext& ctx, uint8_t* base) {
   const bool discard = false;
 #endif
   doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kHudDraw, discard);
-  const bool skip_hud = g_hide_game_hud.load(std::memory_order_acquire) ||
-                        doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kHudDraw);
+  const uint8_t pause_menu_active = base ? base[kPauseMenuActiveAddr] : 0u;
+  const bool skip_hud =
+      ShouldHideGameHudNow(g_hide_game_hud.load(std::memory_order_acquire), pause_menu_active) ||
+      doa4::rb::render_skip::hooks::ShouldSkipNow(doa4::rb::render_skip::kHudDraw);
   if (!skip_hud) {
     __imp__sub_823886D8(ctx, base);
     return;
