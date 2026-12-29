@@ -131,6 +131,7 @@ struct RuntimeState {
   // Input state (UI thread writes, guest thread reads under mu).
   std::array<PadLive, 4> pads{};
   PadToggleChordFilter chord_filter{};
+  PadExitReleaseGuard exit_guard{};
   std::array<bool, size_t(KeyAction::kCount)> key_down{};
   float pending_mouse_yaw = 0.0f;
   float pending_mouse_pitch = 0.0f;
@@ -159,6 +160,9 @@ struct RuntimeState {
 
 RuntimeState g_rt;
 std::atomic<bool> g_active{false};
+std::atomic<bool> g_pinned{false};
+std::atomic<bool> g_camera_override{false};
+std::atomic<bool> g_cam_discontinuity{false};
 std::atomic<bool> g_double_step{false};
 std::atomic<bool> g_freeze_timers{false};
 std::atomic<bool> g_hide_game_hud{false};
@@ -339,21 +343,28 @@ bool TryToggleLocked(int slot, InputDevice dev) {
     return false;
   }
   if (!g_rt.feature_enabled) return false;
+  const bool was_pinned = g_rt.session.pinned();
   if (!g_rt.session.TryEnter(g_rt.last_scene, g_rt.feature_enabled, slot, dev, g_rt.pause_on_enter)) {
     REXLOG_INFO("[doa4][FREECAM] toggle ignored (scene={} replay={} online={} np={} locked={} views={})",
                 g_rt.last_scene.scene_state, g_rt.last_scene.replay_flag, g_rt.last_scene.retail_online,
                 g_rt.last_scene.np_active, g_rt.last_scene.session_locked, g_rt.last_scene.any_view_active);
     return false;
   }
-  g_rt.cam_initialized = false;
+  if (!was_pinned) {
+    g_rt.cam_initialized = false;
+  }
   g_rt.reset_pending = false;
   g_rt.has_step_time = false;
   g_rt.chord_filter.ClearAll();
+  g_rt.exit_guard.ClearAll();
   ClearHeldInputsLocked();
   g_driving_slot.store(g_rt.session.pad_slot(), std::memory_order_release);
+  g_pinned.store(false, std::memory_order_release);
+  g_camera_override.store(true, std::memory_order_release);
   g_active.store(true, std::memory_order_release);
-  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={})", g_rt.session.pad_slot(),
-              dev == InputDevice::kController ? "pad" : "kbd", g_rt.session.paused());
+  REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={}, from_pinned={})",
+              g_rt.session.pad_slot(), dev == InputDevice::kController ? "pad" : "kbd",
+              g_rt.session.paused(), was_pinned);
   return true;
 }
 
@@ -386,7 +397,10 @@ void SetSessionLocked(bool locked) {
 void SetWindowFocused(bool focused) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.has_focus = focused;
-  if (!focused) g_rt.chord_filter.ClearAll();
+  if (!focused) {
+    g_rt.chord_filter.ClearAll();
+    g_rt.exit_guard.ClearAll();
+  }
 }
 
 void SetMenuSuspended(bool suspended) {
@@ -411,7 +425,7 @@ void ReloadSettingsFromCvars() {
   g_rt.pad_binds = ParsePadBinds(pad_str);
   g_rt.key_binds = ParseKeyBinds(key_str);
   g_rt.chord_filter.ClearAll();
-  if (!enabled && g_rt.session.active()) {
+  if (!enabled && g_rt.session.camera_override()) {
     g_rt.session.RequestExit();
   }
 }
@@ -442,6 +456,7 @@ void ClearPadSample(int slot, bool disconnected) {
     p.toggle_armed = true;
     p.prev_down.fill(false);
     g_rt.chord_filter.ClearSlot(uint32_t(slot));
+    g_rt.exit_guard.ClearSlot(uint32_t(slot));
     if (g_rt.session.active() && g_rt.session.pad_slot() == slot) {
       g_rt.step_held = false;
     }
@@ -460,14 +475,20 @@ void FilterGuestPadInput(uint32_t user, uint8_t* gamepad_be12, uint32_t frame) {
     return;
   }
 
+  const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(gamepad_be12);
+  const uint8_t lt = gamepad_be12[2];
+  const uint8_t rt = gamepad_be12[3];
+  if (g_rt.exit_guard.ShouldZeroPad(user, buttons, lt, rt, frame)) {
+    g_rt.chord_filter.ClearSlot(user);
+    ZeroPad();
+    return;
+  }
+
   const PadToken toggle_tok = g_rt.pad_binds.bind[size_t(PadAction::kToggleFreeCam)];
   const bool eligible = g_rt.feature_enabled && SceneAllowsFreeCam(g_rt.last_scene) &&
                         !g_rt.session.menu_suspended() && g_rt.has_focus &&
                         toggle_tok != PadToken::kNone;
 
-  const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(gamepad_be12);
-  const uint8_t lt = gamepad_be12[2];
-  const uint8_t rt = gamepad_be12[3];
   PadLive& p = g_rt.pads[user];
 
   if (toggle_tok == PadToken::kL3R3Chord) {
@@ -562,6 +583,11 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
     if (Edge(PadAction::kToggleHud)) g_rt.session.ToggleHud();
     if (Edge(PadAction::kToggleGameHud)) g_rt.session.ToggleGameHud();
     if (Edge(PadAction::kResetCam)) g_rt.reset_pending = true;
+    if (Edge(PadAction::kPinCam)) {
+      g_rt.session.RequestPinAndPlay();
+      ClearHeldInputsLocked();
+      REXLOG_INFO("[doa4][FREECAM] set camera & play requested (slot={})", slot);
+    }
 
     // Step +1 frame with hold-to-repeat.
     const size_t step_idx = size_t(PadAction::kStepFrame);
@@ -600,6 +626,11 @@ bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat) {
       if (act == KeyAction::kToggleHud) g_rt.session.ToggleHud();
       if (act == KeyAction::kToggleGameHud) g_rt.session.ToggleGameHud();
       if (act == KeyAction::kResetCam) g_rt.reset_pending = true;
+      if (act == KeyAction::kPinCam) {
+        g_rt.session.RequestPinAndPlay();
+        ClearHeldInputsLocked();
+        REXLOG_INFO("[doa4][FREECAM] set camera & play requested (kbd)");
+      }
     } else if (down && repeat && act == KeyAction::kStepFrame) {
       g_rt.session.RequestStepFrame();
     }
@@ -618,6 +649,18 @@ bool HandleMouseDrag(float dx, float dy, bool rmb_down) {
 
 bool Active() {
   return g_active.load(std::memory_order_acquire);
+}
+
+bool Pinned() {
+  return g_pinned.load(std::memory_order_acquire);
+}
+
+bool CameraOverride() {
+  return g_camera_override.load(std::memory_order_acquire);
+}
+
+bool TakeCameraDiscontinuity() {
+  return g_cam_discontinuity.exchange(false, std::memory_order_acq_rel);
 }
 
 int DrivingPadSlot() {
@@ -725,6 +768,13 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
       }
     }
 
+    if (act.pinned_now) {
+      g_rt.exit_guard.ArmAll();
+      ClearHeldInputsLocked();
+      REXLOG_INFO("[doa4][FREECAM] camera set & play resumed (pause={} scale={:.2f} hud_hidden={})",
+                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr), act.hide_game_hud);
+    }
+
     if (act.exited_now) {
       if (g_rt.cam_initialized && g_rt.flown_view != 0u) {
         StoreBeF32(base, g_rt.flown_view + kCameraRollOffset, g_rt.saved_game_roll);
@@ -732,14 +782,21 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
       g_rt.cam_initialized = false;
       g_rt.flown_view = 0u;
       g_rt.reset_pending = false;
+      if (!act.exited_from_pinned) {
+        g_rt.exit_guard.ArmAll();
+      } else {
+        g_cam_discontinuity.store(true, std::memory_order_release);
+      }
       ClearHeldInputsLocked();
-      REXLOG_INFO("[doa4][FREECAM] exited and restored guest state (pause={} scale={:.2f})",
-                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr));
+      REXLOG_INFO("[doa4][FREECAM] exited and restored guest state (pause={} scale={:.2f} from_pinned={})",
+                  base[kPauseFlagAddr], LoadBeF32(base, kTimeScaleAddr), act.exited_from_pinned);
     }
 
     g_double_step.store(act.double_step, std::memory_order_release);
     g_freeze_timers.store(act.freeze_timers, std::memory_order_release);
     g_hide_game_hud.store(act.hide_game_hud, std::memory_order_release);
+    g_pinned.store(act.pinned, std::memory_order_release);
+    g_camera_override.store(act.camera_override, std::memory_order_release);
     g_active.store(act.active, std::memory_order_release);
   }
 
@@ -871,14 +928,18 @@ void Shutdown() {
   g_rt.music_paused_by_freecam = false;
   g_rt.stream_clock.Reset();
   g_rt.chord_filter.ClearAll();
+  g_rt.exit_guard.ClearAll();
   g_active.store(false, std::memory_order_release);
+  g_pinned.store(false, std::memory_order_release);
+  g_camera_override.store(false, std::memory_order_release);
+  g_cam_discontinuity.store(false, std::memory_order_release);
   g_double_step.store(false, std::memory_order_release);
   g_freeze_timers.store(false, std::memory_order_release);
   g_hide_game_hud.store(false, std::memory_order_release);
 }
 
 void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
-  if (!g_active.load(std::memory_order_acquire)) {
+  if (!g_camera_override.load(std::memory_order_acquire)) {
     doa4::stage_tiers::hooks::ApplyStageSelectPreviewCamera(base, ctx.r3.u32);
     __imp__sub_8231A4D8(ctx, base);
     return;
@@ -914,7 +975,7 @@ void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
       is_target_slot = (slot_idx == first_active);
     }
 
-    if (g_rt.session.active() && is_target_slot) {
+    if (g_rt.session.camera_override() && is_target_slot) {
       // Handle view-slot changes (e.g. stage-tier transitions) without resetting camera pose.
       if (g_rt.cam_initialized && g_rt.flown_view != 0u && g_rt.flown_view != view_ptr) {
         StoreBeF32(base, g_rt.flown_view + kCameraRollOffset, g_rt.saved_game_roll);
@@ -944,18 +1005,20 @@ void OnBuildViewProjection(PPCContext& ctx, uint8_t* base) {
       }
 
       if (g_rt.cam_initialized) {
-        const uint64_t frame = g_render_frame.load(std::memory_order_relaxed);
-        if (frame != g_rt.last_stepped_frame) {
-          g_rt.last_stepped_frame = frame;
-          const auto now = Clock::now();
-          float dt = 1.0f / 60.0f;
-          if (g_rt.has_step_time) {
-            dt = std::chrono::duration<float>(now - g_rt.last_step_time).count();
+        if (g_rt.session.active()) {
+          const uint64_t frame = g_render_frame.load(std::memory_order_relaxed);
+          if (frame != g_rt.last_stepped_frame) {
+            g_rt.last_stepped_frame = frame;
+            const auto now = Clock::now();
+            float dt = 1.0f / 60.0f;
+            if (g_rt.has_step_time) {
+              dt = std::chrono::duration<float>(now - g_rt.last_step_time).count();
+            }
+            g_rt.last_step_time = now;
+            g_rt.has_step_time = true;
+            const CameraInput in = BuildCombinedInputLocked();
+            StepCamera(&g_rt.cam, in, dt);
           }
-          g_rt.last_step_time = now;
-          g_rt.has_step_time = true;
-          const CameraInput in = BuildCombinedInputLocked();
-          StepCamera(&g_rt.cam, in, dt);
         }
 
         float tgt[3] = {};

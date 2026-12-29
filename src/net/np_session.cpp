@@ -3701,7 +3701,10 @@ REX_HOOK_RAW(sub_824F4498) {
     ss.np_online = doa4::np::Online();
     ss.freecam_active = doa4::freecam::runtime::Active();
     bool allows = doa4::unlocked_fps::SceneAllowsUnlocked(ss);
-    if (doa4::rpo::match::TakeSpectatorDiscontinuity()) allows = false;
+    if (doa4::rpo::match::TakeSpectatorDiscontinuity() ||
+        doa4::freecam::runtime::TakeCameraDiscontinuity()) {
+      allows = false;
+    }
 #if defined(DOA4_ROLLBACK)
     if (doa4::np::TakeRbSceneDiscontinuity() || doa4::rpo::rollback::TakeSceneDiscontinuity()) allows = false;
 #endif
