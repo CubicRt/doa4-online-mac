@@ -1,7 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd -P)"
-runtime="$root/out/build/mac-arm64-metal"
+# Match the runtime selected by tools/run_macos.sh, including relative overrides.
+runtime="${DOA4_MAC_BUILD_DIR:-$root/out/build/mac-arm64-metal}"
+if [[ -d "$runtime" ]]; then
+    runtime="$(CDPATH= cd -- "$runtime" && pwd -L)"
+fi
 
 # Approve only the executable, its bundled dylibs, and the startup script.
 # Never recursively remove quarantine from game data, saves, or other files.
@@ -29,6 +33,7 @@ if (( ${#quarantined[@]} > 0 )); then
     done
     echo "DOA4 macOS first-time setup"
     echo "macOS has marked the downloaded game files for approval."
+    echo "Game build: $runtime"
     echo "For a trusted DOA4 release, this clears the download quarantine only."
     echo "Your Mac's security settings stay the same."
     read -r -p "Approve this copy and play? (yes/no) " answer
