@@ -82,6 +82,7 @@ struct Instance {
   uint32_t visor_tx_base_idx=UINT32_MAX,visor_tx_base_desc=0;
   uint32_t visor_tx_env_idx=UINT32_MAX,visor_tx_env_desc=0;
   std::vector<uint32_t> visor_reflect_submeshes;  // Sorted guest addresses of promoted sh=12 reflection submeshes
+  uint32_t inverted_hair_alt_repaired=0;          // Issue #84: inverted-normal hair ALT shells repaired pre-bind
 };
 struct Package {
   std::vector<std::string> names;  // every PackageFiles entry that named this model with these role files
@@ -139,6 +140,7 @@ uint64_t ayane_c20_visor_shader_bindings=0; // DOA4 Online (issue #77): Ayane DO
 uint64_t zack_alien_chrome_fixes=0;         // DOA4 Online: Zack DOA2U/DOA3 alien suit chrome reflection fixes
 uint64_t zack_alien_chrome_material_fixes=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit chrome material fixes
 uint64_t zack_alien_chrome_shader_bindings=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit sh=12 shader binds
+uint64_t inverted_hair_alt_fixes=0;         // DOA4 Online (issue #84): Kasumi DOA2U h1 inverted ALT ponytail fixes
 // Snapshot of active bound DOA2U resource ranges and paired two-layer hair ObjInfo pointers for Pass-8 draw ordering.
 // Rebuilt under registry_mutex -> pass8_sort_mutex on bind/retire; read under pass8_sort_mutex in AdjustPass8SortKeys.
 struct Pass8SortState {
@@ -1034,6 +1036,304 @@ uint32_t fix_zack_alien_chrome_material(uint8_t* base,uint32_t resource,uint32_t
   }
   return patched;
 }
+// DOA4 Online (issue #84): Kasumi's DOA2U high-ponytail hair packages (kas20/24/25/31/35) have an inner shell
+// (OBJ 0 sub[25], zw=1, cull=2, inward normals) and an outer shell (OBJ 0 sub[26], zw=1, cull=2, outward normals,
+// opposite quad diagonals), but the converter's ALT hair layer (OBJ 31 sub[1], zw=0) copied the INWARD inner shell
+// while leaving cull=0 (double-sided) and a 5.7 mm Y sort-center mismatch against OBJ 0. Drawing that inward-lit,
+// opposite-diagonal double-sided copy over OBJ 0 sub[26] produces dark backwards-lit facets and slanted diagonal cracks
+// across the ponytail. Across all 190 DOA2U .tpr files, this exact structural signature occurs exclusively on
+// kas20/24/25/31/35 OBJ 31 sub[1] (0 false positives). Before sub_8277E158 relocates headers and locks the payload
+// read-only, remap the ALT submesh's index slice to the outer shell's triangulation through the 1-to-1 (pos, uv)
+// vertex bijection (preserving .cat ALT chain vertex indices), negate its unique vertices' normals across all
+// triple-buffered VBUFs, set cull (+0x70) = 2 (CCW), and sync the ALT ObjInfo sort center (+0x60..+0x68) to MAIN.
+uint32_t prepare_inverted_hair_alt_shells(uint8_t* base,uint32_t resource,uint32_t bytes) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  const uint32_t hdr_sz=REX_LOAD_U32(resource+4u);
+  const uint32_t payload=12u+hdr_sz;
+  if(payload<64u || payload>bytes) return 0u;
+  const uint32_t res_cnt=REX_LOAD_U32(resource+12u);
+  if(res_cnt<3u || res_cnt>4096u || uint64_t(16u)+uint64_t(res_cnt)*16u>payload) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  constexpr uint32_t kTagVbuf=0x56425546u;
+  constexpr uint32_t kTagIbuf=0x49425546u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser || REX_LOAD_U32(resource+48u)!=kTagUser) return 0u;
+
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const auto load_f32=[&](uint32_t addr)->float { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  const auto store_f32=[&](uint32_t addr,float v) { REX_STORE_U32(addr,std::bit_cast<uint32_t>(v)); };
+
+  struct BufSlice { uint32_t addr=0u, size=0u; bool valid=false; };
+  std::vector<BufSlice> vbufs,ibufs;
+  for(uint32_t i=0u;i<res_cnt;++i) {
+    const uint32_t ent=resource+16u+i*16u;
+    const uint32_t tag=REX_LOAD_U32(ent);
+    if(tag!=kTagVbuf && tag!=kTagIbuf) continue;
+    const uint32_t off=REX_LOAD_U32(ent+4u),sz=REX_LOAD_U32(ent+8u);
+    BufSlice bs{};
+    if(sz>=20u && uint64_t(12u)+off+20u<=payload) {
+      const uint32_t desc=resource+12u+off;
+      const uint32_t data_off=REX_LOAD_U32(desc+12u)&~3u;
+      const uint32_t data_sz=(tag==kTagVbuf)?(REX_LOAD_U32(desc+16u)&~3u):REX_LOAD_U32(desc+16u);
+      if(uint64_t(payload)+data_off+data_sz<=bytes) {
+        bs={resource+payload+data_off,data_sz,true};
+      }
+    }
+    if(tag==kTagVbuf) vbufs.push_back(bs);
+    else ibufs.push_back(bs);
+  }
+  if(vbufs.empty() || ibufs.empty()) return 0u;
+
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u),user2_off=REX_LOAD_U32(resource+52u);
+  if(uint64_t(12u)+user1_off+48u>payload || uint64_t(12u)+user2_off+48u>payload) return 0u;
+  const uint32_t user1=resource+12u+user1_off,user2=resource+12u+user2_off;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u),info_count=REX_LOAD_U32(user2+20u);
+  if(obj_count<2u || obj_count>256u || obj_count!=info_count) return 0u;
+  const uint32_t geo_tbl=user1+REX_LOAD_U32(user1+32u);
+  const uint32_t info_tbl=user2+REX_LOAD_U32(user2+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u) || !in_bounds(info_tbl,uint64_t(info_count)*4u)) return 0u;
+
+  struct SubRec {
+    uint32_t sub=0u,decl=0u,sidx=0u,nidx=0u,pcls=0u,blend=0u,zw=0u,cull=0u;
+    int32_t tex=-1;
+  };
+  struct ObjRec {
+    uint32_t info=0u;
+    bool valid=false;
+    std::vector<SubRec> subs;
+  };
+  std::vector<ObjRec> objs(obj_count);
+  for(uint32_t oi=0u;oi<obj_count;++oi) {
+    const uint32_t geo=user1+REX_LOAD_U32(geo_tbl+oi*4u);
+    const uint32_t info=user2+REX_LOAD_U32(info_tbl+oi*4u);
+    if(!in_bounds(geo,64u) || !in_bounds(info,0x70u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u),isub_count=REX_LOAD_U32(info+20u);
+    if(sub_count==0u || sub_count>256u || sub_count!=isub_count) continue;
+    const uint32_t sub_tbl=geo+REX_LOAD_U32(geo+32u);
+    const uint32_t isub_tbl=info+REX_LOAD_U32(info+32u);
+    const uint32_t decls=geo+REX_LOAD_U32(geo+40u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u) || !in_bounds(isub_tbl,uint64_t(isub_count)*4u) ||
+       !in_bounds(decls,48u)) continue;
+    const uint32_t decl_cnt=REX_LOAD_U32(decls+20u);
+    const uint32_t decl_tbl=decls+REX_LOAD_U32(decls+32u);
+    if(decl_cnt==0u || decl_cnt>64u || !in_bounds(decl_tbl,uint64_t(decl_cnt)*4u)) continue;
+    std::vector<uint32_t> decl_addrs(decl_cnt,0u);
+    for(uint32_t di=0u;di<decl_cnt;++di) {
+      const uint32_t da=decls+REX_LOAD_U32(decl_tbl+di*4u);
+      if(in_bounds(da,0x68u)) decl_addrs[di]=da;
+    }
+    auto& o=objs[oi];
+    o.info=info;
+    o.valid=true;
+    o.subs.reserve(sub_count);
+    for(uint32_t si=0u;si<sub_count;++si) {
+      const uint32_t sub=geo+REX_LOAD_U32(sub_tbl+si*4u);
+      const uint32_t isub=info+REX_LOAD_U32(isub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u) || !in_bounds(isub,20u)) continue;
+      SubRec sr{};
+      sr.sub=sub;
+      const uint32_t didx=REX_LOAD_U32(sub+8u);
+      if(didx<decl_cnt) sr.decl=decl_addrs[didx];
+      sr.sidx=REX_LOAD_U32(sub+0x10u);
+      sr.nidx=REX_LOAD_U32(sub+0x14u);
+      sr.pcls=REX_LOAD_U32(isub+8u);
+      sr.blend=REX_LOAD_U32(sub+0x50u);
+      sr.zw=REX_LOAD_U32(sub+0x68u);
+      sr.cull=REX_LOAD_U32(sub+0x70u);
+      const uint32_t tex_rel=REX_LOAD_U32(sub+0x1cu);
+      if(tex_rel && in_bounds(sub+tex_rel,12u)) sr.tex=int32_t(REX_LOAD_U32(sub+tex_rel+8u));
+      o.subs.push_back(sr);
+    }
+  }
+
+  struct Vert { uint16_t vi; float x,y,z,nx,ny,nz,u,v; };
+  struct ShellMesh {
+    uint32_t ib_addr=0u,vb_idx=0u,stride=0u,vcnt=0u,dyn=0u;
+    std::vector<uint16_t> idxs;
+    std::vector<Vert> verts;  // sorted by vi
+  };
+  const auto read_shell=[&](const SubRec& sr,ShellMesh& out)->bool {
+    if(!sr.decl || sr.nidx<3u || sr.nidx>65536u) return false;
+    const uint32_t ib_idx=REX_LOAD_U32(sr.decl+0x08u);
+    const uint32_t vcnt=REX_LOAD_U32(sr.decl+0x14u);
+    const uint32_t dyn=REX_LOAD_U32(sr.decl+0x20u);
+    const uint32_t vb_idx=REX_LOAD_U32(sr.decl+0x60u);
+    const uint32_t stride=REX_LOAD_U32(sr.decl+0x64u);
+    if(ib_idx>=ibufs.size() || !ibufs[ib_idx].valid || vb_idx>=vbufs.size() || !vbufs[vb_idx].valid) return false;
+    if(stride<32u || stride>256u || vcnt==0u) return false;
+    if(uint64_t(sr.sidx)+sr.nidx>ibufs[ib_idx].size/2u) return false;
+    out.ib_addr=ibufs[ib_idx].addr;
+    out.vb_idx=vb_idx;
+    out.stride=stride;
+    out.vcnt=vcnt;
+    out.dyn=dyn;
+    out.idxs.resize(sr.nidx);
+    std::vector<uint16_t> uniq;
+    uniq.reserve(sr.nidx);
+    for(uint32_t k=0u;k<sr.nidx;++k) {
+      const uint16_t vi=REX_LOAD_U16(out.ib_addr+(sr.sidx+k)*2u);
+      out.idxs[k]=vi;
+      uniq.push_back(vi);
+    }
+    std::sort(uniq.begin(),uniq.end());
+    uniq.erase(std::unique(uniq.begin(),uniq.end()),uniq.end());
+    if(uniq.size()<4u || uniq.back()>=vcnt || uint64_t(uniq.back()+1u)*stride>vbufs[vb_idx].size) return false;
+    out.verts.clear();
+    out.verts.reserve(uniq.size());
+    for(const uint16_t vi:uniq) {
+      const uint32_t vo=vbufs[vb_idx].addr+uint32_t(vi)*stride;
+      out.verts.push_back({vi,load_f32(vo+0u),load_f32(vo+4u),load_f32(vo+8u),
+                           load_f32(vo+12u),load_f32(vo+16u),load_f32(vo+20u),
+                           load_f32(vo+24u),load_f32(vo+28u)});
+    }
+    return true;
+  };
+  const auto match_bijection=[](const std::vector<Vert>& a,const std::vector<Vert>& b,
+                                std::vector<size_t>& out_map)->bool {
+    if(a.size()!=b.size() || a.empty()) return false;
+    out_map.assign(a.size(),0u);
+    std::vector<uint8_t> used(b.size(),0u);
+    for(size_t i=0u;i<a.size();++i) {
+      size_t best=b.size();
+      float best_d=1e-4f;
+      for(size_t j=0u;j<b.size();++j) {
+        if(used[j]) continue;
+        const float dx=std::fabs(a[i].x-b[j].x),dy=std::fabs(a[i].y-b[j].y),dz=std::fabs(a[i].z-b[j].z);
+        const float du=std::fabs(a[i].u-b[j].u),dv=std::fabs(a[i].v-b[j].v);
+        const float d=std::max({dx,dy,dz,du,dv});
+        if(d<best_d) { best_d=d; best=j; }
+      }
+      if(best==b.size()) return false;
+      used[best]=1u;
+      out_map[i]=best;
+    }
+    return true;
+  };
+
+  uint32_t repaired=0u;
+  for(uint32_t ob=0u;ob<obj_count;++ob) {
+    if(!objs[ob].valid) continue;
+    for(size_t sbi=0u;sbi<objs[ob].subs.size();++sbi) {
+      const SubRec& sb=objs[ob].subs[sbi];
+      if(sb.pcls!=8u || sb.blend!=1u || sb.zw!=0u || sb.cull!=0u || sb.nidx<3u || sb.tex<0 || !sb.decl) continue;
+      ShellMesh mb;
+      bool mb_loaded=false;
+      for(uint32_t oa=0u;oa<obj_count;++oa) {
+        if(oa==ob || !objs[oa].valid) continue;
+        const SubRec* cands[2]={nullptr,nullptr};
+        uint32_t cand_cnt=0u;
+        for(const SubRec& sa:objs[oa].subs) {
+          if(sa.pcls==8u && sa.blend==1u && sa.zw==1u && sa.cull==2u &&
+             sa.tex==sb.tex && sa.nidx==sb.nidx && sa.decl) {
+            if(cand_cnt<2u) cands[cand_cnt]=&sa;
+            ++cand_cnt;
+          }
+        }
+        if(cand_cnt!=2u) continue;
+        if(!mb_loaded) {
+          if(!read_shell(sb,mb)) break;
+          mb_loaded=true;
+        }
+        ShellMesh m0,m1;
+        if(!read_shell(*cands[0],m0) || !read_shell(*cands[1],m1)) continue;
+        if(mb.verts.size()!=m0.verts.size() || mb.verts.size()!=m1.verts.size()) continue;
+        std::vector<size_t> map01;
+        if(!match_bijection(m0.verts,m1.verts,map01)) continue;
+        bool opp_normals=true;
+        for(size_t i=0u;i<m0.verts.size();++i) {
+          const Vert& va=m0.verts[i],&vb=m1.verts[map01[i]];
+          if(va.nx*vb.nx+va.ny*vb.ny+va.nz*vb.nz>-0.98f) { opp_normals=false; break; }
+        }
+        if(!opp_normals) continue;
+
+        double cx=0.0,cy=0.0,cz=0.0;
+        for(const Vert& v:m0.verts) { cx+=v.x; cy+=v.y; cz+=v.z; }
+        cx/=double(m0.verts.size()); cy/=double(m0.verts.size()); cz/=double(m0.verts.size());
+        uint32_t out0=0u,out1=0u;
+        for(const Vert& v:m0.verts)
+          if((v.x-cx)*v.nx+(v.y-cy)*v.ny+(v.z-cz)*v.nz>0.0) ++out0;
+        for(const Vert& v:m1.verts)
+          if((v.x-cx)*v.nx+(v.y-cy)*v.ny+(v.z-cz)*v.nz>0.0) ++out1;
+        if(out0==out1) continue;
+        const ShellMesh& m_in=(out0<out1)?m0:m1;
+        const ShellMesh& m_out=(out0<out1)?m1:m0;
+
+        std::vector<size_t> map_in_b,map_out_b;
+        if(!match_bijection(m_in.verts,mb.verts,map_in_b)) continue;
+        bool matches_inner=true;
+        for(size_t i=0u;i<m_in.verts.size();++i) {
+          const Vert& vi=m_in.verts[i],&vb=mb.verts[map_in_b[i]];
+          if(vi.nx*vb.nx+vi.ny*vb.ny+vi.nz*vb.nz<0.98f) { matches_inner=false; break; }
+        }
+        if(!matches_inner) continue;
+        if(!match_bijection(m_out.verts,mb.verts,map_out_b)) continue;
+
+        // Guard: ensure no other submesh on object B shares any vertex of sb (so negating normals is strictly isolated).
+        bool shared_vert=false;
+        for(size_t oi_sub=0u;oi_sub<objs[ob].subs.size() && !shared_vert;++oi_sub) {
+          if(oi_sub==sbi) continue;
+          const SubRec& other=objs[ob].subs[oi_sub];
+          if(other.decl!=sb.decl || other.nidx==0u) continue;
+          if(uint64_t(other.sidx)+other.nidx>ibufs[REX_LOAD_U32(sb.decl+0x08u)].size/2u) { shared_vert=true; break; }
+          for(uint32_t k=0u;k<other.nidx;++k) {
+            const uint16_t vi=REX_LOAD_U16(mb.ib_addr+(other.sidx+k)*2u);
+            const auto it=std::lower_bound(mb.verts.begin(),mb.verts.end(),vi,
+                                           [](const Vert& v,uint16_t key){ return v.vi<key; });
+            if(it!=mb.verts.end() && it->vi==vi) { shared_vert=true; break; }
+          }
+        }
+        if(shared_vert) continue;
+
+        // Validate all VBUF copies (3 for dynamic triple-buffered objects, 1 for static).
+        const uint32_t vb_copies=(mb.dyn==1u)?3u:1u;
+        const uint32_t vb0_size=vbufs[mb.vb_idx].size;
+        bool vbs_ok=(mb.vb_idx+vb_copies<=vbufs.size());
+        for(uint32_t k=0u;k<vb_copies && vbs_ok;++k) {
+          if(!vbufs[mb.vb_idx+k].valid || vbufs[mb.vb_idx+k].size!=vb0_size) vbs_ok=false;
+        }
+        if(!vbs_ok) continue;
+
+        // Build fast lookup from m_out vertex index -> mb vertex index and remap the index strip.
+        std::vector<uint16_t> remapped(m_out.idxs.size(),0u);
+        bool remap_ok=true;
+        for(size_t k=0u;k<m_out.idxs.size();++k) {
+          const uint16_t vo=m_out.idxs[k];
+          const auto it=std::lower_bound(m_out.verts.begin(),m_out.verts.end(),vo,
+                                         [](const Vert& v,uint16_t key){ return v.vi<key; });
+          if(it==m_out.verts.end() || it->vi!=vo) { remap_ok=false; break; }
+          const size_t pos=size_t(it-m_out.verts.begin());
+          remapped[k]=mb.verts[map_out_b[pos]].vi;
+        }
+        if(!remap_ok) continue;
+
+        // 1. Rewrite ALT submesh IBUF slice to match the outer shell's triangulation.
+        for(size_t k=0u;k<remapped.size();++k) {
+          REX_STORE_U16(mb.ib_addr+(sb.sidx+uint32_t(k))*2u,remapped[k]);
+        }
+        // 2. Negate normals on all unique vertices of the ALT submesh across every triple-buffered VBUF copy.
+        for(uint32_t copy=0u;copy<vb_copies;++copy) {
+          const uint32_t vb_addr=vbufs[mb.vb_idx+copy].addr;
+          for(const Vert& v:mb.verts) {
+            const uint32_t vo=vb_addr+uint32_t(v.vi)*mb.stride;
+            store_f32(vo+12u,-load_f32(vo+12u));
+            store_f32(vo+16u,-load_f32(vo+16u));
+            store_f32(vo+20u,-load_f32(vo+20u));
+          }
+        }
+        // 3. Backface-cull the repaired outward ALT shell (cull 0 -> 2).
+        REX_STORE_U32(sb.sub+0x70u,2u);
+        // 4. Sync ALT ObjInfo sort center to MAIN so std::stable_sort always draws MAIN (zw=1) before ALT (zw=0).
+        for(uint32_t k=0u;k<3u;++k) {
+          REX_STORE_U32(objs[ob].info+0x60u+k*4u,REX_LOAD_U32(objs[oa].info+0x60u+k*4u));
+        }
+        ++repaired;
+        break;
+      }
+    }
+  }
+  return repaired;
+}
 void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,bool begin) {
   try {
     if(begin) {
@@ -1052,6 +1352,7 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
           if(!prepare_ayane_c20_visor_textures(base,resource,(*selected)->bytes,*instance)) {
             prepare_zack_alien_chrome_textures(base,resource,(*selected)->bytes,*instance);
           }
+          instance->inverted_hair_alt_repaired=prepare_inverted_hair_alt_shells(base,resource,(*selected)->bytes);
           std::lock_guard lock(registry_mutex);
           instance->generation=++next_generation; registry[object]=instance;
           return;
@@ -1101,6 +1402,8 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
           ? fix_zack_alien_chrome_material(base,resource,found->second->package->bytes,*found->second)
           : 0u;
       zack_alien_chrome_material_fixes+=zack_mat_fixed;
+      const uint32_t hair_alt_fixed=found->second->inverted_hair_alt_repaired;
+      inverted_hair_alt_fixes+=hair_alt_fixed;
       found->second->ready=true; ++total_bindings;
       rebuild_pass8_sort_state_locked();
       REXLOG_INFO("DOA2U surface bound: model={:08X} resource={:08X} generation={} objects={}",
@@ -1122,6 +1425,9 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       if(hair_ar_fixed) {
         REXLOG_INFO("DOA2U paired hair ALPHAREF raised: model={:08X} submeshes={} paired_objs={}",
                     object,hair_ar_fixed,found->second->paired_hair_infos.size());
+      }
+      if(hair_alt_fixed) {
+        REXLOG_INFO("DOA2U inverted hair ALT shell repaired: model={:08X} submeshes={}",object,hair_alt_fixed);
       }
       const auto& package=*found->second->package;
       if(bound_logged.insert(&package).second) {
@@ -3140,5 +3446,6 @@ void ReportDoa2uSurface() {
               ayane_c20_visor_fixes,ayane_c20_visor_material_fixes,ayane_c20_visor_shader_bindings);
   REXLOG_INFO("DOA2U Zack alien chrome summary: submeshes={} material_submeshes={} shader_binds={}",
               zack_alien_chrome_fixes,zack_alien_chrome_material_fixes,zack_alien_chrome_shader_bindings);
+  REXLOG_INFO("DOA2U inverted hair ALT summary: submeshes={}",inverted_hair_alt_fixes);
 }
 }  // namespace doa4

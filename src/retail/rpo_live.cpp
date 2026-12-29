@@ -20,6 +20,7 @@
 #include <share.h>  // _SH_DENYWR (OpenSharedLog)
 #endif
 
+#include "../doa4_easy_leaderboard.h"
 #include "rp_rules.h"  // Task 14: rp::Xuid (OwnXuid)
 #include "rpo_addr.h"
 #include "rpo_carrier.h"
@@ -3111,9 +3112,19 @@ WriteOutcome StatsWrite(uint64_t xuid, const std::vector<std::pair<uint32_t, rp:
     StatsSay("stats: write dropped: it names another player (xuid " + Hex64(xuid) + ")");
     return {WriteFate::kOtherXuid, "another player"};
   }
-  const uint32_t left_before = p.views.counters().left_out;
-  wire::StatsWrite w = p.views.Apply(xuid, views);
+  // Defense-in-depth (issue #80): Easy Mode views are strictly local-only and must never enter online views,
+  // unsent_stats.bin, or STATS_WRITE wire packets.
+  std::vector<std::pair<uint32_t, rp::meet::Record>> filtered_views;
+  filtered_views.reserve(views.size());
   for (const auto& v : views) {
+    if (!doa4::easy_lb::IsEasyView(v.first)) filtered_views.push_back(v);
+  }
+  if (filtered_views.empty()) {
+    return {};
+  }
+  const uint32_t left_before = p.views.counters().left_out;
+  wire::StatsWrite w = p.views.Apply(xuid, filtered_views);
+  for (const auto& v : filtered_views) {
     p.boards.MarkStale(v.first);  // Task 16b (R149): an own write makes its views' pages stale
     if (const std::optional<uint32_t> agg = AggregateViewForSource(v.first)) {
       p.boards.MarkStale(*agg);
@@ -3288,6 +3299,8 @@ std::optional<wire::BoardPage> BoardFor(uint32_t type, uint64_t pivot, uint32_t 
     outcome = "own row (offline)";
   } else if (!P().client) {
     outcome = "own row (no client)";
+  } else if (views.size() == 1 && doa4::easy_lb::IsEasyView(views[0].id)) {
+    outcome = "own row (local easy view)";
   } else if (const stats::BoardAsk ask = stats::AskFor(type, pivot, rows, views); !ask.key) {
     outcome = "own row (" + ask.reason + ")";
   } else {

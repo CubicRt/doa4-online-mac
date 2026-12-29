@@ -128,6 +128,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_suits_labels.cpp
     src/doa4_unlocks.cpp
     src/doa4_tweaks.cpp
+    src/doa4_easy_leaderboard.cpp
     src/doa4_easy_mode.cpp
     src/doa4_easy_mode_hooks.cpp
     src/doa4_jannlee_taunt.cpp

@@ -104,6 +104,7 @@
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_easy_leaderboard.h"
 #include "doa4_easy_mode.h"
 #include "doa4_jannlee_taunt.h"
 #include "doa4_teleport_light.h"
@@ -1222,6 +1223,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartNetplaySession(title);
     doa4::rp::AtStart(UserData(), session_.has_value());
     doa4::ta_tag_all::SetLocalRecordsDir(UserData());
+    doa4::easy_lb::SetStorageDir(UserData());
     doa4::ta_tag_all::SetLocalPlayerName(rex::cvar::Query<std::string>("doa4_player_name"));
     doa4::ta_tag_all::InstallLocalNameHook();
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
