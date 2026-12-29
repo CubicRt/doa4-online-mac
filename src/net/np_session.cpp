@@ -35,7 +35,7 @@
 #include <unordered_set>
 #include <vector>
 
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 
 #include <rex/chrono.h>
 #include <rex/hash.h>
@@ -607,7 +607,7 @@ std::string LowerAscii(std::string text) {
 
 // The exe, then its runtime shared libraries sorted by file name without case: on Windows the exact 20 v0.13.0 DLLs
 // of doa4::updater::kFiles (so a stale rexruntime.dll or a third-party overlay DLL beside the exe never breaks the
-// online handshake); on POSIX every librex*.so*, libSDL3.so*, libTracyClient.so* beside the exe. XXH3 of each file,
+// online handshake); on POSIX the adjacent ReXGlue, SDL3 and Tracy shared libraries (.so or .dylib). XXH3 of each file,
 // then XXH3 of the "<name>=<hash>\n" list, so a rename changes the id too. 0 when any file cannot be read.
 uint64_t ComputeBuildId(std::string* unreadable) {
 #if defined(DOA4_RPO_RELEASE) && defined(DOA4_RELEASE_TAG) && defined(DOA4_RELEASE_PORT_COMMIT) && \
@@ -648,7 +648,11 @@ uint64_t ComputeBuildId(std::string* unreadable) {
     std::error_code type_ec;
     if (it->is_directory(type_ec)) continue;
     const std::string fn = doa4::Utf8(it->path().filename());
+#if defined(__APPLE__)
+    if (!fn.ends_with(".dylib")) continue;
+#else
     if (fn.find(".so") == std::string::npos) continue;
+#endif
     if (fn.rfind("librex", 0) == 0 || fn.rfind("libSDL3", 0) == 0 || fn.rfind("libTracyClient", 0) == 0)
       files.push_back(it->path());
   }
@@ -1495,7 +1499,7 @@ void CancelPhantomSfx(PPCContext& ctx, uint8_t* base, const std::vector<int32_t>
   const uint32_t voice_pool = rex::memory::load_and_swap<uint32_t>(base + mgr + 96);
   if (voice_pool == 0) return;
   const PPCContext saved = ctx;
-  const uint32_t csr = _mm_getcsr();
+  const uint32_t csr = ::rex::ppc::FPSCRPlatform::GetCSR();
   const ThreadClock saved_clock = det::SaveCurrentThreadClock();
   uint8_t stack_below[4096];
   uint8_t stack_params[32];
@@ -1522,7 +1526,7 @@ void CancelPhantomSfx(PPCContext& ctx, uint8_t* base, const std::vector<int32_t>
   }
   det::RestoreCurrentThreadClock(saved_clock);
   ctx = saved;
-  _mm_setcsr(csr);
+  ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 }
 
 void FinishRbSfxResim(State& s, PPCContext& ctx, uint8_t* base) {
@@ -1965,11 +1969,15 @@ bool CreateLive(State& s) {
     const timespec timeout{time_t(max_ms / 1000), long(max_ms % 1000) * 1000000};
     // The socket beside the event, as the Windows wait (gekko_readable: -1 = off, which ppoll skips).
     pollfd w[2] = {{arrived, POLLIN, 0}, {t->gekko_readable(), POLLIN, 0}};
-    if (ppoll(w, 2, &timeout, nullptr) > 0 && (w[0].revents & POLLIN)) posix::Consume(arrived);  // auto-reset
+    if (posix::Poll(w, 2, &timeout) > 0 && (w[0].revents & POLLIN)) posix::Consume(arrived);  // auto-reset
   };
   clock.sleep_precise = [](uint32_t us) {
     const timespec duration{time_t(us / 1000000), long(us % 1000000) * 1000};
-    clock_nanosleep(CLOCK_MONOTONIC, 0, &duration, nullptr);
+    #if defined(__APPLE__)
+      nanosleep(&duration, nullptr);
+#else
+      clock_nanosleep(CLOCK_MONOTONIC, 0, &duration, nullptr);
+#endif
   };
 #endif
   live::Hooks hooks;
@@ -2204,7 +2212,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     Log(line);
   }
   if (f == 0) {
-    s.mxcsr0 = _mm_getcsr() & 0xFFC0;
+    s.mxcsr0 = ::rex::ppc::FPSCRPlatform::GetCSR() & 0xFFC0;
     s.unix_offset_ms = double(UnixMs()) - t0 / 1000.0;
     Event(s, UnixMs(), std::string("session start ") + (s.slot == 0 ? "host" : "joiner"));
     if (!CreateLive(s)) {
@@ -2661,7 +2669,7 @@ void OnFrameOnline(PPCContext& ctx, uint8_t* base) {
     if (s.rb_online && s.rb_window > 0) LogRbStats(s, "at frame " + std::to_string(f));
 #endif
     // R10: the MXCSR control bits against the value at the session's start, logged once per change
-    const uint32_t now_csr = _mm_getcsr() & 0xFFC0;
+    const uint32_t now_csr = ::rex::ppc::FPSCRPlatform::GetCSR() & 0xFFC0;
     if (MxcsrControlDiffers(now_csr, s.mxcsr0) && s.mxcsr_logged != now_csr) {
       s.mxcsr_logged = now_csr;
       char m[112];
@@ -3369,7 +3377,7 @@ uint64_t FrameHookThread() { return g_frame_thread.load(std::memory_order_relaxe
 // This file reaches the simde_mm_dp_ps redirect through ../rx12_dot_product.h, the header every generated file gets
 // force-included, so the lambda below meets the same macro the recompiled code does.
 std::string DotProductSelfTest() {
-  return selftest::CanonicalNaN([](__m128 a, __m128 b) { return simde_mm_dp_ps(a, b, 0xFF); });
+  return selftest::CanonicalNaN([](simde__m128 a, simde__m128 b) { return simde_mm_dp_ps(a, b, 0xFF); });
 }
 
 void Start(Host host) {

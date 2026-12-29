@@ -28,6 +28,11 @@
 // doa4_doa2u_preview_lookup_args below, called by the one hook in doa4_suits_hooks.cpp. The fix 2b swap lock is also
 // held around the copy in sub_82338668's wrapper.
 
+#if defined(__APPLE__)
+#include <atomic>
+#include <cstdlib>
+#include <rex/logging/log_category.h>
+#endif
 #include <array>
 #include <bit>
 #include <chrono>
@@ -332,6 +337,25 @@ REX_HOOK_RAW(sub_82474818) {
 // on DOA2U/DOA3 models, guards Set 4 (shadow), and optionally substitutes a local-only tinted light
 // pool slot on Set 1 (main color pass) when Frame Data 3D character tint is enabled.
 REX_HOOK_RAW(sub_82354160) {
+#if defined(__APPLE__)
+  // Distinguish a missing guest reflection draw from a Metal sampling issue.
+  // Observe each fighter/pass pair once without changing the guest arguments.
+  static const bool trace_maps = [] {
+    const char* value = std::getenv("XE_METAL_MAP_TRACE");
+    return value && value[0] == '1';
+  }();
+  if (trace_maps && ctx.r3.u32 < 4 && ctx.r5.u32 >= 1 && ctx.r5.u32 <= 4) {
+    const uint8_t active = base[0x82FCC967u];
+    if (active < 2 && base[0x83035CC4u + active] == 0x1A) {
+      static std::atomic<uint32_t> seen{0};
+      const uint32_t bit = 1u << (ctx.r3.u32 * 4 + ctx.r5.u32 - 1);
+      if (!(seen.load(std::memory_order_relaxed) & bit) &&
+          !(seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+        REXLOG_INFO("[doa4][Waterfall] fighter={} slot={} pass={}", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+      }
+    }
+  }
+#endif
   if (auto* tint = doa4::frame_data_light_tint_hook.load(std::memory_order_acquire)) {
     ctx.r6.u64 = tint(base, ctx.r3.u32, ctx.r5.u32, ctx.r6.u32);
   }

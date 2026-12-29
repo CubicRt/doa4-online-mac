@@ -22,7 +22,7 @@
 #include "net/np_session.h"
 
 #if defined(_MSC_VER) || defined(__SSE__)
-#include <xmmintrin.h>
+#include <rex/ppc/context.h>
 #endif
 
 extern "C" {
@@ -177,14 +177,14 @@ struct SavedContext {
         saved(c)
 #if defined(_MSC_VER) || defined(__SSE__)
         ,
-        csr(_mm_getcsr())
+        csr(::rex::ppc::FPSCRPlatform::GetCSR())
 #endif
   {
   }
   ~SavedContext() {
     ctx = saved;
 #if defined(_MSC_VER) || defined(__SSE__)
-    _mm_setcsr(csr);
+    ::rex::ppc::FPSCRPlatform::SetCSR(csr);
 #endif
   }
   SavedContext(const SavedContext&) = delete;

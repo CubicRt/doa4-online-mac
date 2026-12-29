@@ -3969,7 +3969,11 @@ def test_generated_is_not_in_this_repository(root):
 
 
 def test_workflows_take_generated_from_the_pin(root):
-    for path, jobs in ((WORKFLOW, 5), (LINUX_WORKFLOW, 1)):
+    macos_workflow = os.path.join(REPO, ".github", "workflows", "macos-build.yml")
+    for path, jobs, gen_path, reusable_forwards in (
+            (WORKFLOW, 5, "doa4-recomp/generated", 1),
+            (LINUX_WORKFLOW, 1, "doa4-recomp/generated", 0),
+            (macos_workflow, 1, "generated", 0)):
         t = read(path).decode("utf-8").replace("\r\n", "\n")
         name = os.path.basename(path)
         steps = workflow_steps(t)
@@ -3979,13 +3983,16 @@ def test_workflows_take_generated_from_the_pin(root):
             s = steps[i]
             check(all(re.search(r"(?m)^\s*" + re.escape(l) + r"$", s) for l in (
                 "uses: actions/checkout@v5", "ref: ${{ steps.generated-pin.outputs.commit }}",
-                "ssh-key: ${{ secrets.GENERATED_READ_KEY }}", "path: doa4-recomp/generated", "persist-credentials: false")),
-                f"{name}: the pinned commit, read with the read-only key, into generated/, key not kept: {s}")
+                "ssh-key: ${{ secrets.GENERATED_READ_KEY }}", f"path: {gen_path}", "persist-credentials: false")),
+                f"{name}: the pinned commit, read with the read-only key, into {gen_path}/, key not kept: {s}")
             check("id: generated-pin" in steps[i - 1] and "generated_pin.txt" in steps[i - 1], f"{name}: the pin is read just before: {steps[i - 1]!r}")
-        # the game's own checkout empties its folder, so in each job it comes first
-        order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
-        check(re.fullmatch("c(cG){5}c" if jobs == 5 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
-        check(t.count("secrets.GENERATED_READ_KEY") == jobs, f"{name}: no other step sees the key")
+        if gen_path == "doa4-recomp/generated":
+            # the game's own checkout empties its folder, so in each job it comes first
+            order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
+            check(re.fullmatch("c(cG){5}c" if jobs == 5 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
+        check(t.count("secrets.GENERATED_READ_KEY") == jobs + reusable_forwards, f"{name}: no other step sees the key")
+        if reusable_forwards:
+            check("uses: ./.github/workflows/macos-build.yml" in t, f"{name}: forwards key only to reusable macos-build.yml")
         check(re.search(r"(?m)^\s*pull_request", t) is None, f"{name}: never runs for a pull request")
 
 
@@ -6515,6 +6522,111 @@ def test_cloth_fast_reference(root):
         f.write(bad)
     p = subprocess.run([sys.executable, "-I", os.path.join(host, os.path.basename(maker)), "--check"], capture_output=True, text=True)
     check(p.returncode == 1 and "is not what" in p.stderr, f"cloth_fast: a stale reference is refused: {p.returncode} {p.stderr}")
+
+
+def test_macos_install_names(root):
+    # otool -L lists LC_ID_DYLIB before the actual dependencies. A copied
+    # Homebrew dylib must get a portable ID, then a valid signature.
+    from pathlib import Path
+    from unittest.mock import patch, call
+    module = load("release_stage_macos")
+    binary = Path(root) / "libMoltenVK.dylib"
+    with patch.object(module, "run", return_value=f"{binary}:\n/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        module.normalize_bundled_install_name(binary)
+        check(commands.call_args_list == [
+            call(["install_name_tool", "-id", "@rpath/libMoltenVK.dylib", str(binary)]),
+            call(["codesign", "--force", "--sign", "-", str(binary)]),
+            call(["codesign", "--verify", "--strict", str(binary)])
+        ], "macOS: Homebrew install ID relocated and re-signed")
+    with patch.object(module, "run", return_value=f"{binary}:\n@rpath/libMoltenVK.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        module.normalize_bundled_install_name(binary)
+        check(not commands.called, "macOS: portable library left untouched")
+    with patch.object(module, "run", return_value=f"{binary}:\n/opt/homebrew/lib/unrelated.dylib"), \
+         patch.object(module.subprocess, "check_call") as commands:
+        try:
+            module.normalize_bundled_install_name(binary)
+            check(False, "macOS: mismatched library ID must fail")
+        except ValueError:
+            check(not commands.called, "macOS: mismatched library ID rejected without modification")
+    runtime = Path(root) / "runtime"
+    runtime.mkdir()
+    exe = runtime / "dead_or_alive_4"
+    (runtime / "librexbase.dylib").touch()
+    with patch.object(module, "runtime_search_paths", return_value=["@executable_path"]):
+        with patch.object(module, "run", return_value=f"{exe}:\n@rpath/librexbase.dylib (compatibility version 1.0.0)"):
+            module.verify_dependencies(exe, runtime, ["@executable_path"])
+            check(True, "macOS: dependency resolves in packaged runtime")
+        with patch.object(module, "run", return_value=f"{exe}:\n@loader_path/not-present/librexbase.dylib (compatibility version 1.0.0)"):
+            try:
+                module.verify_dependencies(exe, runtime, ["@executable_path"])
+                check(False, "macOS: wrong relative path must fail despite matching basename")
+            except ValueError:
+                check(True, "macOS: incorrect actual path rejected")
+        with patch.object(module, "run", return_value=f"{exe}:\n/opt/homebrew/lib/librexbase.dylib (compatibility version 1.0.0)"):
+            try:
+                module.verify_dependencies(exe, runtime, ["@executable_path"])
+                check(False, "macOS: actual host load command must fail")
+            except ValueError:
+                check(True, "macOS: actual host dependency rejected")
+
+
+def test_macos_metal_only_archive(root):
+    # An old local build may still have diagnostic Vulkan files. Stage a
+    # fake native runtime with both stale and absent Vulkan to exercise the
+    # actual archive collection without requiring a GPU or Mach-O binaries.
+    from pathlib import Path
+    import tarfile
+    from unittest.mock import patch
+    module = load("release_stage_macos")
+    fake = Path(root) / "source"
+    build = Path(root) / "build"
+    build.mkdir()
+    for name in {"dead_or_alive_4", *module.REQUIRED, "librexgpu-xenos-vulkan.dylib"}:
+        (build / name).touch()
+    stale = build / "vulkan/lib"
+    stale.mkdir(parents=True)
+    (stale / "libvulkan.1.dylib").touch()
+    (stale / "libMoltenVK.dylib").touch()
+    icd = build / "vulkan/share/vulkan/icd.d/MoltenVK_icd.json"
+    icd.parent.mkdir(parents=True)
+    icd.touch()
+    for name in (
+        "tools/run_macos.sh", "Play DOA4 macOS.command", "LICENSE", "THIRD_PARTY_NOTICES.md",
+        "out/sdk-source/rexglue-sdk/LICENSE",
+        "out/sdk-source/rexglue-sdk/docs/licenses/NOTICE",
+        "out/sdk-source/rexglue-sdk/thirdparty/sample/LICENSE",
+        "out/sdk-source/DirectXShaderCompiler/LICENSE.TXT",
+        "out/sdk-source/DirectXShaderCompiler/ThirdPartyNotices.txt",
+        "out/sdk-source/metal-shader-converter/include/LICENSE.txt",
+        "out/sdk-source/metal-shader-converter/include/Acknowledgements.rtf",
+    ):
+        path = fake / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    for suffix in ("stale", "clean"):
+        out = Path(root) / suffix
+        if suffix == "clean":
+            (build / "librexgpu-xenos-vulkan.dylib").unlink()
+            shutil.rmtree(build / "vulkan")
+        with patch.object(module, "ROOT", fake), \
+             patch.object(module, "runtime_search_paths", return_value=["@loader_path"]), \
+             patch.object(module, "run", return_value="arm64"), \
+             patch.object(module, "normalize_bundled_install_name"), \
+             patch.object(module, "relocate_sdk_search_paths"), \
+             patch.object(module, "verify_dependencies"):
+            module.stage(build, out, "macos-alpha-v0.4.48", "a" * 40, "b" * 40)
+        archive = next(out.glob("*.tar.gz"))
+        with tarfile.open(archive) as tf:
+            names = tf.getnames()
+        check(any(n.endswith("/librexgpu-xenos-metal.dylib") for n in names),
+              f"macOS {suffix}: Metal driver included")
+        check(not any("/vulkan/" in n or n.endswith("/vulkan") or
+                      Path(n).name.startswith("librexgpu-xenos-vulkan") or
+                      Path(n).name in ("libMoltenVK.dylib", "libvulkan.1.dylib")
+                      for n in names),
+              f"macOS {suffix}: no Vulkan module, runtime or ICD in archive")
 
 
 def main():

@@ -309,9 +309,13 @@ struct Carrier::Impl {
     const timespec t{time_t(us / 1000000), long(us % 1000000) * 1000};
     if (arrived >= 0) {
       pollfd w{arrived, POLLIN, 0};
-      if (ppoll(&w, 1, &t, nullptr) > 0) np::posix::Consume(arrived);  // auto-reset, as the Windows wait
+      if (np::posix::Poll(&w, 1, &t) > 0) np::posix::Consume(arrived);  // auto-reset, as the Windows wait
     } else {
+      #if defined(__APPLE__)
+      nanosleep(&t, nullptr);
+#else
       clock_nanosleep(CLOCK_MONOTONIC, 0, &t, nullptr);
+#endif
     }
 #endif
   }

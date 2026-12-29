@@ -1024,8 +1024,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
+    #if defined(__APPLE__)
+    (void)settings.SetText(rex::SettingLayer::kTitle,
+                           "gpu.xenos.force_1x_msaa", "true");
+    #endif
+    // Metal allocates and resolves all attachments at the draw scale.
+    // Keep the shared pitch and clear calculations in the same units.
+#if defined(__APPLE__)
+    constexpr auto scale_threshold = "0";
+#else
+    constexpr auto scale_threshold = "320";
+#endif
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
-                           "320");
+                           scale_threshold);
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_upload_prefetch", "true");
     // Restore 0.3.8 default: snapshots learned dynamic VBs at VdSwap and excludes them from
     // PrefetchFrameUploads so CPU workers cannot race GPU tile draws (e.g. Experimental Playground).
@@ -1265,7 +1276,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][GPU] readback_resolve=none (on-demand 'some' during photo/snapshot capture)");
       }
     }
+#if !defined(__APPLE__)
     StartUpdateNotice();
+#endif
 
     // ---- Phase 3 (OnPreLaunchModule): final guard and lagtrace before main guest thread ----
     if (launch_refused_) {
@@ -3250,7 +3263,157 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     SyncFreeCamOverlay();
     TestSwitchTick(hid);
+#if defined(__APPLE__)
+    MacOfflineTestTick(hid);
+#endif
   }
+
+#if defined(__APPLE__)
+  // Local regression-test seam. It is explicitly opt-in, expires held buttons
+  // even if the driver dies, and never injects into an online/replay session.
+  // The test driver's atomic command file contains: sequence mask hold_ms action [mask_p2].
+  // Dual-pad mode is a separate explicit opt-in and isolates guest input from physical devices.
+  // Action 1 captures a frame; 2/3 switch windowed/fullscreen in memory only; 4 reads stage status.
+  void MacOfflineTestTick(rex::netplay::IHidTitleControl* hid) {
+    static const char* path = std::getenv("DOA4_MAC_TEST_CONTROL");
+    if (!path || !*path || !hid) return;
+    using Clock = std::chrono::steady_clock;
+    static auto next_poll = Clock::time_point{};
+    static auto release_at = Clock::time_point{};
+    static uint64_t last_seq = 0;
+    static bool held = false;
+    static bool dual_enabled = false;
+    static const bool dual_requested = [] {
+      const char* dual = std::getenv("DOA4_MAC_TEST_DUAL_PAD");
+      const char* rp = std::getenv("DOA4_RP");
+      return dual && std::string_view(dual) == "1" && rp && std::string_view(rp) == "off";
+    }();
+    const auto now = Clock::now();
+    const bool offline = doa4::rp::Get().mode == doa4::rp::Mode::kOff &&
+                         !std::getenv("DOA4_NP") && !InOnlineSession() &&
+                         !doa4::np::Active();
+    if (dual_requested && offline != dual_enabled) {
+      dual_enabled = offline;
+      hid->SetMacOfflineDualPad(dual_enabled, 0, 0);
+      held = false;
+    }
+    if (held && (!offline || now >= release_at)) {
+      if (dual_enabled) hid->SetMacOfflineDualPad(true, 0, 0);
+      else hid->SetTestButtons(0);
+      held = false;
+    }
+    if (!offline || now < next_poll) return;
+    next_poll = now + std::chrono::milliseconds(40);
+    std::ifstream command(path);
+    uint64_t seq = 0;
+    unsigned mask = 0, hold_ms = 0, photo = 0, mask_p2 = 0;
+    if (!(command >> seq >> mask >> hold_ms >> photo) ||
+        seq <= last_seq || mask > 0xffff || hold_ms > 10000 || photo > 4 ||
+        (dual_enabled && (!(command >> mask_p2) || mask_p2 > 0xffff))) return;
+    last_seq = seq;
+    if (dual_enabled) {
+      hid->SetMacOfflineDualPad(true, static_cast<uint16_t>(mask), static_cast<uint16_t>(mask_p2));
+    } else {
+      hid->SetTestButtons(static_cast<uint16_t>(mask));
+    }
+    held = mask != 0 || mask_p2 != 0;
+    release_at = now + std::chrono::milliseconds(hold_ms);
+    if (photo == 4 && guest_.read) {
+      // Read the stage-selection fields used by the existing stage-tier hooks.
+      // Never change guest RAM: this is confirmation for the controller script.
+      const uint32_t stage = guest_.ReadBe32(0x8310B710u);
+      const uint32_t cursor = guest_.ReadBe32(0x8310B718u);
+      const uint32_t exit_reason = guest_.ReadBe32(0x8310B63Cu);
+      const uint8_t stage_slot = guest_.Read(0x82FCC967u);
+      const uint8_t active = stage_slot < 2u ? guest_.Read(0x83035CC4u + stage_slot) : 0xffu;
+      REXLOG_INFO("[doa4][MAC-TEST] stage status seq={} selected={} cursor={} exit={} active={}",
+                  seq, stage, cursor, exit_reason, active);
+      namespace fd = doa4::frame_data;
+      const uint8_t scene = guest_.Read(fd::kSceneStateAddr);
+      // Read-only offline test telemetry works for the original single-pad
+      // CPU fixture as well as dual-pad; no normal gameplay path reads this.
+      if (scene == 3u) {
+        namespace sel = doa4::doa2u_select;
+        const uint32_t columns = guest_.ReadBe32(0x831030A4u);
+        const uint32_t rows = guest_.ReadBe32(0x831030A0u);
+        // From sub_825249A0: each select struct's pad-byte pointer is one of
+        // four fixed entries at 0x82E76354+8*i. Never dereference another value.
+        for (uint32_t i = 0; i < sel::kPlayers; ++i) {
+          const uint32_t s = sel::kStructBase + sel::kStructStride * i;
+          const uint32_t ptr = guest_.ReadBe32(s + sel::kPadPointerOffset);
+          const bool mapped = ptr >= 0x82E76354u && ptr <= 0x82E7636Cu &&
+                              (ptr - 0x82E76354u) % 8u == 0u;
+          const uint8_t pad = mapped ? guest_.Read(ptr) : 0xffu;
+          // sub_82525848 increments +32 after a costume commitment; +36
+          // is the number of selections this human must complete.
+          REXLOG_INFO("[doa4][MAC-TEST] select status seq={} columns={} rows={} slot={} human={} pad={} state={} cell={} char={} committed={} limit={}",
+                      seq, columns, rows, i, guest_.Read(0x830B8C84u + i), pad,
+                      guest_.ReadBe32(s), guest_.Read(s + 28u), guest_.Read(s + sel::kCharacterOffset),
+                      guest_.ReadBe32(s + 32u), guest_.ReadBe32(s + 36u));
+        }
+      }
+      // The select roster uses two teams of 15 slots (doa4_suits_hooks.cpp).
+      // Read only the first two entries per team, including after the final
+      // costume commit has transitioned to stage select.
+      {
+        REXLOG_INFO("[doa4][MAC-TEST] select roster seq={} counts=({}, {}) chars=({}, {}, {}, {}) costumes=({}, {}, {}, {})",
+                    seq, guest_.Read(0x83103064u), guest_.Read(0x83103065u),
+                    guest_.Read(0x83103074u), guest_.Read(0x83103075u),
+                    guest_.Read(0x83103074u + 15u), guest_.Read(0x83103075u + 15u),
+                    guest_.Read(0x831030BCu), guest_.Read(0x831030BDu),
+                    guest_.Read(0x831030BCu + 15u), guest_.Read(0x831030BDu + 15u));
+      }
+      if (scene == fd::kSceneFight) {
+        const auto fighter_pos = [&](uint32_t fighter, uint32_t offset) {
+          return std::bit_cast<float>(guest_.ReadBe32(fd::kFighterRecordBase +
+                                                     fighter * fd::kFighterRecordStride + offset));
+        };
+        const float y0 = fighter_pos(0, fd::kFighterPosYOffset);
+        const float y1 = fighter_pos(1, fd::kFighterPosYOffset);
+        // Preserve the original phase/heights log prefix for existing parsers.
+        REXLOG_INFO("[doa4][MAC-TEST] fight position seq={} phase={} heights=({}, {}) x=({}, {}) z=({}, {})",
+                    seq, guest_.Read(fd::kFightStateAddr), y0, y1,
+                    fighter_pos(0, fd::kFighterPosXOffset), fighter_pos(1, fd::kFighterPosXOffset),
+                    fighter_pos(0, fd::kFighterPosZOffset), fighter_pos(1, fd::kFighterPosZOffset));
+        namespace ac = doa4::alpha_colours;
+        namespace sr = doa4::np::start_rules;
+        const uint8_t c0 = guest_.Read(ac::kPlayers + ac::kPlayerCharacter);
+        const uint8_t c1 = guest_.Read(ac::kPlayers + ac::kPlayerSize + ac::kPlayerCharacter);
+        const uint8_t tag = guest_.Read(sr::kTagFlag);
+        // The menu/rules mode distinguishes actual Watch Single/Tag
+        // (0x0F/0x10; see doa4_move_guard.h) from Versus. Watch can keep
+        // pad0's selection/camera ownership flag set, despite all fighters
+        // actually being AI-controlled. Read only, under test action4.
+        REXLOG_INFO("[doa4][MAC-TEST] fight mode seq={} menu={} active={}",
+                    seq, guest_.Read(0x82FCC93Bu), guest_.Read(0x83035CC0u));
+        REXLOG_INFO("[doa4][MAC-TEST] fight fighters seq={} chars=({}, {}) human=({}, {}) time={} tag={}",
+                    seq, c0, c1, guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
+                    guest_.Read(sr::kTimeSeconds), tag);
+        if (tag) {
+          // Active fighter records change on legitimate tag-outs. The even
+          // and odd inactive partner records let a CPU Tag benchmark verify
+          // both teams without incorrectly requiring the same active fighter.
+          REXLOG_INFO("[doa4][MAC-TEST] fight tag roster seq={} active=({}, {}) mates=({}, {}) human=({}, {}, {}, {}) time={} tag={}",
+                      seq, c0, c1,
+                      guest_.Read(ac::kTagEven + ac::kTagCharacter),
+                      guest_.Read(ac::kTagOdd + ac::kTagCharacter),
+                      guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
+                      guest_.Read(0x830B8C86u), guest_.Read(0x830B8C87u),
+                      guest_.Read(sr::kTimeSeconds), tag);
+        }
+      }
+    }
+    if (photo == 2 || photo == 3) {
+      const bool ok = rex::cvar::SetFlagByName("fullscreen", photo == 3 ? "true" : "false");
+      REXLOG_INFO("[doa4][MAC-TEST] fullscreen {} runtime switch {}", photo == 3, ok);
+    }
+    REXLOG_INFO("[doa4][MAC-TEST] command {} mask {} hold {}ms action {}",
+                seq, mask, hold_ms, photo);
+    if (dual_enabled) {
+      REXLOG_INFO("[doa4][MAC-TEST] command {} p2 mask {}", seq, mask_p2);
+    }
+  }
+#endif
 
   void GuideToggle(int slot) {
     if (chat_typing_.load(std::memory_order_acquire)) return;

@@ -30,7 +30,12 @@
 #else
 #include <cerrno>
 #include <cstdio>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#else
 #include <sys/uio.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -73,6 +78,21 @@ struct PosixRegion {
 };
 
 bool QueryRegion(uintptr_t addr, PosixRegion* out) {
+#if defined(__APPLE__)
+  mach_vm_address_t start = addr;
+  mach_vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info{};
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  const auto task = mach_task_self();
+  const auto result = mach_vm_region(task, &start, &size, VM_REGION_BASIC_INFO_64,
+                                     reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+  if (object != MACH_PORT_NULL) mach_port_deallocate(task, object);
+  if (result != KERN_SUCCESS || start > addr || addr - start >= size) return false;
+  *out = {start, start + size, bool(info.protection & VM_PROT_READ),
+          bool(info.protection & VM_PROT_WRITE)};
+  return true;
+#else
   FILE* f = std::fopen("/proc/self/maps", "r");
   if (f == nullptr) return false;
   char line[512];
@@ -93,6 +113,7 @@ bool QueryRegion(uintptr_t addr, PosixRegion* out) {
   }
   std::fclose(f);
   return found;
+#endif
 }
 #endif
 
@@ -130,6 +151,9 @@ bool PageCommitted(const uint8_t* p) {
   MEMORY_BASIC_INFORMATION info{};
   if (VirtualQuery(p, &info, sizeof info) == 0) return false;
   return Readable(info);
+#elif defined(__APPLE__)
+  PosixRegion region{};
+  return QueryRegion(reinterpret_cast<uintptr_t>(p), &region) && region.readable;
 #else
   uint8_t byte = 0;
   struct iovec local{&byte, 1};
@@ -278,6 +302,12 @@ bool GuardedCopy(uint8_t* dst, const uint8_t* src, size_t n) {
     return false;
   }
   return true;
+#elif defined(__APPLE__)
+  if (!n) return true;
+  mach_vm_size_t copied = 0;
+  return mach_vm_read_overwrite(mach_task_self(), reinterpret_cast<mach_vm_address_t>(src),
+                                n, reinterpret_cast<mach_vm_address_t>(dst), &copied) == KERN_SUCCESS &&
+         copied == n;
 #else
   if (n == 0) return true;
   struct iovec local{dst, n};

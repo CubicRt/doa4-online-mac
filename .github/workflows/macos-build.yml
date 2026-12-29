@@ -1,0 +1,75 @@
+name: Build macOS ARM64 release
+# Read-only reusable build job. Upstream may call this from netplay-release.yml
+# with its existing release tag and private generated-source deploy key.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      GENERATED_READ_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check generated code pin
+        id: generated-pin
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^(macos-)?alpha-v[0-9]+\.[0-9]+\.[0-9]+(-mac[0-9]+)?$ ]]
+          commit=$(sed -n 's/^commit=//p' generated_pin.txt | tr -d '[:space:]')
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+      - name: Checkout generated code at the upstream pin
+        uses: actions/checkout@v5
+        with:
+          repository: dwreckgg/doa4-generated
+          ref: ${{ steps.generated-pin.outputs.commit }}
+          ssh-key: ${{ secrets.GENERATED_READ_KEY }}
+          path: generated
+          persist-credentials: false
+      - name: Cache DirectXShaderCompiler (dxilconv)
+        uses: actions/cache@v4
+        with:
+          path: out/sdk-source/DirectXShaderCompiler
+          key: dxc-dxilconv-macos-arm64-664855f893862e9b01ec25891ce1eed3eca1cde5
+      - name: Build pinned native Metal dependencies and game
+        shell: bash
+        env:
+          DOA4_RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          bash tools/build_macos_release.sh 2>&1 | tee macos-build.log
+      - name: Stage verified release
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 tools/release_stage_macos.py --out staging-macos --tag "$TAG" \
+            --port-commit "$GITHUB_SHA" --sdk-commit "$(sed -n 's/^commit=//p' netplay_sdk.txt)"
+          (cd staging-macos && shasum -a 256 -c SHA256SUMS-macos.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-staging-macos
+          path: staging-macos
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: macos-build-log
+          path: macos-build.log
+          if-no-files-found: ignore
