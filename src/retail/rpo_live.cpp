@@ -102,6 +102,9 @@ struct Process {
   std::mutex catalog_mu;
   std::shared_ptr<const catalog::LocalIndex> local_catalog_index;
   std::vector<uint8_t> local_catalog_bytes;
+  // DOA2U stages: local stage digests for AtPostSetup and live updates (leaf mutex).
+  std::mutex stages_mu;
+  std::vector<doa4::doa2u_stages::StageDigest> local_stages;
   // Server promos: active cash multiplier and one-time promos from PROMOS replies (leaf mutex).
   std::mutex promos_mu;
   promos::PromoState promos;
@@ -129,7 +132,19 @@ std::function<ConnType(uint32_t, uint16_t)>& ConnDetectSeamFn() {
 }
 std::atomic<uint16_t> g_create_max_ping{0};
 std::atomic<bool> g_create_alpha152{false};
+std::atomic<bool> g_create_doa2u_stages{false};
 std::atomic<bool> g_suppress_stats_write{false};
+
+std::vector<wire::StageEntry> ToWireStages(const std::vector<doa4::doa2u_stages::StageDigest>& stages) {
+  std::vector<wire::StageEntry> out;
+  out.reserve(stages.size());
+  for (const auto& s : stages) {
+    out.push_back(wire::StageEntry{s.name, s.stages_version, s.fingerprint});
+  }
+  std::sort(out.begin(), out.end(),
+            [](const wire::StageEntry& a, const wire::StageEntry& b) { return a.name < b.name; });
+  return out;
+}
 
 void ResetEconomyAndMatchState(Process& p) {
   {
@@ -525,6 +540,10 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
     std::lock_guard<std::mutex> l(p.catalog_mu);
     config.initial_catalog = p.local_catalog_bytes;
   }
+  {
+    std::lock_guard<std::mutex> l(p.stages_mu);
+    config.initial_stages = ToWireStages(p.local_stages);
+  }
   config.on_promos = [](const wire::Promos& msg) {
     Process& proc = P();
     std::lock_guard<std::mutex> l(proc.promos_mu);
@@ -825,10 +844,15 @@ void ResetForTest() {
     p.local_catalog_index.reset();
     p.local_catalog_bytes.clear();
   }
+  {
+    std::lock_guard<std::mutex> l(p.stages_mu);
+    p.local_stages.clear();
+  }
   ResetEconomyAndMatchState(p);
   p.local_conn_type.store(wire::kConnUnknown, std::memory_order_relaxed);
   g_create_max_ping.store(0, std::memory_order_relaxed);
   g_create_alpha152.store(false, std::memory_order_relaxed);
+  g_create_doa2u_stages.store(false, std::memory_order_relaxed);
   g_suppress_stats_write.store(false, std::memory_order_release);
   p.log = nullptr;
   p.notices_asked.store(0);
@@ -1067,11 +1091,15 @@ struct Rooms {
   // Custom costumes: decoded remote peer catalogs scoped to current `sid`, plus once-per-peer bad-catalog log guard.
   std::map<uint32_t, catalog::Catalog> member_catalogs;
   std::set<uint32_t> bad_catalog_logged;
+  // DOA2U stages: peer stage digests scoped to current `sid` (empty vector = peer synced count=0).
+  std::map<uint32_t, std::vector<doa4::doa2u_stages::StageDigest>> member_stages;
   // Friends/presence: current room capacity (pub+priv or listed total) and active-match flag (ROOM_START/ROOM_END).
   uint32_t room_cap = 0;
   bool in_match = false;
   // Alpha-152 room flag: true while hosting or a member of a room with rpo_alpha152="1".
   bool current_room_alpha152 = false;
+  // DOA2U stages required flag: true while hosting or a member of a room with rpo_doa2u_stages="1".
+  bool doa2u_stages_required = false;
   // Feature 1: xuid -> ConnType decoded from the current room's MEMBERS flags bits 1..2.
   std::map<uint64_t, ConnType> member_conn_types;
   // One-shot reason of a refused join (TakeJoinRefusal).
@@ -1134,10 +1162,12 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.member_conn_types.clear();
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
+  r.member_stages.clear();
   r.joined.reset();  // Task 15
   r.room_cap = 0;
   r.in_match = false;
   r.current_room_alpha152 = false;
+  r.doa2u_stages_required = false;
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
     g_peer_rb_windows.clear();
@@ -1199,6 +1229,22 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
       r.member_catalogs[mc.number] = std::move(*decoded);
     }
   }
+  wire::MemberStages ms;
+  while (c.TakeMemberStages(&ms)) {
+    if (r.sid == 0 || SidValue(ms.sid) != r.sid) {
+      ++r.counters.stages_dropped;
+      continue;
+    }
+    if (ms.number == 0 || ms.number == own) continue;
+    std::vector<doa4::doa2u_stages::StageDigest> digests;
+    digests.reserve(ms.stages.size());
+    for (const wire::StageEntry& e : ms.stages) {
+      digests.push_back(doa4::doa2u_stages::StageDigest{e.name, e.stages_version, e.fingerprint});
+    }
+    if (r.member_stages.contains(ms.number) || r.member_stages.size() < 64) {
+      r.member_stages[ms.number] = std::move(digests);
+    }
+  }
   std::set<uint32_t> seen_members;
   if (r.members) {
     for (const wire::Member& x : r.members->members) seen_members.insert(x.number);
@@ -1242,6 +1288,19 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
         ++it;
       }
     }
+    for (auto it = r.member_stages.begin(); it != r.member_stages.end();) {
+      if (!seen_members.contains(it->first)) {
+        ++it;
+        continue;
+      }
+      const bool present = std::any_of(r.members->members.begin(), r.members->members.end(),
+                                       [num = it->first](const wire::Member& x) { return x.number == num; });
+      if (!present) {
+        it = r.member_stages.erase(it);
+      } else {
+        ++it;
+      }
+    }
   }
   wire::RoomGone g;
   while (c.TakeRoomGone(&g)) {
@@ -1256,6 +1315,7 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
       r.rejoin_now = true;
     } else if (g.reason != 1 && r.sid != 0 && SidValue(g.sid) == r.sid) {
       r.current_room_alpha152 = false;
+      r.doa2u_stages_required = false;
     }
   }
 }
@@ -1333,9 +1393,11 @@ void ResetRoomsForTest() {
   r.gate_host = false;
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
+  r.member_stages.clear();
   r.room_cap = 0;
   r.in_match = false;
   r.current_room_alpha152 = false;
+  r.doa2u_stages_required = false;
   {
     std::lock_guard<std::mutex> gl(CG().mu);
     CG().ready.clear();
@@ -1368,6 +1430,14 @@ static bool RoomAlpha152Locked(const Rooms& r, uint64_t sid) {
   return it != r.listed.end() && it->second.alpha152;
 }
 
+static bool RoomDoa2uStagesLocked(const Rooms& r, uint64_t sid) {
+  if (r.joined && r.joined->first == sid) return r.joined->second.doa2u_stages_required;
+  if (r.hosting && r.sid == sid) return ReadRecordDoa2uStages(r.room.record);
+  if (r.sid == sid && r.doa2u_stages_required) return true;
+  const auto it = r.listed.find(sid);
+  return it != r.listed.end() && it->second.doa2u_stages_required;
+}
+
 uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<const uint8_t> qos, uint8_t pub,
                      uint8_t priv) {
   Client* c = TheClient();
@@ -1375,6 +1445,7 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
   rp::meet::Record rec = record;
   WriteRecordMaxPing(&rec, CreateMaxPing());
   WriteRecordAlpha152(&rec, CreateAlpha152());
+  WriteRecordDoa2uStages(&rec, CreateDoa2uStages());
   wire::RoomCreate m;
   m.sid = SidBytes(sid);
   m.public_slots = pub;
@@ -1406,12 +1477,14 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
       r.member_conn_types.clear();
       r.member_catalogs.clear();
       r.bad_catalog_logged.clear();
+      r.member_stages.clear();
     }
     fire = r.sid == 0 && sid != 0;
     r.sid = sid;
     r.hosting = r.member = false;
     r.rejoin = r.rejoin_now = false;
     r.current_room_alpha152 = false;
+    r.doa2u_stages_required = false;
   }
   if (fire) RunRoomStartedHook();
   return t;
@@ -1429,6 +1502,7 @@ uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record&
     std::lock_guard<std::mutex> l(r.mu);
     WriteRecordMaxPing(&record, RoomMaxPingLocked(r, sid));
     WriteRecordAlpha152(&record, RoomAlpha152Locked(r, sid));
+    WriteRecordDoa2uStages(&record, RoomDoa2uStagesLocked(r, sid));
   }
   wire::RoomClaim m;
   m.sid = SidBytes(sid);
@@ -1552,12 +1626,14 @@ uint32_t BeginJoin(uint64_t sid) {
       r.member_conn_types.clear();
       r.member_catalogs.clear();
       r.bad_catalog_logged.clear();
+      r.member_stages.clear();
     }
     fire = r.sid == 0;  // sid != 0 (checked above)
     r.sid = sid;
     r.hosting = r.member = false;
     r.rejoin = r.rejoin_now = false;
     r.current_room_alpha152 = false;
+    r.doa2u_stages_required = false;
   }
   if (fire) RunRoomStartedHook();
   return t;
@@ -1631,6 +1707,7 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
         r.in_match = false;
         r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
+        r.doa2u_stages_required = ReadRecordDoa2uStages(r.room.record);
         result = 0;
         GateOnLocked(r, "create ok", r.sid, true, lines);  // Task 21: the game hosts a DOA ONLINE room from here
       } else {
@@ -1697,6 +1774,7 @@ uint32_t FinishClaim(uint32_t ticket) {
       r.joined.reset();
       r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
       r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
+      r.doa2u_stages_required = ReadRecordDoa2uStages(r.room.record);
       DrainPushesLocked(r, *c, lines);
       result = 0;
       GateOnLocked(r, fallback ? "create ok" : "claim ok", r.sid, true, lines);
@@ -1776,8 +1854,10 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
                 e.total != 0 ? e.total : uint8_t(std::min<uint32_t>(pub_cap + priv_cap, 255u));
             const uint16_t max_ping = ReadRecordMaxPing(*rec);
             const bool alpha152 = ReadRecordAlpha152(*rec);
+            const bool doa2u_req = ReadRecordDoa2uStages(*rec);
+            const bool doa2u_incompat = !ReadRecordDoa2uCompat(*rec);
             r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos, listed_total, max_ping, max_ping, false,
-                                       alpha152};
+                                       alpha152, doa2u_req, doa2u_incompat};
           }
           r.counters.rooms_dropped += dropped;
           lines.push_back("rooms: search kept " + std::to_string(out.size()) + " dropped " + std::to_string(dropped) +
@@ -1791,10 +1871,11 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
   return out;
 }
 
-// The reason a refused join's player is told: only for a lobby with no slot free for them (4) and a ping too high (11).
+// The reason a refused join's player is told: statuses 4 (no slot free), 11 (ping too high), and 13 (DOA2U stages).
 static std::optional<JoinRefusal> RefusalOf(uint8_t status, const Held& h) {
   if (status == wire::kStatusFull) return JoinRefusal{.no_public_slot = !h.invited, .lobby_full = h.invited};
   if (status == wire::kStatusPingTooHigh) return JoinRefusal{h.last_rtt_ms, h.max_ping_ms};
+  if (status == wire::kStatusDoa2uStagesRequired) return JoinRefusal{.doa2u_stages_required = true};
   return std::nullopt;
 }
 
@@ -1856,10 +1937,12 @@ uint32_t FinishJoin(uint32_t ticket) {
         if (h.max_ping_ms != 0) r.joined->second.room_max_ping_ms = h.max_ping_ms;  // the probe grant's is the newer one
         r.room_cap = lit->second.total;
         r.current_room_alpha152 = lit->second.alpha152;
+        r.doa2u_stages_required = lit->second.doa2u_stages_required;
       } else {
         r.joined.reset();
         r.room_cap = 0;
         r.current_room_alpha152 = false;
+        r.doa2u_stages_required = false;
       }
       r.in_match = false;
       joined_sid = h.sid;
@@ -2858,6 +2941,76 @@ bool AnyRemoteOutfits() {
   return false;
 }
 
+void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages) {
+  std::vector<wire::StageEntry> wire_entries = ToWireStages(stages);
+  if (!wire::Encode(wire::StagesSet{wire_entries}).empty()) {
+    Process& p = P();
+    std::lock_guard<std::mutex> l(p.stages_mu);
+    p.local_stages = std::move(stages);
+  }
+  if (Client* c = TheClient()) c->SetLocalStages(std::move(wire_entries));
+}
+
+bool HasLocalDoa2uStages() {
+  Process& p = P();
+  std::lock_guard<std::mutex> l(p.stages_mu);
+  return !p.local_stages.empty();
+}
+
+std::optional<std::vector<doa4::doa2u_stages::StageDigest>> MemberStagesCopy(uint32_t number) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0) return std::nullopt;
+  const auto it = r.member_stages.find(number);
+  if (it == r.member_stages.end()) return std::nullopt;
+  return it->second;
+}
+
+std::vector<std::string> RoomSharedDoa2uStages() {
+  std::vector<doa4::doa2u_stages::StageDigest> local;
+  {
+    Process& p = P();
+    std::lock_guard<std::mutex> l(p.stages_mu);
+    local = p.local_stages;
+  }
+  if (local.empty()) return {};
+  const uint32_t own = Number();
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0 || (!r.hosting && !r.member) || !r.members) return {};
+  std::vector<uint32_t> others;
+  others.reserve(r.members->members.size());
+  for (const wire::Member& m : r.members->members) {
+    if (m.number != 0 && m.number != own) others.push_back(m.number);
+  }
+  return doa4::doa2u_stages::ComputeRoomSharedStages(
+      local, others, [&](uint32_t num) -> std::optional<std::vector<doa4::doa2u_stages::StageDigest>> {
+        const auto it = r.member_stages.find(num);
+        if (it == r.member_stages.end()) return std::nullopt;
+        return it->second;
+      });
+}
+
+std::vector<std::string> RoomSharedDoa2uStagesForMembers(std::span<const uint32_t> other_member_numbers) {
+  std::vector<doa4::doa2u_stages::StageDigest> local;
+  {
+    Process& p = P();
+    std::lock_guard<std::mutex> l(p.stages_mu);
+    local = p.local_stages;
+  }
+  if (local.empty()) return {};
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0 || (!r.hosting && !r.member)) return {};
+  return doa4::doa2u_stages::ComputeRoomSharedStages(
+      local, other_member_numbers,
+      [&](uint32_t num) -> std::optional<std::vector<doa4::doa2u_stages::StageDigest>> {
+        const auto it = r.member_stages.find(num);
+        if (it == r.member_stages.end()) return std::nullopt;
+        return it->second;
+      });
+}
+
 namespace {
 // Match-wait Task 8b, the test switch's drop: true = this datagram is lost (as if sent).
 bool SimDropsEndAck(std::span<const uint8_t> d) {
@@ -3804,7 +3957,9 @@ void FinishFriendsJoinSuccess(FriendsRt& fr, uint64_t sid, uint64_t inviter_xuid
     const auto rec = wire::DecodeRecord(room.record);
     r.listed[sid] = ListedRoom{room.host_number, room.host_rtt_ms, room.qos, cap, max_ping_ms,
                                rec ? ReadRecordMaxPing(*rec) : uint16_t{0}, invited,
-                               rec && ReadRecordAlpha152(*rec)};
+                               rec && ReadRecordAlpha152(*rec),
+                               rec && ReadRecordDoa2uStages(*rec),
+                               rec && !ReadRecordDoa2uCompat(*rec)};
   }
   fr.store.ClearInvitesForSid(SidBytes(sid));
   fr.store.SetJoinBusy(false);
@@ -4161,34 +4316,38 @@ void PollFriends() {
       }
     } else {
       fr.store.SetJoinBusy(false);
-      std::string err = "Could not join that lobby.";
-      if (lookup_res) {
-        switch (lookup_res->status) {
-          case wire::kRoomLookupStatusNoRoom:
-            err = "That lobby is no longer open.";
-            fr.store.DismissInvite(SidBytes(lookup_done->sid));
-            break;
-          case wire::kRoomLookupStatusFull: {
-            const uint32_t total_filled = uint32_t(lookup_res->filled_pub) + uint32_t(lookup_res->filled_priv);
-            const bool invited = (lookup_res->flags & wire::kLookupFlagHasInvite) != 0;
-            const bool private_only = !invited && total_filled < uint32_t(lookup_res->effective_cap) &&
-                                      lookup_res->filled_priv < lookup_res->priv_slots;
-            err = !invited && lookup_res->pub_slots > 0 ? kNoPublicSlotNotice
-                  : private_only                        ? "That lobby has private slots only."
-                                                        : "That lobby is full.";
-            break;
+      if (lookup_res && lookup_res->status == wire::kRoomLookupStatusDoa2uStagesRequired) {
+        ShowToast(kDoa2uStagesRefusalText);
+      } else {
+        std::string err = "Could not join that lobby.";
+        if (lookup_res) {
+          switch (lookup_res->status) {
+            case wire::kRoomLookupStatusNoRoom:
+              err = "That lobby is no longer open.";
+              fr.store.DismissInvite(SidBytes(lookup_done->sid));
+              break;
+            case wire::kRoomLookupStatusFull: {
+              const uint32_t total_filled = uint32_t(lookup_res->filled_pub) + uint32_t(lookup_res->filled_priv);
+              const bool invited = (lookup_res->flags & wire::kLookupFlagHasInvite) != 0;
+              const bool private_only = !invited && total_filled < uint32_t(lookup_res->effective_cap) &&
+                                        lookup_res->filled_priv < lookup_res->priv_slots;
+              err = !invited && lookup_res->pub_slots > 0 ? kNoPublicSlotNotice
+                    : private_only                        ? "That lobby has private slots only."
+                                                          : "That lobby is full.";
+              break;
+            }
+            case wire::kRoomLookupStatusInviteOnly:
+              err = "That lobby is invite-only.";
+              break;
+            case wire::kRoomLookupStatusWrongBuild:
+              err = "That lobby is on a different game version.";
+              break;
+            default:
+              break;
           }
-          case wire::kRoomLookupStatusInviteOnly:
-            err = "That lobby is invite-only.";
-            break;
-          case wire::kRoomLookupStatusWrongBuild:
-            err = "That lobby is on a different game version.";
-            break;
-          default:
-            break;
         }
+        fr.store.SetNotice(std::move(err), true, now_ms);
       }
-      fr.store.SetNotice(std::move(err), true, now_ms);
     }
   }
 
@@ -4220,8 +4379,12 @@ void PollFriends() {
   if (pf_probe_done) {
     if (pf_grant_failed) {
       fr.store.SetJoinBusy(false);
-      const bool full = pf_grant && pf_grant->status == wire::kStatusFull;  // it filled up since the lookup
-      fr.store.SetNotice(full ? kNoPublicSlotNotice : "Could not join that lobby.", true, now_ms);
+      if (pf_grant && pf_grant->status == wire::kStatusDoa2uStagesRequired) {
+        ShowToast(kDoa2uStagesRefusalText);
+      } else {
+        const bool full = pf_grant && pf_grant->status == wire::kStatusFull;  // it filled up since the lookup
+        fr.store.SetNotice(full ? kNoPublicSlotNotice : "Could not join that lobby.", true, now_ms);
+      }
     } else if (pf_grant->max_ping_ms == 0) {
       FinishFriendsJoinSuccess(fr, pf_probe_done->sid, pf_probe_done->inviter_xuid, pf_probe_done->room, false,
                                pf_probe_done->effective_cap, 0, std::nullopt,
@@ -4550,6 +4713,30 @@ bool RoomHasAlpha152(uint64_t sid_be) {
   std::lock_guard<std::mutex> l(r.mu);
   const auto it = r.listed.find(sid_be);
   return it != r.listed.end() && it->second.alpha152;
+}
+
+void SetCreateDoa2uStages(bool required) { g_create_doa2u_stages.store(required, std::memory_order_relaxed); }
+
+bool CreateDoa2uStages() { return g_create_doa2u_stages.load(std::memory_order_relaxed); }
+
+bool CurrentRoomDoa2uStagesRequired() {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  return r.sid != 0 && (r.hosting || r.member) && r.doa2u_stages_required;
+}
+
+bool RoomHasDoa2uStagesRequired(uint64_t sid_be) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  const auto it = r.listed.find(sid_be);
+  return it != r.listed.end() && it->second.doa2u_stages_required;
+}
+
+bool RoomIsDoa2uIncompat(uint64_t sid_be) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  const auto it = r.listed.find(sid_be);
+  return it != r.listed.end() && it->second.doa2u_incompat;
 }
 
 void SetSuppressStatsWrite(bool suppress) { g_suppress_stats_write.store(suppress, std::memory_order_release); }

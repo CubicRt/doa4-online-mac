@@ -18,6 +18,10 @@ namespace doa4::rpo {
 inline constexpr std::array<uint16_t, 5> kAllowedMaxPings = {0, 50, 100, 150, 200};
 inline constexpr const char* kRecordKeyMaxPing = "rpo_max_ping";
 inline constexpr const char* kRecordKeyAlpha152 = "rpo_alpha152";
+inline constexpr const char* kRecordKeyDoa2uStages = "rpo_doa2u_stages";
+inline constexpr const char* kRecordKeyDoa2uCompat = "rpo_doa2u_compat";
+inline constexpr const char* kDoa2uStagesRefusalText =
+    "This lobby requires DOA2U stages. Import DOA2U stages in Extras to join.";
 
 bool IsAllowedMaxPing(uint16_t ms);
 uint16_t SanitizeMaxPing(int32_t raw);
@@ -29,6 +33,10 @@ uint16_t ReadRecordMaxPing(const rp::meet::Record& rec);
 void WriteRecordMaxPing(rp::meet::Record* rec, uint16_t ms);
 bool ReadRecordAlpha152(const rp::meet::Record& rec);
 void WriteRecordAlpha152(rp::meet::Record* rec, bool enabled);
+bool ReadRecordDoa2uStages(const rp::meet::Record& rec);
+void WriteRecordDoa2uStages(rp::meet::Record* rec, bool enabled);
+// True unless rec["rpo_doa2u_compat"] == "0".
+bool ReadRecordDoa2uCompat(const rp::meet::Record& rec);
 
 struct PreJoinProbeResult {
   bool done = false;
@@ -174,6 +182,7 @@ struct JoinRefusal {
   uint16_t max_ping_ms = 0;
   bool no_public_slot = false;
   bool lobby_full = false;
+  bool doa2u_stages_required = false;
   bool operator==(const JoinRefusal&) const = default;
 };
 std::vector<uint8_t> FormatJoinRefusalUtf16Be(const JoinRefusal& refusal, size_t max_chars = 255);
@@ -182,13 +191,16 @@ std::vector<uint8_t> FormatJoinRefusalUtf16Be(const JoinRefusal& refusal, size_t
 bool ShouldSwapJoinRefusalDialog(bool online, uint32_t lr, uint32_t r3, uint32_t r4, uint32_t current_page);
 
 // Quick Match offers the first of the game's search results only. `results` is the game's own array (kSearchResultBytes
-// each, big-endian) after its ping prune and its sort by ping; the answer is the entries to keep, in order. The first
-// of these groups that has an entry: normal lobbies this player can enter, Alpha-152 lobbies (`is_alpha152`) this
-// player can enter, full normal ones, full Alpha-152 ones; so it is empty for no results only. The open slots are the
-// fields the game shows (and sorts by); a free private slot counts when `invited` says this player holds an
-// invitation to that sid.
+// each, big-endian) after its ping prune and its sort by ping; the answer is the entries to keep, in order. Entries
+// where `is_doa2u_incompat(sid)` is true are hard-skipped (returns empty if every room is incompatible). Otherwise the
+// first of these groups that has an entry wins: normal lobbies this player can enter, special-rule lobbies
+// (`is_alpha152` or `is_doa2u_required`) this player can enter, full normal ones, full special-rule ones. The open
+// slots are the fields the game shows (and sorts by); a free private slot counts when `invited` says this player holds
+// an invitation to that sid.
 inline constexpr size_t kSearchResultBytes = 0x88;
 std::vector<uint8_t> QuickMatchResults(std::span<const uint8_t> results, const std::function<bool(uint64_t)>& invited,
-                                       const std::function<bool(uint64_t)>& is_alpha152 = {});
+                                       const std::function<bool(uint64_t)>& is_alpha152 = {},
+                                       const std::function<bool(uint64_t)>& is_doa2u_incompat = {},
+                                       const std::function<bool(uint64_t)>& is_doa2u_required = {});
 
 }  // namespace doa4::rpo

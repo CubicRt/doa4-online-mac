@@ -67,6 +67,7 @@
 #include <utility>
 #include <vector>
 
+#include "../doa4_doa2u_stage_ids.h"
 #include "rp_async.h"
 #include "rp_meet.h"
 #include "rp_session.h"
@@ -503,6 +504,8 @@ struct ListedRoom {
   uint16_t room_max_ping_ms = 0;  // the room's own Max Ping (an invited friend joins without a probe, the room keeps its cap)
   bool invited = false;           // listed by a lookup with an invitation (Friends menu), which the store then forgets
   bool alpha152 = false;          // true when the room record advertises rpo_alpha152="1"
+  bool doa2u_stages_required = false;  // true when the room record advertises rpo_doa2u_stages="1"
+  bool doa2u_incompat = false;         // true when the room record advertises rpo_doa2u_compat="0"
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
 
@@ -573,6 +576,7 @@ struct RoomCounters {
   uint32_t rooms_cut = 0, rooms_dropped = 0;
   uint32_t members_dropped = 0, rooms_gone = 0;
   uint32_t catalogs_dropped = 0, catalogs_bad = 0;
+  uint32_t stages_dropped = 0;
   uint32_t heartbeats = 0, recreates = 0, rejoins = 0, rtt_reports = 0, set_tickets = 0;
   uint32_t reposts = 0, undelivered = 0;  // R106, R107
   uint32_t claims = 0, claim_retries = 0, claim_fallbacks = 0;
@@ -588,6 +592,13 @@ void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encode
 std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex();
 std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number);
 bool AnyRemoteOutfits();
+
+// DOA2U stages: thread-safe local stage digest list + room-scoped remote peer stage sets and intersection.
+void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages);
+bool HasLocalDoa2uStages();
+std::optional<std::vector<doa4::doa2u_stages::StageDigest>> MemberStagesCopy(uint32_t number);
+std::vector<std::string> RoomSharedDoa2uStages();
+std::vector<std::string> RoomSharedDoa2uStagesForMembers(std::span<const uint32_t> other_member_numbers);
 
 // The 8 bytes of a session id on the wire: the XNKID the game sees, big-endian; and back.
 wire::Sid SidBytes(uint64_t sid);
@@ -828,12 +839,20 @@ bool CreateAlpha152();
 bool CurrentRoomAlpha152();
 bool RoomHasAlpha152(uint64_t sid_be);
 
+// Create-lobby & current-room DOA2U stages flag (default false; never persisted across lobbies).
+void SetCreateDoa2uStages(bool required);
+bool CreateDoa2uStages();
+bool CurrentRoomDoa2uStagesRequired();
+bool RoomHasDoa2uStagesRequired(uint64_t sid_be);
+bool RoomIsDoa2uIncompat(uint64_t sid_be);
+
 // Suppresses online STATS_WRITE forwarding while ending an unranked Alpha-152 match.
 void SetSuppressStatsWrite(bool suppress);
 bool SuppressStatsWrite();
 
-// One-shot reason of the latest refused join, latched by FinishJoin for the statuses 4 (no slot free) and 11 (ping
-// too high) only. The next join, search or lobby of the player's own drops one nobody took; so does a lost connection.
+// One-shot reason of the latest refused join, latched by FinishJoin for the statuses 4 (no slot free), 11 (ping
+// too high), and 13 (DOA2U stages required) only. The next join, search or lobby of the player's own drops one nobody
+// took; so does a lost connection.
 std::optional<JoinRefusal> TakeJoinRefusal();
 
 // TEST SEAM: overrides OS outbound interface detection for later online starts. ResetForTest leaves it as it is.

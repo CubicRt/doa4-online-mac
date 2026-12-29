@@ -90,6 +90,25 @@ void WriteRecordAlpha152(rp::meet::Record* rec, bool enabled) {
   (*rec)[kRecordKeyAlpha152] = "1";
 }
 
+bool ReadRecordDoa2uStages(const rp::meet::Record& rec) {
+  const auto it = rec.find(kRecordKeyDoa2uStages);
+  return it != rec.end() && it->second == "1";
+}
+
+void WriteRecordDoa2uStages(rp::meet::Record* rec, bool enabled) {
+  if (!rec) return;
+  if (!enabled) {
+    rec->erase(kRecordKeyDoa2uStages);
+    return;
+  }
+  (*rec)[kRecordKeyDoa2uStages] = "1";
+}
+
+bool ReadRecordDoa2uCompat(const rp::meet::Record& rec) {
+  const auto it = rec.find(kRecordKeyDoa2uCompat);
+  return it == rec.end() || it->second != "0";
+}
+
 void PreJoinProbePlanner::Start(uint32_t now_ms) {
   active_ = true;
   start_ms_ = now_ms;
@@ -373,6 +392,7 @@ std::vector<uint8_t> FormatPingRefusalUtf16Be(uint16_t measured_rtt_ms, uint16_t
 }
 
 std::vector<uint8_t> FormatJoinRefusalUtf16Be(const JoinRefusal& refusal, size_t max_chars) {
+  if (refusal.doa2u_stages_required) return EncodeUtf16BeNullTerminated(kDoa2uStagesRefusalText, max_chars);
   if (refusal.no_public_slot)
     return EncodeUtf16BeNullTerminated("No public slots are available in this lobby.", max_chars);
   if (refusal.lobby_full) return EncodeUtf16BeNullTerminated("This lobby is full.", max_chars);
@@ -387,20 +407,24 @@ bool ShouldSwapJoinRefusalDialog(bool online, uint32_t lr, uint32_t r3, uint32_t
 }
 
 std::vector<uint8_t> QuickMatchResults(std::span<const uint8_t> results, const std::function<bool(uint64_t)>& invited,
-                                       const std::function<bool(uint64_t)>& is_alpha152) {
+                                       const std::function<bool(uint64_t)>& is_alpha152,
+                                       const std::function<bool(uint64_t)>& is_doa2u_incompat,
+                                       const std::function<bool(uint64_t)>& is_doa2u_required) {
   // XSESSION_INFO first (the sid leads it), then the open public slots at +0x44 and the open private ones at +0x48.
   const auto number = [](std::span<const uint8_t> be) {
     uint64_t v = 0;
     for (const uint8_t b : be) v = v << 8 | b;
     return v;
   };
-  std::vector<uint8_t> open[2], full[2];  // [1]: Alpha-152 lobbies
+  std::vector<uint8_t> open[2], full[2];  // [1]: Alpha-152 or DOA2U-required lobbies
   for (size_t at = 0; at + kSearchResultBytes <= results.size(); at += kSearchResultBytes) {
     const std::span<const uint8_t> e = results.subspan(at, kSearchResultBytes);
     const uint64_t sid = number(e.first(8));
+    if (is_doa2u_incompat && is_doa2u_incompat(sid)) continue;
     const bool enter =
         number(e.subspan(0x44, 4)) != 0 || (number(e.subspan(0x48, 4)) != 0 && invited && invited(sid));
-    std::vector<uint8_t>& group = (enter ? open : full)[is_alpha152 && is_alpha152(sid) ? 1 : 0];
+    const bool special = (is_alpha152 && is_alpha152(sid)) || (is_doa2u_required && is_doa2u_required(sid));
+    std::vector<uint8_t>& group = (enter ? open : full)[special ? 1 : 0];
     group.insert(group.end(), e.begin(), e.end());
   }
   for (const auto& group : {open[0], open[1], full[0]})

@@ -45,19 +45,25 @@ using doa4::rpo::kCreateMaxPingHelpText;
 using doa4::rpo::kCreateMaxPingLabel;
 using doa4::rpo::kCreateMaxPingRowIndex;
 using doa4::rpo::kCreateMaxPingSfxId;
+using doa4::rpo::kDoa2uStagesRefusalText;
 using doa4::rpo::kJoinNoticePageAddr;
 using doa4::rpo::kJoinSearchLostNoticePageAddr;
 using doa4::rpo::kLrApplyMessageToWidgets;
 using doa4::rpo::kRecordKeyAlpha152;
+using doa4::rpo::kRecordKeyDoa2uCompat;
+using doa4::rpo::kRecordKeyDoa2uStages;
 using doa4::rpo::kRecordKeyMaxPing;
 using doa4::rpo::PreJoinProbePlanner;
 using doa4::rpo::PreJoinProbeResult;
 using doa4::rpo::ReadRecordAlpha152;
+using doa4::rpo::ReadRecordDoa2uCompat;
+using doa4::rpo::ReadRecordDoa2uStages;
 using doa4::rpo::ReadRecordMaxPing;
 using doa4::rpo::SanitizeMaxPing;
 using doa4::rpo::ShouldSwapJoinRefusalDialog;
 using doa4::rpo::StepMaxPing;
 using doa4::rpo::WriteRecordAlpha152;
+using doa4::rpo::WriteRecordDoa2uStages;
 using doa4::rpo::WriteRecordMaxPing;
 
 void TestAllowedAndSanitize() {
@@ -179,6 +185,34 @@ void TestRecordCodec() {
     CHECK(!ReadRecordAlpha152(arec));
   }
   WriteRecordAlpha152(nullptr, true);
+
+  // DOA2U stages & compat record codecs.
+  CHECK(std::string(kRecordKeyDoa2uStages) == "rpo_doa2u_stages");
+  CHECK(std::string(kRecordKeyDoa2uCompat) == "rpo_doa2u_compat");
+  CHECK(std::string(kDoa2uStagesRefusalText) ==
+        "This lobby requires DOA2U stages. Import DOA2U stages in Extras to join.");
+  Record srec;
+  CHECK(!ReadRecordDoa2uStages(srec));
+  CHECK(ReadRecordDoa2uCompat(srec));
+  WriteRecordDoa2uStages(&srec, true);
+  CHECK(srec.count(kRecordKeyDoa2uStages) == 1 && srec[kRecordKeyDoa2uStages] == "1");
+  CHECK(ReadRecordDoa2uStages(srec));
+  WriteRecordDoa2uStages(&srec, false);
+  CHECK(srec.find(kRecordKeyDoa2uStages) == srec.end());
+  CHECK(!ReadRecordDoa2uStages(srec));
+  for (const char* bad : {"", "0", "2", "true", "yes", "01", "1 ", " 1"}) {
+    srec[kRecordKeyDoa2uStages] = bad;
+    CHECK(!ReadRecordDoa2uStages(srec));
+  }
+  WriteRecordDoa2uStages(nullptr, true);
+  srec[kRecordKeyDoa2uCompat] = "0";
+  CHECK(!ReadRecordDoa2uCompat(srec));
+  for (const char* compat : {"", "1", "2", "00", "false", "0 "}) {
+    srec[kRecordKeyDoa2uCompat] = compat;
+    CHECK(ReadRecordDoa2uCompat(srec));
+  }
+  srec.erase(kRecordKeyDoa2uCompat);
+  CHECK(ReadRecordDoa2uCompat(srec));
 }
 
 void TestPreJoinProbeScheduleAndEarlyDirect() {
@@ -572,6 +606,8 @@ void TestUtf16BeEncoderAndRefusalDialog() {
   CHECK(FormatJoinRefusalUtf16Be({185, 150}) == detail);
   CHECK(FormatJoinRefusalUtf16Be({0xFFFF, 150}) == plain);
   CHECK(DecodeUtf16BeAscii(FormatJoinRefusalUtf16Be({.no_public_slot = true}, 9)) == "No public");
+  CHECK(DecodeUtf16BeAscii(FormatJoinRefusalUtf16Be({.doa2u_stages_required = true})) ==
+        "This lobby requires DOA2U stages. Import DOA2U stages in Extras to join.");
 
   // Dialog interception gate: only online join-failure pages via sub_824A43D8 (r3=1, r4=20).
   CHECK(ShouldSwapJoinRefusalDialog(true, kLrApplyMessageToWidgets, 1u, 20u, kJoinNoticePageAddr));
@@ -665,6 +701,42 @@ void TestQuickMatchResults() {
   CHECK(kept_alpha({full, full3}, kNone, {1}) == (Ids{3}));
   CHECK(kept_alpha({full, full3}, kNone, {1, 3}) == (Ids{1, 3}));
   CHECK(kept_alpha({full, full3}, kNone, {}) == (Ids{1, 3}));
+
+  // DOA2U stage compatibility & required-room bucketing.
+  const auto kept_doa2u = [](const std::vector<std::vector<uint8_t>>& in, uint64_t invited_to,
+                             std::initializer_list<uint8_t> alpha_lows,
+                             std::initializer_list<uint8_t> incompat_lows,
+                             std::initializer_list<uint8_t> required_lows) {
+    auto has_low = [](uint64_t sid, std::initializer_list<uint8_t> lows) {
+      for (uint8_t low : lows) {
+        if ((sid & 0xFFu) == low) return true;
+      }
+      return false;
+    };
+    std::vector<uint8_t> all;
+    for (const auto& e : in) all.insert(all.end(), e.begin(), e.end());
+    const std::vector<uint8_t> out = doa4::rpo::QuickMatchResults(
+        all, [&](uint64_t sid) { return sid == invited_to; },
+        [&](uint64_t sid) { return has_low(sid, alpha_lows); },
+        [&](uint64_t sid) { return has_low(sid, incompat_lows); },
+        [&](uint64_t sid) { return has_low(sid, required_lows); });
+    std::vector<int> ids;
+    CHECK(out.size() % 0x88 == 0);
+    for (size_t at = 0; at + 0x88 <= out.size(); at += 0x88) ids.push_back(out[at + 7]);
+    return ids;
+  };
+  // Incompatible room is hard-excluded even when it is the ONLY room.
+  CHECK(kept_doa2u({free2}, kNone, {}, {2}, {}).empty());
+  CHECK(kept_doa2u({full, full3}, kNone, {}, {1, 3}, {}).empty());
+  CHECK(kept_doa2u({free2, free4}, kNone, {}, {2}, {}) == (Ids{4}));
+  // Compatible required room sits in the special-rule bucket alongside Alpha-152.
+  CHECK(kept_doa2u({free2, free4}, kNone, {}, {}, {2}) == (Ids{4}));
+  CHECK(kept_doa2u({free2, free4}, kNone, {4}, {}, {2}) == (Ids{2, 4}));
+  CHECK(kept_doa2u({full, free2}, kNone, {}, {}, {2}) == (Ids{2}));
+  CHECK(kept_doa2u({full, full3}, kNone, {}, {}, {1}) == (Ids{3}));
+  CHECK(kept_doa2u({full, full3}, kNone, {}, {}, {1, 3}) == (Ids{1, 3}));
+  // Incompatible overrides required / alpha.
+  CHECK(kept_doa2u({free2, free4}, kNone, {2}, {2}, {2, 4}) == (Ids{4}));
 }
 
 }  // namespace
