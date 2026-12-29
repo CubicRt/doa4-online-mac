@@ -47,6 +47,7 @@ constexpr std::array<PadActionMeta, size_t(PadAction::kCount)> kPadActions = {{
     {"hud",        "Toggle Controls HUD",    PadToken::kB},
     {"game_hud",   "Hide / Show Game HUD",   PadToken::kL3},
     {"reset",      "Reset Camera View",      PadToken::kR3},
+    {"pin_cam",    "Set Camera & Play",      PadToken::kBack},
 }};
 
 struct KeyActionMeta {
@@ -78,6 +79,7 @@ constexpr std::array<KeyActionMeta, size_t(KeyAction::kCount)> kKeyActions = {{
     {"hud",        "Toggle Controls HUD",    "H"},
     {"game_hud",   "Hide / Show Game HUD",   "U"},
     {"reset",      "Reset Camera View",      "R"},
+    {"pin_cam",    "Set Camera & Play",      "L"},
 }};
 
 struct PadTokenMeta {
@@ -375,6 +377,7 @@ HudView BuildHudView(InputDevice dev, const PadBindTable& pad, const KeyBindTabl
     v.rows.push_back({P(PadAction::kToggleGameHud), "Hide / Show Game HUD"});
     v.rows.push_back({P(PadAction::kResetCam), "Reset Camera"});
     v.rows.push_back({P(PadAction::kToggleHud), "Hide / Show Controls HUD"});
+    v.rows.push_back({P(PadAction::kPinCam), "Set Camera & Play"});
     v.rows.push_back({P(PadAction::kToggleFreeCam), "Exit Free Cam"});
   } else {
     auto K = [&](KeyAction a) -> std::string { return KeyLabel(keys.bind[size_t(a)]); };
@@ -393,6 +396,7 @@ HudView BuildHudView(InputDevice dev, const PadBindTable& pad, const KeyBindTabl
     v.rows.push_back({K(KeyAction::kToggleGameHud), "Hide / Show Game HUD"});
     v.rows.push_back({K(KeyAction::kResetCam), "Reset Camera"});
     v.rows.push_back({K(KeyAction::kToggleHud), "Hide / Show Controls HUD"});
+    v.rows.push_back({K(KeyAction::kPinCam), "Set Camera & Play"});
     v.rows.push_back({KeyLabel(global_toggle_key), "Exit Free Cam"});
   }
   return v;

@@ -31,6 +31,7 @@ enum class PadAction : uint8_t {
   kToggleHud,
   kToggleGameHud,
   kResetCam,
+  kPinCam,
   kCount
 };
 
@@ -57,6 +58,7 @@ enum class KeyAction : uint8_t {
   kToggleHud,
   kToggleGameHud,
   kResetCam,
+  kPinCam,
   kCount
 };
 
