@@ -1,27 +1,34 @@
 name: Attach macOS ARM64 release
 # Non-blocking macOS Apple Silicon release builder and uploader.
-# Runs automatically when a release is published, or manually via workflow_dispatch
-# (allowing retries or choosing another Apple Silicon runner label if one pool is backed up).
-# Keeps macos-build.yml read-only (never sees a write token) and attach isolated from GENERATED_READ_KEY.
+# Runs automatically when a release is published, or manually via workflow_dispatch.
+# Automatically re-dispatches itself (up to 24 attempts, ~6h total) ONLY when GitHub's
+# hosted Apple Silicon runner pool cancels build-macos / build before any steps run
+# ('not acquired by Runner'); real compile/staging failures stop immediately.
+# Keeps macos-build.yml read-only (never sees a write token), attach isolated from
+# GENERATED_READ_KEY, and retry-on-queue-timeout isolated from both contents: write
+# and GENERATED_READ_KEY.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to build and attach macOS assets to (e.g. alpha-v0.4.49)"
+        description: "Existing release tag to build and attach macOS assets to (e.g. alpha-v0.4.50)"
         required: true
         type: string
       runner:
-        description: "GitHub-hosted Apple Silicon runner label"
+        description: "GitHub-hosted Apple Silicon (Xcode 26+) runner label"
         required: false
         type: choice
         default: macos-latest
         options:
           - macos-latest
-          - macos-15
-          - macos-14
           - macos-26
+      attempt:
+        description: "Internal retry attempt counter (leave at 1 for manual runs)"
+        required: false
+        type: string
+        default: "1"
 
 permissions:
   contents: read
@@ -39,6 +46,7 @@ jobs:
       tag: ${{ steps.target.outputs.tag }}
       ref: ${{ steps.target.outputs.ref }}
       runner: ${{ steps.target.outputs.runner }}
+      attempt: ${{ steps.target.outputs.attempt }}
     steps:
       - name: Resolve release target
         id: target
@@ -48,6 +56,8 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           EVENT_TAG: ${{ github.event.release.tag_name }}
           INPUT_RUNNER: ${{ inputs.runner }}
+          INPUT_ATTEMPT: ${{ inputs.attempt }}
+          MAX_ATTEMPTS: "24"
         run: |
           set -euo pipefail
           TAG="${INPUT_TAG:-$EVENT_TAG}"
@@ -57,12 +67,17 @@ jobs:
           fi
           RUNNER="${INPUT_RUNNER:-macos-latest}"
           case "$RUNNER" in
-            macos-latest|macos-15|macos-14|macos-26) ;;
+            macos-latest|macos-26) ;;
             *)
-              echo "Refusing unsupported runner label: $RUNNER"
+              echo "Refusing unsupported runner label (requires Xcode 26+ Apple Silicon): $RUNNER"
               exit 1
               ;;
           esac
+          ATTEMPT="${INPUT_ATTEMPT:-1}"
+          if [[ ! "$ATTEMPT" =~ ^[1-9][0-9]*$ ]] || [ "$ATTEMPT" -gt "$MAX_ATTEMPTS" ]; then
+            echo "Refusing invalid attempt value: $ATTEMPT (must be 1..$MAX_ATTEMPTS)"
+            exit 1
+          fi
           IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
           if [ "$IS_DRAFT" = "true" ]; then
             TARGET="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)"
@@ -81,7 +96,8 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
           echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
-          echo "Resolved $TAG -> commit $REF (runner $RUNNER)"
+          echo "attempt=$ATTEMPT" >> "$GITHUB_OUTPUT"
+          echo "Resolved $TAG -> commit $REF (runner $RUNNER, attempt $ATTEMPT/$MAX_ATTEMPTS)"
 
   build-macos:
     needs: resolve
@@ -121,3 +137,70 @@ jobs:
           gh release upload "$TAG" "staging-macos/$ARCHIVE" "staging-macos/$SUMS" \
             --repo "$GITHUB_REPOSITORY" --clobber
           echo "Attached $ARCHIVE and $SUMS to release $TAG"
+
+  retry-on-queue-timeout:
+    if: >-
+      always() &&
+      needs.resolve.result == 'success' &&
+      (needs.build-macos.result == 'cancelled' || needs.build-macos.result == 'failure')
+    needs: [resolve, build-macos, attach]
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout retry check helper
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: tools/macos_retry_check.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Re-dispatch only on hosted runner acquisition timeout
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          RUNNER: ${{ needs.resolve.outputs.runner }}
+          ATTEMPT: ${{ needs.resolve.outputs.attempt }}
+          MAX_ATTEMPTS: "24"
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          set +e
+          python3 -I tools/macos_retry_check.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --tag "$TAG" \
+            --attempt "$ATTEMPT" \
+            --max-attempts "$MAX_ATTEMPTS"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 2 ]; then
+            echo "Stopping without auto-retry."
+            exit 0
+          elif [ "$rc" -ne 0 ]; then
+            echo "Retry check failed unexpectedly (exit $rc)"
+            exit "$rc"
+          fi
+          EFFECTIVE="$ATTEMPT"
+          if [ "$GITHUB_RUN_ATTEMPT" -gt "$EFFECTIVE" ]; then
+            EFFECTIVE="$GITHUB_RUN_ATTEMPT"
+          fi
+          NEXT_ATTEMPT=$((EFFECTIVE + 1))
+          if [ "$NEXT_ATTEMPT" -gt "$MAX_ATTEMPTS" ]; then
+            echo "Reached max attempts ($MAX_ATTEMPTS); stopping."
+            exit 0
+          fi
+          echo "Waiting 30s before dispatching retry attempt $NEXT_ATTEMPT/$MAX_ATTEMPTS for $TAG on $RUNNER..."
+          sleep 30
+          gh workflow run macos-attach.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$DEFAULT_BRANCH" \
+            -f "tag=$TAG" \
+            -f "runner=$RUNNER" \
+            -f "attempt=$NEXT_ATTEMPT"
+          echo "Dispatched macos-attach.yml attempt $NEXT_ATTEMPT/$MAX_ATTEMPTS for $TAG ($RUNNER)"

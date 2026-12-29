@@ -6505,12 +6505,27 @@ def test_netplay_release_linux_job(root):
           "netplay-release publish: needs build-linux, downloads release-staging-linux, and uploads staging-linux")
     check("build-macos" not in pj and "build-macos:" not in t,
           "netplay-release: does not block Windows/Linux releases on GitHub macOS runner queue (handled by macos-attach.yml)")
-    # macos-attach.yml handles macOS release builds non-blockingly and verifies SHA256SUMS before upload
+    # macos-attach.yml handles macOS release builds non-blockingly, restricts runners to Xcode 26+ Apple Silicon,
+    # verifies SHA256SUMS before upload, and auto-retries only on GitHub hosted runner acquisition timeouts.
     ma = read(os.path.join(REPO, ".github", "workflows", "macos-attach.yml")).decode("utf-8").replace("\r\n", "\n")
     check("types: [published]" in ma and "workflow_dispatch:" in ma,
           "macos-attach: runs automatically on published releases and supports manual workflow_dispatch retries")
     check("sha256sum -c" in ma and "gh release upload" in ma and "--clobber" in ma,
           "macos-attach: verifies SHA256SUMS-macos.txt before uploading assets with --clobber")
+    check("macos-14" not in ma and "macos-15" not in ma,
+          "macos-attach: drops retired macos-14 and Xcode-16.4-incompatible macos-15 runner labels")
+    check("macos-latest" in ma and "macos-26" in ma,
+          "macos-attach: allows only verified Apple Silicon Xcode 26+ runners (macos-latest, macos-26)")
+    m_retry = re.search(r"(?ms)^  retry-on-queue-timeout:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", ma)
+    check(m_retry is not None, "macos-attach: has retry-on-queue-timeout job")
+    rj = m_retry.group(1) if m_retry else ""
+    check("actions: write" in rj and "checks: read" in rj and "contents: read" in rj and "contents: write" not in rj,
+          "macos-attach retry: has actions: write + checks: read + contents: read (never contents: write)")
+    check("GENERATED_READ_KEY" not in rj, "macos-attach retry: never sees GENERATED_READ_KEY")
+    check("tools/macos_retry_check.py" in rj and "gh workflow run macos-attach.yml" in rj,
+          "macos-attach retry: delegates decision to tools/macos_retry_check.py and dispatches macos-attach.yml")
+    check("max_attempts" in rj.lower() or "--max-attempts" in rj,
+          "macos-attach retry: enforces explicit max-attempts cap")
 
 
 def test_cloth_fast_reference(root):
@@ -6637,6 +6652,68 @@ def test_macos_metal_only_archive(root):
                       Path(n).name in ("libMoltenVK.dylib", "libvulkan.1.dylib")
                       for n in names),
               f"macOS {suffix}: no Vulkan module, runtime or ICD in archive")
+
+
+def test_macos_attach_retry(root):
+    """tools/macos_retry_check.py retries ONLY when build-macos / build failed to acquire a hosted runner."""
+    mod = load("macos_retry_check")
+    tag = "alpha-v0.4.50"
+    want_archive = f"DOA4-{tag}-macOS-arm64.tar.gz"
+    want_sums = "SHA256SUMS-macos.txt"
+
+    def jobs_payload(resolve_conc="success", build_conc="cancelled", runner_id=0, steps=None, attach_conc="skipped"):
+        return [
+            {"id": 101, "name": "resolve", "status": "completed", "conclusion": resolve_conc, "runner_id": 10, "steps": [{"name": "a"}]},
+            {"id": 202, "name": "build-macos / build", "status": "completed", "conclusion": build_conc,
+             "runner_id": runner_id, "steps": [] if steps is None else steps},
+            {"id": 303, "name": "attach", "status": "completed", "conclusion": attach_conc, "runner_id": None, "steps": []},
+        ]
+
+    queue_ann = {
+        202: [
+            "The job was not acquired by Runner of type hosted even after multiple attempts",
+            "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.",
+        ]
+    }
+    # 1. Genuine hosted runner acquisition timeout -> retry
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, ["DOA4-alpha-v0.4.50-Windows-x64.zip"], tag, attempt=1, max_attempts=24)
+    check(ok, f"macos_retry_check: genuine queue timeout retries: {reason}")
+    ok_none, reason = mod.should_retry(jobs_payload(runner_id=None), queue_ann, [], tag, attempt=7, max_attempts=24)
+    check(ok_none, f"macos_retry_check: runner_id=None queue timeout retries: {reason}")
+    # 2. Real compile failure (like macos-15 xboxkrnl_crypt.cpp) -> MUST NOT retry
+    compile_ann = {202: ["Process completed with exit code 1.", "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."]}
+    ok, reason = mod.should_retry(jobs_payload(build_conc="failure", runner_id=1000000780, steps=[{"name": "build"}]), compile_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok and "cancelled" in reason.lower(), f"macos_retry_check: real compile failure does not retry: {reason}")
+    # 3. Retired / unsupported runner label (like macos-14) -> MUST NOT retry
+    unsup_ann = {202: ["The configuration 'macos-14-arm64-us-default' is not supported"]}
+    ok, reason = mod.should_retry(jobs_payload(), unsup_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok and "annotation" in reason.lower(), f"macos_retry_check: unsupported runner does not retry: {reason}")
+    # 4. Manual human cancel (no 'not acquired by runner' annotation) -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(), {202: []}, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: manual cancel without runner annotation does not retry: {reason}")
+    # 5. Runner was assigned or steps ran despite cancel -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(runner_id=999), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: assigned runner does not retry: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(steps=[{"name": "Set up job"}]), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: job with executed steps does not retry: {reason}")
+    # 6. Attempt cap reached -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], tag, attempt=24, max_attempts=24)
+    check(not ok and "max" in reason.lower(), f"macos_retry_check: attempt cap stops retries: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], tag, attempt=0, max_attempts=24)
+    check(not ok, f"macos_retry_check: invalid attempt 0 refused: {reason}")
+    # 7. Release already has macOS assets -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [want_archive, want_sums], tag, attempt=1, max_attempts=24)
+    check(not ok and "already" in reason.lower(), f"macos_retry_check: already-attached assets stop retries: {reason}")
+    # 8. resolve failed or attach failed or build succeeded -> MUST NOT retry
+    ok, reason = mod.should_retry(jobs_payload(resolve_conc="failure"), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: resolve failure does not retry: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(attach_conc="failure"), queue_ann, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: attach failure does not retry: {reason}")
+    ok, reason = mod.should_retry(jobs_payload(build_conc="success", runner_id=999, steps=[{"name": "ok"}]), {202: []}, [], tag, attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: succeeded build does not retry: {reason}")
+    # 9. Invalid tag refused
+    ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], "not-a-tag", attempt=1, max_attempts=24)
+    check(not ok, f"macos_retry_check: invalid tag refused: {reason}")
 
 
 def main():
