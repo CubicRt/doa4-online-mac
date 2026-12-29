@@ -22,18 +22,28 @@ class LauncherQuarantineTest(unittest.TestCase):
         shutil.copyfile(LAUNCHER, self.launcher)
         self.default = self.root / "out/build/mac-arm64-metal"
         self.override = self.root / "alternate build"
+        # Verify fixture integrity without relying on the host's Apple trust chain.
+        fixture = self.root / "fixture"
+        shutil.copyfile("/usr/bin/true", fixture)
+        subprocess.run(
+            ["/usr/bin/codesign", "--force", "--sign", "-", str(fixture)],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         for runtime in (self.default, self.override):
             runtime.mkdir(parents=True)
             for name in ("dead_or_alive_4", "libfixture.dylib"):
                 path = runtime / name
-                shutil.copyfile("/usr/bin/true", path)
+                shutil.copyfile(fixture, path)
                 self.quarantine(path)
             (runtime / "save.dat").touch()
             self.quarantine(runtime / "save.dat")
-        runner = self.root / "tools/run_macos.sh"
-        runner.parent.mkdir()
-        runner.write_text('#!/bin/bash\nprintf "launched: %s\\n" "$*"\n')
-        runner.chmod(0o755)
+        self.runner = self.root / "tools/run_macos.sh"
+        self.runner.parent.mkdir()
+        self.runner.write_text('#!/bin/bash\nprintf "launched: %s\\n" "$*"\n')
+        self.runner.chmod(0o755)
+        self.quarantine(self.runner)
 
     @staticmethod
     def quarantine(path):
@@ -65,6 +75,7 @@ class LauncherQuarantineTest(unittest.TestCase):
         )
 
     def assert_runtime(self, approved, untouched):
+        self.assertFalse(self.quarantined(self.runner))
         for name in ("dead_or_alive_4", "libfixture.dylib"):
             self.assertFalse(self.quarantined(approved / name))
             self.assertTrue(self.quarantined(untouched / name))
@@ -86,6 +97,7 @@ class LauncherQuarantineTest(unittest.TestCase):
         result = self.run_launcher("alternate build", "no")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("launched:", result.stdout)
+        self.assertTrue(self.quarantined(self.runner))
         self.assertTrue(self.quarantined(self.override / "libfixture.dylib"))
         result = self.run_launcher("alternate build")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -99,6 +111,7 @@ class LauncherQuarantineTest(unittest.TestCase):
         link.symlink_to(self.override, target_is_directory=True)
         result = self.run_launcher(link)
         self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.quarantined(self.runner))
         self.assertTrue(self.quarantined(self.override / "libfixture.dylib"))
 
 
