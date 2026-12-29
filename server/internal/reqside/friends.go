@@ -22,6 +22,8 @@ func mapRoomLookupStatus(st uint8) uint8 {
 		return wire.RoomLookupStatusInviteOnly
 	case rooms.StatusRefused:
 		return wire.RoomLookupStatusWrongBuild
+	case rooms.StatusDoa2uStagesRequired:
+		return wire.RoomLookupStatusDoa2uStagesRequired
 	default:
 		return wire.RoomLookupStatusNoRoom
 	}
@@ -793,12 +795,13 @@ func (s *Server) handleRoomLookup(c *conn, f wire.Frame) bool {
 		return false
 	}
 	n := c.sess.Player.Number
-	res := s.rooms.Lookup(n, c.sess.BuildId, m.Sid, false)
+	askerStages := s.playerStages(n)
+	res := s.rooms.LookupWithStages(n, c.sess.BuildId, m.Sid, false, askerStages)
 	inviteOnly := false
 	if res.Status != rooms.StatusNoRoom && res.Slots.HostNumber != 0 {
 		inviteOnly = s.hostInviteOnly(res.Slots.HostNumber)
 		if inviteOnly {
-			res = s.rooms.Lookup(n, c.sess.BuildId, m.Sid, true)
+			res = s.rooms.LookupWithStages(n, c.sess.BuildId, m.Sid, true, askerStages)
 		}
 	}
 	wireSt := mapRoomLookupStatus(res.Status)
