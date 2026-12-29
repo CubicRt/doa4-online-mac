@@ -2,6 +2,7 @@
 // for native SDL_GPU texture uploads.
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 
@@ -57,5 +58,39 @@ bool Untile2DBlocksFast(uint32_t bpb_log2,
                         uint32_t width,
                         uint32_t height,
                         uint32_t input_pitch) noexcept;
+
+// Tiles a 2D block region from linear rows (`src_linear`) into Xenos 2D tiled layout
+// (`dst_tiled`) with byte-swapping applied per block (`bpb_log2` in 0..4, `endian_mode` in 0..3).
+bool Tile2DBlocksFast(uint32_t bpb_log2,
+                      uint32_t endian_mode,
+                      uint8_t* dst_tiled,
+                      size_t dst_tiled_bytes,
+                      const uint8_t* src_linear,
+                      size_t src_row_bytes,
+                      uint32_t width,
+                      uint32_t height,
+                      uint32_t tiled_pitch_texels) noexcept;
+
+// Returns the required guest RAM byte span for a Xenos 2D tiled A8R8G8B8 (0x18280186) surface of
+// size `width` x `height` (pitch aligned up to 32 texels), or 0 on invalid/overflowing dimensions.
+size_t ComputeXenosArgb8888TiledBytes(uint32_t width, uint32_t height) noexcept;
+
+// Converts tightly packed host RGBA8 (`[R, G, B, A]`) into Xenos 0x18280186 tiled A8R8G8B8
+// guest RAM layout (big-endian `[A, R, G, B]` per texel, pitch aligned up to 32 texels).
+bool PackRgba8ToXenosArgb8888Tiled(const uint8_t* src_rgba8,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint8_t* dst_tiled,
+                                   size_t dst_tiled_bytes) noexcept;
+
+// Packs a host IEEE-754 float into a big-endian uint32_t whose raw memory bytes match PPC
+// `*(float*)locked_ptr` reads on guest RAM.
+constexpr uint32_t PackR32FloatToXenosBe32(float v) noexcept {
+  const uint32_t bits = std::bit_cast<uint32_t>(v);
+  if constexpr (std::endian::native == std::endian::little) {
+    return std::byteswap(bits);
+  }
+  return bits;
+}
 
 }  // namespace doa4::native_render

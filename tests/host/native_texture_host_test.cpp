@@ -3,6 +3,7 @@
 
 #include "render/doa4_native_texture.h"
 
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,13 +31,17 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::ComputeXenosArgb8888TiledBytes;
 using doa4::native_render::CopySwapXenosBytes;
 using doa4::native_render::DecodedTextureInfo;
 using doa4::native_render::DecodeGuestTextureMip0;
 using doa4::native_render::DescribeGuestTexture;
 using doa4::native_render::NativeTextureDimension;
 using doa4::native_render::NativeTextureFormat;
+using doa4::native_render::PackR32FloatToXenosBe32;
+using doa4::native_render::PackRgba8ToXenosArgb8888Tiled;
 using doa4::native_render::TextureUploadCmd;
+using doa4::native_render::Tile2DBlocksFast;
 using doa4::native_render::Untile2DBlocksFast;
 
 void PackFetch(const rex::xenos::TextureFetch& fetch, uint32_t out[6]) {
@@ -2795,6 +2800,207 @@ void TestUntile2DFastDifferentialParity() {
   }
 }
 
+void TestTile2DBlocksFastAndPackers() {
+  // 1) Tile2DBlocksFast <-> Untile2DBlocksFast round-trip across 1x1, 64x64, non-pow2, and
+  //    1280x720, across bpb_log2 0..4 and endian modes 0..3.
+  {
+    struct DimCase {
+      uint32_t w;
+      uint32_t h;
+      uint32_t pitch;
+    };
+    const DimCase all_bpb_dims[] = {
+        {1u, 1u, 32u},
+        {64u, 64u, 64u},
+        {37u, 29u, 40u},
+    };
+    for (uint32_t bpb_log2 = 0u; bpb_log2 <= 4u; ++bpb_log2) {
+      const uint32_t bpb = 1u << bpb_log2;
+      for (const DimCase& dc : all_bpb_dims) {
+        const size_t tight_row = static_cast<size_t>(dc.w) * bpb;
+        const size_t pad_row = tight_row + 7u;
+        const uint32_t ub =
+            rex::xenos::GetTiledAddressUpperBound2D(dc.w, dc.h, dc.pitch, bpb_log2);
+        std::vector<uint8_t> src(static_cast<size_t>(dc.h) * pad_row, 0xCCu);
+        for (uint32_t y = 0u; y < dc.h; ++y) {
+          for (size_t i = 0u; i < tight_row; ++i) {
+            src[static_cast<size_t>(y) * pad_row + i] =
+                static_cast<uint8_t>(((y * 73u + i * 19u + bpb * 7u) ^ 0x5Au) & 0xFFu);
+          }
+        }
+        for (uint32_t endian_mode = 0u; endian_mode <= 3u; ++endian_mode) {
+          std::vector<uint8_t> tiled(ub, 0xEEu);
+          CHECK(Tile2DBlocksFast(bpb_log2, endian_mode, tiled.data(), tiled.size(), src.data(),
+                                 pad_row, dc.w, dc.h, dc.pitch));
+          std::vector<uint8_t> untiled(static_cast<size_t>(dc.h) * tight_row, 0xAAu);
+          CHECK(Untile2DBlocksFast(bpb_log2, endian_mode, untiled.data(), tight_row, tiled.data(),
+                                   0u, 0u, dc.w, dc.h, dc.pitch));
+          for (uint32_t y = 0u; y < dc.h; ++y) {
+            CHECK(std::memcmp(untiled.data() + static_cast<size_t>(y) * tight_row,
+                              src.data() + static_cast<size_t>(y) * pad_row, tight_row) == 0);
+          }
+        }
+      }
+    }
+
+    // Full 1280x720 round-trip at bpb_log2=2 (4 bytes/texel) across all 4 endian modes.
+    {
+      constexpr uint32_t kW = 1280u;
+      constexpr uint32_t kH = 720u;
+      constexpr size_t kRow = static_cast<size_t>(kW) * 4u;
+      const uint32_t ub = rex::xenos::GetTiledAddressUpperBound2D(kW, kH, kW, 2u);
+      std::vector<uint8_t> src(static_cast<size_t>(kH) * kRow, 0u);
+      for (size_t i = 0u; i < src.size(); ++i) {
+        src[i] = static_cast<uint8_t>((i * 131u + (i >> 8u) * 17u) & 0xFFu);
+      }
+      std::vector<uint8_t> tiled(ub, 0u);
+      std::vector<uint8_t> untiled(src.size(), 0u);
+      for (uint32_t endian_mode = 0u; endian_mode <= 3u; ++endian_mode) {
+        CHECK(Tile2DBlocksFast(2u, endian_mode, tiled.data(), tiled.size(), src.data(), kRow, kW,
+                               kH, kW));
+        CHECK(Untile2DBlocksFast(2u, endian_mode, untiled.data(), kRow, tiled.data(), 0u, 0u, kW,
+                                 kH, kW));
+        CHECK(untiled == src);
+      }
+    }
+
+    // Tile2DBlocksFast bounds & overflow rejection guards.
+    {
+      uint8_t dummy[256]{};
+      CHECK(Tile2DBlocksFast(2u, 0u, nullptr, 0u, nullptr, 0u, 0u, 4u, 32u));
+      CHECK(Tile2DBlocksFast(2u, 0u, nullptr, 0u, nullptr, 0u, 4u, 0u, 32u));
+      CHECK(!Tile2DBlocksFast(5u, 0u, dummy, sizeof(dummy), dummy, 16u, 4u, 4u, 32u));
+      CHECK(!Tile2DBlocksFast(2u, 4u, dummy, sizeof(dummy), dummy, 16u, 4u, 4u, 32u));
+      CHECK(!Tile2DBlocksFast(2u, 0u, nullptr, sizeof(dummy), dummy, 16u, 4u, 4u, 32u));
+      CHECK(!Tile2DBlocksFast(2u, 0u, dummy, sizeof(dummy), nullptr, 16u, 4u, 4u, 32u));
+      CHECK(!Tile2DBlocksFast(2u, 0u, dummy, sizeof(dummy), dummy, 15u, 4u, 1u, 32u));
+      CHECK(!Tile2DBlocksFast(2u, 0u, dummy, sizeof(dummy), dummy, 16u, 4u, 1u, 0u));
+      CHECK(!Tile2DBlocksFast(0u, 0u, dummy, sizeof(dummy), dummy, 33u, 33u, 1u, 32u));
+      const uint32_t ub_4x4 = rex::xenos::GetTiledAddressUpperBound2D(4u, 4u, 32u, 2u);
+      std::vector<uint8_t> exact_tiled(ub_4x4, 0u);
+      CHECK(!Tile2DBlocksFast(2u, 0u, exact_tiled.data(), ub_4x4 - 1u, dummy, 16u, 4u, 4u, 32u));
+      CHECK(Tile2DBlocksFast(2u, 0u, exact_tiled.data(), ub_4x4, dummy, 16u, 4u, 4u, 32u));
+      // Overflow guards.
+      CHECK(!Tile2DBlocksFast(4u, 0u, dummy, sizeof(dummy), dummy, 16u, 1u, 2049u, 65536u));
+      CHECK(!Tile2DBlocksFast(2u, 0u, dummy, sizeof(dummy), dummy, 4u, 1u, 2049u, 262144u));
+      CHECK(!Tile2DBlocksFast(0u, 0u, dummy, sizeof(dummy), dummy, 1u, 1u, 33u, 0xFFFFFFFFu));
+    }
+  }
+
+  // 2) PackRgba8ToXenosArgb8888Tiled: verify guest RAM layout matches savemenu_ConvertTextureToBmp24
+  //    (gfx_UntileTextureLevelCore -> big-endian [A, R, G, B]) AND DecodeGuestTextureMip0
+  //    (Untile2DBlocksFast(2, 2 /*k8in32*/) -> host 0xAARRGGBB = [B, G, R, A] with BGRA swizzle).
+  {
+    struct PackCase {
+      uint32_t w;
+      uint32_t h;
+    };
+    const PackCase cases[] = {
+        {1u, 1u},
+        {37u, 29u},
+        {64u, 64u},
+        {1280u, 720u},
+    };
+    for (const PackCase& pc : cases) {
+      const uint32_t pitch_aligned = (pc.w + 31u) & ~31u;
+      const size_t tiled_bytes = ComputeXenosArgb8888TiledBytes(pc.w, pc.h);
+      CHECK(tiled_bytes ==
+            rex::xenos::GetTiledAddressUpperBound2D(pc.w, pc.h, pitch_aligned, 2u));
+      std::vector<uint8_t> rgba(static_cast<size_t>(pc.w) * pc.h * 4u, 0u);
+      for (uint32_t y = 0u; y < pc.h; ++y) {
+        for (uint32_t x = 0u; x < pc.w; ++x) {
+          const size_t idx = (static_cast<size_t>(y) * pc.w + x) * 4u;
+          rgba[idx + 0u] = static_cast<uint8_t>((x * 3u + y * 5u + 11u) & 0xFFu);   // R
+          rgba[idx + 1u] = static_cast<uint8_t>((x * 7u + y * 13u + 23u) & 0xFFu);  // G
+          rgba[idx + 2u] = static_cast<uint8_t>((x * 17u + y * 29u + 37u) & 0xFFu); // B
+          rgba[idx + 3u] = static_cast<uint8_t>((x ^ y ^ 0xA5u) & 0xFFu);           // A
+        }
+      }
+
+      std::vector<uint8_t> tiled(tiled_bytes, 0xCCu);
+      CHECK(!PackRgba8ToXenosArgb8888Tiled(rgba.data(), pc.w, pc.h, tiled.data(),
+                                           tiled_bytes - 1u));
+      CHECK(PackRgba8ToXenosArgb8888Tiled(rgba.data(), pc.w, pc.h, tiled.data(), tiled.size()));
+
+      // A) Untile raw bytes without swap (exact match to gfx_UntileTextureLevelCore in
+      //    savemenu_ConvertTextureToBmp24): bytes in guest RAM are [A, R, G, B].
+      std::vector<uint8_t> raw_linear(rgba.size(), 0u);
+      CHECK(Untile2DBlocksFast(2u, 0u, raw_linear.data(), static_cast<size_t>(pc.w) * 4u,
+                               tiled.data(), 0u, 0u, pc.w, pc.h, pitch_aligned));
+      // B) Untile with k8in32 (endian_mode=2): recovers host uint32_t 0xAARRGGBB ([B, G, R, A]).
+      std::vector<uint8_t> swapped_linear(rgba.size(), 0u);
+      CHECK(Untile2DBlocksFast(2u, 2u, swapped_linear.data(), static_cast<size_t>(pc.w) * 4u,
+                               tiled.data(), 0u, 0u, pc.w, pc.h, pitch_aligned));
+      for (size_t px = 0u; px < static_cast<size_t>(pc.w) * pc.h; ++px) {
+        const uint8_t r = rgba[px * 4u + 0u];
+        const uint8_t g = rgba[px * 4u + 1u];
+        const uint8_t b = rgba[px * 4u + 2u];
+        const uint8_t a = rgba[px * 4u + 3u];
+        // savemenu_ConvertTextureToBmp24 reads B=byte[3], G=byte[2], R=byte[1], A=byte[0].
+        CHECK(raw_linear[px * 4u + 0u] == a);
+        CHECK(raw_linear[px * 4u + 1u] == r);
+        CHECK(raw_linear[px * 4u + 2u] == g);
+        CHECK(raw_linear[px * 4u + 3u] == b);
+        // k8in32 untile yields host LE [B, G, R, A] (0xAARRGGBB).
+        CHECK(swapped_linear[px * 4u + 0u] == b);
+        CHECK(swapped_linear[px * 4u + 1u] == g);
+        CHECK(swapped_linear[px * 4u + 2u] == r);
+        CHECK(swapped_linear[px * 4u + 3u] == a);
+      }
+
+      // C) For 64x64, also verify end-to-end DecodeGuestTextureMip0 round-trip with 0x18280186
+      //    (k_8_8_8_8, tiled=1, k8in32, swizzle=(B, G, R, A)).
+      if (pc.w == 64u && pc.h == 64u) {
+        rex::xenos::TextureFetch f = MakeBase2DFetch(
+            rex::xenos::TextureFormat::k_8_8_8_8, 64u, 64u, 2u, true, rex::xenos::Endian::k8in32,
+            0u);
+        f.swizzle = REXGPU_SWIZZLE(B, G, R, A);
+        uint32_t dwords[6]{};
+        PackFetch(f, dwords);
+        TextureUploadCmd upload;
+        DecodedTextureInfo info;
+        CHECK(DecodeGuestTextureMip0(dwords, tiled.data(), tiled.size(), &upload, &info));
+        CHECK(upload.pixels == swapped_linear);
+        CHECK(info.swizzle[0] == 2u && info.swizzle[1] == 1u && info.swizzle[2] == 0u &&
+              info.swizzle[3] == 3u);
+      }
+    }
+
+    // Invalid/overflow guards for PackRgba8ToXenosArgb8888Tiled and ComputeXenosArgb8888TiledBytes.
+    uint8_t dummy[16]{};
+    CHECK(!PackRgba8ToXenosArgb8888Tiled(nullptr, 4u, 4u, dummy, sizeof(dummy)));
+    CHECK(!PackRgba8ToXenosArgb8888Tiled(dummy, 4u, 4u, nullptr, sizeof(dummy)));
+    CHECK(!PackRgba8ToXenosArgb8888Tiled(dummy, 0u, 4u, dummy, sizeof(dummy)));
+    CHECK(!PackRgba8ToXenosArgb8888Tiled(dummy, 4u, 0u, dummy, sizeof(dummy)));
+    CHECK(!PackRgba8ToXenosArgb8888Tiled(dummy, 0xFFFFFFFFu, 1u, dummy, sizeof(dummy)));
+    CHECK(!PackRgba8ToXenosArgb8888Tiled(dummy, 65536u, 65536u, dummy, sizeof(dummy)));
+    CHECK(ComputeXenosArgb8888TiledBytes(0u, 64u) == 0u);
+    CHECK(ComputeXenosArgb8888TiledBytes(64u, 0u) == 0u);
+    CHECK(ComputeXenosArgb8888TiledBytes(0xFFFFFFFFu, 1u) == 0u);
+    CHECK(ComputeXenosArgb8888TiledBytes(65536u, 65536u) == 0u);
+  }
+
+  // 3) PackR32FloatToXenosBe32: host float -> big-endian u32 matching PPC *(float*)locked_ptr.
+  {
+    static_assert(PackR32FloatToXenosBe32(0.0f) == 0x00000000u);
+    static_assert(PackR32FloatToXenosBe32(1.0f) == 0x0000803Fu);
+    static_assert(PackR32FloatToXenosBe32(0.5f) == 0x0000003Fu);
+    const float samples[] = {0.0f, -0.0f, 1.0f, 0.5f, -1.5f, 0.1234567f, 1e-30f, 3.4e38f};
+    for (float v : samples) {
+      const uint32_t packed = PackR32FloatToXenosBe32(v);
+      uint8_t bytes[4]{};
+      std::memcpy(bytes, &packed, sizeof(bytes));
+      const uint32_t expected_bits = std::bit_cast<uint32_t>(v);
+      CHECK(bytes[0] == static_cast<uint8_t>((expected_bits >> 24u) & 0xFFu));
+      CHECK(bytes[1] == static_cast<uint8_t>((expected_bits >> 16u) & 0xFFu));
+      CHECK(bytes[2] == static_cast<uint8_t>((expected_bits >> 8u) & 0xFFu));
+      CHECK(bytes[3] == static_cast<uint8_t>(expected_bits & 0xFFu));
+      const uint32_t guest_read = rex::memory::load_and_swap<uint32_t>(bytes);
+      CHECK(guest_read == expected_bits);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2814,6 +3020,7 @@ int main() {
   TestDecodeMipmapChains();
   TestCopySwapXenosBytesParity();
   TestUntile2DFastDifferentialParity();
+  TestTile2DBlocksFastAndPackers();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

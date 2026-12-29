@@ -28,7 +28,7 @@
 namespace doa4::native_render {
 namespace {
 
-constexpr uint32_t kMaxOffscreenRtDim = 4096u;
+constexpr uint32_t kMaxOffscreenRtDim = 8192u;
 constexpr uint32_t kMaxTextureDim = 16384u;
 constexpr uint32_t kMaxTexture3DDim = 2048u;
 constexpr uint32_t kTexTransferAlign = 512u;
@@ -450,13 +450,6 @@ uint32_t PackPsTexSwizzle(const Draw3DTexBinding& binding) noexcept {
   }
   return packed;
 }
-
-struct ScaledRect {
-  int32_t x = 0;
-  int32_t y = 0;
-  int32_t w = 0;
-  int32_t h = 0;
-};
 
 ScaledRect ScaleAndClampRect(const int32_t guest_rect[4],
                              uint32_t guest_w,
@@ -1207,6 +1200,7 @@ void Doa4NativeBackend::Shutdown() {
     if (main_depth_) SDL_ReleaseGPUTexture(device_, main_depth_);
     if (capture_rgba8_) SDL_ReleaseGPUTexture(device_, capture_rgba8_);
     if (capture_download_buf_) SDL_ReleaseGPUTransferBuffer(device_, capture_download_buf_);
+    if (readback_r32f_buf_) SDL_ReleaseGPUTransferBuffer(device_, readback_r32f_buf_);
     if (white_tex_) SDL_ReleaseGPUTexture(device_, white_tex_);
     if (white_cube_) SDL_ReleaseGPUTexture(device_, white_cube_);
     if (white_3d_) SDL_ReleaseGPUTexture(device_, white_3d_);
@@ -1315,6 +1309,8 @@ void Doa4NativeBackend::Shutdown() {
   capture_rgba8_h_ = 0u;
   capture_download_buf_ = nullptr;
   capture_download_capacity_ = 0u;
+  readback_r32f_buf_ = nullptr;
+  readback_r32f_capacity_ = 0u;
   white_tex_ = nullptr;
   white_cube_ = nullptr;
   white_3d_ = nullptr;
@@ -3465,10 +3461,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
         if (res.is_depth) {
           if (active_depth_enabled && active_depth_tex && vs_clear_rect_ && ps_depth_resolve_) {
+            uint32_t target_alias_w = 0u;
+            uint32_t target_alias_h = 0u;
+            ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,
+                                   target_alias_h);
             uint32_t alias_w = 0u;
             uint32_t alias_h = 0u;
             SDL_GPUTexture* depth_alias = GetOrCreateRenderTarget(
-                depth_aliases_, res.dest_tex_addr, res.dest_w, res.dest_h,
+                depth_aliases_, res.dest_tex_addr, target_alias_w, target_alias_h,
                 static_cast<int32_t>(kDepthAliasFormat),
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w,
                 &alias_h);
@@ -3481,34 +3481,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             pkey.color_write_mask = 0x0Fu;
             SDL_GPUGraphicsPipeline* pipe = GetOrCreateHelperPipeline(pkey);
             if (depth_alias && point_clamp && pipe) {
-              uint32_t dst_x = 0u;
-              uint32_t dst_y = 0u;
-              uint32_t dst_w = alias_w;
-              uint32_t dst_h = alias_h;
-              if (res.has_src_rect || res.has_dest_point) {
-                const int64_t max_w = static_cast<int64_t>(alias_w);
-                const int64_t max_h = static_cast<int64_t>(alias_h);
-                const int64_t dx = std::clamp<int64_t>(
-                    res.has_dest_point ? static_cast<int64_t>(res.dest_point[0]) : 0, 0, max_w);
-                const int64_t dy = std::clamp<int64_t>(
-                    res.has_dest_point ? static_cast<int64_t>(res.dest_point[1]) : 0, 0, max_h);
-                const int64_t rem_w = max_w - dx;
-                const int64_t rem_h = max_h - dy;
-                int64_t dw = rem_w;
-                int64_t dh = rem_h;
-                if (res.has_src_rect) {
-                  dw = std::clamp<int64_t>(
-                      static_cast<int64_t>(res.src_rect[2]) - static_cast<int64_t>(res.src_rect[0]),
-                      0, rem_w);
-                  dh = std::clamp<int64_t>(
-                      static_cast<int64_t>(res.src_rect[3]) - static_cast<int64_t>(res.src_rect[1]),
-                      0, rem_h);
-                }
-                dst_x = static_cast<uint32_t>(dx);
-                dst_y = static_cast<uint32_t>(dy);
-                dst_w = static_cast<uint32_t>(dw);
-                dst_h = static_cast<uint32_t>(dh);
-              }
+              const ScaledRect dr = ComputeScaledResolveDestRect(
+                  res.dest_w, res.dest_h, alias_w, alias_h, res.has_src_rect, res.src_rect,
+                  res.has_dest_point, res.dest_point);
+              const uint32_t dst_x = static_cast<uint32_t>(dr.x);
+              const uint32_t dst_y = static_cast<uint32_t>(dr.y);
+              const uint32_t dst_w = static_cast<uint32_t>(dr.w);
+              const uint32_t dst_h = static_cast<uint32_t>(dr.h);
               uint32_t sx0 = 0u;
               uint32_t sy0 = 0u;
               uint32_t sw = active_depth_w;
@@ -3573,10 +3552,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             }
           }
         } else if (active_has_color && active_rt) {
+          uint32_t target_alias_w = 0u;
+          uint32_t target_alias_h = 0u;
+          ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,
+                                 target_alias_h);
           uint32_t alias_w = 0u;
           uint32_t alias_h = 0u;
           SDL_GPUTexture* alias = GetOrCreateRenderTarget(
-              rt_aliases_, res.dest_tex_addr, res.dest_w, res.dest_h, active_fmt,
+              rt_aliases_, res.dest_tex_addr, target_alias_w, target_alias_h, active_fmt,
               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w, &alias_h);
           if (alias) {
             uint32_t src_x = 0u;
@@ -3593,34 +3576,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               src_w = static_cast<uint32_t>(sr.w);
               src_h = static_cast<uint32_t>(sr.h);
             }
-            uint32_t dst_x = 0u;
-            uint32_t dst_y = 0u;
-            uint32_t dst_w = alias_w;
-            uint32_t dst_h = alias_h;
-            if (res.has_src_rect || res.has_dest_point) {
-              const int64_t max_w = static_cast<int64_t>(alias_w);
-              const int64_t max_h = static_cast<int64_t>(alias_h);
-              const int64_t dx = std::clamp<int64_t>(
-                  res.has_dest_point ? static_cast<int64_t>(res.dest_point[0]) : 0, 0, max_w);
-              const int64_t dy = std::clamp<int64_t>(
-                  res.has_dest_point ? static_cast<int64_t>(res.dest_point[1]) : 0, 0, max_h);
-              const int64_t rem_w = max_w - dx;
-              const int64_t rem_h = max_h - dy;
-              int64_t dw = rem_w;
-              int64_t dh = rem_h;
-              if (res.has_src_rect) {
-                dw = std::clamp<int64_t>(
-                    static_cast<int64_t>(res.src_rect[2]) - static_cast<int64_t>(res.src_rect[0]),
-                    0, rem_w);
-                dh = std::clamp<int64_t>(
-                    static_cast<int64_t>(res.src_rect[3]) - static_cast<int64_t>(res.src_rect[1]),
-                    0, rem_h);
-              }
-              dst_x = static_cast<uint32_t>(dx);
-              dst_y = static_cast<uint32_t>(dy);
-              dst_w = static_cast<uint32_t>(dw);
-              dst_h = static_cast<uint32_t>(dh);
-            }
+            const ScaledRect dr = ComputeScaledResolveDestRect(
+                res.dest_w, res.dest_h, alias_w, alias_h, res.has_src_rect, res.src_rect,
+                res.has_dest_point, res.dest_point);
+            const uint32_t dst_x = static_cast<uint32_t>(dr.x);
+            const uint32_t dst_y = static_cast<uint32_t>(dr.y);
+            const uint32_t dst_w = static_cast<uint32_t>(dr.w);
+            const uint32_t dst_h = static_cast<uint32_t>(dr.h);
             if (src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {
               const bool full_dst =
                   (dst_x == 0u && dst_y == 0u && dst_w == alias_w && dst_h == alias_h);
@@ -4055,8 +4017,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             if (auto it = depth_aliases_.find(tb.rt_alias);
                 it != depth_aliases_.end() && it->second.texture) {
               tex = it->second.texture;
-              w = it->second.width;
-              h = it->second.height;
+              // Keep guest-space texel dims so unnormalized texel coords & offsets stay resolution-independent.
+              w = (tb.dims[0] > 0u) ? tb.dims[0] : it->second.width;
+              h = (tb.dims[1] > 0u) ? tb.dims[1] : it->second.height;
               d = 1u;
               it->second.last_used_frame = current_frame;
             }
@@ -4064,8 +4027,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             if (auto it = rt_aliases_.find(tb.rt_alias);
                 it != rt_aliases_.end() && it->second.texture) {
               tex = it->second.texture;
-              w = it->second.width;
-              h = it->second.height;
+              w = (tb.dims[0] > 0u) ? tb.dims[0] : it->second.width;
+              h = (tb.dims[1] > 0u) ? tb.dims[1] : it->second.height;
               d = 1u;
               it->second.last_used_frame = current_frame;
             }
@@ -4464,6 +4427,60 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
   return true;
 }
 
+bool Doa4NativeBackend::EnsureCaptureRgba8Texture(uint32_t width, uint32_t height) {
+  if (!device_ || width == 0u || height == 0u || width > kMaxOffscreenRtDim ||
+      height > kMaxOffscreenRtDim) {
+    return false;
+  }
+  if (capture_rgba8_ && capture_rgba8_w_ == width && capture_rgba8_h_ == height) {
+    return true;
+  }
+  if (capture_rgba8_) {
+    SDL_ReleaseGPUTexture(device_, capture_rgba8_);
+    capture_rgba8_ = nullptr;
+    capture_rgba8_w_ = 0u;
+    capture_rgba8_h_ = 0u;
+  }
+  capture_rgba8_ = CreateTexture2D(
+      device_, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+      SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, width, height);
+  if (!capture_rgba8_) {
+    REXLOG_WARN("[doa4][NATIVE] failed to create capture_rgba8_ {}x{}: {}", width, height,
+                SDL_GetError());
+    return false;
+  }
+  capture_rgba8_w_ = width;
+  capture_rgba8_h_ = height;
+  return true;
+}
+
+bool Doa4NativeBackend::EnsureDownloadTransferBuffer(SDL_GPUTransferBuffer** buf,
+                                                     uint32_t* cap,
+                                                     uint32_t needed_bytes) {
+  if (!device_ || !buf || !cap || needed_bytes == 0u) {
+    return false;
+  }
+  if (*buf && *cap >= needed_bytes) {
+    return true;
+  }
+  if (*buf) {
+    SDL_ReleaseGPUTransferBuffer(device_, *buf);
+    *buf = nullptr;
+    *cap = 0u;
+  }
+  SDL_GPUTransferBufferCreateInfo tb_info{};
+  tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+  tb_info.size = needed_bytes;
+  *buf = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+  if (!*buf) {
+    REXLOG_WARN("[doa4][NATIVE] failed to create download transfer buffer ({} bytes): {}",
+                needed_bytes, SDL_GetError());
+    return false;
+  }
+  *cap = needed_bytes;
+  return true;
+}
+
 bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
                                              uint32_t& out_h,
                                              std::vector<uint8_t>& out_rgbx,
@@ -4476,7 +4493,8 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
     return false;
   }
 
-  const uint64_t row_bytes_u64 = static_cast<uint64_t>(src.width) * 4ull;
+  const uint32_t pixels_per_row = AlignUpU32(src.width, 64u);
+  const uint64_t row_bytes_u64 = static_cast<uint64_t>(pixels_per_row) * 4ull;
   const uint64_t max_u32 = std::numeric_limits<uint32_t>::max();
   if (row_bytes_u64 == 0ull || row_bytes_u64 > max_u32 ||
       static_cast<uint64_t>(src.height) > max_u32 / row_bytes_u64) {
@@ -4495,44 +4513,15 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
       (static_cast<SDL_GPUTextureFormat>(src.format) != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
   SDL_GPUTexture* download_tex = src.texture;
   if (needs_intermediate) {
-    if (!capture_rgba8_ || capture_rgba8_w_ != src.width || capture_rgba8_h_ != src.height) {
-      if (capture_rgba8_) {
-        SDL_ReleaseGPUTexture(device_, capture_rgba8_);
-        capture_rgba8_ = nullptr;
-        capture_rgba8_w_ = 0u;
-        capture_rgba8_h_ = 0u;
-      }
-      capture_rgba8_ = CreateTexture2D(
-          device_, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-          SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, src.width, src.height);
-      if (!capture_rgba8_) {
-        REXLOG_WARN("[doa4][NATIVE] CapturePresentOutput: failed to create capture_rgba8_ {}x{}: {}",
-                    src.width, src.height, SDL_GetError());
-        return false;
-      }
-      capture_rgba8_w_ = src.width;
-      capture_rgba8_h_ = src.height;
+    if (!EnsureCaptureRgba8Texture(src.width, src.height)) {
+      return false;
     }
     download_tex = capture_rgba8_;
   }
 
-  if (!capture_download_buf_ || capture_download_capacity_ < total_bytes) {
-    if (capture_download_buf_) {
-      SDL_ReleaseGPUTransferBuffer(device_, capture_download_buf_);
-      capture_download_buf_ = nullptr;
-      capture_download_capacity_ = 0u;
-    }
-    SDL_GPUTransferBufferCreateInfo tb_info{};
-    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
-    tb_info.size = total_bytes;
-    capture_download_buf_ = SDL_CreateGPUTransferBuffer(device_, &tb_info);
-    if (!capture_download_buf_) {
-      REXLOG_WARN(
-          "[doa4][NATIVE] CapturePresentOutput: failed to create download buffer ({} bytes): {}",
-          total_bytes, SDL_GetError());
-      return false;
-    }
-    capture_download_capacity_ = total_bytes;
+  if (!EnsureDownloadTransferBuffer(&capture_download_buf_, &capture_download_capacity_,
+                                    total_bytes)) {
+    return false;
   }
 
   SDL_GPUCommandBuffer* dl_cmd = SDL_AcquireGPUCommandBuffer(device_);
@@ -4594,7 +4583,7 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
   SDL_GPUTextureTransferInfo dst_region{};
   dst_region.transfer_buffer = capture_download_buf_;
   dst_region.offset = 0u;
-  dst_region.pixels_per_row = src.width;
+  dst_region.pixels_per_row = pixels_per_row;
   dst_region.rows_per_layer = src.height;
 
   SDL_DownloadFromGPUTexture(copy_pass, &src_region, &dst_region);
@@ -4635,6 +4624,358 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
   out_w = src.width;
   out_h = src.height;
   out_rgbx = std::move(frame_data);
+  return true;
+}
+
+bool Doa4NativeBackend::ReadbackRtAliasRgba8(uint32_t tex_addr,
+                                             uint32_t target_w,
+                                             uint32_t target_h,
+                                             std::vector<uint8_t>& out_rgba8) {
+  if (!device_ || tex_addr == 0u || target_w == 0u || target_h == 0u ||
+      target_w > kMaxOffscreenRtDim || target_h > kMaxOffscreenRtDim) {
+    return false;
+  }
+  const auto it = rt_aliases_.find(tex_addr);
+  if (it == rt_aliases_.end() || !it->second.texture || it->second.width == 0u ||
+      it->second.height == 0u) {
+    return false;
+  }
+
+  const uint32_t pixels_per_row = AlignUpU32(target_w, 64u);
+  const uint64_t pitch_bytes_u64 = static_cast<uint64_t>(pixels_per_row) * 4ull;
+  const uint64_t max_u32 = std::numeric_limits<uint32_t>::max();
+  if (pitch_bytes_u64 == 0ull || pitch_bytes_u64 > max_u32 ||
+      static_cast<uint64_t>(target_h) > max_u32 / pitch_bytes_u64) {
+    return false;
+  }
+  const uint32_t total_bytes =
+      static_cast<uint32_t>(pitch_bytes_u64 * static_cast<uint64_t>(target_h));
+  const bool needs_blit =
+      (it->second.width != target_w) || (it->second.height != target_h) ||
+      (static_cast<SDL_GPUTextureFormat>(it->second.format) !=
+       SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+
+  SDL_GPUTexture* download_tex = it->second.texture;
+  if (needs_blit) {
+    if (!EnsureCaptureRgba8Texture(target_w, target_h)) {
+      return false;
+    }
+    download_tex = capture_rgba8_;
+  }
+
+  if (!EnsureDownloadTransferBuffer(&capture_download_buf_, &capture_download_capacity_,
+                                    total_bytes)) {
+    return false;
+  }
+
+  SDL_GPUCommandBuffer* dl_cmd = SDL_AcquireGPUCommandBuffer(device_);
+  if (!dl_cmd) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasRgba8: SDL_AcquireGPUCommandBuffer failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  if (needs_blit) {
+    SDL_GPUBlitInfo blit{};
+    blit.source.texture = it->second.texture;
+    blit.source.x = 0u;
+    blit.source.y = 0u;
+    blit.source.w = it->second.width;
+    blit.source.h = it->second.height;
+    blit.destination.texture = capture_rgba8_;
+    blit.destination.x = 0u;
+    blit.destination.y = 0u;
+    blit.destination.w = target_w;
+    blit.destination.h = target_h;
+    blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    blit.flip_mode = SDL_FLIP_NONE;
+    blit.filter = (it->second.width == target_w && it->second.height == target_h)
+                      ? SDL_GPU_FILTER_NEAREST
+                      : SDL_GPU_FILTER_LINEAR;
+    blit.cycle = false;
+    SDL_BlitGPUTexture(dl_cmd, &blit);
+  }
+
+  SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(dl_cmd);
+  if (!copy_pass) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasRgba8: SDL_BeginGPUCopyPass failed: {}",
+                SDL_GetError());
+    SDL_CancelGPUCommandBuffer(dl_cmd);
+    return false;
+  }
+
+  SDL_GPUTextureRegion src_region{};
+  src_region.texture = download_tex;
+  src_region.mip_level = 0u;
+  src_region.layer = 0u;
+  src_region.x = 0u;
+  src_region.y = 0u;
+  src_region.z = 0u;
+  src_region.w = target_w;
+  src_region.h = target_h;
+  src_region.d = 1u;
+
+  SDL_GPUTextureTransferInfo dst_region{};
+  dst_region.transfer_buffer = capture_download_buf_;
+  dst_region.offset = 0u;
+  dst_region.pixels_per_row = pixels_per_row;
+  dst_region.rows_per_layer = target_h;
+
+  SDL_DownloadFromGPUTexture(copy_pass, &src_region, &dst_region);
+  SDL_EndGPUCopyPass(copy_pass);
+
+  SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(dl_cmd);
+  if (!fence) {
+    REXLOG_WARN(
+        "[doa4][NATIVE] ReadbackRtAliasRgba8: SDL_SubmitGPUCommandBufferAndAcquireFence failed: {}",
+        SDL_GetError());
+    return false;
+  }
+
+  const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1u);
+  SDL_ReleaseGPUFence(device_, fence);
+  if (!waited) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasRgba8: SDL_WaitForGPUFences failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  const void* mapped = SDL_MapGPUTransferBuffer(device_, capture_download_buf_, false);
+  if (!mapped) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasRgba8: SDL_MapGPUTransferBuffer failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  const size_t dst_row_bytes = static_cast<size_t>(target_w) * 4u;
+  const size_t src_row_bytes = static_cast<size_t>(pitch_bytes_u64);
+  std::vector<uint8_t> rgba(dst_row_bytes * static_cast<size_t>(target_h));
+  const auto* src_bytes = static_cast<const uint8_t*>(mapped);
+  if (src_row_bytes == dst_row_bytes) {
+    std::memcpy(rgba.data(), src_bytes, rgba.size());
+  } else {
+    for (uint32_t y = 0u; y < target_h; ++y) {
+      std::memcpy(rgba.data() + static_cast<size_t>(y) * dst_row_bytes,
+                  src_bytes + static_cast<size_t>(y) * src_row_bytes, dst_row_bytes);
+    }
+  }
+  SDL_UnmapGPUTransferBuffer(device_, capture_download_buf_);
+
+  out_rgba8 = std::move(rgba);
+  return true;
+}
+
+bool Doa4NativeBackend::ReadbackRtAliasR32FBatch(std::span<const uint32_t> tex_addrs,
+                                                 std::vector<float>& out_values) {
+  constexpr uint32_t kMaxBatchCount = 4096u;
+  constexpr uint32_t kR32FSlotStride = 512u;
+  if (!device_ || tex_addrs.empty() || tex_addrs.size() > kMaxBatchCount) {
+    return false;
+  }
+
+  struct SlotEntry {
+    size_t out_index = 0u;
+    SDL_GPUTexture* texture = nullptr;
+  };
+  std::vector<SlotEntry> slots;
+  slots.reserve(tex_addrs.size());
+  for (size_t i = 0u; i < tex_addrs.size(); ++i) {
+    const uint32_t addr = tex_addrs[i];
+    if (addr == 0u) {
+      continue;
+    }
+    const auto it = rt_aliases_.find(addr);
+    if (it != rt_aliases_.end() && it->second.texture && it->second.width >= 1u &&
+        it->second.height >= 1u &&
+        it->second.format == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) {
+      slots.push_back(SlotEntry{i, it->second.texture});
+    }
+  }
+  if (slots.empty()) {
+    return false;
+  }
+
+  const uint32_t needed_bytes = static_cast<uint32_t>(slots.size()) * kR32FSlotStride;
+  if (!EnsureDownloadTransferBuffer(&readback_r32f_buf_, &readback_r32f_capacity_, needed_bytes)) {
+    return false;
+  }
+
+  SDL_GPUCommandBuffer* dl_cmd = SDL_AcquireGPUCommandBuffer(device_);
+  if (!dl_cmd) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasR32FBatch: SDL_AcquireGPUCommandBuffer failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(dl_cmd);
+  if (!copy_pass) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasR32FBatch: SDL_BeginGPUCopyPass failed: {}",
+                SDL_GetError());
+    SDL_CancelGPUCommandBuffer(dl_cmd);
+    return false;
+  }
+
+  for (size_t s = 0u; s < slots.size(); ++s) {
+    SDL_GPUTextureRegion src_region{};
+    src_region.texture = slots[s].texture;
+    src_region.mip_level = 0u;
+    src_region.layer = 0u;
+    src_region.x = 0u;
+    src_region.y = 0u;
+    src_region.z = 0u;
+    src_region.w = 1u;
+    src_region.h = 1u;
+    src_region.d = 1u;
+
+    SDL_GPUTextureTransferInfo dst_region{};
+    dst_region.transfer_buffer = readback_r32f_buf_;
+    dst_region.offset = static_cast<uint32_t>(s) * kR32FSlotStride;
+    dst_region.pixels_per_row = 64u;
+    dst_region.rows_per_layer = 1u;
+
+    SDL_DownloadFromGPUTexture(copy_pass, &src_region, &dst_region);
+  }
+  SDL_EndGPUCopyPass(copy_pass);
+
+  SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(dl_cmd);
+  if (!fence) {
+    REXLOG_WARN(
+        "[doa4][NATIVE] ReadbackRtAliasR32FBatch: SDL_SubmitGPUCommandBufferAndAcquireFence "
+        "failed: {}",
+        SDL_GetError());
+    return false;
+  }
+
+  const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1u);
+  SDL_ReleaseGPUFence(device_, fence);
+  if (!waited) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasR32FBatch: SDL_WaitForGPUFences failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  const void* mapped = SDL_MapGPUTransferBuffer(device_, readback_r32f_buf_, false);
+  if (!mapped) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackRtAliasR32FBatch: SDL_MapGPUTransferBuffer failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  std::vector<float> result(tex_addrs.size(), 1.0f);
+  const auto* src_bytes = static_cast<const uint8_t*>(mapped);
+  for (size_t s = 0u; s < slots.size(); ++s) {
+    float val = 1.0f;
+    std::memcpy(&val, src_bytes + s * kR32FSlotStride, sizeof(float));
+    result[slots[s].out_index] = val;
+  }
+  SDL_UnmapGPUTransferBuffer(device_, readback_r32f_buf_);
+
+  out_values = std::move(result);
+  return true;
+}
+
+bool Doa4NativeBackend::ReadbackDepthSampleR32F(uint32_t depth_tex_addr,
+                                                float u,
+                                                float v,
+                                                float& out_depth) {
+  constexpr uint32_t kR32FSlotStride = 512u;
+  if (!device_ || depth_tex_addr == 0u) {
+    return false;
+  }
+
+  const CachedTexture* found = nullptr;
+  if (auto it = depth_aliases_.find(depth_tex_addr);
+      it != depth_aliases_.end() && it->second.texture && it->second.width > 0u &&
+      it->second.height > 0u &&
+      it->second.format == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) {
+    found = &it->second;
+  } else if (auto rit = rt_aliases_.find(depth_tex_addr);
+             rit != rt_aliases_.end() && rit->second.texture && rit->second.width > 0u &&
+             rit->second.height > 0u &&
+             rit->second.format == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) {
+    found = &rit->second;
+  }
+  if (!found) {
+    return false;
+  }
+
+  const float cu = (u >= 0.0f) ? std::min(u, 1.0f) : 0.0f;
+  const float cv = (v >= 0.0f) ? std::min(v, 1.0f) : 0.0f;
+  const uint32_t px =
+      std::min<uint32_t>(static_cast<uint32_t>(cu * static_cast<float>(found->width)),
+                         found->width - 1u);
+  const uint32_t py =
+      std::min<uint32_t>(static_cast<uint32_t>(cv * static_cast<float>(found->height)),
+                         found->height - 1u);
+
+  if (!EnsureDownloadTransferBuffer(&readback_r32f_buf_, &readback_r32f_capacity_,
+                                    kR32FSlotStride)) {
+    return false;
+  }
+
+  SDL_GPUCommandBuffer* dl_cmd = SDL_AcquireGPUCommandBuffer(device_);
+  if (!dl_cmd) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackDepthSampleR32F: SDL_AcquireGPUCommandBuffer failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(dl_cmd);
+  if (!copy_pass) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackDepthSampleR32F: SDL_BeginGPUCopyPass failed: {}",
+                SDL_GetError());
+    SDL_CancelGPUCommandBuffer(dl_cmd);
+    return false;
+  }
+
+  SDL_GPUTextureRegion src_region{};
+  src_region.texture = found->texture;
+  src_region.mip_level = 0u;
+  src_region.layer = 0u;
+  src_region.x = px;
+  src_region.y = py;
+  src_region.z = 0u;
+  src_region.w = 1u;
+  src_region.h = 1u;
+  src_region.d = 1u;
+
+  SDL_GPUTextureTransferInfo dst_region{};
+  dst_region.transfer_buffer = readback_r32f_buf_;
+  dst_region.offset = 0u;
+  dst_region.pixels_per_row = 64u;
+  dst_region.rows_per_layer = 1u;
+
+  SDL_DownloadFromGPUTexture(copy_pass, &src_region, &dst_region);
+  SDL_EndGPUCopyPass(copy_pass);
+
+  SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(dl_cmd);
+  if (!fence) {
+    REXLOG_WARN(
+        "[doa4][NATIVE] ReadbackDepthSampleR32F: SDL_SubmitGPUCommandBufferAndAcquireFence "
+        "failed: {}",
+        SDL_GetError());
+    return false;
+  }
+
+  const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1u);
+  SDL_ReleaseGPUFence(device_, fence);
+  if (!waited) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackDepthSampleR32F: SDL_WaitForGPUFences failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  const void* mapped = SDL_MapGPUTransferBuffer(device_, readback_r32f_buf_, false);
+  if (!mapped) {
+    REXLOG_WARN("[doa4][NATIVE] ReadbackDepthSampleR32F: SDL_MapGPUTransferBuffer failed: {}",
+                SDL_GetError());
+    return false;
+  }
+
+  float sample = 1.0f;
+  std::memcpy(&sample, mapped, sizeof(float));
+  SDL_UnmapGPUTransferBuffer(device_, readback_r32f_buf_);
+  out_depth = sample;
   return true;
 }
 

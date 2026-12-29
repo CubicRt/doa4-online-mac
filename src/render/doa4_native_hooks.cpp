@@ -31,7 +31,10 @@ REX_EXTERN(__imp__sub_8274FDD8);
 REX_EXTERN(__imp__sub_8274C840);
 REX_EXTERN(__imp__sub_8274C280);
 REX_EXTERN(__imp__sub_82791BD8);
+REX_EXTERN(__imp__sub_82535150);
+REX_EXTERN(__imp__sub_82453C30);
 #if !defined(DOA4_ROLLBACK)
+REX_EXTERN(__imp__sub_824524A8);
 REX_EXTERN(__imp__sub_824F0F78);
 REX_EXTERN(__imp__sub_82751AF0);
 REX_EXTERN(__imp__sub_827517E8);
@@ -290,7 +293,39 @@ REX_HOOK_RAW(sub_82791BD8) {
   }
 }
 
+// savemenu_StepState(menu=r3, state=r4): read back 64x64 thumbnail and 1280x720 album photo
+// textures into guest RAM before the save menu encodes them into PNG/BMP/PTC.
+REX_HOOK_RAW(sub_82535150) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82535150(ctx, base);
+    return;
+  }
+  doa4::native_render::CapturePhotoSaveMenuReadback(base, ctx.r3.u32, ctx.r4.u32);
+  __imp__sub_82535150(ctx, base);
+}
+
+// gfx_RunPhotoAutofocus(focusPoints=r3): batch read back the 55 1x1 R32F depth textures of the
+// previous double-buffer set before the guest locks and sorts focus distances.
+REX_HOOK_RAW(sub_82453C30) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_82453C30(ctx, base);
+    return;
+  }
+  doa4::native_render::CapturePhotoAutofocusReadback(base);
+  __imp__sub_82453C30(ctx, base);
+}
+
 #if !defined(DOA4_ROLLBACK)
+// gfx_RunPhotoDepthOfFieldPass fallback when DOA4_ROLLBACK is disabled (rollback builds chain
+// inside src/rollback/rb_render_skip_hooks.cpp).
+REX_HOOK_RAW(sub_824524A8) {
+  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+    __imp__sub_824524A8(ctx, base);
+    return;
+  }
+  doa4::native_render::CapturePhotoFocusDepthReadback(base);
+  __imp__sub_824524A8(ctx, base);
+}
 // gfx_BeginFrameTargets fallback when DOA4_ROLLBACK is disabled (rollback builds chain inside
 // src/rollback/rb_render_skip_hooks.cpp).
 REX_HOOK_RAW(sub_824F0F78) {

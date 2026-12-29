@@ -67,6 +67,9 @@ bool CaptureSetSuppressInternalClears(bool suppress);
 void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr);
 void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size);
 void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr);
+void CapturePhotoSaveMenuReadback(uint8_t* base, uint32_t menu_va, uint32_t state);
+void CapturePhotoAutofocusReadback(uint8_t* base);
+void CapturePhotoFocusDepthReadback(uint8_t* base);
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr = 0u);
 struct CaptureTelemetry {
   uint64_t stream_vb_hits = 0u;

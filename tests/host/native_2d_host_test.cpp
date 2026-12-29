@@ -30,6 +30,8 @@ int g_failures = 0;
 using doa4::native_render::Classify2DShader;
 using doa4::native_render::ClearCmd;
 using doa4::native_render::CoalesceTextureUploads;
+using doa4::native_render::ComputeScaledAliasDims;
+using doa4::native_render::ComputeScaledResolveDestRect;
 using doa4::native_render::DecodeBlendState;
 using doa4::native_render::DecodeSamplerKey;
 using doa4::native_render::DecodeSwizzleChannel;
@@ -84,6 +86,7 @@ using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::PackRgba8ToRgbx8;
 using doa4::native_render::ParseSwapPostEffect;
 using doa4::native_render::ResolveCmd;
+using doa4::native_render::ScaledRect;
 using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::TextureUploadCmd;
 using doa4::native_render::UnpackImmediateVertices;
@@ -133,6 +136,20 @@ static_assert(ParseSwapPostEffect("") == NativePostEffect::kNone);
 static_assert(ParseSwapPostEffect("fxaa") == NativePostEffect::kFxaa);
 static_assert(ParseSwapPostEffect("fxaa_extreme") == NativePostEffect::kFxaaExtreme);
 static_assert(ParseSwapPostEffect("unknown") == NativePostEffect::kNone);
+
+constexpr bool CheckScaledDimsConstexpr() noexcept {
+  uint32_t w = 0u;
+  uint32_t h = 0u;
+  ComputeScaledAliasDims(1280u, 720u, 2560u, 1440u, w, h);
+  if (w != 2560u || h != 1440u) {
+    return false;
+  }
+  ComputeScaledAliasDims(64u, 64u, 2560u, 1440u, w, h);
+  return w == 64u && h == 64u;
+}
+static_assert(CheckScaledDimsConstexpr());
+static_assert(ComputeScaledResolveDestRect(1280u, 720u, 2560u, 1440u, false, nullptr, false,
+                                           nullptr) == ScaledRect{0, 0, 2560, 1440});
 
 constexpr bool ApproxEq(float a, float b, float eps = 1e-5f) noexcept {
   const float d = a - b;
@@ -852,6 +869,121 @@ void TestPackRgba8ToRgbx8() {
   }
 }
 
+void TestComputeScaledAliasDims() {
+  struct ScaleCase {
+    uint32_t guest_w;
+    uint32_t guest_h;
+    uint32_t render_w;
+    uint32_t render_h;
+    uint32_t exp_w;
+    uint32_t exp_h;
+  };
+  const ScaleCase cases[] = {
+      // Full-screen 1280x720 aliases scale cleanly across 0.5x, 0.75x, 1x, 2x, 4x.
+      {1280u, 720u, 640u, 360u, 640u, 360u},
+      {1280u, 720u, 960u, 540u, 960u, 540u},
+      {1280u, 720u, 1280u, 720u, 1280u, 720u},
+      {1280u, 720u, 2560u, 1440u, 2560u, 1440u},
+      {1280u, 720u, 5120u, 2880u, 5120u, 2880u},
+      {1920u, 1080u, 2560u, 1440u, 2560u, 1440u},
+      // Smaller offscreen RTs stay at exact guest dimensions.
+      {64u, 64u, 2560u, 1440u, 64u, 64u},
+      {256u, 256u, 5120u, 2880u, 256u, 256u},
+      {320u, 180u, 640u, 360u, 320u, 180u},
+      {320u, 720u, 2560u, 1440u, 320u, 720u},
+      {1280u, 360u, 2560u, 1440u, 1280u, 360u},
+      {1u, 1u, 2560u, 1440u, 1u, 1u},
+      // Zero render extent falls back safely to guest dimensions.
+      {1280u, 720u, 0u, 1440u, 1280u, 720u},
+      {1280u, 720u, 2560u, 0u, 1280u, 720u},
+  };
+  for (const ScaleCase& c : cases) {
+    uint32_t out_w = 0xDEADBEEFu;
+    uint32_t out_h = 0xDEADBEEFu;
+    ComputeScaledAliasDims(c.guest_w, c.guest_h, c.render_w, c.render_h, out_w, out_h);
+    CHECK(out_w == c.exp_w);
+    CHECK(out_h == c.exp_h);
+  }
+}
+
+void TestComputeScaledResolveDestRect() {
+  // 1. Full rect (no src_rect, no dest_point) at 0.5x, 1x, 4x.
+  {
+    const ScaledRect r_half =
+        ComputeScaledResolveDestRect(1280u, 720u, 640u, 360u, false, nullptr, false, nullptr);
+    CHECK((r_half == ScaledRect{0, 0, 640, 360}));
+    const ScaledRect r_1x =
+        ComputeScaledResolveDestRect(1280u, 720u, 1280u, 720u, false, nullptr, false, nullptr);
+    CHECK((r_1x == ScaledRect{0, 0, 1280, 720}));
+    const ScaledRect r_4x =
+        ComputeScaledResolveDestRect(1280u, 720u, 5120u, 2880u, false, nullptr, false, nullptr);
+    CHECK((r_4x == ScaledRect{0, 0, 5120, 2880}));
+  }
+
+  // 2. Full-screen src_rect (EndTiling style) resolves to exact full scaled target.
+  {
+    const int32_t full_src[4] = {0, 0, 1280, 720};
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 640u, 360u, true, full_src, false, nullptr) ==
+           ScaledRect{0, 0, 640, 360}));
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 960u, 540u, true, full_src, false, nullptr) ==
+           ScaledRect{0, 0, 960, 540}));
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 5120u, 2880u, true, full_src, false,
+                                        nullptr) == ScaledRect{0, 0, 5120, 2880}));
+  }
+
+  // 3. Sub-rect + dest point scaled proportionally at 0.5x, 1x, 4x.
+  {
+    const int32_t src_rect[4] = {10, 20, 330, 200};  // 320x180
+    const int32_t dest_pt[2] = {100, 50};
+    const ScaledRect r_half =
+        ComputeScaledResolveDestRect(1280u, 720u, 640u, 360u, true, src_rect, true, dest_pt);
+    CHECK((r_half == ScaledRect{50, 25, 160, 90}));
+
+    const ScaledRect r_1x =
+        ComputeScaledResolveDestRect(1280u, 720u, 1280u, 720u, true, src_rect, true, dest_pt);
+    CHECK((r_1x == ScaledRect{100, 50, 320, 180}));
+
+    const ScaledRect r_4x =
+        ComputeScaledResolveDestRect(1280u, 720u, 5120u, 2880u, true, src_rect, true, dest_pt);
+    CHECK((r_4x == ScaledRect{400, 200, 1280, 720}));
+  }
+
+  // 4. Dest point only (fills remainder of destination).
+  {
+    const int32_t dest_pt[2] = {640, 360};
+    const ScaledRect r_4x =
+        ComputeScaledResolveDestRect(1280u, 720u, 5120u, 2880u, false, nullptr, true, dest_pt);
+    CHECK((r_4x == ScaledRect{2560, 1440, 2560, 1440}));
+  }
+
+  // 5. Clamped OOB coords, negative dest points, inverted rects, and zero dims.
+  {
+    const int32_t neg_pt[2] = {-50, -30};
+    const int32_t big_src[4] = {0, 0, 2000, 1000};
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 2560u, 1440u, true, big_src, true, neg_pt) ==
+           ScaledRect{0, 0, 2560, 1440}));
+
+    const int32_t oob_pt[2] = {1500, 100};
+    const int32_t small_src[4] = {0, 0, 100, 100};
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 2560u, 1440u, true, small_src, true, oob_pt) ==
+           ScaledRect{0, 0, 0, 0}));
+
+    const int32_t partial_pt[2] = {1180, 620};
+    const int32_t clip_src[4] = {0, 0, 400, 400};
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 2560u, 1440u, true, clip_src, true,
+                                        partial_pt) == ScaledRect{2360, 1240, 200, 200}));
+
+    const int32_t inv_src[4] = {300, 200, 100, 200};
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 1280u, 720u, true, inv_src, false, nullptr) ==
+           ScaledRect{0, 0, 0, 0}));
+
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 0u, 720u, false, nullptr, false, nullptr) ==
+           ScaledRect{0, 0, 0, 0}));
+    CHECK((ComputeScaledResolveDestRect(1280u, 720u, 1280u, 0u, false, nullptr, false, nullptr) ==
+           ScaledRect{0, 0, 0, 0}));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -864,6 +996,8 @@ int main() {
   TestCoalesceTextureUploads();
   TestParseSwapPostEffect();
   TestPackRgba8ToRgbx8();
+  TestComputeScaledAliasDims();
+  TestComputeScaledResolveDestRect();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

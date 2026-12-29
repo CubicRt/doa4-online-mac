@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -102,6 +103,13 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool IsGpuDiscardActive() const noexcept;
   rex::savestate::GpuDiscardStats GetGpuDiscardStats() const override;
   bool CaptureGuestOutput(rex::gpu::CapturedFrame& out) override;
+  bool ReadbackRtAliasToRgba8(uint32_t tex_addr,
+                              uint32_t target_w,
+                              uint32_t target_h,
+                              std::vector<uint8_t>& out_rgba8);
+  bool ReadbackRtAliasR32FBatch(std::span<const uint32_t> tex_addrs,
+                                std::vector<float>& out_values);
+  bool ReadbackDepthSampleR32F(uint32_t depth_tex_addr, float u, float v, float& out_depth);
   bool GetGpuTimingStats(rex::pace_stats::GpuTimingStats* out) const override;
 
  private:
@@ -145,13 +153,29 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   };
 
   struct PendingCapture {
+    enum class Kind : uint8_t {
+      kPresentOutput = 0,
+      kRtAliasRgba8,
+      kRtAliasR32FBatch,
+      kDepthSampleR32F,
+    };
+    Kind kind = Kind::kPresentOutput;
+    uint32_t tex_addr = 0u;
+    uint32_t target_w = 0u;
+    uint32_t target_h = 0u;
+    std::vector<uint32_t> batch_tex_addrs;
+    float sample_u = 0.0f;
+    float sample_v = 0.0f;
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<uint8_t> data;
+    std::vector<float> floats;
+    float depth = 1.0f;
     bool done = false;
     bool ok = false;
   };
 
+  bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
   void ServicePendingCaptureOnUiThread();
   void ReleaseSurfaceResources();
 

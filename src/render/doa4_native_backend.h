@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -108,6 +109,18 @@ class Doa4NativeBackend {
                             uint32_t& out_h,
                             std::vector<uint8_t>& out_rgbx,
                             NativePostEffect post_effect = NativePostEffect::kNone);
+  // Reads back a resolved RT alias on the UI thread into tightly packed RGBA8 at (target_w,
+  // target_h), blitting/resizing/converting as needed. Leaves `out_rgba8` untouched on failure.
+  bool ReadbackRtAliasRgba8(uint32_t tex_addr,
+                            uint32_t target_w,
+                            uint32_t target_h,
+                            std::vector<uint8_t>& out_rgba8);
+  // Downloads 1x1 R32_FLOAT texels from a batch of resolved RT aliases in a single GPU command
+  // buffer and fence wait. Returns false if no valid R32_FLOAT aliases exist in the batch.
+  bool ReadbackRtAliasR32FBatch(std::span<const uint32_t> tex_addrs,
+                                std::vector<float>& out_values);
+  // Downloads a single R32_FLOAT depth sample at normalized (u, v) from a resolved depth alias.
+  bool ReadbackDepthSampleR32F(uint32_t depth_tex_addr, float u, float v, float& out_depth);
   Stats GetStats() const noexcept;
 
  private:
@@ -324,6 +337,10 @@ class Doa4NativeBackend {
   bool EnsureVertexBuffers(uint32_t needed_bytes);
   bool EnsureBufferTransferBuffer(uint32_t needed_bytes);
   bool EnsureInline3DBuffers(uint32_t vb_bytes, uint32_t ib_bytes);
+  bool EnsureCaptureRgba8Texture(uint32_t width, uint32_t height);
+  bool EnsureDownloadTransferBuffer(SDL_GPUTransferBuffer** buf,
+                                    uint32_t* cap,
+                                    uint32_t needed_bytes);
 
   void StartPrewarmWorkers();
   void StopPrewarmWorkers();
@@ -352,6 +369,8 @@ class Doa4NativeBackend {
   uint32_t capture_rgba8_h_ = 0u;
   SDL_GPUTransferBuffer* capture_download_buf_ = nullptr;
   uint32_t capture_download_capacity_ = 0u;
+  SDL_GPUTransferBuffer* readback_r32f_buf_ = nullptr;
+  uint32_t readback_r32f_capacity_ = 0u;
   SDL_GPUTexture* white_tex_ = nullptr;
   SDL_GPUTexture* white_cube_ = nullptr;
   SDL_GPUTexture* white_3d_ = nullptr;

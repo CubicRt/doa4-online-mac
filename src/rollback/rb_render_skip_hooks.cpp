@@ -340,6 +340,9 @@ REX_HOOK_RAW(sub_824524A8) {
   const bool discard = rex::savestate::IsGpuDiscardActive();
   rsh::ScopedPhase prof(rs::Phase::kPostProcess, discard);
   if (rs::ShouldSkip(rsh::ActiveSkipMask(), rs::kPostProcess, discard)) return;
+  if (!discard && doa4::native_render::ActiveNativeDriver() != nullptr) {
+    doa4::native_render::CapturePhotoFocusDepthReadback(base);
+  }
   __imp__sub_824524A8(ctx, base);
 }
 

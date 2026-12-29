@@ -2,6 +2,7 @@
 // Standalone C++23 header with zero SDK or SDL dependencies; POSIX-testable.
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -697,6 +698,90 @@ inline bool PackRgba8ToRgbx8(const uint8_t* src,
     }
   }
   return true;
+}
+
+struct ScaledRect {
+  int32_t x = 0;
+  int32_t y = 0;
+  int32_t w = 0;
+  int32_t h = 0;
+  constexpr bool operator==(const ScaledRect&) const noexcept = default;
+};
+
+// Scales full-screen RT/depth aliases (>= 1280x720) to the native render resolution; preserves
+// smaller offscreen RTs at their exact guest dimensions.
+constexpr void ComputeScaledAliasDims(uint32_t guest_w,
+                                      uint32_t guest_h,
+                                      uint32_t render_w,
+                                      uint32_t render_h,
+                                      uint32_t& out_w,
+                                      uint32_t& out_h) noexcept {
+  if (guest_w >= 1280u && guest_h >= 720u && render_w > 0u && render_h > 0u) {
+    out_w = render_w;
+    out_h = render_h;
+    return;
+  }
+  out_w = guest_w;
+  out_h = guest_h;
+}
+
+// Computes a clamped destination rectangle in scaled alias pixels for a D3DDevice_Resolve command.
+constexpr ScaledRect ComputeScaledResolveDestRect(uint32_t guest_w,
+                                                  uint32_t guest_h,
+                                                  uint32_t alias_w,
+                                                  uint32_t alias_h,
+                                                  bool has_src_rect,
+                                                  const int32_t src_rect[4],
+                                                  bool has_dest_point,
+                                                  const int32_t dest_point[2]) noexcept {
+  constexpr uint32_t kMaxI32 = static_cast<uint32_t>(std::numeric_limits<int32_t>::max());
+  if (alias_w == 0u || alias_h == 0u || alias_w > kMaxI32 || alias_h > kMaxI32) {
+    return {};
+  }
+  if (!has_src_rect && !has_dest_point) {
+    return ScaledRect{0, 0, static_cast<int32_t>(alias_w), static_cast<int32_t>(alias_h)};
+  }
+  const int64_t eff_gw = static_cast<int64_t>(guest_w > 0u ? guest_w : alias_w);
+  const int64_t eff_gh = static_cast<int64_t>(guest_h > 0u ? guest_h : alias_h);
+  const int64_t gx0 = std::clamp<int64_t>(
+      (has_dest_point && dest_point != nullptr) ? static_cast<int64_t>(dest_point[0]) : 0, 0,
+      eff_gw);
+  const int64_t gy0 = std::clamp<int64_t>(
+      (has_dest_point && dest_point != nullptr) ? static_cast<int64_t>(dest_point[1]) : 0, 0,
+      eff_gh);
+  const int64_t rem_gw = eff_gw - gx0;
+  const int64_t rem_gh = eff_gh - gy0;
+  int64_t gw = rem_gw;
+  int64_t gh = rem_gh;
+  if (has_src_rect && src_rect != nullptr) {
+    gw = std::clamp<int64_t>(static_cast<int64_t>(src_rect[2]) - static_cast<int64_t>(src_rect[0]),
+                             0, rem_gw);
+    gh = std::clamp<int64_t>(static_cast<int64_t>(src_rect[3]) - static_cast<int64_t>(src_rect[1]),
+                             0, rem_gh);
+  }
+  if (gw <= 0 || gh <= 0) {
+    return {};
+  }
+  const uint64_t ux0 = static_cast<uint64_t>(gx0);
+  const uint64_t uy0 = static_cast<uint64_t>(gy0);
+  const uint64_t ux1 = static_cast<uint64_t>(gx0 + gw);
+  const uint64_t uy1 = static_cast<uint64_t>(gy0 + gh);
+  const uint64_t uden_w = static_cast<uint64_t>(eff_gw);
+  const uint64_t uden_h = static_cast<uint64_t>(eff_gh);
+  const uint64_t unum_w = static_cast<uint64_t>(alias_w);
+  const uint64_t unum_h = static_cast<uint64_t>(alias_h);
+  const auto scale_coord = [](uint64_t v, uint64_t num, uint64_t den) noexcept -> int32_t {
+    const uint64_t scaled = (v * num + (den / 2ull)) / den;
+    return static_cast<int32_t>(std::min<uint64_t>(scaled, num));
+  };
+  const int32_t ax0 = scale_coord(ux0, unum_w, uden_w);
+  const int32_t ay0 = scale_coord(uy0, unum_h, uden_h);
+  const int32_t ax1 = scale_coord(ux1, unum_w, uden_w);
+  const int32_t ay1 = scale_coord(uy1, unum_h, uden_h);
+  if (ax1 <= ax0 || ay1 <= ay0) {
+    return {};
+  }
+  return ScaledRect{ax0, ay0, ax1 - ax0, ay1 - ay0};
 }
 
 }  // namespace doa4::native_render

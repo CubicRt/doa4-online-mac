@@ -545,6 +545,143 @@ bool Untile2DFastDispatch(uint32_t bpb_log2,
   }
 }
 
+template <uint32_t kBpbLog2, rex::xenos::Endian kEndian>
+void Tile2DFast(uint8_t* dst_tiled,
+                const uint8_t* src_linear,
+                size_t src_row_bytes,
+                uint32_t width,
+                uint32_t height,
+                uint32_t tiled_pitch_texels) noexcept {
+  constexpr uint32_t kBpb = 1u << kBpbLog2;
+  const uint32_t pitch_tiles =
+      (tiled_pitch_texels >> 5u) + ((tiled_pitch_texels & 31u) != 0u ? 1u : 0u);
+
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint32_t macro_y = (y >> 5u) * pitch_tiles;
+    const uint32_t micro_y = ((y & 6u) << 2u) << kBpbLog2;
+    const uint32_t row_base = (macro_y << (kBpbLog2 + 7u)) + ((micro_y & ~0xFu) << 1u) +
+                              (micro_y & 0xFu) + ((y & 8u) << (3u + kBpbLog2)) + ((y & 1u) << 4u);
+    const uint32_t y16_off = (y & 16u) << 7u;
+    const uint32_t y8_shift = (y & 8u) >> 2u;
+    const uint8_t* src_row = src_linear + static_cast<size_t>(y) * src_row_bytes;
+
+    for (uint32_t x = 0u; x < width; ++x) {
+      const uint32_t macro_x = (x >> 5u) << (kBpbLog2 + 7u);
+      const uint32_t micro_x = (x & 7u) << kBpbLog2;
+      const uint32_t offset = row_base + macro_x + ((micro_x & ~0xFu) << 1u) + (micro_x & 0xFu);
+      const uint32_t byte_off = ((offset & ~0x1FFu) << 3u) + ((offset & 0x1C0u) << 2u) +
+                                (offset & 0x3Fu) + y16_off + (((y8_shift + (x >> 3u)) & 3u) << 6u);
+      CopySwapFixedBlock<kBpb, kEndian>(dst_tiled + byte_off,
+                                        src_row + static_cast<size_t>(x) * kBpb);
+    }
+  }
+}
+
+template <uint32_t kBpbLog2>
+void Tile2DFastByEndian(rex::xenos::Endian endian,
+                        uint8_t* dst_tiled,
+                        const uint8_t* src_linear,
+                        size_t src_row_bytes,
+                        uint32_t width,
+                        uint32_t height,
+                        uint32_t tiled_pitch_texels) noexcept {
+  switch (endian) {
+    case rex::xenos::Endian::kNone:
+      Tile2DFast<kBpbLog2, rex::xenos::Endian::kNone>(dst_tiled, src_linear, src_row_bytes, width,
+                                                      height, tiled_pitch_texels);
+      return;
+    case rex::xenos::Endian::k8in16:
+      Tile2DFast<kBpbLog2, rex::xenos::Endian::k8in16>(dst_tiled, src_linear, src_row_bytes, width,
+                                                       height, tiled_pitch_texels);
+      return;
+    case rex::xenos::Endian::k8in32:
+      Tile2DFast<kBpbLog2, rex::xenos::Endian::k8in32>(dst_tiled, src_linear, src_row_bytes, width,
+                                                       height, tiled_pitch_texels);
+      return;
+    case rex::xenos::Endian::k16in32:
+      Tile2DFast<kBpbLog2, rex::xenos::Endian::k16in32>(dst_tiled, src_linear, src_row_bytes, width,
+                                                        height, tiled_pitch_texels);
+      return;
+    default:
+      Tile2DFast<kBpbLog2, rex::xenos::Endian::kNone>(dst_tiled, src_linear, src_row_bytes, width,
+                                                      height, tiled_pitch_texels);
+      return;
+  }
+}
+
+bool Tile2DFastDispatch(uint32_t bpb_log2,
+                        uint32_t endian_mode,
+                        uint8_t* dst_tiled,
+                        size_t dst_tiled_bytes,
+                        const uint8_t* src_linear,
+                        size_t src_row_bytes,
+                        uint32_t width,
+                        uint32_t height,
+                        uint32_t tiled_pitch_texels) noexcept {
+  if (bpb_log2 > 4u || endian_mode > 3u) {
+    return false;
+  }
+  if (width == 0u || height == 0u) {
+    return true;
+  }
+  if (dst_tiled == nullptr || src_linear == nullptr) {
+    return false;
+  }
+  if (static_cast<size_t>(width) > (std::numeric_limits<size_t>::max() >> bpb_log2)) {
+    return false;
+  }
+  const size_t min_row_bytes = static_cast<size_t>(width) << bpb_log2;
+  if (src_row_bytes < min_row_bytes) {
+    return false;
+  }
+  if (height > 1u &&
+      static_cast<size_t>(height - 1u) >
+          (std::numeric_limits<size_t>::max() - min_row_bytes) / src_row_bytes) {
+    return false;
+  }
+  const uint64_t pitch_tiles =
+      static_cast<uint64_t>(tiled_pitch_texels >> 5u) + ((tiled_pitch_texels & 31u) != 0u ? 1u : 0u);
+  if (pitch_tiles == 0u || static_cast<uint64_t>(width) > pitch_tiles * 32ULL) {
+    return false;
+  }
+  const uint64_t max_macro_idx =
+      (static_cast<uint64_t>(width - 1u) >> 5u) +
+      (static_cast<uint64_t>(height - 1u) >> 5u) * pitch_tiles;
+  if (max_macro_idx >= (uint64_t{1u} << (21u - bpb_log2))) {
+    return false;
+  }
+  const uint32_t needed_bytes =
+      rex::xenos::GetTiledAddressUpperBound2D(width, height, tiled_pitch_texels, bpb_log2);
+  if (needed_bytes == 0u || dst_tiled_bytes < static_cast<size_t>(needed_bytes)) {
+    return false;
+  }
+  const auto endian = static_cast<rex::xenos::Endian>(endian_mode);
+  switch (bpb_log2) {
+    case 0u:
+      Tile2DFastByEndian<0u>(endian, dst_tiled, src_linear, src_row_bytes, width, height,
+                             tiled_pitch_texels);
+      return true;
+    case 1u:
+      Tile2DFastByEndian<1u>(endian, dst_tiled, src_linear, src_row_bytes, width, height,
+                             tiled_pitch_texels);
+      return true;
+    case 2u:
+      Tile2DFastByEndian<2u>(endian, dst_tiled, src_linear, src_row_bytes, width, height,
+                             tiled_pitch_texels);
+      return true;
+    case 3u:
+      Tile2DFastByEndian<3u>(endian, dst_tiled, src_linear, src_row_bytes, width, height,
+                             tiled_pitch_texels);
+      return true;
+    case 4u:
+      Tile2DFastByEndian<4u>(endian, dst_tiled, src_linear, src_row_bytes, width, height,
+                             tiled_pitch_texels);
+      return true;
+    default:
+      return false;
+  }
+}
+
 void Unpack16ToRgba8(UnpackKind kind,
                      const uint8_t* src,
                      uint8_t* dst,
@@ -1806,6 +1943,84 @@ bool Untile2DBlocksFast(uint32_t bpb_log2,
                         uint32_t input_pitch) noexcept {
   return Untile2DFastDispatch(bpb_log2, static_cast<rex::xenos::Endian>(endian_mode), dst,
                               dst_row_bytes, src, offset_x, offset_y, width, height, input_pitch);
+}
+
+bool Tile2DBlocksFast(uint32_t bpb_log2,
+                      uint32_t endian_mode,
+                      uint8_t* dst_tiled,
+                      size_t dst_tiled_bytes,
+                      const uint8_t* src_linear,
+                      size_t src_row_bytes,
+                      uint32_t width,
+                      uint32_t height,
+                      uint32_t tiled_pitch_texels) noexcept {
+  return Tile2DFastDispatch(bpb_log2, endian_mode, dst_tiled, dst_tiled_bytes, src_linear,
+                            src_row_bytes, width, height, tiled_pitch_texels);
+}
+
+size_t ComputeXenosArgb8888TiledBytes(uint32_t width, uint32_t height) noexcept {
+  if (width == 0u || height == 0u || width > 0xFFFFFFE0u || height > 0xFFFFFFE0u) {
+    return 0u;
+  }
+  const uint32_t pitch_aligned = (width + 31u) & ~31u;
+  const uint64_t pitch_tiles = static_cast<uint64_t>(pitch_aligned >> 5u);
+  const uint64_t max_macro_idx =
+      (static_cast<uint64_t>(width - 1u) >> 5u) +
+      (static_cast<uint64_t>(height - 1u) >> 5u) * pitch_tiles;
+  if (max_macro_idx >= (uint64_t{1u} << 19u)) {
+    return 0u;
+  }
+  const uint32_t ub = rex::xenos::GetTiledAddressUpperBound2D(width, height, pitch_aligned, 2u);
+  return static_cast<size_t>(ub);
+}
+
+bool PackRgba8ToXenosArgb8888Tiled(const uint8_t* src_rgba8,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint8_t* dst_tiled,
+                                   size_t dst_tiled_bytes) noexcept {
+  if (src_rgba8 == nullptr || dst_tiled == nullptr || width == 0u || height == 0u) {
+    return false;
+  }
+  const size_t needed_bytes = ComputeXenosArgb8888TiledBytes(width, height);
+  if (needed_bytes == 0u || dst_tiled_bytes < needed_bytes) {
+    return false;
+  }
+  const uint64_t src_row_bytes_u64 = static_cast<uint64_t>(width) * 4ull;
+  if (src_row_bytes_u64 > std::numeric_limits<size_t>::max() / static_cast<uint64_t>(height)) {
+    return false;
+  }
+  const size_t src_row_bytes = static_cast<size_t>(src_row_bytes_u64);
+  const uint32_t pitch_aligned = (width + 31u) & ~31u;
+  const uint32_t pitch_tiles = pitch_aligned >> 5u;
+
+  // Single-pass 2D Xenos tiling (bpb_log2 = 2) packing host [R, G, B, A] into Xenos 0x18280186
+  // big-endian [A, R, G, B] guest RAM layout (exact inverse of Untile2DBlocksFast(2, 2) + BGRA
+  // swizzle, and exact byte layout expected by savemenu_ConvertTextureToBmp24).
+  for (uint32_t y = 0u; y < height; ++y) {
+    const uint32_t macro_y = (y >> 5u) * pitch_tiles;
+    const uint32_t micro_y = ((y & 6u) << 2u) << 2u;
+    const uint32_t row_base = (macro_y << 9u) + ((micro_y & ~0xFu) << 1u) + (micro_y & 0xFu) +
+                              ((y & 8u) << 5u) + ((y & 1u) << 4u);
+    const uint32_t y16_off = (y & 16u) << 7u;
+    const uint32_t y8_shift = (y & 8u) >> 2u;
+    const uint8_t* src_row = src_rgba8 + static_cast<size_t>(y) * src_row_bytes;
+
+    for (uint32_t x = 0u; x < width; ++x) {
+      const uint32_t macro_x = (x >> 5u) << 9u;
+      const uint32_t micro_x = (x & 7u) << 2u;
+      const uint32_t offset = row_base + macro_x + ((micro_x & ~0xFu) << 1u) + (micro_x & 0xFu);
+      const uint32_t byte_off = ((offset & ~0x1FFu) << 3u) + ((offset & 0x1C0u) << 2u) +
+                                (offset & 0x3Fu) + y16_off + (((y8_shift + (x >> 3u)) & 3u) << 6u);
+      const uint8_t* p = src_row + static_cast<size_t>(x) * 4u;
+      uint8_t* d = dst_tiled + byte_off;
+      d[0] = p[3];  // A
+      d[1] = p[0];  // R
+      d[2] = p[1];  // G
+      d[3] = p[2];  // B
+    }
+  }
+  return true;
 }
 
 }  // namespace doa4::native_render

@@ -1,6 +1,7 @@
 #include "render/doa4_native_capture.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -30,6 +31,7 @@
 #include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_texture.h"
 #include "render/doa4_native_ucode_hlsl.h"
+#include "rollback/rb_announce.h"
 
 namespace doa4::native_render {
 namespace {
@@ -88,6 +90,20 @@ constexpr size_t kMaxInlineIbFrameIndices = 4u * 1024u * 1024u;
 constexpr size_t kMaxStreamingIbRawBytes = 16u * 1024u * 1024u;
 constexpr uint32_t kFetchDescCacheSize = 512u;
 constexpr uint32_t kVertexDeclCacheSize = 128u;
+
+// Verified DOA4 Photo Mode / Album guest globals & SaveMenuState offsets (re/ Round 34).
+constexpr uint32_t kSaveMenuBuildSaveImageOffset = 0x0Cu;
+constexpr uint32_t kSaveMenuThumbnailsEnabledOffset = 0x14u;
+constexpr uint32_t kGlobalPhotoAutofocusTextures = 0x830C5630u;  // 2 sets x 55 D3dTexture*
+constexpr uint32_t kPhotoAutofocusPointCount = 55u;
+constexpr uint32_t kGlobalPhotoFocusDepthTexture = 0x830C583Cu;
+constexpr uint32_t kGlobalPhotoAutofocusSetIndex = 0x830C5898u;
+constexpr uint32_t kGlobalPhotoFocusAnchorY = 0x83101374u;
+constexpr uint32_t kGlobalPhotoFocusAnchorX = 0x831013C8u;
+constexpr uint32_t kGlobalSaveThumbnailTexture = 0x831A4F18u;
+constexpr uint32_t kGlobalSceneDepthTexture = 0x831A6090u;
+constexpr uint32_t kGlobalPhotoFocusDepthReadPending = 0x831A60CCu;
+constexpr uint32_t kGlobalSubframeAccumTexture = 0x831A636Cu;
 
 std::atomic<uint64_t> g_capture_tex_failed{0u};
 std::atomic<uint32_t> g_capture_tex_fail_logged{0u};
@@ -3571,6 +3587,175 @@ void CaptureReset() {
 
 uint64_t CaptureGetTexFailedCount() noexcept {
   return g_capture_tex_failed.load(std::memory_order_relaxed);
+}
+
+void CapturePhotoSaveMenuReadback(uint8_t* base, uint32_t menu_va, uint32_t state) {
+  Doa4NativeGraphicsDriver* driver = ActiveNativeDriver();
+  if (driver == nullptr || base == nullptr || menu_va == 0u || state != 3u) {
+    return;
+  }
+  if (driver->IsGpuDiscardActive() || rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  rex::IPhysicalMemory* phys = driver->PhysicalMemory();
+  if (phys == nullptr || !doa4::sdk::IsGuestMapped(menu_va, 0x18u, false)) {
+    return;
+  }
+  const int32_t build_save_image =
+      LoadBeI32(rex::memory::GuestPtr(base, menu_va + kSaveMenuBuildSaveImageOffset));
+  const int32_t thumbnails_enabled =
+      LoadBeI32(rex::memory::GuestPtr(base, menu_va + kSaveMenuThumbnailsEnabledOffset));
+  if (build_save_image == 0 || thumbnails_enabled == 0) {
+    return;
+  }
+
+  auto readback_argb8888_tex = [&](uint32_t tex_va, uint32_t fallback_w, uint32_t fallback_h) {
+    if (tex_va == 0u || !doa4::sdk::IsGuestMapped(tex_va, 0x28u, false)) {
+      return;
+    }
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    ReadGuestTexDims(base, tex_va, w, h);
+    if (w == 0u || h == 0u) {
+      w = fallback_w;
+      h = fallback_h;
+    }
+    const uint32_t raw_base =
+        LoadBeU32(rex::memory::GuestPtr(base, tex_va + kTexFetchBaseAddrOffset)) & 0xFFFFF000u;
+    if (raw_base == 0u) {
+      return;
+    }
+    const uint32_t phys_base = GuestVaToPhys(raw_base);
+    const size_t tiled_bytes = ComputeXenosArgb8888TiledBytes(w, h);
+    if (tiled_bytes == 0u || tiled_bytes > kPhysicalMemWindowBytes) {
+      return;
+    }
+    std::vector<uint8_t> rgba8;
+    if (!driver->ReadbackRtAliasToRgba8(tex_va, w, h, rgba8)) {
+      return;
+    }
+    std::vector<uint8_t> tiled(tiled_bytes, 0u);
+    if (!PackRgba8ToXenosArgb8888Tiled(rgba8.data(), w, h, tiled.data(), tiled.size())) {
+      return;
+    }
+    auto span = phys->GetWritablePhysicalSpan(
+        rex::PhysicalRange{phys_base, static_cast<uint32_t>(tiled.size())});
+    if (!span) {
+      return;
+    }
+    DOA4_RB_ANNOUNCE(span->data(), tiled.size());
+    std::memcpy(span->data(), tiled.data(), tiled.size());
+  };
+
+  const uint32_t thumb_va = LoadBeU32(rex::memory::GuestPtr(base, kGlobalSaveThumbnailTexture));
+  readback_argb8888_tex(thumb_va, 64u, 64u);
+  const uint32_t accum_va = LoadBeU32(rex::memory::GuestPtr(base, kGlobalSubframeAccumTexture));
+  readback_argb8888_tex(accum_va, kDefaultRtWidth, kDefaultRtHeight);
+}
+
+void CapturePhotoAutofocusReadback(uint8_t* base) {
+  Doa4NativeGraphicsDriver* driver = ActiveNativeDriver();
+  if (driver == nullptr || base == nullptr) {
+    return;
+  }
+  if (driver->IsGpuDiscardActive() || rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  rex::IPhysicalMemory* phys = driver->PhysicalMemory();
+  if (phys == nullptr) {
+    return;
+  }
+  const uint32_t cur_set = LoadBeU32(rex::memory::GuestPtr(base, kGlobalPhotoAutofocusSetIndex));
+  const uint32_t read_set = (cur_set ^ 1u) & 1u;
+  const uint32_t table_base =
+      kGlobalPhotoAutofocusTextures + read_set * kPhotoAutofocusPointCount * 4u;
+
+  std::array<uint32_t, kPhotoAutofocusPointCount> tex_addrs{};
+  uint32_t non_null = 0u;
+  for (uint32_t i = 0u; i < kPhotoAutofocusPointCount; ++i) {
+    tex_addrs[i] = LoadBeU32(rex::memory::GuestPtr(base, table_base + i * 4u));
+    if (tex_addrs[i] != 0u) {
+      ++non_null;
+    }
+  }
+  if (non_null == 0u) {
+    return;
+  }
+
+  std::vector<float> values;
+  if (!driver->ReadbackRtAliasR32FBatch(tex_addrs, values) ||
+      values.size() != kPhotoAutofocusPointCount) {
+    return;
+  }
+
+  for (uint32_t i = 0u; i < kPhotoAutofocusPointCount; ++i) {
+    const uint32_t tex_va = tex_addrs[i];
+    if (tex_va == 0u || !doa4::sdk::IsGuestMapped(tex_va, 0x28u, false)) {
+      continue;
+    }
+    const uint32_t raw_base =
+        LoadBeU32(rex::memory::GuestPtr(base, tex_va + kTexFetchBaseAddrOffset)) & 0xFFFFF000u;
+    if (raw_base == 0u) {
+      continue;
+    }
+    const uint32_t phys_base = GuestVaToPhys(raw_base);
+    auto span = phys->GetWritablePhysicalSpan(rex::PhysicalRange{phys_base, 4u});
+    if (!span) {
+      continue;
+    }
+    const uint32_t be_val = PackR32FloatToXenosBe32(values[i]);
+    DOA4_RB_ANNOUNCE(span->data(), sizeof(be_val));
+    std::memcpy(span->data(), &be_val, sizeof(be_val));
+  }
+}
+
+void CapturePhotoFocusDepthReadback(uint8_t* base) {
+  Doa4NativeGraphicsDriver* driver = ActiveNativeDriver();
+  if (driver == nullptr || base == nullptr) {
+    return;
+  }
+  if (driver->IsGpuDiscardActive() || rex::savestate::IsGpuDiscardActive()) {
+    return;
+  }
+  rex::IPhysicalMemory* phys = driver->PhysicalMemory();
+  if (phys == nullptr) {
+    return;
+  }
+  const uint32_t pending =
+      LoadBeU32(rex::memory::GuestPtr(base, kGlobalPhotoFocusDepthReadPending));
+  if (pending == 0u) {
+    return;
+  }
+  const uint32_t scene_depth_va = LoadBeU32(rex::memory::GuestPtr(base, kGlobalSceneDepthTexture));
+  const uint32_t focus_depth_va =
+      LoadBeU32(rex::memory::GuestPtr(base, kGlobalPhotoFocusDepthTexture));
+  if (scene_depth_va == 0u || focus_depth_va == 0u ||
+      !doa4::sdk::IsGuestMapped(focus_depth_va, 0x28u, false)) {
+    return;
+  }
+  const uint32_t raw_base =
+      LoadBeU32(rex::memory::GuestPtr(base, focus_depth_va + kTexFetchBaseAddrOffset)) &
+      0xFFFFF000u;
+  if (raw_base == 0u) {
+    return;
+  }
+  const uint32_t phys_base = GuestVaToPhys(raw_base);
+  const int32_t anchor_x = LoadBeI32(rex::memory::GuestPtr(base, kGlobalPhotoFocusAnchorX));
+  const int32_t anchor_y = LoadBeI32(rex::memory::GuestPtr(base, kGlobalPhotoFocusAnchorY));
+  const float u = std::clamp(static_cast<float>(anchor_x) / 1280.0f, 0.0f, 1.0f);
+  const float v = std::clamp(static_cast<float>(anchor_y) / 720.0f, 0.0f, 1.0f);
+
+  float depth_val = 1.0f;
+  if (!driver->ReadbackDepthSampleR32F(scene_depth_va, u, v, depth_val)) {
+    return;
+  }
+  auto span = phys->GetWritablePhysicalSpan(rex::PhysicalRange{phys_base, 4u});
+  if (!span) {
+    return;
+  }
+  const uint32_t be_val = PackR32FloatToXenosBe32(depth_val);
+  DOA4_RB_ANNOUNCE(span->data(), sizeof(be_val));
+  std::memcpy(span->data(), &be_val, sizeof(be_val));
 }
 
 CaptureTelemetry CaptureGetTelemetry() noexcept {

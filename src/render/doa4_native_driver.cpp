@@ -367,12 +367,32 @@ void Doa4NativeGraphicsDriver::ServicePendingCaptureOnUiThread() {
   uint32_t w = 0u;
   uint32_t h = 0u;
   std::vector<uint8_t> data;
-  const bool ok = backend_.CapturePresentOutput(w, h, data, GetPostEffect());
+  std::vector<float> floats;
+  float depth = 1.0f;
+  bool ok = false;
+  switch (req->kind) {
+    case PendingCapture::Kind::kPresentOutput:
+      ok = backend_.CapturePresentOutput(w, h, data, GetPostEffect());
+      break;
+    case PendingCapture::Kind::kRtAliasRgba8:
+      ok = backend_.ReadbackRtAliasRgba8(req->tex_addr, req->target_w, req->target_h, data);
+      w = req->target_w;
+      h = req->target_h;
+      break;
+    case PendingCapture::Kind::kRtAliasR32FBatch:
+      ok = backend_.ReadbackRtAliasR32FBatch(req->batch_tex_addrs, floats);
+      break;
+    case PendingCapture::Kind::kDepthSampleR32F:
+      ok = backend_.ReadbackDepthSampleR32F(req->tex_addr, req->sample_u, req->sample_v, depth);
+      break;
+  }
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     req->width = w;
     req->height = h;
     req->data = std::move(data);
+    req->floats = std::move(floats);
+    req->depth = depth;
     req->ok = ok;
     req->done = true;
     if (active_capture_ == req) {
@@ -1076,13 +1096,16 @@ rex::savestate::GpuDiscardStats Doa4NativeGraphicsDriver::GetGpuDiscardStats() c
   };
 }
 
-bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) {
+bool Doa4NativeGraphicsDriver::DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req) {
+  if (!req) {
+    return false;
+  }
   bool is_ui_thread = false;
   bool ready = false;
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    is_ui_thread = (ui_thread_id_ != std::thread::id{} &&
-                    std::this_thread::get_id() == ui_thread_id_);
+    is_ui_thread =
+        (ui_thread_id_ != std::thread::id{} && std::this_thread::get_id() == ui_thread_id_);
     ready = capture_device_ready_ && !capture_shutdown_;
   }
   if (!ready) {
@@ -1094,21 +1117,30 @@ bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) 
     if (in_present_ || !device_) {
       return false;
     }
-    uint32_t w = 0u;
-    uint32_t h = 0u;
-    std::vector<uint8_t> data;
-    if (!backend_.CapturePresentOutput(w, h, data, GetPostEffect())) {
-      return false;
+    switch (req->kind) {
+      case PendingCapture::Kind::kPresentOutput:
+        req->ok = backend_.CapturePresentOutput(req->width, req->height, req->data, GetPostEffect());
+        break;
+      case PendingCapture::Kind::kRtAliasRgba8:
+        req->ok =
+            backend_.ReadbackRtAliasRgba8(req->tex_addr, req->target_w, req->target_h, req->data);
+        req->width = req->target_w;
+        req->height = req->target_h;
+        break;
+      case PendingCapture::Kind::kRtAliasR32FBatch:
+        req->ok = backend_.ReadbackRtAliasR32FBatch(req->batch_tex_addrs, req->floats);
+        break;
+      case PendingCapture::Kind::kDepthSampleR32F:
+        req->ok =
+            backend_.ReadbackDepthSampleR32F(req->tex_addr, req->sample_u, req->sample_v, req->depth);
+        break;
     }
-    out.width = w;
-    out.height = h;
-    out.stride = static_cast<size_t>(w) * 4u;
-    out.data = std::move(data);
-    return true;
+    req->done = true;
+    return req->ok;
   }
 
+  DOA4_RB_WAIT(4);
   std::lock_guard<std::mutex> caller_lock(capture_caller_mutex_);
-  auto req = std::make_shared<PendingCapture>();
   {
     std::unique_lock<std::mutex> lock(capture_mutex_);
     if (capture_shutdown_ || !capture_device_ready_) {
@@ -1126,8 +1158,16 @@ bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) 
       return false;
     }
   }
+  return req->ok;
+}
 
-  if (!req->ok || req->width == 0u || req->height == 0u ||
+bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) {
+  auto req = std::make_shared<PendingCapture>();
+  req->kind = PendingCapture::Kind::kPresentOutput;
+  if (!DispatchCaptureRequest(req)) {
+    return false;
+  }
+  if (req->width == 0u || req->height == 0u ||
       req->data.size() !=
           static_cast<size_t>(req->width) * static_cast<size_t>(req->height) * 4u) {
     return false;
@@ -1136,6 +1176,67 @@ bool Doa4NativeGraphicsDriver::CaptureGuestOutput(rex::gpu::CapturedFrame& out) 
   out.height = req->height;
   out.stride = static_cast<size_t>(req->width) * 4u;
   out.data = std::move(req->data);
+  return true;
+}
+
+bool Doa4NativeGraphicsDriver::ReadbackRtAliasToRgba8(uint32_t tex_addr,
+                                                      uint32_t target_w,
+                                                      uint32_t target_h,
+                                                      std::vector<uint8_t>& out_rgba8) {
+  if (tex_addr == 0u || target_w == 0u || target_h == 0u || IsGpuDiscardActive()) {
+    return false;
+  }
+  auto req = std::make_shared<PendingCapture>();
+  req->kind = PendingCapture::Kind::kRtAliasRgba8;
+  req->tex_addr = tex_addr;
+  req->target_w = target_w;
+  req->target_h = target_h;
+  if (!DispatchCaptureRequest(req)) {
+    return false;
+  }
+  const uint64_t expected_bytes =
+      static_cast<uint64_t>(target_w) * static_cast<uint64_t>(target_h) * 4ull;
+  if (req->data.size() != expected_bytes) {
+    return false;
+  }
+  out_rgba8 = std::move(req->data);
+  return true;
+}
+
+bool Doa4NativeGraphicsDriver::ReadbackRtAliasR32FBatch(std::span<const uint32_t> tex_addrs,
+                                                        std::vector<float>& out_values) {
+  if (tex_addrs.empty() || IsGpuDiscardActive()) {
+    return false;
+  }
+  auto req = std::make_shared<PendingCapture>();
+  req->kind = PendingCapture::Kind::kRtAliasR32FBatch;
+  req->batch_tex_addrs.assign(tex_addrs.begin(), tex_addrs.end());
+  if (!DispatchCaptureRequest(req)) {
+    return false;
+  }
+  if (req->floats.size() != tex_addrs.size()) {
+    return false;
+  }
+  out_values = std::move(req->floats);
+  return true;
+}
+
+bool Doa4NativeGraphicsDriver::ReadbackDepthSampleR32F(uint32_t depth_tex_addr,
+                                                       float u,
+                                                       float v,
+                                                       float& out_depth) {
+  if (depth_tex_addr == 0u || IsGpuDiscardActive()) {
+    return false;
+  }
+  auto req = std::make_shared<PendingCapture>();
+  req->kind = PendingCapture::Kind::kDepthSampleR32F;
+  req->tex_addr = depth_tex_addr;
+  req->sample_u = u;
+  req->sample_v = v;
+  if (!DispatchCaptureRequest(req)) {
+    return false;
+  }
+  out_depth = req->depth;
   return true;
 }
 
