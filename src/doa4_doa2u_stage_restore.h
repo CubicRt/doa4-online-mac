@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "doa4_doa2u_stage_guards.h"
+#include "doa4_doa2u_stage_rollback.h"
 #include "doa4_doa2u_vbuf_ring.h"
+#include "rollback/rb_announce.h"
 
 namespace doa4::doa2u_stages {
 
@@ -19,8 +21,8 @@ inline uint16_t ReadBe16(const uint8_t* base, uint32_t addr) {
   return static_cast<uint16_t>((uint32_t(base[addr]) << 8) | uint32_t(base[addr + 1u]));
 }
 inline void WriteBe16(uint8_t* base, uint32_t addr, uint16_t v) {
-  base[addr] = static_cast<uint8_t>(v >> 8);
-  base[addr + 1u] = static_cast<uint8_t>(v);
+  DOA4_RB_ANNOUNCE(base + addr, 2u);
+  base[addr] = static_cast<uint8_t>(v >> 8), base[addr + 1u] = static_cast<uint8_t>(v);
 }
 
 // Where the game keeps it. A test sets its own places.
@@ -78,7 +80,10 @@ struct StageWalls {
     if (!guards::WallSourceStillLoaded(base, source, mapped)) return false;
     const uint32_t edges = p4 + w.edge_start * 12u, verts = p3 + w.vert_start * 12u;
     if (!mapped(edges, w.edge_count * 12u) || !mapped(verts, w.vert_count * 12u)) return false;
-    for (uint32_t i = 0; i < w.edge_count; ++i) base[edges + i * 12u + 11u] = on ? w.orig_mat11[i] : uint8_t(0);
+    for (uint32_t i = 0; i < w.edge_count; ++i) {
+      DOA4_RB_ANNOUNCE(base + edges + i * 12u + 11u, 1u);
+      base[edges + i * 12u + 11u] = on ? w.orig_mat11[i] : uint8_t(0);
+    }
     static constexpr float kParked[3] = {9999.0f, -500.0f, 9999.0f};  // far outside every arena
     for (uint32_t i = 0; i < w.vert_count * 3u; ++i) {
       guards::WriteBeFloat(base, verts + i * 4u, on ? w.orig_verts[i] : kParked[i % 3u]);
@@ -99,10 +104,15 @@ struct StageWalls {
       const uint32_t at = rim_p4 + e.edge_idx * 12u;
       if (e.edge_idx >= rim_ne || !mapped(at, 12u)) continue;
       if (on) {
+        DOA4_RB_ANNOUNCE(base + at, 12u);
         std::memcpy(base + at, e.orig_bytes, 12u);
         // The active collision class, which the game fills in when it takes over the walls.
-        if (base[at + 11u] == 0u) base[at + 11u] = e.orig_bytes[7];
+        if (base[at + 11u] == 0u) {
+          DOA4_RB_ANNOUNCE(base + at + 11u, 1u);
+          base[at + 11u] = e.orig_bytes[7];
+        }
       } else {
+        DOA4_RB_ANNOUNCE(base + at, 12u);
         std::memset(base + at, 0, 12u);
       }
     }
@@ -114,6 +124,67 @@ struct StageWalls {
   bool AllOn(uint8_t* base, MappedFn mapped) {
     bool wrote = Set(base, snowman, true, mapped);
     for (PropWall& w : crystals) wrote = Set(base, w, true, mapped) || wrote;
+    return wrote;
+  }
+
+  template <typename MappedFn>
+  bool PropMatchesGuest(const uint8_t* base, const PropWall& w, bool on, MappedFn mapped) const {
+    if (base == nullptr || p3 == 0u || p4 == 0u || w.edge_count == 0u || w.edge_start + w.edge_count > ne) return true;
+    if (w.orig_mat11.size() != w.edge_count || w.orig_verts.size() != w.vert_count * 3u) return true;
+    if (!guards::WallSourceStillLoaded(base, source, mapped)) return true;
+    const uint32_t edges = p4 + w.edge_start * 12u, verts = p3 + w.vert_start * 12u;
+    if (!mapped(edges, w.edge_count * 12u) || !mapped(verts, w.vert_count * 12u)) return true;
+    for (uint32_t i = 0; i < w.edge_count; ++i) {
+      const uint8_t want = on ? w.orig_mat11[i] : uint8_t(0);
+      if (base[edges + i * 12u + 11u] != want) return false;
+    }
+    static constexpr float kParked[3] = {9999.0f, -500.0f, 9999.0f};
+    for (uint32_t i = 0; i < w.vert_count * 3u; ++i) {
+      const float want = on ? w.orig_verts[i] : kParked[i % 3u];
+      if (guards::ReadBeFloat(base, verts + i * 4u) != want) return false;
+    }
+    return true;
+  }
+
+  template <typename MappedFn>
+  bool RimMatchesGuest(const uint8_t* base, bool on, MappedFn mapped) const {
+    if (base == nullptr || rim_p4 == 0u || rim.empty()) return true;
+    if (!guards::WallSourceStillLoaded(base, rim_source, mapped)) return true;
+    for (const RimEdge& e : rim) {
+      const uint32_t at = rim_p4 + e.edge_idx * 12u;
+      if (e.edge_idx >= rim_ne || !mapped(at, 12u)) continue;
+      if (on) {
+        if (std::memcmp(base + at, e.orig_bytes, 11u) != 0) return false;
+        const uint8_t want11 = e.orig_bytes[11] != 0u ? e.orig_bytes[11] : e.orig_bytes[7];
+        if (base[at + 11u] != want11) return false;
+      } else {
+        static constexpr uint8_t kZero[12]{};
+        if (std::memcmp(base + at, kZero, 12u) != 0) return false;
+      }
+    }
+    return true;
+  }
+
+  // Re-syncs snowman, crystal, and cliff-rim walls against a rollback snapshot whenever host .off flags
+  // or guest edge/vertex bytes disagree with the snapshot. Returns true if any guest bytes were written.
+  template <typename MappedFn>
+  bool SyncFromSnap(uint8_t* base, const RollbackSnap& snap, MappedFn mapped) {
+    if (base == nullptr) return false;
+    bool wrote = false;
+    auto sync_prop = [&](PropWall& w, bool off) {
+      const bool on = !off;
+      const bool mismatch = (w.off != off) || !PropMatchesGuest(base, w, on, mapped);
+      if (!mismatch) return;
+      if (on) w.off = true;  // allow Set() to rewrite guest bytes when they drifted while w.off was false
+      wrote = Set(base, w, on, mapped) || wrote;
+    };
+    sync_prop(snowman, snap.walls_snowman_off);
+    for (size_t ci = 0; ci < 5u; ++ci) sync_prop(crystals[ci], snap.walls_crystal_off[ci]);
+    const bool rim_on = !snap.walls_rim_off;
+    if ((rim_off != snap.walls_rim_off) || !RimMatchesGuest(base, rim_on, mapped)) {
+      if (rim_on) rim_off = true;
+      wrote = SetRim(base, rim_on, mapped) || wrote;
+    }
     return wrote;
   }
 
@@ -180,6 +251,7 @@ struct StageSwap {
       if (base[st] == kIdle) {
         if (base[st + 3u] != id) continue;
         if (!SlotFilesMatch(base, s, id)) {
+          DOA4_RB_ANNOUNCE(base + st + 2u, 1u);
           base[st + 2u] = kNone;
           continue;
         }
@@ -202,6 +274,7 @@ struct StageSwap {
       slot_files[s][0] = t;
       slot_files[s][1] = d;
     } else if (state >= 5u && state <= 7u && (slot_files[s][0] != t || slot_files[s][1] != d)) {
+      DOA4_RB_ANNOUNCE(base + st + 2u, 1u);
       base[st + 2u] = kNone;
       return true;
     }
@@ -240,8 +313,11 @@ struct StageSwap {
   }
   bool PutRowsBack(uint8_t* base) {
     if (!rows_held) return false;
+    DOA4_RB_ANNOUNCE(base + EnvAt(stage), own_env.size());
     std::memcpy(base + EnvAt(stage), own_env.data(), own_env.size());
+    DOA4_RB_ANNOUNCE(base + WorldEnvAt(stage), own_world_env.size());
     std::memcpy(base + WorldEnvAt(stage), own_world_env.data(), own_world_env.size());
+    DOA4_RB_ANNOUNCE(base + FogAt(stage), own_fog.size());
     std::memcpy(base + FogAt(stage), own_fog.data(), own_fog.size());
     rows_held = false;
     return true;
@@ -275,11 +351,15 @@ struct StageSwap {
       own_slope[1] = base[at.slope_b];
       slope_held = true;
     }
+    DOA4_RB_ANNOUNCE(base + at.slope_a, 1u);
     base[at.slope_a] = 1u;
+    DOA4_RB_ANNOUNCE(base + at.slope_b, 1u);
     base[at.slope_b] = 1u;
   }
   void SlopeOff(uint8_t* base) {
+    DOA4_RB_ANNOUNCE(base + at.slope_a, 1u);
     base[at.slope_a] = 0u;
+    DOA4_RB_ANNOUNCE(base + at.slope_b, 1u);
     base[at.slope_b] = 0u;
     slope_held = false;
   }
@@ -287,7 +367,9 @@ struct StageSwap {
     if (!slope_held) return false;
     slope_held = false;
     if (base[at.slope_a] != 1u || base[at.slope_b] != 1u) return false;
+    DOA4_RB_ANNOUNCE(base + at.slope_a, 1u);
     base[at.slope_a] = own_slope[0];
+    DOA4_RB_ANNOUNCE(base + at.slope_b, 1u);
     base[at.slope_b] = own_slope[1];
     return own_slope[0] != 1u || own_slope[1] != 1u;
   }
@@ -315,6 +397,7 @@ struct StageSwap {
     guards::WriteBe32(base, at.list_ptr, our_list);
     guards::WriteBe32(base, at.list_count, count);
     WriteBe16(base, at.list_entries, entries);
+    DOA4_RB_ANNOUNCE(base + at.list_shown, 1u);
     base[at.list_shown] = shown;
     if (left_on < entries && guards::ReadBe32(base, at.list_row) == own_list.row) {
       guards::WriteBe32(base, at.list_row, left_on);
@@ -328,6 +411,7 @@ struct StageSwap {
     guards::WriteBe32(base, at.list_ptr, own_list.ptr);
     guards::WriteBe32(base, at.list_count, own_list.count);
     WriteBe16(base, at.list_entries, own_list.entries);
+    DOA4_RB_ANNOUNCE(base + at.list_shown, 1u);
     base[at.list_shown] = own_list.shown;
     const uint32_t row = guards::ReadBe32(base, at.list_row);
     left_on = kNoRow;
@@ -392,6 +476,7 @@ PutBack PutTatamiBack(uint8_t* base, StageSwap& s, StageWalls& walls, VbufRing& 
     if (base[st] != StageSwap::kIdle) {
       done.slots_loading |= static_cast<uint8_t>(1u << i);
     } else if (base[st + 2u] != StageSwap::kNone) {
+      DOA4_RB_ANNOUNCE(base + st + 2u, 1u);
       base[st + 2u] = StageSwap::kNone;
       done.slots_dropped |= static_cast<uint8_t>(1u << i);
     }
@@ -411,12 +496,18 @@ template <typename CallFn>
 ReplayOffer WithoutReplayOffer(uint8_t* base, uint32_t rule, bool our_stage, CallFn call) {
   ReplayOffer r;
   r.before = base[rule];
-  if (our_stage) base[rule] = kNoReplay;
+  if (our_stage) {
+    DOA4_RB_ANNOUNCE(base + rule, 1u);
+    base[rule] = kNoReplay;
+  }
   r.during = base[rule];
   call();
   if (our_stage) {
     r.changed_by_game = base[rule] != kNoReplay;
-    if (!r.changed_by_game) base[rule] = r.before;
+    if (!r.changed_by_game) {
+      DOA4_RB_ANNOUNCE(base + rule, 1u);
+      base[rule] = r.before;
+    }
   }
   r.after = base[rule];
   return r;

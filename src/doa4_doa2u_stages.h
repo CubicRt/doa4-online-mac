@@ -25,6 +25,7 @@
 
 #include "doa4_doa2u_stage_ids.h"
 #include "doa4_doa2u_stage_library.h"
+#include "doa4_doa2u_stage_rollback.h"
 
 namespace doa4::doa2u_stages {
 
@@ -64,5 +65,11 @@ bool IsDoa2uMatchStage(const uint8_t* base);
 void SetHostSeVolume(float vol);
 // Ends the stages' sounds for good, before the program ends its own audio. Main thread only; a second call does nothing.
 void StopSounds();
+
+// Rollback snapshot/restore interface (called by rb_driver_glue.cpp and rb_rung2_glue.cpp).
+RollbackSnap SnapshotRollbackState();
+uint8_t ActiveTierForRollback();
+void RestoreRollbackHostState(const RollbackSnap& snap);
+void SyncRestoredGuestStage(PPCContext& ctx, uint8_t* base, uint8_t pre_load_tier, const RollbackSnap& snap);
 
 }  // namespace doa4::doa2u_stages

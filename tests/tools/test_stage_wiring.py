@@ -377,11 +377,15 @@ class StageWiring(unittest.TestCase):
         free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "LocalStageDigests",
                 "ComputeRoomSharedStages", "BaseDoa2uStageId", "IsDoa2uMatchStageId",
                 "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd",
-                "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf"}
+                "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
+                "SnapshotRollbackState", "ActiveTierForRollback", "RestoreRollbackHostState",
+                "SyncRestoredGuestStage"}
         gated = set(used) - free
         self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "LocalStageDigests", "RestoreTatami",
-                                            "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume", "StopSounds"})
+                                            "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume",
+                                            "StopSounds", "SnapshotRollbackState", "ActiveTierForRollback",
+                                            "RestoreRollbackHostState", "SyncRestoredGuestStage"})
         self.assertRegex(text, r"void OnOnlineRoomSelectionEnd\(uint8_t\* base, uint8_t saved_raw_stage\) \{ "
                                r"if \(base == nullptr \|\| NoStages\(\) \|\| !IsDoa2uMatchStageId\(saved_raw_stage & 0x7Fu\)\) return;")
         for fn in gated:

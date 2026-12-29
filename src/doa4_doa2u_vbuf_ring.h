@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "doa4_doa2u_stage_guards.h"
+#include "rollback/rb_announce.h"
 
 namespace doa4::doa2u_stages {
 
@@ -100,6 +101,7 @@ class VbufRing {
   Entry* Find(uint32_t vb) { return const_cast<Entry*>(static_cast<const VbufRing*>(this)->Find(vb)); }
   static void Show(uint8_t* base, Entry& e, uint32_t slot) {
     e.cur = slot;
+    DOA4_RB_ANNOUNCE(base + Slot(e, slot), e.size);
     std::memcpy(base + Slot(e, slot), base + e.src, e.size);
     guards::WriteBe32(base, e.vb + kFetchOff, Shown(e));
   }

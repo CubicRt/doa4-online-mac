@@ -51,6 +51,8 @@
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
+#include "retail/rpo_rollback_runtime.h"
+#include "rollback/rb_announce.h"
 
 extern "C" {
 REX_EXTERN(__imp__sub_8255AB40);  // STAGE_NO_COLL
@@ -874,10 +876,12 @@ uint64_t LoadBe64(const uint8_t* base, uint32_t addr) {
 }
 
 void StoreBe16(uint8_t* base, uint32_t addr, uint16_t v) {
+  DOA4_RB_ANNOUNCE(base + addr, 2u);
   rex::memory::store_and_swap<uint16_t>(base + addr, v);
 }
 
 void StoreBe32(uint8_t* base, uint32_t addr, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + addr, 4u);
   rex::memory::store_and_swap<uint32_t>(base + addr, v);
 }
 
@@ -930,6 +934,7 @@ bool ActivateVirtualStageFiles(uint8_t* base, uint8_t virtual_id, bool for_previ
   }
   if (for_preview && virtual_id != g_last_preview_virtual_id) {
     if (base[kPreviewStageAddr] == g_aqu_stage_id && base[kPreviewReadyAddr] == 1u) {
+      DOA4_RB_ANNOUNCE(base + kPreviewStageAddr, 1u);
       base[kPreviewStageAddr] = 0xFFu;
     }
     g_last_preview_virtual_id = virtual_id;
@@ -958,6 +963,7 @@ bool IsCustomStageActiveInAqu(const uint8_t* base) {
 }
 
 void StoreBeFloat(uint8_t* base, uint32_t addr, float v) {
+  DOA4_RB_ANNOUNCE(base + addr, 4u);
   rex::memory::store_and_swap<float>(base + addr, v);
 }
 
@@ -1058,6 +1064,7 @@ uint32_t ResolveDynamicVbufAddr(const uint8_t* base, uint32_t mat, uint32_t expe
 // Before a dynamic material is drawn: gives the draw its own copy of the buffer as it is now, so both halves of the
 // screen and a GPU thread that runs a frame behind see one whole pose (doa4_doa2u_vbuf_ring.h).
 void PublishDynamicVbuf(uint8_t* base, uint32_t mat) {
+  if (doa4::rpo::rollback::ResimActive()) return;
   const uint32_t gd = LoadBe32(base, mat + 0x0Cu);
   const uint32_t s0 = (gd != 0u && IsGuestRwMapped(gd, 16u)) ? LoadBe32(base, gd) : 0u;
   const uint32_t vb = (s0 != 0u && IsGuestRwMapped(s0, 16u)) ? LoadBe32(base, s0 + 0x08u) : 0u;
@@ -1095,6 +1102,7 @@ void WriteParticleQuad(uint8_t* base, uint32_t vb_addr, uint32_t q,
                        float rx, float ry, float rz,
                        float ux, float uy, float uz,
                        uint32_t argb) {
+  if (doa4::rpo::rollback::ResimActive()) return;
   const uint32_t off = vb_addr + q * 4u * 20u;
   const float px[4] = {cx - rx - ux, cx - rx + ux, cx + rx - ux, cx + rx + ux};
   const float py[4] = {cy - ry - uy, cy - ry + uy, cy + ry - uy, cy + ry + uy};
@@ -1420,6 +1428,7 @@ void StampSnowFootprint(float x, float y, float z, float dx, float dz, float hw,
 }
 
 void ParkDebrisPack(uint8_t* base, DebrisPack& pack) {
+  if (doa4::rpo::rollback::ResimActive()) return;
   if (pack.vb_addr == 0u || pack.n_verts < 2u) return;
   if (!IsGuestRwMapped(pack.vb_addr, pack.n_verts * 20u)) return;
   for (uint32_t vi = 1u; vi < pack.n_verts; ++vi) {
@@ -1464,7 +1473,8 @@ void UpdateDebrisPack(uint8_t* base, DebrisPack& pack, float dt, float bounce_re
                       bool play_ice_bounce_sfx = false) {
   if (pack.vb_addr == 0u || pack.pieces.empty()) return;
   if (!IsGuestRwMapped(pack.vb_addr, pack.n_verts * 20u)) return;
-  if (pack.dirty_park) {
+  const bool resim = doa4::rpo::rollback::ResimActive();
+  if (pack.dirty_park && !resim) {
     ParkDebrisPack(base, pack);
   }
   uint32_t bounce_sfx_this_frame = 0u;
@@ -1474,8 +1484,10 @@ void UpdateDebrisPack(uint8_t* base, DebrisPack& pack, float dt, float bounce_re
     b.age += dt;
     if (b.age >= max_age) {
       b.active = false;
-      for (const auto& dv : pack.pieces[pi]) {
-        StoreBeFloat(base, pack.vb_addr + dv.vb_idx * 20u + 4u, -500.0f);
+      if (!resim) {
+        for (const auto& dv : pack.pieces[pi]) {
+          StoreBeFloat(base, pack.vb_addr + dv.vb_idx * 20u + 4u, -500.0f);
+        }
       }
       continue;
     }
@@ -1513,13 +1525,15 @@ void UpdateDebrisPack(uint8_t* base, DebrisPack& pack, float dt, float bounce_re
         b.avz *= 0.78f;
       }
     }
-    for (const auto& dv : pack.pieces[pi]) {
-      float ox, oy, oz;
-      RotateEulerXYZ(dv.lx * b.scale, dv.ly * b.scale, dv.lz * b.scale, b.rx, b.ry, b.rz, ox, oy, oz);
-      const uint32_t vo = pack.vb_addr + dv.vb_idx * 20u;
-      StoreBeFloat(base, vo + 0u, b.x + ox);
-      StoreBeFloat(base, vo + 4u, b.y + oy);
-      StoreBeFloat(base, vo + 8u, b.z + oz);
+    if (!resim) {
+      for (const auto& dv : pack.pieces[pi]) {
+        float ox, oy, oz;
+        RotateEulerXYZ(dv.lx * b.scale, dv.ly * b.scale, dv.lz * b.scale, b.rx, b.ry, b.rz, ox, oy, oz);
+        const uint32_t vo = pack.vb_addr + dv.vb_idx * 20u;
+        StoreBeFloat(base, vo + 0u, b.x + ox);
+        StoreBeFloat(base, vo + 4u, b.y + oy);
+        StoreBeFloat(base, vo + 8u, b.z + oz);
+      }
     }
   }
 }
@@ -1802,6 +1816,7 @@ void WriteSeaSwimmerCopy(uint8_t* base, const SeaSwimmerSlot& slot, uint32_t ci,
                          float sx, float sy, float sz,
                          float bend_amp, float bend_phase, float bend_freq,
                          float alpha_mul = 1.0f, float wag = 0.0f) {
+  if (doa4::rpo::rollback::ResimActive()) return;
   if (slot.vb_addr == 0u || ci >= slot.n_copies || slot.tpl.size() != slot.unit_nv) return;
   const uint32_t base_v = 1u + ci * slot.unit_nv;
   if (alpha_mul <= 0.02f) {
@@ -1957,6 +1972,7 @@ void EvalClosedCatmullRom(const Point* pts, int n_pts, float u_norm, float out_p
 
 void UpdateDynamicParticles(uint8_t* base) {
   static double g_particle_time = 0.0;
+  const bool resim = doa4::rpo::rollback::ResimActive();
   const bool sim_paused =
       doa4::freecam::runtime::ShouldFreezeTimers() ||
       (base[doa4::unlocked_fps::kPauseFlagAddr] != 0u);
@@ -2478,7 +2494,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     if (g_active_tier == 0u && !g_gl1_clear_weather) {
       SetAmbientLoopSfx(CustomSfxId::kGlWindBlizzard, (in_fight ? 0.56f : 0.34f) * dist_atten * gust);
       // Dynamic GL1 Blizzard fog gust pulsing (our own numbers)
-      if (g_swap.rows_held) {
+      if (!resim && g_swap.rows_held) {
         const uint32_t aqu_fog = kStageFogTable + static_cast<uint32_t>(g_aqu_stage_id) * kStageFogStride;
         const float pulse = 0.5f + 0.5f * std::sin(t * 0.48f) * std::cos(t * 0.23f);
         StoreBeFloat(base, aqu_fog + 16u, 98.0f + 46.0f * (1.0f - pulse));
@@ -2666,7 +2682,7 @@ void UpdateDynamicParticles(uint8_t* base) {
   // 3. New Zack Island multi-axis 3D ocean wave grid simulation (obj[279], obj[280]),
   //    lapping shoreline surf foam (tex 7, 8, 9), drifting sky/cloud reflection (tex 15),
   //    and DOA2U 0x167EC0 wind-billowing catamaran sails (obj[265])!
-  for (size_t wi = 0; wi < g_bc_water.size(); ++wi) {
+  for (size_t wi = 0; !resim && wi < g_bc_water.size(); ++wi) {
     const DynWaterSlot& ws = g_bc_water[wi];
     if (ws.vb_addr == 0u || ws.base_verts.empty()) continue;
     if (!IsGuestRwMapped(ws.vb_addr, ws.n_verts * 20u)) continue;
@@ -2718,7 +2734,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
   }
   // 3b. Real-time wind-billowing catamaran sails (obj[265], DOA2U 0x167EC0 / 0x6EDD10 gust envelope!)
-  if (g_bc_sails.vb_addr != 0u && !g_bc_sails.base_verts.empty() &&
+  if (!resim && g_bc_sails.vb_addr != 0u && !g_bc_sails.base_verts.empty() &&
       IsGuestRwMapped(g_bc_sails.vb_addr, g_bc_sails.n_verts * 20u)) {
     if (!sim_paused) {
       if (g_bc_sail_gust <= 1.01f && g_bc_sail_gust_timer <= 0 && ((g_particle_frame % 90u) == 0u)) {
@@ -2744,7 +2760,7 @@ void UpdateDynamicParticles(uint8_t* base) {
   }
 
   // 4. New Zack Island 20 soaring & real DOA2U 3-pose morph-target seagulls (obj[165/176/184], DOA2U 0x1678D0!)
-  if (g_gulls_vb_addr != 0u && g_bc_gull_verts > 0u &&
+  if (!resim && g_gulls_vb_addr != 0u && g_bc_gull_verts > 0u &&
       g_gull_up.size() == g_bc_gull_verts && g_gull_mid.size() == g_bc_gull_verts && g_gull_down.size() == g_bc_gull_verts &&
       IsGuestRwMapped(g_gulls_vb_addr, (1u + kBcGullCount * g_bc_gull_verts) * 20u)) {
     struct GullOrbit {
@@ -2856,7 +2872,7 @@ void UpdateDynamicParticles(uint8_t* base) {
       }
     }
   }
-  for (size_t pi = 0; pi < g_bc_palms.size(); ++pi) {
+  for (size_t pi = 0; !resim && pi < g_bc_palms.size(); ++pi) {
     const DynPalmSlot& ps = g_bc_palms[pi];
     if (ps.vb_addr == 0u || ps.base_verts.empty()) continue;
     if (!IsGuestRwMapped(ps.vb_addr, ps.n_verts * 20u)) continue;
@@ -2905,12 +2921,14 @@ void UpdateDynamicParticles(uint8_t* base) {
         const float sway_x = 0.06f * std::sin(t * 1.65f + ph);
         const float sway_z = 0.05f * std::cos(t * 1.42f + ph);
         const uint32_t base_v = 1u + ci * g_coconuts_unit_nv;
-        for (uint32_t vi = 0; vi < g_coconuts_unit_nv; ++vi) {
-          const DynPropVert& tv = g_coconut_template[vi];
-          const uint32_t vo = g_coconuts_vb_addr + (base_v + vi) * 20u;
-          StoreBeFloat(base, vo + 0u, c.x + sway_x + tv.x);
-          StoreBeFloat(base, vo + 4u, c.y + tv.y);
-          StoreBeFloat(base, vo + 8u, c.z + sway_z + tv.z);
+        if (!resim) {
+          for (uint32_t vi = 0; vi < g_coconuts_unit_nv; ++vi) {
+            const DynPropVert& tv = g_coconut_template[vi];
+            const uint32_t vo = g_coconuts_vb_addr + (base_v + vi) * 20u;
+            StoreBeFloat(base, vo + 0u, c.x + sway_x + tv.x);
+            StoreBeFloat(base, vo + 4u, c.y + tv.y);
+            StoreBeFloat(base, vo + 8u, c.z + sway_z + tv.z);
+          }
         }
         continue;
       }
@@ -3001,11 +3019,13 @@ void UpdateDynamicParticles(uint8_t* base) {
       }
 
       const uint32_t base_v = 1u + ci * g_coconuts_unit_nv;
-      for (uint32_t vi = 0; vi < unv; ++vi) {
-        const uint32_t vo = g_coconuts_vb_addr + (base_v + vi) * 20u;
-        StoreBeFloat(base, vo + 0u, c.x + ox_buf[vi]);
-        StoreBeFloat(base, vo + 4u, c.y + oy_buf[vi]);
-        StoreBeFloat(base, vo + 8u, c.z + oz_buf[vi]);
+      if (!resim) {
+        for (uint32_t vi = 0; vi < unv; ++vi) {
+          const uint32_t vo = g_coconuts_vb_addr + (base_v + vi) * 20u;
+          StoreBeFloat(base, vo + 0u, c.x + ox_buf[vi]);
+          StoreBeFloat(base, vo + 4u, c.y + oy_buf[vi]);
+          StoreBeFloat(base, vo + 8u, c.z + oz_buf[vi]);
+        }
       }
     }
   }
@@ -3096,9 +3116,11 @@ void UpdateDynamicParticles(uint8_t* base) {
           StoreBeFloat(base, vo + 8u, dk.z + oz);
         }
       };
-      write_duck_part(g_crabs_vb_addr, g_crabs_unit_nv, g_crab_template);
-      if (has_eyes) write_duck_part(g_duck_eyes_vb_addr, g_duck_eyes_unit_nv, g_duck_eyes_template);
-      if (has_beak) write_duck_part(g_duck_beak_vb_addr, g_duck_beak_unit_nv, g_duck_beak_template);
+      if (!resim) {
+        write_duck_part(g_crabs_vb_addr, g_crabs_unit_nv, g_crab_template);
+        if (has_eyes) write_duck_part(g_duck_eyes_vb_addr, g_duck_eyes_unit_nv, g_duck_eyes_template);
+        if (has_beak) write_duck_part(g_duck_beak_vb_addr, g_duck_beak_unit_nv, g_duck_beak_template);
+      }
     }
   }
 
@@ -3174,7 +3196,7 @@ void UpdateDynamicParticles(uint8_t* base) {
       }
     }
     // Apply 3D beach sand vertex deformation across bound obj[266] chunks!
-    if (n_sstamps > 0u && g_bc_sand_floor_count > 0u) {
+    if (!resim && n_sstamps > 0u && g_bc_sand_floor_count > 0u) {
       for (uint32_t ci = 0; ci < g_bc_sand_floor_count; ++ci) {
         auto& ch = g_bc_sand_floor[ci];
         if (ch.vb_addr == 0u || ch.verts.empty() || !IsGuestRwMapped(ch.vb_addr, ch.n_verts * ch.stride)) continue;
@@ -3505,6 +3527,7 @@ void UpdateDynamicParticles(uint8_t* base) {
                (g_gl1_slope_frames >= 48u && cur_st == 12u) || g_gl1_slope_frames > 110u)) {
             const uint32_t cur_phase = LoadBe32(base, 0x83101660u);
             if (cur_phase > 1u) {
+              DOA4_RB_ANNOUNCE(base + vfrec + 0x50u, 1u);
               base[vfrec + 0x50u] = 1u;  // edgeState = 1 (0x83033B94)
               StoreBe32(base, 0x83101660u, vside);
             }
@@ -3525,6 +3548,7 @@ void UpdateDynamicParticles(uint8_t* base) {
             const float px = fpos[p][0], py = fpos[p][1], pz = fpos[p][2];
             const float rim_z = Gl1CliffRimZ(px);
             if (pz > rim_z + 0.55f && py < -0.35f) {
+              DOA4_RB_ANNOUNCE(base + pfrec + 0x50u, 1u);
               base[pfrec + 0x50u] = 1u;  // edgeState = 1
               StoreBe32(base, 0x83101660u, p);
               break;
@@ -3534,7 +3558,7 @@ void UpdateDynamicParticles(uint8_t* base) {
       }
 
       // Carve real 3D depressed snow tracks & body craters directly into obj[165] GPU VBUFs
-      if (n_stamps > 0u) {
+      if (!resim && n_stamps > 0u) {
         for (uint32_t ci = 0; ci < g_gl1_snow_floor_count; ++ci) {
           auto& ch = g_gl1_snow_floor[ci];
           if (ch.vb_addr == 0u || ch.n_verts < 2u || !IsGuestRwMapped(ch.vb_addr, ch.n_verts * ch.stride)) continue;
@@ -3593,7 +3617,7 @@ void UpdateDynamicParticles(uint8_t* base) {
 
     // 9b. Authentic DOA2U White-Furred Snow Rabbit (pdg01.xpr + pdg01.cat, 0xD2F9001A)
     //     Animated with DOA4 Waterfall (stage_BRI / sBRI_dat.bin) exact 17-bone skeletal keyframes & hop speed curves!
-    if (g_gl1_rabbit.vb_addr != 0u && !g_gl1_rabbit.tpl.empty() &&
+    if (!resim && g_gl1_rabbit.vb_addr != 0u && !g_gl1_rabbit.tpl.empty() &&
         IsGuestRwMapped(g_gl1_rabbit.vb_addr, g_gl1_rabbit.n_verts * 20u)) {
       auto& rb = g_gl1_rabbit;
       const FrozenPeaksTables& rabbit = *g_tables.frozen_peaks;
@@ -4092,7 +4116,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     UpdateDebrisPack(base, g_gl2_ice_shards, dt, 0.44f, 9.0f, true);
 
     // GL2 7 scrolling light shafts (obj[177..183], 0x1AC850): HIDDEN in Blizzard-Carried-Over mode (DOA2U DAT_00e2d404 != 0)!
-    if (g_gl2_waterfall.vb_addr != 0u && !g_gl2_waterfall.base_verts.empty() &&
+    if (!resim && g_gl2_waterfall.vb_addr != 0u && !g_gl2_waterfall.base_verts.empty() &&
         IsGuestRwMapped(g_gl2_waterfall.vb_addr, g_gl2_waterfall.n_verts * 20u)) {
       const bool hide_shafts = (g_fp_select_mode == 0u);
       const float dv = -std::fmod(t * 0.42f, 1.0f);
@@ -4268,7 +4292,7 @@ void UpdateDynamicParticles(uint8_t* base) {
   //     Seafloor Caustics, 5 Swaying Kelp Clusters, and 96 Rising Underwater Air Bubbles!
   if (g_active_stage_kind == 3u) {
     // 12a. 8 Volumetric Underwater God-Ray Curtains (exact DOA2.xbe 0x77ED48 UV scroll speeds!)
-    if (g_sea_env[0].vb_addr != 0u && !g_sea_env[0].base_verts.empty() &&
+    if (!resim && g_sea_env[0].vb_addr != 0u && !g_sea_env[0].base_verts.empty() &&
         IsGuestRwMapped(g_sea_env[0].vb_addr, g_sea_env[0].n_verts * 20u)) {
       const auto& drift = g_tables.aquarium->godray_drift;
       const float frames = static_cast<float>(g_particle_frame);
@@ -4289,7 +4313,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
 
     // 12b. Rippling Overhead Ocean Water Surface (obj[12], y=12.28)
-    if (g_sea_env[1].vb_addr != 0u && !g_sea_env[1].base_verts.empty() &&
+    if (!resim && g_sea_env[1].vb_addr != 0u && !g_sea_env[1].base_verts.empty() &&
         IsGuestRwMapped(g_sea_env[1].vb_addr, g_sea_env[1].n_verts * 20u)) {
       const float du = std::fmod(t * 0.022f, 1.0f);
       const float dv = std::fmod(t * 0.014f, 1.0f);
@@ -4304,7 +4328,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
 
     // 12c. 32-Frame Animated Seafloor Caustics (obj[15], 30Hz texture flipbook 0x77ECC0 + subtle pulse)
-    if (g_sea_env[2].vb_addr != 0u && !g_sea_env[2].base_verts.empty() &&
+    if (!resim && g_sea_env[2].vb_addr != 0u && !g_sea_env[2].base_verts.empty() &&
         IsGuestRwMapped(g_sea_env[2].vb_addr, g_sea_env[2].n_verts * 20u)) {
       for (size_t i = 0; i < g_sea_env[2].base_verts.size(); ++i) {
         const auto& bv = g_sea_env[2].base_verts[i];
@@ -4319,7 +4343,7 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
 
     // 12d. 5 Swaying Underwater Kelp / Coral Clusters (obj[88] at DOA2U 0x77EDF0 spots)
-    if (g_sea_env[3].vb_addr != 0u && !g_sea_env[3].base_verts.empty() &&
+    if (!resim && g_sea_env[3].vb_addr != 0u && !g_sea_env[3].base_verts.empty() &&
         IsGuestRwMapped(g_sea_env[3].vb_addr, g_sea_env[3].n_verts * 20u)) {
       const float sway_a = std::sin(t * 0.85f) * 0.085f;
       const float sway_b = std::cos(t * 1.15f) * 0.070f;
@@ -4915,8 +4939,10 @@ void UpdateDynamicParticles(uint8_t* base) {
           if (copy_i >= slot.n_copies || slot.tpl.size() != slot.unit_nv) continue;
           const uint32_t base_v = 1u + copy_i * slot.unit_nv;
           if (chain_a <= 0.04f) {
-            for (uint32_t vi = 0; vi < slot.unit_nv; ++vi) {
-              StoreBeFloat(base, slot.vb_addr + (base_v + vi) * 20u + 4u, -500.0f);
+            if (!resim) {
+              for (uint32_t vi = 0; vi < slot.unit_nv; ++vi) {
+                StoreBeFloat(base, slot.vb_addr + (base_v + vi) * 20u + 4u, -500.0f);
+              }
             }
             continue;
           }
@@ -4949,16 +4975,18 @@ void UpdateDynamicParticles(uint8_t* base) {
           // obj[16] spans x in [-0.10, +0.10] (0.20m) -> scale slightly so links physically interlock end-to-end!
           const float sx = (seg_len / 0.162f);
           constexpr float syz = 1.10f;
-          for (uint32_t vi = 0; vi < slot.unit_nv; ++vi) {
-            const auto& v = slot.tpl[vi];
-            const float lx = v.x * sx;
-            const float ly = v.y * syz;
-            const float lz = (v.z - 0.015f) * syz;  // center obj[16] local z=[0..0.03] on link centerline
-            const uint32_t vo = slot.vb_addr + (base_v + vi) * 20u;
-            StoreBeFloat(base, vo + 0u, mx + ax[0] * lx + ay[0] * ly + az[0] * lz);
-            StoreBeFloat(base, vo + 4u, my + ax[1] * lx + ay[1] * ly + az[1] * lz);
-            StoreBeFloat(base, vo + 8u, mz + ax[2] * lx + ay[2] * ly + az[2] * lz);
-            StoreBe32(base, vo + 12u, (static_cast<uint32_t>(v.base_a) << 24) | v.base_rgb);
+          if (!resim) {
+            for (uint32_t vi = 0; vi < slot.unit_nv; ++vi) {
+              const auto& v = slot.tpl[vi];
+              const float lx = v.x * sx;
+              const float ly = v.y * syz;
+              const float lz = (v.z - 0.015f) * syz;  // center obj[16] local z=[0..0.03] on link centerline
+              const uint32_t vo = slot.vb_addr + (base_v + vi) * 20u;
+              StoreBeFloat(base, vo + 0u, mx + ax[0] * lx + ay[0] * ly + az[0] * lz);
+              StoreBeFloat(base, vo + 4u, my + ax[1] * lx + ay[1] * ly + az[1] * lz);
+              StoreBeFloat(base, vo + 8u, mz + ax[2] * lx + ay[2] * ly + az[2] * lz);
+              StoreBe32(base, vo + 12u, (static_cast<uint32_t>(v.base_a) << 24) | v.base_rgb);
+            }
           }
         }
         // Park unused 7th link slot offscreen
@@ -5230,6 +5258,7 @@ void LoadStageSounds(const StageFiles& stage) {
 
 // Nothing plays before the first sound: no thread, no device.
 void PlayCustomStageSfx(CustomSfxId id, float vol_scale) {
+  if (doa4::rpo::rollback::ResimActive()) return;
   if (!SfxMixer().Play(static_cast<size_t>(id), vol_scale, NowMs())) return;
   SfxMixerThread().Start(SfxMixer(), ReadSfxSettings, NowMs);
   if (FirstOnThisStage(g_sfx_logged, static_cast<uint32_t>(id))) {
@@ -5265,6 +5294,7 @@ void SetAquCliffVtable(PPCContext& ctx, uint8_t* base, bool enable) {
       ctx = saved;
       if (raw_alloc == 0u) return;
       g_swap.cliff_table = raw_alloc + 0x10u;
+      DOA4_RB_ANNOUNCE(base + raw_alloc, 0x410u);
       std::memcpy(base + raw_alloc, base + g_swap.own_table - 0x10u, 0x410u);
       // Exact DOA4 Seaside Market (stage 0x0E) cliff/slope vtable hooks (ONLY active on GL1 Upper):
       //   +0x50 & +0xBC: 0x825C9E08 -> returns eventId 8 for 0x22/0x26/0x27 cliff edges, 0 for 0x12 rock walls
@@ -5680,8 +5710,11 @@ void UpdateAquEnvironment(uint8_t* base) {
     const uint32_t saf_env  = kStageEnvTable      + static_cast<uint32_t>(g_saf_stage_id) * kStageEnvStride;
     const uint32_t saf_wenv = kStageWorldEnvTable + static_cast<uint32_t>(g_saf_stage_id) * kStageEnvStride;
     const uint32_t saf_fog  = kStageFogTable      + static_cast<uint32_t>(g_saf_stage_id) * kStageFogStride;
+    DOA4_RB_ANNOUNCE(base + aqu_env, kStageEnvStride);
     std::memcpy(base + aqu_env, base + saf_env, kStageEnvStride);
+    DOA4_RB_ANNOUNCE(base + aqu_wenv, kStageEnvStride);
     std::memcpy(base + aqu_wenv, base + saf_wenv, kStageEnvStride);
+    DOA4_RB_ANNOUNCE(base + aqu_fog, kStageFogStride);
     std::memcpy(base + aqu_fog, base + saf_fog, kStageFogStride);
 
     // Detect active custom stage kind from D2UC + 0x38 (1 = Frozen Peaks Dual, 2 = New Zack Island BC)
@@ -6350,26 +6383,36 @@ uint32_t BuildDoa2uRowBuffer(PPCContext& ctx, uint8_t* base) {
     const uint8_t vid = row1_ids[i];
     if (IsDoa2uRandomStageId(vid)) {
       if (has_rand) {
+        DOA4_RB_ANNOUNCE(base + dst, 16u);
         std::memcpy(base + dst, rand_row, 16u);
       } else {
+        DOA4_RB_ANNOUNCE(base + dst, 16u);
         std::memset(base + dst, 0, 16u);
       }
+      DOA4_RB_ANNOUNCE(base + dst + 0u, 1u);
       base[dst + 0u] = kVirtualStageDoa2uRandom;
+      DOA4_RB_ANNOUNCE(base + dst + 1u, 1u);
       base[dst + 1u] = 1u;  // selectable in Tag / Team too
       StoreBe32(base, dst + 0x0Cu, 3u);
       continue;
     }
 
+    DOA4_RB_ANNOUNCE(base + dst, 16u);
     std::memset(base + dst, 0, 16u);
+    DOA4_RB_ANNOUNCE(base + dst + 0u, 1u);
     base[dst + 0u] = vid;
+    DOA4_RB_ANNOUNCE(base + dst + 1u, 1u);
     base[dst + 1u] = 1u;  // selectable in Tag / Team too
     const CustomStageSlot* slot = FindSlotForVirtualId(vid);
     const std::string lname = slot ? ToLowerAscii(slot->name) : std::string{};
     if (has_saf && (lname.find("zack") != std::string::npos || lname.find("_bc") != std::string::npos)) {
+      DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);
       std::memcpy(base + dst + 4u, saf_thumb, 8u);
     } else if (has_pol && lname.find("gl2") != std::string::npos) {
+      DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);
       std::memcpy(base + dst + 4u, pol_thumb, 8u);
     } else if (has_aqu) {
+      DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);
       std::memcpy(base + dst + 4u, aqu_thumb, 8u);
     }
     StoreBe32(base, dst + 0x0Cu, 3u);  // selectable!
@@ -6478,6 +6521,7 @@ void ReloadStaleSlot(PPCContext& ctx, uint8_t* base) {
   const uint32_t target = (active < 2u) ? (1u - static_cast<uint32_t>(active)) : 0u;
   const uint32_t st = kStageSlotsAddr + 12u * target;
   if (base[st] == 0xFFu && base[st + 3u] == g_aqu_stage_id && !g_swap.SlotFilesMatch(base, target, g_aqu_stage_id)) {
+    DOA4_RB_ANNOUNCE(base + st + 2u, 1u);
     base[st + 2u] = 0xFFu;
     const PPCContext saved = ctx;
     ctx.r3.u64 = target;
@@ -6678,6 +6722,7 @@ uint8_t OnOnlineRoomSelectionBegin(uint8_t* base) {
   const uint8_t raw = base[kRoomMatchStageAddr];
   const uint8_t id = raw & 0x7Fu;
   if (!IsDoa2uMatchStageId(id)) return 0xFFu;
+  DOA4_RB_ANNOUNCE(base + kRoomMatchStageAddr, 1u);
   base[kRoomMatchStageAddr] = static_cast<uint8_t>((raw & 0x80u) | g_aqu_stage_id);
   return raw;
 }
@@ -6685,9 +6730,13 @@ uint8_t OnOnlineRoomSelectionBegin(uint8_t* base) {
 void OnOnlineRoomSelectionEnd(uint8_t* base, uint8_t saved_raw_stage) {
   if (base == nullptr || NoStages() || !IsDoa2uMatchStageId(saved_raw_stage & 0x7Fu)) return;
   const uint8_t id = saved_raw_stage & 0x7Fu;
+  DOA4_RB_ANNOUNCE(base + kRoomMatchStageAddr, 1u);
   base[kRoomMatchStageAddr] = saved_raw_stage;
+  DOA4_RB_ANNOUNCE(base + kMatchChosenStageAddr, 1u);
   base[kMatchChosenStageAddr] = id;
+  DOA4_RB_ANNOUNCE(base + kNextStageAddr, 1u);
   base[kNextStageAddr] = id;
+  DOA4_RB_ANNOUNCE(base + kNextStageSecondAddr, 1u);
   base[kNextStageSecondAddr] = 0xFFu;
 }
 
@@ -6700,10 +6749,12 @@ void OnFightStageLoad(uint8_t* base) {
   if (IsDoa2uMatchStageId(req)) {
     if (ActivateVirtualStageFiles(base, req, false)) {
       g_active_virtual_stage_id = req;
+      DOA4_RB_ANNOUNCE(base + kNextStageAddr, 1u);
       base[kNextStageAddr] = g_aqu_stage_id;
       return;
     }
     RestoreTatami(base);
+    DOA4_RB_ANNOUNCE(base + kNextStageAddr, 1u);
     base[kNextStageAddr] = g_aqu_stage_id;
     return;
   }
@@ -6749,8 +6800,11 @@ bool OnStagePreview(PPCContext& ctx, uint8_t* base) {
   }
   g_in_stage_select = true;
   if (IsDoa2uRandomStageId(req)) {
+    DOA4_RB_ANNOUNCE(base + kPreviewSlotWantedAddr, 1u);
     base[kPreviewSlotWantedAddr] = 0u;
+    DOA4_RB_ANNOUNCE(base + kPreviewSlotWantedAddr + 1u, 1u);
     base[kPreviewSlotWantedAddr + 1u] = 0u;
+    DOA4_RB_ANNOUNCE(base + kStageSceneActiveAddr, 1u);
     base[kStageSceneActiveAddr] = 0u;
     g_last_preview_virtual_id = 0u;
     ClearDynamicParticles();
@@ -7387,6 +7441,7 @@ REX_HOOK_RAW(sub_824FABF8) {
     const float fz = doa4::doa2u_stages::LoadBeFloat(base, frec + 8u);
     if (doa4::doa2u_stages::IsOnGl1SnowSlopeZone(fx, fz)) {
       ctx.r4.u64 = 1u;  // DOA4 slope/stair roll-down tumble move table (DAT_82c3a880 row 1)!
+      DOA4_RB_ANNOUNCE(base + 0x83101900u + side * 0x250u + 0x1Du, 1u);
       base[0x83101900u + side * 0x250u + 0x1Du] = 5u;  // nextReactionState = 5 (slope roll-down)
       doa4::doa2u_stages::g_gl1_cliff_tumble_frames = 0u;
     }
@@ -7457,11 +7512,17 @@ REX_HOOK_RAW(sub_824F8F30) {
     doa4::doa2u_stages::StoreBeFloat(base, out_ptr + 0x04u, 0.0f);
     doa4::doa2u_stages::StoreBeFloat(base, out_ptr + 0x08u, 0.0f);
     doa4::doa2u_stages::StoreBe16(base, out_ptr + 0x0Cu, 0u);
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Eu, 1u);
     base[out_ptr + 0x0Eu] = 0u;  // flip_slot = 0
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Fu, 1u);
     base[out_ptr + 0x0Fu] = 0u;  // kind = 0
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x10u, 1u);
     base[out_ptr + 0x10u] = 0u;  // mode = 0
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x11u, 1u);
     base[out_ptr + 0x11u] = 0u;
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x12u, 1u);
     base[out_ptr + 0x12u] = 0u;
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x13u, 1u);
     base[out_ptr + 0x13u] = 0u;
     ctx.r3.u64 = 0u;
     return;
@@ -7479,11 +7540,17 @@ REX_HOOK_RAW(sub_824F8F30) {
     doa4::doa2u_stages::StoreBeFloat(base, out_ptr + 0x04u, vy - 5.2f);
     doa4::doa2u_stages::StoreBeFloat(base, out_ptr + 0x08u, vz - 0.5f);
     doa4::doa2u_stages::StoreBe16(base, out_ptr + 0x0Cu, 0u);
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Eu, 1u);
     base[out_ptr + 0x0Eu] = 0u;  // flip_slot = 0 (stay in AQU slot)
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x0Fu, 1u);
     base[out_ptr + 0x0Fu] = 0u;  // kind = 0
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x10u, 1u);
     base[out_ptr + 0x10u] = 0u;  // mode = 0 (subtract delta from fighters + camera)
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x11u, 1u);
     base[out_ptr + 0x11u] = 0u;
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x12u, 1u);
     base[out_ptr + 0x12u] = 0u;
+    DOA4_RB_ANNOUNCE(base + out_ptr + 0x13u, 1u);
     base[out_ptr + 0x13u] = 0u;
     ctx.r3.u64 = 0u;
     return;
@@ -7582,6 +7649,7 @@ REX_HOOK_RAW(sub_824F9048) {
       const uint32_t vfrec = vfrec0;
       doa4::doa2u_stages::g_gl1_slope_prev_vy = vy0;
       doa4::doa2u_stages::g_gl1_slope_prev_edge_state = base[vfrec + 0x50u];
+      DOA4_RB_ANNOUNCE(base + 0x830CA6B2u, 1u);
       base[0x830CA6B2u] = static_cast<uint8_t>(vside);
       __imp__sub_824F9048(ctx, base);
       doa4::doa2u_stages::g_gl1_entering_slope_displacement = false;
@@ -7767,8 +7835,11 @@ REX_HOOK_RAW(sub_825568A0) {
     }
     if (best_k >= 0) {
       const uint32_t rec = 0x8310BA80u + static_cast<uint32_t>(best_k) * 24u;
+      DOA4_RB_ANNOUNCE(base + out_pos, 24u);
       std::memcpy(base + out_pos, base + rec, 24u);
+      DOA4_RB_ANNOUNCE(base + out_pos + 0x0Cu, 1u);
       base[out_pos + 0x0Cu] = 0u;
+      DOA4_RB_ANNOUNCE(base + out_pos + 0x0Du, 1u);
       base[out_pos + 0x0Du] = 0u;
       const uint32_t seg = doa4::doa2u_stages::LoadBe32(base, rec + 0x14u);
       if (seg != 0u) g_gl1_slope_win_edge_ang = doa4::doa2u_stages::LoadBe16(base, seg + 4u);
@@ -7803,6 +7874,7 @@ REX_HOOK_RAW(sub_825568A0) {
       return;
     }
   }
+  DOA4_RB_ANNOUNCE(base + out_pos, 24u);
   std::memcpy(base + out_pos, saved_out, 24u);
   ctx.r3.u64 = first_mat;
 }
@@ -8828,6 +8900,7 @@ REX_HOOK_RAW(sub_823EF9C0) {
       g_active_virtual_stage_id = room_stage;
       for (uint32_t slot = 0u; slot < 2u; ++slot) {
         if (base[kStageIdTableAddr + slot] == room_stage) {
+          DOA4_RB_ANNOUNCE(base + kStageIdTableAddr + slot, 1u);
           base[kStageIdTableAddr + slot] = g_aqu_stage_id;
         }
       }
@@ -8877,3 +8950,115 @@ REX_HOOK_RAW(sub_823F74C8) {
                 unsigned(offer.after));
   }
 }
+
+namespace doa4::doa2u_stages {
+
+RollbackSnap SnapshotRollbackState() {
+  if (NoStages() || !g_swap.valid || (!IsDoa2uMatchStageId(g_active_virtual_stage_id) && g_active_stage_kind == 0u)) {
+    return RollbackSnap{};
+  }
+  RollbackSnap s{};
+  s.active = true;
+  s.active_virtual_stage_id = g_active_virtual_stage_id;
+  s.active_stage_kind = g_active_stage_kind;
+  s.active_tier = g_active_tier;
+  s.selected_start_tier = g_selected_start_tier;
+  s.gl1_clear_weather = g_gl1_clear_weather;
+  s.gl1_snowman_present = g_gl1_snowman_present;
+  s.gl1_snowman_broken = g_gl1_snowman_broken;
+  s.gl2_crystal_broken = g_gl2_crystal_broken;
+  s.active_dat_ptr = g_active_dat_ptr;
+  s.round_active_frames = g_round_active_frames;
+  s.online_round_counter = g_online_round_counter;
+  s.cliff_transition_in_progress = g_cliff_transition_in_progress;
+  s.gl1_entering_slope_displacement = g_gl1_entering_slope_displacement;
+  s.gl1_on_cliff_slope = g_gl1_on_cliff_slope;
+  s.gl1_pair_slope_throw = g_gl1_pair_slope_throw;
+  s.cliff_victim_side = g_cliff_victim_side;
+  s.gl1_cliff_tumble_frames = g_gl1_cliff_tumble_frames;
+  s.gl1_slope_frames = g_gl1_slope_frames;
+  s.gl1_slope_prev_vy = g_gl1_slope_prev_vy;
+  s.gl1_slope_prev_edge_state = g_gl1_slope_prev_edge_state;
+  s.gl1_slope_win_edge_ang = g_gl1_slope_win_edge_ang;
+  s.gl2_landing_cam_frames = g_gl2_landing_cam_frames;
+  s.gl2_landing_burst_done = g_gl2_landing_burst_done;
+  for (size_t p = 0; p < 2u; ++p) {
+    s.fighter_track[p].valid = g_fighter_track[p].valid;
+    s.fighter_track[p].prev_x = g_fighter_track[p].prev_x;
+    s.fighter_track[p].prev_y = g_fighter_track[p].prev_y;
+    s.fighter_track[p].prev_z = g_fighter_track[p].prev_z;
+    s.fighter_track[p].prev_life = g_fighter_track[p].prev_life;
+    s.fighter_track[p].hit_grace_frames = g_fighter_track[p].hit_grace_frames;
+  }
+  s.walls_snowman_off = g_walls.snowman.off;
+  for (size_t ci = 0; ci < 5u; ++ci) s.walls_crystal_off[ci] = g_walls.crystals[ci].off;
+  s.walls_rim_off = g_walls.rim_off;
+  s.slope_held = g_swap.slope_held;
+  s.own_slope[0] = g_swap.own_slope[0];
+  s.own_slope[1] = g_swap.own_slope[1];
+  s.gl_rng_state = g_gl_rng_state;
+  return s;
+}
+
+uint8_t ActiveTierForRollback() { return g_active_tier; }
+
+void RestoreRollbackHostState(const RollbackSnap& snap) {
+  if (!snap.active) return;
+  g_active_virtual_stage_id = snap.active_virtual_stage_id;
+  const uint32_t stage_kind = snap.active_stage_kind;
+  g_active_stage_kind = g_tables.Has(stage_kind) ? static_cast<uint8_t>(stage_kind) : uint8_t(0);
+  g_active_tier = snap.active_tier;
+  g_selected_start_tier = snap.selected_start_tier;
+  g_gl1_clear_weather = snap.gl1_clear_weather;
+  if (g_active_stage_kind == 1u) {
+    g_fp_select_mode = (snap.selected_start_tier != 0u) ? 2u : (snap.gl1_clear_weather ? 1u : 0u);
+  }
+  g_gl1_snowman_present = snap.gl1_snowman_present;
+  g_gl1_snowman_broken = snap.gl1_snowman_broken;
+  g_gl2_crystal_broken = snap.gl2_crystal_broken;
+  g_active_dat_ptr = snap.active_dat_ptr;
+  g_round_active_frames = snap.round_active_frames;
+  g_online_round_counter = snap.online_round_counter;
+  g_cliff_transition_in_progress = snap.cliff_transition_in_progress;
+  g_gl1_entering_slope_displacement = snap.gl1_entering_slope_displacement;
+  g_gl1_on_cliff_slope = snap.gl1_on_cliff_slope;
+  g_gl1_pair_slope_throw = snap.gl1_pair_slope_throw;
+  g_cliff_victim_side = snap.cliff_victim_side;
+  g_gl1_cliff_tumble_frames = snap.gl1_cliff_tumble_frames;
+  g_gl1_slope_frames = snap.gl1_slope_frames;
+  g_gl1_slope_prev_vy = snap.gl1_slope_prev_vy;
+  g_gl1_slope_prev_edge_state = snap.gl1_slope_prev_edge_state;
+  g_gl1_slope_win_edge_ang = snap.gl1_slope_win_edge_ang;
+  g_gl2_landing_cam_frames = snap.gl2_landing_cam_frames;
+  g_gl2_landing_burst_done = snap.gl2_landing_burst_done;
+  for (size_t p = 0; p < 2u; ++p) {
+    g_fighter_track[p].valid = snap.fighter_track[p].valid;
+    g_fighter_track[p].prev_x = snap.fighter_track[p].prev_x;
+    g_fighter_track[p].prev_y = snap.fighter_track[p].prev_y;
+    g_fighter_track[p].prev_z = snap.fighter_track[p].prev_z;
+    g_fighter_track[p].prev_life = snap.fighter_track[p].prev_life;
+    g_fighter_track[p].hit_grace_frames = snap.fighter_track[p].hit_grace_frames;
+  }
+  g_swap.slope_held = snap.slope_held;
+  g_swap.own_slope[0] = snap.own_slope[0];
+  g_swap.own_slope[1] = snap.own_slope[1];
+  g_gl_rng_state = snap.gl_rng_state;
+}
+
+void SyncRestoredGuestStage(PPCContext& ctx, uint8_t* base, uint8_t pre_load_tier, const RollbackSnap& snap) {
+  if (!snap.active || base == nullptr || NoStages() || !g_swap.valid) return;
+  // Review Focus #4: if rollback crossed the Frozen Peaks GL1 <-> GL2 cliff drop boundary,
+  // reinstall Floor, StageEdgeWorld, and wall snapshots for snap.active_tier before wall sync.
+  if (pre_load_tier != snap.active_tier && snap.active_dat_ptr != 0u && IsGuestRwMapped(snap.active_dat_ptr, 0x40u) &&
+      LoadBe32(base, snap.active_dat_ptr + 0x04u) == guards::kD2ucMagic) {
+    const uint32_t tier1_off = LoadBe32(base, snap.active_dat_ptr + 0x34u);
+    const uint32_t block_ptr = (snap.active_tier == 1u && tier1_off != 0u) ? (snap.active_dat_ptr + tier1_off) : snap.active_dat_ptr;
+    InstallD2ucCollisionBlock(ctx, base, block_ptr);
+  }
+  g_walls.SyncFromSnap(base, snap, IsGuestRwMapped);
+  // Re-sync image .data tables (0x82C2A6F8 / 0x82C44660 / 0x82C47498 / 0x82C43E68) outside rb_data_owners.inc.
+  SetAquCliffVtable(ctx, base, snap.active_stage_kind == 1u && snap.active_tier == 0u);
+  UpdateAquEnvironment(base);
+}
+
+}  // namespace doa4::doa2u_stages

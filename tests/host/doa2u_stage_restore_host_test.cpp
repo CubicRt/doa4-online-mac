@@ -562,6 +562,93 @@ void OurLightOnlyForOurStage() {
   CHECK(!never.s.LightIsOurs(never.base, Mapped));
 }
 
+// Review Focus #4: rewind from GL2 (active_tier=1, crystal[0] broken, rim ON) back to GL1
+// (active_tier=0, rim OFF, snowman OFF, crystal[0] intact). SyncFromSnap must restore guest
+// edge bytes and wall flags cleanly even when host .off booleans or guest bytes diverge.
+void SyncWallsAcrossTierRollback() {
+  World w;
+  const uint32_t data = kData[0];
+  const uint32_t sec = data + 0x100u, p3 = sec + 0x40u, p4 = sec + 0x140u;
+  g::WriteBe32(w.base, data + 0x04u, g::kD2ucMagic);
+  g::WriteBe32(w.base, data + 0x08u, 0x100u);
+  g::WriteBe32(w.base, data + 0x14u, 15u);
+  g::WriteBe32(w.base, data + 0x34u, 0u);
+  g::WriteBe32(w.base, data + 0x38u, g::kKindFrozenPeaks);
+  g::WriteBe32(w.base, sec + 0x0Cu, 0x40u);
+  g::WriteBe32(w.base, sec + 0x10u, 0x140u);
+  for (uint32_t i = 0; i < 45u; ++i) g::WriteBeFloat(w.base, p3 + i * 4u, float(i) * 0.5f - 4.0f);
+  for (uint32_t i = 0; i < 15u; ++i) {
+    w.base[p4 + i * 12u + 7u] = uint8_t(0x21u + i);
+    w.base[p4 + i * 12u + 11u] = uint8_t(0x21u + i);
+  }
+  w.walls.source = w.walls.rim_source = {data, data, 15u, p3, p4};
+  w.walls.p3 = p3;
+  w.walls.p4 = p4;
+  w.walls.ne = 15u;
+  auto init_prop = [&](PropWall& pw, uint32_t start, uint32_t count) {
+    pw.edge_start = pw.vert_start = start;
+    pw.edge_count = pw.vert_count = count;
+    for (uint32_t i = 0; i < count; ++i) {
+      pw.orig_mat11.push_back(w.base[p4 + (start + i) * 12u + 11u]);
+      for (uint32_t k = 0; k < 3u; ++k) pw.orig_verts.push_back(g::ReadBeFloat(w.base, p3 + (start + i) * 12u + k * 4u));
+    }
+  };
+  init_prop(w.walls.snowman, 6u, 3u);
+  init_prop(w.walls.crystals[0], 9u, 3u);
+  init_prop(w.walls.crystals[1], 12u, 3u);
+  w.walls.rim_p4 = p4;
+  w.walls.rim_ne = 15u;
+  for (uint32_t i = 0; i < 3u; ++i) {
+    RimEdge e;
+    e.edge_idx = i;
+    std::memcpy(e.orig_bytes, w.base + p4 + i * 12u, 12u);
+    w.walls.rim.push_back(e);
+  }
+
+  // Record GL1 snapshot: rim OFF, snowman OFF, crystals ON.
+  RollbackSnap gl1_snap{};
+  gl1_snap.active = true;
+  gl1_snap.active_stage_kind = 1u;
+  gl1_snap.active_tier = 0u;
+  gl1_snap.walls_snowman_off = true;
+  gl1_snap.walls_rim_off = true;
+  gl1_snap.walls_crystal_off = {false, false, false, false, false};
+
+  // Advance to GL2: rim back ON, snowman back ON, crystal[0] broken (OFF).
+  CHECK(w.walls.Set(w.base, w.walls.snowman, false, Mapped));
+  CHECK(w.walls.SetRim(w.base, false, Mapped));
+  CHECK(w.walls.Set(w.base, w.walls.snowman, true, Mapped));
+  CHECK(w.walls.SetRim(w.base, true, Mapped));
+  CHECK(w.walls.Set(w.base, w.walls.crystals[0], false, Mapped));
+  CHECK(!w.walls.rim_off && !w.walls.snowman.off && w.walls.crystals[0].off);
+  CHECK(w.base[p4 + 9u * 12u + 11u] == 0u);
+
+  // Sync back to GL1 snapshot: rim OFF, snowman OFF, crystal[0] back ON.
+  CHECK(w.walls.SyncFromSnap(w.base, gl1_snap, Mapped));
+  CHECK(w.walls.rim_off && w.walls.snowman.off && !w.walls.crystals[0].off);
+  CHECK(w.base[p4 + 0u * 12u + 7u] == 0u && w.base[p4 + 0u * 12u + 11u] == 0u);
+  CHECK(w.base[p4 + 6u * 12u + 11u] == 0u);
+  CHECK(w.base[p4 + 9u * 12u + 11u] == w.walls.crystals[0].orig_mat11[0]);
+  CHECK(g::ReadBeFloat(w.base, p3 + 9u * 12u) == w.walls.crystals[0].orig_verts[0]);
+
+  // Second call is a no-op when guest bytes already match.
+  CHECK(!w.walls.SyncFromSnap(w.base, gl1_snap, Mapped));
+
+  // Even if host .off says crystal[0] is ON while guest bytes were zeroed, SyncFromSnap repairs guest bytes.
+  w.base[p4 + 9u * 12u + 11u] = 0u;
+  CHECK(w.walls.SyncFromSnap(w.base, gl1_snap, Mapped));
+  CHECK(w.base[p4 + 9u * 12u + 11u] == w.walls.crystals[0].orig_mat11[0]);
+
+  // Even if host .off says rim is ON while guest rim edge was zeroed, SyncFromSnap repairs guest bytes.
+  RollbackSnap rim_on_snap = gl1_snap;
+  rim_on_snap.walls_rim_off = false;
+  CHECK(w.walls.SyncFromSnap(w.base, rim_on_snap, Mapped));
+  CHECK(!w.walls.rim_off && w.base[p4 + 0u * 12u + 7u] == 0x21u && w.base[p4 + 0u * 12u + 11u] == 0x21u);
+  std::memset(w.base + p4, 0, 12u);
+  CHECK(w.walls.SyncFromSnap(w.base, rim_on_snap, Mapped));
+  CHECK(w.base[p4 + 0u * 12u + 7u] == 0x21u && w.base[p4 + 0u * 12u + 11u] == 0x21u);
+}
+
 }  // namespace
 
 int main() {
@@ -581,6 +668,7 @@ int main() {
   OnlyALoadedStageIsOurs();
   NoReplayOfOurStage();
   OurLightOnlyForOurStage();
+  SyncWallsAcrossTierRollback();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }

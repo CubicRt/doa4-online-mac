@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "rollback/rb_announce.h"
+
 namespace doa4::doa2u_stages::guards {
 
 inline constexpr uint32_t kD2ucMagic = 0x44325543u;  // 'D2UC' at stage_dat.bin +0x04
@@ -27,11 +29,8 @@ inline float ReadBeFloat(const uint8_t* base, uint32_t addr) {
 }
 
 inline void WriteBe32(uint8_t* base, uint32_t addr, uint32_t v) {
-  uint8_t* p = base + addr;
-  p[0] = uint8_t(v >> 24);
-  p[1] = uint8_t(v >> 16);
-  p[2] = uint8_t(v >> 8);
-  p[3] = uint8_t(v);
+  DOA4_RB_ANNOUNCE(base + addr, 4u);
+  base[addr] = uint8_t(v >> 24), base[addr + 1u] = uint8_t(v >> 16), base[addr + 2u] = uint8_t(v >> 8), base[addr + 3u] = uint8_t(v);
 }
 
 inline void WriteBeFloat(uint8_t* base, uint32_t addr, float v) {
