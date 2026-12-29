@@ -14,6 +14,8 @@
 
 namespace doa4::jukebox {
 
+inline constexpr size_t kCustomPlaylistCount = 3;
+
 enum class Preset : uint8_t {
   kRetailDefault,
   kDoa4,
@@ -21,7 +23,34 @@ enum class Preset : uint8_t {
   kDoa3,
   kDoaX2,
   kAllGames,
+  kPlaylist1,
+  kPlaylist2,
+  kPlaylist3,
   kCustom,
+};
+
+constexpr int CustomPlaylistIndex(Preset preset) noexcept {
+  switch (preset) {
+    case Preset::kPlaylist1: return 0;
+    case Preset::kPlaylist2: return 1;
+    case Preset::kPlaylist3: return 2;
+    default: return -1;
+  }
+}
+
+constexpr Preset PresetForCustomPlaylist(int index) noexcept {
+  switch (index) {
+    case 0: return Preset::kPlaylist1;
+    case 1: return Preset::kPlaylist2;
+    case 2: return Preset::kPlaylist3;
+    default: return Preset::kCustom;
+  }
+}
+
+struct CustomPlaylist {
+  std::string name;
+  std::vector<std::string> tracks;
+  bool operator==(const CustomPlaylist&) const = default;
 };
 
 enum class PlayOrder : uint8_t {
@@ -71,6 +100,11 @@ struct Config {
   std::array<bool, static_cast<size_t>(Game::kCount)> enabled_games{true, false, false, false};
   std::vector<std::string> disabled_tracks;
   std::vector<std::string> enabled_tracks_override;
+  std::array<CustomPlaylist, kCustomPlaylistCount> custom_playlists{{
+      {"My Playlist 1", {}},
+      {"My Playlist 2", {}},
+      {"My Playlist 3", {}},
+  }};
 };
 
 Config DefaultConfig();

@@ -25,6 +25,9 @@ const char* PresetToString(Preset p) {
     case Preset::kDoa3: return "doa3";
     case Preset::kDoaX2: return "doax2";
     case Preset::kAllGames: return "all_games";
+    case Preset::kPlaylist1: return "playlist_1";
+    case Preset::kPlaylist2: return "playlist_2";
+    case Preset::kPlaylist3: return "playlist_3";
     case Preset::kCustom: return "custom";
   }
   return "retail_default";
@@ -37,6 +40,9 @@ std::optional<Preset> ParsePreset(std::string_view s) {
   if (s == "doa3") return Preset::kDoa3;
   if (s == "doax2") return Preset::kDoaX2;
   if (s == "all_games") return Preset::kAllGames;
+  if (s == "playlist_1") return Preset::kPlaylist1;
+  if (s == "playlist_2") return Preset::kPlaylist2;
+  if (s == "playlist_3") return Preset::kPlaylist3;
   if (s == "custom") return Preset::kCustom;
   return std::nullopt;
 }
@@ -193,6 +199,12 @@ void ApplyPreset(Config& cfg, Preset preset) {
       cfg.disabled_tracks.clear();
       cfg.enabled_tracks_override.clear();
       break;
+    case Preset::kPlaylist1:
+    case Preset::kPlaylist2:
+    case Preset::kPlaylist3:
+      cfg.preset = preset;
+      cfg.versus_mode = VersusMode::kPlaylist;
+      break;
     case Preset::kCustom:
       cfg.preset = Preset::kCustom;
       break;
@@ -200,6 +212,9 @@ void ApplyPreset(Config& cfg, Preset preset) {
 }
 
 bool IsTrackEnabled(const Config& cfg, const TrackInfo& track) {
+  if (const int pi = CustomPlaylistIndex(cfg.preset); pi >= 0) {
+    return ContainsId(cfg.custom_playlists[static_cast<size_t>(pi)].tracks, track.id);
+  }
   const size_t gi = static_cast<size_t>(track.game);
   if (gi >= cfg.enabled_games.size() || !cfg.enabled_games[gi]) return false;
   if (track.default_in_pool) {
@@ -210,6 +225,16 @@ bool IsTrackEnabled(const Config& cfg, const TrackInfo& track) {
 
 void SetTrackEnabled(Config& cfg, const TrackInfo& track, bool on) {
   if (track.id.empty()) return;
+  if (const int pi = CustomPlaylistIndex(cfg.preset); pi >= 0) {
+    auto& list = cfg.custom_playlists[static_cast<size_t>(pi)].tracks;
+    SortAndDedupe(list);
+    if (on) {
+      AddUniqueSorted(list, track.id);
+    } else {
+      EraseId(list, track.id);
+    }
+    return;
+  }
   bool changed = false;
   SortAndDedupe(cfg.disabled_tracks);
   SortAndDedupe(cfg.enabled_tracks_override);
@@ -252,6 +277,30 @@ void SetGameBatch(Config& cfg, const Catalog& catalog, Game game, Batch batch) {
   std::unordered_set<std::string> game_ids;
   game_ids.reserve(tracks.size());
   for (const auto& t : tracks) game_ids.insert(t.id);
+
+  if (const int pi = CustomPlaylistIndex(cfg.preset); pi >= 0) {
+    auto& list = cfg.custom_playlists[static_cast<size_t>(pi)].tracks;
+    std::vector<std::string> next_tracks;
+    next_tracks.reserve(list.size() + tracks.size());
+    for (const auto& id : list) {
+      if (!game_ids.contains(id)) next_tracks.push_back(id);
+    }
+    switch (batch) {
+      case Batch::kAll:
+        for (const auto& t : tracks) next_tracks.push_back(t.id);
+        break;
+      case Batch::kBattleDefaults:
+        for (const auto& t : tracks) {
+          if (t.default_in_pool) next_tracks.push_back(t.id);
+        }
+        break;
+      case Batch::kNone:
+        break;
+    }
+    SortAndDedupe(next_tracks);
+    list = std::move(next_tracks);
+    return;
+  }
 
   std::vector<std::string> next_disabled;
   next_disabled.reserve(cfg.disabled_tracks.size() + tracks.size());
@@ -349,7 +398,17 @@ std::string SerializeConfig(const Config& cfg) {
   out += ",\n";
   out += "  \"enabled_tracks_override\": ";
   AppendStringArray(out, cfg.enabled_tracks_override);
-  out += "\n}\n";
+  out += ",\n";
+  out += "  \"custom_playlists\": [\n";
+  for (size_t i = 0; i < kCustomPlaylistCount; ++i) {
+    const auto& pl = cfg.custom_playlists[i];
+    out += "    { \"name\": ";
+    json::AppendQuotedString(out, pl.name.empty() ? ("My Playlist " + std::to_string(i + 1)) : pl.name);
+    out += ", \"tracks\": ";
+    AppendStringArray(out, pl.tracks);
+    out += (i + 1 < kCustomPlaylistCount) ? " },\n" : " }\n";
+  }
+  out += "  ]\n}\n";
   return out;
 }
 
@@ -399,6 +458,17 @@ Config ParseConfig(std::string_view input) {
 
   ParseStringList(root->Find("disabled_tracks"), cfg.disabled_tracks);
   ParseStringList(root->Find("enabled_tracks_override"), cfg.enabled_tracks_override);
+  if (const auto* pls = root->Find("custom_playlists"); pls && pls->IsArray()) {
+    const size_t n = std::min(pls->arr_val.size(), kCustomPlaylistCount);
+    for (size_t i = 0; i < n; ++i) {
+      const auto& elem = pls->arr_val[i];
+      if (!elem.IsObject()) continue;
+      if (const auto* nv = elem.Find("name"); nv && nv->IsString() && !nv->str_val.empty()) {
+        cfg.custom_playlists[i].name = nv->str_val;
+      }
+      ParseStringList(elem.Find("tracks"), cfg.custom_playlists[i].tracks);
+    }
+  }
   return cfg;
 }
 

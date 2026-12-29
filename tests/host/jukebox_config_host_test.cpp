@@ -434,6 +434,11 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(def_json.find("\"enabled_games\"") != std::string::npos);
   CHECK(def_json.find("\"disabled_tracks\"") != std::string::npos);
   CHECK(def_json.find("\"enabled_tracks_override\"") != std::string::npos);
+  CHECK(def_json.find("\"custom_playlists\"") != std::string::npos);
+  CHECK(def.custom_playlists.size() == kCustomPlaylistCount);
+  CHECK(def.custom_playlists[0].name == "My Playlist 1" && def.custom_playlists[0].tracks.empty());
+  CHECK(def.custom_playlists[1].name == "My Playlist 2" && def.custom_playlists[1].tracks.empty());
+  CHECK(def.custom_playlists[2].name == "My Playlist 3" && def.custom_playlists[2].tracks.empty());
 
   Config custom;
   custom.version = 1u;
@@ -450,6 +455,9 @@ void TestDefaultAndJsonRoundTrip() {
   custom.enabled_games = {true, true, false, true};
   custom.disabled_tracks = {"doa4:bgm_kas", "doa4:bgm_aya", "doa4:bgm_kas"};
   custom.enabled_tracks_override = {"doa4:bgm_select", "doax2:bgm_ending"};
+  custom.custom_playlists[0].tracks = {"doa4:bgm_kas", "doa2u:bgm_doa2_ks", "doa4:bgm_kas"};
+  custom.custom_playlists[1].name = "Late Night Mix";
+  custom.custom_playlists[1].tracks = {"doa3:ks_sng"};
 
   const std::string json = SerializeConfig(custom);
   const Config parsed = ParseConfig(json);
@@ -473,6 +481,10 @@ void TestDefaultAndJsonRoundTrip() {
   CHECK(parsed.enabled_games[3]);
   CHECK(parsed.disabled_tracks.size() == 2u);
   CHECK(parsed.enabled_tracks_override.size() == 2u);
+  CHECK(parsed.custom_playlists[0].tracks.size() == 2u);
+  CHECK(parsed.custom_playlists[1].name == "Late Night Mix");
+  CHECK(parsed.custom_playlists[1].tracks.size() == 1u);
+  CHECK(parsed.custom_playlists[2].tracks.empty());
 
   // Unknown fields ignored, escaped unicode + surrogate pair decoded.
   const Config with_extra = ParseConfig(
@@ -642,6 +654,26 @@ void TestPresetsAndTrackInclusion() {
       CHECK(IsTrackEnabled(cfg, t) == t.default_in_pool);
     }
     CHECK(!IsTrackEnabled(cfg, *d2_ks));
+
+    // Custom playlists (My Playlist 1..3): start empty, explicit track membership, keep preset.
+    ApplyPreset(cfg, Preset::kPlaylist1);
+    CHECK(cfg.preset == Preset::kPlaylist1);
+    CHECK(cfg.versus_mode == VersusMode::kPlaylist);
+    CHECK(!IsTrackEnabled(cfg, *kas));
+    CHECK(!IsTrackEnabled(cfg, *d2_ks));
+    SetTrackEnabled(cfg, *kas, true);
+    SetTrackEnabled(cfg, *d2_ks, true);
+    CHECK(cfg.preset == Preset::kPlaylist1);
+    CHECK(IsTrackEnabled(cfg, *kas));
+    CHECK(IsTrackEnabled(cfg, *d2_ks));
+    CHECK(!IsTrackEnabled(cfg, *sel));
+    SetGameBatch(cfg, catalog, Game::kDoa4, Batch::kAll);
+    CHECK(cfg.preset == Preset::kPlaylist1);
+    CHECK(IsTrackEnabled(cfg, *sel));
+    CHECK(IsTrackEnabled(cfg, *d2_ks));
+    SetGameBatch(cfg, catalog, Game::kDoa4, Batch::kNone);
+    CHECK(!IsTrackEnabled(cfg, *kas));
+    CHECK(IsTrackEnabled(cfg, *d2_ks));
   }
 }
 

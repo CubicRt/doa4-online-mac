@@ -96,6 +96,8 @@ class JukeboxDialog : public doa4::ui::ImGuiDialog {
   std::array<float, 4> scroll_y_{};
   std::array<float, 4> scroll_target_y_{};
   std::array<int, 4> last_focused_track_{};
+  float carousel_visual_pos_ = 0.0f;
+  bool carousel_pos_init_ = false;
   double open_sec_ = -1.0;
   bool close_posted_ = false;
   bool was_paused_ = false;

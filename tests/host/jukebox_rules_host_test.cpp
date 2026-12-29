@@ -363,6 +363,18 @@ void TestStoryTimeAttackAndVersusStageExceptions() {
     CHECK(engine.Resolve({0x80000034u, mode, 0x24, false, false}, cfg, env.catalog, 8).action ==
           Resolution::Action::kPlayHostTrack);
   }
+
+  // Custom playlists: empty custom playlist falls back cleanly to retail; populated plays only its tracks.
+  {
+    Config pl_cfg = DefaultConfig();
+    ApplyPreset(pl_cfg, Preset::kPlaylist1);
+    CHECK(engine.Resolve({0x80000015u, 0, 1, false, false}, pl_cfg, env.catalog, 1).action ==
+          Resolution::Action::kKeepRetail);
+    pl_cfg.custom_playlists[0].tracks = {"doa2u:bgm_doa2_tg"};
+    auto r = engine.Resolve({0x80000015u, 0, 1, false, false}, pl_cfg, env.catalog, 2);
+    CHECK(r.action == Resolution::Action::kPlayHostTrack);
+    CHECK(r.track_id == "doa2u:bgm_doa2_tg");
+  }
 }
 
 void TestInOrderShuffleAndSameCue() {
