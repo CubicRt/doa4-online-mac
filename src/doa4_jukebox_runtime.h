@@ -130,4 +130,18 @@ void PublishSettingsRowState(float page_alpha, bool selected, float pulse) noexc
 void HideSettingsRow() noexcept;
 SettingsRowState SnapshotSettingsRowState() noexcept;
 
+// Retail DOA4 menu SFX bridge (UI thread -> guest Settings tick via sub_82543010):
+//   kMove    -> cue 9  (0x09) cursor move / tab switch / value cycle
+//   kConfirm -> cue 60 (0x3C) confirm / select / toggle
+//   kCancel  -> cue 5  (0x05) back / cancel / unavailable
+enum class MenuSfx : uint8_t {
+  kNone = 0,
+  kMove,
+  kConfirm,
+  kCancel,
+};
+void QueueMenuSfx(MenuSfx sfx) noexcept;
+void ClearPendingMenuSfx() noexcept;
+MenuSfx PopPendingMenuSfx() noexcept;
+
 }  // namespace doa4::jukebox

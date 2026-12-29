@@ -288,10 +288,54 @@ void TestPreviewAndMenuConfigChangedOnClose() {
   CHECK(r_p2.stop_preview && r_p2.restore_menu_bgm);
 
   // Back to Carousel, then Cancel closes with menu_config_changed == true.
-  st.HandleAction(Action::kCancel);
+  const StepResult r_to_car = st.HandleAction(Action::kCancel);
+  CHECK(r_to_car.sfx == UiSfx::kCancel);
   CHECK(st.view() == View::kCarousel);
   const StepResult r_close = st.HandleAction(Action::kCancel);
   CHECK(r_close.close && r_close.save_config && r_close.menu_config_changed);
+  CHECK(r_close.sfx == UiSfx::kCancel);
+}
+
+void TestMenuSfxTransitions() {
+  UiState st;
+  st.Init(DefaultConfig(), SampleTracks(true, true, false));
+
+  // Carousel move, popup open, popup move, popup cancel, unavailable game reject.
+  CHECK(st.HandleAction(Action::kRight).sfx == UiSfx::kMove);
+  CHECK(st.HandleAction(Action::kUp).sfx == UiSfx::kNone);
+  CHECK(st.HandleAction(Action::kConfirm).sfx == UiSfx::kConfirm);
+  CHECK(st.HandleAction(Action::kDown).sfx == UiSfx::kMove);
+  CHECK(st.HandleAction(Action::kCancel).sfx == UiSfx::kCancel);
+  CHECK(st.ClickCarouselCard(static_cast<int>(CarouselCard::kDoaX2)).sfx == UiSfx::kMove);
+  CHECK(st.HandleAction(Action::kConfirm).sfx == UiSfx::kCancel);  // not imported
+
+  // Open Editor from DOAX2 card -> Confirm; active_tab_ starts on DOAX2 (0 tracks).
+  CHECK(st.HandleAction(Action::kSwitchPane).sfx == UiSfx::kConfirm);
+  CHECK(st.active_tab() == Game::kDoaX2);
+  CHECK(st.HandleAction(Action::kDown).sfx == UiSfx::kMove);
+  CHECK(st.HandleAction(Action::kRight).sfx == UiSfx::kMove);  // cycle Play Order
+  CHECK(st.HandleAction(Action::kConfirm).sfx == UiSfx::kConfirm);
+  CHECK(st.HandleAction(Action::kSwitchPane).sfx == UiSfx::kMove);
+  // Switch tab DOAX2 -> DOA4 -> DOA2U -> DOA4 (3 imported tracks).
+  CHECK(st.HandleAction(Action::kTabNext).sfx == UiSfx::kMove);
+  CHECK(st.active_tab() == Game::kDoa4);
+  CHECK(st.HandleAction(Action::kTabNext).sfx == UiSfx::kMove);
+  CHECK(st.active_tab() == Game::kDoa2u);
+  CHECK(st.HandleAction(Action::kTabPrev).sfx == UiSfx::kMove);
+  CHECK(st.active_tab() == Game::kDoa4);
+  // Step up onto toolbar -> kMove, then Up again at top boundary -> kNone!
+  CHECK(st.HandleAction(Action::kUp).sfx == UiSfx::kMove);
+  CHECK(st.HandleAction(Action::kUp).sfx == UiSfx::kNone);
+  CHECK(st.HandleAction(Action::kConfirm).sfx == UiSfx::kConfirm);  // Batch All
+  CHECK(st.HandleAction(Action::kDown).sfx == UiSfx::kMove);        // back into DOA4 tracks
+  // Preview toggle remains silent so SFX doesn't step on track intro.
+  CHECK(st.HandleAction(Action::kPreview).sfx == UiSfx::kNone);
+  CHECK(st.HandleAction(Action::kPreview).sfx == UiSfx::kNone);
+  // Track checkbox toggle plays Confirm.
+  CHECK(st.HandleAction(Action::kConfirm).sfx == UiSfx::kConfirm);
+  // Back to Carousel & close both play Cancel.
+  CHECK(st.HandleAction(Action::kCancel).sfx == UiSfx::kCancel);
+  CHECK(st.HandleAction(Action::kCancel).sfx == UiSfx::kCancel);
 }
 
 }  // namespace
@@ -301,6 +345,7 @@ int main() {
   TestClassicEditorControllerBulkToolbar();
   TestSeparateMainMenuAndCharSelectPickers();
   TestPreviewAndMenuConfigChangedOnClose();
+  TestMenuSfxTransitions();
 
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);

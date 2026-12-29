@@ -334,12 +334,14 @@ StepResult UiState::OpenCardPopup(CarouselCard card) {
   StepResult res;
   if (const auto g = CardGame(card); g && ImportedCount(*g) == 0) {
     res.unavailable_game = *g;
+    res.sfx = UiSfx::kCancel;
     return res;
   }
   const auto opts = PopupOptionsFor(card);
   if (opts.empty()) return res;
   popup_open_ = true;
   popup_cursor_ = 0;
+  res.sfx = UiSfx::kConfirm;
 
   // Highlight the currently active choice inside the popup when re-opening the active card.
   if (IsCardActive(card)) {
@@ -419,6 +421,7 @@ StepResult UiState::ExecutePopupOption(PopupOption opt) {
       break;
     }
   }
+  res.sfx = UiSfx::kConfirm;
   return res;
 }
 
@@ -470,10 +473,16 @@ StepResult UiState::HandleAction(Action action) {
       const int opt_count = static_cast<int>(opts.size());
       switch (action) {
         case Action::kUp:
-          if (opt_count > 0) popup_cursor_ = (popup_cursor_ + opt_count - 1) % opt_count;
+          if (opt_count > 1) {
+            popup_cursor_ = (popup_cursor_ + opt_count - 1) % opt_count;
+            res.sfx = UiSfx::kMove;
+          }
           break;
         case Action::kDown:
-          if (opt_count > 0) popup_cursor_ = (popup_cursor_ + 1) % opt_count;
+          if (opt_count > 1) {
+            popup_cursor_ = (popup_cursor_ + 1) % opt_count;
+            res.sfx = UiSfx::kMove;
+          }
           break;
         case Action::kConfirm:
           if (popup_cursor_ >= 0 && popup_cursor_ < opt_count) {
@@ -482,6 +491,7 @@ StepResult UiState::HandleAction(Action action) {
           break;
         case Action::kCancel:
           popup_open_ = false;
+          res.sfx = UiSfx::kCancel;
           break;
         case Action::kPreview:
           if (!previewing_track_id_.empty()) {
@@ -501,16 +511,19 @@ StepResult UiState::HandleAction(Action action) {
       case Action::kLeft:
       case Action::kTabPrev:
         carousel_index_ = (carousel_index_ + kCardCount - 1) % kCardCount;
+        res.sfx = UiSfx::kMove;
         break;
       case Action::kRight:
       case Action::kTabNext:
         carousel_index_ = (carousel_index_ + 1) % kCardCount;
+        res.sfx = UiSfx::kMove;
         break;
       case Action::kConfirm:
         return OpenCardPopup(focused_card());
       case Action::kToggleGame:
       case Action::kSwitchPane:
         OpenEditorFromCarousel();
+        res.sfx = UiSfx::kConfirm;
         break;
       case Action::kPreview:
         if (!previewing_track_id_.empty()) {
@@ -528,6 +541,7 @@ StepResult UiState::HandleAction(Action action) {
         res.restore_menu_bgm = true;
         res.menu_config_changed = MenuConfigChanged();
         res.arm_release_guard = true;
+        res.sfx = UiSfx::kCancel;
         break;
       case Action::kUp:
       case Action::kDown:
@@ -540,6 +554,7 @@ StepResult UiState::HandleAction(Action action) {
   if (action != Action::kConfirm) {
     if (action == Action::kCancel && picker_target_ == PickerTarget::kNone && reset_armed_) {
       reset_armed_ = false;
+      res.sfx = UiSfx::kCancel;
       return res;
     }
     reset_armed_ = false;
@@ -553,6 +568,7 @@ StepResult UiState::HandleAction(Action action) {
       if (ImportedCount(active_tab_) == 0 && right_toolbar_focused_) {
         right_toolbar_item_ = RightToolbarItem::kIncludeGame;
       }
+      res.sfx = UiSfx::kMove;
       break;
     }
     case Action::kTabNext: {
@@ -562,6 +578,7 @@ StepResult UiState::HandleAction(Action action) {
       if (ImportedCount(active_tab_) == 0 && right_toolbar_focused_) {
         right_toolbar_item_ = RightToolbarItem::kIncludeGame;
       }
+      res.sfx = UiSfx::kMove;
       break;
     }
     case Action::kToggleGame:
@@ -570,36 +587,45 @@ StepResult UiState::HandleAction(Action action) {
       if (picker_target_ == PickerTarget::kNone) {
         right_toolbar_focused_ = false;
         pane_ = (pane_ == Pane::kLeft) ? Pane::kRight : Pane::kLeft;
+        res.sfx = UiSfx::kMove;
       }
       break;
     case Action::kUp:
       if (pane_ == Pane::kLeft) {
         left_row_ = (left_row_ + kLeftRowCount - 1) % kLeftRowCount;
+        res.sfx = UiSfx::kMove;
       } else if (right_toolbar_focused_) {
         // Stay calmly at the top toolbar boundary.
       } else {
         const size_t gi = static_cast<size_t>(active_tab_);
         if (right_cursor_[gi] > 0) {
           --right_cursor_[gi];
+          res.sfx = UiSfx::kMove;
         } else if (picker_target_ == PickerTarget::kNone) {
           // Stepping Up from Track 0 moves smoothly onto the All / Battle Defaults / None bar!
           right_toolbar_focused_ = true;
           right_toolbar_item_ = (ImportedCount(active_tab_) > 0) ? RightToolbarItem::kAll
                                                                  : RightToolbarItem::kIncludeGame;
+          res.sfx = UiSfx::kMove;
         }
       }
       break;
     case Action::kDown:
       if (pane_ == Pane::kLeft) {
         left_row_ = (left_row_ + 1) % kLeftRowCount;
+        res.sfx = UiSfx::kMove;
       } else if (right_toolbar_focused_) {
         if (ImportedCount(active_tab_) > 0) {
           right_toolbar_focused_ = false;
+          res.sfx = UiSfx::kMove;
         }
       } else {
         const size_t gi = static_cast<size_t>(active_tab_);
         const int max_idx = static_cast<int>(tracks_by_game_[gi].size()) - 1;
-        if (right_cursor_[gi] < max_idx) ++right_cursor_[gi];
+        if (right_cursor_[gi] < max_idx) {
+          ++right_cursor_[gi];
+          res.sfx = UiSfx::kMove;
+        }
       }
       break;
     case Action::kLeft:
@@ -612,67 +638,85 @@ StepResult UiState::HandleAction(Action action) {
           if (delta < 0) {
             if (cur > 0) {
               right_toolbar_item_ = static_cast<RightToolbarItem>(cur - 1);
+              res.sfx = UiSfx::kMove;
             } else if (picker_target_ == PickerTarget::kNone) {
               right_toolbar_focused_ = false;
               pane_ = Pane::kLeft;
+              res.sfx = UiSfx::kMove;
             }
           } else if (cur < max_tb) {
             right_toolbar_item_ = static_cast<RightToolbarItem>(cur + 1);
+            res.sfx = UiSfx::kMove;
           }
           break;
         }
         if (delta < 0 && picker_target_ == PickerTarget::kNone) {
           pane_ = Pane::kLeft;
+          res.sfx = UiSfx::kMove;
         } else if (delta > 0 && picker_target_ == PickerTarget::kNone &&
                    ImportedCount(active_tab_) > 0) {
           // Pressing Right from any track row jumps straight to the All / Battle Defaults / None bar!
           right_toolbar_focused_ = true;
           right_toolbar_item_ = RightToolbarItem::kAll;
+          res.sfx = UiSfx::kMove;
         }
         break;
       }
       switch (static_cast<LeftRow>(left_row_)) {
         case LeftRow::kPreset:
           CyclePreset(delta, res);
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kPlayOrder:
           config_.play_order = (config_.play_order == PlayOrder::kInOrder) ? PlayOrder::kShuffle
                                                                             : PlayOrder::kInOrder;
           res.config_changed = true;
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kFightBgm:
           config_.versus_mode = (config_.versus_mode == VersusMode::kRetail) ? VersusMode::kPlaylist
                                                                              : VersusMode::kRetail;
           res.config_changed = true;
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kKeepCrashClub:
           config_.keep_crash_club = !config_.keep_crash_club;
           res.config_changed = true;
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kKeepHaloStage:
           config_.keep_halo_stage = !config_.keep_halo_stage;
           res.config_changed = true;
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kStoryBgm:
           config_.story_time_attack_mode =
               (config_.story_time_attack_mode == StoryMode::kRetail) ? StoryMode::kPlaylist
                                                                      : StoryMode::kRetail;
           res.config_changed = true;
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kMainMenu:
           CycleSlotMode(config_.menu_slot, delta, res);
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kCharSelect:
           CycleSlotMode(config_.char_select_slot, delta, res);
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kOnlineMenu:
           CycleSlotMode(config_.online_slot, delta, res);
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kSparring:
           CycleSlotMode(config_.sparring_slot, delta, res);
+          res.sfx = UiSfx::kMove;
           break;
         case LeftRow::kReset:
-          if (delta > 0) pane_ = Pane::kRight;
+          if (delta > 0) {
+            pane_ = Pane::kRight;
+            res.sfx = UiSfx::kMove;
+          }
           break;
         case LeftRow::kCount:
           break;
@@ -684,51 +728,61 @@ StepResult UiState::HandleAction(Action action) {
         switch (static_cast<LeftRow>(left_row_)) {
           case LeftRow::kPreset:
             CyclePreset(1, res);
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kPlayOrder:
             config_.play_order = (config_.play_order == PlayOrder::kInOrder) ? PlayOrder::kShuffle
                                                                               : PlayOrder::kInOrder;
             res.config_changed = true;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kFightBgm:
             config_.versus_mode = (config_.versus_mode == VersusMode::kRetail)
                                       ? VersusMode::kPlaylist
                                       : VersusMode::kRetail;
             res.config_changed = true;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kKeepCrashClub:
             config_.keep_crash_club = !config_.keep_crash_club;
             res.config_changed = true;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kKeepHaloStage:
             config_.keep_halo_stage = !config_.keep_halo_stage;
             res.config_changed = true;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kStoryBgm:
             config_.story_time_attack_mode =
                 (config_.story_time_attack_mode == StoryMode::kRetail) ? StoryMode::kPlaylist
                                                                        : StoryMode::kRetail;
             res.config_changed = true;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kMainMenu:
             picker_target_ = PickerTarget::kMainMenu;
             right_toolbar_focused_ = false;
             pane_ = Pane::kRight;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kCharSelect:
             picker_target_ = PickerTarget::kCharSelect;
             right_toolbar_focused_ = false;
             pane_ = Pane::kRight;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kOnlineMenu:
             picker_target_ = PickerTarget::kOnlineMenu;
             right_toolbar_focused_ = false;
             pane_ = Pane::kRight;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kSparring:
             picker_target_ = PickerTarget::kSparring;
             right_toolbar_focused_ = false;
             pane_ = Pane::kRight;
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kReset:
             if (!reset_armed_) {
@@ -739,6 +793,7 @@ StepResult UiState::HandleAction(Action action) {
               res.config_changed = true;
               res.reset_triggered = true;
             }
+            res.sfx = UiSfx::kConfirm;
             break;
           case LeftRow::kCount:
             break;
@@ -752,13 +807,19 @@ StepResult UiState::HandleAction(Action action) {
           case RightToolbarItem::kCount: break;
         }
       } else {
-        if (ImportedCount(active_tab_) == 0) break;
+        if (ImportedCount(active_tab_) == 0) {
+          res.sfx = UiSfx::kCancel;
+          break;
+        }
         const size_t gi = static_cast<size_t>(active_tab_);
         const auto& list = tracks_by_game_[gi];
         const int idx = right_cursor_[gi];
         if (idx < 0 || idx >= static_cast<int>(list.size())) break;
         const TrackInfo& track = list[static_cast<size_t>(idx)];
-        if (!track.available) break;
+        if (!track.available) {
+          res.sfx = UiSfx::kCancel;
+          break;
+        }
 
         if (SlotConfig* slot = ActivePickerSlot()) {
           slot->mode = SlotMode::kPinned;
@@ -767,10 +828,12 @@ StepResult UiState::HandleAction(Action action) {
           pane_ = Pane::kLeft;
           res.config_changed = true;
           res.picker_assigned = true;
+          res.sfx = UiSfx::kConfirm;
         } else {
           const bool next_on = !jukebox::IsTrackEnabled(config_, track);
           jukebox::SetTrackEnabled(config_, track, next_on);
           res.config_changed = true;
+          res.sfx = UiSfx::kConfirm;
         }
       }
       break;
@@ -806,12 +869,14 @@ StepResult UiState::HandleAction(Action action) {
         picker_target_ = PickerTarget::kNone;
         pane_ = Pane::kLeft;
         res.picker_cancelled = true;
+        res.sfx = UiSfx::kCancel;
       } else {
         // Return cleanly to the Tekken 8 Carousel view (keeping edits live).
         right_toolbar_focused_ = false;
         view_ = View::kCarousel;
         popup_open_ = false;
         SyncCarouselToActivePreset();
+        res.sfx = UiSfx::kCancel;
       }
       break;
   }
@@ -820,7 +885,11 @@ StepResult UiState::HandleAction(Action action) {
 
 StepResult UiState::ApplyBatch(Batch batch) {
   StepResult res;
-  if (closed_ || ImportedCount(active_tab_) == 0) return res;
+  if (closed_) return res;
+  if (ImportedCount(active_tab_) == 0) {
+    res.sfx = UiSfx::kCancel;
+    return res;
+  }
   reset_armed_ = false;
 
   const size_t gi = static_cast<size_t>(active_tab_);
@@ -859,6 +928,7 @@ StepResult UiState::ApplyBatch(Batch batch) {
       res.config_changed = true;
     }
     res.batch_applied = batch;
+    res.sfx = UiSfx::kConfirm;
     return res;
   }
 
@@ -905,6 +975,7 @@ StepResult UiState::ApplyBatch(Batch batch) {
     res.config_changed = true;
   }
   res.batch_applied = batch;
+  res.sfx = UiSfx::kConfirm;
   return res;
 }
 
@@ -914,7 +985,9 @@ StepResult UiState::ClickCarouselCard(int card_index) {
   if (carousel_index_ != card_index) {
     carousel_index_ = card_index;
     popup_open_ = false;
-    return {};
+    StepResult res;
+    res.sfx = UiSfx::kMove;
+    return res;
   }
   return OpenCardPopup(focused_card());
 }
@@ -983,13 +1056,17 @@ StepResult UiState::ToggleCurrentGameEnabled() {
   if (closed_) return res;
   reset_armed_ = false;
   if (IsEditingCustomPlaylist()) {
-    if (ImportedCount(active_tab_) == 0) return res;
+    if (ImportedCount(active_tab_) == 0) {
+      res.sfx = UiSfx::kCancel;
+      return res;
+    }
     return ApplyBatch(ActiveCount(active_tab_) > 0 ? Batch::kNone : Batch::kBattleDefaults);
   }
   const size_t gi = static_cast<size_t>(active_tab_);
   const bool next_on = !config_.enabled_games[gi];
   jukebox::SetGameEnabled(config_, active_tab_, next_on);
   res.config_changed = true;
+  res.sfx = UiSfx::kConfirm;
   return res;
 }
 

@@ -1052,6 +1052,8 @@ JukeboxDialog::JukeboxDialog(rex::ui::IUISystem* ui_sys, JukeboxHost host)
   }
   carousel_visual_pos_ = static_cast<float>(state_.carousel_index());
   carousel_pos_init_ = true;
+  // Retail Settings already played its native confirm sound (cue 0x3C) when opening Jukebox.
+  jukebox::ClearPendingMenuSfx();
 }
 
 JukeboxDialog::~JukeboxDialog() {
@@ -1088,6 +1090,12 @@ void JukeboxDialog::RefreshFromRuntimeIfNeeded() {
 }
 
 void JukeboxDialog::ApplyStepResult(const StepResult& res) {
+  switch (res.sfx) {
+    case UiSfx::kMove: jukebox::QueueMenuSfx(jukebox::MenuSfx::kMove); break;
+    case UiSfx::kConfirm: jukebox::QueueMenuSfx(jukebox::MenuSfx::kConfirm); break;
+    case UiSfx::kCancel: jukebox::QueueMenuSfx(jukebox::MenuSfx::kCancel); break;
+    case UiSfx::kNone: break;
+  }
   if (res.config_changed && host_.runtime && !res.save_config) {
     host_.runtime->UpdateConfig(state_.config(), /*save_to_disk=*/false);
   }
@@ -1133,6 +1141,7 @@ void JukeboxDialog::ApplyStepResult(const StepResult& res) {
     } else if (!host_.runtime->StartPreview(*res.toggle_preview_track_id)) {
       status_flash_ = "Track unavailable for preview.";
       status_flash_until_ = ImGui::GetTime() + 2.0;
+      jukebox::QueueMenuSfx(jukebox::MenuSfx::kCancel);
     }
     RefreshFromRuntimeIfNeeded();
   }
@@ -1578,7 +1587,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                 1.0f);
     c.DrawTextShadow(rules_x + 16.0f, rules_y + 8.0f, 13.0f, Col(236, 244, 255, 0.96f), rules_lbl);
     if (left_click && rules_hov) {
-      state_.OpenEditorFromCarousel();
+      ApplyStepResult(state_.HandleAction(Action::kSwitchPane));
     }
 
     // Draw cards back-to-front by distance from center so the focused center card overlaps cleanly.
@@ -1770,7 +1779,7 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       }
 
       if (left_click && !c.Hovered(pop_x, pop_y, pop_w, pop_h, mp)) {
-        state_.ClosePopup();
+        ApplyStepResult(state_.HandleAction(Action::kCancel));
       }
     }
 
@@ -1965,7 +1974,10 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                          Col(200, 214, 232, 0.88f), nm);
       }
       if (left_click && hovered) {
-        state_.SelectTab(g);
+        if (state_.active_tab() != g) {
+          state_.SelectTab(g);
+          jukebox::QueueMenuSfx(jukebox::MenuSfx::kMove);
+        }
       }
     }
 

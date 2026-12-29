@@ -44,6 +44,23 @@ std::mutex g_settings_row_mu;
 SettingsRowState g_settings_row{};
 std::function<void(bool)> g_settings_row_vis_cb;
 
+constexpr size_t kMenuSfxQueueCap = 4u;
+constexpr int64_t kMenuSfxMaxAgeMs = 250;
+constexpr int64_t kMenuSfxDedupeMs = 16;
+
+struct QueuedMenuSfx {
+  MenuSfx kind = MenuSfx::kNone;
+  int64_t queued_ms = 0;
+};
+
+std::mutex g_menu_sfx_mu;
+std::array<QueuedMenuSfx, kMenuSfxQueueCap> g_menu_sfx_ring{};
+size_t g_menu_sfx_head = 0;
+size_t g_menu_sfx_size = 0;
+MenuSfx g_menu_sfx_last_kind = MenuSfx::kNone;
+int64_t g_menu_sfx_last_ms = 0;
+std::atomic<uint32_t> g_menu_sfx_pending{0u};
+
 int64_t SettingsNowMs() noexcept {
   using namespace std::chrono;
   return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -527,6 +544,53 @@ void HideSettingsRow() noexcept {
 SettingsRowState SnapshotSettingsRowState() noexcept {
   std::lock_guard<std::mutex> lk(g_settings_row_mu);
   return g_settings_row;
+}
+
+void QueueMenuSfx(MenuSfx sfx) noexcept {
+  if (sfx == MenuSfx::kNone) return;
+  const int64_t now_ms = SettingsNowMs();
+  std::lock_guard<std::mutex> lk(g_menu_sfx_mu);
+  if (sfx == g_menu_sfx_last_kind && (now_ms - g_menu_sfx_last_ms) < kMenuSfxDedupeMs) {
+    return;
+  }
+  g_menu_sfx_last_kind = sfx;
+  g_menu_sfx_last_ms = now_ms;
+  if (g_menu_sfx_size == kMenuSfxQueueCap) {
+    g_menu_sfx_head = (g_menu_sfx_head + 1u) % kMenuSfxQueueCap;
+    --g_menu_sfx_size;
+  }
+  const size_t tail = (g_menu_sfx_head + g_menu_sfx_size) % kMenuSfxQueueCap;
+  g_menu_sfx_ring[tail] = QueuedMenuSfx{sfx, now_ms};
+  ++g_menu_sfx_size;
+  g_menu_sfx_pending.store(static_cast<uint32_t>(g_menu_sfx_size), std::memory_order_release);
+}
+
+void ClearPendingMenuSfx() noexcept {
+  std::lock_guard<std::mutex> lk(g_menu_sfx_mu);
+  g_menu_sfx_head = 0;
+  g_menu_sfx_size = 0;
+  g_menu_sfx_last_kind = MenuSfx::kNone;
+  g_menu_sfx_last_ms = 0;
+  g_menu_sfx_pending.store(0u, std::memory_order_release);
+}
+
+MenuSfx PopPendingMenuSfx() noexcept {
+  if (g_menu_sfx_pending.load(std::memory_order_acquire) == 0u) {
+    return MenuSfx::kNone;
+  }
+  const int64_t now_ms = SettingsNowMs();
+  std::lock_guard<std::mutex> lk(g_menu_sfx_mu);
+  while (g_menu_sfx_size > 0u) {
+    const QueuedMenuSfx entry = g_menu_sfx_ring[g_menu_sfx_head];
+    g_menu_sfx_head = (g_menu_sfx_head + 1u) % kMenuSfxQueueCap;
+    --g_menu_sfx_size;
+    if ((now_ms - entry.queued_ms) <= kMenuSfxMaxAgeMs) {
+      g_menu_sfx_pending.store(static_cast<uint32_t>(g_menu_sfx_size), std::memory_order_release);
+      return entry.kind;
+    }
+  }
+  g_menu_sfx_pending.store(0u, std::memory_order_release);
+  return MenuSfx::kNone;
 }
 
 }  // namespace doa4::jukebox

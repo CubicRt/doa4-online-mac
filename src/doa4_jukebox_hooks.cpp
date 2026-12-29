@@ -294,6 +294,29 @@ void SetVirtualScreen(PPCContext& ctx, uint8_t* base, uint32_t sp, uint32_t w, u
   sub_823BF868(ctx, base);
 }
 
+void DrainPendingMenuSfx(PPCContext& ctx, uint8_t* base, uint32_t sp, float volume) {
+  // Play up to 2 queued retail menu SFX per Settings frame via DOA4's native audio_PlayCue
+  // (sub_82543010) using the exact same cue IDs as sub_8251C2D0 / sub_8251CF68 / sub_8251CA28.
+  for (int i = 0; i < 2; ++i) {
+    const doa4::jukebox::MenuSfx sfx = doa4::jukebox::PopPendingMenuSfx();
+    if (sfx == doa4::jukebox::MenuSfx::kNone) break;
+    int64_t cue_id = -1;
+    switch (sfx) {
+      case doa4::jukebox::MenuSfx::kMove: cue_id = 9; break;      // 0x09: cursor move / cycle
+      case doa4::jukebox::MenuSfx::kConfirm: cue_id = 60; break;  // 0x3C: select / confirm
+      case doa4::jukebox::MenuSfx::kCancel: cue_id = 5; break;    // 0x05: back / cancel
+      case doa4::jukebox::MenuSfx::kNone: break;
+    }
+    if (cue_id < 0) continue;
+    ctx.r1.u32 = sp;
+    ctx.r3.s64 = cue_id;
+    ctx.fpscr.DisableFlushMode();
+    ctx.f1.f64 = static_cast<double>(volume);
+    ctx.lr = 0x8251CC24u;
+    sub_82543010(ctx, base);
+  }
+}
+
 }  // namespace
 
 // ---- Audio hooks (100% read-only guest state) --------------------------------------------------
@@ -740,6 +763,9 @@ REX_HOOK_RAW(sub_823A33A0) {
   StoreFloat(base, kTextScaleYAddr, const_1);
   SetVirtualScreen(ctx, base, sp, LoadU32(base, kPresentParamsAddr),
                    LoadU32(base, kPresentParamsAddr + 4u));
+
+  // Drain any queued Jukebox UI navigation SFX on the guest thread while Settings stays live.
+  DrainPendingMenuSfx(ctx, base, sp, const_1);
 
   ctx = saved;
   ctx.fpscr.SetCSR(host_csr);

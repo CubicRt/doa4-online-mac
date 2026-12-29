@@ -97,6 +97,13 @@ enum class Action : uint8_t {
   kCancel,
 };
 
+enum class UiSfx : uint8_t {
+  kNone = 0,
+  kMove,
+  kConfirm,
+  kCancel,
+};
+
 struct StepResult {
   bool config_changed = false;
   bool save_config = false;
@@ -113,6 +120,7 @@ struct StepResult {
   bool playlist_cleared = false;
   std::optional<jukebox::Game> unavailable_game;
   std::optional<jukebox::Batch> batch_applied;
+  UiSfx sfx = UiSfx::kNone;
 };
 
 const char* CarouselCardTitle(CarouselCard card);
