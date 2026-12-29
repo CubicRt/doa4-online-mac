@@ -287,7 +287,187 @@ void TestCacheMissAndSkipIfExists() {
   }
   CHECK(EnsureGameSplashArtCached(Game::kDoa4, tmp / "empty_src", tmp / "ud", false));
   CHECK(!EnsureGameSplashArtCached(Game::kDoa4, tmp / "empty_src", tmp / "ud", true));
+
+  // Verify a stale-revision PNG (lacking the current art revision tag) triggers re-extraction.
+  {
+    std::ofstream out(cached, std::ios::binary | std::ios::trunc);
+    std::string stale(128u, 'X');
+    out.write(stale.data(), static_cast<std::streamsize>(stale.size()));
+  }
+  CHECK(!EnsureGameSplashArtCached(Game::kDoa4, tmp / "empty_src", tmp / "ud", false));
   fs::remove_all(tmp, ec);
+}
+
+void TestSyntheticMpeg1IFrame() {
+  // Build a minimal valid 16x16 MPEG-1 elementary stream (1 macroblock, flat Y=200 Cb=128 Cr=128):
+  // - Sequence header (00 00 01 B3): 16x16, default intra quant (load_intra=0)
+  // - Picture header (00 00 01 00): coding_type=1 (I-frame)
+  // - Slice 1 (00 00 01 01): quant_scale=8, extra=0, mb_inc=1 ("1"), mb_type=intra ("1"),
+  //   4x Y blocks (dc_diff=+72 on block 0 -> size=7 "111110" + 72="1001000", then EOB "10";
+  //   blocks 1..3 dc_diff=0 "100" + EOB "10"), Cb & Cr blocks (dc_diff=0 "00" + EOB "10").
+  std::vector<uint8_t> es;
+  auto push_sc = [&](uint8_t code) {
+    es.push_back(0x00u);
+    es.push_back(0x00u);
+    es.push_back(0x01u);
+    es.push_back(code);
+  };
+  struct BitWriter {
+    std::vector<uint8_t>& out;
+    uint32_t acc = 0;
+    int cnt = 0;
+    void Put(uint32_t v, int n) {
+      for (int i = n - 1; i >= 0; --i) {
+        acc = (acc << 1) | ((v >> i) & 1u);
+        if (++cnt == 8) {
+          out.push_back(static_cast<uint8_t>(acc & 0xFFu));
+          acc = 0;
+          cnt = 0;
+        }
+      }
+    }
+    void Flush() {
+      if (cnt > 0) {
+        out.push_back(static_cast<uint8_t>((acc << (8 - cnt)) & 0xFFu));
+        acc = 0;
+        cnt = 0;
+      }
+    }
+  };
+
+  push_sc(0xB3u);
+  {
+    BitWriter bw{es};
+    bw.Put(16u, 12);   // width
+    bw.Put(16u, 12);   // height
+    bw.Put(1u, 4);     // aspect
+    bw.Put(4u, 4);     // fps
+    bw.Put(1000u, 18); // bitrate
+    bw.Put(1u, 1);     // marker
+    bw.Put(20u, 10);   // vbv
+    bw.Put(0u, 1);     // constrained
+    bw.Put(0u, 1);     // load_intra_quant=0
+    bw.Put(0u, 1);     // load_non_intra_quant=0
+    bw.Flush();
+  }
+  push_sc(0x00u);
+  {
+    BitWriter bw{es};
+    bw.Put(0u, 10);    // temporal_ref
+    bw.Put(1u, 3);     // coding_type=1 (I)
+    bw.Put(0xFFFFu, 16);  // vbv_delay
+    bw.Flush();
+  }
+  push_sc(0x01u);
+  {
+    BitWriter bw{es};
+    bw.Put(8u, 5);     // quant_scale
+    bw.Put(0u, 1);     // extra_bit_slice
+    bw.Put(1u, 1);     // mb_addr_inc = 1
+    bw.Put(1u, 1);     // mb_type = intra
+    // Y0: dc_size=7 (111110, 6 bits), val=72 (7 bits) -> dc_pred = 128 + 72 = 200; EOB (10)
+    bw.Put(0x3Eu, 6);
+    bw.Put(72u, 7);
+    bw.Put(0x2u, 2);
+    // Y1..Y3: dc_size=0 (100, 3 bits), EOB (10)
+    for (int i = 0; i < 3; ++i) {
+      bw.Put(0x4u, 3);
+      bw.Put(0x2u, 2);
+    }
+    // Cb, Cr: dc_size=0 (00, 2 bits), EOB (10) -> dc_pred stays 128
+    for (int i = 0; i < 2; ++i) {
+      bw.Put(0x0u, 2);
+      bw.Put(0x2u, 2);
+    }
+    bw.Flush();
+  }
+  push_sc(0xB7u);
+
+  const auto img = DecodeMpeg1IFrame(es);
+  CHECK(img.has_value());
+  if (img) {
+    CHECK(img->width == 16 && img->height == 16);
+    // BT.601 Y=200, Cb=128, Cr=128 -> R=G=B ~= round(1.164383*(200-16)) = 214.
+    CHECK(img->pixels[0] >= 210u && img->pixels[0] <= 218u);
+    CHECK(img->pixels[1] >= 210u && img->pixels[1] <= 218u);
+    CHECK(img->pixels[2] >= 210u && img->pixels[2] <= 218u);
+    CHECK(img->pixels[3] == 255u);
+  }
+  CHECK(!DecodeMpeg1IFrame(std::span<const uint8_t>(es.data(), 8u)).has_value());
+
+  // Also test CRI Sofdec / TMPGEnc extended 11-bit intra DC precision ("\0TMPGEXS\0" + IDCPREC=3):
+  // dc_reset = 1024, dc_scale = 1 -> dc_diff = +576 (size=10 "111111110", val=576) gives
+  // dc = 1600 -> coeff[0] = 1600 -> Y = 1600/8 = 200 -> R=G=B ~= 214!
+  std::vector<uint8_t> es_ext;
+  auto push_sc_ext = [&](uint8_t code) {
+    es_ext.push_back(0x00u);
+    es_ext.push_back(0x00u);
+    es_ext.push_back(0x01u);
+    es_ext.push_back(code);
+  };
+  push_sc_ext(0xB3u);
+  {
+    BitWriter bw{es_ext};
+    bw.Put(16u, 12);
+    bw.Put(16u, 12);
+    bw.Put(1u, 4);
+    bw.Put(4u, 4);
+    bw.Put(1000u, 18);
+    bw.Put(1u, 1);
+    bw.Put(20u, 10);
+    bw.Put(0u, 1);
+    bw.Put(0u, 1);
+    bw.Put(0u, 1);
+    bw.Flush();
+  }
+  push_sc_ext(0xB2u);
+  {
+    static constexpr char kTmpge[] =
+        "\x00\x87qt\x01\x03o\x00TMPGEXS\x00" "00000028IDCPREC\x00" "0000000800000003TMPGEXE\x00"
+        "00000000";
+    es_ext.insert(es_ext.end(), reinterpret_cast<const uint8_t*>(kTmpge),
+                  reinterpret_cast<const uint8_t*>(kTmpge) + (sizeof(kTmpge) - 1u));
+  }
+  push_sc_ext(0x00u);
+  {
+    BitWriter bw{es_ext};
+    bw.Put(0u, 10);
+    bw.Put(1u, 3);
+    bw.Put(0xFFFFu, 16);
+    bw.Flush();
+  }
+  push_sc_ext(0x01u);
+  {
+    BitWriter bw{es_ext};
+    bw.Put(8u, 5);
+    bw.Put(0u, 1);
+    bw.Put(1u, 1);
+    bw.Put(1u, 1);
+    // Y0: dc_size=10 (0x1FE, 9 bits), val=576 (10 bits) -> dc_pred = 1024 + 576 = 1600 -> Y=200.
+    bw.Put(0x1FEu, 9);
+    bw.Put(576u, 10);
+    bw.Put(0x2u, 2);
+    for (int i = 0; i < 3; ++i) {
+      bw.Put(0x4u, 3);
+      bw.Put(0x2u, 2);
+    }
+    for (int i = 0; i < 2; ++i) {
+      bw.Put(0x0u, 2);
+      bw.Put(0x2u, 2);
+    }
+    bw.Flush();
+  }
+  push_sc_ext(0xB7u);
+
+  const auto img_ext = DecodeMpeg1IFrame(es_ext);
+  CHECK(img_ext.has_value());
+  if (img_ext) {
+    CHECK(img_ext->width == 16 && img_ext->height == 16);
+    CHECK(img_ext->pixels[0] >= 210u && img_ext->pixels[0] <= 218u);
+    CHECK(img_ext->pixels[1] >= 210u && img_ext->pixels[1] <= 218u);
+    CHECK(img_ext->pixels[2] >= 210u && img_ext->pixels[2] <= 218u);
+    CHECK(img_ext->pixels[3] == 255u);
+  }
 }
 
 }  // namespace
@@ -314,6 +494,7 @@ int main(int argc, char** argv) {
   TestArtPathsAndPngRoundTrip();
   TestSyntheticXpr2TiledAndIndexed();
   TestSyntheticXpr0AndXbeXtImage();
+  TestSyntheticMpeg1IFrame();
   TestCacheMissAndSkipIfExists();
 
   std::printf("jukebox_art_host_test: %d checks, %d failures\n", g_checks, g_failures);

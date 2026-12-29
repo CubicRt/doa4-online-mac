@@ -44,6 +44,10 @@ std::optional<RgbaImage> DecodeXpr0Texture(std::span<const uint8_t> xpr0_blob, s
 // Extracts and decodes the $$XTIMAGE XPR0 thumbnail embedded in an original Xbox XBE executable.
 std::optional<RgbaImage> DecodeXbeXtImage(std::span<const uint8_t> xbe_bytes);
 
+// Decodes a single MPEG-1 intra (I) frame from an elementary MPEG-1 video stream containing a
+// sequence header (00 00 01 B3) and an intra picture (00 00 01 00, coding_type == 1).
+std::optional<RgbaImage> DecodeMpeg1IFrame(std::span<const uint8_t> mpeg1_es);
+
 // Extracts and composites a 512x512 RGBA splash cover card for `game` strictly from the user's
 // local `source` (extracted game folder or Xbox/360 .iso via doa4::xdvdfs). Returns std::nullopt
 // if expected assets are missing, unreadable, or malformed.

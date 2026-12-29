@@ -31,6 +31,8 @@ constexpr uint32_t kMaxTexDim = 4096u;
 constexpr uint64_t kMaxAfsEntryBytes = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxXbeBytes = 32ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxXtImageBytes = 1024ull * 1024ull;
+constexpr char kArtRevisionTag[] = "doa4_art_rev\0" "2";
+constexpr size_t kArtRevisionTagLen = sizeof(kArtRevisionTag) - 1u;
 
 uint16_t ReadLe16(const uint8_t* p) noexcept {
   return static_cast<uint16_t>(uint32_t(p[0]) | (uint32_t(p[1]) << 8));
@@ -741,78 +743,711 @@ void PlaceAlphaLogoCentered(RgbaImage& card, const RgbaImage& raw_logo, int max_
   CompositeLogoAlpha(card, scaled, dx, dy);
 }
 
-// ---- Per-Game Splash Composers ------------------------------------------------------------------
+  // ---- ISO/IEC 11172-2 MPEG-1 Intra-Frame (I-Frame) Decoder & SFD Demuxer -----------------------
 
-std::optional<RgbaImage> ComposeDoa4(ArtSource& src) {
-  const auto spr = src.FindFile({"spr.afs"});
-  if (!spr) return std::nullopt;
+struct BitReader {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  size_t byte_pos = 0;
+  uint64_t bit_buf = 0;
+  int bit_cnt = 0;
 
-  // Prefer DOA4's crimson/gold phoenix artwork (spChrBG1.xpr) for strong carousel contrast against
-  // DOA2U's electric-blue Ayane, DOA3's sunset Kasumi, and DOAX2's turquoise pool; fall back to
-  // cobalt-blue spmovie.xpr if spChrBG1.xpr is absent.
-  std::optional<RgbaImage> bg;
-  for (std::string_view bg_name : {"spChrBG1.xpr", "spmovie.xpr"}) {
-    if (const auto blob = src.ReadAfsEntryByName(*spr, bg_name)) {
-      if (auto tex = DecodeXpr2Texture(*blob, 0u); tex && tex->width >= 720 && tex->height >= 720) {
-        bg = std::move(*tex);
+  void Refill() noexcept {
+    while (bit_cnt <= 56 && byte_pos < size) {
+      bit_buf = (bit_buf << 8) | data[byte_pos++];
+      bit_cnt += 8;
+    }
+  }
+
+  bool HasBits(int n) noexcept {
+    if (bit_cnt < n) Refill();
+    return bit_cnt >= n;
+  }
+
+  uint32_t Peek(int n) noexcept {
+    if (bit_cnt < n) Refill();
+    if (bit_cnt < n) return 0u;
+    return static_cast<uint32_t>((bit_buf >> (bit_cnt - n)) & ((1ull << n) - 1ull));
+  }
+
+  // Left-aligns remaining bits with zero padding when fewer than `n` bits remain before slice end.
+  uint32_t PeekPadded(int n) noexcept {
+    if (bit_cnt < n) Refill();
+    if (bit_cnt >= n) {
+      return static_cast<uint32_t>((bit_buf >> (bit_cnt - n)) & ((1ull << n) - 1ull));
+    }
+    if (bit_cnt <= 0) return 0u;
+    const uint64_t mask = (1ull << bit_cnt) - 1ull;
+    return static_cast<uint32_t>((bit_buf & mask) << (n - bit_cnt));
+  }
+
+  void Drop(int n) noexcept {
+    if (n <= bit_cnt) {
+      bit_cnt -= n;
+    } else {
+      bit_cnt = 0;
+    }
+  }
+
+  uint32_t Read(int n) noexcept {
+    const uint32_t v = Peek(n);
+    Drop(n);
+    return v;
+  }
+
+  void AlignByte() noexcept {
+    const int rem = bit_cnt & 7;
+    if (rem != 0) Drop(rem);
+  }
+};
+
+constexpr std::array<uint8_t, 64> kMpeg1ZigZag = {{
+    0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+}};
+
+// ISO 11172-2 default intra quantizer matrix in zigzag scan order.
+constexpr std::array<uint8_t, 64> kMpeg1DefaultIntraQuant = {{
+    8,  16, 16, 19, 16, 19, 22, 22, 22, 22, 22, 22, 26, 24, 26, 27,
+    27, 27, 26, 26, 26, 26, 27, 27, 27, 29, 29, 29, 34, 34, 34, 29,
+    29, 29, 27, 27, 29, 29, 32, 32, 34, 34, 37, 38, 37, 35, 35, 34,
+    35, 38, 38, 40, 40, 40, 48, 48, 46, 46, 56, 56, 58, 69, 69, 83,
+}};
+
+struct Mpeg1AcEntry {
+  uint16_t code;
+  uint8_t bits;
+  uint8_t run;
+  uint8_t level;
+};
+
+// Complete ISO/IEC 11172-2 Annex B Table B.5g (111 run/level codes + escape + EOB).
+constexpr std::array<Mpeg1AcEntry, 111> kMpeg1AcTable = {{
+    {0x03, 2, 0, 1},   {0x04, 4, 0, 2},   {0x05, 5, 0, 3},   {0x06, 7, 0, 4},
+    {0x26, 8, 0, 5},   {0x21, 8, 0, 6},   {0x0a, 10, 0, 7},  {0x1d, 12, 0, 8},
+    {0x18, 12, 0, 9},  {0x13, 12, 0, 10}, {0x10, 12, 0, 11}, {0x1a, 13, 0, 12},
+    {0x19, 13, 0, 13}, {0x18, 13, 0, 14}, {0x17, 13, 0, 15}, {0x1f, 14, 0, 16},
+    {0x1e, 14, 0, 17}, {0x1d, 14, 0, 18}, {0x1c, 14, 0, 19}, {0x1b, 14, 0, 20},
+    {0x1a, 14, 0, 21}, {0x19, 14, 0, 22}, {0x18, 14, 0, 23}, {0x17, 14, 0, 24},
+    {0x16, 14, 0, 25}, {0x15, 14, 0, 26}, {0x14, 14, 0, 27}, {0x13, 14, 0, 28},
+    {0x12, 14, 0, 29}, {0x11, 14, 0, 30}, {0x10, 14, 0, 31}, {0x18, 15, 0, 32},
+    {0x17, 15, 0, 33}, {0x16, 15, 0, 34}, {0x15, 15, 0, 35}, {0x14, 15, 0, 36},
+    {0x13, 15, 0, 37}, {0x12, 15, 0, 38}, {0x11, 15, 0, 39}, {0x10, 15, 0, 40},
+    {0x03, 3, 1, 1},   {0x06, 6, 1, 2},   {0x25, 8, 1, 3},   {0x0c, 10, 1, 4},
+    {0x1b, 12, 1, 5},  {0x16, 13, 1, 6},  {0x15, 13, 1, 7},  {0x1f, 15, 1, 8},
+    {0x1e, 15, 1, 9},  {0x1d, 15, 1, 10}, {0x1c, 15, 1, 11}, {0x1b, 15, 1, 12},
+    {0x1a, 15, 1, 13}, {0x19, 15, 1, 14}, {0x13, 16, 1, 15}, {0x12, 16, 1, 16},
+    {0x11, 16, 1, 17}, {0x10, 16, 1, 18}, {0x05, 4, 2, 1},   {0x04, 7, 2, 2},
+    {0x0b, 10, 2, 3},  {0x14, 12, 2, 4},  {0x14, 13, 2, 5},  {0x07, 5, 3, 1},
+    {0x24, 8, 3, 2},   {0x1c, 12, 3, 3},  {0x13, 13, 3, 4},  {0x06, 5, 4, 1},
+    {0x0f, 10, 4, 2},  {0x12, 12, 4, 3},  {0x07, 6, 5, 1},   {0x09, 10, 5, 2},
+    {0x12, 13, 5, 3},  {0x05, 6, 6, 1},   {0x1e, 12, 6, 2},  {0x14, 16, 6, 3},
+    {0x04, 6, 7, 1},   {0x15, 12, 7, 2},  {0x07, 7, 8, 1},   {0x11, 12, 8, 2},
+    {0x05, 7, 9, 1},   {0x11, 13, 9, 2},  {0x27, 8, 10, 1},  {0x10, 13, 10, 2},
+    {0x23, 8, 11, 1},  {0x1a, 16, 11, 2}, {0x22, 8, 12, 1},  {0x19, 16, 12, 2},
+    {0x20, 8, 13, 1},  {0x18, 16, 13, 2}, {0x0e, 10, 14, 1}, {0x17, 16, 14, 2},
+    {0x0d, 10, 15, 1}, {0x16, 16, 15, 2}, {0x08, 10, 16, 1}, {0x15, 16, 16, 2},
+    {0x1f, 12, 17, 1}, {0x1a, 12, 18, 1}, {0x19, 12, 19, 1}, {0x17, 12, 20, 1},
+    {0x16, 12, 21, 1}, {0x1f, 13, 22, 1}, {0x1e, 13, 23, 1}, {0x1d, 13, 24, 1},
+    {0x1c, 13, 25, 1}, {0x1b, 13, 26, 1}, {0x1f, 16, 27, 1}, {0x1e, 16, 28, 1},
+    {0x1d, 16, 29, 1}, {0x1c, 16, 30, 1}, {0x1b, 16, 31, 1},
+}};
+
+int DecodeMpeg1MbAddrInc(BitReader& br) noexcept {
+  struct MbInc {
+    uint16_t code;
+    uint8_t bits;
+    int val;
+  };
+  static constexpr std::array<MbInc, 35> kTable = {{
+      {0x01, 1, 1},    {0x03, 3, 2},    {0x02, 3, 3},    {0x03, 4, 4},    {0x02, 4, 5},
+      {0x03, 5, 6},    {0x02, 5, 7},    {0x07, 7, 8},    {0x06, 7, 9},    {0x0b, 8, 10},
+      {0x0a, 8, 11},   {0x09, 8, 12},   {0x08, 8, 13},   {0x07, 8, 14},   {0x06, 8, 15},
+      {0x17, 10, 16},  {0x16, 10, 17},  {0x15, 10, 18},  {0x14, 10, 19},  {0x13, 10, 20},
+      {0x12, 10, 21},  {0x23, 11, 22},  {0x22, 11, 23},  {0x21, 11, 24},  {0x20, 11, 25},
+      {0x1f, 11, 26},  {0x1e, 11, 27},  {0x1d, 11, 28},  {0x1c, 11, 29},  {0x1b, 11, 30},
+      {0x1a, 11, 31},  {0x19, 11, 32},  {0x18, 11, 33},
+      {0x0f, 11, -1},  // macroblock_stuffing
+      {0x08, 11, -2},  // macroblock_escape (+33)
+  }};
+  int inc = 0;
+  for (int guard = 0; guard < 128; ++guard) {
+    bool matched = false;
+    for (const MbInc& e : kTable) {
+      if (br.HasBits(e.bits) && br.Peek(e.bits) == e.code) {
+        br.Drop(e.bits);
+        matched = true;
+        if (e.val == -1) break;       // stuffing
+        if (e.val == -2) {
+          inc += 33;
+          break;
+        }
+        return inc + e.val;
+      }
+    }
+    if (!matched) return -1;
+  }
+  return -1;
+}
+
+int DecodeMpeg1DcSize(BitReader& br, bool is_chroma) noexcept {
+  struct DcVlc {
+    uint16_t code;
+    uint8_t bits;
+    int size;
+  };
+  // Full 12-entry MPEG-1/2 DC size VLC tables (0..11, needed for 11-bit TMPGEnc/Sofdec DC precision).
+  static constexpr std::array<DcVlc, 12> kLum = {{
+      {0x004, 3, 0}, {0x000, 2, 1}, {0x001, 2, 2}, {0x005, 3, 3},
+      {0x006, 3, 4}, {0x00e, 4, 5}, {0x01e, 5, 6}, {0x03e, 6, 7},
+      {0x07e, 7, 8}, {0x0fe, 8, 9}, {0x1fe, 9, 10}, {0x1ff, 9, 11},
+  }};
+  static constexpr std::array<DcVlc, 12> kChr = {{
+      {0x000, 2, 0}, {0x001, 2, 1}, {0x002, 2, 2}, {0x006, 3, 3},
+      {0x00e, 4, 4}, {0x01e, 5, 5}, {0x03e, 6, 6}, {0x07e, 7, 7},
+      {0x0fe, 8, 8}, {0x1fe, 9, 9}, {0x3fe, 10, 10}, {0x3ff, 10, 11},
+  }};
+  const auto& tbl = is_chroma ? kChr : kLum;
+  for (const DcVlc& e : tbl) {
+    if (br.HasBits(e.bits) && br.Peek(e.bits) == e.code) {
+      br.Drop(e.bits);
+      return e.size;
+    }
+  }
+  return -1;
+}
+
+// Lookup table for fast 16-bit prefix decoding of ISO 11172-2 Table B.5g AC VLCs.
+struct Mpeg1AcLut {
+  struct Entry {
+    uint8_t bits = 0;  // 0=invalid, >0=valid (run,level), 254=escape, 255=EOB
+    uint8_t run = 0;
+    uint8_t level = 0;
+  };
+  std::vector<Entry> lut;
+
+  Mpeg1AcLut() : lut(65536u) {
+    auto fill = [&](uint16_t code, uint8_t bits, uint8_t tag_bits, uint8_t run, uint8_t level) {
+      const uint32_t shift = 16u - bits;
+      const uint32_t lo = uint32_t(code) << shift;
+      const uint32_t hi = lo + (1u << shift);
+      for (uint32_t v = lo; v < hi; ++v) {
+        lut[v] = {tag_bits, run, level};
+      }
+    };
+    fill(0x02u, 2u, 255u, 0u, 0u);  // EOB (2 bits: 10)
+    fill(0x01u, 6u, 254u, 0u, 0u);  // Escape (6 bits: 000001)
+    for (const Mpeg1AcEntry& e : kMpeg1AcTable) {
+      fill(e.code, e.bits, e.bits, e.run, e.level);
+    }
+  }
+};
+
+const Mpeg1AcLut& GetMpeg1AcLut() {
+  static const Mpeg1AcLut instance;
+  return instance;
+}
+
+// Separable IEEE-accurate 8x8 2D IDCT (runs once per block on a single I-frame).
+void Idct8x8(const std::array<int32_t, 64>& coeff, std::array<uint8_t, 64>& out) noexcept {
+  static const auto kCos = [] {
+    std::array<std::array<float, 8>, 8> t{};
+    constexpr double kPi = 3.14159265358979323846;
+    for (int k = 0; k < 8; ++k) {
+      const double scale = (k == 0) ? 0.35355339059327376 : 0.5;
+      for (int n = 0; n < 8; ++n) {
+        t[static_cast<size_t>(k)][static_cast<size_t>(n)] =
+            static_cast<float>(scale * std::cos(((2.0 * n + 1.0) * k * kPi) / 16.0));
+      }
+    }
+    return t;
+  }();
+
+  std::array<float, 64> tmp{};
+  for (int y = 0; y < 8; ++y) {
+    const int32_t* row = &coeff[static_cast<size_t>(y) * 8u];
+    for (int x = 0; x < 8; ++x) {
+      float s = 0.0f;
+      for (int u = 0; u < 8; ++u) {
+        if (row[u] != 0) s += static_cast<float>(row[u]) * kCos[static_cast<size_t>(u)][static_cast<size_t>(x)];
+      }
+      tmp[static_cast<size_t>(y) * 8u + static_cast<size_t>(x)] = s;
+    }
+  }
+  for (int x = 0; x < 8; ++x) {
+    for (int y = 0; y < 8; ++y) {
+      float s = 0.0f;
+      for (int v = 0; v < 8; ++v) {
+        s += tmp[static_cast<size_t>(v) * 8u + static_cast<size_t>(x)] *
+             kCos[static_cast<size_t>(v)][static_cast<size_t>(y)];
+      }
+      const int iv = static_cast<int>(std::lround(s));
+      out[static_cast<size_t>(y) * 8u + static_cast<size_t>(x)] =
+          static_cast<uint8_t>(std::clamp(iv, 0, 255));
+    }
+  }
+}
+
+bool DecodeMpeg1IntraBlock(BitReader& br, bool is_chroma, int quant_scale, int dc_scale,
+                           const std::array<uint8_t, 64>& intra_q, int& dc_pred,
+                           std::array<uint8_t, 64>& out_pixels) noexcept {
+  const int dc_size = DecodeMpeg1DcSize(br, is_chroma);
+  if (dc_size < 0) return false;
+  int dc_diff = 0;
+  if (dc_size > 0) {
+    if (!br.HasBits(dc_size)) return false;
+    const uint32_t raw = br.Read(dc_size);
+    if ((raw & (1u << (dc_size - 1))) == 0u) {
+      dc_diff = static_cast<int>(raw) - ((1 << dc_size) - 1);
+    } else {
+      dc_diff = static_cast<int>(raw);
+    }
+  }
+  dc_pred += dc_diff;
+
+  std::array<int32_t, 64> coeff{};
+  coeff[0] = dc_pred * dc_scale;
+
+  const auto& lut = GetMpeg1AcLut().lut;
+  int idx = 0;
+  while (true) {
+    if (!br.HasBits(2)) return false;
+    const uint32_t peek16 = br.PeekPadded(16);
+    const auto entry = lut[peek16];
+    if (entry.bits == 255u) {
+      br.Drop(2);  // EOB
+      break;
+    }
+    int run = 0;
+    int level = 0;
+    if (entry.bits == 254u) {
+      br.Drop(6);  // Escape
+      if (!br.HasBits(14)) return false;
+      run = static_cast<int>(br.Read(6));
+      const uint32_t raw_l = br.Read(8);
+      if (raw_l == 0u) {
+        if (!br.HasBits(8)) return false;
+        level = static_cast<int>(br.Read(8));
+      } else if (raw_l == 128u) {
+        if (!br.HasBits(8)) return false;
+        level = static_cast<int>(br.Read(8)) - 256;
+      } else {
+        level = (raw_l >= 128u) ? (static_cast<int>(raw_l) - 256) : static_cast<int>(raw_l);
+      }
+    } else if (entry.bits > 0u) {
+      if (!br.HasBits(entry.bits + 1)) return false;
+      br.Drop(entry.bits);
+      run = entry.run;
+      level = entry.level;
+      if (br.Read(1) != 0u) level = -level;
+    } else {
+      return false;
+    }
+
+    idx += run + 1;
+    if (idx >= 64) return false;
+
+    // ISO 11172-2 §2.4.4.1 intra AC dequantization with oddification toward zero.
+    const int sign = (level < 0) ? -1 : 1;
+    int val = sign * ((2 * std::abs(level) * quant_scale * static_cast<int>(intra_q[static_cast<size_t>(idx)])) / 16);
+    if ((val & 1) == 0 && val != 0) {
+      val -= sign;
+    }
+    val = std::clamp(val, -2048, 2047);
+    coeff[kMpeg1ZigZag[static_cast<size_t>(idx)]] = val;
+  }
+
+  Idct8x8(coeff, out_pixels);
+  return true;
+}
+
+size_t FindStartCode(std::span<const uint8_t> buf, size_t start) noexcept {
+  for (size_t i = start; i + 3u < buf.size(); ++i) {
+    if (buf[i] == 0u && buf[i + 1u] == 0u && buf[i + 2u] == 1u) return i;
+  }
+  return std::string_view::npos;
+}
+
+std::optional<double> ParsePesPts(std::span<const uint8_t> buf, size_t pes_start,
+                                  size_t& payload_start, size_t& payload_end) noexcept {
+  if (pes_start + 6u > buf.size()) return std::nullopt;
+  const uint16_t pes_len = static_cast<uint16_t>((uint32_t(buf[pes_start + 4u]) << 8) |
+                                                 uint32_t(buf[pes_start + 5u]));
+  const size_t end = std::min(buf.size(), pes_start + 6u + static_cast<size_t>(pes_len));
+  size_t j = pes_start + 6u;
+  std::optional<double> pts_sec;
+
+  if (j < end && (buf[j] & 0xC0u) == 0x80u) {
+    // MPEG-2 PES header.
+    if (j + 3u > end) return std::nullopt;
+    const uint8_t flags = buf[j + 1u];
+    const uint8_t hlen = buf[j + 2u];
+    if ((flags & 0x80u) != 0u && j + 8u <= end) {
+      const uint8_t* p = buf.data() + j + 3u;
+      const uint64_t pts = ((uint64_t(p[0] >> 1) & 7ull) << 30) | (uint64_t(p[1]) << 22) |
+                           ((uint64_t(p[2] >> 1) & 0x7Full) << 15) | (uint64_t(p[3]) << 7) |
+                           (uint64_t(p[4] >> 1) & 0x7Full);
+      pts_sec = static_cast<double>(pts) / 90000.0;
+    }
+    j = std::min(end, j + 3u + static_cast<size_t>(hlen));
+  } else {
+    // MPEG-1 PES header.
+    while (j < end && buf[j] == 0xFFu) ++j;
+    if (j < end && (buf[j] & 0xC0u) == 0x40u) j = std::min(end, j + 2u);
+    if (j < end && (buf[j] & 0xE0u) == 0x20u) {
+      if (j + 5u <= end) {
+        const uint8_t* p = buf.data() + j;
+        const uint64_t pts = ((uint64_t(p[0] >> 1) & 7ull) << 30) | (uint64_t(p[1]) << 22) |
+                             ((uint64_t(p[2] >> 1) & 0x7Full) << 15) | (uint64_t(p[3]) << 7) |
+                             (uint64_t(p[4] >> 1) & 0x7Full);
+        pts_sec = static_cast<double>(pts) / 90000.0;
+      }
+      j = std::min(end, j + (((buf[j] & 0xF0u) == 0x30u) ? 10u : 5u));
+    } else if (j < end && buf[j] == 0x0Fu) {
+      ++j;
+    }
+  }
+  payload_start = j;
+  payload_end = end;
+  return pts_sec;
+}
+
+void DemuxVideoPes(std::span<const uint8_t> chunk, std::vector<uint8_t>& out_es,
+                   std::vector<std::pair<size_t, double>>& out_pts) {
+  // Fast path for 2048-byte sector-aligned MPEG-1/2 Program Streams (CRI Sofdec .sfd).
+  // Walking pack/PES packet lengths avoids false 00 00 01 Ex matches inside ADX audio payloads.
+  if (chunk.size() >= 2048u && chunk[0] == 0x00u && chunk[1] == 0x00u && chunk[2] == 0x01u &&
+      chunk[3] == 0xBAu) {
+    for (size_t sec = 0u; sec + 2048u <= chunk.size(); sec += 2048u) {
+      if (chunk[sec] != 0x00u || chunk[sec + 1u] != 0x00u || chunk[sec + 2u] != 0x01u ||
+          chunk[sec + 3u] != 0xBAu) {
+        continue;
+      }
+      const size_t sec_end = sec + 2048u;
+      size_t j = sec + 4u;
+      if ((chunk[j] & 0xF0u) == 0x20u) {
+        j = sec + 12u;  // MPEG-1 pack header
+      } else if ((chunk[j] & 0xC0u) == 0x40u) {
+        if (sec + 14u > sec_end) continue;
+        j = sec + 14u + static_cast<size_t>(chunk[sec + 13u] & 7u);  // MPEG-2 pack header
+      } else {
+        continue;
+      }
+      while (j + 6u <= sec_end && chunk[j] == 0x00u && chunk[j + 1u] == 0x00u &&
+             chunk[j + 2u] == 0x01u) {
+        const uint8_t code = chunk[j + 3u];
+        const uint16_t plen =
+            static_cast<uint16_t>((uint32_t(chunk[j + 4u]) << 8) | uint32_t(chunk[j + 5u]));
+        const size_t pkt_end = std::min(sec_end, j + 6u + static_cast<size_t>(plen));
+        if (code == 0xE0u) {
+          size_t p_start = 0u, p_end = 0u;
+          const auto pts = ParsePesPts(chunk.subspan(0u, sec_end), j, p_start, p_end);
+          if (p_end > p_start) {
+            if (pts) out_pts.emplace_back(out_es.size(), *pts);
+            out_es.insert(out_es.end(), chunk.begin() + static_cast<std::ptrdiff_t>(p_start),
+                          chunk.begin() + static_cast<std::ptrdiff_t>(p_end));
+          }
+        }
+        j = std::max(j + 6u, pkt_end);
+      }
+    }
+    return;
+  }
+
+  // Generic MPEG-PS fallback for non-sector-aligned streams.
+  size_t pos = 0u;
+  while (pos + 6u <= chunk.size()) {
+    const size_t sc = FindStartCode(chunk, pos);
+    if (sc == std::string_view::npos || sc + 6u > chunk.size()) break;
+    const uint8_t code = chunk[sc + 3u];
+    if (code >= 0xE0u && code <= 0xEFu) {
+      size_t p_start = 0u, p_end = 0u;
+      const auto pts = ParsePesPts(chunk, sc, p_start, p_end);
+      if (p_end > p_start) {
+        if (pts) out_pts.emplace_back(out_es.size(), *pts);
+        out_es.insert(out_es.end(), chunk.begin() + static_cast<std::ptrdiff_t>(p_start),
+                      chunk.begin() + static_cast<std::ptrdiff_t>(p_end));
+      }
+      pos = std::max(sc + 4u, p_end);
+    } else if (code == 0xBBu || code >= 0xBCu) {
+      const uint16_t plen =
+          static_cast<uint16_t>((uint32_t(chunk[sc + 4u]) << 8) | uint32_t(chunk[sc + 5u]));
+      pos = std::min(chunk.size(), sc + 6u + static_cast<size_t>(plen));
+    } else {
+      pos = sc + 4u;
+    }
+  }
+}
+
+size_t FindSeqHeaderBlockEnd(std::span<const uint8_t> es, size_t seq_sc) noexcept {
+  size_t cur = seq_sc + 4u;
+  while (cur < es.size()) {
+    const size_t nxt = FindStartCode(es, cur);
+    if (nxt == std::string_view::npos) return es.size();
+    const uint8_t nc = es[nxt + 3u];
+    // Keep sequence extension (0xB5) and user data (0xB2, e.g. TMPGEXS/IDCPREC) attached.
+    if (nc == 0xB2u || nc == 0xB5u) {
+      cur = nxt + 4u;
+      continue;
+    }
+    return nxt;
+  }
+  return es.size();
+}
+
+std::optional<RgbaImage> ExtractSfdIFrameAt(ArtSource& src, const ArtSource::Blob& sfd_blob,
+                                            double target_sec) {
+  if (sfd_blob.size < 4096u) return std::nullopt;
+  std::ifstream file;
+  containers::ReadAtFn read_at;
+  if (!src.OpenBlobReader(sfd_blob, file, read_at)) return std::nullopt;
+
+  // Read initial 64 KB to capture the stream's fallback MPEG-1 sequence header (00 00 01 B3)
+  // plus any attached user-data header (00 00 01 B2, such as CRI Sofdec's TMPGEXS/IDCPREC).
+  std::vector<uint8_t> head_chunk(static_cast<size_t>(std::min<uint64_t>(65536u, sfd_blob.size)));
+  if (!read_at(0u, head_chunk.data(), head_chunk.size())) return std::nullopt;
+  std::vector<uint8_t> head_es;
+  std::vector<std::pair<size_t, double>> head_pts;
+  DemuxVideoPes(head_chunk, head_es, head_pts);
+  std::vector<uint8_t> fallback_seq_hdr;
+  std::vector<uint8_t> fallback_user_data;
+  {
+    size_t cur = FindStartCode(head_es, 0u);
+    while (cur != std::string_view::npos && cur + 4u <= head_es.size()) {
+      const uint8_t code = head_es[cur + 3u];
+      if (code == 0xB3u && fallback_seq_hdr.empty()) {
+        const size_t seq_end = FindSeqHeaderBlockEnd(head_es, cur);
+        fallback_seq_hdr.assign(head_es.begin() + static_cast<std::ptrdiff_t>(cur),
+                                head_es.begin() + static_cast<std::ptrdiff_t>(seq_end));
+      } else if (code == 0xB2u && fallback_user_data.empty()) {
+        const size_t nxt = FindStartCode(head_es, cur + 4u);
+        const size_t ud_end = (nxt == std::string_view::npos) ? head_es.size() : nxt;
+        fallback_user_data.assign(head_es.begin() + static_cast<std::ptrdiff_t>(cur),
+                                  head_es.begin() + static_cast<std::ptrdiff_t>(ud_end));
+      } else if (code == 0x00u && !fallback_seq_hdr.empty()) {
+        break;
+      }
+      cur = FindStartCode(head_es, cur + 4u);
+    }
+  }
+
+  // Binary-search 2048-byte sector-aligned video PES PTS to locate byte offset just before target_sec.
+  const double seek_target = std::max(0.0, target_sec - 0.6);
+  uint64_t lo = 0u;
+  uint64_t hi = sfd_blob.size;
+  std::vector<uint8_t> probe(256u * 1024u);
+  auto probe_pts_at = [&](uint64_t off) -> std::optional<double> {
+    off &= ~2047ull;
+    if (off >= sfd_blob.size) return std::nullopt;
+    const size_t n = static_cast<size_t>(std::min<uint64_t>(probe.size(), sfd_blob.size - off));
+    if (!read_at(off, probe.data(), n)) return std::nullopt;
+    std::vector<uint8_t> tmp_es;
+    std::vector<std::pair<size_t, double>> tmp_pts;
+    DemuxVideoPes(std::span<const uint8_t>(probe.data(), n), tmp_es, tmp_pts);
+    if (!tmp_pts.empty()) return tmp_pts.front().second;
+    return std::nullopt;
+  };
+
+  for (int iter = 0; iter < 14 && (hi - lo) > 256u * 1024u; ++iter) {
+    const uint64_t mid = (lo + (hi - lo) / 2u) & ~2047ull;
+    const auto pts = probe_pts_at(mid);
+    if (!pts) break;
+    if (*pts < seek_target) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  // Demux a 3 MiB sector-aligned window (~1.5s of MPEG-1 SFD video) and pick the closest I-frame.
+  const uint64_t win_off = ((lo > 128u * 1024u) ? (lo - 128u * 1024u) : 0u) & ~2047ull;
+  const size_t win_len =
+      static_cast<size_t>(std::min<uint64_t>(3ull * 1024ull * 1024ull, sfd_blob.size - win_off));
+  std::vector<uint8_t> window(win_len);
+  if (!read_at(win_off, window.data(), window.size())) return std::nullopt;
+
+  std::vector<uint8_t> es;
+  es.reserve(win_len);
+  std::vector<std::pair<size_t, double>> pts_map;
+  DemuxVideoPes(window, es, pts_map);
+
+  auto pts_for_es_offset = [&](size_t off) -> double {
+    double best = -1.0;
+    for (const auto& [poff, psec] : pts_map) {
+      if (poff <= off) {
+        best = psec;
+      } else {
         break;
       }
     }
+    return best;
+  };
+
+  std::vector<uint8_t> active_seq = fallback_seq_hdr;
+  std::vector<uint8_t> best_seq;
+  size_t best_iframe_start = std::string_view::npos;
+  size_t best_iframe_end = std::string_view::npos;
+  double best_dist = 1e9;
+
+  size_t pos = 0u;
+  while (pos + 6u <= es.size()) {
+    const size_t sc = FindStartCode(es, pos);
+    if (sc == std::string_view::npos || sc + 6u > es.size()) break;
+    const uint8_t code = es[sc + 3u];
+    if (code == 0xB3u) {
+      const size_t end = FindSeqHeaderBlockEnd(es, sc);
+      active_seq.assign(es.begin() + static_cast<std::ptrdiff_t>(sc),
+                        es.begin() + static_cast<std::ptrdiff_t>(end));
+      pos = end;
+      continue;
+    }
+    if (code == 0x00u) {
+      const uint8_t coding_type = static_cast<uint8_t>((es[sc + 5u] >> 3) & 7u);
+      // Locate end of this picture (next picture, GOP, sequence header, or end).
+      size_t end = sc + 4u;
+      while (end < es.size()) {
+        const size_t nxt = FindStartCode(es, end);
+        if (nxt == std::string_view::npos) {
+          end = es.size();
+          break;
+        }
+        const uint8_t nc = es[nxt + 3u];
+        if (nc == 0x00u || nc == 0xB3u || nc == 0xB8u || nc == 0xB7u) {
+          end = nxt;
+          break;
+        }
+        end = nxt + 4u;
+      }
+      if (coding_type == 1u && !active_seq.empty() && end < es.size()) {
+        const double pts = pts_for_es_offset(sc);
+        const double dist = (pts >= 0.0) ? std::fabs(pts - target_sec) : 1000.0;
+        if (dist < best_dist) {
+          best_dist = dist;
+          best_seq = active_seq;
+          best_iframe_start = sc;
+          best_iframe_end = end;
+        }
+      }
+      pos = end;
+      continue;
+    }
+    pos = sc + 4u;
   }
-  if (!bg) return std::nullopt;
 
-  // The DOA4 phoenix motif occupies the upper-left 720x720 region of the 1024x1024 texture.
-  RgbaImage card = ResizeImage(CropImage(*bg, {0, 0, 720, 720}), kCardSize, kCardSize);
-  ForceOpaque(card);
-
-  // Subtle warm lift & vignette polish so the dark phoenix feathers glow vividly on dark UI glass.
-  for (int y = 0; y < card.height; ++y) {
-    for (int x = 0; x < card.width; ++x) {
-      const float dx = (x - card.width * 0.5f) / (card.width * 0.5f);
-      const float dy = (y - card.height * 0.45f) / (card.height * 0.5f);
-      const float glow = std::max(0.0f, 1.0f - (dx * dx + dy * dy) * 0.55f);
-      uint8_t* p = card.pixels.data() + (static_cast<size_t>(y) * card.width + x) * 4u;
-      p[0] = ClampByte(p[0] * 1.32f + 26.0f * glow);
-      p[1] = ClampByte(p[1] * 1.24f + 8.0f * glow);
-      p[2] = ClampByte(p[2] * 1.28f + 16.0f * glow);
+  if (best_iframe_start == std::string_view::npos || best_seq.empty()) return std::nullopt;
+  std::vector<uint8_t> combined;
+  combined.reserve(best_seq.size() + fallback_user_data.size() +
+                   (best_iframe_end - best_iframe_start) + 4u);
+  combined.insert(combined.end(), best_seq.begin(), best_seq.end());
+  // Preserve stream-level TMPGEXS/user-data header if the local GOP's sequence header omitted it.
+  bool seq_has_user_data = false;
+  for (size_t s = 0u; s + 4u <= best_seq.size(); ++s) {
+    if (best_seq[s] == 0x00u && best_seq[s + 1u] == 0x00u && best_seq[s + 2u] == 0x01u &&
+        best_seq[s + 3u] == 0xB2u) {
+      seq_has_user_data = true;
+      break;
     }
   }
-  ApplyBottomScrim(card, 0.56f, 0.58f);
+  if (!seq_has_user_data && !fallback_user_data.empty()) {
+    combined.insert(combined.end(), fallback_user_data.begin(), fallback_user_data.end());
+  }
+  combined.insert(combined.end(), es.begin() + static_cast<std::ptrdiff_t>(best_iframe_start),
+                  es.begin() + static_cast<std::ptrdiff_t>(best_iframe_end));
+  // Append clean sequence-end start code so the final slice terminates cleanly.
+  combined.push_back(0x00u);
+  combined.push_back(0x00u);
+  combined.push_back(0x01u);
+  combined.push_back(0xB7u);
+  return DecodeMpeg1IFrame(combined);
+}
 
-  if (const auto logo_blob = src.ReadAfsEntryByName(*spr, "spLogoW.xpr")) {
-    if (const auto logo = DecodeXpr2Texture(*logo_blob, 0u)) {
-      PlaceAlphaLogoCentered(card, *logo, 444, 110, 412, 16u);
+bool HasCurrentArtRevision(const fs::path& path) {
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec) || ec) return false;
+  const uint64_t sz = fs::file_size(path, ec);
+  if (ec || sz <= 64u) return false;
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) return false;
+  const size_t tail_n = static_cast<size_t>(std::min<uint64_t>(160u, sz));
+  std::string tail(tail_n, '\0');
+  in.seekg(static_cast<std::streamoff>(sz - tail_n), std::ios::beg);
+  in.read(tail.data(), static_cast<std::streamsize>(tail_n));
+  if (in.gcount() != static_cast<std::streamsize>(tail_n)) return false;
+  const std::string_view needle(kArtRevisionTag, kArtRevisionTagLen);
+  return tail.find(needle) != std::string::npos;
+}
+
+// ---- Per-Game Splash Composers ------------------------------------------------------------------
+
+std::optional<RgbaImage> ComposeDoa4(ArtSource& src) {
+  std::optional<RgbaImage> card_opt;
+
+  // Primary backdrop: Helena in Flames at DOATEC Tritower from the user's own movie/helena.sfd
+  // (full-res 720x480 anamorphic 16:9 MPEG-1 I-frame at t=37.5s -> 854x480 -> crisp 480x480 square).
+  if (const auto helena_sfd = src.FindFile({"movie/helena.sfd", "helena.sfd"})) {
+    if (const auto frame = ExtractSfdIFrameAt(src, *helena_sfd, 37.5)) {
+      RgbaImage wide =
+          (frame->width == 720 && frame->height == 480) ? ResizeImage(*frame, 854, 480) : *frame;
+      const int sq = std::min(wide.width, wide.height);
+      const int x0 = std::clamp(static_cast<int>(std::lround((wide.width - sq) * 0.62f)), 0,
+                                wide.width - sq);
+      card_opt = ResizeImage(CropImage(wide, {x0, 0, sq, sq}), kCardSize, kCardSize);
+      ForceOpaque(*card_opt);
+      ApplyBottomScrim(*card_opt, 0.56f, 0.68f);
     }
   }
-  return card;
+
+  const auto spr = src.FindFile({"spr.afs"});
+  // Fallback backdrop if movie/helena.sfd is missing: DOA4 phoenix artwork from spr.afs.
+  if (!card_opt && spr) {
+    for (std::string_view bg_name : {"spChrBG1.xpr", "spmovie.xpr"}) {
+      if (const auto blob = src.ReadAfsEntryByName(*spr, bg_name)) {
+        if (auto tex = DecodeXpr2Texture(*blob, 0u); tex && tex->width >= 720 && tex->height >= 720) {
+          RgbaImage c = ResizeImage(CropImage(*tex, {0, 0, 720, 720}), kCardSize, kCardSize);
+          ForceOpaque(c);
+          ApplyBottomScrim(c, 0.56f, 0.58f);
+          card_opt = std::move(c);
+          break;
+        }
+      }
+    }
+  }
+  if (!card_opt) return std::nullopt;
+
+  if (spr) {
+    if (const auto logo_blob = src.ReadAfsEntryByName(*spr, "spLogoW.xpr")) {
+      if (const auto logo = DecodeXpr2Texture(*logo_blob, 0u)) {
+        PlaceAlphaLogoCentered(*card_opt, *logo, 444, 110, 412, 16u);
+      }
+    }
+  }
+  return card_opt;
 }
 
 std::optional<RgbaImage> ComposeDoa2u(ArtSource& src) {
   std::optional<RgbaImage> card_opt;
   const auto datahdd = src.FindFile({"datahdd.afs", "DOA2/datahdd.afs"});
 
-  // Primary backdrop: DOA2U hooded Ayane against electric-blue night clouds inside datahdd.afs
-  // (spEnd.xpr TEX[0], active card x=114..398, y=2..192; crop 190x190 square centered on Ayane,
-  // cleanly excluding the rounded card borders and lower-right Xbox badge).
-  if (datahdd) {
-    if (const auto end_blob = src.ReadAfsEntryByName(*datahdd, "spEnd.xpr")) {
-      if (const auto tex = DecodeXpr0Texture(*end_blob, 0u);
-          tex && tex->width >= 342 && tex->height >= 194) {
-        RgbaImage sq = CropImage(*tex, {140, 4, 182, 182});
-        card_opt = ResizeImage(sq, kCardSize, kCardSize);
+  // Primary backdrop: official Classic Blue Kasumi portrait from default.xbe / DOA2.xbe $$XTIMAGE.
+  if (const auto xbe = src.FindFile({"default.xbe", "DOA2.xbe", "DOA2/DOA2.xbe"}, true)) {
+    if (const auto bytes = src.ReadBlobAll(*xbe, kMaxXbeBytes)) {
+      if (const auto icon = DecodeXbeXtImage(*bytes)) {
+        card_opt = ResizeImage(*icon, kCardSize, kCardSize);
         ForceOpaque(*card_opt);
       }
     }
   }
 
-  // Fallback backdrop: official Kasumi portrait from default.xbe / DOA2.xbe $$XTIMAGE (128x128).
-  if (!card_opt) {
-    if (const auto xbe = src.FindFile({"default.xbe", "DOA2.xbe", "DOA2/DOA2.xbe"}, true)) {
-      if (const auto bytes = src.ReadBlobAll(*xbe, kMaxXbeBytes)) {
-        if (const auto icon = DecodeXbeXtImage(*bytes)) {
-          card_opt = ResizeImage(*icon, kCardSize, kCardSize);
-          ForceOpaque(*card_opt);
-        }
+  // Fallback backdrop if XBE is absent (e.g., user copied only the DOA2 subfolder): spEnd.xpr Ayane.
+  if (!card_opt && datahdd) {
+    if (const auto end_blob = src.ReadAfsEntryByName(*datahdd, "spEnd.xpr")) {
+      if (const auto tex = DecodeXpr0Texture(*end_blob, 0u);
+          tex && tex->width >= 322 && tex->height >= 186) {
+        RgbaImage sq = CropImage(*tex, {140, 4, 182, 182});
+        card_opt = ResizeImage(sq, kCardSize, kCardSize);
+        ForceOpaque(*card_opt);
       }
     }
   }
@@ -892,14 +1527,17 @@ std::optional<RgbaImage> ComposeDoax2(ArtSource& src) {
   const auto spr = src.FindFile({"spr.afs", "dat/spr.afs"});
   if (!spr) return std::nullopt;
 
-  // Primary backdrop: DOAX2 spSublim.xpr TX2D[0] (1024x1024 P8; top 1024x720 is Zack Island
-  // poolside Ayane — square crop x=296..1016, y=0..720 frames Ayane, pool, palms & umbrella).
+  // Primary backdrop: DOAX2 spSublim.xpr TX2D[6] (1024x1024 P8; top 1024x720 is Helena at golden
+  // sunset — square crop x=240..960, y=0..720 frames Helena against the glowing ocean rock arch).
   const auto sub_blob = src.ReadAfsEntryByName(*spr, "spSublim.xpr");
   if (!sub_blob) return std::nullopt;
-  const auto bg = DecodeXpr2Texture(*sub_blob, 0u);
-  if (!bg || bg->width < 1016 || bg->height < 720) return std::nullopt;
+  auto bg = DecodeXpr2Texture(*sub_blob, 6u);
+  if (!bg || bg->width < 960 || bg->height < 720) {
+    bg = DecodeXpr2Texture(*sub_blob, 0u);
+  }
+  if (!bg || bg->width < 960 || bg->height < 720) return std::nullopt;
 
-  RgbaImage card = ResizeImage(CropImage(*bg, {296, 0, 720, 720}), kCardSize, kCardSize);
+  RgbaImage card = ResizeImage(CropImage(*bg, {240, 0, 720, 720}), kCardSize, kCardSize);
   ForceOpaque(card);
   ApplyBottomScrim(card, 0.54f, 0.58f);
 
@@ -966,6 +1604,9 @@ std::vector<uint8_t> EncodePngRgba(const RgbaImage& img) {
   ihdr.push_back(0u);  // interlace
   AppendPngChunk(png, "IHDR", ihdr);
   AppendPngChunk(png, "IDAT", comp);
+  AppendPngChunk(
+      png, "tEXt",
+      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(kArtRevisionTag), kArtRevisionTagLen));
   AppendPngChunk(png, "IEND", {});
   return png;
 }
@@ -1178,6 +1819,218 @@ std::optional<RgbaImage> DecodeXbeXtImage(std::span<const uint8_t> xbe_bytes) {
   return std::nullopt;
 }
 
+std::optional<RgbaImage> DecodeMpeg1IFrame(std::span<const uint8_t> mpeg1_es) {
+  if (mpeg1_es.size() < 16u) return std::nullopt;
+
+  // Locate sequence header (00 00 01 B3) for dimensions and optional custom intra quant matrix,
+  // plus optional user data (00 00 01 B2) for CRI Sofdec / TMPGEnc extended DC precision.
+  uint32_t width = 0u;
+  uint32_t height = 0u;
+  std::array<uint8_t, 64> intra_q = kMpeg1DefaultIntraQuant;
+  bool have_seq = false;
+  int intra_dc_precision = 0;
+
+  size_t pos = 0u;
+  size_t pic_start = std::string_view::npos;
+  while (pos + 4u <= mpeg1_es.size()) {
+    const size_t sc = FindStartCode(mpeg1_es, pos);
+    if (sc == std::string_view::npos || sc + 4u > mpeg1_es.size()) break;
+    const uint8_t code = mpeg1_es[sc + 3u];
+    if (code == 0xB3u && sc + 12u <= mpeg1_es.size()) {
+      BitReader br{mpeg1_es.data() + sc + 4u, mpeg1_es.size() - (sc + 4u)};
+      width = br.Read(12);
+      height = br.Read(12);
+      br.Drop(4 + 4 + 18 + 1 + 10 + 1);  // aspect, fps, bitrate, marker, vbv, constrained
+      const uint32_t load_intra = br.Read(1);
+      if (load_intra != 0u) {
+        for (size_t i = 0; i < 64u; ++i) {
+          if (!br.HasBits(8)) return std::nullopt;
+          const uint32_t qv = br.Read(8);
+          intra_q[i] = static_cast<uint8_t>(qv == 0u ? 1u : qv);
+        }
+      } else {
+        intra_q = kMpeg1DefaultIntraQuant;
+      }
+      have_seq = true;
+    } else if (code == 0xB2u && sc + 4u < mpeg1_es.size()) {
+      // Detect TMPGEnc / CRI Sofdec extended sequence header ("\0TMPGEXS\0"), which enables
+      // 11-bit intra DC precision (intra_dc_precision = 3, dc_scale = 1, dc_pred reset = 1024).
+      const size_t ud_start = sc + 4u;
+      const size_t nxt = FindStartCode(mpeg1_es, ud_start);
+      const size_t ud_end = (nxt == std::string_view::npos) ? mpeg1_es.size() : nxt;
+      const size_t ud_len = ud_end - ud_start;
+      if (ud_len > 29u) {
+        const uint8_t* p = mpeg1_es.data() + ud_start;
+        for (size_t i = 0u; i < 20u && i + 9u <= ud_len; ++i) {
+          if (std::memcmp(p + i, "\0TMPGEXS\0", 9u) == 0) {
+            intra_dc_precision = 3;
+            // Honor explicit IDCPREC field if present (8-byte tag + 8-byte len + 8-byte ASCII digit).
+            for (size_t k = i + 9u; k + 24u <= ud_len; ++k) {
+              if (std::memcmp(p + k, "IDCPREC\0", 8u) == 0) {
+                const char digit = static_cast<char>(p[k + 23u]);
+                if (digit >= '0' && digit <= '3') {
+                  intra_dc_precision = digit - '0';
+                }
+                break;
+              }
+            }
+            break;
+          }
+        }
+      }
+    } else if (code == 0x00u && sc + 6u <= mpeg1_es.size()) {
+      const uint8_t coding_type = static_cast<uint8_t>((mpeg1_es[sc + 5u] >> 3) & 7u);
+      if (coding_type == 1u) {
+        pic_start = sc;
+        break;
+      }
+    }
+    pos = sc + 4u;
+  }
+
+  const int dc_reset = 1 << (7 + intra_dc_precision);
+  const int dc_scale = 1 << (3 - intra_dc_precision);
+
+  if (!have_seq || pic_start == std::string_view::npos) return std::nullopt;
+  if (width == 0u || height == 0u || width > kMaxTexDim || height > kMaxTexDim) {
+    return std::nullopt;
+  }
+
+  const uint32_t mb_w = (width + 15u) / 16u;
+  const uint32_t mb_h = (height + 15u) / 16u;
+  const uint32_t y_stride = mb_w * 16u;
+  const uint32_t y_rows = mb_h * 16u;
+  const uint32_t c_stride = mb_w * 8u;
+  const uint32_t c_rows = mb_h * 8u;
+  std::vector<uint8_t> plane_y(static_cast<size_t>(y_stride) * y_rows, 16u);
+  std::vector<uint8_t> plane_cb(static_cast<size_t>(c_stride) * c_rows, 128u);
+  std::vector<uint8_t> plane_cr(static_cast<size_t>(c_stride) * c_rows, 128u);
+
+  auto blit8x8 = [](std::vector<uint8_t>& plane, uint32_t stride, uint32_t ox, uint32_t oy,
+                    const std::array<uint8_t, 64>& blk) {
+    for (uint32_t r = 0; r < 8u; ++r) {
+      std::memcpy(plane.data() + static_cast<size_t>(oy + r) * stride + ox, &blk[r * 8u], 8u);
+    }
+  };
+
+  size_t cur = pic_start + 4u;
+  uint32_t decoded_mbs = 0u;
+  while (cur + 4u <= mpeg1_es.size()) {
+    const size_t sc = FindStartCode(mpeg1_es, cur);
+    if (sc == std::string_view::npos || sc + 4u > mpeg1_es.size()) break;
+    const uint8_t code = mpeg1_es[sc + 3u];
+    if (code == 0x00u || code == 0xB3u || code == 0xB7u || code == 0xB8u) break;
+    if (code < 0x01u || code > 0xAFu) {
+      cur = sc + 4u;
+      continue;
+    }
+
+    const size_t next_sc = FindStartCode(mpeg1_es, sc + 4u);
+    const size_t slice_end = (next_sc == std::string_view::npos) ? mpeg1_es.size() : next_sc;
+    const uint32_t slice_row = static_cast<uint32_t>(code - 1u);
+    if (slice_row >= mb_h) {
+      cur = slice_end;
+      continue;
+    }
+
+    BitReader br{mpeg1_es.data() + sc + 4u, slice_end - (sc + 4u)};
+    if (!br.HasBits(6)) {
+      cur = slice_end;
+      continue;
+    }
+    int quant_scale = static_cast<int>(br.Read(5));
+    if (quant_scale <= 0) quant_scale = 1;
+    while (br.HasBits(1) && br.Read(1) == 1u) {
+      if (!br.HasBits(8)) break;
+      br.Drop(8);
+    }
+
+    int dc_pred[3] = {dc_reset, dc_reset, dc_reset};
+    int mb_idx = static_cast<int>(slice_row * mb_w) - 1;
+    const int total_mbs = static_cast<int>(mb_w * mb_h);
+
+    while (br.HasBits(1) && br.PeekPadded(23) != 0u) {
+      const int inc = DecodeMpeg1MbAddrInc(br);
+      if (inc <= 0) break;
+      mb_idx += inc;
+      if (mb_idx < 0 || mb_idx >= total_mbs) break;
+
+      // I-picture macroblock_type (ISO 11172-2 Table B.2a): "1" = intra, "01" = intra + quant.
+      if (!br.HasBits(1)) break;
+      if (br.Read(1) == 0u) {
+        if (!br.HasBits(6) || br.Read(1) != 1u) break;
+        quant_scale = static_cast<int>(br.Read(5));
+        if (quant_scale <= 0) quant_scale = 1;
+      }
+
+      const uint32_t mb_x = static_cast<uint32_t>(mb_idx) % mb_w;
+      const uint32_t mb_y = static_cast<uint32_t>(mb_idx) / mb_w;
+      std::array<uint8_t, 64> blk{};
+      bool ok = true;
+      for (int b = 0; b < 6; ++b) {
+        const bool is_chroma = (b >= 4);
+        int& pred = (b < 4) ? dc_pred[0] : (b == 4 ? dc_pred[1] : dc_pred[2]);
+        if (!DecodeMpeg1IntraBlock(br, is_chroma, quant_scale, dc_scale, intra_q, pred, blk)) {
+          ok = false;
+          break;
+        }
+        if (b == 0) blit8x8(plane_y, y_stride, mb_x * 16u, mb_y * 16u, blk);
+        else if (b == 1) blit8x8(plane_y, y_stride, mb_x * 16u + 8u, mb_y * 16u, blk);
+        else if (b == 2) blit8x8(plane_y, y_stride, mb_x * 16u, mb_y * 16u + 8u, blk);
+        else if (b == 3) blit8x8(plane_y, y_stride, mb_x * 16u + 8u, mb_y * 16u + 8u, blk);
+        else if (b == 4) blit8x8(plane_cb, c_stride, mb_x * 8u, mb_y * 8u, blk);
+        else blit8x8(plane_cr, c_stride, mb_x * 8u, mb_y * 8u, blk);
+      }
+      if (!ok) break;
+      ++decoded_mbs;
+    }
+
+    cur = slice_end;
+  }
+
+  if (decoded_mbs == 0u) return std::nullopt;
+
+  // Convert YCbCr 4:2:0 to RGBA32 (BT.601 studio swing with bilinear chroma upsampling).
+  RgbaImage img;
+  img.width = static_cast<int>(width);
+  img.height = static_cast<int>(height);
+  img.pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+
+  const uint32_t cw = (width + 1u) / 2u;
+  const uint32_t ch = (height + 1u) / 2u;
+  auto sample_chroma = [&](const std::vector<uint8_t>& plane, float fx, float fy) -> float {
+    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, static_cast<int>(cw) - 1);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, static_cast<int>(ch) - 1);
+    const int x1 = std::min(x0 + 1, static_cast<int>(cw) - 1);
+    const int y1 = std::min(y0 + 1, static_cast<int>(ch) - 1);
+    const float tx = std::clamp(fx - x0, 0.0f, 1.0f);
+    const float ty = std::clamp(fy - y0, 0.0f, 1.0f);
+    const float p00 = plane[static_cast<size_t>(y0) * c_stride + static_cast<size_t>(x0)];
+    const float p10 = plane[static_cast<size_t>(y0) * c_stride + static_cast<size_t>(x1)];
+    const float p01 = plane[static_cast<size_t>(y1) * c_stride + static_cast<size_t>(x0)];
+    const float p11 = plane[static_cast<size_t>(y1) * c_stride + static_cast<size_t>(x1)];
+    return (p00 * (1.0f - tx) + p10 * tx) * (1.0f - ty) +
+           (p01 * (1.0f - tx) + p11 * tx) * ty;
+  };
+
+  for (uint32_t y = 0; y < height; ++y) {
+    const float cy = (static_cast<float>(y) + 0.5f) * 0.5f - 0.5f;
+    for (uint32_t x = 0; x < width; ++x) {
+      const float cx = (static_cast<float>(x) + 0.5f) * 0.5f - 0.5f;
+      const float Y = static_cast<float>(plane_y[static_cast<size_t>(y) * y_stride + x]);
+      const float Cb = sample_chroma(plane_cb, cx, cy) - 128.0f;
+      const float Cr = sample_chroma(plane_cr, cx, cy) - 128.0f;
+      const float y_l = 1.164383f * (Y - 16.0f);
+      const size_t dst = (static_cast<size_t>(y) * width + x) * 4u;
+      img.pixels[dst + 0] = ClampByte(y_l + 1.596027f * Cr);
+      img.pixels[dst + 1] = ClampByte(y_l - 0.391762f * Cb - 0.812968f * Cr);
+      img.pixels[dst + 2] = ClampByte(y_l + 2.017232f * Cb);
+      img.pixels[dst + 3] = 255u;
+    }
+  }
+  return img;
+}
+
 std::optional<RgbaImage> ExtractGameSplashArt(Game game, const fs::path& source) {
   ArtSource src;
   if (!src.Open(source)) return std::nullopt;
@@ -1201,8 +2054,7 @@ bool EnsureGameSplashArtCached(Game game, const fs::path& source, const fs::path
   const fs::path dst = ArtFilePath(user_data, game);
   if (dst.empty()) return false;
   std::error_code ec;
-  if (!force_overwrite && fs::is_regular_file(dst, ec) && !ec && fs::file_size(dst, ec) > 64u &&
-      !ec) {
+  if (!force_overwrite && HasCurrentArtRevision(dst)) {
     return true;
   }
   const auto img = ExtractGameSplashArt(game, source);
