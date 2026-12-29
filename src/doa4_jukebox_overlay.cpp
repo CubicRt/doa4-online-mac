@@ -72,6 +72,7 @@ constexpr float kTrackRowH = 42.0f;
 constexpr double kTwoPi = 6.283185307179586;
 constexpr int64_t kStaleSettingsRowMs = 150;
 ImFont* g_settings_label_font = nullptr;
+ImFont* g_jukebox_ui_font = nullptr;
 ImFont* g_carousel_bold_font = nullptr;
 
 int64_t OverlayNowMs() noexcept {
@@ -232,6 +233,64 @@ struct Canvas {
       out.pop_back();
     }
     return out + "...";
+  }
+
+  void DrawTextMarquee(float vx, float vy, float max_vw, float clip_vh, float size_v, ImU32 col,
+                       std::string_view text, bool active, double elapsed_sec, bool shadow = true,
+                       bool use_bold = false) const {
+    if (text.empty() || max_vw <= 4.0f) return;
+    const float full_w = MeasureText(size_v, text, use_bold);
+    if (full_w <= max_vw) {
+      if (shadow) {
+        DrawTextShadow(vx, vy, size_v, col, text, use_bold);
+      } else {
+        dl->AddText(PickFont(use_bold), FontPx(size_v), Pt(vx, vy), col, text.data(),
+                    text.data() + text.size());
+      }
+      return;
+    }
+    if (!active) {
+      const std::string fitted = FitText(size_v, text, max_vw, use_bold);
+      if (shadow) {
+        DrawTextShadow(vx, vy, size_v, col, fitted, use_bold);
+      } else {
+        dl->AddText(PickFont(use_bold), FontPx(size_v), Pt(vx, vy), col, fitted.data(),
+                    fitted.data() + fitted.size());
+      }
+      return;
+    }
+
+    const float overflow = (full_w - max_vw) + 8.0f;
+    constexpr double kPauseStart = 0.75;
+    constexpr double kPauseEnd = 1.00;
+    constexpr double kReturnDur = 0.45;
+    constexpr double kScrollSpeed = 48.0;  // virtual px/sec
+    const double scroll_dur = std::max(0.4, static_cast<double>(overflow) / kScrollSpeed);
+    const double cycle = kPauseStart + scroll_dur + kPauseEnd + kReturnDur;
+    const double t = std::fmod(std::max(0.0, elapsed_sec), cycle);
+
+    float offset_v = 0.0f;
+    if (t < kPauseStart) {
+      offset_v = 0.0f;
+    } else if (t < kPauseStart + scroll_dur) {
+      offset_v = overflow * static_cast<float>((t - kPauseStart) / scroll_dur);
+    } else if (t < kPauseStart + scroll_dur + kPauseEnd) {
+      offset_v = overflow;
+    } else {
+      const float u =
+          static_cast<float>((t - (kPauseStart + scroll_dur + kPauseEnd)) / kReturnDur);
+      const float smooth = u * u * (3.0f - 2.0f * u);
+      offset_v = overflow * (1.0f - smooth);
+    }
+
+    dl->PushClipRect(Pt(vx - 1.0f, vy - 2.0f), Pt(vx + max_vw + 1.0f, vy + clip_vh), true);
+    if (shadow) {
+      DrawTextShadow(vx - offset_v, vy, size_v, col, text, use_bold);
+    } else {
+      dl->AddText(PickFont(use_bold), FontPx(size_v), Pt(vx - offset_v, vy), col, text.data(),
+                  text.data() + text.size());
+    }
+    dl->PopClipRect();
   }
 
   void DrawChevron(float cx_v, float cy_v, float sz_v, bool right, ImU32 fill,
@@ -706,14 +765,15 @@ void DrawMatchedSettingsLabelPass(ImDrawList* dl, ImFont* font, float base_font_
 }
 
 ImFont* TryLoadFont(ImFontAtlas* atlas, std::span<const char* const> candidates, float size_px,
-                    int oversample_h, int oversample_v, const ImWchar* ranges, const char* tag) {
+                    int oversample_h, int oversample_v, bool pixel_snap_h, const ImWchar* ranges,
+                    const char* tag) {
   std::error_code ec;
   for (const char* path : candidates) {
     if (!std::filesystem::exists(path, ec)) continue;
     ImFontConfig cfg;
     cfg.OversampleH = oversample_h;
     cfg.OversampleV = oversample_v;
-    cfg.PixelSnapH = false;
+    cfg.PixelSnapH = pixel_snap_h;
     if (ImFont* f = atlas->AddFontFromFileTTF(path, size_px, &cfg, ranges)) {
       REXLOG_INFO("[doa4][JUKEBOX] {} font: {} ({}px, {}x{})", tag, path, size_px, oversample_h,
                   oversample_v);
@@ -744,8 +804,23 @@ void AddSettingsLabelFont(ImFontAtlas* atlas) {
       "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 #endif
   }};
-  g_settings_label_font =
-      TryLoadFont(atlas, kSettingsCandidates, 18.0f, 1, 1, kAsciiRanges, "settings label");
+  g_settings_label_font = TryLoadFont(atlas, kSettingsCandidates, 18.0f, 1, 1, false, kAsciiRanges,
+                                      "settings label");
+
+  // Smooth anti-aliased UI font matching the ESC menu (Segoe UI / Arial / Calibri, 2x2 oversampling).
+  static constexpr std::array<const char*, 3> kUiCandidates = {{
+#if defined(_WIN32)
+      "C:\\Windows\\Fonts\\segoeui.ttf",
+      "C:\\Windows\\Fonts\\arial.ttf",
+      "C:\\Windows\\Fonts\\calibri.ttf",
+#else
+      "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/usr/share/fonts/TTF/DejaVuSans.ttf",
+#endif
+  }};
+  g_jukebox_ui_font = TryLoadFont(atlas, kUiCandidates, 24.0f, 2, 2, true,
+                                  atlas->GetGlyphRangesDefault(), "jukebox ui");
 
   // Bold geometric font for crisp carousel album cover typography.
   static constexpr std::array<const char*, 3> kBoldCandidates = {{
@@ -760,7 +835,7 @@ void AddSettingsLabelFont(ImFontAtlas* atlas) {
 #endif
   }};
   g_carousel_bold_font =
-      TryLoadFont(atlas, kBoldCandidates, 44.0f, 2, 2, kAsciiRanges, "carousel bold");
+      TryLoadFont(atlas, kBoldCandidates, 44.0f, 2, 2, true, kAsciiRanges, "carousel bold");
 }
 
 SettingsLabelOverlayDialog::SettingsLabelOverlayDialog(rex::ui::IUISystem* ui_sys)
@@ -1242,8 +1317,24 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
   c.sx = vp.width / kVirtW;
   c.sy = vp.height / kVirtH;
   c.s = std::min(c.sx, c.sy);
-  c.font = ImGui::GetFont();
+  c.font = g_jukebox_ui_font ? g_jukebox_ui_font : ImGui::GetFont();
   c.bold = g_carousel_bold_font ? g_carousel_bold_font : c.font;
+
+  // Track highlighted row focus timer so marquee scrolling always starts cleanly from the left.
+  int cur_focus_key = -1;
+  if (state_.view() == View::kEditor) {
+    if (state_.pane() == Pane::kLeft) {
+      cur_focus_key = 100 + state_.left_row();
+    } else if (!state_.right_toolbar_focused()) {
+      const int gi_k = static_cast<int>(state_.active_tab());
+      cur_focus_key = 1000 + gi_k * 256 + state_.right_cursor(state_.active_tab());
+    }
+  }
+  if (cur_focus_key != marquee_focus_key_) {
+    marquee_focus_key_ = cur_focus_key;
+    marquee_focus_since_ = now_sec;
+  }
+  int hovered_key_frame = -1;
 
   const ImVec2 mp = input_enabled ? io.MousePos : ImVec2(-1e9f, -1e9f);
   const bool left_click = input_enabled && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
@@ -1620,6 +1711,12 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
       const bool focused = (state_.pane() == Pane::kLeft && state_.left_row() == ri);
       const bool passive_selected = (state_.pane() == Pane::kRight && state_.left_row() == ri);
       const bool hovered = c.Hovered(rx, rl.y, rw, rl.h, mp);
+      const int row_key = 100 + ri;
+      if (hovered) hovered_key_frame = row_key;
+      const double marquee_elapsed =
+          focused ? (now_sec - marquee_focus_since_)
+                  : ((hovered && marquee_hover_key_ == row_key) ? (now_sec - marquee_hover_since_)
+                                                                : 0.0);
       const bool is_reset_armed = (rl.row == LeftRow::kReset && state_.reset_armed());
       const bool is_cycling = (rl.row != LeftRow::kReset);
 
@@ -1656,24 +1753,23 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
         const float val_zone_x = rx + rw - val_zone_w - 8.0f;
         const float label_max_w = std::max(0.0f, (val_zone_x - (rx + 12.0f)) - 6.0f);
         const float text_y = rl.y + (rl.h - 14.0f) * 0.5f;
-        const std::string label_disp = c.FitText(14.0f, rl.label, label_max_w);
-        if (focused) {
-          dl->AddText(c.font, c.FontPx(14.0f), c.Pt(rx + 12.0f, text_y), label_col,
-                      label_disp.c_str());
-        } else {
-          c.DrawTextShadow(rx + 12.0f, text_y, 14.0f, label_col, label_disp);
-        }
+        c.DrawTextMarquee(rx + 12.0f, text_y, label_max_w, rl.h, 14.0f, label_col, rl.label,
+                          focused || hovered, marquee_elapsed, /*shadow=*/!focused);
 
         const std::string val = left_value(rl.row);
         const float val_fit_w = val_zone_w - 36.0f;
-        const std::string val_disp = c.FitText(13.5f, val, val_fit_w);
-        const float vw_txt = c.MeasureText(13.5f, val_disp);
-        const float vx_txt = val_zone_x + (val_zone_w - vw_txt) * 0.5f;
-        if (focused) {
-          dl->AddText(c.font, c.FontPx(13.5f), c.Pt(vx_txt, rl.y + (rl.h - 14.0f) * 0.5f), val_col,
-                      val_disp.c_str());
+        const float full_val_w = c.MeasureText(13.5f, val);
+        const float val_y = rl.y + (rl.h - 14.0f) * 0.5f;
+        if (full_val_w <= val_fit_w) {
+          const float vx_txt = val_zone_x + (val_zone_w - full_val_w) * 0.5f;
+          if (focused) {
+            dl->AddText(c.font, c.FontPx(13.5f), c.Pt(vx_txt, val_y), val_col, val.c_str());
+          } else {
+            c.DrawTextShadow(vx_txt, val_y, 13.5f, val_col, val);
+          }
         } else {
-          c.DrawTextShadow(vx_txt, rl.y + (rl.h - 14.0f) * 0.5f, 13.5f, val_col, val_disp);
+          c.DrawTextMarquee(val_zone_x + 18.0f, val_y, val_fit_w, rl.h, 13.5f, val_col, val,
+                            focused || hovered, marquee_elapsed, /*shadow=*/!focused);
         }
 
         if (is_cycling) {
@@ -1908,6 +2004,13 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
         const float vis_y0 = std::max(ry, content_y);
         const float vis_y1 = std::min(ry + kTrackRowH, content_y + list_h);
         const bool hovered = (vis_y1 > vis_y0) && c.Hovered(list_x, vis_y0, row_w, vis_y1 - vis_y0, mp);
+        const int track_key = 1000 + static_cast<int>(gi) * 256 + i;
+        if (hovered) hovered_key_frame = track_key;
+        const double track_elapsed =
+            focused
+                ? (now_sec - marquee_focus_since_)
+                : ((hovered && marquee_hover_key_ == track_key) ? (now_sec - marquee_hover_since_)
+                                                                : 0.0);
         const bool checked = t.available && jukebox::IsTrackEnabled(cfg, t);
         const bool is_playing = (have_now_playing_ && now_playing_id_ == t.id);
 
@@ -1980,13 +2083,8 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
                                           : Col(176, 188, 206, 0.84f))
                                    : Col(128, 138, 152, 0.55f));
         const ImU32 sub_col = focused ? Col(58, 70, 88, 0.90f) : Col(148, 166, 190, 0.80f);
-        const std::string title_disp = c.FitText(14.5f, t.title, title_max_w);
-        if (focused) {
-          dl->AddText(c.font, c.FontPx(14.5f), c.Pt(title_x, ry + 5.0f), title_col,
-                      title_disp.c_str());
-        } else {
-          c.DrawTextShadow(title_x, ry + 5.0f, 14.5f, title_col, title_disp);
-        }
+        c.DrawTextMarquee(title_x, ry + 5.0f, title_max_w, 20.0f, 14.5f, title_col, t.title,
+                          focused || hovered, track_elapsed, /*shadow=*/!focused);
         if (!t.subtitle.empty()) {
           dl->AddText(c.font, c.FontPx(11.0f), c.Pt(title_x, ry + 23.0f), sub_col,
                       c.FitText(11.0f, t.subtitle, title_max_w).c_str());
@@ -2111,6 +2209,11 @@ void JukeboxDialog::OnDraw(ImGuiIO& io) {
     const float sw = c.MeasureText(13.0f, status_flash_);
     c.DrawTextShadow(kFooterX + kFooterW - sw - 20.0f, cy - 7.0f, 13.0f,
                      Col(255, 228, 152, 0.98f), status_flash_);
+  }
+
+  if (hovered_key_frame != marquee_hover_key_) {
+    marquee_hover_key_ = hovered_key_frame;
+    marquee_hover_since_ = now_sec;
   }
 
   ImGui::End();

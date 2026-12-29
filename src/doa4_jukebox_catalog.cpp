@@ -166,7 +166,7 @@ constexpr Doa4Seed kDoa4Seeds[] = {
     {"doa4:bgm_boy", "Successor", "Eliot Theme", "Character", true, 0x80000007u, 10, 11, 139, 48000, 2, 12438016},
     {"doa4:bgm_bra", "Drunk Wolf", "Brad Wong Theme", "Character", true, 0x80000008u, 12, 13, 143, 48000, 2, 16024448},
     {"doa4:bgm_cri", "Serpent Dance", "Christie Theme", "Character", true, 0x80000009u, 14, 15, 141, 48000, 2, 9630778},
-    {"doa4:bgm_eat", "Eat the Rich", "Aerosmith", "Bonus", true, 0x8000000au, -1, 1, 165, 48000, 2, 12024320},
+    {"doa4:bgm_eat", "Eat the Rich", "Aerosmith", "Bonus", false, 0x8000000au, -1, 1, 165, 48000, 2, 12024320},
     {"doa4:bgm_ein", "Turn On The Lights", "Ein Theme", "Character", true, 0x8000000bu, 82, 83, 153, 44100, 2, 15440465},
     {"doa4:bgm_gen", "Mentor", "Gen Fu Theme", "Character", true, 0x8000000du, 16, 17, 156, 48000, 2, 10987678},
     {"doa4:bgm_hak", "Hitomi Theme", "Hitomi", "Character", true, 0x8000000eu, 18, 19, 143, 48000, 2, 15511808},

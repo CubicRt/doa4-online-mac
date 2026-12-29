@@ -125,7 +125,7 @@ void TestCatalogCountsAndAliases() {
     }
     return n;
   };
-  CHECK(count_defaults(Game::kDoa4) == 40u);
+  CHECK(count_defaults(Game::kDoa4) == 39u);
   CHECK(count_defaults(Game::kDoa2u) == 33u);
   if (const TrackInfo* t = catalog.FindById("doa2u:bgm_doa2_online")) CHECK(!t->default_in_pool);
   if (const TrackInfo* t = catalog.FindById("doa2u:dreamon")) CHECK(!t->default_in_pool);
@@ -152,7 +152,7 @@ void TestCatalogCountsAndAliases() {
     CHECK(bgm_eat->xwb_intro_wave == -1);
     CHECK(bgm_eat->xwb_loop_wave == 1);
     CHECK(bgm_eat->xsb_vol == 165u);
-    CHECK(bgm_eat->default_in_pool);
+    CHECK(!bgm_eat->default_in_pool);
   }
 
   const TrackInfo* bgm_spa = catalog.FindById("doa4:bgm_spa");

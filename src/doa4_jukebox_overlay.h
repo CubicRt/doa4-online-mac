@@ -112,6 +112,10 @@ class JukeboxDialog : public doa4::ui::ImGuiDialog {
   double last_catalog_poll_sec_ = -10.0;
   std::string status_flash_;
   double status_flash_until_ = -1.0;
+  int marquee_focus_key_ = -1;
+  double marquee_focus_since_ = 0.0;
+  int marquee_hover_key_ = -1;
+  double marquee_hover_since_ = 0.0;
 };
 
 }  // namespace doa4::jukebox_ui
