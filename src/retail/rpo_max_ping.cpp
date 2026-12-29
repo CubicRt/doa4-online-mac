@@ -58,6 +58,11 @@ std::string FormatMaxPingLabel(uint16_t ms) {
 
 std::string FormatAlpha152Label(bool enabled) { return enabled ? "Yes" : "No"; }
 
+std::string FormatDoa2uStagesLabel(bool required, bool has_local_stages) {
+  if (!has_local_stages) return "Off";
+  return required ? "Required" : "Off";
+}
+
 uint16_t ReadRecordMaxPing(const rp::meet::Record& rec) {
   const auto it = rec.find(kRecordKeyMaxPing);
   if (it == rec.end()) return 0;
@@ -204,23 +209,32 @@ std::string FormatPingRefusalMessage(uint16_t measured_rtt_ms, uint16_t max_ping
   return msg;
 }
 
-void CreateLobbyMaxPingMenuState::Open(int32_t initial_raw_ms) {
+void CreateLobbyMaxPingMenuState::Open(int32_t initial_raw_ms, bool has_local_doa2u_stages) {
   const uint16_t sanitized = SanitizeMaxPing(initial_raw_ms);
   open_ = true;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  has_local_doa2u_stages_ = has_local_doa2u_stages;
+  last_bottom_col_ = 0;
   value_ms_ = sanitized;
   confirmed_ms_ = sanitized;
   alpha152_enabled_ = false;
   confirmed_alpha152_ = false;
+  doa2u_stages_required_ = false;
+  confirmed_doa2u_stages_ = false;
+  edit_saved_ms_ = sanitized;
+  edit_saved_alpha152_ = false;
+  edit_saved_doa2u_stages_ = false;
 }
 
 void CreateLobbyMaxPingMenuState::Reset() {
   open_ = false;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  last_bottom_col_ = 0;
   value_ms_ = confirmed_ms_;
   alpha152_enabled_ = confirmed_alpha152_;
+  doa2u_stages_required_ = confirmed_doa2u_stages_;
 }
 
 CreateLobbyMaxPingStepResult CreateLobbyMaxPingMenuState::HandleInput(uint8_t native_focused_row, bool up, bool down,
@@ -228,76 +242,183 @@ CreateLobbyMaxPingStepResult CreateLobbyMaxPingMenuState::HandleInput(uint8_t na
                                                                       bool cancel_b) {
   CreateLobbyMaxPingStepResult res;
   if (!open_) return res;
+  res.focus = focus_;
+  res.editing = editing_;
   res.value_ms = value_ms_;
   res.alpha152_enabled = alpha152_enabled_;
+  res.doa2u_stages_required = doa2u_stages_required_;
 
-  if (!row_16_focused_ && !row_17_focused_) {
-    if (native_focused_row == kCreateFlagRowIndex && down) {
-      row_16_focused_ = true;
+  if (focus_ == CustomFocus::kNone) {
+    if (native_focused_row == kCreateLanguageRowIndex && down) {
+      focus_ = CustomFocus::kMaxPing;
       res.handled = true;
-      res.entered_row_16 = true;
+      res.focus = focus_;
+      res.sfx_id = kCreateFocusMoveSfxId;
+    } else if (native_focused_row == kCreateFlagRowIndex && right) {
+      focus_ = CustomFocus::kMaxPing;
+      res.handled = true;
+      res.focus = focus_;
+      res.sfx_id = kCreateFocusMoveSfxId;
+    } else if (native_focused_row == kCreateFlagRowIndex && down) {
+      focus_ = CustomFocus::kAlpha152;
+      last_bottom_col_ = 0;
+      res.handled = true;
+      res.focus = focus_;
       res.sfx_id = kCreateFocusMoveSfxId;
     } else if (native_focused_row == kCreateConfirmRowIndex && up) {
-      row_17_focused_ = true;
+      focus_ = (last_bottom_col_ == 1) ? CustomFocus::kDoa2uStages : CustomFocus::kAlpha152;
       res.handled = true;
-      res.entered_row_17 = true;
+      res.focus = focus_;
       res.sfx_id = kCreateFocusMoveSfxId;
     }
     return res;
   }
 
-  // Row 16 ("Max Ping") or Row 17 ("Alpha-152") currently holds focus; consume input so native rows stay parked.
+  // A custom widget (Max Ping 16, Alpha-152 17, or DOA2U Stages 18) currently holds focus.
   res.handled = true;
-  if (row_16_focused_) {
-    if (up) {
-      row_16_focused_ = false;
-      res.exited_to_flag = true;
-      res.sfx_id = kCreateFocusMoveSfxId;
-    } else if (down) {
-      row_16_focused_ = false;
-      row_17_focused_ = true;
-      res.entered_row_17 = true;
-      res.sfx_id = kCreateFocusMoveSfxId;
-    } else if (left) {
-      value_ms_ = StepMaxPing(value_ms_, -1);
-      res.value_changed = true;
-      res.sfx_id = kCreateMaxPingSfxId;
-      res.value_ms = value_ms_;
-    } else if (right || confirm_a) {
-      value_ms_ = StepMaxPing(value_ms_, 1);
-      res.value_changed = true;
-      res.sfx_id = kCreateMaxPingSfxId;
-      res.value_ms = value_ms_;
-    } else if (cancel_b) {
-      Cancel();
-      res.cancelled = true;
+  if (editing_) {
+    if (cancel_b) {
+      switch (focus_) {
+        case CustomFocus::kMaxPing:
+          if (value_ms_ != edit_saved_ms_) {
+            value_ms_ = edit_saved_ms_;
+            res.value_changed = true;
+          }
+          break;
+        case CustomFocus::kAlpha152:
+          if (alpha152_enabled_ != edit_saved_alpha152_) {
+            alpha152_enabled_ = edit_saved_alpha152_;
+            res.alpha152_changed = true;
+          }
+          break;
+        case CustomFocus::kDoa2uStages:
+          if (doa2u_stages_required_ != edit_saved_doa2u_stages_) {
+            doa2u_stages_required_ = edit_saved_doa2u_stages_;
+            res.doa2u_stages_changed = true;
+          }
+          break;
+        case CustomFocus::kNone:
+          break;
+      }
+      editing_ = false;
+      res.editing = false;
+      res.cancelled_page = false;
+      res.sfx_id = kCreateEditCancelSfxId;
       res.value_ms = value_ms_;
       res.alpha152_enabled = alpha152_enabled_;
+      res.doa2u_stages_required = doa2u_stages_required_;
+    } else if (confirm_a) {
+      editing_ = false;
+      res.editing = false;
+      res.sfx_id = kCreateEditEnterSfxId;
+    } else if (left || right) {
+      const int delta = right ? 1 : -1;
+      switch (focus_) {
+        case CustomFocus::kMaxPing:
+          value_ms_ = StepMaxPing(value_ms_, delta);
+          res.value_changed = true;
+          res.value_ms = value_ms_;
+          res.sfx_id = kCreateFocusMoveSfxId;
+          break;
+        case CustomFocus::kAlpha152:
+          alpha152_enabled_ = !alpha152_enabled_;
+          res.alpha152_changed = true;
+          res.alpha152_enabled = alpha152_enabled_;
+          res.sfx_id = kCreateFocusMoveSfxId;
+          break;
+        case CustomFocus::kDoa2uStages:
+          if (has_local_doa2u_stages_) {
+            doa2u_stages_required_ = !doa2u_stages_required_;
+            res.doa2u_stages_changed = true;
+            res.doa2u_stages_required = doa2u_stages_required_;
+            res.sfx_id = kCreateFocusMoveSfxId;
+          }
+          break;
+        case CustomFocus::kNone:
+          break;
+      }
     }
     return res;
   }
 
-  // Row 17 ("Alpha-152").
-  if (up) {
-    row_17_focused_ = false;
-    row_16_focused_ = true;
-    res.entered_row_16 = true;
-    res.sfx_id = kCreateFocusMoveSfxId;
-  } else if (down) {
-    row_17_focused_ = false;
-    res.exited_to_create = true;
-    res.sfx_id = kCreateFocusMoveSfxId;
-  } else if (left || right || confirm_a) {
-    alpha152_enabled_ = !alpha152_enabled_;
-    res.alpha152_changed = true;
-    res.sfx_id = kCreateMaxPingSfxId;
-    res.alpha152_enabled = alpha152_enabled_;
-  } else if (cancel_b) {
+  // Browsing mode on a custom widget: B cancels page, A enters edit (or rejects), directions navigate 2-column grid.
+  if (cancel_b) {
     Cancel();
-    res.cancelled = true;
+    res.focus = focus_;
+    res.editing = false;
+    res.cancelled_page = true;
     res.value_ms = value_ms_;
     res.alpha152_enabled = alpha152_enabled_;
+    res.doa2u_stages_required = doa2u_stages_required_;
+    return res;
   }
+  if (confirm_a) {
+    if (focus_ == CustomFocus::kDoa2uStages && !has_local_doa2u_stages_) {
+      res.rejected = true;
+      res.editing = false;
+      res.sfx_id = kCreateEditCancelSfxId;
+      return res;
+    }
+    edit_saved_ms_ = value_ms_;
+    edit_saved_alpha152_ = alpha152_enabled_;
+    edit_saved_doa2u_stages_ = doa2u_stages_required_;
+    editing_ = true;
+    res.editing = true;
+    res.sfx_id = kCreateEditEnterSfxId;
+    return res;
+  }
+
+  switch (focus_) {
+    case CustomFocus::kMaxPing:
+      if (left || right) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateFlagRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (up) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateLanguageRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kDoa2uStages;
+        last_bottom_col_ = 1;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kAlpha152:
+      if (left || right) {
+        focus_ = CustomFocus::kDoa2uStages;
+        last_bottom_col_ = 1;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (up) {
+        focus_ = CustomFocus::kNone;
+        res.exited_to_native_row = kCreateFlagRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kNone;
+        last_bottom_col_ = 0;
+        res.exited_to_native_row = kCreateConfirmRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kDoa2uStages:
+      if (left || right) {
+        focus_ = CustomFocus::kAlpha152;
+        last_bottom_col_ = 0;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (up) {
+        focus_ = CustomFocus::kMaxPing;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      } else if (down) {
+        focus_ = CustomFocus::kNone;
+        last_bottom_col_ = 1;
+        res.exited_to_native_row = kCreateConfirmRowIndex;
+        res.sfx_id = kCreateFocusMoveSfxId;
+      }
+      break;
+    case CustomFocus::kNone:
+      break;
+  }
+  res.focus = focus_;
   return res;
 }
 
@@ -305,18 +426,22 @@ uint16_t CreateLobbyMaxPingMenuState::Confirm() {
   confirmed_ms_ = SanitizeMaxPing(value_ms_);
   value_ms_ = confirmed_ms_;
   confirmed_alpha152_ = alpha152_enabled_;
+  confirmed_doa2u_stages_ = has_local_doa2u_stages_ && doa2u_stages_required_;
   open_ = false;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  last_bottom_col_ = 0;
   return confirmed_ms_;
 }
 
 void CreateLobbyMaxPingMenuState::Cancel() {
   open_ = false;
-  row_16_focused_ = false;
-  row_17_focused_ = false;
+  focus_ = CustomFocus::kNone;
+  editing_ = false;
+  last_bottom_col_ = 0;
   value_ms_ = confirmed_ms_;
   alpha152_enabled_ = confirmed_alpha152_;
+  doa2u_stages_required_ = confirmed_doa2u_stages_;
 }
 
 std::vector<uint8_t> EncodeUtf16BeNullTerminated(std::string_view text, size_t max_chars) {

@@ -28,6 +28,7 @@ uint16_t SanitizeMaxPing(int32_t raw);
 uint16_t StepMaxPing(uint16_t cur, int delta);
 std::string FormatMaxPingLabel(uint16_t ms);
 std::string FormatAlpha152Label(bool enabled);
+std::string FormatDoa2uStagesLabel(bool required, bool has_local_stages);
 
 uint16_t ReadRecordMaxPing(const rp::meet::Record& rec);
 void WriteRecordMaxPing(rp::meet::Record* rec, uint16_t ms);
@@ -106,11 +107,15 @@ inline constexpr uint32_t kJoinNoticePageAddr = 0x82E7462Cu;            // ui_No
 inline constexpr uint32_t kJoinSearchLostNoticePageAddr = 0x82E745F4u;  // ui_NoticeSearchLostRetryStep
 inline constexpr uint32_t kLrApplyMessageToWidgets = 0x824A4484u;       // sub_824A43D8 -> bl sub_823B2578
 inline constexpr uint16_t kCreateConfirmRowIndex = 0;
+inline constexpr uint16_t kCreateLanguageRowIndex = 14;
 inline constexpr uint16_t kCreateFlagRowIndex = 15;
 inline constexpr uint16_t kCreateMaxPingRowIndex = 16;
 inline constexpr uint16_t kCreateAlpha152RowIndex = 17;
+inline constexpr uint16_t kCreateDoa2uStagesRowIndex = 18;
 inline constexpr uint32_t kCreateMaxPingSfxId = 0xBCu;
 inline constexpr uint32_t kCreateFocusMoveSfxId = 9u;
+inline constexpr uint32_t kCreateEditEnterSfxId = 0x3Cu;
+inline constexpr uint32_t kCreateEditCancelSfxId = 5u;
 inline constexpr const char* kCreateMaxPingLabel = "Max Ping";
 inline constexpr const char* kCreateMaxPingHelpText = "Set the maximum ping allowed to join this lobby.";
 inline constexpr const char* kCreateAlpha152Label = "Alpha-152";
@@ -119,42 +124,65 @@ inline constexpr const char* kCreateAlpha152HelpText =
 inline constexpr const char* kCreateAlpha152FirstTimeNotice =
     "Matches in this lobby where Alpha-152 is picked are unranked and will not count for grade points or leaderboard "
     "stats.\nYou will still earn Zack Cash as normal.";
+inline constexpr const char* kCreateDoa2uStagesLabel = "DOA2U Stages";
+inline constexpr const char* kCreateDoa2uStagesHelpText =
+    "Require players to have DOA2U stages imported to join (matches on DOA2U stages are unranked).";
+inline constexpr const char* kCreateDoa2uStagesNoStagesHelpText =
+    "Import DOA2U stages in Extras to require them for this lobby.";
+inline constexpr const char* kCreateDoa2uStagesFirstTimeNotice =
+    "Matches on DOA2U stages are unranked and will not count for grade points or leaderboard stats.\nYou will still "
+    "earn Zack Cash as normal.";
+
+enum class CustomFocus : uint8_t { kNone = 0, kMaxPing = 1, kAlpha152 = 2, kDoa2uStages = 3 };
 
 struct CreateLobbyMaxPingStepResult {
   bool handled = false;
-  bool entered_row_16 = false;
-  bool entered_row_17 = false;
-  bool exited_to_flag = false;
-  bool exited_to_create = false;
+  CustomFocus focus = CustomFocus::kNone;
+  bool editing = false;
+  std::optional<uint16_t> exited_to_native_row;
   bool value_changed = false;
   bool alpha152_changed = false;
-  bool cancelled = false;
+  bool doa2u_stages_changed = false;
+  bool cancelled_page = false;
+  bool rejected = false;
   uint32_t sfx_id = 0;
   uint16_t value_ms = 0;
   bool alpha152_enabled = false;
+  bool doa2u_stages_required = false;
 
   bool operator==(const CreateLobbyMaxPingStepResult&) const = default;
 };
 
-// Pure state machine for the custom rows appended below row 15 ("Flag") in Create Lobby:
-// row 16 ("Max Ping") and row 17 ("Alpha-152"). Navigation wraps 15 (Flag) <-> 16 (Max Ping) <->
-// 17 (Alpha-152) <-> 0 (Create); Left/Right/A on row 16 cycle 0 <-> 50 <-> 100 <-> 150 <-> 200
-// with SFX 0xBC; Left/Right/A on row 17 toggle No <-> Yes with SFX 0xBC; B cancels uncommitted
-// changes. Open() always resets Alpha-152 to false ("No").
+// Pure 2-column browse-vs-edit state machine for the custom widgets below row 14 ("Language") in Create Lobby:
+//   Row 13/14: [ Grade (13) ]      [ Language (14) ]
+//   Row 15/16: [ Flag (15) ]       [ Max Ping (16) ]
+//   Row 17/18: [ Alpha-152 (17) ]  [ DOA2U Stages (18) ]
+//   Row 0:                 [ Create (0) ]
+// While browsing (editing == false), directional input moves focus across columns/rows, A enters edit mode
+// (or rejects on DOA2U Stages when no local stages are imported), and B cancels the Create Lobby page.
+// While editing (editing == true), Left/Right step the staged value with SFX 9, Up/Down are ignored,
+// A confirms the staged value (SFX 0x3C), and B reverts to the pre-edit value and exits edit mode (SFX 5)
+// without cancelling the page. Open() always resets Alpha-152 and DOA2U Stages to false.
 class CreateLobbyMaxPingMenuState {
  public:
-  void Open(int32_t initial_raw_ms);
+  void Open(int32_t initial_raw_ms, bool has_local_doa2u_stages = true);
   void Reset();
 
   bool open() const { return open_; }
-  bool row_16_focused() const { return row_16_focused_; }
-  bool row_17_focused() const { return row_17_focused_; }
+  CustomFocus focus() const { return focus_; }
+  bool editing() const { return editing_; }
+  bool has_local_doa2u_stages() const { return has_local_doa2u_stages_; }
   uint16_t value_ms() const { return value_ms_; }
   uint16_t confirmed_ms() const { return confirmed_ms_; }
   std::string value_label() const { return FormatMaxPingLabel(value_ms_); }
   bool alpha152_enabled() const { return alpha152_enabled_; }
   bool confirmed_alpha152() const { return confirmed_alpha152_; }
   std::string alpha152_label() const { return FormatAlpha152Label(alpha152_enabled_); }
+  bool doa2u_stages_required() const { return doa2u_stages_required_; }
+  bool confirmed_doa2u_stages() const { return confirmed_doa2u_stages_; }
+  std::string doa2u_stages_label() const {
+    return FormatDoa2uStagesLabel(doa2u_stages_required_, has_local_doa2u_stages_);
+  }
 
   CreateLobbyMaxPingStepResult HandleInput(uint8_t native_focused_row, bool up, bool down, bool left, bool right,
                                            bool confirm_a, bool cancel_b);
@@ -163,12 +191,19 @@ class CreateLobbyMaxPingMenuState {
 
  private:
   bool open_ = false;
-  bool row_16_focused_ = false;
-  bool row_17_focused_ = false;
+  CustomFocus focus_ = CustomFocus::kNone;
+  bool editing_ = false;
+  bool has_local_doa2u_stages_ = true;
+  uint8_t last_bottom_col_ = 0;  // 0 = Alpha-152 (left), 1 = DOA2U Stages (right)
   uint16_t value_ms_ = 0;
   uint16_t confirmed_ms_ = 0;
   bool alpha152_enabled_ = false;
   bool confirmed_alpha152_ = false;
+  bool doa2u_stages_required_ = false;
+  bool confirmed_doa2u_stages_ = false;
+  uint16_t edit_saved_ms_ = 0;
+  bool edit_saved_alpha152_ = false;
+  bool edit_saved_doa2u_stages_ = false;
 };
 
 // Encodes UTF-8 text into null-terminated big-endian UTF-16 bytes (Xbox 360 guest layout).

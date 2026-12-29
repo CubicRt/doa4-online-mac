@@ -390,7 +390,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // DOA ONLINE Create Lobby Max Ping preference: local room-creation UI setting, never carried
                                               "online_create_max_ping",
                                               // DOA ONLINE Create Lobby one-time Alpha-152 notice seen flag: local UI setting, never carried
-                                              "online_alpha152_notice_seen"};
+                                              "online_alpha152_notice_seen",
+                                              // DOA ONLINE Create Lobby one-time DOA2U stages notice seen flag: local UI setting, never carried
+                                              "online_doa2u_stages_notice_seen"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;
