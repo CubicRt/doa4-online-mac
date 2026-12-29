@@ -3,24 +3,24 @@
 ## 0.4.49 (2026-12-29)
 
 ### Added
-- **120 / 240 / Unlocked FPS in DOA ONLINE:** High frame rate modes now work during online fights and fullscreen spectating, with zero-stall rollback drain on D3D12 and Vulkan and clean discontinuity handling when a spectator joins or skips ahead.
-- **Experimental macOS Apple Silicon (native Metal) release:** Official releases now include `DOA4-alpha-v0.4.49-macOS-arm64.tar.gz` (adapted from CubicRt's native Metal port), with rollback and DOA ONLINE support. Extract and open `Play DOA4 macOS.command` (not notarized; manual updates only).
-- **Disable Guide / PlayStation touchpad button toggle:** New option in **Esc -> Controls** to disable the controller Guide / PS touchpad menu trigger, and fixed Guide presses leaking into the game or chat.
-- **Online ready-up turn ping & mute option:** Plays a chime and flashes the window when it is your turn to ready up as a challenger, with a new **Ping when it's your turn to ready up** toggle in **Esc -> Online**.
-- **Menu shortcuts:** Added **Read release notes** next to **Check for Updates** (**Esc -> Game -> General**) and **Join Discord** beside **Star on GitHub** in the menu footer.
+- **120 / 240 / Unlocked FPS in DOA ONLINE:** High frame rate modes now work during online matches and fullscreen spectating, not just offline.
+- **Experimental macOS (Apple Silicon) release:** Releases now include a native Metal macOS build (`DOA4-alpha-v0.4.49-macOS-arm64.tar.gz`) ported by [CubicRt](https://github.com/CubicRt) ([doa4-online-mac](https://github.com/CubicRt/doa4-online-mac)), with online play and rollback support. Extract and open `Play DOA4 macOS.command` to play (not notarized; manual updates only).
+- **Disable Guide / PlayStation touchpad button:** New option in **Esc -> Controls** to stop the controller Guide button or PlayStation touchpad from opening the menu, and fixed it leaking into the game or chat.
+- **Online ready-up turn ping:** Plays a chime and flashes the game window when it is your turn to ready up as a challenger. You can turn this off anytime in **Esc -> Online** (**Ping when it's your turn to ready up**).
+- **Menu shortcuts:** Added **Read release notes** next to **Check for Updates** (**Esc -> Game -> General**) and **Join Discord** beside **Star on GitHub** at the bottom of the menu.
 
 ### Changed
-- **Longer challenger ready-up timer:** Raised the DOA ONLINE challenger ready-up timeout to 20 seconds.
+- **Longer ready-up timer:** Raised the DOA ONLINE challenger ready-up timer to 20 seconds.
 
 ### Fixed
-- **Planar water reflections:** Fixed warped water reflections, edge smear, and tree flicker in stages and cutscenes (including Jann Lee's cutscene).
-- **Joining a DOA ONLINE room mid-match:** Retries the room phase query under packet loss so joining an active match enters spectating reliably instead of getting stuck.
-- **Online rollback rematch pacing:** Reduced stall resend starvation, trailing-head resends against slower-FPS peers, and pacing spikes in rematches and multi-player rooms.
-- **Online ready-up & HUD:** Pressing **Back** on ready-up screens no longer exits accidentally while opening chat, and fight connection icons now follow lifebar/gamertag visibility.
-- **Free Camera in Sparring:** Pressing `L3+R3` no longer leaks `R3` to reset fighter positions before entering Free Camera, and pausing right after a fighter reset/teleport no longer leaves cloth or gi hems vibrating while paused.
+- **Water reflections:** Fixed warped water reflections, edge smear, and flickering trees on water stages and cutscenes (including Jann Lee's cutscene).
+- **Joining an online lobby mid-match:** Joining a room while a match is already underway now puts you into spectating reliably instead of getting stuck.
+- **Online rematch smoothness:** Reduced lag spikes and stuttering during online rematches and multi-player rooms.
+- **Online ready-up & connection icons:** Pressing **Back** on the ready-up screen no longer backs you out when opening chat, and Wired / Wi-Fi icons now hide cleanly with the rest of the fight HUD.
+- **Free Camera in Sparring:** Pressing `L3+R3` to open Free Camera no longer resets fighter positions first, and pausing right after a reset or teleport no longer makes fighters' clothing vibrate while paused.
 
 ### Improved
-- **Performance:** Rebuilt Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.49`.
+- **Performance:** Refreshed Windows and Linux performance optimization profiles (PGO) for `0.4.49`.
 
 ## 0.4.48 (2026-12-26)
 

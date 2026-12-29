@@ -1,6 +1,6 @@
 # Dead or Alive 4 Online
 
-> **Apple Silicon** — This fork adds native Metal rendering on macOS. One Mac executable supports local play and online lobbies with rollback. It attempts sign-in at startup. Use `./tools/run_macos.sh --offline` to skip sign-in. Live matches and cross-play remain unverified. See the [macOS build and launch instructions](docs/MACOS_METAL.md).
+> **Apple Silicon (macOS — experimental):** Releases also include a native Metal build for Apple Silicon Macs ported by [CubicRt](https://github.com/CubicRt) ([doa4-online-mac](https://github.com/CubicRt/doa4-online-mac)), supporting local play and online lobbies with rollback. See [docs/MACOS_METAL.md](docs/MACOS_METAL.md).
 
 [![Join the Discord](https://img.shields.io/badge/Join%20the%20Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white)](https://discord.gg/3VtKVreXww)
 [![r/doa4online](https://img.shields.io/badge/r%2Fdoa4online-FF4500?style=for-the-badge&logo=reddit&logoColor=white)](https://www.reddit.com/r/doa4online)
@@ -411,6 +411,7 @@ Please report bugs on the [GitHub Issues page](https://github.com/Dwreckgg/doa4-
 ## Credits
 
 - **Major thanks to NoRain211** for helping with development and driving major optimizations across netcode and CPU/GPU performance.
+- **[CubicRt](https://github.com/CubicRt)**: author of the Apple Silicon macOS native Metal port ([CubicRt/doa4-online-mac](https://github.com/CubicRt/doa4-online-mac)).
 - [parkerallan](https://github.com/parkerallan): the original [doa4-recomp](https://github.com/parkerallan/doa4-recomp) this is forked from, and the DOA2U recompilation whose netplay lobby/join-code layer this port built upon.
 - The [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) team.
 - **cambion0685 (Discord)**: the DOA2U model editor and conversion engine that powers the DOA2U costume import and in-game rendering (used with permission).
