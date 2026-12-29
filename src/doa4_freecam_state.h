@@ -3,6 +3,7 @@
 // tests/host/freecam_state_host_test.cpp.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -13,6 +14,45 @@ inline constexpr uint32_t kFiberFlagActive = 0x1u;
 inline constexpr uint32_t kFiberFlagHeld = 0x2u;
 inline constexpr uint8_t kFiberHoldPrioNone = 0xFFu;
 inline constexpr size_t kBgmSourceSlotCount = 3u;
+inline constexpr uint32_t kMaxPauseSettleFrames = 2u;
+
+// XInput thumbstick click bits and grace window for the L3+R3 Free Camera chord filter.
+inline constexpr uint16_t kPadButtonL3 = 0x0040u;
+inline constexpr uint16_t kPadButtonR3 = 0x0080u;
+inline constexpr uint16_t kPadL3R3Mask = kPadButtonL3 | kPadButtonR3;
+inline constexpr uint32_t kL3R3ChordGraceFrames = 5u;
+
+struct PadChordFilterResult {
+  uint16_t buttons = 0u;
+  bool trigger_toggle = false;
+  bool zero_pad = false;
+};
+
+// Filters guest pad reads (sub_82792040) when Free Camera's toggle bind is L3+R3.
+// Holds a standalone L3/R3 rising edge for up to kL3R3ChordGraceFrames frames so a staggered
+// L3+R3 press never leaks R3 (Sparring position reset) or L3 into DOA4 before Free Camera opens.
+// Quick single-stick taps flush a 1-frame press on release; holds pass through after the window.
+class PadToggleChordFilter {
+ public:
+  static constexpr size_t kPadSlotCount = 4u;
+
+  void ClearSlot(uint32_t user);
+  void ClearAll();
+  PadChordFilterResult Filter(uint32_t user, uint16_t buttons, uint32_t frame,
+                              bool eligible, bool toggle_armed);
+
+ private:
+  struct Slot {
+    bool has_frame = false;
+    uint32_t last_frame = 0u;
+    uint16_t prev_raw = 0u;
+    uint16_t pending_bit = 0u;
+    uint32_t pending_frames = 0u;
+    bool swallow_until_release = false;
+    PadChordFilterResult last_result{};
+  };
+  std::array<Slot, kPadSlotCount> slots_{};
+};
 
 // Bitmask of fiber task table slots (0x83100F28) to transiently hold while Free Camera is paused.
 // Always matches DOA4's native pause list (0x82C65CA0: {2,3,5,6,7,8,9,10} = fight state machine,
@@ -118,7 +158,8 @@ class SessionState {
   void NoteDevice(InputDevice dev);
 
   FrameActions StepFrame(const SceneSnapshot& s, bool feature_enabled,
-                         uint8_t guest_pause_now, float guest_time_scale_now);
+                         uint8_t guest_pause_now, float guest_time_scale_now,
+                         bool fighter_moved_now = false);
 
   bool active() const { return active_; }
   bool paused() const { return paused_; }
@@ -137,6 +178,7 @@ class SessionState {
   bool step_pending_ = false;
   bool pause_written_ = false;
   uint8_t saved_guest_pause_ = 0u;
+  uint32_t pause_settle_frames_ = 0u;
   bool time_scale_modified_ = false;
   SpeedTier speed_ = SpeedTier::kNormal;
   bool hud_visible_ = true;

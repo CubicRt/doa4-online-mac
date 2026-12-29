@@ -38,6 +38,9 @@ constexpr const char* kNoticeLabel = "Tell me about new versions at start-up";
 constexpr const char* kReleaseNotesLabel = "Read release notes";
 constexpr const char* kRollbackEnableLabel = "Enable rollback netcode";
 constexpr const char* kRollbackWindowLabel = "Max rollback";
+constexpr const char* kReadyTurnPingLabel = "Ping when it's your turn to ready up";
+constexpr const char* kReadyTurnPingNote =
+    "Plays a chime and flashes the taskbar when it's your turn as a challenger in DOA ONLINE.";
 constexpr const char* kChatDisplayLabel = "Chat display";
 constexpr const char* kChatPositionLabel = "Chat position";
 // Real online Task 17 (R171): the player name field's texts.
@@ -315,6 +318,20 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
     if (ok && host.shown_changed) host.shown_changed();
   }
 
+  ImGui::SeparatorText("Ready-up");
+  bool turn_ping = rex::cvar::Query<bool>("doa4_ready_turn_ping");
+  if (ImGui::Checkbox(kReadyTurnPingLabel, &turn_ping)) {
+    const char* value = turn_ping ? "true" : "false";
+    if (in.in_session) {
+      rex::cvar::SetFlagByName("doa4_ready_turn_ping", value);
+    } else {
+      save_then_set("doa4_ready_turn_ping", value, false);
+    }
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped("%s", kReadyTurnPingNote);
+  ImGui::PopStyleColor();
+
   ImGui::SeparatorText("Online chat");
   const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
   const bool always_show = !always_hide && rex::cvar::Query<bool>("doa4_chat_always_show");
@@ -414,17 +431,6 @@ void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(view.update_line.c_str());
   }
-  if (show_inline_version && !in.release.empty()) {
-    std::string_view ver(in.release);
-    if (ver.rfind("alpha-v", 0) == 0) {
-      ver.remove_prefix(7);
-    } else if (!ver.empty() && (ver.front() == 'v' || ver.front() == 'V')) {
-      ver.remove_prefix(1);
-    }
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Installed: %.*s", static_cast<int>(ver.size()), ver.data());
-  }
   if (view.show_restart && restart) {
     ImGui::SameLine();
     if (ImGui::Button("Restart game")) restart();
@@ -437,8 +443,16 @@ void OnlineTab::DrawUpdateControls(const OnlineHost& host, const online_view::In
     if (ImGui::Button(kReleaseNotesLabel) && open_release_notes) open_release_notes();
     ImGui::EndDisabled();
   }
+  if (show_inline_version) {
+    if (const std::string inline_ver = online_view::InlineInstalledVersion(in.release); !inline_ver.empty()) {
+      ImGui::SameLine();
+      ImGui::AlignTextToFramePadding();
+      ImGui::TextDisabled("%s", inline_ver.c_str());
+    }
+  }
   if (!view.update_note.empty()) {
     ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("%s", view.update_note.c_str());
   }
   // Under RecompLauncher the button's place already shows the launcher line: the updater's line would say it twice.
@@ -469,12 +483,22 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       row({toggle("Auto"), toggle("Manual")}),
       display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x + text("frames"),
       toggle(StatsLabel()),
+      toggle(kReadyTurnPingLabel),
       view.show_update_button ? row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
                                      text(view.update_note.empty() ? updater::kOnlineText : view.update_note)})
                               : row({text(view.update_line), button("Restart game"), button(kReleaseNotesLabel)}),
       view.show_notice_toggle ? toggle(kNoticeLabel) : 0.f,
       button("Open session logs"),
   };
+  if (const std::string inline_ver = online_view::InlineInstalledVersion(in.release); !inline_ver.empty()) {
+    if (view.show_update_button) {
+      w.push_back(row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel), text(inline_ver)}));
+      w.push_back(row({button("Check for Updates"), button(kReleaseNotesLabel), text(inline_ver),
+                       text(view.update_note.empty() ? updater::kOnlineText : view.update_note)}));
+    } else {
+      w.push_back(row({text(view.update_line), button("Restart game"), button(kReleaseNotesLabel), text(inline_ver)}));
+    }
+  }
   // release plan Task 3 fix round 1 (ruling T3-R3): rpo_line and the room's join_host_note are drawn wrapped and not
   // measured (UnwrappedNotes leaves the note out while join_host_note_wraps)
   // the notes this state shows unwrapped, each on its own line (online_view::UnwrappedNotes); event_line wraps within

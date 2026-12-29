@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -62,6 +63,9 @@ constexpr uint32_t kTimeScaleAddr = 0x830B8CBCu;
 constexpr uint32_t kHudEnableAddr = 0x8303B574u;
 constexpr uint32_t kPauseMenuActiveAddr = 0x83033A7Bu;
 constexpr uint32_t kStagePauseByteAddr = 0x83101F3Bu;  // stage_BeginFrame copy of 0x82FCCC3F
+// g_fight_FighterRecords[0..1].movedFlag (0x83033B40 + side * 0x9C + 0x23).
+constexpr uint32_t kFighter0MovedFlagAddr = 0x83033B63u;
+constexpr uint32_t kFighter1MovedFlagAddr = 0x83033BFFu;
 
 // Fiber task scheduler table (frame_RunFiberTaskTable 0x824F31E8) and hold-priority table.
 constexpr uint32_t kFiberTaskTableAddr = 0x83100F28u;
@@ -119,12 +123,14 @@ struct RuntimeState {
   bool feature_enabled = true;
   bool pause_on_enter = false;
   bool session_locked = false;
+  bool has_focus = true;
   float look_sensitivity = 1.0f;
 
   std::function<void()> photo_cb;
 
   // Input state (UI thread writes, guest thread reads under mu).
   std::array<PadLive, 4> pads{};
+  PadToggleChordFilter chord_filter{};
   std::array<bool, size_t(KeyAction::kCount)> key_down{};
   float pending_mouse_yaw = 0.0f;
   float pending_mouse_pitch = 0.0f;
@@ -342,9 +348,9 @@ bool TryToggleLocked(int slot, InputDevice dev) {
   g_rt.cam_initialized = false;
   g_rt.reset_pending = false;
   g_rt.has_step_time = false;
+  g_rt.chord_filter.ClearAll();
   ClearHeldInputsLocked();
   g_driving_slot.store(g_rt.session.pad_slot(), std::memory_order_release);
-  g_freeze_timers.store(g_rt.session.paused(), std::memory_order_release);
   g_active.store(true, std::memory_order_release);
   REXLOG_INFO("[doa4][FREECAM] entered (slot={}, device={}, paused={})", g_rt.session.pad_slot(),
               dev == InputDevice::kController ? "pad" : "kbd", g_rt.session.paused());
@@ -377,10 +383,19 @@ void SetSessionLocked(bool locked) {
   g_rt.session_locked = locked;
 }
 
+void SetWindowFocused(bool focused) {
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  g_rt.has_focus = focused;
+  if (!focused) g_rt.chord_filter.ClearAll();
+}
+
 void SetMenuSuspended(bool suspended) {
   std::lock_guard<std::mutex> lk(g_rt.mu);
   g_rt.session.SetMenuSuspended(suspended);
-  if (suspended) ClearHeldInputsLocked();
+  if (suspended) {
+    g_rt.chord_filter.ClearAll();
+    ClearHeldInputsLocked();
+  }
 }
 
 void ReloadSettingsFromCvars() {
@@ -395,6 +410,7 @@ void ReloadSettingsFromCvars() {
   g_rt.look_sensitivity = std::clamp(float(sens_pct) / 100.0f, kLookSensMin, kLookSensMax);
   g_rt.pad_binds = ParsePadBinds(pad_str);
   g_rt.key_binds = ParseKeyBinds(key_str);
+  g_rt.chord_filter.ClearAll();
   if (!enabled && g_rt.session.active()) {
     g_rt.session.RequestExit();
   }
@@ -425,8 +441,62 @@ void ClearPadSample(int slot, bool disconnected) {
     p.buttons = 0;
     p.toggle_armed = true;
     p.prev_down.fill(false);
+    g_rt.chord_filter.ClearSlot(uint32_t(slot));
     if (g_rt.session.active() && g_rt.session.pad_slot() == slot) {
       g_rt.step_held = false;
+    }
+  }
+}
+
+void FilterGuestPadInput(uint32_t user, uint8_t* gamepad_be12, uint32_t frame) {
+  if (!gamepad_be12 || user >= 4u) return;
+
+  std::lock_guard<std::mutex> lk(g_rt.mu);
+  auto ZeroPad = [&]() { std::memset(gamepad_be12, 0, 12u); };
+
+  if (g_rt.session.active()) {
+    g_rt.chord_filter.ClearSlot(user);
+    ZeroPad();
+    return;
+  }
+
+  const PadToken toggle_tok = g_rt.pad_binds.bind[size_t(PadAction::kToggleFreeCam)];
+  const bool eligible = g_rt.feature_enabled && SceneAllowsFreeCam(g_rt.last_scene) &&
+                        !g_rt.session.menu_suspended() && g_rt.has_focus &&
+                        toggle_tok != PadToken::kNone;
+
+  const uint16_t buttons = rex::memory::load_and_swap<uint16_t>(gamepad_be12);
+  const uint8_t lt = gamepad_be12[2];
+  const uint8_t rt = gamepad_be12[3];
+  PadLive& p = g_rt.pads[user];
+
+  if (toggle_tok == PadToken::kL3R3Chord) {
+    const PadChordFilterResult res =
+        g_rt.chord_filter.Filter(user, buttons, frame, eligible, p.toggle_armed);
+    if (res.trigger_toggle) {
+      p.toggle_armed = false;
+      TryToggleLocked(int(user), InputDevice::kController);
+      for (size_t i = 0; i < size_t(PadAction::kCount); ++i) {
+        p.prev_down[i] = EvalPadTokenDigital(g_rt.pad_binds.bind[i], buttons, lt, rt);
+      }
+    }
+    if (res.zero_pad || g_rt.session.active()) {
+      ZeroPad();
+    } else if (res.buttons != buttons) {
+      rex::memory::store_and_swap<uint16_t>(gamepad_be12, res.buttons);
+    }
+    return;
+  }
+
+  g_rt.chord_filter.ClearSlot(user);
+  if (eligible && p.toggle_armed && EvalPadTokenDigital(toggle_tok, buttons, lt, rt)) {
+    p.toggle_armed = false;
+    TryToggleLocked(int(user), InputDevice::kController);
+    for (size_t i = 0; i < size_t(PadAction::kCount); ++i) {
+      p.prev_down[i] = EvalPadTokenDigital(g_rt.pad_binds.bind[i], buttons, lt, rt);
+    }
+    if (g_rt.session.active()) {
+      ZeroPad();
     }
   }
 }
@@ -437,6 +507,7 @@ void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
   std::function<void()> fire_photo;
   {
     std::lock_guard<std::mutex> lk(g_rt.mu);
+    g_rt.has_focus = has_focus;
     PadLive& p = g_rt.pads[slot];
     p.valid = true;
     p.buttons = buttons;
@@ -593,7 +664,10 @@ void OnFrameHead(PPCContext& ctx, uint8_t* base) {
 
     const uint8_t pause_now = base[kPauseFlagAddr];
     const float scale_now = LoadBeF32(base, kTimeScaleAddr);
-    const FrameActions act = g_rt.session.StepFrame(g_rt.last_scene, g_rt.feature_enabled, pause_now, scale_now);
+    const bool fighter_moved_now =
+        base[kFighter0MovedFlagAddr] != 0u || base[kFighter1MovedFlagAddr] != 0u;
+    const FrameActions act = g_rt.session.StepFrame(
+        g_rt.last_scene, g_rt.feature_enabled, pause_now, scale_now, fighter_moved_now);
 
     if (act.write_pause) base[kPauseFlagAddr] = act.pause_value;
     if (act.write_time_scale) StoreBeF32(base, kTimeScaleAddr, act.time_scale);
@@ -796,6 +870,7 @@ void Shutdown() {
   g_rt.audio_paused_by_freecam = false;
   g_rt.music_paused_by_freecam = false;
   g_rt.stream_clock.Reset();
+  g_rt.chord_filter.ClearAll();
   g_active.store(false, std::memory_order_release);
   g_double_step.store(false, std::memory_order_release);
   g_freeze_timers.store(false, std::memory_order_release);

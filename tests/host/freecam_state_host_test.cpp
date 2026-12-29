@@ -558,6 +558,242 @@ void TestSuppressPausedFxSpawn() {
   CHECK(ShouldSuppressPausedFxSpawn(a.freeze_timers, a.pause_value));
 }
 
+void TestPauseDefersSettleFrameWhenFighterMoved() {
+  const SceneSnapshot fight = OfflineFight();
+
+  // 1. Entering with pause_on_enter=true right after a fighter teleport/reset (movedFlag=1)
+  //    defers pause by 1 settle frame so DOA4 clears movedFlag and syncs both physics buffers.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kController, /*pause_on_enter=*/true));
+    FrameActions a = st.StepFrame(fight, true, /*guest_pause_now=*/0u, 1.0f, /*fighter_moved_now=*/true);
+    CHECK(a.active);
+    CHECK(!a.write_pause);
+    CHECK(!a.freeze_timers);
+    CHECK(!a.audio_paused);
+    CHECK(!a.double_step);
+
+    // Next frame: movedFlag cleared by guest on the settle frame -> Free Cam pauses cleanly.
+    a = st.StepFrame(fight, true, /*guest_pause_now=*/0u, 1.0f, /*fighter_moved_now=*/false);
+    CHECK(a.active);
+    CHECK(a.write_pause && a.pause_value == 1u);
+    CHECK(a.freeze_timers);
+    CHECK(a.audio_paused);
+    CHECK(!a.step_frame_now);
+  }
+
+  // 2. Single-frame step onto a teleport/reset (movedFlag=1 on the frame after step) runs 1
+  //    settle frame without unpausing audio (keeping step_frame_now=true for stream clock).
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    FrameActions a = st.StepFrame(fight, true, 0u, 1.0f, false);
+    CHECK(a.write_pause && a.pause_value == 1u);
+
+    st.RequestStepFrame();
+    a = st.StepFrame(fight, true, 1u, 1.0f, false);
+    CHECK(a.write_pause && a.pause_value == 0u);
+    CHECK(!a.freeze_timers && a.audio_paused && a.step_frame_now);
+
+    // Stepped frame triggered a fighter teleport -> movedFlag is 1 at next frame head.
+    a = st.StepFrame(fight, true, 0u, 1.0f, /*fighter_moved_now=*/true);
+    CHECK(a.active);
+    CHECK(!a.write_pause);
+    CHECK(!a.freeze_timers);
+    CHECK(a.audio_paused);
+    CHECK(a.step_frame_now);
+
+    // Next frame: movedFlag cleared -> re-freeze cleanly.
+    a = st.StepFrame(fight, true, 0u, 1.0f, /*fighter_moved_now=*/false);
+    CHECK(a.active);
+    CHECK(a.write_pause && a.pause_value == 1u);
+    CHECK(a.freeze_timers);
+    CHECK(a.audio_paused);
+    CHECK(!a.step_frame_now);
+  }
+
+  // 3. Already paused with Free Cam owning pause (saved_guest_pause=0) and movedFlag becomes 1:
+  //    briefly clears pause to 0 for 1 settle frame, then re-pauses when movedFlag clears.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    (void)st.StepFrame(fight, true, 0u, 1.0f, false);
+
+    FrameActions a = st.StepFrame(fight, true, 1u, 1.0f, /*fighter_moved_now=*/true);
+    CHECK(a.active);
+    CHECK(a.write_pause && a.pause_value == 0u);
+    CHECK(!a.freeze_timers);
+    CHECK(a.audio_paused);
+    CHECK(a.step_frame_now);
+
+    a = st.StepFrame(fight, true, 0u, 1.0f, /*fighter_moved_now=*/false);
+    CHECK(a.write_pause && a.pause_value == 1u);
+    CHECK(a.freeze_timers);
+    CHECK(!a.step_frame_now);
+  }
+
+  // 4. Guest-owned pause (native pause menu already holding 0x82FCCC3F=1) is NEVER cleared by settle.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    FrameActions a = st.StepFrame(fight, true, /*guest_pause_now=*/1u, 1.0f, /*fighter_moved_now=*/true);
+    CHECK(a.active);
+    CHECK(!a.write_pause);
+    CHECK(a.freeze_timers);
+    CHECK(a.audio_paused);
+  }
+
+  // 5. Persistent movedFlag is bounded by kMaxPauseSettleFrames so pause can never starve.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/true));
+    for (uint32_t i = 0; i < kMaxPauseSettleFrames; ++i) {
+      FrameActions a = st.StepFrame(fight, true, 0u, 1.0f, /*fighter_moved_now=*/true);
+      CHECK(!a.write_pause && !a.freeze_timers);
+    }
+    FrameActions a = st.StepFrame(fight, true, 0u, 1.0f, /*fighter_moved_now=*/true);
+    CHECK(a.write_pause && a.pause_value == 1u);
+    CHECK(a.freeze_timers);
+  }
+
+  // 6. At 2x speed, a pause settle frame never double-steps.
+  {
+    SessionState st;
+    CHECK(st.TryEnter(fight, true, 0, InputDevice::kKeyboard, /*pause_on_enter=*/false));
+    st.StepSpeed(+1);  // 2x
+    st.TogglePause();
+    FrameActions a = st.StepFrame(fight, true, 0u, 1.0f, /*fighter_moved_now=*/true);
+    CHECK(!a.write_pause && !a.freeze_timers && !a.double_step);
+  }
+}
+
+void TestPadToggleChordFilter() {
+  constexpr uint16_t kA = 0x1000u;
+
+  // 1. Simultaneous L3+R3 triggers immediately, zeroes pad, and ignores duplicate same-frame reads.
+  {
+    PadToggleChordFilter f;
+    PadChordFilterResult r = f.Filter(0, kPadL3R3Mask | kA, 10, /*eligible=*/true, /*toggle_armed=*/true);
+    CHECK(r.trigger_toggle);
+    CHECK(r.zero_pad);
+    CHECK(r.buttons == 0u);
+
+    // Same-frame duplicate poll returns consistent zero_pad without re-triggering.
+    r = f.Filter(0, kPadL3R3Mask | kA, 10, true, false);
+    CHECK(!r.trigger_toggle);
+    CHECK(r.zero_pad);
+    CHECK(r.buttons == 0u);
+
+    // Releasing L3 while R3 still held keeps swallowing R3 until both sticks are released.
+    r = f.Filter(0, kPadButtonR3 | kA, 11, true, true);
+    CHECK(!r.trigger_toggle);
+    CHECK(!r.zero_pad);
+    CHECK(r.buttons == kA);
+
+    // Both released returns to clean idle.
+    r = f.Filter(0, kA, 12, true, true);
+    CHECK(!r.trigger_toggle);
+    CHECK(r.buttons == kA);
+  }
+
+  // 2. Staggered R3 first, L3 3 frames later (within grace window): R3 never leaks to DOA4.
+  {
+    PadToggleChordFilter f;
+    for (uint32_t frame = 20; frame < 23; ++frame) {
+      PadChordFilterResult r = f.Filter(0, kPadButtonR3 | kA, frame, true, true);
+      CHECK(!r.trigger_toggle);
+      CHECK(!r.zero_pad);
+      CHECK(r.buttons == kA);  // R3 withheld, other buttons pass through untouched
+    }
+    PadChordFilterResult r = f.Filter(0, kPadL3R3Mask | kA, 23, true, true);
+    CHECK(r.trigger_toggle);
+    CHECK(r.zero_pad);
+    CHECK(r.buttons == 0u);
+  }
+
+  // 3. Staggered L3 first, R3 right on the grace-window boundary frame (+kL3R3ChordGraceFrames).
+  {
+    PadToggleChordFilter f;
+    for (uint32_t i = 0; i < kL3R3ChordGraceFrames; ++i) {
+      PadChordFilterResult r = f.Filter(0, kPadButtonL3, 30 + i, true, true);
+      CHECK(!r.trigger_toggle && !r.zero_pad && r.buttons == 0u);
+    }
+    PadChordFilterResult r = f.Filter(0, kPadL3R3Mask, 30 + kL3R3ChordGraceFrames, true, true);
+    CHECK(r.trigger_toggle && r.zero_pad && r.buttons == 0u);
+  }
+
+  // 4. Quick solo R3 tap (2 frames down then released) flushes a 1-frame R3 press on release.
+  {
+    PadToggleChordFilter f;
+    PadChordFilterResult r = f.Filter(0, kPadButtonR3, 40, true, true);
+    CHECK(!r.trigger_toggle && r.buttons == 0u);
+    r = f.Filter(0, kPadButtonR3, 41, true, true);
+    CHECK(!r.trigger_toggle && r.buttons == 0u);
+    r = f.Filter(0, 0u, 42, true, true);
+    CHECK(!r.trigger_toggle && !r.zero_pad && r.buttons == kPadButtonR3);
+    r = f.Filter(0, 0u, 43, true, true);
+    CHECK(!r.trigger_toggle && r.buttons == 0u);
+  }
+
+  // 5. Long solo R3 hold passes R3 through after grace window; adding L3 later still triggers chord.
+  {
+    PadToggleChordFilter f;
+    for (uint32_t i = 0; i < kL3R3ChordGraceFrames; ++i) {
+      PadChordFilterResult r = f.Filter(0, kPadButtonR3, 50 + i, true, true);
+      CHECK(!r.trigger_toggle && r.buttons == 0u);
+    }
+    PadChordFilterResult r = f.Filter(0, kPadButtonR3, 50 + kL3R3ChordGraceFrames, true, true);
+    CHECK(!r.trigger_toggle && !r.zero_pad && r.buttons == kPadButtonR3);
+    r = f.Filter(0, kPadButtonR3, 51 + kL3R3ChordGraceFrames, true, true);
+    CHECK(!r.trigger_toggle && r.buttons == kPadButtonR3);
+    r = f.Filter(0, kPadL3R3Mask, 52 + kL3R3ChordGraceFrames, true, true);
+    CHECK(r.trigger_toggle && r.zero_pad && r.buttons == 0u);
+  }
+
+  // 6. ClearSlot while R3 is pending (e.g. Free Cam entered via PadTick/keyboard) never flushes R3.
+  {
+    PadToggleChordFilter f;
+    PadChordFilterResult r = f.Filter(0, kPadButtonR3, 60, true, true);
+    CHECK(r.buttons == 0u);
+    f.ClearSlot(0);
+    r = f.Filter(0, 0u, 61, true, true);
+    CHECK(!r.trigger_toggle && r.buttons == 0u);
+  }
+
+  // 7. Ineligible state (menu/online/disabled) passes everything through and clears pending without flushing.
+  {
+    PadToggleChordFilter f;
+    PadChordFilterResult r = f.Filter(0, kPadButtonR3, 70, true, true);
+    CHECK(r.buttons == 0u);
+    r = f.Filter(0, 0u, 71, /*eligible=*/false, true);
+    CHECK(!r.trigger_toggle && r.buttons == 0u);
+    r = f.Filter(0, kPadL3R3Mask, 72, /*eligible=*/false, true);
+    CHECK(!r.trigger_toggle && !r.zero_pad && r.buttons == kPadL3R3Mask);
+  }
+
+  // 8. Disarmed toggle does not trigger and strips chord bits while held.
+  {
+    PadToggleChordFilter f;
+    PadChordFilterResult r = f.Filter(0, kPadL3R3Mask | kA, 80, true, /*toggle_armed=*/false);
+    CHECK(!r.trigger_toggle && !r.zero_pad && r.buttons == kA);
+  }
+
+  // 9. Pad slots are tracked independently; quick R3 release + L3 press on same frame handles both.
+  {
+    PadToggleChordFilter f;
+    PadChordFilterResult r0 = f.Filter(0, kPadButtonR3, 90, true, true);
+    PadChordFilterResult r1 = f.Filter(1, kPadButtonL3, 90, true, true);
+    CHECK(!r0.trigger_toggle && r0.buttons == 0u);
+    CHECK(!r1.trigger_toggle && r1.buttons == 0u);
+
+    // Slot 0 releases R3 and presses L3 on frame 91: R3 flushes, L3 enters grace window.
+    r0 = f.Filter(0, kPadButtonL3, 91, true, true);
+    CHECK(!r0.trigger_toggle && r0.buttons == kPadButtonR3);
+    r0 = f.Filter(0, 0u, 92, true, true);
+    CHECK(!r0.trigger_toggle && r0.buttons == kPadButtonL3);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -574,6 +810,8 @@ int main() {
   TestTransientFiberHold();
   TestStreamClockCompensator();
   TestSuppressPausedFxSpawn();
+  TestPauseDefersSettleFrameWhenFighterMoved();
+  TestPadToggleChordFilter();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

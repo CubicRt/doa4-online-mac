@@ -3823,7 +3823,8 @@ REX_HOOK_RAW(sub_82792040) {
     __imp__sub_82792040(ctx, base);
     if (ctx.r3.u32 == 0) {  // ERROR_SUCCESS
 #if defined(DOA4_ROLLBACK)
-      if (state && doa4::rpo::rollback::Active()) {
+      const bool rpo_rb_active = doa4::rpo::rollback::Active();
+      if (state && rpo_rb_active) {
         const bool fight_pad = doa4::np::rules::RollbackFightActive(
             base[doa4::np::kFightState], base[doa4::unlocked_fps::kFightPhaseAddr]);
         uint8_t* gp = base + state + 4;
@@ -3842,8 +3843,13 @@ REX_HOOK_RAW(sub_82792040) {
         rex::memory::store_and_swap<int16_t>(gp + 8, rx);
         rex::memory::store_and_swap<int16_t>(gp + 10, ry);
       }
+#else
+      constexpr bool rpo_rb_active = false;
 #endif
       MaskOnlineChatBackButton(user, state, base);
+      if (state && !rpo_rb_active) {
+        doa4::freecam::runtime::FilterGuestPadInput(user, base + state + 4, doa4::intro_skip::Frames());
+      }
       DelayStartWithBack(user, state, base);
       BlockOnlineItem(user, state, base);
       NoteTitlePad(user, state, base);

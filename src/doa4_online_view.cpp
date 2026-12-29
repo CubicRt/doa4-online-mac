@@ -464,4 +464,27 @@ std::string ReleasesPageUrl(std::string_view repo) {
   return s;
 }
 
+std::string DiscordInviteUrl(std::string_view code) {
+  if (code.empty()) return "";
+  for (const char c : code) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+    if (!ok) return "";
+  }
+  std::string s = "https://discord.gg/";
+  s.append(code);
+  return s;
+}
+
+std::string InlineInstalledVersion(std::string_view release) {
+  if (release.rfind("alpha-v", 0) == 0) {
+    release.remove_prefix(7);
+  } else if (!release.empty() && (release.front() == 'v' || release.front() == 'V')) {
+    release.remove_prefix(1);
+  }
+  if (release.empty()) return "";
+  std::string s = "Installed: ";
+  s.append(release);
+  return s;
+}
+
 }  // namespace doa4::online_view

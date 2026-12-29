@@ -30,6 +30,7 @@ struct LiveHudSnapshot {
 
 void SetPhotoCallback(std::function<void()> cb);
 void SetSessionLocked(bool locked);
+void SetWindowFocused(bool focused);
 void SetMenuSuspended(bool suspended);
 void ReloadSettingsFromCvars();
 
@@ -39,6 +40,10 @@ bool ToggleFromHotkey();
 void FeedPadSample(int slot, uint16_t buttons, uint8_t lt, uint8_t rt,
                    int16_t lx, int16_t ly, int16_t rx, int16_t ry, bool has_focus);
 void ClearPadSample(int slot, bool disconnected);
+// Called from sub_82792040 (src/net/np_session.cpp) on offline guest pad reads.
+// Evaluates Free Camera pad toggle synchronously (with L3+R3 chord grace window) so
+// Sparring's R3 position reset / L3 toggle never leaks into DOA4 before Free Camera opens.
+void FilterGuestPadInput(uint32_t user, uint8_t* gamepad_be12, uint32_t frame);
 bool HandleKeyEvent(std::string_view key_name, bool down, bool repeat);
 bool HandleMouseDrag(float dx, float dy, bool rmb_down);
 

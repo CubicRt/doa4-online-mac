@@ -390,7 +390,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // DOA ONLINE Create Lobby one-time Alpha-152 notice seen flag: local UI setting, never carried
                                               "online_alpha152_notice_seen",
                                               // host-only Controls toggle: disable controller Guide / Share / PS touchpad menu trigger; never carried
-                                              "doa4_disable_guide_button"};
+                                              "doa4_disable_guide_button",
+                                              // host-only Online tab toggle: challenger ready-up turn chime / taskbar flash; never carried
+                                              "doa4_ready_turn_ping"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;

@@ -59,6 +59,91 @@ bool ShouldSuppressPausedFxSpawn(bool freeze_timers, uint8_t stage_pause_byte) {
   return freeze_timers || stage_pause_byte != 0u;
 }
 
+void PadToggleChordFilter::ClearSlot(uint32_t user) {
+  if (user < kPadSlotCount) slots_[user] = Slot{};
+}
+
+void PadToggleChordFilter::ClearAll() {
+  slots_.fill(Slot{});
+}
+
+PadChordFilterResult PadToggleChordFilter::Filter(uint32_t user, uint16_t buttons, uint32_t frame,
+                                                  bool eligible, bool toggle_armed) {
+  if (user >= kPadSlotCount) {
+    return PadChordFilterResult{buttons, false, false};
+  }
+  Slot& s = slots_[user];
+  if (s.has_frame && s.last_frame == frame) {
+    return PadChordFilterResult{s.last_result.buttons, false, s.last_result.zero_pad};
+  }
+
+  auto Finish = [&](PadChordFilterResult res) {
+    s.has_frame = true;
+    s.last_frame = frame;
+    s.prev_raw = buttons;
+    s.last_result = res;
+    return res;
+  };
+
+  if (!eligible) {
+    s.pending_bit = 0u;
+    s.pending_frames = 0u;
+    s.swallow_until_release = false;
+    return Finish(PadChordFilterResult{buttons, false, false});
+  }
+
+  const uint16_t chord_bits = uint16_t(buttons & kPadL3R3Mask);
+
+  if (s.swallow_until_release) {
+    if (chord_bits == 0u) {
+      s.swallow_until_release = false;
+    } else {
+      return Finish(PadChordFilterResult{uint16_t(buttons & ~kPadL3R3Mask), false, false});
+    }
+  }
+
+  if (chord_bits == kPadL3R3Mask) {
+    s.pending_bit = 0u;
+    s.pending_frames = 0u;
+    if (toggle_armed) {
+      s.swallow_until_release = true;
+      return Finish(PadChordFilterResult{0u, true, true});
+    }
+    return Finish(PadChordFilterResult{uint16_t(buttons & ~kPadL3R3Mask), false, false});
+  }
+
+  if (s.pending_bit != 0u) {
+    if ((buttons & s.pending_bit) != 0u) {
+      ++s.pending_frames;
+      if (s.pending_frames <= kL3R3ChordGraceFrames) {
+        return Finish(PadChordFilterResult{uint16_t(buttons & ~s.pending_bit), false, false});
+      }
+      s.pending_bit = 0u;
+      s.pending_frames = 0u;
+      return Finish(PadChordFilterResult{buttons, false, false});
+    }
+    const uint16_t flush_bit = s.pending_bit;
+    s.pending_bit = 0u;
+    s.pending_frames = 0u;
+    const uint16_t other_bit = uint16_t(kPadL3R3Mask ^ flush_bit);
+    if (toggle_armed && (buttons & other_bit) != 0u && (s.prev_raw & other_bit) == 0u) {
+      s.pending_bit = other_bit;
+      s.pending_frames = 1u;
+    }
+    const uint16_t out = uint16_t((buttons & ~s.pending_bit) | flush_bit);
+    return Finish(PadChordFilterResult{out, false, false});
+  }
+
+  const uint16_t newly_pressed = uint16_t(chord_bits & ~(s.prev_raw & kPadL3R3Mask));
+  if (toggle_armed && newly_pressed != 0u) {
+    s.pending_bit = newly_pressed;
+    s.pending_frames = 1u;
+    return Finish(PadChordFilterResult{uint16_t(buttons & ~s.pending_bit), false, false});
+  }
+
+  return Finish(PadChordFilterResult{buttons, false, false});
+}
+
 void StreamClockCompensator::Reset() {
   for (Slot& s : slots_) s = Slot{};
   paused_ = false;
@@ -147,6 +232,7 @@ bool SessionState::TryEnter(const SceneSnapshot& s, bool feature_enabled, int pa
   exit_requested_ = false;
   paused_ = pause_on_enter;
   step_pending_ = false;
+  pause_settle_frames_ = 0u;
   speed_ = SpeedTier::kNormal;
   hud_visible_ = true;
   game_hud_hidden_ = false;
@@ -162,6 +248,7 @@ void SessionState::RequestExit() {
 void SessionState::TogglePause() {
   if (!active_) return;
   paused_ = !paused_;
+  pause_settle_frames_ = 0u;
   if (!paused_) step_pending_ = false;
 }
 
@@ -195,7 +282,8 @@ void SessionState::NoteDevice(InputDevice dev) {
 }
 
 FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enabled,
-                                     uint8_t guest_pause_now, float guest_time_scale_now) {
+                                     uint8_t guest_pause_now, float guest_time_scale_now,
+                                     bool fighter_moved_now) {
   FrameActions out{};
 
   const bool must_exit = active_ && (exit_requested_ || !feature_enabled || !SceneAllowsFreeCam(s));
@@ -204,6 +292,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
     exit_requested_ = false;
     paused_ = false;
     step_pending_ = false;
+    pause_settle_frames_ = 0u;
     speed_ = SpeedTier::kNormal;
     game_hud_hidden_ = false;
     hud_visible_ = true;
@@ -227,6 +316,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
       out.step_frame_now = false;
       pause_written_ = false;
       saved_guest_pause_ = 0u;
+      pause_settle_frames_ = 0u;
       time_scale_modified_ = false;
       was_active_ = false;
     }
@@ -237,17 +327,34 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
   out.active = true;
   out.hide_game_hud = game_hud_hidden_;
 
-  // Pause and 1-frame step.
+  // Pause, 1-frame step, and fighter-teleport settle frame.
+  // DOA4 only clears g_fight_FighterRecords[0..1].movedFlag (0x83033B63 / 0x83033BFF) in
+  // scene_PerFrameSyncSettingsPadsAndSaveManager (0x82402FC8) when 0x82FCCC3F == 0. Freezing
+  // immediately while movedFlag is 1 traps model_UpdateFighterModelsEffectsAndCloth (0x8234F030)
+  // re-setting |= 0x7B every paused frame, leaving SpringPoints double buffers out of sync
+  // (vibrating gi/clothes) and re-running phys_ResetSwingChainPart every frame.
   bool want_paused_this_tick = paused_;
   bool step_now = false;
+  bool settle_now = false;
   if (paused_ && step_pending_) {
     want_paused_this_tick = false;
     step_pending_ = false;
     step_now = true;
+    pause_settle_frames_ = 0u;
+  } else if (want_paused_this_tick && fighter_moved_now) {
+    const bool freecam_owns_pause =
+        (!pause_written_ && guest_pause_now == 0u) || (pause_written_ && saved_guest_pause_ == 0u);
+    if (freecam_owns_pause && pause_settle_frames_ < kMaxPauseSettleFrames) {
+      want_paused_this_tick = false;
+      settle_now = true;
+      ++pause_settle_frames_;
+    }
+  } else if (!fighter_moved_now || !paused_) {
+    pause_settle_frames_ = 0u;
   }
   out.freeze_timers = want_paused_this_tick;
-  out.audio_paused = paused_;
-  out.step_frame_now = step_now;
+  out.audio_paused = paused_ && (!settle_now || pause_written_);
+  out.step_frame_now = step_now || (settle_now && pause_written_);
 
   if (want_paused_this_tick) {
     if (!pause_written_) {
@@ -263,7 +370,7 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
       out.pause_value = 1u;
     }
   } else if (pause_written_) {
-    if (step_now) {
+    if (step_now || settle_now) {
       if (saved_guest_pause_ == 0u && guest_pause_now != 0u) {
         out.write_pause = true;
         out.pause_value = 0u;

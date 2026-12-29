@@ -253,3 +253,7 @@ REXCVAR_DEFINE_BOOL(doa4_doax2_accessories, true, "DOA4",
 // Host-only, live (applies on the next pad poll), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_disable_guide_button, false, "DOA4",
                     "Disable controller Guide button / PlayStation touchpad from opening the DOA4 menu");
+// Online tab, Ready-up: audio chime + unfocused taskbar flash when it is your turn to ready up as a challenger
+// in DOA ONLINE (rpo_ready.h). Host-only, live, never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_ready_turn_ping, true, "DOA4",
+                    "Play a chime and flash the taskbar when it is your turn to ready up as a challenger online");

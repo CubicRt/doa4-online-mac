@@ -122,6 +122,12 @@ HudState PublishedHud(uint64_t now_ms);
 void NoteChallengerTurn();
 bool TakeChallengerTurnNotification();
 
+// True when a consumed turn latch should trigger the platform chime + taskbar flash.
+// Callers always consume TakeChallengerTurnNotification() first so re-enabling cannot fire a stale ping.
+constexpr bool ShouldNotifyChallengerTurn(bool latch_taken, HudMode mode, bool has_window, bool ping_enabled) {
+  return latch_taken && mode == HudMode::kChallengerWait && has_window && ping_enabled;
+}
+
 // Builds an in-memory 44.1 kHz 16-bit mono PCM WAV two-note chime for challenger turn pings.
 std::vector<uint8_t> BuildTurnChimeWav();
 

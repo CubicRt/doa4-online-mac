@@ -287,6 +287,9 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawExtrasTab();
   void DrawPhotoTab();
   void DrawOnlineTab();
+  // Builds the "Read release notes" action (defers closing the menu then opening the validated releases URL); empty if
+  // DOA4_RELEASE_REPO fails validation so the button stays disabled. Shared by the Game and Online tabs.
+  std::function<void()> MakeOpenReleaseNotes();
   void DrawFriendsTab(const friends_view::In& in, const friends_view::View& view);
   void DrawAchievementsTab();
   void DrawSuitsImport();

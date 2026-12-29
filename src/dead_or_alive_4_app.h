@@ -2761,8 +2761,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool ready_now = ready_hud.mode != doa4::rpo::ready::HudMode::kNone;
     const bool ready_changed = ready_now != ready_hud_active_;
     ready_hud_active_ = ready_now;
-    if (doa4::rpo::ready::TakeChallengerTurnNotification() &&
-        ready_hud.mode == doa4::rpo::ready::HudMode::kChallengerWait && HasUIWindow()) {
+    const bool turn_ping_taken = doa4::rpo::ready::TakeChallengerTurnNotification();
+    if (doa4::rpo::ready::ShouldNotifyChallengerTurn(turn_ping_taken, ready_hud.mode, HasUIWindow(),
+                                                     rex::cvar::Query<bool>("doa4_ready_turn_ping"))) {
       doa4::rpo::ready::NotifyChallengerTurn(OwnerWindow());
       REXLOG_INFO("[doa4][RPO] ready: challenger turn notification pinged");
     }
@@ -3176,6 +3177,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (hid) {
       rex::ui::IUISystem* ui = FindUI();
       const bool focus = ui && ui->IsFocused();
+      doa4::freecam::runtime::SetWindowFocused(focus);
       const bool guide_enabled = !rex::cvar::Query<bool>("doa4_disable_guide_button");
       std::array<bool, 4> slot_input_down{};
       bool exit_hold_changed = false;

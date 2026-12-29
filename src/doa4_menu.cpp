@@ -106,6 +106,19 @@ void DrawStarIcon(ImDrawList* draw, ImVec2 center, float outer_r, ImU32 fill) {
     draw->AddTriangleFilled(center, pts[i], pts[(i + 1) % 10], fill);
   }
 }
+
+// Draws a crisp simplified Discord (Clyde) silhouette centered at `center` with radius `r`.
+// Uses overlapping rounded rect + circles (no concave polygons or external cutouts) for ASCII-only ProggyClean.
+void DrawDiscordIcon(ImDrawList* draw, ImVec2 center, float r, ImU32 fill, ImU32 eye_col) {
+  draw->AddRectFilled(ImVec2(center.x - 0.84f * r, center.y - 0.48f * r),
+                      ImVec2(center.x + 0.84f * r, center.y + 0.38f * r), fill, 0.32f * r);
+  draw->AddCircleFilled(ImVec2(center.x - 0.44f * r, center.y - 0.36f * r), 0.26f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x + 0.44f * r, center.y - 0.36f * r), 0.26f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x - 0.50f * r, center.y + 0.34f * r), 0.32f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x + 0.50f * r, center.y + 0.34f * r), 0.32f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x - 0.32f * r, center.y - 0.02f * r), 0.18f * r, eye_col, 12);
+  draw->AddCircleFilled(ImVec2(center.x + 0.32f * r, center.y - 0.02f * r), 0.18f * r, eye_col, 12);
+}
 }  // namespace
 
 void AddMenuFont(ImFontAtlas* atlas) {
@@ -317,6 +330,7 @@ constexpr std::array<const char*, 2> kSpeakersNote = {
     "stereo otherwise. 5.1 surround always sends six channels."};
 constexpr float kVolumeSliderWidth = 260.0f;
 constexpr const char* kMuteMusicLabel = "Mute BGM";
+constexpr const char* kJoinDiscordLabel = "Join Discord";
 constexpr const char* kStarGitHubLabel = "Star on GitHub";
 constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
 constexpr const char* kFollowSpeedLabel = "Slow the sound with the game (online)";
@@ -1103,37 +1117,70 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     if (ImGui::Button((CloseLabel() + "###close").c_str())) {
       host_.defer(host_.close_menu);
     }
+    const std::string discord_url = online_view::DiscordInviteUrl(online_view::kDiscordInviteCode);
     const std::string star_url = online_view::RepoPageUrl(DOA4_RELEASE_REPO);
-    if (!star_url.empty()) {
+    if (!discord_url.empty() || !star_url.empty()) {
       const ImGuiStyle& st = ImGui::GetStyle();
       const float icon_w = ImGui::GetFontSize();
       const float gap = st.ItemInnerSpacing.x;
-      const float text_w = ImGui::CalcTextSize(kStarGitHubLabel).x;
-      const float star_w = st.FramePadding.x * 2 + icon_w + gap + text_w;
+      const float discord_w =
+          discord_url.empty() ? 0.0f : st.FramePadding.x * 2 + icon_w + gap + ImGui::CalcTextSize(kJoinDiscordLabel).x;
+      const float star_w =
+          star_url.empty() ? 0.0f : st.FramePadding.x * 2 + icon_w + gap + ImGui::CalcTextSize(kStarGitHubLabel).x;
+      const float total_w =
+          discord_w + star_w + (!discord_url.empty() && !star_url.empty() ? st.ItemSpacing.x : 0.0f);
       ImGui::SameLine();
       const float avail = ImGui::GetContentRegionAvail().x;
-      if (avail > star_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - star_w));
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
-      const bool clicked = ImGui::Button("##star_github", ImVec2(star_w, 0.0f));
-      const ImVec2 bmin = ImGui::GetItemRectMin();
-      const ImVec2 bmax = ImGui::GetItemRectMax();
-      const float mid_y = (bmin.y + bmax.y) * 0.5f;
+      if (avail > total_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total_w));
       ImDrawList* draw = ImGui::GetWindowDrawList();
-      DrawStarIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
-                   IM_COL32(245, 200, 66, 255));
-      draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
-                    ImGui::GetColorU32(ImGuiCol_Text), kStarGitHubLabel);
-      ImGui::PopStyleColor(3);
-      if (clicked) {
-        REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
-        host_.defer([close = host_.close_menu, star_url] {
-          if (close) close();
-          photo::OpenUrl(star_url);
-        });
+      if (!discord_url.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.345f, 0.396f, 0.949f, 0.78f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.416f, 0.467f, 0.980f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.278f, 0.322f, 0.800f, 1.00f));
+        const bool clicked = ImGui::Button("##join_discord", ImVec2(discord_w, 0.0f));
+        const ImVec2 bmin = ImGui::GetItemRectMin();
+        const ImVec2 bmax = ImGui::GetItemRectMax();
+        const float mid_y = (bmin.y + bmax.y) * 0.5f;
+        const ImU32 eye_col = ImGui::IsItemActive()    ? IM_COL32(71, 82, 204, 255)
+                              : ImGui::IsItemHovered() ? IM_COL32(98, 111, 235, 255)
+                                                       : IM_COL32(76, 87, 212, 255);
+        DrawDiscordIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
+                        IM_COL32(255, 255, 255, 255), eye_col);
+        draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
+                      ImGui::GetColorU32(ImGuiCol_Text), kJoinDiscordLabel);
+        ImGui::PopStyleColor(3);
+        if (clicked) {
+          REXLOG_INFO("[doa4][menu] Join Discord: {}", discord_url);
+          host_.defer([close = host_.close_menu, discord_url] {
+            if (close) close();
+            photo::OpenUrl(discord_url);
+          });
+        }
+        ImGui::SetItemTooltip("Join the DOA4 Online Discord server to find matches, get support, and share feedback!");
       }
-      ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to open the GitHub repo and star the project!");
+      if (!star_url.empty()) {
+        if (!discord_url.empty()) ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
+        const bool clicked = ImGui::Button("##star_github", ImVec2(star_w, 0.0f));
+        const ImVec2 bmin = ImGui::GetItemRectMin();
+        const ImVec2 bmax = ImGui::GetItemRectMax();
+        const float mid_y = (bmin.y + bmax.y) * 0.5f;
+        DrawStarIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
+                     IM_COL32(245, 200, 66, 255));
+        draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
+                      ImGui::GetColorU32(ImGuiCol_Text), kStarGitHubLabel);
+        ImGui::PopStyleColor(3);
+        if (clicked) {
+          REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
+          host_.defer([close = host_.close_menu, star_url] {
+            if (close) close();
+            photo::OpenUrl(star_url);
+          });
+        }
+        ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to open the GitHub repo and star the project!");
+      }
     }
     // The quit confirm, in the menu window's own ID stack (HK73). Invariant: on every drawn frame the popup is open
     // exactly when confirm_open_ is set. A popup left in ImGui's popup stack by a menu closed with the confirm up (the
@@ -1388,8 +1435,9 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     w.push_back(row({button("Game"), button("Controls"), button("Extras"), button("Online"), button("Friends (99)"),
                      button("Photo"), button("Achievements")}));
   }
+  const float discord_button_w = button(kJoinDiscordLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
   const float star_button_w = button(kStarGitHubLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
-  w.push_back(row({button(CloseLabel()), star_button_w}));  // footer bar under every tab
+  w.push_back(row({button(CloseLabel()), discord_button_w, star_button_w}));  // footer bar under every tab
   float widest = 0;
   for (float x : w) widest = std::max(widest, x);
   return widest;
@@ -2973,26 +3021,27 @@ void MenuDialog::TestAction(std::string_view action) {
   }
 }
 
+std::function<void()> MenuDialog::MakeOpenReleaseNotes() {
+  // Read release notes: after this frame, with the menu closed first, as Open session logs below (a window in front
+  // stalls the UI-thread repaint). An empty url (a repo name that fails the check) leaves the button disabled; enabled
+  // or not otherwise is the view's call (view.release_notes_enabled), not re-checked here.
+  const std::string url = online_view::ReleasesPageUrl(DOA4_RELEASE_REPO);
+  if (url.empty()) return {};
+  return [this, url] {
+    REXLOG_INFO("[doa4][menu] Read release notes: {}", url);
+    host_.defer([close = host_.close_menu, url] {
+      if (close) close();
+      photo::OpenUrl(url);
+    });
+  };
+}
+
 void MenuDialog::DrawOnlineTab() {
   online_view::In in;
   online_view::View view;
   if (host_.online.state) {
     in = host_.online.state(true);
     view = online_view::Describe(in);
-  }
-  // Read release notes: after this frame, with the menu closed first, as Open session logs below (a window in front
-  // stalls the UI-thread repaint). An empty url (a repo name that fails the check) leaves the button disabled; enabled
-  // or not otherwise is the view's call (view.release_notes_enabled), not re-checked here.
-  const std::string url = online_view::ReleasesPageUrl(DOA4_RELEASE_REPO);
-  std::function<void()> open_notes;
-  if (!url.empty()) {
-    open_notes = [this, url] {
-      REXLOG_INFO("[doa4][menu] Read release notes: {}", url);
-      host_.defer([close = host_.close_menu, url] {
-        if (close) close();
-        photo::OpenUrl(url);
-      });
-    };
   }
   online_tab_.Draw(
       host_.online, in, view,
@@ -3006,7 +3055,8 @@ void MenuDialog::DrawOnlineTab() {
           photo::OpenInExplorer(dir);
         });
       },
-      open_notes, [this] { Restart(online_view::Control::kUpdateRestart); }, UnsavedUnlocksWarning(*host_.extras));
+      MakeOpenReleaseNotes(), [this] { Restart(online_view::Control::kUpdateRestart); },
+      UnsavedUnlocksWarning(*host_.extras));
 }
 
 void MenuDialog::DrawFriendsTab(const friends_view::In& in, const friends_view::View& view) {
@@ -3551,10 +3601,10 @@ void MenuDialog::DrawGameTab() {
       ImGui::SeparatorText("Updates");
       ImGui::PushID("game_updates");
       OnlineTab::DrawUpdateControls(
-          host_.online, *online_in, *online_view_desc, save_fn, {},
+          host_.online, *online_in, *online_view_desc, save_fn, MakeOpenReleaseNotes(),
           [this] { Restart(online_view::Control::kUpdateRestart); },
           host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr,
-          /*show_release_notes=*/false, /*show_notice_checkbox=*/false, /*show_inline_version=*/true);
+          /*show_release_notes=*/true, /*show_notice_checkbox=*/false, /*show_inline_version=*/true);
       ImGui::PopID();
     }
     ImGui::SeparatorText("Language");

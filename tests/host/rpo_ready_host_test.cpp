@@ -445,6 +445,23 @@ void TestChallengerTurnNotificationAndChimeWav() {
   CHECK(peak_note2 > 3000 && peak_note2 < 30000);
 }
 
+void TestShouldNotifyChallengerTurn() {
+  CHECK(ShouldNotifyChallengerTurn(true, HudMode::kChallengerWait, true, true));
+  // Disabled setting suppresses notification even when all other conditions hold.
+  CHECK(!ShouldNotifyChallengerTurn(true, HudMode::kChallengerWait, true, false));
+  // Missing latch, missing window, or non-wait HUD mode suppresses notification.
+  CHECK(!ShouldNotifyChallengerTurn(false, HudMode::kChallengerWait, true, true));
+  CHECK(!ShouldNotifyChallengerTurn(true, HudMode::kChallengerWait, false, true));
+  for (HudMode m : {HudMode::kNone, HudMode::kChallengerReady, HudMode::kBackingOut, HudMode::kLeaderWait}) {
+    CHECK(!ShouldNotifyChallengerTurn(true, m, true, true));
+  }
+  // Consuming the latch while disabled clears it so re-enabling later does not fire a stale ping.
+  (void)TakeChallengerTurnNotification();
+  NoteChallengerTurn();
+  CHECK(!ShouldNotifyChallengerTurn(TakeChallengerTurnNotification(), HudMode::kChallengerWait, true, false));
+  CHECK(!ShouldNotifyChallengerTurn(TakeChallengerTurnNotification(), HudMode::kChallengerWait, true, true));
+}
+
 }  // namespace
 
 int main() {
@@ -464,6 +481,7 @@ int main() {
   TestLeaderDoesNotFireOnQueueGenChange();
   TestFourPlayerTagSlot3Participates();
   TestChallengerTurnNotificationAndChimeWav();
+  TestShouldNotifyChallengerTurn();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
