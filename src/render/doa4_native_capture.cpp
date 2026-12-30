@@ -2080,7 +2080,7 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       auto vb_it = state.uploaded_vb_keys.find(vb_key);
       if (vb_it == state.uploaded_vb_keys.end()) {
         if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver()) {
-          drv->WatchPhysicalRange(phys, byte_size);
+          drv->WatchPhysicalRange(phys, byte_size, ShouldAllowSoftWatchForBuffer(byte_size));
         }
         BufferUploadCmd up{};
         up.key = vb_key;
@@ -2971,8 +2971,9 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
       } else {
         if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
             drv != nullptr && ib_span_bytes > 0u) {
-          drv->WatchPhysicalRange(static_cast<uint32_t>(ib_start_byte),
-                                  static_cast<uint32_t>(ib_span_bytes));
+          const uint32_t ib_watch_bytes = static_cast<uint32_t>(ib_span_bytes);
+          drv->WatchPhysicalRange(static_cast<uint32_t>(ib_start_byte), ib_watch_bytes,
+                                  ShouldAllowSoftWatchForBuffer(ib_watch_bytes));
         }
         NativePrimTopology topo = NativePrimTopology::kTriangleList;
         std::vector<uint32_t> expanded;

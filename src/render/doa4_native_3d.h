@@ -10,7 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <list>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -1707,6 +1710,119 @@ class NativeFrameTimingWindow {
   uint64_t accum_frames_ = 0u;
   uint64_t accum_submissions_ = 0u;
   NativeTimingWindowSnapshot snapshot_{};
+};
+
+// Soft-watch buffer size cap: only small dynamic buffers (<= 64 KiB) enter the multi-frame
+// soft-watch ring; larger static stage/character buffers arm hard write watches directly so
+// stage/character loads upload static geometry once instead of re-uploading for 8-16 frames.
+inline constexpr uint32_t kMaxSoftWatchBufBytes = 64u * 1024u;
+
+constexpr bool ShouldAllowSoftWatchForBuffer(uint32_t byte_size) noexcept {
+  return byte_size > 0u && byte_size <= kMaxSoftWatchBufBytes;
+}
+
+// Routes large burst uploads (> steady_max_bytes) to a dedicated burst transfer buffer so
+// normal frames never cycle a 32 MB upload heap resource for small (< 1 MB) uploads.
+constexpr bool ShouldUseBurstTransferBuffer(uint32_t needed_bytes,
+                                            uint32_t steady_max_bytes) noexcept {
+  return needed_bytes > steady_max_bytes;
+}
+
+// Bounded FIFO-per-key / global-oldest-eviction GPU resource free-pool.
+// Popping the oldest recycled handle per key maximizes GPU fence aging before reuse,
+// avoiding synchronous D3D12 CreateCommittedResource and CleanCommandBuffer release storms.
+template <typename Key, typename Handle, typename KeyHash = std::hash<Key>>
+class NativeResourcePool {
+ public:
+  NativeResourcePool(size_t max_count, uint64_t max_bytes) noexcept
+      : max_count_(max_count), max_bytes_(max_bytes) {}
+
+  size_t Count() const noexcept { return lru_.size(); }
+  uint64_t Bytes() const noexcept { return total_bytes_; }
+
+  std::optional<Handle> Acquire(const Key& key) {
+    auto bit = buckets_.find(key);
+    if (bit == buckets_.end() || bit->second.empty()) {
+      return std::nullopt;
+    }
+    auto list_it = bit->second.front();
+    bit->second.pop_front();
+    if (bit->second.empty()) {
+      buckets_.erase(bit);
+    }
+    Handle out = list_it->handle;
+    total_bytes_ -= std::min<uint64_t>(total_bytes_, list_it->approx_bytes);
+    lru_.erase(list_it);
+    return out;
+  }
+
+  template <typename EvictFn>
+  void Recycle(const Key& key, Handle handle, uint64_t approx_bytes, EvictFn&& evict_fn) {
+    if (max_count_ == 0u || max_bytes_ == 0u || approx_bytes > max_bytes_) {
+      evict_fn(handle);
+      return;
+    }
+    while (!lru_.empty() &&
+           (lru_.size() + 1u > max_count_ || total_bytes_ + approx_bytes > max_bytes_)) {
+      EvictOldest(evict_fn);
+    }
+    auto list_it = lru_.emplace(lru_.end(), Entry{key, handle, approx_bytes});
+    buckets_[key].push_back(list_it);
+    total_bytes_ += approx_bytes;
+  }
+
+  template <typename EvictFn>
+  void DrainAll(EvictFn&& evict_fn) {
+    for (Entry& e : lru_) {
+      evict_fn(e.handle);
+    }
+    lru_.clear();
+    buckets_.clear();
+    total_bytes_ = 0u;
+  }
+
+ private:
+  struct Entry {
+    Key key{};
+    Handle handle{};
+    uint64_t approx_bytes = 0u;
+  };
+
+  using ListType = std::list<Entry>;
+  using ListIter = typename ListType::iterator;
+
+  template <typename EvictFn>
+  void EvictOldest(EvictFn&& evict_fn) {
+    if (lru_.empty()) {
+      return;
+    }
+    ListIter oldest = lru_.begin();
+    if (auto bit = buckets_.find(oldest->key); bit != buckets_.end() && !bit->second.empty()) {
+      if (bit->second.front() == oldest) {
+        bit->second.pop_front();
+      } else {
+        for (auto dit = bit->second.begin(); dit != bit->second.end(); ++dit) {
+          if (*dit == oldest) {
+            bit->second.erase(dit);
+            break;
+          }
+        }
+      }
+      if (bit->second.empty()) {
+        buckets_.erase(bit);
+      }
+    }
+    Handle victim = oldest->handle;
+    total_bytes_ -= std::min<uint64_t>(total_bytes_, oldest->approx_bytes);
+    lru_.erase(oldest);
+    evict_fn(victim);
+  }
+
+  size_t max_count_ = 0u;
+  uint64_t max_bytes_ = 0u;
+  uint64_t total_bytes_ = 0u;
+  ListType lru_;
+  std::unordered_map<Key, std::deque<ListIter>, KeyHash> buckets_;
 };
 
 }  // namespace doa4::native_render

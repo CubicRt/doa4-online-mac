@@ -2259,6 +2259,82 @@ void TestApplyBufVersionAndFallbackKeyUniqueness() {
   }
 }
 
+void TestResourcePoolAndUploadPolicies() {
+  using namespace doa4::native_render;
+  // 1. Soft-watch buffer size cap: small dynamic VBs/IBs <= 64 KiB use soft-watch;
+  //    large static stage/character geometry buffers (> 64 KiB) arm hard watch directly.
+  static_assert(kMaxSoftWatchBufBytes == 64u * 1024u);
+  static_assert(!ShouldAllowSoftWatchForBuffer(0u));
+  static_assert(ShouldAllowSoftWatchForBuffer(1u));
+  static_assert(ShouldAllowSoftWatchForBuffer(4096u));
+  static_assert(ShouldAllowSoftWatchForBuffer(64u * 1024u));
+  static_assert(!ShouldAllowSoftWatchForBuffer(64u * 1024u + 1u));
+  static_assert(!ShouldAllowSoftWatchForBuffer(1024u * 1024u));
+
+  // 2. Steady vs burst transfer buffer split policy.
+  static_assert(!ShouldUseBurstTransferBuffer(0u, 2u * 1024u * 1024u));
+  static_assert(!ShouldUseBurstTransferBuffer(53u * 1024u, 2u * 1024u * 1024u));
+  static_assert(!ShouldUseBurstTransferBuffer(2u * 1024u * 1024u, 2u * 1024u * 1024u));
+  static_assert(ShouldUseBurstTransferBuffer(2u * 1024u * 1024u + 1u, 2u * 1024u * 1024u));
+  static_assert(ShouldUseBurstTransferBuffer(24u * 1024u * 1024u, 2u * 1024u * 1024u));
+
+  // 3. NativeResourcePool: FIFO per key, global oldest eviction on count/byte cap, DrainAll.
+  std::vector<uint32_t> evicted;
+  auto on_evict = [&](uint32_t h) { evicted.push_back(h); };
+
+  NativeResourcePool<uint32_t, uint32_t> pool(3u, 1000u);
+  CHECK(pool.Count() == 0u);
+  CHECK(pool.Bytes() == 0u);
+  CHECK(!pool.Acquire(10u).has_value());
+
+  // FIFO ordering within the same key (oldest released handle is acquired first).
+  pool.Recycle(10u, 101u, 300u, on_evict);
+  pool.Recycle(10u, 102u, 300u, on_evict);
+  pool.Recycle(20u, 201u, 300u, on_evict);
+  CHECK(evicted.empty());
+  CHECK(pool.Count() == 3u);
+  CHECK(pool.Bytes() == 900u);
+
+  auto a1 = pool.Acquire(10u);
+  CHECK(a1.has_value() && *a1 == 101u);
+  CHECK(pool.Count() == 2u);
+  CHECK(pool.Bytes() == 600u);
+
+  // Count-cap eviction: adding 2 more entries (total 4 > cap 3) evicts globally oldest (102u).
+  pool.Recycle(30u, 301u, 100u, on_evict);
+  pool.Recycle(30u, 302u, 100u, on_evict);
+  CHECK(pool.Count() == 3u);
+  CHECK(evicted.size() == 1u && evicted[0] == 102u);
+  CHECK(!pool.Acquire(10u).has_value());
+
+  // Byte-cap eviction: adding a 600-byte entry (current 500 + 600 = 1100 > 1000) evicts oldest (201u).
+  pool.Recycle(40u, 401u, 600u, on_evict);
+  CHECK(pool.Count() == 3u);
+  CHECK(pool.Bytes() == 800u);
+  CHECK(evicted.size() == 2u && evicted[1] == 201u);
+
+  // Oversized item (> max_bytes) is immediately evicted without disturbing cached entries.
+  pool.Recycle(50u, 501u, 1500u, on_evict);
+  CHECK(pool.Count() == 3u);
+  CHECK(pool.Bytes() == 800u);
+  CHECK(evicted.size() == 3u && evicted[2] == 501u);
+
+  // Acquire key 30 returns FIFO (301u then 302u).
+  auto a2 = pool.Acquire(30u);
+  CHECK(a2.has_value() && *a2 == 301u);
+  auto a3 = pool.Acquire(30u);
+  CHECK(a3.has_value() && *a3 == 302u);
+  CHECK(!pool.Acquire(30u).has_value());
+  CHECK(pool.Count() == 1u);
+  CHECK(pool.Bytes() == 600u);
+
+  // DrainAll releases remaining entries cleanly.
+  pool.DrainAll(on_evict);
+  CHECK(pool.Count() == 0u);
+  CHECK(pool.Bytes() == 0u);
+  CHECK(evicted.size() == 4u && evicted[3] == 401u);
+}
+
 }  // namespace
 
 int main() {
@@ -2282,6 +2358,7 @@ int main() {
   TestNativeFrameTimingWindowAndTelemetryHelpers();
   TestPhysicalDirtyPageTrackerSoftWatch();
   TestApplyBufVersionAndFallbackKeyUniqueness();
+  TestResourcePoolAndUploadPolicies();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

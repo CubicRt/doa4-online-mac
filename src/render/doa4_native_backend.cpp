@@ -48,6 +48,12 @@ constexpr uint32_t kClearDepthBit = 0x10u;
 constexpr uint32_t kClearStencilBit = 0x20u;
 constexpr uint32_t kVsConstMaxFloats = 256u * 4u;
 constexpr uint32_t kPsConstMaxFloats = 256u * 4u;
+constexpr uint32_t kSteadyTexTransferMaxBytes = 4u * 1024u * 1024u;
+constexpr uint32_t kSteadyBufTransferMaxBytes = 2u * 1024u * 1024u;
+constexpr uint32_t kD3d12TexRowPitchAlign = 256u;
+constexpr uint32_t kPrewarmUniformBufferCount = 192u;
+constexpr uint32_t kPrewarmUniformPushBytes = 30720u;
+constexpr uint64_t kFrameSpikeThresholdUs = 16667u;
 
 constexpr SDL_GPUTextureFormat kMainColorFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 constexpr SDL_GPUTextureFormat kMainDepthFormat = SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT;
@@ -111,6 +117,24 @@ constexpr TextureFormatLayout GetTextureFormatLayout(NativeTextureFormat fmt) no
     case NativeTextureFormat::kUnknown:
     default:
       return {};
+  }
+}
+
+constexpr uint32_t BytesPerPixelForSdlFormat(int32_t sdl_fmt) noexcept {
+  switch (static_cast<SDL_GPUTextureFormat>(sdl_fmt)) {
+    case SDL_GPU_TEXTUREFORMAT_R8_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8_SNORM:
+      return 1u;
+    case SDL_GPU_TEXTUREFORMAT_R8G8_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R8G8_SNORM:
+    case SDL_GPU_TEXTUREFORMAT_R16_FLOAT:
+      return 2u;
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM:
+    case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_SNORM:
+      return 8u;
+    default:
+      return 4u;
   }
 }
 
@@ -608,6 +632,26 @@ size_t Doa4NativeBackend::ReadyDrawShaderKeyHash::operator()(
   hash = HashU32(hash, k.vs_handle);
   hash = HashU32(hash, k.ps_handle);
   hash = HashU64(hash, k.decl_hash);
+  return hash;
+}
+
+size_t Doa4NativeBackend::TexPoolKeyHash::operator()(const TexPoolKey& k) const noexcept {
+  size_t hash = Fnv1aInit();
+  hash = HashU32(hash, k.width);
+  hash = HashU32(hash, k.height);
+  hash = HashU32(hash, k.depth_or_layers);
+  hash = HashU32(hash, k.num_levels);
+  hash = HashU32(hash, static_cast<uint32_t>(k.format));
+  hash = Fnv1aByte(hash, static_cast<uint8_t>(k.dimension));
+  return hash;
+}
+
+size_t Doa4NativeBackend::RtPoolKeyHash::operator()(const RtPoolKey& k) const noexcept {
+  size_t hash = Fnv1aInit();
+  hash = HashU32(hash, k.width);
+  hash = HashU32(hash, k.height);
+  hash = HashU32(hash, static_cast<uint32_t>(k.format));
+  hash = HashU32(hash, k.usage);
   return hash;
 }
 
@@ -1382,7 +1426,32 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShaderDxbc(), false);
 
   StartPrewarmWorkers();
+  PrewarmUniformBufferPool();
   return true;
+}
+
+void Doa4NativeBackend::PrewarmUniformBufferPool() {
+  if (!device_ || !is_d3d12_) {
+    return;
+  }
+  SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+  if (!cmd) {
+    return;
+  }
+  std::vector<uint8_t> zeros(kPrewarmUniformPushBytes, 0u);
+  for (uint32_t i = 0u; i < kPrewarmUniformBufferCount; ++i) {
+    SDL_PushGPUVertexUniformData(cmd, 0u, zeros.data(), kPrewarmUniformPushBytes);
+  }
+  if (!SDL_SubmitGPUCommandBuffer(cmd)) {
+    return;
+  }
+  SDL_WaitForGPUIdle(device_);
+  // SDL3 D3D12 returns completed command buffers' uniform buffers to uniformBufferPool during
+  // the next D3D12_Submit cleanup sweep; submit an empty command buffer so all pre-warmed
+  // 32 KiB uniform buffers are immediately available before frame 1.
+  if (SDL_GPUCommandBuffer* sweep_cmd = SDL_AcquireGPUCommandBuffer(device_)) {
+    (void)SDL_SubmitGPUCommandBuffer(sweep_cmd);
+  }
 }
 
 void Doa4NativeBackend::Shutdown() {
@@ -1445,10 +1514,12 @@ void Doa4NativeBackend::Shutdown() {
     if (vertex_buf_) SDL_ReleaseGPUBuffer(device_, vertex_buf_);
     if (vertex_transfer_buf_) SDL_ReleaseGPUTransferBuffer(device_, vertex_transfer_buf_);
     if (tex_transfer_buf_) SDL_ReleaseGPUTransferBuffer(device_, tex_transfer_buf_);
+    if (burst_tex_transfer_buf_) SDL_ReleaseGPUTransferBuffer(device_, burst_tex_transfer_buf_);
     if (dummy_vb_) SDL_ReleaseGPUBuffer(device_, dummy_vb_);
     if (inline_3d_vb_) SDL_ReleaseGPUBuffer(device_, inline_3d_vb_);
     if (inline_3d_ib_) SDL_ReleaseGPUBuffer(device_, inline_3d_ib_);
     if (buf_transfer_buf_) SDL_ReleaseGPUTransferBuffer(device_, buf_transfer_buf_);
+    if (burst_buf_transfer_buf_) SDL_ReleaseGPUTransferBuffer(device_, burst_buf_transfer_buf_);
 
     for (auto& [key, entry] : vb_cache_) {
       (void)key;
@@ -1494,6 +1565,15 @@ void Doa4NativeBackend::Shutdown() {
       (void)key;
       if (entry.texture) SDL_ReleaseGPUTexture(device_, entry.texture);
     }
+    auto release_pooled_tex = [this](SDL_GPUTexture* t) {
+      if (t) SDL_ReleaseGPUTexture(device_, t);
+    };
+    tex_pool_.DrainAll(release_pooled_tex);
+    rt_pool_.DrainAll(release_pooled_tex);
+  } else {
+    auto noop = [](SDL_GPUTexture*) {};
+    tex_pool_.DrainAll(noop);
+    rt_pool_.DrainAll(noop);
   }
 
   {
@@ -1563,6 +1643,8 @@ void Doa4NativeBackend::Shutdown() {
   vertex_transfer_capacity_ = 0u;
   tex_transfer_buf_ = nullptr;
   tex_transfer_capacity_ = 0u;
+  burst_tex_transfer_buf_ = nullptr;
+  burst_tex_transfer_capacity_ = 0u;
   dummy_vb_ = nullptr;
   dummy_vb_uploaded_ = false;
   inline_3d_vb_ = nullptr;
@@ -1571,6 +1653,8 @@ void Doa4NativeBackend::Shutdown() {
   inline_3d_ib_capacity_ = 0u;
   buf_transfer_buf_ = nullptr;
   buf_transfer_capacity_ = 0u;
+  burst_buf_transfer_buf_ = nullptr;
+  burst_buf_transfer_capacity_ = 0u;
 
   main_color_ = nullptr;
   main_depth_ = nullptr;
@@ -2048,6 +2132,41 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2
   return pipeline;
 }
 
+void Doa4NativeBackend::RecycleTextureToPool(const CachedTexture& entry) {
+  if (!device_ || !entry.texture) {
+    return;
+  }
+  const TexPoolKey key{entry.width, entry.height, entry.depth_or_layers,
+                       entry.num_levels, entry.format, entry.dimension};
+  const uint64_t approx_bytes =
+      (entry.approx_bytes > 0u)
+          ? entry.approx_bytes
+          : (static_cast<uint64_t>(std::max<uint32_t>(entry.width, 1u)) *
+             static_cast<uint64_t>(std::max<uint32_t>(entry.height, 1u)) * 4ull);
+  tex_pool_.Recycle(key, entry.texture, approx_bytes, [this](SDL_GPUTexture* t) {
+    if (t) SDL_ReleaseGPUTexture(device_, t);
+  });
+}
+
+void Doa4NativeBackend::RecycleRtToPool(const CachedTexture& entry) {
+  if (!device_ || !entry.texture) {
+    return;
+  }
+  if (entry.usage == 0u || entry.width == 0u || entry.height == 0u) {
+    SDL_ReleaseGPUTexture(device_, entry.texture);
+    return;
+  }
+  const RtPoolKey key{entry.width, entry.height, entry.format, entry.usage};
+  const uint64_t approx_bytes =
+      (entry.approx_bytes > 0u)
+          ? entry.approx_bytes
+          : (static_cast<uint64_t>(entry.width) * static_cast<uint64_t>(entry.height) *
+             static_cast<uint64_t>(BytesPerPixelForSdlFormat(entry.format)));
+  rt_pool_.Recycle(key, entry.texture, approx_bytes, [this](SDL_GPUTexture* t) {
+    if (t) SDL_ReleaseGPUTexture(device_, t);
+  });
+}
+
 SDL_GPUTexture* Doa4NativeBackend::GetOrCreateRenderTarget(
     std::unordered_map<uint32_t, CachedTexture>& cache,
     uint32_t key,
@@ -2056,35 +2175,51 @@ SDL_GPUTexture* Doa4NativeBackend::GetOrCreateRenderTarget(
     int32_t sdl_format,
     uint32_t usage,
     uint32_t* out_w,
-    uint32_t* out_h) {
+    uint32_t* out_h,
+    bool* out_newly_acquired) {
   const uint32_t clamped_w = std::clamp(width, 1u, kMaxOffscreenRtDim);
   const uint32_t clamped_h = std::clamp(height, 1u, kMaxOffscreenRtDim);
 
   auto it = cache.find(key);
   if (it != cache.end() && it->second.texture && it->second.width == clamped_w &&
-      it->second.height == clamped_h && it->second.format == sdl_format) {
+      it->second.height == clamped_h && it->second.format == sdl_format &&
+      it->second.usage == usage) {
     if (out_w) *out_w = clamped_w;
     if (out_h) *out_h = clamped_h;
+    if (out_newly_acquired) *out_newly_acquired = false;
     return it->second.texture;
   }
 
   if (it != cache.end() && it->second.texture) {
-    SDL_ReleaseGPUTexture(device_, it->second.texture);
+    RecycleRtToPool(it->second);
     it->second.texture = nullptr;
   }
 
-  SDL_GPUTexture* tex = CreateTexture2D(device_, static_cast<SDL_GPUTextureFormat>(sdl_format),
-                                        usage, clamped_w, clamped_h);
+  SDL_GPUTexture* tex = nullptr;
+  const RtPoolKey pool_key{clamped_w, clamped_h, sdl_format, usage};
+  if (auto pooled = rt_pool_.Acquire(pool_key); pooled.has_value()) {
+    tex = *pooled;
+    stats_.rt_pool_hits += 1u;
+  } else {
+    tex = CreateTexture2D(device_, static_cast<SDL_GPUTextureFormat>(sdl_format), usage, clamped_w,
+                          clamped_h);
+  }
   if (!tex) {
     if (it != cache.end()) {
       cache.erase(it);
     }
+    if (out_newly_acquired) *out_newly_acquired = false;
     return nullptr;
   }
+  const uint64_t approx_bytes = static_cast<uint64_t>(clamped_w) *
+                                static_cast<uint64_t>(clamped_h) *
+                                static_cast<uint64_t>(BytesPerPixelForSdlFormat(sdl_format));
   cache[key] = CachedTexture{tex, clamped_w, clamped_h, 1u, 1u, sdl_format,
-                             NativeTextureDimension::k2D, key, 0u, 0u, stats_.frames_executed};
+                             NativeTextureDimension::k2D, key, 0u, approx_bytes,
+                             stats_.frames_executed, usage};
   if (out_w) *out_w = clamped_w;
   if (out_h) *out_h = clamped_h;
+  if (out_newly_acquired) *out_newly_acquired = true;
   return tex;
 }
 
@@ -2258,8 +2393,19 @@ bool Doa4NativeBackend::EnsureGpuBuffer(SDL_GPUBuffer** buf,
   return true;
 }
 
-bool Doa4NativeBackend::EnsureTextureTransferBuffer(uint32_t needed_bytes) {
-  return EnsureTransferBuffer(&tex_transfer_buf_, &tex_transfer_capacity_, needed_bytes);
+SDL_GPUTransferBuffer* Doa4NativeBackend::SelectTransferBuffer(uint32_t needed_bytes,
+                                                               uint32_t steady_max_bytes,
+                                                               SDL_GPUTransferBuffer** steady_buf,
+                                                               uint32_t* steady_cap,
+                                                               SDL_GPUTransferBuffer** burst_buf,
+                                                               uint32_t* burst_cap) {
+  if (needed_bytes == 0u) {
+    return nullptr;
+  }
+  if (ShouldUseBurstTransferBuffer(needed_bytes, steady_max_bytes)) {
+    return EnsureTransferBuffer(burst_buf, burst_cap, needed_bytes) ? *burst_buf : nullptr;
+  }
+  return EnsureTransferBuffer(steady_buf, steady_cap, needed_bytes) ? *steady_buf : nullptr;
 }
 
 bool Doa4NativeBackend::EnsureVertexBuffers(uint32_t needed_bytes) {
@@ -2281,10 +2427,6 @@ bool Doa4NativeBackend::EnsureVertexBuffers(uint32_t needed_bytes) {
     vertex_buf_capacity_ = new_cap;
   }
   return EnsureTransferBuffer(&vertex_transfer_buf_, &vertex_transfer_capacity_, needed_bytes);
-}
-
-bool Doa4NativeBackend::EnsureBufferTransferBuffer(uint32_t needed_bytes) {
-  return EnsureTransferBuffer(&buf_transfer_buf_, &buf_transfer_capacity_, needed_bytes);
 }
 
 bool Doa4NativeBackend::EnsureInline3DBuffers(uint32_t vb_bytes, uint32_t ib_bytes) {
@@ -2388,18 +2530,18 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
         present_alias_addr_ = 0u;
       }
       if (auto it = rt_aliases_.find(target); it != rt_aliases_.end()) {
-        if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
+        RecycleRtToPool(it->second);
         rt_aliases_.erase(it);
       }
       if (auto it = depth_aliases_.find(target); it != depth_aliases_.end()) {
-        if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
+        RecycleRtToPool(it->second);
         depth_aliases_.erase(it);
       }
       for (auto it = texture_cache_.begin(); it != texture_cache_.end();) {
         if (it->first == static_cast<uint64_t>(target) ||
             (it->second.phys_addr != 0u && it->second.phys_addr == target) ||
             (it->second.mip_phys_addr != 0u && it->second.mip_phys_addr == target)) {
-          if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
+          RecycleTextureToPool(it->second);
           texture_cache_bytes_ -= std::min(texture_cache_bytes_, it->second.approx_bytes);
           it = texture_cache_.erase(it);
         } else {
@@ -2416,7 +2558,7 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       }
       auto erase_rt = [&](std::unordered_map<uint32_t, CachedTexture>& m) {
         if (auto it = m.find(target); it != m.end()) {
-          if (it->second.texture) SDL_ReleaseGPUTexture(device_, it->second.texture);
+          RecycleRtToPool(it->second);
           m.erase(it);
         }
       };
@@ -2637,7 +2779,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       NativeTextureDimension dim = NativeTextureDimension::k2D;
       const uint8_t* src = nullptr;
       uint32_t src_row_pitch = 0u;
-      uint32_t dst_row_bytes = 0u;
+      uint32_t dst_row_pitch = 0u;
+      uint32_t copy_row_bytes = 0u;
+      uint32_t pixels_per_row = 0u;
       uint32_t rows_count = 0u;
       uint32_t size = 0u;
       uint64_t approx_total_bytes = 0u;
@@ -2674,15 +2818,18 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     auto plan_fallback_slice = [&](SDL_GPUTexture* tex, uint32_t layer, uint32_t z,
                                    uint8_t fb_kind, bool first, bool last) {
       const uint32_t off = AlignUpU32(tex_cursor, kTexTransferAlign);
+      const uint32_t dst_row_pitch = is_d3d12_ ? kD3d12TexRowPitchAlign : 4u;
+      const uint32_t pixels_per_row = is_d3d12_ ? (kD3d12TexRowPitchAlign / 4u) : 0u;
       planned_tex.push_back(PlannedTexSlice{
           0u, 0u, 0u, tex, off, 1u, 1u, fb_kind == 2u ? 6u : 1u, 1u, 0u, 1u, 1u, layer, z,
           static_cast<int32_t>(kMainColorFormat),
           fb_kind == 2u ? NativeTextureDimension::kCube
                         : (fb_kind == 3u ? NativeTextureDimension::k3D
                                          : NativeTextureDimension::k2D),
-          kWhitePixel, 4u, 4u, 1u, 4u, 4u, fb_kind, false, first, last,
+          kWhitePixel, 4u, dst_row_pitch, 4u, pixels_per_row, 1u, dst_row_pitch, 4u, fb_kind,
+          false, first, last,
       });
-      tex_cursor = off + 4u;
+      tex_cursor = off + dst_row_pitch;
     };
 
     if (need_white_2d) {
@@ -2770,7 +2917,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         uint32_t upload_h = 0u;
         uint32_t mip_slices = 1u;
         uint32_t src_row_pitch = 0u;
+        uint32_t dst_row_pitch = 0u;
         uint32_t min_row_bytes = 0u;
+        uint32_t pixels_per_row = 0u;
         uint32_t block_h = 0u;
         uint64_t slice_pitch = 0u;
         uint32_t slice_upload_bytes = 0u;
@@ -2845,7 +2994,19 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
+        // Pad staging row pitch to 256 bytes on D3D12 so SDL3's D3D12_UploadToTexture skips
+        // per-slice temporary upload buffer allocation (CreateCommittedResource) on small mips.
+        const uint32_t dst_row_pitch =
+            (is_d3d12_ && (kD3d12TexRowPitchAlign % layout.bytes_per_block == 0u))
+                ? AlignUpU32(min_row_bytes, kD3d12TexRowPitchAlign)
+                : min_row_bytes;
+        const uint32_t pixels_per_row =
+            (dst_row_pitch > min_row_bytes)
+                ? ((dst_row_pitch / layout.bytes_per_block) * block_dim)
+                : 0u;
         const uint64_t dst_slice_bytes_64 =
+            static_cast<uint64_t>(dst_row_pitch) * static_cast<uint64_t>(block_h);
+        const uint64_t approx_slice_bytes_64 =
             static_cast<uint64_t>(min_row_bytes) * static_cast<uint64_t>(block_h);
         if (dst_slice_bytes_64 == 0u ||
             dst_slice_bytes_64 > std::numeric_limits<uint32_t>::max()) {
@@ -2857,13 +3018,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             mip_upload_h,
             mip_slices,
             md.row_pitch_bytes,
+            dst_row_pitch,
             min_row_bytes,
+            pixels_per_row,
             block_h,
             slice_pitch,
             static_cast<uint32_t>(dst_slice_bytes_64),
             md.data_offset,
         };
-        approx_total += dst_slice_bytes_64 * static_cast<uint64_t>(mip_slices);
+        approx_total += approx_slice_bytes_64 * static_cast<uint64_t>(mip_slices);
       }
       if (!mips_valid) {
         stats_.textures_failed += 1u;
@@ -2903,12 +3066,18 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           it->second.dimension == u.dimension) {
         dst_tex = it->second.texture;
       } else {
-        const SDL_GPUTextureType sdl_type =
-            is_cube ? SDL_GPU_TEXTURETYPE_CUBE
-                    : (is_3d ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D);
-        dst_tex = CreateTextureWithType(device_, sdl_type, layout.sdl_format,
-                                        SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h, slices,
-                                        mip_count);
+        const TexPoolKey pool_key{tex_w, tex_h, slices, mip_count, sdl_fmt_int, u.dimension};
+        if (auto pooled = tex_pool_.Acquire(pool_key); pooled.has_value()) {
+          dst_tex = *pooled;
+          stats_.tex_pool_hits += 1u;
+        } else {
+          const SDL_GPUTextureType sdl_type =
+              is_cube ? SDL_GPU_TEXTURETYPE_CUBE
+                      : (is_3d ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D);
+          dst_tex = CreateTextureWithType(device_, sdl_type, layout.sdl_format,
+                                          SDL_GPU_TEXTUREUSAGE_SAMPLER, tex_w, tex_h, slices,
+                                          mip_count);
+        }
         if (!dst_tex) {
           stats_.textures_failed += 1u;
           continue;
@@ -2917,7 +3086,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       }
 
       // Upload Cube faces as separate layers (layer=0..5, d=1) and 3D slices one Z-slice at a time
-      // (z=slice, d=1) across every mip level, each 512B aligned and tightly packed.
+      // (z=slice, d=1) across every mip level, each 512B aligned (and 256B row-pitched on D3D12).
       for (uint32_t m = 0u; m < mip_count; ++m) {
         const ValidatedMip& vm = validated_mips[m];
         const uint8_t* mip_src = u.pixels.data() + static_cast<size_t>(vm.data_offset);
@@ -2945,7 +3114,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               u.dimension,
               slice_src,
               vm.src_row_pitch,
+              vm.dst_row_pitch,
               vm.min_row_bytes,
+              vm.pixels_per_row,
               vm.block_h,
               vm.slice_upload_bytes,
               approx_total,
@@ -2960,21 +3131,27 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     }
 
     bool copy_tex_ready = false;
-    if (!planned_tex.empty() && tex_cursor > 0u && EnsureTextureTransferBuffer(tex_cursor)) {
-      void* mapped = SDL_MapGPUTransferBuffer(device_, tex_transfer_buf_, true);
+    SDL_GPUTransferBuffer* active_tex_transfer = nullptr;
+    if (!planned_tex.empty() && tex_cursor > 0u) {
+      active_tex_transfer = SelectTransferBuffer(
+          tex_cursor, kSteadyTexTransferMaxBytes, &tex_transfer_buf_, &tex_transfer_capacity_,
+          &burst_tex_transfer_buf_, &burst_tex_transfer_capacity_);
+    }
+    if (active_tex_transfer) {
+      void* mapped = SDL_MapGPUTransferBuffer(device_, active_tex_transfer, true);
       if (mapped) {
         auto* dst = static_cast<uint8_t*>(mapped);
         for (const PlannedTexSlice& p : planned_tex) {
-          if (p.src_row_pitch == p.dst_row_bytes) {
+          if (p.src_row_pitch == p.dst_row_pitch && p.dst_row_pitch == p.copy_row_bytes) {
             std::memcpy(dst + p.offset, p.src, p.size);
           } else {
             for (uint32_t row = 0u; row < p.rows_count; ++row) {
-              std::memcpy(dst + p.offset + static_cast<size_t>(row) * p.dst_row_bytes,
-                          p.src + static_cast<size_t>(row) * p.src_row_pitch, p.dst_row_bytes);
+              std::memcpy(dst + p.offset + static_cast<size_t>(row) * p.dst_row_pitch,
+                          p.src + static_cast<size_t>(row) * p.src_row_pitch, p.copy_row_bytes);
             }
           }
         }
-        SDL_UnmapGPUTransferBuffer(device_, tex_transfer_buf_);
+        SDL_UnmapGPUTransferBuffer(device_, active_tex_transfer);
         copy_tex_ready = true;
       }
     }
@@ -3001,6 +3178,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     uint32_t buf_cursor = 0u;
     size_t buf_overflow_start = buf_uploads.size();
     bool copy_buf_ready = false;
+    SDL_GPUTransferBuffer* active_buf_transfer = nullptr;
     if (need_buf_uploads) {
       if (need_dummy_vb) {
         planned_bufs.push_back(PlannedBufUpload{
@@ -3126,8 +3304,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
       }
 
-      if (!planned_bufs.empty() && buf_cursor > 0u && EnsureBufferTransferBuffer(buf_cursor)) {
-        void* mapped = SDL_MapGPUTransferBuffer(device_, buf_transfer_buf_, true);
+      if (!planned_bufs.empty() && buf_cursor > 0u) {
+        active_buf_transfer = SelectTransferBuffer(
+            buf_cursor, kSteadyBufTransferMaxBytes, &buf_transfer_buf_, &buf_transfer_capacity_,
+            &burst_buf_transfer_buf_, &burst_buf_transfer_capacity_);
+      }
+      if (active_buf_transfer) {
+        void* mapped = SDL_MapGPUTransferBuffer(device_, active_buf_transfer, true);
         if (mapped) {
           auto* dst = static_cast<uint8_t*>(mapped);
           for (const PlannedBufUpload& pb : planned_bufs) {
@@ -3136,7 +3319,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               std::memset(dst + pb.offset + pb.src_size, 0, pb.upload_size - pb.src_size);
             }
           }
-          SDL_UnmapGPUTransferBuffer(device_, buf_transfer_buf_);
+          SDL_UnmapGPUTransferBuffer(device_, active_buf_transfer);
           copy_buf_ready = true;
         }
       }
@@ -3150,9 +3333,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         if (copy_tex_ready) {
           for (const PlannedTexSlice& p : planned_tex) {
             SDL_GPUTextureTransferInfo src_info{};
-            src_info.transfer_buffer = tex_transfer_buf_;
+            src_info.transfer_buffer = active_tex_transfer;
             src_info.offset = p.offset;
-            src_info.pixels_per_row = 0u;
+            src_info.pixels_per_row = p.pixels_per_row;
             src_info.rows_per_layer = 0u;
 
             SDL_GPUTextureRegion dst_region{};
@@ -3180,14 +3363,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                   auto it = texture_cache_.find(p.key);
                   if (it != texture_cache_.end() && it->second.texture &&
                       it->second.texture != p.dst_tex) {
-                    SDL_ReleaseGPUTexture(device_, it->second.texture);
+                    RecycleTextureToPool(it->second);
                     texture_cache_bytes_ -=
                         std::min(texture_cache_bytes_, it->second.approx_bytes);
                   }
                   texture_cache_[p.key] = CachedTexture{
                       p.dst_tex, p.base_w, p.base_h, p.base_depth_or_layers, p.num_levels,
                       p.sdl_fmt, p.dim, p.phys_addr, p.mip_phys_addr, p.approx_total_bytes,
-                      current_frame,
+                      current_frame, static_cast<uint32_t>(SDL_GPU_TEXTUREUSAGE_SAMPLER),
                   };
                   texture_cache_bytes_ += p.approx_total_bytes;
                 } else if (auto it = texture_cache_.find(p.key); it != texture_cache_.end()) {
@@ -3209,7 +3392,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
         if (copy_buf_ready) {
           for (const PlannedBufUpload& pb : planned_bufs) {
-            SDL_GPUTransferBufferLocation src_loc{buf_transfer_buf_, pb.offset};
+            SDL_GPUTransferBufferLocation src_loc{active_buf_transfer, pb.offset};
             SDL_GPUBufferRegion dst_reg{pb.dst_buf, pb.dst_offset, pb.upload_size};
             // Never cycle slab-backed or cached buffers (cycling a slab would discard sibling
             // allocations); keep cycling enabled for per-frame inline/dummy buffers.
@@ -3303,7 +3486,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                   std::chrono::steady_clock::now() - exec_t0)
                                   .count();
     if (exec_elapsed > 0) {
-      stats_.exec_cpu_us_total += static_cast<uint64_t>(exec_elapsed);
+      const uint64_t us = static_cast<uint64_t>(exec_elapsed);
+      stats_.exec_cpu_us_total += us;
+      stats_.exec_max_us = std::max(stats_.exec_max_us, us);
+      if (us >= kFrameSpikeThresholdUs) {
+        stats_.exec_spikes_gt16ms += 1u;
+      }
     }
     return;
   }
@@ -3349,6 +3537,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     bool has_ps_c0 = false;
     uint32_t ps_c0_off = 0u;
     uint32_t ps_c0_bytes = 0u;
+    bool has_vs_meta = false;
+    Native3DVsMetaUniforms last_vs_meta{};
+    bool has_ps_meta = false;
+    Native3DPsMetaUniforms last_ps_meta{};
 
     void ResetPass() noexcept {
       pipeline = nullptr;
@@ -3360,6 +3552,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       ib_off = 0u;
       has_vs_c0 = false;
       has_ps_c0 = false;
+      has_vs_meta = false;
+      has_ps_meta = false;
     }
   };
   PassBindState pass_state{};
@@ -3741,11 +3935,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                    target_alias_h);
             uint32_t alias_w = 0u;
             uint32_t alias_h = 0u;
+            bool depth_alias_new = false;
             SDL_GPUTexture* depth_alias = GetOrCreateRenderTarget(
                 depth_aliases_, res.dest_tex_addr, target_alias_w, target_alias_h,
                 static_cast<int32_t>(kDepthAliasFormat),
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w,
-                &alias_h);
+                &alias_h, &depth_alias_new);
             SDL_GPUSampler* point_clamp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 2u, 0u, 0u});
             HelperPipelineKey pkey{};
             pkey.kind = 1u;
@@ -3796,9 +3991,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                 }
                 SDL_GPUColorTargetInfo ct{};
                 ct.texture = depth_alias;
-                ct.load_op = full_dst ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+                ct.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+                ct.load_op = full_dst
+                                 ? SDL_GPU_LOADOP_DONT_CARE
+                                 : (depth_alias_new ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD);
                 ct.store_op = SDL_GPU_STOREOP_STORE;
-                ct.cycle = full_dst;
+                ct.cycle = full_dst || depth_alias_new;
                 SDL_GPURenderPass* rpass = SDL_BeginGPURenderPass(cmd, &ct, 1u, nullptr);
                 if (rpass) {
                   SDL_BindGPUGraphicsPipeline(rpass, pipe);
@@ -3832,9 +4030,11 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                  target_alias_h);
           uint32_t alias_w = 0u;
           uint32_t alias_h = 0u;
+          bool alias_new = false;
           SDL_GPUTexture* alias = GetOrCreateRenderTarget(
               rt_aliases_, res.dest_tex_addr, target_alias_w, target_alias_h, active_fmt,
-              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w, &alias_h);
+              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w, &alias_h,
+              &alias_new);
           if (alias) {
             uint32_t src_x = 0u;
             uint32_t src_y = 0u;
@@ -3872,13 +4072,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               blit.destination.w = dst_w;
               blit.destination.h = dst_h;
               // SDL3 SDL_gpu.c:1813 forbids cycle = true with SDL_GPU_LOADOP_LOAD.
-              blit.load_op = full_dst ? SDL_GPU_LOADOP_DONT_CARE : SDL_GPU_LOADOP_LOAD;
+              blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+              blit.load_op = full_dst ? SDL_GPU_LOADOP_DONT_CARE
+                                      : (alias_new ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD);
               blit.flip_mode = SDL_FLIP_NONE;
               const bool use_nearest =
                   (active_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
                   (src_w == dst_w && src_h == dst_h);
               blit.filter = use_nearest ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
-              blit.cycle = full_dst;
+              blit.cycle = full_dst || alias_new;
               if (!ensure_cmd_descriptors(1u, 1u)) {
                 break;
               }
@@ -4520,7 +4722,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           SDL_PushGPUVertexUniformData(cmd, 0u, vs_consts, vs_need_bytes);
           pass_state.has_vs_c0 = false;
         }
-        SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
+        if (!pass_state.has_vs_meta ||
+            std::memcmp(&pass_state.last_vs_meta, &vs_meta, sizeof(vs_meta)) != 0) {
+          SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
+          pass_state.last_vs_meta = vs_meta;
+          pass_state.has_vs_meta = true;
+        }
 
         if (!depth_only && ps_entry) {
           // Push PS b0 (trimmed float4 c[N]) and b1 (PsMeta).
@@ -4550,7 +4757,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             SDL_PushGPUFragmentUniformData(cmd, 0u, ps_consts, ps_need_bytes);
             pass_state.has_ps_c0 = false;
           }
-          SDL_PushGPUFragmentUniformData(cmd, 1u, &ps_meta, static_cast<Uint32>(sizeof(ps_meta)));
+          if (!pass_state.has_ps_meta ||
+              std::memcmp(&pass_state.last_ps_meta, &ps_meta, sizeof(ps_meta)) != 0) {
+            SDL_PushGPUFragmentUniformData(cmd, 1u, &ps_meta, static_cast<Uint32>(sizeof(ps_meta)));
+            pass_state.last_ps_meta = ps_meta;
+            pass_state.has_ps_meta = true;
+          }
         } else {
           pass_state.has_ps_c0 = false;
         }
@@ -4612,7 +4824,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                 std::chrono::steady_clock::now() - exec_t0)
                                 .count();
   if (exec_elapsed > 0) {
-    stats_.exec_cpu_us_total += static_cast<uint64_t>(exec_elapsed);
+    const uint64_t us = static_cast<uint64_t>(exec_elapsed);
+    stats_.exec_cpu_us_total += us;
+    stats_.exec_max_us = std::max(stats_.exec_max_us, us);
+    if (us >= kFrameSpikeThresholdUs) {
+      stats_.exec_spikes_gt16ms += 1u;
+    }
   }
   stats_.exec_frames_timed += 1u;
 }

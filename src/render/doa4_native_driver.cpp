@@ -980,12 +980,15 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         ComputeNativeAvgKbPerFrame(cap_tel.const_pool_bytes_total, cap_tel.capture_frames);
     const double avg_inline_vb_kb =
         ComputeNativeAvgKbPerFrame(cap_tel.inline_vb_bytes_total, cap_tel.capture_frames);
+    const double exec_max_ms = static_cast<double>(stats.exec_max_us) * 1e-3;
     REXLOG_INFO(
-        "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} untile_ms={:.1f} watch_arms={} "
+        "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} max_ms={:.2f} gt16={} "
+        "pool_hits=tex:{}/rt:{} untile_ms={:.1f} watch_arms={} "
         "soft_hits={} write_faults={}/{} evict_kind=tex:{}/vb:{}/ib:{}/rt:{}/sh:{} "
         "destroy_evict=vb:{}/ib:{}/tex:{}/rt:{} dirty=vb_big:{}(max={}B)/ib:{}/tex:{} "
         "stream_vb=hits:{}/prom:{}/dem:{} midmut={}(max={}B) avg_kb=const:{:.1f}/inline_vb:{:.1f}",
-        exec_cpu_ms, untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
+        exec_cpu_ms, exec_max_ms, stats.exec_spikes_gt16ms, stats.tex_pool_hits, stats.rt_pool_hits,
+        untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
         stats.evictions_tex, stats.evictions_vb, stats.evictions_ib, stats.evictions_rt,
         stats.evictions_shader, cap_tel.destroy_vb_evicts, cap_tel.destroy_ib_evicts,
         cap_tel.destroy_tex_evicts, cap_tel.destroy_rt_evicts, cap_tel.dirty_vb_over_cap_count,

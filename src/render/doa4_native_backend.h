@@ -60,6 +60,10 @@ class Doa4NativeBackend {
     uint64_t exec_frames_timed = 0;
     uint64_t exec_cpu_us_total = 0;
     uint64_t blit_cpu_us_total = 0;
+    uint64_t exec_max_us = 0;
+    uint64_t exec_spikes_gt16ms = 0;
+    uint64_t tex_pool_hits = 0;
+    uint64_t rt_pool_hits = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -145,6 +149,7 @@ class Doa4NativeBackend {
     uint32_t mip_phys_addr = 0;
     uint64_t approx_bytes = 0;
     uint64_t last_used_frame = 0;
+    uint32_t usage = 0;
   };
 
   struct CachedBuffer {
@@ -294,6 +299,28 @@ class Doa4NativeBackend {
   struct ReadyDrawShaderKeyHash {
     size_t operator()(const ReadyDrawShaderKey& k) const noexcept;
   };
+  struct TexPoolKey {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t depth_or_layers = 1u;
+    uint32_t num_levels = 1u;
+    int32_t format = 0;
+    NativeTextureDimension dimension = NativeTextureDimension::k2D;
+    bool operator==(const TexPoolKey&) const noexcept = default;
+  };
+  struct TexPoolKeyHash {
+    size_t operator()(const TexPoolKey& k) const noexcept;
+  };
+  struct RtPoolKey {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    int32_t format = 0;
+    uint32_t usage = 0u;
+    bool operator==(const RtPoolKey&) const noexcept = default;
+  };
+  struct RtPoolKeyHash {
+    size_t operator()(const RtPoolKey& k) const noexcept;
+  };
   struct Sha256DigestHash {
     size_t operator()(const Sha256Digest& d) const noexcept {
       return static_cast<size_t>(d.Low64());
@@ -329,7 +356,8 @@ class Doa4NativeBackend {
                                           int32_t sdl_format,
                                           uint32_t usage,
                                           uint32_t* out_w,
-                                          uint32_t* out_h);
+                                          uint32_t* out_h,
+                                          bool* out_newly_acquired = nullptr);
   const Tier2ShaderEntry* GetOrCompileTier2Shader(
       uint32_t handle,
       const GuestShaderEntry& entry,
@@ -346,18 +374,25 @@ class Doa4NativeBackend {
                                                    const Tier2ShaderEntry* ps_entry);
 
   bool EnsureTransferBuffer(SDL_GPUTransferBuffer** buf, uint32_t* cap, uint32_t needed_bytes);
+  SDL_GPUTransferBuffer* SelectTransferBuffer(uint32_t needed_bytes,
+                                              uint32_t steady_max_bytes,
+                                              SDL_GPUTransferBuffer** steady_buf,
+                                              uint32_t* steady_cap,
+                                              SDL_GPUTransferBuffer** burst_buf,
+                                              uint32_t* burst_cap);
   bool EnsureGpuBuffer(SDL_GPUBuffer** buf,
                        uint32_t* cap,
                        uint32_t usage,
                        uint32_t needed_bytes);
-  bool EnsureTextureTransferBuffer(uint32_t needed_bytes);
   bool EnsureVertexBuffers(uint32_t needed_bytes);
-  bool EnsureBufferTransferBuffer(uint32_t needed_bytes);
   bool EnsureInline3DBuffers(uint32_t vb_bytes, uint32_t ib_bytes);
   bool EnsureCaptureRgba8Texture(uint32_t width, uint32_t height);
   bool EnsureDownloadTransferBuffer(SDL_GPUTransferBuffer** buf,
                                     uint32_t* cap,
                                     uint32_t needed_bytes);
+  void PrewarmUniformBufferPool();
+  void RecycleTextureToPool(const CachedTexture& entry);
+  void RecycleRtToPool(const CachedTexture& entry);
 
   void StartPrewarmWorkers();
   void StopPrewarmWorkers();
@@ -422,6 +457,8 @@ class Doa4NativeBackend {
   uint32_t vertex_transfer_capacity_ = 0;
   SDL_GPUTransferBuffer* tex_transfer_buf_ = nullptr;
   uint32_t tex_transfer_capacity_ = 0;
+  SDL_GPUTransferBuffer* burst_tex_transfer_buf_ = nullptr;
+  uint32_t burst_tex_transfer_capacity_ = 0;
 
   SDL_GPUBuffer* dummy_vb_ = nullptr;
   bool dummy_vb_uploaded_ = false;
@@ -431,13 +468,19 @@ class Doa4NativeBackend {
   uint32_t inline_3d_ib_capacity_ = 0;
   SDL_GPUTransferBuffer* buf_transfer_buf_ = nullptr;
   uint32_t buf_transfer_capacity_ = 0;
+  SDL_GPUTransferBuffer* burst_buf_transfer_buf_ = nullptr;
+  uint32_t burst_buf_transfer_capacity_ = 0;
 
   std::unordered_map<uint64_t, CachedTexture> texture_cache_;
   uint64_t texture_cache_bytes_ = 0;
+  NativeResourcePool<TexPoolKey, SDL_GPUTexture*, TexPoolKeyHash> tex_pool_{
+      512u, 192ull * 1024ull * 1024ull};
   std::unordered_map<uint32_t, CachedTexture> offscreen_rts_;
   std::unordered_map<uint32_t, CachedTexture> offscreen_depths_;
   std::unordered_map<uint32_t, CachedTexture> rt_aliases_;
   std::unordered_map<uint32_t, CachedTexture> depth_aliases_;
+  NativeResourcePool<RtPoolKey, SDL_GPUTexture*, RtPoolKeyHash> rt_pool_{
+      32u, 512ull * 1024ull * 1024ull};
 
   std::unordered_map<uint64_t, CachedBuffer> vb_cache_;
   uint64_t vb_cache_bytes_ = 0;
