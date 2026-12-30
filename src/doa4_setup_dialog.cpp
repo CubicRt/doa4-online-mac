@@ -223,6 +223,7 @@ void SetupDialog::DrawDoa2uSection() {
   ImGui::Separator();
   doa2u_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
+  hooks.textures = host_.stage_textures;
   hooks.costumes_enabled = host_.doa2u_costumes_enabled;
   hooks.costumes_disabled_text = host_.doa2u_costumes_disabled_text;
   hooks.music_enabled = true;
@@ -248,6 +249,8 @@ void SetupDialog::DrawDoa2uOffer() {
   const std::string note = host_.doa2u->DownloadNote();
   if (!note.empty()) Wrapped(nullptr, note);
   ImGui::Spacing();
+  doa2u_import::DrawStageTextures(host_.stage_textures, true, GuardedDefer());
+  ImGui::Spacing();
   ImGui::BeginDisabled(host_.doa2u->source().empty());  // no saved source: only the second button
   if (ImGui::Button(std::string(doa2u_import::kOfferAgainButton).c_str())) FinishDoa2uOffer(false);
   ImGui::EndDisabled();
@@ -258,7 +261,7 @@ void SetupDialog::DrawDoa2uOffer() {
 void SetupDialog::FinishDoa2uOffer(bool skip) {
   if (finish_requested_) return;
   finish_requested_ = true;
-  if (host_.log) host_.log(skip ? "DOA2U offer: start without DOA2U costumes" : "DOA2U offer: import again");
+  if (host_.log) host_.log(skip ? "DOA2U offer: start without importing" : "DOA2U offer: import again");
   host_.defer(skip ? host_.doa2u_skip : host_.doa2u_again);
 }
 
@@ -299,7 +302,8 @@ void SetupDialog::RunTestScript() {
       if (host_.log) host_.log("test: doa2u=again: no saved source (the button is disabled): the DOA2U offer waits");
     } else {
       if (host_.log) {
-        host_.log(*skip ? "test: doa2u=skip: Start without DOA2U costumes" : "test: doa2u=again: Import the DOA2U costumes again");
+        host_.log((*skip ? "test: doa2u=skip: " : "test: doa2u=again: ") +
+                  std::string(*skip ? doa2u_import::kOfferSkipButton : doa2u_import::kOfferAgainButton));
       }
       FinishDoa2uOffer(*skip);
     }
@@ -415,7 +419,7 @@ void SetupDialog::OnDraw(ImGuiIO& io) {
                                  ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                  ImGuiWindowFlags_AlwaysAutoResize;
   if (host_.mode == SetupHost::Mode::kDoa2uOffer && host_.doa2u) {
-    if (ImGui::Begin("Dead or Alive 4 - DOA2U costumes##doa4_setup", nullptr, flags)) DrawDoa2uOffer();
+    if (ImGui::Begin("Dead or Alive 4 - DOA2U costumes and stages##doa4_setup", nullptr, flags)) DrawDoa2uOffer();
     ImGui::End();
     return;
   }

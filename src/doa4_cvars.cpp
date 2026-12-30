@@ -113,6 +113,10 @@ REXCVAR_DEFINE_BOOL(doa4_doa2u_import_pending, false, "DOA4",
                     "A DOA2U costume import was started and has not finished; the next start offers it again");
 REXCVAR_DEFINE_STRING(doa4_doa2u_source, "", "DOA4",
                       "The DOA2U folder or disc image the last DOA2U costume import used");
+// The textures of the imported DOA2U stages (doa4_doa2u_stage_library.h), read when the game starts. A stage without
+// upscaled ones has its original ones.
+REXCVAR_DEFINE_STRING(doa4_doa2u_stage_textures, "upscaled", "DOA4",
+                      "Textures of the imported DOA2U stages: upscaled or original (offline; from the next start)");
 
 // DOA3 costume import (doa4_doa3_import_flow.h): set when an import starts, cleared when it ends ready; while set, the
 // next start offers the import again. The source is the last DOA3 folder or disc image picked, so the offer can run it
@@ -246,6 +250,9 @@ REXCVAR_DEFINE_INT32(online_create_max_ping, 0, "DOA4",
 // DOA ONLINE Create Lobby: whether the player has seen the one-time Alpha-152 unranked lobby notice. Host-only, never carried.
 REXCVAR_DEFINE_BOOL(online_alpha152_notice_seen, false, "DOA4",
                     "DOA ONLINE: whether the one-time Alpha-152 unranked lobby notice has been shown");
+// DOA ONLINE Create Lobby: whether the player has seen the one-time DOA2U stages unranked lobby notice. Host-only, never carried.
+REXCVAR_DEFINE_BOOL(online_doa2u_stages_notice_seen, false, "DOA4",
+                    "DOA ONLINE: whether the one-time DOA2U stages unranked lobby notice has been shown");
 // Extras tab, Imported costumes: toggle DOAX2 swimsuit accessories picker & rendering (offline; DOA ONLINE rooms never show
 // accessories). Host-only (never carried into a session): turning off keeps DOAX2 swimsuits usable without showing the
 // Level 3 accessory picker or rendering accessories.

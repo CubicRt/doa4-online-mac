@@ -11,8 +11,8 @@
 //                               in the start-up offer the import starts at once
 //   doax2=skip                  no swimsuits: the first-run section is left alone, the offer's
 //                               "Start without swimsuits" is pressed
-//   doa2u=again|skip            the DOA2U start-up offer: "Import the DOA2U costumes again" (with a saved source) or
-//                               "Start without DOA2U costumes" is pressed; without it the offer waits (logged)
+//   doa2u=again|skip            the DOA2U start-up offer: "Import the DOA2U costumes and stages again" (with a saved source)
+//                               or "Start without importing" is pressed; without it the offer waits (logged)
 //   doa3=again|skip             the DOA3 start-up offer: "Import the DOA3 costumes again" (with a saved source) or
 //                               "Start without DOA3 costumes" is pressed; without it the offer waits (logged)
 // A scripted import's result screen is left with "Start the game". Each step is logged with [doa4][SETUP].
@@ -27,6 +27,7 @@
 #include <thread>
 
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa2u_stage_choice.h"
 #include "doa4_doa3_import_flow.h"
 #include "doa4_jukebox_import.h"
 #include "doa4_sdk.h"
@@ -57,8 +58,10 @@ struct SetupHost {
   // does nothing to it: one-pick spec 11c). kFirstRun draws its section under the DOAX2 one; the app starts it once the
   // DOA4 files are saved, and it never holds the start (N12). Null: no DOA2U section (kChange, kSuitsOffer).
   doa2u_import::Flow* doa2u = nullptr;
-  // kDoa2uOffer's two buttons, UI thread, deferred: "Import the DOA2U costumes again" (Start from the saved source, then
-  // resume the start) and "Start without DOA2U costumes" (clear the pending flag, then resume the start).
+  // The choice of the stages' textures, in kFirstRun and in kDoa2uOffer.
+  doa2u_upscale::ChoiceHooks stage_textures;
+  // kDoa2uOffer's two buttons, UI thread, deferred: "Import the DOA2U costumes and stages again" (Start from the saved source,
+  // then resume the start) and "Start without importing" (clear the pending flag, then resume the start).
   std::function<void()> doa2u_again, doa2u_skip;
   // The DOA3 import's one flow, owned by the app and shared with the Esc menu (never deleted here, and closing this screen
   // does nothing to it). Used in kDoa3Offer only (omitted from kFirstRun per user decision Q1=A).

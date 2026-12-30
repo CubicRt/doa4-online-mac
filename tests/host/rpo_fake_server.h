@@ -399,6 +399,7 @@ class FakeServer {
   }
   void PushMembers(const wire::Members& m) { SendFrame(wire::kTypeMembers, wire::Encode(m)); }
   void PushMemberCatalog(const wire::MemberCatalog& mc) { SendFrame(wire::kTypeMemberCatalog, wire::Encode(mc)); }
+  void PushMemberStages(const wire::MemberStages& ms) { SendFrame(wire::kTypeMemberStages, wire::Encode(ms)); }
   void PushRoomGone(const wire::Sid& sid, uint8_t reason) {
     SendFrame(wire::kTypeRoomGone, wire::Encode(wire::RoomGone{sid, reason}));
   }
@@ -470,6 +471,7 @@ class FakeServer {
       case wire::kTypeRoomEnd:
       case wire::kTypeRoomHeartbeat:
       case wire::kTypeCatalogSet:
+      case wire::kTypeStagesSet:
       case wire::kTypeStatsWrite:
       case wire::kTypePromoClaim:
       case wire::kTypePromoPresentClaim:

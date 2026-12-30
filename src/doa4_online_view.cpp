@@ -263,6 +263,8 @@ bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_sessi
          state == State::kStarting;
 }
 
+bool LobbyPastHosting(np::online::State state) { return state != State::kOffline && state != State::kHosting; }
+
 bool NeedsBuildId(bool tab_shown, bool lobby_open, bool in_session) { return tab_shown || lobby_open || in_session; }
 
 bool RefuseRelaunch(bool doa2u_import_busy, std::string_view action, std::string* status,

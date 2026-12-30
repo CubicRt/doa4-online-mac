@@ -21,6 +21,7 @@
 
 #include "doa4_alpha_colours.h"
 #include "doa4_costume_moves.h"
+#include "doa4_doa2u_stages.h"
 #include "rollback/rb_announce.h"
 #include "rollback/rb_chain.h"
 #include "rollback/rb_d3d_shader_state.h"
@@ -200,6 +201,7 @@ void CaptureHostSnap(uint32_t save_frame, int64_t np_frame) {
   snap.pause_reset = doa4::np::PauseResetGet();
   snap.alpha_trail = doa4::alpha_colours::SnapshotTrailState();
   snap.moves = doa4::costume_moves::Snapshot();
+  snap.doa2u_stage = doa4::doa2u_stages::SnapshotRollbackState();
   uint32_t device = 0;
   if (!SaveViewCommitted(judge::kD3dDevicePtr, 4) || !SaveViewReadBe32(judge::kD3dDevicePtr, &device)) {
     snap.invalid_why = "device unreadable";
@@ -673,6 +675,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
   }
   const uint32_t pre_load_adxf =
       (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
+  const uint8_t pre_load_tier = doa4::doa2u_stages::ActiveTierForRollback();
   const HostSnap snap = *snap_ptr;
   struct ApplyCtx {
     const HostSnap* snap;
@@ -691,6 +694,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     doa4::costume_moves::Restore(s.moves);
+    doa4::doa2u_stages::RestoreRollbackHostState(s.doa2u_stage);
     rewind::TheHold().Arm(a->target_np, a->current_np);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
@@ -717,6 +721,7 @@ RbLoad LoadNpFrame(::PPCContext& ctx, uint8_t* base, uint32_t target_np, uint32_
       REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on rollback {} -> {} (restored=0x{:08X})",
                   pre_load_adxf, current_np, target_np, post_load_adxf);
     }
+    doa4::doa2u_stages::SyncRestoredGuestStage(ctx, base, pre_load_tier, snap.doa2u_stage);
   }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {
     *why = RbLoadName(r);
@@ -799,6 +804,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
   }
   const uint32_t pre_load_adxf =
       (base != nullptr) ? rex::memory::load_and_swap<uint32_t>(base + doa4::np::rules::kAsyncReaderHandleAddr) : 0u;
+  const uint8_t pre_load_tier = doa4::doa2u_stages::ActiveTierForRollback();
   const HostSnap snap = *snap_ptr;
   struct ApplyCtx {
     const HostSnap* snap;
@@ -814,6 +820,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
     doa4::np::PauseResetSet(s.pause_reset);
     doa4::alpha_colours::RestoreTrailState(s.alpha_trail);
     doa4::costume_moves::Restore(s.moves);
+    doa4::doa2u_stages::RestoreRollbackHostState(s.doa2u_stage);
     if (!SaveViewWriteChecked(s.device + rung2::kDeclOffset, s.decl, 4)) return false;
     if (!RestoreD3dShaderState(s.device, s.d3d_shader_state, SaveViewRead, SaveViewWriteChecked, SaveViewCommitted)) {
       return false;
@@ -840,6 +847,7 @@ RbLoad LoadRpoCut(::PPCContext& ctx, uint8_t* base, int64_t target_cut_key, int6
       REXLOG_INFO("[rb] closed speculative CRI ADXF handle 0x{:08X} on RPO rollback {} -> {} (restored=0x{:08X})",
                   pre_load_adxf, current_cut_key, target_cut_key, post_load_adxf);
     }
+    doa4::doa2u_stages::SyncRestoredGuestStage(ctx, base, pre_load_tier, snap.doa2u_stage);
   }
   if (r != RbLoad::kOk && why != nullptr && why->empty()) {
     *why = RbLoadName(r);

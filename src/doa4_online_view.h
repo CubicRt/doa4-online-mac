@@ -118,6 +118,9 @@ inline constexpr const char* kRetailRoomText = np::online::kRetailRoomText;
 // for kOffline, kRestarting and kInSession (a relaunch already under way is refused by the app's relaunch provider, not
 // by a disconnect).
 bool ClosesLobbyForRoom(bool retail_room, np::online::State state, bool in_session);
+// A direct-connection lobby that is with another player or on its way to one; not one that only waits for somebody. The upscaling of
+// the DOA2U stages ends for it (doa4_doa2u_stage_choice.h).
+bool LobbyPastHosting(np::online::State state);
 
 // join_host_note texts for the swimsuit import (the note order is kRetailRoomText, kRestartText, kSuitsRestartText,
 // kBusyText, kSuitsBusyText, doa2u_import::kBusyText, then doa3_import::kBusyText).

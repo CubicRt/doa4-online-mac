@@ -33,6 +33,7 @@
 #include "doa4_achievements.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_flow.h"
+#include "doa4_doa2u_stage_choice.h"
 #include "doa4_doa3_import_flow.h"
 #include "doa4_frame_data.h"
 #include "doa4_extras.h"
@@ -154,13 +155,17 @@ struct MenuHost {
   // suits_import is (the app shuts it down after this menu). Null: no DOA2U section.
   doa2u_import::Flow* doa2u_import = nullptr;
   bool doa2u_lobby = false;  // a lobby process (the app's Doa2uLobby): the section's Start is made only there (M6)
-  // Answered by the app when asked: the folders Flow::Start takes, and the two notes, computed once after the swap at start
-  // (why the finished import could not be put in place; the older-importer note, doa2u_import::ReimportNote). "" for none.
+  // Answered by the app when asked: the folders Flow::Start takes, and what to say beside the choice, read once after the swaps
+  // at start and once after each run (doa2u_import::ReadSection).
   struct Doa2uImportInfo {
     std::filesystem::path game_root, user_data, exe_folder;
-    std::string swap_problem, reimport_note;
+    doa2u_import::Section section;
   };
   std::function<Doa2uImportInfo()> doa2u_import_info;
+  // In that section: the choice of the stages' textures.
+  doa2u_upscale::ChoiceHooks stage_textures;
+  // Around Restart's start of the new game: the app ends what must not run on beside it, and takes that back when the start failed.
+  std::function<void()> before_relaunch, relaunch_called_off;
   // The DOA3 one-pick import: the app's one flow, shared with the start-up offer; borrowed as doa2u_import is (the app
   // shuts it down after this menu). Null: no DOA3 section.
   doa3_import::Flow* doa3_import = nullptr;
@@ -320,7 +325,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   // and its Import button's work is Flow::Start on the folders of host_.doa2u_import_info.
   void DrawDoa2uImport();
   bool Doa2uImportEnabled(std::string* why) const;
-  void StartDoa2uImport();
+  void StartDoa2uImport(bool stage_update);  // false: Flow::Start, true: Flow::StartStageUpdate
   // The DOA3 section right after DOA2U: mutually exclusive with DOA2U via online_view::Doa3ImportDisabledWhy.
   void DrawDoa3Import();
   bool Doa3ImportEnabled(std::string* why) const;
@@ -368,6 +373,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void ApplyOutcome(const hotkeys::Outcome& outcome);
   // `control` is the button's own (kVideoRestart / kAudioRestart / kUpdateRestart): refused in an online session.
   void Restart(online_view::Control control);
+  bool StartGameAgain();  // Restart's new process; false: status_ says why there is none
   // The Extras tab's wipe: a button, then a confirmation with the second press.
   void DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked);
   void WipeNow(uint32_t profile);

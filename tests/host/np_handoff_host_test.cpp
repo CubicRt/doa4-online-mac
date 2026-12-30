@@ -348,6 +348,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_fullscreen_last",
                                               // DOA2U one-pick (Task 5): the import's own start-up state, never sent
                                               "doa4_doa2u_import_pending", "doa4_doa2u_source",
+                                              // the DOA2U stages are offline only: a session lists none of them
+                                              "doa4_doa2u_stage_textures",
                                               // portable folder migration: local start-up prompt and merge flag, never sent
                                               "doa4_portable_prompt_done", "doa4_portable_merge_pending",
                                               // DOA3 one-pick (Task 9): the import's own start-up state, never sent
@@ -392,7 +394,9 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // host-only Controls toggle: disable controller Guide / Share / PS touchpad menu trigger; never carried
                                               "doa4_disable_guide_button",
                                               // host-only Online tab toggle: challenger ready-up turn chime / taskbar flash; never carried
-                                              "doa4_ready_turn_ping"};
+                                              "doa4_ready_turn_ping",
+                                              // DOA ONLINE Create Lobby one-time DOA2U stages notice seen flag: local UI setting, never carried
+                                              "online_doa2u_stages_notice_seen"};
 // the trust class: carried settings whose non-default value weakens a boundary of the PC that applies it
 struct Trusted {
   const char* name;

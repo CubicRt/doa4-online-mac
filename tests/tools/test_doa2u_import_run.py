@@ -596,6 +596,23 @@ class RefusalTests(RunCase):
         self.run_import(FakeConvert(salt="run2"), clock=T2)   # the lock is free again: the run completes
         self.assertTrue(os.path.isdir(self.p("costumes_old", "doa2u-" + S2)))
 
+    def test_a_lock_that_cannot_be_taken_at_all(self):
+        """Only the system's own answer for a held lock means that another import is running. A drive without locks gives another one."""
+        path = self.p("costumes_work", "doa2u.lock")
+        module, name = ("msvcrt", "locking") if os.name == "nt" else ("fcntl", "flock")
+        for number, code in ((errno.EACCES, "locked"), (errno.EAGAIN, "locked"), (errno.EWOULDBLOCK, "locked"), (errno.ENOLCK, "no-lock"),
+                             (errno.EOPNOTSUPP, "no-lock"), (errno.EINVAL, "no-lock"), (errno.EIO, "no-lock")):
+            with self.subTest(errno.errorcode[number]):
+                with mock.patch("%s.%s" % (module, name), side_effect=OSError(number, "the reason")), self.assertRaises(ImportRefused) as cm:
+                    with importer._Lock(path):
+                        self.fail("the lock was taken")
+                self.assertEqual((cm.exception.code, cm.exception.path), (code, path))
+                self.assertEqual(cm.exception.reason, "another DOA2U import is running for this user data" if code == "locked" else
+                                 "this file cannot be locked (the reason), so a second import could not be kept out")
+                os.remove(path)     # no descriptor is left open
+                with importer._Lock(path):
+                    pass
+
     def test_zero_outfits_is_failure(self):
         self.first_run()
         before = tree(self.ud)

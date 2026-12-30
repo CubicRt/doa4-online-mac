@@ -1466,6 +1466,15 @@ static void TestClosesLobbyForRoom() {
   CHECK(n == 28 && closes == 4);
 }
 
+// The background upscaling of the DOA2U stages ends for a lobby with another player in it, and goes on while one is only open.
+static void TestLobbyPastHosting() {
+  CHECK(!LobbyPastHosting(State::kOffline));
+  CHECK(!LobbyPastHosting(State::kHosting));
+  for (const State s : {State::kConnecting, State::kConnected, State::kStarting, State::kRestarting, State::kInSession}) {
+    CHECK(LobbyPastHosting(s));
+  }
+}
+
 // Release plan 3, item 6 (RoomPingLines): one line per other member of the DOA ONLINE room. The delays come from calling
 // np::rules::RoomAutoDelay (the room delay rule's Auto number), plus the literals the rule gives for 92, 33 and 34 ms.
 // While kRoomAutoOffset is 0, RoomAutoDelay equals DelayFromRtt for every input, so the RoomAutoDelay checks pin the
@@ -1846,6 +1855,7 @@ int main() {
   TestRetailRoomDisablesJoinHost();
   TestRetailRoomNoteFirst();
   TestClosesLobbyForRoom();
+  TestLobbyPastHosting();
   TestRetailRoomNoteWraps();
   TestCodeSpaces();
   TestOffline();

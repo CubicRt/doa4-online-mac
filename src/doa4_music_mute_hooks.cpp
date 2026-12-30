@@ -19,6 +19,7 @@
 #include "doa4_fire_audio.h"
 #include "doa4_jukebox_runtime.h"
 #include "doa4_music_mute.h"
+#include "doa4_doa2u_stages.h"
 
 #include <bit>
 #include <cmath>
@@ -61,6 +62,7 @@ bool ShouldMuteGuestBgm() noexcept {
 }  // namespace
 
 REX_HOOK_RAW(sub_82771650) {
+  if (const auto volume = doa4::music_mute::EffectsVolume(base)) doa4::doa2u_stages::SetHostSeVolume(*volume);
   doa4::jukebox::SetGuestBgmVolume(ReadGuestBgmVolume(base));
   doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
   __imp__sub_82771650(ctx, base);
