@@ -203,7 +203,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !achievements | other: multi-step build (2 compile lines)
 !alpha_colours | other: multi-step build (2 compile lines)
 !colour_costumes | windows header: tests/host/colour_costumes_host_test.cpp:61 windows.h
-!colourgen | other: multi-step build (8 compile lines)
+!colourgen | other: multi-step build (9 compile lines)
 !costume_art | other: multi-step build (2 compile lines)
 !costume_filter | other: multi-step build (2 compile lines)
 !costume_looks | other: multi-step build (2 compile lines)
@@ -295,7 +295,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !suitconv_tpr | other: multi-step build (9 compile lines)
 !suits | windows header: tests/host/suits_host_test.cpp:33 windows.h
 !suits_labels | windows header: tests/host/suits_labels_host_test.cpp:30 windows.h
-!teleport_light | other: multi-step build (3 compile lines)
+!teleport_light | other: multi-step build (4 compile lines)
 !toml_upsert | needs the SDK: ../rexglue-sdk/thirdparty/tomlplusplus/include
 !updater | windows header: tests/host/updater_host_test.cpp:13 windows.h
 !xdvdfs | windows header: tests/host/xdvdfs_host_test.cpp:7 windows.h

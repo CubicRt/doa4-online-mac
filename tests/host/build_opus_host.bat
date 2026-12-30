@@ -8,7 +8,18 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 
 set "OPUS_OUT=%TEMP%\doa4_opus_host"
 set "OPUS_LIB=%OPUS_OUT%\doa4_opus.lib"
+set "OPUS_LOCK=%TEMP%\doa4_opus_host.lock"
+:wait_lock
 if exist "%OPUS_LIB%" exit /b 0
+mkdir "%OPUS_LOCK%" 2>nul
+if errorlevel 1 (
+  ping -n 2 127.0.0.1 >nul
+  goto wait_lock
+)
+if exist "%OPUS_LIB%" (
+  rmdir "%OPUS_LOCK%" 2>nul
+  exit /b 0
+)
 
 if not exist "%OPUS_OUT%" mkdir "%OPUS_OUT%"
 set "OPUS_DIR=%~dp0..\..\third_party\opus"
@@ -31,15 +42,19 @@ clang-cl /nologo /c /O2 /w /MD ^
   @"%SRCS_RSP%" /Fo"%OPUS_OUT%\\"
 if errorlevel 1 (
   echo OPUS COMPILE FAILED
+  rmdir "%OPUS_LOCK%" 2>nul
   exit /b 1
 )
 
 for %%O in ("%OPUS_OUT%\*.obj") do (
   echo "%%~fO">>"%OBJS_RSP%"
 )
-llvm-lib /nologo /OUT:"%OPUS_LIB%" @"%OBJS_RSP%"
+llvm-lib /nologo /OUT:"%OPUS_OUT%\doa4_opus.tmp.lib" @"%OBJS_RSP%"
 if errorlevel 1 (
   echo OPUS ARCHIVE FAILED
+  rmdir "%OPUS_LOCK%" 2>nul
   exit /b 1
 )
+move /y "%OPUS_OUT%\doa4_opus.tmp.lib" "%OPUS_LIB%" >nul
+rmdir "%OPUS_LOCK%" 2>nul
 exit /b 0

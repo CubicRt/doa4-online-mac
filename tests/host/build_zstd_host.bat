@@ -12,7 +12,18 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 
 set "ZSTD_OUT=%TEMP%\doa4_zstd_host_%CRT%"
 set "ZSTD_LIB=%ZSTD_OUT%\doa4_zstd.lib"
+set "ZSTD_LOCK=%TEMP%\doa4_zstd_host_%CRT%.lock"
+:wait_lock
 if exist "%ZSTD_LIB%" exit /b 0
+mkdir "%ZSTD_LOCK%" 2>nul
+if errorlevel 1 (
+  ping -n 2 127.0.0.1 >nul
+  goto wait_lock
+)
+if exist "%ZSTD_LIB%" (
+  rmdir "%ZSTD_LOCK%" 2>nul
+  exit /b 0
+)
 
 if not exist "%ZSTD_OUT%" mkdir "%ZSTD_OUT%"
 set "ZSTD_DIR=%~dp0..\..\third_party\zstd"
@@ -30,15 +41,19 @@ clang-cl /nologo /c /O2 /w /%CRT% ^
   @"%SRCS_RSP%" /Fo"%ZSTD_OUT%\\"
 if errorlevel 1 (
   echo ZSTD COMPILE FAILED
+  rmdir "%ZSTD_LOCK%" 2>nul
   exit /b 1
 )
 
 for %%O in ("%ZSTD_OUT%\*.obj") do (
   echo "%%~fO">>"%OBJS_RSP%"
 )
-llvm-lib /nologo /OUT:"%ZSTD_LIB%" @"%OBJS_RSP%"
+llvm-lib /nologo /OUT:"%ZSTD_OUT%\doa4_zstd.tmp.lib" @"%OBJS_RSP%"
 if errorlevel 1 (
   echo ZSTD ARCHIVE FAILED
+  rmdir "%ZSTD_LOCK%" 2>nul
   exit /b 1
 )
+move /y "%ZSTD_OUT%\doa4_zstd.tmp.lib" "%ZSTD_LIB%" >nul
+rmdir "%ZSTD_LOCK%" 2>nul
 exit /b 0
