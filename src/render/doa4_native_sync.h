@@ -44,6 +44,19 @@ constexpr bool ShouldSignalNativeFrame(bool gpu_discard_active,
   return !gpu_discard_active && !is_keepalive_swap;
 }
 
+// Submits a native guest swap (when active and not a keepalive call site) before notifying
+// SnapshotWatcher::OnSwap so SwapCount() already includes swap n when WaitAndCapture(n) runs.
+template <typename SubmitFn, typename WatchFn>
+constexpr void DispatchGuestSwapWithWatcher(bool native_driver_active,
+                                            uint32_t lr,
+                                            SubmitFn&& submit_native,
+                                            WatchFn&& notify_watcher) {
+  if (native_driver_active && !IsKeepAliveSwapLr(lr)) {
+    submit_native();
+  }
+  notify_watcher();
+}
+
 // Returns true when the VBlank ticker should raise the guest VBlank interrupt.
 constexpr bool ShouldRaiseNativeVblank(bool has_interrupts,
                                        bool stop_requested) noexcept {

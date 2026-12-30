@@ -243,6 +243,53 @@ void TestDecideOverlayTextureUpdate() {
         OverlayTexUpdateAction::kNone);
 }
 
+void TestDispatchGuestSwapWithWatcher() {
+  using doa4::native_render::DispatchGuestSwapWithWatcher;
+  // Normal native swap: submit runs before watcher so SwapCount() already includes swap n.
+  {
+    uint32_t gpu_swaps = 0u;
+    int step = 0;
+    int submit_step = -1;
+    int watch_step = -1;
+    uint32_t observed_gpu_swaps = 999u;
+    DispatchGuestSwapWithWatcher(
+        true, 0x82765C5Cu,
+        [&] {
+          submit_step = step++;
+          ++gpu_swaps;
+        },
+        [&] {
+          watch_step = step++;
+          observed_gpu_swaps = gpu_swaps;
+        });
+    CHECK(submit_step == 0);
+    CHECK(watch_step == 1);
+    CHECK(observed_gpu_swaps == 1u);
+  }
+  // Keepalive swap LR: native submission is skipped, watcher still executes.
+  {
+    int submit_calls = 0;
+    int watch_calls = 0;
+    DispatchGuestSwapWithWatcher(
+        true, kKeepAliveSubmitSwapLr,
+        [&] { ++submit_calls; },
+        [&] { ++watch_calls; });
+    CHECK(submit_calls == 0);
+    CHECK(watch_calls == 1);
+  }
+  // Inactive native driver (Xenos d3d12/vulkan): native submission is skipped, watcher runs.
+  {
+    int submit_calls = 0;
+    int watch_calls = 0;
+    DispatchGuestSwapWithWatcher(
+        false, 0x82765C5Cu,
+        [&] { ++submit_calls; },
+        [&] { ++watch_calls; });
+    CHECK(submit_calls == 0);
+    CHECK(watch_calls == 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -252,6 +299,7 @@ int main() {
   TestVblankTickAction();
   TestFramePacer60Hz();
   TestDecideOverlayTextureUpdate();
+  TestDispatchGuestSwapWithWatcher();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

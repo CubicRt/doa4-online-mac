@@ -3,8 +3,9 @@
 // sub_8275AEE0 is the game's wrapper around VdSwap (its VdSwap call is
 // unconditional; VdSwap itself is a strong SDK export and cannot be
 // overridden). The hook reads the game's snapshot state before the swap is
-// issued, issues it, and hands the state to the SnapshotWatcher, which acts on
-// the swap that presents a finished in-game photo.
+// issued, issues it (and submits the native swap when doa4_native is active),
+// and then hands the state to the SnapshotWatcher, which acts on the swap that
+// presents a finished in-game photo.
 //
 // sub_823078C8 is the game's photo compressor, called only by the snapshot
 // save menu (sub_82535150, its save state) when the player saves the photo to
@@ -71,13 +72,16 @@ REX_HOOK_RAW(sub_8275AEE0) {
   __imp__sub_8275AEE0(ctx, base);
   doa4::intro_skip::CountSwap();  // the movie log's swap clock (doa4_intro_skip.h), host-only
   if (doa4::lagtrace::On()) doa4::lagtrace::OnSwapReturn();
-  if (auto* watcher = g_watcher.load(std::memory_order_acquire)) watcher->OnSwap(state);
-  if (doa4::native_render::ActiveNativeDriver() != nullptr) {
-    if (!doa4::native_render::IsKeepAliveSwapLr(lr)) {
-      doa4::native_render::CaptureSubmitSwap(base, rex::savestate::IsGpuDiscardActive(),
-                                             front_buffer_addr);
-    }
-  }
+  auto* watcher = g_watcher.load(std::memory_order_acquire);
+  doa4::native_render::DispatchGuestSwapWithWatcher(
+      doa4::native_render::ActiveNativeDriver() != nullptr, lr,
+      [&] {
+        doa4::native_render::CaptureSubmitSwap(base, rex::savestate::IsGpuDiscardActive(),
+                                               front_buffer_addr);
+      },
+      [&] {
+        if (watcher) watcher->OnSwap(state);
+      });
 }
 
 REX_HOOK_RAW(sub_823078C8) {
