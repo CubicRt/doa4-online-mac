@@ -955,7 +955,8 @@ void EmitGlslTfetchInstruction(std::ostringstream& ss,
     if (is_vs || in_dynamic_loop) {
       ss << inner << "vec4 tf_res = vec4(0.0, 0.0, 0.0, 0.0);\n";
     } else {
-      ss << inner << "float tf_l = textureQueryLod(" << tex_var << ", uv).x;\n";
+      // GLSL 4.50 section 8.9.2: .y is unclamped LOD, matching HLSL CalculateLevelOfDetailUnclamped.
+      ss << inner << "float tf_l = textureQueryLod(" << tex_var << ", uv).y;\n";
       ss << inner << "vec4 tf_res = vec4(tf_l, 0.0, 0.0, 0.0);\n";
     }
     store_dst("tf_res");

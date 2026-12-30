@@ -652,7 +652,7 @@ void TestAllSyntheticVariantsCompileToSpirv() {
     CompileAndCheck(cache, "vs_all_alu_helpers_and_rel_temp", in);
   }
 
-  // 3) PS covering 1D/2D/3D/Cube, LOD/Grad/Weights/GetGrad, ParamGen, Depth, Discard, sparse inputs.
+  // 3) PS covering 2D/3D/Cube, LOD/Grad/Weights/GetGrad, ParamGen, Depth, Discard, sparse inputs.
   {
     std::vector<RawCf> cfs = {
         MakeCfExec(1u, 6u, MakeSeq({true, true, true, true, true, true}), false),
@@ -716,10 +716,14 @@ void TestAllSyntheticVariantsCompileToSpirv() {
     in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
     in.sq_program_cntl = (2u << 8u);
     in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+    const TranslatedHlslResult glsl = TranslateXenosUcodeToGlsl(in);
+    CHECK(glsl.ok);
+    CHECK(glsl.hlsl.find("textureQueryLod(tex_0, uv).y") != std::string::npos);
+    CHECK(glsl.hlsl.find("textureQueryLod(tex_0, uv).x") == std::string::npos);
     CompileAndCheck(cache, "ps_get_computed_lod", in);
   }
 
-  // 5) Structured loop + CondCall + Return + CondExecEnd.
+  // 5) Structured loop + CondCall + Return.
   {
     std::vector<RawCf> cfs = {
         MakeCfCondCall(4u, false, false, 0u, true),
