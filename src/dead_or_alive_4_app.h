@@ -1337,11 +1337,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     return doa4::online_view::Doa2uImportDisabledWhy(gate);
   }
 
-  void StartDoa2uFromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
-    if (!do_costumes && !do_music) return;
+  void StartDoa2uFromMenu(bool do_costumes, bool do_stages, bool do_music, const std::filesystem::path& source) {
+    if (!do_costumes && !do_stages && !do_music) return;
     RememberDoa2uSource(source);
     const std::filesystem::path game_root = SuitsGameRoot();
-    auto start_costumes = [this, game_root, source] {
+    const bool do_python = do_costumes || do_stages;
+    auto start_python = [this, game_root, source, do_costumes, do_stages] {
       if (!doa2u_flow_ || doa2u_flow_->busy() || doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
           doa2u_flow_->source() != source) {
         return;
@@ -1356,16 +1357,17 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][DOA2U-IMPORT] import refused: game files or user data folder is not known yet");
         return;
       }
-      REXLOG_INFO("[doa4][DOA2U-IMPORT] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
-      doa2u_flow_->Start(game_root, ud, ExeFolder());
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] import (costumes={}, stages={}): game files {}, user data {}",
+                  do_costumes, do_stages, doa4::Utf8(game_root), doa4::Utf8(ud));
+      doa2u_flow_->Start(game_root, ud, ExeFolder(), do_costumes, do_stages);
     };
     if (!do_music) {
       doa2u_music_runner_.Reset();
-      start_costumes();
+      start_python();
       return;
     }
     StartMusicImport(doa4::jukebox::Game::kDoa2u, source, UserData(),
-                     do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+                     do_python ? std::function<void()>(std::move(start_python)) : std::function<void()>{});
   }
 
   void StartDoa3FromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
@@ -1595,6 +1597,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (mode == doa4::SetupHost::Mode::kFirstRun) {
       host.doa2u_music = &doa2u_music_runner_;
       host.doa2u_want_costumes = &doa2u_want_costumes_;
+      host.doa2u_want_stages = &doa2u_want_stages_;
       host.doa2u_want_music = &doa2u_want_music_;
       host.doa2u_costumes_enabled = doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
       host.doa2u_costumes_disabled_text =
@@ -2430,11 +2433,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
                   const bool doa2u_costumes =
                       doa2u_want_costumes_ && doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+                  const bool doa2u_stages =
+                      doa2u_want_stages_ && doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+                  const bool doa2u_python = doa2u_costumes || doa2u_stages;
                   const bool doa2u_music = doa2u_want_music_;
                   const std::filesystem::path doa2u_src = doa2u_flow_->source();
-                  if (doa2u_costumes && doa2u_music) {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U music + costumes import: starting music first (non-blocking)");
-                    StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData(), [this, folder, doa2u_src] {
+                  if (doa2u_python && doa2u_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U music + importer: starting music first (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData(),
+                                     [this, folder, doa2u_src, doa2u_costumes, doa2u_stages] {
                       if (!doa2u_flow_ || doa2u_flow_->busy() ||
                           doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
                           doa2u_flow_->source() != doa2u_src) {
@@ -2445,16 +2452,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                         REXLOG_INFO("[doa4][SETUP] DOA2U chained import skipped: {}", why);
                         return;
                       }
-                      REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                      doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import (costumes={}, stages={}): starting (it waits for the swap at start)",
+                                  doa2u_costumes, doa2u_stages);
+                      doa2u_flow_->Start(folder, UserData(), ExeFolder(), doa2u_costumes, doa2u_stages);
                     });
                   } else if (doa2u_music) {
                     REXLOG_INFO("[doa4][SETUP] DOA2U music import: starting in background (non-blocking)");
                     StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData());
-                  } else if (doa2u_costumes) {
+                  } else if (doa2u_python) {
                     if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
-                      REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                      doa2u_flow_->Start(folder, UserData(), ExeFolder());
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import (costumes={}, stages={}): starting (it waits for the swap at start)",
+                                  doa2u_costumes, doa2u_stages);
+                      doa2u_flow_->Start(folder, UserData(), ExeFolder(), doa2u_costumes, doa2u_stages);
                     } else {
                       REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
                     }
@@ -4744,9 +4753,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     host.doa2u_music.runner = &doa2u_music_runner_;
     host.doa2u_music.want_costumes = &doa2u_want_costumes_;
+    host.doa2u_music.want_stages = &doa2u_want_stages_;
     host.doa2u_music.want_music = &doa2u_want_music_;
-    host.doa2u_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
-      StartDoa2uFromMenu(do_costumes, do_music, source);
+    host.doa2u_music.start_with_stages = [this](bool do_costumes, bool do_stages, bool do_music,
+                                                const std::filesystem::path& source) {
+      StartDoa2uFromMenu(do_costumes, do_stages, do_music, source);
     };
     host.doa3_music.runner = &doa3_music_runner_;
     host.doa3_music.want_costumes = &doa3_want_costumes_;
@@ -5565,6 +5576,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool doax2_want_costumes_ = true;
   bool doax2_want_music_ = true;
   bool doa2u_want_costumes_ = true;
+  bool doa2u_want_stages_ = true;
   bool doa2u_want_music_ = true;
   bool doa3_want_costumes_ = true;
   bool doa3_want_music_ = true;

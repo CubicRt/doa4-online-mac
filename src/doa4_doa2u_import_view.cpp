@@ -184,10 +184,12 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       } else if (!hooks.enabled) {
         costume_why = hooks.disabled_text.empty() ? std::string("unavailable") : hooks.disabled_text;
       }
+      const bool has_stages = hooks.want_stages != nullptr;
+      const bool want_stages = has_stages && *hooks.want_stages;
       const jukebox_import::CheckGate gate = jukebox_import::EvaluateGate(
           jukebox::Game::kDoa2u, !flow.source().empty(), *hooks.want_costumes, *hooks.want_music,
-          costume_why, session_locked, hooks.music_busy);
-      const bool choose_enabled = !hooks.music_busy && (gate.costumes_enabled || gate.music_enabled);
+          costume_why, session_locked, hooks.music_busy, has_stages, want_stages);
+      const bool choose_enabled = !hooks.music_busy && (gate.costumes_enabled || gate.stages_enabled || gate.music_enabled);
       Choice(flow, hooks, choose_enabled);
 
       ImGui::BeginDisabled(hooks.music_busy || !gate.costumes_enabled);
@@ -195,6 +197,19 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       ImGui::EndDisabled();
       if (!gate.costumes_enabled && !gate.costumes_why.empty()) {
         WrappedDisabled(gate.costumes_why);
+      }
+
+      const bool stages_hd = !hooks.textures.view || hooks.textures.view(hooks.enabled).upscaled;
+      const int stage_mb = stages_hd ? 50 : 13;
+      if (has_stages) {
+        ImGui::BeginDisabled(hooks.music_busy || !gate.stages_enabled);
+        const char* stage_label = stages_hd ? "Stages (3 stages, ~50 MB upscaled)##doa2u_stages"
+                                            : "Stages (3 stages, ~13 MB original)##doa2u_stages";
+        ImGui::Checkbox(stage_label, hooks.want_stages);
+        ImGui::EndDisabled();
+        if (!gate.stages_enabled && !gate.stages_why.empty() && gate.stages_why != gate.costumes_why) {
+          WrappedDisabled(gate.stages_why);
+        }
       }
 
       ImGui::BeginDisabled(hooks.music_busy || !gate.music_enabled);
@@ -206,6 +221,7 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
 
       {
         const int est_mb = (*hooks.want_costumes && gate.costumes_enabled ? 125 : 0) +
+                           (want_stages && gate.stages_enabled ? stage_mb : 0) +
                            (*hooks.want_music && gate.music_enabled ? 105 : 0);
         if (est_mb > 0) {
           WrappedDisabled("Estimated disk space for selection: ~" + std::to_string(est_mb) + " MB");
@@ -213,7 +229,7 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       }
 
       if (hooks.update_stages) {
-        ImGui::BeginDisabled(hooks.music_busy || !gate.costumes_enabled);
+        ImGui::BeginDisabled(hooks.music_busy || !(has_stages ? gate.stages_enabled : gate.costumes_enabled));
         if (ImGui::Button((std::string(kUpdateStagesButton) + "##doa2u").c_str())) hooks.defer(hooks.update_stages);
         ImGui::EndDisabled();
       }

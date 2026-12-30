@@ -2887,6 +2887,7 @@ void MenuDialog::DrawDoa2uImport() {
   if (host_.doa2u_music.runner && host_.doa2u_music.want_costumes && host_.doa2u_music.want_music) {
     const bool session_locked = Locked(online_view::Control::kExtras);
     hooks.want_costumes = host_.doa2u_music.want_costumes;
+    hooks.want_stages = host_.doa2u_music.want_stages;
     hooks.want_music = host_.doa2u_music.want_music;
     hooks.costumes_enabled = hooks.enabled;
     hooks.costumes_disabled_text = hooks.disabled_text;
@@ -2928,18 +2929,26 @@ void MenuDialog::StartDoa2uImport(bool stage_update) {
   std::string costume_why;
   const bool costumes_ok = Doa2uImportEnabled(&costume_why);
   if (!stage_update && host_.doa2u_music.runner && host_.doa2u_music.want_costumes && host_.doa2u_music.want_music &&
-      host_.doa2u_music.start) {
+      (host_.doa2u_music.start_with_stages || host_.doa2u_music.start)) {
     const bool session_locked = Locked(online_view::Control::kExtras);
+    const bool has_stages = host_.doa2u_music.want_stages != nullptr;
+    const bool want_stages = has_stages && *host_.doa2u_music.want_stages;
     const auto gate = jukebox_import::EvaluateGate(
         jukebox::Game::kDoa2u, !host_.doa2u_import->source().empty(), *host_.doa2u_music.want_costumes,
-        *host_.doa2u_music.want_music, costume_why, session_locked, host_.doa2u_music.runner->busy());
+        *host_.doa2u_music.want_music, costume_why, session_locked, host_.doa2u_music.runner->busy(),
+        has_stages, want_stages);
     if (!gate.start_enabled) {
       REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", gate.start_why);
       return;
     }
     const bool do_costumes = *host_.doa2u_music.want_costumes && gate.costumes_enabled;
+    const bool do_stages = want_stages && gate.stages_enabled;
     const bool do_music = *host_.doa2u_music.want_music && gate.music_enabled;
-    host_.doa2u_music.start(do_costumes, do_music, host_.doa2u_import->source());
+    if (host_.doa2u_music.start_with_stages) {
+      host_.doa2u_music.start_with_stages(do_costumes, do_stages, do_music, host_.doa2u_import->source());
+    } else {
+      host_.doa2u_music.start(do_costumes, do_music, host_.doa2u_import->source());
+    }
     return;
   }
   if (!costumes_ok) {

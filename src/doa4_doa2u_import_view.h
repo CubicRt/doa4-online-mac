@@ -35,8 +35,9 @@ struct DrawHooks {
   std::vector<std::string> notes;
   // The choice of the stages' textures, shown at every stage. It does not go by `enabled`.
   doa2u_upscale::ChoiceHooks textures;
-  // Optional jukebox music importer checkbox state & runner status (defaulted so legacy callers compile unchanged).
+  // Optional jukebox music & selective stages checkbox state & runner status (defaulted so legacy callers compile unchanged).
   bool* want_costumes = nullptr;
+  bool* want_stages = nullptr;
   bool* want_music = nullptr;
   bool costumes_enabled = true;
   std::string costumes_disabled_text;

@@ -229,6 +229,7 @@ void SetupDialog::DrawDoa2uSection() {
   hooks.music_enabled = true;
   if (host_.doa2u_music) {
     hooks.want_costumes = host_.doa2u_want_costumes;
+    hooks.want_stages = host_.doa2u_want_stages;
     hooks.want_music = host_.doa2u_want_music;
     hooks.music_busy = host_.doa2u_music->busy();
     if (hooks.music_busy) hooks.music_progress = host_.doa2u_music->progress();

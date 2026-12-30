@@ -200,6 +200,7 @@ bool StageSettled(const StageResult& stages);
 struct Result {
   Outcome outcome = Outcome::kRunning;
   bool costumes_current = false;      // kNotRun: those there are the ones this import would make
+  bool stages_only_import = false;    // kNotRun: Start(..., want_costumes=false, want_stages=true), not a no-disc update
   // UTF-8, kNotRun: whether they are is not known, since this file is there and could not be read. They stay as they are, and
   // another import may find out: the pending flag and the disc folder stay.
   std::string kept_unread;
@@ -362,7 +363,7 @@ class Flow {
   // made -> kNoWriteAccess; then the space check (SpaceOk) -> kNoSpace. A source that is a folder is a folder;
   // anything else is a disc image.
   bool Start(const std::filesystem::path& game_root, const std::filesystem::path& user_data,
-             const std::filesystem::path& exe_folder);
+             const std::filesystem::path& exe_folder, bool want_costumes = true, bool want_stages = true);
   // Makes the stages again from the DOA2U files that an earlier run kept: Start without a source, with the same checks and the
   // same importer download, and no costumes. Result::outcome is then kNotRun, unless a check, the download or a cancel before
   // the stages ended it. Stages that are current are not made again (their upscaled textures would be lost).
@@ -424,6 +425,7 @@ class Flow {
   std::filesystem::path source_, last_dir_, game_root_, user_data_, exe_folder_;
   bool image_ = false;
   bool update_ = false;                             // a stage update
+  bool want_costumes_ = true, want_stages_ = true;  // what this Start asked for (StartStageUpdate: false, true)
   int results_ = 0;
   Answered answered_;
   bool costumes_due_ = false, stages_due_ = false;  // FindDue's

@@ -5579,6 +5579,77 @@ static void TestSectionAfterRuns() {
   }
 }
 
+static void TestSelectiveParts() {
+  using State = StageResult::State;
+  g_row = "selective_none_refused";
+  {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(!flow.Start(e.game, e.ud, e.exe, /*want_costumes=*/false, /*want_stages=*/false));
+    CHECK(flow.stage() == Stage::kChoose && !flow.refusal().empty());
+  }
+  g_row = "selective_costumes_only";
+  {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    f.free = kImportPeakBytes;  // exact costume peak: stages peak is NOT required
+    f.chunks = {"@phase ready\n@result ready r.json\n"};
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe, /*want_costumes=*/true, /*want_stages=*/false));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kReady);
+    CHECK(!flow.result()->stages.has_value());
+    CHECK(f.requests.size() == 1 && f.stage_requests.empty());
+    CHECK(f.pending_calls == (std::vector<bool>{true, false}));
+    CHECK_LINES(flow.ResultLines(), (Lines{S(kReadyLine), S(kRestartLine)}));
+  }
+  g_row = "selective_stages_only";
+  {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    f.free = kStagePeakBytes;  // far below kImportPeakBytes (3 GiB): costumes peak is NOT required
+    f.stage_writes = [&] { StageChildWrites(e); };
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe, /*want_costumes=*/false, /*want_stages=*/true));
+    CHECK(flow.result() && flow.result()->outcome == Outcome::kNotRun && !flow.result()->costumes_current);
+    CHECK(flow.result()->stages_only_import);
+    CHECK(flow.result()->stages && flow.result()->stages->state == State::kOk);
+    CHECK(f.requests.empty() && f.stage_requests.size() == 1);
+    CHECK(f.pending_calls == (std::vector<bool>{true, false}));
+    CHECK_LINES(flow.ResultLines(), (Lines{S(kStagesReadyLine), S(kRestartLine)}));
+  }
+  g_row = "selective_stages_only_refusal_says_import_again";
+  {
+    Env e = MakeStageEnv(g_row);
+    Fake f;
+    f.free = kStagePeakBytes;
+    f.stage_exit = 1;
+    f.stage_chunks = {"@refused locked stg.afs\n@result failed -\n"};
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe, /*want_costumes=*/false, /*want_stages=*/true));
+    CHECK(flow.result() && flow.result()->stages && flow.result()->stages->state == State::kRefused);
+    CHECK(AnyHas(flow.ResultLines(), "import again"));
+    CHECK(!AnyHas(flow.ResultLines(), "update again"));
+  }
+  g_row = "selective_stages_only_current";
+  {
+    Env e = MakeStageEnv(g_row);
+    PutStages(e.ud / "stages" / "doa2u");
+    Fake f;
+    f.free = 0;  // nothing due -> no space needed
+    Flow flow(f.Make());
+    flow.SetSource(e.src);
+    CHECK(flow.Start(e.game, e.ud, e.exe, /*want_costumes=*/false, /*want_stages=*/true));
+    CHECK(flow.result() && flow.result()->stages && flow.result()->stages->state == State::kCurrent);
+    CHECK(f.requests.empty() && f.stage_requests.empty());
+    CHECK_LINES(flow.ResultLines(), Lines{S(kStagesCurrentLine)});
+  }
+}
+
 int main() {
   TestTexts();
   TestDecideStartup();
@@ -5650,6 +5721,7 @@ int main() {
   TestAllResultTexts();
   TestSection();
   TestSectionAfterRuns();
+  TestSelectiveParts();
   std::error_code ec;
   fs::remove_all(TempRoot(), ec);
   if (g_failures == 0) {

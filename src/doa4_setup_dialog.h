@@ -78,6 +78,7 @@ struct SetupHost {
   std::function<void(bool do_costumes, bool do_music, const std::filesystem::path& source)> suits_start;
   jukebox_import::Runner* doa2u_music = nullptr;
   bool* doa2u_want_costumes = nullptr;
+  bool* doa2u_want_stages = nullptr;
   bool* doa2u_want_music = nullptr;
   bool doa2u_costumes_enabled = true;
   std::string doa2u_costumes_disabled_text;

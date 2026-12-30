@@ -419,6 +419,49 @@ void TestPerCheckboxGates() {
     CHECK(!g.music_enabled);
     CHECK(!g.start_enabled);
   }
+  // DOA2U 3-checkbox combinations (costumes, stages, music).
+  {
+    const auto all3 = EvaluateGate(Game::kDoa2u, true, true, true, {}, false, false, true, true);
+    CHECK(all3.costumes_enabled && all3.stages_enabled && all3.music_enabled && all3.start_enabled);
+    CHECK(all3.button_label == "Import DOA2U costumes, stages & music...");
+
+    const auto cs = EvaluateGate(Game::kDoa2u, true, true, false, {}, false, false, true, true);
+    CHECK(cs.start_enabled && cs.button_label == "Import DOA2U costumes & stages...");
+
+    const auto cm = EvaluateGate(Game::kDoa2u, true, true, true, {}, false, false, true, false);
+    CHECK(cm.start_enabled && cm.button_label == "Import DOA2U costumes & music...");
+
+    const auto sm = EvaluateGate(Game::kDoa2u, true, false, true, {}, false, false, true, true);
+    CHECK(sm.start_enabled && sm.button_label == "Import DOA2U stages & music...");
+
+    const auto c_only = EvaluateGate(Game::kDoa2u, true, true, false, {}, false, false, true, false);
+    CHECK(c_only.start_enabled && c_only.button_label == "Import DOA2U costumes...");
+
+    const auto s_only = EvaluateGate(Game::kDoa2u, true, false, false, {}, false, false, true, true);
+    CHECK(s_only.start_enabled && s_only.button_label == "Import DOA2U stages...");
+
+    const auto m_only = EvaluateGate(Game::kDoa2u, true, false, true, {}, false, false, true, false);
+    CHECK(m_only.start_enabled && m_only.button_label == "Import DOA2U music...");
+
+    const auto none = EvaluateGate(Game::kDoa2u, true, false, false, {}, false, false, true, false);
+    CHECK(!none.start_enabled && none.button_label == "Import DOA2U...");
+    CHECK(none.start_why == "Select costumes, stages, or music to import");
+
+    // Vanilla mode disables Costumes & Stages while keeping Music selectable.
+    const auto van_all = EvaluateGate(Game::kDoa2u, true, true, true, "off: vanilla mode", false, false, true, true);
+    CHECK(!van_all.costumes_enabled && !van_all.stages_enabled && van_all.music_enabled && van_all.start_enabled);
+    CHECK(van_all.stages_why == "off: vanilla mode");
+    CHECK(van_all.button_label == "Import DOA2U music...");
+
+    const auto van_s = EvaluateGate(Game::kDoa2u, true, false, false, "off: vanilla mode", false, false, true, true);
+    CHECK(!van_s.stages_enabled && !van_s.start_enabled);
+    CHECK(van_s.start_why == "off: vanilla mode");
+    CHECK(van_s.button_label == "Import DOA2U stages...");
+
+    // Session lock disables all three.
+    const auto locked = EvaluateGate(Game::kDoa2u, true, true, true, {}, true, false, true, true);
+    CHECK(!locked.costumes_enabled && !locked.stages_enabled && !locked.music_enabled && !locked.start_enabled);
+  }
   // music_busy -> music disabled and Start disabled.
   {
     const auto g = EvaluateGate(Game::kDoa2u, true, false, true, {}, false, true);

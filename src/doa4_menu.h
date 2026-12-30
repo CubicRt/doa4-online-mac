@@ -180,8 +180,11 @@ struct MenuHost {
   struct MusicImportHooks {
     jukebox_import::Runner* runner = nullptr;
     bool* want_costumes = nullptr;
+    bool* want_stages = nullptr;
     bool* want_music = nullptr;
     std::function<void(bool do_costumes, bool do_music, const std::filesystem::path& source)> start;
+    std::function<void(bool do_costumes, bool do_stages, bool do_music, const std::filesystem::path& source)>
+        start_with_stages;
   };
   MusicImportHooks suits_music;
   MusicImportHooks doa2u_music;

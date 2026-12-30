@@ -46,8 +46,9 @@ struct Run {
   int poll_ms = 250;
   fs::path exe_folder, user_data, game_root, source, log, stage_log;
   bool image = false;
-  bool update = false;                   // a stage update: no costumes, no source
-  bool costumes = false, stages = false; // due by FindDue
+  bool update = false;                             // a stage update: no costumes, no source
+  bool want_costumes = true, want_stages = true;   // what this run was asked to import
+  bool costumes = false, stages = false;           // due by FindDue
   bool for_upscaling = false;            // stages without what the upscaling needs are due too
   std::string costumes_unread, stages_unread;
   std::weak_ptr<Token> token;
@@ -272,15 +273,15 @@ struct FlowBridge {
   static Result Body(const std::shared_ptr<Run>& run) {
     Run& R = *run;
     Current costumes, stages;
-    if (!R.update && !R.costumes) costumes = CheckFiles(run, kSwapGame, R.costumes_unread);
-    if (!R.stages) stages = CheckFiles(run, kStageSwap, R.stages_unread);
-    if (R.for_upscaling && !stages.due() && !R.cancel.load()) {
+    if (R.want_costumes && !R.costumes) costumes = CheckFiles(run, kSwapGame, R.costumes_unread);
+    if (R.want_stages && !R.stages) stages = CheckFiles(run, kStageSwap, R.stages_unread);
+    if (R.want_stages && R.for_upscaling && !stages.due() && !R.cancel.load()) {
       const bool known = stages;
       stages = With(std::move(stages), ReadyToUpscale(R.user_data, true, [&R] { return R.cancel.load(); }));
       if (stages.due() && !R.cancel.load()) PostLog(run, std::string(kForUpscaling));
       if (known && !stages.unread.empty()) PostKept(run, kStageSwap, stages.unread);
     }
-    const bool make_costumes = !R.update && costumes.due(), make_stages = stages.due();
+    const bool make_costumes = R.want_costumes && costumes.due(), make_stages = R.want_stages && stages.due();
     if (R.cancel.load()) return Make(Outcome::kCancelled);
     if ((make_costumes || make_stages) && R.stop_upscaler && !R.stop_upscaler([&R] { return R.cancel.load(); })) {
       return R.cancel.load() ? Make(Outcome::kCancelled) : Make(Outcome::kFailed, std::string(kStillUpscaling));
@@ -295,16 +296,19 @@ struct FlowBridge {
       if (std::optional<Result> stop = FindDoa2u(run, doa2u)) return std::move(*stop);
     }
     Result r = make_costumes ? Costumes(run, doa2u, run_stages ? kCostumeShare : 1.0) : Make(Outcome::kNotRun);
-    r.costumes_current = costumes.current;
-    r.kept_unread = costumes.unread;
+    r.costumes_current = R.want_costumes && costumes.current;
+    r.kept_unread = R.want_costumes ? costumes.unread : std::string();
+    r.stages_only_import = !R.update && !R.want_costumes && R.want_stages;
     if (r.outcome == Outcome::kCancelled) return r;
-    using State = StageResult::State;
-    if (run_stages) {
-      r.stages = Stages(run, doa2u, make_costumes ? kCostumeShare : 0.0);
-    } else if (old_importer) {
-      r.stages = StageResult{.state = State::kRefused, .code = "old-importer", .detail = Utf8(BundledStagesFile({}).filename())};
-    } else {
-      r.stages = StageResult{.state = stages.current ? State::kCurrent : State::kNotRun, .kept_unread = stages.unread};
+    if (R.want_stages) {
+      using State = StageResult::State;
+      if (run_stages) {
+        r.stages = Stages(run, doa2u, make_costumes ? kCostumeShare : 0.0);
+      } else if (old_importer) {
+        r.stages = StageResult{.state = State::kRefused, .code = "old-importer", .detail = Utf8(BundledStagesFile({}).filename())};
+      } else {
+        r.stages = StageResult{.state = stages.current ? State::kCurrent : State::kNotRun, .kept_unread = stages.unread};
+      }
     }
     return r;
   }
@@ -1231,7 +1235,7 @@ std::vector<std::string> CostumeLines(const Result& r, const fs::path& user_data
 std::vector<ResultLine> ResultScreenFor(const Result& r, const fs::path& user_data) {
   std::vector<ResultLine> out;
   const bool stages_new = r.stages && Waits(*r.stages), changed = r.outcome == Outcome::kReady || stages_new;
-  const bool update = r.outcome == Outcome::kNotRun && !r.costumes_current && r.kept_unread.empty();
+  const bool update = !r.stages_only_import && r.outcome == Outcome::kNotRun && !r.costumes_current && r.kept_unread.empty();
   if (r.outcome == Outcome::kFailed && r.stages && !stages_new) {  // both parts for one reason: one sentence
     const std::string why = CommonReason(r.detail, "import again");
     if (!why.empty() && why == CommonReason(r.stages->detail, "import again")) {
@@ -1900,7 +1904,9 @@ void Flow::Back() {
 }
 
 void Flow::Finish(Result r) {
-  const bool settled = (r.outcome == Outcome::kReady || r.costumes_current) && r.stages && StageSettled(*r.stages);
+  const bool costumes_settled = !want_costumes_ || r.outcome == Outcome::kReady || r.costumes_current;
+  const bool stages_settled = !want_stages_ || (r.stages && StageSettled(*r.stages));
+  const bool settled = !update_ && costumes_settled && stages_settled;
   if (settled && fx_.save_pending) {
     const std::string err = fx_.save_pending(false);
     if (!err.empty()) Log("could not clear the pending flag: " + err);
@@ -1929,13 +1935,22 @@ void Flow::Finish(Result r) {
   download_note_.reset();  // P11: the note is read again (a download that ended kReady makes it "")
 }
 
-bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
-  if (!busy()) update_ = false;
+bool Flow::Start(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder,
+                 bool want_costumes, bool want_stages) {
+  if (!busy()) {
+    update_ = false;
+    want_costumes_ = want_costumes;
+    want_stages_ = want_stages;
+  }
   return Begin(game_root, user_data, exe_folder);
 }
 
 bool Flow::StartStageUpdate(const fs::path& game_root, const fs::path& user_data, const fs::path& exe_folder) {
-  if (!busy()) update_ = true;
+  if (!busy()) {
+    update_ = true;
+    want_costumes_ = false;
+    want_stages_ = true;
+  }
   return Begin(game_root, user_data, exe_folder);
 }
 
@@ -1947,6 +1962,7 @@ bool Flow::Begin(const fs::path& game_root, const fs::path& user_data, const fs:
   };
   if (busy()) return refuse(std::string(kBusyText));
   if (shut_down_) return refuse("the game is closing");
+  if (!update_ && !want_costumes_ && !want_stages_) return refuse("nothing selected to import");
   if (!update_ && source_.empty()) return refuse("no DOA2U folder or disc image chosen");
   refusal_.clear();
   result_.reset();
@@ -2032,17 +2048,18 @@ void Flow::Tick() {
 
 void Flow::FindDue() {
   const NextVersions next = VersionsOfNextImport(exe_folder_, fx_.pin);
-  Current costumes, stages = StagesCurrent(user_data_, next);
-  if (!update_) costumes = CostumesCurrent(user_data_, next);
-  for_upscaling_ = !update_ && !stages.due() && (!fx_.wants_upscaled || fx_.wants_upscaled());
+  Current costumes, stages;
+  if (want_costumes_) costumes = CostumesCurrent(user_data_, next);
+  if (want_stages_) stages = StagesCurrent(user_data_, next);
+  for_upscaling_ = want_stages_ && !update_ && !stages.due() && (!fx_.wants_upscaled || fx_.wants_upscaled());
   if (for_upscaling_) {
     stages = With(std::move(stages), ReadyToUpscale(user_data_, false));
     if (stages.due()) Log(std::string(kForUpscaling));
   }
-  costumes_due_ = !update_ && costumes.due();
-  stages_due_ = stages.due();
-  costumes_unread_ = std::move(costumes.unread);
-  stages_unread_ = std::move(stages.unread);
+  costumes_due_ = want_costumes_ && costumes.due();
+  stages_due_ = want_stages_ && stages.due();
+  costumes_unread_ = want_costumes_ ? std::move(costumes.unread) : std::string();
+  stages_unread_ = want_stages_ ? std::move(stages.unread) : std::string();
 }
 
 bool Flow::SpaceOk() {
@@ -2099,6 +2116,8 @@ void Flow::Launch() {
   if (!update_) run->source = source_;
   run->image = image_;
   run->update = update_;
+  run->want_costumes = want_costumes_;
+  run->want_stages = want_stages_;
   run->costumes = costumes_due_;
   run->stages = stages_due_;
   run->for_upscaling = for_upscaling_;
