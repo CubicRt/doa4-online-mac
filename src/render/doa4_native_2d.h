@@ -38,6 +38,11 @@ inline constexpr uint32_t kDevActiveVertexShaderOffset = 0x3294u;
 inline constexpr uint32_t kTexBaseFlushOffset = 0x08u;
 inline constexpr uint32_t kTexFetchOffset = 0x10u;
 inline constexpr uint32_t kTexFetchSizeOffset = 0x18u;
+inline constexpr uint32_t kTexFetch5DimMask = 0x600u;
+inline constexpr uint32_t kTexFetch5Dim3D = 0x400u;
+inline constexpr uint32_t kTexFetch5DimCube = 0x600u;
+// Standalone Xbox 360 D3DSurface sentinel in kTexFetchSizeOffset (+0x18): ((8191 << 13) | 8191).
+inline constexpr uint32_t kGuestSurfaceSentinelSize = 0x03FFFFFFu;
 
 // Known 2D/video shader & default render-target global addresses (re/ Round 34).
 inline constexpr uint32_t kGlobalYuvHandles = 0x831A5FD8u;  // [0]=VS, [1]=VD, [2]=PS1, [3]=PS2
@@ -782,6 +787,45 @@ constexpr ScaledRect ComputeScaledResolveDestRect(uint32_t guest_w,
     return {};
   }
   return ScaledRect{ax0, ay0, ax1 - ax0, ay1 - ay0};
+}
+
+// Decodes guest texture or render/depth surface dimensions from Xenos fetch words, falling back
+// to (fallback_w, fallback_h) when fetch_size holds the standalone D3DSurface sentinel.
+constexpr void ResolveGuestSurfaceDims(uint32_t fetch_size,
+                                       uint32_t fetch5,
+                                       uint32_t fallback_w,
+                                       uint32_t fallback_h,
+                                       uint32_t& out_w,
+                                       uint32_t& out_h,
+                                       uint32_t* out_d = nullptr) noexcept {
+  if (fetch_size == kGuestSurfaceSentinelSize && fallback_w > 0u && fallback_h > 0u) {
+    out_w = fallback_w;
+    out_h = fallback_h;
+    if (out_d != nullptr) {
+      *out_d = 1u;
+    }
+    return;
+  }
+  const uint32_t dim_bits = fetch5 & kTexFetch5DimMask;
+  if (dim_bits == kTexFetch5Dim3D) {
+    out_w = (fetch_size & 0x7FFu) + 1u;
+    out_h = ((fetch_size >> 11u) & 0x7FFu) + 1u;
+    if (out_d != nullptr) {
+      *out_d = ((fetch_size >> 22u) & 0x3FFu) + 1u;
+    }
+  } else if (dim_bits == kTexFetch5DimCube) {
+    out_w = (fetch_size & 0x1FFFu) + 1u;
+    out_h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
+    if (out_d != nullptr) {
+      *out_d = 6u;
+    }
+  } else {
+    out_w = (fetch_size & 0x1FFFu) + 1u;
+    out_h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
+    if (out_d != nullptr) {
+      *out_d = 1u;
+    }
+  }
 }
 
 }  // namespace doa4::native_render

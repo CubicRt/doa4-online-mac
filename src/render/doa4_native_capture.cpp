@@ -72,9 +72,6 @@ constexpr uint32_t kPaSuScModeCntlPrimResetEnableBit = 1u << 21u;
 constexpr uint32_t kTexFetchBaseAddrOffset = 0x14u;
 constexpr uint32_t kTexFetch3Offset = 0x1Cu;
 constexpr uint32_t kTexFetch5Offset = 0x24u;
-constexpr uint32_t kTexFetch5DimMask = 0x600u;
-constexpr uint32_t kTexFetch5Dim3D = 0x400u;
-constexpr uint32_t kTexFetch5DimCube = 0x600u;
 constexpr uint32_t kResVbFetchDw0Offset = 0x0Cu;
 constexpr uint32_t kResVbFetchDw1Offset = 0x10u;
 constexpr uint32_t kResIbAddressOffset = 0x0Cu;
@@ -779,30 +776,13 @@ void ReadGuestTexDims(uint8_t* base,
                       uint32_t tex_addr,
                       uint32_t& w,
                       uint32_t& h,
-                      uint32_t* out_d = nullptr) noexcept {
+                      uint32_t* out_d = nullptr,
+                      uint32_t fallback_w = 0u,
+                      uint32_t fallback_h = 0u) noexcept {
   const uint32_t fetch_size =
       LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexFetchSizeOffset));
   const uint32_t fetch5 = LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexFetch5Offset));
-  const uint32_t dim_bits = fetch5 & kTexFetch5DimMask;
-  if (dim_bits == kTexFetch5Dim3D) {
-    w = (fetch_size & 0x7FFu) + 1u;
-    h = ((fetch_size >> 11u) & 0x7FFu) + 1u;
-    if (out_d != nullptr) {
-      *out_d = ((fetch_size >> 22u) & 0x3FFu) + 1u;
-    }
-  } else if (dim_bits == kTexFetch5DimCube) {
-    w = (fetch_size & 0x1FFFu) + 1u;
-    h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
-    if (out_d != nullptr) {
-      *out_d = 6u;
-    }
-  } else {
-    w = (fetch_size & 0x1FFFu) + 1u;
-    h = ((fetch_size >> 13u) & 0x1FFFu) + 1u;
-    if (out_d != nullptr) {
-      *out_d = 1u;
-    }
-  }
+  ResolveGuestSurfaceDims(fetch_size, fetch5, fallback_w, fallback_h, w, h, out_d);
 }
 
 void UpsertPendingUploadLocked(CaptureState& state, TextureUploadCmd&& upload) {
@@ -2359,7 +2339,11 @@ void CaptureSetRenderTargetSlot(uint8_t* base, uint32_t dev, uint32_t slot, uint
   uint32_t h = kDefaultRtHeight;
   NativeTextureFormat fmt = NativeTextureFormat::kR8G8B8A8Unorm;
   if (!is_main) {
-    ReadGuestTexDims(base, target_addr, w, h);
+    const uint32_t fb_w =
+        (state.has_depth_rt && state.current_ds_w > 0u) ? state.current_ds_w : kDefaultRtWidth;
+    const uint32_t fb_h =
+        (state.has_depth_rt && state.current_ds_h > 0u) ? state.current_ds_h : kDefaultRtHeight;
+    ReadGuestTexDims(base, target_addr, w, h, nullptr, fb_w, fb_h);
     const uint32_t fetch1 =
         LoadBeU32(rex::memory::GuestPtr(base, target_addr + kTexFetchBaseAddrOffset));
     const NativeTextureFormat decoded = DecodeXenosSurfaceFormat(fetch1 & 0x3Fu);
@@ -2402,7 +2386,11 @@ void CaptureSetDepthStencilTarget(uint8_t* base, uint32_t dev, uint32_t ds_addr)
   uint32_t w = kDefaultRtWidth;
   uint32_t h = kDefaultRtHeight;
   if (!is_main) {
-    ReadGuestTexDims(base, ds_addr, w, h);
+    const uint32_t fb_w =
+        (state.has_color_rt && state.current_rt_w > 0u) ? state.current_rt_w : kDefaultRtWidth;
+    const uint32_t fb_h =
+        (state.has_color_rt && state.current_rt_h > 0u) ? state.current_rt_h : kDefaultRtHeight;
+    ReadGuestTexDims(base, ds_addr, w, h, nullptr, fb_w, fb_h);
   }
   state.has_depth_rt = true;
   state.current_ds_w = w;

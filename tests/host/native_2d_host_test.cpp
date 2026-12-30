@@ -984,6 +984,39 @@ void TestComputeScaledResolveDestRect() {
   }
 }
 
+void TestResolveGuestSurfaceDims() {
+  using doa4::native_render::ResolveGuestSurfaceDims;
+  uint32_t w = 0u;
+  uint32_t h = 0u;
+  uint32_t d = 0u;
+
+  // Standalone Xbox 360 D3DSurface sentinel (e.g., Alpha-152 CharSelect DS 0x400F8C40).
+  ResolveGuestSurfaceDims(0x03FFFFFFu, 0x00000200u, 512u, 512u, w, h, &d);
+  CHECK(w == 512u && h == 512u && d == 1u);
+
+  ResolveGuestSurfaceDims(0x03FFFFFFu, 0x00000400u, 640u, 360u, w, h, &d);
+  CHECK(w == 640u && h == 360u && d == 1u);
+
+  ResolveGuestSurfaceDims(0x03FFFFFFu, 0x00000600u, 1280u, 720u, w, h, nullptr);
+  CHECK(w == 1280u && h == 720u);
+
+  // Without fallback dimensions, preserve raw decode so regular texture queries are unchanged.
+  ResolveGuestSurfaceDims(0x03FFFFFFu, 0x00000200u, 0u, 0u, w, h, &d);
+  CHECK(w == 8192u && h == 8192u && d == 1u);
+
+  // Normal 2D D3DTexture: 1280x720 = ((719 << 13) | 1279).
+  ResolveGuestSurfaceDims((719u << 13u) | 1279u, 0x00000200u, 64u, 64u, w, h, &d);
+  CHECK(w == 1280u && h == 720u && d == 1u);
+
+  // Normal 3D D3DTexture (fetch5 dim bits 0x400): 32x16x8.
+  ResolveGuestSurfaceDims((7u << 22u) | (15u << 11u) | 31u, 0x00000400u, 64u, 64u, w, h, &d);
+  CHECK(w == 32u && h == 16u && d == 8u);
+
+  // Normal Cube D3DTexture (fetch5 dim bits 0x600): 256x256x6.
+  ResolveGuestSurfaceDims((255u << 13u) | 255u, 0x00000600u, 64u, 64u, w, h, &d);
+  CHECK(w == 256u && h == 256u && d == 6u);
+}
+
 }  // namespace
 
 int main() {
@@ -998,6 +1031,7 @@ int main() {
   TestPackRgba8ToRgbx8();
   TestComputeScaledAliasDims();
   TestComputeScaledResolveDestRect();
+  TestResolveGuestSurfaceDims();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
