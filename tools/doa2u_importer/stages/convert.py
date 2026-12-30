@@ -20,7 +20,7 @@ from .moving import (_build_dynamic_bc_cloud_refl, _build_dynamic_bc_foam_meshes
                      _build_dynamic_bc_water_obj, _build_dynamic_debris_pack, _build_dynamic_gl1_rabbit_mesh,
                      _build_dynamic_gl2_waterfalls, _build_dynamic_quad_mesh, _build_dynamic_sea_godrays, _build_dynamic_sea_kelp,
                      _build_dynamic_sea_swimmer_pack, _build_dynamic_sea_uv_obj, _build_gl2_planar_refl_mesh,
-                     _build_sea_haze_glass_mesh, _build_sky_dome, _make_alpine_flare_tex, _make_breath_vapor_tex,
+                     _build_sky_dome, _make_alpine_flare_tex, _make_breath_vapor_tex,
                      _make_flat_normal_tex, _make_footprint_tex, _make_reflection_tex, _make_rt_target_tex,
                      _make_snowflake_tex, _make_solid_white_tex)
 from .tables import Xpr, read_tables
@@ -333,19 +333,6 @@ def _new_zack_island(sources, upscaled, log):
 def _aquarium(sources, upscaled, log):
     tables = sources.tables()
     raw2u, doa2u_dat, textures, small, merged_meshes = _one_model(sources, 'SEA', 'aquarium', 154, upscaled, tables, log)
-    # Mark outer underwater sky dome (inserted at index 0 by _one_model) as underwater tier=3 for the tank haze pass.
-    merged_meshes[0][3]['tier'] = 3
-    sea_tank_rt_idx = len(textures)
-    textures.append(_make_rt_target_tex(256, 256))
-    # Defer obj[84] glass sheen, obj[126] glass floor reflection, and obj[133] floor glow until after the hazy tank glass!
-    after_haze_meshes = []
-    kept_meshes = []
-    for m in merged_meshes:
-        if m[3].pop('_after_haze', False):
-            after_haze_meshes.append(m)
-        else:
-            kept_meshes.append(m)
-    merged_meshes = kept_meshes
     # 1:1 DOA2U Aquarium (stage_SEA) parity:
     # - 63 hidden texture-anchor materials so C++ captures exact D3DBaseTexture* pointers for
     #   DOA2U's 32-frame caustic flipbook (0x77ECC0) & 31-frame water-surface flipbook (0x77ED00)!
@@ -405,9 +392,6 @@ def _aquarium(sources, upscaled, log):
     merged_meshes.append(_build_dynamic_quad_mesh(32, 96, alpha_mode=3, custom_tag=0xD2F9002E))
     # 11. Interactive chain/arch hit spark & bubble burst particles (48 quads, tex 32, additive, DOA2U 0x371/0x372!)
     merged_meshes.append(_build_dynamic_quad_mesh(32, 48, alpha_mode=3, custom_tag=0xD2F90039))
-    # 12. DOA2U curved hazy tank-glass refraction shell (obj[84], SeeThroughVSA/PS, 0xD2F80043) followed by glass sheen/floor highlights!
-    merged_meshes.append(_build_sea_haze_glass_mesh(raw2u, sea_tank_rt_idx, custom_tag=0xD2F80043))
-    merged_meshes.extend(after_haze_meshes)
     return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'SEA', tables, log), small)
 
 

@@ -502,6 +502,22 @@ def build_doa4_coll_dat(doa2u_dat_raw, y_offset=0.0, z_offset=0.0, floor_pts=Non
                     a_, b_, c_ = struct.unpack_from('<3I', doa2u_dat_raw, m + toff + 4 + ti * 12)
                     if a_ < nv_m and b_ < nv_m and c_ < nv_m:
                         mtris.append((mverts[a_], mverts[b_], mverts[c_]))
+                if pi >= 2 and mtris:
+                    # Strip DOA2U's 8..17m outward radial side-fins from GL2 cave wall PVX[2..11] meshes:
+                    # those fins sweep across the backs of neighboring walls and cause the OPPOSITE wall to fade
+                    # when the camera nears a perimeter wall. Keeping faces with max edge <= 7.8m retains 100% of
+                    # the inner cave walls while removing all cross-arena fins.
+                    inner_tris = [
+                        (va, vb, vc) for (va, vb, vc) in mtris
+                        if max(math.dist(va, vb), math.dist(vb, vc), math.dist(vc, va)) <= 7.8
+                    ]
+                    if inner_tris:
+                        mtris = inner_tris
+                        pts = [p for t in mtris for p in t]
+                        wcx = 0.5 * (min(p[0] for p in pts) + max(p[0] for p in pts))
+                        wcy = 0.5 * (min(p[1] for p in pts) + max(p[1] for p in pts))
+                        wcz = 0.5 * (min(p[2] for p in pts) + max(p[2] for p in pts))
+                        sr = max(math.dist((wcx, wcy, wcz), p) for p in pts)
                 pvx_list.append((wcx, wcy, wcz, sr, mtris))
         if len(pvx_list) >= 12:
             fade_groups.extend(pvx_list[2:12])  # Groups 1..10: cave walls

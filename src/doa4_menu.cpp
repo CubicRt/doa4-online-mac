@@ -59,7 +59,6 @@
 #include "doa4_discord.h"
 #include "doa4_display.h"
 #include "doa4_doa2u_import_view.h"
-#include "doa4_doa2u_stages.h"
 #include "doa4_doa3_import_view.h"
 #include "doa4_extras_copies.h"
 #include "doa4_freecam.h"
@@ -2781,17 +2780,6 @@ void MenuDialog::DrawDoa2uImport() {
   hooks.notes = doa2u_import::SectionNotes(info.section, flow.result() ? &*flow.result() : nullptr);
   ImGui::Spacing();
   doa2u_import::DrawDoa2uImport(flow, hooks);
-  if (!vanilla::Running()) {
-    bool clear_glass = rex::cvar::Query<bool>("doa4_doa2u_aquarium_clear_glass");
-    if (ImGui::Checkbox("Clear Aquarium glass (DOA2U)", &clear_glass)) {
-      if (SetPresentationSetting("doa4_doa2u_aquarium_clear_glass", clear_glass ? "true" : "false", false)) {
-        doa2u_stages::SetAquariumClearGlass(clear_glass);
-      }
-    }
-    ImGui::SetItemTooltip(
-        "Render The Aquarium's tank glass clear instead of DOA2U's hazy blurred glass. "
-        "Applies immediately (local cosmetic only).");
-  }
 }
 
 // online_view keeps its own copy of the vanilla text (it does not include doa4_vanilla.h): the two must agree.

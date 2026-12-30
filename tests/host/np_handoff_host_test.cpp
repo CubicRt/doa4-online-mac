@@ -360,8 +360,6 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_hide_duplicate_costumes",
                                               // host-only DOAX2 accessories toggle in Extras; never carried
                                               "doa4_doax2_accessories",
-                                              // host-only DOA2U Aquarium clear-glass cosmetic toggle in Extras; never carried
-                                              "doa4_doa2u_aquarium_clear_glass",
                                               // never sent: the button pictures of this PC (doa4_button_prompts.h)
                                               "doa4_button_prompts",
                                               // never sent: lobby-only settings (doa4_ultrawide.h); a match process runs 16:9

@@ -379,7 +379,7 @@ class StageWiring(unittest.TestCase):
                 "SetStageThumbSprites", "SetStageTitleSprites",
                 "ComputeRoomSharedStages", "BaseDoa2uStageId", "IsDoa2uMatchStageId",
                 "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd",
-                "SetHostSeVolume", "SetAquariumClearGlass", "AquariumClearGlass", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
+                "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
                 "SnapshotRollbackState", "ActiveTierForRollback", "RestoreRollbackHostState",
                 "SyncRestoredGuestStage"}
         gated = set(used) - free
@@ -387,7 +387,6 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "LocalStageDigests", "RestoreTatami",
                                             "SetStageThumbSprites", "SetStageTitleSprites",
                                             "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume",
-                                            "SetAquariumClearGlass", "AquariumClearGlass",
                                             "StopSounds", "SnapshotRollbackState", "ActiveTierForRollback",
                                             "RestoreRollbackHostState", "SyncRestoredGuestStage"})
         self.assertRegex(text, r"void OnOnlineRoomSelectionEnd\(uint8_t\* base, uint8_t saved_raw_stage\) \{ "

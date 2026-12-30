@@ -439,7 +439,7 @@ class MadeUpStages(Refusals):
                     kinds = [kind for kind, _ in resources]
                     self.assertEqual(kinds.count(b"VBUF"), kinds.count(b"IBUF"))
                     # both levels of Frozen Peaks have the same first 163 pictures here: each is stored once
-                    self.assertEqual(kinds.count(b"TX2D"), {PEAKS: 167 + 9, ISLAND: 165 + 3, AQUARIUM: 154 + 2}[name])
+                    self.assertEqual(kinds.count(b"TX2D"), {PEAKS: 167 + 9, ISLAND: 165 + 3, AQUARIUM: 154 + 1}[name])
                     self.assertEqual((floor[4:8], struct.unpack_from(">I", floor, 0x38)[0]),
                                      (b"D2UC", {PEAKS: 1, ISLAND: 2, AQUARIUM: 3}[name]))
                     self.assertEqual(struct.unpack_from(">I", floor, struct.unpack_from(">I", floor, 0x30)[0] + 4)[0],

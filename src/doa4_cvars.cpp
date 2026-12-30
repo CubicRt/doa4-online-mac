@@ -256,7 +256,3 @@ REXCVAR_DEFINE_BOOL(online_doa2u_stages_notice_seen, false, "DOA4",
 // Level 3 accessory picker or rendering accessories.
 REXCVAR_DEFINE_BOOL(doa4_doax2_accessories, true, "DOA4",
                     "Enable DOAX2 swimsuit accessories picker and rendering (offline)");
-// Extras tab, DOA2U stages: render The Aquarium's tank glass clear (non-hazy) instead of DOA2U's hazy blurred glass.
-// Host-only cosmetic (live, never carried into a session).
-REXCVAR_DEFINE_BOOL(doa4_doa2u_aquarium_clear_glass, false, "DOA4",
-                    "Render The Aquarium (DOA2U) tank glass clear instead of hazy");

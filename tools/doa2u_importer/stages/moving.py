@@ -8,7 +8,7 @@ import struct
 
 from .doa2u_stage import (_bake_lit_color, _boost_vcolor, _euler_yxz_matrix, _euler_zyx_matrix, _mat3_mul, _mat3_vec, hero_crowns,
                           _sharper, hero_palms, read_pictures)
-from .doa4_stage import _clamp_f16, _pack_hend3n_vec, _subdivide_strip_loop
+from .doa4_stage import _clamp_f16, _subdivide_strip_loop
 from .tables import RABBIT_NODES, unscramble
 
 # ---- particles and debris ----
@@ -1418,75 +1418,6 @@ def _build_dynamic_sea_kelp(raw, custom_tag=0xD2F9002C, *, tables):
         'custom_tag': custom_tag,
     }
     return (bytes(vb), out_nv, idxs, mat)
-
-
-def _build_sea_haze_glass_mesh(raw_sea, tank_rt_tex_idx, custom_tag=0xD2F80043):
-    """Build The Aquarium's curved hazy tank-glass refraction mesh from DOA2U stage_SEA obj[84] (Slot 0).
-    Uses obj[84]'s authentic curved dome, tunnel arch, sloped perimeter, and glass floor panes with their
-    exact smooth inward vertex normals, pushed 4mm behind obj[84]'s additive glass sheen (+0.016m) and below
-    steel floor girders (y>=0), emitted as sh=0x01 (POS0 + NORM0 + TEX0, cull=2) for DOA4's SeeThroughVSA/PS."""
-    common0, usz = struct.unpack_from('<II', raw_sea, 0x0C)
-    mdl = raw_sea[0x14:0x14 + usz]
-    n_obj = struct.unpack_from('<I', mdl, 4)[0]
-    obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
-    ptr = obj_ptrs[84]
-    nxt_ptr = (obj_ptrs[85] - 0x14) if 85 < n_obj else len(mdl)
-    slots = [struct.unpack_from('<4I', mdl, ptr + 0x0C + s * 16) for s in range(8)]
-    nv, vb_fo, total_nidx, idx_off = slots[0]
-
-    raw_verts = [struct.unpack_from('<8f', raw_sea, vb_fo + vi * 32) for vi in range(nv)]
-    strips = []
-    pos = ptr + 0x90
-    while pos + 4 <= nxt_ptr:
-        sz = struct.unpack_from('<I', mdl, pos)[0]
-        if sz == 0x12345678 or sz == 0 or pos + sz > nxt_ptr:
-            break
-        slot_stride = struct.unpack_from('<I', mdl, pos + sz - 0x14)[0]
-        s_idx = (slot_stride >> 16) & 0xFFFF
-        istart, icnt, _, _ = struct.unpack_from('<4I', mdl, pos + sz - 0x10)
-        pos += sz
-        if s_idx != 0 or icnt == 0 or istart + icnt + 2 > total_nidx:
-            continue
-        sub = struct.unpack_from(f'<{icnt + 2}H', raw_sea, idx_off + istart * 2)
-        if len(sub) >= 3:
-            strips.append(sub)
-
-    used = sorted({vi for sub in strips for vi in sub})
-    remap = {old: new for new, old in enumerate(used)}
-    normal_push = -0.004
-    vb = bytearray(len(used) * 20)
-    for ri, old_vi in enumerate(used):
-        x, y, z, nx, ny, nz, u, v = raw_verts[old_vi]
-        nl = math.sqrt(nx * nx + ny * ny + nz * nz)
-        if nl > 1e-6:
-            unx, uny, unz = nx / nl, ny / nl, nz / nl
-        else:
-            unx, uny, unz = 0.0, 1.0, 0.0
-        px = x + unx * normal_push
-        py = y + uny * normal_push
-        pz = z + unz * normal_push
-        struct.pack_into('>3fI2e', vb, ri * 20, px, py, pz, _pack_hend3n_vec(unx, uny, unz), _clamp_f16(u), _clamp_f16(v))
-
-    idxs = []
-    for sub in strips:
-        mapped = [remap[vi] for vi in sub]
-        if idxs:
-            idxs.append(idxs[-1])
-            idxs.append(mapped[0])
-            if len(idxs) & 1:
-                idxs.append(mapped[0])
-        idxs.extend(mapped)
-
-    mat = {
-        'tex0': tank_rt_tex_idx,
-        'alpha_mode': 0,
-        'shader': 0x01,
-        'cull': 2,
-        'zwrite': False,
-        'clamp': True,
-        'custom_tag': custom_tag,
-    }
-    return (bytes(vb), len(used), idxs, mat)
 
 
 # ---- pictures and sky domes made by formula ----
