@@ -84,8 +84,8 @@ struct StageTitleSpec {
 // Stage Select banner titles composed at startup directly from DOA4's own Sheet 8 pair-1 font glyphs and palette.
 inline constexpr std::array<StageTitleSpec, 4> kTitleSpecs = {{
     {0x7Eu, "DOA2U RANDOM"},
-    {0x40u, "FROZEN PEAKS"},
-    {0x43u, "NEW ZACK ISLAND"},
+    {0x40u, "THE WHITE STORM"},
+    {0x43u, "THE ISLAND"},
     {0x44u, "THE AQUARIUM"},
 }};
 

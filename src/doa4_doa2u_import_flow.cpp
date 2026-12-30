@@ -966,8 +966,8 @@ namespace {
 
 // What the player calls a stage of doa2u_stages::kStageNames.
 std::string StageTitle(const std::string& name) {
-  if (name == "frozen_peaks") return "Frozen Peaks";
-  if (name == "new_zack_island") return "New Zack Island";
+  if (name == "frozen_peaks") return "The White Storm";
+  if (name == "new_zack_island") return "The Island";
   if (name == "aquarium") return "The Aquarium";
   return name;
 }

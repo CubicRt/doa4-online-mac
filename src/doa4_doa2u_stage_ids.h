@@ -45,13 +45,13 @@ struct Doa2uStageSpec {
 };
 
 inline constexpr std::array<Doa2uStageSpec, 5> kDoa2uStageRegistry = {{
-    {kVirtualFrozenPeaksUpper, "frozen_peaks", u"FROZEN PEAKS", u"UPPER: BLIZZARD", u"FROZEN PEAKS - BLIZZARD",
+    {kVirtualFrozenPeaksUpper, "frozen_peaks", u"THE WHITE STORM", u"UPPER: BLIZZARD", u"THE WHITE STORM - BLIZZARD",
      kVirtualFrozenPeaksUpper, 0u, true},
-    {kVirtualFrozenPeaksClear, "frozen_peaks", u"FROZEN PEAKS", u"UPPER: CLEAR", u"FROZEN PEAKS - CLEAR",
+    {kVirtualFrozenPeaksClear, "frozen_peaks", u"THE WHITE STORM", u"UPPER: CLEAR", u"THE WHITE STORM - CLEAR",
      kVirtualFrozenPeaksUpper, 1u, true},
-    {kVirtualFrozenPeaksLower, "frozen_peaks", u"FROZEN PEAKS", u"LOWER: BLUE CAVE", u"FROZEN PEAKS - LOWER",
+    {kVirtualFrozenPeaksLower, "frozen_peaks", u"THE WHITE STORM", u"LOWER: BLUE CAVE", u"THE WHITE STORM - LOWER",
      kVirtualFrozenPeaksUpper, 2u, true},
-    {kVirtualNewZackIsland, "new_zack_island", u"NEW ZACK ISLAND", nullptr, u"NEW ZACK ISLAND",
+    {kVirtualNewZackIsland, "new_zack_island", u"THE ISLAND", nullptr, u"THE ISLAND",
      kVirtualNewZackIsland, 0u, false},
     {kVirtualAquarium, "aquarium", u"THE AQUARIUM", nullptr, u"THE AQUARIUM",
      kVirtualAquarium, 0u, false},

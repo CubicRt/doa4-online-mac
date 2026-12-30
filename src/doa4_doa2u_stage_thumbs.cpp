@@ -883,16 +883,25 @@ int BannerKerningGap(char prev, char cur) {
     case ('A' << 8) | 'W':
     case ('F' << 8) | 'A':
       return 0;
+    case ('T' << 8) | 'H':
+    case ('T' << 8) | 'O':
+    case ('T' << 8) | 'E':
     case ('D' << 8) | 'O':
     case ('O' << 8) | 'A':
     case ('A' << 8) | '2':
     case ('2' << 8) | 'U':
-    case ('A' << 8) | 'C':
-    case ('Q' << 8) | 'U':
+    case ('R' << 8) | 'A':
     case ('A' << 8) | 'R':
-    case ('T' << 8) | 'H':
-    case ('R' << 8) | 'O':
+    case ('A' << 8) | 'Q':
+    case ('Q' << 8) | 'U':
+    case ('S' << 8) | 'T':
+    case ('S' << 8) | 'L':
     case ('O' << 8) | 'R':
+    case ('R' << 8) | 'O':
+    case ('R' << 8) | 'M':
+    case ('A' << 8) | 'C':
+    case ('A' << 8) | 'D':
+    case ('A' << 8) | 'N':
     case ('K' << 8) | 'S':
     case ('E' << 8) | 'A':
     case ('A' << 8) | 'K':
@@ -908,14 +917,14 @@ std::pair<uint32_t, uint32_t> BannerGlyphTrimBounds(const BannerGlyph& g) {
   for (uint32_t y = 0u; y < 32u; ++y) {
     for (uint32_t x = 0u; x < g.width; ++x) {
       const size_t idx = size_t(y) * g.width + x;
-      if (g.alpha[idx] > 90.0f && g.lum[idx] > 90.0f) {
+      if (g.alpha[idx] > 95.0f && g.lum[idx] > 95.0f) {
         if (x < lo) lo = x;
         if (x + 1u > hi) hi = x + 1u;
       }
     }
   }
   if (lo >= hi) return {0u, g.width};
-  return {lo > 0u ? lo - 1u : 0u, std::min(g.width, hi + 1u)};
+  return {lo, hi};
 }
 
 }  // namespace
@@ -1028,37 +1037,36 @@ std::string AppendTitleBannersToStageXpr(std::vector<uint8_t>* xpr, std::span<co
   std::vector<uint8_t> atlas_indices(size_t(kTitleAtlasWidth) * kTitleAtlasHeight, 0u);
   for (size_t row = 0u; row < specs.size(); ++row) {
     const std::string_view text = specs[row].text;
-    struct Placed { int gx; const BannerGlyph* g; uint32_t x0, x1; };
+    struct Placed { int gx; const BannerGlyph* g; };
     std::vector<Placed> placed;
     int cur_x = 0;
     for (size_t i = 0u; i < text.size(); ++i) {
       const char ch = text[i];
       if (ch == ' ') {
-        cur_x += 11;
+        cur_x += 10;
         continue;
       }
       if (static_cast<unsigned char>(ch) >= 128u || glyphs[uint8_t(ch)].width == 0u) {
         return std::string("unsupported glyph in stage title banner: ") + ch;
       }
       const BannerGlyph& g = glyphs[uint8_t(ch)];
-      const auto [x0, x1] = BannerGlyphTrimBounds(g);
+      const auto [lo, hi] = BannerGlyphTrimBounds(g);
       if (i > 0u && text[i - 1u] != ' ') {
         cur_x += BannerKerningGap(text[i - 1u], ch);
       }
-      placed.push_back({cur_x, &g, x0, x1});
-      cur_x += static_cast<int>(x1 - x0);
+      placed.push_back({cur_x - static_cast<int>(lo), &g});
+      cur_x += static_cast<int>(hi - lo);
     }
     const int ox = (static_cast<int>(kTitleBannerWidth) - cur_x) / 2;
 
     std::vector<float> fg_l(size_t(kTitleBannerHeight) * kTitleBannerWidth, 0.0f);
     std::vector<float> fg_a(size_t(kTitleBannerHeight) * kTitleBannerWidth, 0.0f);
     for (const Placed& pl : placed) {
-      const uint32_t gw = pl.x1 - pl.x0;
       for (uint32_t y = 0u; y < kTitleBannerHeight; ++y) {
-        for (uint32_t dx = 0u; dx < gw; ++dx) {
-          const int tx = ox + pl.gx + static_cast<int>(dx);
+        for (uint32_t x = 0u; x < pl.g->width; ++x) {
+          const int tx = ox + pl.gx + static_cast<int>(x);
           if (tx < 0 || tx >= static_cast<int>(kTitleBannerWidth)) continue;
-          const size_t si = size_t(y) * pl.g->width + (pl.x0 + dx);
+          const size_t si = size_t(y) * pl.g->width + x;
           const size_t di = size_t(y) * kTitleBannerWidth + static_cast<size_t>(tx);
           if (pl.g->alpha[si] > fg_a[di]) {
             fg_l[di] = pl.g->lum[si];
