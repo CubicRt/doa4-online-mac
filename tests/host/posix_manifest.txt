@@ -224,7 +224,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !rb_fiber | windows header: tests/host/rb_fiber_host_test.cpp:49 windows.h
 !rb_judge | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\xxHash
 !rb_judge_point | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\xxHash
-!rb_judge_walk | windows header: tests/host/rb_judge_walk_host_test.cpp:20 windows.h
+!rb_judge_walk | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\xxHash
 !rb_list_log | other: multi-step build (2 compile lines)
 !rb_park | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !rb_rewind | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
