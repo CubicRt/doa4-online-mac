@@ -186,14 +186,6 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     active_capture_.reset();
     capture_pending_.store(false, std::memory_order_release);
   }
-  uint32_t wakeup_ev = ui_wakeup_event_.load(std::memory_order_acquire);
-  if (!ShouldPostUiWakeupEvent(wakeup_ev)) {
-    wakeup_ev = SDL_RegisterEvents(1);
-    if (ShouldPostUiWakeupEvent(wakeup_ev)) {
-      ui_wakeup_event_.store(wakeup_ev, std::memory_order_release);
-    }
-  }
-  ui_wakeup_active_.store(ShouldPostUiWakeupEvent(wakeup_ev), std::memory_order_release);
   in_present_ = false;
   logged_backend_ = false;
   g_active_driver.store(this, std::memory_order_release);
@@ -1296,13 +1288,16 @@ bool Doa4NativeGraphicsDriver::DispatchCaptureRequest(const std::shared_ptr<Pend
   DOA4_RB_WAIT(4);
   std::lock_guard<std::mutex> caller_lock(capture_caller_mutex_);
   {
-    std::unique_lock<std::mutex> lock(capture_mutex_);
+    std::lock_guard<std::mutex> lock(capture_mutex_);
     if (capture_shutdown_ || !capture_device_ready_) {
       return false;
     }
     active_capture_ = req;
     capture_pending_.store(true, std::memory_order_release);
-    WakeUiLoop();
+  }
+  WakeUiLoop();
+  {
+    std::unique_lock<std::mutex> lock(capture_mutex_);
     capture_cv_.wait_for(lock, std::chrono::milliseconds(2000),
                          [&]() { return req->done || capture_shutdown_; });
     if (!req->done) {
