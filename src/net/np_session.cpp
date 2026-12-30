@@ -3706,7 +3706,12 @@ REX_HOOK_RAW(sub_824F4498) {
       allows = false;
     }
 #if defined(DOA4_ROLLBACK)
-    if (doa4::np::TakeRbSceneDiscontinuity() || doa4::rpo::rollback::TakeSceneDiscontinuity()) allows = false;
+    // Drain rollback discontinuity flags without forcing allows=false: rollback Load* -> DrainGpu() ->
+    // unlocked::OnDrainGpu() already clears s.caps[*], so the first post-rollback live tick T cleanly stands down
+    // via StandDown::kNoPrevTick (zero cross-rollback extrapolation) while still capturing T so T+1 resumes unlocked
+    // prediction immediately instead of losing 3 consecutive frames per rollback via the 2-frame scene gate.
+    (void)doa4::np::TakeRbSceneDiscontinuity();
+    (void)doa4::rpo::rollback::TakeSceneDiscontinuity();
 #endif
     if (rex::gpu::unlocked::Instrumented()) {
       static uint64_t prev_sig = UINT64_MAX;

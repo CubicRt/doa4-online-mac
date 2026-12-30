@@ -271,21 +271,37 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(100, 101, 2, 17, &ema);  // raw_ahead = 100 - 99 - 0.51 = 0.49
   CHECK(us == 16667);
 
-  // Genuinely behind peer (<= -0.75f): gentle 16000 us catch-up (~62.5 Hz).
+  // Mildly behind peer (-0.75f < ema <= -0.45f, e.g. 1-frame round-transition hitch at 120 ms RTT):
+  // gentle catch-up (16367..16617 us, ~60.2-61.1 Hz, never below 60 FPS).
+  ema = -0.60f;
+  us = ComputeFramePaceUs(100, 100, 3, 120, &ema);  // raw_ahead = 100 - 97 - 3.60 = -0.60
+  CHECK(us >= 16367 && us <= 16617);
+
+  // Genuinely behind peer (<= -0.75f): 16000 us catch-up (~62.5 Hz).
   ema = -1.5f;
   us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
   CHECK(us == 16000);
 
-  // +1.68 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): still inside wide deadband (-0.75, +2.50)
-  // so normal Tag variance never slows the 60 Hz clock!
-  ema = 1.68f;
-  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  // 1v1 synced upper deadband (+1.00f < +1.25f): still exact 16667 us (no mutual braking under quantization + jitter).
+  ema = 1.00f;
+  us = ComputeFramePaceUs(100, 100, 2, 33, &ema);  // raw_ahead = 100 - 98 - 1.0 = +1.00
   CHECK(us == 16667);
 
-  // +3.0 frames ahead (ema >= 2.50): gentle braking above 16667 us, capped at +500 us (17167 us, >= 58.25 Hz).
+  // 1v1 mildly ahead (+1.68f in [+1.25f, +2.50f)): gentle micro-brake (16707..16792 us, >= 59.55 Hz) so a peer ahead
+  // of a VSync-capped opponent still converges; multi-peer Tag holds exact 16667 us up to +2.50f.
+  ema = 1.68f;
+  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us >= 16707 && us <= 16792);
+  {
+    const std::array<PeerPaceSample, 2> tag_peers = {{{99u, 44u}, {99u, 44u}}};
+    float tag_ema = 1.68f;
+    CHECK(ComputeFramePaceUs(100u, tag_peers, 2u, &tag_ema) == 16667);
+  }
+
+  // +3.0 frames ahead (ema >= 2.50): gentle braking above micro-brake band, capped at +500 us (17167 us, >= 58.25 Hz).
   ema = 3.0f;
   us = ComputeFramePaceUs(100, 98, 2, 33, &ema);  // raw_ahead = 100 - 96 - 1.0 = 3.0
-  CHECK(us > 16667 && us < 17167);
+  CHECK(us > 16792 && us < 17167);
 
   // +4.0 frames ahead: brakes harder than +3.0f, still <= 17167 us.
   ema = 4.0f;

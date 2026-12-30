@@ -105,6 +105,7 @@ struct Carrier::Impl {
     bool blocked_logged = false;       // "path <n> relay (blocked)" written in this room
     bool port_learned_logged = false;  // "path <n> direct port learned" written for the current server_ep
     bool diff_ip_logged = false;       // "path <n> direct probe from different ip" written for the current server_ep
+    bool relay_faster_logged = false;  // "path <n> keeping relay (...)" written while direct is slower than relay
     uint32_t probes = 0, answers = 0, sent = 0, received = 0;  // for the room-end line
     uint32_t last_rx_ms = 0;       // carrier clock when last authenticated datagram arrived from this member
     bool rx_ever = false;
@@ -718,11 +719,20 @@ void Carrier::Impl::DirectLocked(const Endpoint& from, std::span<const uint8_t> 
       ++c.direct_answers;
       ++m.answers;
       MemberNow(m, now);
+      const auto direct_med = m.direct_rtt.Median(PingTable::kMinAnswers);
+      const auto relay_med = m.relay_rtt.Median(PingTable::kMinAnswers);
+      const bool prefer_direct = ShouldPreferDirectOverRelay(direct_med, relay_med);
       const uint32_t switches = m.path.Switches();
-      m.path.OnDirectAnswer(now);
+      m.path.OnDirectAnswer(now, prefer_direct);
       if (m.path.Switches() != switches) {
         ++c.switches;
+        m.relay_faster_logged = false;
         lines->push_back("path " + std::to_string(x->from) + " direct (3 answers)");
+      } else if (!prefer_direct && m.path.Current() == Path::kRelay && !m.relay_faster_logged) {
+        m.relay_faster_logged = true;
+        lines->push_back("path " + std::to_string(x->from) + " keeping relay (direct " + std::to_string(*direct_med) +
+                         "ms >= relay " + std::to_string(*relay_med) + "ms + " +
+                         std::to_string(kDirectWorseThanRelayMarginMs) + "ms)");
       }
       return;
     }

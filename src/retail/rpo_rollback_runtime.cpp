@@ -705,8 +705,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       if (const auto again = doa4::rpo::live::LobbyReplayRewind(plan->load_cut_tick); !again.empty()) {
         std::string types;
         for (const uint8_t t : again) types += (types.empty() ? "" : " ") + std::to_string(t);
-        REXLOG_INFO("[doa4][RPO] rb lobby: {} datagram(s) undone by the load {} -> {}, given to the game again (types {})",
-                    again.size(), current_tick, plan->load_cut_tick, types);
+        REXLOG_DEBUG("[doa4][RPO] rb lobby: {} datagram(s) undone by the load {} -> {}, given to the game again (types {})",
+                     again.size(), current_tick, plan->load_cut_tick, types);
       }
       uint32_t local_sent_max = 0;
       bool after_hold = false;
