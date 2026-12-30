@@ -728,11 +728,16 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
                                         D3dBlob** code,
                                         D3dBlob** error_msgs);
 
-// D3DCOMPILE_OPTIMIZATION_LEVEL0/1 from Windows SDK d3dcompiler.h:
-// LEVEL1 (0u) is the default FXC optimization level; LEVEL0 (1u << 14u) avoids multi-second
-// stalls on irreducible while(pc) state-machine fallbacks during cold shader compiles.
+// D3DCOMPILE_* flags from Windows SDK d3dcompiler.h:
+// LEVEL1 (0u) is the default FXC optimization level for small shaders (< 8 KiB HLSL).
+// SKIP_OPTIMIZATION (1u << 2u) skips FXC's quadratic global SSA/CSE passes on large translated
+// shaders (>= 8 KiB HLSL) and irreducible CF state machines (cutting 1.8-2.5s cold stalls down to
+// tens of milliseconds while the GPU driver's D3D12 PSO compiler optimizes DXBC into native ISA);
+// LEVEL0 (1u << 14u) serves as an automatic fallback if SKIP_OPTIMIZATION fails.
+constexpr UINT kD3dCompileSkipOptimization = 1u << 2u;
 constexpr UINT kD3dCompileOptimizationLevel0 = 1u << 14u;
 constexpr UINT kD3dCompileOptimizationLevel1 = 0u;
+constexpr size_t kFastCompileHlslBytesThreshold = 8192u;
 
 PFN_D3DCompile LoadOsD3dCompile() noexcept {
   static std::once_flag s_once;
@@ -1138,10 +1143,22 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
   D3dBlob* errors = nullptr;
   const char* target = (stage == XenosShaderStage::kVertex) ? "vs_5_1" : "ps_5_1";
   const UINT opt_flags =
-      use_opt_level_0 ? kD3dCompileOptimizationLevel0 : kD3dCompileOptimizationLevel1;
+      use_opt_level_0 ? kD3dCompileSkipOptimization : kD3dCompileOptimizationLevel1;
   compile_count_.fetch_add(1u, std::memory_order_relaxed);
-  const HRESULT hr = compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main",
-                                target, opt_flags, 0u, &code, &errors);
+  HRESULT hr = compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main",
+                          target, opt_flags, 0u, &code, &errors);
+  if (use_opt_level_0 && (FAILED(hr) || code == nullptr || code->vtbl == nullptr)) {
+    if (code != nullptr && code->vtbl != nullptr) {
+      code->vtbl->Release(code);
+      code = nullptr;
+    }
+    if (errors != nullptr && errors->vtbl != nullptr) {
+      errors->vtbl->Release(errors);
+      errors = nullptr;
+    }
+    hr = compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main", target,
+                    kD3dCompileOptimizationLevel0, 0u, &code, &errors);
+  }
 
   if (FAILED(hr) || code == nullptr || code->vtbl == nullptr) {
     if (errors != nullptr && errors->vtbl != nullptr && errors->vtbl->GetBufferPointer != nullptr) {
@@ -1345,10 +1362,12 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     return compiled;
   }
 
-  // Complex shaders (>= 24 KiB HLSL) with indexable temp arrays can stall FXC LEVEL1 for
-  // 500-950ms on cold compile; use LEVEL0 alongside irreducible CF state-machine shaders.
+  // Large translated shaders (>= 8 KiB HLSL) and irreducible CF state-machine fallbacks can stall
+  // FXC's global SSA optimizer for 1-2.5s on cold compile; use fast SKIP_OPTIMIZATION compile
+  // (with automatic LEVEL0 fallback) and let the GPU driver optimize DXBC at PSO creation time.
   const bool use_opt_level_0 =
-      translated.used_cf_state_machine || (translated.hlsl.size() >= 24576u);
+      translated.used_cf_state_machine ||
+      (translated.hlsl.size() >= kFastCompileHlslBytesThreshold);
   if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
                          use_opt_level_0)) {
     guard.Finish(compiled, false);

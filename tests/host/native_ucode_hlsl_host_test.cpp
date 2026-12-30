@@ -534,8 +534,8 @@ void TestAluSimultaneousVecScalarRw() {
   CHECK(res.ok);
   const size_t pos_vec = res.hlsl.find("float4 vec_res");
   const size_t pos_sca = res.hlsl.find("float sca_res");
-  const size_t pos_assign_vec = res.hlsl.find("r[0].xyz = vec_res");
-  const size_t pos_assign_sca = res.hlsl.find("r[0].w = sca_res");
+  const size_t pos_assign_vec = res.hlsl.find("r_0.xyz = vec_res");
+  const size_t pos_assign_sca = res.hlsl.find("r_0.w = sca_res");
   CHECK(pos_vec != std::string::npos);
   CHECK(pos_sca != std::string::npos);
   CHECK(pos_assign_vec != std::string::npos);
@@ -1021,8 +1021,8 @@ void TestCfLoopAndCondExecEnd() {
   CHECK(break_pos != std::string::npos);
   CHECK(close_pos != std::string::npos);
   CHECK(if_pos < break_pos && break_pos < close_pos);
-  // Second exec (reading r[1]) must follow the closing brace of the kCondExecEnd if block.
-  const size_t second_exec_pos = cee_res.hlsl.find("r[1]", close_pos == std::string::npos ? 0u : close_pos);
+  // Second exec (reading r_1) must follow the closing brace of the kCondExecEnd if block.
+  const size_t second_exec_pos = cee_res.hlsl.find("r_1", close_pos == std::string::npos ? 0u : close_pos);
   CHECK(second_exec_pos != std::string::npos);
   RecordCompiled("cf_cond_exec_end", XenosShaderStage::kVertex, cee_res);
 
@@ -1256,7 +1256,7 @@ void TestVfetchNoMemFullAndPatchedMini() {
   CHECK(Contains(res.hlsl, "vf_byte_addr = (int)vf_info[1].x + vf_idx * 32;"));
   // Patched mini inherits r[3].y + 0.5 from prev_full even though orig_dwords is a vfetch_mini,
   // and computes vf_local_base from vf_info[0].x and stride 36 bytes without overwriting vf_byte_addr.
-  CHECK(Contains(res.hlsl, "int vf_idx = (int)floor(r[3].y + 0.5);\n    int vf_local_base = (int)vf_info[0].x + vf_idx * 36;"));
+  CHECK(Contains(res.hlsl, "int vf_idx = (int)floor(r_3.y + 0.5);\n    int vf_local_base = (int)vf_info[0].x + vf_idx * 36;"));
   CHECK(Contains(res.hlsl, "int vf_off = vf_local_base + 16;"));
   // Unpatched minis still reference vf_byte_addr with offsets +12 and +20.
   CHECK(Contains(res.hlsl, "int vf_off = vf_byte_addr + 12;"));
@@ -1551,7 +1551,7 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
 }
 
 void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
-  CHECK(kTranslatorVersion == 7u);
+  CHECK(kTranslatorVersion == 8u);
   std::vector<RawCf> cfs = {
       MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
   };
@@ -2096,12 +2096,12 @@ void TestScalarClampedPsPatchedMiniAndXenosF16() {
 
     const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
     CHECK(res.ok);
-    CHECK(Contains(res.hlsl, "float sca_raw = (r[0].x + r[0].y);"));
+    CHECK(Contains(res.hlsl, "float sca_raw = (r_0.x + r_0.y);"));
     CHECK(Contains(res.hlsl, "float sca_res = saturate(sca_raw);"));
-    CHECK(Contains(res.hlsl, "r[1].x = sca_res;"));
+    CHECK(Contains(res.hlsl, "r_1.x = sca_res;"));
     CHECK(Contains(res.hlsl, "ps = sca_raw;"));
     // Unclamped scalar op still assigns ps = sca_res without sca_raw.
-    CHECK(Contains(res.hlsl, "r[1].z = sca_res;"));
+    CHECK(Contains(res.hlsl, "r_1.z = sca_res;"));
     CHECK(Contains(res.hlsl, "ps = sca_res;"));
     RecordCompiled("alu_clamped_scalar_ps_unclamped", XenosShaderStage::kVertex, res);
   }
@@ -2160,8 +2160,8 @@ void TestScalarClampedPsPatchedMiniAndXenosF16() {
 
     const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
     CHECK(res.ok);
-    // (a) pure ps update: sca_raw -> ps, no r[1] write in that block.
-    const size_t p_a = res.hlsl.find("float sca_raw = (r[0].x + r[0].y);");
+    // (a) pure ps update: sca_raw -> ps, no r_1 write in that block.
+    const size_t p_a = res.hlsl.find("float sca_raw = (r_0.x + r_0.y);");
     CHECK(p_a != std::string::npos);
     if (p_a != std::string::npos) {
       const size_t end_a = res.hlsl.find('}', p_a);
@@ -2169,10 +2169,10 @@ void TestScalarClampedPsPatchedMiniAndXenosF16() {
       if (end_a != std::string::npos) {
         const std::string blk_a = res.hlsl.substr(p_a, end_a - p_a);
         CHECK(Contains(blk_a, "ps = sca_raw;"));
-        CHECK(!Contains(blk_a, "r[1]."));
+        CHECK(!Contains(blk_a, "r_1."));
       }
     }
-    // (b) clamped kRetainPrev: float sca_res = saturate(ps); r[1].x = sca_res; no ps = assignment.
+    // (b) clamped kRetainPrev: float sca_res = saturate(ps); r_1.x = sca_res; no ps = assignment.
     const size_t p_b = res.hlsl.find("float sca_res = saturate(ps);");
     CHECK(p_b != std::string::npos);
     if (p_b != std::string::npos) {
@@ -2180,12 +2180,12 @@ void TestScalarClampedPsPatchedMiniAndXenosF16() {
       CHECK(end_b != std::string::npos);
       if (end_b != std::string::npos) {
         const std::string blk_b = res.hlsl.substr(p_b, end_b - p_b);
-        CHECK(Contains(blk_b, "r[1].x = sca_res;"));
+        CHECK(Contains(blk_b, "r_1.x = sca_res;"));
         CHECK(!Contains(blk_b, "ps ="));
       }
     }
     // (c) clamped scalar export to oC0.w: saturate(sca_raw) -> oC0.w, unclamped sca_raw -> ps.
-    const size_t p_c = res.hlsl.find("float sca_raw = (r[0].z + r[0].w);");
+    const size_t p_c = res.hlsl.find("float sca_raw = (r_0.z + r_0.w);");
     CHECK(p_c != std::string::npos);
     if (p_c != std::string::npos) {
       const size_t end_c = res.hlsl.find('}', p_c);
@@ -2799,6 +2799,121 @@ void TestComputeShaderConstVec4Count() {
   }
 }
 
+void TestFastCodegenScalarGprsBranchlessBswapAndVecMul() {
+  // 1) Non-relative VS with vfetch + dp4/dp3/dp2add/mul: scalar GPRs (no float4 r[...]),
+  //    branchless xe_bswap32 (zero if-branches), and vectorized xe_mul4/xe_mul3/xe_mul2.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 5u, MakeSeq({true, false, false, false, false}), true),
+    };
+    AluSpec dp4;
+    dp4.vec_op = AluVectorOpcode::kDp4;
+    dp4.vec_dst = 2u;
+    dp4.vec_mask = 0xFu;
+    dp4.s1_temp = true;
+    dp4.s1_reg = 1u;
+    dp4.s2_temp = false;
+    dp4.s2_reg = 0u;
+
+    AluSpec dp3;
+    dp3.vec_op = AluVectorOpcode::kDp3;
+    dp3.vec_dst = 3u;
+    dp3.vec_mask = 0xFu;
+    dp3.s1_temp = true;
+    dp3.s1_reg = 1u;
+    dp3.s2_temp = false;
+    dp3.s2_reg = 1u;
+
+    AluSpec dp2a;
+    dp2a.vec_op = AluVectorOpcode::kDp2Add;
+    dp2a.vec_dst = 4u;
+    dp2a.vec_mask = 0xFu;
+    dp2a.s1_temp = true;
+    dp2a.s1_reg = 2u;
+    dp2a.s2_temp = true;
+    dp2a.s2_reg = 3u;
+    dp2a.s3_temp = false;
+    dp2a.s3_reg = 2u;
+
+    std::vector<RawInstr> body = {
+        MakeVfetch(false, 95u, 0u, 0u, 1u,
+                   MakeFetchDstSwiz(FetchDestinationSwizzle::kX, FetchDestinationSwizzle::kY,
+                                    FetchDestinationSwizzle::kZ, FetchDestinationSwizzle::kW),
+                   VertexFormat::k_32_32_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 4u, 0),
+        MakeAlu(dp4),
+        MakeAlu(dp3),
+        MakeAlu(dp2a),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 4u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 5u;
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    // Scalar GPRs emitted; no array declaration that would trigger FXC x0[] spilling.
+    CHECK(Contains(res.hlsl, "float4 r_0 = float4(0.0, 0.0, 0.0, 0.0);"));
+    CHECK(!Contains(res.hlsl, "float4 r["));
+    // Branchless xe_bswap32 (no if-statements inside xe_bswap32).
+    const size_t bs_pos = res.hlsl.find("uint xe_bswap32(");
+    CHECK(bs_pos != std::string::npos);
+    if (bs_pos != std::string::npos) {
+      const size_t bs_end = res.hlsl.find('}', bs_pos);
+      CHECK(bs_end != std::string::npos);
+      if (bs_end != std::string::npos) {
+        const std::string bs_body = res.hlsl.substr(bs_pos, bs_end - bs_pos);
+        CHECK(!Contains(bs_body, "if ("));
+        CHECK(Contains(bs_body, "mode == 1u || mode == 2u"));
+        CHECK(Contains(bs_body, "mode >= 2u"));
+      }
+    }
+    // Vectorized xe_mul4/3/2 and dot()-based dp4/dp3/dp2add.
+    CHECK(Contains(res.hlsl, "((a == 0.0) || (b == 0.0)) ? 0.0 : (a * b)"));
+    CHECK(Contains(res.hlsl, "dot(xe_mul4("));
+    CHECK(Contains(res.hlsl, "dot(xe_mul3("));
+    CHECK(Contains(res.hlsl, "dot(xe_mul2("));
+    RecordCompiled("fast_codegen_scalar_gprs_branchless_bswap_vecmul", XenosShaderStage::kVertex,
+                   res);
+  }
+
+  // 2) Relative temp register indexing (s1_rel) must still emit array `float4 r[N];`.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 2u, MakeSeq({false, false}), true),
+    };
+    AluSpec rel_alu;
+    rel_alu.vec_op = AluVectorOpcode::kAdd;
+    rel_alu.vec_dst = 1u;
+    rel_alu.vec_dst_rel = true;
+    rel_alu.vec_mask = 0xFu;
+    rel_alu.s1_temp = true;
+    rel_alu.s1_reg = 0u | 0x40u;  // bit 6 = relative temp (r[0 + aL])
+    rel_alu.s2_temp = false;
+    rel_alu.s2_reg = 0u;
+
+    std::vector<RawInstr> body = {
+        MakeAlu(rel_alu),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 4u;
+
+    const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
+    CHECK(res.ok);
+    CHECK(Contains(res.hlsl, "float4 r["));
+    CHECK(Contains(res.hlsl, "r[clamp(0 + aL,"));
+    RecordCompiled("fast_codegen_rel_temp_keeps_array", XenosShaderStage::kVertex, res);
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -2902,6 +3017,7 @@ int main() {
   TestPsClampToBorderEmulation();
   TestAcyclicDagCfAndBranchlessTexSwiz();
   TestComputeShaderConstVec4Count();
+  TestFastCodegenScalarGprsBranchlessBswapAndVecMul();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

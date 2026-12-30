@@ -717,6 +717,69 @@ void TestIrreducibleOptLevel0Fallback() {
   CHECK(compiled.dxbc == dxbc_o0);
 }
 
+void TestLargeHlslFastCompileThreshold() {
+  // Build a straight-line VS (no CF state machine) whose translated HLSL exceeds the 8 KiB
+  // fast-compile threshold so GetOrCompile takes the SKIP_OPTIMIZATION path.
+  auto make_alu_add = [](uint32_t dst_reg, uint32_t s0_reg, uint32_t s1_reg) {
+    RawInstr ins;
+    ins.d0 = (dst_reg & 0x3Fu) | (0xFu << 16u) |
+             (static_cast<uint32_t>(AluScalarOpcode::kRetainPrev) << 26u);
+    ins.d1 = 0u;
+    ins.d2 = (s0_reg & 0xFFu) | ((s1_reg & 0xFFu) << 8u) |
+             (static_cast<uint32_t>(AluVectorOpcode::kAdd) << 24u) | (1u << 29u) | (1u << 30u);
+    return ins;
+  };
+
+  constexpr uint32_t kExecChunks = 32u;  // 32 * 6 = 192 ALU instructions -> ~12 KiB HLSL.
+  constexpr uint32_t kInstrsPerChunk = 6u;
+  const uint32_t cf_triples = (kExecChunks + 1u + 1u) / 2u;  // +1 final export chunk, rounded up.
+  std::vector<RawCf> cfs;
+  cfs.reserve(kExecChunks + 1u);
+  std::vector<RawInstr> body;
+  body.reserve(kExecChunks * kInstrsPerChunk + 1u);
+
+  for (uint32_t c = 0u; c < kExecChunks; ++c) {
+    const uint32_t addr = cf_triples + static_cast<uint32_t>(body.size());
+    cfs.push_back(MakeCfExec(addr, kInstrsPerChunk, 0u, false));
+    for (uint32_t k = 0u; k < kInstrsPerChunk; ++k) {
+      body.push_back(make_alu_add(1u, 1u, 0u));
+    }
+  }
+  cfs.push_back(MakeCfExec(cf_triples + static_cast<uint32_t>(body.size()), 1u, 0u, true));
+  body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u));
+
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  doa4::native_render::XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kVertex;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u;
+  const doa4::native_render::TranslatedHlslResult tr =
+      doa4::native_render::TranslateXenosUcodeToHlsl(in);
+  CHECK(tr.ok);
+  CHECK(!tr.used_cf_state_machine);
+  CHECK(tr.hlsl.size() >= 8192u);
+
+  NativeShaderCache cache;
+  cache.SetCacheDirectory({});
+  std::vector<uint8_t> dxbc_fast;
+  std::vector<uint8_t> dxbc_opt;
+  std::string err;
+  CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_fast, err, true));
+  CHECK(dxbc_fast.size() >= 4u && std::memcmp(dxbc_fast.data(), "DXBC", 4u) == 0);
+  CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_opt, err, false));
+  CHECK(dxbc_opt.size() >= 4u && std::memcmp(dxbc_opt.data(), "DXBC", 4u) == 0);
+
+  ParsedGuestShader parsed;
+  parsed.stage = XenosShaderStage::kVertex;
+  parsed.host_ucode_dwords = ucode;
+  parsed.ucode_hash = ComputeSha256(ucode.data(), ucode.size() * sizeof(uint32_t));
+  parsed.sq_program_cntl = 2u;
+  const CompiledTier2Shader compiled = cache.GetOrCompile(parsed, nullptr, 0u, false, false, {});
+  CHECK(compiled.ok);
+  CHECK(compiled.dxbc == dxbc_fast);
+}
+
 ParsedGuestShader MakeDistinctSyntheticPs(uint32_t tf_slot) {
   const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
                                              FetchDestinationSwizzle::kY,
@@ -1246,6 +1309,7 @@ int main() {
   TestParseGuestShaderRuntimeObjectVsAndPs();
   TestDiskCacheRoundtripAndCorruption();
   TestIrreducibleOptLevel0Fallback();
+  TestLargeHlslFastCompileThreshold();
   TestConcurrentGetOrCompileDeduplicatesSameKey();
   TestConcurrentGetOrCompileDistinctShadersParallel();
   TestShaderVariantManifestRoundtripAndGuards();

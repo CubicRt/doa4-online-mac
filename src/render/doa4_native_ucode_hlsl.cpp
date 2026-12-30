@@ -402,6 +402,7 @@ struct PreScanState {
   bool has_cond_exec_end = false;
   bool uses_a0 = false;
   bool uses_aL = false;
+  bool uses_rel_temp = false;
   bool uses_p0 = false;
   bool uses_ps = false;
   bool uses_discard = false;
@@ -558,6 +559,9 @@ void TrackAluHelpers(const AluInstruction& op, PreScanState& st) {
   }
   if (op.IsVectorDestRelative() || op.IsScalarDestRelative()) {
     st.uses_aL = true;
+    if (!op.IsExport()) {
+      st.uses_rel_temp = true;
+    }
   }
   const uint32_t vcnt = GetVecOpCount(vop);
   for (uint32_t i = 1; i <= vcnt; ++i) {
@@ -566,6 +570,7 @@ void TrackAluHelpers(const AluInstruction& op, PreScanState& st) {
       BumpReg(st, AluInstruction::GetSrcTempReg(reg));
       if (AluInstruction::IsSrcTempRelative(reg)) {
         st.uses_aL = true;
+        st.uses_rel_temp = true;
       }
     }
   }
@@ -577,6 +582,7 @@ void TrackAluHelpers(const AluInstruction& op, PreScanState& st) {
       BumpReg(st, AluInstruction::GetSrcTempReg(reg));
       if (AluInstruction::IsSrcTempRelative(reg)) {
         st.uses_aL = true;
+        st.uses_rel_temp = true;
       }
     }
   }
@@ -737,6 +743,7 @@ bool RunPreScan(const XenosShaderTranslateInput& input,
             }
             if (((!vf.is_mini || vf.recompute_local_addr) && vf.src_rel) || vf.dst_rel) {
               st.uses_aL = true;
+              st.uses_rel_temp = true;
             }
             st.uses_vfetch = true;
             if (vf.uses_memory) {
@@ -759,6 +766,7 @@ bool RunPreScan(const XenosShaderTranslateInput& input,
             BumpReg(st, top.GetSrcReg());
             if (top.IsSrcRelative() || top.IsDestRelative()) {
               st.uses_aL = true;
+              st.uses_rel_temp = true;
             }
             if (fcode == FetchOpcode::kSetTextureLOD ||
                 fcode == FetchOpcode::kSetTextureGradientsHorz ||
@@ -923,8 +931,14 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
     ss << "float xe_mul(float a, float b) {\n"
        << "  return (a == 0.0 || b == 0.0) ? 0.0 : (a * b);\n"
        << "}\n"
+       << "float2 xe_mul2(float2 a, float2 b) {\n"
+       << "  return ((a == 0.0) || (b == 0.0)) ? 0.0 : (a * b);\n"
+       << "}\n"
+       << "float3 xe_mul3(float3 a, float3 b) {\n"
+       << "  return ((a == 0.0) || (b == 0.0)) ? 0.0 : (a * b);\n"
+       << "}\n"
        << "float4 xe_mul4(float4 a, float4 b) {\n"
-       << "  return float4(xe_mul(a.x, b.x), xe_mul(a.y, b.y), xe_mul(a.z, b.z), xe_mul(a.w, b.w));\n"
+       << "  return ((a == 0.0) || (b == 0.0)) ? 0.0 : (a * b);\n"
        << "}\n";
   }
   if (st.uses_muls_prev2) {
@@ -1048,13 +1062,9 @@ void EmitHelpers(std::ostringstream& ss, const PreScanState& st) {
   }
   if (st.uses_bswap) {
     ss << "uint xe_bswap32(uint v, uint mode) {\n"
-       << "  if (mode == 1u) return ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);\n"
-       << "  if (mode == 2u) {\n"
-       << "    v = ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);\n"
-       << "    return (v >> 16u) | (v << 16u);\n"
-       << "  }\n"
-       << "  if (mode == 3u) return (v >> 16u) | (v << 16u);\n"
-       << "  return v;\n"
+       << "  uint b16 = ((v & 0x00FF00FFu) << 8u) | ((v >> 8u) & 0x00FF00FFu);\n"
+       << "  v = (mode == 1u || mode == 2u) ? b16 : v;\n"
+       << "  return (mode >= 2u) ? ((v >> 16u) | (v << 16u)) : v;\n"
        << "}\n"
        << "float xe_unpack_bits(uint word, uint off, uint width, bool is_signed, bool is_int, uint rf_mode) {\n"
        << "  uint u = (word >> off) & ((1u << width) - 1u);\n"
@@ -1161,6 +1171,13 @@ std::string FormatRegIndex(uint32_t reg, bool rel, uint32_t num_regs) {
   return s.str();
 }
 
+std::string FormatTempReg(uint32_t reg, bool rel, const PreScanState& st) {
+  if (!st.uses_rel_temp) {
+    return "r_" + std::to_string(std::min<uint32_t>(reg, st.num_regs - 1u));
+  }
+  return "r[" + FormatRegIndex(reg, rel, st.num_regs) + "]";
+}
+
 std::string FormatConstIndex(uint32_t reg, bool rel, bool use_a0) {
   if (!rel) {
     return std::to_string(reg & 0xFFu);
@@ -1180,7 +1197,7 @@ std::string FormatSwizStr(uint32_t swiz, uint32_t count) {
 
 std::string FormatAluOperand(const AluInstruction& op,
                              size_t idx,
-                             uint32_t num_regs,
+                             const PreScanState& st,
                              bool force_scalar_comp,
                              uint32_t scalar_comp_slot) {
   const bool is_temp = op.IsSrcTemp(idx);
@@ -1191,7 +1208,7 @@ std::string FormatAluOperand(const AluInstruction& op,
     const uint32_t ridx = AluInstruction::GetSrcTempReg(raw_reg);
     const bool rrel = AluInstruction::IsSrcTempRelative(raw_reg);
     do_abs = AluInstruction::IsSrcTempValueAbsolute(raw_reg);
-    base = "r[" + FormatRegIndex(ridx, rrel, num_regs) + "]";
+    base = FormatTempReg(ridx, rrel, st);
   } else {
     const bool crel = op.IsSrcConstAddressed(idx);
     do_abs = op.HasAbsConstants();
@@ -1222,11 +1239,9 @@ std::string FormatVecExpr(const AluInstruction& op,
                           std::string& kill_pre,
                           std::string& side_eff) {
   const AluVectorOpcode vop = op.GetVectorOpcode();
-  const std::string s0 = FormatAluOperand(op, 1, st.num_regs, false, 0u);
-  const std::string s1 =
-      GetVecOpCount(vop) >= 2u ? FormatAluOperand(op, 2, st.num_regs, false, 0u) : "";
-  const std::string s2 =
-      GetVecOpCount(vop) >= 3u ? FormatAluOperand(op, 3, st.num_regs, false, 0u) : "";
+  const std::string s0 = FormatAluOperand(op, 1, st, false, 0u);
+  const std::string s1 = GetVecOpCount(vop) >= 2u ? FormatAluOperand(op, 2, st, false, 0u) : "";
+  const std::string s2 = GetVecOpCount(vop) >= 3u ? FormatAluOperand(op, 3, st, false, 0u) : "";
 
   switch (vop) {
     case AluVectorOpcode::kAdd:
@@ -1260,15 +1275,12 @@ std::string FormatVecExpr(const AluInstruction& op,
     case AluVectorOpcode::kCndGt:
       return "((" + s0 + " > 0.0) ? " + s1 + " : " + s2 + ")";
     case AluVectorOpcode::kDp4:
-      return "((xe_mul(" + s0 + ".x, " + s1 + ".x) + xe_mul(" + s0 + ".y, " + s1 +
-             ".y) + xe_mul(" + s0 + ".z, " + s1 + ".z) + xe_mul(" + s0 + ".w, " + s1 +
-             ".w)).xxxx)";
+      return "(dot(xe_mul4(" + s0 + ", " + s1 + "), float4(1.0, 1.0, 1.0, 1.0)).xxxx)";
     case AluVectorOpcode::kDp3:
-      return "((xe_mul(" + s0 + ".x, " + s1 + ".x) + xe_mul(" + s0 + ".y, " + s1 +
-             ".y) + xe_mul(" + s0 + ".z, " + s1 + ".z)).xxxx)";
+      return "(dot(xe_mul3(" + s0 + ".xyz, " + s1 + ".xyz), float3(1.0, 1.0, 1.0)).xxxx)";
     case AluVectorOpcode::kDp2Add:
-      return "((xe_mul(" + s0 + ".x, " + s1 + ".x) + xe_mul(" + s0 + ".y, " + s1 + ".y) + " +
-             s2 + ".x).xxxx)";
+      return "((dot(xe_mul2(" + s0 + ".xy, " + s1 + ".xy), float2(1.0, 1.0)) + " + s2 +
+             ".x).xxxx)";
     case AluVectorOpcode::kCube: {
       // operands[0] carries .zzxy: x=cube_z, z=cube_x, w=cube_y.
       std::ostringstream e;
@@ -1338,8 +1350,8 @@ std::string FormatScaExpr(const AluInstruction& op,
     const bool crel = op.IsSrcConstAddressed(3);
     a = "c[" + FormatConstIndex(op.GetSrcReg(3), crel, op.IsConstAddressRegisterRelative()) + "]." +
         kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 3u)];
-    b = "r[" + std::to_string(std::min<uint32_t>(op.GetScalarConstRegOpSrcTempReg(), st.num_regs - 1u)) +
-        "]." + kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 0u)];
+    b = FormatTempReg(op.GetScalarConstRegOpSrcTempReg(), false, st) + "." +
+        kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 0u)];
     if (op.HasAbsConstants()) {
       a = "abs(" + a + ")";
       b = "abs(" + b + ")";
@@ -1349,9 +1361,9 @@ std::string FormatScaExpr(const AluInstruction& op,
       b = "-(" + b + ")";
     }
   } else {
-    a = FormatAluOperand(op, 3, st.num_regs, true, 3u);
+    a = FormatAluOperand(op, 3, st, true, 3u);
     if (ScaOpUsesTwoComps(sop)) {
-      b = FormatAluOperand(op, 3, st.num_regs, true, 0u);
+      b = FormatAluOperand(op, 3, st, true, 0u);
     }
   }
 
@@ -1585,14 +1597,12 @@ void EmitAluInstruction(std::ostringstream& ss,
     }
   } else {
     if (vmask != 0u) {
-      const std::string dst =
-          "r[" + FormatRegIndex(op.GetVectorDest(), op.IsVectorDestRelative(), st.num_regs) + "]";
+      const std::string dst = FormatTempReg(op.GetVectorDest(), op.IsVectorDestRelative(), st);
       const std::string ms = FormatMask(vmask);
       ss << inner << dst << "." << ms << " = vec_res." << ms << ";\n";
     }
     if (smask != 0u) {
-      const std::string dst =
-          "r[" + FormatRegIndex(op.GetScalarDest(), op.IsScalarDestRelative(), st.num_regs) + "]";
+      const std::string dst = FormatTempReg(op.GetScalarDest(), op.IsScalarDestRelative(), st);
       const std::string ms = FormatMask(smask);
       if (ms.size() == 1u) {
         ss << inner << dst << "." << ms << " = sca_res;\n";
@@ -1647,8 +1657,8 @@ void EmitVfetchInstruction(std::ostringstream& ss,
       !vf.is_mini && (vf.uses_memory || st.force_addr_instrs.count(instr_idx) != 0u);
   if (emit_full_addr) {
     if (vf.stride_dwords != 0u) {
-      const std::string src_r = "r[" + FormatRegIndex(vf.src_reg, vf.src_rel, st.num_regs) + "]." +
-                                kCompChars[vf.src_swiz & 3u];
+      const std::string src_r =
+          FormatTempReg(vf.src_reg, vf.src_rel, st) + "." + kCompChars[vf.src_swiz & 3u];
       ss << inner << "int vf_idx = (int)floor(" << src_r
          << (vf.is_index_rounded ? " + 0.5" : "") << ");\n";
       ss << inner << "vf_byte_addr = (int)vf_info[" << host << "].x + vf_idx * "
@@ -1659,7 +1669,7 @@ void EmitVfetchInstruction(std::ostringstream& ss,
   }
 
   if (!vf.uses_memory) {
-    const std::string dst = "r[" + FormatRegIndex(vf.dst_reg, vf.dst_rel, st.num_regs) + "]";
+    const std::string dst = FormatTempReg(vf.dst_reg, vf.dst_rel, st);
     for (uint32_t c = 0; c < 4u; ++c) {
       const FetchDestinationSwizzle sw = GetFetchDestinationComponentSwizzle(vf.dst_swiz, c);
       if (sw == FetchDestinationSwizzle::k0) {
@@ -1675,8 +1685,8 @@ void EmitVfetchInstruction(std::ostringstream& ss,
   std::string base_addr_var = "vf_byte_addr";
   if (vf.is_mini && vf.recompute_local_addr) {
     if (vf.stride_dwords != 0u) {
-      const std::string src_r = "r[" + FormatRegIndex(vf.src_reg, vf.src_rel, st.num_regs) + "]." +
-                                kCompChars[vf.src_swiz & 3u];
+      const std::string src_r =
+          FormatTempReg(vf.src_reg, vf.src_rel, st) + "." + kCompChars[vf.src_swiz & 3u];
       ss << inner << "int vf_idx = (int)floor(" << src_r
          << (vf.is_index_rounded ? " + 0.5" : "") << ");\n";
       ss << inner << "int vf_local_base = (int)vf_info[" << host << "].x + vf_idx * "
@@ -1766,7 +1776,7 @@ void EmitVfetchInstruction(std::ostringstream& ss,
   }
 
   // Write dst components simultaneously via float4(...) when full mask, else masked.
-  const std::string dst = "r[" + FormatRegIndex(vf.dst_reg, vf.dst_rel, st.num_regs) + "]";
+  const std::string dst = FormatTempReg(vf.dst_reg, vf.dst_rel, st);
   uint32_t write_mask = 0u;
   std::string comps[4];
   for (uint32_t c = 0; c < 4u; ++c) {
@@ -1823,7 +1833,7 @@ void EmitTfetchInstruction(std::ostringstream& ss,
 
   const FetchOpcode fcode = top.GetOpcode();
   const uint32_t src_swz = top.GetSrcSwizzle();
-  const std::string src_reg = "r[" + FormatRegIndex(top.GetSrcReg(), top.IsSrcRelative(), st.num_regs) + "]";
+  const std::string src_reg = FormatTempReg(top.GetSrcReg(), top.IsSrcRelative(), st);
   const std::string sc_x = src_reg + "." + kCompChars[src_swz & 3u];
   const std::string sc_y = src_reg + "." + kCompChars[(src_swz >> 2u) & 3u];
   const std::string sc_z = src_reg + "." + kCompChars[(src_swz >> 4u) & 3u];
@@ -1844,7 +1854,7 @@ void EmitTfetchInstruction(std::ostringstream& ss,
   }
 
   const auto store_dst = [&](const std::string& val_name) {
-    const std::string dst = "r[" + FormatRegIndex(top.GetDest(), top.IsDestRelative(), st.num_regs) + "]";
+    const std::string dst = FormatTempReg(top.GetDest(), top.IsDestRelative(), st);
     for (uint32_t c = 0; c < 4u; ++c) {
       const FetchDestinationSwizzle sw = GetFetchDestinationComponentSwizzle(top.GetDestSwizzle(), c);
       if (sw == FetchDestinationSwizzle::kKeep) continue;
@@ -3061,22 +3071,31 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
   }
 
   // GPRs and implicit Xenos machine registers.
-  ss << "  float4 r[" << st.num_regs << "];\n"
-     << "  [unroll] for (uint ri = 0u; ri < " << st.num_regs << "u; ++ri) {\n"
-     << "    r[ri] = float4(0.0, 0.0, 0.0, 0.0);\n"
-     << "  }\n";
+  // Use scalar locals (r_0..r_N) whenever no instruction indexes GPRs dynamically so FXC keeps
+  // registers in SSA temporaries instead of spilling to dcl_indexableTemp x0[].
+  if (st.uses_rel_temp) {
+    ss << "  float4 r[" << st.num_regs << "];\n"
+       << "  [unroll] for (uint ri = 0u; ri < " << st.num_regs << "u; ++ri) {\n"
+       << "    r[ri] = float4(0.0, 0.0, 0.0, 0.0);\n"
+       << "  }\n";
+  } else {
+    for (uint32_t ri = 0u; ri < st.num_regs; ++ri) {
+      ss << "  float4 r_" << ri << " = float4(0.0, 0.0, 0.0, 0.0);\n";
+    }
+  }
   if (is_vs) {
-    ss << "  r[0] = float4((float)((int)vid + (int)flags.y), 0.0, 0.0, 0.0);\n";
+    ss << "  " << FormatTempReg(0u, false, st)
+       << " = float4((float)((int)vid + (int)flags.y), 0.0, 0.0, 0.0);\n";
   } else {
     for (const InterpInfo& in : st.ps_inputs) {
       if (in.reg_index < st.num_regs) {
-        ss << "  r[" << static_cast<uint32_t>(in.reg_index) << "] = in_p.in_"
+        ss << "  " << FormatTempReg(in.reg_index, false, st) << " = in_p.in_"
            << static_cast<uint32_t>(in.reg_index) << ";\n";
       }
     }
     if (st.uses_param_gen) {
-      ss << "  r[" << static_cast<uint32_t>(st.param_gen_pos)
-         << "] = float4(in_p.is_front ? floor(in_p.sv_pos.x) : -floor(in_p.sv_pos.x), "
+      ss << "  " << FormatTempReg(st.param_gen_pos, false, st)
+         << " = float4(in_p.is_front ? floor(in_p.sv_pos.x) : -floor(in_p.sv_pos.x), "
             "floor(in_p.sv_pos.y), 0.0, 0.0);\n";
     }
   }
