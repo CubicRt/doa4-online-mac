@@ -158,9 +158,12 @@ bool PageCommitted(const uint8_t* p) {
   uint8_t byte = 0;
   struct iovec local{&byte, 1};
   struct iovec remote{const_cast<uint8_t*>(p), 1};
-  const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  ssize_t got = 0;
+  do {
+    got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+  } while (got < 0 && errno == EINTR);
   if (got == 1) return true;
-  if (got < 0 && errno == EPERM) {
+  if (got < 0 && (errno == EPERM || errno == ENOSYS)) {
     PosixRegion r{};
     return QueryRegion(reinterpret_cast<uintptr_t>(p), &r) && r.readable;
   }
@@ -247,6 +250,64 @@ bool RangesCommitted(uint8_t* (*page_ptr)(uint32_t), const CommittedRange* range
       if (p == nullptr) return false;
       pages[batch].VirtualAddress = p;
       pages[batch].VirtualAttributes.Flags = 0;
+      if (++batch == kBatch && !flush()) return false;
+    }
+  }
+  return flush();
+#elif defined(__linux__)
+  constexpr size_t kBatch = 64;
+  uint8_t sink[kBatch];
+  struct iovec remote[kBatch];
+  size_t batch = 0;
+  const pid_t pid = getpid();
+  bool use_maps = false;
+  uintptr_t lo = 0, hi = 0;  // the last /proc/self/maps region answered readable
+  auto flush = [&]() -> bool {
+    if (batch == 0) return true;
+    if (!use_maps) {
+      struct iovec local{sink, batch};
+      ssize_t got = 0;
+      do {
+        got = process_vm_readv(pid, &local, 1, remote, batch, 0);
+      } while (got < 0 && errno == EINTR);
+      if (got == static_cast<ssize_t>(batch)) {
+        batch = 0;
+        return true;
+      }
+      if (got >= 0 || (errno != EPERM && errno != ENOSYS)) {
+        return false;
+      }
+      use_maps = true;
+    }
+    for (size_t i = 0; i < batch; ++i) {
+      const uintptr_t p = reinterpret_cast<uintptr_t>(remote[i].iov_base);
+      if (p >= lo && p < hi) continue;
+      PosixRegion reg{};
+      ++queries;
+      if (slow != nullptr) *slow = queries;
+      if (!QueryRegion(p, &reg) || !reg.readable) return false;
+      lo = reg.start;
+      hi = reg.end;
+    }
+    batch = 0;
+    return true;
+  };
+  for (size_t r = 0; r < count; ++r) {
+    const uint64_t end = uint64_t(ranges[r].address) + ranges[r].size;
+    if (ranges[r].size == 0 || end > 0x100000000ull) return false;
+    for (uint64_t at = ranges[r].address & ~uint64_t(kPageBytes - 1); at < end; at += kPageBytes) {
+      uint8_t* const p = page_ptr(uint32_t(at));
+      if (p == nullptr) return false;
+      bool dup = false;
+      for (size_t i = batch; i-- > 0;) {
+        if (remote[i].iov_base == p) {
+          dup = true;
+          break;
+        }
+      }
+      if (dup) continue;
+      remote[batch].iov_base = p;
+      remote[batch].iov_len = 1;
       if (++batch == kBatch && !flush()) return false;
     }
   }
