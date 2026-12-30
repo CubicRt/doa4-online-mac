@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -961,9 +962,9 @@ int main() {
   fs::remove_all(tmp, ec);
 
   if (g_failures == 0) {
-    std::println("PASSED: {} checks, 0 failures", g_checks);
+    std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;
   }
-  std::println("FAILED: {} checks, {} failures", g_checks, g_failures);
+  std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
   return 1;
 }

@@ -497,6 +497,6 @@ int main(int argc, char** argv) {
   TestSyntheticMpeg1IFrame();
   TestCacheMissAndSkipIfExists();
 
-  std::printf("jukebox_art_host_test: %d checks, %d failures\n", g_checks, g_failures);
+  std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

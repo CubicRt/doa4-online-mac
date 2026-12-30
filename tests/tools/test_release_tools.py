@@ -2413,7 +2413,7 @@ def test_doa2u_third_party_helper(root):
     listed = json.loads(read(os.path.join(TOOLS, "doa2u_third_party.json")).decode("utf-8"))["files"]
     file_pins = [e for e in listed if "!" not in e["path"]]
     unmatched = [e["path"] for e in file_pins if len([r for r in h.SOURCES if re.fullmatch(r[1], e["path"])]) != 1]
-    check(len(file_pins) == 79 and unmatched == [], f"third-party helper: each of the 79 committed paths matches one rule: {unmatched}")
+    check(len(file_pins) == 80 and unmatched == [], f"third-party helper: each of the 80 committed paths matches one rule: {unmatched}")
     # OP-SDD41: the committed member pins are the editor bundle's 224 runtime-pack assets (165 NETCore, 59
     # WindowsDesktop), each sourced by its pack
     member_pins = [e for e in listed if "!" in e["path"]]
@@ -5245,6 +5245,7 @@ def read_runner_bat(path):
     import glob
     here = os.path.dirname(os.path.abspath(path)) + os.sep
     text = read(path).decode("utf-8", "replace").replace("\r\n", "\n")
+    text = re.sub(r"\^[ \t]*\n[ \t]*", " ", text)
     lines = [l.strip() for l in text.split("\n")]
     lines = [l for l in lines if l and not re.match(r"(?i)(rem\b|::)", l)]
     var = {}
@@ -5258,7 +5259,7 @@ def read_runner_bat(path):
         return re.search(r"(?<![\w-])clang-cl(?![\w-])", l) is not None
 
     loops, compile_lines, block = [], [], None
-    loop_compiles = python_step = 0
+    loop_compiles = python_step = helper_builds = 0
     for l in lines:
         m = re.fullmatch(r'(?i)(?:if not defined \w+ )?set "?(\w+)=(.*?)"?', l)
         if m:
@@ -5284,6 +5285,8 @@ def read_runner_bat(path):
             continue
         if calls_compiler(l):
             compile_lines.append(l)
+        elif re.match(r'(?i)call\s+"%~dp0build_\w+_host\.bat"', l):
+            helper_builds += 1
         elif re.match(r"(?i)(py|python|python3)(\.exe)?\s", l):
             python_step += 1
     fe = [l for l in compile_lines if "/Fe" in l]
@@ -5294,7 +5297,7 @@ def read_runner_bat(path):
         return re.findall(r'"([^"]+\.cpp)"', expand(l))
 
     shape, raw, options = None, [], []
-    if loop_compiles or link or python_step:
+    if loop_compiles or link or python_step or helper_builds:
         shape = "c"
         exe = re.findall(r'/Fe"%OUT%\\(\w+)\.exe"', text)
         raw = [os.path.join(here, exe[0] + ".cpp")] if exe else []
@@ -5318,7 +5321,7 @@ def read_runner_bat(path):
         elif rel not in sources:
             sources.append(rel)
     return {"shape": shape, "sources": sources, "outside": outside, "options": options,
-            "compile_lines": len(compile_lines) + loop_compiles, "sdk": any("%rexsdk_dir%" in l.lower() for l in lines)}
+            "compile_lines": len(compile_lines) + loop_compiles + helper_builds, "sdk": any("%rexsdk_dir%" in l.lower() for l in lines)}
 
 
 def posix_flags(options):
@@ -5333,7 +5336,7 @@ def posix_flags(options):
     while i < len(options):
         t = options[i]
         i += 1
-        if t in ("/nologo", "/EHsc", "/O2", "/std:c++latest") or t.startswith("/Fo") or t.startswith("/Fe"):
+        if t in ("/nologo", "/EHsc", "/O2", "/W4", "/std:c++latest") or t.startswith("/Fo") or t.startswith("/Fe"):
             continue
         if t.startswith("/std:"):
             out["std"].append(t)

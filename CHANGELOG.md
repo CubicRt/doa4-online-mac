@@ -1,20 +1,36 @@
 # Changelog
 
-## 0.4.50 (2026-12-29)
+## 0.4.50 (2026-12-30)
 
 ### Added
+- **DOA2U Imported Stages (offline & DOA ONLINE):** Import **The Aquarium**, **The Island**, and **The White Storm** from your own copy of Dead or Alive 2 Ultimate.
+  - Press **Up** or **Down** on the DOA4 **RANDOM** stage tile in stage select to switch to the **DOA2U** stage row (with its own **DOA2U RANDOM** tile, custom stage thumbnails, and live stage previews).
+  - **Create Lobby** includes a **DOA2U Stages** option: set it to **Required** so only players with the imported stages can join, or leave it **Optional** so DOA2U stages unlock automatically whenever everyone in the lobby has them imported.
+  - Online matches on DOA2U stages run with full rollback and award Zack Cash while staying unranked.
+  - Choose between **Upscaled** (Real-ESRGAN) or **Original** stage textures in **Esc -> Extras** or during first-run setup.
+- **DOA4 Jukebox (Custom BGM):** Replace or mix music across stages, menus, Character Select, and DOA ONLINE lobbies using tracks from DOA4, DOA2U, and DOA3.
+  - Open **Jukebox** from DOA4's **Settings** menu (or **Esc -> Audio**) with game presets, per-stage rules, 3 custom playlists, and live previews.
+  - Imported music is encoded to compact 96 kbps VBR Ogg Opus, with an in-place optimizer for existing imports.
+- **Modular DOA2U Importer:** **Esc -> Extras** and First-Run Setup now let you choose any combination of **Costumes**, **Stages**, and **Music** when importing from DOA2U, with live disk-space estimates and independent stage updates.
 - **Set Camera & Play in Free Camera (`#59`):** Position a camera in offline Free Camera, lock it in place (`Back` on controller / `L` on keyboard, remappable in **Esc -> Controls**), and return control to keep playing from that angle. Press the Free Camera toggle (`L3+R3` / `F1`) to readjust or clear back to DOA4's default camera.
 - **Camera-only Free Camera while spectating DOA ONLINE:** Free Camera (including **Set Camera & Watch**) now works during fullscreen online spectating, with pause, frame-step, and speed controls disabled online.
 - **macOS first-launch setup prompt (`#83`):** Opening `Play DOA4 macOS.command` now verifies bundled signatures and offers a one-time approval prompt to clear download quarantine on only the game binary, its dylibs, and the launch script, avoiding repeated Gatekeeper popups. Thanks to [CubicRt](https://github.com/CubicRt)!
 
 ### Changed
+- **Lossless costume storage compaction (`D4SPACK2`):** Imported costumes and DOA4 colour costumes are now stored in lossless zstd-compressed packs, cutting disk usage by roughly 75% on both Windows and Linux.
+- **Easy Mode Time Attack and Survival leaderboards:** Easy Mode runs are now kept local-only and no longer trigger medal achievements.
 - **macOS native 2x MSAA default (`#83`):** Fresh macOS installations now default to native 2x MSAA again following recent Metal renderer optimizations (still toggleable via **Disable 2x MSAA** in **Esc -> Game -> Video**; saved settings are unchanged). Thanks to [CubicRt](https://github.com/CubicRt)!
 
 ### Fixed
 - **First human avatar purchase in DOA ONLINE:** Buying your first human avatar in Zack's Shop no longer fails on the server due to the 41 starter appearance items unlocked in one purchase.
 - **Zack imported DOA2U/DOA3 Alien suits:** Replaced the baked stage placeholder textures on Silver and Gold Alien suits with proper metallic chrome reflections while keeping DOA3 Zack's belly TV screen intact.
+- **Kasumi imported DOA2U high ponytail:** Fixed inverted hair shell shading on Kasumi's DOA2U high-ponytail costume.
 - **Ayane DOAX2 skirted outfit lighting:** Toned down blown-out specular highlights on Ayane's imported DOAX2 `vay_sk_d` outfit under stage lighting.
 - **Savannah Safari dust clouds:** Buffalo stampede dust clouds now fade in and out smoothly instead of popping.
+
+### Improved
+- **Online rollback & Linux performance:** Reduced rollback overhead and frame pacing jitter (batched Linux committed-page checks, faster unlocked-FPS scene recovery, improved RTT routing and log flushing).
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.50`.
 
 ## 0.4.49 (2026-12-29)
 

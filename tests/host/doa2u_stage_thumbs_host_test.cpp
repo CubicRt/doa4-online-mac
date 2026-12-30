@@ -387,6 +387,6 @@ int main() {
   TestLookupAndExtract();
   TestAppendXpr2AndQuantize();
   TestSheet8Extension();
-  std::printf("doa2u_stage_thumbs_host_test: %d checks, %d failures\n", checks, failures);
+  std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures == 0 ? 0 : 1;
 }
