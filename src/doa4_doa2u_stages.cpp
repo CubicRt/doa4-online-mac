@@ -75,6 +75,26 @@ REX_EXTERN(__imp__sub_82522F30);  // scene_ExitFightCleanup: the character page 
 REX_EXTERN(__imp__sub_82580060);  // AQU stage env/lighting init
 REX_EXTERN(__imp__sub_82580350);  // AQU tiled Tatami floor draw loop (ObjGeo[1]/ObjGeo[2])
 REX_EXTERN(__imp__sub_82580788);  // AQU skybox draw (ObjGeo[0] translated to cam.x, 0, cam.z)
+REX_EXTERN(__imp__sub_825808B8);  // AQU fighter shadow pass (hooked for GL2 planar mirror + SEA underwater haze RT)
+REX_EXTERN(__imp__sub_82474170);  // gfx_ClearPassTargets(pass)
+REX_EXTERN(__imp__sub_824742B8);  // gfx_BeginMirrorViewPass(pass, mirrorPlane)
+REX_EXTERN(__imp__sub_82470E68);  // gfx_EndMirrorViewPass(pass)
+REX_EXTERN(__imp__sub_82474658);  // gfx_EndPassResolveToTexture(pass, texture)
+REX_EXTERN(__imp__sub_8245EF90);  // gfx_LoadStageRenderParamsB()
+REX_EXTERN(__imp__sub_8245EF00);  // gfx_LoadStageRenderParamsA()
+REX_EXTERN(__imp__sub_8234F9A8);  // gfx_DrawFighterModelsForPassIndex(side, passIdx)
+REX_EXTERN(__imp__sub_82783BA8);  // gfx_RunQueuedDrawNodes(queue, tagMask)
+REX_EXTERN(__imp__sub_824511C0);  // gfx_BindScreenBlendPassConstants(bumpTex, reflTex, alpha, bumpU, bumpV)
+REX_EXTERN(__imp__sub_82474CF0);  // gfx_InitDepthEffectShaders()
+REX_EXTERN(__imp__sub_827686A0);  // gfx_SetShadersCached(shaderCache, vs, ps)
+REX_EXTERN(__imp__sub_827514D8);  // gfx_SetShaderBoolConstants(device, startIdx, values, count)
+REX_EXTERN(__imp__sub_8247E5E0);  // gfx_DrawGaussianBlur(passObj, mode, srcTex, dstTex)
+REX_EXTERN(__imp__sub_82758A48);  // gfx_SetRenderTargetSlots(device, slot, surface)
+REX_EXTERN(__imp__sub_82758DB0);  // gfx_SetDepthStencilTarget(device, surface)
+REX_EXTERN(__imp__sub_82758800);  // D3DDevice_SetViewport(device, viewportRect)
+REX_EXTERN(__imp__sub_827660D8);  // gfx_BindDefaultRenderTargets(wrapper)
+REX_EXTERN(__imp__sub_82766328);  // gfx_ApplyRenderStateTable(wrapper)
+REX_EXTERN(__imp__sub_82766390);  // gfx_ApplySamplerStateTable(wrapper)
 REX_EXTERN(__imp__sub_8245E580);  // Stage fog setup (0x82C43E68 + stage_id * 0x28 -> sub_8245F048)
 REX_EXTERN(__imp__sub_8254D5F0);  // gfx_QueueModelDrawNodeWithMatrix(model, list, matrix)
 REX_EXTERN(__imp__sub_8254A8F8);  // gfx_DrawModelObject(model, list)
@@ -157,8 +177,11 @@ constexpr uint32_t kMatGl1SnowmanTag   = 0xD2F80001u;  // GL1 intact destructibl
 constexpr uint32_t kMatGl2StumpBaseTag = 0xD2F80020u;  // GL2 broken crystal stumps obj[75..79] (+0..4)
 constexpr uint32_t kMatGl1BlizSkyTag   = 0xD2F80030u;  // GL1 Blizzard sky dome & backdrop
 constexpr uint32_t kMatGl1ClearSkyTag  = 0xD2F80031u;  // GL1 Clear alpine sky dome & backdrop
-constexpr uint32_t kMatGl2IceFloorTag  = 0xD2F80040u;  // GL2 reflective ice floor obj[118]
-constexpr uint32_t kMatSnowTag         = 0xD2F90001u;  // Dynamic 3D falling snow VBUF (260 quads)
+constexpr uint32_t kMatGl2IceFloorTag  = 0xD2F80040u;  // GL2 reflective ice floor obj[118,119,146]
+constexpr uint32_t kMatGl2PlanarReflTag = 0xD2F80041u; // GL2 planar mirror reflection overlay (ScreenBlend)
+constexpr uint32_t kMatFlatNormalTag   = 0xD2F80042u;  // Hidden anchor capturing flat tangent normal D3DBaseTexture*
+constexpr uint32_t kMatSeaHazeGlassTag = 0xD2F80043u;  // SEA curved tank glass haze refraction (obj[137], SeeThrough)
+constexpr uint32_t kMatSnowTag         = 0xD2F90001u;  // Dynamic 3D falling snow VBUF (1400 quads)
 constexpr uint32_t kMatGlintTag        = 0xD2F90002u;  // Dynamic BC water sun glints VBUF (640 quads)
 constexpr uint32_t kMatWaterATag       = 0xD2F90003u;  // Dynamic BC obj[279] ocean wave/caustic layer A
 constexpr uint32_t kMatWaterBTag       = 0xD2F90004u;  // Dynamic BC obj[280] ocean counter-wave/reflection layer B
@@ -252,6 +275,16 @@ uint32_t g_gl1_slope_clod_cursor = 0u;
 // Dynamic particle VBUF tracking (snowflakes, BC water sun glints, animated ocean/surf, soaring gulls, etc.)
 uint32_t g_snow_mat_ptr = 0u;
 uint32_t g_snow_vb_addr = 0u;
+uint32_t g_snow_quad_count = 0u;
+// Offscreen RT passes (GL2 planar mirror reflection + SEA hazy curved tank glass) & live Extras cosmetic toggle
+std::atomic<bool> g_aquarium_clear_glass{false};
+uint32_t g_gl2_refl_rt_tex = 0u;
+uint32_t g_flat_normal_tex = 0u;
+uint32_t g_sea_tank_rt_tex = 0u;
+bool g_gl2_refl_rt_valid = false;
+bool g_sea_tank_rt_valid = false;
+thread_local bool g_in_gl2_mirror_pass = false;
+thread_local bool g_in_sea_haze_pass = false;
 uint32_t g_glint_mat_ptr = 0u;
 uint32_t g_glint_vb_addr = 0u;
 uint32_t g_splash_mat_ptr = 0u;
@@ -2124,19 +2157,43 @@ void UpdateDynamicParticles(uint8_t* base) {
     return c + d;
   };
 
-  // 1. Frozen Peaks 3D falling snow & Blue Cave faint snow/ice-glitter sparkles (DOA2U 0x1A47B0 / 0x1AD0F0)
-  //    GL1 Blizzard: 259 heavy wind-driven flakes;
+  // 1. Frozen Peaks 3D falling snow & Blue Cave diamond-dust / carried-over blizzard (DOA2U 0x1A47B0 / 0x1AD0F0)
+  //    GL1 Blizzard: up to 1,399 fast driving wind-streaked flakes (near/mid dense core + far storm veil);
   //    GL1 Clear Alpine: 48 crisp sparkling diamond-dust flakes;
-  //    GL2 Blue Cave: 180 twinkling cos^2 diamond-dust ice-glitter motes + 79 faint cavern snow flurries
-  //                   (+ sparkling burst around a freshly shattered crystal!).
-  if (g_snow_vb_addr != 0u && IsGuestRwMapped(g_snow_vb_addr, 260u * 4u * 20u)) {
+  //    GL2 Blue Cave: up to 649 carried-over blizzard flakes (mode 0), or 180 twinkling cos^2 diamond-dust motes
+  //                   + 79 faint cavern snow flurries (+ sparkling burst around a freshly shattered crystal!).
+  const uint32_t snow_quads = (g_snow_quad_count >= 2u) ? g_snow_quad_count : 260u;
+  if (g_snow_vb_addr != 0u && IsGuestRwMapped(g_snow_vb_addr, snow_quads * 4u * 20u)) {
     const bool is_blizzard = (g_active_tier == 0u && !g_gl1_clear_weather);
     const bool is_gl2_cave = (g_active_tier == 1u);
     if (g_gl2_shatter_burst_frames > 0u && !sim_frozen) --g_gl2_shatter_burst_frames;
 
+    auto write_wind_flake = [&](uint32_t idx, float px, float py, float pz,
+                                float vx, float vy, float vz, float sz, float streak_mult, uint32_t argb) {
+      const float dr = vx * rx + vy * ry + vz * rz;
+      const float du = vx * ux + vy * uy + vz * uz;
+      const float dlen = std::sqrt(dr * dr + du * du);
+      if (dlen > 1e-3f && streak_mult > 1.05f) {
+        const float nr = dr / dlen;
+        const float nu = du / dlen;
+        const float sr = sz * streak_mult;
+        const float pr = sz * 0.86f;
+        const float sx = (rx * nr + ux * nu) * sr;
+        const float sy = (ry * nr + uy * nu) * sr;
+        const float sz_ = (rz * nr + uz * nu) * sr;
+        const float px_ = (rx * -nu + ux * nr) * pr;
+        const float py_ = (ry * -nu + uy * nr) * pr;
+        const float pz_ = (rz * -nu + uz * nr) * pr;
+        WriteParticleQuad(base, g_snow_vb_addr, idx, px, py, pz, px_, py_, pz_, sx, sy, sz_, argb);
+      } else {
+        WriteParticleQuad(base, g_snow_vb_addr, idx, px, py, pz,
+                          rx * sz, ry * sz, rz * sz, ux * sz, uy * sz, uz * sz, argb);
+      }
+    };
+
     if (is_gl2_cave) {
       // Exact DOA2U Blue Cave (0x1AD0F0): slowly drifting ice-crystal diamond-dust glitter (cos^2 twinkle)
-      // + faint translucent snow flurries throughout the cavern.
+      // + carried-over swirling blizzard snow (when entering from blizzard weather).
       static constexpr uint32_t kGl2GlitterPalette[8] = {
         0x00FFFFFFu, 0x00E6F6FFu, 0x00C8EEFFu, 0x00F2FAFFu,
         0x00B8E8FFu, 0x00FFFFFFu, 0x00D8F2FFu, 0x00EEF8FFu,
@@ -2145,6 +2202,8 @@ void UpdateDynamicParticles(uint8_t* base) {
       const float box_cz = tgt[2];
       const bool burst_on = (g_gl2_shatter_burst_frames > 0u);
       const float burst_t = burst_on ? (1.0f - static_cast<float>(g_gl2_shatter_burst_frames) / 220.0f) : 0.0f;
+      const bool gl2_blizzard = (g_fp_select_mode == 0u);
+      const uint32_t gl2_active_n = gl2_blizzard ? std::min(snow_quads, 650u) : std::min(snow_quads, 260u);
 
       // Collect live flying/bouncing GL2 crystal shards for DOA2U 001AB090 trailing shiny-air sparkles
       float shard_pos[22][3];
@@ -2158,7 +2217,11 @@ void UpdateDynamicParticles(uint8_t* base) {
         }
       }
 
-      for (uint32_t i = 1u; i < 260u; ++i) {
+      for (uint32_t i = 1u; i < snow_quads; ++i) {
+        if (i >= gl2_active_n) {
+          WriteParticleQuad(base, g_snow_vb_addr, i, 0.0f, -500.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u);
+          continue;
+        }
         const float h0 = hash01(i * 17u + 1u);
         const float h1 = hash01(i * 17u + 2u);
         const float h2 = hash01(i * 17u + 3u);
@@ -2185,7 +2248,7 @@ void UpdateDynamicParticles(uint8_t* base) {
                             ux * sz, uy * sz, uz * sz, (alpha << 24) | kBurstSparklePal[i & 3u]);
           continue;
         }
-        if (burst_on && i >= 230u && n_live_shards > 0u) {
+        if (burst_on && i >= 230u && i < 260u && n_live_shards > 0u) {
           // 30 shimmering shard-trail sparkles (DOA2U 001AB090) glinting off flying/bouncing ice shards
           const uint32_t si = (i - 230u) % n_live_shards;
           const float jit = 0.12f + 0.36f * h1;
@@ -2203,23 +2266,20 @@ void UpdateDynamicParticles(uint8_t* base) {
           continue;
         }
 
-        const bool gl2_blizzard = (g_fp_select_mode == 0u);
         if (gl2_blizzard) {
           // Exact DOA2U 0x1AB9A0 / 0x701390: carried-over swirling blizzard snow blowing into Blue Cave!
-          const float span_xz = 16.5f;
+          const float span_xz = 17.0f;
           const float span_y  = 8.5f;
-          const float vx = 2.1f + h3 * 1.9f;
-          const float vy = -(1.55f + h4 * 1.35f);
-          const float vz = -(0.85f + h3 * 0.95f);
-          const float flutter = std::sin(t * (2.0f + h3 * 2.1f) + h0 * 6.283f) * 0.34f;
+          const float vx = 3.2f + h3 * 2.6f;
+          const float vy = -(2.1f + h4 * 1.8f);
+          const float vz = -(1.3f + h3 * 1.2f);
+          const float flutter = std::sin(t * (2.6f + h3 * 2.4f) + h0 * 6.283f) * 0.38f;
           const float px = wrap_box(h0 * span_xz + vx * t + flutter, box_cx, span_xz);
           const float py = wrap_box(h1 * span_y  + vy * t,           3.4f,   span_y);
           const float pz = wrap_box(h2 * span_xz + vz * t - flutter * 0.5f, box_cz, span_xz);
-          const float sz = 0.036f + h4 * 0.038f;
-          const uint32_t alpha = static_cast<uint32_t>(165.0f + h3 * 70.0f);
-          WriteParticleQuad(base, g_snow_vb_addr, i, px, py, pz,
-                            rx * sz, ry * sz, rz * sz,
-                            ux * sz, uy * sz, uz * sz, (alpha << 24) | 0x00EEF8FFu);
+          const float sz = 0.034f + h4 * 0.038f;
+          const uint32_t alpha = static_cast<uint32_t>(160.0f + h3 * 75.0f);
+          write_wind_flake(i, px, py, pz, vx, vy, vz, sz, 1.32f, (alpha << 24) | 0x00EEF8FFu);
           continue;
         }
         const bool is_glitter = (i <= 180u);
@@ -2253,14 +2313,12 @@ void UpdateDynamicParticles(uint8_t* base) {
         }
       }
     } else {
-      const uint32_t active_n = is_blizzard ? 260u : 49u;
-      const float span_xz = 18.0f;
-      const float span_y  = is_blizzard ? 9.0f : 8.5f;
-      const float box_cx  = tgt[0] + fx * -1.2f;
-      const float box_cy  = tgt[1] + 2.2f;
-      const float box_cz  = tgt[2] + fz * -1.2f;
+      const uint32_t active_n = is_blizzard ? snow_quads : std::min(snow_quads, 49u);
+      const uint32_t near_end = std::min(snow_quads, 901u);
+      const float box_cx = tgt[0] + fx * -1.4f;
+      const float box_cz = tgt[2] + fz * -1.4f;
 
-      for (uint32_t i = 1u; i < 260u; ++i) {
+      for (uint32_t i = 1u; i < snow_quads; ++i) {
         if (i >= active_n) {
           WriteParticleQuad(base, g_snow_vb_addr, i, 0.0f, -500.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u);
           continue;
@@ -2270,23 +2328,45 @@ void UpdateDynamicParticles(uint8_t* base) {
         const float h2 = hash01(i * 17u + 3u);
         const float h3 = hash01(i * 17u + 4u);
         const float h4 = hash01(i * 17u + 5u);
-        const float vx = is_blizzard ? (3.0f + h3 * 2.4f) : (0.65f + h3 * 0.55f);
-        const float vy = is_blizzard ? -(2.0f + h4 * 1.7f) : -(0.50f + h4 * 0.45f);
-        const float vz = is_blizzard ? -(1.3f + h3 * 1.2f) : (0.20f + h4 * 0.25f);
-        const float flutter = std::sin(t * (1.8f + h3 * 2.2f) + h0 * 6.283f) * (is_blizzard ? 0.38f : 0.22f);
+        if (is_blizzard) {
+          const bool far_veil = (i >= near_end);
+          const float span_xz = far_veil ? 34.0f : 17.5f;
+          const float span_y  = far_veil ? 14.0f : 9.0f;
+          const float box_cy  = tgt[1] + (far_veil ? 4.2f : 2.4f);
+          const float vx = far_veil ? (6.2f + h3 * 4.4f) : (5.4f + h3 * 4.2f);
+          const float vy = far_veil ? -(3.6f + h4 * 2.6f) : -(3.4f + h4 * 2.8f);
+          const float vz = far_veil ? -(2.6f + h3 * 2.2f) : -(2.4f + h3 * 2.2f);
+          const float flutter = std::sin(t * (3.6f + h3 * 3.4f) + h0 * 6.283f) * 0.44f +
+                                std::cos(t * (1.5f + h4 * 1.8f) + h2 * 6.283f) * 0.22f;
 
-        const float px = wrap_box(h0 * span_xz + vx * t + flutter, box_cx, span_xz);
-        const float py = wrap_box(h1 * span_y  + vy * t,           box_cy, span_y);
-        const float pz = wrap_box(h2 * span_xz + vz * t - flutter * 0.6f, box_cz, span_xz);
+          const float px = wrap_box(h0 * span_xz + vx * t + flutter, box_cx, span_xz);
+          const float py = wrap_box(h1 * span_y  + vy * t,           box_cy, span_y);
+          const float pz = wrap_box(h2 * span_xz + vz * t - flutter * 0.6f, box_cz, span_xz);
 
-        const float sz = is_blizzard ? (0.044f + h4 * 0.046f) : (0.028f + h4 * 0.028f);
-        const uint32_t alpha = is_blizzard
-            ? static_cast<uint32_t>(185.0f + h3 * 65.0f)
-            : static_cast<uint32_t>(115.0f + h3 * 65.0f);
-        const uint32_t argb = (alpha << 24) | (is_blizzard ? 0x00F6FAFFu : 0x00FFFFFFu);
-        WriteParticleQuad(base, g_snow_vb_addr, i, px, py, pz,
-                          rx * sz, ry * sz, rz * sz,
-                          ux * sz, uy * sz, uz * sz, argb);
+          const float sz = far_veil ? (0.055f + h4 * 0.060f) : (0.038f + h4 * 0.044f);
+          const uint32_t alpha = far_veil
+              ? static_cast<uint32_t>(115.0f + h3 * 65.0f)
+              : static_cast<uint32_t>(190.0f + h3 * 60.0f);
+          write_wind_flake(i, px, py, pz, vx, vy, vz, sz, far_veil ? 1.45f : 1.55f, (alpha << 24) | 0x00F6FAFFu);
+        } else {
+          const float span_xz = 18.0f;
+          const float span_y  = 8.5f;
+          const float box_cy  = tgt[1] + 2.2f;
+          const float vx = 0.65f + h3 * 0.55f;
+          const float vy = -(0.50f + h4 * 0.45f);
+          const float vz = 0.20f + h4 * 0.25f;
+          const float flutter = std::sin(t * (1.8f + h3 * 2.2f) + h0 * 6.283f) * 0.22f;
+
+          const float px = wrap_box(h0 * span_xz + vx * t + flutter, box_cx, span_xz);
+          const float py = wrap_box(h1 * span_y  + vy * t,           box_cy, span_y);
+          const float pz = wrap_box(h2 * span_xz + vz * t - flutter * 0.6f, box_cz, span_xz);
+
+          const float sz = 0.028f + h4 * 0.028f;
+          const uint32_t alpha = static_cast<uint32_t>(115.0f + h3 * 65.0f);
+          WriteParticleQuad(base, g_snow_vb_addr, i, px, py, pz,
+                            rx * sz, ry * sz, rz * sz,
+                            ux * sz, uy * sz, uz * sz, (alpha << 24) | 0x00FFFFFFu);
+        }
       }
     }
   }
@@ -4287,9 +4367,9 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
   }
 
-  // 11. Live Mirrored Fighter Reflections (GL2 glossy ice floor & BC shallow lagoon water)
+  // 11. Live Mirrored Fighter Reflections (BC shallow lagoon water; GL2 ice uses real planar mirror RT 0xD2F80041)
   if (g_fighter_refl_vb_addr != 0u && IsGuestRwMapped(g_fighter_refl_vb_addr, 8u * 4u * 20u)) {
-    const bool show_gl2 = (g_active_stage_kind == 1u && g_active_tier == 1u && in_fight);
+    const bool show_gl2 = false;
     const bool show_bc  = (g_active_stage_kind == 2u && in_fight);
     for (uint32_t q = 1u; q < 8u; ++q) {
       WriteParticleQuad(base, g_fighter_refl_vb_addr, q, 0.0f, -500.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u);
@@ -5071,6 +5151,12 @@ void UpdateDynamicParticles(uint8_t* base) {
 void ClearDynamicParticles() {
   g_snow_mat_ptr = 0u;
   g_snow_vb_addr = 0u;
+  g_snow_quad_count = 0u;
+  g_gl2_refl_rt_tex = 0u;
+  g_flat_normal_tex = 0u;
+  g_sea_tank_rt_tex = 0u;
+  g_gl2_refl_rt_valid = false;
+  g_sea_tank_rt_valid = false;
   g_glint_mat_ptr = 0u;
   g_glint_vb_addr = 0u;
   g_splash_mat_ptr = 0u;
@@ -6231,6 +6317,7 @@ std::vector<StageDigest> LocalStageDigests() {
 ListedStages Install(rex::filesystem::IFileSystem& vfs, const fs::path& game_root, uint8_t* guest_base,
                      const std::function<StageSet()>& installed_set) {
   if (!g_stage_process) return {};
+  g_aquarium_clear_glass.store(rex::cvar::Query<bool>("doa4_doa2u_aquarium_clear_glass"), std::memory_order_relaxed);
   g_local_digests.clear();
   ListedStages listed;
   std::vector<OpenStage> stages;
@@ -7116,6 +7203,14 @@ void SetHostSeVolume(float vol) {
   }
 }
 
+void SetAquariumClearGlass(bool clear) {
+  g_aquarium_clear_glass.store(clear, std::memory_order_relaxed);
+}
+
+bool AquariumClearGlass() {
+  return g_aquarium_clear_glass.load(std::memory_order_relaxed);
+}
+
 void StopSounds() {
   SfxMixerThread().Stop();
   doa4::host_sfx::HoldSfxAudio(false);
@@ -7387,6 +7482,293 @@ REX_HOOK_RAW(sub_82580788) {
   doa4::doa2u_stages::StoreBe16(base, kObj0Addr + 0x0Cu, orig_layer_flags);
   doa4::doa2u_stages::StoreBe32(base, kObj0Addr + 0x10u, orig_layer_prio);
   ctx = saved;
+}
+
+namespace {
+
+void DrawStageModelImmediate(PPCContext& ctx, uint8_t* base, uint32_t obj_addr, bool with_shadow_node) {
+  using namespace doa4::doa2u_stages;
+  constexpr uint32_t kShadowNodeVtbl = 0x8229BB10u;
+  const PPCContext saved = ctx;
+  const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+  ctx.r1.u32 = sp;
+  const uint32_t list_addr = sp + 16u;
+  const uint32_t mat_addr  = sp + 32u;
+  StoreBe32(base, list_addr + 0u, 0u);
+  StoreBe32(base, list_addr + 4u, 0u);
+  for (uint32_t i = 0; i < 16u; ++i) {
+    StoreBeFloat(base, mat_addr + i * 4u, (i % 5u == 0u) ? 1.0f : 0.0f);
+  }
+  ctx.r3.u64 = obj_addr;
+  ctx.r4.u64 = list_addr;
+  ctx.r5.u64 = mat_addr;
+  __imp__sub_8254D5F0(ctx, base);
+
+  if (with_shadow_node) {
+    ctx.r3.u64 = 8u;
+    __imp__sub_827819A0(ctx, base);
+    const uint32_t node = ctx.r3.u32;
+    if (node != 0u) {
+      StoreBe32(base, node + 0u, kShadowNodeVtbl);
+      StoreBe32(base, node + 4u, 0u);
+      const uint32_t head = LoadBe32(base, list_addr + 0u);
+      if (head == 0u) {
+        StoreBe32(base, list_addr + 0u, node);
+      } else {
+        const uint32_t tail = LoadBe32(base, list_addr + 4u);
+        StoreBe32(base, tail + 4u, node);
+      }
+      StoreBe32(base, list_addr + 4u, node);
+    }
+  }
+
+  const uint16_t orig_flags = LoadBe16(base, obj_addr + 0x0Cu);
+  const uint32_t orig_prio  = LoadBe32(base, obj_addr + 0x10u);
+  StoreBe16(base, obj_addr + 0x0Cu, 0u);  // immediate synchronous draw into currently bound RT
+  StoreBe32(base, obj_addr + 0x10u, 0u);
+
+  ctx.r3.u64 = obj_addr;
+  ctx.r4.u64 = list_addr;
+  __imp__sub_8254A8F8(ctx, base);
+
+  StoreBe16(base, obj_addr + 0x0Cu, orig_flags);
+  StoreBe32(base, obj_addr + 0x10u, orig_prio);
+  ctx = saved;
+}
+
+bool IsSeaUnderwaterMatTag(uint32_t tag) {
+  using namespace doa4::doa2u_stages;
+  if ((tag >> 16) == 0xD203u) return true;  // SEA_UNDERWATER_OIDS static meshes + underwater sky dome
+  if (tag == kMatSeaWaterDomeTag || tag == kMatSeaGodraysTag || tag == kMatSeaSurfaceTag ||
+      tag == kMatSeaCausticsTag || tag == kMatSeaKelpTag || tag == kMatSeaBubblesTag) {
+    return true;
+  }
+  if (tag >= kMatSeaFishSpBase && tag < kMatSeaFishSpBase + kFishSpecies) return true;
+  if (tag == kMatSeaSharkATag || tag == kMatSeaSharkBTag || tag == kMatSeaShark2Tag ||
+      tag == kMatSeaWhaleTag || tag == kMatSeaSpecialTag ||
+      tag == kMatSeaJellyBellTag || tag == kMatSeaJellyTentTag || tag == kMatSeaJellyArmsTag ||
+      (tag >= kMatSeaCaust0Tag && tag <= kMatSeaCaust3Tag)) {
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+// Hook AQU shadow pass (0x825808B8): after DOA4 finishes rendering the fighter shadow map into sampler 14,
+// render our cosmetic offscreen RT passes on DOA4's shared 256x256 texture pass (0x82E6EE10):
+// 1) Frozen Peaks Lower (GL2): planar mirror reflection (y=0, normal=(0,1,0)) of cave walls, crystals & fighters
+// 2) Aquarium (SEA): unmirrored underwater-only pre-pass + 2-tap separable Gaussian blur for DOA2U hazy tank glass
+REX_HOOK_RAW(sub_825808B8) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_825808B8(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_825808B8(ctx, base);
+    return;
+  }
+  __imp__sub_825808B8(ctx, base);
+
+  using namespace doa4::doa2u_stages;
+  if (!IsCustomStageActiveInAqu(base) || doa4::rpo::rollback::ResimActive()) {
+    return;
+  }
+  constexpr uint32_t kTexPassAddr     = 0x82E6EE10u;
+  constexpr uint32_t kShadowPassAddr  = 0x82E6EE90u;
+  constexpr uint32_t kWrapperAddr     = 0x83579C28u;
+  constexpr uint32_t kViewportAddr    = 0x83579C2Cu;
+  constexpr uint32_t kModelDrawFlags  = 0x831A64D4u;
+  constexpr uint32_t kCharReflConst   = 0x830C9500u;
+  constexpr uint32_t kActiveFrustum   = 0x83303D40u;
+  constexpr uint32_t kActiveFovY      = 0x83033150u;
+  constexpr uint32_t kDeferredQueue   = 0x8357D1F8u;
+  constexpr uint32_t kObj0Addr        = 0x82E885B0u;
+  constexpr uint32_t kObj1Addr        = 0x82E885D8u;
+
+  const uint32_t rt_color = LoadBe32(base, kTexPassAddr + 0x1Cu);
+  const uint32_t rt_depth = LoadBe32(base, kTexPassAddr + 0x18u);
+  if (rt_color == 0u || rt_depth == 0u) return;
+
+  // --- 1. GL2 Blue Cave Planar Mirror Reflection ---
+  if (g_active_stage_kind == 1u && g_active_tier == 1u) {
+    g_sea_tank_rt_valid = false;
+    if (g_gl2_refl_rt_tex == 0u || g_flat_normal_tex == 0u) {
+      g_gl2_refl_rt_valid = false;
+      return;
+    }
+    const PPCContext saved = ctx;
+    const uint32_t orig_draw_flags = LoadBe32(base, kModelDrawFlags);
+    uint32_t saved_refl_c[4];
+    for (uint32_t i = 0; i < 4u; ++i) saved_refl_c[i] = LoadBe32(base, kCharReflConst + i * 4u);
+    uint32_t saved_frustum[32];
+    for (uint32_t i = 0; i < 32u; ++i) saved_frustum[i] = LoadBe32(base, kActiveFrustum + i * 4u);
+
+    const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+    ctx.r1.u32 = sp;
+    const uint32_t plane_ptr = sp + 16u;  // 16-byte aligned 48-byte mirrorPlane struct
+    StoreBeFloat(base, plane_ptr + 0x00u, LoadBeFloat(base, kActiveFovY));
+    StoreBeFloat(base, plane_ptr + 0x04u, 0.1f);
+    StoreBeFloat(base, plane_ptr + 0x08u, 3000.0f);
+    StoreBeFloat(base, plane_ptr + 0x0Cu, 1.7777778f);
+    StoreBeFloat(base, plane_ptr + 0x10u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x14u, 0.0f);  // ice floor plane y = 0.0
+    StoreBeFloat(base, plane_ptr + 0x18u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x1Cu, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x20u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x24u, 1.0f);  // normal = (0, 1, 0)
+    StoreBeFloat(base, plane_ptr + 0x28u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x2Cu, 1.0f);
+
+    g_in_gl2_mirror_pass = true;
+    ctx.r3.u64 = kTexPassAddr;
+    __imp__sub_82474170(ctx, base);  // gfx_ClearPassTargets
+
+    StoreBe32(base, kModelDrawFlags, 10u);  // bit 2 (skip frustum) | bit 8 (use 0x82E6EE10 mirror matrix)
+    ctx.r3.u64 = kTexPassAddr;
+    ctx.r4.u64 = plane_ptr;
+    __imp__sub_824742B8(ctx, base);  // gfx_BeginMirrorViewPass
+
+    DrawStageModelImmediate(ctx, base, kObj1Addr, true);
+
+    __imp__sub_8245EF90(ctx, base);  // gfx_LoadStageRenderParamsB
+    StoreBe32(base, kCharReflConst + 0x00u, 0xC2C80000u);  // -100.0f (native 825C9298.c)
+    StoreBe32(base, kCharReflConst + 0x04u, 0x3C23D70Au);  // 0.01f
+    StoreBe32(base, kCharReflConst + 0x08u, 0u);
+    StoreBe32(base, kCharReflConst + 0x0Cu, 0u);
+    if (base[0x83033B60u] != 0u) {
+      ctx.r3.u64 = 0u;
+      ctx.r4.u64 = 1u;
+      __imp__sub_8234F9A8(ctx, base);
+    }
+    if (base[0x83033BFCu] != 0u) {
+      ctx.r3.u64 = 1u;
+      ctx.r4.u64 = 1u;
+      __imp__sub_8234F9A8(ctx, base);
+    }
+    __imp__sub_8245EF00(ctx, base);  // gfx_LoadStageRenderParamsA
+
+    ctx.r3.u64 = kDeferredQueue;
+    ctx.r4.u64 = 0x23u;
+    __imp__sub_82783BA8(ctx, base);  // gfx_RunQueuedDrawNodes
+
+    DrawStageModelImmediate(ctx, base, kObj0Addr, false);
+
+    g_in_gl2_mirror_pass = false;
+    StoreBe32(base, kModelDrawFlags, orig_draw_flags);
+    for (uint32_t i = 0; i < 4u; ++i) StoreBe32(base, kCharReflConst + i * 4u, saved_refl_c[i]);
+    for (uint32_t i = 0; i < 32u; ++i) StoreBe32(base, kActiveFrustum + i * 4u, saved_frustum[i]);
+
+    ctx.r3.u64 = kTexPassAddr;
+    __imp__sub_82470E68(ctx, base);  // gfx_EndMirrorViewPass
+    ctx.r3.u64 = kTexPassAddr;
+    ctx.r4.u64 = g_gl2_refl_rt_tex;
+    __imp__sub_82474658(ctx, base);  // gfx_EndPassResolveToTexture
+    g_gl2_refl_rt_valid = true;
+    ctx = saved;
+    return;
+  }
+
+  // --- 2. SEA Aquarium Hazy Tank-Glass Underwater Pre-Pass + 2-Tap Gaussian Blur ---
+  if (g_active_stage_kind == 3u) {
+    g_gl2_refl_rt_valid = false;
+    if (g_aquarium_clear_glass.load(std::memory_order_relaxed) || g_sea_tank_rt_tex == 0u) {
+      g_sea_tank_rt_valid = false;
+      return;
+    }
+    const PPCContext saved = ctx;
+    const uint32_t orig_draw_flags = LoadBe32(base, kModelDrawFlags);
+    uint32_t saved_frustum[32];
+    for (uint32_t i = 0; i < 32u; ++i) saved_frustum[i] = LoadBe32(base, kActiveFrustum + i * 4u);
+
+    const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+    ctx.r1.u32 = sp;
+    const uint32_t plane_ptr = sp + 16u;
+    StoreBeFloat(base, plane_ptr + 0x00u, LoadBeFloat(base, kActiveFovY));
+    StoreBeFloat(base, plane_ptr + 0x04u, 0.1f);
+    StoreBeFloat(base, plane_ptr + 0x08u, 3000.0f);
+    StoreBeFloat(base, plane_ptr + 0x0Cu, 1.7777778f);
+    StoreBeFloat(base, plane_ptr + 0x10u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x14u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x18u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x1Cu, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x20u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x24u, 1.0f);
+    StoreBeFloat(base, plane_ptr + 0x28u, 0.0f);
+    StoreBeFloat(base, plane_ptr + 0x2Cu, 1.0f);
+
+    g_in_sea_haze_pass = true;
+    ctx.r3.u64 = kTexPassAddr;
+    __imp__sub_82474170(ctx, base);  // gfx_ClearPassTargets
+
+    // Bind 256x256 RT/depth/viewport via gfx_BeginMirrorViewPass, then restore active frustum and leave
+    // bit 8 clear (flag = 2) so draws use the REAL unmirrored active camera ViewProj!
+    ctx.r3.u64 = kTexPassAddr;
+    ctx.r4.u64 = plane_ptr;
+    __imp__sub_824742B8(ctx, base);
+    for (uint32_t i = 0; i < 32u; ++i) StoreBe32(base, kActiveFrustum + i * 4u, saved_frustum[i]);
+    StoreBe32(base, kModelDrawFlags, 2u);  // skip frustum cull only; unmirrored active camera!
+
+    DrawStageModelImmediate(ctx, base, kObj1Addr, true);
+    DrawStageModelImmediate(ctx, base, kObj0Addr, false);
+
+    g_in_sea_haze_pass = false;
+    StoreBe32(base, kModelDrawFlags, orig_draw_flags);
+    for (uint32_t i = 0; i < 32u; ++i) StoreBe32(base, kActiveFrustum + i * 4u, saved_frustum[i]);
+
+    ctx.r3.u64 = kTexPassAddr;
+    __imp__sub_82470E68(ctx, base);  // gfx_EndMirrorViewPass
+    ctx.r3.u64 = kTexPassAddr;
+    ctx.r4.u64 = g_sea_tank_rt_tex;
+    __imp__sub_82474658(ctx, base);  // gfx_EndPassResolveToTexture
+
+    // 2-tap separable H+V Gaussian blur (sub_8247E5E0) on 256x256 RT for silky DOA2U hazy tank glass!
+    const uint32_t dev = LoadBe32(base, kWrapperAddr + 0x3Cu);
+    if (dev != 0u && LoadBe32(base, kShadowPassAddr + 0x50u) != 0u && LoadBe32(base, kShadowPassAddr + 0xA0u) != 0u) {
+      uint32_t saved_vp[6];
+      for (uint32_t i = 0; i < 6u; ++i) saved_vp[i] = LoadBe32(base, kViewportAddr + i * 4u);
+
+      StoreBe32(base, kViewportAddr + 0x00u, 0u);
+      StoreBe32(base, kViewportAddr + 0x04u, 0u);
+      StoreBe32(base, kViewportAddr + 0x08u, 256u);
+      StoreBe32(base, kViewportAddr + 0x0Cu, 256u);
+      StoreBe32(base, kViewportAddr + 0x10u, 0u);
+      StoreBe32(base, kViewportAddr + 0x14u, 0x3F800000u);
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = kViewportAddr;
+      __imp__sub_82758800(ctx, base);  // D3DDevice_SetViewport
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = 0u;
+      ctx.r5.u64 = rt_color;
+      __imp__sub_82758A48(ctx, base);  // gfx_SetRenderTargetSlots
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = rt_depth;
+      __imp__sub_82758DB0(ctx, base);  // gfx_SetDepthStencilTarget
+
+      ctx.r3.u64 = kShadowPassAddr;
+      ctx.r4.u64 = 1u;  // 2-tap separable Gaussian blur
+      ctx.r5.u64 = g_sea_tank_rt_tex;
+      ctx.r6.u64 = g_sea_tank_rt_tex;
+      __imp__sub_8247E5E0(ctx, base);  // gfx_DrawGaussianBlur
+
+      ctx.r3.u64 = kWrapperAddr;
+      __imp__sub_827660D8(ctx, base);  // gfx_BindDefaultRenderTargets
+      for (uint32_t i = 0; i < 6u; ++i) StoreBe32(base, kViewportAddr + i * 4u, saved_vp[i]);
+      ctx.r3.u64 = dev;
+      ctx.r4.u64 = kViewportAddr;
+      __imp__sub_82758800(ctx, base);  // D3DDevice_SetViewport
+      ctx.r3.u64 = kWrapperAddr;
+      __imp__sub_82766328(ctx, base);  // gfx_ApplyRenderStateTable
+      ctx.r3.u64 = kWrapperAddr;
+      __imp__sub_82766390(ctx, base);  // gfx_ApplySamplerStateTable
+    }
+    g_sea_tank_rt_valid = true;
+    ctx = saved;
+    return;
+  }
+
+  g_gl2_refl_rt_valid = false;
+  g_sea_tank_rt_valid = false;
 }
 
 // Hook STAGE_NO_COLL (0x8255AB40): if the active stage's dat buffer starts with
@@ -8104,6 +8486,27 @@ REX_HOOK_RAW(sub_827830B0) {
   const uint32_t mat = ctx.r3.u32;
   if (mat != 0u && doa4::doa2u_stages::IsCustomStageActiveInAqu(base)) {
     const uint32_t tag = doa4::doa2u_stages::LoadBe32(base, mat + 0x04u);
+    if (doa4::doa2u_stages::g_in_gl2_mirror_pass) {
+      if ((tag & doa4::doa2u_stages::kMatTagByteMask) != doa4::doa2u_stages::kMatTagByte) {
+        ctx.r3.u64 = 0u;
+        return;
+      }
+      using namespace doa4::doa2u_stages;
+      if (tag == kMatGl2IceFloorTag || tag == kMatGl2PlanarReflTag || tag == kMatFlatNormalTag ||
+          tag == kMatSnowTag || tag == kMatBreathTag || tag == kMatFootprintsTag ||
+          tag == kMatFighterReflTag || tag == kMatGlSunFlareTag || tag == kMatGl2IceMotesTag ||
+          tag == kMatGl2CSparksTag) {
+        ctx.r3.u64 = 0u;
+        return;
+      }
+    }
+    if (doa4::doa2u_stages::g_in_sea_haze_pass) {
+      if ((tag & doa4::doa2u_stages::kMatTagByteMask) != doa4::doa2u_stages::kMatTagByte ||
+          !IsSeaUnderwaterMatTag(tag)) {
+        ctx.r3.u64 = 0u;
+        return;
+      }
+    }
     if ((tag & doa4::doa2u_stages::kMatTagByteMask) == doa4::doa2u_stages::kMatTagByte) {
       using namespace doa4::doa2u_stages;
 
@@ -8134,16 +8537,105 @@ REX_HOOK_RAW(sub_827830B0) {
         __imp__sub_827830B0(ctx, base);
         return;
       }
+      if (tag == kMatFlatNormalTag) {
+        g_flat_normal_tex = LoadBe32(base, mat + 0xCCu);
+        ctx.r3.u64 = 0u;
+        return;
+      }
+      if (tag == kMatGl2PlanarReflTag) {
+        g_gl2_refl_rt_tex = LoadBe32(base, mat + 0xCCu);
+        if (g_active_tier != 1u || !g_gl2_refl_rt_valid || g_gl2_refl_rt_tex == 0u || g_flat_normal_tex == 0u) {
+          ctx.r3.u64 = 0u;
+          return;
+        }
+        const PPCContext saved = ctx;
+        ctx.r1.u32 = (ctx.r1.u32 - 64u) & ~15u;
+        ctx.r3.u64 = g_flat_normal_tex;
+        ctx.r4.u64 = g_gl2_refl_rt_tex;
+        ctx.f1.f64 = 0.30;  // ~DOA2U 0.275 ice floor reflection opacity
+        ctx.f2.f64 = 0.0;
+        ctx.f3.f64 = 0.0;
+        __imp__sub_824511C0(ctx, base);  // gfx_BindScreenBlendPassConstants
+        ctx = saved;
+        const uint32_t orig_vs_sel = LoadBe32(base, 0x8357B344u);
+        const uint32_t orig_ps_sel = LoadBe32(base, 0x8357B348u);
+        StoreBe32(base, 0x8357B344u, 0u);
+        StoreBe32(base, 0x8357B348u, 0u);
+        __imp__sub_827830B0(ctx, base);
+        StoreBe32(base, 0x8357B344u, orig_vs_sel);
+        StoreBe32(base, 0x8357B348u, orig_ps_sel);
+        return;
+      }
+      if (tag == kMatSeaHazeGlassTag) {
+        g_sea_tank_rt_tex = LoadBe32(base, mat + 0xCCu);
+        if (g_active_stage_kind != 3u || g_aquarium_clear_glass.load(std::memory_order_relaxed) ||
+            !g_sea_tank_rt_valid || g_sea_tank_rt_tex == 0u) {
+          ctx.r3.u64 = 0u;
+          return;
+        }
+        const PPCContext saved = ctx;
+        const uint32_t sp = (ctx.r1.u32 - 64u) & ~15u;
+        ctx.r1.u32 = sp;
+        if (LoadBe32(base, 0x831A62C4u) == 0u || LoadBe32(base, 0x831A62D0u) == 0u) {
+          __imp__sub_82474CF0(ctx, base);  // gfx_InitDepthEffectShaders
+        }
+        const uint32_t vs = LoadBe32(base, 0x831A62C4u);
+        const uint32_t ps = LoadBe32(base, 0x831A62D0u);
+        const uint32_t dev = LoadBe32(base, 0x83579C28u + 0x3Cu);
+        if (vs == 0u || ps == 0u || dev == 0u) {
+          ctx = saved;
+          ctx.r3.u64 = 0u;
+          return;
+        }
+        ctx.r3.u64 = 0x8357A970u;  // g_gfx_ShaderStateCache
+        ctx.r4.u64 = vs;
+        ctx.r5.u64 = ps;
+        __imp__sub_827686A0(ctx, base);  // gfx_SetShadersCached
+        if (LoadBe32(base, 0x8357B270u) != 0u) {
+          const uint32_t zero_ptr = sp + 16u;
+          StoreBe32(base, zero_ptr, 0u);
+          ctx.r3.u64 = dev;
+          ctx.r4.u64 = 1u;
+          ctx.r5.u64 = zero_ptr;
+          ctx.r6.u64 = 1u;
+          __imp__sub_827514D8(ctx, base);  // gfx_SetShaderBoolConstants
+          StoreBe32(base, 0x8357B270u, 0u);
+        }
+        // SeeThroughPS: out.rgb = (tex(screenUV + refract*c30.x).rgb * c30.y + c30.z) * c28.rgb
+        StoreBeFloat(base, dev + 0x1960u + 0u,  0.006f);  // c30.x: subtle curved-glass refraction
+        StoreBeFloat(base, dev + 0x1960u + 4u,  0.90f);   // c30.y: underwater contrast through glass
+        StoreBeFloat(base, dev + 0x1960u + 8u,  0.055f);  // c30.z: soft hazy glass lift
+        StoreBeFloat(base, dev + 0x1960u + 12u, 0.0f);
+        StoreBeFloat(base, dev + 0x1940u + 0u,  0.93f);   // c28.rgb: cool aqua glass tint
+        StoreBeFloat(base, dev + 0x1940u + 4u,  0.98f);
+        StoreBeFloat(base, dev + 0x1940u + 8u,  1.03f);
+        StoreBeFloat(base, dev + 0x1940u + 12u, 1.0f);
+        // Dirty bit 1ULL << 56 in device->pendingMask[1] (BE64 at dev + 8 -> high 32-bit word at dev + 8)
+        StoreBe32(base, dev + 8u, LoadBe32(base, dev + 8u) | 0x01000000u);
+        ctx = saved;
+
+        const uint32_t orig_vs_sel = LoadBe32(base, 0x8357B344u);
+        const uint32_t orig_ps_sel = LoadBe32(base, 0x8357B348u);
+        StoreBe32(base, 0x8357B344u, 0u);
+        StoreBe32(base, 0x8357B348u, 0u);
+        __imp__sub_827830B0(ctx, base);
+        StoreBe32(base, 0x8357B344u, orig_vs_sel);
+        StoreBe32(base, 0x8357B348u, orig_ps_sel);
+        return;
+      }
 
       // --- 0xD2F9xxxx: Dynamic VBUFs ---
       if ((tag & 0xFFFF0000u) == 0xD2F90000u) PublishDynamicVbuf(base, mat);
       if (tag == kMatSnowTag) {
         if (mat != g_snow_mat_ptr || g_snow_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 260u * 4u);
-          if (addr != 0u) {
+          uint32_t nv = 0u;
+          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+          if (addr != 0u && nv >= 8u && (nv % 4u) == 0u) {
             g_snow_mat_ptr = mat;
             g_snow_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic snow VBUF @ {:#010x} (mat {:#010x})", addr, mat);
+            g_snow_quad_count = nv / 4u;
+            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic snow VBUF @ {:#010x} ({} quads, mat {:#010x})",
+                        addr, g_snow_quad_count, mat);
           }
         }
         __imp__sub_827830B0(ctx, base);

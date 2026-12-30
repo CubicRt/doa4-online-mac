@@ -480,14 +480,19 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
         'SEA': {'diff': (0.98, 1.06, 1.12), 'spec': (0.55, 0.68, 0.78), 'amb': (0.82, 0.94, 1.06), 'shin': 16.0},
     }
     GL2_ICE_PILLAR_LIT = {'diff': (1.04, 1.08, 1.14), 'spec': (0.68, 0.74, 0.82), 'amb': (0.88, 0.94, 1.02), 'shin': 16.0}
+    GL2_ICE_FLOOR_LIT = {'diff': (1.26, 1.34, 1.42), 'spec': (0.64, 0.72, 0.82), 'amb': (0.44, 0.54, 0.66), 'shin': 16.0}
     BC_SAND_LIT = {'diff': (1.62, 1.60, 1.52), 'spec': (0.28, 0.28, 0.24), 'amb': (1.58, 1.56, 1.48), 'shin': 5.0}
+    SEA_UNDERWATER_OIDS = {
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 17, 18, 19, 20,
+        26, 27, 82, 83, 85, 87, 122, 123, 124, 125, 128, 136,
+    }
     lit_params = STAGE_LIT_PARAMS.get(stage_code.upper(), {'diff': (1.0, 1.0, 1.0), 'spec': (0.25, 0.25, 0.25), 'amb': (0.72, 0.74, 0.78), 'shin': 6.0})
 
     def _emit_strip_chunk(s_idx, raw_vb_fo, raw_idxs_list, used, tex0, diff, base_mode, cull_mode,
                           use_shader_20, rot_mat, tx, ty, tz, sx, sy, sz_s, obj_scale, clamp_r,
                           is_sky_obj, oi, fade_tag=(0, 0), extra_y=0.0, sort_override=None,
                           double_alpha=False, force_opaque_vcol=False, vcolor_mult=2.0, lit_tag=0,
-                          normal_push=0.0, custom_tag=0, sharper=0):
+                          normal_push=0.0, custom_tag=0, sharper=0, sea_tier=0, after_haze=0):
         nonlocal total_submeshes
         remap = {old: new for new, old in enumerate(used)}
         new_idxs = [remap[x] for x in raw_idxs_list]
@@ -599,7 +604,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             sort_bucket = -2 if sub_mode == 0 else -1
         else:
             sort_bucket = sub_mode
-        groups.setdefault((sort_bucket, shader_id, tex0, sub_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper), []).append((bytes(vbuf), len(used), new_idxs))
+        groups.setdefault((sort_bucket, shader_id, tex0, sub_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper, sea_tier, after_haze), []).append((bytes(vbuf), len(used), new_idxs))
         total_submeshes += 1
 
     sharper_of = {}
@@ -725,25 +730,32 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                 custom_tag = 0xD2F80020 + (oi - 75)
                 lit_tag = 1
                 extra_y = 0.004
-            # Rock-solid GL2 ice floor stacking order (bottom -> top) with ZERO Z-write disabling and clean 16mm steps:
-            # 1) obj[118] solid opaque base ice floor (y=0.000, shader=0x20, zwrite=1 -> live fighter shadows, never pops!)
-            # 2) obj[119] opaque snow/ice accents (y=+0.016) & translucent ice sheen (y=+0.032)
-            # 3) obj[146] snow drift edge overlay (y=+0.048)
-            # 4) obj[150] outer rim snow border (y=+0.018, avoids lifting into surrounding cave walls)
+            # GL2 ice floor stacking order (bottom -> top) with full sh=0x20 live fighter shadows on obj[118,119,146]:
+            # 1) obj[118] solid opaque base ice floor (y=0.000, sh=0x20, lit_tag=3, zwrite=1)
+            # 2) planar mirror reflection overlay (0xD2F80041 at y=+0.004 in ObjGeo[0], occluded by opaque snow patches)
+            # 3) obj[119] opaque snow/rock patches (y=+0.009) & translucent ice sheen (y=+0.014, sh=0x20, lit_tag=3)
+            # 4) obj[146] snow drift edge overlay (y=+0.019, sh=0x20, lit_tag=3)
+            # 5) obj[150] outer rim snow border (y=+0.016, sh=0x04)
             # Note: obj[149] (stencil glare quad) is skipped to eliminate its sharp diagonal seam & 233 dup tris!
             elif oi == 118:
                 extra_y = 0.000
                 sort_override = 0
+                lit_tag = 3
+                custom_tag = 0xD2F80040
             elif oi == 119:
-                extra_y = 0.032
+                extra_y = 0.014
                 sort_override = 2
+                lit_tag = 3
+                custom_tag = 0xD2F80040
             elif oi == 146:
-                extra_y = 0.048
+                extra_y = 0.019
                 sort_override = 3
+                lit_tag = 3
+                custom_tag = 0xD2F80040
             elif oi == 149:
                 return
             elif oi == 150:
-                extra_y = 0.018
+                extra_y = 0.016
                 sort_override = 5
                 force_mode = 2
         elif sc_upper == 'SEA':
@@ -837,7 +849,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                     # so its shared vertex ring merges seamlessly with the crystal shaft (tex 129)!
                     sub_normal_push = 0.0
                 elif oi == 119 and tex0 in (130, 138, 139):
-                    sub_extra_y = 0.016
+                    sub_extra_y = 0.009
                     sub_sort = 0
                 elif tex0 in (110, 111, 119) and oi not in (118, 119, 146, 149, 150):
                     sub_normal_push = max(sub_normal_push, 0.048)
@@ -876,8 +888,10 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             eff_max_idx = max_strip_indices
 
             # Use DOA4 shader 0x20 (HEND3N normal + real-time lighting + LIVE FIGHTER SHADOW MAP)
-            # for all opaque Slot 0 arena geometry + GL2 crystal snow collars (tex 99 alpha-blended lit!).
-            use_shader_20 = (s_idx == 0 and not is_sky_obj and (base_mode == 0 or (sc_upper == 'GL2' and tex0 == 99)))
+            # for all opaque Slot 0 arena geometry + GL2 crystal snow collars (tex 99) + GL2 ice floor overlays (obj[118,119,146]).
+            use_shader_20 = (s_idx == 0 and not is_sky_obj and (base_mode == 0 or (sc_upper == 'GL2' and (tex0 == 99 or oi in (118, 119, 146)))))
+            sea_tier = (3 if (is_sky_obj or oi in SEA_UNDERWATER_OIDS) else 4) if sc_upper == 'SEA' else 0
+            after_haze = 1 if (sc_upper == 'SEA' and oi == 84) else 0
 
             # Split perimeter backing/overlay meshes to their nearest wall fade group (1..10):
             # - GL2 obj[184] wall sheen overlay -> gl2_wall_spheres
@@ -943,7 +957,8 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                                           use_shader_20, rot_mat, tx, ty, tz, sx, sy, sz_s, obj_scale, clamp_r,
                                           is_sky_obj, oi, fade_tag=(gi, 0), extra_y=extra_y,
                                           sort_override=sort_override, double_alpha=double_alpha,
-                                          force_opaque_vcol=force_opaque_vcol, vcolor_mult=vcolor_mult, lit_tag=lit_tag, sharper=sharper)
+                                          force_opaque_vcol=force_opaque_vcol, vcolor_mult=vcolor_mult, lit_tag=lit_tag,
+                                          sharper=sharper, sea_tier=sea_tier, after_haze=after_haze)
                         if s_off + chunk_len >= len(strip):
                             break
                         s_off += max(2, (chunk_len - 2) & ~1)
@@ -969,7 +984,8 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                                   is_sky_obj, oi, fade_tag=fade_tag, extra_y=sub_extra_y,
                                   sort_override=sub_sort, double_alpha=double_alpha,
                                   force_opaque_vcol=force_opaque_vcol, vcolor_mult=vcolor_mult, lit_tag=sub_lit_tag,
-                                  normal_push=sub_normal_push, custom_tag=sub_custom_tag, sharper=sharper)
+                                  normal_push=sub_normal_push, custom_tag=sub_custom_tag, sharper=sharper,
+                                  sea_tier=sea_tier, after_haze=after_haze)
                 if s_off + chunk_len >= len(raw_idxs):
                     break
                 step = max(2, (chunk_len - 2) & ~1)
@@ -1092,12 +1108,16 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                 emit_object(obj_id, transform=(ipos, irot, isc), force_cutout=fcut, fade_tag=ftag)
                 inst_count += 1
 
-    # Merge each (sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper) group
+    # Merge each (sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper, sea_tier, after_haze) group
     # Draw order: sky (-1) -> opaque (0) -> cutout foliage (1) -> alpha blend/water (2,3) -> foam (4) -> sun halo (5)
     merged_meshes = []
     for key in sorted(groups.keys()):
-        sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper = key
+        sort_bucket, shader_id, tex0, alpha_mode, cull_mode, fade_tag, lit_tag, custom_tag, sharper, sea_tier, after_haze = key
         mat = {'tex0': tex0, 'alpha_mode': alpha_mode, 'shader': shader_id, 'cull': cull_mode, 'fade_tag': fade_tag}
+        if sea_tier:
+            mat['tier'] = sea_tier
+        if after_haze:
+            mat['_after_haze'] = True
         if sort_bucket < 0:
             # Sky domes (-2) & sky clouds (-1) draw first with Z-write OFF so distant terrain/lakes never slice through sky,
             # and sky clouds can never paint over foreground jungle foliage or mountains!
@@ -1112,6 +1132,8 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
         if shader_id in (0x20, 0x01):
             if sc_upper == 'GL2' and lit_tag == 1:
                 mat['lit'] = GL2_ICE_PILLAR_LIT
+            elif sc_upper == 'GL2' and lit_tag == 3:
+                mat['lit'] = GL2_ICE_FLOOR_LIT
             elif sc_upper == 'BC' and lit_tag == 2:
                 mat['lit'] = BC_SAND_LIT
             else:

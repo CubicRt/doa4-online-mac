@@ -19,8 +19,10 @@ from .moving import (_build_dynamic_bc_cloud_refl, _build_dynamic_bc_foam_meshes
                      _build_dynamic_bc_instanced_prop, _build_dynamic_bc_palm_fronds, _build_dynamic_bc_sails,
                      _build_dynamic_bc_water_obj, _build_dynamic_debris_pack, _build_dynamic_gl1_rabbit_mesh,
                      _build_dynamic_gl2_waterfalls, _build_dynamic_quad_mesh, _build_dynamic_sea_godrays, _build_dynamic_sea_kelp,
-                     _build_dynamic_sea_swimmer_pack, _build_dynamic_sea_uv_obj, _build_sky_dome, _make_alpine_flare_tex,
-                     _make_breath_vapor_tex, _make_footprint_tex, _make_reflection_tex, _make_snowflake_tex, _make_solid_white_tex)
+                     _build_dynamic_sea_swimmer_pack, _build_dynamic_sea_uv_obj, _build_gl2_planar_refl_mesh,
+                     _build_sea_haze_glass_mesh, _build_sky_dome, _make_alpine_flare_tex, _make_breath_vapor_tex,
+                     _make_flat_normal_tex, _make_footprint_tex, _make_reflection_tex, _make_rt_target_tex,
+                     _make_snowflake_tex, _make_solid_white_tex)
 from .tables import Xpr, read_tables
 
 STAGES = ("01_frozen_peaks", "02_new_zack_island_bc", "03_aquarium_sea")
@@ -207,6 +209,10 @@ def _frozen_peaks(sources, upscaled, log):
     foot_tex_idx = add_tex(_make_footprint_tex())
     refl_tex_idx = add_tex(_make_reflection_tex())
     alpine_flare_tex_idx = add_tex(_make_alpine_flare_tex())
+    gl2_refl_rt_idx = len(dedup_tex)
+    dedup_tex.append(_make_rt_target_tex(256, 256))
+    flat_norm_idx = len(dedup_tex)
+    dedup_tex.append(_make_flat_normal_tex())
 
     combined_meshes = []
     # Tier 1 (GL1 Upper): Blizzard sky backdrop (0xD2F80030) + Clear Alpine sky backdrop (0xD2F80031) + GL1 meshes
@@ -224,9 +230,16 @@ def _frozen_peaks(sources, upscaled, log):
         m['tex0'] = map2[m['tex0']]
         m['tier'] = 2
         combined_meshes.append((vb, nv, idxs, m))
+    # GL2 Blue Cave real-time planar mirror reflection overlay (0xD2F80041) + hidden flat-normal anchor (0xD2F80042)
+    dummy_anchor_vb = struct.pack('>3fI2e', 0.0, -500.0, 0.0, 0x00000000, 0.0, 0.0) * 3
+    combined_meshes.append((dummy_anchor_vb, 3, [0, 0, 0], {
+        'tex0': flat_norm_idx, 'alpha_mode': 0, 'shader': 0x04, 'cull': 0, 'zwrite': False,
+        'custom_tag': 0xD2F80042,
+    }))
+    combined_meshes.append(_build_gl2_planar_refl_mesh(raw2, gl2_refl_rt_idx, custom_tag=0xD2F80041))
     # Dynamic VBUFs for Frozen Peaks:
-    # 1. Shared 3D falling snowflakes (260 quads, 0xD2F90001)
-    combined_meshes.append(_build_dynamic_quad_mesh(snow_tex_idx, 260, alpha_mode=2, custom_tag=0xD2F90001))
+    # 1. Shared 3D falling snowflakes (1400 quads for DOA2U-density driving blizzard, 0xD2F90001)
+    combined_meshes.append(_build_dynamic_quad_mesh(snow_tex_idx, 1400, alpha_mode=2, custom_tag=0xD2F90001))
     # 2. GL1 destructible snowman debris: ALL 65 DOA2U snow chunks (obj[87..151], 0xD2F90010, alpha_base=0x80) + winter hat (obj[86], 0xD2F90015)
     combined_meshes.append(_build_dynamic_debris_pack(raw1, list(range(87, 152)), 142, map1[142], 0xD2F90010, n_banks=1, alpha_base=0x80))
     combined_meshes.append(_build_dynamic_debris_pack(raw1, [86], 141, map1[141], 0xD2F90015, n_banks=1, alpha_base=0xF0))
@@ -320,6 +333,19 @@ def _new_zack_island(sources, upscaled, log):
 def _aquarium(sources, upscaled, log):
     tables = sources.tables()
     raw2u, doa2u_dat, textures, small, merged_meshes = _one_model(sources, 'SEA', 'aquarium', 154, upscaled, tables, log)
+    # Mark outer underwater sky dome (inserted at index 0 by _one_model) as underwater tier=3 for the tank haze pass.
+    merged_meshes[0][3]['tier'] = 3
+    sea_tank_rt_idx = len(textures)
+    textures.append(_make_rt_target_tex(256, 256))
+    # Defer obj[84] additive glass sheen until right after obj[137] hazy curved glass so glass specular shines on top!
+    after_haze_meshes = []
+    kept_meshes = []
+    for m in merged_meshes:
+        if m[3].pop('_after_haze', False):
+            after_haze_meshes.append(m)
+        else:
+            kept_meshes.append(m)
+    merged_meshes = kept_meshes
     # 1:1 DOA2U Aquarium (stage_SEA) parity:
     # - 63 hidden texture-anchor materials so C++ captures exact D3DBaseTexture* pointers for
     #   DOA2U's 32-frame caustic flipbook (0x77ECC0) & 31-frame water-surface flipbook (0x77ED00)!
@@ -379,6 +405,9 @@ def _aquarium(sources, upscaled, log):
     merged_meshes.append(_build_dynamic_quad_mesh(32, 96, alpha_mode=3, custom_tag=0xD2F9002E))
     # 11. Interactive chain/arch hit spark & bubble burst particles (48 quads, tex 32, additive, DOA2U 0x371/0x372!)
     merged_meshes.append(_build_dynamic_quad_mesh(32, 48, alpha_mode=3, custom_tag=0xD2F90039))
+    # 12. DOA2U curved hazy tank-glass refraction shell (obj[137], SeeThroughVSA/PS, 0xD2F80043) followed by obj[84] glass sheen!
+    merged_meshes.append(_build_sea_haze_glass_mesh(raw2u, sea_tank_rt_idx, custom_tag=0xD2F80043))
+    merged_meshes.extend(after_haze_meshes)
     return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'SEA', tables, log), small)
 
 

@@ -316,7 +316,7 @@ class StageWiring(unittest.TestCase):
     # put Tatami back before an online match reads anything of it.
     HOOKS_RESTORE = {"sub_825381A0", "sub_82538178", "sub_82522F30", "sub_824019F8", "sub_82401A48", "sub_82401390", "sub_8245E580",
                      "sub_82580060", "sub_8255AB40", "sub_823E1B30", "sub_82403200"}
-    HOOKS_ASK = {"sub_82580350", "sub_82580788", "sub_825C9E08", "sub_824F7EE8", "sub_824FAE10", "sub_824FABF8", "sub_824F8FE8",
+    HOOKS_ASK = {"sub_82580350", "sub_82580788", "sub_825808B8", "sub_825C9E08", "sub_824F7EE8", "sub_824FAE10", "sub_824FABF8", "sub_824F8FE8",
                  "sub_824F8F30", "sub_824F9048", "sub_82559C50", "sub_82427020", "sub_825568A0", "sub_825005F8", "sub_827830B0",
                  "sub_827835F8", "sub_82567D78", "sub_823F74C8", "sub_82401268", "sub_82401300"}
     HOOKS_ALWAYS_RESTORE = {"sub_823EF9C0"}
@@ -379,7 +379,7 @@ class StageWiring(unittest.TestCase):
                 "SetStageThumbSprites", "SetStageTitleSprites",
                 "ComputeRoomSharedStages", "BaseDoa2uStageId", "IsDoa2uMatchStageId",
                 "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd",
-                "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
+                "SetHostSeVolume", "SetAquariumClearGlass", "AquariumClearGlass", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
                 "SnapshotRollbackState", "ActiveTierForRollback", "RestoreRollbackHostState",
                 "SyncRestoredGuestStage"}
         gated = set(used) - free
@@ -387,6 +387,7 @@ class StageWiring(unittest.TestCase):
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "LocalStageDigests", "RestoreTatami",
                                             "SetStageThumbSprites", "SetStageTitleSprites",
                                             "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume",
+                                            "SetAquariumClearGlass", "AquariumClearGlass",
                                             "StopSounds", "SnapshotRollbackState", "ActiveTierForRollback",
                                             "RestoreRollbackHostState", "SyncRestoredGuestStage"})
         self.assertRegex(text, r"void OnOnlineRoomSelectionEnd\(uint8_t\* base, uint8_t saved_raw_stage\) \{ "

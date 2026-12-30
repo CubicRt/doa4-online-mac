@@ -68,6 +68,9 @@ bool IsCustomStageActive(const uint8_t* base);
 bool IsDoa2uMatchStage(const uint8_t* base);
 // The game's own effects volume (0 to 1), which the stages' sounds follow.
 void SetHostSeVolume(float vol);
+// Host-only live cosmetic toggle for The Aquarium's curved tank glass (false = DOA2U hazy glass, true = clear glass).
+void SetAquariumClearGlass(bool clear);
+bool AquariumClearGlass();
 // Ends the stages' sounds for good, before the program ends its own audio. Main thread only; a second call does nothing.
 void StopSounds();
 

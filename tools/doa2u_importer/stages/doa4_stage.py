@@ -552,6 +552,8 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
         struct.pack_into('>I', b, 0xC0, 0)
         struct.pack_into('>I', b, 0xC4, 0)
         struct.pack_into('>I', b, 0xC8, mat['tex0'])
+        if mat.get('clamp'):
+            struct.pack_into('>II', b, 0xD0, 2, 2)
         struct.pack_into('>f', b, 0xE4, lod_bias)
         if sh == 0x20:
             # Layer 1 (+0x100): DOA4 Live Real-Time Fighter Shadow Map (idx=1, mapType=1, texId=0xFFFFFFFF)
@@ -566,6 +568,8 @@ def _build_mat_block(mat_idx, decl_idx, start_i, count_i, mat):
         # Layer 0 (+0xC0): Unlit vertex-colored diffuse map (mapType = 2, matches stage_AQU ObjGeo[0])
         struct.pack_into('>I', b, 0xC4, 2)
         struct.pack_into('>I', b, 0xC8, mat['tex0'])
+        if mat.get('clamp'):
+            struct.pack_into('>II', b, 0xD0, 2, 2)
         struct.pack_into('>f', b, 0xE4, lod_bias)
     return bytes(b)
 

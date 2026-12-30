@@ -8,7 +8,7 @@ import struct
 
 from .doa2u_stage import (_bake_lit_color, _boost_vcolor, _euler_yxz_matrix, _euler_zyx_matrix, _mat3_mul, _mat3_vec, hero_crowns,
                           _sharper, hero_palms, read_pictures)
-from .doa4_stage import _clamp_f16, _subdivide_strip_loop
+from .doa4_stage import _clamp_f16, _pack_hend3n_vec, _subdivide_strip_loop
 from .tables import RABBIT_NODES, unscramble
 
 # ---- particles and debris ----
@@ -179,6 +179,58 @@ def _build_dynamic_gl2_waterfalls(raw2, map2, custom_tag=0xD2F90012):
         'custom_tag': custom_tag,
     }
     return (bytes(vb), out_nv, idxs, mat)
+
+
+def _build_gl2_planar_refl_mesh(raw2, refl_rt_tex_idx, custom_tag=0xD2F80041):
+    """Build GL2 Blue Cave's real-time planar mirror reflection overlay from obj[118]'s glossy ice floor (tex0==137).
+    Drawn in ObjGeo[0] with DOA4's native ScreenBlend shader (0x821E3418/0x821E37D8) at y+0.004m so bare ice reflects
+    mirrored cave geometry + fighters while opaque snow drifts (obj[119] at y+0.009m) naturally occlude the reflection."""
+    common0, usz = struct.unpack_from('<II', raw2, 0x0C)
+    mdl = raw2[0x14:0x14 + usz]
+    n_obj = struct.unpack_from('<I', mdl, 4)[0]
+    obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
+    ptr = obj_ptrs[118]
+    nxt_ptr = (obj_ptrs[119] - 0x14) if 119 < n_obj else len(mdl)
+    slots = [struct.unpack_from('<4I', mdl, ptr + 0x0C + s * 16) for s in range(8)]
+    nv, vb_fo, total_nidx, idx_off = slots[0]
+
+    combined_idxs = []
+    pos = ptr + 0x90
+    while pos + 4 <= nxt_ptr:
+        sz = struct.unpack_from('<I', mdl, pos)[0]
+        if sz == 0x12345678 or sz == 0 or pos + sz > nxt_ptr:
+            break
+        istart, icnt, _, _ = struct.unpack_from('<4I', mdl, pos + sz - 0x10)
+        ntex = struct.unpack_from('<I', mdl, pos + 0x60)[0]
+        tex0 = struct.unpack_from('<I', mdl, pos + 0x6C)[0] if ntex else -1
+        pos += sz
+        if tex0 != 137 or icnt == 0 or istart + icnt + 2 > total_nidx:
+            continue
+        sub = struct.unpack_from(f'<{icnt + 2}H', raw2, idx_off + istart * 2)
+        if combined_idxs:
+            combined_idxs.append(combined_idxs[-1])
+            combined_idxs.append(sub[0])
+            if len(combined_idxs) & 1:
+                combined_idxs.append(sub[0])
+        combined_idxs.extend(sub)
+
+    used = sorted(set(combined_idxs))
+    remap = {old: new for new, old in enumerate(used)}
+    idxs = [remap[x] for x in combined_idxs]
+    vb = bytearray(len(used) * 20)
+    for ni, old_vi in enumerate(used):
+        x, y, z, _nx, _ny, _nz, u, v = struct.unpack_from('<8f', raw2, vb_fo + old_vi * 32)
+        # Cool ice tint; full alpha so ScreenBlendPS c30.x directly controls reflection opacity (~0.30).
+        struct.pack_into('>3fI2e', vb, ni * 20, x, y + 0.004, z, 0xFFEAF6FF, _clamp_f16(u), _clamp_f16(v))
+    mat = {
+        'tex0': refl_rt_tex_idx,
+        'alpha_mode': 2,
+        'shader': 0x04,
+        'cull': 2,
+        'zwrite': False,
+        'custom_tag': custom_tag,
+    }
+    return (bytes(vb), len(used), idxs, mat)
 
 
 def _decode_dxt1_rgba(data, w, h):
@@ -1368,6 +1420,105 @@ def _build_dynamic_sea_kelp(raw, custom_tag=0xD2F9002C, *, tables):
     return (bytes(vb), out_nv, idxs, mat)
 
 
+def _build_sea_haze_glass_mesh(raw_sea, tank_rt_tex_idx, custom_tag=0xD2F80043):
+    """Build The Aquarium's curved hazy tank-glass refraction mesh from DOA2U stage_SEA obj[137] (Slot 1).
+    Normalizes all triangles to face inward into the circular arena / tunnel with welded smooth vertex normals,
+    and emits as sh=0x01 (POS0 + NORM0 + TEX0, cull=2 backface-culled) for DOA4's native SeeThroughVSA/PS."""
+    common0, usz = struct.unpack_from('<II', raw_sea, 0x0C)
+    mdl = raw_sea[0x14:0x14 + usz]
+    n_obj = struct.unpack_from('<I', mdl, 4)[0]
+    obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
+    ptr = obj_ptrs[137]
+    nxt_ptr = (obj_ptrs[138] - 0x14) if 138 < n_obj else len(mdl)
+    slots = [struct.unpack_from('<4I', mdl, ptr + 0x0C + s * 16) for s in range(8)]
+    nv, vb_fo, total_nidx, idx_off = slots[1]
+
+    raw_verts = [struct.unpack_from('<3fI2f', raw_sea, vb_fo + vi * 24) for vi in range(nv)]
+    tris = []
+    pos = ptr + 0x90
+    while pos + 4 <= nxt_ptr:
+        sz = struct.unpack_from('<I', mdl, pos)[0]
+        if sz == 0x12345678 or sz == 0 or pos + sz > nxt_ptr:
+            break
+        istart, icnt, _, _ = struct.unpack_from('<4I', mdl, pos + sz - 0x10)
+        pos += sz
+        if icnt == 0 or istart + icnt + 2 > total_nidx:
+            continue
+        sub = struct.unpack_from(f'<{icnt + 2}H', raw_sea, idx_off + istart * 2)
+        for k in range(len(sub) - 2):
+            a, b, c = sub[k], sub[k + 1], sub[k + 2]
+            if a == b or b == c or a == c:
+                continue
+            if k & 1:
+                b, c = c, b
+            pa, pb, pc = raw_verts[a], raw_verts[b], raw_verts[c]
+            e1x, e1y, e1z = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            e2x, e2y, e2z = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+            nx = e1y * e2z - e1z * e2y
+            ny = e1z * e2x - e1x * e2z
+            nz = e1x * e2y - e1y * e2x
+            cx = (pa[0] + pb[0] + pc[0]) / 3.0
+            cy = (pa[1] + pb[1] + pc[1]) / 3.0
+            cz = (pa[2] + pb[2] + pc[2]) / 3.0
+            # Target inward interior axis: circular arena center (0, 2, 0) for z > -8.8,
+            # tunnel centerline (0, 2, max(-19.0, cz)) for z <= -8.8.
+            ref_z = 0.0 if cz > -8.8 else max(-19.0, cz)
+            if nx * (-cx) + ny * (2.0 - cy) + nz * (ref_z - cz) < 0.0:
+                b, c = c, b
+            tris.append((a, b, c))
+
+    used = sorted({vi for tri in tris for vi in tri})
+    remap = {old: new for new, old in enumerate(used)}
+    norm_accum = {}
+    v_keys = []
+    for old_vi in used:
+        x, y, z, _col, _u, _v = raw_verts[old_vi]
+        nk = (int(round(x * 1000.0)), int(round(y * 1000.0)), int(round(z * 1000.0)))
+        v_keys.append(nk)
+        if nk not in norm_accum:
+            norm_accum[nk] = [0.0, 0.0, 0.0]
+
+    local_tris = []
+    for a, b, c in tris:
+        ra, rb, rc = remap[a], remap[b], remap[c]
+        local_tris.append((ra, rb, rc))
+        pa, pb, pc = raw_verts[a], raw_verts[b], raw_verts[c]
+        e1x, e1y, e1z = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+        e2x, e2y, e2z = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
+        fnx = e1y * e2z - e1z * e2y
+        fny = e1z * e2x - e1x * e2z
+        fnz = e1x * e2y - e1y * e2x
+        for ri in (ra, rb, rc):
+            acc = norm_accum[v_keys[ri]]
+            acc[0] += fnx; acc[1] += fny; acc[2] += fnz
+
+    vb = bytearray(len(used) * 20)
+    for ri, old_vi in enumerate(used):
+        x, y, z, _col, u, v = raw_verts[old_vi]
+        nx, ny, nz = norm_accum[v_keys[ri]]
+        struct.pack_into('>3fI2e', vb, ri * 20, x, y, z, _pack_hend3n_vec(nx, ny, nz), _clamp_f16(u), _clamp_f16(v))
+
+    idxs = []
+    for a, b, c in local_tris:
+        if idxs:
+            idxs.append(idxs[-1])
+            idxs.append(a)
+            if len(idxs) & 1:
+                idxs.append(a)
+        idxs.extend((a, b, c))
+
+    mat = {
+        'tex0': tank_rt_tex_idx,
+        'alpha_mode': 0,
+        'shader': 0x01,
+        'cull': 2,
+        'zwrite': False,
+        'clamp': True,
+        'custom_tag': custom_tag,
+    }
+    return (bytes(vb), len(used), idxs, mat)
+
+
 # ---- pictures and sky domes made by formula ----
 
 
@@ -1518,6 +1669,16 @@ def _make_alpine_flare_tex():
             lin[o + 2] = 255
             lin[o + 3] = a
     return (0x06, w, h, _swizzle_xbox1_a8r8g8b8(lin, w, h))
+
+
+def _make_rt_target_tex(w=256, h=256):
+    """256x256 A8R8G8B8 render-target resolve texture (1-element linear list: max_mip=0, skipped by HD upscalers)."""
+    return (0x06, w, h, [bytes(w * h * 4)])
+
+
+def _make_flat_normal_tex():
+    """16x16 flat tangent normal map (BGRA=0xFF,0x80,0x80,0xFF) for ScreenBlend planar mirror reflection."""
+    return (0x06, 16, 16, [bytes([0xFF, 0x80, 0x80, 0xFF]) * (16 * 16)])
 
 
 def _build_sky_dome(white_tex_idx, sky_mode='winter', radius=720.0, tier=0, custom_tag=0):
