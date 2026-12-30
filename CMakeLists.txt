@@ -45,6 +45,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_water_reflection_edge_hooks.cpp
     src/doa4_stage11_headlight_hooks.cpp
     src/doa4_heliport_danger_hooks.cpp
+    src/doa4_safari_stampede_shake_hooks.cpp
     src/doa4_stage_seam_weld.cpp
     src/doa4_stage_seam_weld_hooks.cpp
     src/doa4_safari_dust_fade_hooks.cpp

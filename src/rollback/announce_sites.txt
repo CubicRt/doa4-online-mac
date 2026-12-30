@@ -107,6 +107,12 @@ src/doa4_photo.cpp|std::copy(src, src + size_t(rect.width) * 4, &out.rgbx[size_t
 src/doa4_photo.cpp|std::fill(acc.begin(), acc.end(), 0.0);|1|host-buffer|the accumulator vector
 src/doa4_photo_hook.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4::photo::kSnapshotStateAddress);|1|read|snapshot state word
 src/doa4_photo_posix.cpp|std::memcpy(image->rgbx.data() + size_t(y) * rgbx->w * 4, static_cast<const uint8_t*>(rgbx->pixels) + y * rgbx->pitch,|1|host-buffer|an SDL surface into the image
+src/doa4_safari_stampede_shake_hooks.cpp|return std::bit_cast<float>(rex::memory::load_and_swap<uint32_t>(base + addr));|1|read|ReadBeFloat reads guest camera eye coordinate
+src/doa4_safari_stampede_shake_hooks.cpp|const uint32_t cooldown = rex::memory::load_and_swap<uint32_t>(base + ss::kReactionCooldownAddr);|1|read|g_crowd_ReactionCooldown
+src/doa4_safari_stampede_shake_hooks.cpp|const bool stage_paused = base[ss::kStagePausedAddr] != 0u;|1|read|g_stage_PausedFlag
+src/doa4_safari_stampede_shake_hooks.cpp|DOA4_RB_ANNOUNCE(base + ss::kReactionCooldownAddr, 4u);|1|not-a-write|announce of the next line
+src/doa4_safari_stampede_shake_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + ss::kReactionCooldownAddr, decision.next_cooldown);|1|announced|g_crowd_ReactionCooldown (0x831A73CC) update: 4 bytes
+src/doa4_safari_stampede_shake_hooks.cpp|const int32_t active_view = static_cast<int32_t>(static_cast<int8_t>(base[ss::kActiveViewAddr]));|1|read|g_cam_ViewSystem.activeView
 src/doa4_start_rules_hooks.cpp|return (uint32_t(base[a]) << 24) | (uint32_t(base[a + 1]) << 16) | (uint32_t(base[a + 2]) << 8) | uint32_t(base[a + 3]);|1|read|Be32
 src/doa4_start_rules_hooks.cpp|uint16_t Be16(const uint8_t* base, uint32_t a) { return uint16_t((uint32_t(base[a]) << 8) | uint32_t(base[a + 1])); }|1|read|Be16
 src/doa4_start_rules_hooks.cpp|DOA4_RB_ANNOUNCE(base + p, sr::kRecordMemoryBytes);|1|not-a-write|announce of the next line
