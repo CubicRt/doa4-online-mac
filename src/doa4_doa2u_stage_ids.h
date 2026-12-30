@@ -36,23 +36,24 @@ struct StageDigest {
 struct Doa2uStageSpec {
   uint8_t id = 0u;
   std::string_view canonical_name;
-  const char16_t* picker_label = nullptr;
-  const char16_t* spectator_label = nullptr;
+  const char16_t* title_text = nullptr;       // native Stage Select title (replaces TATAMI, no box UI)
+  const char16_t* picker_label = nullptr;     // optional tier pill above title (nullptr = no box UI)
+  const char16_t* spectator_label = nullptr;  // spectator/Mode-3 Host pill when main banner is hidden
   uint8_t base_id = 0u;
   uint8_t variant_index = 0u;
   bool has_variants = false;
 };
 
 inline constexpr std::array<Doa2uStageSpec, 5> kDoa2uStageRegistry = {{
-    {kVirtualFrozenPeaksUpper, "frozen_peaks", u"FROZEN PEAKS - UPPER", u"FROZEN PEAKS - UPPER",
+    {kVirtualFrozenPeaksUpper, "frozen_peaks", u"FROZEN PEAKS", u"UPPER: BLIZZARD", u"FROZEN PEAKS - BLIZZARD",
      kVirtualFrozenPeaksUpper, 0u, true},
-    {kVirtualFrozenPeaksClear, "frozen_peaks", u"FROZEN PEAKS - UPPER (CLEAR)", u"FROZEN PEAKS - UPPER (CLEAR)",
+    {kVirtualFrozenPeaksClear, "frozen_peaks", u"FROZEN PEAKS", u"UPPER: CLEAR", u"FROZEN PEAKS - CLEAR",
      kVirtualFrozenPeaksUpper, 1u, true},
-    {kVirtualFrozenPeaksLower, "frozen_peaks", u"FROZEN PEAKS - LOWER", u"FROZEN PEAKS - LOWER",
+    {kVirtualFrozenPeaksLower, "frozen_peaks", u"FROZEN PEAKS", u"LOWER: BLUE CAVE", u"FROZEN PEAKS - LOWER",
      kVirtualFrozenPeaksUpper, 2u, true},
-    {kVirtualNewZackIsland, "new_zack_island", u"NEW ZACK ISLAND", u"NEW ZACK ISLAND",
+    {kVirtualNewZackIsland, "new_zack_island", u"NEW ZACK ISLAND", nullptr, u"NEW ZACK ISLAND",
      kVirtualNewZackIsland, 0u, false},
-    {kVirtualAquarium, "aquarium", u"THE AQUARIUM", u"THE AQUARIUM",
+    {kVirtualAquarium, "aquarium", u"THE AQUARIUM", nullptr, u"THE AQUARIUM",
      kVirtualAquarium, 0u, false},
 }};
 

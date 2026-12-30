@@ -58,15 +58,15 @@ void RegistryAndVariants() {
   const auto aqua = LookupVirtualStage(0x44u);
 
   CHECK(fp_u && fp_u->canonical_name == "frozen_peaks" && fp_u->base_id == 0x40u && fp_u->variant_index == 0u &&
-        fp_u->has_variants && fp_u->picker_label && fp_u->spectator_label);
+        fp_u->has_variants && fp_u->title_text && fp_u->picker_label && fp_u->spectator_label);
   CHECK(fp_c && fp_c->canonical_name == "frozen_peaks" && fp_c->base_id == 0x40u && fp_c->variant_index == 1u &&
-        fp_c->has_variants);
+        fp_c->has_variants && fp_c->title_text && fp_c->picker_label);
   CHECK(fp_l && fp_l->canonical_name == "frozen_peaks" && fp_l->base_id == 0x40u && fp_l->variant_index == 2u &&
-        fp_l->has_variants);
+        fp_l->has_variants && fp_l->title_text && fp_l->picker_label);
   CHECK(zack && zack->canonical_name == "new_zack_island" && zack->base_id == 0x43u && zack->variant_index == 0u &&
-        !zack->has_variants);
+        !zack->has_variants && zack->title_text && zack->picker_label == nullptr && zack->spectator_label);
   CHECK(aqua && aqua->canonical_name == "aquarium" && aqua->base_id == 0x44u && aqua->variant_index == 0u &&
-        !aqua->has_variants);
+        !aqua->has_variants && aqua->title_text && aqua->picker_label == nullptr && aqua->spectator_label);
 
   CHECK(!LookupVirtualStage(0x3Fu).has_value());
   CHECK(!LookupVirtualStage(0x45u).has_value());

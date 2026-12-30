@@ -363,7 +363,19 @@ struct SeaSpecialState {
 };
 SeaSpecialState g_sea_special{};
 
+// Registered Sheet 8 thumbnail sprite IDs for DOA2U stages (populated once at startup by SetUpStageThumbs).
+std::vector<std::pair<uint8_t, uint32_t>> g_stage_thumb_sprites;
+
+uint32_t LookupStageThumbSprite(uint8_t virtual_id) {
+  const uint8_t base_id = BaseDoa2uStageId(virtual_id);
+  for (const auto& [vid, spr] : g_stage_thumb_sprites) {
+    if (vid == base_id) return spr;
+  }
+  return 0u;
+}
+
 std::array<float, 2> g_sea_wall_sfx_cd{0.0f, 0.0f};
+std::array<bool, 2> g_sea_prev_wall_hit{false, false};
 
 struct SeaChainState {
   float a0 = 0.0f, a1 = 0.0f;
@@ -1512,7 +1524,7 @@ void UpdateDebrisPack(uint8_t* base, DebrisPack& pack, float dt, float bounce_re
         }
         if (play_ice_bounce_sfx && b.bounces == 0u && bounce_sfx_this_frame < 2u && (pi % 3u) == 0u) {
           PlayCustomStageSfx((pi & 1u) ? CustomSfxId::kShardBounce1 : CustomSfxId::kShardBounce2,
-                             (pi & 1u) ? 0.42f : 0.72f);
+                             (pi & 1u) ? 0.22f : 0.62f);
           ++bounce_sfx_this_frame;
         }
         if (b.bounces < 255u) ++b.bounces;
@@ -1546,7 +1558,7 @@ void TriggerGl1SnowmanShatter(uint8_t* base, float hit_x, float hit_z, float hit
   if (!g_gl1_snowman_present || g_gl1_snowman_broken) return;
   g_gl1_snowman_broken = true;
   SetPropWallEnabled(base, g_walls.snowman, false);
-  PlayCustomStageSfx(CustomSfxId::kSnowmanBreak, 0.90f);
+  PlayCustomStageSfx(CustomSfxId::kSnowmanBreak, 0.38f);
   const float sx = 0.71f, sy = floor_y + 0.68f, sz = 4.33f;
   float dir_x = sx - hit_x, dir_z = sz - hit_z;
   const float dlen = std::sqrt(dir_x * dir_x + dir_z * dir_z);
@@ -1598,7 +1610,7 @@ void TriggerGl2CrystalShatter(uint8_t* base, uint32_t ci, float cx, float cz, fl
   if (ci >= 5u || g_gl2_crystal_broken[ci]) return;
   g_gl2_crystal_broken[ci] = true;
   SetPropWallEnabled(base, g_walls.crystals[ci], false);
-  PlayCustomStageSfx(CustomSfxId::kCrystalShatter, 0.85f);
+  PlayCustomStageSfx(CustomSfxId::kCrystalShatter, 0.38f);
   // Match DOA2U 001AFCF0/001AF370/001AB090: 100-bit colored ice sparkle burst (0x7009A0) + ~3.65s icy mist!
   SpawnGl2CrystalSparkles(cx, 0.95f, cz, 100u, 3.60f);
   g_gl2_shatter_burst_frames = 220u;
@@ -1770,6 +1782,7 @@ void ResetRoundStageState(uint8_t* base) {
   InitBcCrabs();
   for (auto& ch : g_sea_chains) ch = SeaChainState{};
   g_sea_wall_sfx_cd = {0.0f, 0.0f};
+  g_sea_prev_wall_hit = {false, false};
   g_sea_school_alpha.fill(1.0f);
   for (auto& bs : g_sea_big_state) bs.inited = false;
   g_sea_special.inited = false;
@@ -2852,7 +2865,7 @@ void UpdateDynamicParticles(uint8_t* base) {
           if (dx * dx + dz * dz < 1.55f * 1.55f && (fbeing_hit[fi] || fspd[fi] > 2.2f)) {
             g_bc_palm_shake[p] = 1.0f;
             g_bc_palm_shake_cd[p] = 1.10f;
-            PlayCustomStageSfx(CustomSfxId::kBcPalmShake, 0.65f);
+            PlayCustomStageSfx(CustomSfxId::kBcPalmShake, 0.55f);
             // Shake one of this palm's coconuts loose; the next hit drops the next (DOA2U 0x169310)
             for (uint32_t ci = 0; ci < kBcCoconutCount; ++ci) {
               BcCoconutBody& c = g_coconuts[ci];
@@ -2949,7 +2962,7 @@ void UpdateDynamicParticles(uint8_t* base) {
             c.avz = -nx * kick * 2.4f;
             c.avy = ((ci & 1u) ? 3.0f : -3.0f);
             c.kick_cd = 0.25f;
-            PlayCustomStageSfx(CustomSfxId::kBcCocoKick, 0.72f);
+            PlayCustomStageSfx(CustomSfxId::kBcCocoKick, 0.42f);
             if (BcSandFloorY(c.x, c.z) < kBcWaterSurfaceY + 0.05f) {
               SpawnWaterSplash(c.x, c.y, c.z, 0.85f);
             }
@@ -3295,9 +3308,9 @@ void UpdateDynamicParticles(uint8_t* base) {
         continue;
       }
       const float fade = (fp.age > fp.max_age - 3.5f) ? std::clamp((fp.max_age - fp.age) / 3.5f, 0.0f, 1.0f) : 1.0f;
-      const uint32_t a8 = static_cast<uint32_t>(std::clamp(fade * 105.0f, 0.0f, 120.0f));
+      const uint32_t a8 = static_cast<uint32_t>(std::clamp(fade * 42.0f, 0.0f, 48.0f));
       WriteFlatGroundQuad(base, g_bc_sand_prints_vb_addr, i + 1u, fp.x, fp.y, fp.z, fp.dx, fp.dz, fp.hw, fp.hl,
-                          (a8 << 24) | 0x008A7452u);
+                          (a8 << 24) | 0x00FFD28Cu);
     }
   }
 
@@ -3610,8 +3623,8 @@ void UpdateDynamicParticles(uint8_t* base) {
           continue;
         }
         const float fade = (fp.age < fp.max_age * 0.7f) ? 1.0f : (1.0f - (fp.age - fp.max_age * 0.7f) / (fp.max_age * 0.3f));
-        const uint32_t alpha = static_cast<uint32_t>(std::clamp(fade * 218.0f, 0.0f, 232.0f));
-        WriteFlatGroundQuad(base, g_footprints_vb_addr, i + 1u, fp.x, fp.y, fp.z, fp.dx, fp.dz, fp.hw, fp.hl, (alpha << 24) | 0x00FFFFFFu);
+        const uint32_t alpha = static_cast<uint32_t>(std::clamp(fade * 76.0f, 0.0f, 84.0f));
+        WriteFlatGroundQuad(base, g_footprints_vb_addr, i + 1u, fp.x, fp.y, fp.z, fp.dx, fp.dz, fp.hw, fp.hl, (alpha << 24) | 0x00E8F2FFu);
       }
     }
 
@@ -4089,7 +4102,7 @@ void UpdateDynamicParticles(uint8_t* base) {
           bp.age = 0.0f;
           bp.max_age = 0.95f;
         }
-        PlayCustomStageSfx(CustomSfxId::kGlSnowImpact, 0.58f);
+        PlayCustomStageSfx(CustomSfxId::kGlSnowImpact, 0.50f);
       }
     }
     // Authentic GL2 ice-floor skate/slide scrape SFX on fast dashes/knockbacks
@@ -4843,13 +4856,17 @@ void UpdateDynamicParticles(uint8_t* base) {
         const uint8_t cmode = base[rec0 + 0x44u];
         const uint8_t wstun = base[sblk + 0x92u];
         const bool wall_hit = (cmode == 1u || cmode == 4u || wstun != 0u);
+        const bool wall_hit_edge = wall_hit && !g_sea_prev_wall_hit[p];
+        g_sea_prev_wall_hit[p] = wall_hit;
         const float px = fpos[p][0], pz = fpos[p][2];
 
-        if (wall_hit && g_sea_wall_sfx_cd[p] <= 0.0f) {
-          g_sea_wall_sfx_cd[p] = 0.55f;
+        // Rising-edge only (matches DOA2U 0x224EB0 single-frame wall-impact event; no multi-bonk during one stun,
+        // and no walk-by chain brush trigger away from the hanging rings at tunnel.rings_z).
+        if (wall_hit_edge && g_sea_wall_sfx_cd[p] <= 0.0f) {
+          g_sea_wall_sfx_cd[p] = 0.25f;
           if (pz >= tunnel.end_z) {
             // Circular glass tank wall impact -> DOA2U cue 0x1AB (env_SEA[0])
-            PlayCustomStageSfx(CustomSfxId::kSeaGlassHit, 0.85f);
+            PlayCustomStageSfx(CustomSfxId::kSeaGlassHit, 0.36f);
           } else {
             int hit_chain = -1;
             for (uint32_t ci = 0; ci < 4u; ++ci) {
@@ -4865,25 +4882,13 @@ void UpdateDynamicParticles(uint8_t* base) {
               g_sea_chains[hit_chain].v0 = -imp0;
               g_sea_chains[hit_chain].v1 = -imp1;
               g_sea_chains[hit_chain].hit_cd = 0.50f;
-              PlayCustomStageSfx(CustomSfxId::kSeaChainHit, 0.95f);
+              PlayCustomStageSfx(CustomSfxId::kSeaChainHit, 0.72f);
             } else if (px >= tunnel.left_x && px <= -tunnel.left_x &&
                        !((px >= anchors[3][0] && px <= anchors[2][1]) || (px >= anchors[1][0] && px <= anchors[0][1]))) {
               // Exact DOA2U 0x224EB0 tunnel arch metal strike -> 3D spatial cue 0x1AD (emitter 0x372 is audio, not VFX).
-              PlayCustomStageSfx(CustomSfxId::kSeaArchHit, 0.90f);
+              PlayCustomStageSfx(CustomSfxId::kSeaArchHit, 0.52f);
             } else {
-              PlayCustomStageSfx(CustomSfxId::kSeaGlassHit, 0.80f);
-            }
-          }
-        } else if (pz < tunnel.end_z && pz > -12.5f && fspd[p] > 1.35f) {
-          // Brushing past a chain while moving/attacking in the tunnel still sways it + soft rattle!
-          for (uint32_t ci = 0; ci < 4u; ++ci) {
-            if (g_sea_chains[ci].hit_cd > 0.0f) continue;
-            if (px >= anchors[ci][1] - 0.30f && px <= anchors[ci][0] + 0.30f) {
-              const float imp = std::clamp(fspd[p] * 0.042f, 0.12f, 0.26f);
-              g_sea_chains[ci].v0 = -imp * (0.75f + 0.25f * std::sin(t * 7.0f + static_cast<float>(ci)));
-              g_sea_chains[ci].v1 = -imp * (0.75f + 0.25f * std::cos(t * 6.3f + static_cast<float>(ci)));
-              g_sea_chains[ci].hit_cd = 0.55f;
-              PlayCustomStageSfx(CustomSfxId::kSeaChainHit, 0.42f);
+              PlayCustomStageSfx(CustomSfxId::kSeaGlassHit, 0.34f);
             }
           }
         }
@@ -5032,6 +5037,10 @@ void UpdateDynamicParticles(uint8_t* base) {
   if (in_fight) {
     for (uint32_t p = 0; p < 2u; ++p) {
       if (fvalid[p]) {
+        if (!g_fighter_track[p].valid) {
+          g_fighter_track[p].last_step_x = fpos[p][0];
+          g_fighter_track[p].last_step_z = fpos[p][2];
+        }
         g_fighter_track[p].valid = true;
         g_fighter_track[p].prev_x = fpos[p][0];
         g_fighter_track[p].prev_y = fpos[p][1];
@@ -6441,6 +6450,9 @@ uint32_t BuildDoa2uRowBuffer(PPCContext& ctx, uint8_t* base) {
       DOA4_RB_ANNOUNCE(base + dst + 4u, 8u);
       std::memcpy(base + dst + 4u, aqu_thumb, 8u);
     }
+    if (const uint32_t real_thumb = LookupStageThumbSprite(vid); real_thumb != 0u) {
+      StoreBe32(base, dst + 4u, real_thumb);
+    }
     StoreBe32(base, dst + 0x0Cu, 3u);  // selectable!
   }
   return static_cast<uint32_t>(row1_ids.size());
@@ -6717,16 +6729,26 @@ std::optional<uint8_t> ResolveStageSelectConfirm(PPCContext& ctx, uint8_t* base,
   return g_two_row_state.ResolveConfirm(raw_stage, 0u, 0u);
 }
 
-const char16_t* StageSelectPillLabel(const uint8_t* base, uint8_t raw_stage, bool is_picker) {
+void SetStageThumbSprites(const std::vector<std::pair<uint8_t, uint32_t>>& sprites) {
+  g_stage_thumb_sprites = sprites;
+}
+
+const char16_t* StageSelectTitleText(const uint8_t* base, uint8_t raw_stage) {
   if (base == nullptr || NoStages() || !g_swap.valid || !StagesAllowedNow(base)) return nullptr;
-  if (raw_stage == 0xFFu) {
-    return (is_picker && g_two_row_state.HasDoa2uStages()) ? u"DOA2U STAGES" : nullptr;
-  }
   if (IsDoa2uRandomStageId(raw_stage)) return u"DOA2U RANDOM";
+  if (const auto spec = LookupVirtualStage(raw_stage)) return spec->title_text;
+  if (IsDoa2uMatchStageId(raw_stage)) return u"DOA2U STAGE";
+  return nullptr;
+}
+
+const char16_t* StageSelectPillLabel(const uint8_t* base, uint8_t raw_stage, bool has_banner) {
+  if (base == nullptr || NoStages() || !g_swap.valid || !StagesAllowedNow(base)) return nullptr;
+  if (raw_stage == 0xFFu) return nullptr;
+  if (IsDoa2uRandomStageId(raw_stage)) return has_banner ? nullptr : u"DOA2U RANDOM";
   if (const auto spec = LookupVirtualStage(raw_stage)) {
-    return is_picker ? spec->picker_label : spec->spectator_label;
+    return has_banner ? spec->picker_label : spec->spectator_label;
   }
-  if (IsDoa2uMatchStageId(raw_stage)) return u"DOA2U CUSTOM STAGE";
+  if (IsDoa2uMatchStageId(raw_stage)) return has_banner ? nullptr : u"DOA2U STAGE";
   return nullptr;
 }
 
@@ -7995,6 +8017,36 @@ REX_HOOK_RAW(sub_823E1B30) {
   __imp__sub_823E1B30(ctx, base);
 }
 
+// GL2 crystal snow mound collars (obj[122..126] & broken stumps obj[75..79], tex 99) live in Queue 1 ObjGeo[1]
+// (shader 0x20, blend=1, zwrite=0). Because Queue 2 ObjGeo[0] translucent ice floor overlays (obj[119]/146/150) draw
+// after Queue 1, leaving zwrite=0 lets the distant ice floor and horizon bleed straight through the opaque upper half
+// of the collar. Draw the opaque snow core (alpha >= 176) with alpha-test + zwrite=1 first, then restore the soft
+// feathered blend pass for the outer skirt on the floor.
+static bool DrawGl2CollarTwoPass(PPCContext& ctx, uint8_t* base, uint32_t mat) {
+  using namespace doa4::doa2u_stages;
+  if (g_active_stage_kind != 1u || g_active_tier != 1u) return false;
+  if (LoadBe32(base, mat + 0x30u) != 0x20u) return false;
+  const uint32_t orig_blend  = LoadBe32(base, mat + 0x50u);
+  const uint32_t orig_atest  = LoadBe32(base, mat + 0x60u);
+  const uint32_t orig_aref   = LoadBe32(base, mat + 0x64u);
+  const uint32_t orig_zwrite = LoadBe32(base, mat + 0x68u);
+  if (orig_blend != 1u || orig_atest != 0u || orig_zwrite != 0u) return false;
+
+  const PPCContext saved = ctx;
+  StoreBe32(base, mat + 0x50u, 0u);
+  StoreBe32(base, mat + 0x60u, 1u);
+  StoreBe32(base, mat + 0x64u, 0xB0u);
+  StoreBe32(base, mat + 0x68u, 1u);
+  __imp__sub_827830B0(ctx, base);
+  ctx = saved;
+  StoreBe32(base, mat + 0x50u, orig_blend);
+  StoreBe32(base, mat + 0x60u, orig_atest);
+  StoreBe32(base, mat + 0x64u, orig_aref);
+  StoreBe32(base, mat + 0x68u, orig_zwrite);
+  __imp__sub_827830B0(ctx, base);
+  return true;
+}
+
 // Hook gfx_DrawMaterialObject (0x827830B0):
 // 1) Handle mutually-exclusive destructibles, weather skies, & GL2 reflective ice floor (0xD2F8xxxx)
 // 2) Bind & tier-filter dynamic VBUFs (0xD2F9xxxx: snow, glints, ocean, morph gulls, palms, coconuts, crabs, debris, waterfalls, footprints, reflections)
@@ -8024,7 +8076,7 @@ REX_HOOK_RAW(sub_827830B0) {
       if (tag >= kMatGl2StumpBaseTag && tag < kMatGl2StumpBaseTag + 5u) {
         const uint32_t ci = tag - kMatGl2StumpBaseTag;
         if (g_active_tier != 1u || !g_gl2_crystal_broken[ci]) { ctx.r3.u64 = 0u; return; }
-        __imp__sub_827830B0(ctx, base);
+        if (!DrawGl2CollarTwoPass(ctx, base, mat)) __imp__sub_827830B0(ctx, base);
         return;
       }
       if (tag == kMatGl1BlizSkyTag) {
@@ -8794,6 +8846,9 @@ REX_HOOK_RAW(sub_827830B0) {
             }
           }
         }
+      }
+      if (mat_tier == 2u && DrawGl2CollarTwoPass(ctx, base, mat)) {
+        return;
       }
     }
   }

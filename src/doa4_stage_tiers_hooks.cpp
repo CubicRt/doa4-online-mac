@@ -73,6 +73,7 @@ constexpr uint32_t kCarouselScrollXAddr = 0x8310B750u;       // f32 BE: smooth c
 constexpr uint32_t kCarouselVisibleSlotAddr = 0x8310B758u;   // u32 BE: highlighted slot index within visible strip
 constexpr uint32_t kSelectOnlineAddr = 0x8310B784u;        // u32 BE: !=0 when in online select
 constexpr uint32_t kSelectExitReasonAddr = 0x8310B63Cu;    // u32 BE: 0xFFFFFFFF active, 0x10 cancel, 0x20 confirm
+constexpr uint32_t kStageTitleRecPtrAddr = 0x82C78EB8u;    // u32 BE ptr -> 0x82C78DA0 -> 0x82C78258 (+23 = flags bit 0x08)
 
 constexpr uint32_t kPadConnectedAddr = 0x830B8C84u;        // u8[4]: 1 = connected
 constexpr uint32_t kPadSlotMapAddr = 0x82E76354u;          // stride 8: byte +0 = slot index (0..3)
@@ -345,8 +346,9 @@ st::SelectViewerRole ComputeViewerRole(PPCContext& ctx, uint8_t* base) {
 }
 
 void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st::TierBadge>& badge,
-                          const std::optional<st::ThumbnailArrowLayout>& arrows) {
-  if (!badge && !arrows) return;
+                          const std::optional<st::ThumbnailArrowLayout>& arrows,
+                          const char16_t* native_title_text = nullptr) {
+  if (!badge && !arrows && !native_title_text) return;
   SavedContext guard(ctx);
   const float prev_sx = LoadFloat(base, kUiScaleXAddr);
   const float prev_sy = LoadFloat(base, kUiScaleYAddr);
@@ -361,6 +363,12 @@ void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st
   }
   StoreFloat(base, kUiScaleXAddr, 1.0f);
   StoreFloat(base, kUiScaleYAddr, 1.0f);
+
+  if (native_title_text) {
+    // Replaces the native Stage Select title sprite (0x82C78258 at (443, 472), 393x32 -> center (640, 488))
+    // directly with clean shadowed DOA4 font text and no box UI.
+    DrawText16(ctx, base, native_title_text, 640.0f, 488.0f, 0xFFFFFFFFu, 0.84f, 560.0f);
+  }
 
   if (badge) {
     constexpr auto& l = st::kTierBadgeLayout;
@@ -518,6 +526,28 @@ REX_HOOK_RAW(sub_82538438) {
       norm_stage = doa4::doa2u_stages::StageSelectBannerProxy(s);
     }
   }
+  const bool select_locked = Be32(base, kSelectLockedAddr) != 0u;
+  const char16_t* doa2u_title =
+      (!select_locked && raw_stage < 0x100u)
+          ? doa4::doa2u_stages::StageSelectTitleText(base, static_cast<uint8_t>(raw_stage))
+          : nullptr;
+
+  uint32_t title_flags_addr = 0u;
+  uint32_t saved_title_flags = 0u;
+  if (doa2u_title != nullptr && Mapped(kStageTitleRecPtrAddr, 4u, rex::memory::PageAccess::kReadOnly)) {
+    const uint32_t ptr1 = Be32(base, kStageTitleRecPtrAddr);
+    if (ptr1 != 0u && Mapped(ptr1, 4u, rex::memory::PageAccess::kReadOnly)) {
+      const uint32_t rec = Be32(base, ptr1);
+      if (rec != 0u && Mapped(rec + 20u, 4u, rex::memory::PageAccess::kReadWrite)) {
+        title_flags_addr = rec + 20u;
+        saved_title_flags = Be32(base, title_flags_addr);
+        // Clearing flags bit 0x08 (byte +23) makes ui_TryQueueSprite (0x823BB470) return immediately,
+        // suppressing the fallback TATAMI / plain RANDOM title sprite cleanly regardless of corner-color flags.
+        StoreBe32(base, title_flags_addr, saved_title_flags & ~0x00000008u);
+      }
+    }
+  }
+
   if (norm_stage != raw_stage) {
     StoreBe32(base, kSelectedStageAddr, norm_stage);
   }
@@ -525,13 +555,16 @@ REX_HOOK_RAW(sub_82538438) {
   if (norm_stage != raw_stage) {
     StoreBe32(base, kSelectedStageAddr, raw_stage);
   }
+  if (title_flags_addr != 0u) {
+    StoreBe32(base, title_flags_addr, saved_title_flags);
+  }
 
   if (raw_stage < 0x100u) {
     const uint8_t stage_byte = static_cast<uint8_t>(raw_stage);
     const auto role = ComputeViewerRole(ctx, base);
     auto badge = st::BadgeForStage(stage_byte, role);
     if (const char16_t* doa2u_label =
-            doa4::doa2u_stages::StageSelectPillLabel(base, stage_byte, role == st::SelectViewerRole::kPicker)) {
+            doa4::doa2u_stages::StageSelectPillLabel(base, stage_byte, role != st::SelectViewerRole::kSpectator)) {
       badge = st::TierBadge{doa2u_label, stage_byte != 0xFFu};
     }
     int32_t blink_frame = 0;
@@ -547,7 +580,7 @@ REX_HOOK_RAW(sub_82538438) {
                                           LoadFloat(base, kCarouselStrideXAddr),
                                           LoadFloat(base, kCarouselScrollXAddr));
     }
-    DrawStageTierOverlay(ctx, base, badge, arrows);
+    DrawStageTierOverlay(ctx, base, badge, arrows, doa2u_title);
   }
 }
 

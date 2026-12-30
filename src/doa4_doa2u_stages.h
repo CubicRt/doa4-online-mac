@@ -44,13 +44,17 @@ std::vector<StageDigest> LocalStageDigests();
 // nothing of ours is there. Main thread only.
 void RestoreTatami(uint8_t* base);
 
+// Startup-only registration of extended Sheet 8 thumbnail sprite IDs (virtual_base_id -> 0x0008002D + k).
+void SetStageThumbSprites(const std::vector<std::pair<uint8_t, uint32_t>>& sprites);
+
 // Called from the game's other hooks for Stage Select, online room setup, the fight's start, and the cameras.
 void OnStageListInit(PPCContext& ctx, uint8_t* base);
 void OnStagePageOpen(PPCContext& ctx, uint8_t* base);
 bool HandleStageSelectUpDown(PPCContext& ctx, uint8_t* base, int dir);
 std::optional<uint8_t> ResolveStageSelectConfirm(PPCContext& ctx, uint8_t* base, uint8_t raw_stage);
 bool OnStagePreview(PPCContext& ctx, uint8_t* base);
-const char16_t* StageSelectPillLabel(const uint8_t* base, uint8_t raw_stage, bool is_picker);
+const char16_t* StageSelectTitleText(const uint8_t* base, uint8_t raw_stage);
+const char16_t* StageSelectPillLabel(const uint8_t* base, uint8_t raw_stage, bool has_banner);
 bool StageSelectShowArrows(const uint8_t* base, uint8_t raw_stage);
 uint8_t StageSelectBannerProxy(uint8_t raw_stage);
 uint8_t OnOnlineRoomSelectionBegin(uint8_t* base);

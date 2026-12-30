@@ -322,8 +322,9 @@ class StageWiring(unittest.TestCase):
     HOOKS_ALWAYS_RESTORE = {"sub_823EF9C0"}
     FUNCTIONS_RESTORE = {"OnStageListInit", "OnStagePageOpen", "OnFightStageLoad", "OnStagePreview", "OnSparringReset",
                          "OnOnlineRoomSelectionBegin"}
-    FUNCTIONS_ASK = {"HandleStageSelectUpDown", "ResolveStageSelectConfirm", "StageSelectPillLabel", "StageSelectShowArrows",
-                     "IsCustomStageActive", "ComputeCustomPreviewCamera", "ApplyCustomFightCamera", "IsDoa2uMatchStage"}
+    FUNCTIONS_ASK = {"HandleStageSelectUpDown", "ResolveStageSelectConfirm", "StageSelectTitleText",
+                     "StageSelectPillLabel", "StageSelectShowArrows", "IsCustomStageActive",
+                     "ComputeCustomPreviewCamera", "ApplyCustomFightCamera", "IsDoa2uMatchStage"}
 
     # A hook asks the gate right after the NoStages() exit; closed, it runs the game's own function and nothing else.
     # The special ones do something more with the gate closed, each for the reason its comment in the source gives.
@@ -375,6 +376,7 @@ class StageWiring(unittest.TestCase):
                         used.setdefault(fn, set()).add(name)
         # start-up and the import, pure ID proxy, restore of saved byte, volume, and end of the program
         free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "LocalStageDigests",
+                "SetStageThumbSprites",
                 "ComputeRoomSharedStages", "BaseDoa2uStageId", "IsDoa2uMatchStageId",
                 "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd",
                 "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
@@ -383,6 +385,7 @@ class StageWiring(unittest.TestCase):
         gated = set(used) - free
         self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "LocalStageDigests", "RestoreTatami",
+                                            "SetStageThumbSprites",
                                             "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume",
                                             "StopSounds", "SnapshotRollbackState", "ActiveTierForRollback",
                                             "RestoreRollbackHostState", "SyncRestoredGuestStage"})

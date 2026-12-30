@@ -1055,6 +1055,11 @@ src/doa4_doa2u_stage_restore.h|r.changed_by_game = base[rule] != kNoReplay;|1|re
 src/doa4_doa2u_stage_restore.h|DOA4_RB_ANNOUNCE(base + rule, 1u);|2|not-a-write|announce of the next line
 src/doa4_doa2u_stage_restore.h|base[rule] = r.before;|1|announced|DOA2U stage guest write
 src/doa4_doa2u_stage_restore.h|r.after = base[rule];|1|read|guest memory read
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(existing_descs[i].data(), src.data() + 12u + ro, 40u);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(out.data(), "XPR2", 4);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(out.data() + new_hdr_end, src.data() + old_data_base, old_data_sz);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(ent, "TX2D", 4);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
+src/doa4_doa2u_stage_thumbs.cpp|std::memcpy(out.data() + desc_file_off, desc, 40u);|1|host-buffer|host-only XPR2 buffer in startup stage thumbnail builder
 src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<uint16_t>(base + addr);|1|read|guest memory big-endian read
 src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<uint32_t>(base + addr);|1|read|guest memory big-endian read
 src/doa4_doa2u_stages.cpp|return rex::memory::load_and_swap<uint64_t>(base + addr);|1|read|guest memory big-endian read
