@@ -906,7 +906,6 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
 constexpr UINT kD3dCompileSkipOptimization = 1u << 2u;
 constexpr UINT kD3dCompileOptimizationLevel0 = 1u << 14u;
 constexpr UINT kD3dCompileOptimizationLevel1 = 0u;
-constexpr size_t kFastCompileHlslBytesThreshold = 8192u;
 
 PFN_D3DCompile LoadOsD3dCompile() noexcept {
   static std::once_flag s_once;
@@ -920,6 +919,8 @@ PFN_D3DCompile LoadOsD3dCompile() noexcept {
   return s_fn;
 }
 #endif
+
+constexpr size_t kFastCompileHlslBytesThreshold = 8192u;
 
 }  // namespace
 
