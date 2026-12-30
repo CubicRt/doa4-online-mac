@@ -637,7 +637,8 @@ std::string ModelBytes(const File& f, const afs::Source& source) {
 
 // C45's checks in their order; "" and *out filled (identity set, files held) when every one passes.
 std::string CheckCostume(const std::filesystem::path& folder, const Costume& costume,
-                         const std::function<std::vector<HeadPair>(uint32_t)>& heads, Checked* out) {
+                         const std::function<std::vector<HeadPair>(uint32_t)>& heads, Checked* out,
+                         const suits::SuitPack* pack = nullptr) {
   std::string why = CheckCharacter(costume.character);
   if (!why.empty()) return why;
   if (costume.head != kOwnHead) {
@@ -656,7 +657,8 @@ std::string CheckCostume(const std::filesystem::path& folder, const Costume& cos
   for (size_t i = 0; i < 4; ++i) {
     const File* f = files[i];
     if (!f) continue;
-    std::shared_ptr<const afs::Source> source = suits::OpenChecked(folder, suits::SuitFile{f->name, f->size, f->sha1}, &why);
+    std::shared_ptr<const afs::Source> source =
+        suits::OpenChecked(folder, suits::SuitFile{f->name, f->size, f->sha1}, &why, pack);
     if (!source) return why;
     why = ModelBytes(*f, *source);
     if (!why.empty()) return why;
@@ -676,11 +678,12 @@ struct Opened {
 };
 using OpenCache = std::map<std::string, Opened>;
 
-const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenCache* cache) {
+const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenCache* cache,
+                       const suits::SuitPack* pack = nullptr) {
   auto it = cache->find(f.name);
   if (it == cache->end()) {
     Opened o;
-    o.source = suits::OpenChecked(folder, suits::SuitFile{f.name, f.size, f.sha1}, &o.why);
+    o.source = suits::OpenChecked(folder, suits::SuitFile{f.name, f.size, f.sha1}, &o.why, pack);
     it = cache->emplace(f.name, std::move(o)).first;
   }
   return it->second;
@@ -690,7 +693,8 @@ const Opened& OpenOnce(const std::filesystem::path& folder, const File& f, OpenC
 // OpenOnce finds it there. An outfit's refusal stays CheckOutfit's own: a file at or above the size limit is not opened here
 // (a model file that size refuses its outfit before any open, a package role file is left to OpenOnce), and what an outfit
 // refused earlier names is read for nothing.
-void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& outfits, OpenCache* cache) {
+void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& outfits, OpenCache* cache,
+               const suits::SuitPack* pack = nullptr) {
   std::vector<suits::SuitFile> files;
   std::set<std::string> named;
   const auto add = [&](const File& f) {
@@ -710,7 +714,7 @@ void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& o
       for (const auto& role : p.roles) add(role.second);
     }
   }
-  std::vector<suits::CheckedFile> opened = suits::OpenCheckedAll(folder, files);
+  std::vector<suits::CheckedFile> opened = suits::OpenCheckedAll(folder, files, pack);
   for (size_t i = 0; i < files.size(); ++i) {
     cache->emplace(files[i].name, Opened{std::move(opened[i].source), std::move(opened[i].why)});
   }
@@ -722,7 +726,7 @@ void OpenAhead(const std::filesystem::path& folder, const std::vector<Outfit>& o
 // that order (OpenOnce, then ModelBytes), then each package role file (OpenOnce), then its identity (not all zero).
 std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfit,
                         const std::function<std::vector<HeadPair>(uint32_t)>& heads, OpenCache* cache,
-                        CheckedOutfit* out) {
+                        CheckedOutfit* out, const suits::SuitPack* pack = nullptr) {
   std::string why = CheckCharacter(uint32_t(outfit.character));
   if (!why.empty()) return why;
   std::optional<size_t> count;  // her head parts, asked once
@@ -748,7 +752,7 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
     HeldPair pair;
     if (m) {
       for (const auto& [f, slot] : {std::make_pair(&m->tpr, &pair.tpr), std::make_pair(&m->cat, &pair.cat)}) {
-        const Opened& o = OpenOnce(folder, *f, cache);
+        const Opened& o = OpenOnce(folder, *f, cache, pack);
         if (!o.source) return o.why;
         why = ModelBytes(*f, *o.source);
         if (!why.empty()) return why;
@@ -759,7 +763,7 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
   }
   for (const PackageRef& p : outfit.packages) {
     for (const auto& role : p.roles) {
-      const Opened& o = OpenOnce(folder, role.second, cache);
+      const Opened& o = OpenOnce(folder, role.second, cache, pack);
       if (!o.source) return o.why;
       out->package_files.push_back(o.source);
     }
@@ -776,9 +780,10 @@ std::string CheckOutfit(const std::filesystem::path& folder, const Outfit& outfi
 
 Loaded Load(const std::filesystem::path& user_data, const std::function<std::vector<HeadPair>(uint32_t)>& heads) {
   Loaded loaded;
-  const auto check = [&](const std::filesystem::path& folder, const Costume& costume) {
+  const auto check = [&](const std::filesystem::path& folder, const Costume& costume,
+                         const suits::SuitPack* pack = nullptr) {
     Checked checked;
-    const std::string why = CheckCostume(folder, costume, heads, &checked);
+    const std::string why = CheckCostume(folder, costume, heads, &checked, pack);
     if (why.empty()) {
       loaded.costumes.push_back(std::move(checked));
     } else {
@@ -968,21 +973,25 @@ Loaded Load(const std::filesystem::path& user_data, const std::function<std::vec
       why = "unsafe folder name";
     } else if (ReadManifest(folder, &text, &why)) {
       const ParseResult parsed = ParseLibraryManifest(text);
-      why = parsed.error;
-      for (Costume costume : parsed.costumes) {
-        costume.source = name;
-        check(folder, costume);
-      }
-      OpenCache opened;  // format 2: this source's files, each checked once
-      OpenAhead(folder, parsed.outfits, &opened);
-      for (Outfit outfit : parsed.outfits) {
-        outfit.source = name;
-        CheckedOutfit checked;
-        const std::string refused = CheckOutfit(folder, outfit, heads, &opened, &checked);
-        if (refused.empty()) {
-          loaded.outfits.push_back(std::move(checked));
-        } else {
-          loaded.skipped.push_back(name + "/" + outfit.label + ": " + refused);
+      std::string pack_problem;
+      const std::shared_ptr<const suits::SuitPack> pack = suits::SuitPack::Open(folder, &pack_problem);
+      why = !parsed.error.empty() ? parsed.error : pack_problem;
+      if (pack_problem.empty()) {
+        for (Costume costume : parsed.costumes) {
+          costume.source = name;
+          check(folder, costume, pack.get());
+        }
+        OpenCache opened;  // format 2: this source's files, each checked once
+        OpenAhead(folder, parsed.outfits, &opened, pack.get());
+        for (Outfit outfit : parsed.outfits) {
+          outfit.source = name;
+          CheckedOutfit checked;
+          const std::string refused = CheckOutfit(folder, outfit, heads, &opened, &checked, pack.get());
+          if (refused.empty()) {
+            loaded.outfits.push_back(std::move(checked));
+          } else {
+            loaded.skipped.push_back(name + "/" + outfit.label + ": " + refused);
+          }
         }
       }
     }

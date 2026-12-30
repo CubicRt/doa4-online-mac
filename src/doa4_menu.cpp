@@ -1189,10 +1189,12 @@ void MenuDialog::DrawQuitConfirm() {
   }
   const bool any_music_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
                               (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
-                              (host_.doa3_music.runner && host_.doa3_music.runner->busy()) ||
-                              (host_.music_compact.runner && host_.music_compact.runner->busy());
+                              (host_.doa3_music.runner && host_.doa3_music.runner->busy());
   if (any_music_busy) {
     ImGui::TextUnformatted("A music import is in progress and will be cancelled.");
+  }
+  if (host_.storage_compact.runner && host_.storage_compact.runner->busy()) {
+    ImGui::TextUnformatted("Storage optimization is in progress and will be cancelled.");
   }
   PushQuitColours();
   const bool quit = ImGui::Button("Quit");
@@ -2773,7 +2775,7 @@ void MenuDialog::DrawExtrasTab() {
     DrawSuitsImport();
     DrawDoa2uImport();
     DrawDoa3Import();
-    DrawMusicCompact();
+    DrawStorageCompact();
   }
 }
 
@@ -2987,27 +2989,32 @@ void MenuDialog::StartDoa3Import() {
   host_.doa3_import->Start(info.game_root, info.user_data, info.exe_folder);
 }
 
-void MenuDialog::DrawMusicCompact() {
-  if (!host_.music_compact.runner || !host_.music_compact.inspect || !host_.music_compact.start) {
+void MenuDialog::DrawStorageCompact() {
+  if (!host_.storage_compact.runner || !host_.storage_compact.inspect || !host_.storage_compact.start) {
     return;
   }
-  auto* cr = host_.music_compact.runner;
+  auto* cr = host_.storage_compact.runner;
   const bool busy = cr->busy();
   const auto res = cr->result();
-  const jukebox_import::LegacyMusicSummary summary = busy ? jukebox_import::LegacyMusicSummary{}
-                                                          : host_.music_compact.inspect();
-  if (!busy && summary.legacy_tracks == 0 && !res.has_value()) {
+  const storage_compact::StorageSummary summary =
+      busy ? storage_compact::StorageSummary{} : host_.storage_compact.inspect();
+  if (!busy && !summary.HasWork() && summary.pending_restart_swaps == 0 && !res.has_value()) {
     return;
   }
 
+  const auto fmt_size = [](uint64_t bytes) -> std::string {
+    const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    if (mb >= 1024.0) return fmt::format("{:.2f} GB", mb / 1024.0);
+    return fmt::format("{:.0f} MB", mb);
+  };
+
   ImGui::Spacing();
-  ImGui::SeparatorText("Jukebox music storage");
+  ImGui::SeparatorText("Imported content storage");
   if (busy) {
     const auto prog = cr->progress();
     const std::string overlay =
         (prog.total > 0)
-            ? fmt::format("{} ({}/{})", prog.phase.empty() ? "Optimizing" : prog.phase, prog.done,
-                          prog.total)
+            ? fmt::format("{} ({}/{})", prog.phase.empty() ? "Optimizing" : prog.phase, prog.done, prog.total)
             : (prog.phase.empty() ? std::string("Optimizing...") : prog.phase);
     ImGui::ProgressBar(prog.fraction, ImVec2(-1.0f, 0.0f), overlay.c_str());
     if (ImGui::Button("Cancel optimization")) {
@@ -3016,15 +3023,32 @@ void MenuDialog::DrawMusicCompact() {
     return;
   }
 
-  if (summary.legacy_tracks > 0) {
-    const double cur_mb = static_cast<double>(summary.legacy_bytes) / (1024.0 * 1024.0);
-    const double est_mb = cur_mb * 0.25;
-    ImGui::TextWrapped(
-        "You have %zu imported track%s in legacy formats (%.0f MB). Convert to 96 kbps Opus "
-        "(~%.0f MB, ~4x smaller) without needing your original game discs.",
-        summary.legacy_tracks, summary.legacy_tracks == 1 ? "" : "s", cur_mb, est_mb);
+  if (summary.HasWork()) {
+    ImGui::TextWrapped("Shrink existing imported content without needing your original game discs:");
+    const ImVec4 muted = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    ImGui::PushStyleColor(ImGuiCol_Text, muted);
+    for (const auto& cf : summary.costume_folders) {
+      ImGui::TextWrapped("  - %s: %s -> ~%s (lossless zstd)", cf.label.c_str(), fmt_size(cf.current_bytes).c_str(),
+                         fmt_size(cf.est_after_bytes).c_str());
+    }
+    if (summary.legacy_music_tracks > 0) {
+      ImGui::TextWrapped("  - Jukebox music (%zu track%s): %s -> ~%s (Opus 96 kbps)", summary.legacy_music_tracks,
+                         summary.legacy_music_tracks == 1 ? "" : "s", fmt_size(summary.legacy_music_bytes).c_str(),
+                         fmt_size(summary.est_music_after_bytes).c_str());
+    }
+    if (summary.colour_cache_bytes > 0) {
+      ImGui::TextWrapped("  - Redundant colour costume files: %s -> 0 MB (generated in RAM)",
+                         fmt_size(summary.colour_cache_bytes).c_str());
+    }
+    if (summary.reuse_cache_bytes > 0) {
+      ImGui::TextWrapped("  - Importer reuse cache: %s -> 0 MB", fmt_size(summary.reuse_cache_bytes).c_str());
+    }
+    ImGui::PopStyleColor();
 
-    const bool other_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+    const bool other_busy = (host_.suits_import && host_.suits_import->busy()) ||
+                            (host_.doa2u_import && host_.doa2u_import->busy()) ||
+                            (host_.doa3_import && host_.doa3_import->busy()) ||
+                            (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
                             (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
                             (host_.doa3_music.runner && host_.doa3_music.runner->busy());
     const bool locked = Locked(online_view::Control::kExtras);
@@ -3035,10 +3059,10 @@ void MenuDialog::DrawMusicCompact() {
       ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.68f, 0.37f, 1.0f));
       ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.11f, 0.45f, 0.24f, 1.0f));
     }
-    const std::string btn =
-        fmt::format("Optimize imported music to Opus 96 kbps ({:.0f} MB -> ~{:.0f} MB)", cur_mb, est_mb);
+    const std::string btn = fmt::format("Optimize storage ({} -> ~{})", fmt_size(summary.TotalBeforeBytes()),
+                                        fmt_size(summary.TotalEstAfterBytes()));
     if (ImGui::Button(btn.c_str())) {
-      host_.music_compact.start();
+      host_.storage_compact.start();
     }
     if (!disabled) {
       ImGui::PopStyleColor(3);
@@ -3047,14 +3071,31 @@ void MenuDialog::DrawMusicCompact() {
     if (locked) ImGui::TextDisabled("%s", online_view::kLockedText);
   }
 
+  const bool restart_ready =
+      summary.pending_restart_swaps > 0 || (res.has_value() && res->restart_needed);
+  if (restart_ready) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+    ImGui::TextWrapped("Compact costume packs are verified and ready — restart to switch over and reclaim disk space.");
+    ImGui::PopStyleColor();
+    const bool locked = Locked(online_view::Control::kUpdateRestart);
+    ImGui::BeginDisabled(locked);
+    if (ImGui::Button("Restart now##storage_compact")) {
+      Restart(online_view::Control::kUpdateRestart);
+    }
+    ImGui::EndDisabled();
+  }
+
   if (res.has_value()) {
-    if (res->outcome == jukebox_import::MusicOutcome::kReady) {
-      ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.55f, 1.0f), "%s",
-                         res->detail.empty() ? "Music optimization complete." : res->detail.c_str());
-    } else if (res->outcome == jukebox_import::MusicOutcome::kCancelled) {
-      ImGui::TextDisabled("Music optimization cancelled.");
+    if (res->outcome == storage_compact::Outcome::kReady) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.88f, 0.55f, 1.0f));
+      ImGui::TextWrapped("%s", res->detail.empty() ? "Storage optimization complete." : res->detail.c_str());
+      ImGui::PopStyleColor();
+    } else if (res->outcome == storage_compact::Outcome::kCancelled) {
+      ImGui::TextDisabled("Storage optimization cancelled.");
     } else {
-      ImGui::TextColored(kErrorColor, "Music optimization failed: %s", res->detail.c_str());
+      ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
+      ImGui::TextWrapped("Storage optimization failed: %s", res->detail.c_str());
+      ImGui::PopStyleColor();
     }
   }
 }

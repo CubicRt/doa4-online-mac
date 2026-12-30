@@ -161,6 +161,7 @@
 #include "doa4_acc_overlay.h"
 #include "doa4_acc_runtime.h"
 #include "doa4_suitconv_job.h"
+#include "doa4_storage_compact.h"
 #include "doa4_suits.h"
 #include "doa4_suits_hooks.h"
 #include "doa4_suits_import_flow.h"
@@ -576,6 +577,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void LatchSuitsRestart() {
     if (suits_restart_pending_ || !menu_suits_flow_ || !menu_suits_flow_->folder_may_have_changed()) return;
     suits_restart_pending_ = true;
+    // Mark fresh DOAX2 import for automatic D4SPACK2 zstd compaction at next startup before LoadImport locks files.
+    if (const auto& res = menu_suits_flow_->result();
+        res && (res->outcome == doa4::suitconv::Outcome::kImported ||
+                res->outcome == doa4::suitconv::Outcome::kImportedWithSkips ||
+                res->outcome == doa4::suitconv::Outcome::kSwapPending)) {
+      std::error_code ec;
+      const std::filesystem::path work = UserData() / "costumes_work";
+      std::filesystem::create_directories(work, ec);
+      std::ofstream(work / "doax2_pack_pending", std::ios::binary | std::ios::trunc) << "1\n";
+    }
     REXLOG_INFO("[doa4][SUITS] restart needed: Host and Join stay off until the game restarts");
   }
 
@@ -1224,47 +1235,51 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     stop_one("DOAX2", doax2_music_runner_);
     stop_one("DOA2U", doa2u_music_runner_);
     stop_one("DOA3", doa3_music_runner_);
-    stop_one("Compactor", music_compact_runner_);
+    const bool sc_busy = storage_compact_runner_.busy();
+    if (sc_busy) REXLOG_INFO("[doa4][STORAGE] optimizer running at shutdown: cancelling");
+    storage_compact_runner_.Shutdown();
+    if (sc_busy) REXLOG_INFO("[doa4][STORAGE] optimizer stopped");
   }
 
-  void StartMusicCompaction() {
-    if (music_compact_runner_.busy() || doax2_music_runner_.busy() || doa2u_music_runner_.busy() ||
-        doa3_music_runner_.busy()) {
+  void StartStorageOptimization() {
+    if (storage_compact_runner_.busy() || Doa2uImportBusy() || Doa3ImportBusy() ||
+        (menu_suits_flow_ && menu_suits_flow_->busy()) || doax2_music_runner_.busy() ||
+        doa2u_music_runner_.busy() || doa3_music_runner_.busy()) {
       return;
     }
     const std::filesystem::path ud = UserData();
     if (ud.empty()) return;
-    doa4::jukebox_import::Runner::RunRequest req;
-    req.compact_all_legacy = true;
+    doa4::storage_compact::Runner::Request req;
     req.user_data = ud;
     req.decoders = MakeJukeboxDecoders();
-    req.before_swap_release = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
-    req.after_swap = [this](doa4::jukebox::Game g) { AfterMusicSwap(g); };
-    req.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
-    req.on_result = [this](const doa4::jukebox_import::MusicResult& res) {
-      if (res.outcome == doa4::jukebox_import::MusicOutcome::kReady) {
-        REXLOG_INFO("[doa4][JUKEBOX] {}", res.detail);
-        legacy_music_cache_valid_ = false;
-        OnMusicCatalogReloaded();
-      } else if (res.outcome == doa4::jukebox_import::MusicOutcome::kCancelled) {
-        REXLOG_INFO("[doa4][JUKEBOX] music compaction cancelled");
-      } else {
-        REXLOG_WARN("[doa4][JUKEBOX] music compaction failed: {}", res.detail);
-      }
+    req.before_music_swap = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
+    req.after_music_swap = [this](doa4::jukebox::Game g) { AfterMusicSwap(g); };
+    auto on_done = [this](const doa4::storage_compact::Result& res) {
+      PostToUI([this, res] {
+        storage_cache_valid_ = false;
+        if (res.outcome == doa4::storage_compact::Outcome::kReady) {
+          REXLOG_INFO("[doa4][STORAGE] {}", res.detail);
+          if (res.music_changed) OnMusicCatalogReloaded();
+        } else if (res.outcome == doa4::storage_compact::Outcome::kCancelled) {
+          REXLOG_INFO("[doa4][STORAGE] optimization cancelled");
+        } else {
+          REXLOG_WARN("[doa4][STORAGE] optimization failed: {}", res.detail);
+        }
+      });
     };
-    if (music_compact_runner_.Start(std::move(req))) {
-      REXLOG_INFO("[doa4][JUKEBOX] started legacy music Opus compaction");
+    if (storage_compact_runner_.Start(req, std::move(on_done))) {
+      REXLOG_INFO("[doa4][STORAGE] started unified storage optimization");
     }
   }
 
-  doa4::jukebox_import::LegacyMusicSummary CachedLegacyMusicSummary() {
+  doa4::storage_compact::StorageSummary CachedStorageSummary() {
     const uint64_t now = ReadyNowMs();
-    if (!legacy_music_cache_valid_ || (now - legacy_music_cache_ms_) > 1500u) {
-      legacy_music_cache_ = doa4::jukebox_import::InspectLegacyMusic(UserData());
-      legacy_music_cache_ms_ = now;
-      legacy_music_cache_valid_ = true;
+    if (!storage_cache_valid_ || (now - storage_cache_ms_) > 1500u) {
+      storage_cache_ = doa4::storage_compact::InspectStorage(UserData());
+      storage_cache_ms_ = now;
+      storage_cache_valid_ = true;
     }
-    return legacy_music_cache_;
+    return storage_cache_;
   }
 
   // The start-up section is over (UI thread, after a frame): close the screen, end the import flow, resume the start.
@@ -4289,9 +4304,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa3_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
       StartDoa3FromMenu(do_costumes, do_music, source);
     };
-    host.music_compact.runner = &music_compact_runner_;
-    host.music_compact.inspect = [this] { return CachedLegacyMusicSummary(); };
-    host.music_compact.start = [this] { StartMusicCompaction(); };
+    host.storage_compact.runner = &storage_compact_runner_;
+    host.storage_compact.inspect = [this] { return CachedStorageSummary(); };
+    host.storage_compact.start = [this] { StartStorageOptimization(); };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
@@ -5056,10 +5071,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::jukebox_import::Runner doax2_music_runner_;
   doa4::jukebox_import::Runner doa2u_music_runner_;
   doa4::jukebox_import::Runner doa3_music_runner_;
-  doa4::jukebox_import::Runner music_compact_runner_;
-  doa4::jukebox_import::LegacyMusicSummary legacy_music_cache_;
-  uint64_t legacy_music_cache_ms_ = 0;
-  bool legacy_music_cache_valid_ = false;
+  doa4::storage_compact::Runner storage_compact_runner_;
+  doa4::storage_compact::StorageSummary storage_cache_;
+  uint64_t storage_cache_ms_ = 0;
+  bool storage_cache_valid_ = false;
   bool doax2_want_costumes_ = true;
   bool doax2_want_music_ = true;
   bool doa2u_want_costumes_ = true;
@@ -5313,16 +5328,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Their entries go into the swimsuits' overlays and their rows into the same Apply, before the suits. The line names
     // the resolved folder, so a run can check the folder it really read (plan F17).
     const std::string colour_override = rex::cvar::Query<std::string>("doa4_colour_costumes_dir");
-    const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
-    const auto made = MakeColourFiles(colour_dir, game_root, !colour_override.empty());
-    doa4::colour_costumes::Status colours =
-        doa4::colour_costumes::Load(colour_dir, game_root, guest_, made ? &*made : nullptr);
-    // A slot still without its file (the folder cannot be written, or this process makes no files) is made in memory: a
-    // stand-in would show Alpha-152's own teal smoke round a recoloured body.
-    doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
-                                        doa4::colour_costumes::MakeSlotFile,
-                                        (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())), &colours);
-    REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
+    doa4::colour_costumes::Status colours;
+    if (!colour_override.empty()) {
+      const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
+      const auto made = MakeColourFiles(colour_dir, game_root, true);
+      colours = doa4::colour_costumes::Load(colour_dir, game_root, guest_, made ? &*made : nullptr);
+      // A slot still without its file is made in memory.
+      doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
+                                          doa4::colour_costumes::MakeSlotFile,
+                                          (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())), &colours);
+      REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
+    } else {
+      // Zero-disk-footprint lazy in-memory colour costumes: verify retail sources once at startup, generate each slot
+      // on demand on its first Read() (~80 ms once, cached in RAM), and write 0 bytes under colour_costumes/.
+      colours = doa4::colour_costumes::LoadLazyInMemory(doa4::colour_costumes::Slots(), doa4::colour_costumes::MakeDefs(),
+                                                        game_root, guest_, doa4::colour_costumes::MakeSlotFile);
+      REXLOG_INFO("[doa4][COLOURS] {} (lazy in-memory)", colours.Summary());
+    }
     for (const std::string& note : colours.notes) REXLOG_WARN("[doa4][COLOURS] {}", note);
     colour->load_notes = colours.notes;
     // Two test switches (np::TestSwitch: never read in an online session without a test dir), each with its own line so
@@ -5351,7 +5373,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       REXLOG_ERROR("[doa4][SUITS] a session process was asked to complete a swap; skipped");
     } else if (s.complete_swap) {
       std::error_code waiting_ec;
-      if (std::filesystem::exists(UserData() / "doax2_suits.new", waiting_ec)) {
+      const bool had_new_suits = std::filesystem::exists(UserData() / "doax2_suits.new", waiting_ec);
+      if (had_new_suits) {
         REXLOG_INFO("[doa4][SUITS] a finished import is waiting: putting it in place (this can take a few seconds)");
       }
       const std::string why = doa4::suitconv::CompletePendingSwap(
@@ -5359,23 +5382,80 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (!why.empty()) {
         REXLOG_WARN("[doa4][SUITS] the finished import could not be put in place: {}", why);
         suits_swap_problem_ = why;
+      } else {
+        const std::filesystem::path pack_marker = UserData() / "costumes_work" / "doax2_pack_pending";
+        const bool pack_marked = std::filesystem::exists(pack_marker, waiting_ec);
+        if (had_new_suits || pack_marked) {
+          std::atomic<bool> no_cancel{false};
+          std::string pack_err;
+          uint64_t before = 0, after = 0;
+          if (doa4::storage_compact::PackCostumeFolderInPlace(UserData() / "doax2_suits",
+                                                              doa4::suits::kZPackDefaultLevel, no_cancel, &pack_err,
+                                                              &before, &after)) {
+            if (before > 0) {
+              REXLOG_INFO("[doa4][STORAGE] auto-packed new DOAX2 swimsuits to D4SPACK2 ({} -> {} bytes)", before,
+                          after);
+            }
+            std::filesystem::remove(pack_marker, waiting_ec);
+          } else if (!pack_err.empty()) {
+            REXLOG_WARN("[doa4][STORAGE] auto-pack DOAX2 swimsuits skipped: {}", pack_err);
+          }
+        }
       }
     }
     // The DOA2U one-pick import (one-pick spec 4.5): a finished import (N + its marker M) is put in place as
     // costumes/doa2u here, in the lobby process outside a session, before InstallLobbyCostumes opens that folder.
     if (!session && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      std::error_code sw_ec;
+      const std::filesystem::path work = UserData() / "costumes_work";
+      const bool had_doa2u_swap = std::filesystem::exists(work / "doa2u.ready", sw_ec) ||
+                                  std::filesystem::exists(work / "doa2u.finished.ready", sw_ec);
+      const bool had_doa3_swap = std::filesystem::exists(work / "doa3.ready", sw_ec) ||
+                                 std::filesystem::exists(work / "doa3.finished.ready", sw_ec);
       const std::string why = doa4::doa2u_import::CompleteSwapAtStart(
           UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U] {}", line); });
       if (!why.empty()) {
         REXLOG_WARN("[doa4][DOA2U] the finished import: {}", why);
         doa2u_swap_problem_ = why;  // Task 5 shows it in the Extras note
+      } else if (had_doa2u_swap) {
+        std::atomic<bool> no_cancel{false};
+        std::string pack_err;
+        uint64_t before = 0, after = 0;
+        if (doa4::storage_compact::PackCostumeFolderInPlace(UserData() / "costumes" / "doa2u",
+                                                            doa4::suits::kZPackDefaultLevel, no_cancel, &pack_err,
+                                                            &before, &after) &&
+            before > 0) {
+          REXLOG_INFO("[doa4][STORAGE] auto-packed new DOA2U costumes to D4SPACK2 ({} -> {} bytes)", before, after);
+        }
       }
       const std::string doa3_why = doa4::doa3_import::CompleteSwapAtStart(
           UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA3] {}", line); });
       if (!doa3_why.empty()) {
         REXLOG_WARN("[doa4][DOA3] the finished import: {}", doa3_why);
         doa3_swap_problem_ = doa3_why;
+      } else if (had_doa3_swap) {
+        std::atomic<bool> no_cancel{false};
+        std::string pack_err;
+        uint64_t before = 0, after = 0;
+        if (doa4::storage_compact::PackCostumeFolderInPlace(UserData() / "costumes" / "doa3",
+                                                            doa4::suits::kZPackDefaultLevel, no_cancel, &pack_err,
+                                                            &before, &after) &&
+            before > 0) {
+          REXLOG_INFO("[doa4][STORAGE] auto-packed new DOA3 costumes to D4SPACK2 ({} -> {} bytes)", before, after);
+        }
       }
+      // After a clean DOA2U/DOA3 swap with no remaining pending imports, auto-prune the reuse cache (~878 MB).
+      if ((had_doa2u_swap || had_doa3_swap) && why.empty() && doa3_why.empty() &&
+          !std::filesystem::exists(work / "doa2u.ready", sw_ec) &&
+          !std::filesystem::exists(work / "doa3.ready", sw_ec)) {
+        const uint64_t freed = doa4::storage_compact::PruneImporterReuseCache(UserData());
+        if (freed > 0) {
+          REXLOG_INFO("[doa4][STORAGE] auto-pruned importer reuse cache after swap ({} bytes freed)", freed);
+        }
+      }
+      // Complete any costume packs staged by the in-game Esc -> Extras optimizer while handles were open.
+      doa4::storage_compact::CompleteCostumePackSwapsAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][STORAGE] {}", line); });
     }
     doa2u_swap_done_ = true;  // whatever the outcome (plan-check S3: a DOA2U Start waits for this)
     doa3_swap_done_ = true;   // whatever the outcome (a DOA3 Start waits for this)

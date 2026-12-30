@@ -144,17 +144,25 @@ void DrawDoa2uImport(Flow& flow, const DrawHooks& hooks) {
       Section(flow, hooks, choose_enabled);
 
       ImGui::BeginDisabled(hooks.music_busy || !gate.costumes_enabled);
-      ImGui::Checkbox("Costumes##doa2u_costumes", hooks.want_costumes);
+      ImGui::Checkbox("Costumes (190 outfits, ~125 MB packed)##doa2u_costumes", hooks.want_costumes);
       ImGui::EndDisabled();
       if (!gate.costumes_enabled && !gate.costumes_why.empty()) {
         WrappedDisabled(gate.costumes_why);
       }
 
       ImGui::BeginDisabled(hooks.music_busy || !gate.music_enabled);
-      ImGui::Checkbox("Music tracks (50 songs)##doa2u_music", hooks.want_music);
+      ImGui::Checkbox("Music tracks (50 songs, ~105 MB Opus)##doa2u_music", hooks.want_music);
       ImGui::EndDisabled();
       if (!gate.music_enabled && !hooks.music_busy) {
         WrappedDisabled(hooks.music_disabled_text.empty() ? gate.music_why : hooks.music_disabled_text);
+      }
+
+      {
+        const int est_mb = (*hooks.want_costumes && gate.costumes_enabled ? 125 : 0) +
+                           (*hooks.want_music && gate.music_enabled ? 105 : 0);
+        if (est_mb > 0) {
+          WrappedDisabled("Estimated disk space for selection: ~" + std::to_string(est_mb) + " MB");
+        }
       }
 
       if (hooks.start_import) {

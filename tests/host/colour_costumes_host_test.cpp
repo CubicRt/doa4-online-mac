@@ -4162,6 +4162,54 @@ int main() {
   TestLobbyOutcome();
   TestAppliedRows();
   TestBesideAllSwimsuits(image.has_value());  // without the game's tables; once more with them below
+  {
+    // LoadLazyInMemory: 0 generator calls at startup, 0 disk writes, exact size() reported immediately,
+    // triggers generator exactly once per slot on first Read() (even under concurrent threads), and falls back
+    // to stand-in bytes if the generator rejects or corrupts output.
+    World w;
+    FakeGuest g = PlantedGuest();
+    Gen gen;
+    Status s = LoadLazyInMemory(TestSlots(), TestDefs(), w.game, g.guest, gen.Fn());
+    CHECK(s.usable);
+    CHECK(s.Summary() == "colour costumes: 19 slots, 0 from files, 19 made in memory, 0 stand-ins");
+    CHECK(gen.Total() == 0);  // lazy: nothing generated at startup
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      CHECK(s.slots[i].tpr != nullptr && s.slots[i].tpr->size() == TestSlots()[i].size);
+      CHECK(!s.slots[i].stand_in && s.slots[i].in_memory);
+    }
+    // Read slot 3 from 4 threads simultaneously -> generator runs ONCE, returns exact bytes.
+    std::vector<std::thread> readers;
+    std::atomic<int> bad_reads{0};
+    for (int t = 0; t < 4; ++t) {
+      readers.emplace_back([&] {
+        std::vector<uint8_t> buf(size_t(TestSlots()[3].size));
+        if (!s.slots[3].tpr->Read(0, buf.data(), buf.size()) ||
+            doa4::gamefiles::Sha1Hex(buf.data(), buf.size()) != TestSlots()[3].sha1) {
+          ++bad_reads;
+        }
+      });
+    }
+    for (auto& th : readers) th.join();
+    CHECK(bad_reads.load() == 0);
+    CHECK(gen.Calls(3) == 1 && gen.Total() == 1);
+    // Remaining slots still un-materialized.
+    CHECK(gen.Calls(0) == 0);
+
+    // Generator failure on slot 2 -> falls back cleanly to padded stand-in bytes on Read().
+    Gen fail_gen;
+    fail_gen.post = [](size_t i, Made& r, std::string* why) {
+      if (i == 2) {
+        r.reset();
+        *why = "forced fail";
+      }
+    };
+    Status s2 = LoadLazyInMemory(TestSlots(), TestDefs(), w.game, g.guest, fail_gen.Fn());
+    CHECK(s2.usable && fail_gen.Total() == 0);
+    std::vector<uint8_t> fb(size_t(TestSlots()[2].size));
+    CHECK(s2.slots[2].tpr->Read(0, fb.data(), fb.size()));
+    CHECK(fail_gen.Calls(2) == 1);
+    CHECK(doa4::gamefiles::Sha1Hex(fb.data(), fb.size()) != TestSlots()[2].sha1);
+  }
 
   if (image) {
     g_image = &*image;

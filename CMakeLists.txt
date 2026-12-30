@@ -121,6 +121,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_costume_moves.cpp
     src/doa4_costume_moves_hooks.cpp
     src/doa4_suit_pack.cpp
+    src/doa4_storage_compact.cpp
     src/doa4_suits.cpp
     src/doa4_suits_hooks.cpp
     src/doa4_suits_labels.cpp
@@ -776,6 +777,25 @@ if(UNIX AND NOT APPLE)
 endif()
 target_link_libraries(dead_or_alive_4 PRIVATE doa4_opus)
 target_link_libraries(dead_or_alive_4_common PRIVATE doa4_opus)
+
+# Costume pack compression: libzstd 1.6.0 (BSD 3-Clause, third_party/zstd/VERSION.txt) for lossless per-character
+# deduplicated costume storage (D4SPACK2) with fast on-demand decompression.
+set(DOA4_ZSTD ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd)
+file(GLOB DOA4_ZSTD_COMMON_C     "${DOA4_ZSTD}/common/*.c")
+file(GLOB DOA4_ZSTD_COMPRESS_C   "${DOA4_ZSTD}/compress/*.c")
+file(GLOB DOA4_ZSTD_DECOMPRESS_C "${DOA4_ZSTD}/decompress/*.c")
+add_library(doa4_zstd STATIC ${DOA4_ZSTD_COMMON_C} ${DOA4_ZSTD_COMPRESS_C} ${DOA4_ZSTD_DECOMPRESS_C})
+target_include_directories(doa4_zstd
+    PUBLIC  ${DOA4_ZSTD}
+    PRIVATE ${DOA4_ZSTD}/common)
+target_compile_definitions(doa4_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
+if(MSVC)
+    target_compile_options(doa4_zstd PRIVATE /w $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    target_compile_options(doa4_zstd PRIVATE -w $<$<NOT:$<CONFIG:Debug>>:-O2>)
+endif()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_zstd)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_zstd)
 
 # v0.12.0 SDK: ImGui is exported by rexbase (IMGUI_API=REX_API) and its headers sit in the SDK include / imgui target.
 if(TARGET imgui)

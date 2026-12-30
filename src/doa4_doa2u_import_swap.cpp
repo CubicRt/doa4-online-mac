@@ -26,6 +26,7 @@
 #endif
 
 #include "doa4_gamefiles.h"  // gamefiles::Sha1 (Windows CNG; the SDK's TinySHA1 elsewhere)
+#include "doa4_suit_pack.h"
 #include "doa4_utf8.h"
 
 namespace doa4::doa2u_import {
@@ -271,7 +272,23 @@ std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* s
     if (std::optional<FileLine> file = ReadFileLine(line)) files.push_back(std::move(*file));
   }
   if (in.bad()) return unread("manifest.txt");
-  for (const FileLine& f : files) {
+  std::string pack_why;
+  const std::shared_ptr<const suits::SuitPack> pack = suits::SuitPack::Open(folder, &pack_why);
+  if (!pack_why.empty()) {
+    if (pack_why.find("in use") != std::string::npos || pack_why.find("unreadable") != std::string::npos) {
+      if (state) *state = LibraryState::kUnread;
+    }
+    return pack_why;
+  }
+  std::vector<std::shared_ptr<const afs::Source>> packed_sources(files.size());
+  for (size_t i = 0; i < files.size(); ++i) {
+    const FileLine& f = files[i];
+    if (pack) packed_sources[i] = pack->Find(f.name);
+    if (packed_sources[i]) {
+      const uint64_t size = packed_sources[i]->size();
+      if (size != f.size) return f.name + " has " + std::to_string(size) + " bytes, not " + std::to_string(f.size);
+      continue;
+    }
     const LibraryState there = FileThere(folder / f.name);
     if (there == LibraryState::kDamaged) return f.name + " is missing";
     if (there == LibraryState::kUnread) return unread(f.name);
@@ -280,7 +297,25 @@ std::string LibraryProblem(const fs::path& folder, int* checked, LibraryState* s
     if (ec) return unread(f.name);
     if (size != f.size) return f.name + " has " + std::to_string(size) + " bytes, not " + std::to_string(f.size);
   }
-  for (const FileLine& f : files) {
+  std::vector<uint8_t> hash_buf(size_t(1) << 20);
+  for (size_t i = 0; i < files.size(); ++i) {
+    const FileLine& f = files[i];
+    if (packed_sources[i]) {
+      gamefiles::Sha1 hash;
+      bool ok = true;
+      for (uint64_t at = 0; at < f.size;) {
+        const size_t n = size_t(std::min<uint64_t>(hash_buf.size(), f.size - at));
+        if (!packed_sources[i]->Read(at, hash_buf.data(), n)) {
+          ok = false;
+          break;
+        }
+        hash.Update(hash_buf.data(), n);
+        at += n;
+      }
+      if (!ok) return f.name + " does not hold what the import wrote";
+      if (hash.HexDigest() != f.sha1) return f.name + " does not hold what the import wrote";
+      continue;
+    }
     const std::optional<std::string> hex = Sha1HexOfFile(folder / f.name, f.size);
     if (!hex) return unread(f.name);
     if (*hex != f.sha1) return f.name + " does not hold what the import wrote";
