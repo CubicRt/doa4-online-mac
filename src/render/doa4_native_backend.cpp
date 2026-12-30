@@ -18,8 +18,6 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
-#include <rex/xenos/fetch.h>
-#include <rex/xenos/ucode.h>
 
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_shaders.h"
@@ -44,133 +42,13 @@ constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
 
-bool ExtractExecFieldsForIoScan(const rex::xenos::ucode::ControlFlowInstruction& cf,
-                                uint32_t& out_addr,
-                                uint32_t& out_count,
-                                uint32_t& out_seq) noexcept {
-  using rex::xenos::ucode::ControlFlowOpcode;
-  const ControlFlowOpcode op = cf.GetOpcode();
-  if (!rex::xenos::ucode::IsControlFlowOpcodeExec(op)) {
-    return false;
-  }
-  if (op == ControlFlowOpcode::kExec || op == ControlFlowOpcode::kExecEnd) {
-    out_addr = cf.exec.GetAddress();
-    out_count = cf.exec.GetCount();
-    out_seq = cf.exec.GetSequence();
-  } else if (op == ControlFlowOpcode::kCondExecPred || op == ControlFlowOpcode::kCondExecPredEnd) {
-    out_addr = cf.cond_exec_pred.GetAddress();
-    out_count = cf.cond_exec_pred.GetCount();
-    out_seq = cf.cond_exec_pred.GetSequence();
-  } else {
-    out_addr = cf.cond_exec.GetAddress();
-    out_count = cf.cond_exec.GetCount();
-    out_seq = cf.cond_exec.GetSequence();
-  }
-  return true;
-}
-
-// Counts unique texture samplers and raw vertex-fetch buffer slots reachable from guest CF EXEC
-// blocks so RF-3 Tier 1 override checks run against the actual guest shader contract.
-bool CountGuestShaderIoContracts(const ParsedGuestShader& shader,
-                                 uint32_t& out_samplers,
-                                 uint32_t& out_vfetch_buffers) noexcept {
-  using rex::xenos::FetchOpDimension;
-  using rex::xenos::ucode::ControlFlowInstruction;
-  using rex::xenos::ucode::FetchInstruction;
-  using rex::xenos::ucode::FetchOpcode;
-  using rex::xenos::ucode::UnpackControlFlowInstructions;
-
-  out_samplers = 0u;
-  out_vfetch_buffers = 0u;
-  const uint32_t dword_count = static_cast<uint32_t>(shader.host_ucode_dwords.size());
-  if (dword_count < 3u || (dword_count % 3u) != 0u) {
-    return false;
-  }
-  const uint32_t total_triples = dword_count / 3u;
-  const uint32_t* words = shader.host_ucode_dwords.data();
-
-  uint32_t cf_pair_bound = total_triples;
-  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
-    ControlFlowInstruction ab[2]{};
-    UnpackControlFlowInstructions(words + static_cast<size_t>(i) * 3u, ab);
-    for (uint32_t j = 0u; j < 2u; ++j) {
-      uint32_t exec_addr = 0u;
-      uint32_t exec_count = 0u;
-      uint32_t seq = 0u;
-      if (ExtractExecFieldsForIoScan(ab[j], exec_addr, exec_count, seq) && exec_count > 0u) {
-        cf_pair_bound = std::min(cf_pair_bound, exec_addr);
-      }
-    }
-  }
-  if (cf_pair_bound == 0u) {
-    return false;
-  }
-
-  std::array<bool, 128u> seen_sampler_keys{};
-  std::array<bool, 96u> seen_vf_slots{};
-  uint32_t sampler_count = 0u;
-  uint32_t vfetch_count = 0u;
-
-  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
-    ControlFlowInstruction ab[2]{};
-    UnpackControlFlowInstructions(words + static_cast<size_t>(i) * 3u, ab);
-    for (uint32_t j = 0u; j < 2u; ++j) {
-      uint32_t exec_addr = 0u;
-      uint32_t exec_count = 0u;
-      uint32_t seq = 0u;
-      if (!ExtractExecFieldsForIoScan(ab[j], exec_addr, exec_count, seq)) {
-        continue;
-      }
-      for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
-        const uint32_t instr_idx = exec_addr + k;
-        if (instr_idx >= total_triples) {
-          return false;
-        }
-        if ((seq & 1u) == 0u) {
-          continue;
-        }
-        FetchInstruction fop{};
-        std::memcpy(&fop, words + static_cast<size_t>(instr_idx) * 3u, sizeof(fop));
-        const FetchOpcode fcode = fop.GetOpcode();
-        if (fcode == FetchOpcode::kVertexFetch) {
-          const auto& vop = fop.GetVertexFetch();
-          const uint32_t vf_slot = static_cast<uint32_t>(vop.GetFetchConstantIndex());
-          if (vf_slot < seen_vf_slots.size() && !seen_vf_slots[vf_slot]) {
-            seen_vf_slots[vf_slot] = true;
-            vfetch_count += 1u;
-          }
-        } else if (fcode == FetchOpcode::kTextureFetch ||
-                   fcode == FetchOpcode::kGetTextureComputedLOD ||
-                   fcode == FetchOpcode::kGetTextureWeights) {
-          const auto& top = fop.GetTextureFetch();
-          const uint32_t guest_slot = static_cast<uint32_t>(top.GetFetchConstantIndex());
-          uint32_t ndim = 1u;
-          if (top.GetDimension() == FetchOpDimension::k3DOrStacked) {
-            ndim = 2u;
-          } else if (top.GetDimension() == FetchOpDimension::kCube) {
-            ndim = 3u;
-          }
-          const uint32_t key = ((guest_slot & 0x1Fu) << 2u) | (ndim & 3u);
-          if (key < seen_sampler_keys.size() && !seen_sampler_keys[key]) {
-            seen_sampler_keys[key] = true;
-            sampler_count += 1u;
-          }
-        }
-      }
-    }
-  }
-  out_samplers = sampler_count;
-  out_vfetch_buffers = vfetch_count;
-  return true;
-}
-
 bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
                                    bool has_decl,
                                    bool force_positional_interp,
                                    Tier1OverrideShader* out) noexcept {
-  uint32_t expected_samplers = 0u;
-  uint32_t expected_vfetch_buffers = 0u;
-  if (!CountGuestShaderIoContracts(parsed, expected_samplers, expected_vfetch_buffers)) {
+  const XenosShaderIoContracts io = CountXenosShaderIoContracts(
+      parsed.host_ucode_dwords.data(), static_cast<uint32_t>(parsed.host_ucode_dwords.size()));
+  if (!io.ok) {
     return false;
   }
   Tier1OverrideMatchInput match{};
@@ -178,8 +56,8 @@ bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
   match.ucode_hash = parsed.ucode_hash;
   match.force_positional_interp = force_positional_interp;
   match.has_decl = has_decl;
-  match.expected_samplers = expected_samplers;
-  match.expected_vfetch_buffers = expected_vfetch_buffers;
+  match.expected_samplers = io.sampler_count;
+  match.expected_vfetch_buffers = io.vfetch_buffer_count;
   return LookupTier1OverrideShader(match, out);
 }
 constexpr size_t kMaxPrewarmQueueSize = 1024u;

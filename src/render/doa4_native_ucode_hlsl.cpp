@@ -3025,6 +3025,101 @@ void PackUniformConstantsFromRanges(const float* guest_consts,
   }
 }
 
+XenosShaderIoContracts CountXenosShaderIoContracts(const uint32_t* host_ucode_dwords,
+                                                   uint32_t ucode_dword_count) noexcept {
+  XenosShaderIoContracts out{};
+  if (host_ucode_dwords == nullptr || ucode_dword_count < 3u || (ucode_dword_count % 3u) != 0u) {
+    return out;
+  }
+  try {
+    const uint32_t total_triples = ucode_dword_count / 3u;
+    uint32_t cf_pair_bound = total_triples;
+    for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+      ControlFlowInstruction ab[2]{};
+      UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+      for (uint32_t j = 0u; j < 2u; ++j) {
+        uint32_t exec_addr = 0u;
+        uint32_t exec_count = 0u;
+        uint32_t seq = 0u;
+        bool is_end = false;
+        if (ExtractExecFields(ab[j], exec_addr, exec_count, seq, is_end) && exec_count > 0u) {
+          cf_pair_bound = std::min(cf_pair_bound, exec_addr);
+        }
+      }
+    }
+    if (cf_pair_bound == 0u) {
+      return out;
+    }
+
+    PreScanState st{};
+    st.cf_pair_bound = cf_pair_bound;
+    RawVfetchState prev_full{};
+    const std::unordered_map<uint32_t, const XenosVfetchPatchSlot*> empty_patches;
+    std::set<uint8_t> used_vf_slots;
+    std::string reg_error;
+
+    for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+      ControlFlowInstruction ab[2]{};
+      UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
+      for (uint32_t j = 0u; j < 2u; ++j) {
+        uint32_t exec_addr = 0u;
+        uint32_t exec_count = 0u;
+        uint32_t seq = 0u;
+        bool is_end = false;
+        if (!ExtractExecFields(ab[j], exec_addr, exec_count, seq, is_end)) {
+          continue;
+        }
+        for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
+          const uint32_t instr_idx = exec_addr + k;
+          if (instr_idx >= total_triples) {
+            return XenosShaderIoContracts{};
+          }
+          if ((seq & 1u) == 0u) {
+            continue;
+          }
+          FetchInstruction fop{};
+          std::memcpy(&fop, host_ucode_dwords + static_cast<size_t>(instr_idx) * 3u, sizeof(fop));
+          if (fop.GetOpcode() == FetchOpcode::kVertexFetch) {
+            const uint32_t body_idx =
+                instr_idx >= cf_pair_bound ? (instr_idx - cf_pair_bound) : 0u;
+            const ResolvedVfetch vf = ResolveVertexFetch(fop.GetVertexFetch(), instr_idx, body_idx,
+                                                         empty_patches, nullptr, 0u, prev_full);
+            if (vf.uses_memory) {
+              if (vf.is_mini && !vf.recompute_local_addr && prev_full.valid &&
+                  !prev_full.has_memory) {
+                used_vf_slots.insert(static_cast<uint8_t>(prev_full.vf_slot));
+                prev_full.has_memory = true;
+              }
+              used_vf_slots.insert(static_cast<uint8_t>(vf.vf_slot));
+            }
+          } else {
+            const TextureFetchInstruction& top = fop.GetTextureFetch();
+            const FetchOpcode fcode = top.GetOpcode();
+            if (fcode == FetchOpcode::kTextureFetch ||
+                fcode == FetchOpcode::kGetTextureComputedLOD ||
+                fcode == FetchOpcode::kGetTextureWeights) {
+              if (RegisterSampler(st, static_cast<uint8_t>(top.GetFetchConstantIndex()),
+                                  top.GetDimension(), reg_error) < 0) {
+                return XenosShaderIoContracts{};
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (used_vf_slots.size() > kMaxVfetchBuffers) {
+      return XenosShaderIoContracts{};
+    }
+    out.ok = true;
+    out.sampler_count = static_cast<uint32_t>(st.samplers.size());
+    out.vfetch_buffer_count = static_cast<uint32_t>(used_vf_slots.size());
+    return out;
+  } catch (...) {
+    return XenosShaderIoContracts{};
+  }
+}
+
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input) {
   TranslatedHlslResult res;
   if (input.host_ucode_dwords == nullptr || input.ucode_dword_count < 3u) {

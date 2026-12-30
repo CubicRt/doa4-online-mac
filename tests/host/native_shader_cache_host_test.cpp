@@ -1607,6 +1607,7 @@ void TestTier1OverrideShaderRegistry() {
       packed_sum += static_cast<uint32_t>(r.count);
     }
     CHECK(packed_sum <= out.const_vec4_count);
+    CHECK(packed_sum <= 16u);
     CHECK(!out.semantic_ids.empty());
 #ifdef _WIN32
     CHECK(out.bytecode.data != nullptr);
@@ -1713,6 +1714,122 @@ void TestTier1OverrideShaderRegistry() {
   }
 }
 
+RawInstr MakeVfetchMini(uint32_t dst_reg,
+                        uint32_t dst_swiz,
+                        VertexFormat fmt,
+                        int32_t offset_dwords) {
+  RawInstr ins;
+  ins.d0 = static_cast<uint32_t>(FetchOpcode::kVertexFetch) | ((dst_reg & 0x3Fu) << 12u) |
+           (1u << 19u) | (1u << 30u);  // bit 30 = is_mini_fetch
+  ins.d1 = (dst_swiz & 0xFFFu) |
+           (static_cast<uint32_t>(SignedRepeatingFractionMode::kZeroClampMinusOne) << 14u) |
+           (static_cast<uint32_t>(fmt) << 16u);
+  ins.d2 = (static_cast<uint32_t>(offset_dwords) & 0x7FFFFFu) << 8u;
+  return ins;
+}
+
+RawInstr MakeTfetchDim(uint32_t tf_slot,
+                       uint32_t src_reg,
+                       uint32_t dst_reg,
+                       uint32_t dst_swiz,
+                       FetchOpDimension dim) {
+  RawInstr ins;
+  const uint32_t src_swiz = 0u | (1u << 2u) | (2u << 4u);
+  ins.d0 = static_cast<uint32_t>(FetchOpcode::kTextureFetch) | ((src_reg & 0x3Fu) << 5u) |
+           ((dst_reg & 0x3Fu) << 12u) | (1u << 19u) | ((tf_slot & 0x1Fu) << 20u) |
+           ((src_swiz & 0x3Fu) << 26u);
+  ins.d1 = (dst_swiz & 0xFFFu) | (3u << 12u) | (3u << 14u) | (3u << 16u) | (7u << 18u) |
+           (7u << 21u) | (3u << 24u) | (3u << 26u);
+  ins.d2 = (static_cast<uint32_t>(dim) << 14u);
+  return ins;
+}
+
+void TestCountXenosShaderIoContracts() {
+  using doa4::native_render::CountXenosShaderIoContracts;
+  using doa4::native_render::XenosShaderIoContracts;
+
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  const uint32_t dst_const = MakeFetchDstSwiz(FetchDestinationSwizzle::k0,
+                                              FetchDestinationSwizzle::k0,
+                                              FetchDestinationSwizzle::k0,
+                                              FetchDestinationSwizzle::k1);
+
+  // 1) Invalid inputs fail closed.
+  CHECK(!CountXenosShaderIoContracts(nullptr, 0u).ok);
+  const uint32_t bad_len[2]{0u, 0u};
+  CHECK(!CountXenosShaderIoContracts(bad_len, 2u).ok);
+  const std::vector<uint32_t> bad_exec =
+      BuildShader({MakeCfExec(9u, 1u, MakeSeq({true}), true)}, {});
+  CHECK(!CountXenosShaderIoContracts(bad_exec.data(), static_cast<uint32_t>(bad_exec.size())).ok);
+
+  // 2) Full vfetch reading memory -> 1 buffer.
+  {
+    const std::vector<uint32_t> ucode = BuildShader(
+        {MakeCfExec(1u, 1u, MakeSeq({true}), true)},
+        {MakeVfetch(95u, 0u, 1u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, 8u, 0)});
+    const XenosShaderIoContracts io =
+        CountXenosShaderIoContracts(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    CHECK(io.ok);
+    CHECK(io.sampler_count == 0u);
+    CHECK(io.vfetch_buffer_count == 1u);
+  }
+
+  // 3) Full vfetch with constant-only dst swizzle (uses_memory == false) -> 0 buffers.
+  {
+    const std::vector<uint32_t> ucode = BuildShader(
+        {MakeCfExec(1u, 1u, MakeSeq({true}), true)},
+        {MakeVfetch(95u, 0u, 1u, dst_const, VertexFormat::k_32_32_32_FLOAT, 8u, 0)});
+    const XenosShaderIoContracts io =
+        CountXenosShaderIoContracts(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    CHECK(io.ok);
+    CHECK(io.vfetch_buffer_count == 0u);
+  }
+
+  // 4) Full vfetch (uses_memory == false, vf94) followed by mini vfetch (uses_memory == true)
+  // inherits prev_full.vf_slot -> 1 buffer (matching RunPreScan).
+  {
+    const std::vector<uint32_t> ucode = BuildShader(
+        {MakeCfExec(1u, 2u, MakeSeq({true, true}), true)},
+        {MakeVfetch(94u, 0u, 1u, dst_const, VertexFormat::k_32_32_32_FLOAT, 8u, 0),
+         MakeVfetchMini(2u, dst_xyzw, VertexFormat::k_32_32_FLOAT, 3)});
+    const XenosShaderIoContracts io =
+        CountXenosShaderIoContracts(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    CHECK(io.ok);
+    CHECK(io.vfetch_buffer_count == 1u);
+  }
+
+  // 5) Mini vfetch with uses_memory == false after uses_memory == false full vfetch -> 0 buffers.
+  {
+    const std::vector<uint32_t> ucode = BuildShader(
+        {MakeCfExec(1u, 2u, MakeSeq({true, true}), true)},
+        {MakeVfetch(94u, 0u, 1u, dst_const, VertexFormat::k_32_32_32_FLOAT, 8u, 0),
+         MakeVfetchMini(2u, dst_const, VertexFormat::k_32_32_FLOAT, 3)});
+    const XenosShaderIoContracts io =
+        CountXenosShaderIoContracts(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    CHECK(io.ok);
+    CHECK(io.vfetch_buffer_count == 0u);
+  }
+
+  // 6) Sampler dedup matches RegisterSampler (1D+2D same slot -> 1; 3D same slot -> +1; slot 1 -> +1).
+  {
+    const std::vector<uint32_t> ucode = BuildShader(
+        {MakeCfExec(1u, 5u, MakeSeq({true, true, true, true, true}), true)},
+        {MakeTfetchDim(0u, 0u, 1u, dst_xyzw, FetchOpDimension::k2D),
+         MakeTfetchDim(0u, 0u, 2u, dst_xyzw, FetchOpDimension::k2D),
+         MakeTfetchDim(0u, 0u, 3u, dst_xyzw, FetchOpDimension::k1D),
+         MakeTfetchDim(0u, 0u, 4u, dst_xyzw, FetchOpDimension::k3DOrStacked),
+         MakeTfetchDim(1u, 0u, 5u, dst_xyzw, FetchOpDimension::k2D)});
+    const XenosShaderIoContracts io =
+        CountXenosShaderIoContracts(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    CHECK(io.ok);
+    CHECK(io.sampler_count == 3u);
+    CHECK(io.vfetch_buffer_count == 0u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1727,6 +1844,7 @@ int main() {
   TestShaderVariantManifestRoundtripAndGuards();
   TestD4scV9ConstRangesRoundTripAndStaleRejection();
   TestTier1OverrideShaderRegistry();
+  TestCountXenosShaderIoContracts();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

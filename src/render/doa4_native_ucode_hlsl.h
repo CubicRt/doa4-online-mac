@@ -106,6 +106,12 @@ struct XenosConstSlotMap {
   std::array<uint16_t, 256u> guest_to_packed{};
 };
 
+struct XenosShaderIoContracts {
+  bool ok = false;
+  uint32_t sampler_count = 0u;
+  uint32_t vfetch_buffer_count = 0u;
+};
+
 struct TranslatedHlslResult {
   bool ok = false;
   std::string error;
@@ -145,6 +151,12 @@ void PackUniformConstantsFromRanges(const float* guest_consts,
                                     std::span<const XenosConstSlotRange> ranges,
                                     float* out_packed,
                                     uint32_t packed_float_count) noexcept;
+
+// Scans guest CF EXEC blocks using the exact RunPreScan semantics (tracking prev_full for
+// mini-fetches, ignoring vfetch instructions where uses_memory == false, and deduplicating
+// samplers with NormalizeSamplerDim). Returns ok == false on malformed microcode.
+XenosShaderIoContracts CountXenosShaderIoContracts(const uint32_t* host_ucode_dwords,
+                                                   uint32_t ucode_dword_count) noexcept;
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input);
 
