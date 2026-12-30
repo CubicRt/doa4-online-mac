@@ -343,6 +343,70 @@ void TestPresentPacingPoolTrimAndPooledRtInitOps() {
   }
 }
 
+void TestNativeCompatGuestSettings() {
+  using namespace doa4::native_render;
+  // Every netplay hand-off GPU setting carried for Windows (10 gpu.xenos + 2 gpu.d3d12)
+  // and POSIX (10 gpu.xenos + 2 gpu.vulkan) must be registered as a compat setting under
+  // doa4_native so mixed doa4_native <-> Xenos (d3d12/vulkan) sessions do not refuse hand-offs.
+  static constexpr const char* kWinCarried[] = {
+      "readback_resolve",
+      "readback_resolve_half_pixel_offset",
+      "readback_memexport",
+      "readback_memexport_fast",
+      "d3d12_readback_resolve",
+      "d3d12_readback_memexport",
+      "query_occlusion_fake_sample_count",
+      "occlusion_query_enable",
+      "clear_memory_page_state",
+      "gpu_upload_prefetch",
+      "gpu_submit_snapshot",
+      "async_shader_compilation",
+  };
+  static constexpr const char* kPosixCarried[] = {
+      "readback_resolve",
+      "readback_resolve_half_pixel_offset",
+      "readback_memexport",
+      "readback_memexport_fast",
+      "vulkan_readback_resolve",
+      "vulkan_readback_memexport",
+      "query_occlusion_fake_sample_count",
+      "occlusion_query_enable",
+      "clear_memory_page_state",
+      "gpu_upload_prefetch",
+      "gpu_submit_snapshot",
+      "async_shader_compilation",
+  };
+  for (const char* name : kWinCarried) {
+    CHECK(FindNativeCompatGuestSetting(Platform::kWindows, name) != nullptr);
+  }
+  CHECK(FindNativeCompatGuestSetting(Platform::kWindows, "vulkan_readback_resolve") == nullptr);
+  CHECK(FindNativeCompatGuestSetting(Platform::kWindows, "vulkan_readback_memexport") == nullptr);
+  for (const char* name : kPosixCarried) {
+    CHECK(FindNativeCompatGuestSetting(Platform::kLinux, name) != nullptr);
+    CHECK(FindNativeCompatGuestSetting(Platform::kMacOS, name) != nullptr);
+  }
+  CHECK(FindNativeCompatGuestSetting(Platform::kLinux, "d3d12_readback_resolve") == nullptr);
+  CHECK(FindNativeCompatGuestSetting(Platform::kLinux, "d3d12_readback_memexport") == nullptr);
+
+  // Spot-check defaults match XenosSettings / D3D12Settings / VulkanSettings verbatim.
+  const NativeCompatSettingSpec* rr =
+      FindNativeCompatGuestSetting(Platform::kWindows, "readback_resolve");
+  CHECK(rr != nullptr && rr->owner == "gpu.xenos" && rr->default_text == "none");
+  const NativeCompatSettingSpec* rm =
+      FindNativeCompatGuestSetting(Platform::kWindows, "readback_memexport");
+  CHECK(rm != nullptr && rm->owner == "gpu.xenos" && rm->default_text == "true");
+  const NativeCompatSettingSpec* occ =
+      FindNativeCompatGuestSetting(Platform::kWindows, "query_occlusion_fake_sample_count");
+  CHECK(occ != nullptr && occ->owner == "gpu.xenos" && occ->default_text == "1000");
+  const NativeCompatSettingSpec* d3d_rr =
+      FindNativeCompatGuestSetting(Platform::kWindows, "d3d12_readback_resolve");
+  CHECK(d3d_rr != nullptr && d3d_rr->owner == "gpu.d3d12" && d3d_rr->default_text == "false");
+  const NativeCompatSettingSpec* vk_rm =
+      FindNativeCompatGuestSetting(Platform::kLinux, "vulkan_readback_memexport");
+  CHECK(vk_rm != nullptr && vk_rm->owner == "gpu.vulkan" && vk_rm->default_text == "false");
+  CHECK(FindNativeCompatGuestSetting(Platform::kWindows, "unknown_setting") == nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -356,6 +420,7 @@ int main() {
   TestComputeNativeRenderExtent();
   TestFurShellPolicy();
   TestPresentPacingPoolTrimAndPooledRtInitOps();
+  TestNativeCompatGuestSettings();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -150,7 +150,51 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
     REX_SETTING(bool, present_letterbox, true, "Keep the title's aspect ratio when presenting");
     REX_SETTING(std::string, swap_post_effect, "none", "Swap post effect",
                 rex::Allowed("none", "fxaa", "fxaa_extreme"));
+    // Netplay hand-off compatibility settings matching XenosSettings defaults and validators so
+    // mixed doa4_native <-> Xenos sessions capture and apply identical guest settings.
+    REX_SETTING(std::string, readback_resolve, "none",
+                "Controls CPU readback of render to texture resolve results",
+                rex::Allowed("none", "fast", "some", "full"));
+    REX_SETTING(bool, readback_resolve_half_pixel_offset, false,
+                "When draw resolution scaling is active, sample from the center of each scaled "
+                "block during resolve readback downscale");
+    REX_SETTING(bool, readback_memexport, true,
+                "Enable CPU readback of shader memexport writes. Keeps guest memory coherent and "
+                "adds GPU and CPU sync cost");
+    REX_SETTING(bool, readback_memexport_fast, true,
+                "Use fast double buffered memexport readback when possible, with automatic "
+                "fallback to full synchronous readback");
+    REX_SETTING(rex::i32, query_occlusion_fake_sample_count, 1000,
+                "Fake sample count for occlusion queries", rex::Range{1, 100000});
+    REX_SETTING(bool, occlusion_query_enable, true, "Enable host occlusion query handling");
+    REX_SETTING(bool, clear_memory_page_state, true,
+                "Refresh the page valid state from GPU written memory at frame end");
+    REX_SETTING(bool, gpu_upload_prefetch, false,
+                "Batch-upload at frame end the guest memory pages draws read two frames ago that "
+                "are currently invalid");
+    REX_SETTING(bool, gpu_submit_snapshot, false,
+                "Draw animated models from a copy of their vertex data taken at the guest's swap");
+    REX_SETTING(bool, async_shader_compilation, true,
+                "Compile shaders and create pipelines asynchronously in background threads");
   };
+
+#if defined(_WIN32)
+  class NativeBackendCompatSettings final : public rex::SettingOwner {
+   public:
+    NativeBackendCompatSettings() : rex::SettingOwner("gpu.d3d12") {}
+    REX_SETTING(bool, readback_resolve, false, "Read render to texture results on the CPU");
+    REX_SETTING(bool, readback_memexport, false,
+                "Read data written by memory export in shaders on the CPU");
+  };
+#else
+  class NativeBackendCompatSettings final : public rex::SettingOwner {
+   public:
+    NativeBackendCompatSettings() : rex::SettingOwner("gpu.vulkan") {}
+    REX_SETTING(bool, readback_resolve, false, "Read render to texture results on the CPU");
+    REX_SETTING(bool, readback_memexport, false,
+                "Read data written by memory export in shaders on the CPU");
+  };
+#endif
 
   struct PendingCapture {
     enum class Kind : uint8_t {
@@ -253,8 +297,12 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   rex::ScopeGuard write_watch_guard_{};
   rex::IGuestInterrupts* guest_interrupts_ = nullptr;
   std::atomic<bool> vsync_running_{false};
+  std::mutex cmd_thread_mutex_;
+  std::condition_variable cmd_thread_cv_;
+  rex::ScopeGuard cmd_thread_{};
   rex::ScopeGuard vsync_thread_{};
   NativeCompatSettings compat_settings_{};
+  NativeBackendCompatSettings backend_compat_settings_{};
   rex::ISettingsRegistry* settings_registry_ = nullptr;
   rex::ScopeGuard post_effect_watch_{};
   rex::ScopeGuard aniso_watch_{};

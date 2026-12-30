@@ -235,4 +235,51 @@ constexpr PooledRtInitLoadOps ResolvePooledRtInitLoadOps(bool want_color,
   return out;
 }
 
+struct NativeCompatSettingSpec {
+  std::string_view cvar_name;
+  std::string_view owner;
+  std::string_view default_text;
+  bool windows_only = false;
+  bool posix_only = false;
+};
+
+// Netplay hand-off GPU settings (src/net/np_handoff.cpp kSdkSettings) that Doa4NativeGraphicsDriver
+// registers under gpu.xenos / gpu.d3d12 (Windows) / gpu.vulkan (POSIX) so mixed doa4_native <->
+// Xenos sessions accept and echo identical guest settings without refusing the hand-off.
+inline constexpr NativeCompatSettingSpec kNativeCompatGuestSettings[] = {
+    {"readback_resolve", "gpu.xenos", "none", false, false},
+    {"readback_resolve_half_pixel_offset", "gpu.xenos", "false", false, false},
+    {"readback_memexport", "gpu.xenos", "true", false, false},
+    {"readback_memexport_fast", "gpu.xenos", "true", false, false},
+    {"d3d12_readback_resolve", "gpu.d3d12", "false", true, false},
+    {"d3d12_readback_memexport", "gpu.d3d12", "false", true, false},
+    {"vulkan_readback_resolve", "gpu.vulkan", "false", false, true},
+    {"vulkan_readback_memexport", "gpu.vulkan", "false", false, true},
+    {"query_occlusion_fake_sample_count", "gpu.xenos", "1000", false, false},
+    {"occlusion_query_enable", "gpu.xenos", "true", false, false},
+    {"clear_memory_page_state", "gpu.xenos", "true", false, false},
+    {"gpu_upload_prefetch", "gpu.xenos", "false", false, false},
+    {"gpu_submit_snapshot", "gpu.xenos", "false", false, false},
+    {"async_shader_compilation", "gpu.xenos", "true", false, false},
+};
+
+constexpr const NativeCompatSettingSpec* FindNativeCompatGuestSetting(
+    Platform p,
+    std::string_view cvar_name) noexcept {
+  const bool is_windows = (p == Platform::kWindows);
+  for (const NativeCompatSettingSpec& spec : kNativeCompatGuestSettings) {
+    if (spec.cvar_name != cvar_name) {
+      continue;
+    }
+    if (spec.windows_only && !is_windows) {
+      return nullptr;
+    }
+    if (spec.posix_only && is_windows) {
+      return nullptr;
+    }
+    return &spec;
+  }
+  return nullptr;
+}
+
 }  // namespace doa4::native_render

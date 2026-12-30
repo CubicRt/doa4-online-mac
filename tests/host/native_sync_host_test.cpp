@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <string_view>
 
 namespace {
 
@@ -300,6 +301,11 @@ int main() {
   TestFramePacer60Hz();
   TestDecideOverlayTextureUpdate();
   TestDispatchGuestSwapWithWatcher();
+  // Match XenosGraphicsDriverBase::AttachTitle host-thread count (GPU Commands + GPU VSync)
+  // so guest object handles (+4) and 256 KB host-thread stacks stay aligned in crossplay.
+  CHECK(doa4::native_render::kCompatHostThreadCount == 2u);
+  CHECK(doa4::native_render::kCompatHostThreadNames[0] == std::string_view("Native Commands"));
+  CHECK(doa4::native_render::kCompatHostThreadNames[1] == std::string_view("Native VSync"));
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

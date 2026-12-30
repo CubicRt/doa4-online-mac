@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace doa4::native_render {
 
@@ -18,6 +19,16 @@ inline constexpr uint32_t kFenceCompletedSegmentPosOffset = 0x04u; // D3dGpuFenc
 
 // gfx_SwapWorkerThreadLoop call site LR to gfx_SubmitVdSwap (keepalive swap).
 inline constexpr uint32_t kKeepAliveSubmitSwapLr = 0x8275BDACu;
+
+// Match XenosGraphicsDriverBase::AttachTitle host-thread creation order and count
+// ("GPU Commands" followed by "GPU VSync"): each StartHostThread call reserves one kernel
+// object handle (+4) and one 256 KB guest stack, keeping mixed doa4_native <-> Xenos
+// (d3d12/vulkan) netplay sessions aligned with zero handle or heap drift.
+inline constexpr uint32_t kCompatHostThreadCount = 2u;
+inline constexpr std::string_view kCompatHostThreadNames[kCompatHostThreadCount] = {
+    "Native Commands",
+    "Native VSync",
+};
 
 // Combines the low 2 bits of ringWrapCount with the 4-byte-aligned cmdPtr so
 // gfx_WaitFenceReached observes segment wrap modulo 4 across the 40 MB secondary ring.

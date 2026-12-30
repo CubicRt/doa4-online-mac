@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <unordered_set>
 
@@ -136,6 +137,12 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     if (auto reg = context.GetSettingsRegistry().Register(compat_settings_); !reg) {
       return rex::Err(rex::ErrorCategory::kConfig,
                       std::format("doa4_native gpu.xenos settings: {}", reg.error().message));
+    }
+    if (auto reg = context.GetSettingsRegistry().Register(backend_compat_settings_); !reg) {
+      context.GetSettingsRegistry().Unregister(compat_settings_);
+      const char* owner = CurrentPlatform() == Platform::kWindows ? "gpu.d3d12" : "gpu.vulkan";
+      return rex::Err(rex::ErrorCategory::kConfig,
+                      std::format("doa4_native {} settings: {}", owner, reg.error().message));
     }
     settings_registry_ = &context.GetSettingsRegistry();
     post_effect_watch_ = compat_settings_.swap_post_effect.Bind(
@@ -286,8 +293,35 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
   swap_pacer_.Reset();
   vsync_running_.store(true, std::memory_order_release);
 
+  // Match XenosGraphicsDriverBase::AttachTitle host-thread layout ("GPU Commands" before
+  // "GPU VSync") so kernel object handles and 256 KB guest host-thread stacks stay bit-exact
+  // in mixed doa4_native <-> Xenos (d3d12/vulkan) rollback netplay sessions.
+  auto cmd_thread = interrupts.StartHostThread(
+      kCompatHostThreadNames[0], [this](std::stop_token stop) {
+        rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuCommands);
+        std::stop_callback wake(stop, [this] {
+          std::lock_guard<std::mutex> lock(cmd_thread_mutex_);
+          cmd_thread_cv_.notify_all();
+        });
+        std::unique_lock<std::mutex> lock(cmd_thread_mutex_);
+        rex::savestate::WaitScope ss_wait(true);
+        cmd_thread_cv_.wait(lock, [this, &stop] {
+          return stop.stop_requested() || !vsync_running_.load(std::memory_order_acquire);
+        });
+      });
+  if (!cmd_thread) {
+    vsync_running_.store(false, std::memory_order_release);
+    write_watch_.store(nullptr, std::memory_order_release);
+    write_watch_guard_ = rex::ScopeGuard{};
+    write_tracker_.Reset();
+    physical_memory_.store(nullptr, std::memory_order_release);
+    guest_interrupts_ = nullptr;
+    return rex::Err(std::move(cmd_thread.error()));
+  }
+  cmd_thread_ = std::move(*cmd_thread);
+
   auto thread =
-      interrupts.StartHostThread("Native VSync", [this, interrupts_ptr](std::stop_token stop) {
+      interrupts.StartHostThread(kCompatHostThreadNames[1], [this, interrupts_ptr](std::stop_token stop) {
         rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuVsync);
         FramePacer60Hz vblank_pacer;
         while (vsync_running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
@@ -305,7 +339,12 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
         }
       });
   if (!thread) {
-    vsync_running_.store(false, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> lock(cmd_thread_mutex_);
+      vsync_running_.store(false, std::memory_order_release);
+    }
+    cmd_thread_cv_.notify_all();
+    cmd_thread_ = rex::ScopeGuard{};
     write_watch_.store(nullptr, std::memory_order_release);
     write_watch_guard_ = rex::ScopeGuard{};
     write_tracker_.Reset();
@@ -331,8 +370,13 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
     capture_pending_.store(false, std::memory_order_release);
   }
   capture_cv_.notify_all();
-  vsync_running_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(cmd_thread_mutex_);
+    vsync_running_.store(false, std::memory_order_release);
+  }
+  cmd_thread_cv_.notify_all();
   vsync_thread_ = rex::ScopeGuard{};
+  cmd_thread_ = rex::ScopeGuard{};
   write_watch_.store(nullptr, std::memory_order_release);
   write_watch_guard_ = rex::ScopeGuard{};
   {
@@ -1104,6 +1148,7 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   post_effect_watch_ = rex::ScopeGuard{};
   ReleaseSurfaceResources();
   if (settings_registry_ != nullptr) {
+    settings_registry_->Unregister(backend_compat_settings_);
     settings_registry_->Unregister(compat_settings_);
     settings_registry_ = nullptr;
   }
