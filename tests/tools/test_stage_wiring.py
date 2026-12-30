@@ -394,7 +394,7 @@ class StageWiring(unittest.TestCase):
             ask = r"!GateOpen\(base\)" if fn in self.FUNCTIONS_RESTORE else r"!StagesAllowedNow\(base\)"
             first = r"if \((?:base == nullptr \|\| )?NoStages\(\) \|\| (?:!g_swap\.valid \|\| )?%s(?: \|\| [^;{]*)?\) (?:\{ )?return[^;]*;" % ask
             if fn == "OnStagePreview":  # closed, skip virtual IDs and free Tatami's own preview from a slot of ours
-                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return false; const uint8_t req = .*?if \(!GateOpen\(base\)\) \{ if \(IsDoa2uVirtualStageId\(req\)\) \{ g_last_preview_virtual_id = 0u; return true; \} if \(g_swap\.AnySlotIsOurs\(base\) &&"
+                first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return false; if \(ctx\.r3\.u32 >= 0x100u\) return false; const uint8_t req = .*?if \(!GateOpen\(base\)\) \{ if \(IsDoa2uVirtualStageId\(req\)\) \{ g_last_preview_virtual_id = 0u; ctx\.r3\.u64 = 0u; return true; \} if \(g_swap\.AnySlotIsOurs\(base\) &&"
             elif fn == "OnStageListInit":  # closed, it must still normalize any stale virtual stage ID back to 0xFF
                 first = r"if \(NoStages\(\) \|\| !g_swap\.valid\) return; if \(!GateOpen\(base\)\) \{"
             elif fn == "OnStagePageOpen":  # closed, it must still normalize any stale virtual stage ID back to 0xFF

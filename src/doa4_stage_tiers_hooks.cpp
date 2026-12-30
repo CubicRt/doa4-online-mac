@@ -605,6 +605,7 @@ REX_HOOK_RAW(sub_825382A8) {
 
 REX_HOOK_RAW(sub_8252C2A8) {
   if (doa4::doa2u_stages::OnStagePreview(ctx, base)) {
+    ctx.r3.u64 = 0u;
     return;
   }
   if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {

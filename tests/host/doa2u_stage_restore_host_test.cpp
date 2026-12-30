@@ -767,11 +767,28 @@ void PropBackupSurvivesTierSwitch() {
     }
   }
 
-  // 6. Clearing the prop cache (stage unload / new dat_ptr) drops cached backups.
+  // 6. Caching a new GL2 source when crystals[0] is empty and crystals[1] is populated clears stale slots [0,2,3,4].
+  const guards::WallSource s_gl2_new = init_d2uc_block(dat + 0x2000u, 30u, 0x61u);
+  w.walls.ForgetProps();
+  bind_source(s_gl2_new);
+  snap_prop(w.walls.crystals[1], s_gl2_new, 6u, 6u);
+  const std::vector<uint8_t> c1_new_mat = w.walls.crystals[1].orig_mat11;
+  const std::vector<float> c1_new_verts = w.walls.crystals[1].orig_verts;
+  w.walls.CacheActiveProps();
+  CHECK(StageWalls::SameWallSource(w.walls.gl2_cache_source, s_gl2_new));
+  CHECK(w.walls.gl2_crystals_cache[0].orig_verts.empty());
+  CHECK(w.walls.gl2_crystals_cache[1].orig_mat11 == c1_new_mat);
+  CHECK(w.walls.gl2_crystals_cache[1].orig_verts == c1_new_verts);
+  CHECK(w.walls.gl2_crystals_cache[2].orig_verts.empty());
+  CHECK(w.walls.gl2_crystals_cache[3].orig_verts.empty());
+  CHECK(w.walls.gl2_crystals_cache[4].orig_verts.empty());
+
+  // 7. Clearing the prop cache (stage unload / new dat_ptr) drops cached backups.
   w.walls.ClearPropCache();
   w.walls.ForgetProps();
   CHECK(!w.walls.RestoreCachedProps(s_gl1));
   CHECK(!w.walls.RestoreCachedProps(s_gl2));
+  CHECK(!w.walls.RestoreCachedProps(s_gl2_new));
 }
 
 }  // namespace

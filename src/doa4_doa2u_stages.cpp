@@ -5267,6 +5267,7 @@ void PlayCustomStageSfx(CustomSfxId id, float vol_scale) {
 }
 
 void SetAmbientLoopSfx(CustomSfxId id, float vol_scale) {
+  if (doa4::rpo::rollback::ResimActive()) return;
   if (!SfxMixer().SetLoop(static_cast<size_t>(id), vol_scale, NowMs())) return;
   SfxMixerThread().Start(SfxMixer(), ReadSfxSettings, NowMs);
 }
@@ -6527,7 +6528,8 @@ std::vector<uint32_t> ReadGuestRoomOtherMemberNumbers(const uint8_t* base) {
   others.reserve(roster_count);
   for (uint32_t i = 0; i < roster_count; ++i) {
     const uint64_t xuid = LoadBe64(base, kRoomRosterXuidsAddr + i * 0xCu);
-    if (xuid == 0ull || xuid == own_xuid) continue;
+    if (xuid == 0ull) return {0u};  // unpopulated roster slot fails closed
+    if (xuid == own_xuid) continue;
     const auto num = doa4::rpo::NumberOfXuid(xuid);
     const uint32_t mapped = num.value_or(0u);
     if (std::find(others.begin(), others.end(), mapped) == others.end()) {
@@ -6564,8 +6566,8 @@ void OnStageListInit(PPCContext& ctx, uint8_t* base) {
   if (!GateOpen(base)) {
     g_two_row_state.SnapshotForSelect({});
     const uint8_t cur = static_cast<uint8_t>(
-        (ctx.r3.u32 != 0xFFFFFFFFu && IsDoa2uVirtualStageId(static_cast<uint8_t>(ctx.r3.u32 & 0xFFu)))
-            ? (ctx.r3.u32 & 0xFFu)
+        (ctx.r3.u32 < 0x100u && IsDoa2uVirtualStageId(static_cast<uint8_t>(ctx.r3.u32)))
+            ? ctx.r3.u32
             : (LoadBe32(base, kSelectedStageAddr) & 0xFFu));
     const auto decision = g_two_row_state.OnSelectEnter(cur);
     if (decision.restore_tatami) {
@@ -6600,8 +6602,8 @@ void OnStageListInit(PPCContext& ctx, uint8_t* base) {
   g_two_row_state.SnapshotForSelect(std::move(available));
 
   const uint8_t incoming = static_cast<uint8_t>(
-      (ctx.r3.u32 != 0xFFFFFFFFu && IsDoa2uVirtualStageId(static_cast<uint8_t>(ctx.r3.u32 & 0xFFu)))
-          ? (ctx.r3.u32 & 0xFFu)
+      (ctx.r3.u32 < 0x100u && IsDoa2uVirtualStageId(static_cast<uint8_t>(ctx.r3.u32)))
+          ? ctx.r3.u32
           : (LoadBe32(base, kSelectedStageAddr) & 0xFFu));
   const auto decision = g_two_row_state.OnSelectEnter(incoming);
   if (decision.restore_tatami) {
@@ -6813,10 +6815,12 @@ void OnFightStageLoad(uint8_t* base) {
 
 bool OnStagePreview(PPCContext& ctx, uint8_t* base) {
   if (NoStages() || !g_swap.valid) return false;
-  const uint8_t req = static_cast<uint8_t>(ctx.r3.u32 & 0xFFu);
+  if (ctx.r3.u32 >= 0x100u) return false;
+  const uint8_t req = static_cast<uint8_t>(ctx.r3.u32);
   if (!GateOpen(base)) {
     if (IsDoa2uVirtualStageId(req)) {
       g_last_preview_virtual_id = 0u;
+      ctx.r3.u64 = 0u;
       return true;
     }
     // A slot that still holds our stage would stop Tatami's preview here too.
@@ -6833,10 +6837,14 @@ bool OnStagePreview(PPCContext& ctx, uint8_t* base) {
     base[kStageSceneActiveAddr] = 0u;
     g_last_preview_virtual_id = 0u;
     ClearDynamicParticles();
+    ctx.r3.u64 = 0u;
     return true;
   }
   if (IsDoa2uMatchStageId(req)) {
-    if (!ActivateVirtualStageFiles(base, req, true)) return true;
+    if (!ActivateVirtualStageFiles(base, req, true)) {
+      ctx.r3.u64 = 0u;
+      return true;
+    }
     UpdateAquEnvironment(base);
     ReloadStaleSlot(ctx, base);
     ctx.r3.u64 = g_aqu_stage_id;
@@ -8889,7 +8897,7 @@ REX_HOOK_RAW(sub_82401268) {
     __imp__sub_82401268(ctx, base);
     return;
   }
-  if (doa4::doa2u_stages::IsDoa2uMatchStageId(static_cast<uint8_t>(ctx.r3.u32 & 0xFFu))) {
+  if (ctx.r3.u32 < 0x100u && doa4::doa2u_stages::IsDoa2uMatchStageId(static_cast<uint8_t>(ctx.r3.u32))) {
     ctx.r3.u64 = doa4::doa2u_stages::g_aqu_stage_id;
   }
   __imp__sub_82401268(ctx, base);
@@ -8904,7 +8912,7 @@ REX_HOOK_RAW(sub_82401300) {
     __imp__sub_82401300(ctx, base);
     return;
   }
-  if (doa4::doa2u_stages::IsDoa2uMatchStageId(static_cast<uint8_t>(ctx.r3.u32 & 0xFFu))) {
+  if (ctx.r3.u32 < 0x100u && doa4::doa2u_stages::IsDoa2uMatchStageId(static_cast<uint8_t>(ctx.r3.u32))) {
     ctx.r3.u64 = doa4::doa2u_stages::g_aqu_stage_id;
   }
   __imp__sub_82401300(ctx, base);

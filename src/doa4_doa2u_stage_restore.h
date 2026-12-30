@@ -91,10 +91,12 @@ struct StageWalls {
       gl1_snowman_cache.off = false;
     }
     const bool new_gl2 = !SameWallSource(gl2_cache_source, source);
+    bool cleared_gl2 = false;
     for (size_t ci = 0; ci < 5u; ++ci) {
       if (!crystals[ci].orig_verts.empty() && (new_gl2 || gl2_crystals_cache[ci].orig_verts.empty())) {
-        if (new_gl2 && ci == 0u) {
+        if (new_gl2 && !cleared_gl2) {
           for (PropWall& w : gl2_crystals_cache) w = PropWall{};
+          cleared_gl2 = true;
         }
         gl2_cache_source = source;
         gl2_crystals_cache[ci] = crystals[ci];
