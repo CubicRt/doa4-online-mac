@@ -3,8 +3,10 @@
 // Defines 16-byte-aligned uniform PODs shared 1:1 with the SDL_GPU backend (Pre-flight Ruling #2).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -13,7 +15,7 @@
 namespace doa4::native_render {
 
 // Bumped whenever generated HLSL codegen or meta uniform ABI changes (invalidates disk cache).
-inline constexpr uint32_t kTranslatorVersion = 8u;
+inline constexpr uint32_t kTranslatorVersion = 9u;
 
 // Bit 20 of Native3DPsMetaUniforms::tex_swiz[k][0] marks explicit swizzle/sign data present;
 // when clear (zero-initialized struct), shader treats the texture as identity RGBA unsigned.
@@ -91,6 +93,19 @@ struct XenosUsedVfetchBinding {
   uint8_t host_register = 0;
 };
 
+struct XenosConstSlotRange {
+  uint16_t guest_start = 0;
+  uint16_t count = 0;
+  bool operator==(const XenosConstSlotRange&) const noexcept = default;
+};
+
+struct XenosConstSlotMap {
+  bool compacted = false;
+  uint32_t packed_vec4_count = 256u;
+  std::vector<XenosConstSlotRange> ranges;
+  std::array<uint16_t, 256u> guest_to_packed{};
+};
+
 struct TranslatedHlslResult {
   bool ok = false;
   std::string error;
@@ -99,6 +114,7 @@ struct TranslatedHlslResult {
   uint32_t num_storage_buffers = 0;
   uint32_t num_uniform_buffers = 2;  // b0 float consts + b1 meta
   uint32_t const_vec4_count = 256u;
+  std::vector<XenosConstSlotRange> const_ranges;
   std::vector<XenosUsedSamplerBinding> samplers;
   std::vector<XenosUsedVfetchBinding> vfetch_buffers;
   std::vector<uint8_t> semantic_ids;  // Sorted unique VS exported or PS required semantic IDs.
@@ -114,6 +130,21 @@ struct TranslatedHlslResult {
 // Returns 256 whenever any ALU instruction uses relative constant addressing (a0/aL).
 uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
                                      uint32_t ucode_dword_count) noexcept;
+
+// Computes a sparse, 16-vec4-aligned constant slot mapping covering every float4 constant
+// register `c[k]` statically reachable by ALU instructions in `host_ucode_dwords`.
+// Returns compacted == false (identity 0..255, packed_vec4_count == 256, empty ranges)
+// whenever input is invalid or any ALU instruction uses relative constant addressing (a0/aL).
+XenosConstSlotMap ComputeShaderConstSlotMap(const uint32_t* host_ucode_dwords,
+                                            uint32_t ucode_dword_count) noexcept;
+
+// Copies guest constant vec4 ranges into tightly packed `out_packed` floats and zero-fills
+// trailing alignment padding (and any slots past `guest_float_count`).
+void PackUniformConstantsFromRanges(const float* guest_consts,
+                                    uint32_t guest_float_count,
+                                    std::span<const XenosConstSlotRange> ranges,
+                                    float* out_packed,
+                                    uint32_t packed_float_count) noexcept;
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input);
 

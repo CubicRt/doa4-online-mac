@@ -68,6 +68,7 @@ struct CompiledTier2Shader {
   std::vector<XenosUsedSamplerBinding> samplers;
   std::vector<XenosUsedVfetchBinding> vfetch_buffers;
   std::vector<uint8_t> semantic_ids;
+  std::vector<XenosConstSlotRange> const_ranges;
   bool writes_depth = false;
   bool uses_discard = false;
   bool uses_param_gen = false;

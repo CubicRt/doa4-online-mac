@@ -423,6 +423,8 @@ struct PreScanState {
   bool uses_tex_lod_grad = false;
   bool uses_vfetch = false;
   bool uses_vf_fmt[64]{};
+  bool remap_consts = false;
+  std::array<uint16_t, 256u> guest_to_packed{};
   uint32_t written_color_mask = 0;
   std::set<uint8_t> exported_vs_regs;
 
@@ -1178,12 +1180,13 @@ std::string FormatTempReg(uint32_t reg, bool rel, const PreScanState& st) {
   return "r[" + FormatRegIndex(reg, rel, st.num_regs) + "]";
 }
 
-std::string FormatConstIndex(uint32_t reg, bool rel, bool use_a0) {
+std::string FormatConstIndex(uint32_t reg, bool rel, bool use_a0, const PreScanState& st) {
+  const uint32_t idx = reg & 0xFFu;
   if (!rel) {
-    return std::to_string(reg & 0xFFu);
+    return std::to_string(st.remap_consts ? static_cast<uint32_t>(st.guest_to_packed[idx]) : idx);
   }
   std::ostringstream s;
-  s << "clamp(" << (reg & 0xFFu) << " + " << (use_a0 ? "a0" : "aL") << ", 0, 255)";
+  s << "clamp(" << idx << " + " << (use_a0 ? "a0" : "aL") << ", 0, 255)";
   return s.str();
 }
 
@@ -1212,7 +1215,7 @@ std::string FormatAluOperand(const AluInstruction& op,
   } else {
     const bool crel = op.IsSrcConstAddressed(idx);
     do_abs = op.HasAbsConstants();
-    base = "c[" + FormatConstIndex(raw_reg, crel, op.IsConstAddressRegisterRelative()) + "]";
+    base = "c[" + FormatConstIndex(raw_reg, crel, op.IsConstAddressRegisterRelative(), st) + "]";
   }
 
   const uint32_t swiz = op.GetSrcSwizzle(idx);
@@ -1348,7 +1351,7 @@ std::string FormatScaExpr(const AluInstruction& op,
   if (ScaOpIsConstReg(sop)) {
     const uint32_t swz = op.GetSrcSwizzle(3);
     const bool crel = op.IsSrcConstAddressed(3);
-    a = "c[" + FormatConstIndex(op.GetSrcReg(3), crel, op.IsConstAddressRegisterRelative()) + "]." +
+    a = "c[" + FormatConstIndex(op.GetSrcReg(3), crel, op.IsConstAddressRegisterRelative(), st) + "]." +
         kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 3u)];
     b = FormatTempReg(op.GetScalarConstRegOpSrcTempReg(), false, st) + "." +
         kCompChars[AluInstruction::GetSwizzledComponentIndex(swz, 0u)];
@@ -2841,12 +2844,18 @@ bool TryEmitAcyclicDagCf(
   return true;
 }
 
-}  // namespace
+struct StaticConstUsage {
+  bool ok = false;
+  bool has_const = false;
+  uint32_t max_reg = 0u;
+  bool used[256]{};
+};
 
-uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
-                                     uint32_t ucode_dword_count) noexcept {
+StaticConstUsage ScanStaticConstUsage(const uint32_t* host_ucode_dwords,
+                                      uint32_t ucode_dword_count) noexcept {
+  StaticConstUsage out;
   if (host_ucode_dwords == nullptr || ucode_dword_count < 3u) {
-    return 256u;
+    return out;
   }
   const uint32_t total_triples = ucode_dword_count / 3u;
   uint32_t cf_pair_bound = total_triples;
@@ -2864,11 +2873,9 @@ uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
     }
   }
   if (cf_pair_bound == 0u) {
-    return 256u;
+    return out;
   }
 
-  bool has_const = false;
-  uint32_t max_reg = 0u;
   for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
     ControlFlowInstruction ab[2]{};
     UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u, ab);
@@ -2883,7 +2890,7 @@ uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
       for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
         const uint32_t instr_idx = exec_addr + k;
         if (instr_idx >= total_triples) {
-          return 256u;
+          return out;
         }
         if ((seq & 1u) != 0u) {
           continue;
@@ -2892,7 +2899,7 @@ uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
         AluInstruction aop{};
         std::memcpy(&aop, ptr, sizeof(aop));
         if (aop.IsConst0Addressed() || aop.IsConst1Addressed()) {
-          return 256u;
+          return out;
         }
         const AluVectorOpcode vop = aop.GetVectorOpcode();
         const AluScalarOpcode sop = aop.GetScalarOpcode();
@@ -2903,9 +2910,10 @@ uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
           for (uint32_t s = 1u; s <= vcnt; ++s) {
             if (!aop.IsSrcTemp(s)) {
               const uint32_t reg = aop.GetSrcReg(s) & 0xFFu;
-              has_const = true;
-              if (reg > max_reg) {
-                max_reg = reg;
+              out.used[reg] = true;
+              out.has_const = true;
+              if (reg > out.max_reg) {
+                out.max_reg = reg;
               }
             }
           }
@@ -2913,20 +2921,108 @@ uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
         if (do_sca && sop != AluScalarOpcode::kRetainPrev && sop != AluScalarOpcode::kSetpClr) {
           if (ScaOpIsConstReg(sop) || !aop.IsSrcTemp(3u)) {
             const uint32_t reg = aop.GetSrcReg(3u) & 0xFFu;
-            has_const = true;
-            if (reg > max_reg) {
-              max_reg = reg;
+            out.used[reg] = true;
+            out.has_const = true;
+            if (reg > out.max_reg) {
+              out.max_reg = reg;
             }
           }
         }
       }
     }
   }
-  if (!has_const) {
+  out.ok = true;
+  return out;
+}
+
+}  // namespace
+
+uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
+                                     uint32_t ucode_dword_count) noexcept {
+  const StaticConstUsage usage = ScanStaticConstUsage(host_ucode_dwords, ucode_dword_count);
+  if (!usage.ok) {
+    return 256u;
+  }
+  if (!usage.has_const) {
     return 16u;
   }
-  const uint32_t rounded = ((max_reg + 1u) + 15u) & ~15u;
+  const uint32_t rounded = ((usage.max_reg + 1u) + 15u) & ~15u;
   return std::clamp<uint32_t>(rounded, 16u, 256u);
+}
+
+XenosConstSlotMap ComputeShaderConstSlotMap(const uint32_t* host_ucode_dwords,
+                                            uint32_t ucode_dword_count) noexcept {
+  XenosConstSlotMap map;
+  for (uint32_t i = 0u; i < 256u; ++i) {
+    map.guest_to_packed[i] = static_cast<uint16_t>(i);
+  }
+  const StaticConstUsage usage = ScanStaticConstUsage(host_ucode_dwords, ucode_dword_count);
+  if (!usage.ok) {
+    map.compacted = false;
+    map.packed_vec4_count = 256u;
+    return map;
+  }
+  map.compacted = true;
+  if (!usage.has_const) {
+    map.packed_vec4_count = 16u;
+    return map;
+  }
+  uint32_t packed = 0u;
+  uint32_t reg = 0u;
+  while (reg < 256u) {
+    if (!usage.used[reg]) {
+      ++reg;
+      continue;
+    }
+    const uint32_t start = reg;
+    while (reg < 256u && usage.used[reg]) {
+      map.guest_to_packed[reg] = static_cast<uint16_t>(packed++);
+      ++reg;
+    }
+    map.ranges.push_back(
+        XenosConstSlotRange{static_cast<uint16_t>(start), static_cast<uint16_t>(reg - start)});
+  }
+  const uint32_t rounded = (packed + 15u) & ~15u;
+  map.packed_vec4_count = std::clamp<uint32_t>(rounded, 16u, 256u);
+  return map;
+}
+
+void PackUniformConstantsFromRanges(const float* guest_consts,
+                                    uint32_t guest_float_count,
+                                    std::span<const XenosConstSlotRange> ranges,
+                                    float* out_packed,
+                                    uint32_t packed_float_count) noexcept {
+  if (out_packed == nullptr || packed_float_count == 0u) {
+    return;
+  }
+  uint32_t dst = 0u;
+  if (guest_consts != nullptr) {
+    for (const XenosConstSlotRange& r : ranges) {
+      if (dst >= packed_float_count) {
+        break;
+      }
+      const uint32_t src_start = static_cast<uint32_t>(r.guest_start) * 4u;
+      const uint32_t want_floats = static_cast<uint32_t>(r.count) * 4u;
+      const uint32_t take = std::min(want_floats, packed_float_count - dst);
+      if (src_start < guest_float_count) {
+        const uint32_t avail = guest_float_count - src_start;
+        const uint32_t copy = std::min(take, avail);
+        std::memcpy(out_packed + dst, guest_consts + src_start,
+                    static_cast<size_t>(copy) * sizeof(float));
+        if (copy < take) {
+          std::memset(out_packed + dst + copy, 0,
+                      static_cast<size_t>(take - copy) * sizeof(float));
+        }
+      } else {
+        std::memset(out_packed + dst, 0, static_cast<size_t>(take) * sizeof(float));
+      }
+      dst += take;
+    }
+  }
+  if (dst < packed_float_count) {
+    std::memset(out_packed + dst, 0,
+                static_cast<size_t>(packed_float_count - dst) * sizeof(float));
+  }
 }
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input) {
@@ -2946,8 +3042,16 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
     return res;
   }
 
-  const uint32_t const_vec4_count =
+  const uint32_t full_vec4_count =
       ComputeShaderConstVec4Count(input.host_ucode_dwords, input.ucode_dword_count);
+  XenosConstSlotMap const_map =
+      ComputeShaderConstSlotMap(input.host_ucode_dwords, input.ucode_dword_count);
+  const bool use_sparse_consts =
+      const_map.compacted && (const_map.packed_vec4_count < full_vec4_count);
+  const uint32_t const_vec4_count =
+      use_sparse_consts ? const_map.packed_vec4_count : full_vec4_count;
+  st.remap_consts = use_sparse_consts;
+  st.guest_to_packed = const_map.guest_to_packed;
   const bool is_vs = (input.stage == XenosShaderStage::kVertex);
   std::ostringstream ss;
 
@@ -3422,6 +3526,11 @@ TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& 
   res.num_storage_buffers = static_cast<uint32_t>(st.vfetch_buffers.size());
   res.num_uniform_buffers = 2u;
   res.const_vec4_count = const_vec4_count;
+  if (use_sparse_consts) {
+    res.const_ranges = std::move(const_map.ranges);
+  } else {
+    res.const_ranges.clear();
+  }
   res.samplers = std::move(st.samplers);
   res.vfetch_buffers = std::move(st.vfetch_buffers);
   res.semantic_ids = std::move(st.semantic_ids);

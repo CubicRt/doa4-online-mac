@@ -51,6 +51,7 @@ using doa4::native_render::ParseGuestShaderRuntimeObject;
 using doa4::native_render::SaveShaderVariantManifest;
 using doa4::native_render::Sha256Digest;
 using doa4::native_render::ShaderVariantManifestEntry;
+using doa4::native_render::XenosConstSlotRange;
 using doa4::native_render::XenosShaderStage;
 using rex::xenos::FetchOpDimension;
 using rex::xenos::SignedRepeatingFractionMode;
@@ -1301,6 +1302,215 @@ void TestShaderVariantManifestRoundtripAndGuards() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+void PatchD4scCrc(std::vector<uint8_t>& raw) {
+  if (raw.size() < 16u) {
+    return;
+  }
+  const uint32_t payload_sz = static_cast<uint32_t>(raw.size() - 16u);
+  WriteLeU32(raw, 8u, payload_sz);
+  uint32_t crc = TestComputeCrc32(raw.data(), 12u);
+  crc = TestComputeCrc32(raw.data() + 16u, payload_sz, crc);
+  WriteLeU32(raw, 12u, ~crc);
+}
+
+void WriteLeU16(std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+  buf[off + 0u] = static_cast<uint8_t>(v & 0xFFu);
+  buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+uint32_t ReadTestLeU32(const std::vector<uint8_t>& buf, size_t off) {
+  return static_cast<uint32_t>(buf[off + 0u]) |
+         (static_cast<uint32_t>(buf[off + 1u]) << 8u) |
+         (static_cast<uint32_t>(buf[off + 2u]) << 16u) |
+         (static_cast<uint32_t>(buf[off + 3u]) << 24u);
+}
+
+uint16_t ReadTestLeU16(const std::vector<uint8_t>& buf, size_t off) {
+  return static_cast<uint16_t>(static_cast<uint32_t>(buf[off + 0u]) |
+                               (static_cast<uint32_t>(buf[off + 1u]) << 8u));
+}
+
+void TestD4scV9ConstRangesRoundTripAndStaleRejection() {
+  CHECK(kTranslatorVersion == 9u);
+
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  auto make_alu_c_add = [](uint32_t dst_reg, uint32_t src_temp, uint32_t const_reg) {
+    RawInstr ins;
+    ins.d0 = (dst_reg & 0x3Fu) | (0xFu << 16u) |
+             (static_cast<uint32_t>(AluScalarOpcode::kRetainPrev) << 26u);
+    ins.d1 = 0u;
+    ins.d2 = (src_temp & 0xFFu) | ((const_reg & 0xFFu) << 8u) |
+             (static_cast<uint32_t>(AluVectorOpcode::kAdd) << 24u) | (1u << 31u);
+    return ins;
+  };
+  // Body: vfetch vf95 -> r0, add r1 = r0 + c[0..3], add r1 = r1 + c[200], export oPos, export o0.
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 6u, MakeSeq({true, false, false, false, false, false}), false),
+      MakeCfExec(7u, 2u, MakeSeq({false, false}), true),
+  };
+  std::vector<RawInstr> body = {
+      MakeVfetch(95u, 0u, 0u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, 8u, 0),
+      make_alu_c_add(1u, 0u, 0u),
+      make_alu_c_add(1u, 1u, 1u),
+      make_alu_c_add(1u, 1u, 2u),
+      make_alu_c_add(1u, 1u, 3u),
+      make_alu_c_add(1u, 1u, 200u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> vs_ucode = BuildShader(cfs, body);
+  const std::vector<uint32_t> vs_outs = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> vs_blob =
+      BuildSyntheticVsContainer(vs_ucode, 0x00000003u, 0u, false, 1u, 5u, 0u, vs_outs);
+  ParsedGuestShader vs_parsed;
+  CHECK(ParseGuestShaderContainer(vs_blob.data(), vs_blob.size(), &vs_parsed));
+
+  const std::vector<XenosConstSlotRange> expected_ranges = {{0u, 4u}, {200u, 1u}};
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const std::filesystem::path v9_dir = tmp_root / "doa4_native_shaders" / "v9";
+  const std::filesystem::path v8_dir = tmp_root / "doa4_native_shaders" / "v8";
+  std::filesystem::create_directories(v8_dir, ec);
+
+  // Compile and persist into v9/.
+  NativeShaderCache cache1;
+  cache1.SetCacheDirectory(tmp_root);
+  CHECK(cache1.GetCacheDirectory() == v9_dir);
+  const CompiledTier2Shader vs1 = cache1.GetOrCompile(vs_parsed, nullptr, 0u, false, false, {});
+  CHECK(vs1.ok);
+  CHECK(!vs1.from_disk_cache);
+  CHECK(vs1.const_ranges == expected_ranges);
+
+  // Fresh cache instance reloads const_ranges + DXBC from v9/ with zero compiles.
+  NativeShaderCache cache2;
+  cache2.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs2 = cache2.GetOrCompile(vs_parsed, nullptr, 0u, false, false, {});
+  CHECK(vs2.ok);
+  CHECK(vs2.from_disk_cache);
+  CHECK(cache2.GetCompileCount() == 0u);
+  CHECK(vs2.dxbc == vs1.dxbc);
+  CHECK(vs2.const_ranges == expected_ranges);
+
+  // Locate the persisted v9 .dxbc file.
+  std::filesystem::path d4sc_path;
+  for (const auto& entry : std::filesystem::directory_iterator(v9_dir, ec)) {
+    if (entry.path().extension() == ".dxbc") {
+      d4sc_path = entry.path();
+      break;
+    }
+  }
+  CHECK(!d4sc_path.empty());
+
+  std::vector<uint8_t> valid_raw;
+  CHECK(ReadRawFile(d4sc_path, valid_raw));
+  // Header(16) + flags(8) + counts(12) + samplers(4+0) + vfetch(4+2) + semantics(4+1) = 51.
+  const size_t range_count_off = 51u;
+  CHECK(valid_raw.size() > range_count_off + 4u + 8u + 8u);
+  CHECK(ReadTestLeU32(valid_raw, range_count_off) == 2u);
+  CHECK(ReadTestLeU16(valid_raw, range_count_off + 4u) == 0u);
+  CHECK(ReadTestLeU16(valid_raw, range_count_off + 6u) == 4u);
+  CHECK(ReadTestLeU16(valid_raw, range_count_off + 8u) == 200u);
+  CHECK(ReadTestLeU16(valid_raw, range_count_off + 10u) == 1u);
+  const size_t dxbc_len_off = range_count_off + 4u + 8u;
+  CHECK(std::memcmp(valid_raw.data() + dxbc_len_off + 4u, "DXBC", 4u) == 0);
+
+  // Placing the valid file under v8/ must never be read when cache runs on v9/.
+  const std::filesystem::path v8_copy = v8_dir / d4sc_path.filename();
+  CHECK(WriteRawFile(v8_copy, valid_raw));
+
+  auto expect_rejected_and_recompiled = [&](const std::vector<uint8_t>& bad_bytes) {
+    CHECK(WriteRawFile(d4sc_path, bad_bytes));
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res = fresh.GetOrCompile(vs_parsed, nullptr, 0u, false, false, {});
+    CHECK(res.ok);
+    CHECK(!res.from_disk_cache);
+    CHECK(fresh.GetCompileCount() >= 1u);
+    CHECK(res.dxbc == vs1.dxbc);
+    CHECK(res.const_ranges == expected_ranges);
+  };
+
+  // 1) Truncated D4SC file (cut inside header and cut inside const_ranges).
+  expect_rejected_and_recompiled(std::vector<uint8_t>(valid_raw.begin(), valid_raw.begin() + 10));
+  {
+    std::vector<uint8_t> bad(valid_raw.begin(), valid_raw.begin() + range_count_off + 6u);
+    PatchD4scCrc(bad);
+    expect_rejected_and_recompiled(bad);
+  }
+
+  // 2) Corrupted payload byte (CRC mismatch).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    bad[range_count_off + 8u] ^= 0xFFu;
+    expect_rejected_and_recompiled(bad);
+  }
+
+  // 3) Old D4SC version (kTranslatorVersion == 8u) with valid CRC.
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    WriteLeU32(bad, 4u, 8u);
+    PatchD4scCrc(bad);
+    expect_rejected_and_recompiled(bad);
+  }
+
+  // 4) Oversized const_ranges count (257 > 256) with valid size & CRC.
+  {
+    std::vector<uint8_t> bad(valid_raw.begin(), valid_raw.begin() + range_count_off);
+    auto push_u32 = [&](uint32_t v) {
+      bad.push_back(static_cast<uint8_t>(v & 0xFFu));
+      bad.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+      bad.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+      bad.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    };
+    push_u32(257u);
+    for (uint32_t i = 0u; i < 257u; ++i) {
+      bad.push_back(static_cast<uint8_t>(i & 0xFFu));
+      bad.push_back(0u);
+      bad.push_back(1u);
+      bad.push_back(0u);
+    }
+    bad.insert(bad.end(), valid_raw.begin() + dxbc_len_off, valid_raw.end());
+    PatchD4scCrc(bad);
+    expect_rejected_and_recompiled(bad);
+  }
+
+  // 5) Out-of-bounds range (guest_start + count = 250 + 10 = 260 > 256) with valid CRC.
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    WriteLeU16(bad, range_count_off + 8u, 250u);
+    WriteLeU16(bad, range_count_off + 10u, 10u);
+    PatchD4scCrc(bad);
+    expect_rejected_and_recompiled(bad);
+  }
+
+  // 6) Sum of range counts > 256 ({0, 200}, {100, 100} -> sum 300 > 256) with valid CRC.
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    WriteLeU16(bad, range_count_off + 4u, 0u);
+    WriteLeU16(bad, range_count_off + 6u, 200u);
+    WriteLeU16(bad, range_count_off + 8u, 100u);
+    WriteLeU16(bad, range_count_off + 10u, 100u);
+    PatchD4scCrc(bad);
+    expect_rejected_and_recompiled(bad);
+  }
+
+  // 7) Zero-count range ({0, 0}) with valid CRC.
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    WriteLeU16(bad, range_count_off + 4u, 0u);
+    WriteLeU16(bad, range_count_off + 6u, 0u);
+    PatchD4scCrc(bad);
+    expect_rejected_and_recompiled(bad);
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -1313,6 +1523,7 @@ int main() {
   TestConcurrentGetOrCompileDeduplicatesSameKey();
   TestConcurrentGetOrCompileDistinctShadersParallel();
   TestShaderVariantManifestRoundtripAndGuards();
+  TestD4scV9ConstRangesRoundTripAndStaleRejection();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

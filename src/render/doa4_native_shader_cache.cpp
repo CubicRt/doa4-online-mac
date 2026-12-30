@@ -39,6 +39,7 @@ constexpr uint32_t kMaxDiskCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kMaxCachedSamplers = 64u;
 constexpr uint32_t kMaxCachedVfetchBuffers = 32u;
 constexpr uint32_t kMaxCachedSemantics = 64u;
+constexpr uint32_t kMaxCachedConstRanges = 256u;
 
 constexpr uint32_t kVariantManifestMagic = 0x4D563444u;  // 'D4VM' little-endian bytes.
 constexpr uint32_t kVariantManifestFormatVersion = 1u;
@@ -471,6 +472,12 @@ bool LoadFromDiskCache(const std::filesystem::path& path,
     v = *p++;
     return true;
   };
+  auto read_u16 = [&](uint16_t& v) noexcept {
+    if (!need(2u)) return false;
+    v = ReadLeU16(p);
+    p += 2u;
+    return true;
+  };
   auto read_u32 = [&](uint32_t& v) noexcept {
     if (!need(4u)) return false;
     v = ReadLeU32(p);
@@ -533,6 +540,28 @@ bool LoadFromDiskCache(const std::filesystem::path& path,
   }
   loaded.semantic_ids.assign(p, p + sem_count);
   p += sem_count;
+
+  uint32_t const_range_count = 0u;
+  if (!read_u32(const_range_count) || const_range_count > kMaxCachedConstRanges) {
+    return false;
+  }
+  loaded.const_ranges.reserve(const_range_count);
+  uint32_t const_range_vec4_sum = 0u;
+  for (uint32_t i = 0u; i < const_range_count; ++i) {
+    XenosConstSlotRange r;
+    if (!read_u16(r.guest_start) || !read_u16(r.count)) {
+      return false;
+    }
+    if (r.count == 0u ||
+        static_cast<uint32_t>(r.guest_start) + static_cast<uint32_t>(r.count) > 256u) {
+      return false;
+    }
+    const_range_vec4_sum += static_cast<uint32_t>(r.count);
+    if (const_range_vec4_sum > 256u) {
+      return false;
+    }
+    loaded.const_ranges.push_back(r);
+  }
 
   uint32_t dxbc_size = 0u;
   if (!read_u32(dxbc_size) || dxbc_size < 4u || !need(dxbc_size)) {
@@ -657,7 +686,8 @@ void SaveToDiskCacheAtomic(const std::filesystem::path& final_path,
                            const CompiledTier2Shader& shader) {
   std::vector<uint8_t> payload;
   payload.reserve(64u + shader.samplers.size() * 3u + shader.vfetch_buffers.size() * 2u +
-                  shader.semantic_ids.size() + shader.dxbc.size());
+                  shader.semantic_ids.size() + shader.const_ranges.size() * 4u +
+                  shader.dxbc.size());
 
   AppendU8(payload, static_cast<uint8_t>(stage));
   AppendU8(payload, shader.writes_depth ? 1u : 0u);
@@ -687,6 +717,12 @@ void SaveToDiskCacheAtomic(const std::filesystem::path& final_path,
 
   AppendU32Le(payload, static_cast<uint32_t>(shader.semantic_ids.size()));
   payload.insert(payload.end(), shader.semantic_ids.begin(), shader.semantic_ids.end());
+
+  AppendU32Le(payload, static_cast<uint32_t>(shader.const_ranges.size()));
+  for (const XenosConstSlotRange& r : shader.const_ranges) {
+    AppendU16Le(payload, r.guest_start);
+    AppendU16Le(payload, r.count);
+  }
 
   AppendU32Le(payload, static_cast<uint32_t>(shader.dxbc.size()));
   payload.insert(payload.end(), shader.dxbc.begin(), shader.dxbc.end());
@@ -1382,6 +1418,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   compiled.samplers = translated.samplers;
   compiled.vfetch_buffers = translated.vfetch_buffers;
   compiled.semantic_ids = translated.semantic_ids;
+  compiled.const_ranges = translated.const_ranges;
   compiled.writes_depth = translated.writes_depth;
   compiled.uses_discard = translated.uses_discard;
   compiled.uses_param_gen = translated.uses_param_gen;

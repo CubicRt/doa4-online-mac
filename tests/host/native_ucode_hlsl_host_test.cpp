@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,7 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::ComputeShaderConstSlotMap;
 using doa4::native_render::ComputeShaderConstVec4Count;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
@@ -47,8 +49,11 @@ using doa4::native_render::kTexSwizSignedIntFlag;
 using doa4::native_render::kTranslatorVersion;
 using doa4::native_render::Native3DPsMetaUniforms;
 using doa4::native_render::Native3DVsMetaUniforms;
+using doa4::native_render::PackUniformConstantsFromRanges;
 using doa4::native_render::TranslatedHlslResult;
 using doa4::native_render::TranslateXenosUcodeToHlsl;
+using doa4::native_render::XenosConstSlotMap;
+using doa4::native_render::XenosConstSlotRange;
 using doa4::native_render::XenosInterpolatorBinding;
 using doa4::native_render::XenosShaderStage;
 using doa4::native_render::XenosShaderTranslateInput;
@@ -1551,7 +1556,7 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
 }
 
 void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
-  CHECK(kTranslatorVersion == 8u);
+  CHECK(kTranslatorVersion == 9u);
   std::vector<RawCf> cfs = {
       MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
   };
@@ -2644,11 +2649,11 @@ void TestComputeShaderConstVec4Count() {
     in.host_ucode_dwords = ucode.data();
     in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
     in.sq_program_cntl = 3u;
-    const uint32_t direct_cnt =
-        ComputeShaderConstVec4Count(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    const XenosConstSlotMap slot_map =
+        ComputeShaderConstSlotMap(ucode.data(), static_cast<uint32_t>(ucode.size()));
     const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
     CHECK(res.ok);
-    CHECK(res.const_vec4_count == direct_cnt);
+    CHECK(res.const_vec4_count == slot_map.packed_vec4_count);
     return res;
   };
 
@@ -2664,11 +2669,11 @@ void TestComputeShaderConstVec4Count() {
     in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
     in.sq_program_cntl = 3u << 8u;
     in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
-    const uint32_t direct_cnt =
-        ComputeShaderConstVec4Count(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    const XenosConstSlotMap slot_map =
+        ComputeShaderConstSlotMap(ucode.data(), static_cast<uint32_t>(ucode.size()));
     const TranslatedHlslResult res = TranslateXenosUcodeToHlsl(in);
     CHECK(res.ok);
-    CHECK(res.const_vec4_count == direct_cnt);
+    CHECK(res.const_vec4_count == slot_map.packed_vec4_count);
     return res;
   };
 
@@ -2710,7 +2715,8 @@ void TestComputeShaderConstVec4Count() {
     RecordCompiled("const_range_ps_c0_c5_16", XenosShaderStage::kPixel, ps_res);
   }
 
-  // 3) Direct constant reads c0..c17 -> 32 vec4s.
+  // 3) Direct constant reads c0 and c17: contiguous high-water count is 32,
+  //    while sparse compaction trims HLSL cbuffer to 16.
   {
     AluSpec s;
     s.vec_op = AluVectorOpcode::kAdd;
@@ -2720,16 +2726,25 @@ void TestComputeShaderConstVec4Count() {
     s.s1_reg = 0u;
     s.s2_temp = false;
     s.s2_reg = 17u;
+    const std::vector<RawCf> vs_cfs = {MakeCfExec(1u, 2u, MakeSeq({false, false}), true)};
+    const std::vector<uint32_t> ucode = BuildShader(vs_cfs, {
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(ComputeShaderConstVec4Count(ucode.data(),
+                                      static_cast<uint32_t>(ucode.size())) == 32u);
     const TranslatedHlslResult res = run_vs({
         MakeAlu(s),
         MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
     });
-    CHECK(res.const_vec4_count == 32u);
-    CHECK(Contains(res.hlsl, "float4 c[32];"));
-    RecordCompiled("const_range_c0_c17_32", XenosShaderStage::kVertex, res);
+    CHECK(res.const_vec4_count == 16u);
+    CHECK(Contains(res.hlsl, "float4 c[16];"));
+    CHECK(res.const_ranges == (std::vector<XenosConstSlotRange>{{0u, 1u}, {17u, 1u}}));
+    RecordCompiled("const_range_c0_c17_16_sparse", XenosShaderStage::kVertex, res);
   }
 
-  // 4) Direct constant read c200 (vector operand and scalar const-reg mulsc0 with temp_reg=2) -> 208.
+  // 4) Direct constant read c200 (vector operand and scalar const-reg mulsc0 with temp_reg=2):
+  //    contiguous high-water count is 208, while sparse compaction trims HLSL cbuffer to 16.
   {
     AluSpec s;
     s.vec_op = AluVectorOpcode::kMul;
@@ -2739,21 +2754,40 @@ void TestComputeShaderConstVec4Count() {
     s.s1_reg = 0u;
     s.s2_temp = false;
     s.s2_reg = 200u;
+    const std::vector<RawCf> vs_cfs = {MakeCfExec(1u, 2u, MakeSeq({false, false}), true)};
+    const std::vector<uint32_t> vec_ucode = BuildShader(vs_cfs, {
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    CHECK(ComputeShaderConstVec4Count(vec_ucode.data(),
+                                      static_cast<uint32_t>(vec_ucode.size())) == 208u);
     const TranslatedHlslResult vec_res = run_vs({
         MakeAlu(s),
         MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
     });
-    CHECK(vec_res.const_vec4_count == 208u);
-    CHECK(Contains(vec_res.hlsl, "float4 c[208];"));
-    RecordCompiled("const_range_vec_c200_208", XenosShaderStage::kVertex, vec_res);
+    CHECK(vec_res.const_vec4_count == 16u);
+    CHECK(Contains(vec_res.hlsl, "float4 c[16];"));
+    CHECK(Contains(vec_res.hlsl, "c[0]"));
+    CHECK(!Contains(vec_res.hlsl, "c[200]"));
+    CHECK(vec_res.const_ranges == (std::vector<XenosConstSlotRange>{{200u, 1u}}));
+    RecordCompiled("const_range_vec_c200_16_sparse", XenosShaderStage::kVertex, vec_res);
 
+    const std::vector<uint32_t> sca_ucode = BuildShader(vs_cfs, {
+        MakeAluConstRegScalar(AluScalarOpcode::kMulsc0, 0u, 0x1u, 200u, 2u, 0u, 0u),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
+    });
+    CHECK(ComputeShaderConstVec4Count(sca_ucode.data(),
+                                      static_cast<uint32_t>(sca_ucode.size())) == 208u);
     const TranslatedHlslResult sca_res = run_ps({
         MakeAluConstRegScalar(AluScalarOpcode::kMulsc0, 0u, 0x1u, 200u, 2u, 0u, 0u),
         MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 0u),
     });
-    CHECK(sca_res.const_vec4_count == 208u);
-    CHECK(Contains(sca_res.hlsl, "float4 c[208];"));
-    RecordCompiled("const_range_mulsc0_c200_208", XenosShaderStage::kPixel, sca_res);
+    CHECK(sca_res.const_vec4_count == 16u);
+    CHECK(Contains(sca_res.hlsl, "float4 c[16];"));
+    CHECK(Contains(sca_res.hlsl, "c[0]"));
+    CHECK(!Contains(sca_res.hlsl, "c[200]"));
+    CHECK(sca_res.const_ranges == (std::vector<XenosConstSlotRange>{{200u, 1u}}));
+    RecordCompiled("const_range_mulsc0_c200_16_sparse", XenosShaderStage::kPixel, sca_res);
   }
 
   // 5) Relative constant addressing via IsConst0Addressed -> 256 vec4s.
@@ -2914,6 +2948,269 @@ void TestFastCodegenScalarGprsBranchlessBswapAndVecMul() {
   }
 }
 
+void TestSparseConstSlotCompactionAndRelativeBypass() {
+  CHECK(kTranslatorVersion == 9u);
+
+  auto run_vs_ucode = [](const std::vector<uint32_t>& ucode) {
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 4u;
+    return TranslateXenosUcodeToHlsl(in);
+  };
+
+  // Invalid inputs fail closed to uncompacted identity 0..255.
+  {
+    const XenosConstSlotMap null_map = ComputeShaderConstSlotMap(nullptr, 0u);
+    CHECK(!null_map.compacted);
+    CHECK(null_map.ranges.empty());
+    CHECK(null_map.packed_vec4_count == 256u);
+    CHECK(null_map.guest_to_packed[0] == 0u);
+    CHECK(null_map.guest_to_packed[200] == 200u);
+  }
+
+  // 1) Sparse ucode reading only c[0..3] and c[200].
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 6u, MakeSeq({false, false, false, false, false, false}), true),
+    };
+    std::vector<RawInstr> body;
+    for (uint32_t row = 0u; row < 4u; ++row) {
+      AluSpec s;
+      s.vec_op = AluVectorOpcode::kDp4;
+      s.vec_dst = 1u;
+      s.vec_mask = 1u << row;
+      s.s1_temp = true;
+      s.s1_reg = 0u;
+      s.s2_temp = false;
+      s.s2_reg = row;
+      body.push_back(MakeAlu(s));
+    }
+    AluSpec add200;
+    add200.vec_op = AluVectorOpcode::kAdd;
+    add200.vec_dst = 1u;
+    add200.vec_mask = 0xFu;
+    add200.s1_temp = true;
+    add200.s1_reg = 1u;
+    add200.s2_temp = false;
+    add200.s2_reg = 200u;
+    body.push_back(MakeAlu(add200));
+    body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u));
+
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const XenosConstSlotMap map =
+        ComputeShaderConstSlotMap(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    const std::vector<XenosConstSlotRange> expected_ranges = {{0u, 4u}, {200u, 1u}};
+    CHECK(map.compacted);
+    CHECK(map.ranges == expected_ranges);
+    CHECK(map.packed_vec4_count == 16u);
+    CHECK(map.guest_to_packed[0] == 0u);
+    CHECK(map.guest_to_packed[3] == 3u);
+    CHECK(map.guest_to_packed[200] == 4u);
+
+    const TranslatedHlslResult res = run_vs_ucode(ucode);
+    CHECK(res.ok);
+    CHECK(res.const_vec4_count == 16u);
+    CHECK(res.const_ranges == expected_ranges);
+    CHECK(Contains(res.hlsl, "float4 c[16];"));
+    CHECK(Contains(res.hlsl, "c[4]"));
+    CHECK(!Contains(res.hlsl, "c[200]"));
+    RecordCompiled("sparse_const_c0_3_and_c200", XenosShaderStage::kVertex, res);
+  }
+
+  // 2) Contiguous shader fitting in c[0..15] keeps identity and empty const_ranges.
+  {
+    std::vector<RawCf> cfs = {MakeCfExec(1u, 2u, MakeSeq({false, false}), true)};
+    AluSpec s;
+    s.vec_op = AluVectorOpcode::kAdd;
+    s.vec_dst = 0u;
+    s.vec_mask = 0xFu;
+    s.s1_temp = false;
+    s.s1_reg = 0u;
+    s.s2_temp = false;
+    s.s2_reg = 3u;
+    const std::vector<uint32_t> ucode = BuildShader(cfs, {
+        MakeAlu(s),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    const TranslatedHlslResult res = run_vs_ucode(ucode);
+    CHECK(res.ok);
+    CHECK(res.const_vec4_count == 16u);
+    CHECK(res.const_ranges.empty());
+    CHECK(Contains(res.hlsl, "float4 c[16];"));
+    CHECK(Contains(res.hlsl, "c[3]"));
+  }
+
+  // 3) Zero-const shader emits float4 c[16] (never c[0]) with empty const_ranges.
+  {
+    std::vector<RawCf> cfs = {MakeCfExec(1u, 1u, MakeSeq({false}), true)};
+    const std::vector<uint32_t> ucode = BuildShader(cfs, {
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    const TranslatedHlslResult res = run_vs_ucode(ucode);
+    CHECK(res.ok);
+    CHECK(res.const_vec4_count == 16u);
+    CHECK(res.const_ranges.empty());
+    CHECK(Contains(res.hlsl, "float4 c[16];"));
+    CHECK(!Contains(res.hlsl, "float4 c[0];"));
+  }
+
+  // 4) 17 scattered constant registers align packed_vec4_count to 32.
+  {
+    // 3 CF entries pad to 4 (2 triples), so body starts at instruction index 2.
+    std::vector<RawCf> cfs = {
+        MakeCfExec(2u, 6u, 0u, false),
+        MakeCfExec(8u, 6u, 0u, false),
+        MakeCfExec(14u, 6u, 0u, true),
+    };
+    std::vector<RawInstr> body;
+    for (uint32_t i = 0u; i < 17u; ++i) {
+      AluSpec s;
+      s.vec_op = AluVectorOpcode::kAdd;
+      s.vec_dst = 0u;
+      s.vec_mask = 0xFu;
+      s.s1_temp = true;
+      s.s1_reg = 0u;
+      s.s2_temp = false;
+      s.s2_reg = i * 10u;
+      body.push_back(MakeAlu(s));
+    }
+    body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u));
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    const XenosConstSlotMap map =
+        ComputeShaderConstSlotMap(ucode.data(), static_cast<uint32_t>(ucode.size()));
+    CHECK(map.compacted);
+    CHECK(map.ranges.size() == 17u);
+    CHECK(map.packed_vec4_count == 32u);
+    CHECK(map.guest_to_packed[160] == 16u);
+
+    const TranslatedHlslResult res = run_vs_ucode(ucode);
+    CHECK(res.ok);
+    CHECK(res.const_vec4_count == 32u);
+    CHECK(res.const_ranges.size() == 17u);
+    CHECK(Contains(res.hlsl, "float4 c[32];"));
+    CHECK(Contains(res.hlsl, "c[16]"));
+    CHECK(!Contains(res.hlsl, "c[160]"));
+    RecordCompiled("sparse_const_17_scattered_32", XenosShaderStage::kVertex, res);
+  }
+
+  // 5) RF-1: Relative constant addressing (a0 via const0_rel and aL via const1_rel) must bypass
+  //    compaction completely and preserve identity c[...] indices.
+  {
+    std::vector<RawCf> cfs = {MakeCfExec(1u, 2u, MakeSeq({false, false}), true)};
+    AluSpec rel_a0;
+    rel_a0.vec_op = AluVectorOpcode::kMul;
+    rel_a0.vec_dst = 0u;
+    rel_a0.vec_mask = 0xFu;
+    rel_a0.s1_temp = true;
+    rel_a0.s1_reg = 0u;
+    rel_a0.s2_temp = false;
+    rel_a0.s2_reg = 2u;
+    rel_a0.const0_rel = true;
+    rel_a0.const_addr_a0 = true;
+    const std::vector<uint32_t> ucode_a0 = BuildShader(cfs, {
+        MakeAlu(rel_a0),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    const XenosConstSlotMap map_a0 =
+        ComputeShaderConstSlotMap(ucode_a0.data(), static_cast<uint32_t>(ucode_a0.size()));
+    CHECK(!map_a0.compacted);
+    CHECK(map_a0.ranges.empty());
+    CHECK(map_a0.packed_vec4_count == 256u);
+    const TranslatedHlslResult res_a0 = run_vs_ucode(ucode_a0);
+    CHECK(res_a0.ok);
+    CHECK(res_a0.const_vec4_count == 256u);
+    CHECK(res_a0.const_ranges.empty());
+    CHECK(Contains(res_a0.hlsl, "float4 c[256];"));
+    CHECK(Contains(res_a0.hlsl, "c[clamp(2 + a0, 0, 255)]"));
+
+    AluSpec rel_al;
+    rel_al.vec_op = AluVectorOpcode::kAdd;
+    rel_al.vec_dst = 0u;
+    rel_al.vec_mask = 0xFu;
+    rel_al.s1_temp = false;
+    rel_al.s1_reg = 10u;
+    rel_al.s2_temp = false;
+    rel_al.s2_reg = 4u;
+    rel_al.const1_rel = true;
+    rel_al.const_addr_a0 = false;
+    const std::vector<uint32_t> ucode_al = BuildShader(cfs, {
+        MakeAlu(rel_al),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    });
+    const XenosConstSlotMap map_al =
+        ComputeShaderConstSlotMap(ucode_al.data(), static_cast<uint32_t>(ucode_al.size()));
+    CHECK(!map_al.compacted);
+    CHECK(map_al.ranges.empty());
+    CHECK(map_al.packed_vec4_count == 256u);
+    const TranslatedHlslResult res_al = run_vs_ucode(ucode_al);
+    CHECK(res_al.ok);
+    CHECK(res_al.const_vec4_count == 256u);
+    CHECK(res_al.const_ranges.empty());
+    CHECK(Contains(res_al.hlsl, "float4 c[256];"));
+    CHECK(Contains(res_al.hlsl, "c[10]"));
+    CHECK(Contains(res_al.hlsl, "c[clamp(4 + aL, 0, 255)]"));
+  }
+
+  // 6) PackUniformConstantsFromRanges exact copy, padding zero-fill, and truncation bounds.
+  {
+    std::vector<float> guest(256u * 4u, -7.0f);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      guest[i] = static_cast<float>(i + 1u);
+    }
+    guest[200u * 4u + 0u] = 101.5f;
+    guest[200u * 4u + 1u] = 102.5f;
+    guest[200u * 4u + 2u] = 103.5f;
+    guest[200u * 4u + 3u] = 104.5f;
+    const std::vector<XenosConstSlotRange> ranges = {{0u, 4u}, {200u, 1u}};
+
+    float packed[64]{};
+    for (float& f : packed) f = -999.0f;
+    PackUniformConstantsFromRanges(guest.data(), static_cast<uint32_t>(guest.size()), ranges,
+                                   packed, 64u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      CHECK(packed[i] == static_cast<float>(i + 1u));
+    }
+    CHECK(packed[16] == 101.5f);
+    CHECK(packed[17] == 102.5f);
+    CHECK(packed[18] == 103.5f);
+    CHECK(packed[19] == 104.5f);
+    for (uint32_t i = 20u; i < 64u; ++i) {
+      CHECK(packed[i] == 0.0f);
+    }
+
+    // Truncated guest buffer mid-range (ends after c[200].xy).
+    for (float& f : packed) f = -999.0f;
+    PackUniformConstantsFromRanges(guest.data(), 200u * 4u + 2u, ranges, packed, 64u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      CHECK(packed[i] == static_cast<float>(i + 1u));
+    }
+    CHECK(packed[16] == 101.5f);
+    CHECK(packed[17] == 102.5f);
+    for (uint32_t i = 18u; i < 64u; ++i) {
+      CHECK(packed[i] == 0.0f);
+    }
+
+    // Guest buffer ends before second range.
+    for (float& f : packed) f = -999.0f;
+    PackUniformConstantsFromRanges(guest.data(), 16u, ranges, packed, 64u);
+    for (uint32_t i = 0u; i < 16u; ++i) {
+      CHECK(packed[i] == static_cast<float>(i + 1u));
+    }
+    for (uint32_t i = 16u; i < 64u; ++i) {
+      CHECK(packed[i] == 0.0f);
+    }
+
+    // Null guest buffer zero-fills completely.
+    for (float& f : packed) f = -999.0f;
+    PackUniformConstantsFromRanges(nullptr, 0u, ranges, packed, 64u);
+    for (uint32_t i = 0u; i < 64u; ++i) {
+      CHECK(packed[i] == 0.0f);
+    }
+  }
+}
+
 #ifdef _WIN32
 struct FakeBlobVtbl;
 struct FakeBlob {
@@ -3017,6 +3314,7 @@ int main() {
   TestPsClampToBorderEmulation();
   TestAcyclicDagCfAndBranchlessTexSwiz();
   TestComputeShaderConstVec4Count();
+  TestSparseConstSlotCompactionAndRelativeBypass();
   TestFastCodegenScalarGprsBranchlessBswapAndVecMul();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();

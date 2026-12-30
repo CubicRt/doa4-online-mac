@@ -1062,13 +1062,18 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         ComputeNativeAvgKbPerFrame(cap_tel.const_pool_bytes_total, cap_tel.capture_frames);
     const double avg_inline_vb_kb =
         ComputeNativeAvgKbPerFrame(cap_tel.inline_vb_bytes_total, cap_tel.capture_frames);
+    const double avg_pushed_const_kb =
+        ComputeNativeAvgKbPerFrame(stats.pushed_const_bytes, stats.frames_executed);
+    const double avg_uncompacted_const_kb =
+        ComputeNativeAvgKbPerFrame(stats.uncompacted_const_bytes, stats.frames_executed);
     const double exec_max_ms = static_cast<double>(stats.exec_max_us) * 1e-3;
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} max_ms={:.2f} gt16={} "
         "pool_hits=tex:{}/rt:{} untile_ms={:.1f} watch_arms={} "
         "soft_hits={} write_faults={}/{} evict_kind=tex:{}/vb:{}/ib:{}/rt:{}/sh:{} "
         "destroy_evict=vb:{}/ib:{}/tex:{}/rt:{} dirty=vb_big:{}(max={}B)/ib:{}/tex:{} "
-        "stream_vb=hits:{}/prom:{}/dem:{} midmut={}(max={}B) avg_kb=const:{:.1f}/inline_vb:{:.1f}",
+        "stream_vb=hits:{}/prom:{}/dem:{} midmut={}(max={}B) avg_kb=const:{:.1f}/inline_vb:{:.1f} "
+        "pushed_const_kb={:.1f}/pre_compact_kb={:.1f}",
         exec_cpu_ms, exec_max_ms, stats.exec_spikes_gt16ms, stats.tex_pool_hits, stats.rt_pool_hits,
         untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
         stats.evictions_tex, stats.evictions_vb, stats.evictions_ib, stats.evictions_rt,
@@ -1077,7 +1082,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         cap_tel.max_dirty_vb_bytes, cap_tel.dirty_ib_count, cap_tel.dirty_tex_count,
         cap_tel.stream_vb_hits, cap_tel.stream_vb_promotions, cap_tel.stream_vb_demotions,
         cap_tel.stream_vb_midframe_mutations, cap_tel.max_stream_vb_midframe_mut_bytes,
-        avg_const_kb, avg_inline_vb_kb);
+        avg_const_kb, avg_inline_vb_kb, avg_pushed_const_kb, avg_uncompacted_const_kb);
     backend_.Shutdown();
     for (const auto& [tex, info] : overlay_textures_) {
       (void)info;

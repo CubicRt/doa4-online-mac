@@ -2320,9 +2320,19 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   created.failed = false;
   created.num_samplers = compiled.num_samplers;
   created.num_storage_buffers = compiled.num_storage_buffers;
-  created.const_vec4_count = ComputeShaderConstVec4Count(
+  created.uncompacted_const_vec4_count = ComputeShaderConstVec4Count(
       entry.parsed->host_ucode_dwords.data(),
       static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
+  created.const_ranges = compiled.const_ranges;
+  if (!created.const_ranges.empty()) {
+    uint32_t sum_vec4 = 0u;
+    for (const XenosConstSlotRange& r : created.const_ranges) {
+      sum_vec4 += static_cast<uint32_t>(r.count);
+    }
+    created.const_vec4_count = std::clamp<uint32_t>((sum_vec4 + 15u) & ~15u, 16u, 256u);
+  } else {
+    created.const_vec4_count = created.uncompacted_const_vec4_count;
+  }
   created.samplers = compiled.samplers;
   created.vfetch_buffers = compiled.vfetch_buffers;
   created.semantic_ids = compiled.semantic_ids;
@@ -3559,11 +3569,11 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     SDL_GPUBuffer* ib = nullptr;
     uint32_t ib_off = 0u;
     bool has_vs_c0 = false;
-    uint32_t vs_c0_off = 0u;
     uint32_t vs_c0_bytes = 0u;
+    std::array<float, kVsConstMaxFloats> vs_c0_data{};
     bool has_ps_c0 = false;
-    uint32_t ps_c0_off = 0u;
     uint32_t ps_c0_bytes = 0u;
+    std::array<float, kPsConstMaxFloats> ps_c0_data{};
     bool has_vs_meta = false;
     Native3DVsMetaUniforms last_vs_meta{};
     bool has_ps_meta = false;
@@ -4780,33 +4790,68 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         vs_meta.flags[2] = draw.pix_center;
         vs_meta.flags[3] = 0u;
 
-        // Push VS b0 (trimmed float4 c[N]) and b1 (VsMeta).
-        const uint32_t vs_need_floats =
-            std::clamp<uint32_t>(vs_entry->const_vec4_count * 4u, 64u, kVsConstMaxFloats);
-        const uint32_t vs_need_bytes = vs_need_floats * static_cast<uint32_t>(sizeof(float));
-        if (draw.vs_const_count >= vs_need_floats &&
-            draw.vs_const_offset <= d3d.const_pool.size() &&
-            vs_need_floats <= d3d.const_pool.size() - draw.vs_const_offset) {
-          if (!pass_state.has_vs_c0 || pass_state.vs_c0_off != draw.vs_const_offset ||
-              pass_state.vs_c0_bytes != vs_need_bytes) {
-            SDL_PushGPUVertexUniformData(cmd, 0u, d3d.const_pool.data() + draw.vs_const_offset,
-                                         vs_need_bytes);
-            pass_state.has_vs_c0 = true;
-            pass_state.vs_c0_off = draw.vs_const_offset;
-            pass_state.vs_c0_bytes = vs_need_bytes;
+        // Push VS b0 (sparse-packed or trimmed float4 c[N]) and b1 (VsMeta).
+        float stage_c0_scratch[kVsConstMaxFloats];
+        auto push_stage_c0 = [&](bool is_vs, const Tier2ShaderEntry* shader_entry,
+                                 uint32_t const_offset, uint32_t const_count) {
+          const uint32_t max_floats = is_vs ? kVsConstMaxFloats : kPsConstMaxFloats;
+          const uint32_t need_floats =
+              std::clamp<uint32_t>(shader_entry->const_vec4_count * 4u, 64u, max_floats);
+          const uint32_t need_bytes = need_floats * static_cast<uint32_t>(sizeof(float));
+          const uint32_t uncompacted_floats = std::clamp<uint32_t>(
+              shader_entry->uncompacted_const_vec4_count * 4u, 64u, max_floats);
+          const uint32_t uncompacted_bytes =
+              uncompacted_floats * static_cast<uint32_t>(sizeof(float));
+
+          bool& has_c0 = is_vs ? pass_state.has_vs_c0 : pass_state.has_ps_c0;
+          uint32_t& cached_bytes = is_vs ? pass_state.vs_c0_bytes : pass_state.ps_c0_bytes;
+          float* cached_data =
+              is_vs ? pass_state.vs_c0_data.data() : pass_state.ps_c0_data.data();
+
+          const float* src_ptr = nullptr;
+          uint32_t avail_floats = 0u;
+          if (const_count > 0u && const_offset < d3d.const_pool.size()) {
+            src_ptr = d3d.const_pool.data() + const_offset;
+            avail_floats = static_cast<uint32_t>(
+                std::min<size_t>(const_count, d3d.const_pool.size() - const_offset));
           }
-        } else {
-          float vs_consts[kVsConstMaxFloats]{};
-          if (draw.vs_const_count > 0u && draw.vs_const_offset < d3d.const_pool.size()) {
-            const size_t avail = d3d.const_pool.size() - draw.vs_const_offset;
-            const size_t copy_floats = std::min<size_t>(
-                std::min<size_t>(draw.vs_const_count, vs_need_floats), avail);
-            std::memcpy(vs_consts, d3d.const_pool.data() + draw.vs_const_offset,
-                        copy_floats * sizeof(float));
+
+          const float* push_ptr = nullptr;
+          if (!shader_entry->const_ranges.empty()) {
+            PackUniformConstantsFromRanges(src_ptr, avail_floats, shader_entry->const_ranges,
+                                           stage_c0_scratch, need_floats);
+            push_ptr = stage_c0_scratch;
+          } else if (src_ptr != nullptr && avail_floats >= need_floats) {
+            push_ptr = src_ptr;
+          } else {
+            if (src_ptr != nullptr && avail_floats > 0u) {
+              std::memcpy(stage_c0_scratch, src_ptr,
+                          static_cast<size_t>(avail_floats) * sizeof(float));
+            }
+            if (avail_floats < need_floats) {
+              std::memset(stage_c0_scratch + avail_floats, 0,
+                          static_cast<size_t>(need_floats - avail_floats) * sizeof(float));
+            }
+            push_ptr = stage_c0_scratch;
           }
-          SDL_PushGPUVertexUniformData(cmd, 0u, vs_consts, vs_need_bytes);
-          pass_state.has_vs_c0 = false;
-        }
+
+          if (has_c0 && cached_bytes == need_bytes &&
+              std::memcmp(cached_data, push_ptr, need_bytes) == 0) {
+            return;
+          }
+          if (is_vs) {
+            SDL_PushGPUVertexUniformData(cmd, 0u, push_ptr, need_bytes);
+          } else {
+            SDL_PushGPUFragmentUniformData(cmd, 0u, push_ptr, need_bytes);
+          }
+          std::memcpy(cached_data, push_ptr, need_bytes);
+          cached_bytes = need_bytes;
+          has_c0 = true;
+          stats_.pushed_const_bytes += need_bytes;
+          stats_.uncompacted_const_bytes += uncompacted_bytes;
+        };
+
+        push_stage_c0(true, vs_entry, draw.vs_const_offset, draw.vs_const_count);
         if (!pass_state.has_vs_meta ||
             std::memcmp(&pass_state.last_vs_meta, &vs_meta, sizeof(vs_meta)) != 0) {
           SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
@@ -4815,33 +4860,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
 
         if (!depth_only && ps_entry) {
-          // Push PS b0 (trimmed float4 c[N]) and b1 (PsMeta).
-          const uint32_t ps_need_floats =
-              std::clamp<uint32_t>(ps_entry->const_vec4_count * 4u, 64u, kPsConstMaxFloats);
-          const uint32_t ps_need_bytes = ps_need_floats * static_cast<uint32_t>(sizeof(float));
-          if (draw.ps_const_count >= ps_need_floats &&
-              draw.ps_const_offset <= d3d.const_pool.size() &&
-              ps_need_floats <= d3d.const_pool.size() - draw.ps_const_offset) {
-            if (!pass_state.has_ps_c0 || pass_state.ps_c0_off != draw.ps_const_offset ||
-                pass_state.ps_c0_bytes != ps_need_bytes) {
-              SDL_PushGPUFragmentUniformData(cmd, 0u, d3d.const_pool.data() + draw.ps_const_offset,
-                                             ps_need_bytes);
-              pass_state.has_ps_c0 = true;
-              pass_state.ps_c0_off = draw.ps_const_offset;
-              pass_state.ps_c0_bytes = ps_need_bytes;
-            }
-          } else {
-            float ps_consts[kPsConstMaxFloats]{};
-            if (draw.ps_const_count > 0u && draw.ps_const_offset < d3d.const_pool.size()) {
-              const size_t avail = d3d.const_pool.size() - draw.ps_const_offset;
-              const size_t copy_floats = std::min<size_t>(
-                  std::min<size_t>(draw.ps_const_count, ps_need_floats), avail);
-              std::memcpy(ps_consts, d3d.const_pool.data() + draw.ps_const_offset,
-                          copy_floats * sizeof(float));
-            }
-            SDL_PushGPUFragmentUniformData(cmd, 0u, ps_consts, ps_need_bytes);
-            pass_state.has_ps_c0 = false;
-          }
+          // Push PS b0 (sparse-packed or trimmed float4 c[N]) and b1 (PsMeta).
+          push_stage_c0(false, ps_entry, draw.ps_const_offset, draw.ps_const_count);
           if (!pass_state.has_ps_meta ||
               std::memcmp(&pass_state.last_ps_meta, &ps_meta, sizeof(ps_meta)) != 0) {
             SDL_PushGPUFragmentUniformData(cmd, 1u, &ps_meta, static_cast<Uint32>(sizeof(ps_meta)));

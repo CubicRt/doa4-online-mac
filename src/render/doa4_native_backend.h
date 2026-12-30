@@ -64,6 +64,8 @@ class Doa4NativeBackend {
     uint64_t exec_spikes_gt16ms = 0;
     uint64_t tex_pool_hits = 0;
     uint64_t rt_pool_hits = 0;
+    uint64_t pushed_const_bytes = 0;
+    uint64_t uncompacted_const_bytes = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -273,6 +275,8 @@ class Doa4NativeBackend {
     uint32_t num_samplers = 0u;
     uint32_t num_storage_buffers = 0u;
     uint32_t const_vec4_count = 256u;
+    uint32_t uncompacted_const_vec4_count = 256u;
+    std::vector<XenosConstSlotRange> const_ranges;
     std::vector<XenosUsedSamplerBinding> samplers;
     std::vector<XenosUsedVfetchBinding> vfetch_buffers;
     std::vector<uint8_t> semantic_ids;
