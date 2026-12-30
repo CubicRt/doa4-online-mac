@@ -160,4 +160,79 @@ constexpr bool ShouldEmitNativeFurShell(int32_t fur_mode, uint32_t shell_index) 
   return true;
 }
 
+// Swapchain presentation decision for main-thread presentation (prevents redundant FXAA blits
+// when no new guest frame arrived, avoids blocking the UI thread when unfocused, and skips
+// swapchain work completely when minimized or occluded).
+enum class NativePresentAction : uint8_t {
+  kSkip = 0,
+  kPresentBlocking = 1,
+  kPresentNonBlocking = 2,
+};
+
+struct NativePresentPolicyInput {
+  bool focused = true;
+  bool minimized = false;
+  bool occluded = false;
+  bool has_guest_frame = false;
+  bool force_present = false;
+  int64_t elapsed_since_present_ns = 0;
+};
+
+inline constexpr int64_t kFocusedIdlePresentIntervalNs = 16000000LL;
+inline constexpr int64_t kUnfocusedActivePresentIntervalNs = 33000000LL;
+inline constexpr int64_t kUnfocusedIdlePresentIntervalNs = 250000000LL;
+
+constexpr NativePresentAction DecideNativePresentAction(
+    const NativePresentPolicyInput& in) noexcept {
+  if (in.minimized || in.occluded) {
+    return NativePresentAction::kSkip;
+  }
+  const bool clock_jumped = (in.elapsed_since_present_ns < 0);
+  if (in.focused) {
+    if (in.has_guest_frame || in.force_present || clock_jumped ||
+        in.elapsed_since_present_ns >= kFocusedIdlePresentIntervalNs) {
+      return NativePresentAction::kPresentBlocking;
+    }
+    return NativePresentAction::kSkip;
+  }
+  const int64_t min_interval =
+      in.has_guest_frame ? kUnfocusedActivePresentIntervalNs : kUnfocusedIdlePresentIntervalNs;
+  if (in.force_present || clock_jumped || in.elapsed_since_present_ns >= min_interval) {
+    return NativePresentAction::kPresentNonBlocking;
+  }
+  return NativePresentAction::kSkip;
+}
+
+// Returns true once on transitioning from active/focused to inactive (unfocused, minimized, or
+// occluded) so idle pooled GPU textures/RTs are released back to WDDM before another app claims VRAM.
+constexpr bool ShouldTrimIdlePoolsOnVisibilityChange(bool was_active,
+                                                     bool is_focused,
+                                                     bool is_minimized,
+                                                     bool is_occluded) noexcept {
+  const bool now_active = is_focused && !is_minimized && !is_occluded;
+  return was_active && !now_active;
+}
+
+struct PooledRtInitLoadOps {
+  bool clear_color = false;
+  bool clear_depth = false;
+  bool clear_stencil = false;
+};
+
+// Upgrades LOAD -> CLEAR on the first render pass touching a recycled pooled offscreen RT/DS so
+// stale pixels/depth/stencil from a previously pooled render target can never leak into a LOAD pass.
+constexpr PooledRtInitLoadOps ResolvePooledRtInitLoadOps(bool want_color,
+                                                         bool req_clear_color,
+                                                         bool color_needs_init_clear,
+                                                         bool want_depth,
+                                                         bool req_clear_depth,
+                                                         bool req_clear_stencil,
+                                                         bool depth_needs_init_clear) noexcept {
+  PooledRtInitLoadOps out{};
+  out.clear_color = want_color && (req_clear_color || color_needs_init_clear);
+  out.clear_depth = want_depth && (req_clear_depth || depth_needs_init_clear);
+  out.clear_stencil = want_depth && (req_clear_stencil || depth_needs_init_clear);
+  return out;
+}
+
 }  // namespace doa4::native_render

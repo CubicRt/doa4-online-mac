@@ -2335,6 +2335,255 @@ void TestResourcePoolAndUploadPolicies() {
   CHECK(evicted.size() == 4u && evicted[3] == 401u);
 }
 
+void TestDeduplicateEvictionsAndPendingFrameQueue() {
+  using namespace doa4::native_render;
+
+  // 1. DeduplicateEvictions preserves first-seen FIFO order and drops duplicate (kind, addr).
+  {
+    std::vector<EvictResourceCmd> evs = {
+        EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, 0x1000u, true},
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x2000u, true},
+        EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, 0x1000u, false},
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x1000u, true},  // different kind
+        EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, 0x3000u, true},
+        EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x2000u, true},
+    };
+    DeduplicateEvictions(evs);
+    CHECK(evs.size() == 4u);
+    CHECK(evs[0].kind == EvictResourceCmd::Kind::kRtAddr && evs[0].addr_or_handle == 0x1000u);
+    CHECK(evs[1].kind == EvictResourceCmd::Kind::kTextureAddr && evs[1].addr_or_handle == 0x2000u);
+    CHECK(evs[2].kind == EvictResourceCmd::Kind::kTextureAddr && evs[2].addr_or_handle == 0x1000u);
+    CHECK(evs[3].kind == EvictResourceCmd::Kind::kRtAddr && evs[3].addr_or_handle == 0x3000u);
+  }
+
+  auto make_resolve = [](NativeFrameBundle& b, uint32_t dest, uint32_t w, uint32_t h,
+                         bool is_depth = false, bool partial = false) {
+    ResolveCmd r{};
+    r.dest_tex_addr = dest;
+    r.dest_w = w;
+    r.dest_h = h;
+    r.is_depth = is_depth;
+    if (partial) {
+      r.has_src_rect = true;
+      r.src_rect[0] = 0;
+      r.src_rect[1] = 0;
+      r.src_rect[2] = static_cast<int32_t>(w / 2u);
+      r.src_rect[3] = static_cast<int32_t>(h / 2u);
+      r.has_dest_point = true;
+      r.dest_point[0] = 0;
+      r.dest_point[1] = 0;
+    }
+    const uint32_t idx = static_cast<uint32_t>(b.cmds.resolves.size());
+    b.cmds.resolves.push_back(r);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kResolve, idx});
+  };
+
+  auto make_sample_3d = [](NativeFrameBundle& b, uint32_t rt_alias, bool is_depth = false) {
+    Draw3DCmd d{};
+    d.ps_textures[0].rt_alias = rt_alias;
+    d.ps_textures[0].is_depth_alias = is_depth;
+    const uint32_t idx = static_cast<uint32_t>(b.d3d.draws_3d.size());
+    b.d3d.draws_3d.push_back(d);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, idx});
+  };
+
+  // 2. Kyoto one-shot water RT preservation: Swaps 45 & 46 create 0x8319e920/8d0/880,
+  //    then Swaps 47..100 only sample them and alternate double-buffered front buffers.
+  //    Queue must compact Swaps 47..99 away while preserving Swap 46 (and Swap 45 if 46 reads it).
+  {
+    PendingNativeFrameQueue q;
+    // Swap 45: creates 3 one-shot water RTs + live RT + front A.
+    {
+      NativeFrameBundle b{};
+      make_resolve(b, 0x8319e920u, 256u, 256u);
+      make_resolve(b, 0x8319e8d0u, 256u, 256u);
+      make_resolve(b, 0x8319e880u, 256u, 256u);
+      make_resolve(b, 0x40076410u, 256u, 256u);
+      make_resolve(b, 0x400e6f60u, 1280u, 720u);
+      b.cmds.front_buffer_addr = 0x400e6f60u;
+      q.Enqueue(std::move(b), {}, {}, {}, false);
+    }
+    // Swap 46: samples 0x8319e920 BEFORE re-resolving it (multi-step init), resolves all 3 + front B.
+    {
+      NativeFrameBundle b{};
+      make_sample_3d(b, 0x8319e920u);
+      make_resolve(b, 0x8319e920u, 256u, 256u);
+      make_resolve(b, 0x8319e8d0u, 256u, 256u);
+      make_resolve(b, 0x8319e880u, 256u, 256u);
+      make_resolve(b, 0x40076410u, 256u, 256u);
+      make_resolve(b, 0x400e92d0u, 1280u, 720u);
+      b.cmds.front_buffer_addr = 0x400e92d0u;
+      q.Enqueue(std::move(b), {}, {}, {}, false);
+    }
+    // Swaps 47..100: sample the 3 water RTs, resolve only live RTs + alternating front buffers.
+    for (uint32_t s = 47u; s <= 100u; ++s) {
+      NativeFrameBundle b{};
+      make_resolve(b, 0x40076410u, 256u, 256u);
+      make_sample_3d(b, 0x8319e920u);
+      make_sample_3d(b, 0x8319e8d0u);
+      make_sample_3d(b, 0x8319e880u);
+      const uint32_t fb = (s & 1u) ? 0x400e6f60u : 0x400e92d0u;
+      make_resolve(b, fb, 1280u, 720u);
+      b.cmds.front_buffer_addr = fb;
+      std::vector<EvictResourceCmd> evs = {
+          EvictResourceCmd{EvictResourceCmd::Kind::kRtAddr, 0x40099990u, false},
+      };
+      q.Enqueue(std::move(b), {}, {}, std::move(evs), false);
+    }
+
+    // Must hold strictly [Swap 45, Swap 46, Swap 100] (3 frames, NOT 56 frames and NOT 1 frame!).
+    CHECK(q.FrameCount() == 3u);
+    std::vector<PendingNativeFrame> drained;
+    std::vector<EvictResourceCmd> orphans;
+    q.DrainAll(drained, orphans);
+    CHECK(orphans.empty());
+    CHECK(drained.size() == 3u);
+    CHECK(drained[0].bundle.cmds.resolves[0].dest_tex_addr == 0x8319e920u);
+    CHECK(drained[1].bundle.cmds.resolves[0].dest_tex_addr == 0x8319e920u);
+    CHECK(drained[2].bundle.cmds.front_buffer_addr == 0x400e92d0u);
+    // Repeated post-evictions from Swaps 47..99 were deduplicated into a single pre_eviction on Swap 100.
+    CHECK(drained[2].pre_evictions.size() == 1u);
+    CHECK(drained[2].pre_evictions[0].addr_or_handle == 0x40099990u);
+  }
+
+  // 3. Gambler's Paradise temporal ping-pong RT (0x8343ba30) preserved within kMaxPendingFrames
+  //    and bounded cleanly under long minimize while STILL preserving an earlier one-shot RT!
+  {
+    PendingNativeFrameQueue q;
+    // Frame 0: one-shot stage RT 0x8319e880.
+    {
+      NativeFrameBundle b{};
+      make_resolve(b, 0x8319e880u, 256u, 256u);
+      make_resolve(b, 0x400e6f60u, 1280u, 720u);
+      b.cmds.front_buffer_addr = 0x400e6f60u;
+      q.Enqueue(std::move(b), {}, {}, {}, false);
+    }
+    // Frames 1..3: sample 0x8343ba30 BEFORE resolving 0x8343ba30 (ping-pong chain).
+    for (uint32_t i = 1u; i <= 3u; ++i) {
+      NativeFrameBundle b{};
+      make_sample_3d(b, 0x8343ba30u);
+      make_resolve(b, 0x8343ba30u, 160u, 90u);
+      make_resolve(b, 0x400e6f60u, 1280u, 720u);
+      b.cmds.front_buffer_addr = 0x400e6f60u;
+      q.Enqueue(std::move(b), {}, {}, {}, false);
+    }
+    // Under kMaxPendingFrames, all 4 frames (one-shot + 3 ping-pong steps) stay intact.
+    CHECK(q.FrameCount() == 4u);
+
+    // Push 200 more ping-pong frames (simulating a long minimize): queue stays bounded at
+    // kMaxPendingFrames AND Frame 0 (one-shot 0x8319e880) is STILL preserved!
+    for (uint32_t i = 4u; i <= 203u; ++i) {
+      NativeFrameBundle b{};
+      make_sample_3d(b, 0x8343ba30u);
+      make_resolve(b, 0x8343ba30u, 160u, 90u);
+      make_resolve(b, 0x400e6f60u, 1280u, 720u);
+      b.cmds.front_buffer_addr = 0x400e6f60u;
+      q.Enqueue(std::move(b), {}, {}, {}, false);
+    }
+    CHECK(q.FrameCount() <= PendingNativeFrameQueue::kMaxPendingFrames);
+    std::vector<PendingNativeFrame> drained;
+    std::vector<EvictResourceCmd> orphans;
+    q.DrainAll(drained, orphans);
+    CHECK(!drained.empty());
+    CHECK(drained[0].bundle.cmds.resolves[0].dest_tex_addr == 0x8319e880u);
+  }
+
+  // 4. Upload coalescing, obsolete upload pruning, and discard eviction routing.
+  {
+    PendingNativeFrameQueue q;
+    // Discard eviction when queue is empty goes to orphan_evictions_ (deduplicated).
+    q.Enqueue(NativeFrameBundle{}, {}, {},
+              {EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x5000u, true},
+               EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x5000u, false}},
+              true);
+    CHECK(q.FrameCount() == 0u);
+    CHECK(q.HasPendingWork());
+
+    // Frame A uploads tex key 1 (phys 0x1000) and tex key 2 (phys 0x2000), post-evicts phys 0x1000.
+    TextureUploadCmd u1{};
+    u1.key = 1u;
+    u1.phys_addr = 0x1000u;
+    u1.width = 4u;
+    u1.height = 4u;
+    TextureUploadCmd u2{};
+    u2.key = 2u;
+    u2.phys_addr = 0x2000u;
+    u2.width = 8u;
+    u2.height = 8u;
+    NativeFrameBundle ba{};
+    make_resolve(ba, 0x400e6f60u, 1280u, 720u);
+    ba.cmds.front_buffer_addr = 0x400e6f60u;
+    q.Enqueue(std::move(ba), {u1, u2}, {},
+              {EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x1000u, false}}, false);
+
+    // Frame B supersedes Frame A, uploads updated tex key 2 (width=16) and tex key 3 (phys 0x3000).
+    TextureUploadCmd u2b{};
+    u2b.key = 2u;
+    u2b.phys_addr = 0x2000u;
+    u2b.width = 16u;
+    u2b.height = 16u;
+    TextureUploadCmd u3{};
+    u3.key = 3u;
+    u3.phys_addr = 0x3000u;
+    u3.width = 4u;
+    u3.height = 4u;
+    NativeFrameBundle bb{};
+    make_resolve(bb, 0x400e6f60u, 1280u, 720u);
+    bb.cmds.front_buffer_addr = 0x400e6f60u;
+    q.Enqueue(std::move(bb), {u2b, u3}, {}, {}, false);
+
+    // Frame A compacted into Frame B: u1 pruned (evicted by A's post-eviction), u2 overwritten by u2b.
+    CHECK(q.FrameCount() == 1u);
+    std::vector<PendingNativeFrame> drained;
+    std::vector<EvictResourceCmd> orphans;
+    q.DrainAll(drained, orphans);
+    CHECK(orphans.size() == 1u && orphans[0].addr_or_handle == 0x5000u);
+    CHECK(drained.size() == 1u);
+    CHECK(drained[0].tex_uploads.size() == 2u);
+    CHECK(drained[0].tex_uploads[0].key == 2u && drained[0].tex_uploads[0].width == 16u);
+    CHECK(drained[0].tex_uploads[1].key == 3u);
+    CHECK(drained[0].pre_evictions.size() == 1u && drained[0].pre_evictions[0].addr_or_handle == 0x1000u);
+  }
+
+  // 5. RestoreUnconsumedFront must keep unconsumed stub strictly ahead of remaining_frames and
+  //    newly arrived frames (preserving chronological upload/eviction order).
+  {
+    PendingNativeFrameQueue q;
+    NativeFrameBundle newly_arrived{};
+    make_resolve(newly_arrived, 0x8319e880u, 256u, 256u);
+    newly_arrived.cmds.front_buffer_addr = 0x400e6f60u;
+    q.Enqueue(std::move(newly_arrived), {}, {}, {}, false);
+
+    PendingNativeFrame rem{};
+    make_resolve(rem.bundle, 0x8319e8d0u, 256u, 256u);
+    rem.bundle.cmds.front_buffer_addr = 0x400e92d0u;
+    std::vector<PendingNativeFrame> remaining;
+    remaining.push_back(std::move(rem));
+
+    TextureUploadCmd stub_tex{};
+    stub_tex.key = 77u;
+    stub_tex.phys_addr = 0x7700u;
+    stub_tex.width = 4u;
+    stub_tex.height = 4u;
+    q.RestoreUnconsumedFront(
+        std::move(remaining), {stub_tex}, {},
+        {EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, 0x6600u, true}}, {});
+
+    std::vector<PendingNativeFrame> drained;
+    std::vector<EvictResourceCmd> orphans;
+    q.DrainAll(drained, orphans);
+    // Stub compacts into remaining[0] (ahead of newly_arrived), so remaining[0] gets stub's
+    // pre_eviction and texture upload, and stays ahead of newly_arrived.
+    CHECK(drained.size() == 2u);
+    CHECK(drained[0].bundle.cmds.resolves[0].dest_tex_addr == 0x8319e8d0u);
+    CHECK(drained[0].pre_evictions.size() == 1u &&
+          drained[0].pre_evictions[0].addr_or_handle == 0x6600u);
+    CHECK(drained[0].tex_uploads.size() == 1u && drained[0].tex_uploads[0].key == 77u);
+    CHECK(drained[1].bundle.cmds.resolves[0].dest_tex_addr == 0x8319e880u);
+    CHECK(drained[1].tex_uploads.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2359,6 +2608,7 @@ int main() {
   TestPhysicalDirtyPageTrackerSoftWatch();
   TestApplyBufVersionAndFallbackKeyUniqueness();
   TestResourcePoolAndUploadPolicies();
+  TestDeduplicateEvictionsAndPendingFrameQueue();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -238,6 +238,111 @@ void TestFurShellPolicy() {
   }
 }
 
+void TestPresentPacingPoolTrimAndPooledRtInitOps() {
+  using namespace doa4::native_render;
+  // Minimized or occluded windows always skip swapchain acquire/present.
+  {
+    NativePresentPolicyInput in{};
+    in.focused = true;
+    in.minimized = true;
+    in.has_guest_frame = true;
+    in.force_present = true;
+    in.elapsed_since_present_ns = 1000000000LL;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
+  }
+  {
+    NativePresentPolicyInput in{};
+    in.focused = true;
+    in.occluded = true;
+    in.has_guest_frame = true;
+    in.force_present = true;
+    in.elapsed_since_present_ns = 1000000000LL;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
+  }
+
+  // Focused + new guest frame presents immediately (blocking) regardless of elapsed time.
+  {
+    NativePresentPolicyInput in{};
+    in.focused = true;
+    in.has_guest_frame = true;
+    in.elapsed_since_present_ns = 1000000LL;  // 1 ms
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
+  }
+
+  // Focused + idle skips redundant blits below ~60 Hz, presents at/above 16 ms or on force_present.
+  {
+    NativePresentPolicyInput in{};
+    in.focused = true;
+    in.has_guest_frame = false;
+    in.elapsed_since_present_ns = kFocusedIdlePresentIntervalNs - 1LL;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
+    in.elapsed_since_present_ns = kFocusedIdlePresentIntervalNs;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
+    in.elapsed_since_present_ns = 0LL;
+    in.force_present = true;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
+    // Negative elapsed (clock jump) fails safe to presenting.
+    in.force_present = false;
+    in.elapsed_since_present_ns = -1LL;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
+  }
+
+  // Unfocused visible window uses non-blocking acquire and throttles to ~30 Hz active / ~4 Hz idle.
+  {
+    NativePresentPolicyInput in{};
+    in.focused = false;
+    in.has_guest_frame = true;
+    in.elapsed_since_present_ns = kUnfocusedActivePresentIntervalNs - 1LL;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
+    in.elapsed_since_present_ns = kUnfocusedActivePresentIntervalNs;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentNonBlocking);
+  }
+  {
+    NativePresentPolicyInput in{};
+    in.focused = false;
+    in.has_guest_frame = false;
+    in.elapsed_since_present_ns = kUnfocusedIdlePresentIntervalNs - 1LL;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
+    in.elapsed_since_present_ns = kUnfocusedIdlePresentIntervalNs;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentNonBlocking);
+    in.elapsed_since_present_ns = 0LL;
+    in.force_present = true;
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentNonBlocking);
+  }
+
+  // Idle pool trim fires once on active -> inactive transitions only.
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(true, false, false, false) == true);
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(true, true, true, false) == true);
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(true, true, false, true) == true);
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(true, true, false, false) == false);
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(false, false, false, false) == false);
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(false, false, true, false) == false);
+  CHECK(ShouldTrimIdlePoolsOnVisibilityChange(false, true, false, false) == false);
+
+  // Recycled pooled RT/DS upgrades LOAD -> CLEAR on first use without touching unwanted targets.
+  {
+    const PooledRtInitLoadOps ops = ResolvePooledRtInitLoadOps(
+        /*want_color=*/true, /*req_clear_color=*/false, /*color_needs_init_clear=*/true,
+        /*want_depth=*/true, /*req_clear_depth=*/false, /*req_clear_stencil=*/false,
+        /*depth_needs_init_clear=*/true);
+    CHECK(ops.clear_color && ops.clear_depth && ops.clear_stencil);
+  }
+  {
+    const PooledRtInitLoadOps ops = ResolvePooledRtInitLoadOps(
+        /*want_color=*/true, /*req_clear_color=*/false, /*color_needs_init_clear=*/false,
+        /*want_depth=*/true, /*req_clear_depth=*/true, /*req_clear_stencil=*/false,
+        /*depth_needs_init_clear=*/false);
+    CHECK(!ops.clear_color && ops.clear_depth && !ops.clear_stencil);
+  }
+  {
+    const PooledRtInitLoadOps ops = ResolvePooledRtInitLoadOps(
+        /*want_color=*/false, /*req_clear_color=*/true, /*color_needs_init_clear=*/true,
+        /*want_depth=*/false, /*req_clear_depth=*/true, /*req_clear_stencil=*/true,
+        /*depth_needs_init_clear=*/true);
+    CHECK(!ops.clear_color && !ops.clear_depth && !ops.clear_stencil);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -250,6 +355,7 @@ int main() {
   TestShouldShutdownImGuiBackend();
   TestComputeNativeRenderExtent();
   TestFurShellPolicy();
+  TestPresentPacingPoolTrimAndPooledRtInitOps();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

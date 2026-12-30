@@ -176,6 +176,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   };
 
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
+  void ExecutePendingFramesOnUiThread();
+  void DrainOrphanEvictionsOnUiThread();
   void ServicePendingCaptureOnUiThread();
   void BindOrRefreshAnisoOverride();
   void ReleaseSurfaceResources();
@@ -234,11 +236,11 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   FramePacer60Hz swap_pacer_{};
   Doa4NativeBackend backend_{};
   std::mutex frame_mutex_;
-  NativeFrameBundle latest_bundle_{};
-  std::vector<TextureUploadCmd> pending_uploads_{};
-  std::vector<BufferUploadCmd> pending_buf_uploads_{};
-  FrameEvictionQueues pending_evictions_{};
-  bool has_latest_frame_ = false;
+  PendingNativeFrameQueue pending_queue_{};
+  bool has_presented_once_ = false;
+  bool was_window_active_ = false;
+  bool force_present_ = true;
+  int64_t last_present_ns_ = 0;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   std::mutex watch_range_mutex_;
   bool soft_watch_enabled_ = true;

@@ -211,9 +211,20 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     device_ = nullptr;
     return rex::Err(rex::ErrorCategory::kPlatform, err);
   }
+  // Prefer MAILBOX (DXGI FLIP_DISCARD syncInterval=0, tear-free) over blocking VSYNC so main-thread
+  // presentation matches the 60 Hz guest cleanly without stalling the Win32 UI message pump.
+  bool mailbox_active = false;
+  if (SDL_WindowSupportsGPUPresentMode(device, sdl_window, SDL_GPU_PRESENTMODE_MAILBOX)) {
+    mailbox_active = SDL_SetGPUSwapchainParameters(
+        device, sdl_window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_MAILBOX);
+  }
 
   device_ = device;
   window_ = sdl_window;
+  has_presented_once_ = false;
+  was_window_active_ = false;
+  force_present_ = true;
+  last_present_ns_ = 0;
 
   const RenderExtent extent = ComputeNativeRenderExtent(
       rex::cvar::Query<int32_t>("resolution_scale"),
@@ -240,9 +251,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     const char* backend_name = SDL_GetGPUDeviceDriver(device_);
     REXLOG_INFO(
         "[doa4][NATIVE] SDL_GPU backend='{}' render={}x{} swapchain_format={} debug={} msaa=1 "
-        "post_effect={}",
+        "post_effect={} present_mode={}",
         backend_name ? backend_name : "unknown", render_w, render_h, static_cast<int>(swap_fmt),
-        debug_mode, PostEffectName(GetPostEffect()));
+        debug_mode, PostEffectName(GetPostEffect()), mailbox_active ? "mailbox" : "vsync");
   }
 
   {
@@ -340,8 +351,7 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   }
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    pending_evictions_.prior_frame.clear();
-    pending_evictions_.current_frame.clear();
+    pending_queue_.Clear();
   }
   backend_.ClearGuestShaders();
   CaptureReset();
@@ -410,15 +420,127 @@ void Doa4NativeGraphicsDriver::ServicePendingCaptureOnUiThread() {
 void Doa4NativeGraphicsDriver::ResizeSurface(rex::u32 width, rex::u32 height) {
   surface_w_ = width;
   surface_h_ = height;
+  force_present_ = true;
+}
+
+void Doa4NativeGraphicsDriver::DrainOrphanEvictionsOnUiThread() {
+  std::vector<EvictResourceCmd> local_orphans;
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    pending_queue_.DrainOrphanEvictions(local_orphans);
+  }
+  if (!local_orphans.empty()) {
+    backend_.ExecuteEvictionsOnly(local_orphans);
+  }
+}
+
+void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
+  std::vector<PendingNativeFrame> local_frames;
+  std::vector<EvictResourceCmd> local_orphans;
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    pending_queue_.DrainAll(local_frames, local_orphans);
+  }
+  if (!local_orphans.empty()) {
+    backend_.ExecuteEvictionsOnly(local_orphans);
+  }
+  for (size_t i = 0u; i < local_frames.size(); ++i) {
+    PendingNativeFrame& f = local_frames[i];
+    // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
+    // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
+    SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!exec_cmd) {
+      std::vector<PendingNativeFrame> remaining;
+      remaining.reserve(local_frames.size() - i);
+      for (size_t j = i; j < local_frames.size(); ++j) {
+        remaining.push_back(std::move(local_frames[j]));
+      }
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      pending_queue_.RestoreUnconsumedFront(std::move(remaining), {}, {}, {}, {});
+      break;
+    }
+    backend_.ExecuteFrame(exec_cmd, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
+                          f.post_evictions);
+    if (exec_cmd) {
+      SDL_SubmitGPUCommandBuffer(exec_cmd);
+    }
+    if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
+        !f.post_evictions.empty()) {
+      std::vector<PendingNativeFrame> remaining;
+      remaining.reserve(local_frames.size() - (i + 1u));
+      for (size_t j = i + 1u; j < local_frames.size(); ++j) {
+        remaining.push_back(std::move(local_frames[j]));
+      }
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      pending_queue_.RestoreUnconsumedFront(std::move(remaining), std::move(f.tex_uploads),
+                                            std::move(f.buf_uploads), std::move(f.pre_evictions),
+                                            std::move(f.post_evictions));
+      break;
+    }
+  }
 }
 
 bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (!device_ || !window_) {
     return false;
   }
+
+  const SDL_WindowFlags wf = SDL_GetWindowFlags(window_);
+  const bool focused = (wf & SDL_WINDOW_INPUT_FOCUS) != 0;
+  const bool minimized = (wf & SDL_WINDOW_MINIMIZED) != 0;
+  const bool occluded = (wf & SDL_WINDOW_OCCLUDED) != 0;
+  const bool now_active = focused && !minimized && !occluded;
+  if (ShouldTrimIdlePoolsOnVisibilityChange(was_window_active_, focused, minimized, occluded)) {
+    backend_.TrimIdlePools();
+  }
+  if (!was_window_active_ && now_active) {
+    force_present_ = true;
+  }
+  was_window_active_ = now_active;
+
+  bool has_guest_frames = false;
+  bool has_orphans = false;
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    has_guest_frames = pending_queue_.HasPendingFrames();
+    has_orphans = pending_queue_.HasPendingOrphanEvictions();
+  }
+  const bool cap_pending = capture_pending_.load(std::memory_order_acquire);
+  const int64_t now_ns = SteadyNowNs();
+  const int64_t elapsed_ns =
+      has_presented_once_ ? (now_ns - last_present_ns_) : kFocusedIdlePresentIntervalNs;
+  const NativePresentAction action = DecideNativePresentAction(NativePresentPolicyInput{
+      focused,
+      minimized,
+      occluded,
+      has_guest_frames,
+      force_present_,
+      elapsed_ns,
+  });
+
+  if (action == NativePresentAction::kSkip) {
+    if (cap_pending) {
+      in_present_ = true;
+      const uint64_t frames_before = backend_.FramesExecuted();
+      ExecutePendingFramesOnUiThread();
+      const uint64_t frames_after = backend_.FramesExecuted();
+      if (frames_after > frames_before) {
+        backend_frames_executed_.store(frames_after, std::memory_order_release);
+      }
+      ServicePendingCaptureOnUiThread();
+      in_present_ = false;
+    } else if (has_orphans) {
+      DrainOrphanEvictionsOnUiThread();
+    }
+    return false;
+  }
+
   in_present_ = true;
   cmd_ = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd_) {
+    if (!focused) {
+      last_present_ns_ = now_ns;
+    }
     in_present_ = false;
     return false;
   }
@@ -426,17 +548,33 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   swapchain_tex_ = nullptr;
   swap_w_ = 0;
   swap_h_ = 0;
-  const bool ok =
-      SDL_WaitAndAcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_, &swap_w_, &swap_h_);
+  const bool ok = (action == NativePresentAction::kPresentBlocking)
+                      ? SDL_WaitAndAcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_,
+                                                              &swap_w_, &swap_h_)
+                      : SDL_AcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_, &swap_w_,
+                                                       &swap_h_);
   // Review Focus #1 guard: always submit an acquired command buffer even when the swapchain
-  // texture is unavailable (e.g., minimized or zero-sized window) so SDL never leaks it.
+  // texture is unavailable (e.g., minimized, zero-sized, or busy unfocused GPU) so SDL never leaks it.
   if (!IsSwapchainDrawable(ok, swapchain_tex_ != nullptr, swap_w_, swap_h_)) {
     SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
     swap_w_ = 0;
     swap_h_ = 0;
-    ServicePendingCaptureOnUiThread();
+    if (cap_pending) {
+      const uint64_t frames_before = backend_.FramesExecuted();
+      ExecutePendingFramesOnUiThread();
+      const uint64_t frames_after = backend_.FramesExecuted();
+      if (frames_after > frames_before) {
+        backend_frames_executed_.store(frames_after, std::memory_order_release);
+      }
+      ServicePendingCaptureOnUiThread();
+    } else if (has_orphans) {
+      DrainOrphanEvictionsOnUiThread();
+    }
+    if (!focused) {
+      last_present_ns_ = now_ns;
+    }
     in_present_ = false;
     return false;
   }
@@ -444,60 +582,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   const auto present_work_t0 = std::chrono::steady_clock::now();
   const uint64_t frames_before = backend_.FramesExecuted();
 
-  NativeFrameBundle local_bundle;
-  std::vector<TextureUploadCmd> local_tex_uploads;
-  std::vector<BufferUploadCmd> local_buf_uploads;
-  std::vector<EvictResourceCmd> local_prior_evictions;
-  std::vector<EvictResourceCmd> local_post_evictions;
-  bool have_frame = false;
-  {
-    std::lock_guard<std::mutex> lock(frame_mutex_);
-    local_tex_uploads = std::move(pending_uploads_);
-    pending_uploads_.clear();
-    local_buf_uploads = std::move(pending_buf_uploads_);
-    pending_buf_uploads_.clear();
-    local_prior_evictions = std::move(pending_evictions_.prior_frame);
-    pending_evictions_.prior_frame.clear();
-    local_post_evictions = std::move(pending_evictions_.current_frame);
-    pending_evictions_.current_frame.clear();
-    if (has_latest_frame_) {
-      local_bundle = std::move(latest_bundle_);
-      latest_bundle_.Clear();
-      has_latest_frame_ = false;
-      have_frame = true;
-    }
-  }
-  if (have_frame || !local_tex_uploads.empty() || !local_buf_uploads.empty() ||
-      !local_prior_evictions.empty() || !local_post_evictions.empty()) {
-    // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
-    // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
-    SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
-    if (exec_cmd) {
-      backend_.ExecuteFrame(exec_cmd, local_bundle, local_tex_uploads, local_buf_uploads,
-                            local_prior_evictions, local_post_evictions);
-      if (exec_cmd) {
-        SDL_SubmitGPUCommandBuffer(exec_cmd);
-      }
-    }
-    if (!local_tex_uploads.empty() || !local_buf_uploads.empty() ||
-        !local_prior_evictions.empty() || !local_post_evictions.empty()) {
-      std::lock_guard<std::mutex> lock(frame_mutex_);
-      if (!local_tex_uploads.empty()) {
-        CoalesceTextureUploads(local_tex_uploads, std::move(pending_uploads_));
-        pending_uploads_ = std::move(local_tex_uploads);
-      }
-      if (!local_buf_uploads.empty()) {
-        CoalesceBufferUploads(local_buf_uploads, std::move(pending_buf_uploads_));
-        pending_buf_uploads_ = std::move(local_buf_uploads);
-      }
-      if (!local_prior_evictions.empty() || !local_post_evictions.empty()) {
-        // Restore unconsumed evictions in strict FIFO order ahead of any newer prior_frame items
-        // so they execute before the next frame's copy pass (even if local_bundle was skipped).
-        AppendEvictions(local_prior_evictions, std::move(local_post_evictions));
-        AppendEvictions(local_prior_evictions, std::move(pending_evictions_.prior_frame));
-        pending_evictions_.prior_frame = std::move(local_prior_evictions);
-      }
-    }
+  if (has_guest_frames || has_orphans) {
+    ExecutePendingFramesOnUiThread();
   }
 
   // Service any cross-thread CaptureGuestOutput request right after ExecuteFrame and before
@@ -540,14 +626,18 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   const int64_t work_us = std::chrono::duration_cast<std::chrono::microseconds>(
                               present_work_t1 - present_work_t0)
                               .count();
-  const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                             present_work_t1.time_since_epoch())
-                             .count();
-  if (timing_window_.RecordSample(now_ns, work_us > 0 ? static_cast<uint64_t>(work_us) : 0u,
+  const int64_t present_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     present_work_t1.time_since_epoch())
+                                     .count();
+  if (timing_window_.RecordSample(present_now_ns,
+                                  work_us > 0 ? static_cast<uint64_t>(work_us) : 0u,
                                   executed_delta, executed_delta)) {
     std::lock_guard<std::mutex> lock(timing_stats_mutex_);
     timing_snapshot_ = timing_window_.Snapshot();
   }
+  has_presented_once_ = true;
+  force_present_ = false;
+  last_present_ns_ = SteadyNowNs();
   return true;
 }
 
@@ -829,63 +919,11 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
   if (!discard || !evictions.empty()) {
-    // Review Focus #1: coalesce texture & buffer uploads and always retain evictions
-    // independently of overwriting latest_bundle_ or discard swaps.
+    // Preserve one-shot & read-before-resolve RT-producing frames in FIFO order while compacting
+    // redundant frames with coalesced uploads and deduplicated evictions.
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    if ((!discard || !has_latest_frame_) &&
-        (!pending_uploads_.empty() || !pending_buf_uploads_.empty())) {
-      std::unordered_set<uint32_t> obsolete_tex_phys;
-      std::unordered_set<uint32_t> obsolete_vb_phys;
-      std::unordered_set<uint32_t> obsolete_ib_phys;
-      auto record_obsolete = [&](const EvictResourceCmd& ev) {
-        if (ev.addr_or_handle == 0u) {
-          return;
-        }
-        if (ev.kind == EvictResourceCmd::Kind::kTextureAddr) {
-          obsolete_tex_phys.insert(ev.addr_or_handle);
-        } else if (ev.kind == EvictResourceCmd::Kind::kVertexBufPhys) {
-          obsolete_vb_phys.insert(ev.addr_or_handle);
-        } else if (ev.kind == EvictResourceCmd::Kind::kIndexBufPhys) {
-          obsolete_ib_phys.insert(ev.addr_or_handle);
-        }
-      };
-      if (!discard && has_latest_frame_) {
-        for (const EvictResourceCmd& ev : pending_evictions_.current_frame) {
-          record_obsolete(ev);
-        }
-      }
-      for (const EvictResourceCmd& ev : evictions) {
-        if (discard || ev.run_before_copy) {
-          record_obsolete(ev);
-        }
-      }
-      if (!obsolete_tex_phys.empty()) {
-        pending_uploads_.erase(
-            std::remove_if(pending_uploads_.begin(), pending_uploads_.end(),
-                           [&](const TextureUploadCmd& u) {
-                             return obsolete_tex_phys.contains(u.phys_addr) ||
-                                    (u.mip_phys_addr != 0u &&
-                                     obsolete_tex_phys.contains(u.mip_phys_addr));
-                           }),
-            pending_uploads_.end());
-      }
-      if (!obsolete_vb_phys.empty() || !obsolete_ib_phys.empty()) {
-        pending_buf_uploads_.erase(
-            std::remove_if(pending_buf_uploads_.begin(), pending_buf_uploads_.end(),
-                           [&](const BufferUploadCmd& u) {
-                             return u.is_index ? obsolete_ib_phys.contains(u.phys_addr)
-                                               : obsolete_vb_phys.contains(u.phys_addr);
-                           }),
-            pending_buf_uploads_.end());
-      }
-    }
-    EnqueueFrameEvictions(pending_evictions_, has_latest_frame_, discard, std::move(evictions));
-    if (!discard) {
-      CoalesceTextureUploads(pending_uploads_, std::move(tex_uploads));
-      CoalesceBufferUploads(pending_buf_uploads_, std::move(buf_uploads));
-      latest_bundle_ = std::move(bundle);
-      has_latest_frame_ = true;
-    }
+    pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
+                           std::move(evictions), discard);
   }
   OnGuestSwap(discard);
   return !discard;
@@ -1013,13 +1051,12 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   }
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    latest_bundle_.Clear();
-    pending_uploads_.clear();
-    pending_buf_uploads_.clear();
-    pending_evictions_.prior_frame.clear();
-    pending_evictions_.current_frame.clear();
-    has_latest_frame_ = false;
+    pending_queue_.Clear();
   }
+  has_presented_once_ = false;
+  was_window_active_ = false;
+  force_present_ = true;
+  last_present_ns_ = 0;
   overlay_textures_.clear();
   overlay_tex_snapshot_.clear();
 

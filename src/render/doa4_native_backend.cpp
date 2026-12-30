@@ -2196,9 +2196,11 @@ SDL_GPUTexture* Doa4NativeBackend::GetOrCreateRenderTarget(
   }
 
   SDL_GPUTexture* tex = nullptr;
+  bool from_pool = false;
   const RtPoolKey pool_key{clamped_w, clamped_h, sdl_format, usage};
   if (auto pooled = rt_pool_.Acquire(pool_key); pooled.has_value()) {
     tex = *pooled;
+    from_pool = true;
     stats_.rt_pool_hits += 1u;
   } else {
     tex = CreateTexture2D(device_, static_cast<SDL_GPUTextureFormat>(sdl_format), usage, clamped_w,
@@ -2216,7 +2218,7 @@ SDL_GPUTexture* Doa4NativeBackend::GetOrCreateRenderTarget(
                                 static_cast<uint64_t>(BytesPerPixelForSdlFormat(sdl_format));
   cache[key] = CachedTexture{tex, clamped_w, clamped_h, 1u, 1u, sdl_format,
                              NativeTextureDimension::k2D, key, 0u, approx_bytes,
-                             stats_.frames_executed, usage};
+                             stats_.frames_executed, usage, from_pool};
   if (out_w) *out_w = clamped_w;
   if (out_h) *out_h = clamped_h;
   if (out_newly_acquired) *out_newly_acquired = true;
@@ -2606,6 +2608,29 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       break;
     }
   }
+}
+
+void Doa4NativeBackend::ExecuteEvictionsOnly(std::vector<EvictResourceCmd>& evictions) {
+  if (!device_) {
+    evictions.clear();
+    return;
+  }
+  for (const EvictResourceCmd& ev : evictions) {
+    ExecuteEviction(ev);
+  }
+  evictions.clear();
+  DrainPendingShaderEvictions();
+}
+
+void Doa4NativeBackend::TrimIdlePools() {
+  if (!device_) {
+    return;
+  }
+  auto release_tex = [this](SDL_GPUTexture* t) {
+    if (t) SDL_ReleaseGPUTexture(device_, t);
+  };
+  rt_pool_.DrainAll(release_tex);
+  tex_pool_.DrainAll(release_tex);
 }
 
 void Doa4NativeBackend::EnforceCacheCaps(uint64_t current_frame) {
@@ -3370,7 +3395,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                   texture_cache_[p.key] = CachedTexture{
                       p.dst_tex, p.base_w, p.base_h, p.base_depth_or_layers, p.num_levels,
                       p.sdl_fmt, p.dim, p.phys_addr, p.mip_phys_addr, p.approx_total_bytes,
-                      current_frame, static_cast<uint32_t>(SDL_GPU_TEXTUREUSAGE_SAMPLER),
+                      current_frame, static_cast<uint32_t>(SDL_GPU_TEXTUREUSAGE_SAMPLER), false,
                   };
                   texture_cache_bytes_ += p.approx_total_bytes;
                 } else if (auto it = texture_cache_.find(p.key); it != texture_cache_.end()) {
@@ -3499,6 +3524,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   PrecompileFrameShaders(d3d);
 
   SDL_GPUTexture* active_rt = main_color_;
+  uint32_t active_rt_key = 0u;
   bool active_has_color = true;
   uint32_t active_w = render_w_;
   uint32_t active_h = render_h_;
@@ -3507,6 +3533,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   int32_t active_fmt = static_cast<int32_t>(kMainColorFormat);
 
   SDL_GPUTexture* active_depth_tex = main_depth_;
+  uint32_t active_depth_key = 0u;
   bool active_depth_enabled = (main_depth_ != nullptr);
   uint32_t active_depth_w = render_w_;
   uint32_t active_depth_h = render_h_;
@@ -3672,30 +3699,60 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     if (!want_color && !want_depth) {
       return false;
     }
+    CachedTexture* color_entry = nullptr;
+    bool color_needs_init_clear = false;
+    if (want_color && active_rt_key != 0u) {
+      if (auto it = offscreen_rts_.find(active_rt_key);
+          it != offscreen_rts_.end() && it->second.texture == active_rt) {
+        color_entry = &it->second;
+        color_needs_init_clear = color_entry->needs_init_clear;
+      }
+    }
+    CachedTexture* depth_entry = nullptr;
+    bool depth_needs_init_clear = false;
+    if (want_depth && active_depth_key != 0u) {
+      if (auto it = offscreen_depths_.find(active_depth_key);
+          it != offscreen_depths_.end() && it->second.texture == active_depth_tex) {
+        depth_entry = &it->second;
+        depth_needs_init_clear = depth_entry->needs_init_clear;
+      }
+    }
+    const PooledRtInitLoadOps init_ops = ResolvePooledRtInitLoadOps(
+        want_color, clr_color, color_needs_init_clear, want_depth, clr_depth, clr_stencil,
+        depth_needs_init_clear);
+
     SDL_GPUColorTargetInfo ct{};
     if (want_color) {
       ct.texture = active_rt;
-      ct.load_op = clr_color ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+      ct.load_op = init_ops.clear_color ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
       ct.store_op = SDL_GPU_STOREOP_STORE;
       if (clr_color) {
         ct.clear_color = SDL_FColor{clr_rgba[0], clr_rgba[1], clr_rgba[2], clr_rgba[3]};
+      } else if (init_ops.clear_color) {
+        ct.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
       }
     }
     SDL_GPUDepthStencilTargetInfo dt{};
     if (want_depth) {
       dt.texture = active_depth_tex;
-      dt.load_op = clr_depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+      dt.load_op = init_ops.clear_depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
       dt.store_op = SDL_GPU_STOREOP_STORE;
-      dt.clear_depth = std::clamp(clr_z, 0.0f, 1.0f);
-      dt.stencil_load_op = clr_stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+      dt.clear_depth = clr_depth ? std::clamp(clr_z, 0.0f, 1.0f) : 1.0f;
+      dt.stencil_load_op = init_ops.clear_stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
       dt.stencil_store_op = SDL_GPU_STOREOP_STORE;
-      dt.clear_stencil = static_cast<Uint8>(clr_s & 0xFFu);
+      dt.clear_stencil = clr_stencil ? static_cast<Uint8>(clr_s & 0xFFu) : 0u;
       dt.cycle = false;
     }
     pass = SDL_BeginGPURenderPass(cmd, want_color ? &ct : nullptr, want_color ? 1u : 0u,
                                   want_depth ? &dt : nullptr);
     if (!pass) {
       return false;
+    }
+    if (color_entry && init_ops.clear_color) {
+      color_entry->needs_init_clear = false;
+    }
+    if (depth_entry && init_ops.clear_depth && init_ops.clear_stencil) {
+      depth_entry->needs_init_clear = false;
     }
     pass_has_color = want_color;
     pass_color_tex = want_color ? active_rt : nullptr;
@@ -3830,6 +3887,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         if (!rt.has_color_target) {
           active_has_color = false;
           active_rt = nullptr;
+          active_rt_key = 0u;
           active_w = 0u;
           active_h = 0u;
           active_guest_w = std::clamp(rt.width, 1u, kMaxOffscreenRtDim);
@@ -3837,6 +3895,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         } else if (rt.is_main_rt) {
           active_has_color = true;
           active_rt = main_color_;
+          active_rt_key = 0u;
           active_w = render_w_;
           active_h = render_h_;
           active_guest_w = (rt.width > 0u) ? rt.width : 1280u;
@@ -3857,6 +3916,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           if (off) {
             active_has_color = true;
             active_rt = off;
+            active_rt_key = rt.rt_guest_addr;
             active_w = new_w;
             active_h = new_h;
             active_guest_w = std::clamp(rt.width, 1u, kMaxOffscreenRtDim);
@@ -3865,6 +3925,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           } else {
             active_has_color = false;
             active_rt = nullptr;
+            active_rt_key = 0u;
             active_w = 0u;
             active_h = 0u;
           }
@@ -3881,11 +3942,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         if (!ds.enabled) {
           active_depth_enabled = false;
           active_depth_tex = nullptr;
+          active_depth_key = 0u;
           active_depth_w = 0u;
           active_depth_h = 0u;
         } else if (ds.is_main_ds) {
           active_depth_enabled = (main_depth_ != nullptr);
           active_depth_tex = main_depth_;
+          active_depth_key = 0u;
           active_depth_w = render_w_;
           active_depth_h = render_h_;
           active_depth_guest_w = (ds.width > 0u) ? ds.width : 1280u;
@@ -3905,6 +3968,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           if (off_ds) {
             active_depth_enabled = true;
             active_depth_tex = off_ds;
+            active_depth_key = ds.ds_guest_addr;
             active_depth_w = new_w;
             active_depth_h = new_h;
             active_depth_guest_w = std::clamp(ds.width, 1u, kMaxOffscreenRtDim);
@@ -3912,6 +3976,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           } else {
             active_depth_enabled = false;
             active_depth_tex = nullptr;
+            active_depth_key = 0u;
             active_depth_w = 0u;
             active_depth_h = 0u;
           }
@@ -3928,6 +3993,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         end_pass();
 
         if (res.is_depth) {
+          if (active_depth_enabled && active_depth_tex && active_depth_key != 0u) {
+            if (auto it = offscreen_depths_.find(active_depth_key);
+                it != offscreen_depths_.end() && it->second.texture == active_depth_tex &&
+                it->second.needs_init_clear) {
+              static constexpr float kZeroRgba[4] = {};
+              if (begin_pass(false, true, false, kZeroRgba, true, 1.0f, true, 0u)) {
+                end_pass();
+              }
+            }
+          }
           if (active_depth_enabled && active_depth_tex && vs_clear_rect_ && ps_depth_resolve_) {
             uint32_t target_alias_w = 0u;
             uint32_t target_alias_h = 0u;
@@ -4024,6 +4099,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             }
           }
         } else if (active_has_color && active_rt) {
+          if (active_rt_key != 0u) {
+            if (auto it = offscreen_rts_.find(active_rt_key);
+                it != offscreen_rts_.end() && it->second.texture == active_rt &&
+                it->second.needs_init_clear) {
+              static constexpr float kZeroRgba[4] = {};
+              if (begin_pass(true, false, true, kZeroRgba, false, 1.0f, false, 0u)) {
+                end_pass();
+              }
+            }
+          }
           uint32_t target_alias_w = 0u;
           uint32_t target_alias_h = 0u;
           ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,

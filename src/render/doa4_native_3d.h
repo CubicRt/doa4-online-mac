@@ -15,6 +15,7 @@
 #include <list>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1823,6 +1824,405 @@ class NativeResourcePool {
   uint64_t total_bytes_ = 0u;
   ListType lru_;
   std::unordered_map<Key, std::deque<ListIter>, KeyHash> buckets_;
+};
+
+// Deduplicates identical (kind, addr_or_handle) entries in a contiguous eviction batch while
+// preserving first-seen FIFO order (back-to-back evictions with no intervening copy/render are
+// idempotent).
+inline void DeduplicateEvictions(std::vector<EvictResourceCmd>& evictions) {
+  if (evictions.size() <= 1u) {
+    return;
+  }
+  std::unordered_set<uint64_t> seen;
+  seen.reserve(evictions.size());
+  size_t write_idx = 0u;
+  for (size_t i = 0u; i < evictions.size(); ++i) {
+    const uint64_t key = (static_cast<uint64_t>(evictions[i].kind) << 32u) |
+                         static_cast<uint64_t>(evictions[i].addr_or_handle);
+    if (seen.insert(key).second) {
+      if (write_idx != i) {
+        evictions[write_idx] = evictions[i];
+      }
+      ++write_idx;
+    }
+  }
+  evictions.resize(write_idx);
+}
+
+struct PendingNativeFrame {
+  NativeFrameBundle bundle{};
+  std::vector<TextureUploadCmd> tex_uploads{};
+  std::vector<BufferUploadCmd> buf_uploads{};
+  std::vector<EvictResourceCmd> pre_evictions{};
+  std::vector<EvictResourceCmd> post_evictions{};
+};
+
+// Bounded RT-preserving FIFO frame queue between the guest submission thread and the UI present
+// thread. Unlike a 1-slot latest-frame overwrite, frames that populate persistent / one-shot RT
+// aliases (such as Kyoto's startup 256x256 water textures) or temporal read-before-resolve RT
+// chains are preserved across shader-compile stalls and Alt-Tab pauses while purely redundant
+// frames compact away with coalesced uploads and deduplicated evictions.
+class PendingNativeFrameQueue {
+ public:
+  static constexpr size_t kMaxPendingFrames = 8u;
+  static constexpr size_t kHardMaxPendingFrames = 16u;
+
+  size_t FrameCount() const noexcept { return frames_.size(); }
+  bool HasPendingFrames() const noexcept { return !frames_.empty(); }
+  bool HasPendingOrphanEvictions() const noexcept { return !orphan_evictions_.empty(); }
+  bool HasPendingWork() const noexcept { return !frames_.empty() || !orphan_evictions_.empty(); }
+
+  void Clear() {
+    frames_.clear();
+    orphan_evictions_.clear();
+  }
+
+  void Enqueue(NativeFrameBundle&& bundle,
+               std::vector<TextureUploadCmd>&& tex_uploads,
+               std::vector<BufferUploadCmd>&& buf_uploads,
+               std::vector<EvictResourceCmd>&& evictions,
+               bool is_discard) {
+    if (is_discard) {
+      if (!evictions.empty()) {
+        if (!frames_.empty()) {
+          AppendEvictions(frames_.back().post_evictions, std::move(evictions));
+          DeduplicateEvictions(frames_.back().post_evictions);
+        } else {
+          AppendEvictions(orphan_evictions_, std::move(evictions));
+          DeduplicateEvictions(orphan_evictions_);
+        }
+      }
+      return;
+    }
+
+    PendingNativeFrame next{};
+    next.bundle = std::move(bundle);
+    next.tex_uploads = std::move(tex_uploads);
+    next.buf_uploads = std::move(buf_uploads);
+    for (const EvictResourceCmd& ev : evictions) {
+      if (ev.run_before_copy) {
+        next.pre_evictions.push_back(ev);
+      } else {
+        next.post_evictions.push_back(ev);
+      }
+    }
+    DeduplicateEvictions(next.pre_evictions);
+    DeduplicateEvictions(next.post_evictions);
+    frames_.push_back(std::move(next));
+
+    if (frames_.size() > 1u) {
+      Compact();
+    }
+  }
+
+  void DrainAll(std::vector<PendingNativeFrame>& out_frames,
+                std::vector<EvictResourceCmd>& out_orphan_evictions) {
+    out_orphan_evictions = std::move(orphan_evictions_);
+    orphan_evictions_.clear();
+    out_frames.clear();
+    out_frames.reserve(frames_.size());
+    for (PendingNativeFrame& f : frames_) {
+      out_frames.push_back(std::move(f));
+    }
+    frames_.clear();
+  }
+
+  void DrainOrphanEvictions(std::vector<EvictResourceCmd>& out_orphan_evictions) {
+    out_orphan_evictions = std::move(orphan_evictions_);
+    orphan_evictions_.clear();
+  }
+
+  void RestoreUnconsumedFront(std::vector<PendingNativeFrame>&& remaining_frames,
+                              std::vector<TextureUploadCmd>&& unconsumed_tex,
+                              std::vector<BufferUploadCmd>&& unconsumed_buf,
+                              std::vector<EvictResourceCmd>&& unconsumed_pre_ev,
+                              std::vector<EvictResourceCmd>&& unconsumed_post_ev) {
+    // Re-attach remaining_frames first, then any unconsumed uploads/evictions from the earlier
+    // frame strictly at the front so chronological order stays [stub, remaining..., newer...].
+    for (auto it = remaining_frames.rbegin(); it != remaining_frames.rend(); ++it) {
+      frames_.push_front(std::move(*it));
+    }
+    if (!unconsumed_tex.empty() || !unconsumed_buf.empty() || !unconsumed_pre_ev.empty() ||
+        !unconsumed_post_ev.empty()) {
+      PendingNativeFrame stub{};
+      stub.tex_uploads = std::move(unconsumed_tex);
+      stub.buf_uploads = std::move(unconsumed_buf);
+      stub.pre_evictions = std::move(unconsumed_pre_ev);
+      AppendEvictions(stub.pre_evictions, std::move(unconsumed_post_ev));
+      DeduplicateEvictions(stub.pre_evictions);
+      frames_.push_front(std::move(stub));
+    }
+    if (frames_.size() > 1u) {
+      Compact();
+    }
+  }
+
+ private:
+  static constexpr uint64_t MakeRtTargetKey(uint32_t addr, bool is_depth) noexcept {
+    return (static_cast<uint64_t>(addr) << 1u) | (is_depth ? 1ull : 0ull);
+  }
+
+  static bool IsFullDestResolve(const ResolveCmd& r) noexcept {
+    if (r.has_dest_point && (r.dest_point[0] != 0 || r.dest_point[1] != 0)) {
+      return false;
+    }
+    if (!r.has_src_rect) {
+      return true;
+    }
+    const int64_t sw = static_cast<int64_t>(r.src_rect[2]) - static_cast<int64_t>(r.src_rect[0]);
+    const int64_t sh = static_cast<int64_t>(r.src_rect[3]) - static_cast<int64_t>(r.src_rect[1]);
+    if (sw <= 0 || sh <= 0) {
+      return false;
+    }
+    return (r.dest_w == 0u || static_cast<uint64_t>(sw) >= static_cast<uint64_t>(r.dest_w)) &&
+           (r.dest_h == 0u || static_cast<uint64_t>(sh) >= static_cast<uint64_t>(r.dest_h));
+  }
+
+  struct FrameSummary {
+    std::unordered_set<uint64_t> resolved;
+    std::unordered_set<uint64_t> full_resolved;
+    std::unordered_set<uint64_t> sampled_before_full_resolve;
+    std::unordered_set<uint64_t> sampled_any;
+    std::unordered_set<uint32_t> pre_evicted_rts;
+    std::unordered_set<uint32_t> post_evicted_rts;
+    uint32_t front_buffer_addr = 0u;
+  };
+
+  static FrameSummary SummarizeFrame(const PendingNativeFrame& f) {
+    FrameSummary s{};
+    s.front_buffer_addr = f.bundle.cmds.front_buffer_addr;
+    for (const EvictResourceCmd& ev : f.pre_evictions) {
+      if (ev.addr_or_handle != 0u &&
+          (ev.kind == EvictResourceCmd::Kind::kRtAddr ||
+           ev.kind == EvictResourceCmd::Kind::kTextureAddr)) {
+        s.pre_evicted_rts.insert(ev.addr_or_handle);
+      }
+    }
+    auto record_post_ev = [&](const std::vector<EvictResourceCmd>& evs) {
+      for (const EvictResourceCmd& ev : evs) {
+        if (ev.addr_or_handle != 0u &&
+            (ev.kind == EvictResourceCmd::Kind::kRtAddr ||
+             ev.kind == EvictResourceCmd::Kind::kTextureAddr)) {
+          s.post_evicted_rts.insert(ev.addr_or_handle);
+        }
+      }
+    };
+    record_post_ev(f.post_evictions);
+    record_post_ev(f.bundle.cmds.evictions);
+
+    auto note_sample = [&](uint32_t addr, bool is_depth) {
+      if (addr == 0u) {
+        return;
+      }
+      const uint64_t key = MakeRtTargetKey(addr, is_depth);
+      s.sampled_any.insert(key);
+      if (!s.full_resolved.contains(key)) {
+        s.sampled_before_full_resolve.insert(key);
+      }
+    };
+
+    const NativeFrameCommands& cmds = f.bundle.cmds;
+    const Native3DFrameData& d3d = f.bundle.d3d;
+    for (const NativeCmdEntry& e : cmds.order) {
+      if (e.type == NativeCmdType::kResolve) {
+        if (e.index >= cmds.resolves.size()) {
+          continue;
+        }
+        const ResolveCmd& r = cmds.resolves[e.index];
+        if (r.dest_tex_addr == 0u) {
+          continue;
+        }
+        const uint64_t key = MakeRtTargetKey(r.dest_tex_addr, r.is_depth);
+        s.resolved.insert(key);
+        if (IsFullDestResolve(r)) {
+          s.full_resolved.insert(key);
+        }
+      } else if (e.type == NativeCmdType::kDraw2D) {
+        if (e.index >= cmds.draws.size()) {
+          continue;
+        }
+        const Draw2DCmd& d = cmds.draws[e.index];
+        for (uint32_t slot = 0u; slot < 3u; ++slot) {
+          note_sample(d.tex_rt_aliases[slot], false);
+        }
+      } else if (e.type == NativeCmdType::kDraw3D) {
+        if (e.index >= d3d.draws_3d.size()) {
+          continue;
+        }
+        const Draw3DCmd& d = d3d.draws_3d[e.index];
+        for (uint32_t slot = 0u; slot < 16u; ++slot) {
+          if (d.ps_textures[slot].rt_alias != 0u) {
+            note_sample(d.ps_textures[slot].rt_alias, d.ps_textures[slot].is_depth_alias);
+          }
+        }
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+          if (d.vs_textures[slot].rt_alias != 0u) {
+            note_sample(d.vs_textures[slot].rt_alias, d.vs_textures[slot].is_depth_alias);
+          }
+        }
+      }
+    }
+    return s;
+  }
+
+  static bool CanDropFrame(size_t idx,
+                           const std::vector<FrameSummary>& summaries,
+                           bool allow_pingpong_drop) {
+    const FrameSummary& cur = summaries[idx];
+    for (uint64_t key : cur.resolved) {
+      const uint32_t addr = static_cast<uint32_t>(key >> 1u);
+      const bool is_depth = (key & 1ull) != 0ull;
+      if (cur.post_evicted_rts.contains(addr)) {
+        continue;
+      }
+      bool covered = false;
+      bool sampled_by_any_later = false;
+      for (size_t j = idx + 1u; j < summaries.size(); ++j) {
+        const FrameSummary& later = summaries[j];
+        if (later.pre_evicted_rts.contains(addr)) {
+          covered = true;
+          break;
+        }
+        if (later.sampled_any.contains(key)) {
+          sampled_by_any_later = true;
+        }
+        if (!allow_pingpong_drop && later.sampled_before_full_resolve.contains(key)) {
+          return false;
+        }
+        if (later.full_resolved.contains(key) || later.post_evicted_rts.contains(addr)) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) {
+        if (!is_depth && addr == cur.front_buffer_addr && !sampled_by_any_later) {
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  void MergeFrameIntoNext(size_t idx) {
+    PendingNativeFrame& older = frames_[idx];
+    PendingNativeFrame& newer = frames_[idx + 1u];
+
+    if (!older.tex_uploads.empty() || !older.buf_uploads.empty()) {
+      std::unordered_set<uint32_t> obsolete_tex;
+      std::unordered_set<uint32_t> obsolete_vb;
+      std::unordered_set<uint32_t> obsolete_ib;
+      auto record_obsolete = [&](const std::vector<EvictResourceCmd>& evs) {
+        for (const EvictResourceCmd& ev : evs) {
+          if (ev.addr_or_handle == 0u) {
+            continue;
+          }
+          if (ev.kind == EvictResourceCmd::Kind::kTextureAddr) {
+            obsolete_tex.insert(ev.addr_or_handle);
+          } else if (ev.kind == EvictResourceCmd::Kind::kVertexBufPhys) {
+            obsolete_vb.insert(ev.addr_or_handle);
+          } else if (ev.kind == EvictResourceCmd::Kind::kIndexBufPhys) {
+            obsolete_ib.insert(ev.addr_or_handle);
+          }
+        }
+      };
+      record_obsolete(older.bundle.cmds.evictions);
+      record_obsolete(older.post_evictions);
+      record_obsolete(newer.pre_evictions);
+
+      if (!obsolete_tex.empty()) {
+        older.tex_uploads.erase(
+            std::remove_if(older.tex_uploads.begin(), older.tex_uploads.end(),
+                           [&](const TextureUploadCmd& u) {
+                             return obsolete_tex.contains(u.phys_addr) ||
+                                    (u.mip_phys_addr != 0u &&
+                                     obsolete_tex.contains(u.mip_phys_addr));
+                           }),
+            older.tex_uploads.end());
+      }
+      if (!obsolete_vb.empty() || !obsolete_ib.empty()) {
+        older.buf_uploads.erase(
+            std::remove_if(older.buf_uploads.begin(), older.buf_uploads.end(),
+                           [&](const BufferUploadCmd& u) {
+                             return u.is_index ? obsolete_ib.contains(u.phys_addr)
+                                               : obsolete_vb.contains(u.phys_addr);
+                           }),
+            older.buf_uploads.end());
+      }
+    }
+
+    // Forward all evictions from older ahead of newer.pre_evictions and deduplicate.
+    std::vector<EvictResourceCmd> merged_pre = std::move(older.pre_evictions);
+    AppendEvictions(merged_pre, std::move(older.bundle.cmds.evictions));
+    AppendEvictions(merged_pre, std::move(older.post_evictions));
+    AppendEvictions(merged_pre, std::move(newer.pre_evictions));
+    DeduplicateEvictions(merged_pre);
+    newer.pre_evictions = std::move(merged_pre);
+
+    // Coalesce surviving older uploads ahead of newer uploads (newer wins on duplicate keys).
+    if (!older.tex_uploads.empty()) {
+      CoalesceTextureUploads(older.tex_uploads, std::move(newer.tex_uploads));
+      newer.tex_uploads = std::move(older.tex_uploads);
+    }
+    if (!older.buf_uploads.empty()) {
+      CoalesceBufferUploads(older.buf_uploads, std::move(newer.buf_uploads));
+      newer.buf_uploads = std::move(older.buf_uploads);
+    }
+
+    frames_.erase(frames_.begin() + static_cast<ptrdiff_t>(idx));
+  }
+
+  void Compact() {
+    auto rebuild_summaries = [&]() {
+      std::vector<FrameSummary> summaries;
+      summaries.reserve(frames_.size());
+      for (const PendingNativeFrame& f : frames_) {
+        summaries.push_back(SummarizeFrame(f));
+      }
+      return summaries;
+    };
+
+    // Pass 1: strictly lossless compaction (never drops one-shot or read-before-resolve RTs).
+    while (frames_.size() > 1u) {
+      const std::vector<FrameSummary> summaries = rebuild_summaries();
+      bool merged = false;
+      for (size_t i = 0u; i + 1u < frames_.size(); ++i) {
+        if (CanDropFrame(i, summaries, /*allow_pingpong_drop=*/false)) {
+          MergeFrameIntoNext(i);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        break;
+      }
+    }
+
+    // Pass 2: if ping-pong chains exceed kMaxPendingFrames (e.g., during a long minimize),
+    // compact oldest superseded ping-pong frames while still protecting one-shot RTs.
+    while (frames_.size() > kMaxPendingFrames) {
+      const std::vector<FrameSummary> summaries = rebuild_summaries();
+      bool merged = false;
+      for (size_t i = 0u; i + 1u < frames_.size(); ++i) {
+        if (CanDropFrame(i, summaries, /*allow_pingpong_drop=*/true)) {
+          MergeFrameIntoNext(i);
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) {
+        break;
+      }
+    }
+
+    // Pass 3: hard OOM cap if an unusual workload queues > kHardMaxPendingFrames unique RTs.
+    while (frames_.size() > kHardMaxPendingFrames) {
+      MergeFrameIntoNext(0u);
+    }
+  }
+
+  std::deque<PendingNativeFrame> frames_{};
+  std::vector<EvictResourceCmd> orphan_evictions_{};
 };
 
 }  // namespace doa4::native_render

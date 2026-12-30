@@ -102,6 +102,8 @@ class Doa4NativeBackend {
                     std::vector<BufferUploadCmd>& buf_uploads,
                     std::vector<EvictResourceCmd>& prior_evictions,
                     std::vector<EvictResourceCmd>& post_evictions);
+  void ExecuteEvictionsOnly(std::vector<EvictResourceCmd>& evictions);
+  void TrimIdlePools();
   bool BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
                        SDL_GPUTexture* swapchain,
                        uint32_t swap_w,
@@ -150,6 +152,7 @@ class Doa4NativeBackend {
     uint64_t approx_bytes = 0;
     uint64_t last_used_frame = 0;
     uint32_t usage = 0;
+    bool needs_init_clear = false;
   };
 
   struct CachedBuffer {
