@@ -365,9 +365,9 @@ void DrawStageTierOverlay(PPCContext& ctx, uint8_t* base, const std::optional<st
   StoreFloat(base, kUiScaleYAddr, 1.0f);
 
   if (native_title_text) {
-    // Replaces the native Stage Select title sprite (0x82C78258 at (443, 472), 393x32 -> center (640, 488))
-    // directly with clean shadowed DOA4 font text and no box UI.
-    DrawText16(ctx, base, native_title_text, 640.0f, 488.0f, 0xFFFFFFFFu, 0.84f, 560.0f);
+    // Fallback text title when Sheet 8 retail-font DOA2U title banner sprites are not installed (or for an
+    // online shared-select opponent still viewing Row 0).
+    DrawText16(ctx, base, native_title_text, 640.0f, 488.0f, 0xFFFFFFFFu, 0.68f, 560.0f);
   }
 
   if (badge) {

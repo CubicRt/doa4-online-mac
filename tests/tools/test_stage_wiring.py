@@ -376,7 +376,7 @@ class StageWiring(unittest.TestCase):
                         used.setdefault(fn, set()).add(name)
         # start-up and the import, pure ID proxy, restore of saved byte, volume, and end of the program
         free = {"Install", "SetStageProcess", "StageProcess", "StagesTestProcess", "LocalStageDigests",
-                "SetStageThumbSprites",
+                "SetStageThumbSprites", "SetStageTitleSprites",
                 "ComputeRoomSharedStages", "BaseDoa2uStageId", "IsDoa2uMatchStageId",
                 "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd",
                 "SetHostSeVolume", "StopSounds", "LoadStageSet", "ReadStageManifest", "StageTexturesOf",
@@ -385,7 +385,7 @@ class StageWiring(unittest.TestCase):
         gated = set(used) - free
         self.assertEqual(sorted(gated), sorted([*self.FUNCTIONS_RESTORE, *self.FUNCTIONS_ASK]))
         self.assertEqual(declared - gated, {"Install", "SetStageProcess", "LocalStageDigests", "RestoreTatami",
-                                            "SetStageThumbSprites",
+                                            "SetStageThumbSprites", "SetStageTitleSprites",
                                             "StageSelectBannerProxy", "OnOnlineRoomSelectionEnd", "SetHostSeVolume",
                                             "StopSounds", "SnapshotRollbackState", "ActiveTierForRollback",
                                             "RestoreRollbackHostState", "SyncRestoredGuestStage"})

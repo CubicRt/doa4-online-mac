@@ -363,13 +363,22 @@ struct SeaSpecialState {
 };
 SeaSpecialState g_sea_special{};
 
-// Registered Sheet 8 thumbnail sprite IDs for DOA2U stages (populated once at startup by SetUpStageThumbs).
+// Registered Sheet 8 thumbnail & retail-font title sprite IDs for DOA2U stages (populated once at startup).
 std::vector<std::pair<uint8_t, uint32_t>> g_stage_thumb_sprites;
+std::vector<std::pair<uint8_t, uint32_t>> g_stage_title_sprites;
 
 uint32_t LookupStageThumbSprite(uint8_t virtual_id) {
   const uint8_t base_id = BaseDoa2uStageId(virtual_id);
   for (const auto& [vid, spr] : g_stage_thumb_sprites) {
     if (vid == base_id) return spr;
+  }
+  return 0u;
+}
+
+uint32_t LookupStageTitleSprite(uint8_t virtual_id) {
+  const uint8_t key = IsDoa2uRandomStageId(virtual_id) ? kVirtualStageDoa2uRandom : BaseDoa2uStageId(virtual_id);
+  for (const auto& [vid, spr] : g_stage_title_sprites) {
+    if (vid == key) return spr;
   }
   return 0u;
 }
@@ -939,7 +948,8 @@ bool ActivateVirtualStageFiles(uint8_t* base, uint8_t virtual_id, bool for_previ
   if (for_preview && BaseDoa2uStageId(virtual_id) == kVirtualFrozenPeaksUpper) {
     g_active_tier = g_selected_start_tier;
   }
-  if (g_swap.SetFiles(base, slot->tpr_file_id, slot->dat_file_id)) {
+  const bool files_changed = g_swap.SetFiles(base, slot->tpr_file_id, slot->dat_file_id);
+  if (files_changed) {
     REXLOG_INFO("[doa4][DOA2U_STAGES] {} virtual {:#04x} -> {} (tpr={}, dat={})",
                 for_preview ? "Preview" : "Selected", unsigned(virtual_id), slot->name,
                 slot->tpr_file_id, slot->dat_file_id);
@@ -950,7 +960,14 @@ bool ActivateVirtualStageFiles(uint8_t* base, uint8_t virtual_id, bool for_previ
       base[kPreviewStageAddr] = 0xFFu;
     }
     g_last_preview_virtual_id = virtual_id;
-    ClearDynamicParticles();
+    StopAmbientLoopSfx();
+    LeaveStageSfx();
+    // Only reset particles immediately when staying on the same stage files (e.g. Frozen Peaks tier/weather toggle).
+    // When switching to different stage files (e.g. New Zack Island -> Aquarium), keep the outgoing preview intact
+    // until sub_8255AB40 swaps in the newly loaded stage cleanly.
+    if (!files_changed) {
+      ClearDynamicParticles();
+    }
   }
   return true;
 }
@@ -2499,30 +2516,31 @@ void UpdateDynamicParticles(uint8_t* base) {
     }
   }
 
-  // 2b. Ambient looping environment audio (BC ocean surf/gulls + GL1/GL2 alpine/blizzard wind 0x1A41C0!)
-  if (g_active_stage_kind == 1u && !sim_paused) {
+  // 2b. Dynamic GL1 Blizzard fog gust pulsing (visual, runs in preview & fight) + Ambient looping environment audio
+  //     (in fights only — matching DOA4 retail, which never loads or plays stage ambient SFX during Stage Select preview).
+  if (g_active_stage_kind == 1u && !sim_paused && g_active_tier == 0u && !g_gl1_clear_weather &&
+      !resim && g_swap.rows_held) {
+    const uint32_t aqu_fog = kStageFogTable + static_cast<uint32_t>(g_aqu_stage_id) * kStageFogStride;
+    const float pulse = 0.5f + 0.5f * std::sin(t * 0.48f) * std::cos(t * 0.23f);
+    StoreBeFloat(base, aqu_fog + 16u, 98.0f + 46.0f * (1.0f - pulse));
+    StoreBeFloat(base, aqu_fog + 32u, 12.3f + 8.5f * (1.0f - pulse));
+    StoreBeFloat(base, aqu_fog + 36u, 0.48f + 0.18f * pulse);
+  }
+  if (in_fight && g_active_stage_kind == 1u && !sim_paused) {
     const float cam_d = std::sqrt(eye[0] * eye[0] + eye[2] * eye[2]);
     const float dist_atten = 1.0f / (1.0f + std::max(0.0f, cam_d - 6.0f) * 0.045f);
     const float gust = 0.82f + 0.18f * std::sin(t * 0.58f) + 0.10f * std::sin(t * 1.37f);
     if (g_active_tier == 0u && !g_gl1_clear_weather) {
-      SetAmbientLoopSfx(CustomSfxId::kGlWindBlizzard, (in_fight ? 0.56f : 0.34f) * dist_atten * gust);
-      // Dynamic GL1 Blizzard fog gust pulsing (our own numbers)
-      if (!resim && g_swap.rows_held) {
-        const uint32_t aqu_fog = kStageFogTable + static_cast<uint32_t>(g_aqu_stage_id) * kStageFogStride;
-        const float pulse = 0.5f + 0.5f * std::sin(t * 0.48f) * std::cos(t * 0.23f);
-        StoreBeFloat(base, aqu_fog + 16u, 98.0f + 46.0f * (1.0f - pulse));
-        StoreBeFloat(base, aqu_fog + 32u, 12.3f + 8.5f * (1.0f - pulse));
-        StoreBeFloat(base, aqu_fog + 36u, 0.48f + 0.18f * pulse);
-      }
+      SetAmbientLoopSfx(CustomSfxId::kGlWindBlizzard, 0.56f * dist_atten * gust);
     } else if (g_active_tier == 1u && g_fp_select_mode == 0u) {
       // Carried-over blizzard howling down through Blue Cave ceiling opening
-      SetAmbientLoopSfx(CustomSfxId::kGlWindBlizzard, (in_fight ? 0.36f : 0.24f) * dist_atten * gust);
+      SetAmbientLoopSfx(CustomSfxId::kGlWindBlizzard, 0.36f * dist_atten * gust);
     } else {
       // Calm Clear Alpine breeze (GL1 Clear) or hollow glacial cavern draft (GL2 Clear)
-      SetAmbientLoopSfx(CustomSfxId::kGlWindCave, (in_fight ? 0.34f : 0.22f) * dist_atten);
+      SetAmbientLoopSfx(CustomSfxId::kGlWindCave, 0.34f * dist_atten);
     }
-  } else if (g_active_stage_kind == 2u && !sim_paused) {
-    SetAmbientLoopSfx(CustomSfxId::kBcSurfLoop, in_fight ? 0.58f : 0.36f);
+  } else if (in_fight && g_active_stage_kind == 2u && !sim_paused) {
+    SetAmbientLoopSfx(CustomSfxId::kBcSurfLoop, 0.58f);
     g_bc_gull_sfx_cd -= dt;
     if (g_bc_gull_sfx_cd <= 0.0f) {
       const bool alt = ((g_particle_frame / 19u) & 1u) != 0u;
@@ -6428,6 +6446,9 @@ uint32_t BuildDoa2uRowBuffer(PPCContext& ctx, uint8_t* base) {
       base[dst + 0u] = kVirtualStageDoa2uRandom;
       DOA4_RB_ANNOUNCE(base + dst + 1u, 1u);
       base[dst + 1u] = 1u;  // selectable in Tag / Team too
+      if (const uint32_t real_title = LookupStageTitleSprite(vid); real_title != 0u) {
+        StoreBe32(base, dst + 8u, real_title);
+      }
       StoreBe32(base, dst + 0x0Cu, 3u);
       continue;
     }
@@ -6452,6 +6473,9 @@ uint32_t BuildDoa2uRowBuffer(PPCContext& ctx, uint8_t* base) {
     }
     if (const uint32_t real_thumb = LookupStageThumbSprite(vid); real_thumb != 0u) {
       StoreBe32(base, dst + 4u, real_thumb);
+    }
+    if (const uint32_t real_title = LookupStageTitleSprite(vid); real_title != 0u) {
+      StoreBe32(base, dst + 8u, real_title);
     }
     StoreBe32(base, dst + 0x0Cu, 3u);  // selectable!
   }
@@ -6733,11 +6757,18 @@ void SetStageThumbSprites(const std::vector<std::pair<uint8_t, uint32_t>>& sprit
   g_stage_thumb_sprites = sprites;
 }
 
+void SetStageTitleSprites(const std::vector<std::pair<uint8_t, uint32_t>>& sprites) {
+  g_stage_title_sprites = sprites;
+}
+
 const char16_t* StageSelectTitleText(const uint8_t* base, uint8_t raw_stage) {
   if (base == nullptr || NoStages() || !g_swap.valid || !StagesAllowedNow(base)) return nullptr;
-  if (IsDoa2uRandomStageId(raw_stage)) return u"DOA2U RANDOM";
+  // When our DOA2U row is active and a native retail-font Sheet 8 title banner sprite is installed for this
+  // stage, sub_82538438 draws it directly through 0x82C78258 (no DrawText16 fallback needed).
+  if (g_swap.ListIsOurs(base) && LookupStageTitleSprite(raw_stage) != 0u) return nullptr;
+  if (IsDoa2uRandomStageId(raw_stage)) return u"DOA2U  RANDOM";
   if (const auto spec = LookupVirtualStage(raw_stage)) return spec->title_text;
-  if (IsDoa2uMatchStageId(raw_stage)) return u"DOA2U STAGE";
+  if (IsDoa2uMatchStageId(raw_stage)) return u"DOA2U  STAGE";
   return nullptr;
 }
 
@@ -6850,6 +6881,8 @@ bool OnStagePreview(PPCContext& ctx, uint8_t* base) {
     return false;
   }
   g_in_stage_select = true;
+  StopAmbientLoopSfx();
+  LeaveStageSfx();
   if (IsDoa2uRandomStageId(req)) {
     DOA4_RB_ANNOUNCE(base + kPreviewSlotWantedAddr, 1u);
     base[kPreviewSlotWantedAddr] = 0u;
@@ -6882,11 +6915,18 @@ bool OnStagePreview(PPCContext& ctx, uint8_t* base) {
 
 bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3], float target[3], float& fov_rad) {
   if (NoStages() || !g_swap.valid || !StagesAllowedNow(base)) return false;
-  const uint8_t vid = IsDoa2uMatchStageId(g_last_preview_virtual_id)
-                          ? g_last_preview_virtual_id
-                          : static_cast<uint8_t>(LoadBe32(base, kSelectedStageAddr) & 0xFFu);
-  if (!IsDoa2uMatchStageId(vid)) return false;
-  if (vid == kVirtualFrozenPeaksLower) {
+  // Drive the custom preview camera strictly from the stage ACTUALLY loaded in the displayed slot,
+  // not the cursor's pending virtual ID, so moving New Zack Island -> The Aquarium never snaps the
+  // camera to Aquarium's low pose while New Zack Island's beach is still on screen during async load.
+  constexpr uint32_t kDatTable = 0x831A64E4u;
+  const uint8_t slot = base[kCurSlotAddr];
+  if (slot >= 2u || base[kStageIdTableAddr + slot] != g_aqu_stage_id) return false;
+  const uint32_t dat_ptr = LoadBe32(base, kDatTable + slot * 4u);
+  if (dat_ptr == 0u || !IsGuestRwMapped(dat_ptr, 0x40u) || LoadBe32(base, dat_ptr + 0x04u) != 0x44325543u) {
+    return false;
+  }
+  const uint32_t loaded_kind = LoadBe32(base, dat_ptr + 0x38u);
+  if (loaded_kind == 1u && g_active_tier == 1u) {
     // Orbit gently inside GL2's ice cavern so Stage Select previews the frozen floor & glowing ice crystal!
     const float ang = static_cast<float>(tick) * 0.0045f + 0.85f;
     eye[0] = 1.0f + std::cos(ang) * 5.2f;
@@ -6898,7 +6938,7 @@ bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3]
     fov_rad = 0.68f;
     return true;
   }
-  if (BaseDoa2uStageId(vid) == kVirtualAquarium) {
+  if (loaded_kind == 3u) {
     // Showcase the grand underwater glass dome, red tunnel staircase, dolphin pillars & swimming marine life!
     const float ang = std::sin(static_cast<float>(tick) * 0.0042f) * 0.52f;
     eye[0] = std::sin(ang) * 5.8f;
@@ -8938,6 +8978,10 @@ REX_HOOK_RAW(sub_82403200) {
   }
   static uint8_t s_scene = 0xFFu;
   const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];
+  if (scene != s_scene && scene != 4u) {
+    doa4::doa2u_stages::StopAmbientLoopSfx();
+    doa4::doa2u_stages::LeaveStageSfx();
+  }
   if (scene != s_scene && (scene == 1u || scene == 2u)) doa4::doa2u_stages::RestoreTatami(base);
   s_scene = scene;
   __imp__sub_82403200(ctx, base);

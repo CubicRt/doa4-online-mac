@@ -1237,6 +1237,8 @@ src/doa4_doa2u_stages.cpp|base[kStageIdTableAddr + slot] = g_aqu_stage_id;|1|ann
 src/doa4_doa2u_stages.cpp|const uint8_t* const a = base + kStageSlotsAddr;|1|read|read-only pointer into guest memory
 src/doa4_doa2u_stages.cpp|header != 0u && IsGuestRwMapped(header + 0x24Fu, 1u) ? unsigned(base[header + 0x24Fu]) : 0xFFu,|1|read|guest memory read
 src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|5|read|guest memory read
+src/doa4_doa2u_stages.cpp|const uint8_t slot = base[kCurSlotAddr];|6|read|guest memory read
+src/doa4_doa2u_stages.cpp|if (slot >= 2u || base[kStageIdTableAddr + slot] != g_aqu_stage_id) return false;|1|read|guest memory read
 src/doa4_doa2u_stages.cpp|const uint8_t stage = slot < 2u ? base[kStageIdTableAddr + slot] : uint8_t(0xFFu);|1|read|guest memory read
 src/doa4_doa2u_vbuf_ring.h|if (std::memcmp(base + e->src, base + Slot(*e, e->cur), e->size) != 0) Show(base, *e, (e->cur + 1u) % kSlots);|1|read|compare guest memory bytes
 src/doa4_doa2u_vbuf_ring.h|DOA4_RB_ANNOUNCE(base + Slot(e, slot), e.size);|1|not-a-write|announce of the next line

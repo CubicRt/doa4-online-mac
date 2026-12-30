@@ -35,6 +35,11 @@ inline constexpr uint32_t kDoa2uCropHeight = 64u;
 inline constexpr uint32_t kAppendedTexWidth = 256u;
 inline constexpr uint32_t kAppendedTexHeight = 128u;
 inline constexpr uint32_t kAppendedPairBytes = 0x10000u;  // 0x8000 k_8 image + 0x8000 8888 palette
+inline constexpr uint32_t kTitleBannerWidth = 393u;
+inline constexpr uint32_t kTitleBannerHeight = 32u;
+inline constexpr uint32_t kTitleAtlasWidth = 512u;
+inline constexpr uint32_t kTitleAtlasHeight = 128u;       // holds up to 4 stacked 393x32 title banners
+inline constexpr uint32_t kTitleAtlasPairBytes = 0x18000u; // 0x10000 512x128 k_8 image + 0x8000 8888 palette
 
 // Verified Sheet 8 guest addresses in default.xex.
 inline constexpr uint32_t kSheet8Index = 8u;
@@ -71,6 +76,19 @@ inline constexpr std::array<StageThumbSpec, 3> kThumbSpecs = {{
     {"aquarium", 0x44u, 14u, false, 25u, false},
 }};
 
+struct StageTitleSpec {
+  uint8_t virtual_base_id = 0u;
+  std::string_view text;
+};
+
+// Stage Select banner titles composed at startup directly from DOA4's own Sheet 8 pair-1 font glyphs and palette.
+inline constexpr std::array<StageTitleSpec, 4> kTitleSpecs = {{
+    {0x7Eu, "DOA2U RANDOM"},
+    {0x40u, "FROZEN PEAKS"},
+    {0x43u, "NEW ZACK ISLAND"},
+    {0x44u, "THE AQUARIUM"},
+}};
+
 // Matches either canonical stage names ("frozen_peaks", "new_zack_island", "aquarium") or legacy dev folder names.
 const StageThumbSpec* LookupThumbSpecByName(std::string_view name);
 
@@ -95,15 +113,23 @@ void QuantizeThumb(std::span<const Rgba> rgba_160x96, std::array<Rgba, 256>* out
 std::string AppendThumbsToStageXpr(std::vector<uint8_t>* xpr, std::span<const std::vector<Rgba>> thumbs_160x96,
                                    uint32_t* out_first_img_idx);
 
+// Appends one 512x128 k_8 + 256x1 8888 TX2D pair to a DOA4 spStgN.xpr or spStgW.xpr buffer holding up to 4
+// centered 393x32 Stage Select title banners composed directly from the sheet's own pair-1 retail font & palette.
+// Returns "" on success and sets *out_banner_img_idx to the appended texture-pair index.
+std::string AppendTitleBannersToStageXpr(std::vector<uint8_t>* xpr, std::span<const StageTitleSpec> specs,
+                                         uint32_t* out_banner_img_idx);
+
 struct ThumbBuildResult {
   std::shared_ptr<const afs::Overlay> overlay;
-  std::vector<uint8_t> virtual_base_ids;  // order matches appended records 0x0008002D + k
+  std::vector<uint8_t> virtual_base_ids;   // order matches appended thumbnail records 0x0008002D + k
+  std::vector<uint8_t> title_virtual_ids;  // order matches appended title banner records after thumbnails
   uint32_t new_xpr_size = 0u;
+  std::string thumb_warning;               // non-fatal note if thumbnails fell back while titles still composed
   std::string error;
 };
 
 // Builds a spr.afs overlay (composed over `over` if non-null, else `<game_root>/spr.afs`) with real DOA2U thumbnails
-// appended to entries 16 (spStgN.xpr) and 17 (spStgW.xpr) for all recognized stages in `listed_stage_names`.
+// and retail-font DOA2U stage title banners appended to entries 16 (spStgN.xpr) and 17 (spStgW.xpr).
 ThumbBuildResult BuildStageThumbOverlay(const std::filesystem::path& game_root,
                                         const std::filesystem::path& doa2u_source,
                                         std::span<const std::string> listed_stage_names,
@@ -111,10 +137,12 @@ ThumbBuildResult BuildStageThumbOverlay(const std::filesystem::path& game_root,
 
 using AllocFn = std::function<uint32_t(uint32_t)>;
 
-// Extends Sheet 8's guest sprite-rect table, texture-plane table, entry count, and slot size for `count` appended
-// thumbnails (`new_xpr_size` bytes). Returns "" on success and fills *out_sprites with (virtual_base_id, sprite_id).
+// Extends Sheet 8's guest sprite-rect table, texture-plane table, entry count, and slot size for appended
+// thumbnails and optional retail-font title banners (`new_xpr_size` bytes). Returns "" on success.
 std::string InstallSheet8Extension(const GuestBytes& guest, const AllocFn& alloc,
                                    std::span<const uint8_t> virtual_base_ids, uint32_t new_xpr_size,
-                                   std::vector<std::pair<uint8_t, uint32_t>>* out_sprites);
+                                   std::vector<std::pair<uint8_t, uint32_t>>* out_sprites,
+                                   std::span<const uint8_t> title_virtual_ids = {},
+                                   std::vector<std::pair<uint8_t, uint32_t>>* out_title_sprites = nullptr);
 
 }  // namespace doa4::doa2u_thumbs

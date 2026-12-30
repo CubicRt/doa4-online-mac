@@ -137,19 +137,57 @@ std::vector<uint8_t> BuildSyntheticSheet8Xpr() {
     PutBe32(d + 8u, 0xFFFF0000u);
     PutBe32(d + 12u, 0xFFFF0000u);
     PutBe32(d + 16u, 0x82000002u);
-    if ((i & 1u) == 0u) {
-      // k_8 256x256 at offset (i/2) * 0x18000 (fits cleanly inside 0x18A000)
-      const uint32_t doff = (i / 2u) * 0x18000u;
+    if (i == 2u) {
+      // pair 1: retail 512x512 k_8 stage title sheet at offset 0x28000 (0x40000 bytes)
+      PutBe32(d + 16u, 0x84000002u);
+      PutBe32(d + 20u, 0x00028000u | 0x02u);
+      PutBe32(d + 24u, (511u << 13) | 511u);
+      PutBe32(d + 28u, 0x00001400u);
+    } else if (i == 3u) {
+      // pair 1 palette: 256x1 8888 endian=2 at offset 0x68000 (0x8000 bytes)
+      PutBe32(d + 20u, 0x00068000u | 0x86u);
+      PutBe32(d + 24u, 0x000000FFu);
+      PutBe32(d + 28u, 0x00000C14u);
+    } else if ((i & 1u) == 0u) {
+      // k_8 256x256 at offset 0x70000 + ((i/2) - 2) * 0x10000 (fits cleanly inside 0x18A000)
+      const uint32_t doff = (i == 0u) ? 0x00000000u : (0x00070000u + ((i / 2u) - 2u) * 0x10000u);
       PutBe32(d + 20u, doff | 0x02u);
       PutBe32(d + 24u, (255u << 13) | 255u);
       PutBe32(d + 28u, 0x00001400u);
     } else {
-      const uint32_t poff = (i / 2u) * 0x18000u + 0x10000u;
+      const uint32_t poff = (i == 1u) ? 0x00020000u : (0x00070000u + ((i / 2u) - 2u) * 0x10000u + 0x8000u);
       PutBe32(d + 20u, poff | 0x86u);
       PutBe32(d + 24u, 0x000000FFu);
       PutBe32(d + 28u, 0x00000C14u);
     }
     PutBe32(d + 36u, 0x00000200u);
+  }
+  // Seed pair 1 palette: index 0 = transparent, 1..127 = black shadow alpha, 128..255 = bright white glyph!
+  const size_t data_base = size_t(12u) + kHdrSz;
+  uint8_t* p1_pal = b.data() + data_base + 0x68000u;
+  for (uint32_t c = 1u; c < 256u; ++c) {
+    const uint32_t at = TiledOffset(c, 0u, 256u, 2u);
+    if (c < 128u) {
+      p1_pal[at + 0u] = static_cast<uint8_t>(c * 2u);  // A
+      p1_pal[at + 1u] = 0u;
+      p1_pal[at + 2u] = 0u;
+      p1_pal[at + 3u] = 0u;
+    } else {
+      const uint8_t lum = static_cast<uint8_t>((c - 128u) * 2u + 1u);
+      p1_pal[at + 0u] = 255u;
+      p1_pal[at + 1u] = lum;
+      p1_pal[at + 2u] = lum;
+      p1_pal[at + 3u] = lum;
+    }
+  }
+  // Paint synthetic glyph pixels across rows 0..15 of pair 1 so retail cuts find bright ink.
+  uint8_t* p1_img = b.data() + data_base + 0x28000u;
+  for (uint32_t row = 0u; row < 16u; ++row) {
+    for (uint32_t y = 5u; y < 21u; ++y) {
+      for (uint32_t x = 50u; x < 340u; ++x) {
+        p1_img[TiledOffset(x, row * 32u + y, 512u, 0u)] = 255u;
+      }
+    }
   }
   return b;
 }
@@ -226,6 +264,37 @@ void TestAppendXpr2AndQuantize() {
   const uint8_t center_idx = xpr[data_base + img_off + TiledOffset(80u, 48u, 256u, 0u)];
   CHECK(center_idx != 0u);
   CHECK(xpr[data_base + pal_off + TiledOffset(center_idx, 0u, 256u, 2u)] == 255u);
+
+  // Append retail-font DOA2U title banners on top of the 3 thumbnails (pair 18 = res[36], res[37])!
+  uint32_t banner_img = 0u;
+  const std::string terr = AppendTitleBannersToStageXpr(&xpr, kTitleSpecs, &banner_img);
+  CHECK(terr.empty());
+  CHECK(banner_img == 18u);
+  CHECK(xpr.size() == orig_size + 3u * kAppendedPairBytes + kTitleAtlasPairBytes);
+  CHECK(Be32(xpr.data() + 4u) == 0xFF4u);  // still fits in existing 4 KiB header!
+  CHECK(Be32(xpr.data() + 12u) == 38u);    // 30 + 6 thumbs + 2 title banner atlas
+  const uint32_t r36_ro = Be32(xpr.data() + 16u + 36u * 16u + 4u);
+  const uint32_t b_dw0 = Be32(xpr.data() + 12u + r36_ro + 16u);
+  const uint32_t b_dw1 = Be32(xpr.data() + 12u + r36_ro + 20u);
+  const uint32_t b_dw2 = Be32(xpr.data() + 12u + r36_ro + 24u);
+  CHECK(b_dw0 == 0x84000002u);  // 512-wide pitch
+  CHECK((b_dw1 & 0x3Fu) == 0x02u);
+  CHECK(((b_dw2 & 0x1FFFu) + 1u) == kTitleAtlasWidth);
+  CHECK((((b_dw2 >> 13) & 0x1FFFu) + 1u) == kTitleAtlasHeight);
+  // Every one of the 4 stacked 393x32 banner rows must have visible ink inside x=[100..300], y=[4..22]
+  const uint32_t b_img_off = b_dw1 & 0xFFFFF000u;
+  for (uint32_t row = 0u; row < 4u; ++row) {
+    bool has_ink = false;
+    for (uint32_t y = 4u; y < 22u && !has_ink; ++y) {
+      for (uint32_t x = 100u; x < 300u; ++x) {
+        if (xpr[data_base + b_img_off + TiledOffset(x, row * 32u + y, 512u, 0u)] != 0u) {
+          has_ink = true;
+          break;
+        }
+      }
+    }
+    CHECK(has_ink);
+  }
 }
 
 void TestSheet8Extension() {
@@ -269,28 +338,43 @@ void TestSheet8Extension() {
   };
 
   const std::array<uint8_t, 3> vids = {0x40u, 0x43u, 0x44u};
+  const std::array<uint8_t, 4> title_vids = {0x7Eu, 0x40u, 0x43u, 0x44u};
   std::vector<std::pair<uint8_t, uint32_t>> sprites;
-  const uint32_t new_xpr_size = kSheet8OrigSlotSize + 3u * kAppendedPairBytes;
-  const std::string err = InstallSheet8Extension(guest, alloc, vids, new_xpr_size, &sprites);
+  std::vector<std::pair<uint8_t, uint32_t>> title_sprites;
+  const uint32_t new_xpr_size = kSheet8OrigSlotSize + 3u * kAppendedPairBytes + kTitleAtlasPairBytes;
+  const std::string err =
+      InstallSheet8Extension(guest, alloc, vids, new_xpr_size, &sprites, title_vids, &title_sprites);
   CHECK(err.empty());
   CHECK(sprites.size() == 3u);
   CHECK(sprites[0].first == 0x40u && sprites[0].second == 0x0008002Du);
   CHECK(sprites[1].first == 0x43u && sprites[1].second == 0x0008002Eu);
   CHECK(sprites[2].first == 0x44u && sprites[2].second == 0x0008002Fu);
+  CHECK(title_sprites.size() == 4u);
+  CHECK(title_sprites[0].first == 0x7Eu && title_sprites[0].second == 0x00080030u);
+  CHECK(title_sprites[1].first == 0x40u && title_sprites[1].second == 0x00080031u);
+  CHECK(title_sprites[2].first == 0x43u && title_sprites[2].second == 0x00080032u);
+  CHECK(title_sprites[3].first == 0x44u && title_sprites[3].second == 0x00080033u);
 
   const uint32_t new_rects = get32(kSheet8RectsPtrAddr);
   const uint32_t new_planes = get32(kSheet8PlanesPtrAddr);
   CHECK(new_rects >= 0x84000000u && new_planes >= 0x84000000u && new_rects != new_planes);
-  CHECK(get16(kSheet8EntryCountAddr) == 18u);
+  CHECK(get16(kSheet8EntryCountAddr) == 19u);  // 15 retail + 3 thumbs + 1 title banner atlas
   CHECK(get32(kSheet8SlotSizeAddr) == new_xpr_size);
   // Original record 44 preserved
   CHECK(get16(new_rects + 44u * 12u + 4u) == 250u);
-  // Appended record 45..47 point at 160x96 on sheet 8 img 15..17
+  // Appended records 45..47 point at 160x96 on sheet 8 img 15..17
   for (uint32_t k = 0u; k < 3u; ++k) {
     const uint32_t r = new_rects + (45u + k) * 12u;
     CHECK(get16(r + 0u) == 0u && get16(r + 2u) == 0u);
     CHECK(get16(r + 4u) == 160u && get16(r + 6u) == 96u);
     CHECK(get16(r + 8u) == 8u && get16(r + 10u) == 15u + k);
+  }
+  // Appended records 48..51 point at 393x32 strips on sheet 8 img 18
+  for (uint32_t j = 0u; j < 4u; ++j) {
+    const uint32_t r = new_rects + (48u + j) * 12u;
+    CHECK(get16(r + 0u) == 0u && get16(r + 2u) == j * 32u);
+    CHECK(get16(r + 4u) == 393u && get16(r + 6u) == (j + 1u) * 32u);
+    CHECK(get16(r + 8u) == 8u && get16(r + 10u) == 18u);
   }
   // Second call fails cleanly (tables already mutated from retail values)
   std::vector<std::pair<uint8_t, uint32_t>> sprites2;

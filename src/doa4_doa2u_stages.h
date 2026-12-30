@@ -44,8 +44,9 @@ std::vector<StageDigest> LocalStageDigests();
 // nothing of ours is there. Main thread only.
 void RestoreTatami(uint8_t* base);
 
-// Startup-only registration of extended Sheet 8 thumbnail sprite IDs (virtual_base_id -> 0x0008002D + k).
+// Startup-only registration of extended Sheet 8 thumbnail & retail-font title sprite IDs.
 void SetStageThumbSprites(const std::vector<std::pair<uint8_t, uint32_t>>& sprites);
+void SetStageTitleSprites(const std::vector<std::pair<uint8_t, uint32_t>>& sprites);
 
 // Called from the game's other hooks for Stage Select, online room setup, the fight's start, and the cameras.
 void OnStageListInit(PPCContext& ctx, uint8_t* base);

@@ -2096,21 +2096,21 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 doa4::prompts::kSprBase, doa4::prompts::kSprCmdlst, notes.empty() ? "" : " (in part: see above)");
   }
 
-  // Real DOA2U Stage Select cards (doa4_doa2u_stage_thumbs.h): reads spStgsel.xpr from the player's DOA2U copy,
-  // appends rounded-corner 160x96 thumbnails into Sheet 8 (spStgN.xpr / spStgW.xpr) over title_spr_, and extends
-  // Sheet 8's guest sprite/plane tables. Any failure leaves spr.afs and Sheet 8 untouched.
+  // Real DOA2U Stage Select cards & retail-font title banners (doa4_doa2u_stage_thumbs.h): reads spStgsel.xpr from
+  // the player's DOA2U copy (when configured), composes retail-font title banners from DOA4's own Sheet 8 pair-1,
+  // appends them to Sheet 8 (spStgN.xpr / spStgW.xpr) over title_spr_, and extends Sheet 8's guest sprite/plane tables.
   void SetUpStageThumbs(rex::kernel::TitleRuntime& title) {
     if (stages_listed_.names.empty() || doa4::np::Online() || doa4::vanilla::Running()) return;
     const std::filesystem::path doa2u_source = doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa2u_source"));
-    if (doa2u_source.empty()) {
-      REXLOG_INFO("[doa4][DOA2U_STAGES] Stage Select thumbnails skipped: no doa4_doa2u_source configured");
-      return;
-    }
     const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
     doa4::doa2u_thumbs::ThumbBuildResult built =
         doa4::doa2u_thumbs::BuildStageThumbOverlay(game_root, doa2u_source, stages_listed_.names, title_spr_);
+    if (!built.thumb_warning.empty()) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select thumbnails skipped ({}); keeping fallback cards",
+                  built.thumb_warning);
+    }
     if (!built.overlay || !built.error.empty()) {
-      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select thumbnails not composed ({}); keeping fallback cards",
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 assets not composed ({}); keeping fallbacks",
                   built.error.empty() ? "unknown error" : built.error);
       return;
     }
@@ -2122,22 +2122,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         guest_.ReadBe32(doa4::doa2u_thumbs::kSheet8PlanesPtrAddr) != doa4::doa2u_thumbs::kSheet8OrigPlanesAddr ||
         cur_entries != doa4::doa2u_thumbs::kSheet8OrigEntryCount ||
         guest_.ReadBe32(doa4::doa2u_thumbs::kSheet8SlotSizeAddr) != doa4::doa2u_thumbs::kSheet8OrigSlotSize) {
-      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 tables do not match retail layout; keeping fallback cards");
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 tables do not match retail layout; keeping fallbacks");
       return;
     }
     const std::string vfs_err = doa4::afs::InstallOverlays(
         title.GetFileSystem(), {{doa4::doa2u_thumbs::kSprArchive, built.overlay}},
         {{doa4::doa2u_thumbs::kSprArchive,
-          {{doa4::doa2u_thumbs::kSprStgN, "spStgN.xpr (DOA2U stage thumbnails)"},
-           {doa4::doa2u_thumbs::kSprStgW, "spStgW.xpr (DOA2U stage thumbnails)"}}}});
+          {{doa4::doa2u_thumbs::kSprStgN, "spStgN.xpr (DOA2U stage thumbnails & titles)"},
+           {doa4::doa2u_thumbs::kSprStgW, "spStgW.xpr (DOA2U stage thumbnails & titles)"}}}});
     if (!vfs_err.empty()) {
-      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select thumbnails overlay failed ({}); keeping fallback cards", vfs_err);
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 overlay failed ({}); keeping fallbacks", vfs_err);
       return;
     }
     std::vector<std::pair<uint8_t, uint32_t>> sprites;
+    std::vector<std::pair<uint8_t, uint32_t>> title_sprites;
     std::string ext_err = doa4::doa2u_thumbs::InstallSheet8Extension(
         guest_, [memory](uint32_t size) { return memory->SystemHeapAlloc(size); }, built.virtual_base_ids,
-        built.new_xpr_size, &sprites);
+        built.new_xpr_size, &sprites, built.title_virtual_ids, &title_sprites);
     if (!ext_err.empty()) {
       REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 extension failed ({}); restoring previous spr.afs", ext_err);
       if (title_spr_) {
@@ -2147,8 +2148,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     title_spr_ = built.overlay;  // SetUpLabels composes on top of this one
     doa4::doa2u_stages::SetStageThumbSprites(sprites);
-    REXLOG_INFO("[doa4][DOA2U_STAGES] Stage Select thumbnails: {} DOA2U card(s) composed into spr.afs entries {} and {}",
-                sprites.size(), doa4::doa2u_thumbs::kSprStgN, doa4::doa2u_thumbs::kSprStgW);
+    doa4::doa2u_stages::SetStageTitleSprites(title_sprites);
+    REXLOG_INFO("[doa4][DOA2U_STAGES] Stage Select Sheet 8: {} DOA2U card(s) + {} retail-font title(s) composed into spr.afs entries {} and {}",
+                sprites.size(), title_sprites.size(), doa4::doa2u_thumbs::kSprStgN, doa4::doa2u_thumbs::kSprStgW);
   }
 
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
