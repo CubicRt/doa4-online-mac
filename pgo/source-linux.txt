@@ -1,4 +1,4 @@
-game=f4c0372e4964bceb3ab6a36355f687cf31adcd55ff3bfe8059e88161eda4a8b3
-sdk=732623325216e41adbab3bc8bccc82e5411bc62d
+game=fa12b38f998a6fc0e266498f43a0a9330aaab6eff2eb29ccc0263ac6c58cdbcb
+sdk=cc9e8ecd127f4535e18fe9544e01b55091250ebf
 llvm=23
 names=portable
