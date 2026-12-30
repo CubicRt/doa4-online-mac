@@ -123,6 +123,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_costume_moves.cpp
     src/doa4_costume_moves_hooks.cpp
     src/doa4_suit_pack.cpp
+    src/doa4_storage_compact.cpp
     src/doa4_suits.cpp
     src/doa4_suits_hooks.cpp
     src/doa4_suits_labels.cpp
@@ -198,6 +199,21 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_doa3_import_swap.cpp
     src/doa4_doa3_import_flow.cpp
     src/doa4_doa3_import_view.cpp
+    # Jukebox (Tasks 3-7): pure audio decoders, loudness meter, container parsers, catalog, config, rules, importer, player, runtime, and hooks.
+    src/doa4_jukebox_adx.cpp
+    src/doa4_jukebox_opus.cpp
+    src/doa4_jukebox_art.cpp
+    src/doa4_jukebox_loudness.cpp
+    src/doa4_jukebox_containers.cpp
+    src/doa4_jukebox_catalog.cpp
+    src/doa4_jukebox_config.cpp
+    src/doa4_jukebox_rules.cpp
+    src/doa4_jukebox_import.cpp
+    src/doa4_jukebox_player.cpp
+    src/doa4_jukebox_runtime.cpp
+    src/doa4_jukebox_ui_state.cpp
+    src/doa4_jukebox_overlay.cpp
+    src/doa4_jukebox_hooks.cpp
     # The importer downloaded on demand (importer download plan Tasks 1-4): the step, the unpack (miniz, doa4_miniz
     # below) and the game's pin and deps.
     src/doa4_doa2u_importer_get.cpp
@@ -471,7 +487,8 @@ else()
 endif()
 
 rexglue_setup_target(dead_or_alive_4)
-target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common)
+target_link_libraries(dead_or_alive_4 PRIVATE dead_or_alive_4_common rex::apu)
+target_link_libraries(dead_or_alive_4_common PRIVATE rex::apu)
 
 if(APPLE)
     target_link_libraries(dead_or_alive_4 PRIVATE "-framework SystemConfiguration" "-framework CoreFoundation")
@@ -740,6 +757,64 @@ target_include_directories(monocypher PUBLIC ${DOA4_MONO})
 target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
 target_link_libraries(dead_or_alive_4_common PRIVATE monocypher)
 
+# Jukebox audio codec: libopus 1.5.2 (BSD 3-Clause, third_party/opus/VERSION.txt) for compact 96 kbps VBR Ogg Opus
+# encoding and sample-accurate streaming playback of imported music tracks.
+set(DOA4_OPUS ${CMAKE_CURRENT_SOURCE_DIR}/third_party/opus)
+file(GLOB DOA4_OPUS_SRC_C   "${DOA4_OPUS}/src/*.c")
+file(GLOB DOA4_OPUS_CELT_C  "${DOA4_OPUS}/celt/*.c")
+file(GLOB DOA4_OPUS_SILK_C  "${DOA4_OPUS}/silk/*.c")
+file(GLOB DOA4_OPUS_FLOAT_C "${DOA4_OPUS}/silk/float/*.c")
+set(DOA4_OPUS_SOURCES ${DOA4_OPUS_SRC_C} ${DOA4_OPUS_CELT_C} ${DOA4_OPUS_SILK_C} ${DOA4_OPUS_FLOAT_C})
+set(DOA4_OPUS_DEFS OPUS_BUILD PACKAGE_VERSION="1.5.2" ENABLE_HARDENING DISABLE_DEBUG_FLOAT HAVE_LRINT HAVE_LRINTF)
+if(MSVC)
+    list(APPEND DOA4_OPUS_DEFS USE_ALLOCA _CRT_SECURE_NO_WARNINGS)
+else()
+    list(APPEND DOA4_OPUS_DEFS VAR_ARRAYS)
+endif()
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+    list(APPEND DOA4_OPUS_SOURCES
+        ${DOA4_OPUS}/celt/x86/pitch_sse.c
+        ${DOA4_OPUS}/celt/x86/pitch_sse2.c
+        ${DOA4_OPUS}/celt/x86/vq_sse2.c)
+    list(APPEND DOA4_OPUS_DEFS
+        OPUS_X86_MAY_HAVE_SSE OPUS_X86_PRESUME_SSE
+        OPUS_X86_MAY_HAVE_SSE2 OPUS_X86_PRESUME_SSE2)
+endif()
+add_library(doa4_opus STATIC ${DOA4_OPUS_SOURCES})
+target_include_directories(doa4_opus
+    PUBLIC  ${DOA4_OPUS}/include
+    PRIVATE ${DOA4_OPUS} ${DOA4_OPUS}/celt ${DOA4_OPUS}/silk ${DOA4_OPUS}/silk/float)
+target_compile_definitions(doa4_opus PRIVATE ${DOA4_OPUS_DEFS})
+if(MSVC)
+    target_compile_options(doa4_opus PRIVATE /w $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    target_compile_options(doa4_opus PRIVATE -w $<$<NOT:$<CONFIG:Debug>>:-O2>)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(doa4_opus PUBLIC m)
+endif()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_opus)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_opus)
+
+# Costume pack compression: libzstd 1.6.0 (BSD 3-Clause, third_party/zstd/VERSION.txt) for lossless per-character
+# deduplicated costume storage (D4SPACK2) with fast on-demand decompression.
+set(DOA4_ZSTD ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zstd)
+file(GLOB DOA4_ZSTD_COMMON_C     "${DOA4_ZSTD}/common/*.c")
+file(GLOB DOA4_ZSTD_COMPRESS_C   "${DOA4_ZSTD}/compress/*.c")
+file(GLOB DOA4_ZSTD_DECOMPRESS_C "${DOA4_ZSTD}/decompress/*.c")
+add_library(doa4_zstd STATIC ${DOA4_ZSTD_COMMON_C} ${DOA4_ZSTD_COMPRESS_C} ${DOA4_ZSTD_DECOMPRESS_C})
+target_include_directories(doa4_zstd
+    PUBLIC  ${DOA4_ZSTD}
+    PRIVATE ${DOA4_ZSTD}/common)
+target_compile_definitions(doa4_zstd PRIVATE ZSTD_DISABLE_ASM ZSTD_LEGACY_SUPPORT=0)
+if(MSVC)
+    target_compile_options(doa4_zstd PRIVATE /w $<$<NOT:$<CONFIG:Debug>>:/O2>)
+else()
+    target_compile_options(doa4_zstd PRIVATE -w $<$<NOT:$<CONFIG:Debug>>:-O2>)
+endif()
+target_link_libraries(dead_or_alive_4 PRIVATE doa4_zstd)
+target_link_libraries(dead_or_alive_4_common PRIVATE doa4_zstd)
+
 # v0.12.0 SDK: ImGui is exported by rexbase (IMGUI_API=REX_API) and its headers sit in the SDK include / imgui target.
 if(TARGET imgui)
     target_include_directories(dead_or_alive_4 PRIVATE $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
@@ -832,7 +907,7 @@ target_sources(dead_or_alive_4_common PRIVATE src/doa4_extras_copies.cpp)
 # -mno-fma exists only for x86 targets (clang refuses it for aarch64); arm64 has no implicit FMA once
 # contraction is off.
 set(DOA4_SUITCONV_COMPILE_OPTIONS -ffp-contract=off -fno-fast-math -fno-math-errno)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
     list(PREPEND DOA4_SUITCONV_COMPILE_OPTIONS -mno-fma)
 endif()
 set_source_files_properties(${DOA4_SUITCONV_SOURCES} PROPERTIES

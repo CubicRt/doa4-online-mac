@@ -17,7 +17,11 @@
 // bits immediately after the call.
 
 #include "doa4_fire_audio.h"
+#include "doa4_jukebox_runtime.h"
 #include "doa4_music_mute.h"
+
+#include <bit>
+#include <cmath>
 
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
@@ -36,8 +40,29 @@ REX_EXTERN(__imp__sub_827723A0);
 REX_EXTERN(__imp__sub_82776988);
 }
 
+namespace {
+
+float ReadGuestBgmVolume(const uint8_t* base) noexcept {
+  const std::optional<uint32_t> addr = doa4::music_mute::BgmVolumeAddr(base);
+  if (!addr) return 0.8f;
+  const uint8_t* p = base + *addr;
+  const uint32_t bits = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                        (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  const float vol = std::bit_cast<float>(bits);
+  return (std::isfinite(vol) && vol >= 0.0f) ? vol : 0.0f;
+}
+
+bool ShouldMuteGuestBgm() noexcept {
+  const bool user_mute = REXCVAR_GET(doa4_mute_music);
+  doa4::jukebox::SetMusicMuted(user_mute);
+  return user_mute || doa4::jukebox::IsHostTrackActive();
+}
+
+}  // namespace
+
 REX_HOOK_RAW(sub_82771650) {
-  doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
+  doa4::jukebox::SetGuestBgmVolume(ReadGuestBgmVolume(base));
+  doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
   __imp__sub_82771650(ctx, base);
 }
 
@@ -66,7 +91,7 @@ REX_HOOK_RAW(sub_827723A0) {
     fire_atten.ApplyMapped(*voice_bank, map);
   }
   {
-    doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
+    doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
     __imp__sub_827723A0(ctx, base);
   }
   if (voice_bank) {
@@ -81,6 +106,6 @@ REX_HOOK_RAW(sub_827723A0) {
 }
 
 REX_HOOK_RAW(sub_82776988) {
-  doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
+  doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
   __imp__sub_82776988(ctx, base);
 }

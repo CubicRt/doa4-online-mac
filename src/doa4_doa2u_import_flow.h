@@ -256,6 +256,7 @@ class Flow {
   void ChooseImage();
   void ChooseFolder();
   void SetSource(const std::filesystem::path& source);  // the start-up offer's saved doa4_doa2u_source
+  void SetLastDir(const std::filesystem::path& dir);
   void Clear();                                         // forget the source (not while busy)
   // From kChoose or kResult. False, with refusal() set and logged and nothing changed: while busy (kBusyText), after
   // Shutdown, or with no source. Otherwise true; the checks below end in kResult at once, without the pending flag:

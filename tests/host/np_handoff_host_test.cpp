@@ -327,7 +327,7 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_suits_full_bust is carried (Task 5, kPortCarried): no longer read since the "Age:" box (Part B), but kept so old
 // recordings and hand-offs, which hold its line, still apply. doa4_bust_age_on and doa4_bust_age are carried (Part B,
 // ruling A35): their rescale writes guest memory, so both PCs run the host's box and age.
-// doa4_suits_import_pending: a player's own start-up state; never carried into a session.
+// doa4_suits_import_pending and doa4_suits_source: a player's own start-up state and local DOAX2 source path; never carried into a session.
 // doa4_doa2u_import_pending and doa4_doa2u_source (DOA2U one-pick, Task 5): the same for the DOA2U import, a player's
 // own start-up state and a path on this PC; never carried. What a session loads is the library's checksum, not these.
 // doa4_skip_intro (update G6, Task 14, ruling R50): not carried; a session skips every movie on both PCs (kMovie), and the
@@ -342,7 +342,7 @@ static const NotCarried kSdkNotCarried[] = {
 // doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
 // session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
-static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_show_fps", "doa4_show_hitboxes", "doa4_frame_data", "doa4_frame_data_tint", "doa4_freecam_enabled", "doa4_freecam_pause_on_enter", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_suits_source", "doa4_show_fps", "doa4_show_hitboxes", "doa4_frame_data", "doa4_frame_data_tint", "doa4_freecam_enabled", "doa4_freecam_pause_on_enter", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
                                               // never carried: a window setting of this PC (the fullscreen hotkey's mode)
                                               "doa4_fullscreen_last",
