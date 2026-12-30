@@ -114,7 +114,7 @@ inline ShaderBytecode GetTier1ClearRectPixelShaderDxbc() noexcept {
 
 inline ShaderBytecode GetTier1FxaaPresentPixelShaderDxbc() noexcept {
 #ifdef _WIN32
-  return {dxbc::kFxaaPresentPsDxbc, sizeof(dxbc::kFxaaPresentPsDxbc), 1u, 1u};
+  return {dxbc::kFxaaPresentPsDxbc, sizeof(dxbc::kFxaaPresentPsDxbc), 2u, 1u};
 #else
   return {nullptr, 0u, 0u, 0u};
 #endif

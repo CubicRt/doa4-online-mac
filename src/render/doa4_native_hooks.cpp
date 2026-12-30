@@ -3,7 +3,19 @@
 // When ActiveNativeDriver() == nullptr (default Xenos path), every hook takes a
 // single-branch fast-path passthrough to __imp__sub_* with zero behavioral change.
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
@@ -19,6 +31,7 @@ extern "C" {
 REX_EXTERN(__imp__sub_82759CE8);
 REX_EXTERN(__imp__sub_82759980);
 REX_EXTERN(__imp__sub_8275BFB0);
+REX_EXTERN(__imp__sub_82761560);
 REX_EXTERN(__imp__sub_8274F0C0);
 REX_EXTERN(__imp__sub_82758A48);
 REX_EXTERN(__imp__sub_82758DB0);
@@ -89,6 +102,85 @@ REX_HOOK_RAW(sub_82759980) {
     __imp__sub_82759980(ctx, base);
     return;
   }
+}
+
+namespace {
+
+bool IsGuestRangeReadable(const uint8_t* base, uint32_t guest_addr, size_t byte_len) noexcept {
+  if (base == nullptr || guest_addr == 0u || byte_len == 0u) {
+    return false;
+  }
+  if (guest_addr >
+      std::numeric_limits<uint32_t>::max() - static_cast<uint32_t>(byte_len - 1u)) {
+    return false;
+  }
+  uint8_t* const non_const_base = const_cast<uint8_t*>(base);
+  const uint8_t* const start = rex::memory::GuestPtr<const uint8_t*>(non_const_base, guest_addr);
+  const uint8_t* const end_last = rex::memory::GuestPtr<const uint8_t*>(
+      non_const_base, guest_addr + static_cast<uint32_t>(byte_len - 1u));
+  // Reject ranges crossing a guest virtual/physical host-offset boundary.
+  if (static_cast<size_t>(end_last - start) != byte_len - 1u) {
+    return false;
+  }
+  const uint8_t* cur = start;
+  const uint8_t* const end = start + byte_len;
+#if defined(_WIN32)
+  while (cur < end) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(cur, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
+      return false;
+    }
+    if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+      return false;
+    }
+    constexpr DWORD kReadableMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                                    PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & kReadableMask) == 0) {
+      return false;
+    }
+    const uint8_t* const region_end =
+        static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
+    if (region_end <= cur) {
+      return false;
+    }
+    cur = region_end;
+  }
+  return true;
+#else
+  const size_t page_size = std::max<size_t>(rex::memory::GetPageSize(), 1u);
+  while (cur < end) {
+    size_t region_len = 0u;
+    rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
+    if (!rex::memory::QueryProtect(const_cast<uint8_t*>(cur), region_len, access) ||
+        region_len == 0u || access == rex::memory::PageAccess::kNoAccess) {
+      return false;
+    }
+    const size_t page_off = reinterpret_cast<uintptr_t>(cur) & (page_size - 1u);
+    const size_t remaining = static_cast<size_t>(end - cur);
+    cur += std::min<size_t>(remaining, page_size - page_off);
+  }
+  return true;
+#endif
+}
+
+}  // namespace
+
+// gfx_EmitGammaRampPwl(device=r3, ramp=r4): read-only capture of the 1536-byte big-endian
+// 3x256 planar DC_LUT_30_COLOR ramp for optional host-side Xbox 360 display gamma emulation.
+// Never writes guest RAM; forwards verbatim to __imp__sub_82761560.
+REX_HOOK_RAW(sub_82761560) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr) {
+    __imp__sub_82761560(ctx, base);
+    return;
+  }
+  const uint32_t ramp = ctx.r4.u32;
+  if (IsGuestRangeReadable(base, ramp, doa4::native_render::kXboxGammaRampBytes)) {
+    const uint8_t* const ramp_ptr = rex::memory::GuestPtr<const uint8_t*>(base, ramp);
+    drv->UpdateXboxGammaRamp(ramp_ptr, doa4::native_render::kXboxGammaRampBytes);
+  }
+  __imp__sub_82761560(ctx, base);
 }
 
 // gfx_EndTilingReplay: temporarily set commandFlags bit 2 to skip only

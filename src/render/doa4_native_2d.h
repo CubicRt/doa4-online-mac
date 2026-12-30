@@ -664,6 +664,58 @@ constexpr NativePostEffect ParseSwapPostEffect(std::string_view value) noexcept 
   return NativePostEffect::kNone;
 }
 
+inline constexpr uint32_t kXboxGammaRampBytes = 1536u;
+
+// Fills a 256x1 RGBA16_UNORM texture buffer with an identity ramp (R=G=B=round(i*65535/255), A=65535).
+inline void FillIdentityXboxGammaLutRgba16(uint16_t out_rgba16[256u * 4u]) noexcept {
+  if (out_rgba16 == nullptr) {
+    return;
+  }
+  for (uint32_t i = 0u; i < 256u; ++i) {
+    const uint16_t v = static_cast<uint16_t>((i * 65535u + 127u) / 255u);
+    const size_t dst = static_cast<size_t>(i) * 4u;
+    out_rgba16[dst + 0u] = v;
+    out_rgba16[dst + 1u] = v;
+    out_rgba16[dst + 2u] = v;
+    out_rgba16[dst + 3u] = 65535u;
+  }
+}
+
+// Decodes a 1536-byte big-endian planar Xbox 360 display gamma ramp (256 u16 R @ +0, G @ +512,
+// B @ +1024) matching sub_82761560 (DC_LUT_30_COLOR: top 10 bits be16 >> 6) into a 256x1
+// RGBA16_UNORM LUT. On null or byte_len < 1536, fills identity and returns false.
+inline bool DecodeXbox360GammaRampToRgba16Unorm(const uint8_t* ramp_be,
+                                                size_t byte_len,
+                                                uint16_t out_rgba16[256u * 4u]) noexcept {
+  if (out_rgba16 == nullptr) {
+    return false;
+  }
+  if (ramp_be == nullptr || byte_len < kXboxGammaRampBytes) {
+    FillIdentityXboxGammaLutRgba16(out_rgba16);
+    return false;
+  }
+  for (uint32_t i = 0u; i < 256u; ++i) {
+    const size_t off = static_cast<size_t>(i) * 2u;
+    const uint16_t r_be = static_cast<uint16_t>((static_cast<uint16_t>(ramp_be[off]) << 8u) |
+                                                static_cast<uint16_t>(ramp_be[off + 1u]));
+    const uint16_t g_be =
+        static_cast<uint16_t>((static_cast<uint16_t>(ramp_be[512u + off]) << 8u) |
+                              static_cast<uint16_t>(ramp_be[512u + off + 1u]));
+    const uint16_t b_be =
+        static_cast<uint16_t>((static_cast<uint16_t>(ramp_be[1024u + off]) << 8u) |
+                              static_cast<uint16_t>(ramp_be[1024u + off + 1u]));
+    const uint32_t r10 = static_cast<uint32_t>(r_be >> 6u);
+    const uint32_t g10 = static_cast<uint32_t>(g_be >> 6u);
+    const uint32_t b10 = static_cast<uint32_t>(b_be >> 6u);
+    const size_t dst = static_cast<size_t>(i) * 4u;
+    out_rgba16[dst + 0u] = static_cast<uint16_t>((r10 * 65535u + 511u) / 1023u);
+    out_rgba16[dst + 1u] = static_cast<uint16_t>((g10 * 65535u + 511u) / 1023u);
+    out_rgba16[dst + 2u] = static_cast<uint16_t>((b10 * 65535u + 511u) / 1023u);
+    out_rgba16[dst + 3u] = 65535u;
+  }
+  return true;
+}
+
 // Packs tightly or row-padded RGBA8 pixels into tightly packed R8G8B8X8 pixels (alpha forced to
 // 0xFF) matching rex::gpu::CapturedFrame. Leaves `out_rgbx` untouched on failure.
 inline bool PackRgba8ToRgbx8(const uint8_t* src,

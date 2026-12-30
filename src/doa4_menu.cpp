@@ -288,6 +288,7 @@ constexpr const char* kNativeShadowsLabel = "Shadows";
 constexpr const char* kNativeDofLabel = "Depth of Field";
 constexpr const char* kNativeBloomLabel = "Bloom";
 constexpr const char* kNativeFurLabel = "Stage fur";
+constexpr const char* kNativeXboxGammaLabel = "Xbox 360 gamma (DC_LUT)";
 constexpr const char* kNativeQualityNote =
     "Applies live with zero effect on online play or rollback determinism.";
 constexpr const char* kDisplayModeNote = "Experimental: measured no lower input lag than borderless fullscreen.";
@@ -1282,6 +1283,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     for (const auto& c : graphics::kNativeFurChoices) fur_row.push_back(toggle(c.label));
     w.push_back(row(fur_row));
   }
+  w.push_back(toggle(kNativeXboxGammaLabel));
   w.push_back(text(kNativeQualityNote));
   for (const char* t : kSpeakersNote) w.push_back(text(t));
   w.push_back(text(kVolumeSessionNote));
@@ -1726,6 +1728,12 @@ void MenuDialog::DrawVideoSettings() {
       if (ImGui::RadioButton(graphics::kNativeFurChoices[i].label, fur_idx == i) && fur_idx != i) {
         SetPresentationSetting("doa4_native_fur", graphics::kNativeFurChoices[i].value, false);
       }
+    }
+    bool xbox_gamma = rex::cvar::Query<bool>("doa4_native_xbox_gamma");
+    if (ImGui::Checkbox(kNativeXboxGammaLabel, &xbox_gamma) &&
+        SetPresentationSetting("doa4_native_xbox_gamma", xbox_gamma ? "true" : "false", false) &&
+        host_.set_xbox_gamma) {
+      host_.set_xbox_gamma(xbox_gamma);
     }
     ImGui::TextDisabled("%s", kNativeQualityNote);
     ImGui::PopID();

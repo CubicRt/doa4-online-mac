@@ -5,10 +5,23 @@ struct PSIn {
 
 Texture2D<float4> src_tex : register(t0, space2);
 SamplerState src_smp : register(s0, space2);
+Texture2D<float4> gamma_lut_tex : register(t1, space2);
+SamplerState gamma_lut_smp : register(s1, space2);
 
 cbuffer FxaaPresentPs : register(b0, space3) {
   float4 inv_size_and_mode;
 };
+
+float3 ApplyXboxGammaLut(float3 rgb) {
+  float3 c = saturate(rgb);
+  float u_r = (c.r * 255.0 + 0.5) / 256.0;
+  float u_g = (c.g * 255.0 + 0.5) / 256.0;
+  float u_b = (c.b * 255.0 + 0.5) / 256.0;
+  float r = gamma_lut_tex.SampleLevel(gamma_lut_smp, float2(u_r, 0.5), 0.0).r;
+  float g = gamma_lut_tex.SampleLevel(gamma_lut_smp, float2(u_g, 0.5), 0.0).g;
+  float b = gamma_lut_tex.SampleLevel(gamma_lut_smp, float2(u_b, 0.5), 0.0).b;
+  return float3(r, g, b);
+}
 
 float ComputeLuma(float3 rgb) {
   return dot(rgb, float3(0.299, 0.587, 0.114));
@@ -21,9 +34,15 @@ float SampleLuma(float2 uv) {
 float4 main(PSIn input) : SV_Target0 {
   float2 uv = input.uv;
   float2 rcp = inv_size_and_mode.xy;
-  bool extreme = inv_size_and_mode.z > 0.5;
+  float fxaa_mode = inv_size_and_mode.z;
+  bool gamma_on = inv_size_and_mode.w > 0.5;
 
   float3 rgb_m = src_tex.SampleLevel(src_smp, uv, 0.0).rgb;
+  if (fxaa_mode < 0.5) {
+    return float4(gamma_on ? ApplyXboxGammaLut(rgb_m) : rgb_m, 1.0);
+  }
+  bool extreme = fxaa_mode > 1.5;
+
   float luma_m = ComputeLuma(rgb_m);
   float luma_n = SampleLuma(uv + float2(0.0, -rcp.y));
   float luma_s = SampleLuma(uv + float2(0.0,  rcp.y));
@@ -37,7 +56,7 @@ float4 main(PSIn input) : SV_Target0 {
   float edge_threshold = extreme ? 0.063 : 0.166;
   float edge_threshold_min = extreme ? 0.0312 : 0.0833;
   if (luma_range < max(edge_threshold_min, luma_max * edge_threshold)) {
-    return float4(rgb_m, 1.0);
+    return float4(gamma_on ? ApplyXboxGammaLut(rgb_m) : rgb_m, 1.0);
   }
 
   float luma_nw = SampleLuma(uv + float2(-rcp.x, -rcp.y));
@@ -166,5 +185,5 @@ float4 main(PSIn input) : SV_Target0 {
   }
 
   float3 rgb_final = src_tex.SampleLevel(src_smp, final_uv, 0.0).rgb;
-  return float4(rgb_final, 1.0);
+  return float4(gamma_on ? ApplyXboxGammaLut(rgb_final) : rgb_final, 1.0);
 }

@@ -35,7 +35,9 @@ using doa4::native_render::ComputeScaledResolveDestRect;
 using doa4::native_render::DecodeBlendState;
 using doa4::native_render::DecodeSamplerKey;
 using doa4::native_render::DecodeSwizzleChannel;
+using doa4::native_render::DecodeXbox360GammaRampToRgba16Unorm;
 using doa4::native_render::Draw2DCmd;
+using doa4::native_render::FillIdentityXboxGammaLutRgba16;
 using doa4::native_render::kDevActiveVertexShaderOffset;
 using doa4::native_render::kDevBlendAndPresentFlagsOffset;
 using doa4::native_render::kDevDepthStencilOffset;
@@ -74,6 +76,7 @@ using doa4::native_render::kPrimTriangleStrip;
 using doa4::native_render::kTexBaseFlushOffset;
 using doa4::native_render::kTexFetchOffset;
 using doa4::native_render::kTexFetchSizeOffset;
+using doa4::native_render::kXboxGammaRampBytes;
 using doa4::native_render::Native2DVertex;
 using doa4::native_render::NativeBlendKey;
 using doa4::native_render::NativeCmdEntry;
@@ -1017,6 +1020,96 @@ void TestResolveGuestSurfaceDims() {
   CHECK(w == 256u && h == 256u && d == 6u);
 }
 
+void TestXbox360GammaRampDecode() {
+  static_assert(kXboxGammaRampBytes == 1536u);
+  CHECK(kXboxGammaRampBytes == 1536u);
+
+  // 1. Identity LUT fills R=G=B=round(i * 65535 / 255) and A=65535.
+  {
+    uint16_t lut[256u * 4u] = {};
+    FillIdentityXboxGammaLutRgba16(lut);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+      const uint16_t expected = static_cast<uint16_t>((i * 65535u + 127u) / 255u);
+      CHECK(lut[i * 4u + 0u] == expected);
+      CHECK(lut[i * 4u + 1u] == expected);
+      CHECK(lut[i * 4u + 2u] == expected);
+      CHECK(lut[i * 4u + 3u] == 65535u);
+    }
+    CHECK(lut[0u] == 0u);
+    CHECK(lut[128u * 4u] == 32896u);
+    CHECK(lut[255u * 4u] == 65535u);
+  }
+
+  // 2. Null or truncated ramp (< 1536 bytes) returns false and falls back to identity LUT.
+  {
+    uint16_t expected_id[256u * 4u] = {};
+    FillIdentityXboxGammaLutRgba16(expected_id);
+    uint16_t out[256u * 4u] = {};
+    std::memset(out, 0xAA, sizeof(out));
+    CHECK(!DecodeXbox360GammaRampToRgba16Unorm(nullptr, kXboxGammaRampBytes, out));
+    CHECK(std::memcmp(out, expected_id, sizeof(out)) == 0);
+
+    std::vector<uint8_t> short_ramp(kXboxGammaRampBytes, 0xFFu);
+    for (size_t len : {size_t{0u}, size_t{512u}, size_t{1535u}}) {
+      std::memset(out, 0x55, sizeof(out));
+      CHECK(!DecodeXbox360GammaRampToRgba16Unorm(short_ramp.data(), len, out));
+      CHECK(std::memcmp(out, expected_id, sizeof(out)) == 0);
+    }
+  }
+
+  // 3. Valid 1536-byte big-endian planar ramp (R@0, G@512, B@1024), verifying top-10-bit
+  //    extraction (be16 >> 6) matching sub_82761560 DC_LUT_30_COLOR and ignoring low 6 bits.
+  {
+    std::vector<uint8_t> ramp(kXboxGammaRampBytes, 0u);
+    std::vector<uint8_t> ramp_with_low_bits(kXboxGammaRampBytes, 0u);
+    auto write_be16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+      buf[off + 0u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+      buf[off + 1u] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    for (uint32_t i = 0u; i < 256u; ++i) {
+      const uint16_t r10 = static_cast<uint16_t>((i * 4u) & 0x3FFu);
+      const uint16_t g10 = static_cast<uint16_t>(1023u - ((i * 4u) & 0x3FFu));
+      const uint16_t b10 = static_cast<uint16_t>((i == 0u) ? 0u : (i == 255u ? 1023u : (i * 3u)));
+      write_be16(ramp, static_cast<size_t>(i) * 2u, static_cast<uint16_t>(r10 << 6u));
+      write_be16(ramp, 512u + static_cast<size_t>(i) * 2u, static_cast<uint16_t>(g10 << 6u));
+      write_be16(ramp, 1024u + static_cast<size_t>(i) * 2u, static_cast<uint16_t>(b10 << 6u));
+
+      write_be16(ramp_with_low_bits, static_cast<size_t>(i) * 2u,
+                 static_cast<uint16_t>((r10 << 6u) | 0x3Fu));
+      write_be16(ramp_with_low_bits, 512u + static_cast<size_t>(i) * 2u,
+                 static_cast<uint16_t>((g10 << 6u) | 0x2Au));
+      write_be16(ramp_with_low_bits, 1024u + static_cast<size_t>(i) * 2u,
+                 static_cast<uint16_t>((b10 << 6u) | 0x15u));
+    }
+
+    uint16_t out_clean[256u * 4u] = {};
+    uint16_t out_low[256u * 4u] = {};
+    CHECK(DecodeXbox360GammaRampToRgba16Unorm(ramp.data(), ramp.size(), out_clean));
+    CHECK(DecodeXbox360GammaRampToRgba16Unorm(ramp_with_low_bits.data(),
+                                              ramp_with_low_bits.size(), out_low));
+    CHECK(std::memcmp(out_clean, out_low, sizeof(out_clean)) == 0);
+
+    for (uint32_t i = 0u; i < 256u; ++i) {
+      const uint32_t r10 = (i * 4u) & 0x3FFu;
+      const uint32_t g10 = 1023u - ((i * 4u) & 0x3FFu);
+      const uint32_t b10 = (i == 0u) ? 0u : (i == 255u ? 1023u : (i * 3u));
+      CHECK(out_clean[i * 4u + 0u] == static_cast<uint16_t>((r10 * 65535u + 511u) / 1023u));
+      CHECK(out_clean[i * 4u + 1u] == static_cast<uint16_t>((g10 * 65535u + 511u) / 1023u));
+      CHECK(out_clean[i * 4u + 2u] == static_cast<uint16_t>((b10 * 65535u + 511u) / 1023u));
+      CHECK(out_clean[i * 4u + 3u] == 65535u);
+    }
+    CHECK(out_clean[0u * 4u + 0u] == 0u);
+    CHECK(out_clean[0u * 4u + 1u] == 65535u);
+    CHECK(out_clean[255u * 4u + 2u] == 65535u);
+
+    // Extra trailing bytes are allowed and ignored.
+    ramp.resize(2048u, 0xCCu);
+    uint16_t out_extra[256u * 4u] = {};
+    CHECK(DecodeXbox360GammaRampToRgba16Unorm(ramp.data(), ramp.size(), out_extra));
+    CHECK(std::memcmp(out_clean, out_extra, sizeof(out_clean)) == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1032,6 +1125,7 @@ int main() {
   TestComputeScaledAliasDims();
   TestComputeScaledResolveDestRect();
   TestResolveGuestSurfaceDims();
+  TestXbox360GammaRampDecode();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

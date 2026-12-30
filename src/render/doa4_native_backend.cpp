@@ -1447,6 +1447,36 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
     return false;
   }
 
+  gamma_lut_tex_ = CreateTexture2D(device_, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM,
+                                   SDL_GPU_TEXTUREUSAGE_SAMPLER, 256u, 1u);
+  if (!gamma_lut_tex_) {
+    REXLOG_ERROR("[doa4][NATIVE] failed to create 256x1 Xbox 360 gamma LUT texture: {}",
+                 SDL_GetError());
+    Shutdown();
+    return false;
+  }
+  {
+    SDL_GPUTransferBufferCreateInfo lut_tb_info{};
+    lut_tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    lut_tb_info.size = static_cast<Uint32>(256u * 4u * sizeof(uint16_t));
+    gamma_lut_transfer_buf_ = SDL_CreateGPUTransferBuffer(device_, &lut_tb_info);
+    if (!gamma_lut_transfer_buf_) {
+      REXLOG_ERROR("[doa4][NATIVE] failed to create Xbox 360 gamma LUT transfer buffer: {}",
+                   SDL_GetError());
+      Shutdown();
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+    if (!gamma_lut_has_guest_ramp_) {
+      FillIdentityXboxGammaLutRgba16(gamma_lut_staging_.data());
+    }
+    gamma_lut_dirty_ = true;
+  }
+  if (SDL_GPUCommandBuffer* init_cmd = SDL_AcquireGPUCommandBuffer(device_)) {
+    (void)UploadGammaLutIfDirty(init_cmd);
+    SDL_SubmitGPUCommandBuffer(init_cmd);
+  }
+
   SDL_GPUBufferCreateInfo dummy_info{};
   dummy_info.usage = SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
   dummy_info.size = kDummyVbBytes;
@@ -1595,6 +1625,8 @@ void Doa4NativeBackend::Shutdown() {
     if (white_tex_) SDL_ReleaseGPUTexture(device_, white_tex_);
     if (white_cube_) SDL_ReleaseGPUTexture(device_, white_cube_);
     if (white_3d_) SDL_ReleaseGPUTexture(device_, white_3d_);
+    if (gamma_lut_tex_) SDL_ReleaseGPUTexture(device_, gamma_lut_tex_);
+    if (gamma_lut_transfer_buf_) SDL_ReleaseGPUTransferBuffer(device_, gamma_lut_transfer_buf_);
 
     for (auto& [key, entry] : offscreen_rts_) {
       (void)key;
@@ -1720,6 +1752,12 @@ void Doa4NativeBackend::Shutdown() {
   white_tex_ = nullptr;
   white_cube_ = nullptr;
   white_3d_ = nullptr;
+  gamma_lut_tex_ = nullptr;
+  gamma_lut_transfer_buf_ = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+    gamma_lut_dirty_ = true;
+  }
   white_tex_uploaded_ = false;
   white_cube_uploaded_ = false;
   white_3d_uploaded_ = false;
@@ -2025,6 +2063,91 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateFxaaPipeline(int32_t dst_
   return pipeline;
 }
 
+bool Doa4NativeBackend::UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len) {
+  std::array<uint16_t, 256u * 4u> decoded{};
+  if (!DecodeXbox360GammaRampToRgba16Unorm(ramp_be, byte_len, decoded.data())) {
+    return false;
+  }
+  bool first_ramp = false;
+  {
+    std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+    if (gamma_lut_has_guest_ramp_ && decoded == gamma_lut_staging_) {
+      return false;
+    }
+    first_ramp = !gamma_lut_has_guest_ramp_;
+    gamma_lut_staging_ = decoded;
+    gamma_lut_has_guest_ramp_ = true;
+    gamma_lut_dirty_ = true;
+  }
+  if (first_ramp) {
+    REXLOG_INFO(
+        "[doa4][NATIVE] Xbox 360 gamma ramp (DC_LUT) received: s0=({},{},{}) "
+        "s128=({},{},{}) s255=({},{},{})",
+        decoded[0u], decoded[1u], decoded[2u], decoded[128u * 4u + 0u], decoded[128u * 4u + 1u],
+        decoded[128u * 4u + 2u], decoded[255u * 4u + 0u], decoded[255u * 4u + 1u],
+        decoded[255u * 4u + 2u]);
+  }
+  return true;
+}
+
+void Doa4NativeBackend::ResetXboxGammaLut() noexcept {
+  std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+  FillIdentityXboxGammaLutRgba16(gamma_lut_staging_.data());
+  gamma_lut_has_guest_ramp_ = false;
+  gamma_lut_dirty_ = true;
+}
+
+bool Doa4NativeBackend::UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd) {
+  if (!device_ || !cmd || !gamma_lut_tex_ || !gamma_lut_transfer_buf_) {
+    return false;
+  }
+  std::array<uint16_t, 256u * 4u> local{};
+  {
+    std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+    if (!gamma_lut_dirty_) {
+      return true;
+    }
+    local = gamma_lut_staging_;
+    gamma_lut_dirty_ = false;
+  }
+  constexpr uint32_t kGammaLutBytes = 256u * 4u * sizeof(uint16_t);
+  void* mapped = SDL_MapGPUTransferBuffer(device_, gamma_lut_transfer_buf_, true);
+  if (!mapped) {
+    std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+    gamma_lut_dirty_ = true;
+    return false;
+  }
+  std::memcpy(mapped, local.data(), kGammaLutBytes);
+  SDL_UnmapGPUTransferBuffer(device_, gamma_lut_transfer_buf_);
+
+  SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+  if (!copy_pass) {
+    std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+    gamma_lut_dirty_ = true;
+    return false;
+  }
+  SDL_GPUTextureTransferInfo src_info{};
+  src_info.transfer_buffer = gamma_lut_transfer_buf_;
+  src_info.offset = 0u;
+  src_info.pixels_per_row = 256u;
+  src_info.rows_per_layer = 1u;
+
+  SDL_GPUTextureRegion dst_region{};
+  dst_region.texture = gamma_lut_tex_;
+  dst_region.mip_level = 0u;
+  dst_region.layer = 0u;
+  dst_region.x = 0u;
+  dst_region.y = 0u;
+  dst_region.z = 0u;
+  dst_region.w = 256u;
+  dst_region.h = 1u;
+  dst_region.d = 1u;
+
+  SDL_UploadToGPUTexture(copy_pass, &src_info, &dst_region, true);
+  SDL_EndGPUCopyPass(copy_pass);
+  return true;
+}
+
 bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
                                        SDL_GPUTexture* src_tex,
                                        uint32_t src_w,
@@ -2033,10 +2156,15 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
                                        int32_t dst_fmt,
                                        const PresentRect& dst_rect,
                                        bool clear_dst,
-                                       NativePostEffect effect) {
+                                       NativePostEffect effect,
+                                       bool xbox_gamma) {
   if (!device_ || !cmd || !src_tex || !dst_tex || src_tex == dst_tex || src_w == 0u ||
       src_h == 0u || dst_rect.x < 0 || dst_rect.y < 0 || dst_rect.w <= 0 || dst_rect.h <= 0 ||
-      effect == NativePostEffect::kNone) {
+      !ShouldUsePresentShader(effect, xbox_gamma) || !gamma_lut_tex_) {
+    return false;
+  }
+
+  if (!UploadGammaLutIfDirty(cmd)) {
     return false;
   }
 
@@ -2070,8 +2198,11 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
   const SDL_Rect sc{dst_rect.x, dst_rect.y, dst_rect.w, dst_rect.h};
   SDL_SetGPUScissor(pass, &sc);
 
-  const SDL_GPUTextureSamplerBinding sb{src_tex, linear_clamp};
-  SDL_BindGPUFragmentSamplers(pass, 0u, &sb, 1u);
+  const SDL_GPUTextureSamplerBinding sbs[2] = {
+      {src_tex, linear_clamp},
+      {gamma_lut_tex_, linear_clamp},
+  };
+  SDL_BindGPUFragmentSamplers(pass, 0u, sbs, 2u);
 
   ClearRectVsUniforms vs_u{};
   vs_u.rect_ndc[0] = -1.0f;
@@ -2083,8 +2214,10 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
   FxaaPresentPsUniforms ps_u{};
   ps_u.inv_size_and_mode[0] = 1.0f / static_cast<float>(src_w);
   ps_u.inv_size_and_mode[1] = 1.0f / static_cast<float>(src_h);
-  ps_u.inv_size_and_mode[2] = (effect == NativePostEffect::kFxaaExtreme) ? 1.0f : 0.0f;
-  ps_u.inv_size_and_mode[3] = 0.0f;
+  ps_u.inv_size_and_mode[2] = (effect == NativePostEffect::kFxaaExtreme)
+                                  ? 2.0f
+                                  : (effect == NativePostEffect::kFxaa ? 1.0f : 0.0f);
+  ps_u.inv_size_and_mode[3] = xbox_gamma ? 1.0f : 0.0f;
   SDL_PushGPUFragmentUniformData(cmd, 0u, &ps_u, static_cast<Uint32>(sizeof(ps_u)));
 
   SDL_DrawGPUPrimitives(pass, 6u, 1u, 0u, 0u);
@@ -5081,7 +5214,8 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
                                         uint32_t swap_h,
                                         int32_t swap_fmt,
                                         bool letterbox,
-                                        NativePostEffect post_effect) {
+                                        NativePostEffect post_effect,
+                                        bool xbox_gamma) {
   if (!cmd || !swapchain || swap_w == 0u || swap_h == 0u || stats_.frames_executed == 0u) {
     return false;
   }
@@ -5102,9 +5236,9 @@ bool Doa4NativeBackend::BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
   }
 
   bool presented = false;
-  if (post_effect != NativePostEffect::kNone) {
+  if (ShouldUsePresentShader(post_effect, xbox_gamma)) {
     presented = RenderFxaaPass(cmd, src.texture, src.width, src.height, swapchain, swap_fmt, dst,
-                               /*clear_dst=*/true, post_effect);
+                               /*clear_dst=*/true, post_effect, xbox_gamma);
   }
   if (!presented) {
     SDL_GPUBlitInfo blit{};
@@ -5195,7 +5329,8 @@ bool Doa4NativeBackend::EnsureDownloadTransferBuffer(SDL_GPUTransferBuffer** buf
 bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
                                              uint32_t& out_h,
                                              std::vector<uint8_t>& out_rgbx,
-                                             NativePostEffect post_effect) {
+                                             NativePostEffect post_effect,
+                                             bool xbox_gamma) {
   if (!device_ || stats_.frames_executed == 0u) {
     return false;
   }
@@ -5218,9 +5353,9 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
     return false;
   }
 
-  const bool apply_fxaa = (post_effect != NativePostEffect::kNone);
+  const bool use_present_shader = ShouldUsePresentShader(post_effect, xbox_gamma);
   const bool needs_intermediate =
-      apply_fxaa ||
+      use_present_shader ||
       (static_cast<SDL_GPUTextureFormat>(src.format) != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
   SDL_GPUTexture* download_tex = src.texture;
   if (needs_intermediate) {
@@ -5244,13 +5379,13 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
 
   if (needs_intermediate) {
     bool fxaa_rendered = false;
-    if (apply_fxaa) {
+    if (use_present_shader) {
       const PresentRect full_rect{0, 0, static_cast<int32_t>(src.width),
                                   static_cast<int32_t>(src.height)};
       fxaa_rendered = RenderFxaaPass(
           dl_cmd, src.texture, src.width, src.height, capture_rgba8_,
           static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM), full_rect,
-          /*clear_dst=*/false, post_effect);
+          /*clear_dst=*/false, post_effect, xbox_gamma);
     }
     if (!fxaa_rendered) {
       SDL_GPUBlitInfo blit{};

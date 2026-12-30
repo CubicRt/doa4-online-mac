@@ -109,6 +109,8 @@ struct MenuHost {
   // Switches the running game's anti-aliasing to graphics::kAntiAliasing[index]
   // (the SDK reads swap_post_effect only at start).
   std::function<void(int index)> set_post_effect;
+  // Live-toggles Xbox 360 DC_LUT display gamma on the native renderer.
+  std::function<void(bool on)> set_xbox_gamma;
   // Hotkeys Task 4 (spec Part 2 P2.C1): the app's one screen-mode change (the window calls, deferred, and the fullscreen,
   // fullscreen_exclusive and doa4_fullscreen_last saves), called by the display radios with the clicked mode; the
   // fullscreen hotkey calls the same function. Returns the first failed save's text, "" on success.

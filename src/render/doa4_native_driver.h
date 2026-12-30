@@ -95,6 +95,9 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   // Title-control / telemetry overrides
   void SetPostEffect(NativePostEffect effect) noexcept;
   NativePostEffect GetPostEffect() const noexcept;
+  void SetXboxGammaEnabled(bool enabled) noexcept;
+  bool GetXboxGammaEnabled() const noexcept;
+  void UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);
   rex::u64 GetSwapCount() const override;
   rex::u32 GetLastGuestSwap(rex::i64* qpc_out) const override;
   rex::savestate::GpuDrain DrainGpu(rex::u32 timeout_ms) override;
@@ -250,6 +253,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<uint32_t> ui_wakeup_event_{0u};
   std::atomic<bool> ui_wakeup_active_{false};
   std::atomic<uint8_t> post_effect_{static_cast<uint8_t>(NativePostEffect::kNone)};
+  std::atomic<bool> xbox_gamma_enabled_{false};
+  std::atomic<bool> present_dirty_{false};
   std::atomic<bool> gpu_discard_active_{false};
   std::atomic<rex::u64> gpu_discard_frames_{0};
   std::atomic<rex::u64> gpu_discard_draws_{0};

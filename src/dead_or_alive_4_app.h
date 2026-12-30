@@ -3138,11 +3138,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
     saved_speakers_ = running_speakers_;
     REXLOG_INFO("[doa4][UI] gpu_driver {} resolution_scale {} doa4_native_scale_pct {} fullscreen {} "
-                "swap_post_effect {} anisotropic_override {} force_1x_msaa {}",
+                "swap_post_effect {} anisotropic_override {} force_1x_msaa {} doa4_native_xbox_gamma {}",
                 running_renderer_, running_scale_, running_native_scale_pct_,
                 rex::cvar::Query<bool>("fullscreen"),
                 rex::cvar::Query<std::string>("swap_post_effect"),
-                rex::cvar::Query<int32_t>("anisotropic_override"), running_force_1x_msaa_);
+                rex::cvar::Query<int32_t>("anisotropic_override"), running_force_1x_msaa_,
+                rex::cvar::Query<bool>("doa4_native_xbox_gamma"));
 
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
@@ -3585,6 +3586,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     REXLOG_INFO("[doa4][GFX] post effect -> {}", value);
   }
 
+  // Live Xbox 360 display gamma (DC_LUT) toggle for the native renderer menu checkbox.
+  void SetXboxGamma(bool on) {
+    if (auto* native_drv = doa4::native_render::ActiveNativeDriver()) {
+      native_drv->SetXboxGammaEnabled(on);
+    }
+    REXLOG_INFO("[doa4][GFX] xbox gamma (DC_LUT) -> {}", on ? "on" : "off");
+  }
+
   void StartGfxTest() {
     const char* env = std::getenv("DOA4_GFX_TEST");
     if (!env || std::string_view(env) != "cycle") return;
@@ -3689,6 +3698,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     host.close_menu = [this] { CloseMenu(CloseRoute::kMenuControl); };
     host.set_post_effect = [this](int index) { SetPostEffect(index); };
+    host.set_xbox_gamma = [this](bool on) { SetXboxGamma(on); };
     host.set_screen_mode = [this](std::optional<doa4::display::ScreenMode> pick) { return ApplyScreenMode(pick); };
     host.set_presentation = [this](std::string_view name, std::string_view value, bool quote) {
       return SetPresentationSetting(name, value, quote);

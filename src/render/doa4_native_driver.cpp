@@ -152,6 +152,21 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     SetPostEffect(ParseSwapPostEffect(compat_settings_.swap_post_effect.Get()));
   }
   BindOrRefreshAnisoOverride();
+  if (!rex::cvar::GetFlagByName("doa4_native_xbox_gamma").empty()) {
+    xbox_gamma_enabled_.store(rex::cvar::Query<bool>("doa4_native_xbox_gamma"),
+                              std::memory_order_relaxed);
+  }
+  static std::once_flag s_xbox_gamma_cb_once;
+  std::call_once(s_xbox_gamma_cb_once, [] {
+    rex::cvar::RegisterChangeCallback(
+        "doa4_native_xbox_gamma", [](std::string_view, std::string_view val) {
+          if (auto* drv = ActiveNativeDriver()) {
+            const bool on = (val == "true" || val == "1" || val == "yes" || val == "on");
+            drv->SetXboxGammaEnabled(on);
+          }
+        });
+  });
+  present_dirty_.store(false, std::memory_order_release);
   frame_ready_.store(false, std::memory_order_release);
   ui_wakeup_active_.store(false, std::memory_order_release);
   gpu_discard_active_.store(false, std::memory_order_release);
@@ -408,6 +423,7 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
     pending_queue_.Clear();
   }
   backend_.ClearGuestShaders();
+  backend_.ResetXboxGammaLut();
   CaptureReset();
 }
 
@@ -441,7 +457,7 @@ void Doa4NativeGraphicsDriver::ServicePendingCaptureOnUiThread() {
   bool ok = false;
   switch (req->kind) {
     case PendingCapture::Kind::kPresentOutput:
-      ok = backend_.CapturePresentOutput(w, h, data, GetPostEffect());
+      ok = backend_.CapturePresentOutput(w, h, data, GetPostEffect(), GetXboxGammaEnabled());
       break;
     case PendingCapture::Kind::kRtAliasRgba8:
       ok = backend_.ReadbackRtAliasRgba8(req->tex_addr, req->target_w, req->target_h, data);
@@ -560,6 +576,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     has_orphans = pending_queue_.HasPendingOrphanEvictions();
   }
   const bool cap_pending = capture_pending_.load(std::memory_order_acquire);
+  const bool dirty_present = present_dirty_.exchange(false, std::memory_order_acq_rel);
   const int64_t now_ns = SteadyNowNs();
   const int64_t elapsed_ns =
       has_presented_once_ ? (now_ns - last_present_ns_) : kFocusedIdlePresentIntervalNs;
@@ -568,7 +585,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       minimized,
       occluded,
       has_guest_frames,
-      force_present_,
+      force_present_ || dirty_present,
       elapsed_ns,
   });
 
@@ -647,7 +664,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   const bool letterbox = compat_settings_.present_letterbox.Get();
   const int32_t swap_fmt = static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
   if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt, letterbox,
-                                GetPostEffect())) {
+                                GetPostEffect(), GetXboxGammaEnabled())) {
     // Phase 0 fallback clear pass before the first native frame executes.
     SDL_GPUColorTargetInfo color_target{};
     color_target.texture = swapchain_tex_;
@@ -1187,10 +1204,32 @@ void Doa4NativeGraphicsDriver::Shutdown() {
 
 void Doa4NativeGraphicsDriver::SetPostEffect(NativePostEffect effect) noexcept {
   post_effect_.store(static_cast<uint8_t>(effect), std::memory_order_relaxed);
+  present_dirty_.store(true, std::memory_order_release);
+  WakeUiLoop();
 }
 
 NativePostEffect Doa4NativeGraphicsDriver::GetPostEffect() const noexcept {
   return static_cast<NativePostEffect>(post_effect_.load(std::memory_order_relaxed));
+}
+
+void Doa4NativeGraphicsDriver::SetXboxGammaEnabled(bool enabled) noexcept {
+  const bool prev = xbox_gamma_enabled_.exchange(enabled, std::memory_order_relaxed);
+  if (prev != enabled) {
+    present_dirty_.store(true, std::memory_order_release);
+    WakeUiLoop();
+  }
+}
+
+bool Doa4NativeGraphicsDriver::GetXboxGammaEnabled() const noexcept {
+  return xbox_gamma_enabled_.load(std::memory_order_relaxed);
+}
+
+void Doa4NativeGraphicsDriver::UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len) {
+  if (backend_.UpdateXboxGammaRamp(ramp_be, byte_len) &&
+      xbox_gamma_enabled_.load(std::memory_order_relaxed)) {
+    present_dirty_.store(true, std::memory_order_release);
+    WakeUiLoop();
+  }
 }
 
 rex::u64 Doa4NativeGraphicsDriver::GetSwapCount() const {
@@ -1265,7 +1304,8 @@ bool Doa4NativeGraphicsDriver::DispatchCaptureRequest(const std::shared_ptr<Pend
     }
     switch (req->kind) {
       case PendingCapture::Kind::kPresentOutput:
-        req->ok = backend_.CapturePresentOutput(req->width, req->height, req->data, GetPostEffect());
+        req->ok = backend_.CapturePresentOutput(req->width, req->height, req->data, GetPostEffect(),
+                                                GetXboxGammaEnabled());
         break;
       case PendingCapture::Kind::kRtAliasRgba8:
         req->ok =

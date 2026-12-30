@@ -27,6 +27,7 @@ using doa4::native_render::DefaultShaderFormat;
 using doa4::native_render::IsNativeDriverName;
 using doa4::native_render::IsSwapchainDrawable;
 using doa4::native_render::kDriverName;
+using doa4::native_render::NativePostEffect;
 using doa4::native_render::NormalizeNativeFurMode;
 using doa4::native_render::Platform;
 using doa4::native_render::PresentRect;
@@ -35,6 +36,7 @@ using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShouldEmitNativeFurShell;
 using doa4::native_render::ShouldShutdownImGuiBackend;
 using doa4::native_render::ShouldStanddownUnlockedFps;
+using doa4::native_render::ShouldUsePresentShader;
 using doa4::native_render::ShowUnlockedFpsRestartPrompt;
 
 constexpr bool RectEq(PresentRect a, PresentRect b) noexcept {
@@ -116,6 +118,13 @@ static_assert(ShouldEmitNativeFurShell(1, 6u));
 static_assert(!ShouldEmitNativeFurShell(1, 7u));
 static_assert(ShouldEmitNativeFurShell(2, 0u));
 static_assert(ShouldEmitNativeFurShell(2, 7u));
+
+static_assert(!ShouldUsePresentShader(NativePostEffect::kNone, false));
+static_assert(ShouldUsePresentShader(NativePostEffect::kNone, true));
+static_assert(ShouldUsePresentShader(NativePostEffect::kFxaa, false));
+static_assert(ShouldUsePresentShader(NativePostEffect::kFxaa, true));
+static_assert(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, false));
+static_assert(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, true));
 
 void TestIsNativeDriverName() {
   CHECK(kDriverName == "doa4_native");
@@ -407,6 +416,15 @@ void TestNativeCompatGuestSettings() {
   CHECK(FindNativeCompatGuestSetting(Platform::kWindows, "unknown_setting") == nullptr);
 }
 
+void TestShouldUsePresentShader() {
+  CHECK(!ShouldUsePresentShader(NativePostEffect::kNone, false));
+  CHECK(ShouldUsePresentShader(NativePostEffect::kNone, true));
+  CHECK(ShouldUsePresentShader(NativePostEffect::kFxaa, false));
+  CHECK(ShouldUsePresentShader(NativePostEffect::kFxaa, true));
+  CHECK(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, false));
+  CHECK(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, true));
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +439,7 @@ int main() {
   TestFurShellPolicy();
   TestPresentPacingPoolTrimAndPooledRtInitOps();
   TestNativeCompatGuestSettings();
+  TestShouldUsePresentShader();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -1,6 +1,7 @@
 // UI-thread SDL_GPU 2D/3D/video resource manager, command executor, and swapchain blit backend.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -81,6 +82,8 @@ class Doa4NativeBackend {
                   const std::filesystem::path& shader_cache_dir = {});
   void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
   void SetAnisoOverride(int32_t aniso_override) noexcept;
+  bool UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);
+  void ResetXboxGammaLut() noexcept;
   void Shutdown();
   bool HasExecutedFrame() const noexcept;
   uint64_t FramesExecuted() const noexcept { return stats_.frames_executed; }
@@ -113,13 +116,15 @@ class Doa4NativeBackend {
                        uint32_t swap_h,
                        int32_t swap_fmt,
                        bool letterbox,
-                       NativePostEffect post_effect = NativePostEffect::kNone);
+                       NativePostEffect post_effect = NativePostEffect::kNone,
+                       bool xbox_gamma = false);
   // Reads back the current present output texture on the UI/present thread as tightly packed
   // R8G8B8X8 pixels (alpha forced to 0xFF). Leaves outputs unchanged on failure.
   bool CapturePresentOutput(uint32_t& out_w,
                             uint32_t& out_h,
                             std::vector<uint8_t>& out_rgbx,
-                            NativePostEffect post_effect = NativePostEffect::kNone);
+                            NativePostEffect post_effect = NativePostEffect::kNone,
+                            bool xbox_gamma = false);
   // Reads back a resolved RT alias on the UI thread into tightly packed RGBA8 at (target_w,
   // target_h), blitting/resizing/converting as needed. Leaves `out_rgba8` untouched on failure.
   bool ReadbackRtAliasRgba8(uint32_t tex_addr,
@@ -353,7 +358,9 @@ class Doa4NativeBackend {
                       int32_t dst_fmt,
                       const PresentRect& dst_rect,
                       bool clear_dst,
-                      NativePostEffect effect);
+                      NativePostEffect effect,
+                      bool xbox_gamma = false);
+  bool UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd);
   SDL_GPUGraphicsPipeline* GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
                                                     SDL_GPUShader* vs,
                                                     SDL_GPUShader* ps);
@@ -440,6 +447,12 @@ class Doa4NativeBackend {
   SDL_GPUTexture* white_tex_ = nullptr;
   SDL_GPUTexture* white_cube_ = nullptr;
   SDL_GPUTexture* white_3d_ = nullptr;
+  SDL_GPUTexture* gamma_lut_tex_ = nullptr;
+  SDL_GPUTransferBuffer* gamma_lut_transfer_buf_ = nullptr;
+  std::mutex gamma_lut_mutex_;
+  std::array<uint16_t, 256u * 4u> gamma_lut_staging_{};
+  bool gamma_lut_dirty_ = true;
+  bool gamma_lut_has_guest_ramp_ = false;
   bool white_tex_uploaded_ = false;
   bool white_cube_uploaded_ = false;
   bool white_3d_uploaded_ = false;

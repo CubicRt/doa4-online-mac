@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <string_view>
 
+#include "render/doa4_native_2d.h"
+
 namespace doa4::native_render {
 
 inline constexpr std::string_view kDriverName = "doa4_native";
@@ -158,6 +160,12 @@ constexpr bool ShouldEmitNativeFurShell(int32_t fur_mode, uint32_t shell_index) 
     return (shell_index & 1u) == 0u;
   }
   return true;
+}
+
+// Returns true when presentation must run through the unified present shader (FXAA and/or Xbox 360
+// DC_LUT gamma ramp).
+constexpr bool ShouldUsePresentShader(NativePostEffect effect, bool xbox_gamma) noexcept {
+  return effect != NativePostEffect::kNone || xbox_gamma;
 }
 
 // Swapchain presentation decision for main-thread presentation (prevents redundant FXAA blits
