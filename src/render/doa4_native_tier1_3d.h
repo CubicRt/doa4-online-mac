@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "render/doa4_native_config.h"
 #include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_shaders.h"
 #include "render/doa4_native_ucode_hlsl.h"
@@ -18,6 +19,7 @@ namespace doa4::native_render {
 
 struct Tier1OverrideMatchInput {
   XenosShaderStage stage = XenosShaderStage::kVertex;
+  ShaderFormatKind format = ShaderFormatKind::kDxbc;
   Sha256Digest ucode_hash{};
   bool force_positional_interp = false;
   bool has_decl = false;
@@ -49,7 +51,7 @@ struct Tier1OverrideEntry {
   bool has_decl;
   uint32_t expected_samplers;
   uint32_t expected_vfetch_buffers;
-  ShaderBytecode (*get_bytecode)() noexcept;
+  ShaderBytecode (*get_bytecode)(ShaderFormatKind) noexcept;
   uint32_t const_vec4_count;
   std::span<const XenosConstSlotRange> const_ranges;
   std::span<const XenosUsedSamplerBinding> samplers;
@@ -121,7 +123,7 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
         false,
         1u,
         0u,
-        &GetTier1Blur12PsDxbc,
+        &GetTier1Blur12Ps,
         16u,
         kBlur12ConstRanges,
         kBlur12Samplers,
@@ -143,7 +145,7 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
         false,
         1u,
         0u,
-        &GetTier1Blur4PsDxbc,
+        &GetTier1Blur4Ps,
         16u,
         kBlur4AConstRanges,
         kBlur4Samplers,
@@ -165,7 +167,7 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
         false,
         1u,
         0u,
-        &GetTier1Blur4PsDxbc,
+        &GetTier1Blur4Ps,
         16u,
         kBlur4BConstRanges,
         kBlur4Samplers,
@@ -187,7 +189,7 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
         false,
         3u,
         0u,
-        &GetTier1DofCompositePsDxbc,
+        &GetTier1DofCompositePs,
         16u,
         kDofCompositeConstRanges,
         kDofCompositeSamplers,
@@ -209,7 +211,7 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
         false,
         1u,
         0u,
-        &GetTier1CopyRgbaPsDxbc,
+        &GetTier1CopyRgbaPs,
         16u,
         {},
         kCopyRgbaSamplers,
@@ -231,7 +233,7 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
         false,
         1u,
         0u,
-        &GetTier1BrightpassPsDxbc,
+        &GetTier1BrightpassPs,
         16u,
         kBrightpassConstRanges,
         kBrightpassSamplers,
@@ -270,7 +272,7 @@ inline bool LookupTier1OverrideShader(const Tier1OverrideMatchInput& in,
     }
     try {
       Tier1OverrideShader matched{};
-      matched.bytecode = entry.get_bytecode();
+      matched.bytecode = entry.get_bytecode(in.format);
       matched.const_vec4_count = entry.const_vec4_count;
       matched.const_ranges.assign(entry.const_ranges.begin(), entry.const_ranges.end());
       matched.samplers.assign(entry.samplers.begin(), entry.samplers.end());

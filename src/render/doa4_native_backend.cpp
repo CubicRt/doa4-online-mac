@@ -42,7 +42,20 @@ constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
 
+constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept {
+  switch (kind) {
+    case ShaderFormatKind::kSpirv:
+      return SDL_GPU_SHADERFORMAT_SPIRV;
+    case ShaderFormatKind::kMsl:
+      return SDL_GPU_SHADERFORMAT_MSL;
+    case ShaderFormatKind::kDxbc:
+    default:
+      return SDL_GPU_SHADERFORMAT_DXBC;
+  }
+}
+
 bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
+                                   ShaderFormatKind format,
                                    bool has_decl,
                                    bool force_positional_interp,
                                    Tier1OverrideShader* out) noexcept {
@@ -54,6 +67,7 @@ bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
   try {
     Tier1OverrideMatchInput match{};
     match.stage = parsed.stage;
+    match.format = format;
     match.ucode_hash = parsed.ucode_hash;
     match.force_positional_interp = force_positional_interp;
     match.has_decl = has_decl;
@@ -708,10 +722,13 @@ Doa4NativeBackend::~Doa4NativeBackend() {
 
 SDL_GPUShader* Doa4NativeBackend::CreateShaderFromBytecode(const ShaderBytecode& bc,
                                                            bool is_vertex) {
-  if (!device_ || bc.data == nullptr || bc.size == 0u) {
+  if (!device_ || bc.data == nullptr || bc.size == 0u ||
+      (shader_format_ == ShaderFormatKind::kSpirv && (bc.size % 4u) != 0u)) {
     if (!logged_missing_shaders_) {
       logged_missing_shaders_ = true;
-      REXLOG_WARN("[doa4][NATIVE] Tier 1 DXBC shader bytecode unavailable; draws will no-op");
+      REXLOG_WARN(
+          "[doa4][NATIVE] Tier 1 {} shader bytecode unavailable; draws will no-op",
+          shader_format_ == ShaderFormatKind::kSpirv ? "SPIR-V" : "DXBC");
     }
     return nullptr;
   }
@@ -720,7 +737,7 @@ SDL_GPUShader* Doa4NativeBackend::CreateShaderFromBytecode(const ShaderBytecode&
   info.code_size = bc.size;
   info.code = bc.data;
   info.entrypoint = "main";
-  info.format = SDL_GPU_SHADERFORMAT_DXBC;
+  info.format = ToSdlShaderFormat(shader_format_);
   info.stage = is_vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
   info.num_samplers = bc.num_samplers;
   info.num_storage_textures = 0u;
@@ -1130,7 +1147,7 @@ void Doa4NativeBackend::RunBatchJobs(std::vector<PrewarmJob> jobs) {
 }
 
 void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
-  if (d3d.draws_3d.empty()) {
+  if (d3d.draws_3d.empty() || shader_format_ != ShaderFormatKind::kDxbc) {
     return;
   }
 
@@ -1231,7 +1248,8 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
         ps_key.filter_vs_to_ps_semantics = false;
         if (!tier2_ps_cache_.contains(ps_key) && seen_ps.insert(ps_key).second) {
           Tier1OverrideShader t1_probe{};
-          if (!TryMatchTier1OverrideForGuest(*ps_guest.parsed, false, force_pos, &t1_probe) ||
+          if (!TryMatchTier1OverrideForGuest(*ps_guest.parsed, shader_format_, false, force_pos,
+                                             &t1_probe) ||
               t1_probe.bytecode.data == nullptr || t1_probe.bytecode.size == 0u) {
             PrewarmJob job;
             job.parsed = ps_guest.parsed;
@@ -1376,7 +1394,8 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
 bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
                                    uint32_t render_w,
                                    uint32_t render_h,
-                                   const std::filesystem::path& shader_cache_dir) {
+                                   const std::filesystem::path& shader_cache_dir,
+                                   ShaderFormatKind shader_format) {
   Shutdown();
   if (!device || render_w == 0u || render_h == 0u) {
     return false;
@@ -1389,6 +1408,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   }
 
   device_ = device;
+  shader_format_ = shader_format;
   const char* gpu_driver = SDL_GetGPUDeviceDriver(device_);
   is_d3d12_ = (gpu_driver != nullptr && std::strcmp(gpu_driver, "direct3d12") == 0);
   render_w_ = render_w;
@@ -1492,21 +1512,26 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   white_3d_uploaded_ = false;
   dummy_vb_uploaded_ = false;
 
-  vs_blit_ = CreateShaderFromBytecode(GetTier1VertexShaderDxbc(), true);
-  ps_untextured_ =
-      CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kBlitUntextured), false);
-  ps_textured_ =
-      CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kBlitTextured), false);
-  ps_paletted_ =
-      CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kBlitPaletted), false);
-  ps_yuv_ = CreateShaderFromBytecode(GetTier1PixelShaderDxbc(NativeShaderKind::kYuvVideo), false);
-  vs_clear_rect_ = CreateShaderFromBytecode(GetTier1ClearRectVertexShaderDxbc(), true);
-  ps_clear_rect_ = CreateShaderFromBytecode(GetTier1ClearRectPixelShaderDxbc(), false);
-  ps_depth_resolve_ = CreateShaderFromBytecode(GetTier1DepthResolvePixelShaderDxbc(), false);
-  ps_fxaa_present_ = CreateShaderFromBytecode(GetTier1FxaaPresentPixelShaderDxbc(), false);
-  ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShaderDxbc(), false);
+  vs_blit_ = CreateShaderFromBytecode(GetTier1VertexShader(shader_format_), true);
+  ps_untextured_ = CreateShaderFromBytecode(
+      GetTier1PixelShader(NativeShaderKind::kBlitUntextured, shader_format_), false);
+  ps_textured_ = CreateShaderFromBytecode(
+      GetTier1PixelShader(NativeShaderKind::kBlitTextured, shader_format_), false);
+  ps_paletted_ = CreateShaderFromBytecode(
+      GetTier1PixelShader(NativeShaderKind::kBlitPaletted, shader_format_), false);
+  ps_yuv_ = CreateShaderFromBytecode(
+      GetTier1PixelShader(NativeShaderKind::kYuvVideo, shader_format_), false);
+  vs_clear_rect_ = CreateShaderFromBytecode(GetTier1ClearRectVertexShader(shader_format_), true);
+  ps_clear_rect_ = CreateShaderFromBytecode(GetTier1ClearRectPixelShader(shader_format_), false);
+  ps_depth_resolve_ =
+      CreateShaderFromBytecode(GetTier1DepthResolvePixelShader(shader_format_), false);
+  ps_fxaa_present_ =
+      CreateShaderFromBytecode(GetTier1FxaaPresentPixelShader(shader_format_), false);
+  ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShader(shader_format_), false);
 
-  StartPrewarmWorkers();
+  if (shader_format_ == ShaderFormatKind::kDxbc) {
+    StartPrewarmWorkers();
+  }
   PrewarmUniformBufferPool();
   return true;
 }
@@ -1770,6 +1795,7 @@ void Doa4NativeBackend::Shutdown() {
   render_h_ = 0u;
   stats_ = {};
   is_d3d12_ = false;
+  shader_format_ = ShaderFormatKind::kDxbc;
   device_ = nullptr;
 }
 
@@ -2444,18 +2470,18 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     return it->second.failed ? nullptr : &it->second;
   }
 
-  // Tier 1 3D / post-FX override lookup: materialize precompiled build-time DXBC in 0 ms without
-  // invoking shader_cache_.GetOrCompile() or d3dcompiler_47.dll. Any mismatch or create failure
-  // falls through cleanly to Tier 2 so unusual states / Photo Mode never render black (RF-3).
+  // Tier 1 3D / post-FX override lookup: materialize precompiled build-time bytecode in 0 ms
+  // without invoking shader_cache_.GetOrCompile() or a runtime compiler. Any mismatch or create
+  // failure falls through cleanly to Tier 2 so unusual states / Photo Mode never render black.
   Tier1OverrideShader tier1{};
-  if (TryMatchTier1OverrideForGuest(*entry.parsed, is_vs && decl != nullptr,
+  if (TryMatchTier1OverrideForGuest(*entry.parsed, shader_format_, is_vs && decl != nullptr,
                                     force_positional_interp, &tier1) &&
       tier1.bytecode.data != nullptr && tier1.bytecode.size > 0u) {
     SDL_GPUShaderCreateInfo t1_info{};
     t1_info.code_size = tier1.bytecode.size;
     t1_info.code = tier1.bytecode.data;
     t1_info.entrypoint = "main";
-    t1_info.format = SDL_GPU_SHADERFORMAT_DXBC;
+    t1_info.format = ToSdlShaderFormat(shader_format_);
     t1_info.stage = is_vs ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
     t1_info.num_samplers = tier1.bytecode.num_samplers;
     t1_info.num_storage_textures = 0u;
@@ -2505,6 +2531,24 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
           "Tier 2: {}",
           is_vs ? "VS" : "PS", tier1.name, handle, SDL_GetError());
     }
+  }
+
+  // Guard non-DXBC backends until Task 4 adds Tier 2 GLSL -> SPIR-V translation/compilation so
+  // DXBC bytecode is never passed to a Vulkan SPIR-V SDL_CreateGPUShader call.
+  if (shader_format_ != ShaderFormatKind::kDxbc) {
+    stats_.shaders_tier2_failed += 1u;
+    if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
+      logged_tier2_shader_failures_ += 1u;
+      REXLOG_WARN(
+          "[doa4][NATIVE] Tier 2 {} shader 0x{:08X} unavailable for non-DXBC backend (pending "
+          "Task 4 SPIR-V translator)",
+          is_vs ? "VS" : "PS", handle);
+    }
+    Tier2ShaderEntry failed{};
+    failed.handle = handle;
+    failed.failed = true;
+    cache.emplace(std::move(key), std::move(failed));
+    return nullptr;
   }
 
   const CompiledTier2Shader compiled =
@@ -4477,7 +4521,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
-        const ShaderBytecode ps_bc = GetTier1PixelShaderDxbc(draw.shader_kind);
+        const ShaderBytecode ps_bc = GetTier1PixelShader(draw.shader_kind, shader_format_);
         const uint32_t num_samplers = std::min<uint32_t>(ps_bc.num_samplers, kMaxSamplersPer2DDraw);
         std::array<SDL_GPUTextureSamplerBinding, kMaxSamplersPer2DDraw> bindings{};
         bool samplers_ok = true;

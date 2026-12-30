@@ -79,7 +79,8 @@ class Doa4NativeBackend {
   bool Initialize(SDL_GPUDevice* device,
                   uint32_t render_w,
                   uint32_t render_h,
-                  const std::filesystem::path& shader_cache_dir = {});
+                  const std::filesystem::path& shader_cache_dir = {},
+                  ShaderFormatKind shader_format = ShaderFormatKind::kDxbc);
   void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
   void SetAnisoOverride(int32_t aniso_override) noexcept;
   bool UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);
@@ -430,6 +431,7 @@ class Doa4NativeBackend {
   void UpdatePipelineCount() noexcept;
 
   SDL_GPUDevice* device_ = nullptr;
+  ShaderFormatKind shader_format_ = ShaderFormatKind::kDxbc;
   bool is_d3d12_ = false;
   uint32_t render_w_ = 0;
   uint32_t render_h_ = 0;

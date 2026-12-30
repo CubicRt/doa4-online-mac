@@ -1622,6 +1622,21 @@ void TestTier1OverrideShaderRegistry() {
     CHECK(out.bytecode.size >= 4u);
     CHECK(std::memcmp(out.bytecode.data, "DXBC", 4u) == 0);
 #endif
+
+    Tier1OverrideMatchInput spv_in = in;
+    spv_in.format = doa4::native_render::ShaderFormatKind::kSpirv;
+    Tier1OverrideShader spv_out{};
+    CHECK(LookupTier1OverrideShader(spv_in, &spv_out));
+    CHECK(spv_out.name != nullptr && std::strcmp(spv_out.name, out.name) == 0);
+    CHECK(spv_out.bytecode.num_samplers == out.bytecode.num_samplers);
+    CHECK(spv_out.bytecode.num_uniform_buffers == out.bytecode.num_uniform_buffers);
+    CHECK(spv_out.const_ranges == out.const_ranges);
+    CHECK(spv_out.semantic_ids == out.semantic_ids);
+    static constexpr uint8_t kSpirvMagic[4] = {0x03u, 0x02u, 0x23u, 0x07u};
+    CHECK(spv_out.bytecode.data != nullptr);
+    CHECK(spv_out.bytecode.size >= 20u);
+    CHECK((spv_out.bytecode.size % 4u) == 0u);
+    CHECK(std::memcmp(spv_out.bytecode.data, kSpirvMagic, 4u) == 0);
   }
 
   // Null out pointer is rejected safely.

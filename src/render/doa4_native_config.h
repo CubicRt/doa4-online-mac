@@ -43,6 +43,41 @@ constexpr ShaderFormatKind DefaultShaderFormat(Platform p) noexcept {
   return ShaderFormatKind::kDxbc;
 }
 
+// ASCII case-insensitive equality helper for backend override strings.
+constexpr bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0u; i < a.size(); ++i) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') {
+      ca = static_cast<char>(ca + ('a' - 'A'));
+    }
+    if (cb >= 'A' && cb <= 'Z') {
+      cb = static_cast<char>(cb + ('a' - 'A'));
+    }
+    if (ca != cb) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Resolves the active shader format from platform default and optional DOA4_NATIVE_GPU_BACKEND
+// override ("vulkan" -> kSpirv; "d3d12" -> kDxbc on Windows; empty/unknown -> platform default).
+constexpr ShaderFormatKind ResolveNativeShaderFormat(
+    Platform platform,
+    std::string_view env_backend_override) noexcept {
+  if (AsciiEqualsIgnoreCase(env_backend_override, "vulkan")) {
+    return ShaderFormatKind::kSpirv;
+  }
+  if (platform == Platform::kWindows && AsciiEqualsIgnoreCase(env_backend_override, "d3d12")) {
+    return ShaderFormatKind::kDxbc;
+  }
+  return DefaultShaderFormat(platform);
+}
+
 // Returns true when unlocked FPS pacing must stand down because the native driver
 // is active and the user selected an unlocked FPS mode (120 / 240 / 0 = unlocked).
 constexpr bool ShouldStanddownUnlockedFps(bool is_native_driver,

@@ -32,6 +32,7 @@ using doa4::native_render::NormalizeNativeFurMode;
 using doa4::native_render::Platform;
 using doa4::native_render::PresentRect;
 using doa4::native_render::RenderExtent;
+using doa4::native_render::ResolveNativeShaderFormat;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShouldEmitNativeFurShell;
 using doa4::native_render::ShouldShutdownImGuiBackend;
@@ -58,6 +59,16 @@ static_assert(!IsNativeDriverName(""));
 static_assert(DefaultShaderFormat(Platform::kWindows) == ShaderFormatKind::kDxbc);
 static_assert(DefaultShaderFormat(Platform::kLinux) == ShaderFormatKind::kSpirv);
 static_assert(DefaultShaderFormat(Platform::kMacOS) == ShaderFormatKind::kMsl);
+
+static_assert(ResolveNativeShaderFormat(Platform::kWindows, "") == ShaderFormatKind::kDxbc);
+static_assert(ResolveNativeShaderFormat(Platform::kWindows, "vulkan") == ShaderFormatKind::kSpirv);
+static_assert(ResolveNativeShaderFormat(Platform::kWindows, "d3d12") == ShaderFormatKind::kDxbc);
+static_assert(ResolveNativeShaderFormat(Platform::kWindows, "unknown") == ShaderFormatKind::kDxbc);
+static_assert(ResolveNativeShaderFormat(Platform::kLinux, "") == ShaderFormatKind::kSpirv);
+static_assert(ResolveNativeShaderFormat(Platform::kLinux, "d3d12") == ShaderFormatKind::kSpirv);
+static_assert(ResolveNativeShaderFormat(Platform::kLinux, "vulkan") == ShaderFormatKind::kSpirv);
+static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "") == ShaderFormatKind::kMsl);
+static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "d3d12") == ShaderFormatKind::kMsl);
 
 static_assert(ShouldStanddownUnlockedFps(true, 120));
 static_assert(ShouldStanddownUnlockedFps(true, 240));
@@ -140,6 +151,21 @@ void TestDefaultShaderFormat() {
   CHECK(DefaultShaderFormat(Platform::kWindows) == ShaderFormatKind::kDxbc);
   CHECK(DefaultShaderFormat(Platform::kLinux) == ShaderFormatKind::kSpirv);
   CHECK(DefaultShaderFormat(Platform::kMacOS) == ShaderFormatKind::kMsl);
+}
+
+void TestResolveNativeShaderFormat() {
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "") == ShaderFormatKind::kDxbc);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "vulkan") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "VULKAN") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "d3d12") == ShaderFormatKind::kDxbc);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "D3D12") == ShaderFormatKind::kDxbc);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "bogus") == ShaderFormatKind::kDxbc);
+  CHECK(ResolveNativeShaderFormat(Platform::kLinux, "") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kLinux, "vulkan") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kLinux, "d3d12") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "") == ShaderFormatKind::kMsl);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "vulkan") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "d3d12") == ShaderFormatKind::kMsl);
 }
 
 void TestShouldStanddownUnlockedFps() {
@@ -430,6 +456,7 @@ void TestShouldUsePresentShader() {
 int main() {
   TestIsNativeDriverName();
   TestDefaultShaderFormat();
+  TestResolveNativeShaderFormat();
   TestShouldStanddownUnlockedFps();
   TestShowUnlockedFpsRestartPrompt();
   TestComputePresentRect();

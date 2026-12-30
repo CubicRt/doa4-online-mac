@@ -1,13 +1,26 @@
-// Build-time compiled Tier 1 SM5_1 DXBC shader accessors and uniform layouts for SDL_GPU.
+// Build-time compiled Tier 1 DXBC (SM5_1) and SPIR-V (GLSL 450) shader accessors and uniform
+// layouts for SDL_GPU.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 #include "render/doa4_native_2d.h"
+#include "render/doa4_native_config.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) && defined(__has_include) && __has_include("doa4_native_shaders_dxbc.h")
 #include "doa4_native_shaders_dxbc.h"
+#define DOA4_NATIVE_HAVE_DXBC_SHADERS 1
+#else
+#define DOA4_NATIVE_HAVE_DXBC_SHADERS 0
+#endif
+
+#if defined(DOA4_HAS_NATIVE_SPIRV_SHADERS) || \
+    (defined(__has_include) && __has_include("doa4_native_shaders_spirv.h"))
+#include "doa4_native_shaders_spirv.h"
+#define DOA4_NATIVE_HAVE_SPIRV_SHADERS 1
+#else
+#define DOA4_NATIVE_HAVE_SPIRV_SHADERS 0
 #endif
 
 namespace doa4::native_render {
@@ -34,7 +47,7 @@ struct Blit2DPsUniforms {
 static_assert(sizeof(Blit2DPsUniforms) == 64);
 
 struct ClearRectVsUniforms {
-  float rect_ndc[4];   // {left_x, top_y, right_x, bottom_y} in D3D12 NDC
+  float rect_ndc[4];   // {left_x, top_y, right_x, bottom_y} in D3D12/Vulkan NDC
   float depth_val[4];  // [0]=clear depth Z (0.0f for depth-resolve)
 };
 static_assert(sizeof(ClearRectVsUniforms) == 32);
@@ -49,115 +62,290 @@ struct FxaaPresentPsUniforms {
 };
 static_assert(sizeof(FxaaPresentPsUniforms) == 16);
 
-inline ShaderBytecode GetTier1VertexShaderDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kBlit2dVsDxbc, sizeof(dxbc::kBlit2dVsDxbc), 0u, 1u};
+inline ShaderBytecode GetTier1VertexShader(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kBlit2dVsSpv, sizeof(spirv::kBlit2dVsSpv), 0u, 1u};
 #else
-  return {nullptr, 0u, 0u, 0u};
+    return {nullptr, 0u, 0u, 1u};
 #endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kBlit2dVsDxbc, sizeof(dxbc::kBlit2dVsDxbc), 0u, 1u};
+#else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
+  return {nullptr, 0u, 0u, 0u};
 }
 
-inline ShaderBytecode GetTier1PixelShaderDxbc(NativeShaderKind kind) noexcept {
-#ifdef _WIN32
-  switch (kind) {
-    case NativeShaderKind::kBlitUntextured:
-      return {dxbc::kBlitUntexturedPsDxbc, sizeof(dxbc::kBlitUntexturedPsDxbc), 0u, 1u};
-    case NativeShaderKind::kBlitTextured:
-    case NativeShaderKind::kBlit8Bit:
-    case NativeShaderKind::kBlit8BitScreen:
-      return {dxbc::kBlitTexturedPsDxbc, sizeof(dxbc::kBlitTexturedPsDxbc), 2u, 1u};
-    case NativeShaderKind::kBlitPaletted:
-      return {dxbc::kBlitPalettedPsDxbc, sizeof(dxbc::kBlitPalettedPsDxbc), 2u, 1u};
-    case NativeShaderKind::kYuvVideo:
-      return {dxbc::kYuvVideoPsDxbc, sizeof(dxbc::kYuvVideoPsDxbc), 3u, 0u};
-    case NativeShaderKind::kUnknown:
-    default:
-      return {nullptr, 0u, 0u, 0u};
-  }
+inline ShaderBytecode GetTier1PixelShader(NativeShaderKind kind,
+                                          ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    switch (kind) {
+      case NativeShaderKind::kBlitUntextured:
+        return {spirv::kBlitUntexturedPsSpv, sizeof(spirv::kBlitUntexturedPsSpv), 0u, 1u};
+      case NativeShaderKind::kBlitTextured:
+      case NativeShaderKind::kBlit8Bit:
+      case NativeShaderKind::kBlit8BitScreen:
+        return {spirv::kBlitTexturedPsSpv, sizeof(spirv::kBlitTexturedPsSpv), 2u, 1u};
+      case NativeShaderKind::kBlitPaletted:
+        return {spirv::kBlitPalettedPsSpv, sizeof(spirv::kBlitPalettedPsSpv), 2u, 1u};
+      case NativeShaderKind::kYuvVideo:
+        return {spirv::kYuvVideoPsSpv, sizeof(spirv::kYuvVideoPsSpv), 3u, 0u};
+      case NativeShaderKind::kUnknown:
+      default:
+        return {nullptr, 0u, 0u, 0u};
+    }
 #else
+    (void)kind;
+    return {nullptr, 0u, 0u, 0u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    switch (kind) {
+      case NativeShaderKind::kBlitUntextured:
+        return {dxbc::kBlitUntexturedPsDxbc, sizeof(dxbc::kBlitUntexturedPsDxbc), 0u, 1u};
+      case NativeShaderKind::kBlitTextured:
+      case NativeShaderKind::kBlit8Bit:
+      case NativeShaderKind::kBlit8BitScreen:
+        return {dxbc::kBlitTexturedPsDxbc, sizeof(dxbc::kBlitTexturedPsDxbc), 2u, 1u};
+      case NativeShaderKind::kBlitPaletted:
+        return {dxbc::kBlitPalettedPsDxbc, sizeof(dxbc::kBlitPalettedPsDxbc), 2u, 1u};
+      case NativeShaderKind::kYuvVideo:
+        return {dxbc::kYuvVideoPsDxbc, sizeof(dxbc::kYuvVideoPsDxbc), 3u, 0u};
+      case NativeShaderKind::kUnknown:
+      default:
+        return {nullptr, 0u, 0u, 0u};
+    }
+#else
+    (void)kind;
+    return {nullptr, 0u, 0u, 0u};
+#endif
+  }
   (void)kind;
   return {nullptr, 0u, 0u, 0u};
-#endif
 }
 
-inline ShaderBytecode GetTier1DummyDepthPixelShaderDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kDummyDepthPsDxbc, sizeof(dxbc::kDummyDepthPsDxbc), 0u, 0u};
+inline ShaderBytecode GetTier1DummyDepthPixelShader(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kDummyDepthPsSpv, sizeof(spirv::kDummyDepthPsSpv), 0u, 0u};
 #else
+    return {nullptr, 0u, 0u, 0u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kDummyDepthPsDxbc, sizeof(dxbc::kDummyDepthPsDxbc), 0u, 0u};
+#else
+    return {nullptr, 0u, 0u, 0u};
+#endif
+  }
   return {nullptr, 0u, 0u, 0u};
-#endif
 }
 
-inline ShaderBytecode GetTier1DepthResolvePixelShaderDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kDepthResolvePsDxbc, sizeof(dxbc::kDepthResolvePsDxbc), 1u, 0u};
+inline ShaderBytecode GetTier1DepthResolvePixelShader(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kDepthResolvePsSpv, sizeof(spirv::kDepthResolvePsSpv), 1u, 0u};
 #else
+    return {nullptr, 0u, 1u, 0u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kDepthResolvePsDxbc, sizeof(dxbc::kDepthResolvePsDxbc), 1u, 0u};
+#else
+    return {nullptr, 0u, 1u, 0u};
+#endif
+  }
   return {nullptr, 0u, 0u, 0u};
-#endif
 }
 
-inline ShaderBytecode GetTier1ClearRectVertexShaderDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kClearRectVsDxbc, sizeof(dxbc::kClearRectVsDxbc), 0u, 1u};
+inline ShaderBytecode GetTier1ClearRectVertexShader(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kClearRectVsSpv, sizeof(spirv::kClearRectVsSpv), 0u, 1u};
 #else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kClearRectVsDxbc, sizeof(dxbc::kClearRectVsDxbc), 0u, 1u};
+#else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
   return {nullptr, 0u, 0u, 0u};
-#endif
 }
 
-inline ShaderBytecode GetTier1ClearRectPixelShaderDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kClearRectPsDxbc, sizeof(dxbc::kClearRectPsDxbc), 0u, 1u};
+inline ShaderBytecode GetTier1ClearRectPixelShader(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kClearRectPsSpv, sizeof(spirv::kClearRectPsSpv), 0u, 1u};
 #else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kClearRectPsDxbc, sizeof(dxbc::kClearRectPsDxbc), 0u, 1u};
+#else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
   return {nullptr, 0u, 0u, 0u};
-#endif
 }
 
-inline ShaderBytecode GetTier1FxaaPresentPixelShaderDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kFxaaPresentPsDxbc, sizeof(dxbc::kFxaaPresentPsDxbc), 2u, 1u};
+inline ShaderBytecode GetTier1FxaaPresentPixelShader(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kFxaaPresentPsSpv, sizeof(spirv::kFxaaPresentPsSpv), 2u, 1u};
 #else
+    return {nullptr, 0u, 2u, 1u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kFxaaPresentPsDxbc, sizeof(dxbc::kFxaaPresentPsDxbc), 2u, 1u};
+#else
+    return {nullptr, 0u, 2u, 1u};
+#endif
+  }
   return {nullptr, 0u, 0u, 0u};
-#endif
 }
 
-inline ShaderBytecode GetTier1Blur12PsDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kTier1Blur12PsDxbc, sizeof(dxbc::kTier1Blur12PsDxbc), 1u, 2u};
+inline ShaderBytecode GetTier1Blur12Ps(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kTier1Blur12PsSpv, sizeof(spirv::kTier1Blur12PsSpv), 1u, 2u};
 #else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kTier1Blur12PsDxbc, sizeof(dxbc::kTier1Blur12PsDxbc), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
   return {nullptr, 0u, 1u, 2u};
-#endif
 }
 
-inline ShaderBytecode GetTier1Blur4PsDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kTier1Blur4PsDxbc, sizeof(dxbc::kTier1Blur4PsDxbc), 1u, 2u};
+inline ShaderBytecode GetTier1Blur4Ps(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kTier1Blur4PsSpv, sizeof(spirv::kTier1Blur4PsSpv), 1u, 2u};
 #else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kTier1Blur4PsDxbc, sizeof(dxbc::kTier1Blur4PsDxbc), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
   return {nullptr, 0u, 1u, 2u};
-#endif
 }
 
-inline ShaderBytecode GetTier1DofCompositePsDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kTier1DofCompositePsDxbc, sizeof(dxbc::kTier1DofCompositePsDxbc), 3u, 2u};
+inline ShaderBytecode GetTier1DofCompositePs(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kTier1DofCompositePsSpv, sizeof(spirv::kTier1DofCompositePsSpv), 3u, 2u};
 #else
+    return {nullptr, 0u, 3u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kTier1DofCompositePsDxbc, sizeof(dxbc::kTier1DofCompositePsDxbc), 3u, 2u};
+#else
+    return {nullptr, 0u, 3u, 2u};
+#endif
+  }
   return {nullptr, 0u, 3u, 2u};
-#endif
 }
 
+inline ShaderBytecode GetTier1CopyRgbaPs(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kTier1CopyRgbaPsSpv, sizeof(spirv::kTier1CopyRgbaPsSpv), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kTier1CopyRgbaPsDxbc, sizeof(dxbc::kTier1CopyRgbaPsDxbc), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  return {nullptr, 0u, 1u, 2u};
+}
+
+inline ShaderBytecode GetTier1BrightpassPs(ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
+    return {spirv::kTier1BrightpassPsSpv, sizeof(spirv::kTier1BrightpassPsSpv), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kDxbc) {
+#if DOA4_NATIVE_HAVE_DXBC_SHADERS
+    return {dxbc::kTier1BrightpassPsDxbc, sizeof(dxbc::kTier1BrightpassPsDxbc), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  return {nullptr, 0u, 1u, 2u};
+}
+
+// Backward-compatible DXBC wrappers.
+inline ShaderBytecode GetTier1VertexShaderDxbc() noexcept {
+  return GetTier1VertexShader(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1PixelShaderDxbc(NativeShaderKind kind) noexcept {
+  return GetTier1PixelShader(kind, ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1DummyDepthPixelShaderDxbc() noexcept {
+  return GetTier1DummyDepthPixelShader(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1DepthResolvePixelShaderDxbc() noexcept {
+  return GetTier1DepthResolvePixelShader(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1ClearRectVertexShaderDxbc() noexcept {
+  return GetTier1ClearRectVertexShader(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1ClearRectPixelShaderDxbc() noexcept {
+  return GetTier1ClearRectPixelShader(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1FxaaPresentPixelShaderDxbc() noexcept {
+  return GetTier1FxaaPresentPixelShader(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1Blur12PsDxbc() noexcept {
+  return GetTier1Blur12Ps(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1Blur4PsDxbc() noexcept {
+  return GetTier1Blur4Ps(ShaderFormatKind::kDxbc);
+}
+inline ShaderBytecode GetTier1DofCompositePsDxbc() noexcept {
+  return GetTier1DofCompositePs(ShaderFormatKind::kDxbc);
+}
 inline ShaderBytecode GetTier1CopyRgbaPsDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kTier1CopyRgbaPsDxbc, sizeof(dxbc::kTier1CopyRgbaPsDxbc), 1u, 2u};
-#else
-  return {nullptr, 0u, 1u, 2u};
-#endif
+  return GetTier1CopyRgbaPs(ShaderFormatKind::kDxbc);
 }
-
 inline ShaderBytecode GetTier1BrightpassPsDxbc() noexcept {
-#ifdef _WIN32
-  return {dxbc::kTier1BrightpassPsDxbc, sizeof(dxbc::kTier1BrightpassPsDxbc), 1u, 2u};
-#else
-  return {nullptr, 0u, 1u, 2u};
-#endif
+  return GetTier1BrightpassPs(ShaderFormatKind::kDxbc);
 }
 
 }  // namespace doa4::native_render

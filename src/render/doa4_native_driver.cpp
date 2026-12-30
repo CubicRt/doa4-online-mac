@@ -59,6 +59,34 @@ constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept 
   return SDL_GPU_SHADERFORMAT_DXBC;
 }
 
+constexpr const char* ShaderFormatName(ShaderFormatKind kind) noexcept {
+  switch (kind) {
+    case ShaderFormatKind::kDxbc:
+      return "dxbc";
+    case ShaderFormatKind::kSpirv:
+      return "spirv";
+    case ShaderFormatKind::kMsl:
+      return "msl";
+  }
+  return "unknown";
+}
+
+std::string ReadEnvString(const char* name) {
+#if defined(_WIN32)
+  char* value = nullptr;
+  size_t len = 0;
+  if (_dupenv_s(&value, &len, name) != 0 || value == nullptr) {
+    return {};
+  }
+  std::string out(value);
+  std::free(value);
+  return out;
+#else
+  const char* value = std::getenv(name);
+  return value != nullptr ? std::string(value) : std::string{};
+#endif
+}
+
 constexpr const char* PostEffectName(NativePostEffect effect) noexcept {
   switch (effect) {
     case NativePostEffect::kFxaa:
@@ -218,10 +246,21 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     ReleaseSurfaceResources();
   }
 
-  const SDL_GPUShaderFormat format = ToSdlShaderFormat(DefaultShaderFormat(CurrentPlatform()));
+  const std::string backend_override = ReadEnvString("DOA4_NATIVE_GPU_BACKEND");
+  ShaderFormatKind active_format =
+      ResolveNativeShaderFormat(CurrentPlatform(), backend_override);
   const bool debug_mode = IsEnvFlagEnabled("DOA4_NATIVE_GPU_DEBUG");
 
-  SDL_GPUDevice* device = SDL_CreateGPUDevice(format, debug_mode, nullptr);
+  SDL_GPUDevice* device =
+      SDL_CreateGPUDevice(ToSdlShaderFormat(active_format), debug_mode, nullptr);
+  if (!device && CurrentPlatform() == Platform::kWindows &&
+      active_format == ShaderFormatKind::kDxbc) {
+    REXLOG_WARN(
+        "[doa4][NATIVE] D3D12 SDL_CreateGPUDevice failed ({}); falling back to Vulkan SPIR-V",
+        SDL_GetError());
+    active_format = ShaderFormatKind::kSpirv;
+    device = SDL_CreateGPUDevice(ToSdlShaderFormat(active_format), debug_mode, nullptr);
+  }
   if (!device) {
     return rex::Err(rex::ErrorCategory::kPlatform,
                     std::format("SDL_CreateGPUDevice failed: {}", SDL_GetError()));
@@ -256,7 +295,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   const uint32_t render_w = extent.width;
   const uint32_t render_h = extent.height;
   const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
-  if (!backend_.Initialize(device_, render_w, render_h, shader_cache_dir)) {
+  if (!backend_.Initialize(device_, render_w, render_h, shader_cache_dir, active_format)) {
     REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
   }
   BindOrRefreshAnisoOverride();
@@ -274,10 +313,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     logged_backend_ = true;
     const char* backend_name = SDL_GetGPUDeviceDriver(device_);
     REXLOG_INFO(
-        "[doa4][NATIVE] SDL_GPU backend='{}' render={}x{} swapchain_format={} debug={} msaa=1 "
-        "post_effect={} present_mode={}",
-        backend_name ? backend_name : "unknown", render_w, render_h, static_cast<int>(swap_fmt),
-        debug_mode, PostEffectName(GetPostEffect()), mailbox_active ? "mailbox" : "vsync");
+        "[doa4][NATIVE] SDL_GPU backend='{}' shader_format={} render={}x{} swapchain_format={} "
+        "debug={} msaa=1 post_effect={} present_mode={}",
+        backend_name ? backend_name : "unknown", ShaderFormatName(active_format), render_w,
+        render_h, static_cast<int>(swap_fmt), debug_mode, PostEffectName(GetPostEffect()),
+        mailbox_active ? "mailbox" : "vsync");
   }
 
   {
