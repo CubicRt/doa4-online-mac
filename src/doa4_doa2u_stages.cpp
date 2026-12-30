@@ -7018,6 +7018,20 @@ bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3]
     fov_rad = 0.68f;
     return true;
   }
+  if (loaded_kind == 2u) {
+    // Frame The Island's actual sandy fighting beach (centered around (0, 0.65, 0)) instead of falling back to
+    // Tatami's stock preview camera over the shallow water: smooth beach sweep showcasing the combat sandbar,
+    // leaning Hero Palm #6 on the left, billowing catamaran sails on the far shore, turquoise lagoon, and peak.
+    const float ang = 0.69f + std::sin(static_cast<float>(tick) * 0.0038f) * 0.34f;
+    eye[0] = -0.8f + std::sin(ang) * 9.8f;
+    eye[1] = 2.45f;
+    eye[2] = -1.2f + std::cos(ang) * 9.8f;
+    target[0] = -1.6f;
+    target[1] = 1.95f;
+    target[2] = -1.6f;
+    fov_rad = 0.74f;
+    return true;
+  }
   if (loaded_kind == 3u) {
     // Showcase the grand underwater glass dome, red tunnel staircase, dolphin pillars & swimming marine life!
     const float ang = std::sin(static_cast<float>(tick) * 0.0042f) * 0.52f;
