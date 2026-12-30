@@ -1427,30 +1427,34 @@ static void TestDelayPacer() {
     CHECK(rules::RollbackMenuDelay(0, false, 120.0f, &cur) == 4 && cur == 4);
   }
 
-  Group("RoomSceneLead: rooms send further ahead outside the fight, never less than the match's delay");
+  Group("RoomSceneLead: rooms send further ahead outside the fight (+1 scene slack), never less than match_delay");
   {
     int cur = 0;
     // no measurement: the match's own delay, not RoomAutoDelay's fallback of 8
     CHECK(rules::RoomSceneLead(1, false, -1, &cur) == 1 && cur == 0);
-    // the waiting-scene table (RoomAutoDelay), from a fight delay of 0 and 1
-    CHECK(rules::RoomSceneLead(0, false, 0, &cur) == 1 && cur == 1);
+    // the waiting-scene table (RoomAutoDelay + 1 non-interactive slack, capped at 10), from a fight delay of 0 and 1
+    CHECK(rules::RoomSceneLead(0, false, 0, &cur) == 2 && cur == 2);
     cur = 0;
-    CHECK(rules::RoomSceneLead(0, false, 16, &cur) == 1 && cur == 1);
+    CHECK(rules::RoomSceneLead(0, false, 16, &cur) == 2 && cur == 2);
     cur = 0;
-    CHECK(rules::RoomSceneLead(0, false, 26, &cur) == 2 && cur == 2);
+    CHECK(rules::RoomSceneLead(0, false, 26, &cur) == 3 && cur == 3);
     cur = 0;
-    CHECK(rules::RoomSceneLead(1, false, 50, &cur) == 2 && cur == 2);
+    CHECK(rules::RoomSceneLead(1, false, 50, &cur) == 3 && cur == 3);
     cur = 0;
-    CHECK(rules::RoomSceneLead(1, false, 66, &cur) == 3 && cur == 3);
+    CHECK(rules::RoomSceneLead(1, false, 66, &cur) == 4 && cur == 4);
+    cur = 0;
+    // 120 ms RTT gets lead=5 (+1.4f transit slack over 3.6f one-way), avoiding per-frame intro/KO stalls
+    CHECK(rules::RoomSceneLead(3, false, 120, &cur) == 5 && cur == 5);
     // up at once, down only by more than one step
-    CHECK(rules::RoomSceneLead(1, false, 141, &cur) == 5 && cur == 5);
-    CHECK(rules::RoomSceneLead(1, false, 120, &cur) == 5 && cur == 5);
-    CHECK(rules::RoomSceneLead(1, false, 100, &cur) == 3 && cur == 3);
+    cur = 0;
+    CHECK(rules::RoomSceneLead(1, false, 141, &cur) == 6 && cur == 6);
+    CHECK(rules::RoomSceneLead(1, false, 120, &cur) == 6 && cur == 6);
+    CHECK(rules::RoomSceneLead(1, false, 100, &cur) == 4 && cur == 4);
     // the ping is lost for a moment: what it was
-    CHECK(rules::RoomSceneLead(1, false, -1, &cur) == 3 && cur == 3);
+    CHECK(rules::RoomSceneLead(1, false, -1, &cur) == 4 && cur == 4);
     // the fight, or ticks that are not confirmed yet: the match's delay at once, and a fresh start after it
     CHECK(rules::RoomSceneLead(1, true, 400, &cur) == 1 && cur == 0);
-    CHECK(rules::RoomSceneLead(1, false, 66, &cur) == 3 && cur == 3);
+    CHECK(rules::RoomSceneLead(1, false, 66, &cur) == 4 && cur == 4);
     // a match delay above the table stays (a Manual choice), and the retail maximum of 10 is the cap
     cur = 0;
     CHECK(rules::RoomSceneLead(8, false, 30, &cur) == 8 && cur == 8);

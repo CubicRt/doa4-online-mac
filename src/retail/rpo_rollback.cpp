@@ -45,10 +45,27 @@ int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peer
   }
   const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
   *ema_ahead = smoothed;
-  // Wide deadband (-0.75f, +2.50f) holds exact 16,667 us (60.000 Hz) so normal jitter and Tag multi-peer variance
-  // never drop the game clock below 60 FPS. Catch-up starts at -0.75f; gentle braking starts at +2.50f and caps at
-  // +500 us (17,167 us, >= 58.25 Hz) to prevent runaway drift into window stalls without dropping to 55 FPS.
+  // Synced peers sit inside (-0.45f, +0.80f) due to integer-frame quantization of max_remote_frame.
+  // - Behind (<= -0.75f): 16,000 us catch-up (~62.5 Hz).
+  // - Mildly behind (-0.75f, -0.45f]: gentle catch-up (16,367..16,617 us, ~60.2-61.1 Hz, never below 60 FPS) so a
+  //   1-frame round-transition hitch does not leave the match asymmetrically split for entire rounds.
+  // - Multi-peer Tag (peers.size() > 1): keep the wide +2.50f upper deadband so multi-peer variance never drops below
+  //   60 FPS; 1v1 adds an imperceptible micro-brake (+40..+125 us, >= 59.55 Hz) at [+1.25f, +2.50f) so a peer ahead
+  //   of a VSync-capped opponent still converges cleanly without mutual braking among synced peers.
   if (smoothed <= -0.75f) return 16000;
+  if (smoothed <= -0.45f) {
+    const int shave = std::clamp(static_cast<int>(std::lround((-0.45 - static_cast<double>(smoothed)) * 1000.0)), 50, 300);
+    return 16667 - shave;
+  }
+  if (peers.size() == 1) {
+    if (smoothed < 1.25f) return 16667;
+    if (smoothed < 2.50f) {
+      const int micro = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.25) * 100.0)), 40, 125);
+      return 16667 + micro;
+    }
+    const int extra = std::clamp(125 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 125, 500);
+    return 16667 + extra;
+  }
   if (smoothed < 2.50f) return 16667;
   const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 0, 500);
   return 16667 + extra;

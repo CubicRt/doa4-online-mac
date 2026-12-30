@@ -135,9 +135,12 @@ struct PeerPaceSample {
 //     using that peer's own RTT, then takes raw_ahead = max_i(ahead_i) so a slow low-ping peer is never hidden
 //     behind a high-ping peer in 3-4 player Tag rooms.
 //   - Smooths into *ema_ahead (0.85 / 0.15).
-//   - Behind (<= -0.75f) -> 16000 us gentle catch-up (~62.5 Hz);
-//     deadband (-0.75f, +2.50f) -> 16667 us (exact 60 Hz);
-//     ahead (>= +2.50f) -> 16667 + clamp(lround((ahead - 2.50) * 250), 0, 500) (max 17167 us, >= 58.25 Hz).
+//   - Behind (<= -0.75f) -> 16000 us catch-up (~62.5 Hz);
+//     mildly behind (-0.75f, -0.45f] -> 16367..16617 us gentle catch-up (~60.2-61.1 Hz, never below 60 FPS);
+//     deadband (-0.45f, +1.25f) in 1v1 or (-0.45f, +2.50f) in multi-peer Tag -> exact 16667 us (60.000 Hz);
+//     1v1 mildly ahead [+1.25f, +2.50f) -> 16707..16792 us micro-brake (~59.55-59.85 Hz) so asymmetric 1-frame
+//     stalls converge even if the lagging peer is VSync-locked at 60 Hz;
+//     ahead (>= +2.50f) -> gentle braking capped at 17167 us (>= 58.25 Hz).
 int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t delay, float* ema_ahead);
 
 // Single-peer convenience wrapper around ComputeFramePaceUs(local_tick, peers, delay, ema_ahead).
