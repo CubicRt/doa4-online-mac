@@ -285,6 +285,7 @@ src/doa4_texture_guard_hooks.cpp
     src/render/doa4_native_backend.cpp
     src/render/doa4_native_capture.cpp
     src/render/doa4_native_ucode_hlsl.cpp
+    src/render/doa4_native_ucode_glsl.cpp
     src/render/doa4_native_shader_cache.cpp
 )
 
@@ -537,7 +538,30 @@ add_custom_command(
 add_custom_target(doa4_native_shaders_spirv DEPENDS ${DOA4_NATIVE_SPIRV_HEADER})
 add_dependencies(dead_or_alive_4_common doa4_native_shaders_spirv)
 target_include_directories(dead_or_alive_4_common PRIVATE ${DOA4_NATIVE_SHADER_OUT_DIR})
-target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_HAS_NATIVE_SPIRV_SHADERS=1)
+target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_HAS_NATIVE_SPIRV_SHADERS=1 DOA4_HAS_GLSLANG=1)
+target_link_libraries(dead_or_alive_4_common PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
+
+add_executable(doa4_spirv_compiler_test
+    tests/host/native_spirv_compiler_test.cpp
+    src/render/doa4_native_shader_cache.cpp
+    src/render/doa4_native_ucode_hlsl.cpp
+    src/render/doa4_native_ucode_glsl.cpp)
+set_target_properties(doa4_spirv_compiler_test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_include_directories(doa4_spirv_compiler_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${DOA4_NATIVE_SHADER_OUT_DIR})
+if(REXSDK_DIR)
+    target_include_directories(doa4_spirv_compiler_test PRIVATE ${REXSDK_DIR}/include)
+endif()
+target_compile_definitions(doa4_spirv_compiler_test PRIVATE
+    REX_PHYSICAL_OFFSET_IN_CODE=0
+    DOA4_HAS_GLSLANG=1
+    DOA4_HAS_NATIVE_SPIRV_SHADERS=1)
+if(TARGET doa4_native_shaders)
+    add_dependencies(doa4_spirv_compiler_test doa4_native_shaders)
+endif()
+add_dependencies(doa4_spirv_compiler_test doa4_native_shaders_spirv)
+target_link_libraries(doa4_spirv_compiler_test PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
 
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).
@@ -801,7 +825,7 @@ endif()
 set(DOA4_MONO ${CMAKE_CURRENT_SOURCE_DIR}/third_party/monocypher)
 add_library(monocypher STATIC ${DOA4_MONO}/monocypher.c ${DOA4_MONO}/monocypher-ed25519.c)
 target_include_directories(monocypher PUBLIC ${DOA4_MONO})
-target_link_libraries(dead_or_alive_4 PRIVATE monocypher)
+target_link_libraries(dead_or_alive_4 PRIVATE monocypher glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
 target_link_libraries(dead_or_alive_4_common PRIVATE monocypher)
 
 # v0.12.0 SDK: ImGui is exported by rexbase (IMGUI_API=REX_API) and its headers sit in the SDK include / imgui target.

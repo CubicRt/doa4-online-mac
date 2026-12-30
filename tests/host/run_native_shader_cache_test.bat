@@ -23,7 +23,7 @@ if not exist "%DOA4_SHADER_INC%\doa4_native_shaders_spirv.h" (
   echo Build dead_or_alive_4 or doa4_native_shaders_spirv first and pass DOA4_SHADER_INC.
   exit /b 1
 )
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /DREX_PHYSICAL_OFFSET_IN_CODE=0 -I "%~dp0..\..\src" -I "%DOA4_SHADER_INC%" /I"%REXSDK_DIR%\include" "%~dp0native_shader_cache_host_test.cpp" "%~dp0..\..\src\render\doa4_native_shader_cache.cpp" "%~dp0..\..\src\render\doa4_native_ucode_hlsl.cpp" /Fo"%OUT%\\" /Fe"%OUT%\native_shader_cache_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /DREX_PHYSICAL_OFFSET_IN_CODE=0 -I "%~dp0..\..\src" -I "%DOA4_SHADER_INC%" /I"%REXSDK_DIR%\include" "%~dp0native_shader_cache_host_test.cpp" "%~dp0..\..\src\render\doa4_native_shader_cache.cpp" "%~dp0..\..\src\render\doa4_native_ucode_hlsl.cpp" "%~dp0..\..\src\render\doa4_native_ucode_glsl.cpp" /Fo"%OUT%\\" /Fe"%OUT%\native_shader_cache_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

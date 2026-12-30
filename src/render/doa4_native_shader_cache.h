@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "render/doa4_native_3d.h"
+#include "render/doa4_native_config.h"
 #include "render/doa4_native_ucode_hlsl.h"
 
 namespace doa4::native_render {
@@ -61,6 +62,7 @@ bool ParseGuestShaderRuntimeObject(const uint8_t* guest_base,
 struct CompiledTier2Shader {
   bool ok = false;
   bool from_disk_cache = false;
+  ShaderFormatKind format = ShaderFormatKind::kDxbc;
   std::vector<uint8_t> dxbc;
   uint32_t num_samplers = 0;
   uint32_t num_storage_buffers = 0;
@@ -103,9 +105,10 @@ bool LoadShaderVariantManifest(const std::filesystem::path& path,
 class NativeShaderCache {
  public:
   // Empty path disables disk persistence. Non-empty creates
-  // <dir>/doa4_native_shaders/v<kTranslatorVersion>/.
+  // <dir>/doa4_native_shaders/v<kTranslatorVersion>/ (DXBC) and v<kTranslatorVersion>_spv/ (SPIR-V).
   void SetCacheDirectory(std::filesystem::path dir);
   std::filesystem::path GetCacheDirectory() const;
+  std::filesystem::path GetSpvCacheDirectory() const;
 
   // Dynamically loads OS d3dcompiler_47.dll once via std::call_once on Windows and compiles
   // SM5_1 HLSL ("vs_5_1"/"ps_5_1", entry "main") to DXBC using D3DCOMPILE_OPTIMIZATION_LEVEL1
@@ -116,6 +119,13 @@ class NativeShaderCache {
                          std::string& out_error,
                          bool use_opt_level_0 = false) const;
 
+  // Compiles GLSL 450 Vulkan source to SPIR-V 1.0 using statically linked glslang when built with
+  // DOA4_HAS_GLSLANG=1. Returns false with a diagnostic message when unavailable or invalid.
+  bool CompileGlslToSpirv(std::string_view glsl,
+                          XenosShaderStage stage,
+                          std::vector<uint8_t>& out_spirv,
+                          std::string& out_error) const;
+
   uint64_t GetCompileCount() const noexcept {
     return compile_count_.load(std::memory_order_relaxed);
   }
@@ -125,7 +135,8 @@ class NativeShaderCache {
                                    uint8_t override_stream0_stride_dwords,
                                    bool force_positional_interp,
                                    bool filter_vs_to_ps_semantics,
-                                   const std::vector<uint8_t>& ps_required_semantics);
+                                   const std::vector<uint8_t>& ps_required_semantics,
+                                   ShaderFormatKind format = ShaderFormatKind::kDxbc);
 
  private:
   struct InFlightEntry {
@@ -137,6 +148,7 @@ class NativeShaderCache {
 
   mutable std::mutex mutex_;
   std::filesystem::path cache_dir_;
+  std::filesystem::path spv_cache_dir_;
   std::unordered_map<std::string, CompiledTier2Shader> memory_cache_;
   std::unordered_map<std::string, std::shared_ptr<InFlightEntry>> in_flight_;
   mutable std::atomic<uint64_t> compile_count_{0};

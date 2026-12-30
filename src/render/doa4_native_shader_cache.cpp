@@ -16,6 +16,11 @@
 #include <rex/memory.h>
 #include <rex/xenos/ucode.h>
 
+#ifdef DOA4_HAS_GLSLANG
+#include <SPIRV/GlslangToSpv.h>
+#include <glslang/Public/ShaderLang.h>
+#endif
+
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -431,9 +436,138 @@ Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
   return ComputeSha256(buf.data(), buf.size());
 }
 
+bool IsValidSpirvPayload(const uint8_t* bytes, size_t len) noexcept {
+  return bytes != nullptr && len >= 20u && (len % 4u) == 0u && bytes[0] == 0x03u &&
+         bytes[1] == 0x02u && bytes[2] == 0x23u && bytes[3] == 0x07u;
+}
+
+bool IsValidShaderPayload(const uint8_t* bytes, size_t len, ShaderFormatKind format) noexcept {
+  if (format == ShaderFormatKind::kDxbc) {
+    return bytes != nullptr && len >= 4u && std::memcmp(bytes, "DXBC", 4u) == 0;
+  }
+  if (format == ShaderFormatKind::kSpirv) {
+    return IsValidSpirvPayload(bytes, len);
+  }
+  return false;
+}
+
+#ifdef DOA4_HAS_GLSLANG
+constexpr TBuiltInResource kGlslangBuiltInResource = {
+    32,    // maxLights
+    6,     // maxClipPlanes
+    32,    // maxTextureUnits
+    32,    // maxTextureCoords
+    64,    // maxVertexAttribs
+    4096,  // maxVertexUniformComponents
+    64,    // maxVaryingFloats
+    32,    // maxVertexTextureImageUnits
+    80,    // maxCombinedTextureImageUnits
+    32,    // maxTextureImageUnits
+    4096,  // maxFragmentUniformComponents
+    32,    // maxDrawBuffers
+    128,   // maxVertexUniformVectors
+    16,    // maxVaryingVectors
+    16,    // maxFragmentUniformVectors
+    16,    // maxVertexOutputVectors
+    16,    // maxFragmentInputVectors
+    -8,    // minProgramTexelOffset
+    7,     // maxProgramTexelOffset
+    8,     // maxClipDistances
+    65535, // maxComputeWorkGroupCountX
+    65535, // maxComputeWorkGroupCountY
+    65535, // maxComputeWorkGroupCountZ
+    1024,  // maxComputeWorkGroupSizeX
+    1024,  // maxComputeWorkGroupSizeY
+    64,    // maxComputeWorkGroupSizeZ
+    1024,  // maxComputeUniformComponents
+    16,    // maxComputeTextureImageUnits
+    8,     // maxComputeImageUniforms
+    8,     // maxComputeAtomicCounters
+    1,     // maxComputeAtomicCounterBuffers
+    64,    // maxVaryingComponents
+    64,    // maxVertexOutputComponents
+    64,    // maxGeometryInputComponents
+    128,   // maxGeometryOutputComponents
+    128,   // maxFragmentInputComponents
+    8,     // maxImageUnits
+    8,     // maxCombinedImageUnitsAndFragmentOutputs
+    8,     // maxCombinedShaderOutputResources
+    0,     // maxImageSamples
+    0,     // maxVertexImageUniforms
+    0,     // maxTessControlImageUniforms
+    0,     // maxTessEvaluationImageUniforms
+    0,     // maxGeometryImageUniforms
+    8,     // maxFragmentImageUniforms
+    8,     // maxCombinedImageUniforms
+    16,    // maxGeometryTextureImageUnits
+    256,   // maxGeometryOutputVertices
+    1024,  // maxGeometryTotalOutputComponents
+    1024,  // maxGeometryUniformComponents
+    64,    // maxGeometryVaryingComponents
+    128,   // maxTessControlInputComponents
+    128,   // maxTessControlOutputComponents
+    16,    // maxTessControlTextureImageUnits
+    1024,  // maxTessControlUniformComponents
+    4096,  // maxTessControlTotalOutputComponents
+    128,   // maxTessEvaluationInputComponents
+    128,   // maxTessEvaluationOutputComponents
+    16,    // maxTessEvaluationTextureImageUnits
+    1024,  // maxTessEvaluationUniformComponents
+    120,   // maxTessPatchComponents
+    32,    // maxPatchVertices
+    64,    // maxTessGenLevel
+    16,    // maxViewports
+    0,     // maxVertexAtomicCounters
+    0,     // maxTessControlAtomicCounters
+    0,     // maxTessEvaluationAtomicCounters
+    0,     // maxGeometryAtomicCounters
+    8,     // maxFragmentAtomicCounters
+    8,     // maxCombinedAtomicCounters
+    1,     // maxAtomicCounterBindings
+    0,     // maxVertexAtomicCounterBuffers
+    0,     // maxTessControlAtomicCounterBuffers
+    0,     // maxTessEvaluationAtomicCounterBuffers
+    0,     // maxGeometryAtomicCounterBuffers
+    1,     // maxFragmentAtomicCounterBuffers
+    1,     // maxCombinedAtomicCounterBuffers
+    16384, // maxAtomicCounterBufferSize
+    4,     // maxTransformFeedbackBuffers
+    64,    // maxTransformFeedbackInterleavedComponents
+    8,     // maxCullDistances
+    8,     // maxCombinedClipAndCullDistances
+    4,     // maxSamples
+    256,   // maxMeshOutputVerticesNV
+    512,   // maxMeshOutputPrimitivesNV
+    32,    // maxMeshWorkGroupSizeX_NV
+    1,     // maxMeshWorkGroupSizeY_NV
+    1,     // maxMeshWorkGroupSizeZ_NV
+    32,    // maxTaskWorkGroupSizeX_NV
+    1,     // maxTaskWorkGroupSizeY_NV
+    1,     // maxTaskWorkGroupSizeZ_NV
+    4,     // maxMeshViewCountNV
+    1,     // maxDualSourceDrawBuffersEXT
+    {
+        1, // nonInductiveForLoops
+        1, // whileLoops
+        1, // doWhileLoops
+        1, // generalUniformIndexing
+        1, // generalAttributeMatrixVectorIndexing
+        1, // generalVaryingIndexing
+        1, // generalSamplerIndexing
+        1, // generalVariableIndexing
+        1, // generalConstantMatrixVectorIndexing
+    },
+};
+#endif
+
 bool LoadFromDiskCache(const std::filesystem::path& path,
                        XenosShaderStage expected_stage,
+                       ShaderFormatKind expected_format,
                        CompiledTier2Shader* out) {
+  if (expected_format != ShaderFormatKind::kDxbc &&
+      expected_format != ShaderFormatKind::kSpirv) {
+    return false;
+  }
   std::error_code ec;
   const uint64_t fsize = std::filesystem::file_size(path, ec);
   if (ec || fsize < kDiskCacheHeaderBytes || fsize > kMaxDiskCacheFileBytes) {
@@ -563,21 +697,20 @@ bool LoadFromDiskCache(const std::filesystem::path& path,
     loaded.const_ranges.push_back(r);
   }
 
-  uint32_t dxbc_size = 0u;
-  if (!read_u32(dxbc_size) || dxbc_size < 4u || !need(dxbc_size)) {
+  uint32_t bytecode_size = 0u;
+  if (!read_u32(bytecode_size) || !need(bytecode_size) ||
+      !IsValidShaderPayload(p, bytecode_size, expected_format)) {
     return false;
   }
-  if (std::memcmp(p, "DXBC", 4u) != 0) {
-    return false;
-  }
-  loaded.dxbc.assign(p, p + dxbc_size);
-  p += dxbc_size;
+  loaded.dxbc.assign(p, p + bytecode_size);
+  p += bytecode_size;
   if (p != end) {
     return false;
   }
 
   loaded.ok = true;
   loaded.from_disk_cache = true;
+  loaded.format = expected_format;
   *out = std::move(loaded);
   return true;
 }
@@ -1149,16 +1282,25 @@ void NativeShaderCache::SetCacheDirectory(std::filesystem::path dir) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (dir.empty()) {
     cache_dir_.clear();
+    spv_cache_dir_.clear();
     return;
   }
-  cache_dir_ = dir / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+  const std::string ver = std::to_string(kTranslatorVersion);
+  cache_dir_ = dir / "doa4_native_shaders" / ("v" + ver);
+  spv_cache_dir_ = dir / "doa4_native_shaders" / ("v" + ver + "_spv");
   std::error_code ec;
   std::filesystem::create_directories(cache_dir_, ec);
+  std::filesystem::create_directories(spv_cache_dir_, ec);
 }
 
 std::filesystem::path NativeShaderCache::GetCacheDirectory() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return cache_dir_;
+}
+
+std::filesystem::path NativeShaderCache::GetSpvCacheDirectory() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return spv_cache_dir_;
 }
 
 bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
@@ -1246,13 +1388,98 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
 #endif
 }
 
+bool NativeShaderCache::CompileGlslToSpirv(std::string_view glsl,
+                                            XenosShaderStage stage,
+                                            std::vector<uint8_t>& out_spirv,
+                                            std::string& out_error) const {
+  out_spirv.clear();
+  out_error.clear();
+#ifdef DOA4_HAS_GLSLANG
+  if (glsl.empty()) {
+    out_error = "GLSL source is empty";
+    return false;
+  }
+
+  static std::once_flag s_glslang_init_once;
+  std::call_once(s_glslang_init_once, []() { glslang::InitializeProcess(); });
+
+  const EShLanguage lang =
+      (stage == XenosShaderStage::kVertex) ? EShLangVertex : EShLangFragment;
+  const char* src_ptr = glsl.data();
+  const int src_len = static_cast<int>(glsl.size());
+  const char* src_name = "doa4_native";
+
+  compile_count_.fetch_add(1u, std::memory_order_relaxed);
+  glslang::TShader shader(lang);
+  shader.setStringsWithLengthsAndNames(&src_ptr, &src_len, &src_name, 1);
+  shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 450);
+  shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
+  shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
+
+  const EShMessages messages = static_cast<EShMessages>(EShMsgSpvRules | EShMsgVulkanRules);
+  if (!shader.parse(&kGlslangBuiltInResource, 450, false, messages)) {
+    out_error = "glslang shader parse failed";
+    if (const char* log = shader.getInfoLog(); log != nullptr && log[0] != '\0') {
+      out_error += ": ";
+      out_error += log;
+    }
+    return false;
+  }
+
+  glslang::TProgram program;
+  program.addShader(&shader);
+  if (!program.link(messages)) {
+    out_error = "glslang program link failed";
+    if (const char* log = program.getInfoLog(); log != nullptr && log[0] != '\0') {
+      out_error += ": ";
+      out_error += log;
+    }
+    return false;
+  }
+
+  const glslang::TIntermediate* intermediate = program.getIntermediate(lang);
+  if (intermediate == nullptr) {
+    out_error = "glslang produced no stage intermediate";
+    return false;
+  }
+
+  glslang::SpvOptions spv_options{};
+  spv_options.disableOptimizer = true;
+  spv_options.optimizeSize = false;
+  std::vector<uint32_t> words;
+  glslang::GlslangToSpv(*intermediate, words, &spv_options);
+  const size_t byte_size = words.size() * sizeof(uint32_t);
+  const auto* bytes = reinterpret_cast<const uint8_t*>(words.data());
+  if (!IsValidSpirvPayload(bytes, byte_size)) {
+    out_error = "glslang returned invalid SPIR-V payload";
+    return false;
+  }
+  out_spirv.assign(bytes, bytes + byte_size);
+  return true;
+#else
+  (void)glsl;
+  (void)stage;
+  out_error = "In-process GLSL-to-SPIR-V compilation requires DOA4_HAS_GLSLANG=1";
+  return false;
+#endif
+}
+
 CompiledTier2Shader NativeShaderCache::GetOrCompile(
     const ParsedGuestShader& shader,
     const GuestVertexDeclKey* decl,
     uint8_t override_stream0_stride_dwords,
     bool force_positional_interp,
     bool filter_vs_to_ps_semantics,
-    const std::vector<uint8_t>& ps_required_semantics) {
+    const std::vector<uint8_t>& ps_required_semantics,
+    ShaderFormatKind format) {
+  if (format != ShaderFormatKind::kDxbc && format != ShaderFormatKind::kSpirv) {
+    CompiledTier2Shader unsupported;
+    unsupported.format = format;
+    unsupported.error = "Unsupported shader bytecode format for Tier 2 compilation";
+    return unsupported;
+  }
+
+  const bool is_spirv = (format == ShaderFormatKind::kSpirv);
   const bool filter_vs =
       (shader.stage == XenosShaderStage::kVertex) && filter_vs_to_ps_semantics;
   std::vector<uint8_t> ps_req_sorted;
@@ -1267,25 +1494,27 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       ComputeVariantKey(shader, decl, override_stream0_stride_dwords, force_positional_interp,
                         filter_vs, ps_req_sorted);
   const std::string key_hex = key_digest.Hex();
+  const std::string mem_key = (is_spirv ? "spv:" : "dxbc:") + key_hex;
 
   std::filesystem::path disk_path;
   std::shared_ptr<InFlightEntry> flight_entry;
   bool is_compiler_owner = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = memory_cache_.find(key_hex);
+    const auto it = memory_cache_.find(mem_key);
     if (it != memory_cache_.end()) {
       return it->second;
     }
-    const auto inflight_it = in_flight_.find(key_hex);
+    const auto inflight_it = in_flight_.find(mem_key);
     if (inflight_it != in_flight_.end()) {
       flight_entry = inflight_it->second;
     } else {
       flight_entry = std::make_shared<InFlightEntry>();
-      in_flight_.emplace(key_hex, flight_entry);
+      in_flight_.emplace(mem_key, flight_entry);
       is_compiler_owner = true;
-      if (!cache_dir_.empty()) {
-        disk_path = cache_dir_ / (key_hex + ".dxbc");
+      const std::filesystem::path& target_dir = is_spirv ? spv_cache_dir_ : cache_dir_;
+      if (!target_dir.empty()) {
+        disk_path = target_dir / (key_hex + (is_spirv ? ".spv" : ".dxbc"));
       }
     }
   }
@@ -1298,7 +1527,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
 
   struct InFlightGuard {
     NativeShaderCache* self;
-    const std::string& key_hex;
+    const std::string& mem_key;
     std::shared_ptr<InFlightEntry> entry;
     bool finished = false;
 
@@ -1306,9 +1535,9 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       {
         std::lock_guard<std::mutex> lock(self->mutex_);
         if (cache_if_ok && res.ok) {
-          self->memory_cache_[key_hex] = res;
+          self->memory_cache_[mem_key] = res;
         }
-        const auto it = self->in_flight_.find(key_hex);
+        const auto it = self->in_flight_.find(mem_key);
         if (it != self->in_flight_.end() && it->second == entry) {
           self->in_flight_.erase(it);
         }
@@ -1328,7 +1557,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       }
       try {
         std::lock_guard<std::mutex> lock(self->mutex_);
-        const auto it = self->in_flight_.find(key_hex);
+        const auto it = self->in_flight_.find(mem_key);
         if (it != self->in_flight_.end() && it->second == entry) {
           self->in_flight_.erase(it);
         }
@@ -1347,17 +1576,18 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       }
       entry->cv.notify_all();
     }
-  } guard{this, key_hex, flight_entry};
+  } guard{this, mem_key, flight_entry};
 
   if (!disk_path.empty()) {
     CompiledTier2Shader disk_loaded;
-    if (LoadFromDiskCache(disk_path, shader.stage, &disk_loaded)) {
+    if (LoadFromDiskCache(disk_path, shader.stage, format, &disk_loaded)) {
       guard.Finish(disk_loaded, true);
       return disk_loaded;
     }
   }
 
   CompiledTier2Shader compiled;
+  compiled.format = format;
   if (shader.host_ucode_dwords.empty() || (shader.host_ucode_dwords.size() % 3u) != 0u) {
     compiled.error = "Parsed guest shader microcode is empty or misaligned";
     guard.Finish(compiled, false);
@@ -1391,27 +1621,36 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     }
   }
 
-  const TranslatedHlslResult translated = TranslateXenosUcodeToHlsl(in);
+  const TranslatedHlslResult translated =
+      is_spirv ? TranslateXenosUcodeToGlsl(in) : TranslateXenosUcodeToHlsl(in);
   if (!translated.ok) {
     compiled.error = translated.error;
     guard.Finish(compiled, false);
     return compiled;
   }
 
-  // Large translated shaders (>= 8 KiB HLSL) and irreducible CF state-machine fallbacks can stall
-  // FXC's global SSA optimizer for 1-2.5s on cold compile; use fast SKIP_OPTIMIZATION compile
-  // (with automatic LEVEL0 fallback) and let the GPU driver optimize DXBC at PSO creation time.
-  const bool use_opt_level_0 =
-      translated.used_cf_state_machine ||
-      (translated.hlsl.size() >= kFastCompileHlslBytesThreshold);
-  if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
-                         use_opt_level_0)) {
-    guard.Finish(compiled, false);
-    return compiled;
+  if (is_spirv) {
+    if (!CompileGlslToSpirv(translated.hlsl, shader.stage, compiled.dxbc, compiled.error)) {
+      guard.Finish(compiled, false);
+      return compiled;
+    }
+  } else {
+    // Large translated shaders (>= 8 KiB HLSL) and irreducible CF state-machine fallbacks can stall
+    // FXC's global SSA optimizer for 1-2.5s on cold compile; use fast SKIP_OPTIMIZATION compile
+    // (with automatic LEVEL0 fallback) and let the GPU driver optimize DXBC at PSO creation time.
+    const bool use_opt_level_0 =
+        translated.used_cf_state_machine ||
+        (translated.hlsl.size() >= kFastCompileHlslBytesThreshold);
+    if (!CompileHlslToDxbc(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
+                           use_opt_level_0)) {
+      guard.Finish(compiled, false);
+      return compiled;
+    }
   }
 
   compiled.ok = true;
   compiled.from_disk_cache = false;
+  compiled.format = format;
   compiled.num_samplers = translated.num_samplers;
   compiled.num_storage_buffers = translated.num_storage_buffers;
   compiled.num_uniform_buffers = translated.num_uniform_buffers;

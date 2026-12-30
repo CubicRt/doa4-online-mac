@@ -51,6 +51,7 @@ using doa4::native_render::ParseGuestShaderContainer;
 using doa4::native_render::ParseGuestShaderRuntimeObject;
 using doa4::native_render::SaveShaderVariantManifest;
 using doa4::native_render::Sha256Digest;
+using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShaderVariantManifestEntry;
 using doa4::native_render::XenosConstSlotRange;
 using doa4::native_render::XenosShaderStage;
@@ -1896,6 +1897,156 @@ void TestCountXenosShaderIoContracts() {
 
 }  // namespace
 
+void TestSpirvD4scFormatIsolation() {
+  const std::vector<uint32_t> ps_ucode = BuildSyntheticPsUcode();
+  const std::vector<uint32_t> ps_ins = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> ps_blob =
+      BuildSyntheticPsContainer(ps_ucode, 0x00000200u, 0u, 0u, false, ps_ins);
+  ParsedGuestShader ps_parsed;
+  CHECK(ParseGuestShaderContainer(ps_blob.data(), ps_blob.size(), &ps_parsed));
+
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const std::filesystem::path v9_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+  const std::filesystem::path v9_spv_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion) + "_spv");
+
+  // Compile DXBC into v9/ using the default format parameter.
+  NativeShaderCache dxbc_cache;
+  dxbc_cache.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader dxbc_res =
+      dxbc_cache.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
+  CHECK(dxbc_res.ok);
+  CHECK(dxbc_res.format == ShaderFormatKind::kDxbc);
+  CHECK(dxbc_res.dxbc.size() >= 4u && std::memcmp(dxbc_res.dxbc.data(), "DXBC", 4u) == 0);
+
+  std::filesystem::path dxbc_path;
+  for (const auto& entry : std::filesystem::directory_iterator(v9_dir, ec)) {
+    if (entry.path().extension() == ".dxbc") {
+      dxbc_path = entry.path();
+      break;
+    }
+  }
+  CHECK(!dxbc_path.empty());
+  std::vector<uint8_t> valid_dxbc_raw;
+  CHECK(ReadRawFile(dxbc_path, valid_dxbc_raw));
+
+  // Locate bytecode length offset inside the D4SC payload and build a synthetic valid SPIR-V D4SC.
+  // Header(16) + flags(8) + counts(12) + samplers(4+3) + vfetch(4+0) + semantics(4+1) + ranges(4+0) = 56.
+  const size_t bc_len_off = 56u;
+  CHECK(valid_dxbc_raw.size() > bc_len_off + 8u);
+  CHECK(std::memcmp(valid_dxbc_raw.data() + bc_len_off + 4u, "DXBC", 4u) == 0);
+
+  auto make_spv_d4sc = [&](const std::vector<uint8_t>& spv_bytes) {
+    std::vector<uint8_t> raw(valid_dxbc_raw.begin(), valid_dxbc_raw.begin() + bc_len_off);
+    const uint32_t sz = static_cast<uint32_t>(spv_bytes.size());
+    raw.push_back(static_cast<uint8_t>(sz & 0xFFu));
+    raw.push_back(static_cast<uint8_t>((sz >> 8u) & 0xFFu));
+    raw.push_back(static_cast<uint8_t>((sz >> 16u) & 0xFFu));
+    raw.push_back(static_cast<uint8_t>((sz >> 24u) & 0xFFu));
+    raw.insert(raw.end(), spv_bytes.begin(), spv_bytes.end());
+    PatchD4scCrc(raw);
+    return raw;
+  };
+
+  std::vector<uint8_t> fake_spv = {
+      0x03u, 0x02u, 0x23u, 0x07u,  // SPIR-V magic
+      0x00u, 0x00u, 0x01u, 0x00u,  // version 1.0
+      0x00u, 0x00u, 0x00u, 0x00u,  // generator
+      0x01u, 0x00u, 0x00u, 0x00u,  // bound
+      0x00u, 0x00u, 0x00u, 0x00u,  // schema
+  };
+  const std::vector<uint8_t> valid_spv_raw = make_spv_d4sc(fake_spv);
+  std::filesystem::create_directories(v9_spv_dir, ec);
+  const std::filesystem::path spv_path = v9_spv_dir / (dxbc_path.stem().string() + ".spv");
+  CHECK(WriteRawFile(spv_path, valid_spv_raw));
+
+  // Fresh cache requesting kSpirv must hit v9_spv/*.spv with zero compiles.
+  NativeShaderCache spv_cache;
+  spv_cache.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader spv_loaded =
+      spv_cache.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kSpirv);
+  CHECK(spv_loaded.ok);
+  CHECK(spv_loaded.from_disk_cache);
+  CHECK(spv_loaded.format == ShaderFormatKind::kSpirv);
+  CHECK(spv_loaded.dxbc == fake_spv);
+  CHECK(spv_cache.GetCompileCount() == 0u);
+
+  // Cross-format isolation 1: valid DXBC D4SC placed in v9_spv/*.spv must be rejected.
+  CHECK(WriteRawFile(spv_path, valid_dxbc_raw));
+  {
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kSpirv);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 2: SPIR-V payload < 20 bytes must be rejected.
+  {
+    std::vector<uint8_t> short_spv(fake_spv.begin(), fake_spv.begin() + 16);
+    CHECK(WriteRawFile(spv_path, make_spv_d4sc(short_spv)));
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kSpirv);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 3: SPIR-V payload not multiple of 4 must be rejected.
+  {
+    std::vector<uint8_t> unaligned_spv = fake_spv;
+    unaligned_spv.push_back(0x00u);
+    unaligned_spv.push_back(0x00u);
+    CHECK(WriteRawFile(spv_path, make_spv_d4sc(unaligned_spv)));
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kSpirv);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 4: valid SPIR-V D4SC placed in v9/*.dxbc must be rejected for kDxbc.
+  CHECK(WriteRawFile(dxbc_path, valid_spv_raw));
+  {
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kDxbc);
+    CHECK(res.ok);
+    CHECK(!res.from_disk_cache);
+    CHECK(res.format == ShaderFormatKind::kDxbc);
+    CHECK(res.dxbc == dxbc_res.dxbc);
+  }
+
+  // Unsupported format (kMsl) fails cleanly.
+  {
+    NativeShaderCache mem;
+    mem.SetCacheDirectory({});
+    const CompiledTier2Shader msl_res =
+        mem.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+    CHECK(!msl_res.ok);
+    CHECK(!msl_res.error.empty());
+  }
+
+  // CompileGlslToSpirv reports clean error when built without glslang.
+#ifndef DOA4_HAS_GLSLANG
+  {
+    NativeShaderCache mem;
+    std::vector<uint8_t> spv_out;
+    std::string err;
+    CHECK(!mem.CompileGlslToSpirv("#version 450\nvoid main(){}\n", XenosShaderStage::kVertex,
+                                  spv_out, err));
+    CHECK(!err.empty());
+  }
+#endif
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 int main() {
   TestSha256Vectors();
   TestParseGuestShaderContainerVsAndPs();
@@ -1909,6 +2060,7 @@ int main() {
   TestD4scV9ConstRangesRoundTripAndStaleRejection();
   TestTier1OverrideShaderRegistry();
   TestCountXenosShaderIoContracts();
+  TestSpirvD4scFormatIsolation();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

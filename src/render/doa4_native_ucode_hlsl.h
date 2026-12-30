@@ -160,4 +160,10 @@ XenosShaderIoContracts CountXenosShaderIoContracts(const uint32_t* host_ucode_dw
 
 TranslatedHlslResult TranslateXenosUcodeToHlsl(const XenosShaderTranslateInput& input);
 
+// Translates guest Xenos microcode to Vulkan GLSL 450 targeting SDL_GPU_SHADERFORMAT_SPIRV
+// descriptor sets (VS: set=0 samplers+vfetch buffers, set=1 UBOs; FS: set=2 samplers, set=3 UBOs).
+// Reuses the exact same pre-scan, constant compaction, and IO-contract logic as HLSL; generated
+// GLSL source is returned in `TranslatedHlslResult::hlsl`.
+TranslatedHlslResult TranslateXenosUcodeToGlsl(const XenosShaderTranslateInput& input);
+
 }  // namespace doa4::native_render

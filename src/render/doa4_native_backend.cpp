@@ -1092,7 +1092,8 @@ void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
     const GuestVertexDeclKey* decl_ptr = job.has_decl ? &job.decl : nullptr;
     const CompiledTier2Shader res =
         shader_cache_.GetOrCompile(*job.parsed, decl_ptr, 0u, job.force_positional_interp,
-                                   job.filter_vs_to_ps_semantics, job.ps_required_sems);
+                                   job.filter_vs_to_ps_semantics, job.ps_required_sems,
+                                   shader_format_);
     if (job.out_ok != nullptr) {
       *job.out_ok = (res.ok && !res.dxbc.empty()) ? 1u : 0u;
     }
@@ -1147,7 +1148,8 @@ void Doa4NativeBackend::RunBatchJobs(std::vector<PrewarmJob> jobs) {
 }
 
 void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
-  if (d3d.draws_3d.empty() || shader_format_ != ShaderFormatKind::kDxbc) {
+  if (d3d.draws_3d.empty() ||
+      (shader_format_ != ShaderFormatKind::kDxbc && shader_format_ != ShaderFormatKind::kSpirv)) {
     return;
   }
 
@@ -1529,7 +1531,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
       CreateShaderFromBytecode(GetTier1FxaaPresentPixelShader(shader_format_), false);
   ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShader(shader_format_), false);
 
-  if (shader_format_ == ShaderFormatKind::kDxbc) {
+  if (shader_format_ == ShaderFormatKind::kDxbc || shader_format_ == ShaderFormatKind::kSpirv) {
     StartPrewarmWorkers();
   }
   PrewarmUniformBufferPool();
@@ -2533,15 +2535,12 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     }
   }
 
-  // Guard non-DXBC backends until Task 4 adds Tier 2 GLSL -> SPIR-V translation/compilation so
-  // DXBC bytecode is never passed to a Vulkan SPIR-V SDL_CreateGPUShader call.
-  if (shader_format_ != ShaderFormatKind::kDxbc) {
+  if (shader_format_ != ShaderFormatKind::kDxbc && shader_format_ != ShaderFormatKind::kSpirv) {
     stats_.shaders_tier2_failed += 1u;
     if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
       logged_tier2_shader_failures_ += 1u;
       REXLOG_WARN(
-          "[doa4][NATIVE] Tier 2 {} shader 0x{:08X} unavailable for non-DXBC backend (pending "
-          "Task 4 SPIR-V translator)",
+          "[doa4][NATIVE] Tier 2 {} shader 0x{:08X} unavailable for unsupported shader format",
           is_vs ? "VS" : "PS", handle);
     }
     Tier2ShaderEntry failed{};
@@ -2553,8 +2552,9 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
 
   const CompiledTier2Shader compiled =
       shader_cache_.GetOrCompile(*entry.parsed, is_vs ? decl : nullptr, 0u,
-                                 force_positional_interp, filter_vs, req_sorted);
-  if (!compiled.ok || compiled.dxbc.empty()) {
+                                 force_positional_interp, filter_vs, req_sorted, shader_format_);
+  if (!compiled.ok || compiled.dxbc.empty() ||
+      (shader_format_ == ShaderFormatKind::kSpirv && (compiled.dxbc.size() % 4u) != 0u)) {
     stats_.shaders_tier2_failed += 1u;
     if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
       logged_tier2_shader_failures_ += 1u;
@@ -2582,7 +2582,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   info.code_size = compiled.dxbc.size();
   info.code = compiled.dxbc.data();
   info.entrypoint = "main";
-  info.format = SDL_GPU_SHADERFORMAT_DXBC;
+  info.format = ToSdlShaderFormat(shader_format_);
   info.stage = is_vs ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
   info.num_samplers = compiled.num_samplers;
   info.num_storage_textures = 0u;

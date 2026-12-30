@@ -51,6 +51,7 @@ using doa4::native_render::Native3DPsMetaUniforms;
 using doa4::native_render::Native3DVsMetaUniforms;
 using doa4::native_render::PackUniformConstantsFromRanges;
 using doa4::native_render::TranslatedHlslResult;
+using doa4::native_render::TranslateXenosUcodeToGlsl;
 using doa4::native_render::TranslateXenosUcodeToHlsl;
 using doa4::native_render::XenosConstSlotMap;
 using doa4::native_render::XenosConstSlotRange;
@@ -3235,6 +3236,208 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
                                         FakeBlob** code,
                                         FakeBlob** error_msgs);
 
+void TestUcodeToGlsl450AndSpirvContracts() {
+  // 1) Empty input fails cleanly.
+  {
+    XenosShaderTranslateInput empty_in;
+    const TranslatedHlslResult empty_res = TranslateXenosUcodeToGlsl(empty_in);
+    CHECK(!empty_res.ok);
+    CHECK(!empty_res.error.empty());
+  }
+
+  // 2) VS with vfetch_full + vfetch_mini + sparse consts c[0..3], c[200] + filtered VS->PS semantics.
+  {
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 2u, MakeSeq({true, true}), false),
+        MakeCfExec(3u, 7u, MakeSeq({false, false, false, false, false, false, false}), true),
+    };
+    std::vector<RawInstr> body;
+    body.push_back(MakeVfetch(false, 95u, 0u, 0u, 0u,
+                              MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::kZ,
+                                               FetchDestinationSwizzle::k1),
+                              VertexFormat::k_32_32_32_FLOAT, false, false,
+                              SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0));
+    body.push_back(MakeVfetch(true, 0u, 0u, 0u, 0u,
+                              MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::k0,
+                                               FetchDestinationSwizzle::k1),
+                              VertexFormat::k_32_32_FLOAT, false, false,
+                              SignedRepeatingFractionMode::kZeroClampMinusOne, false, 0u, 3));
+    for (uint32_t row = 0u; row < 4u; ++row) {
+      AluSpec s;
+      s.vec_op = AluVectorOpcode::kDp4;
+      s.vec_dst = 1u;
+      s.vec_mask = 1u << row;
+      s.s1_temp = true;
+      s.s1_reg = 0u;
+      s.s2_temp = false;
+      s.s2_reg = row;
+      body.push_back(MakeAlu(s));
+    }
+    {
+      AluSpec add200;
+      add200.vec_op = AluVectorOpcode::kAdd;
+      add200.vec_dst = 1u;
+      add200.vec_mask = 0xFu;
+      add200.s1_temp = true;
+      add200.s1_reg = 1u;
+      add200.s2_temp = false;
+      add200.s2_reg = 200u;
+      body.push_back(MakeAlu(add200));
+    }
+    body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u));
+    body.push_back(
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSInterpolator0), 0xFu, 0u));
+
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 3u;
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+    in.filter_vs_to_ps_semantics = true;
+    in.ps_required_semantics = {85u, 80u, 82u};
+
+    const TranslatedHlslResult hlsl_res = TranslateXenosUcodeToHlsl(in);
+    const TranslatedHlslResult glsl_res = TranslateXenosUcodeToGlsl(in);
+    CHECK(hlsl_res.ok);
+    CHECK(glsl_res.ok);
+    CHECK(glsl_res.num_samplers == hlsl_res.num_samplers);
+    CHECK(glsl_res.num_storage_buffers == hlsl_res.num_storage_buffers);
+    CHECK(glsl_res.num_uniform_buffers == hlsl_res.num_uniform_buffers);
+    CHECK(glsl_res.const_vec4_count == hlsl_res.const_vec4_count);
+    CHECK(glsl_res.const_ranges == hlsl_res.const_ranges);
+    CHECK(glsl_res.semantic_ids == hlsl_res.semantic_ids);
+    CHECK(glsl_res.samplers.size() == hlsl_res.samplers.size());
+    CHECK(glsl_res.vfetch_buffers.size() == hlsl_res.vfetch_buffers.size());
+
+    CHECK(Contains(glsl_res.hlsl, "#version 450"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 0, binding = 0, std430) readonly buffer Vb_0"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 1, binding = 0, std140) uniform VsConsts"));
+    CHECK(Contains(glsl_res.hlsl, "vec4 c[16];"));
+    CHECK(Contains(glsl_res.hlsl, "c[4]"));
+    CHECK(!Contains(glsl_res.hlsl, "c[200]"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 1, binding = 1, std140) uniform VsMeta"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 0) out vec4 o_0;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 1) out vec4 oz_82;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 2) out vec4 oz_85;"));
+    CHECK(Contains(glsl_res.hlsl, "gl_VertexIndex"));
+    CHECK(Contains(glsl_res.hlsl, "gl_Position = oPos;"));
+    CHECK(!Contains(glsl_res.hlsl, "oPos.y = -"));
+    CHECK(!Contains(glsl_res.hlsl, "SV_"));
+    CHECK(!Contains(glsl_res.hlsl, "register("));
+    CHECK(!Contains(glsl_res.hlsl, "[branch]"));
+    CHECK(!Contains(glsl_res.hlsl, "[loop]"));
+    CHECK(!Contains(glsl_res.hlsl, "[unroll]"));
+    CHECK(!Contains(glsl_res.hlsl, "float4"));
+    CHECK(!Contains(glsl_res.hlsl, "uint4"));
+    CHECK(!Contains(glsl_res.hlsl, "saturate("));
+    CHECK(!Contains(glsl_res.hlsl, "frac("));
+    CHECK(!Contains(glsl_res.hlsl, "asfloat("));
+  }
+
+  // 3) VS with sampler + vfetch verifies set=0 binding order (samplers first, then storage buffers).
+  {
+    const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::kZ,
+                                               FetchDestinationSwizzle::kW);
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 3u, MakeSeq({true, true, false}), true),
+    };
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+        MakeVfetch(false, 95u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 2u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 4u;
+
+    const TranslatedHlslResult glsl_res = TranslateXenosUcodeToGlsl(in);
+    CHECK(glsl_res.ok);
+    CHECK(glsl_res.num_samplers == 1u);
+    CHECK(glsl_res.num_storage_buffers == 1u);
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 0, binding = 0) uniform sampler2D tex_0;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 0, binding = 1, std430) readonly buffer Vb_0"));
+  }
+
+  // 4) PS with 2D + Cube + 3D samplers, ParamGen, depth export, discard, sparse sorted inputs.
+  {
+    const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::kZ,
+                                               FetchDestinationSwizzle::kW);
+    std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 6u, MakeSeq({true, true, true, false, false, false}), true),
+    };
+    AluSpec kill_op;
+    kill_op.vec_op = AluVectorOpcode::kKillGt;
+    kill_op.s1_temp = true;
+    kill_op.s1_reg = 2u;
+    kill_op.s2_temp = false;
+    kill_op.s2_reg = 0u;
+    std::vector<RawInstr> body = {
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 2u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 7u, FetchOpDimension::kCube, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 2u, FetchOpDimension::k3DOrStacked, 0u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 4u, dst_xyzw),
+        MakeAlu(kill_op),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 2u),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSDepth), 0x1u, 3u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kPixel;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = (1u << 18u) | (5u << 8u);
+    in.sq_context_misc = (1u << 8u);  // param_gen_pos = r1
+    in.interpolators.push_back(XenosInterpolatorBinding{0u, 85u, 0xFu});
+    in.interpolators.push_back(XenosInterpolatorBinding{2u, 80u, 0xFu});
+    in.interpolators.push_back(XenosInterpolatorBinding{3u, 82u, 0xFu});
+
+    const TranslatedHlslResult hlsl_res = TranslateXenosUcodeToHlsl(in);
+    const TranslatedHlslResult glsl_res = TranslateXenosUcodeToGlsl(in);
+    CHECK(hlsl_res.ok);
+    CHECK(glsl_res.ok);
+    CHECK(glsl_res.num_samplers == 3u);
+    CHECK(glsl_res.writes_depth == hlsl_res.writes_depth);
+    CHECK(glsl_res.uses_discard == hlsl_res.uses_discard);
+    CHECK(glsl_res.uses_param_gen == hlsl_res.uses_param_gen);
+    CHECK(glsl_res.semantic_ids == hlsl_res.semantic_ids);
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 2, binding = 0) uniform sampler2D tex_0;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 2, binding = 1) uniform samplerCube tex_1;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 2, binding = 2) uniform sampler3D tex_2;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 3, binding = 0, std140) uniform PsConsts"));
+    CHECK(Contains(glsl_res.hlsl, "layout(set = 3, binding = 1, std140) uniform PsMeta"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 0) in vec4 in_2;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 1) in vec4 in_3;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 2) in vec4 in_0;"));
+    CHECK(Contains(glsl_res.hlsl, "layout(location = 0) out vec4 out_color0;"));
+    CHECK(Contains(glsl_res.hlsl, "gl_FrontFacing"));
+    CHECK(Contains(glsl_res.hlsl, "gl_FragCoord.x"));
+    CHECK(Contains(glsl_res.hlsl, "gl_FragCoord.y"));
+    CHECK(Contains(glsl_res.hlsl, "gl_FragDepth = clamp(oDepth, 0.0, 1.0);"));
+    CHECK(Contains(glsl_res.hlsl, "xe_pwl_gamma_to_linear"));
+    CHECK(Contains(glsl_res.hlsl, "xe_apply_border"));
+    CHECK(Contains(glsl_res.hlsl, "xe_apply_tex_swiz"));
+    CHECK(Contains(glsl_res.hlsl, "discard;"));
+    CHECK(Contains(glsl_res.hlsl, "alpha_test.x > 0.5"));
+  }
+}
+
 void TestWindowsD3dcompileSmoke() {
   HMODULE dll = LoadLibraryA("d3dcompiler_47.dll");
   CHECK(dll != nullptr);
@@ -3316,6 +3519,7 @@ int main() {
   TestComputeShaderConstVec4Count();
   TestSparseConstSlotCompactionAndRelativeBypass();
   TestFastCodegenScalarGprsBranchlessBswapAndVecMul();
+  TestUcodeToGlsl450AndSpirvContracts();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif
