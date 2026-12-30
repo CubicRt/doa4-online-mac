@@ -7,9 +7,13 @@ hd_gl, hd_bc and hd_sea put upscaled pictures in. This file names the game files
 """
 import contextlib
 import hashlib
+import math
 import os
 import struct
 from typing import NamedTuple
+
+import numpy as np
+from PIL import Image
 
 from . import FAILED, GAME_FILES, LOCKED, MISSING_FILE, StageError, hd_bc, hd_gl, hd_sea, kept
 from .doa2u_stage import _extract_floor_points, parse_doa2u_stage, read_small_levels
@@ -143,6 +147,48 @@ def _quiet(_):
     pass
 
 
+def _make_dxt5_opaque(data):
+    """Force every 16-byte DXT5 block's alpha channel to 255 while keeping its exact RGB color block intact."""
+    if len(data) < 16 or (len(data) & 15):
+        return data
+    out = bytearray(data)
+    opaque = b'\xff\xff\x00\x00\x00\x00\x00\x00'
+    for off in range(0, len(out), 16):
+        out[off:off + 8] = opaque
+    return bytes(out)
+
+
+def _smooth_gl2_collar_tex(collar_tex, shaft_tex, small_levels):
+    """Smoothly match the top band of GL2 crystal snow collar (tex 99) to the bottom snow of the crystal shaft
+    (tex 129) so the shared polygon ring has zero brightness or grain step while preserving the feathered skirt."""
+    fmt99, w99, h99, data99 = collar_tex
+    fmt129, w129, h129, data129 = shaft_tex
+    if fmt99 != 0x0F or fmt129 != 0x0C or h99 < 64 or h129 < 64 or isinstance(data99, list) or isinstance(data129, list):
+        return collar_tex, small_levels
+    r99 = hd_bc.decode_doa2u_tex(fmt99, w99, h99, data99, _unswizzle_xbox1)
+    r129 = hd_bc.decode_doa2u_tex(fmt129, w129, h129, data129, _unswizzle_xbox1)
+    target_rgb = r129[-4:, :, :3].mean(axis=(0, 1))
+    band = max(1, int(round(h99 * 0.28)))
+    ys = np.arange(band, dtype=np.float32)
+    w = (0.5 * (1.0 + np.cos(math.pi * ys / band)))[:, None, None]
+    out = r99.copy()
+    blended = r99[:band, :, :3].astype(np.float32) * (1.0 - w) + target_rgb[None, None, :] * w
+    out[:band, :, :3] = np.clip(np.round(blended), 0, 255).astype(np.uint8)
+    out[:max(1, h99 // 16), :, 3] = 255
+    new_tex = (fmt99, w99, h99, hd_bc.encode_dxt5_blocks(out))
+    if not small_levels:
+        return new_tex, small_levels
+    img_rgb = Image.fromarray(hd_bc._inpaint_alpha_rgb(out), 'RGB')
+    img_a = Image.fromarray(out[:, :, 3], 'L')
+    new_small = []
+    for lvl in range(1, len(small_levels) + 1):
+        mw, mh = max(1, w99 >> lvl), max(1, h99 >> lvl)
+        r_rgb = np.array(img_rgb.resize((mw, mh), Image.Resampling.LANCZOS), dtype=np.uint8)
+        r_a = np.array(img_a.resize((mw, mh), Image.Resampling.LANCZOS), dtype=np.uint8)
+        new_small.append(hd_bc.encode_dxt5_blocks(np.dstack([r_rgb, r_a])))
+    return new_tex, new_small
+
+
 def _one_model(sources, code, sky, least_pictures, upscaled, tables, log):
     """(model file, its dat file, pictures, their small levels, meshes) of a stage that is one model, with a smooth outer sky dome
     behind DOA2U's."""
@@ -203,6 +249,11 @@ def _frozen_peaks(sources, upscaled, log):
     for raw, file, numbers in () if upscaled else ((raw1, 'stage_GL1.xpr', map1), (raw2, 'stage_GL2.xpr', map2)):
         for idx, levels in read_small_levels(raw, file, log).items():
             small.setdefault(numbers[idx], levels)
+    if len(map2) > 129:
+        c_idx, s_idx = map2[99], map2[129]
+        dedup_tex[c_idx], new_small = _smooth_gl2_collar_tex(dedup_tex[c_idx], dedup_tex[s_idx], small.get(c_idx))
+        if new_small is not None and c_idx in small:
+            small[c_idx] = new_small
     white_idx = add_tex(_make_solid_white_tex())
     snow_tex_idx = add_tex(_make_snowflake_tex())
     breath_tex_idx = add_tex(_make_breath_vapor_tex())
@@ -338,6 +389,16 @@ def _aquarium(sources, upscaled, log):
     #   DOA2U's 32-frame caustic flipbook (0x77ECC0) & 31-frame water-surface flipbook (0x77ED00)!
     caustic_seq1 = tables['CausticSeq1'].tolist()
     caustic_seq2 = tables['CausticSeq2'].tolist()
+    # Overhead ocean ceiling flipbook (CausticSeq2, obj[3, 13]) blends via vertex alpha only in DOA2U;
+    # frame 8 (tex 75) is DXT5 with a non-opacity ripple mask in alpha, which otherwise flashes the top half
+    # of the screen transparent every cycle. Force all DXT5 frames in CausticSeq2 to opaque alpha=255.
+    for tid in caustic_seq2:
+        if 0 <= tid < len(textures) and textures[tid][0] == 0x0F and not isinstance(textures[tid][3], list):
+            fmt, w, h, data = textures[tid]
+            if w >= 64 and h >= 64:
+                textures[tid] = (fmt, w, h, _make_dxt5_opaque(data))
+                if tid in small:
+                    small[tid] = [_make_dxt5_opaque(lv) for lv in small[tid]]
     dummy_vb = struct.pack('>3fI2e', 0.0, -500.0, 0.0, 0x00000000, 0.0, 0.0) * 3
     for ci_f, tid in enumerate(caustic_seq1):
         merged_meshes.append((dummy_vb, 3, [0, 0, 0], {

@@ -75,12 +75,13 @@ def _pack(p, pictures, log):
         if tid in SEA_SKIP:
             continue
         if tid in p.flipbooks:
-            # Temporally coherent 2x Lanczos + crisp unsharp mask for 30Hz caustic & water-surface flipbooks!
+            # Temporally coherent 2x Lanczos with full mip chain (down to 16x16) so grazing-angle 30Hz overhead
+            # water ripples (obj[3, 13]) stay silky smooth with zero aliasing shimmer!
             tw, th = min(256, w * 2), min(256, h * 2)
             im = Image.fromarray(rgba, 'RGBA').resize((tw, th), Image.Resampling.LANCZOS)
-            rgb_s = im.convert('RGB').filter(ImageFilter.UnsharpMask(radius=1.2, percent=115, threshold=2))
+            rgb_s = im.convert('RGB').filter(ImageFilter.UnsharpMask(radius=1.0, percent=55, threshold=3))
             up = np.dstack([np.array(rgb_s, dtype=np.uint8), np.array(im.getchannel('A'), dtype=np.uint8)])
-            new[tid] = bhd.encode_rgba_mips(up, fmt, max_mips=2)
+            new[tid] = bhd.encode_rgba_mips(up, fmt, max_mips=4)
             continue
         if tid in SEA_LANCZOS:
             tw, th = min(256, w * 4), min(256, h * 4)

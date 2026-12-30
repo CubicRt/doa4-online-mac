@@ -20,7 +20,7 @@ GL2_TILING = {129, 130, 131, 132, 133, 134, 137, 138, 139, 140, 142, 157, 158, 1
 # Soft shadow decals / flat solid colors: skip heavy Real-ESRGAN hallucination
 GL1_SKIP = {101, 102, 103, 104, 113, 114, 128, 160, 162}
 GL2_SKIP = {144}
-GL2_LANCZOS = {100}
+GL2_LANCZOS = {99, 100}
 
 def plan(made):
     """`sent`: name -> picture for the upscaler; the rest is what _pack needs to put the answers back."""
@@ -86,8 +86,10 @@ def _pack(p, pictures, log):
             continue
         if tid in p.lanczos_dedup:
             tw, th = min(512, w * 2), min(512, h * 2)
-            up = np.array(Image.fromarray(rgba, 'RGBA').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
-            new[tid] = bhd.encode_rgba_mips(up, fmt, max_mips=2)
+            r_rgb = np.array(Image.fromarray(bhd._inpaint_alpha_rgb(rgba), 'RGB').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
+            r_a = np.array(Image.fromarray(rgba[:, :, 3], 'L').resize((tw, th), Image.Resampling.LANCZOS), dtype=np.uint8)
+            up = np.dstack([r_rgb, r_a])
+            new[tid] = bhd.encode_rgba_mips(up, fmt, max_mips=4)
             continue
 
         points = bhd.finished_points(p, pictures, tid, log)

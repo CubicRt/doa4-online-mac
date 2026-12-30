@@ -5640,7 +5640,11 @@ void UpdateOccluderFades(const uint8_t* base) {
   constexpr uint32_t kFighterPelvisStride = 0x200u;
   constexpr uint32_t kFighterActiveBaseAddr = 0x83033B40u;  // +0x20 byte, stride 0x9C (82549E10)
 
-  const bool in_preview = (base[kFightPhaseAddr] == 0u);
+  const bool in_preview = (base[kFightPhaseAddr] == 0u) || g_in_stage_select;
+  if (in_preview) {
+    for (auto& fg : g_fade_groups) fg.alpha = 1.0f;
+    return;
+  }
   float targets[6][3];
   float ray_dists[6];
   bool  ray_is_silhouette[6];

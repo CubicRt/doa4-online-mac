@@ -571,9 +571,10 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                 uu = _clamp_f16(u - u_shift)
                 if is_gl2_collar:
                     # GL2 crystal base collar tex 99 has v in [-0.992, -0.008] (white snow at top v=0, alpha=0 at bottom v=1).
-                    # Shift into [0,1) and clamp cleanly inside [0.035, 0.965] so bilinear wrap NEVER cuts a transparent slit!
+                    # Shift into [0,1) and clamp cleanly inside [0.012, 0.988] so bilinear wrap NEVER cuts a transparent slit
+                    # while keeping the top ring flush on the seamlessly matched snow transition!
                     v_norm = (v - v_shift) % 1.0
-                    vv = _clamp_f16(max(0.035, min(0.965, v_norm)))
+                    vv = _clamp_f16(max(0.012, min(0.988, v_norm)))
                 else:
                     vv = _clamp_f16(v - v_shift)
                 if use_shader_20:
