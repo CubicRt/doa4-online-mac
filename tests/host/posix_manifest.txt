@@ -159,6 +159,7 @@ rpo_paths | tests/host/rpo_paths_host_test.cpp src/retail/rpo_paths.cpp | -D_GLI
 rpo_promos | tests/host/rpo_promos_host_test.cpp src/retail/rpo_promos.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_ready | tests/host/rpo_ready_host_test.cpp src/retail/rpo_ready.cpp | -D_GLIBCXX_ASSERTIONS
 rpo_rollback | tests/host/rpo_rollback_host_test.cpp src/retail/rpo_rollback.cpp src/rollback/rb_sfx.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined
+safari_stampede_shake | tests/host/safari_stampede_shake_host_test.cpp |
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
 spectator_camera_toggle | tests/host/spectator_camera_toggle_host_test.cpp | -D_GLIBCXX_ASSERTIONS
