@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.51 (2026-12-30)
+
+### Fixed
+- **DOA2U stages freezing during online rollback:** Fixed a vertex-buffer ring desync when online rollback rewinds a stage's vertex buffer header to an older ring slot. Animated stage models -- including shattered icicle shards on The White Storm, seagulls on The Island, and fish/sharks/dolphins on The Aquarium -- now keep moving smoothly after rollbacks instead of freezing in place for the rest of the match.
+
+### Improved
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.51`.
+
 ## 0.4.50 (2026-12-30)
 
 ### Added
@@ -11,7 +19,7 @@
 - **DOA4 Jukebox (Custom BGM):** Replace or mix music across stages, menus, Character Select, and DOA ONLINE lobbies using tracks from DOA4, DOA2U, DOA3, and DOAX2.
   - Open **Jukebox** from DOA4's in-game **Settings** menu with game presets, per-stage rules, 3 custom playlists, and live previews.
   - Imported music is encoded to compact 96 kbps VBR Ogg Opus, with an in-place optimizer for existing imports.
-- **Modular Importers:** **Esc -> Extras** and First-Run Setup now let you pick any combination of **Costumes**, **Stages**, and **Music** when importing from DOA2U — and **Costumes** and/or **Music** when importing from DOA3 or DOAX2 — with live disk-space estimates and independent stage updates.
+- **Modular Importers:** **Esc -> Extras** and First-Run Setup now let you pick any combination of **Costumes**, **Stages**, and **Music** when importing from DOA2U -- and **Costumes** and/or **Music** when importing from DOA3 or DOAX2 -- with live disk-space estimates and independent stage updates.
 - **Set Camera & Play in Free Camera (`#59`):** Position a camera in offline Free Camera, lock it in place (`Back` on controller / `L` on keyboard, remappable in **Esc -> Controls**), and return control to keep playing from that angle. Press the Free Camera toggle (`L3+R3` / `F1`) to readjust or clear back to DOA4's default camera.
 - **Camera-only Free Camera while spectating DOA ONLINE:** Free Camera (including **Set Camera & Watch**) now works during fullscreen online spectating, with pause, frame-step, and speed controls disabled online.
 - **macOS first-launch setup prompt (`#83`):** Opening `Play DOA4 macOS.command` now verifies bundled signatures and offers a one-time approval prompt to clear download quarantine on only the game binary, its dylibs, and the launch script, avoiding repeated Gatekeeper popups. Thanks to [CubicRt](https://github.com/CubicRt)!

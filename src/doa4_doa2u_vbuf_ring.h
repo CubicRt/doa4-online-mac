@@ -43,10 +43,15 @@ class VbufRing {
   }
 
   // Before a draw. False: `vb` is not in the ring (or the stage was loaded again) and needs Add.
+  // Rollback may rewind the guest header to an older slot of the same entry while host `cur` stays ahead;
+  // accept any of `e`'s own slots and advance/re-point the header so animation never freezes after a rewind.
   bool Publish(uint8_t* base, uint32_t vb) {
     Entry* e = Find(vb);
-    if (e == nullptr || guards::ReadBe32(base, vb + kFetchOff) != Shown(*e)) return false;
+    if (e == nullptr) return false;
+    const uint32_t fetch = guards::ReadBe32(base, vb + kFetchOff);
+    if (!OwnsFetch(*e, fetch)) return false;
     if (std::memcmp(base + e->src, base + Slot(*e, e->cur), e->size) != 0) Show(base, *e, (e->cur + 1u) % kSlots);
+    else if (fetch != Shown(*e)) guards::WriteBe32(base, e->vb + kFetchOff, Shown(*e));
     return true;
   }
 
@@ -72,11 +77,11 @@ class VbufRing {
     return true;
   }
 
-  // Before a stage load: every header that still points at its slot gets its own address back, and all slots are free.
+  // Before a stage load: every header that still points at one of its slots gets its own address back, and all slots are free.
   template <typename MappedFn>
   void Restore(uint8_t* base, MappedFn mapped) {
     for (const Entry& e : entries_) {
-      if (mapped(e.vb, 0x14u) && guards::ReadBe32(base, e.vb + kFetchOff) == Shown(e)) {
+      if (mapped(e.vb, 0x14u) && OwnsFetch(e, guards::ReadBe32(base, e.vb + kFetchOff))) {
         guards::WriteBe32(base, e.vb + kFetchOff, e.fetch);
       }
     }
@@ -90,7 +95,14 @@ class VbufRing {
     uint32_t slots = 0u, step = 0u, cur = 0u;
   };
   static uint32_t Slot(const Entry& e, uint32_t i) { return e.slots + i * e.step; }
-  static uint32_t Shown(const Entry& e) { return Slot(e, e.cur) | (e.fetch & 3u); }
+  static uint32_t SlotFetch(const Entry& e, uint32_t i) { return Slot(e, i) | (e.fetch & 3u); }
+  static uint32_t Shown(const Entry& e) { return SlotFetch(e, e.cur); }
+  static bool OwnsFetch(const Entry& e, uint32_t fetch) {
+    for (uint32_t i = 0; i < kSlots; ++i) {
+      if (fetch == SlotFetch(e, i)) return true;
+    }
+    return false;
+  }
   bool InArena(uint32_t fetch) const { return arena_ != 0u && fetch >= arena_ && fetch - arena_ < arena_size_; }
   const Entry* Find(uint32_t vb) const {
     for (const Entry& e : entries_) {

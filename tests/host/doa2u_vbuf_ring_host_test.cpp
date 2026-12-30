@@ -163,6 +163,91 @@ void ModelsDoNotShareSlots() {
     for (uint32_t i = 0; i < 4u; ++i) CHECK(w.Read(at[i], kSize + i) == f * 4 + int(i));
   }
 }
+
+// Rollback rewinds guest memory (vb + 0x0C) back to an older ring slot while host Entry::cur stays ahead.
+// The next live draw must keep publishing new poses (without overwriting the in-flight slot), heal the header
+// even when the pose matches the host's current slot, and Restore must still hand back the stage's own address.
+void RollbackRewindDoesNotFreezeOrLeakHeader() {
+  // 1. Rewind 1..3 frames and continue animating: must never freeze or clobber in-flight GPU slots.
+  for (uint32_t rewind_depth = 1u; rewind_depth <= 3u; ++rewind_depth) {
+    World w;
+    w.Load(kVb, kSrc);
+    std::vector<uint32_t> history;
+    for (uint8_t pose = 1u; pose <= 5u; ++pose) {
+      w.Pose(kSrc, kSize, pose);
+      history.push_back(w.Draw(kVb, kSrc, kSize));
+    }
+    const uint32_t in_flight = history.back();            // pose 5 (host Entry::cur)
+    const uint32_t rewound = history[history.size() - 1u - rewind_depth];  // older slot restored by rollback
+    g::WriteBe32(w.base, kVb + 0x0Cu, rewound);
+
+    // Next live frame writes a new pose (pose 6): Publish must succeed, show pose 6, and preserve the last kSlots - 1
+    // in-flight GPU slots (poses 3, 4, 5). Note: for rewind_depth == 3, (cur + 1) % 4 legitimately wraps to rewound.
+    w.Pose(kSrc, kSize, 6u);
+    CHECK(w.ring.Publish(w.base, kVb));
+    const uint32_t after = g::ReadBe32(w.base, kVb + 0x0Cu);
+    CHECK(after != in_flight);
+    CHECK(w.Read(after, kSize) == 6);
+    CHECK(w.Read(history[4], kSize) == 5);
+    CHECK(w.Read(history[3], kSize) == 4);
+    CHECK(w.Read(history[2], kSize) == 3);
+    CHECK(w.ring.SourceFetch(kVb, after) == kFetch);
+
+    // Subsequent poses keep advancing normally.
+    w.Pose(kSrc, kSize, 7u);
+    const uint32_t next = w.Draw(kVb, kSrc, kSize);
+    CHECK(w.Read(next, kSize) == 7);
+    CHECK(w.Read(after, kSize) == 6);
+  }
+
+  // 2. Rewind when src already matches host's current slot: Publish must still update vb + 0x0C off the stale slot.
+  {
+    World w;
+    w.Load(kVb, kSrc);
+    w.Pose(kSrc, kSize, 10u);
+    const uint32_t slot_old = w.Draw(kVb, kSrc, kSize);
+    w.Pose(kSrc, kSize, 20u);
+    const uint32_t slot_cur = w.Draw(kVb, kSrc, kSize);
+    CHECK(slot_old != slot_cur);
+    // Rollback rewinds vb + 0x0C to slot_old while src holds pose 20 (same bytes as slot_cur).
+    g::WriteBe32(w.base, kVb + 0x0Cu, slot_old);
+    CHECK(w.ring.Publish(w.base, kVb));
+    const uint32_t shown = g::ReadBe32(w.base, kVb + 0x0Cu);
+    CHECK(shown == slot_cur);
+    CHECK(w.Read(shown, kSize) == 20);
+  }
+
+  // 3. Stage teardown (Restore) immediately after rollback before any live draw must still restore e.fetch.
+  {
+    World w;
+    w.Load(kVb, kSrc);
+    w.Pose(kSrc, kSize, 1u);
+    const uint32_t slot_old = w.Draw(kVb, kSrc, kSize);
+    w.Pose(kSrc, kSize, 2u);
+    w.Draw(kVb, kSrc, kSize);
+    g::WriteBe32(w.base, kVb + 0x0Cu, slot_old);
+    w.ring.Restore(w.base, Mapped);
+    CHECK(g::ReadBe32(w.base, kVb + 0x0Cu) == kFetch);
+    CHECK(w.ring.Empty() && w.ring.UsedBytes() == 0u);
+  }
+
+  // 4. Foreign arena slot belonging to another buffer must still be rejected by Publish and left alone by Restore.
+  {
+    World w;
+    const uint32_t vb2 = kVb + 0x100u, src2 = kSrc + 0x2000u;
+    w.Load(kVb, kSrc);
+    w.Load(vb2, src2);
+    w.Pose(kSrc, kSize, 1u);
+    w.Pose(src2, kSize, 2u);
+    w.Draw(kVb, kSrc, kSize);
+    const uint32_t foreign = w.Draw(vb2, src2, kSize);
+    g::WriteBe32(w.base, kVb + 0x0Cu, foreign);
+    CHECK(!w.ring.Publish(w.base, kVb));
+    w.ring.Restore(w.base, Mapped);
+    CHECK(g::ReadBe32(w.base, kVb + 0x0Cu) == foreign);
+    CHECK(g::ReadBe32(w.base, vb2 + 0x0Cu) == (src2 | 3u));
+  }
+}
 }  // namespace
 
 int main() {
@@ -172,6 +257,7 @@ int main() {
   StageLoads();
   RunsOutOfRoom();
   ModelsDoNotShareSlots();
+  RollbackRewindDoesNotFreezeOrLeakHeader();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
   return failures ? 1 : 0;
 }
