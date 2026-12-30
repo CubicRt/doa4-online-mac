@@ -156,10 +156,11 @@ struct KnownCostumeSlot {
   double v1_ratio;      // measured D4SPACK2 / D4SPACK1 ratio
 };
 
-constexpr std::array<KnownCostumeSlot, 3> kCostumeSlots = {{
+constexpr std::array<KnownCostumeSlot, 4> kCostumeSlots = {{
     {"doax2_suits", "DOAX2 swimsuits", "doax2_suits", 0.11, 0.36},
     {"doa2u", "DOA2U costumes", "costumes/doa2u", 0.17, 0.45},
     {"doa3", "DOA3 costumes", "costumes/doa3", 0.14, 0.40},
+    {"colour_costumes", "DOA4 colour costumes", "colour_costumes", 0.12, 0.35},
 }};
 
 fs::path StageRoot(const fs::path& user_data) { return user_data / "costumes_work" / "zpack_stage"; }
@@ -281,24 +282,7 @@ StorageSummary InspectStorage(const fs::path& user_data) {
     out.costume_folders.push_back(std::move(st));
   }
 
-  // 3. Redundant colour_costumes/*.tpr files on disk (lazy in-memory needs 0 bytes on disk)
-  const fs::path colour_dir = user_data / "colour_costumes";
-  if (fs::is_directory(colour_dir, ec)) {
-    for (fs::directory_iterator it(colour_dir, ec), end; !ec && it != end; it.increment(ec)) {
-      std::error_code fec;
-      if (!it->is_regular_file(fec) || fec) continue;
-      const std::string name = Utf8(it->path().filename());
-      if (EndsWithCi(name, ".tpr") || LowerAscii(name) == "manifest.txt") {
-        const uint64_t sz = it->file_size(fec);
-        if (!fec) {
-          out.colour_cache_bytes += sz;
-          ++out.colour_cache_files;
-        }
-      }
-    }
-  }
-
-  // 4. Importer reuse cache (costumes_work/doa2u-reuse, doa2u-xbe, doa2u-cache)
+  // 3. Importer reuse cache (costumes_work/doa2u-reuse, doa2u-xbe, doa2u-cache)
   const fs::path work = user_data / "costumes_work";
   for (const char* sub : {"doa2u-reuse", "doa2u-xbe", "doa2u-cache"}) {
     size_t n = 0;
@@ -338,13 +322,7 @@ bool PackCostumeFolderToZstd(const fs::path& src_folder, const fs::path& dst_fol
   std::vector<fs::path> copy_verbatim;
   uint64_t before_bytes = 0;
 
-  if (src_pack) {
-    for (const std::string& name : src_pack->FileNames()) {
-      if (IsPackableName(name) && seen_packed.insert(name).second) {
-        items.push_back(PackItem{name, suits::PackGroupKey(name), true});
-      }
-    }
-  }
+  // Loose .tpr/.cat files win over an older entry of the same name in `src_pack` (e.g. an upgraded colour slot).
   for (fs::directory_iterator it(src_folder, ec), end; !ec && it != end; it.increment(ec)) {
     std::error_code fec;
     if (!it->is_regular_file(fec) || fec) continue;
@@ -361,6 +339,13 @@ bool PackCostumeFolderToZstd(const fs::path& src_folder, const fs::path& dst_fol
       }
     } else {
       copy_verbatim.push_back(it->path());
+    }
+  }
+  if (src_pack) {
+    for (const std::string& name : src_pack->FileNames()) {
+      if (IsPackableName(name) && seen_packed.insert(name).second) {
+        items.push_back(PackItem{name, suits::PackGroupKey(name), true});
+      }
     }
   }
   if (items.empty()) {
@@ -518,7 +503,16 @@ bool PackCostumeFolderInPlace(const fs::path& folder, int zstd_level, const std:
   }
   if (fs::is_regular_file(folder / suits::kZPackIndexName, ec) &&
       fs::is_regular_file(folder / suits::kZPackName, ec)) {
-    return true;  // already D4SPACK2
+    // Only skip if no loose .tpr/.cat files were newly dropped beside the existing D4SPACK2.
+    bool has_loose = false;
+    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+      std::error_code fec;
+      if (it->is_regular_file(fec) && !fec && IsPackableName(Utf8(it->path().filename()))) {
+        has_loose = true;
+        break;
+      }
+    }
+    if (!has_loose) return true;  // already cleanly D4SPACK2
   }
   const fs::path tmp = folder.parent_path() / (Utf8(folder.filename()) + ".zpack_tmp");
   uint64_t before = 0, after = 0;
@@ -544,38 +538,9 @@ uint64_t PruneImporterReuseCache(const fs::path& user_data, std::string* why) {
   return freed;
 }
 
-uint64_t ClearRedundantColourCache(const fs::path& user_data, std::string* why) {
-  if (user_data.empty()) return 0;
-  const fs::path dir = user_data / "colour_costumes";
-  std::error_code ec;
-  if (!fs::is_directory(dir, ec)) return 0;
-  uint64_t freed = 0;
-  std::vector<fs::path> to_remove;
-  for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-    std::error_code fec;
-    if (!it->is_regular_file(fec) || fec) continue;
-    const std::string name = Utf8(it->path().filename());
-    if (EndsWithCi(name, ".tpr") || LowerAscii(name) == "manifest.txt") {
-      to_remove.push_back(it->path());
-    }
-  }
-  for (const fs::path& p : to_remove) {
-    std::error_code fec;
-    const uint64_t sz = fs::file_size(p, fec);
-    const bool ok = fs::remove(p, fec);
-    if (ok && !fec) {
-      freed += sz;
-    } else if (why && why->empty() && fec) {
-      *why = "could not remove " + Utf8(p.filename()) + ": " + fec.message();
-    }
-  }
-  // Clean up folder if empty (ignore error if user placed extra files there).
-  fs::remove(dir, ec);
-  return freed;
-}
-
 size_t CompleteCostumePackSwapsAtStart(const fs::path& user_data,
-                                       const std::function<void(const std::string&)>& log) {
+                                       const std::function<void(const std::string&)>& log,
+                                       std::string_view only_id) {
   if (user_data.empty()) return 0;
   const auto say = [&](const std::string& msg) {
     if (log) log(msg);
@@ -583,6 +548,7 @@ size_t CompleteCostumePackSwapsAtStart(const fs::path& user_data,
   size_t swapped = 0;
   std::error_code ec;
   for (const KnownCostumeSlot& slot : kCostumeSlots) {
+    if (!only_id.empty() && only_id != slot.id) continue;
     const fs::path target = user_data / PathFromUtf8(slot.rel_path);
     const fs::path backup = target.parent_path() / (Utf8(target.filename()) + ".zpack_old");
     // Crash recovery: if a previous swap failed mid-way and left backup without target, restore target first.
@@ -691,10 +657,9 @@ void Runner::RunWorker(Request req, std::function<void(const Result&)> on_done) 
 
     // Weight progress across active work items.
     const double w_reuse = (req.clear_reuse_cache && summary.reuse_cache_bytes > 0) ? 0.05 : 0.0;
-    const double w_colour = (req.clear_colour_cache && summary.colour_cache_bytes > 0) ? 0.05 : 0.0;
-    const double w_music = (req.optimize_music && summary.legacy_music_tracks > 0) ? 0.40 : 0.0;
+    const double w_music = (req.optimize_music && summary.legacy_music_tracks > 0) ? 0.45 : 0.0;
     const double w_costumes = (req.optimize_costumes && !summary.costume_folders.empty()) ? 0.50 : 0.0;
-    const double w_total = std::max(0.01, w_reuse + w_colour + w_music + w_costumes);
+    const double w_total = std::max(0.01, w_reuse + w_music + w_costumes);
     double cursor = 0.0;
 
     // 1. Prune importer reuse cache (instant, ~878 MB freed immediately)
@@ -708,18 +673,7 @@ void Runner::RunWorker(Request req, std::function<void(const Result&)> on_done) 
       cursor += w_reuse;
     }
 
-    // 2. Clear redundant colour_costumes/*.tpr files (instant, ~184 MB freed immediately)
-    if (w_colour > 0.0 && !cancel_.load(std::memory_order_acquire)) {
-      SetProgress("Clearing redundant colour cache", 0, 1, float(cursor / w_total));
-      std::string err;
-      const uint64_t freed = ClearRedundantColourCache(req.user_data, &err);
-      res.bytes_freed_now += freed;
-      if (freed > 0) notes.push_back("Colour cache cleared (-" + FormatMb(freed) + ")");
-      if (!err.empty()) errors.push_back(err);
-      cursor += w_colour;
-    }
-
-    // 3. Optimize legacy Jukebox music -> 96 kbps Opus
+    // 2. Optimize legacy Jukebox music -> 96 kbps Opus
     if (w_music > 0.0 && !cancel_.load(std::memory_order_acquire)) {
       const std::array<jukebox::Game, 3> kGames = {jukebox::Game::kDoa2u, jukebox::Game::kDoa3, jukebox::Game::kDoaX2};
       const size_t total_tracks = summary.legacy_music_tracks;

@@ -31,22 +31,18 @@ struct StorageSummary {
   uint64_t legacy_music_bytes = 0;
   uint64_t est_music_after_bytes = 0;
 
-  // 2. Loose or D4SPACK1 imported costumes -> per-character D4SPACK2 zstd pack
+  // 2. Loose or D4SPACK1 costumes (doax2_suits, costumes/doa2u, costumes/doa3, colour_costumes) -> per-character D4SPACK2 zstd pack
   std::vector<CostumeFolderStatus> costume_folders;
   uint64_t costume_current_bytes = 0;
   uint64_t est_costume_after_bytes = 0;
   size_t pending_restart_swaps = 0;
 
-  // 3. Redundant colour_costumes/*.tpr files on disk (now generated lazily in RAM)
-  size_t colour_cache_files = 0;
-  uint64_t colour_cache_bytes = 0;
-
-  // 4. Importer reuse cache under costumes_work/ (doa2u-reuse, doa2u-xbe, doa2u-cache)
+  // 3. Importer reuse cache under costumes_work/ (doa2u-reuse, doa2u-xbe, doa2u-cache)
   size_t reuse_cache_files = 0;
   uint64_t reuse_cache_bytes = 0;
 
   uint64_t TotalBeforeBytes() const {
-    return legacy_music_bytes + costume_current_bytes + colour_cache_bytes + reuse_cache_bytes;
+    return legacy_music_bytes + costume_current_bytes + reuse_cache_bytes;
   }
   uint64_t TotalEstAfterBytes() const { return est_music_after_bytes + est_costume_after_bytes; }
   uint64_t TotalEstSavingsBytes() const {
@@ -55,7 +51,7 @@ struct StorageSummary {
     return before > after ? (before - after) : 0;
   }
   bool HasWork() const {
-    return legacy_music_tracks > 0 || !costume_folders.empty() || colour_cache_files > 0 || reuse_cache_files > 0;
+    return legacy_music_tracks > 0 || !costume_folders.empty() || reuse_cache_files > 0;
   }
 };
 
@@ -100,14 +96,13 @@ bool PackCostumeFolderInPlace(const std::filesystem::path& folder, int zstd_leve
 // Deletes costumes_work/{doa2u-reuse,doa2u-xbe,doa2u-cache} (never touching *.new, *.ready, *.finished, *.lock, or zpack_stage).
 uint64_t PruneImporterReuseCache(const std::filesystem::path& user_data, std::string* why = nullptr);
 
-// Deletes redundant colour_costumes/*.tpr + manifest.txt (safe when lazy in-memory colour costumes are active).
-uint64_t ClearRedundantColourCache(const std::filesystem::path& user_data, std::string* why = nullptr);
-
 // Completes any costume pack swaps staged while the previous process held costume files open.
-// Call at startup BEFORE LoadImport / library::Load opens any costume FileSource handles.
+// Call at startup BEFORE LoadImport / library::Load / colour_costumes::Load opens any costume FileSource handles.
+// If `only_id` is non-empty, only completes that slot id (e.g. "colour_costumes"); if empty, completes all slots.
 // Returns the number of costume folders swapped into place.
 size_t CompleteCostumePackSwapsAtStart(const std::filesystem::path& user_data,
-                                       const std::function<void(const std::string&)>& log = {});
+                                       const std::function<void(const std::string&)>& log = {},
+                                       std::string_view only_id = {});
 
 // Background runner for the Esc -> Extras unified storage optimizer.
 class Runner {
@@ -116,7 +111,6 @@ class Runner {
     std::filesystem::path user_data;
     bool optimize_music = true;
     bool optimize_costumes = true;
-    bool clear_colour_cache = true;
     bool clear_reuse_cache = true;
     int zstd_level = 12;
     double reference_lufs = doa4::jukebox::loudness::kDoa4ReferenceBgmLufs;

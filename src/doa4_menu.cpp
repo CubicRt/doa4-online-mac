@@ -3036,10 +3036,6 @@ void MenuDialog::DrawStorageCompact() {
                          summary.legacy_music_tracks == 1 ? "" : "s", fmt_size(summary.legacy_music_bytes).c_str(),
                          fmt_size(summary.est_music_after_bytes).c_str());
     }
-    if (summary.colour_cache_bytes > 0) {
-      ImGui::TextWrapped("  - Redundant colour costume files: %s -> 0 MB (generated in RAM)",
-                         fmt_size(summary.colour_cache_bytes).c_str());
-    }
     if (summary.reuse_cache_bytes > 0) {
       ImGui::TextWrapped("  - Importer reuse cache: %s -> 0 MB", fmt_size(summary.reuse_cache_bytes).c_str());
     }

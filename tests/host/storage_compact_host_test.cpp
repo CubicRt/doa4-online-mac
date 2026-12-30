@@ -96,8 +96,9 @@ static void TestPackAndInspectLooseDoa2uAndDoax2() {
   WriteBytes(doa2u / "aya00-ed-surface.bin", aya_bin);
   WriteText(doa2u / "manifest.txt", "doa4-costumes 2\n");
 
-  // Plant redundant colour_costumes + costumes_work/doa2u-reuse
-  WriteBytes(ud / "colour_costumes" / "alpha_red.tpr", std::vector<uint8_t>(65536, 0xAA));
+  // Plant loose colour_costumes + costumes_work/doa2u-reuse
+  const auto alpha_red = MakeSyntheticXpr2(2048, 3, 12);
+  WriteBytes(ud / "colour_costumes" / "alpha_red.tpr", alpha_red);
   WriteText(ud / "colour_costumes" / "manifest.txt", "alpha_red alpha_red.tpr\n");
   WriteBytes(ud / "costumes_work" / "doa2u-reuse" / "abc" / "x.tpr", std::vector<uint8_t>(90000, 0xBB));
   WriteBytes(ud / "costumes_work" / "doa2u-xbe" / "default.xbe", std::vector<uint8_t>(10000, 0xCC));
@@ -106,13 +107,14 @@ static void TestPackAndInspectLooseDoa2uAndDoax2() {
 
   const StorageSummary s1 = InspectStorage(ud);
   CK(s1.HasWork());
-  CK(s1.costume_folders.size() == 1);
+  CK(s1.costume_folders.size() == 2);
   CK(s1.costume_folders[0].id == "doa2u");
   CK(s1.costume_folders[0].packable_files == 3);
-  CK(s1.colour_cache_files == 2 && s1.colour_cache_bytes > 65536);
+  CK(s1.costume_folders[1].id == "colour_costumes");
+  CK(s1.costume_folders[1].packable_files == 1);
   CK(s1.reuse_cache_files == 2 && s1.reuse_cache_bytes == 100000);
 
-  // Run unified Runner (unlocked folder -> swaps immediately!)
+  // Run unified Runner (unlocked folders -> both swap immediately!)
   Runner runner;
   Runner::Request req;
   req.user_data = ud;
@@ -134,8 +136,19 @@ static void TestPackAndInspectLooseDoa2uAndDoax2() {
   CK(!fs::exists(ud / "costumes_work" / "doa2u-reuse"));
   CK(!fs::exists(ud / "costumes_work" / "doa2u-xbe"));
   CK(fs::exists(ud / "costumes_work" / "doa2u.ready"));
-  // Verify colour cache deleted
-  CK(!fs::exists(ud / "colour_costumes" / "alpha_red.tpr"));
+
+  // Verify colour_costumes now uses D4SPACK2, loose alpha_red.tpr removed, manifest.txt preserved, byte-exact readback!
+  const fs::path colours = ud / "colour_costumes";
+  CK(fs::is_regular_file(colours / kZPackName));
+  CK(fs::is_regular_file(colours / kZPackIndexName));
+  CK(!fs::exists(colours / "alpha_red.tpr"));
+  CK(fs::is_regular_file(colours / "manifest.txt"));
+  {
+    std::string cwhy;
+    const auto cpack = SuitPack::Open(colours, &cwhy);
+    CK(cpack != nullptr && cpack->is_zstd_pack() && cwhy.empty());
+    if (cpack) CK(ReadSourceAll(*cpack->Find("alpha_red.tpr")) == alpha_red);
+  }
 
   // Verify doa2u now uses D4SPACK2, loose .tpr/.cat removed, .bin preserved, byte-exact readback!
   CK(fs::is_regular_file(doa2u / kZPackName));
@@ -175,7 +188,6 @@ static void TestLockedFolderStagesAndSwapsAtStart() {
     Runner::Request req;
     req.user_data = ud;
     req.optimize_music = false;
-    req.clear_colour_cache = false;
     req.clear_reuse_cache = false;
     req.zstd_level = 6;
     std::atomic<bool> done{false};
@@ -198,8 +210,9 @@ static void TestLockedFolderStagesAndSwapsAtStart() {
     CK(st.costume_folders.empty());
   }
 
-  // Simulate next startup (handles released): CompleteCostumePackSwapsAtStart completes the swap!
+  // Simulate next startup (handles released): selective only_id skips non-matching slots, then empty swaps doax2_suits!
   std::vector<std::string> logs;
+  CK(CompleteCostumePackSwapsAtStart(ud, {}, "colour_costumes") == 0);
   const size_t swapped = CompleteCostumePackSwapsAtStart(ud, [&](const std::string& s) { logs.push_back(s); });
   CK(swapped == 1);
   CK(fs::is_regular_file(suits_dir / kZPackIndexName));
@@ -226,7 +239,6 @@ static void TestStaleStagedPackDiscardedIfManifestChanged() {
     Runner::Request req;
     req.user_data = ud;
     req.optimize_music = false;
-    req.clear_colour_cache = false;
     req.clear_reuse_cache = false;
     req.zstd_level = 3;
     std::atomic<bool> done{false};

@@ -5328,23 +5328,35 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Their entries go into the swimsuits' overlays and their rows into the same Apply, before the suits. The line names
     // the resolved folder, so a run can check the folder it really read (plan F17).
     const std::string colour_override = rex::cvar::Query<std::string>("doa4_colour_costumes_dir");
-    doa4::colour_costumes::Status colours;
-    if (!colour_override.empty()) {
-      const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
-      const auto made = MakeColourFiles(colour_dir, game_root, true);
-      colours = doa4::colour_costumes::Load(colour_dir, game_root, guest_, made ? &*made : nullptr);
-      // A slot still without its file is made in memory.
-      doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
-                                          doa4::colour_costumes::MakeSlotFile,
-                                          (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())), &colours);
-      REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
-    } else {
-      // Zero-disk-footprint lazy in-memory colour costumes: verify retail sources once at startup, generate each slot
-      // on demand on its first Read() (~80 ms once, cached in RAM), and write 0 bytes under colour_costumes/.
-      colours = doa4::colour_costumes::LoadLazyInMemory(doa4::colour_costumes::Slots(), doa4::colour_costumes::MakeDefs(),
-                                                        game_root, guest_, doa4::colour_costumes::MakeSlotFile);
-      REXLOG_INFO("[doa4][COLOURS] {} (lazy in-memory)", colours.Summary());
+    const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
+    // Complete any staged colour_costumes D4SPACK2 swap BEFORE MakeColourFiles / Load opens handles on it.
+    if (colour_override.empty() && !session && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      doa4::storage_compact::CompleteCostumePackSwapsAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][STORAGE] {}", line); }, "colour_costumes");
     }
+    const auto made = MakeColourFiles(colour_dir, game_root, !colour_override.empty());
+    // Brand-new colour_costumes files generated on default path: pack immediately to D4SPACK2 (~21.5 MB vs 184 MB)
+    // so Spartan/Alpha colours load in ~30-45 ms on Character Select without 200-350 ms runtime repaint stalls.
+    const doa4::colour_costumes::MakeReport* load_made = made ? &*made : nullptr;
+    if (colour_override.empty() && made && made->made > 0 && made->not_made == 0) {
+      std::atomic<bool> no_cancel{false};
+      std::string pack_err;
+      uint64_t before = 0, after = 0;
+      if (doa4::storage_compact::PackCostumeFolderInPlace(colour_dir, doa4::suits::kZPackDefaultLevel, no_cancel,
+                                                          &pack_err, &before, &after)) {
+        REXLOG_INFO("[doa4][STORAGE] auto-packed new colour costumes to D4SPACK2 ({} -> {} bytes)", before, after);
+        load_made = nullptr;  // packed file timestamps differ from loose files; re-verify cleanly from suits.zpack
+      } else if (!pack_err.empty()) {
+        REXLOG_WARN("[doa4][STORAGE] auto-pack colour costumes skipped: {}", pack_err);
+      }
+    }
+    doa4::colour_costumes::Status colours =
+        doa4::colour_costumes::Load(colour_dir, game_root, guest_, load_made);
+    // A slot still without its file (the folder cannot be written, or this process makes no files) is made in memory.
+    doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
+                                        doa4::colour_costumes::MakeSlotFile,
+                                        (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())), &colours);
+    REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
     for (const std::string& note : colours.notes) REXLOG_WARN("[doa4][COLOURS] {}", note);
     colour->load_notes = colours.notes;
     // Two test switches (np::TestSwitch: never read in an online session without a test dir), each with its own line so

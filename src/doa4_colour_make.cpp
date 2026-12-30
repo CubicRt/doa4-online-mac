@@ -61,9 +61,10 @@ std::string Sha1Of(const std::vector<uint8_t>& bytes) {
 
 // Whether `file` in the folder is the slot's good file; `checked` as in OpenChecked. The file is closed again before this
 // returns.
-bool Passes(const fs::path& folder, const SlotDef& d, const std::string& file, std::optional<CheckedFile>* checked) {
+bool Passes(const fs::path& folder, const SlotDef& d, const std::string& file, std::optional<CheckedFile>* checked,
+            const suits::SuitPack* pack = nullptr) {
   std::string why;
-  return OpenChecked(folder, d, file, checked, &why) != nullptr;
+  return OpenChecked(folder, d, file, checked, &why, pack) != nullptr;
 }
 
 // The manifest's usable lines. No line for any slot when there is no manifest, when it is over the size limit, or when
@@ -395,12 +396,15 @@ void Body(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs, c
   // passes, or when <slot>.tpr passes whatever its line says (then only the manifest is owed). A manifest that cannot
   // be read counts as no line here. Every file opened for this is closed again here.
   const Parsed first = ReadManifest(slots, folder, nullptr);
+  std::string pack_why;
+  const std::shared_ptr<const suits::SuitPack> existing_pack = suits::SuitPack::Open(folder, &pack_why);
   size_t to_make = 0, unnamed = 0;
   for (size_t i = 0; i < kSlotCount; ++i) {
     const std::string own = SlotFile(slots[i]);
     const bool line = !first.file[i].empty();
-    const bool by_line = line && Passes(folder, slots[i], first.file[i], &w.checked[i]);
-    const bool good = by_line || ((!line || first.file[i] != own) && Passes(folder, slots[i], own, &w.checked[i]));
+    const bool by_line = line && Passes(folder, slots[i], first.file[i], &w.checked[i], existing_pack.get());
+    const bool good = by_line ||
+                      ((!line || first.file[i] != own) && Passes(folder, slots[i], own, &w.checked[i], existing_pack.get()));
     if (good) w.state[i] = SlotState::kGood;
     to_make += good ? 0 : 1;
     unnamed += by_line ? 0 : 1;
@@ -508,9 +512,9 @@ void Body(const SlotTable& slots, const std::array<MakeDef, kSlotCount>& defs, c
     for (size_t i = 0; i < kSlotCount; ++i) {
       const std::string own = SlotFile(slots[i]);
       std::string file;
-      if (!lines.file[i].empty() && Passes(folder, slots[i], lines.file[i], &w.checked[i])) {
+      if (!lines.file[i].empty() && Passes(folder, slots[i], lines.file[i], &w.checked[i], existing_pack.get())) {
         file = lines.file[i];
-      } else if (lines.file[i] != own && Passes(folder, slots[i], own, &w.checked[i])) {
+      } else if (lines.file[i] != own && Passes(folder, slots[i], own, &w.checked[i], existing_pack.get())) {
         file = own;
       }
       if (!file.empty()) {
