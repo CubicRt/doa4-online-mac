@@ -1421,91 +1421,61 @@ def _build_dynamic_sea_kelp(raw, custom_tag=0xD2F9002C, *, tables):
 
 
 def _build_sea_haze_glass_mesh(raw_sea, tank_rt_tex_idx, custom_tag=0xD2F80043):
-    """Build The Aquarium's curved hazy tank-glass refraction mesh from DOA2U stage_SEA obj[137] (Slot 1).
-    Normalizes all triangles to face inward into the circular arena / tunnel with welded smooth vertex normals,
-    and emits as sh=0x01 (POS0 + NORM0 + TEX0, cull=2 backface-culled) for DOA4's native SeeThroughVSA/PS."""
+    """Build The Aquarium's curved hazy tank-glass refraction mesh from DOA2U stage_SEA obj[84] (Slot 0).
+    Uses obj[84]'s authentic curved dome, tunnel arch, sloped perimeter, and glass floor panes with their
+    exact smooth inward vertex normals, pushed 4mm behind obj[84]'s additive glass sheen (+0.016m) and below
+    steel floor girders (y>=0), emitted as sh=0x01 (POS0 + NORM0 + TEX0, cull=2) for DOA4's SeeThroughVSA/PS."""
     common0, usz = struct.unpack_from('<II', raw_sea, 0x0C)
     mdl = raw_sea[0x14:0x14 + usz]
     n_obj = struct.unpack_from('<I', mdl, 4)[0]
     obj_ptrs = struct.unpack_from(f'<{n_obj}I', mdl, 0x14)
-    ptr = obj_ptrs[137]
-    nxt_ptr = (obj_ptrs[138] - 0x14) if 138 < n_obj else len(mdl)
+    ptr = obj_ptrs[84]
+    nxt_ptr = (obj_ptrs[85] - 0x14) if 85 < n_obj else len(mdl)
     slots = [struct.unpack_from('<4I', mdl, ptr + 0x0C + s * 16) for s in range(8)]
-    nv, vb_fo, total_nidx, idx_off = slots[1]
+    nv, vb_fo, total_nidx, idx_off = slots[0]
 
-    raw_verts = [struct.unpack_from('<3fI2f', raw_sea, vb_fo + vi * 24) for vi in range(nv)]
-    tris = []
+    raw_verts = [struct.unpack_from('<8f', raw_sea, vb_fo + vi * 32) for vi in range(nv)]
+    strips = []
     pos = ptr + 0x90
     while pos + 4 <= nxt_ptr:
         sz = struct.unpack_from('<I', mdl, pos)[0]
         if sz == 0x12345678 or sz == 0 or pos + sz > nxt_ptr:
             break
+        slot_stride = struct.unpack_from('<I', mdl, pos + sz - 0x14)[0]
+        s_idx = (slot_stride >> 16) & 0xFFFF
         istart, icnt, _, _ = struct.unpack_from('<4I', mdl, pos + sz - 0x10)
         pos += sz
-        if icnt == 0 or istart + icnt + 2 > total_nidx:
+        if s_idx != 0 or icnt == 0 or istart + icnt + 2 > total_nidx:
             continue
         sub = struct.unpack_from(f'<{icnt + 2}H', raw_sea, idx_off + istart * 2)
-        for k in range(len(sub) - 2):
-            a, b, c = sub[k], sub[k + 1], sub[k + 2]
-            if a == b or b == c or a == c:
-                continue
-            if k & 1:
-                b, c = c, b
-            pa, pb, pc = raw_verts[a], raw_verts[b], raw_verts[c]
-            e1x, e1y, e1z = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-            e2x, e2y, e2z = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
-            nx = e1y * e2z - e1z * e2y
-            ny = e1z * e2x - e1x * e2z
-            nz = e1x * e2y - e1y * e2x
-            cx = (pa[0] + pb[0] + pc[0]) / 3.0
-            cy = (pa[1] + pb[1] + pc[1]) / 3.0
-            cz = (pa[2] + pb[2] + pc[2]) / 3.0
-            # Target inward interior axis: circular arena center (0, 2, 0) for z > -8.8,
-            # tunnel centerline (0, 2, max(-19.0, cz)) for z <= -8.8.
-            ref_z = 0.0 if cz > -8.8 else max(-19.0, cz)
-            if nx * (-cx) + ny * (2.0 - cy) + nz * (ref_z - cz) < 0.0:
-                b, c = c, b
-            tris.append((a, b, c))
+        if len(sub) >= 3:
+            strips.append(sub)
 
-    used = sorted({vi for tri in tris for vi in tri})
+    used = sorted({vi for sub in strips for vi in sub})
     remap = {old: new for new, old in enumerate(used)}
-    norm_accum = {}
-    v_keys = []
-    for old_vi in used:
-        x, y, z, _col, _u, _v = raw_verts[old_vi]
-        nk = (int(round(x * 1000.0)), int(round(y * 1000.0)), int(round(z * 1000.0)))
-        v_keys.append(nk)
-        if nk not in norm_accum:
-            norm_accum[nk] = [0.0, 0.0, 0.0]
-
-    local_tris = []
-    for a, b, c in tris:
-        ra, rb, rc = remap[a], remap[b], remap[c]
-        local_tris.append((ra, rb, rc))
-        pa, pb, pc = raw_verts[a], raw_verts[b], raw_verts[c]
-        e1x, e1y, e1z = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-        e2x, e2y, e2z = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
-        fnx = e1y * e2z - e1z * e2y
-        fny = e1z * e2x - e1x * e2z
-        fnz = e1x * e2y - e1y * e2x
-        for ri in (ra, rb, rc):
-            acc = norm_accum[v_keys[ri]]
-            acc[0] += fnx; acc[1] += fny; acc[2] += fnz
-
+    normal_push = -0.004
     vb = bytearray(len(used) * 20)
     for ri, old_vi in enumerate(used):
-        x, y, z, _col, u, v = raw_verts[old_vi]
-        nx, ny, nz = norm_accum[v_keys[ri]]
-        struct.pack_into('>3fI2e', vb, ri * 20, x, y, z, _pack_hend3n_vec(nx, ny, nz), _clamp_f16(u), _clamp_f16(v))
+        x, y, z, nx, ny, nz, u, v = raw_verts[old_vi]
+        nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if nl > 1e-6:
+            unx, uny, unz = nx / nl, ny / nl, nz / nl
+        else:
+            unx, uny, unz = 0.0, 1.0, 0.0
+        px = x + unx * normal_push
+        py = y + uny * normal_push
+        pz = z + unz * normal_push
+        struct.pack_into('>3fI2e', vb, ri * 20, px, py, pz, _pack_hend3n_vec(unx, uny, unz), _clamp_f16(u), _clamp_f16(v))
 
     idxs = []
-    for a, b, c in local_tris:
+    for sub in strips:
+        mapped = [remap[vi] for vi in sub]
         if idxs:
             idxs.append(idxs[-1])
-            idxs.append(a)
+            idxs.append(mapped[0])
             if len(idxs) & 1:
-                idxs.append(a)
-        idxs.extend((a, b, c))
+                idxs.append(mapped[0])
+        idxs.extend(mapped)
 
     mat = {
         'tex0': tank_rt_tex_idx,

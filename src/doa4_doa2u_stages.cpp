@@ -88,13 +88,6 @@ REX_EXTERN(__imp__sub_824511C0);  // gfx_BindScreenBlendPassConstants(bumpTex, r
 REX_EXTERN(__imp__sub_82474CF0);  // gfx_InitDepthEffectShaders()
 REX_EXTERN(__imp__sub_827686A0);  // gfx_SetShadersCached(shaderCache, vs, ps)
 REX_EXTERN(__imp__sub_827514D8);  // gfx_SetShaderBoolConstants(device, startIdx, values, count)
-REX_EXTERN(__imp__sub_8247E5E0);  // gfx_DrawGaussianBlur(passObj, mode, srcTex, dstTex)
-REX_EXTERN(__imp__sub_82758A48);  // gfx_SetRenderTargetSlots(device, slot, surface)
-REX_EXTERN(__imp__sub_82758DB0);  // gfx_SetDepthStencilTarget(device, surface)
-REX_EXTERN(__imp__sub_82758800);  // D3DDevice_SetViewport(device, viewportRect)
-REX_EXTERN(__imp__sub_827660D8);  // gfx_BindDefaultRenderTargets(wrapper)
-REX_EXTERN(__imp__sub_82766328);  // gfx_ApplyRenderStateTable(wrapper)
-REX_EXTERN(__imp__sub_82766390);  // gfx_ApplySamplerStateTable(wrapper)
 REX_EXTERN(__imp__sub_8245E580);  // Stage fog setup (0x82C43E68 + stage_id * 0x28 -> sub_8245F048)
 REX_EXTERN(__imp__sub_8254D5F0);  // gfx_QueueModelDrawNodeWithMatrix(model, list, matrix)
 REX_EXTERN(__imp__sub_8254A8F8);  // gfx_DrawModelObject(model, list)
@@ -180,7 +173,7 @@ constexpr uint32_t kMatGl1ClearSkyTag  = 0xD2F80031u;  // GL1 Clear alpine sky d
 constexpr uint32_t kMatGl2IceFloorTag  = 0xD2F80040u;  // GL2 reflective ice floor obj[118,119,146]
 constexpr uint32_t kMatGl2PlanarReflTag = 0xD2F80041u; // GL2 planar mirror reflection overlay (ScreenBlend)
 constexpr uint32_t kMatFlatNormalTag   = 0xD2F80042u;  // Hidden anchor capturing flat tangent normal D3DBaseTexture*
-constexpr uint32_t kMatSeaHazeGlassTag = 0xD2F80043u;  // SEA curved tank glass haze refraction (obj[137], SeeThrough)
+constexpr uint32_t kMatSeaHazeGlassTag = 0xD2F80043u;  // SEA curved tank glass haze refraction (obj[84] Slot 0, SeeThrough)
 constexpr uint32_t kMatSnowTag         = 0xD2F90001u;  // Dynamic 3D falling snow VBUF (1400 quads)
 constexpr uint32_t kMatGlintTag        = 0xD2F90002u;  // Dynamic BC water sun glints VBUF (640 quads)
 constexpr uint32_t kMatWaterATag       = 0xD2F90003u;  // Dynamic BC obj[279] ocean wave/caustic layer A
@@ -7065,6 +7058,21 @@ void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr) {
   if (!on_gl1_slope && !on_gl2_land) {
     g_gl1_slope_cam_blend = 0.0f;
     g_gl1_slope_cam_inited = false;
+    // On Upper White Storm (GL1) flat-arena fighting, keep low cameras above the snow plateau and the
+    // surrounding permanent snow cutaway floors (obj[166..168], max y ~0.85m within r<=13m) so a camera
+    // orbiting behind a faded cliff wall can never dip underneath the map.
+    if (g_active_tier == 0u) {
+      const float ex = LoadBeFloat(base, view_ptr + kCameraEyeOffset + 0u);
+      const float ey = LoadBeFloat(base, view_ptr + kCameraEyeOffset + 4u);
+      const float ez = LoadBeFloat(base, view_ptr + kCameraEyeOffset + 8u);
+      if (std::isfinite(ex) && std::isfinite(ey) && std::isfinite(ez) && ez < 6.5f) {
+        const bool behind_perimeter_wall = (ex > 4.2f || ex < -5.8f || ez < -4.2f);
+        const float min_cam_y = behind_perimeter_wall ? 0.92f : 0.25f;
+        if (ey < min_cam_y) {
+          StoreBeFloat(base, view_ptr + kCameraEyeOffset + 4u, min_cam_y);
+        }
+      }
+    }
     return;
   }
 
@@ -7558,7 +7566,7 @@ bool IsSeaUnderwaterMatTag(uint32_t tag) {
 // Hook AQU shadow pass (0x825808B8): after DOA4 finishes rendering the fighter shadow map into sampler 14,
 // render our cosmetic offscreen RT passes on DOA4's shared 256x256 texture pass (0x82E6EE10):
 // 1) Frozen Peaks Lower (GL2): planar mirror reflection (y=0, normal=(0,1,0)) of cave walls, crystals & fighters
-// 2) Aquarium (SEA): unmirrored underwater-only pre-pass + 2-tap separable Gaussian blur for DOA2U hazy tank glass
+// 2) Aquarium (SEA): unmirrored 256x256 underwater-only pre-pass for subtle DOA2U hazy tank glass
 REX_HOOK_RAW(sub_825808B8) {
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_825808B8(ctx, base);
@@ -7575,9 +7583,6 @@ REX_HOOK_RAW(sub_825808B8) {
     return;
   }
   constexpr uint32_t kTexPassAddr     = 0x82E6EE10u;
-  constexpr uint32_t kShadowPassAddr  = 0x82E6EE90u;
-  constexpr uint32_t kWrapperAddr     = 0x83579C28u;
-  constexpr uint32_t kViewportAddr    = 0x83579C2Cu;
   constexpr uint32_t kModelDrawFlags  = 0x831A64D4u;
   constexpr uint32_t kCharReflConst   = 0x830C9500u;
   constexpr uint32_t kActiveFrustum   = 0x83303D40u;
@@ -7669,7 +7674,7 @@ REX_HOOK_RAW(sub_825808B8) {
     return;
   }
 
-  // --- 2. SEA Aquarium Hazy Tank-Glass Underwater Pre-Pass + 2-Tap Gaussian Blur ---
+  // --- 2. SEA Aquarium Hazy Tank-Glass Underwater Pre-Pass (256x256 bilinear soft-focus RT) ---
   if (g_active_stage_kind == 3u) {
     g_gl2_refl_rt_valid = false;
     if (g_aquarium_clear_glass.load(std::memory_order_relaxed) || g_sea_tank_rt_tex == 0u) {
@@ -7721,47 +7726,6 @@ REX_HOOK_RAW(sub_825808B8) {
     ctx.r3.u64 = kTexPassAddr;
     ctx.r4.u64 = g_sea_tank_rt_tex;
     __imp__sub_82474658(ctx, base);  // gfx_EndPassResolveToTexture
-
-    // 2-tap separable H+V Gaussian blur (sub_8247E5E0) on 256x256 RT for silky DOA2U hazy tank glass!
-    const uint32_t dev = LoadBe32(base, kWrapperAddr + 0x3Cu);
-    if (dev != 0u && LoadBe32(base, kShadowPassAddr + 0x50u) != 0u && LoadBe32(base, kShadowPassAddr + 0xA0u) != 0u) {
-      uint32_t saved_vp[6];
-      for (uint32_t i = 0; i < 6u; ++i) saved_vp[i] = LoadBe32(base, kViewportAddr + i * 4u);
-
-      StoreBe32(base, kViewportAddr + 0x00u, 0u);
-      StoreBe32(base, kViewportAddr + 0x04u, 0u);
-      StoreBe32(base, kViewportAddr + 0x08u, 256u);
-      StoreBe32(base, kViewportAddr + 0x0Cu, 256u);
-      StoreBe32(base, kViewportAddr + 0x10u, 0u);
-      StoreBe32(base, kViewportAddr + 0x14u, 0x3F800000u);
-      ctx.r3.u64 = dev;
-      ctx.r4.u64 = kViewportAddr;
-      __imp__sub_82758800(ctx, base);  // D3DDevice_SetViewport
-      ctx.r3.u64 = dev;
-      ctx.r4.u64 = 0u;
-      ctx.r5.u64 = rt_color;
-      __imp__sub_82758A48(ctx, base);  // gfx_SetRenderTargetSlots
-      ctx.r3.u64 = dev;
-      ctx.r4.u64 = rt_depth;
-      __imp__sub_82758DB0(ctx, base);  // gfx_SetDepthStencilTarget
-
-      ctx.r3.u64 = kShadowPassAddr;
-      ctx.r4.u64 = 1u;  // 2-tap separable Gaussian blur
-      ctx.r5.u64 = g_sea_tank_rt_tex;
-      ctx.r6.u64 = g_sea_tank_rt_tex;
-      __imp__sub_8247E5E0(ctx, base);  // gfx_DrawGaussianBlur
-
-      ctx.r3.u64 = kWrapperAddr;
-      __imp__sub_827660D8(ctx, base);  // gfx_BindDefaultRenderTargets
-      for (uint32_t i = 0; i < 6u; ++i) StoreBe32(base, kViewportAddr + i * 4u, saved_vp[i]);
-      ctx.r3.u64 = dev;
-      ctx.r4.u64 = kViewportAddr;
-      __imp__sub_82758800(ctx, base);  // D3DDevice_SetViewport
-      ctx.r3.u64 = kWrapperAddr;
-      __imp__sub_82766328(ctx, base);  // gfx_ApplyRenderStateTable
-      ctx.r3.u64 = kWrapperAddr;
-      __imp__sub_82766390(ctx, base);  // gfx_ApplySamplerStateTable
-    }
     g_sea_tank_rt_valid = true;
     ctx = saved;
     return;
@@ -8602,13 +8566,15 @@ REX_HOOK_RAW(sub_827830B0) {
           StoreBe32(base, 0x8357B270u, 0u);
         }
         // SeeThroughPS: out.rgb = (tex(screenUV + refract*c30.x).rgb * c30.y + c30.z) * c28.rgb
-        StoreBeFloat(base, dev + 0x1960u + 0u,  0.006f);  // c30.x: subtle curved-glass refraction
-        StoreBeFloat(base, dev + 0x1960u + 4u,  0.90f);   // c30.y: underwater contrast through glass
-        StoreBeFloat(base, dev + 0x1960u + 8u,  0.055f);  // c30.z: soft hazy glass lift
+        // Blend soft 256x256 underwater RT at ~42% constant alpha over the full-resolution underwater scene
+        // so fish, coral, and ruins remain crisp and recognizable through an authentic soft milky DOA2U glass veil!
+        StoreBeFloat(base, dev + 0x1960u + 0u,  0.0022f); // c30.x: gentle curved-glass refraction (~2px)
+        StoreBeFloat(base, dev + 0x1960u + 4u,  0.94f);   // c30.y: preserve natural underwater contrast
+        StoreBeFloat(base, dev + 0x1960u + 8u,  0.085f);  // c30.z: subtle milky thick-acrylic haze lift
         StoreBeFloat(base, dev + 0x1960u + 12u, 0.0f);
-        StoreBeFloat(base, dev + 0x1940u + 0u,  0.93f);   // c28.rgb: cool aqua glass tint
-        StoreBeFloat(base, dev + 0x1940u + 4u,  0.98f);
-        StoreBeFloat(base, dev + 0x1940u + 8u,  1.03f);
+        StoreBeFloat(base, dev + 0x1940u + 0u,  0.94f);   // c28.rgb: cool aqua glass tint
+        StoreBeFloat(base, dev + 0x1940u + 4u,  0.99f);
+        StoreBeFloat(base, dev + 0x1940u + 8u,  1.04f);
         StoreBeFloat(base, dev + 0x1940u + 12u, 1.0f);
         // Dirty bit 1ULL << 56 in device->pendingMask[1] (BE64 at dev + 8 -> high 32-bit word at dev + 8)
         StoreBe32(base, dev + 8u, LoadBe32(base, dev + 8u) | 0x01000000u);
@@ -8616,9 +8582,23 @@ REX_HOOK_RAW(sub_827830B0) {
 
         const uint32_t orig_vs_sel = LoadBe32(base, 0x8357B344u);
         const uint32_t orig_ps_sel = LoadBe32(base, 0x8357B348u);
+        const uint32_t orig_blend  = LoadBe32(base, mat + 0x50u);
+        const uint32_t orig_src    = LoadBe32(base, mat + 0x54u);
+        const uint32_t orig_dst    = LoadBe32(base, mat + 0x58u);
+        const uint32_t orig_zwrite = LoadBe32(base, mat + 0x68u);
         StoreBe32(base, 0x8357B344u, 0u);
         StoreBe32(base, 0x8357B348u, 0u);
+        StoreBe32(base, mat + 0x50u, 1u);   // blend enable
+        StoreBe32(base, mat + 0x54u, 1u);   // D3DBLEND_BLENDFACTOR (via sub_827835F8)
+        StoreBe32(base, mat + 0x58u, 13u);  // D3DBLEND_INVBLENDFACTOR
+        StoreBe32(base, mat + 0x68u, 0u);   // zwrite = false
+        g_mat_fade_alpha = 108u;            // ~42% soft hazy veil over full-res underwater detail
         __imp__sub_827830B0(ctx, base);
+        g_mat_fade_alpha = 255u;
+        StoreBe32(base, mat + 0x50u, orig_blend);
+        StoreBe32(base, mat + 0x54u, orig_src);
+        StoreBe32(base, mat + 0x58u, orig_dst);
+        StoreBe32(base, mat + 0x68u, orig_zwrite);
         StoreBe32(base, 0x8357B344u, orig_vs_sel);
         StoreBe32(base, 0x8357B348u, orig_ps_sel);
         return;

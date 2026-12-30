@@ -346,11 +346,14 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
     elif stage_code.upper() == 'GL1':
         # obj[248] is DOA2U's overcast snowy blizzard sky dome (matching the Frozen Peaks reference video);
         # skip obj[246] (clear sunny sky), obj[247], obj[249];
-        # skip coplanar Slot 1 snow/rock/ice-glaze overlays (obj[84,85,166..168,204,205,223..226,231..234,
+        # skip coplanar Slot 1 snow/rock/ice-glaze overlays (obj[84,85,223..226,231..234,
         # 236..242,244,251]) that Z-fight with cliffs/mountains without Xbox 1 D3DRS_ZBIAS,
         # plus underwater reflection mirrors (obj[254..256]) and void floor quads (obj[257..260]).
+        # NOTE: KEEP obj[166,167,168,203,204,205] (DOA2.xbe 0x6F35E0 permanent snow cutaway floors
+        # sitting underneath fadeable walls obj[75..78] & boulders obj[80..82] so fading a foreground
+        # cliff wall never exposes empty sky/chasm underneath obj[165]!).
         bc_instanced_templates = {
-            84, 85, 166, 167, 168, 203, 204, 205, 223, 224, 225, 226,
+            84, 85, 223, 224, 225, 226,
             231, 232, 233, 234, 236, 237, 238, 239, 240, 241, 242, 244,
             247, 249, 251, 253, 254, 255, 256, 257, 258, 259, 260,
         }
@@ -424,9 +427,9 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
         # Group 9 (obj[82,83,85]) and Group 5 (obj[78]) -> MUST fade with them so its jagged
         # under-pillar cutout is never left exposed on the snow when the wall fades!
         obj_fade_map[243] = (9, 5)
-        # Ours: perimeter wall-base snow/rock skirts sitting directly beneath fade walls -> fade in lockstep
-        # so jagged snow ledges / underside shadows are never left sticking out when a cliff wall fades!
-        obj_fade_map.update({203: (7, 0), 204: (1, 0), 238: (7, 4), **dict.fromkeys((205, 228, 244), (9, 0))})
+        # Ours: dark rock base skirt obj[228] beneath obj[83] fades in lockstep with Group 9;
+        # permanent snow cutaway floors obj[166,167,168,203,204,205] stay solid (DOA2.xbe 0x6F35E0).
+        obj_fade_map.update({228: (9, 0), 238: (7, 4), 244: (9, 0)})
         if doa2u_dat_raw and len(doa2u_dat_raw) >= 16:
             s2_off = struct.unpack_from('<I', doa2u_dat_raw, 8)[0]
             if s2_off and s2_off + 0x18 <= len(doa2u_dat_raw) and doa2u_dat_raw[s2_off:s2_off+4] == b'PVX\x00':
@@ -722,6 +725,15 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
                 normal_push = 0.008
                 extra_y = 0.004
                 sort_override = 2
+            elif oi in (166, 167, 168, 203, 204, 205):
+                # Permanent DOA2U snow cutaway floors (DOA2.xbe 0x6F35E0) beneath fadeable walls obj[75..78] &
+                # boulders obj[80..82]. Raw Slot-1 vcols are already bright snow (0xA8A8B2..0xFFF5F5FF), so use
+                # 0.94x vcolor_mult (not 2x), force opaque alpha (fixes obj[166]'s single 0xFE vert), and lower
+                # 1.5cm to avoid any coplanar seam with obj[165]/obj[81].
+                force_opaque_vcol = True
+                vcolor_mult = 0.94
+                extra_y = -0.015
+                sort_override = 0
         elif sc_upper == 'GL2':
             if 122 <= oi <= 126:
                 lit_tag = 1
@@ -891,7 +903,7 @@ def parse_doa2u_stage(raw, y_offset=0.0, z_offset=0.0, skip_local_props=True,
             # for all opaque Slot 0 arena geometry + GL2 crystal snow collars (tex 99) + GL2 ice floor overlays (obj[118,119,146]).
             use_shader_20 = (s_idx == 0 and not is_sky_obj and (base_mode == 0 or (sc_upper == 'GL2' and (tex0 == 99 or oi in (118, 119, 146)))))
             sea_tier = (3 if (is_sky_obj or oi in SEA_UNDERWATER_OIDS) else 4) if sc_upper == 'SEA' else 0
-            after_haze = 1 if (sc_upper == 'SEA' and oi == 84) else 0
+            after_haze = 1 if (sc_upper == 'SEA' and oi in (84, 126, 133)) else 0
 
             # Split perimeter backing/overlay meshes to their nearest wall fade group (1..10):
             # - GL2 obj[184] wall sheen overlay -> gl2_wall_spheres

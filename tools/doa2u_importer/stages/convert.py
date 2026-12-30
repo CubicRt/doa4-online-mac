@@ -337,7 +337,7 @@ def _aquarium(sources, upscaled, log):
     merged_meshes[0][3]['tier'] = 3
     sea_tank_rt_idx = len(textures)
     textures.append(_make_rt_target_tex(256, 256))
-    # Defer obj[84] additive glass sheen until right after obj[137] hazy curved glass so glass specular shines on top!
+    # Defer obj[84] glass sheen, obj[126] glass floor reflection, and obj[133] floor glow until after the hazy tank glass!
     after_haze_meshes = []
     kept_meshes = []
     for m in merged_meshes:
@@ -405,7 +405,7 @@ def _aquarium(sources, upscaled, log):
     merged_meshes.append(_build_dynamic_quad_mesh(32, 96, alpha_mode=3, custom_tag=0xD2F9002E))
     # 11. Interactive chain/arch hit spark & bubble burst particles (48 quads, tex 32, additive, DOA2U 0x371/0x372!)
     merged_meshes.append(_build_dynamic_quad_mesh(32, 48, alpha_mode=3, custom_tag=0xD2F90039))
-    # 12. DOA2U curved hazy tank-glass refraction shell (obj[137], SeeThroughVSA/PS, 0xD2F80043) followed by obj[84] glass sheen!
+    # 12. DOA2U curved hazy tank-glass refraction shell (obj[84], SeeThroughVSA/PS, 0xD2F80043) followed by glass sheen/floor highlights!
     merged_meshes.append(_build_sea_haze_glass_mesh(raw2u, sea_tank_rt_idx, custom_tag=0xD2F80043))
     merged_meshes.extend(after_haze_meshes)
     return Made(textures, merged_meshes, (), tables, lambda: _one_floor(raw2u, doa2u_dat, 'SEA', tables, log), small)
