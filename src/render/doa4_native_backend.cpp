@@ -18,9 +18,12 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/logging/logger.h>
+#include <rex/xenos/fetch.h>
+#include <rex/xenos/ucode.h>
 
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_shaders.h"
+#include "render/doa4_native_tier1_3d.h"
 #include "render/doa4_native_ucode_hlsl.h"
 
 namespace doa4::native_render {
@@ -40,6 +43,145 @@ constexpr uint32_t kMaxVsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
+
+bool ExtractExecFieldsForIoScan(const rex::xenos::ucode::ControlFlowInstruction& cf,
+                                uint32_t& out_addr,
+                                uint32_t& out_count,
+                                uint32_t& out_seq) noexcept {
+  using rex::xenos::ucode::ControlFlowOpcode;
+  const ControlFlowOpcode op = cf.GetOpcode();
+  if (!rex::xenos::ucode::IsControlFlowOpcodeExec(op)) {
+    return false;
+  }
+  if (op == ControlFlowOpcode::kExec || op == ControlFlowOpcode::kExecEnd) {
+    out_addr = cf.exec.GetAddress();
+    out_count = cf.exec.GetCount();
+    out_seq = cf.exec.GetSequence();
+  } else if (op == ControlFlowOpcode::kCondExecPred || op == ControlFlowOpcode::kCondExecPredEnd) {
+    out_addr = cf.cond_exec_pred.GetAddress();
+    out_count = cf.cond_exec_pred.GetCount();
+    out_seq = cf.cond_exec_pred.GetSequence();
+  } else {
+    out_addr = cf.cond_exec.GetAddress();
+    out_count = cf.cond_exec.GetCount();
+    out_seq = cf.cond_exec.GetSequence();
+  }
+  return true;
+}
+
+// Counts unique texture samplers and raw vertex-fetch buffer slots reachable from guest CF EXEC
+// blocks so RF-3 Tier 1 override checks run against the actual guest shader contract.
+bool CountGuestShaderIoContracts(const ParsedGuestShader& shader,
+                                 uint32_t& out_samplers,
+                                 uint32_t& out_vfetch_buffers) noexcept {
+  using rex::xenos::FetchOpDimension;
+  using rex::xenos::ucode::ControlFlowInstruction;
+  using rex::xenos::ucode::FetchInstruction;
+  using rex::xenos::ucode::FetchOpcode;
+  using rex::xenos::ucode::UnpackControlFlowInstructions;
+
+  out_samplers = 0u;
+  out_vfetch_buffers = 0u;
+  const uint32_t dword_count = static_cast<uint32_t>(shader.host_ucode_dwords.size());
+  if (dword_count < 3u || (dword_count % 3u) != 0u) {
+    return false;
+  }
+  const uint32_t total_triples = dword_count / 3u;
+  const uint32_t* words = shader.host_ucode_dwords.data();
+
+  uint32_t cf_pair_bound = total_triples;
+  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    UnpackControlFlowInstructions(words + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      if (ExtractExecFieldsForIoScan(ab[j], exec_addr, exec_count, seq) && exec_count > 0u) {
+        cf_pair_bound = std::min(cf_pair_bound, exec_addr);
+      }
+    }
+  }
+  if (cf_pair_bound == 0u) {
+    return false;
+  }
+
+  std::array<bool, 128u> seen_sampler_keys{};
+  std::array<bool, 96u> seen_vf_slots{};
+  uint32_t sampler_count = 0u;
+  uint32_t vfetch_count = 0u;
+
+  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+    ControlFlowInstruction ab[2]{};
+    UnpackControlFlowInstructions(words + static_cast<size_t>(i) * 3u, ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      if (!ExtractExecFieldsForIoScan(ab[j], exec_addr, exec_count, seq)) {
+        continue;
+      }
+      for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
+        const uint32_t instr_idx = exec_addr + k;
+        if (instr_idx >= total_triples) {
+          return false;
+        }
+        if ((seq & 1u) == 0u) {
+          continue;
+        }
+        FetchInstruction fop{};
+        std::memcpy(&fop, words + static_cast<size_t>(instr_idx) * 3u, sizeof(fop));
+        const FetchOpcode fcode = fop.GetOpcode();
+        if (fcode == FetchOpcode::kVertexFetch) {
+          const auto& vop = fop.GetVertexFetch();
+          const uint32_t vf_slot = static_cast<uint32_t>(vop.GetFetchConstantIndex());
+          if (vf_slot < seen_vf_slots.size() && !seen_vf_slots[vf_slot]) {
+            seen_vf_slots[vf_slot] = true;
+            vfetch_count += 1u;
+          }
+        } else if (fcode == FetchOpcode::kTextureFetch ||
+                   fcode == FetchOpcode::kGetTextureComputedLOD ||
+                   fcode == FetchOpcode::kGetTextureWeights) {
+          const auto& top = fop.GetTextureFetch();
+          const uint32_t guest_slot = static_cast<uint32_t>(top.GetFetchConstantIndex());
+          uint32_t ndim = 1u;
+          if (top.GetDimension() == FetchOpDimension::k3DOrStacked) {
+            ndim = 2u;
+          } else if (top.GetDimension() == FetchOpDimension::kCube) {
+            ndim = 3u;
+          }
+          const uint32_t key = ((guest_slot & 0x1Fu) << 2u) | (ndim & 3u);
+          if (key < seen_sampler_keys.size() && !seen_sampler_keys[key]) {
+            seen_sampler_keys[key] = true;
+            sampler_count += 1u;
+          }
+        }
+      }
+    }
+  }
+  out_samplers = sampler_count;
+  out_vfetch_buffers = vfetch_count;
+  return true;
+}
+
+bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
+                                   bool has_decl,
+                                   bool force_positional_interp,
+                                   Tier1OverrideShader* out) noexcept {
+  uint32_t expected_samplers = 0u;
+  uint32_t expected_vfetch_buffers = 0u;
+  if (!CountGuestShaderIoContracts(parsed, expected_samplers, expected_vfetch_buffers)) {
+    return false;
+  }
+  Tier1OverrideMatchInput match{};
+  match.stage = parsed.stage;
+  match.ucode_hash = parsed.ucode_hash;
+  match.force_positional_interp = force_positional_interp;
+  match.has_decl = has_decl;
+  match.expected_samplers = expected_samplers;
+  match.expected_vfetch_buffers = expected_vfetch_buffers;
+  return LookupTier1OverrideShader(match, out);
+}
 constexpr size_t kMaxPrewarmQueueSize = 1024u;
 constexpr uint64_t kMaxBufferCacheBytes = 512ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxTextureCacheBytes = 512ull * 1024ull * 1024ull;
@@ -1183,10 +1325,13 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
         ps_key.force_positional_interp = force_pos;
         ps_key.filter_vs_to_ps_semantics = false;
         if (!tier2_ps_cache_.contains(ps_key) && seen_ps.insert(ps_key).second) {
-          PrewarmJob job;
-          job.parsed = ps_guest.parsed;
-          job.force_positional_interp = force_pos;
-          ps_jobs.push_back(std::move(job));
+          Tier1OverrideShader t1_probe{};
+          if (!TryMatchTier1OverrideForGuest(*ps_guest.parsed, false, force_pos, &t1_probe)) {
+            PrewarmJob job;
+            job.parsed = ps_guest.parsed;
+            job.force_positional_interp = force_pos;
+            ps_jobs.push_back(std::move(job));
+          }
           ps_to_materialize.push_back(PsToMaterialize{draw.ps_handle, ps_guest, force_pos});
         }
       }
@@ -2258,6 +2403,69 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   auto& cache = is_vs ? tier2_vs_cache_ : tier2_ps_cache_;
   if (auto it = cache.find(key); it != cache.end()) {
     return it->second.failed ? nullptr : &it->second;
+  }
+
+  // Tier 1 3D / post-FX override lookup: materialize precompiled build-time DXBC in 0 ms without
+  // invoking shader_cache_.GetOrCompile() or d3dcompiler_47.dll. Any mismatch or create failure
+  // falls through cleanly to Tier 2 so unusual states / Photo Mode never render black (RF-3).
+  Tier1OverrideShader tier1{};
+  if (TryMatchTier1OverrideForGuest(*entry.parsed, is_vs && decl != nullptr,
+                                    force_positional_interp, &tier1) &&
+      tier1.bytecode.data != nullptr && tier1.bytecode.size > 0u) {
+    SDL_GPUShaderCreateInfo t1_info{};
+    t1_info.code_size = tier1.bytecode.size;
+    t1_info.code = tier1.bytecode.data;
+    t1_info.entrypoint = "main";
+    t1_info.format = SDL_GPU_SHADERFORMAT_DXBC;
+    t1_info.stage = is_vs ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
+    t1_info.num_samplers = tier1.bytecode.num_samplers;
+    t1_info.num_storage_textures = 0u;
+    t1_info.num_storage_buffers = static_cast<uint32_t>(tier1.vfetch_buffers.size());
+    t1_info.num_uniform_buffers = tier1.bytecode.num_uniform_buffers;
+
+    SDL_GPUShader* t1_gpu_shader = SDL_CreateGPUShader(device_, &t1_info);
+    if (t1_gpu_shader) {
+      stats_.tier1_3d_hits += 1u;
+      if (is_vs) {
+        RecordObservedVsVariant(entry.parsed->ucode_hash, decl, force_positional_interp, filter_vs,
+                                req_sorted);
+      }
+      Tier2ShaderEntry created{};
+      created.shader_id = next_tier2_shader_id_++;
+      created.handle = handle;
+      created.shader = t1_gpu_shader;
+      created.failed = false;
+      created.num_samplers = tier1.bytecode.num_samplers;
+      created.num_storage_buffers = static_cast<uint32_t>(tier1.vfetch_buffers.size());
+      created.uncompacted_const_vec4_count = ComputeShaderConstVec4Count(
+          entry.parsed->host_ucode_dwords.data(),
+          static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
+      created.const_ranges = std::move(tier1.const_ranges);
+      if (!created.const_ranges.empty()) {
+        uint32_t sum_vec4 = 0u;
+        for (const XenosConstSlotRange& r : created.const_ranges) {
+          sum_vec4 += static_cast<uint32_t>(r.count);
+        }
+        created.const_vec4_count = std::clamp<uint32_t>((sum_vec4 + 15u) & ~15u, 16u, 256u);
+      } else {
+        created.const_vec4_count = std::clamp<uint32_t>(tier1.const_vec4_count, 16u, 256u);
+      }
+      created.samplers = std::move(tier1.samplers);
+      created.vfetch_buffers = std::move(tier1.vfetch_buffers);
+      created.semantic_ids = std::move(tier1.semantic_ids);
+      REXLOG_INFO("[doa4][NATIVE] Tier 1 {} override hit: {} (0x{:08X})",
+                  is_vs ? "VS" : "PS", tier1.name, handle);
+      auto [ins_it, inserted] = cache.emplace(std::move(key), std::move(created));
+      (void)inserted;
+      return &ins_it->second;
+    }
+    if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
+      logged_tier2_shader_failures_ += 1u;
+      REXLOG_WARN(
+          "[doa4][NATIVE] SDL_CreateGPUShader failed for Tier 1 {} {} (0x{:08X}); falling back to "
+          "Tier 2: {}",
+          is_vs ? "VS" : "PS", tier1.name, handle, SDL_GetError());
+    }
   }
 
   const CompiledTier2Shader compiled =

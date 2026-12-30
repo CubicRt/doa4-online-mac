@@ -1073,7 +1073,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         "soft_hits={} write_faults={}/{} evict_kind=tex:{}/vb:{}/ib:{}/rt:{}/sh:{} "
         "destroy_evict=vb:{}/ib:{}/tex:{}/rt:{} dirty=vb_big:{}(max={}B)/ib:{}/tex:{} "
         "stream_vb=hits:{}/prom:{}/dem:{} midmut={}(max={}B) avg_kb=const:{:.1f}/inline_vb:{:.1f} "
-        "pushed_const_kb={:.1f}/pre_compact_kb={:.1f}",
+        "pushed_const_kb={:.1f}/pre_compact_kb={:.1f} tier1_3d_hits={}",
         exec_cpu_ms, exec_max_ms, stats.exec_spikes_gt16ms, stats.tex_pool_hits, stats.rt_pool_hits,
         untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
         stats.evictions_tex, stats.evictions_vb, stats.evictions_ib, stats.evictions_rt,
@@ -1082,7 +1082,8 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         cap_tel.max_dirty_vb_bytes, cap_tel.dirty_ib_count, cap_tel.dirty_tex_count,
         cap_tel.stream_vb_hits, cap_tel.stream_vb_promotions, cap_tel.stream_vb_demotions,
         cap_tel.stream_vb_midframe_mutations, cap_tel.max_stream_vb_midframe_mut_bytes,
-        avg_const_kb, avg_inline_vb_kb, avg_pushed_const_kb, avg_uncompacted_const_kb);
+        avg_const_kb, avg_inline_vb_kb, avg_pushed_const_kb, avg_uncompacted_const_kb,
+        stats.tier1_3d_hits);
     backend_.Shutdown();
     for (const auto& [tex, info] : overlay_textures_) {
       (void)info;

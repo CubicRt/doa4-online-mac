@@ -66,6 +66,7 @@ class Doa4NativeBackend {
     uint64_t rt_pool_hits = 0;
     uint64_t pushed_const_bytes = 0;
     uint64_t uncompacted_const_bytes = 0;
+    uint64_t tier1_3d_hits = 0;
   };
 
   Doa4NativeBackend() = default;

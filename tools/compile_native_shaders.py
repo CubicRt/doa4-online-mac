@@ -22,6 +22,11 @@ SHADERS: tuple[tuple[str, str, str], ...] = (
     ("clear_rect_vs.hlsl", "vs_5_1", "kClearRectVsDxbc"),
     ("clear_rect_ps.hlsl", "ps_5_1", "kClearRectPsDxbc"),
     ("fxaa_present_ps.hlsl", "ps_5_1", "kFxaaPresentPsDxbc"),
+    ("tier1_blur12_ps.hlsl", "ps_5_1", "kTier1Blur12PsDxbc"),
+    ("tier1_blur4_ps.hlsl", "ps_5_1", "kTier1Blur4PsDxbc"),
+    ("tier1_dof_composite_ps.hlsl", "ps_5_1", "kTier1DofCompositePsDxbc"),
+    ("tier1_copy_rgba_ps.hlsl", "ps_5_1", "kTier1CopyRgbaPsDxbc"),
+    ("tier1_brightpass_ps.hlsl", "ps_5_1", "kTier1BrightpassPsDxbc"),
 )
 
 WIN_KITS_BIN = Path(r"C:\Program Files (x86)\Windows Kits\10\bin")

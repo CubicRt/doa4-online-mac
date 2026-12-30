@@ -120,4 +120,44 @@ inline ShaderBytecode GetTier1FxaaPresentPixelShaderDxbc() noexcept {
 #endif
 }
 
+inline ShaderBytecode GetTier1Blur12PsDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kTier1Blur12PsDxbc, sizeof(dxbc::kTier1Blur12PsDxbc), 1u, 2u};
+#else
+  return {nullptr, 0u, 1u, 2u};
+#endif
+}
+
+inline ShaderBytecode GetTier1Blur4PsDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kTier1Blur4PsDxbc, sizeof(dxbc::kTier1Blur4PsDxbc), 1u, 2u};
+#else
+  return {nullptr, 0u, 1u, 2u};
+#endif
+}
+
+inline ShaderBytecode GetTier1DofCompositePsDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kTier1DofCompositePsDxbc, sizeof(dxbc::kTier1DofCompositePsDxbc), 3u, 2u};
+#else
+  return {nullptr, 0u, 3u, 2u};
+#endif
+}
+
+inline ShaderBytecode GetTier1CopyRgbaPsDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kTier1CopyRgbaPsDxbc, sizeof(dxbc::kTier1CopyRgbaPsDxbc), 1u, 2u};
+#else
+  return {nullptr, 0u, 1u, 2u};
+#endif
+}
+
+inline ShaderBytecode GetTier1BrightpassPsDxbc() noexcept {
+#ifdef _WIN32
+  return {dxbc::kTier1BrightpassPsDxbc, sizeof(dxbc::kTier1BrightpassPsDxbc), 1u, 2u};
+#else
+  return {nullptr, 0u, 1u, 2u};
+#endif
+}
+
 }  // namespace doa4::native_render

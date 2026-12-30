@@ -12,7 +12,8 @@ if not defined DOA4_LLVM_BIN set "DOA4_LLVM_BIN=C:\Program Files\LLVM\bin"
 set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_native_shader_cache_test"
 if not exist "%OUT%" mkdir "%OUT%"
-clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /DREX_PHYSICAL_OFFSET_IN_CODE=0 -I "%~dp0..\..\src" /I"%REXSDK_DIR%\include" "%~dp0native_shader_cache_host_test.cpp" "%~dp0..\..\src\render\doa4_native_shader_cache.cpp" "%~dp0..\..\src\render\doa4_native_ucode_hlsl.cpp" /Fo"%OUT%\\" /Fe"%OUT%\native_shader_cache_host_test.exe"
+if not defined DOA4_SHADER_INC set "DOA4_SHADER_INC=%~dp0..\..\out\build\win-amd64-release\generated_shaders"
+clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /DREX_PHYSICAL_OFFSET_IN_CODE=0 -I "%~dp0..\..\src" -I "%DOA4_SHADER_INC%" /I"%REXSDK_DIR%\include" "%~dp0native_shader_cache_host_test.cpp" "%~dp0..\..\src\render\doa4_native_shader_cache.cpp" "%~dp0..\..\src\render\doa4_native_ucode_hlsl.cpp" /Fo"%OUT%\\" /Fe"%OUT%\native_shader_cache_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED
   exit /b 1

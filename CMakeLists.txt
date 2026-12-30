@@ -481,7 +481,13 @@ if(WIN32)
         ${DOA4_NATIVE_SHADER_DIR}/depth_resolve_ps.hlsl
         ${DOA4_NATIVE_SHADER_DIR}/clear_rect_vs.hlsl
         ${DOA4_NATIVE_SHADER_DIR}/clear_rect_ps.hlsl
-        ${DOA4_NATIVE_SHADER_DIR}/fxaa_present_ps.hlsl)
+        ${DOA4_NATIVE_SHADER_DIR}/fxaa_present_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_postfx_common.hlsli
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_blur12_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_blur4_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_dof_composite_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_copy_rgba_ps.hlsl
+        ${DOA4_NATIVE_SHADER_DIR}/tier1_brightpass_ps.hlsl)
     add_custom_command(
         OUTPUT ${DOA4_NATIVE_SHADER_HEADER}
         COMMAND ${Python3_EXECUTABLE} -I ${DOA4_NATIVE_SHADER_TOOL}

@@ -4,6 +4,7 @@
 // Zero game bytes: all Xbox 360 shader containers and Xenos microcode are synthetic.
 
 #include "render/doa4_native_shader_cache.h"
+#include "render/doa4_native_tier1_3d.h"
 
 #include <atomic>
 #include <barrier>
@@ -1511,6 +1512,207 @@ void TestD4scV9ConstRangesRoundTripAndStaleRejection() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+Sha256Digest ParseHexDigest32(std::string_view hex) {
+  Sha256Digest d{};
+  if (hex.size() != 64u) {
+    return d;
+  }
+  auto nib = [](char c) -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+    return 0u;
+  };
+  for (size_t i = 0u; i < 32u; ++i) {
+    d.bytes[i] = static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u]));
+  }
+  return d;
+}
+
+void TestTier1OverrideShaderRegistry() {
+  using doa4::native_render::LookupTier1OverrideShader;
+  using doa4::native_render::Tier1OverrideMatchInput;
+  using doa4::native_render::Tier1OverrideShader;
+
+  struct ExpectedEntry {
+    const char* hex;
+    XenosShaderStage stage;
+    uint32_t samplers;
+    uint32_t vfetch;
+    std::vector<XenosConstSlotRange> const_ranges;
+  };
+  const std::vector<ExpectedEntry> kExpected = {
+      {"0e9e3ededed39615458d428409e39af210f1abd6501217fde5539a602817f524",
+       XenosShaderStage::kPixel,
+       1u,
+       0u,
+       {{26u, 3u}}},
+      {"05be24e372742bf5785cbcb90533cece54c204c4e2a8c55c8325f0b2ae73abf3",
+       XenosShaderStage::kPixel,
+       1u,
+       0u,
+       {{20u, 1u}, {22u, 1u}, {255u, 1u}}},
+      {"6810b0708ffe6543127e4704057fd473e9ba9040fafdb00bc26636b068fb93e2",
+       XenosShaderStage::kPixel,
+       1u,
+       0u,
+       {{21u, 2u}, {255u, 1u}}},
+      {"28249c6ee96e51d5ec806edaf6b10c4a557b6d812b82c980734fcc7f8dd9fc8e",
+       XenosShaderStage::kPixel,
+       3u,
+       0u,
+       {{27u, 1u}, {29u, 2u}, {254u, 2u}}},
+      {"62c3ae9df9ddcf8b8fae7f5ef3d051d70c61fcba83616c8fc3c3f585039897a6",
+       XenosShaderStage::kPixel,
+       1u,
+       0u,
+       {}},
+      {"71029c6b0f18d403c95a26b08f51d1e821ed6cb2eeb02bd075192870b5564c10",
+       XenosShaderStage::kPixel,
+       1u,
+       0u,
+       {{29u, 2u}}},
+  };
+
+  // Verify zero duplicate hashes and valid metadata/bytecode for every registered Tier 1 shader.
+  std::vector<Sha256Digest> seen;
+  for (const ExpectedEntry& exp : kExpected) {
+    const Sha256Digest hash = ParseHexDigest32(exp.hex);
+    for (const Sha256Digest& prev : seen) {
+      CHECK(!(prev == hash));
+    }
+    seen.push_back(hash);
+
+    Tier1OverrideMatchInput in{};
+    in.stage = exp.stage;
+    in.ucode_hash = hash;
+    in.force_positional_interp = false;
+    in.has_decl = false;
+    in.expected_samplers = exp.samplers;
+    in.expected_vfetch_buffers = exp.vfetch;
+
+    Tier1OverrideShader out{};
+    CHECK(LookupTier1OverrideShader(in, &out));
+    CHECK(out.name != nullptr && out.name[0] != '\0');
+    CHECK(out.const_ranges == exp.const_ranges);
+    CHECK(out.samplers.size() == exp.samplers);
+    CHECK(out.vfetch_buffers.size() == exp.vfetch);
+    CHECK(out.const_vec4_count >= 16u && out.const_vec4_count <= 256u);
+    CHECK(out.bytecode.num_samplers == exp.samplers);
+    CHECK(out.bytecode.num_uniform_buffers == 2u);
+    uint32_t packed_sum = 0u;
+    for (const XenosConstSlotRange& r : out.const_ranges) {
+      CHECK(r.count > 0u);
+      CHECK(static_cast<uint32_t>(r.guest_start) + static_cast<uint32_t>(r.count) <= 256u);
+      packed_sum += static_cast<uint32_t>(r.count);
+    }
+    CHECK(packed_sum <= out.const_vec4_count);
+    CHECK(!out.semantic_ids.empty());
+#ifdef _WIN32
+    CHECK(out.bytecode.data != nullptr);
+    CHECK(out.bytecode.size >= 4u);
+    CHECK(std::memcmp(out.bytecode.data, "DXBC", 4u) == 0);
+#endif
+  }
+
+  // Null out pointer is rejected safely.
+  {
+    Tier1OverrideMatchInput valid{};
+    valid.stage = XenosShaderStage::kPixel;
+    valid.ucode_hash = ParseHexDigest32(kExpected[0].hex);
+    valid.force_positional_interp = false;
+    valid.has_decl = false;
+    valid.expected_samplers = 1u;
+    valid.expected_vfetch_buffers = 0u;
+    CHECK(!LookupTier1OverrideShader(valid, nullptr));
+  }
+
+  // RF-3 signature-drift rejections must return false and leave *out completely untouched.
+  auto check_rejected_leaves_sentinel = [](const Tier1OverrideMatchInput& bad_in) {
+    Tier1OverrideShader sentinel{};
+    sentinel.const_vec4_count = 112u;
+    sentinel.const_ranges = {{7u, 3u}};
+    sentinel.samplers = {{9u, 0u, 1u}};
+    sentinel.vfetch_buffers = {{95u, 0u}};
+    sentinel.semantic_ids = {99u};
+    sentinel.writes_depth = true;
+    sentinel.uses_discard = true;
+    sentinel.uses_param_gen = true;
+    sentinel.param_gen_pos = 5u;
+    sentinel.bytecode.size = 1234u;
+    sentinel.bytecode.num_samplers = 7u;
+    sentinel.bytecode.num_uniform_buffers = 9u;
+    sentinel.name = "sentinel_untouched";
+
+    CHECK(!LookupTier1OverrideShader(bad_in, &sentinel));
+    CHECK(sentinel.const_vec4_count == 112u);
+    CHECK(sentinel.const_ranges.size() == 1u && sentinel.const_ranges[0].guest_start == 7u &&
+          sentinel.const_ranges[0].count == 3u);
+    CHECK(sentinel.samplers.size() == 1u && sentinel.samplers[0].guest_slot == 9u);
+    CHECK(sentinel.vfetch_buffers.size() == 1u && sentinel.vfetch_buffers[0].vf_slot == 95u);
+    CHECK(sentinel.semantic_ids.size() == 1u && sentinel.semantic_ids[0] == 99u);
+    CHECK(sentinel.writes_depth);
+    CHECK(sentinel.uses_discard);
+    CHECK(sentinel.uses_param_gen);
+    CHECK(sentinel.param_gen_pos == 5u);
+    CHECK(sentinel.bytecode.size == 1234u);
+    CHECK(sentinel.bytecode.num_samplers == 7u);
+    CHECK(sentinel.bytecode.num_uniform_buffers == 9u);
+    CHECK(std::strcmp(sentinel.name, "sentinel_untouched") == 0);
+  };
+
+  Tier1OverrideMatchInput base{};
+  base.stage = XenosShaderStage::kPixel;
+  base.ucode_hash = ParseHexDigest32(kExpected[0].hex);
+  base.force_positional_interp = false;
+  base.has_decl = false;
+  base.expected_samplers = 1u;
+  base.expected_vfetch_buffers = 0u;
+
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.stage = XenosShaderStage::kVertex;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.force_positional_interp = true;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.has_decl = true;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_samplers = 2u;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_samplers = 0u;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_vfetch_buffers = 1u;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    std::memset(bad.ucode_hash.bytes, 0xAB, sizeof(bad.ucode_hash.bytes));
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad{};
+    bad.stage = XenosShaderStage::kPixel;
+    bad.ucode_hash = ParseHexDigest32(kExpected[3].hex);  // DoF composite expects 3 samplers.
+    bad.expected_samplers = 1u;
+    check_rejected_leaves_sentinel(bad);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1524,6 +1726,7 @@ int main() {
   TestConcurrentGetOrCompileDistinctShadersParallel();
   TestShaderVariantManifestRoundtripAndGuards();
   TestD4scV9ConstRangesRoundTripAndStaleRejection();
+  TestTier1OverrideShaderRegistry();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
