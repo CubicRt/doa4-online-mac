@@ -55,6 +55,12 @@ constexpr bool ShouldSignalNativeFrame(bool gpu_discard_active,
   return !gpu_discard_active && !is_keepalive_swap;
 }
 
+// Returns true iff an SDL custom event type returned by SDL_RegisterEvents(1) is valid to post
+// as a UI loop wakeup (in [SDL_EVENT_USER (0x8000), UINT32_MAX - 1], rejecting 0 and (Uint32)-1).
+constexpr bool ShouldPostUiWakeupEvent(uint32_t event_type) noexcept {
+  return event_type >= 0x8000u && event_type != 0xFFFFFFFFu;
+}
+
 // Submits a native guest swap (when active and not a keepalive call site) before notifying
 // SnapshotWatcher::OnSwap so SwapCount() already includes swap n when WaitAndCapture(n) runs.
 template <typename SubmitFn, typename WatchFn>

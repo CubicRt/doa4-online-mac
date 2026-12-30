@@ -4,6 +4,7 @@
 // Zero game data or Xenos microcode bytes. No C++14 digit separators.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -22,6 +23,7 @@ struct Tier1OverrideMatchInput {
   bool has_decl = false;
   uint32_t expected_samplers = 0u;
   uint32_t expected_vfetch_buffers = 0u;
+  std::span<const uint8_t> expected_semantic_ids{};
 };
 
 struct Tier1OverrideShader {
@@ -246,7 +248,8 @@ inline constexpr Tier1OverrideEntry kTier1OverrideTable[] = {
 }  // namespace detail
 
 // Looks up a precompiled Tier 1 override shader by exact ucode hash and full RF-3 contract
-// (stage, force_positional_interp, has_decl, sampler count, vfetch buffer count).
+// (stage, force_positional_interp, has_decl, sampler count, vfetch buffer count, and sorted PS
+// semantic_ids when stage == kPixel).
 // Returns false and leaves *out untouched on any mismatch or if out == nullptr.
 inline bool LookupTier1OverrideShader(const Tier1OverrideMatchInput& in,
                                       Tier1OverrideShader* out) noexcept {
@@ -258,6 +261,11 @@ inline bool LookupTier1OverrideShader(const Tier1OverrideMatchInput& in,
         entry.force_positional_interp != in.force_positional_interp ||
         entry.has_decl != in.has_decl || entry.expected_samplers != in.expected_samplers ||
         entry.expected_vfetch_buffers != in.expected_vfetch_buffers) {
+      continue;
+    }
+    if (in.stage == XenosShaderStage::kPixel &&
+        !std::equal(entry.semantic_ids.begin(), entry.semantic_ids.end(),
+                    in.expected_semantic_ids.begin(), in.expected_semantic_ids.end())) {
       continue;
     }
     try {

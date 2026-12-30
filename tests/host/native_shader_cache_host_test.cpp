@@ -1540,38 +1540,45 @@ void TestTier1OverrideShaderRegistry() {
     uint32_t samplers;
     uint32_t vfetch;
     std::vector<XenosConstSlotRange> const_ranges;
+    std::vector<uint8_t> semantic_ids;
   };
   const std::vector<ExpectedEntry> kExpected = {
       {"0e9e3ededed39615458d428409e39af210f1abd6501217fde5539a602817f524",
        XenosShaderStage::kPixel,
        1u,
        0u,
-       {{26u, 3u}}},
+       {{26u, 3u}},
+       {80u, 81u, 82u, 83u, 84u, 85u}},
       {"05be24e372742bf5785cbcb90533cece54c204c4e2a8c55c8325f0b2ae73abf3",
        XenosShaderStage::kPixel,
        1u,
        0u,
-       {{20u, 1u}, {22u, 1u}, {255u, 1u}}},
+       {{20u, 1u}, {22u, 1u}, {255u, 1u}},
+       {80u, 81u, 82u, 83u, 84u, 85u, 86u, 87u}},
       {"6810b0708ffe6543127e4704057fd473e9ba9040fafdb00bc26636b068fb93e2",
        XenosShaderStage::kPixel,
        1u,
        0u,
-       {{21u, 2u}, {255u, 1u}}},
+       {{21u, 2u}, {255u, 1u}},
+       {80u, 81u, 82u, 83u, 84u, 85u, 86u, 87u}},
       {"28249c6ee96e51d5ec806edaf6b10c4a557b6d812b82c980734fcc7f8dd9fc8e",
        XenosShaderStage::kPixel,
        3u,
        0u,
-       {{27u, 1u}, {29u, 2u}, {254u, 2u}}},
+       {{27u, 1u}, {29u, 2u}, {254u, 2u}},
+       {80u}},
       {"62c3ae9df9ddcf8b8fae7f5ef3d051d70c61fcba83616c8fc3c3f585039897a6",
        XenosShaderStage::kPixel,
        1u,
        0u,
-       {}},
+       {},
+       {80u}},
       {"71029c6b0f18d403c95a26b08f51d1e821ed6cb2eeb02bd075192870b5564c10",
        XenosShaderStage::kPixel,
        1u,
        0u,
-       {{29u, 2u}}},
+       {{29u, 2u}},
+       {80u}},
   };
 
   // Verify zero duplicate hashes and valid metadata/bytecode for every registered Tier 1 shader.
@@ -1590,6 +1597,7 @@ void TestTier1OverrideShaderRegistry() {
     in.has_decl = false;
     in.expected_samplers = exp.samplers;
     in.expected_vfetch_buffers = exp.vfetch;
+    in.expected_semantic_ids = exp.semantic_ids;
 
     Tier1OverrideShader out{};
     CHECK(LookupTier1OverrideShader(in, &out));
@@ -1608,7 +1616,7 @@ void TestTier1OverrideShaderRegistry() {
     }
     CHECK(packed_sum <= out.const_vec4_count);
     CHECK(packed_sum <= 16u);
-    CHECK(!out.semantic_ids.empty());
+    CHECK(out.semantic_ids == exp.semantic_ids);
 #ifdef _WIN32
     CHECK(out.bytecode.data != nullptr);
     CHECK(out.bytecode.size >= 4u);
@@ -1625,6 +1633,7 @@ void TestTier1OverrideShaderRegistry() {
     valid.has_decl = false;
     valid.expected_samplers = 1u;
     valid.expected_vfetch_buffers = 0u;
+    valid.expected_semantic_ids = kExpected[0].semantic_ids;
     CHECK(!LookupTier1OverrideShader(valid, nullptr));
   }
 
@@ -1669,6 +1678,7 @@ void TestTier1OverrideShaderRegistry() {
   base.has_decl = false;
   base.expected_samplers = 1u;
   base.expected_vfetch_buffers = 0u;
+  base.expected_semantic_ids = kExpected[0].semantic_ids;
 
   {
     Tier1OverrideMatchInput bad = base;
@@ -1710,6 +1720,45 @@ void TestTier1OverrideShaderRegistry() {
     bad.stage = XenosShaderStage::kPixel;
     bad.ucode_hash = ParseHexDigest32(kExpected[3].hex);  // DoF composite expects 3 samplers.
     bad.expected_samplers = 1u;
+    bad.expected_semantic_ids = kExpected[3].semantic_ids;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_semantic_ids = {};
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    const uint8_t missing_one[] = {80u, 81u, 82u, 83u, 84u};
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_semantic_ids = missing_one;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    const uint8_t extra_one[] = {80u, 81u, 82u, 83u, 84u, 85u, 86u};
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_semantic_ids = extra_one;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    const uint8_t wrong_id[] = {80u, 81u, 82u, 83u, 84u, 86u};
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_semantic_ids = wrong_id;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    const uint8_t unsorted[] = {85u, 81u, 82u, 83u, 84u, 80u};
+    Tier1OverrideMatchInput bad = base;
+    bad.expected_semantic_ids = unsorted;
+    check_rejected_leaves_sentinel(bad);
+  }
+  {
+    const uint8_t wrong_dof[] = {81u};
+    Tier1OverrideMatchInput bad{};
+    bad.stage = XenosShaderStage::kPixel;
+    bad.ucode_hash = ParseHexDigest32(kExpected[3].hex);
+    bad.expected_samplers = 3u;
+    bad.expected_semantic_ids = wrong_dof;
     check_rejected_leaves_sentinel(bad);
   }
 }

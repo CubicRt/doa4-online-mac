@@ -37,6 +37,7 @@ using doa4::native_render::kFenceCompletedSegmentPosOffset;
 using doa4::native_render::kKeepAliveSubmitSwapLr;
 using doa4::native_render::OverlayTexUpdateAction;
 using doa4::native_render::ShouldPaceGuestSwap;
+using doa4::native_render::ShouldPostUiWakeupEvent;
 using doa4::native_render::ShouldRaiseNativeVblank;
 using doa4::native_render::ShouldSignalNativeFrame;
 
@@ -72,6 +73,13 @@ static_assert(ShouldRaiseNativeVblank(true, false));
 static_assert(!ShouldRaiseNativeVblank(false, false));
 static_assert(!ShouldRaiseNativeVblank(true, true));
 static_assert(!ShouldRaiseNativeVblank(false, true));
+
+static_assert(!ShouldPostUiWakeupEvent(0u));
+static_assert(!ShouldPostUiWakeupEvent(0x7FFFu));
+static_assert(ShouldPostUiWakeupEvent(0x8000u));
+static_assert(ShouldPostUiWakeupEvent(0x8001u));
+static_assert(ShouldPostUiWakeupEvent(0xFFFFFFFEu));
+static_assert(!ShouldPostUiWakeupEvent(0xFFFFFFFFu));
 
 static_assert(FramePacer60Hz::kNsPerSecond == 1'000'000'000LL);
 static_assert(FramePacer60Hz::kTargetHz == 60LL);
@@ -134,6 +142,15 @@ void TestVblankTickAction() {
   CHECK(ShouldRaiseNativeVblank(false, false) == false);
   CHECK(ShouldRaiseNativeVblank(true, true) == false);
   CHECK(ShouldRaiseNativeVblank(false, true) == false);
+}
+
+void TestShouldPostUiWakeupEvent() {
+  CHECK(ShouldPostUiWakeupEvent(0u) == false);
+  CHECK(ShouldPostUiWakeupEvent(0x7FFFu) == false);
+  CHECK(ShouldPostUiWakeupEvent(0x8000u) == true);
+  CHECK(ShouldPostUiWakeupEvent(0x8001u) == true);
+  CHECK(ShouldPostUiWakeupEvent(0xFFFFFFFEu) == true);
+  CHECK(ShouldPostUiWakeupEvent(0xFFFFFFFFu) == false);
 }
 
 void TestFramePacer60Hz() {
@@ -298,6 +315,7 @@ int main() {
   TestComputeCompletedSegmentPos();
   TestKeepAliveAndSwapPolicy();
   TestVblankTickAction();
+  TestShouldPostUiWakeupEvent();
   TestFramePacer60Hz();
   TestDecideOverlayTextureUpdate();
   TestDispatchGuestSwapWithWatcher();

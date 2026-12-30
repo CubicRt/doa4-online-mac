@@ -2953,38 +2953,47 @@ uint32_t ComputeShaderConstVec4Count(const uint32_t* host_ucode_dwords,
 XenosConstSlotMap ComputeShaderConstSlotMap(const uint32_t* host_ucode_dwords,
                                             uint32_t ucode_dword_count) noexcept {
   XenosConstSlotMap map;
-  for (uint32_t i = 0u; i < 256u; ++i) {
-    map.guest_to_packed[i] = static_cast<uint16_t>(i);
-  }
-  const StaticConstUsage usage = ScanStaticConstUsage(host_ucode_dwords, ucode_dword_count);
-  if (!usage.ok) {
+  auto init_identity = [&map]() noexcept {
     map.compacted = false;
     map.packed_vec4_count = 256u;
+    map.ranges.clear();
+    for (uint32_t i = 0u; i < 256u; ++i) {
+      map.guest_to_packed[i] = static_cast<uint16_t>(i);
+    }
+  };
+  init_identity();
+  try {
+    const StaticConstUsage usage = ScanStaticConstUsage(host_ucode_dwords, ucode_dword_count);
+    if (!usage.ok) {
+      return map;
+    }
+    map.compacted = true;
+    if (!usage.has_const) {
+      map.packed_vec4_count = 16u;
+      return map;
+    }
+    uint32_t packed = 0u;
+    uint32_t reg = 0u;
+    while (reg < 256u) {
+      if (!usage.used[reg]) {
+        ++reg;
+        continue;
+      }
+      const uint32_t start = reg;
+      while (reg < 256u && usage.used[reg]) {
+        map.guest_to_packed[reg] = static_cast<uint16_t>(packed++);
+        ++reg;
+      }
+      map.ranges.push_back(
+          XenosConstSlotRange{static_cast<uint16_t>(start), static_cast<uint16_t>(reg - start)});
+    }
+    const uint32_t rounded = (packed + 15u) & ~15u;
+    map.packed_vec4_count = std::clamp<uint32_t>(rounded, 16u, 256u);
+    return map;
+  } catch (...) {
+    init_identity();
     return map;
   }
-  map.compacted = true;
-  if (!usage.has_const) {
-    map.packed_vec4_count = 16u;
-    return map;
-  }
-  uint32_t packed = 0u;
-  uint32_t reg = 0u;
-  while (reg < 256u) {
-    if (!usage.used[reg]) {
-      ++reg;
-      continue;
-    }
-    const uint32_t start = reg;
-    while (reg < 256u && usage.used[reg]) {
-      map.guest_to_packed[reg] = static_cast<uint16_t>(packed++);
-      ++reg;
-    }
-    map.ranges.push_back(
-        XenosConstSlotRange{static_cast<uint16_t>(start), static_cast<uint16_t>(reg - start)});
-  }
-  const uint32_t rounded = (packed + 15u) & ~15u;
-  map.packed_vec4_count = std::clamp<uint32_t>(rounded, 16u, 256u);
-  return map;
 }
 
 void PackUniformConstantsFromRanges(const float* guest_consts,

@@ -64,6 +64,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void RenderOverlays(ImDrawData& draw_data) override;
   void EndPresent() override;
   void OnGuestSwap(bool gpu_discard_active);
+  void WakeUiLoop() noexcept;
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
   void WatchPhysicalRange(uint32_t phys_addr, uint32_t length, bool allow_soft_watch = true);
   void EndSoftWatchFrame(bool advance_age = true);
@@ -246,6 +247,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::vector<SDL_GPUTexture*> overlay_tex_snapshot_;
 
   std::atomic<bool> frame_ready_{false};
+  std::atomic<uint32_t> ui_wakeup_event_{0u};
+  std::atomic<bool> ui_wakeup_active_{false};
   std::atomic<uint8_t> post_effect_{static_cast<uint8_t>(NativePostEffect::kNone)};
   std::atomic<bool> gpu_discard_active_{false};
   std::atomic<rex::u64> gpu_discard_frames_{0};

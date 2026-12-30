@@ -10,6 +10,7 @@
 #include <string>
 #include <unordered_set>
 
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gpu.h>
 #include <SDL3/SDL_video.h>
 #include <backends/imgui_impl_sdlgpu3.h>
@@ -152,6 +153,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   }
   BindOrRefreshAnisoOverride();
   frame_ready_.store(false, std::memory_order_release);
+  ui_wakeup_active_.store(false, std::memory_order_release);
   gpu_discard_active_.store(false, std::memory_order_release);
   gpu_discard_frames_.store(0, std::memory_order_release);
   gpu_discard_draws_.store(0, std::memory_order_release);
@@ -184,6 +186,14 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     active_capture_.reset();
     capture_pending_.store(false, std::memory_order_release);
   }
+  uint32_t wakeup_ev = ui_wakeup_event_.load(std::memory_order_acquire);
+  if (!ShouldPostUiWakeupEvent(wakeup_ev)) {
+    wakeup_ev = SDL_RegisterEvents(1);
+    if (ShouldPostUiWakeupEvent(wakeup_ev)) {
+      ui_wakeup_event_.store(wakeup_ev, std::memory_order_release);
+    }
+  }
+  ui_wakeup_active_.store(ShouldPostUiWakeupEvent(wakeup_ev), std::memory_order_release);
   in_present_ = false;
   logged_backend_ = false;
   g_active_driver.store(this, std::memory_order_release);
@@ -271,6 +281,14 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     active_capture_.reset();
     capture_pending_.store(false, std::memory_order_release);
   }
+  uint32_t wakeup_ev = ui_wakeup_event_.load(std::memory_order_acquire);
+  if (!ShouldPostUiWakeupEvent(wakeup_ev)) {
+    wakeup_ev = SDL_RegisterEvents(1);
+    if (ShouldPostUiWakeupEvent(wakeup_ev)) {
+      ui_wakeup_event_.store(wakeup_ev, std::memory_order_release);
+    }
+  }
+  ui_wakeup_active_.store(ShouldPostUiWakeupEvent(wakeup_ev), std::memory_order_release);
   in_present_ = false;
 
   return rex::Ok();
@@ -841,6 +859,7 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active) {
                          std::memory_order_relaxed);
     last_swap_ordinal_.store(next_ord, std::memory_order_release);
     frame_ready_.store(true, std::memory_order_release);
+    WakeUiLoop();
   }
   if (ShouldPaceGuestSwap(discard, false)) {
     const int64_t sleep_ns = swap_pacer_.NextSleepNs(SteadyNowNs());
@@ -1007,7 +1026,21 @@ void Doa4NativeGraphicsDriver::BindOrRefreshAnisoOverride() {
   }
 }
 
+void Doa4NativeGraphicsDriver::WakeUiLoop() noexcept {
+  if (!ui_wakeup_active_.load(std::memory_order_acquire)) {
+    return;
+  }
+  const uint32_t event_type = ui_wakeup_event_.load(std::memory_order_acquire);
+  if (!ShouldPostUiWakeupEvent(event_type)) {
+    return;
+  }
+  SDL_Event ev{};
+  ev.type = event_type;
+  (void)SDL_PushEvent(&ev);
+}
+
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
+  ui_wakeup_active_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     capture_shutdown_ = true;
@@ -1269,6 +1302,7 @@ bool Doa4NativeGraphicsDriver::DispatchCaptureRequest(const std::shared_ptr<Pend
     }
     active_capture_ = req;
     capture_pending_.store(true, std::memory_order_release);
+    WakeUiLoop();
     capture_cv_.wait_for(lock, std::chrono::milliseconds(2000),
                          [&]() { return req->done || capture_shutdown_; });
     if (!req->done) {

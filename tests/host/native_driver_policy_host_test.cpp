@@ -37,7 +37,11 @@ static_assert(UsesNullRegisterFallback(false));
 static_assert(!UsesNullRegisterFallback(true));
 
 static_assert(RunFrameWaitTimeoutMs(false, 16) == 16u);
-static_assert(RunFrameWaitTimeoutMs(true, 16) == 1u);
+static_assert(RunFrameWaitTimeoutMs(false, 32) == 32u);
+static_assert(RunFrameWaitTimeoutMs(true, 32) == 16u);
+static_assert(RunFrameWaitTimeoutMs(true, 16) == 16u);
+static_assert(RunFrameWaitTimeoutMs(true, 8) == 8u);
+static_assert(RunFrameWaitTimeoutMs(true, 1) == 1u);
 static_assert(RunFrameWaitTimeoutMs(true, 0) == 0u);
 
 static_assert(!ShouldSpawnPresentThread(false, false));
@@ -67,7 +71,10 @@ static void TestUsesNullRegisterFallback() {
 
 static void TestRunFrameWaitTimeoutMs() {
   CHECK(RunFrameWaitTimeoutMs(false, 16) == 16u);
-  CHECK(RunFrameWaitTimeoutMs(true, 16) == 1u);
+  CHECK(RunFrameWaitTimeoutMs(false, 32) == 32u);
+  CHECK(RunFrameWaitTimeoutMs(true, 32) == 16u);
+  CHECK(RunFrameWaitTimeoutMs(true, 16) == 16u);
+  CHECK(RunFrameWaitTimeoutMs(true, 8) == 8u);
   CHECK(RunFrameWaitTimeoutMs(true, 0) == 0u);
   CHECK(RunFrameWaitTimeoutMs(false, 0) == 0u);
   CHECK(RunFrameWaitTimeoutMs(true, 1) == 1u);

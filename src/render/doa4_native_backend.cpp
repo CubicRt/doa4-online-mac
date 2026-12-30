@@ -51,14 +51,41 @@ bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
   if (!io.ok) {
     return false;
   }
-  Tier1OverrideMatchInput match{};
-  match.stage = parsed.stage;
-  match.ucode_hash = parsed.ucode_hash;
-  match.force_positional_interp = force_positional_interp;
-  match.has_decl = has_decl;
-  match.expected_samplers = io.sampler_count;
-  match.expected_vfetch_buffers = io.vfetch_buffer_count;
-  return LookupTier1OverrideShader(match, out);
+  try {
+    Tier1OverrideMatchInput match{};
+    match.stage = parsed.stage;
+    match.ucode_hash = parsed.ucode_hash;
+    match.force_positional_interp = force_positional_interp;
+    match.has_decl = has_decl;
+    match.expected_samplers = io.sampler_count;
+    match.expected_vfetch_buffers = io.vfetch_buffer_count;
+    std::vector<uint8_t> expected_sems;
+    if (parsed.stage == XenosShaderStage::kPixel) {
+      const bool param_gen_bit = ((parsed.sq_program_cntl >> 18u) & 1u) != 0u;
+      if (param_gen_bit ||
+          (parsed.interpolators.empty() && (parsed.no_remap || force_positional_interp))) {
+        return false;
+      }
+      std::array<bool, 16u> seen_regs{};
+      expected_sems.reserve(parsed.interpolators.size());
+      for (const XenosInterpolatorBinding& b : parsed.interpolators) {
+        if (b.reg_index >= 16u || seen_regs[b.reg_index]) {
+          continue;
+        }
+        seen_regs[b.reg_index] = true;
+        const uint8_t sem =
+            force_positional_interp ? static_cast<uint8_t>(80u + b.reg_index) : b.semantic_id;
+        expected_sems.push_back(sem);
+      }
+      std::sort(expected_sems.begin(), expected_sems.end());
+      expected_sems.erase(std::unique(expected_sems.begin(), expected_sems.end()),
+                          expected_sems.end());
+      match.expected_semantic_ids = expected_sems;
+    }
+    return LookupTier1OverrideShader(match, out);
+  } catch (...) {
+    return false;
+  }
 }
 constexpr size_t kMaxPrewarmQueueSize = 1024u;
 constexpr uint64_t kMaxBufferCacheBytes = 512ull * 1024ull * 1024ull;
@@ -1204,7 +1231,8 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
         ps_key.filter_vs_to_ps_semantics = false;
         if (!tier2_ps_cache_.contains(ps_key) && seen_ps.insert(ps_key).second) {
           Tier1OverrideShader t1_probe{};
-          if (!TryMatchTier1OverrideForGuest(*ps_guest.parsed, false, force_pos, &t1_probe)) {
+          if (!TryMatchTier1OverrideForGuest(*ps_guest.parsed, false, force_pos, &t1_probe) ||
+              t1_probe.bytecode.data == nullptr || t1_probe.bytecode.size == 0u) {
             PrewarmJob job;
             job.parsed = ps_guest.parsed;
             job.force_positional_interp = force_pos;
