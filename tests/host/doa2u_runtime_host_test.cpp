@@ -120,6 +120,9 @@ struct GuestCalls {
   uint32_t last_vs = 0;
   int bind_ps = 0;        // sub_827687A8 (r3=shaders, r4=ps)
   uint32_t last_ps = 0;
+  int set_mat_colors = 0; // sub_827831A0 (r3=submesh, f1=alpha)
+  float last_mat_alpha = 0.0f;
+  std::array<float, 13> last_mat_vals{};
   int other = 0;          // every other guest function
 } g_guest;
 
@@ -154,6 +157,34 @@ extern "C" REX_FUNC(sub_827687A8) {
   g_guest.last_ps = ctx.r4.u32;
 }
 extern "C" REX_FUNC(sub_8277EA38) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_827831A0) {
+  ++g_guest.other;
+  ++g_guest.set_mat_colors;
+  g_guest.last_mat_alpha = float(ctx.f1.f64);
+  const uint32_t sub = ctx.r3.u32;
+  const uint32_t rel = sub ? REX_LOAD_U32(sub + 0x20u) : 0u;
+  if (sub && rel) {
+    const uint32_t mat = sub + rel;
+    for (uint32_t i = 0u; i < 13u; ++i) {
+      g_guest.last_mat_vals[i] = std::bit_cast<float>(REX_LOAD_U32(mat + i * 4u));
+    }
+    // Simulate gfx_SetMaterialAmbientColor writing c68 = 0.5*(stageAmbA+stageAmbB)*matAmb and clearing isAmbientDirty.
+    constexpr uint32_t kLightState = 0x8357BFB0u;
+    constexpr uint32_t kDevicePtrAddr = 0x83579C28u + 60u;
+    const uint32_t dev = REX_LOAD_U32(kDevicePtrAddr);
+    if (dev >= 0x10000u) {
+      for (uint32_t c = 0u; c < 3u; ++c) {
+        const float a = std::bit_cast<float>(REX_LOAD_U32(kLightState + 0x10u + c * 4u));
+        const float b = std::bit_cast<float>(REX_LOAD_U32(kLightState + 0x20u + c * 4u));
+        const float half_sum = 0.5f * (a + b) * g_guest.last_mat_vals[c];
+        REX_STORE_U32(dev + 3008u + c * 4u, std::bit_cast<uint32_t>(half_sum));
+      }
+      REX_STORE_U32(dev + 3020u, std::bit_cast<uint32_t>(g_guest.last_mat_alpha));
+    }
+    REX_STORE_U32(kLightState + 0x19Cu, std::bit_cast<uint32_t>(g_guest.last_mat_alpha));
+    REX_STORE_U32(kLightState + 0x1BCu, 0u);
+  }
+}
 
 namespace {
 
@@ -9139,6 +9170,391 @@ void CaseTrailEffectReadsTipFromChainNodeCount() {
   CHECK(std::fabs(get_f32(kPool + 8u) - 0.36f) < 1e-6f);
 }
 
+// DOA4 Online: DOA2U Xbox logo costumes (CAT op 11) glowing Xbox symbol detection, submesh collection, and per-frame
+// keyframe material + emissive constant upload on normal color draws.
+struct XboxLogoXprFixture {
+  uint32_t res = 0;
+  uint32_t bytes = 0;
+  Hash xpr_hash{};
+  Hash logo_tx_hash{};
+  uint32_t tx_logo_desc = 0;
+  uint32_t tx_other_desc = 0;
+  uint32_t sub_logo_front = 0;
+  uint32_t sub_logo_back = 0;
+  uint32_t sub_other = 0;
+  uint32_t sub_wrong_sh = 0;
+};
+
+XboxLogoXprFixture BuildXboxLogoXpr(uint32_t res, uint8_t logo_seed, uint8_t other_seed) {
+  uint8_t* base = Guest();
+  constexpr uint32_t kHeaderSize = 0x1000u;
+  constexpr uint32_t kPayloadOff = 12u + kHeaderSize;
+  constexpr uint32_t kDxt5_128Bytes = 128u * 128u;
+  constexpr uint32_t kDataSize = kDxt5_128Bytes * 2u;
+  constexpr uint32_t kTotalBytes = kPayloadOff + kDataSize;
+  std::memset(base + res, 0, kTotalBytes);
+
+  XboxLogoXprFixture fx{};
+  fx.res = res;
+  fx.bytes = kTotalBytes;
+
+  Put32(res + 0u, 0x58505232u);
+  Put32(res + 4u, kHeaderSize);
+  Put32(res + 8u, kDataSize);
+  Put32(res + 12u, 5u);
+
+  constexpr uint32_t kUser0Rel = 0x100u;
+  constexpr uint32_t kUser1Rel = 0x140u;
+  constexpr uint32_t kUser2Rel = 0x700u;
+  constexpr uint32_t kTx0Rel = 0x800u;
+  constexpr uint32_t kTx1Rel = 0x840u;
+
+  auto put_ent = [&](uint32_t i, uint32_t tag, uint32_t off, uint32_t sz) {
+    Put32(res + 16u + i * 16u + 0u, tag);
+    Put32(res + 16u + i * 16u + 4u, off);
+    Put32(res + 16u + i * 16u + 8u, sz);
+    Put32(res + 16u + i * 16u + 12u, 0u);
+  };
+  put_ent(0u, 0x55534552u, kUser0Rel, 0x20u);
+  put_ent(1u, 0x55534552u, kUser1Rel, 0x580u);
+  put_ent(2u, 0x55534552u, kUser2Rel, 0x80u);
+  put_ent(3u, 0x54583244u, kTx0Rel, 0x34u);
+  put_ent(4u, 0x54583244u, kTx1Rel, 0x34u);
+
+  fx.tx_other_desc = res + 12u + kTx0Rel;
+  fx.tx_logo_desc = res + 12u + kTx1Rel;
+  auto write_dxt5_desc = [&](uint32_t desc, uint32_t data_off) {
+    Put32(desc + 16u, 0x01000002u);           // tiled=0, pitch=4*32=128
+    Put32(desc + 20u, data_off | 20u);        // fmt=20 (DXT5)
+    Put32(desc + 24u, 0x000FE07Fu);           // 128x128
+    Put32(desc + 28u, 0x00000D10u);
+    Put32(desc + 32u, 0u);
+  };
+  write_dxt5_desc(fx.tx_other_desc, 0u);
+  write_dxt5_desc(fx.tx_logo_desc, kDxt5_128Bytes);
+
+  for (uint32_t i = 0u; i < kDxt5_128Bytes; ++i) {
+    base[res + kPayloadOff + i] = uint8_t((i * 11u + other_seed) & 0xFFu);
+    base[res + kPayloadOff + kDxt5_128Bytes + i] = uint8_t((i * 17u + logo_seed) & 0xFFu);
+  }
+  fx.logo_tx_hash = doa4::Sha256(std::span<const uint8_t>(base + res + kPayloadOff + kDxt5_128Bytes, kDxt5_128Bytes));
+
+  const uint32_t u1 = res + 12u + kUser1Rel;
+  const uint32_t geo_tbl = u1 + 0x40u;
+  const uint32_t geo = u1 + 0x50u;
+  const uint32_t sub_tbl = geo + 0x40u;
+  Put32(u1 + 20u, 1u);
+  Put32(u1 + 32u, geo_tbl);
+  Put32(geo_tbl + 0u, geo);
+  Put32(geo + 20u, 4u);
+  Put32(geo + 32u, sub_tbl);
+
+  auto write_sub = [&](uint32_t idx, uint32_t addr, uint32_t sh, uint32_t tx_idx, uint32_t tx_desc) {
+    Put32(sub_tbl + idx * 4u, addr);
+    Put32(addr + 0x18u, 1u);
+    Put32(addr + 0x1Cu, 0x80u);
+    Put32(addr + 0x20u, 0xC0u);
+    Put32(addr + 0x30u, sh);
+    const uint32_t st0 = addr + 0x80u;
+    Put32(st0 + 0x08u, tx_idx);
+    Put32(st0 + 0x0Cu, tx_desc);
+  };
+  fx.sub_logo_front = geo + 0x60u;
+  fx.sub_logo_back = geo + 0x180u;
+  fx.sub_other = geo + 0x2A0u;
+  fx.sub_wrong_sh = geo + 0x3C0u;
+  write_sub(0u, fx.sub_logo_front, 2u, 1u, fx.tx_logo_desc);
+  write_sub(1u, fx.sub_logo_back, 2u, 1u, fx.tx_logo_desc);
+  write_sub(2u, fx.sub_other, 2u, 0u, fx.tx_other_desc);
+  write_sub(3u, fx.sub_wrong_sh, 12u, 1u, fx.tx_logo_desc);
+
+  fx.xpr_hash = doa4::Sha256(std::span<const uint8_t>(base + res, kTotalBytes));
+  return fx;
+}
+
+void CaseXboxLogoGlowBindAndAnimate() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kResMatch = 0x00300000u;
+  constexpr uint32_t kResOther = 0x00320000u;
+  constexpr uint32_t kModelMatch = 0x00200000u;
+  constexpr uint32_t kModelOther = 0x00200100u;
+  constexpr uint32_t kFakeDevice = 0x00520000u;
+  constexpr uint32_t kShaders = 0x8357A970u;
+  constexpr uint32_t kLightState = 0x8357BFB0u;
+  constexpr uint32_t kFrameCounter = 0x831013E4u;
+
+  const XboxLogoXprFixture match = BuildXboxLogoXpr(kResMatch, 0xA3u, 0x19u);
+  const XboxLogoXprFixture other = BuildXboxLogoXpr(kResOther, 0x55u, 0x29u);
+  doa4::doa2u::SetXboxLogoTextureHashForTest(match.logo_tx_hash);
+
+  Scratch s("xbox_logo_glow");
+  bool threw = false;
+  const auto ir = InstallNoThrow(
+      {
+          {.name = "xbox_match", .surface = s.Write("match/s.bin", LiveSurface(match.xpr_hash, {1, 2, 3, 4}, 3, match.bytes))},
+          {.name = "xbox_other", .surface = s.Write("other/s.bin", LiveSurface(other.xpr_hash, {1, 2, 3, 4}, 3, other.bytes))},
+      },
+      &threw);
+  CHECK(!threw && ir.loaded == 2);
+
+  Put32(kModelMatch, kResMatch);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelMatch, kResMatch);
+    ctx.r3.u64 = 1;
+  }
+  Put32(kModelOther, kResOther);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelOther, kResOther);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(CountLines("DOA2U Xbox logo glow enabled: model=00200000 tx=1 submeshes=2") == 1);
+  CHECK(CountLines("DOA2U Xbox logo glow enabled: model=00200100") == 0);
+
+  // Set up fake D3D device, stage ambient (0.2, 0.2, 0.2) to simulate a dark stage, and normal color shader state.
+  std::memset(base + kFakeDevice, 0, 0x1000u);
+  Put32(0x83579C28u + 60u, kFakeDevice);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+  for (uint32_t c = 0u; c < 3u; ++c) {
+    PutF(kLightState + 0x10u + c * 4u, 0.2f);
+    PutF(kLightState + 0x20u + c * 4u, 0.2f);
+  }
+  PutF(kLightState + 0x19Cu, 0.75f);  // draw alpha preserved
+
+  auto call_mat = [&](uint32_t sub, uint32_t frame) {
+    Put32(kFrameCounter, frame);
+    REX_STORE_U64(kFakeDevice + 16u, 0ULL);
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::source_material_hook(ctx, base, sub);
+  };
+
+  // Frame 0 (t=0%): amb=(1,1,1), diff=(0.5,0.5,0.5), em=(0, 0.5^2.2 ~ 0.2176, 0), pow=50
+  // -> c68=(0.2, 0.2 + 0.5^2.2, 0.2, 0.75).
+  const float em_mid_lin = std::pow(0.5f, 2.2f);
+  const float c68_g_frame0 = 0.2f + em_mid_lin;
+  g_guest.set_mat_colors = 0;
+  call_mat(match.sub_logo_front, 0u);
+  CHECK(g_guest.set_mat_colors == 1);
+  CHECK(std::fabs(g_guest.last_mat_alpha - 0.75f) < 1e-5f);
+  CHECK(std::fabs(g_guest.last_mat_vals[0] - 1.0f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[1] - 1.0f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[4] - 0.5f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[5] - 0.5f) < 1e-4f);
+  CHECK(std::fabs(g_guest.last_mat_vals[12] - 50.0f) < 1e-3f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3008u) - 0.2f) < 1e-4f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3016u) - 0.2f) < 1e-4f);
+  CHECK(std::fabs(GetF(kFakeDevice + 3020u) - 0.75f) < 1e-4f);
+  CHECK((REX_LOAD_U64(kFakeDevice + 16u) & 0x0000400000000000ULL) != 0ULL);
+  CHECK(REX_LOAD_U32(kLightState + 0x1BCu) == 1u);
+
+  // Back-to-back logo draw on the same frame must produce identical c68 (no double emissive accumulation).
+  call_mat(match.sub_logo_back, 0u);
+  CHECK(g_guest.set_mat_colors == 2);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+
+  // Frame 20 (~25.6%, near dim trough): linearized amb.g ~ 0.49, em.g ~ 0.075 -> c68.g ~ 0.2*0.49 + 0.075 ~ 0.173.
+  call_mat(match.sub_logo_front, 20u);
+  const float dim_c68_g = GetF(kFakeDevice + 3012u);
+  CHECK(dim_c68_g > 0.14f && dim_c68_g < 0.22f);
+  CHECK(g_guest.last_mat_vals[1] < 0.55f);
+
+  // Frame 58 (~74.4%, near bright peak): amb.g ~ 2.48, diff.g ~ 1.24, em.g ~ 0.98, pow ~ 1.6 -> c68.g ~ 1.48.
+  call_mat(match.sub_logo_front, 58u);
+  const float bright_c68_g = GetF(kFakeDevice + 3012u);
+  CHECK(bright_c68_g > 1.40f && bright_c68_g < 1.55f);
+  CHECK(g_guest.last_mat_vals[1] > 2.35f);
+  CHECK(g_guest.last_mat_vals[5] > 1.18f);
+  CHECK(g_guest.last_mat_vals[12] < 3.0f);
+
+  // Frame 78 wraps cleanly back to Frame 0.
+  call_mat(match.sub_logo_front, 78u);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+
+  // Free Camera pause freezes the glow phase across advancing guest frames, advances by 1 on single-frame step,
+  // and resumes smoothly from the frozen phase without jumping when unpaused.
+  static bool g_fake_freecam_paused = false;
+  doa4::doa2u::SetXboxLogoGlowPausedQuery([]() -> bool { return g_fake_freecam_paused; });
+  call_mat(match.sub_logo_front, 78u + 58u);  // unpaused at peak (effective frame 58 mod 78)
+  const float peak_before_pause = GetF(kFakeDevice + 3012u);
+  CHECK(std::fabs(peak_before_pause - bright_c68_g) < 1e-4f);
+  g_fake_freecam_paused = true;
+  call_mat(match.sub_logo_front, 78u + 68u);  // +10 guest frames while paused -> still frozen at peak
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - peak_before_pause) < 1e-4f);
+  call_mat(match.sub_logo_front, 78u + 98u);  // +40 guest frames while paused (would be trough if not paused)
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - peak_before_pause) < 1e-4f);
+  // Single-frame step (unpaused for 1 frame, then paused again): advances effective frame from 58 -> 59.
+  g_fake_freecam_paused = false;
+  call_mat(match.sub_logo_front, 78u + 99u);
+  const float after_one_step = GetF(kFakeDevice + 3012u);
+  g_fake_freecam_paused = true;
+  call_mat(match.sub_logo_front, 78u + 115u);  // paused again -> holds steady at effective frame 59
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - after_one_step) < 1e-4f);
+  // Unpause and advance 19 frames (effective 59 + 19 = 78 -> wraps cleanly to frame 0).
+  g_fake_freecam_paused = false;
+  call_mat(match.sub_logo_front, 78u + 115u + 19u);
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+  doa4::doa2u::SetXboxLogoGlowPausedQuery(nullptr);
+
+  // Guest pause flag (0x82FCCC3F != 0) also freezes the glow pulse and resumes cleanly when cleared.
+  constexpr uint32_t kPauseFlagAddr = 0x82FCCC3Fu;
+  REX_STORE_U8(kPauseFlagAddr, 1u);
+  call_mat(match.sub_logo_front, 78u + 115u + 19u + 20u);  // +20 frames while paused -> still at frame 0
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - c68_g_frame0) < 1e-4f);
+  REX_STORE_U8(kPauseFlagAddr, 0u);
+  call_mat(match.sub_logo_front, 78u + 115u + 19u + 20u + 20u);  // +20 unpaused frames -> dim trough
+  CHECK(std::fabs(GetF(kFakeDevice + 3012u) - dim_c68_g) < 1e-4f);
+
+  // Non-logo submesh, wrong-shader submesh, and non-matching model must never trigger glow override.
+  const int before_skip = g_guest.set_mat_colors;
+  call_mat(match.sub_other, 58u);
+  call_mat(match.sub_wrong_sh, 58u);
+  call_mat(other.sub_logo_front, 58u);
+  CHECK(g_guest.set_mat_colors == before_skip);
+
+  // Shadow pass (shaders+0x940 != 0) must not trigger glow override.
+  Put32(kShaders + 0x940u, 1u);
+  call_mat(match.sub_logo_front, 58u);
+  CHECK(g_guest.set_mat_colors == before_skip);
+}
+
+void CaseRealXboxLogoGlowBind() {
+  const char* dir_env = std::getenv("DOA4_TEST_XBOX_LOGO_DIR");
+  if (!dir_env || !*dir_env) {
+    std::printf("SKIPPED (DOA4_TEST_XBOX_LOGO_DIR unset)\n");
+    return;
+  }
+  const fs::path dir(dir_env);
+  struct AssetCheck {
+    const char* file;
+    uint32_t expected_submeshes;
+  };
+  const AssetCheck checks[] = {
+      {"aya11-ed.tpr", 6u},
+      {"hel13-ed.tpr", 6u},
+      {"kas09-ed.tpr", 6u},
+      {"kas10-ed.tpr", 6u},
+      {"kor06-ed.tpr", 6u},
+      {"lei14-ed.tpr", 6u},
+      {"tin16-ed.tpr", 6u},
+      {"aya00-ed.tpr", 0u},
+  };
+
+  std::vector<std::pair<AssetCheck, Bytes>> loaded;
+  for (const auto& ac : checks) {
+    std::ifstream f(dir / ac.file, std::ios::binary);
+    CHECK(bool(f));
+    if (!f) continue;
+    Bytes tpr{std::istreambuf_iterator<char>(f), {}};
+    CHECK(tpr.size() > 0x10000u && tpr.size() <= 0x390000u);
+    if (tpr.size() > 0x10000u && tpr.size() <= 0x390000u) loaded.emplace_back(ac, std::move(tpr));
+  }
+  CHECK(loaded.size() == 8u);
+  if (loaded.size() != 8u) return;
+
+  Scratch s("real_xbox_logo_glow");
+  std::vector<doa4::doa2u::PackageFiles> pkgs;
+  for (size_t i = 0; i < loaded.size(); ++i) {
+    const Hash h = doa4::Sha256(std::span<const uint8_t>(loaded[i].second.data(), loaded[i].second.size()));
+    pkgs.push_back(doa4::doa2u::PackageFiles{
+        .name = loaded[i].first.file,
+        .surface = s.Write("pkg_" + std::to_string(i) + "/s.bin",
+                           LiveSurface(h, {1, 2, 3, 4}, 3, uint32_t(loaded[i].second.size()))),
+    });
+  }
+  bool threw = false;
+  const auto ir = InstallNoThrow(pkgs, &threw);
+  CHECK(!threw && ir.loaded == int(loaded.size()));
+
+  uint8_t* base = Guest();
+  constexpr uint32_t kRealRes = 0x00260000u;
+  constexpr uint32_t kFakeDevice = 0x00240000u;
+  constexpr uint32_t kShaders = 0x8357A970u;
+  constexpr uint32_t kLightState = 0x8357BFB0u;
+  constexpr uint32_t kFrameCounter = 0x831013E4u;
+  std::memset(base + kFakeDevice, 0, 0x1000u);
+  Put32(0x83579C28u + 60u, kFakeDevice);
+  Put32(kShaders + 0x940u, 0u);
+  Put32(kShaders + 0x9D4u, 1u);
+  Put32(kShaders + 0x9D8u, 1u);
+  Put32(kFrameCounter, 58u);
+  for (uint32_t c = 0u; c < 3u; ++c) {
+    PutF(kLightState + 0x10u + c * 4u, 0.25f);
+    PutF(kLightState + 0x20u + c * 4u, 0.25f);
+  }
+  PutF(kLightState + 0x19Cu, 1.0f);
+
+  for (const auto& [ac, tpr] : loaded) {
+    std::memcpy(base + kRealRes, tpr.data(), tpr.size());
+    const uint32_t hdr_sz = REX_LOAD_U32(kRealRes + 4u);
+    const uint32_t payload = 12u + hdr_sz;
+    const uint32_t res_cnt = REX_LOAD_U32(kRealRes + 12u);
+    std::vector<uint32_t> tx_descs;
+    for (uint32_t i = 0u; i < res_cnt; ++i) {
+      const uint32_t ent = kRealRes + 16u + i * 16u;
+      if (REX_LOAD_U32(ent) == 0x54583244u) tx_descs.push_back(kRealRes + 12u + REX_LOAD_U32(ent + 4u));
+    }
+    auto relocate = [&]() {
+      const uint32_t payload_addr = kRealRes + payload;
+      for (const uint32_t td : tx_descs) {
+        const uint32_t w5 = REX_LOAD_U32(td + 20u);
+        Put32(td + 20u, ((w5 & 0xFFFFF000u) + payload_addr) | (w5 & 0xFFFu));
+      }
+      const uint32_t u1 = kRealRes + REX_LOAD_U32(kRealRes + 36u) + 12u;
+      const uint32_t obj_cnt = REX_LOAD_U32(u1 + 20u);
+      const uint32_t geo_tbl = u1 + REX_LOAD_U32(u1 + 32u);
+      Put32(u1 + 32u, geo_tbl);
+      for (uint32_t oi = 0u; oi < obj_cnt; ++oi) {
+        const uint32_t geo = u1 + REX_LOAD_U32(geo_tbl + oi * 4u);
+        Put32(geo_tbl + oi * 4u, geo);
+        const uint32_t sub_cnt = REX_LOAD_U32(geo + 20u);
+        const uint32_t sub_tbl = geo + REX_LOAD_U32(geo + 32u);
+        Put32(geo + 32u, sub_tbl);
+        for (uint32_t si = 0u; si < sub_cnt; ++si) {
+          const uint32_t sub = geo + REX_LOAD_U32(sub_tbl + si * 4u);
+          Put32(sub_tbl + si * 4u, sub);
+          const uint32_t tcnt = REX_LOAD_U32(sub + 0x18u);
+          const uint32_t trel = REX_LOAD_U32(sub + 0x1Cu);
+          for (uint32_t st = 0u; st < tcnt; ++st) {
+            const uint32_t st_addr = sub + trel + st * 0x40u;
+            const uint32_t tidx = REX_LOAD_U32(st_addr + 8u);
+            if (tidx < tx_descs.size()) Put32(st_addr + 12u, tx_descs[tidx]);
+          }
+        }
+      }
+    };
+
+    Put32(kModel, kRealRes);
+    {
+      PPCContext ctx{};
+      doa4::SurfaceBindingScope scope(ctx, base, kModel, kRealRes);
+      relocate();
+      ctx.r3.u64 = 1;
+    }
+
+    g_guest.set_mat_colors = 0;
+    const uint32_t u1 = kRealRes + REX_LOAD_U32(kRealRes + 36u) + 12u;
+    const uint32_t obj_cnt = REX_LOAD_U32(u1 + 20u);
+    const uint32_t geo_tbl = REX_LOAD_U32(u1 + 32u);
+    for (uint32_t oi = 0u; oi < obj_cnt; ++oi) {
+      const uint32_t geo = REX_LOAD_U32(geo_tbl + oi * 4u);
+      const uint32_t sub_cnt = REX_LOAD_U32(geo + 20u);
+      const uint32_t sub_tbl = REX_LOAD_U32(geo + 32u);
+      for (uint32_t si = 0u; si < sub_cnt; ++si) {
+        const uint32_t sub = REX_LOAD_U32(sub_tbl + si * 4u);
+        PPCContext ctx{};
+        ctx.r1.u64 = kStack;
+        doa4::source_material_hook(ctx, base, sub);
+      }
+    }
+    CHECK(uint32_t(g_guest.set_mat_colors) == ac.expected_submeshes);
+  }
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -9336,6 +9752,8 @@ const Case kCases[] = {
     {"bind_fixes_additive_effect_blend", CaseBindFixesAdditiveEffectBlend},
     {"zack_c6_mohawk_chain_tuning_prevents_collapse", CaseZackC6MohawkChainTuningPreventsCollapse},
     {"trail_effect_reads_tip_from_chain_node_count", CaseTrailEffectReadsTipFromChainNodeCount},
+    {"xbox_logo_glow_bind_and_animate", CaseXboxLogoGlowBindAndAnimate},
+    {"real_xbox_logo_glow_bind", CaseRealXboxLogoGlowBind},
 };
 
 int RunCase(const std::string& name) {
