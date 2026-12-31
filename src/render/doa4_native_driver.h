@@ -242,6 +242,12 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
 
     void Arm(int64_t target_ns);
     void Disarm() noexcept;
+    void WatchFence(SDL_GPUDevice* device,
+                    bool signaled_polarity,
+                    SDL_GPUFence* fence,
+                    uint64_t watch_id);
+    void ClearWatchFence(SDL_GPUFence* fence) noexcept;
+    bool TakeWatchDoneNs(uint64_t watch_id, int64_t& out_done_ns) noexcept;
     void Stop() noexcept;
     void ResetForStart() noexcept;
 
@@ -255,6 +261,12 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
     bool stopping_ = false;
     bool armed_ = false;
     int64_t target_ns_ = 0;
+    SDL_GPUDevice* watch_device_ = nullptr;
+    bool watch_polarity_ = true;
+    SDL_GPUFence* watch_fence_ = nullptr;
+    uint64_t watch_id_ = 0u;
+    bool watch_done_ = false;
+    int64_t watch_done_ns_ = 0;
   };
 
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
@@ -371,10 +383,14 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   int64_t pred_real_swap_ns_ = 0;
   int64_t pred_real_anchor_ns_ = 0;
   double pred_real_cpu_ms_ = 0.0;
+  bool fence_signaled_polarity_ = true;  // Probed once per device in SetSurface()
+  uint64_t next_fence_watch_id_ = 0u;
   SDL_GPUFence* real_fence_ = nullptr;
+  uint64_t real_fence_watch_id_ = 0u;
   int64_t real_submit_ns_ = 0;
   bool real_fence_observed_ = false;
   SDL_GPUFence* pred_fence_ = nullptr;
+  uint64_t pred_fence_watch_id_ = 0u;
   int64_t pred_submit_ns_ = 0;
   bool pred_fence_observed_ = false;
   uint32_t pred_fence_extra_count_ = 1u;
