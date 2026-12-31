@@ -31,6 +31,7 @@
 #include "rpo_ping.h"    // Task 14: RttReportDue
 #include "rpo_stats.h"   // Task 16a: the player's own rows
 #include "rpo_unsent.h"  // Task 16a: the unsent stats writes
+#include "../doa4_mod_signal.h"
 
 namespace doa4::rpo::live {
 
@@ -504,6 +505,22 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
   };
   const std::filesystem::path file = IdentityFile(user_data);
   p.identity_file = file;  // Task 17 (R169): every start, a refused one included
+  // External mod bridge guard (doa4mods): refuse DOA ONLINE cleanly while an external PPC mod bridge is active so
+  // rollback savestate tracking and retail costume/stage parity cannot be corrupted; offline play stays untouched.
+  if (doa4::mod_signal::ExternalModBridgeActive()) {
+    p.report = StartReport{Start::kRefusedToStart, doa4::mod_signal::kOnlineBlockedText};
+    p.online = false;
+    p.number = 0;
+    p.xuid = kNeverSignedInXuid;
+    p.name.clear();
+    {
+      std::lock_guard<std::mutex> l(p.name_mu);
+      p.pending_name.clear();
+    }
+    say("start: refused: " + p.report.text);
+    p.start.store(int(Start::kRefusedToStart), std::memory_order_release);
+    return p.report;
+  }
   // Task 21 (R256): without the image's costume maxima (rpo_costume_gate.h, captured in OnPostLoadXexImage) the rooms
   // cannot be held to retail costumes: an offline start with its text, before the identity is read; no client, no
   // carrier, no unsent file. Number() 0 and the never-signed-in xuid, as a refused start.
@@ -4016,6 +4033,7 @@ void ResetFriendsCommon(FriendsRt& fr) {
     fr.p2p_active = false;
     fr.last_posted_activity.reset();
   }
+  doa4::mod_signal::UpdatePresenceFlags(false, false);
   if (cancel_probe_token) {
     if (Carrier* k = TheCarrier()) k->CancelPreJoinProbe(*cancel_probe_token);
   }
@@ -4758,6 +4776,12 @@ void SetLocalPresenceContext(uint32_t context_id, uint32_t value) {
     } else {
       fr.mode_ctx = value;
     }
+  }
+  if (context_id == 0x00008001u) {
+    const bool online = Online();
+    const bool in_menu = online && value >= 7u && value <= 10u;
+    const bool in_match = online && value >= 8u && value <= 10u;
+    doa4::mod_signal::UpdatePresenceFlags(in_menu, in_match);
   }
   UpdateLocalPresence();
 }
