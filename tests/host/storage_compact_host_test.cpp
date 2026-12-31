@@ -255,10 +255,79 @@ static void TestStaleStagedPackDiscardedIfManifestChanged() {
   CK(!fs::exists(suits_dir / kZPackIndexName));
 }
 
+static void TestInPlaceBackupRecoveryProgressAndCancel() {
+  // 1. Interrupted swap recovery: live folder missing while .zpack_old exists + stale .zpack_tmp exists.
+  {
+    const fs::path ud = FreshRoot("inplace_recover");
+    const fs::path suits_dir = ud / "doax2_suits";
+    const fs::path backup_dir = ud / "doax2_suits.zpack_old";
+    const fs::path stale_tmp = ud / "doax2_suits.zpack_tmp";
+    const auto s0 = MakeSyntheticXpr2(2048, 30, 12);
+    const auto s1 = MakeSyntheticXpr2(2048, 31, 12);
+    const auto s2 = MakeSyntheticXpr2(2048, 32, 12);
+    WriteBytes(backup_dir / "vks_ch_d_0.tpr", s0);
+    WriteBytes(backup_dir / "vtn_ch_a_0.tpr", s1);
+    WriteBytes(backup_dir / "vhy_cs_a_0.tpr", s2);
+    WriteText(backup_dir / "manifest.txt", "doax2-suits 1\n");
+    WriteText(stale_tmp / "garbage.tmp", "interrupted\n");
+
+    std::atomic<bool> cancel{false};
+    std::string why;
+    uint64_t before = 0, after = 0;
+    size_t progress_calls = 0;
+    size_t last_done = 0, last_total = 0;
+    const bool ok = PackCostumeFolderInPlace(
+        suits_dir, 6, cancel, &why, &before, &after,
+        [&](size_t done, size_t total, const std::string&) {
+          ++progress_calls;
+          CK(done >= last_done && done <= total);
+          last_done = done;
+          last_total = total;
+        });
+    CK(ok && why.empty());
+    CK(before > 0 && after > 0 && after < before);
+    CK(progress_calls >= 3 && last_done == last_total && last_total == 3);
+    CK(!fs::exists(backup_dir));
+    CK(!fs::exists(stale_tmp));
+    CK(fs::is_regular_file(suits_dir / kZPackName));
+    CK(fs::is_regular_file(suits_dir / kZPackIndexName));
+    std::string open_why;
+    const auto pack = SuitPack::Open(suits_dir, &open_why);
+    CK(pack != nullptr && pack->is_zstd_pack() && open_why.empty());
+    if (pack) {
+      CK(ReadSourceAll(*pack->Find("vks_ch_d_0.tpr")) == s0);
+      CK(ReadSourceAll(*pack->Find("vtn_ch_a_0.tpr")) == s1);
+      CK(ReadSourceAll(*pack->Find("vhy_cs_a_0.tpr")) == s2);
+    }
+  }
+
+  // 2. Cancellation during PackCostumeFolderInPlace removes .zpack_tmp and keeps original folder intact.
+  {
+    const fs::path ud = FreshRoot("inplace_cancel");
+    const fs::path suits_dir = ud / "doax2_suits";
+    const auto s0 = MakeSyntheticXpr2(2048, 40, 12);
+    const auto s1 = MakeSyntheticXpr2(2048, 41, 12);
+    WriteBytes(suits_dir / "vks_ch_d_0.tpr", s0);
+    WriteBytes(suits_dir / "vtn_ch_a_0.tpr", s1);
+    WriteText(suits_dir / "manifest.txt", "doax2-suits 1\n");
+
+    std::atomic<bool> cancel{false};
+    std::string why;
+    const bool ok = PackCostumeFolderInPlace(
+        suits_dir, 6, cancel, &why, nullptr, nullptr,
+        [&](size_t, size_t, const std::string&) { cancel.store(true); });
+    CK(!ok && why.find("cancel") != std::string::npos);
+    CK(!fs::exists(ud / "doax2_suits.zpack_tmp"));
+    CK(fs::is_regular_file(suits_dir / "vks_ch_d_0.tpr"));
+    CK(!fs::exists(suits_dir / kZPackIndexName));
+  }
+}
+
 int main() {
   TestPackAndInspectLooseDoa2uAndDoax2();
   TestLockedFolderStagesAndSwapsAtStart();
   TestStaleStagedPackDiscardedIfManifestChanged();
+  TestInPlaceBackupRecoveryProgressAndCancel();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

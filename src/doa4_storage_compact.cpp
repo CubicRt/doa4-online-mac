@@ -375,7 +375,7 @@ bool PackCostumeFolderToZstd(const fs::path& src_folder, const fs::path& dst_fol
 
   suits::SuitPackZWriter writer;
   std::string err;
-  if (!writer.Create(dst_folder, &err, zstd_level)) {
+  if (!writer.Create(dst_folder, &err, zstd_level, /*max_parallel_groups=*/0, &cancel)) {
     return cleanup_fail(err);
   }
 
@@ -466,18 +466,51 @@ bool PackCostumeFolderToZstd(const fs::path& src_folder, const fs::path& dst_fol
     if (!verify || !verify->is_zstd_pack()) {
       return cleanup_fail(err.empty() ? "verification open failed" : err);
     }
-    for (const Expected& exp : expected) {
-      if (cancel.load(std::memory_order_acquire)) {
-        return cleanup_fail("cancelled");
+    const size_t total_exp = expected.size();
+    const size_t workers = std::min<size_t>(
+        total_exp, size_t(std::clamp(int(std::thread::hardware_concurrency()) - 1, 1, 8)));
+    std::atomic<size_t> next_idx{0};
+    std::atomic<bool> stop{false};
+    std::mutex err_mu;
+    std::string verify_err;
+    const auto verify_worker = [&] {
+      while (!stop.load(std::memory_order_acquire)) {
+        if (cancel.load(std::memory_order_acquire)) {
+          std::lock_guard<std::mutex> lk(err_mu);
+          if (verify_err.empty()) verify_err = "cancelled";
+          stop.store(true, std::memory_order_release);
+          return;
+        }
+        const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (i >= total_exp) return;
+        const Expected& exp = expected[i];
+        const auto src = verify->Find(exp.name);
+        if (!src || src->size() != exp.size) {
+          std::lock_guard<std::mutex> lk(err_mu);
+          if (verify_err.empty()) verify_err = "verification size mismatch on " + exp.name;
+          stop.store(true, std::memory_order_release);
+          return;
+        }
+        const std::string got_sha = Sha1OfSource(*src);
+        if (got_sha != exp.sha1) {
+          std::lock_guard<std::mutex> lk(err_mu);
+          if (verify_err.empty()) verify_err = "verification SHA-1 mismatch on " + exp.name;
+          stop.store(true, std::memory_order_release);
+          return;
+        }
       }
-      const auto src = verify->Find(exp.name);
-      if (!src || src->size() != exp.size) {
-        return cleanup_fail("verification size mismatch on " + exp.name);
-      }
-      const std::string got_sha = Sha1OfSource(*src);
-      if (got_sha != exp.sha1) {
-        return cleanup_fail("verification SHA-1 mismatch on " + exp.name);
-      }
+    };
+    if (workers <= 1) {
+      verify_worker();
+    } else {
+      std::vector<std::thread> pool;
+      pool.reserve(workers - 1);
+      for (size_t t = 1; t < workers; ++t) pool.emplace_back(verify_worker);
+      verify_worker();
+      for (std::thread& t : pool) t.join();
+    }
+    if (!verify_err.empty()) {
+      return cleanup_fail(verify_err);
     }
   }
 
@@ -494,9 +527,17 @@ bool PackCostumeFolderToZstd(const fs::path& src_folder, const fs::path& dst_fol
   return true;
 }
 
-bool PackCostumeFolderInPlace(const fs::path& folder, int zstd_level, const std::atomic<bool>& cancel,
-                              std::string* why, uint64_t* out_before_bytes, uint64_t* out_after_bytes) {
+bool PackCostumeFolderInPlace(
+    const fs::path& folder, int zstd_level, const std::atomic<bool>& cancel, std::string* why,
+    uint64_t* out_before_bytes, uint64_t* out_after_bytes,
+    const std::function<void(size_t done, size_t total, const std::string& file)>& progress) {
   std::error_code ec;
+  const fs::path backup = folder.parent_path() / (Utf8(folder.filename()) + ".zpack_old");
+  if (!fs::exists(folder, ec) && fs::is_directory(backup, ec)) {
+    fs::rename(backup, folder, ec);
+  } else if (fs::is_directory(folder, ec) && fs::is_directory(backup, ec)) {
+    fs::remove_all(backup, ec);
+  }
   if (!fs::is_directory(folder, ec) || !fs::is_regular_file(folder / "manifest.txt", ec)) {
     if (why) *why = "folder missing manifest.txt";
     return false;
@@ -516,7 +557,8 @@ bool PackCostumeFolderInPlace(const fs::path& folder, int zstd_level, const std:
   }
   const fs::path tmp = folder.parent_path() / (Utf8(folder.filename()) + ".zpack_tmp");
   uint64_t before = 0, after = 0;
-  if (!PackCostumeFolderToZstd(folder, tmp, zstd_level, cancel, {}, &before, &after, why)) {
+  if (!PackCostumeFolderToZstd(folder, tmp, zstd_level, cancel, progress, &before, &after, why)) {
+    fs::remove_all(tmp, ec);
     return false;
   }
   if (!TrySwapFolders(folder, tmp, why)) {

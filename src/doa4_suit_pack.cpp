@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <optional>
+#include <thread>
 #include <utility>
 
 #include <zstd.h>
@@ -685,16 +686,24 @@ void SuitPackZWriter::CloseHandleOnly() {
 #endif
 }
 
-bool SuitPackZWriter::Create(const std::filesystem::path& folder, std::string* why, int zstd_level) {
+bool SuitPackZWriter::Create(const std::filesystem::path& folder, std::string* why, int zstd_level,
+                             int max_parallel_groups, const std::atomic<bool>* cancel) {
   CloseHandleOnly();
   folder_ = folder;
   zstd_level_ = std::clamp(zstd_level, 1, 19);
+  if (max_parallel_groups <= 0) {
+    max_parallel_groups_ = std::clamp(int(std::thread::hardware_concurrency()) - 1, 1, 4);
+  } else {
+    max_parallel_groups_ = std::clamp(max_parallel_groups, 1, 8);
+  }
+  cancel_ = cancel;
   broken_ = false;
   comp_written_ = 0;
   raw_added_ = 0;
   cur_group_files_ = 0;
   group_buf_.clear();
   group_chunks_.clear();
+  pending_groups_.clear();
   groups_.clear();
   files_.clear();
   if (!cctx_) {
@@ -788,7 +797,7 @@ bool SuitPackZWriter::AddToGroup(std::string_view name, const uint8_t* data, siz
   if (cur_group_files_ > 0 && group_buf_.size() + size > kZPackTargetGroupCap) {
     if (!FinishGroup(why)) return false;
   }
-  if (groups_.size() >= kMaxZPackGroups) {
+  if (groups_.size() + pending_groups_.size() >= kMaxZPackGroups) {
     *why = std::string(kZPackName) + " reached maximum group count";
     broken_ = true;
     return false;
@@ -796,7 +805,7 @@ bool SuitPackZWriter::AddToGroup(std::string_view name, const uint8_t* data, siz
 
   ZFileOut file;
   file.size = size;
-  file.group = uint32_t(groups_.size());
+  file.group = uint32_t(groups_.size() + pending_groups_.size());
 
   size_t pos = 0;
   // For Xbox 360 XPR2 texture packs (.tpr), store the variable-size header separately so the 4 KiB
@@ -826,43 +835,122 @@ bool SuitPackZWriter::AddToGroup(std::string_view name, const uint8_t* data, siz
   return true;
 }
 
+bool SuitPackZWriter::FlushPendingGroups(std::string* why) {
+  if (pending_groups_.empty()) return true;
+  if (cancel_ && cancel_->load(std::memory_order_acquire)) {
+    *why = "cancelled";
+    broken_ = true;
+    pending_groups_.clear();
+    return false;
+  }
+
+  const size_t n = pending_groups_.size();
+  std::vector<std::vector<uint8_t>> compressed(n);
+  std::vector<std::string> errs(n);
+
+  const auto compress_one = [&](size_t idx, ZSTD_CCtx* reuse_ctx) {
+    if (cancel_ && cancel_->load(std::memory_order_acquire)) {
+      errs[idx] = "cancelled";
+      return;
+    }
+    const std::vector<uint8_t>& raw = pending_groups_[idx];
+    if (raw.empty()) return;
+    ZSTD_CCtx* ctx = reuse_ctx ? reuse_ctx : ZSTD_createCCtx();
+    if (!ctx) {
+      errs[idx] = "cannot allocate zstd compression context";
+      return;
+    }
+    const size_t bound = ZSTD_compressBound(raw.size());
+    std::vector<uint8_t> comp(bound);
+    ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, zstd_level_);
+    ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1);
+    const size_t csize = ZSTD_compress2(ctx, comp.data(), comp.size(), raw.data(), raw.size());
+    if (!reuse_ctx) ZSTD_freeCCtx(ctx);
+    if (ZSTD_isError(csize)) {
+      errs[idx] = std::string("zstd compression failed: ") + ZSTD_getErrorName(csize);
+      return;
+    }
+    if (csize > UINT32_MAX) {
+      errs[idx] = "compressed group exceeds 4 GiB";
+      return;
+    }
+    comp.resize(csize);
+    compressed[idx] = std::move(comp);
+  };
+
+  if (n == 1) {
+    compress_one(0, static_cast<ZSTD_CCtx*>(cctx_));
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(n - 1);
+    size_t spawned = 0;
+    try {
+      for (size_t i = 1; i < n; ++i) {
+        workers.emplace_back([&, i] { compress_one(i, nullptr); });
+        ++spawned;
+      }
+    } catch (...) {
+      // Fall back to compressing remaining groups on this thread if thread creation fails.
+    }
+    compress_one(0, static_cast<ZSTD_CCtx*>(cctx_));
+    for (size_t i = 1 + spawned; i < n; ++i) compress_one(i, static_cast<ZSTD_CCtx*>(cctx_));
+    for (std::thread& t : workers) t.join();
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    if (!errs[i].empty()) {
+      *why = errs[i];
+      broken_ = true;
+      pending_groups_.clear();
+      return false;
+    }
+  }
+  if (cancel_ && cancel_->load(std::memory_order_acquire)) {
+    *why = "cancelled";
+    broken_ = true;
+    pending_groups_.clear();
+    return false;
+  }
+
+  for (size_t i = 0; i < n; ++i) {
+    ZGroupOut grp;
+    grp.comp_offset = comp_written_;
+    grp.uncomp_size = uint32_t(pending_groups_[i].size());
+    grp.comp_size = uint32_t(compressed[i].size());
+    if (!compressed[i].empty() && !WriteRaw(compressed[i].data(), compressed[i].size(), why)) {
+      broken_ = true;
+      pending_groups_.clear();
+      return false;
+    }
+    groups_.push_back(grp);
+  }
+  pending_groups_.clear();
+  return true;
+}
+
 bool SuitPackZWriter::FinishGroup(std::string* why) {
   if (!open_ || broken_) {
     *why = std::string(kZPackName) + " is not open for writing";
     return false;
   }
   if (cur_group_files_ == 0) return true;
-
-  ZGroupOut grp;
-  grp.comp_offset = comp_written_;
-  grp.uncomp_size = uint32_t(group_buf_.size());
-  if (!group_buf_.empty()) {
-    const size_t bound = ZSTD_compressBound(group_buf_.size());
-    std::vector<uint8_t> comp(bound);
-    auto* ctx = static_cast<ZSTD_CCtx*>(cctx_);
-    ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, zstd_level_);
-    ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1);
-    const size_t csize = ZSTD_compress2(ctx, comp.data(), comp.size(), group_buf_.data(), group_buf_.size());
-    if (ZSTD_isError(csize)) {
-      *why = std::string("zstd compression failed: ") + ZSTD_getErrorName(csize);
-      broken_ = true;
-      return false;
-    }
-    if (csize > UINT32_MAX) {
-      *why = "compressed group exceeds 4 GiB";
-      broken_ = true;
-      return false;
-    }
-    grp.comp_size = uint32_t(csize);
-    if (!WriteRaw(comp.data(), csize, why)) {
-      broken_ = true;
-      return false;
-    }
+  if (cancel_ && cancel_->load(std::memory_order_acquire)) {
+    *why = "cancelled";
+    broken_ = true;
+    group_buf_.clear();
+    group_chunks_.clear();
+    pending_groups_.clear();
+    cur_group_files_ = 0;
+    return false;
   }
-  groups_.push_back(grp);
+
+  pending_groups_.push_back(std::move(group_buf_));
   group_buf_.clear();
   group_chunks_.clear();
   cur_group_files_ = 0;
+  if (int(pending_groups_.size()) >= max_parallel_groups_) {
+    return FlushPendingGroups(why);
+  }
   return true;
 }
 
@@ -872,7 +960,7 @@ bool SuitPackZWriter::Close(std::string* why) {
     *why = std::string(kZPackName) + " is not complete";
     return false;
   }
-  if (!FinishGroup(why)) {
+  if (!FinishGroup(why) || !FlushPendingGroups(why)) {
     CloseHandleOnly();
     return false;
   }
@@ -886,6 +974,7 @@ void SuitPackZWriter::Abandon() {
   CloseHandleOnly();
   group_buf_.clear();
   group_chunks_.clear();
+  pending_groups_.clear();
 }
 
 std::vector<uint8_t> SuitPackZWriter::Index() const {

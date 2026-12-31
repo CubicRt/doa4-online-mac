@@ -16,6 +16,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -179,7 +180,8 @@ class SuitPackZWriter {
   SuitPackZWriter(const SuitPackZWriter&) = delete;
   SuitPackZWriter& operator=(const SuitPackZWriter&) = delete;
 
-  bool Create(const std::filesystem::path& folder, std::string* why, int zstd_level = kZPackDefaultLevel);
+  bool Create(const std::filesystem::path& folder, std::string* why, int zstd_level = kZPackDefaultLevel,
+              int max_parallel_groups = 0, const std::atomic<bool>* cancel = nullptr);
   bool AddToGroup(std::string_view name, const uint8_t* data, size_t size, std::string* why);
   bool FinishGroup(std::string* why);
   bool Close(std::string* why);
@@ -188,7 +190,7 @@ class SuitPackZWriter {
   std::vector<uint8_t> Index() const;
   uint64_t compressed_size() const { return comp_written_; }
   uint64_t raw_input_size() const { return raw_added_; }
-  uint32_t group_count() const { return uint32_t(groups_.size()); }
+  uint32_t group_count() const { return uint32_t(groups_.size() + pending_groups_.size()); }
   size_t file_count() const { return files_.size(); }
 
  private:
@@ -208,11 +210,14 @@ class SuitPackZWriter {
   };
   bool WriteRaw(const uint8_t* data, size_t size, std::string* why);
   bool FlushFile(std::string* why);
+  bool FlushPendingGroups(std::string* why);
   void CloseHandleOnly();
   uint32_t DeduplicateSlice(const uint8_t* data, uint32_t len);
 
   std::filesystem::path folder_;
   int zstd_level_ = kZPackDefaultLevel;
+  int max_parallel_groups_ = 1;
+  const std::atomic<bool>* cancel_ = nullptr;
   void* cctx_ = nullptr;  // ZSTD_CCtx*
 #if defined(_WIN32)
   void* handle_ = nullptr;
@@ -226,6 +231,7 @@ class SuitPackZWriter {
   uint32_t cur_group_files_ = 0;
   std::vector<uint8_t> group_buf_;
   std::unordered_map<uint64_t, std::vector<ChunkLoc>> group_chunks_;
+  std::vector<std::vector<uint8_t>> pending_groups_;
   std::vector<ZGroupOut> groups_;
   std::map<std::string, ZFileOut, std::less<>> files_;
 };

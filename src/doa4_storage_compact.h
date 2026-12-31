@@ -89,9 +89,10 @@ bool PackCostumeFolderToZstd(const std::filesystem::path& src_folder, const std:
                              uint64_t* out_before_bytes, uint64_t* out_after_bytes, std::string* why);
 
 // Packs `folder` in place via a temporary sibling directory + atomic rename (for startup post-swap or unlocked folders).
-bool PackCostumeFolderInPlace(const std::filesystem::path& folder, int zstd_level, const std::atomic<bool>& cancel,
-                              std::string* why, uint64_t* out_before_bytes = nullptr,
-                              uint64_t* out_after_bytes = nullptr);
+bool PackCostumeFolderInPlace(
+    const std::filesystem::path& folder, int zstd_level, const std::atomic<bool>& cancel,
+    std::string* why, uint64_t* out_before_bytes = nullptr, uint64_t* out_after_bytes = nullptr,
+    const std::function<void(size_t done, size_t total, const std::string& file)>& progress = {});
 
 // Deletes costumes_work/{doa2u-reuse,doa2u-xbe,doa2u-cache} (never touching *.new, *.ready, *.finished, *.lock, or zpack_stage).
 uint64_t PruneImporterReuseCache(const std::filesystem::path& user_data, std::string* why = nullptr);

@@ -556,6 +556,77 @@ static void TestZPackManyThreads() {
   CK(wrong == 0 && right == int(8 * files.size()));
 }
 
+static void TestZPackParallelDeterminismAndCancel() {
+  const fs::path dir_st = Fresh("zpack_det_st");
+  const fs::path dir_mt = Fresh("zpack_det_mt");
+  const fs::path dir_cx = Fresh("zpack_det_cx");
+
+  std::vector<std::vector<std::pair<std::string, Bytes>>> groups;
+  for (int g = 0; g < 8; ++g) {
+    std::vector<std::pair<std::string, Bytes>> grp;
+    for (int f = 0; f < 4; ++f) {
+      std::string name = std::string(1, char('a' + g)) + "aa" + std::to_string(f) + ".tpr";
+      Bytes data = MakeXpr2(1024 + uint32_t(f * 128), uint8_t(g * 17 + f),
+                            Join({Soft(4096 * 6), Noise(uint32_t(g * 100 + f), 4096 * 2)}));
+      grp.push_back({std::move(name), std::move(data)});
+    }
+    groups.push_back(std::move(grp));
+  }
+
+  std::string why_st, why_mt;
+  SuitPackZWriter w_st, w_mt;
+  CK(w_st.Create(dir_st, &why_st, 6, 1));
+  CK(w_mt.Create(dir_mt, &why_mt, 6, 4));
+  for (const auto& grp : groups) {
+    for (const auto& [name, data] : grp) {
+      CK(w_st.AddToGroup(name, data.data(), data.size(), &why_st));
+      CK(w_mt.AddToGroup(name, data.data(), data.size(), &why_mt));
+    }
+    CK(w_st.FinishGroup(&why_st));
+    CK(w_mt.FinishGroup(&why_mt));
+  }
+  CK(w_st.Close(&why_st));
+  CK(w_mt.Close(&why_mt));
+
+  const Bytes idx_st = w_st.Index();
+  const Bytes idx_mt = w_mt.Index();
+  const Bytes pack_st = ReadAll(dir_st / kZPackName);
+  const Bytes pack_mt = ReadAll(dir_mt / kZPackName);
+  CK(idx_st == idx_mt);
+  CK(pack_st == pack_mt);
+  CK(w_st.group_count() == 8 && w_mt.group_count() == 8);
+  CK(w_st.compressed_size() == w_mt.compressed_size());
+
+  WriteAll(dir_mt / kZPackIndexName, idx_mt);
+  const auto pack = SuitPack::Open(dir_mt, &why_mt);
+  CK(pack != nullptr && pack->is_zstd_pack());
+  if (pack) {
+    for (const auto& grp : groups) {
+      for (const auto& [name, data] : grp) {
+        CK(Same(pack->Find(name).get(), data));
+      }
+    }
+  }
+
+  // Cancellation during batched parallel compression stops cleanly and releases file handles.
+  std::atomic<bool> cancel{false};
+  SuitPackZWriter w_cx;
+  std::string why_cx;
+  CK(w_cx.Create(dir_cx, &why_cx, 6, 4, &cancel));
+  for (size_t g = 0; g < 3; ++g) {
+    for (const auto& [name, data] : groups[g]) {
+      CK(w_cx.AddToGroup(name, data.data(), data.size(), &why_cx));
+    }
+    CK(w_cx.FinishGroup(&why_cx));
+  }
+  cancel.store(true);
+  CK(!w_cx.Close(&why_cx));
+  CK(why_cx.find("cancel") != std::string::npos);
+  std::error_code rm_ec;
+  fs::remove_all(dir_cx, rm_ec);
+  CK(!rm_ec);
+}
+
 int main() {
   TestRoundTrip();
   TestParts();
@@ -569,6 +640,7 @@ int main() {
   TestZPackRoundTripAndXpr2Dedup();
   TestZPackDamage();
   TestZPackManyThreads();
+  TestZPackParallelDeterminismAndCancel();
   const int checks = g_checks.load();
   const int failures = g_failures.load();
   std::printf("%s: %d checks, %d failures\n", failures ? "FAILED" : "PASSED", checks, failures);
