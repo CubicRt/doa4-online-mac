@@ -32,6 +32,7 @@
 struct ImGuiContext;
 struct SDL_GPUCommandBuffer;
 struct SDL_GPUDevice;
+struct SDL_GPUFence;
 struct SDL_GPUTexture;
 struct SDL_Window;
 
@@ -95,6 +96,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
                          bool gpu_discard_active);
 
   // Title-control / telemetry overrides
+  void SetUnlockedFrameRate(int32_t rate);
+  int32_t GetUnlockedFrameRate() const noexcept;
   void SetPostEffect(NativePostEffect effect) noexcept;
   NativePostEffect GetPostEffect() const noexcept;
   void SetXboxGammaEnabled(bool enabled) noexcept;
@@ -229,6 +232,31 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
     bool ok = false;
   };
 
+  class NativeSubtickPacer {
+   public:
+    explicit NativeSubtickPacer(Doa4NativeGraphicsDriver* owner) noexcept : owner_(owner) {}
+    ~NativeSubtickPacer() { Stop(); }
+
+    NativeSubtickPacer(const NativeSubtickPacer&) = delete;
+    NativeSubtickPacer& operator=(const NativeSubtickPacer&) = delete;
+
+    void Arm(int64_t target_ns);
+    void Disarm() noexcept;
+    void Stop() noexcept;
+    void ResetForStart() noexcept;
+
+   private:
+    void RunLoop();
+
+    Doa4NativeGraphicsDriver* owner_ = nullptr;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    bool stopping_ = false;
+    bool armed_ = false;
+    int64_t target_ns_ = 0;
+  };
+
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
   void ExecuteDrainedFramesOnUiThread(std::vector<PendingNativeFrame>& local_frames);
   void ExecutePendingFramesOnUiThread();
@@ -237,6 +265,19 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void BindOrRefreshAnisoOverride();
   void BindOrRefreshPresentVsync();
   void ApplyPresentModeOnUiThread(bool present_vsync);
+  void ApplyUnlockedRateChangeOnUiThread(int32_t want_rate, bool want_present_vsync);
+  void RefreshDisplayHzOnUiThread() noexcept;
+  void FlushDeferredPostEvictionsOnUiThread();
+  void CaptureActiveBundleFromFrame(NativeFrameBundle&& bundle);
+  void ClearPredictedSchedule(bool record_pacing) noexcept;
+  void AdvanceOrFinalizePredictedSlotAfterSkip() noexcept;
+  void StandDownAndFlushPredictionOnUiThread();
+  void ReleaseFence(SDL_GPUFence*& fence) noexcept;
+  void PollGpuFencesNonBlocking(int64_t now_ns) noexcept;
+  void HandlePendingRollbackOnUiThread();
+  bool TryBeginPredictedPresent();
+  void PreparePredictionAfterRealPresent(int64_t real_submit_ns);
+  void ResetUnlockedStateOnUiThread() noexcept;
   uint32_t RecordGuestSwap() noexcept;
   void ReleaseSurfaceResources();
 
@@ -295,6 +336,63 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativeLagMarkRing<rex::pace_stats::LagPresentMark, 1024u> lag_marks_{};
   std::atomic<bool> present_vsync_requested_{false};
   std::string present_mode_override_{};
+  std::atomic<int32_t> unlocked_rate_requested_{60};
+  int32_t applied_unlocked_rate_ = 60;  // UI-thread only
+  double unlocked_damp_ = 1.0;
+  float env_override_t_ = 0.0f;
+  bool env_force_scene_on_ = false;
+  float display_hz_ = 60.0f;  // UI-thread only
+  std::atomic<uint64_t> rollback_epoch_{0u};
+  uint64_t ui_seen_rollback_epoch_ = 0u;  // UI-thread only
+  std::vector<EvictResourceCmd> deferred_post_evictions_;
+  NativeCaptureSlot capture_slots_[3]{};
+  std::vector<uint32_t> partners_[2]{};
+  uint32_t partners_swap_[2] = {UINT32_MAX, UINT32_MAX};
+  rex::gpu::unlocked::PairScratch pair_scratch_{};
+  rex::gpu::unlocked::CameraScratch cam_scratch_{};
+  std::vector<rex::gpu::unlocked::DrawConsts> view_cur_{};
+  std::vector<rex::gpu::unlocked::DrawConsts> view_prev_{};
+  NativeFrameBundle active_bundle_{};
+  bool has_active_bundle_ = false;
+  NativePredictedPlan active_plan_{};
+  NativeStatefulRtScan active_rt_scan_{};
+  NativePredConstPatch pred_const_patch_{};
+  NativeBudgetGuard budget_guard_{};
+  rex::gpu::unlocked::SceneSpan scene_span_{};
+  uint64_t scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  uint32_t pred_swap_counter_ = 0u;
+  uint32_t pred_cur_swap_ = 0u;
+  bool pred_schedule_active_ = false;
+  uint32_t pred_extra_count_ = 0u;
+  uint32_t pred_next_slot_ = 0u;
+  uint32_t pred_tick_presented_ = 0u;
+  uint32_t pred_tick_missed_ = 0u;
+  uint32_t pred_tick_busy_skips_ = 0u;
+  int64_t pred_real_swap_ns_ = 0;
+  int64_t pred_real_anchor_ns_ = 0;
+  double pred_real_cpu_ms_ = 0.0;
+  SDL_GPUFence* real_fence_ = nullptr;
+  int64_t real_submit_ns_ = 0;
+  bool real_fence_observed_ = false;
+  SDL_GPUFence* pred_fence_ = nullptr;
+  int64_t pred_submit_ns_ = 0;
+  bool pred_fence_observed_ = false;
+  uint32_t pred_fence_extra_count_ = 1u;
+  double pred_fence_cpu_ms_ = 0.0;
+  bool present_is_predicted_ = false;
+  bool present_had_real_frame_ = false;
+  bool last_present_was_predicted_ = false;
+  uint64_t uf_fight_ticks_ = 0u;
+  uint64_t uf_made_ = 0u;
+  uint64_t uf_presented_ = 0u;
+  uint64_t uf_late_ = 0u;
+  uint64_t uf_busy_skip_ = 0u;
+  uint64_t uf_acq_skip_ = 0u;
+  uint64_t uf_cut_ = 0u;
+  uint64_t uf_nocam_ = 0u;
+  uint64_t uf_vsync_sd_ = 0u;
+  uint64_t uf_rb_cancels_ = 0u;
+  NativeSubtickPacer pacer_{this};
   std::atomic<rex::u64> detached_tex_failed_cap_{0};
   std::atomic<uint64_t> watch_arms_{0};
   std::atomic<uint64_t> soft_watch_hits_{0};

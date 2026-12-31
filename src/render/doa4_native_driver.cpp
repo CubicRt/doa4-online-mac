@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstdint>
 #include <format>
@@ -118,6 +119,21 @@ int64_t SteadyNowNs() noexcept {
       .count();
 }
 
+int32_t NormalizeUnlockedRateValue(int32_t raw) noexcept {
+  const auto choice = rex::gpu::unlocked::ChooseRate(raw);
+  switch (choice.rate) {
+    case rex::gpu::unlocked::Rate::k120:
+      return 120;
+    case rex::gpu::unlocked::Rate::k240:
+      return 240;
+    case rex::gpu::unlocked::Rate::kUnlocked:
+      return 0;
+    case rex::gpu::unlocked::Rate::k60:
+    default:
+      return 60;
+  }
+}
+
 bool IsEnvFlagEnabled(const char* name) noexcept {
 #if defined(_WIN32)
   char* value = nullptr;
@@ -206,6 +222,123 @@ Doa4NativeGraphicsDriver::~Doa4NativeGraphicsDriver() {
   Shutdown();
 }
 
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::Arm(int64_t target_ns) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (stopping_) {
+    return;
+  }
+  if (!thread_.joinable()) {
+    thread_ = std::thread([this] { RunLoop(); });
+  }
+  if (armed_ && target_ns_ == target_ns) {
+    return;
+  }
+  armed_ = true;
+  target_ns_ = target_ns;
+  cv_.notify_one();
+}
+
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::Disarm() noexcept {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!armed_) {
+      return;
+    }
+    armed_ = false;
+    target_ns_ = 0;
+  }
+  cv_.notify_one();
+}
+
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::Stop() noexcept {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stopping_ = true;
+    armed_ = false;
+    target_ns_ = 0;
+    to_join = std::move(thread_);
+  }
+  cv_.notify_all();
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+}
+
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::ResetForStart() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!thread_.joinable()) {
+    stopping_ = false;
+    armed_ = false;
+    target_ns_ = 0;
+  }
+}
+
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::RunLoop() {
+  constexpr int64_t kCoarseMarginNs = 1500000LL;
+  constexpr int64_t kFineStepMaxNs = 250000LL;
+  for (;;) {
+    int64_t target_ns = 0;
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      cv_.wait(lock, [this] { return stopping_ || armed_; });
+      if (stopping_) {
+        return;
+      }
+      target_ns = target_ns_;
+    }
+
+    const int64_t now_coarse = SteadyNowNs();
+    const int64_t coarse_wait_ns = (target_ns - kCoarseMarginNs) - now_coarse;
+    if (coarse_wait_ns > 0) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      if (stopping_ || !armed_ || target_ns_ != target_ns) {
+        continue;
+      }
+      const auto wake_tp =
+          std::chrono::steady_clock::now() + std::chrono::nanoseconds(coarse_wait_ns);
+      cv_.wait_until(lock, wake_tp,
+                     [this, target_ns] { return stopping_ || !armed_ || target_ns_ != target_ns; });
+      if (stopping_) {
+        return;
+      }
+      if (!armed_ || target_ns_ != target_ns) {
+        continue;
+      }
+    }
+
+    bool should_wake = false;
+    for (;;) {
+      const int64_t now_ns = SteadyNowNs();
+      const int64_t rem_ns = target_ns - now_ns;
+      if (rem_ns <= 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_) {
+          return;
+        }
+        if (armed_ && target_ns_ == target_ns) {
+          armed_ = false;
+          target_ns_ = 0;
+          should_wake = true;
+        }
+        break;
+      }
+      rex::platform::SleepFor(std::chrono::nanoseconds(std::min<int64_t>(rem_ns, kFineStepMaxNs)));
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (stopping_) {
+        return;
+      }
+      if (!armed_ || target_ns_ != target_ns) {
+        break;
+      }
+    }
+
+    if (should_wake && owner_ != nullptr) {
+      owner_->WakeUiLoop();
+    }
+  }
+}
+
 std::string_view Doa4NativeGraphicsDriver::GetName() const {
   return kDriverName;
 }
@@ -233,6 +366,46 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   present_mode_override_ = ReadEnvString("DOA4_NATIVE_PRESENT_MODE");
   allowed_frames_in_flight_ =
       ResolveNativeAllowedFramesInFlight(ReadEnvString("DOA4_NATIVE_FRAMES_IN_FLIGHT"));
+  int32_t raw_unlocked_rate = 60;
+  if (settings_registry_ != nullptr) {
+    auto res = settings_registry_->Find("gpu.unlocked_frame_rate");
+    if (res && *res != nullptr && (*res)->GetType() == rex::SettingType::kI32) {
+      raw_unlocked_rate = static_cast<rex::Setting<rex::i32>*>(*res)->Get();
+    } else if (!rex::cvar::GetFlagByName("unlocked_frame_rate").empty()) {
+      raw_unlocked_rate = rex::cvar::Query<int32_t>("unlocked_frame_rate");
+    }
+  } else if (!rex::cvar::GetFlagByName("unlocked_frame_rate").empty()) {
+    raw_unlocked_rate = rex::cvar::Query<int32_t>("unlocked_frame_rate");
+  }
+  double raw_damp = 1.0;
+  if (settings_registry_ != nullptr) {
+    auto res = settings_registry_->Find("gpu.unlocked_damp");
+    if (res && *res != nullptr && (*res)->GetType() == rex::SettingType::kF64) {
+      raw_damp = static_cast<rex::Setting<rex::f64>*>(*res)->Get();
+    } else if (!rex::cvar::GetFlagByName("unlocked_damp").empty()) {
+      raw_damp = rex::cvar::Query<double>("unlocked_damp");
+    }
+  } else if (!rex::cvar::GetFlagByName("unlocked_damp").empty()) {
+    raw_damp = rex::cvar::Query<double>("unlocked_damp");
+  }
+  unlocked_damp_ = std::isfinite(raw_damp) ? std::clamp(raw_damp, 0.0, 1.0) : 1.0;
+  env_override_t_ = 0.0f;
+  if (const std::string uf_t = ReadEnvString("DOA4_UF_T"); !uf_t.empty()) {
+    char* end = nullptr;
+    const float parsed = std::strtof(uf_t.c_str(), &end);
+    if (end != uf_t.c_str() && std::isfinite(parsed) && parsed > 0.0f) {
+      env_override_t_ = std::min(parsed, 1.0f);
+    }
+  }
+  env_force_scene_on_ = (ReadEnvString("DOA4_UF_FORCE") == "scene_on");
+  const int32_t norm_rate = NormalizeUnlockedRateValue(raw_unlocked_rate);
+  unlocked_rate_requested_.store(norm_rate, std::memory_order_release);
+  applied_unlocked_rate_ = norm_rate;
+  rollback_epoch_.store(0u, std::memory_order_release);
+  ui_seen_rollback_epoch_ = 0u;
+  ResetUnlockedStateOnUiThread();
+  rex::gpu::unlocked::SetActiveRate(norm_rate);
+  rex::gpu::unlocked::SetStoodDown(norm_rate != 60);
   if (!rex::cvar::GetFlagByName("doa4_native_xbox_gamma").empty()) {
     xbox_gamma_enabled_.store(rex::cvar::Query<bool>("doa4_native_xbox_gamma"),
                               std::memory_order_relaxed);
@@ -359,6 +532,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   device_ = device;
   shader_format_ = active_format;
   window_ = sdl_window;
+  pacer_.ResetForStart();
+  applied_unlocked_rate_ =
+      NormalizeUnlockedRateValue(unlocked_rate_requested_.load(std::memory_order_acquire));
+  rex::gpu::unlocked::SetActiveRate(applied_unlocked_rate_);
+  rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
   BindOrRefreshPresentVsync();
   ApplyPresentModeOnUiThread(present_vsync_requested_.load(std::memory_order_acquire));
   has_presented_once_ = false;
@@ -413,12 +591,12 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     REXLOG_INFO(
         "[doa4][NATIVE] SDL_GPU backend='{}' adapter='{}' shader_format={} render={}x{} "
         "swapchain_format={} debug={} low_power={} msaa=1 post_effect={} present_mode={} "
-        "present_vsync={} frames_in_flight={}",
+        "present_vsync={} frames_in_flight={} unlocked_rate={} display_hz={:.1f}",
         backend_name ? backend_name : "unknown", adapter_name ? adapter_name : "unknown",
         ShaderFormatName(active_format), render_w, render_h, static_cast<int>(swap_fmt), debug_mode,
         prefer_low_power ? "true" : "false", PostEffectName(GetPostEffect()),
         PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false",
-        allowed_frames_in_flight_);
+        allowed_frames_in_flight_, applied_unlocked_rate_, display_hz_);
   }
 
   {
@@ -459,6 +637,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
   backend_.SetShaderCacheDir(REX_PATHS().cache_root.Get());
   guest_interrupts_ = &interrupts;
   rex::IGuestInterrupts* const interrupts_ptr = &interrupts;
+  pacer_.ResetForStart();
   swap_pacer_.Reset();
   vsync_running_.store(true, std::memory_order_release);
 
@@ -532,6 +711,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
 }
 
 void Doa4NativeGraphicsDriver::DetachTitle() {
+  pacer_.Stop();
+  rollback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+  rex::gpu::unlocked::SetStoodDown(true);
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     capture_shutdown_ = true;
@@ -650,8 +832,11 @@ void Doa4NativeGraphicsDriver::DrainOrphanEvictionsOnUiThread() {
 
 void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     std::vector<PendingNativeFrame>& local_frames) {
+  const bool cap_pending_now = capture_pending_.load(std::memory_order_acquire);
   for (size_t i = 0u; i < local_frames.size(); ++i) {
     PendingNativeFrame& f = local_frames[i];
+    const bool is_final = (i + 1u == local_frames.size());
+    const bool defer_evict = (applied_unlocked_rate_ != 60 && is_final && !cap_pending_now);
     // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
     // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
     SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
@@ -666,15 +851,22 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
       break;
     }
     backend_.ExecuteFrame(exec_cmd, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
-                          f.post_evictions);
+                          f.post_evictions, defer_evict,
+                          defer_evict ? &deferred_post_evictions_ : nullptr);
     if (f.swap_ordinal != 0u) {
       last_executed_swap_ordinal_ = f.swap_ordinal;
     }
+    const bool cmd_ok = (exec_cmd != nullptr);
     if (exec_cmd) {
       SDL_SubmitGPUCommandBuffer(exec_cmd);
     }
     if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
         !f.post_evictions.empty()) {
+      if (defer_evict) {
+        FlushDeferredPostEvictionsOnUiThread();
+        active_bundle_.Clear();
+        has_active_bundle_ = false;
+      }
       std::vector<PendingNativeFrame> remaining;
       remaining.reserve(local_frames.size() - (i + 1u));
       for (size_t j = i + 1u; j < local_frames.size(); ++j) {
@@ -685,6 +877,15 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
                                             std::move(f.buf_uploads), std::move(f.pre_evictions),
                                             std::move(f.post_evictions));
       break;
+    }
+    if (defer_evict) {
+      if (cmd_ok) {
+        CaptureActiveBundleFromFrame(std::move(f.bundle));
+      } else {
+        FlushDeferredPostEvictionsOnUiThread();
+        active_bundle_.Clear();
+        has_active_bundle_ = false;
+      }
     }
   }
 }
@@ -702,15 +903,502 @@ void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
   ExecuteDrainedFramesOnUiThread(local_frames);
 }
 
+void Doa4NativeGraphicsDriver::FlushDeferredPostEvictionsOnUiThread() {
+  if (deferred_post_evictions_.empty()) {
+    return;
+  }
+  if (device_) {
+    backend_.ExecuteEvictionsOnly(deferred_post_evictions_);
+  }
+  deferred_post_evictions_.clear();
+}
+
+void Doa4NativeGraphicsDriver::CaptureActiveBundleFromFrame(NativeFrameBundle&& bundle) {
+  active_bundle_ = std::move(bundle);
+  // inline_vb_bytes is upload-only; retain cmds.vertices and d3d.inline_indices because
+  // ExecuteRenderCommands bounds-checks their sizes for 2D draws and inline-IB 3D draws.
+  std::vector<uint8_t>().swap(active_bundle_.d3d.inline_vb_bytes);
+  has_active_bundle_ = !active_bundle_.Empty();
+  if (!has_active_bundle_) {
+    FlushDeferredPostEvictionsOnUiThread();
+  }
+}
+
+void Doa4NativeGraphicsDriver::ClearPredictedSchedule(bool record_pacing) noexcept {
+  if (pred_schedule_active_ && record_pacing) {
+    budget_guard_.NoteTickPacing(pred_extra_count_, pred_tick_presented_, pred_tick_missed_,
+                                 pred_tick_busy_skips_);
+  }
+  pred_schedule_active_ = false;
+  pred_extra_count_ = 0u;
+  pred_next_slot_ = 0u;
+  pred_tick_presented_ = 0u;
+  pred_tick_missed_ = 0u;
+  pred_tick_busy_skips_ = 0u;
+  pred_real_swap_ns_ = 0;
+  pred_real_anchor_ns_ = 0;
+}
+
+void Doa4NativeGraphicsDriver::AdvanceOrFinalizePredictedSlotAfterSkip() noexcept {
+  ++pred_next_slot_;
+  if (pred_next_slot_ < pred_extra_count_) {
+    pacer_.Arm(PredictedSlotTargetNs(pred_real_anchor_ns_, pred_next_slot_, pred_extra_count_));
+  } else {
+    ClearPredictedSchedule(true);
+    pacer_.Disarm();
+  }
+}
+
+void Doa4NativeGraphicsDriver::StandDownAndFlushPredictionOnUiThread() {
+  rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
+  FlushDeferredPostEvictionsOnUiThread();
+  backend_.ClearPredictedPresentOverride();
+  active_bundle_.Clear();
+  has_active_bundle_ = false;
+}
+
+void Doa4NativeGraphicsDriver::ReleaseFence(SDL_GPUFence*& fence) noexcept {
+  if (fence != nullptr) {
+    if (device_ != nullptr) {
+      SDL_ReleaseGPUFence(device_, fence);
+    }
+    fence = nullptr;
+  }
+}
+
+void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) noexcept {
+  if (!device_) {
+    real_fence_ = nullptr;
+    pred_fence_ = nullptr;
+    return;
+  }
+  if (real_fence_ != nullptr && SDL_QueryGPUFence(device_, real_fence_)) {
+    if (!real_fence_observed_) {
+      const double wall_ms = (now_ns >= real_submit_ns_)
+                                 ? static_cast<double>(now_ns - real_submit_ns_) * 1e-6
+                                 : 0.0;
+      budget_guard_.ObserveRealFrame(pred_real_cpu_ms_, wall_ms);
+      real_fence_observed_ = true;
+    }
+    ReleaseFence(real_fence_);
+  }
+  if (pred_fence_ != nullptr && SDL_QueryGPUFence(device_, pred_fence_)) {
+    if (!pred_fence_observed_) {
+      const double wall_ms = (now_ns >= pred_submit_ns_)
+                                 ? static_cast<double>(now_ns - pred_submit_ns_) * 1e-6
+                                 : 0.0;
+      budget_guard_.ObservePredFrame(pred_fence_cpu_ms_, wall_ms, pred_fence_extra_count_);
+      pred_fence_observed_ = true;
+    }
+    ReleaseFence(pred_fence_);
+  }
+}
+
+void Doa4NativeGraphicsDriver::ResetUnlockedStateOnUiThread() noexcept {
+  ClearPredictedSchedule(false);
+  deferred_post_evictions_.clear();
+  for (auto& slot : capture_slots_) {
+    slot.Reset();
+  }
+  partners_[0].clear();
+  partners_[1].clear();
+  partners_swap_[0] = UINT32_MAX;
+  partners_swap_[1] = UINT32_MAX;
+  view_cur_.clear();
+  view_prev_.clear();
+  active_bundle_.Clear();
+  has_active_bundle_ = false;
+  active_plan_ = {};
+  active_rt_scan_.Clear();
+  pred_const_patch_.Clear();
+  budget_guard_.Reset();
+  scene_span_ = {};
+  scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  pred_swap_counter_ = 0u;
+  pred_cur_swap_ = 0u;
+  pred_real_cpu_ms_ = 0.0;
+  real_submit_ns_ = 0;
+  real_fence_observed_ = false;
+  pred_submit_ns_ = 0;
+  pred_fence_observed_ = false;
+  pred_fence_extra_count_ = 1u;
+  pred_fence_cpu_ms_ = 0.0;
+  present_is_predicted_ = false;
+  present_had_real_frame_ = false;
+  last_present_was_predicted_ = false;
+  uf_fight_ticks_ = 0u;
+  uf_made_ = 0u;
+  uf_presented_ = 0u;
+  uf_late_ = 0u;
+  uf_busy_skip_ = 0u;
+  uf_acq_skip_ = 0u;
+  uf_cut_ = 0u;
+  uf_nocam_ = 0u;
+  uf_vsync_sd_ = 0u;
+  uf_rb_cancels_ = 0u;
+}
+
+void Doa4NativeGraphicsDriver::HandlePendingRollbackOnUiThread() {
+  const uint64_t epoch = rollback_epoch_.load(std::memory_order_acquire);
+  if (epoch == ui_seen_rollback_epoch_) {
+    return;
+  }
+  ui_seen_rollback_epoch_ = epoch;
+  pacer_.Disarm();
+  ClearPredictedSchedule(false);
+  ++uf_rb_cancels_;
+  const auto rate_choice = rex::gpu::unlocked::ChooseRate(applied_unlocked_rate_);
+  const uint32_t target_extra =
+      ComputeNativeTargetExtraPasses(rate_choice.rate, active_present_mode_, display_hz_);
+  budget_guard_.NoteRollbackDrain(pred_swap_counter_, target_extra);
+  FlushDeferredPostEvictionsOnUiThread();
+  backend_.ClearPredictedPresentOverride();
+  for (auto& slot : capture_slots_) {
+    slot.Reset();
+  }
+  partners_[0].clear();
+  partners_[1].clear();
+  partners_swap_[0] = UINT32_MAX;
+  partners_swap_[1] = UINT32_MAX;
+  active_plan_ = {};
+  active_rt_scan_.Clear();
+  pred_const_patch_.Clear();
+  active_bundle_.Clear();
+  has_active_bundle_ = false;
+  scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  last_present_was_predicted_ = false;
+  rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
+}
+
+void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_rate,
+                                                                 bool want_present_vsync) {
+  pacer_.Disarm();
+  ClearPredictedSchedule(false);
+  FlushDeferredPostEvictionsOnUiThread();
+  backend_.ReleasePredictedScratchRts();
+  active_bundle_.Clear();
+  has_active_bundle_ = false;
+  for (auto& slot : capture_slots_) {
+    slot.Reset();
+  }
+  partners_[0].clear();
+  partners_[1].clear();
+  partners_swap_[0] = UINT32_MAX;
+  partners_swap_[1] = UINT32_MAX;
+  active_plan_ = {};
+  active_rt_scan_.Clear();
+  pred_const_patch_.Clear();
+  ReleaseFence(real_fence_);
+  ReleaseFence(pred_fence_);
+  real_submit_ns_ = 0;
+  real_fence_observed_ = false;
+  pred_submit_ns_ = 0;
+  pred_fence_observed_ = false;
+  budget_guard_.Reset();
+  scene_span_ = {};
+  scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  last_present_was_predicted_ = false;
+  present_is_predicted_ = false;
+  present_had_real_frame_ = false;
+  applied_unlocked_rate_ = want_rate;
+  ApplyPresentModeOnUiThread(want_present_vsync);
+  rex::gpu::unlocked::SetActiveRate(want_rate);
+  rex::gpu::unlocked::SetStoodDown(want_rate != 60);
+  if (logged_backend_) {
+    REXLOG_INFO(
+        "[doa4][NATIVE] unlocked_rate updated: rate={} present_mode={} display_hz={:.1f}",
+        applied_unlocked_rate_, PresentModeName(active_present_mode_), display_hz_);
+  }
+}
+
+bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
+  if (!device_ || !window_ || !pred_schedule_active_ || !has_active_bundle_ ||
+      applied_unlocked_rate_ == 60) {
+    return false;
+  }
+  while (pred_schedule_active_) {
+    const int64_t eval_now_ns = SteadyNowNs();
+    const int64_t slot_target_ns =
+        PredictedSlotTargetNs(pred_real_anchor_ns_, pred_next_slot_, pred_extra_count_);
+    const int64_t slot_latest_ns =
+        PredictedSlotLatestNs(pred_real_anchor_ns_, pred_next_slot_, pred_extra_count_);
+    const int64_t est_pred_total_ns =
+        static_cast<int64_t>(std::max(0.0, budget_guard_.EstimatedPredTotalMs()) * 1e6);
+    const bool real_fence_pending = (real_fence_ != nullptr);
+    // Honor early-wake ordering: unrelated UI events waking before slot_target_ns must not skip
+    // this slot as kSkipBusyGpu solely because the prior predicted fence is still completing.
+    const bool prev_pred_fence_pending =
+        (eval_now_ns >= slot_target_ns) && (pred_fence_ != nullptr);
+
+    const NativeSlotDecision decision = DecidePredictedSlotAction(NativeSlotEvalInput{
+        /*has_pending_real_frame=*/false,
+        /*rollback_cancelled=*/rollback_epoch_.load(std::memory_order_acquire) !=
+            ui_seen_rollback_epoch_,
+        /*prev_pred_fence_pending=*/prev_pred_fence_pending,
+        /*real_fence_pending=*/real_fence_pending,
+        /*now_ns=*/eval_now_ns,
+        /*real_swap_ns=*/pred_real_swap_ns_,
+        /*slot_target_ns=*/slot_target_ns,
+        /*slot_latest_ns=*/slot_latest_ns,
+        /*est_pred_total_ns=*/est_pred_total_ns,
+    });
+
+    switch (decision) {
+      case NativeSlotDecision::kWait:
+        if (real_fence_pending && eval_now_ns >= slot_target_ns) {
+          pacer_.Arm(std::min<int64_t>(eval_now_ns + 1000000LL, slot_latest_ns));
+        } else {
+          pacer_.Arm(slot_target_ns);
+        }
+        return false;
+
+      case NativeSlotDecision::kSkipBusyGpu:
+        ++pred_tick_busy_skips_;
+        ++uf_busy_skip_;
+        AdvanceOrFinalizePredictedSlotAfterSkip();
+        return false;
+
+      case NativeSlotDecision::kSkipLate:
+        ++pred_tick_missed_;
+        ++uf_late_;
+        ++pred_next_slot_;
+        if (pred_next_slot_ >= pred_extra_count_) {
+          ClearPredictedSchedule(true);
+          pacer_.Disarm();
+          return false;
+        }
+        continue;
+
+      case NativeSlotDecision::kCancelPastGuard:
+        if (pred_next_slot_ < pred_extra_count_) {
+          const uint32_t rem = pred_extra_count_ - pred_next_slot_;
+          pred_tick_missed_ += rem;
+          uf_late_ += rem;
+          pred_next_slot_ = pred_extra_count_;
+        }
+        ClearPredictedSchedule(true);
+        pacer_.Disarm();
+        return false;
+
+      case NativeSlotDecision::kPreemptedByReal:
+        HandlePendingRollbackOnUiThread();
+        return false;
+
+      case NativeSlotDecision::kPresentNow: {
+        pacer_.Disarm();
+        in_present_ = true;
+        const auto pred_cpu_t0 = std::chrono::steady_clock::now();
+        cmd_ = SDL_AcquireGPUCommandBuffer(device_);
+        if (!cmd_) {
+          ++uf_acq_skip_;
+          ++pred_tick_missed_;
+          AdvanceOrFinalizePredictedSlotAfterSkip();
+          in_present_ = false;
+          return false;
+        }
+        swapchain_tex_ = nullptr;
+        swap_w_ = 0;
+        swap_h_ = 0;
+        // Latency Invariant #4: predicted sub-frames exclusively use non-blocking acquire.
+        const bool ok =
+            SDL_AcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_, &swap_w_, &swap_h_);
+        if (!IsSwapchainDrawable(ok, swapchain_tex_ != nullptr, swap_w_, swap_h_)) {
+          SDL_SubmitGPUCommandBuffer(cmd_);
+          cmd_ = nullptr;
+          swapchain_tex_ = nullptr;
+          swap_w_ = 0;
+          swap_h_ = 0;
+          ++uf_acq_skip_;
+          ++pred_tick_missed_;
+          AdvanceOrFinalizePredictedSlotAfterSkip();
+          in_present_ = false;
+          return false;
+        }
+        const float t = PredictedSlotFraction(pred_next_slot_, pred_extra_count_, env_override_t_);
+        const NativeCaptureSlot& cur_slot = capture_slots_[pred_cur_swap_ % 3u];
+        const NativeCaptureSlot& prev_slot = capture_slots_[(pred_cur_swap_ + 2u) % 3u];
+        PatchDrawConstantsForFraction(t, active_bundle_.d3d, cur_slot, prev_slot, active_plan_,
+                                      pred_const_patch_);
+        SDL_GPUCommandBuffer* pred_exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
+        if (!pred_exec_cmd) {
+          SDL_SubmitGPUCommandBuffer(cmd_);
+          cmd_ = nullptr;
+          swapchain_tex_ = nullptr;
+          swap_w_ = 0;
+          swap_h_ = 0;
+          ++uf_acq_skip_;
+          ++pred_tick_missed_;
+          AdvanceOrFinalizePredictedSlotAfterSkip();
+          in_present_ = false;
+          return false;
+        }
+        backend_.ExecutePredictedFrame(pred_exec_cmd, active_bundle_, pred_const_patch_,
+                                       active_rt_scan_);
+        if (!pred_exec_cmd) {
+          backend_.ClearPredictedPresentOverride();
+          SDL_SubmitGPUCommandBuffer(cmd_);
+          cmd_ = nullptr;
+          swapchain_tex_ = nullptr;
+          swap_w_ = 0;
+          swap_h_ = 0;
+          ++uf_acq_skip_;
+          ++pred_tick_missed_;
+          AdvanceOrFinalizePredictedSlotAfterSkip();
+          in_present_ = false;
+          return false;
+        }
+        SDL_SubmitGPUCommandBuffer(pred_exec_cmd);
+        const bool letterbox = compat_settings_.present_letterbox.Get();
+        const int32_t swap_fmt =
+            static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
+        if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt, letterbox,
+                                      GetPostEffect(), GetXboxGammaEnabled())) {
+          backend_.ClearPredictedPresentOverride();
+          SDL_SubmitGPUCommandBuffer(cmd_);
+          cmd_ = nullptr;
+          swapchain_tex_ = nullptr;
+          swap_w_ = 0;
+          swap_h_ = 0;
+          ++uf_acq_skip_;
+          ++pred_tick_missed_;
+          AdvanceOrFinalizePredictedSlotAfterSkip();
+          in_present_ = false;
+          return false;
+        }
+        const auto pred_cpu_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - pred_cpu_t0)
+                                     .count();
+        pred_fence_cpu_ms_ = static_cast<double>(pred_cpu_us > 0 ? pred_cpu_us : 0) * 1e-3;
+        present_is_predicted_ = true;
+        present_had_real_frame_ = false;
+        has_presented_once_ = true;
+        last_present_ns_ = SteadyNowNs();
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_submit_ns) {
+  if (!device_ || !window_ || applied_unlocked_rate_ == 60 || !has_active_bundle_) {
+    return;
+  }
+  const uint32_t swap = pred_swap_counter_++;
+  const uint64_t scene_now = env_force_scene_on_
+                                 ? rex::gpu::unlocked::PackScene(true, swap + 1u)
+                                 : rex::gpu::unlocked::ReadScene();
+  const bool gate_ok = rex::gpu::unlocked::SceneGate(scene_now, scene_prev_);
+  scene_prev_ = scene_now;
+
+  if (rex::gpu::unlocked::SceneAllows(scene_now)) {
+    BuildNativeCaptureSlot(
+        swap, active_bundle_.d3d,
+        [this](const Draw3DCmd& draw, uint64_t& vs_key, uint64_t& ps_key, uint32_t& used_mask) {
+          backend_.QueryDrawPredictionMeta(draw, vs_key, ps_key, used_mask);
+        },
+        capture_slots_[swap % 3u]);
+  } else {
+    capture_slots_[swap % 3u].Reset();
+  }
+
+  if (!gate_ok) {
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+
+  if (scene_span_.IsNewScene(swap)) {
+    budget_guard_.OnSceneEnter();
+  }
+  scene_span_.NoteFightSwap(swap);
+  ++uf_fight_ticks_;
+
+  RefreshDisplayHzOnUiThread();
+  if (ShouldStandDownForNativeVsync(active_present_mode_, display_hz_)) {
+    ++uf_vsync_sd_;
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+
+  const auto rate_choice = rex::gpu::unlocked::ChooseRate(applied_unlocked_rate_);
+  const uint32_t target_extra =
+      ComputeNativeTargetExtraPasses(rate_choice.rate, active_present_mode_, display_hz_);
+  const uint32_t allowed = budget_guard_.AllowedExtraPasses(target_extra);
+  if (allowed == 0u) {
+    budget_guard_.NoteSkipped();
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+
+  AnalyzeFrameStatefulRts(active_bundle_, active_rt_scan_);
+  if (active_rt_scan_.has_persistent_offscreen_load) {
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+
+  NativeCaptureSlot& cur_slot = capture_slots_[swap % 3u];
+  NativeCaptureSlot& prev_slot = capture_slots_[(swap + 2u) % 3u];
+  if (swap == 0u || prev_slot.swap != swap - 1u) {
+    partners_swap_[swap & 1u] = UINT32_MAX;
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+  const NativeCaptureSlot* prev2_ptr =
+      (swap >= 2u && capture_slots_[(swap + 1u) % 3u].swap == swap - 2u)
+          ? &capture_slots_[(swap + 1u) % 3u]
+          : nullptr;
+  const std::span<const uint32_t> prev_partners =
+      (partners_swap_[(swap + 1u) & 1u] == swap - 1u)
+          ? std::span<const uint32_t>(partners_[(swap + 1u) & 1u])
+          : std::span<const uint32_t>{};
+  std::vector<uint32_t>& cur_partners = partners_[swap & 1u];
+
+  BuildNativePredictedPlan(cur_slot, prev_slot, prev2_ptr, prev_partners, unlocked_damp_,
+                           pair_scratch_, cam_scratch_, view_cur_, view_prev_, cur_partners,
+                           active_plan_);
+  if (active_plan_.status != rex::gpu::unlocked::StandDown::kNone) {
+    partners_swap_[swap & 1u] = UINT32_MAX;
+    if (active_plan_.status == rex::gpu::unlocked::StandDown::kNoCamera) {
+      ++uf_nocam_;
+    } else if (active_plan_.status == rex::gpu::unlocked::StandDown::kCut) {
+      ++uf_cut_;
+    }
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+  partners_swap_[swap & 1u] = swap;
+
+  pred_schedule_active_ = true;
+  pred_extra_count_ = allowed;
+  pred_next_slot_ = 0u;
+  pred_tick_presented_ = 0u;
+  pred_tick_missed_ = 0u;
+  pred_tick_busy_skips_ = 0u;
+  pred_cur_swap_ = swap;
+  pred_real_anchor_ns_ = real_submit_ns;
+  budget_guard_.NoteSubmittedExtra(allowed);
+  rex::gpu::unlocked::SetStoodDown(false);
+  ++uf_made_;
+  pacer_.Arm(PredictedSlotTargetNs(real_submit_ns, 0u, allowed));
+}
+
 bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (!device_ || !window_) {
     return false;
   }
 
+  const int32_t want_rate =
+      NormalizeUnlockedRateValue(unlocked_rate_requested_.load(std::memory_order_acquire));
   const bool want_present_vsync = present_vsync_requested_.load(std::memory_order_acquire);
-  if (want_present_vsync != applied_present_vsync_) {
+  if (want_rate != applied_unlocked_rate_) {
+    ApplyUnlockedRateChangeOnUiThread(want_rate, want_present_vsync);
+  } else if (want_present_vsync != applied_present_vsync_) {
     ApplyPresentModeOnUiThread(want_present_vsync);
   }
+
+  const int64_t now_ns = SteadyNowNs();
+  HandlePendingRollbackOnUiThread();
+  PollGpuFencesNonBlocking(now_ns);
 
   const SDL_WindowFlags wf = SDL_GetWindowFlags(window_);
   const bool focused = (wf & SDL_WINDOW_INPUT_FOCUS) != 0;
@@ -734,7 +1422,6 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
   const bool cap_pending = capture_pending_.load(std::memory_order_acquire);
   const bool dirty_present = present_dirty_.exchange(false, std::memory_order_acq_rel);
-  const int64_t now_ns = SteadyNowNs();
   const int64_t elapsed_ns =
       has_presented_once_ ? (now_ns - last_present_ns_) : kFocusedIdlePresentIntervalNs;
   const NativePresentAction action = DecideNativePresentAction(NativePresentPolicyInput{
@@ -745,6 +1432,41 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       force_present_ || dirty_present,
       elapsed_ns,
   });
+
+  if (minimized || occluded) {
+    if (pred_schedule_active_ || has_active_bundle_ || !deferred_post_evictions_.empty()) {
+      pacer_.Disarm();
+      ClearPredictedSchedule(false);
+      FlushDeferredPostEvictionsOnUiThread();
+      backend_.ClearPredictedPresentOverride();
+      active_bundle_.Clear();
+      has_active_bundle_ = false;
+    }
+  } else if (has_guest_frames) {
+    // Latency Invariant #2: real 60 Hz frames always preempt predicted sub-frames.
+    if (pred_schedule_active_ || has_active_bundle_ || !deferred_post_evictions_.empty() ||
+        applied_unlocked_rate_ != 60) {
+      pacer_.Disarm();
+      ClearPredictedSchedule(true);
+      FlushDeferredPostEvictionsOnUiThread();
+      backend_.ClearPredictedPresentOverride();
+      active_bundle_.Clear();
+      has_active_bundle_ = false;
+    }
+  } else if (cap_pending || has_orphans) {
+    if (pred_schedule_active_ || has_active_bundle_ || !deferred_post_evictions_.empty()) {
+      pacer_.Disarm();
+      ClearPredictedSchedule(false);
+      FlushDeferredPostEvictionsOnUiThread();
+      backend_.ClearPredictedPresentOverride();
+      active_bundle_.Clear();
+      has_active_bundle_ = false;
+    }
+  } else if (pred_schedule_active_ && has_active_bundle_ && applied_unlocked_rate_ != 60) {
+    if (TryBeginPredictedPresent()) {
+      return true;
+    }
+  }
 
   if (action == NativePresentAction::kSkip) {
     if (minimized || occluded) {
@@ -810,6 +1532,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       backend_.ExecuteEvictionsOnly(local_orphans);
     }
     if (ShouldFoldExecuteIntoPresentCmd(shader_format_, local_frames.size())) {
+      const bool cap_pending_now = capture_pending_.load(std::memory_order_acquire);
+      const bool defer_evict = (applied_unlocked_rate_ != 60 && !cap_pending_now);
       cmd_ = SDL_AcquireGPUCommandBuffer(device_);
       if (!cmd_) {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -823,22 +1547,41 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       folded_into_cmd = true;
       PendingNativeFrame& f = local_frames[0];
       backend_.ExecuteFrame(cmd_, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
-                            f.post_evictions);
+                            f.post_evictions, defer_evict,
+                            defer_evict ? &deferred_post_evictions_ : nullptr);
       if (f.swap_ordinal != 0u) {
         last_executed_swap_ordinal_ = f.swap_ordinal;
       }
       if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
           !f.post_evictions.empty()) {
+        if (defer_evict) {
+          FlushDeferredPostEvictionsOnUiThread();
+          active_bundle_.Clear();
+          has_active_bundle_ = false;
+        }
         std::lock_guard<std::mutex> lock(frame_mutex_);
         pending_queue_.RestoreUnconsumedFront({}, std::move(f.tex_uploads),
                                               std::move(f.buf_uploads),
                                               std::move(f.pre_evictions),
                                               std::move(f.post_evictions));
+      } else if (defer_evict) {
+        if (cmd_ != nullptr) {
+          CaptureActiveBundleFromFrame(std::move(f.bundle));
+        } else {
+          FlushDeferredPostEvictionsOnUiThread();
+          active_bundle_.Clear();
+          has_active_bundle_ = false;
+        }
       }
       if (!cmd_) {
         folded_into_cmd = false;
       } else if (capture_pending_.load(std::memory_order_acquire)) {
         // Submit before readback so CapturePresentOutput/Readback* reads the frame just executed.
+        if (defer_evict) {
+          FlushDeferredPostEvictionsOnUiThread();
+          active_bundle_.Clear();
+          has_active_bundle_ = false;
+        }
         SDL_SubmitGPUCommandBuffer(cmd_);
         cmd_ = nullptr;
         folded_into_cmd = false;
@@ -855,6 +1598,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (!cmd_) {
     cmd_ = SDL_AcquireGPUCommandBuffer(device_);
     if (!cmd_) {
+      FlushDeferredPostEvictionsOnUiThread();
+      active_bundle_.Clear();
+      has_active_bundle_ = false;
       const uint64_t frames_after = backend_.FramesExecuted();
       if (frames_after > frames_before) {
         backend_frames_executed_.store(frames_after, std::memory_order_release);
@@ -884,10 +1630,16 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (acq_us > 5000u) {
     ++diag_acquire_gt5ms_;
   }
+  if (has_guest_frames && last_present_was_predicted_ && acq_us > 2000u) {
+    budget_guard_.NoteRealFrameAcquireStall(static_cast<double>(acq_us) * 1e-3);
+  }
   // Review Focus #1 guard: always submit an acquired command buffer even when the swapchain
   // texture is unavailable (e.g., minimized, zero-sized, or busy unfocused GPU) so SDL never leaks it.
   if (!IsSwapchainDrawable(ok, swapchain_tex_ != nullptr, swap_w_, swap_h_)) {
     ++diag_acquire_fails_;
+    FlushDeferredPostEvictionsOnUiThread();
+    active_bundle_.Clear();
+    has_active_bundle_ = false;
     SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
@@ -931,6 +1683,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (!folded_into_cmd) {
     ServicePendingCaptureOnUiThread();
   }
+  if (!has_guest_frames) {
+    backend_.ClearPredictedPresentOverride();
+  }
 
   const bool letterbox = compat_settings_.present_letterbox.Get();
   const int32_t swap_fmt = static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
@@ -945,6 +1700,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
 
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd_, &color_target, 1, nullptr);
     if (!pass) {
+      FlushDeferredPostEvictionsOnUiThread();
+      active_bundle_.Clear();
+      has_active_bundle_ = false;
       SDL_SubmitGPUCommandBuffer(cmd_);
       cmd_ = nullptr;
       swapchain_tex_ = nullptr;
@@ -981,6 +1739,13 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   has_presented_once_ = true;
   force_present_ = false;
   last_present_ns_ = SteadyNowNs();
+  present_is_predicted_ = false;
+  present_had_real_frame_ = (has_guest_frames && executed_delta > 0u);
+  if (present_had_real_frame_) {
+    pred_real_cpu_ms_ = static_cast<double>(work_us > 0 ? work_us : 0) * 1e-3;
+    const int64_t swap_ns = last_swap_steady_ns_.load(std::memory_order_acquire);
+    pred_real_swap_ns_ = (swap_ns > 0) ? swap_ns : now_ns;
+  }
   return true;
 }
 
@@ -1115,26 +1880,87 @@ void Doa4NativeGraphicsDriver::RenderOverlays(ImDrawData& draw_data) {
 void Doa4NativeGraphicsDriver::EndPresent() {
   in_present_ = false;
   if (!cmd_) {
+    present_is_predicted_ = false;
+    present_had_real_frame_ = false;
     return;
+  }
+  if (present_is_predicted_) {
+    // Latency Invariant #5: predicted sub-frames never emit LagPresentMark.
+    ReleaseFence(pred_fence_);
+    pred_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
+    pred_submit_ns_ = SteadyNowNs();
+    pred_fence_observed_ = false;
+    pred_fence_extra_count_ = pred_extra_count_;
+    cmd_ = nullptr;
+    swapchain_tex_ = nullptr;
+    swap_w_ = 0;
+    swap_h_ = 0;
+    present_swap_ordinal_ = 0u;
+    present_is_predicted_ = false;
+    present_had_real_frame_ = false;
+    last_present_was_predicted_ = true;
+    present_count_.fetch_add(1, std::memory_order_relaxed);
+    rex::gpu::unlocked::AddPresentedCount(1);
+    ++pred_tick_presented_;
+    ++uf_presented_;
+    ++pred_next_slot_;
+    if (pred_schedule_active_) {
+      if (pred_next_slot_ < pred_extra_count_) {
+        pacer_.Arm(PredictedSlotTargetNs(pred_real_anchor_ns_, pred_next_slot_, pred_extra_count_));
+      } else {
+        ClearPredictedSchedule(true);
+        pacer_.Disarm();
+      }
+    }
+    return;
+  }
+
+  const bool track_real_fence = (applied_unlocked_rate_ != 60 && present_had_real_frame_);
+  int64_t real_submit_ns = 0;
+  if (track_real_fence) {
+    ReleaseFence(real_fence_);
   }
   if (lag_marks_enabled_.load(std::memory_order_relaxed)) {
     rex::pace_stats::LagPresentMark mark{};
     mark.swap_index = present_swap_ordinal_;
     mark.flags = EncodeNativeLagPresentFlags(active_present_mode_);
     mark.qpc_before = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
-    SDL_SubmitGPUCommandBuffer(cmd_);
+    if (track_real_fence) {
+      real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
+      real_submit_ns = SteadyNowNs();
+    } else {
+      SDL_SubmitGPUCommandBuffer(cmd_);
+    }
     mark.qpc_after = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
     std::lock_guard<std::mutex> lock(lag_marks_mutex_);
     lag_marks_.Push(mark);
   } else {
-    SDL_SubmitGPUCommandBuffer(cmd_);
+    if (track_real_fence) {
+      real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
+      real_submit_ns = SteadyNowNs();
+    } else {
+      SDL_SubmitGPUCommandBuffer(cmd_);
+    }
   }
+  if (track_real_fence) {
+    real_submit_ns_ = real_submit_ns;
+    real_fence_observed_ = false;
+  }
+  const bool run_prepare = (track_real_fence && has_active_bundle_);
   cmd_ = nullptr;
   swapchain_tex_ = nullptr;
   swap_w_ = 0;
   swap_h_ = 0;
   present_swap_ordinal_ = 0u;
+  present_is_predicted_ = false;
+  present_had_real_frame_ = false;
+  last_present_was_predicted_ = false;
   present_count_.fetch_add(1, std::memory_order_relaxed);
+
+  // Latency Invariant #3: prediction preparation runs strictly after real-frame GPU submission.
+  if (run_prepare) {
+    PreparePredictionAfterRealPresent(real_submit_ns);
+  }
 }
 
 uint32_t Doa4NativeGraphicsDriver::RecordGuestSwap() noexcept {
@@ -1282,6 +2108,10 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  std::vector<EvictResourceCmd>&& evictions,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
+  if (discard) {
+    rollback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+    pacer_.Disarm();
+  }
   uint32_t swap_ordinal = 0u;
   const bool signal = ShouldSignalNativeFrame(discard, false);
   if (signal) {
@@ -1355,9 +2185,28 @@ void Doa4NativeGraphicsDriver::BindOrRefreshPresentVsync() {
   }
 }
 
+void Doa4NativeGraphicsDriver::RefreshDisplayHzOnUiThread() noexcept {
+  if (!window_) {
+    display_hz_ = 60.0f;
+    return;
+  }
+  const SDL_DisplayID display_id = SDL_GetDisplayForWindow(window_);
+  if (display_id == 0) {
+    display_hz_ = 60.0f;
+    return;
+  }
+  const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(display_id);
+  if (mode != nullptr && std::isfinite(mode->refresh_rate) && mode->refresh_rate > 0.0f) {
+    display_hz_ = mode->refresh_rate;
+  } else {
+    display_hz_ = 60.0f;
+  }
+}
+
 void Doa4NativeGraphicsDriver::ApplyPresentModeOnUiThread(bool present_vsync) {
   if (!device_ || !window_) {
     applied_present_vsync_ = present_vsync;
+    display_hz_ = 60.0f;
     return;
   }
   NativePresentModeSupport support{};
@@ -1365,8 +2214,8 @@ void Doa4NativeGraphicsDriver::ApplyPresentModeOnUiThread(bool present_vsync) {
       SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_IMMEDIATE);
   support.mailbox =
       SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_MAILBOX);
-  const NativePresentMode target =
-      ChooseNativePresentMode(present_vsync, support, present_mode_override_);
+  const NativePresentMode target = ChooseNativePresentModeForRate(
+      present_vsync, applied_unlocked_rate_ != 60, support, present_mode_override_);
 
   NativePresentMode applied = NativePresentMode::kVsync;
   if (SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
@@ -1381,12 +2230,15 @@ void Doa4NativeGraphicsDriver::ApplyPresentModeOnUiThread(bool present_vsync) {
                                         SDL_GPU_PRESENTMODE_VSYNC);
     applied = NativePresentMode::kVsync;
   }
+  RefreshDisplayHzOnUiThread();
   const bool changed = (applied != active_present_mode_) || (present_vsync != applied_present_vsync_);
   active_present_mode_ = applied;
   applied_present_vsync_ = present_vsync;
   if (logged_backend_ && changed) {
-    REXLOG_INFO("[doa4][NATIVE] present_mode updated: present_mode={} present_vsync={}",
-                PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false");
+    REXLOG_INFO(
+        "[doa4][NATIVE] present_mode updated: present_mode={} present_vsync={} display_hz={:.1f}",
+        PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false",
+        display_hz_);
   }
 }
 
@@ -1406,6 +2258,8 @@ void Doa4NativeGraphicsDriver::WakeUiLoop() noexcept {
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   has_surface_.store(false, std::memory_order_release);
   ui_wakeup_active_.store(false, std::memory_order_release);
+  pacer_.Stop();
+  rex::gpu::unlocked::SetStoodDown(true);
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     capture_shutdown_ = true;
@@ -1441,7 +2295,18 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   const uint64_t write_faults_total = write_faults_total_.exchange(0u, std::memory_order_relaxed);
   if (device_) {
     SDL_WaitForGPUIdle(device_);
+    ReleaseFence(real_fence_);
+    ReleaseFence(pred_fence_);
+    FlushDeferredPostEvictionsOnUiThread();
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
+    REXLOG_INFO(
+        "[doa4][NATIVE] unlocked: rate={} mode={} display_hz={:.1f} fight_ticks={} made={} "
+        "presented={} late={} busy_skip={} acq_skip={} cut={} nocam={} vsync_sd={} rb_cancels={} "
+        "skips={} stall_bumps={} late_bumps={} rb_bumps={} pred_exec={}",
+        applied_unlocked_rate_, PresentModeName(active_present_mode_), display_hz_, uf_fight_ticks_,
+        uf_made_, uf_presented_, uf_late_, uf_busy_skip_, uf_acq_skip_, uf_cut_, uf_nocam_,
+        uf_vsync_sd_, uf_rb_cancels_, budget_guard_.skips(), budget_guard_.stall_bumps(),
+        budget_guard_.late_bumps(), budget_guard_.rollback_bumps(), stats.pred_frames_executed);
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} draws_3d={} textures={} "
         "textures_unique={} tex_failed_cap={} tex_failed_gpu={} resolves={} depth_resolves={} "
@@ -1536,8 +2401,12 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
       SDL_ReleaseGPUTexture(device_, tex);
     }
   } else {
+    ReleaseFence(real_fence_);
+    ReleaseFence(pred_fence_);
+    deferred_post_evictions_.clear();
     backend_.Shutdown();
   }
+  ResetUnlockedStateOnUiThread();
   CaptureReset();
   backend_frames_executed_.store(0u, std::memory_order_release);
   timing_window_.Reset();
@@ -1621,6 +2490,18 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   }
 }
 
+void Doa4NativeGraphicsDriver::SetUnlockedFrameRate(int32_t rate) {
+  const int32_t normalized = NormalizeUnlockedRateValue(rate);
+  unlocked_rate_requested_.store(normalized, std::memory_order_release);
+  rex::gpu::unlocked::SetActiveRate(normalized);
+  present_dirty_.store(true, std::memory_order_release);
+  WakeUiLoop();
+}
+
+int32_t Doa4NativeGraphicsDriver::GetUnlockedFrameRate() const noexcept {
+  return unlocked_rate_requested_.load(std::memory_order_acquire);
+}
+
 void Doa4NativeGraphicsDriver::SetPostEffect(NativePostEffect effect) noexcept {
   post_effect_.store(static_cast<uint8_t>(effect), std::memory_order_relaxed);
   present_dirty_.store(true, std::memory_order_release);
@@ -1688,6 +2569,8 @@ uint64_t Doa4NativeGraphicsDriver::LagMarksDropped() const noexcept {
 
 rex::savestate::GpuDrain Doa4NativeGraphicsDriver::DrainGpu(rex::u32 timeout_ms) {
   (void)timeout_ms;
+  rollback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+  pacer_.Disarm();
   if (!device_) {
     return rex::savestate::GpuDrain::kNoGpu;
   }
@@ -1697,6 +2580,8 @@ rex::savestate::GpuDrain Doa4NativeGraphicsDriver::DrainGpu(rex::u32 timeout_ms)
 
 void Doa4NativeGraphicsDriver::BeginGpuDiscard() {
   gpu_discard_active_.store(true, std::memory_order_release);
+  rollback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
+  pacer_.Disarm();
 }
 
 void Doa4NativeGraphicsDriver::EndGpuDiscard() {
