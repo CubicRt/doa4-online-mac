@@ -1926,6 +1926,8 @@ class NativeResourcePool {
 
   size_t Count() const noexcept { return lru_.size(); }
   uint64_t Bytes() const noexcept { return total_bytes_; }
+  uint64_t MaxBytes() const noexcept { return max_bytes_; }
+  void SetMaxBytes(uint64_t max_bytes) noexcept { max_bytes_ = max_bytes; }
 
   std::optional<Handle> Acquire(const Key& key) {
     auto bit = buckets_.find(key);

@@ -2,6 +2,7 @@
 // Standalone C++23 header with zero SDL or SDK dependencies; POSIX-testable.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -201,6 +202,33 @@ constexpr bool ShouldEmitNativeFurShell(int32_t fur_mode, uint32_t shell_index) 
 // DC_LUT gamma ramp).
 constexpr bool ShouldUsePresentShader(NativePostEffect effect, bool xbox_gamma) noexcept {
   return effect != NativePostEffect::kNone || xbox_gamma;
+}
+
+// Returns true when full-dest or newly acquired resolve aliases should request SDL_GPU texture
+// cycling. On Vulkan (SPIR-V), SDL3 executes FIFO on a single queue and inserts layout/memory
+// barriers automatically (SDL_gpu_vulkan.c:6119), so disabling cycling avoids allocating duplicate
+// 5K VkImages inside VULKAN_INTERNAL_CycleActiveTexture. D3D12/Metal preserve full_dst || is_new.
+constexpr bool ShouldCycleResolveAlias(ShaderFormatKind format,
+                                       bool full_dst,
+                                       bool is_new) noexcept {
+  if (format == ShaderFormatKind::kSpirv) {
+    return false;
+  }
+  return full_dst || is_new;
+}
+
+// Returns true when a single queued Vulkan frame should execute directly on the swapchain-owning
+// present command buffer so VULKAN_Submit runs performCleanups every frame.
+constexpr bool ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind format,
+                                               size_t pending_frame_count) noexcept {
+  return format == ShaderFormatKind::kSpirv && pending_frame_count == 1u;
+}
+
+// Maximum idle pooled render-target bytes before recycled targets are immediately released.
+// Tightened on Vulkan to avoid pinning excess 64 MiB allocation slabs for unused scaled RTs.
+constexpr size_t MaxIdleRtPoolBytes(ShaderFormatKind format) noexcept {
+  return (format == ShaderFormatKind::kSpirv) ? (size_t{128u} * 1024u * 1024u)
+                                              : (size_t{512u} * 1024u * 1024u);
 }
 
 // Swapchain presentation decision for main-thread presentation (prevents redundant FXAA blits

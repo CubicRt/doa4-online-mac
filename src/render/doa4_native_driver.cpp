@@ -283,6 +283,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   }
 
   device_ = device;
+  shader_format_ = active_format;
   window_ = sdl_window;
   has_presented_once_ = false;
   was_window_active_ = false;
@@ -544,16 +545,8 @@ void Doa4NativeGraphicsDriver::DrainOrphanEvictionsOnUiThread() {
   }
 }
 
-void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
-  std::vector<PendingNativeFrame> local_frames;
-  std::vector<EvictResourceCmd> local_orphans;
-  {
-    std::lock_guard<std::mutex> lock(frame_mutex_);
-    pending_queue_.DrainAll(local_frames, local_orphans);
-  }
-  if (!local_orphans.empty()) {
-    backend_.ExecuteEvictionsOnly(local_orphans);
-  }
+void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
+    std::vector<PendingNativeFrame>& local_frames) {
   for (size_t i = 0u; i < local_frames.size(); ++i) {
     PendingNativeFrame& f = local_frames[i];
     // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
@@ -588,6 +581,19 @@ void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
       break;
     }
   }
+}
+
+void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
+  std::vector<PendingNativeFrame> local_frames;
+  std::vector<EvictResourceCmd> local_orphans;
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    pending_queue_.DrainAll(local_frames, local_orphans);
+  }
+  if (!local_orphans.empty()) {
+    backend_.ExecuteEvictionsOnly(local_orphans);
+  }
+  ExecuteDrainedFramesOnUiThread(local_frames);
 }
 
 bool Doa4NativeGraphicsDriver::BeginPresent() {
@@ -647,13 +653,79 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
 
   in_present_ = true;
-  cmd_ = SDL_AcquireGPUCommandBuffer(device_);
-  if (!cmd_) {
-    if (!focused) {
-      last_present_ns_ = now_ns;
+  const uint64_t frames_before = backend_.FramesExecuted();
+  int64_t pre_acquire_work_us = 0;
+  bool ran_pending_frames = false;
+  bool folded_into_cmd = false;
+
+  if ((has_guest_frames || has_orphans) && shader_format_ == ShaderFormatKind::kSpirv) {
+    // Execute single-frame Vulkan work on `cmd_` before acquiring the swapchain texture so any
+    // mid-frame split remains safe before swapchain acquire, and EndPresent()'s submit runs with
+    // swapchainRequested == true so VULKAN_Submit triggers performCleanups every frame.
+    const auto fold_t0 = std::chrono::steady_clock::now();
+    ran_pending_frames = true;
+    std::vector<PendingNativeFrame> local_frames;
+    std::vector<EvictResourceCmd> local_orphans;
+    {
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      pending_queue_.DrainAll(local_frames, local_orphans);
     }
-    in_present_ = false;
-    return false;
+    if (!local_orphans.empty()) {
+      backend_.ExecuteEvictionsOnly(local_orphans);
+    }
+    if (ShouldFoldExecuteIntoPresentCmd(shader_format_, local_frames.size())) {
+      cmd_ = SDL_AcquireGPUCommandBuffer(device_);
+      if (!cmd_) {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        pending_queue_.RestoreUnconsumedFront(std::move(local_frames), {}, {}, {}, {});
+        if (!focused) {
+          last_present_ns_ = now_ns;
+        }
+        in_present_ = false;
+        return false;
+      }
+      folded_into_cmd = true;
+      PendingNativeFrame& f = local_frames[0];
+      backend_.ExecuteFrame(cmd_, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
+                            f.post_evictions);
+      if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
+          !f.post_evictions.empty()) {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        pending_queue_.RestoreUnconsumedFront({}, std::move(f.tex_uploads),
+                                              std::move(f.buf_uploads),
+                                              std::move(f.pre_evictions),
+                                              std::move(f.post_evictions));
+      }
+      if (!cmd_) {
+        folded_into_cmd = false;
+      } else if (capture_pending_.load(std::memory_order_acquire)) {
+        // Submit before readback so CapturePresentOutput/Readback* reads the frame just executed.
+        SDL_SubmitGPUCommandBuffer(cmd_);
+        cmd_ = nullptr;
+        folded_into_cmd = false;
+        ServicePendingCaptureOnUiThread();
+      }
+    } else if (!local_frames.empty()) {
+      ExecuteDrainedFramesOnUiThread(local_frames);
+    }
+    pre_acquire_work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                              std::chrono::steady_clock::now() - fold_t0)
+                              .count();
+  }
+
+  if (!cmd_) {
+    cmd_ = SDL_AcquireGPUCommandBuffer(device_);
+    if (!cmd_) {
+      const uint64_t frames_after = backend_.FramesExecuted();
+      if (frames_after > frames_before) {
+        backend_frames_executed_.store(frames_after, std::memory_order_release);
+      }
+      if (!focused) {
+        last_present_ns_ = now_ns;
+      }
+      in_present_ = false;
+      return false;
+    }
   }
 
   swapchain_tex_ = nullptr;
@@ -673,15 +745,16 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     swap_w_ = 0;
     swap_h_ = 0;
     if (cap_pending) {
-      const uint64_t frames_before = backend_.FramesExecuted();
-      ExecutePendingFramesOnUiThread();
-      const uint64_t frames_after = backend_.FramesExecuted();
-      if (frames_after > frames_before) {
-        backend_frames_executed_.store(frames_after, std::memory_order_release);
+      if (!ran_pending_frames) {
+        ExecutePendingFramesOnUiThread();
       }
       ServicePendingCaptureOnUiThread();
-    } else if (has_orphans) {
+    } else if (has_orphans && !ran_pending_frames) {
       DrainOrphanEvictionsOnUiThread();
+    }
+    const uint64_t frames_after = backend_.FramesExecuted();
+    if (frames_after > frames_before) {
+      backend_frames_executed_.store(frames_after, std::memory_order_release);
     }
     if (!focused) {
       last_present_ns_ = now_ns;
@@ -691,15 +764,18 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
 
   const auto present_work_t0 = std::chrono::steady_clock::now();
-  const uint64_t frames_before = backend_.FramesExecuted();
 
-  if (has_guest_frames || has_orphans) {
+  if ((has_guest_frames || has_orphans) && !ran_pending_frames) {
     ExecutePendingFramesOnUiThread();
   }
 
   // Service any cross-thread CaptureGuestOutput request right after ExecuteFrame and before
   // BlitToSwapchain / RenderOverlays so the newest guest frame is captured with zero overlays.
-  ServicePendingCaptureOnUiThread();
+  // Skip when `cmd_` still holds unsubmitted folded Vulkan work; the next WaitForFrame tick
+  // services the pending capture immediately after EndPresent() submits `cmd_`.
+  if (!folded_into_cmd) {
+    ServicePendingCaptureOnUiThread();
+  }
 
   const bool letterbox = compat_settings_.present_letterbox.Get();
   const int32_t swap_fmt = static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
@@ -734,7 +810,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     backend_frames_executed_.store(frames_after, std::memory_order_release);
   }
   const auto present_work_t1 = std::chrono::steady_clock::now();
-  const int64_t work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+  const int64_t work_us = pre_acquire_work_us +
+                          std::chrono::duration_cast<std::chrono::microseconds>(
                               present_work_t1 - present_work_t0)
                               .count();
   const int64_t present_now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1223,6 +1300,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     SDL_DestroyGPUDevice(device_);
     device_ = nullptr;
   }
+  shader_format_ = ShaderFormatKind::kDxbc;
 
   surface_w_ = 0;
   surface_h_ = 0;

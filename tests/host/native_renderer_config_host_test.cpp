@@ -3,6 +3,7 @@
 
 #include "render/doa4_native_config.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 
@@ -27,6 +28,7 @@ using doa4::native_render::DefaultShaderFormat;
 using doa4::native_render::IsNativeDriverName;
 using doa4::native_render::IsSwapchainDrawable;
 using doa4::native_render::kDriverName;
+using doa4::native_render::MaxIdleRtPoolBytes;
 using doa4::native_render::NativePostEffect;
 using doa4::native_render::NormalizeNativeFurMode;
 using doa4::native_render::Platform;
@@ -34,7 +36,9 @@ using doa4::native_render::PresentRect;
 using doa4::native_render::RenderExtent;
 using doa4::native_render::ResolveNativeShaderFormat;
 using doa4::native_render::ShaderFormatKind;
+using doa4::native_render::ShouldCycleResolveAlias;
 using doa4::native_render::ShouldEmitNativeFurShell;
+using doa4::native_render::ShouldFoldExecuteIntoPresentCmd;
 using doa4::native_render::ShouldShutdownImGuiBackend;
 using doa4::native_render::ShouldStanddownUnlockedFps;
 using doa4::native_render::ShouldUsePresentShader;
@@ -136,6 +140,31 @@ static_assert(ShouldUsePresentShader(NativePostEffect::kFxaa, false));
 static_assert(ShouldUsePresentShader(NativePostEffect::kFxaa, true));
 static_assert(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, false));
 static_assert(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, true));
+
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, false));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, false));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, true));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, true));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, false));
+static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, false));
+static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, true));
+static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, true));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, false));
+static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, true, false));
+static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, true));
+
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 0u));
+static_assert(ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 1u));
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 2u));
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 5u));
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kDxbc, 0u));
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kDxbc, 1u));
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kDxbc, 2u));
+static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kMsl, 1u));
+
+static_assert(MaxIdleRtPoolBytes(ShaderFormatKind::kSpirv) == size_t{128u} * 1024u * 1024u);
+static_assert(MaxIdleRtPoolBytes(ShaderFormatKind::kDxbc) == size_t{512u} * 1024u * 1024u);
+static_assert(MaxIdleRtPoolBytes(ShaderFormatKind::kMsl) == size_t{512u} * 1024u * 1024u);
 
 void TestIsNativeDriverName() {
   CHECK(kDriverName == "doa4_native");
@@ -451,6 +480,46 @@ void TestShouldUsePresentShader() {
   CHECK(ShouldUsePresentShader(NativePostEffect::kFxaaExtreme, true));
 }
 
+void TestVulkanVramPolicy() {
+  // Vulkan (SPIR-V) executes FIFO with SDL3 layout/memory barriers, so resolve alias passes
+  // never cycle duplicate 5K VkImages; D3D12 (DXBC) and Metal (MSL) preserve full_dst || is_new.
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, false));
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, false));
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, true));
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, true));
+
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, false));
+  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, false));
+  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, true));
+  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, true));
+
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, false));
+  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, true, false));
+  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, true));
+  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, true, true));
+
+  // Only single-frame Vulkan execution folds onto the swapchain-owning present command buffer.
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 0u));
+  CHECK(ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 1u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 2u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 8u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kDxbc, 0u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kDxbc, 1u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kDxbc, 2u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kMsl, 0u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kMsl, 1u));
+  CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kMsl, 2u));
+
+  // Idle RT pool cap is tightened on Vulkan to limit pinned 64 MiB allocation slabs.
+  const size_t vk_cap = MaxIdleRtPoolBytes(ShaderFormatKind::kSpirv);
+  const size_t d3d_cap = MaxIdleRtPoolBytes(ShaderFormatKind::kDxbc);
+  const size_t msl_cap = MaxIdleRtPoolBytes(ShaderFormatKind::kMsl);
+  CHECK(vk_cap == size_t{128u} * 1024u * 1024u);
+  CHECK(d3d_cap == size_t{512u} * 1024u * 1024u);
+  CHECK(msl_cap == size_t{512u} * 1024u * 1024u);
+  CHECK(vk_cap < d3d_cap);
+}
+
 }  // namespace
 
 int main() {
@@ -467,6 +536,7 @@ int main() {
   TestPresentPacingPoolTrimAndPooledRtInitOps();
   TestNativeCompatGuestSettings();
   TestShouldUsePresentShader();
+  TestVulkanVramPolicy();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

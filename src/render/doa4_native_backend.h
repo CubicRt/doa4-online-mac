@@ -101,8 +101,9 @@ class Doa4NativeBackend {
                             std::vector<uint64_t>& out_vb_keys,
                             std::vector<uint64_t>& out_ib_keys);
 
-  // May submit and replace `cmd` mid-frame to stay below SDL3 D3D12's descriptor heap limits;
-  // callers must pass a dedicated non-swapchain command buffer and submit it if non-null on return.
+  // On D3D12, may submit and replace `cmd` mid-frame to stay below SDL3's descriptor heap limits;
+  // callers must pass a non-swapchain command buffer (before acquiring any swapchain texture on
+  // it) and submit or reuse `cmd` if non-null on return.
   void ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                     const NativeFrameBundle& bundle,
                     std::vector<TextureUploadCmd>& tex_uploads,

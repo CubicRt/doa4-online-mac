@@ -224,6 +224,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   };
 
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
+  void ExecuteDrainedFramesOnUiThread(std::vector<PendingNativeFrame>& local_frames);
   void ExecutePendingFramesOnUiThread();
   void DrainOrphanEvictionsOnUiThread();
   void ServicePendingCaptureOnUiThread();
@@ -231,6 +232,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void ReleaseSurfaceResources();
 
   SDL_GPUDevice* device_ = nullptr;
+  ShaderFormatKind shader_format_ = ShaderFormatKind::kDxbc;
   SDL_Window* window_ = nullptr;
   SDL_GPUCommandBuffer* cmd_ = nullptr;
   SDL_GPUTexture* swapchain_tex_ = nullptr;

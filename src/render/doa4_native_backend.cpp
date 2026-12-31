@@ -1413,6 +1413,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   shader_format_ = shader_format;
   const char* gpu_driver = SDL_GetGPUDeviceDriver(device_);
   is_d3d12_ = (gpu_driver != nullptr && std::strcmp(gpu_driver, "direct3d12") == 0);
+  rt_pool_.SetMaxBytes(static_cast<uint64_t>(MaxIdleRtPoolBytes(shader_format_)));
   render_w_ = render_w;
   render_h_ = render_h;
 
@@ -3965,6 +3966,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     if (!cmd) {
       return false;
     }
+    // Vulkan grows descriptor pools dynamically per layout; only D3D12 has fixed per-CB limits.
+    if (!is_d3d12_) {
+      return true;
+    }
     if (cmd_samplers_used + add_samplers <= kMaxSamplersPerCmd &&
         cmd_views_used + add_views <= kMaxViewsPerCmd) {
       cmd_samplers_used += add_samplers;
@@ -4372,7 +4377,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                  ? SDL_GPU_LOADOP_DONT_CARE
                                  : (depth_alias_new ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD);
                 ct.store_op = SDL_GPU_STOREOP_STORE;
-                ct.cycle = full_dst || depth_alias_new;
+                ct.cycle = ShouldCycleResolveAlias(shader_format_, full_dst, depth_alias_new);
                 SDL_GPURenderPass* rpass = SDL_BeginGPURenderPass(cmd, &ct, 1u, nullptr);
                 if (rpass) {
                   SDL_BindGPUGraphicsPipeline(rpass, pipe);
@@ -4466,7 +4471,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                   (active_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
                   (src_w == dst_w && src_h == dst_h);
               blit.filter = use_nearest ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
-              blit.cycle = full_dst || alias_new;
+              blit.cycle = ShouldCycleResolveAlias(shader_format_, full_dst, alias_new);
               if (!ensure_cmd_descriptors(1u, 1u)) {
                 break;
               }
