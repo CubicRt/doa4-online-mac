@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -119,7 +120,10 @@ bool IsGuestRangeReadable(const uint8_t* base, uint32_t guest_addr, size_t byte_
   const uint8_t* const end_last = rex::memory::GuestPtr<const uint8_t*>(
       non_const_base, guest_addr + static_cast<uint32_t>(byte_len - 1u));
   // Reject ranges crossing a guest virtual/physical host-offset boundary.
-  if (static_cast<size_t>(end_last - start) != byte_len - 1u) {
+  const uintptr_t start_addr = reinterpret_cast<uintptr_t>(start);
+  const uintptr_t end_last_addr = reinterpret_cast<uintptr_t>(end_last);
+  if (end_last_addr < start_addr ||
+      static_cast<size_t>(end_last_addr - start_addr) != byte_len - 1u) {
     return false;
   }
   const uint8_t* cur = start;
@@ -157,11 +161,48 @@ bool IsGuestRangeReadable(const uint8_t* base, uint32_t guest_addr, size_t byte_
       return false;
     }
     const size_t page_off = reinterpret_cast<uintptr_t>(cur) & (page_size - 1u);
-    const size_t remaining = static_cast<size_t>(end - cur);
+    const size_t remaining =
+        static_cast<size_t>(reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(cur));
     cur += std::min<size_t>(remaining, page_size - page_off);
   }
   return true;
 #endif
+}
+
+struct GammaRampValidCache {
+  std::mutex mutex;
+  const uint8_t* base = nullptr;
+  uint32_t ramp_addr = 0u;
+  uint64_t epoch = 0u;
+};
+
+GammaRampValidCache& GetGammaRampValidCache() {
+  static GammaRampValidCache cache;
+  return cache;
+}
+
+bool IsGammaRampReadableCached(const uint8_t* base, uint32_t ramp) noexcept {
+  if (base == nullptr || ramp == 0u) {
+    return false;
+  }
+  const uint64_t epoch = doa4::native_render::CaptureProtectEpoch();
+  GammaRampValidCache& cache = GetGammaRampValidCache();
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.base == base && cache.ramp_addr == ramp && cache.epoch == epoch) {
+      return true;
+    }
+  }
+  if (!IsGuestRangeReadable(base, ramp, doa4::native_render::kXboxGammaRampBytes)) {
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.base = base;
+    cache.ramp_addr = ramp;
+    cache.epoch = epoch;
+  }
+  return true;
 }
 
 }  // namespace
@@ -176,7 +217,7 @@ REX_HOOK_RAW(sub_82761560) {
     return;
   }
   const uint32_t ramp = ctx.r4.u32;
-  if (IsGuestRangeReadable(base, ramp, doa4::native_render::kXboxGammaRampBytes)) {
+  if (IsGammaRampReadableCached(base, ramp)) {
     const uint8_t* const ramp_ptr = rex::memory::GuestPtr<const uint8_t*>(base, ramp);
     drv->UpdateXboxGammaRamp(ramp_ptr, doa4::native_render::kXboxGammaRampBytes);
   }
@@ -387,8 +428,12 @@ REX_HOOK_RAW(sub_82791BD8) {
   const uint32_t protect_bits = ctx.r5.u32;
   __imp__sub_82791BD8(ctx, base);
   constexpr uint32_t kXPageWritableMask = 0x04u | 0x08u | 0x40u | 0x80u;
-  if (region_size != 0u && (protect_bits & kXPageWritableMask) != 0u) {
-    doa4::native_render::CaptureMemoryProtectChanged(base, guest_va, region_size);
+  if (region_size != 0u) {
+    if ((protect_bits & kXPageWritableMask) != 0u) {
+      doa4::native_render::CaptureMemoryProtectChanged(base, guest_va, region_size);
+    } else {
+      doa4::native_render::CaptureBumpProtectEpoch();
+    }
   }
 }
 

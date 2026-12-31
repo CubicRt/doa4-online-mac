@@ -19,6 +19,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#endif
+
 #include "render/doa4_native_2d.h"
 
 namespace doa4::native_render {
@@ -1610,6 +1614,188 @@ class PhysicalDirtyPageTracker {
   std::atomic<uint64_t> soft_dirty_gen_{0u};
   uint32_t soft_watch_frames_ = 0u;
 };
+
+// Coarse 1 MiB refcounted occupancy mask covering the 512 MiB Xbox 360 physical RAM window.
+// Exact per-bucket refcounts guarantee overlapping insertions/erasures never clear a live bit
+// or leave a stale bit behind.
+class PhysSpanMask512 {
+ public:
+  static constexpr uint32_t kPhysicalMemorySize = 0x20000000u;
+  static constexpr uint32_t kBucketShift = 20u;
+  static constexpr uint32_t kBucketCount = 512u;
+  static constexpr uint32_t kWordCount = 8u;
+
+  void Clear() noexcept {
+    std::memset(bits_, 0, sizeof(bits_));
+    std::memset(counts_, 0, sizeof(counts_));
+  }
+
+  bool Empty() const noexcept {
+    uint64_t any = 0u;
+    for (uint32_t w = 0u; w < kWordCount; ++w) {
+      any |= bits_[w];
+    }
+    return any == 0u;
+  }
+
+  void AddSpan(uint32_t start, uint32_t end) noexcept {
+    uint32_t first = 0u;
+    uint32_t last = 0u;
+    if (!ComputeBucketBounds(start, end, first, last)) {
+      return;
+    }
+    for (uint32_t b = first; b <= last; ++b) {
+      if (counts_[b] == 0u) {
+        bits_[b >> 6u] |= (uint64_t{1u} << (b & 63u));
+      }
+      ++counts_[b];
+    }
+  }
+
+  void RemoveSpan(uint32_t start, uint32_t end) noexcept {
+    uint32_t first = 0u;
+    uint32_t last = 0u;
+    if (!ComputeBucketBounds(start, end, first, last)) {
+      return;
+    }
+    for (uint32_t b = first; b <= last; ++b) {
+      if (counts_[b] > 0u) {
+        --counts_[b];
+        if (counts_[b] == 0u) {
+          bits_[b >> 6u] &= ~(uint64_t{1u} << (b & 63u));
+        }
+      }
+    }
+  }
+
+  bool Overlaps(uint32_t start, uint32_t end) const noexcept {
+    uint32_t first = 0u;
+    uint32_t last = 0u;
+    if (!ComputeBucketBounds(start, end, first, last)) {
+      return false;
+    }
+    const uint32_t first_word = first >> 6u;
+    const uint32_t last_word = last >> 6u;
+    for (uint32_t w = first_word; w <= last_word; ++w) {
+      const uint32_t lo = (w == first_word) ? (first & 63u) : 0u;
+      const uint32_t hi = (w == last_word) ? (last & 63u) : 63u;
+      const uint64_t mask = (~uint64_t{0u} >> (63u - (hi - lo))) << lo;
+      if ((bits_[w] & mask) != 0u) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  static bool ComputeBucketBounds(uint32_t start,
+                                  uint32_t end,
+                                  uint32_t& out_first,
+                                  uint32_t& out_last) noexcept {
+    if (start >= end || start >= kPhysicalMemorySize) {
+      return false;
+    }
+    const uint32_t clamped_end = std::min<uint32_t>(end, kPhysicalMemorySize);
+    if (clamped_end <= start) {
+      return false;
+    }
+    out_first = start >> kBucketShift;
+    out_last = (clamped_end - 1u) >> kBucketShift;
+    return true;
+  }
+
+  uint64_t bits_[kWordCount]{};
+  uint32_t counts_[kBucketCount]{};
+};
+
+// Direct-mapped epoch-tagged cache for validated 4 KiB guest pages.
+// Any protect/destroy/reset epoch bump invalidates every slot in O(1).
+class GuestPageValidationCache {
+ public:
+  static constexpr uint32_t kPageShift = 12u;
+  static constexpr uint32_t kSlots = 512u;
+
+  void Clear() noexcept { std::memset(slots_, 0, sizeof(slots_)); }
+
+  bool IsPageValid(uint32_t page_idx, uint64_t epoch) const noexcept {
+    if (page_idx == std::numeric_limits<uint32_t>::max()) {
+      return false;
+    }
+    const Slot& s = slots_[page_idx & (kSlots - 1u)];
+    return s.page_plus_one == (page_idx + 1u) && s.epoch == epoch;
+  }
+
+  void MarkPageValid(uint32_t page_idx, uint64_t epoch) noexcept {
+    if (page_idx == std::numeric_limits<uint32_t>::max()) {
+      return;
+    }
+    Slot& s = slots_[page_idx & (kSlots - 1u)];
+    s.page_plus_one = page_idx + 1u;
+    s.epoch = epoch;
+  }
+
+ private:
+  struct Slot {
+    uint32_t page_plus_one = 0u;
+    uint32_t pad = 0u;
+    uint64_t epoch = 0u;
+  };
+
+  Slot slots_[kSlots]{};
+};
+
+// Copies big-endian float words in a single pass from guest_be into both raw BE cache and
+// host-endian LE float destination. Preserves exact NaN, -0.0f, inf, and subnormal bit patterns.
+inline void CopyBeFloatsToLeAndSaveRaw(const uint8_t* guest_be,
+                                       uint32_t* last_raw_be,
+                                       float* dst_le,
+                                       uint32_t float_count) noexcept {
+  uint32_t i = 0u;
+#if defined(__SSSE3__)
+  const __m128i bswap_mask =
+      _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+  for (; i + 4u <= float_count; i += 4u) {
+    const __m128i raw = _mm_loadu_si128(
+        reinterpret_cast<const __m128i*>(guest_be + static_cast<size_t>(i) * 4u));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(last_raw_be + i), raw);
+    const __m128i swapped = _mm_shuffle_epi8(raw, bswap_mask);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_le + i), swapped);
+  }
+#else
+  for (; i + 4u <= float_count; i += 4u) {
+    uint32_t r[4]{};
+    std::memcpy(r, guest_be + static_cast<size_t>(i) * 4u, sizeof(r));
+    std::memcpy(last_raw_be + i, r, sizeof(r));
+    uint32_t s[4] = {std::byteswap(r[0]), std::byteswap(r[1]), std::byteswap(r[2]),
+                     std::byteswap(r[3])};
+    std::memcpy(dst_le + i, s, sizeof(s));
+  }
+#endif
+  for (; i < float_count; ++i) {
+    uint32_t r = 0u;
+    std::memcpy(&r, guest_be + static_cast<size_t>(i) * 4u, sizeof(r));
+    last_raw_be[i] = r;
+    const uint32_t s = std::byteswap(r);
+    std::memcpy(dst_le + i, &s, sizeof(s));
+  }
+}
+
+// Fast memcmp short-circuit; on mismatch, performs a single read pass over guest_be updating
+// both last_raw_be (raw BE words) and dst_le (host-endian floats). Returns true iff changed.
+inline bool SnapshotBeFloatsIfChanged(const uint8_t* guest_be,
+                                      uint32_t* last_raw_be,
+                                      float* dst_le,
+                                      uint32_t float_count) noexcept {
+  if (float_count == 0u || guest_be == nullptr || last_raw_be == nullptr || dst_le == nullptr) {
+    return false;
+  }
+  if (std::memcmp(guest_be, last_raw_be, static_cast<size_t>(float_count) * sizeof(uint32_t)) ==
+      0) {
+    return false;
+  }
+  CopyBeFloatsToLeAndSaveRaw(guest_be, last_raw_be, dst_le, float_count);
+  return true;
+}
 
 // Pure telemetry formatting helpers (POSIX-testable).
 constexpr double ComputeNativeExecCpuMs(uint64_t exec_cpu_us_total,

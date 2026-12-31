@@ -108,6 +108,8 @@ constexpr uint32_t kGlobalScreenTextureIndex = 0x8357A140u;  // uint (0 or 1)
 
 std::atomic<uint64_t> g_capture_tex_failed{0u};
 std::atomic<uint32_t> g_capture_tex_fail_logged{0u};
+std::atomic<uint64_t> g_protect_epoch{1u};
+std::atomic<bool> g_pending_immediate_draw_active{false};
 std::atomic<bool> g_low_spec_shadows{true};
 std::atomic<bool> g_low_spec_dof{true};
 std::atomic<bool> g_low_spec_bloom{true};
@@ -327,6 +329,11 @@ struct CaptureState {
   std::unordered_map<uint64_t, CachedTexSpan> uploaded_tex_keys{};
   std::unordered_map<uint64_t, CachedVbSpan> uploaded_vb_keys{};
   std::unordered_map<uint64_t, CachedIbEntry> uploaded_ib_keys{};
+  PhysSpanMask512 tex_span_mask{};
+  PhysSpanMask512 vb_span_mask{};
+  PhysSpanMask512 ib_span_mask{};
+  GuestPageValidationCache page_validation_cache{};
+  Draw3DCmd draw3d_scratch{};
   std::unordered_map<uint64_t, ActiveBufVersion> active_vb_version{};
   std::unordered_map<uint64_t, ActiveBufVersion> active_ib_version{};
   uint64_t frame_counter = 0u;
@@ -361,6 +368,11 @@ struct CaptureState {
   std::vector<uint64_t> evicted_tex_scratch{};
   std::vector<uint64_t> evicted_vb_scratch{};
   std::vector<uint64_t> evicted_ib_scratch{};
+  std::vector<uint32_t> dirty_tex_phys_scratch{};
+  std::vector<uint32_t> pre_evict_vb_phys_scratch{};
+  std::vector<uint32_t> dirty_small_vb_phys_scratch{};
+  std::vector<uint32_t> pre_evict_ib_phys_scratch{};
+  std::vector<uint32_t> dirty_small_ib_phys_scratch{};
   std::unordered_map<uint32_t, ShaderUsageSummary> registered_shaders{};
   std::unordered_set<uint32_t> dirty_tex_addrs{};
   std::unordered_set<uint32_t> known_rt_addrs{};
@@ -537,11 +549,132 @@ void EraseEntriesForPhys(TMap& map, uint32_t phys_base) {
   }
 }
 
-void EraseEntriesForTexPhys(std::unordered_map<uint64_t, CachedTexSpan>& map, uint32_t phys_base) {
-  for (auto it = map.begin(); it != map.end();) {
+void SortAndUniqueU32(std::vector<uint32_t>& v) noexcept {
+  if (v.size() > 1u) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+  }
+}
+
+bool AnyRangeOverlapsMask(const PhysSpanMask512& mask,
+                          const std::vector<std::pair<uint32_t, uint32_t>>& ranges) noexcept {
+  for (const auto& r : ranges) {
+    if (mask.Overlaps(r.first, r.second)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AddTexSpansLocked(CaptureState& state, const CachedTexSpan& s) noexcept {
+  state.tex_span_mask.AddSpan(s.start, s.end);
+  if (s.mip_end > s.mip_start) {
+    state.tex_span_mask.AddSpan(s.mip_start, s.mip_end);
+  }
+}
+
+void RemoveTexSpansLocked(CaptureState& state, const CachedTexSpan& s) noexcept {
+  state.tex_span_mask.RemoveSpan(s.start, s.end);
+  if (s.mip_end > s.mip_start) {
+    state.tex_span_mask.RemoveSpan(s.mip_start, s.mip_end);
+  }
+}
+
+template <typename MapIter>
+MapIter EraseTexKeyIterLocked(CaptureState& state, MapIter it) {
+  RemoveTexSpansLocked(state, it->second);
+  return state.uploaded_tex_keys.erase(it);
+}
+
+std::pair<std::unordered_map<uint64_t, CachedTexSpan>::iterator, bool> InsertOrAssignTexKeyLocked(
+    CaptureState& state,
+    uint64_t key,
+    const CachedTexSpan& span) {
+  if (auto existing = state.uploaded_tex_keys.find(key);
+      existing != state.uploaded_tex_keys.end()) {
+    RemoveTexSpansLocked(state, existing->second);
+    existing->second = span;
+    AddTexSpansLocked(state, span);
+    return {existing, false};
+  }
+  AddTexSpansLocked(state, span);
+  return state.uploaded_tex_keys.emplace(key, span);
+}
+
+void EraseTexKeyLocked(CaptureState& state, uint64_t key) {
+  if (auto it = state.uploaded_tex_keys.find(key); it != state.uploaded_tex_keys.end()) {
+    EraseTexKeyIterLocked(state, it);
+  }
+}
+
+void EraseEntriesForTexPhysLocked(CaptureState& state, uint32_t phys_base) {
+  if (state.tex_span_mask.Empty()) {
+    return;
+  }
+  for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
     if (it->second.phys_base == phys_base ||
         (it->second.mip_phys_base != 0u && it->second.mip_phys_base == phys_base)) {
-      it = map.erase(it);
+      it = EraseTexKeyIterLocked(state, it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+template <typename MapIter>
+MapIter EraseVbKeyIterLocked(CaptureState& state, MapIter it) {
+  state.vb_span_mask.RemoveSpan(it->second.start, it->second.end);
+  return state.uploaded_vb_keys.erase(it);
+}
+
+void EmplaceOrAssignVbKeyLocked(CaptureState& state, uint64_t key, const CachedVbSpan& span) {
+  if (auto existing = state.uploaded_vb_keys.find(key); existing != state.uploaded_vb_keys.end()) {
+    state.vb_span_mask.RemoveSpan(existing->second.start, existing->second.end);
+    existing->second = span;
+    state.vb_span_mask.AddSpan(span.start, span.end);
+    return;
+  }
+  state.vb_span_mask.AddSpan(span.start, span.end);
+  state.uploaded_vb_keys.emplace(key, span);
+}
+
+void EraseEntriesForVbPhysLocked(CaptureState& state, uint32_t phys_base) {
+  if (state.vb_span_mask.Empty()) {
+    return;
+  }
+  for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+    if (it->second.phys_base == phys_base) {
+      it = EraseVbKeyIterLocked(state, it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+template <typename MapIter>
+MapIter EraseIbKeyIterLocked(CaptureState& state, MapIter it) {
+  state.ib_span_mask.RemoveSpan(it->second.start, it->second.end);
+  return state.uploaded_ib_keys.erase(it);
+}
+
+void EmplaceOrAssignIbKeyLocked(CaptureState& state, uint64_t key, const CachedIbEntry& entry) {
+  if (auto existing = state.uploaded_ib_keys.find(key); existing != state.uploaded_ib_keys.end()) {
+    state.ib_span_mask.RemoveSpan(existing->second.start, existing->second.end);
+    existing->second = entry;
+    state.ib_span_mask.AddSpan(entry.start, entry.end);
+    return;
+  }
+  state.ib_span_mask.AddSpan(entry.start, entry.end);
+  state.uploaded_ib_keys.emplace(key, entry);
+}
+
+void EraseEntriesForIbPhysLocked(CaptureState& state, uint32_t phys_base) {
+  if (state.ib_span_mask.Empty()) {
+    return;
+  }
+  for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+    if (it->second.phys_base == phys_base) {
+      it = EraseIbKeyIterLocked(state, it);
     } else {
       ++it;
     }
@@ -695,14 +828,14 @@ void DrainBackendEvictionsLocked(CaptureState& state) {
     return;
   }
   for (uint64_t key : state.evicted_tex_scratch) {
-    state.uploaded_tex_keys.erase(key);
+    EraseTexKeyLocked(state, key);
   }
   if (!state.evicted_vb_scratch.empty()) {
     std::unordered_set<uint64_t> affected_base_keys;
     for (uint64_t key : state.evicted_vb_scratch) {
       if (auto it = state.uploaded_vb_keys.find(key); it != state.uploaded_vb_keys.end()) {
         affected_base_keys.insert(it->second.base_key);
-        state.uploaded_vb_keys.erase(it);
+        EraseVbKeyIterLocked(state, it);
       }
     }
     if (!affected_base_keys.empty() && !state.active_vb_version.empty()) {
@@ -723,7 +856,7 @@ void DrainBackendEvictionsLocked(CaptureState& state) {
     for (uint64_t key : state.evicted_ib_scratch) {
       if (auto it = state.uploaded_ib_keys.find(key); it != state.uploaded_ib_keys.end()) {
         affected_base_keys.insert(it->second.base_key);
-        state.uploaded_ib_keys.erase(it);
+        EraseIbKeyIterLocked(state, it);
       }
     }
     if (!affected_base_keys.empty() && !state.active_ib_version.empty()) {
@@ -806,11 +939,24 @@ void UpsertPendingBufUploadLocked(CaptureState& state, BufferUploadCmd&& upload)
   }
 }
 
-uint32_t ReadTexBaseFlush(uint8_t* base, uint32_t tex_addr, uint32_t slot, const char* ctx) noexcept {
+uint32_t ReadTexBaseFlush(CaptureState& state,
+                          uint8_t* base,
+                          uint32_t tex_addr,
+                          uint32_t slot,
+                          const char* ctx) noexcept {
+  static_assert((kTexBaseFlushOffset & 3u) == 0u);
   if ((tex_addr & 3u) == 0u &&
-      tex_addr <= std::numeric_limits<uint32_t>::max() - kTexBaseFlushOffset &&
-      doa4::sdk::IsGuestMapped(tex_addr + kTexBaseFlushOffset, 4u, false)) {
-    return LoadBeU32(rex::memory::GuestPtr(base, tex_addr + kTexBaseFlushOffset));
+      tex_addr <= std::numeric_limits<uint32_t>::max() - (kTexBaseFlushOffset + 3u)) {
+    const uint32_t read_addr = tex_addr + kTexBaseFlushOffset;
+    const uint32_t page_idx = read_addr >> GuestPageValidationCache::kPageShift;
+    const uint64_t epoch = CaptureProtectEpoch();
+    if (state.page_validation_cache.IsPageValid(page_idx, epoch)) {
+      return LoadBeU32(rex::memory::GuestPtr(base, read_addr));
+    }
+    if (doa4::sdk::IsGuestMapped(read_addr, 4u, false)) {
+      state.page_validation_cache.MarkPageValid(page_idx, epoch);
+      return LoadBeU32(rex::memory::GuestPtr(base, read_addr));
+    }
   }
   static std::atomic<uint32_t> s_bad_tex_ptr_logs{0u};
   if (s_bad_tex_ptr_logs.fetch_add(1u, std::memory_order_relaxed) < kMaxCaptureTexFailLogs) {
@@ -1058,73 +1204,79 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       }
     }
   }
-  std::unordered_set<uint32_t> dirty_tex_phys;
-  for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
-    const bool base_overlap = it->second.start < end && it->second.end > start;
-    const bool mip_overlap =
-        it->second.mip_end > it->second.mip_start &&
-        it->second.mip_start < end && it->second.mip_end > start;
-    if (base_overlap || mip_overlap) {
-      state.telemetry.dirty_tex_count += 1u;
-      const uint32_t evict_phys =
-          (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
-      if (evict_phys != 0u) {
-        dirty_tex_phys.insert(evict_phys);
+  state.dirty_tex_phys_scratch.clear();
+  if (state.tex_span_mask.Overlaps(start, end)) {
+    for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
+      const bool base_overlap = it->second.start < end && it->second.end > start;
+      const bool mip_overlap =
+          it->second.mip_end > it->second.mip_start &&
+          it->second.mip_start < end && it->second.mip_end > start;
+      if (base_overlap || mip_overlap) {
+        state.telemetry.dirty_tex_count += 1u;
+        const uint32_t evict_phys =
+            (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
+        if (evict_phys != 0u) {
+          state.dirty_tex_phys_scratch.push_back(evict_phys);
+        }
+        it = EraseTexKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_tex_keys.erase(it);
-    } else {
-      ++it;
     }
-  }
-  for (uint32_t phys_base : dirty_tex_phys) {
-    if (state.frame_referenced_tex_phys.contains(phys_base) ||
-        state.pending_post_evict_tex_phys.contains(phys_base)) {
-      state.pending_post_evict_tex_phys.insert(phys_base);
-    } else {
-      EraseEntriesForTexPhys(state.uploaded_tex_keys, phys_base);
-      ErasePendingTexUploadsForPhysLocked(state, phys_base);
-      state.pending_evictions.push_back(
-          EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
+    SortAndUniqueU32(state.dirty_tex_phys_scratch);
+    for (uint32_t phys_base : state.dirty_tex_phys_scratch) {
+      if (state.frame_referenced_tex_phys.contains(phys_base) ||
+          state.pending_post_evict_tex_phys.contains(phys_base)) {
+        state.pending_post_evict_tex_phys.insert(phys_base);
+      } else {
+        EraseEntriesForTexPhysLocked(state, phys_base);
+        ErasePendingTexUploadsForPhysLocked(state, phys_base);
+        state.pending_evictions.push_back(
+            EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
+      }
     }
   }
 
-  std::unordered_set<uint32_t> pre_evict_vb_phys;
-  std::unordered_set<uint32_t> dirty_small_vb_phys;
-  for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
-    if (it->second.start < end && it->second.end > start) {
-      const uint64_t key = it->first;
-      const uint32_t phys_base = it->second.phys_base;
-      const uint64_t base_key = it->second.base_key;
-      const uint32_t vb_bytes =
-          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (vb_bytes > state.telemetry.max_dirty_vb_bytes) {
-        state.telemetry.max_dirty_vb_bytes = vb_bytes;
-      }
-      if (vb_bytes > kMaxStreamingVbBytes) {
-        state.telemetry.dirty_vb_over_cap_count += 1u;
-      } else if (phys_base != 0u && vb_bytes > 0u) {
-        dirty_small_vb_phys.insert(phys_base);
-      }
-      const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
-      const bool referenced = key_ref ||
-                              (phys_base != 0u &&
-                               (state.frame_referenced_vb_phys.contains(phys_base) ||
-                                state.pending_post_evict_vb_phys.contains(phys_base)));
-      if (referenced) {
-        // Preserve any upload already referenced this frame by versioning the next upload
-        // and scheduling a post-render eviction so temporary versions never leak in vb_cache_.
-        if (key_ref || HasPendingBufUploadLocked(state, key, false)) {
-          state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+  state.pre_evict_vb_phys_scratch.clear();
+  state.dirty_small_vb_phys_scratch.clear();
+  if (state.vb_span_mask.Overlaps(start, end)) {
+    for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+      if (it->second.start < end && it->second.end > start) {
+        const uint64_t key = it->first;
+        const uint32_t phys_base = it->second.phys_base;
+        const uint64_t base_key = it->second.base_key;
+        const uint32_t vb_bytes =
+            (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+        if (vb_bytes > state.telemetry.max_dirty_vb_bytes) {
+          state.telemetry.max_dirty_vb_bytes = vb_bytes;
         }
-        if (phys_base != 0u) {
-          state.pending_post_evict_vb_phys.insert(phys_base);
+        if (vb_bytes > kMaxStreamingVbBytes) {
+          state.telemetry.dirty_vb_over_cap_count += 1u;
+        } else if (phys_base != 0u && vb_bytes > 0u) {
+          state.dirty_small_vb_phys_scratch.push_back(phys_base);
         }
-      } else if (phys_base != 0u) {
-        pre_evict_vb_phys.insert(phys_base);
+        const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
+        const bool referenced = key_ref ||
+                                (phys_base != 0u &&
+                                 (state.frame_referenced_vb_phys.contains(phys_base) ||
+                                  state.pending_post_evict_vb_phys.contains(phys_base)));
+        if (referenced) {
+          // Preserve any upload already referenced this frame by versioning the next upload
+          // and scheduling a post-render eviction so temporary versions never leak in vb_cache_.
+          if (key_ref || HasPendingBufUploadLocked(state, key, false)) {
+            state.active_vb_version[base_key] =
+                ActiveBufVersion{phys_base, state.next_buf_version++};
+          }
+          if (phys_base != 0u) {
+            state.pending_post_evict_vb_phys.insert(phys_base);
+          }
+        } else if (phys_base != 0u) {
+          state.pre_evict_vb_phys_scratch.push_back(phys_base);
+        }
+        it = EraseVbKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_vb_keys.erase(it);
-    } else {
-      ++it;
     }
   }
   if (!state.recent_soft_evicted_vbs.empty()) {
@@ -1133,55 +1285,60 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
         it = state.recent_soft_evicted_vbs.erase(it);
       } else if (it->second.start < end && it->second.end > start) {
-        dirty_small_vb_phys.insert(it->first);
+        state.dirty_small_vb_phys_scratch.push_back(it->first);
         it = state.recent_soft_evicted_vbs.erase(it);
       } else {
         ++it;
       }
     }
   }
-  for (uint32_t phys_base : dirty_small_vb_phys) {
+  SortAndUniqueU32(state.dirty_small_vb_phys_scratch);
+  for (uint32_t phys_base : state.dirty_small_vb_phys_scratch) {
     RecordVbDirtyAndMaybePromoteLocked(state, phys_base);
   }
-  for (uint32_t phys_base : pre_evict_vb_phys) {
-    EraseEntriesForPhys(state.uploaded_vb_keys, phys_base);
+  SortAndUniqueU32(state.pre_evict_vb_phys_scratch);
+  for (uint32_t phys_base : state.pre_evict_vb_phys_scratch) {
+    EraseEntriesForVbPhysLocked(state, phys_base);
     EraseEntriesForPhys(state.active_vb_version, phys_base);
     ErasePendingBufUploadsForPhysLocked(state, phys_base, false);
     state.pending_evictions.push_back(
         EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys_base, true});
   }
 
-  std::unordered_set<uint32_t> pre_evict_ib_phys;
-  std::unordered_set<uint32_t> dirty_small_ib_phys;
-  for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
-    if (it->second.start < end && it->second.end > start) {
-      state.telemetry.dirty_ib_count += 1u;
-      const uint64_t key = it->first;
-      const uint32_t phys_base = it->second.phys_base;
-      const uint64_t base_key = it->second.base_key;
-      const uint32_t ib_bytes =
-          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (phys_base != 0u && ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
-        dirty_small_ib_phys.insert(phys_base);
-      }
-      const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
-      const bool referenced = key_ref ||
-                              (phys_base != 0u &&
-                               (state.frame_referenced_ib_phys.contains(phys_base) ||
-                                state.pending_post_evict_ib_phys.contains(phys_base)));
-      if (referenced) {
-        if (key_ref || HasPendingBufUploadLocked(state, key, true)) {
-          state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+  state.pre_evict_ib_phys_scratch.clear();
+  state.dirty_small_ib_phys_scratch.clear();
+  if (state.ib_span_mask.Overlaps(start, end)) {
+    for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+      if (it->second.start < end && it->second.end > start) {
+        state.telemetry.dirty_ib_count += 1u;
+        const uint64_t key = it->first;
+        const uint32_t phys_base = it->second.phys_base;
+        const uint64_t base_key = it->second.base_key;
+        const uint32_t ib_bytes =
+            (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+        if (phys_base != 0u && ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
+          state.dirty_small_ib_phys_scratch.push_back(phys_base);
         }
-        if (phys_base != 0u) {
-          state.pending_post_evict_ib_phys.insert(phys_base);
+        const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
+        const bool referenced = key_ref ||
+                                (phys_base != 0u &&
+                                 (state.frame_referenced_ib_phys.contains(phys_base) ||
+                                  state.pending_post_evict_ib_phys.contains(phys_base)));
+        if (referenced) {
+          if (key_ref || HasPendingBufUploadLocked(state, key, true)) {
+            state.active_ib_version[base_key] =
+                ActiveBufVersion{phys_base, state.next_buf_version++};
+          }
+          if (phys_base != 0u) {
+            state.pending_post_evict_ib_phys.insert(phys_base);
+          }
+        } else if (phys_base != 0u) {
+          state.pre_evict_ib_phys_scratch.push_back(phys_base);
         }
-      } else if (phys_base != 0u) {
-        pre_evict_ib_phys.insert(phys_base);
+        it = EraseIbKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_ib_keys.erase(it);
-    } else {
-      ++it;
     }
   }
   if (!state.recent_soft_evicted_ibs.empty()) {
@@ -1190,18 +1347,20 @@ void InvalidatePhysSpanLocked(CaptureState& state, uint32_t phys_start, uint32_t
       if (state.frame_counter > it->second.evicted_frame + kSoftEvictedTtlFrames) {
         it = state.recent_soft_evicted_ibs.erase(it);
       } else if (it->second.start < end && it->second.end > start) {
-        dirty_small_ib_phys.insert(it->first);
+        state.dirty_small_ib_phys_scratch.push_back(it->first);
         it = state.recent_soft_evicted_ibs.erase(it);
       } else {
         ++it;
       }
     }
   }
-  for (uint32_t phys_base : dirty_small_ib_phys) {
+  SortAndUniqueU32(state.dirty_small_ib_phys_scratch);
+  for (uint32_t phys_base : state.dirty_small_ib_phys_scratch) {
     RecordIbDirtyAndMaybePromoteLocked(state, phys_base);
   }
-  for (uint32_t phys_base : pre_evict_ib_phys) {
-    EraseEntriesForPhys(state.uploaded_ib_keys, phys_base);
+  SortAndUniqueU32(state.pre_evict_ib_phys_scratch);
+  for (uint32_t phys_base : state.pre_evict_ib_phys_scratch) {
+    EraseEntriesForIbPhysLocked(state, phys_base);
     EraseEntriesForPhys(state.active_ib_version, phys_base);
     ErasePendingBufUploadsForPhysLocked(state, phys_base, true);
     state.pending_evictions.push_back(
@@ -1229,26 +1388,29 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
   const bool referenced = phys_base != 0u &&
                           (state.frame_referenced_ib_phys.contains(phys_base) ||
                            state.pending_post_evict_ib_phys.contains(phys_base));
-  for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
-    if (it->second.phys_base == phys_base) {
-      erased_any = true;
-      state.telemetry.dirty_ib_count += 1u;
-      const uint64_t key = it->first;
-      const uint64_t base_key = it->second.base_key;
-      const uint32_t ib_bytes =
-          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
-        any_small_ib = true;
-      }
-      if (referenced) {
-        if (it->second.last_ref_epoch == state.ref_epoch ||
-            HasPendingBufUploadLocked(state, key, true)) {
-          state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+  if (!state.ib_span_mask.Empty()) {
+    for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+      if (it->second.phys_base == phys_base) {
+        erased_any = true;
+        state.telemetry.dirty_ib_count += 1u;
+        const uint64_t key = it->first;
+        const uint64_t base_key = it->second.base_key;
+        const uint32_t ib_bytes =
+            (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+        if (ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
+          any_small_ib = true;
         }
+        if (referenced) {
+          if (it->second.last_ref_epoch == state.ref_epoch ||
+              HasPendingBufUploadLocked(state, key, true)) {
+            state.active_ib_version[base_key] =
+                ActiveBufVersion{phys_base, state.next_buf_version++};
+          }
+        }
+        it = EraseIbKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_ib_keys.erase(it);
-    } else {
-      ++it;
     }
   }
   if (phys_base != 0u) {
@@ -1279,84 +1441,90 @@ void InvalidateIbByPhysLocked(CaptureState& state, uint32_t phys_base) {
 void ApplyDirtyWatchRangesLocked(CaptureState& state,
                                  const std::vector<std::pair<uint32_t, uint32_t>>& dirty_ranges,
                                  bool allow_stream_promotion) {
-  std::unordered_set<uint32_t> dirty_tex_phys;
-  for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
-    const bool base_dirty = PhysicalDirtyPageTracker::RangesOverlapAny(
-        it->second.start, it->second.end, dirty_ranges);
-    const bool mip_dirty =
-        (it->second.mip_end > it->second.mip_start) &&
-        PhysicalDirtyPageTracker::RangesOverlapAny(it->second.mip_start, it->second.mip_end,
-                                                   dirty_ranges);
-    if (base_dirty || mip_dirty) {
-      state.telemetry.dirty_tex_count += 1u;
-      const uint32_t evict_phys =
-          (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
-      if (evict_phys != 0u) {
-        dirty_tex_phys.insert(evict_phys);
+  state.dirty_tex_phys_scratch.clear();
+  if (AnyRangeOverlapsMask(state.tex_span_mask, dirty_ranges)) {
+    for (auto it = state.uploaded_tex_keys.begin(); it != state.uploaded_tex_keys.end();) {
+      const bool base_dirty = PhysicalDirtyPageTracker::RangesOverlapAny(
+          it->second.start, it->second.end, dirty_ranges);
+      const bool mip_dirty =
+          (it->second.mip_end > it->second.mip_start) &&
+          PhysicalDirtyPageTracker::RangesOverlapAny(it->second.mip_start, it->second.mip_end,
+                                                     dirty_ranges);
+      if (base_dirty || mip_dirty) {
+        state.telemetry.dirty_tex_count += 1u;
+        const uint32_t evict_phys =
+            (it->second.phys_base != 0u) ? it->second.phys_base : it->second.mip_phys_base;
+        if (evict_phys != 0u) {
+          state.dirty_tex_phys_scratch.push_back(evict_phys);
+        }
+        it = EraseTexKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_tex_keys.erase(it);
-    } else {
-      ++it;
     }
-  }
-  for (uint32_t phys_base : dirty_tex_phys) {
-    if (state.frame_referenced_tex_phys.contains(phys_base) ||
-        state.pending_post_evict_tex_phys.contains(phys_base)) {
-      state.pending_post_evict_tex_phys.insert(phys_base);
-    } else {
-      EraseEntriesForTexPhys(state.uploaded_tex_keys, phys_base);
-      ErasePendingTexUploadsForPhysLocked(state, phys_base);
-      state.pending_evictions.push_back(
-          EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
+    SortAndUniqueU32(state.dirty_tex_phys_scratch);
+    for (uint32_t phys_base : state.dirty_tex_phys_scratch) {
+      if (state.frame_referenced_tex_phys.contains(phys_base) ||
+          state.pending_post_evict_tex_phys.contains(phys_base)) {
+        state.pending_post_evict_tex_phys.insert(phys_base);
+      } else {
+        EraseEntriesForTexPhysLocked(state, phys_base);
+        ErasePendingTexUploadsForPhysLocked(state, phys_base);
+        state.pending_evictions.push_back(
+            EvictResourceCmd{EvictResourceCmd::Kind::kTextureAddr, phys_base, true});
+      }
     }
   }
 
-  std::unordered_set<uint32_t> pre_evict_vb_phys;
-  std::unordered_set<uint32_t> dirty_small_vb_phys;
-  for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
-    if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
-                                                   dirty_ranges)) {
-      const uint64_t key = it->first;
-      const uint32_t phys_base = it->second.phys_base;
-      const uint64_t base_key = it->second.base_key;
-      const uint32_t vb_bytes =
-          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (vb_bytes > state.telemetry.max_dirty_vb_bytes) {
-        state.telemetry.max_dirty_vb_bytes = vb_bytes;
-      }
-      if (vb_bytes > kMaxStreamingVbBytes) {
-        state.telemetry.dirty_vb_over_cap_count += 1u;
-      } else if (phys_base != 0u && vb_bytes > 0u) {
-        if (allow_stream_promotion) {
-          dirty_small_vb_phys.insert(phys_base);
-        } else {
-          auto [rit, rinserted] = state.recent_soft_evicted_vbs.emplace(
-              phys_base, SoftEvictedSpan{it->second.start, it->second.end, state.frame_counter});
-          if (!rinserted) {
-            rit->second.start = std::min(rit->second.start, it->second.start);
-            rit->second.end = std::max(rit->second.end, it->second.end);
-            rit->second.evicted_frame = state.frame_counter;
+  state.pre_evict_vb_phys_scratch.clear();
+  state.dirty_small_vb_phys_scratch.clear();
+  if (AnyRangeOverlapsMask(state.vb_span_mask, dirty_ranges)) {
+    for (auto it = state.uploaded_vb_keys.begin(); it != state.uploaded_vb_keys.end();) {
+      if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                     dirty_ranges)) {
+        const uint64_t key = it->first;
+        const uint32_t phys_base = it->second.phys_base;
+        const uint64_t base_key = it->second.base_key;
+        const uint32_t vb_bytes =
+            (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+        if (vb_bytes > state.telemetry.max_dirty_vb_bytes) {
+          state.telemetry.max_dirty_vb_bytes = vb_bytes;
+        }
+        if (vb_bytes > kMaxStreamingVbBytes) {
+          state.telemetry.dirty_vb_over_cap_count += 1u;
+        } else if (phys_base != 0u && vb_bytes > 0u) {
+          if (allow_stream_promotion) {
+            state.dirty_small_vb_phys_scratch.push_back(phys_base);
+          } else {
+            auto [rit, rinserted] = state.recent_soft_evicted_vbs.emplace(
+                phys_base, SoftEvictedSpan{it->second.start, it->second.end, state.frame_counter});
+            if (!rinserted) {
+              rit->second.start = std::min(rit->second.start, it->second.start);
+              rit->second.end = std::max(rit->second.end, it->second.end);
+              rit->second.evicted_frame = state.frame_counter;
+            }
           }
         }
-      }
-      const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
-      const bool referenced = key_ref ||
-                              (phys_base != 0u &&
-                               (state.frame_referenced_vb_phys.contains(phys_base) ||
-                                state.pending_post_evict_vb_phys.contains(phys_base)));
-      if (referenced) {
-        if (key_ref || HasPendingBufUploadLocked(state, key, false)) {
-          state.active_vb_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
+        const bool referenced = key_ref ||
+                                (phys_base != 0u &&
+                                 (state.frame_referenced_vb_phys.contains(phys_base) ||
+                                  state.pending_post_evict_vb_phys.contains(phys_base)));
+        if (referenced) {
+          if (key_ref || HasPendingBufUploadLocked(state, key, false)) {
+            state.active_vb_version[base_key] =
+                ActiveBufVersion{phys_base, state.next_buf_version++};
+          }
+          if (phys_base != 0u) {
+            state.pending_post_evict_vb_phys.insert(phys_base);
+          }
+        } else if (phys_base != 0u) {
+          state.pre_evict_vb_phys_scratch.push_back(phys_base);
         }
-        if (phys_base != 0u) {
-          state.pending_post_evict_vb_phys.insert(phys_base);
-        }
-      } else if (phys_base != 0u) {
-        pre_evict_vb_phys.insert(phys_base);
+        it = EraseVbKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_vb_keys.erase(it);
-    } else {
-      ++it;
     }
   }
   if (allow_stream_promotion && !state.recent_soft_evicted_vbs.empty()) {
@@ -1366,66 +1534,71 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
         it = state.recent_soft_evicted_vbs.erase(it);
       } else if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
                                                             dirty_ranges)) {
-        dirty_small_vb_phys.insert(it->first);
+        state.dirty_small_vb_phys_scratch.push_back(it->first);
         it = state.recent_soft_evicted_vbs.erase(it);
       } else {
         ++it;
       }
     }
   }
-  for (uint32_t phys_base : dirty_small_vb_phys) {
+  SortAndUniqueU32(state.dirty_small_vb_phys_scratch);
+  for (uint32_t phys_base : state.dirty_small_vb_phys_scratch) {
     RecordVbDirtyAndMaybePromoteLocked(state, phys_base);
   }
-  for (uint32_t phys_base : pre_evict_vb_phys) {
-    EraseEntriesForPhys(state.uploaded_vb_keys, phys_base);
+  SortAndUniqueU32(state.pre_evict_vb_phys_scratch);
+  for (uint32_t phys_base : state.pre_evict_vb_phys_scratch) {
+    EraseEntriesForVbPhysLocked(state, phys_base);
     EraseEntriesForPhys(state.active_vb_version, phys_base);
     ErasePendingBufUploadsForPhysLocked(state, phys_base, false);
     state.pending_evictions.push_back(
         EvictResourceCmd{EvictResourceCmd::Kind::kVertexBufPhys, phys_base, true});
   }
 
-  std::unordered_set<uint32_t> pre_evict_ib_phys;
-  std::unordered_set<uint32_t> dirty_small_ib_phys;
-  for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
-    if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
-                                                   dirty_ranges)) {
-      state.telemetry.dirty_ib_count += 1u;
-      const uint64_t key = it->first;
-      const uint32_t phys_base = it->second.phys_base;
-      const uint64_t base_key = it->second.base_key;
-      const uint32_t ib_bytes =
-          (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
-      if (phys_base != 0u && ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
-        if (allow_stream_promotion) {
-          dirty_small_ib_phys.insert(phys_base);
-        } else {
-          auto [rit, rinserted] = state.recent_soft_evicted_ibs.emplace(
-              phys_base, SoftEvictedSpan{it->second.start, it->second.end, state.frame_counter});
-          if (!rinserted) {
-            rit->second.start = std::min(rit->second.start, it->second.start);
-            rit->second.end = std::max(rit->second.end, it->second.end);
-            rit->second.evicted_frame = state.frame_counter;
+  state.pre_evict_ib_phys_scratch.clear();
+  state.dirty_small_ib_phys_scratch.clear();
+  if (AnyRangeOverlapsMask(state.ib_span_mask, dirty_ranges)) {
+    for (auto it = state.uploaded_ib_keys.begin(); it != state.uploaded_ib_keys.end();) {
+      if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
+                                                     dirty_ranges)) {
+        state.telemetry.dirty_ib_count += 1u;
+        const uint64_t key = it->first;
+        const uint32_t phys_base = it->second.phys_base;
+        const uint64_t base_key = it->second.base_key;
+        const uint32_t ib_bytes =
+            (it->second.end > it->second.start) ? (it->second.end - it->second.start) : 0u;
+        if (phys_base != 0u && ib_bytes > 0u && ib_bytes <= kMaxStreamingIbBytes) {
+          if (allow_stream_promotion) {
+            state.dirty_small_ib_phys_scratch.push_back(phys_base);
+          } else {
+            auto [rit, rinserted] = state.recent_soft_evicted_ibs.emplace(
+                phys_base, SoftEvictedSpan{it->second.start, it->second.end, state.frame_counter});
+            if (!rinserted) {
+              rit->second.start = std::min(rit->second.start, it->second.start);
+              rit->second.end = std::max(rit->second.end, it->second.end);
+              rit->second.evicted_frame = state.frame_counter;
+            }
           }
         }
-      }
-      const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
-      const bool referenced = key_ref ||
-                              (phys_base != 0u &&
-                               (state.frame_referenced_ib_phys.contains(phys_base) ||
-                                state.pending_post_evict_ib_phys.contains(phys_base)));
-      if (referenced) {
-        if (key_ref || HasPendingBufUploadLocked(state, key, true)) {
-          state.active_ib_version[base_key] = ActiveBufVersion{phys_base, state.next_buf_version++};
+        const bool key_ref = (it->second.last_ref_epoch == state.ref_epoch);
+        const bool referenced = key_ref ||
+                                (phys_base != 0u &&
+                                 (state.frame_referenced_ib_phys.contains(phys_base) ||
+                                  state.pending_post_evict_ib_phys.contains(phys_base)));
+        if (referenced) {
+          if (key_ref || HasPendingBufUploadLocked(state, key, true)) {
+            state.active_ib_version[base_key] =
+                ActiveBufVersion{phys_base, state.next_buf_version++};
+          }
+          if (phys_base != 0u) {
+            state.pending_post_evict_ib_phys.insert(phys_base);
+          }
+        } else if (phys_base != 0u) {
+          state.pre_evict_ib_phys_scratch.push_back(phys_base);
         }
-        if (phys_base != 0u) {
-          state.pending_post_evict_ib_phys.insert(phys_base);
-        }
-      } else if (phys_base != 0u) {
-        pre_evict_ib_phys.insert(phys_base);
+        it = EraseIbKeyIterLocked(state, it);
+      } else {
+        ++it;
       }
-      it = state.uploaded_ib_keys.erase(it);
-    } else {
-      ++it;
     }
   }
   if (allow_stream_promotion && !state.recent_soft_evicted_ibs.empty()) {
@@ -1435,18 +1608,20 @@ void ApplyDirtyWatchRangesLocked(CaptureState& state,
         it = state.recent_soft_evicted_ibs.erase(it);
       } else if (PhysicalDirtyPageTracker::RangesOverlapAny(it->second.start, it->second.end,
                                                             dirty_ranges)) {
-        dirty_small_ib_phys.insert(it->first);
+        state.dirty_small_ib_phys_scratch.push_back(it->first);
         it = state.recent_soft_evicted_ibs.erase(it);
       } else {
         ++it;
       }
     }
   }
-  for (uint32_t phys_base : dirty_small_ib_phys) {
+  SortAndUniqueU32(state.dirty_small_ib_phys_scratch);
+  for (uint32_t phys_base : state.dirty_small_ib_phys_scratch) {
     RecordIbDirtyAndMaybePromoteLocked(state, phys_base);
   }
-  for (uint32_t phys_base : pre_evict_ib_phys) {
-    EraseEntriesForPhys(state.uploaded_ib_keys, phys_base);
+  SortAndUniqueU32(state.pre_evict_ib_phys_scratch);
+  for (uint32_t phys_base : state.pre_evict_ib_phys_scratch) {
+    EraseEntriesForIbPhysLocked(state, phys_base);
     EraseEntriesForPhys(state.active_ib_version, phys_base);
     ErasePendingBufUploadsForPhysLocked(state, phys_base, true);
     state.pending_evictions.push_back(
@@ -1505,6 +1680,7 @@ void CaptureTexSlotLocked(CaptureState& state,
   if (drain_watches) {
     DrainPhysicalWriteWatchesLocked(state);
   }
+  out_tb = Draw3DTexBinding{};
   const uint32_t tex_addr =
       LoadBeU32(rex::memory::GuestPtr(base, dev + kDevTexturesOffset + guest_slot * 4u));
   const uint8_t* fetch_ptr = rex::memory::GuestPtr(
@@ -1566,7 +1742,7 @@ void CaptureTexSlotLocked(CaptureState& state,
                                      out_tb.swizzle, out_tb.sign_mode,
                                      out_tb.is_unorm_signed_int);
 
-  const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, guest_slot, "3d");
+  const uint32_t base_flush = ReadTexBaseFlush(state, base, tex_addr, guest_slot, "3d");
   const bool dirty =
       state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
   uint32_t effective_mip_count = info.mip_count;
@@ -1603,8 +1779,8 @@ void CaptureTexSlotLocked(CaptureState& state,
       effective_mip_count = info.mip_count;
       effective_mip_phys_base = info.mip_phys_base;
       UpsertPendingUploadLocked(state, std::move(upload));
-      auto [ins_it, inserted] = state.uploaded_tex_keys.insert_or_assign(
-          info.key,
+      auto [ins_it, inserted] = InsertOrAssignTexKeyLocked(
+          state, info.key,
           CachedTexSpan{info.phys_base, info.phys_base, tex_end, info.mip_phys_base,
                         info.mip_phys_base, mip_end, info.mip_count, state.ref_epoch});
       (void)inserted;
@@ -1663,10 +1839,12 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
                                uint8_t override_stream0_stride_dwords,
                                std::span<const std::byte> phys_span,
                                Draw3DCmd& draw,
-                               bool& out_has_decl) {
-  DrainPhysicalWriteWatchesLocked(state);
+                               bool& out_has_decl,
+                               bool drain_watches = true) {
+  if (drain_watches) {
+    DrainPhysicalWriteWatchesLocked(state);
+  }
   out_has_decl = false;
-  draw = Draw3DCmd{};
 
   const uint32_t vs_handle =
       LoadBeU32(rex::memory::GuestPtr(base, dev + kDevActiveVertexShaderOffset));
@@ -1691,10 +1869,22 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     }
     draw.has_param_gen = (ps_summary.sq_program_cntl & (1u << 18u)) != 0u;
     draw.param_gen_pos = static_cast<uint8_t>((ps_summary.sq_context_misc >> 8u) & 0xFFu);
+  } else {
+    draw.has_param_gen = false;
+    draw.param_gen_pos = 0u;
   }
 
   draw.vs_handle = vs_handle;
   draw.ps_handle = ps_handle;
+  draw.topology = NativePrimTopology::kTriangleList;
+  draw.index_count = 0u;
+  draw.vertex_count = 0u;
+  draw.is_indexed = false;
+  draw.ib_cache_key = 0u;
+  draw.inline_vb_offset = 0u;
+  draw.inline_vb_size = 0u;
+  draw.inline_ib_first = 0u;
+  draw.inline_ib_count = 0u;
 
   uint8_t stream_strides[16]{};
   std::memcpy(stream_strides, rex::memory::GuestPtr(base, dev + kDevStreamStridesOffset), 16u);
@@ -1721,7 +1911,12 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     if (dentry.valid && dentry.decl_va == decl_va && dentry.elem_count == elem_count &&
         std::memcmp(dentry.stream_strides, stream_strides, 16u) == 0 &&
         (raw_bytes == 0u || std::memcmp(dentry.raw_elems, elems_ptr, raw_bytes) == 0)) {
-      draw.decl = dentry.decl;
+      draw.decl.element_count = elem_count;
+      std::memcpy(draw.decl.stream_strides_dwords, stream_strides, 16u);
+      if (elem_count > 0u) {
+        std::memcpy(draw.decl.elements, dentry.decl.elements,
+                    static_cast<size_t>(elem_count) * sizeof(GuestVertexElement));
+      }
       draw.decl_hash = dentry.decl_hash;
       out_has_decl = (elem_count > 0u);
     } else {
@@ -1747,9 +1942,17 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
       if (raw_bytes > 0u) {
         std::memcpy(dentry.raw_elems, elems_ptr, raw_bytes);
       }
-      dentry.decl = draw.decl;
+      dentry.decl.element_count = elem_count;
+      std::memcpy(dentry.decl.stream_strides_dwords, stream_strides, 16u);
+      if (elem_count > 0u) {
+        std::memcpy(dentry.decl.elements, draw.decl.elements,
+                    static_cast<size_t>(elem_count) * sizeof(GuestVertexElement));
+      }
       dentry.decl_hash = draw.decl_hash;
     }
+  } else {
+    draw.decl.element_count = 0u;
+    draw.decl_hash = 0u;
   }
 
   const uint32_t blend_flags =
@@ -1828,61 +2031,46 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
   draw.indx_offset = LoadBeI32(rex::memory::GuestPtr(base, dev + kDevVgtIndxOffset));
 
   // Snapshot trimmed VS float constants (and PS float constants when PS is bound) into const_pool,
-  // deduplicating unchanged consecutive draws before byteswap/append.
-  auto copy_be_floats = [](float* dst, const uint8_t* src, uint32_t count) noexcept {
-    for (uint32_t i = 0u; i < count; ++i) {
-      uint32_t raw = 0u;
-      std::memcpy(&raw, src + static_cast<size_t>(i) * 4u, sizeof(raw));
-      raw = std::byteswap(raw);
-      dst[i] = std::bit_cast<float>(raw);
+  // deduplicating unchanged consecutive draws before single-pass SIMD BE->LE snapshot.
+  auto snapshot_consts = [&](const uint8_t* src_ptr, uint32_t float_count, uint32_t* last_raw,
+                             uint32_t& last_offset, uint32_t& last_floats, uint32_t& out_offset,
+                             uint32_t& out_count) {
+    const size_t pool_size = state.current_d3d.const_pool.size();
+    const bool can_reuse =
+        (last_floats >= float_count &&
+         static_cast<size_t>(last_offset) + static_cast<size_t>(float_count) <= pool_size);
+    if (can_reuse &&
+        std::memcmp(src_ptr, last_raw, static_cast<size_t>(float_count) * sizeof(uint32_t)) == 0) {
+      out_offset = last_offset;
+      out_count = float_count;
+      return;
     }
+    out_offset = static_cast<uint32_t>(pool_size);
+    out_count = float_count;
+    state.current_d3d.const_pool.resize(pool_size + float_count);
+    CopyBeFloatsToLeAndSaveRaw(src_ptr, last_raw, state.current_d3d.const_pool.data() + out_offset,
+                               float_count);
+    last_offset = out_offset;
+    last_floats = float_count;
   };
   const uint32_t vs_const_vec4s =
       std::clamp<uint32_t>(vs_summary.const_vec4_count, 16u, kShaderConstRegCount);
   const uint32_t vs_const_floats = vs_const_vec4s * 4u;
   const uint8_t* vs_const_ptr = rex::memory::GuestPtr(base, dev + kDevVsConstantsOffset);
-  if (state.last_vs_const_floats >= vs_const_floats &&
-      static_cast<size_t>(state.last_vs_const_offset) + static_cast<size_t>(vs_const_floats) <=
-          state.current_d3d.const_pool.size() &&
-      std::memcmp(vs_const_ptr, state.last_vs_const_raw,
-                  static_cast<size_t>(vs_const_floats) * sizeof(uint32_t)) == 0) {
-    draw.vs_const_offset = state.last_vs_const_offset;
-    draw.vs_const_count = vs_const_floats;
-  } else {
-    draw.vs_const_offset = static_cast<uint32_t>(state.current_d3d.const_pool.size());
-    draw.vs_const_count = vs_const_floats;
-    state.current_d3d.const_pool.resize(state.current_d3d.const_pool.size() + vs_const_floats);
-    std::memcpy(state.last_vs_const_raw, vs_const_ptr,
-                static_cast<size_t>(vs_const_floats) * sizeof(uint32_t));
-    copy_be_floats(state.current_d3d.const_pool.data() + draw.vs_const_offset,
-                   reinterpret_cast<const uint8_t*>(state.last_vs_const_raw), vs_const_floats);
-    state.last_vs_const_offset = draw.vs_const_offset;
-    state.last_vs_const_floats = vs_const_floats;
-  }
+  snapshot_consts(vs_const_ptr, vs_const_floats, state.last_vs_const_raw, state.last_vs_const_offset,
+                  state.last_vs_const_floats, draw.vs_const_offset, draw.vs_const_count);
 
   if (ps_handle != 0u) {
     const uint32_t ps_const_vec4s =
         std::clamp<uint32_t>(ps_summary.const_vec4_count, 16u, kShaderConstRegCount);
     const uint32_t ps_const_floats = ps_const_vec4s * 4u;
     const uint8_t* ps_const_ptr = rex::memory::GuestPtr(base, dev + kDevPsConstantsOffset);
-    if (state.last_ps_const_floats >= ps_const_floats &&
-        static_cast<size_t>(state.last_ps_const_offset) + static_cast<size_t>(ps_const_floats) <=
-            state.current_d3d.const_pool.size() &&
-        std::memcmp(ps_const_ptr, state.last_ps_const_raw,
-                    static_cast<size_t>(ps_const_floats) * sizeof(uint32_t)) == 0) {
-      draw.ps_const_offset = state.last_ps_const_offset;
-      draw.ps_const_count = ps_const_floats;
-    } else {
-      draw.ps_const_offset = static_cast<uint32_t>(state.current_d3d.const_pool.size());
-      draw.ps_const_count = ps_const_floats;
-      state.current_d3d.const_pool.resize(state.current_d3d.const_pool.size() + ps_const_floats);
-      std::memcpy(state.last_ps_const_raw, ps_const_ptr,
-                  static_cast<size_t>(ps_const_floats) * sizeof(uint32_t));
-      copy_be_floats(state.current_d3d.const_pool.data() + draw.ps_const_offset,
-                     reinterpret_cast<const uint8_t*>(state.last_ps_const_raw), ps_const_floats);
-      state.last_ps_const_offset = draw.ps_const_offset;
-      state.last_ps_const_floats = ps_const_floats;
-    }
+    snapshot_consts(ps_const_ptr, ps_const_floats, state.last_ps_const_raw,
+                    state.last_ps_const_offset, state.last_ps_const_floats, draw.ps_const_offset,
+                    draw.ps_const_count);
+  } else {
+    draw.ps_const_offset = 0u;
+    draw.ps_const_count = 0u;
   }
 
   const uint8_t* vs_bool_ptr = rex::memory::GuestPtr(base, dev + kDevVsBoolConstantsOffset);
@@ -1898,19 +2086,34 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     draw.ps_ints[i] = LoadBeI32(ps_int_ptr + i * 4u);
   }
 
-  // Bind PS textures (0..15) and VS textures (16..19).
+  // Bind PS textures (0..15) and VS textures (16..19). Clear alias/key sentinel fields on
+  // inactive slots so PendingNativeFrameQueue::SummarizeFrame never sees stale bindings.
   if (ps_handle != 0u) {
     const uint32_t ps_tex_mask = ps_meta_ok ? (ps_summary.used_tex_mask & 0xFFFFu) : 0xFFFFu;
     for (uint32_t s = 0u; s < 16u; ++s) {
       if ((ps_tex_mask & (1u << s)) != 0u) {
         CaptureTexSlotLocked(state, base, dev, s, phys_span, draw.ps_textures[s], false);
+      } else {
+        draw.ps_textures[s].tex_key = 0u;
+        draw.ps_textures[s].rt_alias = 0u;
+        draw.ps_textures[s].is_depth_alias = false;
       }
+    }
+  } else {
+    for (uint32_t s = 0u; s < 16u; ++s) {
+      draw.ps_textures[s].tex_key = 0u;
+      draw.ps_textures[s].rt_alias = 0u;
+      draw.ps_textures[s].is_depth_alias = false;
     }
   }
   const uint32_t vs_tex_mask = vs_meta_ok ? ((vs_summary.used_tex_mask >> 16u) & 0x0Fu) : 0x0Fu;
   for (uint32_t s = 0u; s < 4u; ++s) {
     if ((vs_tex_mask & (1u << s)) != 0u) {
       CaptureTexSlotLocked(state, base, dev, 16u + s, phys_span, draw.vs_textures[s], false);
+    } else {
+      draw.vs_textures[s].tex_key = 0u;
+      draw.vs_textures[s].rt_alias = 0u;
+      draw.vs_textures[s].is_depth_alias = false;
     }
   }
 
@@ -2069,8 +2272,9 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
         up.data.resize(byte_size);
         std::memcpy(up.data.data(), phys_bytes + phys, byte_size);
         UpsertPendingBufUploadLocked(state, std::move(up));
-        state.uploaded_vb_keys.emplace(
-            vb_key, CachedVbSpan{phys, phys, phys + byte_size, vb_base_key, state.ref_epoch});
+        EmplaceOrAssignVbKeyLocked(
+            state, vb_key,
+            CachedVbSpan{phys, phys, phys + byte_size, vb_base_key, state.ref_epoch});
         if (phys != 0u) {
           state.recent_soft_evicted_vbs.erase(phys);
           state.frame_referenced_vb_phys.insert(phys);
@@ -2089,6 +2293,9 @@ bool PopulateDraw3DStateLocked(CaptureState& state,
     slot.byte_size = byte_size;
     slot.endian = endian;
     slot.inline_offset = 0u;
+  }
+  for (uint32_t s = vf_out_idx; s < 8u; ++s) {
+    draw.vf_slots[s].vf_index = 0u;
   }
 
   return true;
@@ -2117,6 +2324,7 @@ void FlushPendingImmediateDrawLocked(CaptureState& state, uint8_t* base) {
     return;
   }
   state.pending_draw.active = false;
+  g_pending_immediate_draw_active.store(false, std::memory_order_release);
   if (base == nullptr || rex::savestate::IsGpuDiscardActive() ||
       state.pending_draw.vertex_ptr == 0u || state.pending_draw.vertex_count == 0u ||
       state.pending_draw.stride == 0u) {
@@ -2256,6 +2464,7 @@ void CaptureBeginFrame(uint8_t* base) {
   std::lock_guard<std::mutex> lock(state.mutex);
   DrainBackendEvictionsLocked(state);
   state.pending_draw.active = false;
+  g_pending_immediate_draw_active.store(false, std::memory_order_release);
   state.current_frame.Clear();
   state.current_d3d.Clear();
   state.frame_streaming_vb_slices.clear();
@@ -2517,6 +2726,9 @@ void CaptureEndTilingAfter(uint8_t* base, uint32_t dev) {
 
 void CaptureBeginVerticesBefore(uint8_t* base, uint32_t dev) {
   (void)dev;
+  if (!g_pending_immediate_draw_active.load(std::memory_order_acquire)) {
+    return;
+  }
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
@@ -2544,10 +2756,9 @@ void CaptureBeginVerticesAfter(uint8_t* base,
     const uint8_t override_stride_dwords = static_cast<uint8_t>(stride >> 2u);
     const std::span<const std::byte> phys_span = AcquirePhysMemSpan();
     const size_t saved_const_pool = state.current_d3d.const_pool.size();
-    Draw3DCmd draw3d{};
     bool has_decl = false;
-    if (!PopulateDraw3DStateLocked(state, base, dev, override_stride_dwords, phys_span, draw3d,
-                                   has_decl)) {
+    if (!PopulateDraw3DStateLocked(state, base, dev, override_stride_dwords, phys_span,
+                                   state.pending_draw.draw3d, has_decl, true)) {
       RollbackConstPoolLocked(state, saved_const_pool);
       return;
     }
@@ -2558,7 +2769,7 @@ void CaptureBeginVerticesAfter(uint8_t* base,
     state.pending_draw.vertex_count = vertex_count;
     state.pending_draw.stride = stride;
     state.pending_draw.vertex_ptr = vertex_ptr;
-    state.pending_draw.draw3d = draw3d;
+    g_pending_immediate_draw_active.store(true, std::memory_order_release);
     return;
   }
 
@@ -2668,7 +2879,7 @@ void CaptureBeginVerticesAfter(uint8_t* base,
       }
       DecodedTextureInfo info{};
       if (DescribeGuestTextureCachedLocked(state, fetch, &info)) {
-        const uint32_t base_flush = ReadTexBaseFlush(base, tex_addr, s, "2d");
+        const uint32_t base_flush = ReadTexBaseFlush(state, base, tex_addr, s, "2d");
         const bool dirty =
             state.dirty_tex_addrs.contains(tex_addr) || (base_flush != kTexBaseFlushCleanValue);
         uint32_t effective_mip_phys_base = info.mip_phys_base;
@@ -2704,8 +2915,8 @@ void CaptureBeginVerticesAfter(uint8_t* base,
                     : 0u;
             effective_mip_phys_base = info.mip_phys_base;
             UpsertPendingUploadLocked(state, std::move(upload));
-            auto [ins_it, inserted] = state.uploaded_tex_keys.insert_or_assign(
-                info.key,
+            auto [ins_it, inserted] = InsertOrAssignTexKeyLocked(
+                state, info.key,
                 CachedTexSpan{info.phys_base, info.phys_base, tex_end, info.mip_phys_base,
                               info.mip_phys_base, mip_end, info.mip_count, state.ref_epoch});
             (void)inserted;
@@ -2759,10 +2970,14 @@ void CaptureBeginVerticesAfter(uint8_t* base,
   state.pending_draw.stride = stride;
   state.pending_draw.vertex_ptr = vertex_ptr;
   state.pending_draw.cmd = cmd;
+  g_pending_immediate_draw_active.store(true, std::memory_order_release);
 }
 
 void CaptureDrawIndexedVerticesBefore(uint8_t* base, uint32_t dev) {
   (void)dev;
+  if (!g_pending_immediate_draw_active.load(std::memory_order_acquire)) {
+    return;
+  }
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
@@ -2911,6 +3126,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
 
   uint64_t ib_key = 0u;
   CachedIbEntry ib_entry{};
+  bool ib_watched_new = false;
   if (!used_streaming_ib) {
     const uint64_t ib_base_key =
         ComputeIbKey(ib_phys, start_index, index_count, is_32bit, prim_type, reset_enabled, reset_index);
@@ -2962,6 +3178,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
           const uint32_t ib_watch_bytes = static_cast<uint32_t>(ib_span_bytes);
           drv->WatchPhysicalRange(static_cast<uint32_t>(ib_start_byte), ib_watch_bytes,
                                   ShouldAllowSoftWatchForBuffer(ib_watch_bytes));
+          ib_watched_new = true;
         }
         NativePrimTopology topo = NativePrimTopology::kTriangleList;
         std::vector<uint32_t> expanded;
@@ -2986,7 +3203,7 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
         ib_entry.expanded_count = static_cast<uint32_t>(expanded.size());
         ib_entry.topology = topo;
         ib_entry.last_ref_epoch = state.ref_epoch;
-        state.uploaded_ib_keys[ib_key] = ib_entry;
+        EmplaceOrAssignIbKeyLocked(state, ib_key, ib_entry);
         if (ib_phys != 0u) {
           state.recent_soft_evicted_ibs.erase(ib_phys);
           state.frame_referenced_ib_phys.insert(ib_phys);
@@ -2996,9 +3213,10 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
   }
 
   const size_t saved_const_pool = state.current_d3d.const_pool.size();
-  Draw3DCmd draw{};
+  Draw3DCmd& draw = state.draw3d_scratch;
   bool has_decl = false;
-  if (!PopulateDraw3DStateLocked(state, base, dev, 0u, phys_span, draw, has_decl)) {
+  if (!PopulateDraw3DStateLocked(state, base, dev, 0u, phys_span, draw, has_decl,
+                                 /*drain_watches=*/ib_watched_new)) {
     RollbackConstPoolLocked(state, saved_const_pool);
     return;
   }
@@ -3023,6 +3241,9 @@ void CaptureDrawIndexedVerticesAfter(uint8_t* base,
 
 void CaptureDrawVerticesAutoIndexBefore(uint8_t* base, uint32_t dev) {
   (void)dev;
+  if (!g_pending_immediate_draw_active.load(std::memory_order_acquire)) {
+    return;
+  }
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
@@ -3040,9 +3261,9 @@ void CaptureDrawVerticesAutoIndexAfter(uint8_t* base,
   }
   const std::span<const std::byte> phys_span = AcquirePhysMemSpan();
   const size_t saved_const_pool = state.current_d3d.const_pool.size();
-  Draw3DCmd draw{};
+  Draw3DCmd& draw = state.draw3d_scratch;
   bool has_decl = false;
-  if (!PopulateDraw3DStateLocked(state, base, dev, 0u, phys_span, draw, has_decl)) {
+  if (!PopulateDraw3DStateLocked(state, base, dev, 0u, phys_span, draw, has_decl, true)) {
     RollbackConstPoolLocked(state, saved_const_pool);
     return;
   }
@@ -3317,7 +3538,11 @@ void CaptureTextureUnlock(uint8_t* base, uint32_t tex_addr) {
 
 void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t region_size) {
   (void)base;
-  if (region_size == 0u || !IsPhysMappedGuestVa(guest_va)) {
+  if (region_size == 0u) {
+    return;
+  }
+  CaptureBumpProtectEpoch();
+  if (!IsPhysMappedGuestVa(guest_va)) {
     return;
   }
   const uint32_t phys = GuestVaToPhys(guest_va);
@@ -3327,6 +3552,9 @@ void CaptureMemoryProtectChanged(uint8_t* base, uint32_t guest_va, uint32_t regi
 }
 
 void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
+  if (res_addr != 0u) {
+    CaptureBumpProtectEpoch();
+  }
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
@@ -3369,7 +3597,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
               state.active_vb_version[it->second.base_key] =
                   ActiveBufVersion{phys, state.next_buf_version++};
             }
-            it = state.uploaded_vb_keys.erase(it);
+            it = EraseVbKeyIterLocked(state, it);
           } else {
             ++it;
           }
@@ -3378,7 +3606,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
           state.telemetry.destroy_vb_evicts += 1u;
         }
       } else {
-        EraseEntriesForPhys(state.uploaded_vb_keys, phys);
+        EraseEntriesForVbPhysLocked(state, phys);
         EraseEntriesForPhys(state.active_vb_version, phys);
         ErasePendingBufUploadsForPhysLocked(state, phys, false);
         emit_pre_evict(EvictResourceCmd::Kind::kVertexBufPhys, phys);
@@ -3412,7 +3640,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
               state.active_ib_version[it->second.base_key] =
                   ActiveBufVersion{phys, state.next_buf_version++};
             }
-            it = state.uploaded_ib_keys.erase(it);
+            it = EraseIbKeyIterLocked(state, it);
           } else {
             ++it;
           }
@@ -3421,7 +3649,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
           state.telemetry.destroy_ib_evicts += 1u;
         }
       } else {
-        EraseEntriesForPhys(state.uploaded_ib_keys, phys);
+        EraseEntriesForIbPhysLocked(state, phys);
         EraseEntriesForPhys(state.active_ib_version, phys);
         ErasePendingBufUploadsForPhysLocked(state, phys, true);
         emit_pre_evict(EvictResourceCmd::Kind::kIndexBufPhys, phys);
@@ -3454,7 +3682,7 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
     if (tex_evict_target != 0u) {
       const bool tex_ref = state.frame_referenced_tex_phys.contains(tex_evict_target) ||
                            state.pending_post_evict_tex_phys.contains(tex_evict_target);
-      EraseEntriesForTexPhys(state.uploaded_tex_keys, tex_evict_target);
+      EraseEntriesForTexPhysLocked(state, tex_evict_target);
       if (tex_ref) {
         if (state.pending_post_evict_tex_phys.insert(tex_evict_target).second) {
           state.telemetry.destroy_tex_evicts += 1u;
@@ -3630,14 +3858,14 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
         CaptureState& state = GetState();
         std::lock_guard<std::mutex> lock(state.mutex);
         for (uint32_t phys : post_evicted_tex_phys) {
-          EraseEntriesForTexPhys(state.uploaded_tex_keys, phys);
+          EraseEntriesForTexPhysLocked(state, phys);
         }
         for (uint32_t phys : post_evicted_vb_phys) {
-          EraseEntriesForPhys(state.uploaded_vb_keys, phys);
+          EraseEntriesForVbPhysLocked(state, phys);
           EraseEntriesForPhys(state.active_vb_version, phys);
         }
         for (uint32_t phys : post_evicted_ib_phys) {
-          EraseEntriesForPhys(state.uploaded_ib_keys, phys);
+          EraseEntriesForIbPhysLocked(state, phys);
           EraseEntriesForPhys(state.active_ib_version, phys);
         }
         for (uint32_t addr : post_evicted_rt_addrs) {
@@ -3671,14 +3899,14 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
       CaptureState& state = GetState();
       std::lock_guard<std::mutex> lock(state.mutex);
       for (uint32_t phys : post_evicted_tex_phys) {
-        EraseEntriesForTexPhys(state.uploaded_tex_keys, phys);
+        EraseEntriesForTexPhysLocked(state, phys);
       }
       for (uint32_t phys : post_evicted_vb_phys) {
-        EraseEntriesForPhys(state.uploaded_vb_keys, phys);
+        EraseEntriesForVbPhysLocked(state, phys);
         EraseEntriesForPhys(state.active_vb_version, phys);
       }
       for (uint32_t phys : post_evicted_ib_phys) {
-        EraseEntriesForPhys(state.uploaded_ib_keys, phys);
+        EraseEntriesForIbPhysLocked(state, phys);
         EraseEntriesForPhys(state.active_ib_version, phys);
       }
       for (uint32_t addr : post_evicted_rt_addrs) {
@@ -3714,11 +3942,17 @@ void CaptureReset() {
   state.pending_buf_upload_indices.clear();
   state.pending_evictions.clear();
   state.pending_draw.active = false;
+  g_pending_immediate_draw_active.store(false, std::memory_order_release);
   state.pending_draw.is_3d = false;
   state.pending_draw.has_decl = false;
   state.uploaded_tex_keys.clear();
   state.uploaded_vb_keys.clear();
   state.uploaded_ib_keys.clear();
+  state.tex_span_mask.Clear();
+  state.vb_span_mask.Clear();
+  state.ib_span_mask.Clear();
+  state.page_validation_cache.Clear();
+  CaptureBumpProtectEpoch();
   state.active_vb_version.clear();
   state.active_ib_version.clear();
   state.frame_counter = 0u;
@@ -3748,6 +3982,11 @@ void CaptureReset() {
   state.evicted_tex_scratch.clear();
   state.evicted_vb_scratch.clear();
   state.evicted_ib_scratch.clear();
+  state.dirty_tex_phys_scratch.clear();
+  state.pre_evict_vb_phys_scratch.clear();
+  state.dirty_small_vb_phys_scratch.clear();
+  state.pre_evict_ib_phys_scratch.clear();
+  state.dirty_small_ib_phys_scratch.clear();
   state.registered_shaders.clear();
   state.dirty_tex_addrs.clear();
   state.known_rt_addrs.clear();
@@ -3778,6 +4017,14 @@ void CaptureReset() {
   state.telemetry = {};
   g_capture_tex_failed.store(0u, std::memory_order_relaxed);
   g_capture_tex_fail_logged.store(0u, std::memory_order_relaxed);
+}
+
+uint64_t CaptureProtectEpoch() noexcept {
+  return g_protect_epoch.load(std::memory_order_acquire);
+}
+
+void CaptureBumpProtectEpoch() noexcept {
+  g_protect_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 uint64_t CaptureGetTexFailedCount() noexcept {

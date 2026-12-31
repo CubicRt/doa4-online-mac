@@ -169,6 +169,8 @@ struct CaptureTelemetry {
 };
 
 void CaptureReset();
+uint64_t CaptureProtectEpoch() noexcept;
+void CaptureBumpProtectEpoch() noexcept;
 uint64_t CaptureGetTexFailedCount() noexcept;
 CaptureTelemetry CaptureGetTelemetry() noexcept;
 

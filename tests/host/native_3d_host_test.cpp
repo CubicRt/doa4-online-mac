@@ -53,6 +53,7 @@ using doa4::native_render::EvictResourceCmd;
 using doa4::native_render::ExpandGuestIndicesToNativeList;
 using doa4::native_render::ExpandRectListRawVertices;
 using doa4::native_render::FrameEvictionQueues;
+using doa4::native_render::GuestPageValidationCache;
 using doa4::native_render::GuestVaToPhys;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
@@ -114,6 +115,7 @@ using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::NativeTimingWindowSnapshot;
 using doa4::native_render::PackTexBorderFlags;
 using doa4::native_render::PhysicalDirtyPageTracker;
+using doa4::native_render::PhysSpanMask512;
 using doa4::native_render::ResolveCmd;
 using doa4::native_render::ResolveGuestTextureSwizzleAndSigns;
 using doa4::native_render::ResolveRtAliasSwizzleAndSigns;
@@ -121,6 +123,7 @@ using doa4::native_render::ScaleXenosDepthBiasConstantUnorm24;
 using doa4::native_render::SelectLruEvictions;
 using doa4::native_render::SetDepthStencilCmd;
 using doa4::native_render::SetRenderTargetCmd;
+using doa4::native_render::SnapshotBeFloatsIfChanged;
 using doa4::native_render::TextureUploadCmd;
 
 // Compile-time offset and constexpr verification.
@@ -2584,6 +2587,191 @@ void TestDeduplicateEvictionsAndPendingFrameQueue() {
   }
 }
 
+void TestPhysSpanMask512() {
+  PhysSpanMask512 mask;
+  CHECK(mask.Empty());
+  CHECK(!mask.Overlaps(0u, 0x20000000u));
+
+  // Empty, zero-size, inverted, and out-of-window spans are safe no-ops / false.
+  mask.AddSpan(0x1000u, 0x1000u);
+  mask.AddSpan(0x2000u, 0x1000u);
+  mask.AddSpan(0x20000000u, 0x20100000u);
+  CHECK(mask.Empty());
+  CHECK(!mask.Overlaps(0x1000u, 0x1000u));
+  CHECK(!mask.Overlaps(0x2000u, 0x1000u));
+  CHECK(!mask.Overlaps(0x20000000u, 0x20100000u));
+
+  // Single-MiB span sets only bucket 1.
+  mask.AddSpan(0x00100000u, 0x00101000u);
+  CHECK(!mask.Empty());
+  CHECK(!mask.Overlaps(0x00000000u, 0x00100000u));
+  CHECK(mask.Overlaps(0x00100000u, 0x00200000u));
+  CHECK(mask.Overlaps(0x00150000u, 0x00150004u));
+  CHECK(!mask.Overlaps(0x00200000u, 0x00300000u));
+  mask.RemoveSpan(0x00100000u, 0x00101000u);
+  CHECK(mask.Empty());
+  CHECK(!mask.Overlaps(0x00100000u, 0x00200000u));
+
+  // Extra RemoveSpan saturates at 0 without underflowing.
+  mask.RemoveSpan(0x00100000u, 0x00200000u);
+  CHECK(mask.Empty());
+  mask.AddSpan(0x00100000u, 0x00100004u);
+  CHECK(mask.Overlaps(0x00100000u, 0x00200000u));
+  mask.RemoveSpan(0x00100000u, 0x00100004u);
+  CHECK(mask.Empty());
+
+  // Multi-MiB span crossing a 64-bit word boundary (buckets 62..66).
+  const uint32_t w_start = 62u << 20u;
+  const uint32_t w_end = (66u << 20u) + 128u;
+  mask.AddSpan(w_start, w_end);
+  CHECK(!mask.Overlaps(61u << 20u, 62u << 20u));
+  CHECK(mask.Overlaps(62u << 20u, 63u << 20u));
+  CHECK(mask.Overlaps(63u << 20u, 64u << 20u));
+  CHECK(mask.Overlaps(64u << 20u, 65u << 20u));
+  CHECK(mask.Overlaps(66u << 20u, 67u << 20u));
+  CHECK(!mask.Overlaps(67u << 20u, 68u << 20u));
+  mask.RemoveSpan(w_start, w_end);
+  CHECK(mask.Empty());
+
+  // Overlapping refcounts keep bucket 17 lit until both spans are removed.
+  mask.AddSpan(0x01000000u, 0x01300000u);  // buckets 16, 17, 18
+  mask.AddSpan(0x01100000u, 0x01200000u);  // bucket 17 (refcount 2)
+  mask.RemoveSpan(0x01000000u, 0x01300000u);
+  CHECK(!mask.Empty());
+  CHECK(!mask.Overlaps(0x01000000u, 0x01100000u));
+  CHECK(mask.Overlaps(0x01100000u, 0x01200000u));
+  CHECK(!mask.Overlaps(0x01200000u, 0x01300000u));
+  mask.RemoveSpan(0x01100000u, 0x01200000u);
+  CHECK(mask.Empty());
+  CHECK(!mask.Overlaps(0x01100000u, 0x01200000u));
+
+  // Boundary clamping at 512 MiB (bucket 511).
+  mask.AddSpan(0x1FF80000u, 0x20500000u);
+  CHECK(!mask.Overlaps(0x1FE00000u, 0x1FF00000u));
+  CHECK(mask.Overlaps(0x1FF00000u, 0x20000000u));
+  CHECK(mask.Overlaps(0x1FF80000u, 0x21000000u));
+  mask.RemoveSpan(0x1FF80000u, 0x20500000u);
+  CHECK(mask.Empty());
+
+  // Clear resets all words and refcounts.
+  mask.AddSpan(0x00000000u, 0x00200000u);
+  mask.AddSpan(0x00000000u, 0x00100000u);
+  mask.AddSpan(0x1F000000u, 0x20000000u);
+  mask.Clear();
+  CHECK(mask.Empty());
+  CHECK(!mask.Overlaps(0u, 0x20000000u));
+  mask.AddSpan(0x00000000u, 0x00100000u);
+  mask.RemoveSpan(0x00000000u, 0x00100000u);
+  CHECK(mask.Empty());
+}
+
+void TestGuestPageValidationCache() {
+  GuestPageValidationCache cache;
+  CHECK(!cache.IsPageValid(0u, 1u));
+  CHECK(!cache.IsPageValid(42u, 1u));
+
+  // Page index 0 is stored as page_plus_one = 1 and distinguished from empty slot.
+  cache.MarkPageValid(0u, 1u);
+  CHECK(cache.IsPageValid(0u, 1u));
+  CHECK(!cache.IsPageValid(0u, 2u));
+
+  // Non-colliding entries coexist at same epoch.
+  cache.MarkPageValid(1u, 1u);
+  cache.MarkPageValid(511u, 1u);
+  CHECK(cache.IsPageValid(0u, 1u));
+  CHECK(cache.IsPageValid(1u, 1u));
+  CHECK(cache.IsPageValid(511u, 1u));
+
+  // Direct-mapped collision evicts older page in the same slot.
+  const uint32_t colliding_page = GuestPageValidationCache::kSlots;
+  cache.MarkPageValid(colliding_page, 1u);
+  CHECK(!cache.IsPageValid(0u, 1u));
+  CHECK(cache.IsPageValid(colliding_page, 1u));
+  CHECK(cache.IsPageValid(1u, 1u));
+
+  // Epoch bump invalidates all prior entries in O(1).
+  CHECK(!cache.IsPageValid(colliding_page, 2u));
+  CHECK(!cache.IsPageValid(1u, 2u));
+  CHECK(!cache.IsPageValid(511u, 2u));
+  cache.MarkPageValid(0u, 2u);
+  CHECK(cache.IsPageValid(0u, 2u));
+  CHECK(!cache.IsPageValid(colliding_page, 2u));
+
+  // Guard max uint32_t page index against +1 wraparound to 0.
+  cache.Clear();
+  cache.MarkPageValid(std::numeric_limits<uint32_t>::max(), 2u);
+  CHECK(!cache.IsPageValid(std::numeric_limits<uint32_t>::max(), 2u));
+  CHECK(!cache.IsPageValid(0u, 2u));
+
+  // Clear invalidates everything.
+  cache.MarkPageValid(7u, 5u);
+  CHECK(cache.IsPageValid(7u, 5u));
+  cache.Clear();
+  CHECK(!cache.IsPageValid(7u, 5u));
+}
+
+void TestSnapshotBeFloatsIfChanged() {
+  // Zero-count is a safe no-op even with null pointers.
+  CHECK(!SnapshotBeFloatsIfChanged(nullptr, nullptr, nullptr, 0u));
+
+  // Test multiple-of-4 and non-multiple-of-4 counts including NaN, -0.0f, inf, and subnormals.
+  const uint32_t patterns[14] = {
+      0x3F800000u,  // +1.0f
+      0x80000000u,  // -0.0f
+      0x7FC12345u,  // quiet NaN payload
+      0x7F800001u,  // signaling NaN payload
+      0x7F800000u,  // +inf
+      0xFF800000u,  // -inf
+      0x00000001u,  // min positive subnormal
+      0xBF000000u,  // -0.5f
+      0x40490FDBu,  // ~pi
+      0x12345678u,  // arbitrary pattern
+      0xAABBCCDDu,  // arbitrary pattern
+      0x00000000u,  // +0.0f
+      0xDEAD1337u,  // tail odd index
+      0xC0DEFACEu,  // sentinel guard
+  };
+
+  for (uint32_t count : {1u, 3u, 4u, 5u, 7u, 8u, 13u}) {
+    std::vector<uint8_t> guest_be;
+    guest_be.reserve(static_cast<size_t>(count) * 4u);
+    for (uint32_t i = 0u; i < count; ++i) {
+      AppendBeU32(guest_be, std::bit_cast<uint32_t>(std::bit_cast<float>(patterns[i])));
+    }
+    std::vector<uint32_t> last_raw_be(count + 1u, 0x11223344u);
+    std::vector<float> dst_le(count + 1u, std::bit_cast<float>(0xDEADBEEFu));
+
+    // First call must detect change, copy raw BE and swapped LE floats, preserve sentinel.
+    CHECK(SnapshotBeFloatsIfChanged(guest_be.data(), last_raw_be.data(), dst_le.data(), count));
+    for (uint32_t i = 0u; i < count; ++i) {
+      const uint32_t expected_raw_be = std::byteswap(patterns[i]);
+      CHECK(last_raw_be[i] == expected_raw_be);
+      CHECK(std::bit_cast<uint32_t>(dst_le[i]) == patterns[i]);
+    }
+    CHECK(last_raw_be[count] == 0x11223344u);
+    CHECK(std::bit_cast<uint32_t>(dst_le[count]) == 0xDEADBEEFu);
+
+    // Unchanged fast-path must return false and leave dst_le untouched.
+    std::vector<float> sentinel_dst(count + 1u, std::bit_cast<float>(0xCAFEBABEu));
+    CHECK(!SnapshotBeFloatsIfChanged(guest_be.data(), last_raw_be.data(), sentinel_dst.data(),
+                                     count));
+    for (uint32_t i = 0u; i <= count; ++i) {
+      CHECK(std::bit_cast<uint32_t>(sentinel_dst[i]) == 0xCAFEBABEu);
+    }
+
+    // Mutating only the last float must trigger true and update both outputs.
+    const uint32_t new_last = 0x55AA33CCu;
+    const uint32_t new_last_be = std::byteswap(new_last);
+    std::memcpy(guest_be.data() + static_cast<size_t>(count - 1u) * 4u, &new_last_be,
+                sizeof(new_last_be));
+    CHECK(SnapshotBeFloatsIfChanged(guest_be.data(), last_raw_be.data(), dst_le.data(), count));
+    CHECK(last_raw_be[count - 1u] == new_last_be);
+    CHECK(std::bit_cast<uint32_t>(dst_le[count - 1u]) == new_last);
+    CHECK(last_raw_be[count] == 0x11223344u);
+    CHECK(std::bit_cast<uint32_t>(dst_le[count]) == 0xDEADBEEFu);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2609,6 +2797,9 @@ int main() {
   TestApplyBufVersionAndFallbackKeyUniqueness();
   TestResourcePoolAndUploadPolicies();
   TestDeduplicateEvictionsAndPendingFrameQueue();
+  TestPhysSpanMask512();
+  TestGuestPageValidationCache();
+  TestSnapshotBeFloatsIfChanged();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
