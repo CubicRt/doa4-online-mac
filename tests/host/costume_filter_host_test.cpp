@@ -1,10 +1,12 @@
 // Host test for the Costume Set Filter core module (src/doa4_costume_filter.h/.cpp)
 // and scoped RANDOM costume integration (src/doa4_random_costume_slot.h/.cpp).
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../src/doa4_costume_filter.h"
@@ -752,9 +754,68 @@ void TestBuildCatalogFromRpoAndSlotProvider() {
       [] { return true; });
   CHECK(AnyFilteredCharactersOrRemote());
   CHECK(CatalogForPlayer(1)->OwnerOf(7, 6) == Category::kDoax2);
-  CHECK(CatalogForPlayer(0)->OwnerOf(7, 6) == Category::kDoa4);  // falls back to LiveCatalog()
+  CHECK(CatalogForPlayer(0)->OwnerOf(7, 6) == Category::kDoa4);  // falls back to LiveCatalogSnapshot()
   ClearSlotCatalogProvider();
   CHECK(!AnyFilteredCharactersOrRemote());
+}
+
+void TestConcurrentCatalogSnapshots() {
+  Catalog cat_a;
+  cat_a.owners[7] = {Category::kDoa4, Category::kDoa4, Category::kDoax2};
+  cat_a.accessories[7] = {false, false, true};
+  cat_a.any_multi_category = true;
+
+  Catalog cat_b;
+  cat_b.owners[7] = {Category::kDoa4, Category::kDoa4};
+  cat_b.accessories[7] = {false, false};
+  cat_b.any_multi_category = false;
+
+  SetCatalog(cat_a);
+  std::shared_ptr<const Catalog> held = LiveCatalogSnapshot();
+  CHECK(held != nullptr);
+  CHECK(held->OwnerOf(7, 2) == Category::kDoax2);
+  CHECK(held->TakesAccessories(7, 2));
+
+  // Replacing live catalog must leave previously held snapshots immutable and valid.
+  SetCatalog(cat_b);
+  CHECK(held->OwnerOf(7, 2) == Category::kDoax2);
+  CHECK(held->TakesAccessories(7, 2));
+  CHECK(LiveCatalogSnapshot()->OwnerOf(7, 2) == Category::kDoa4);
+  CHECK(!AnyFilteredCharacters());
+
+  std::atomic<bool> stop{false};
+  std::atomic<uint64_t> bad{0};
+  auto reader = [&]() {
+    while (!stop.load(std::memory_order_relaxed)) {
+      const auto snap = CatalogForPlayer(0);
+      if (!snap) {
+        bad.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      const size_t n = snap->owners[7].size();
+      if (n == 3u) {
+        if (snap->OwnerOf(7, 2) != Category::kDoax2 || !snap->TakesAccessories(7, 2) || !snap->any_multi_category) {
+          bad.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else if (n == 2u) {
+        if (snap->OwnerOf(7, 2) != Category::kDoa4 || snap->TakesAccessories(7, 2) || snap->any_multi_category) {
+          bad.fetch_add(1, std::memory_order_relaxed);
+        }
+      } else {
+        bad.fetch_add(1, std::memory_order_relaxed);
+      }
+      (void)AnyFilteredCharacters();
+    }
+  };
+  std::thread r0(reader), r1(reader);
+  for (int i = 0; i < 400; ++i) {
+    SetCatalog((i & 1) ? cat_a : cat_b);
+  }
+  stop.store(true, std::memory_order_relaxed);
+  r0.join();
+  r1.join();
+  CHECK(bad.load() == 0u);
+  ClearCatalog();
 }
 
 }  // namespace
@@ -776,6 +837,7 @@ int main() {
   TestSingleCostumeRandomBlockedByOpponent();
   TestSlotFilterAllowedSharedRoomSelect();
   TestBuildCatalogFromRpoAndSlotProvider();
+  TestConcurrentCatalogSnapshots();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

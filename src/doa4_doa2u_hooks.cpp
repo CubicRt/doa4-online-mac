@@ -803,7 +803,7 @@ int ReadPadRepeatDir(PPCContext& ctx, uint8_t* base, uint32_t s, bool horizontal
 // Whether the accessory picker may open on this costume: an imported swimsuit or one from a player's own pack folder.
 bool TakesAccessories(int character, int costume, const sel::Dims* dims) {
   if (character < 0 || character >= int(doa4::costumes::kCharCount) || costume < 0) return false;
-  if (cf::LiveCatalog().TakesAccessories(character, uint32_t(costume))) return true;
+  if (cf::LiveCatalogSnapshot()->TakesAccessories(character, uint32_t(costume))) return true;
   return dims != nullptr && dims->mirror_variants;
 }
 

@@ -12,7 +12,9 @@ namespace doa4::costume_filter {
 
 namespace {
 
-Catalog g_catalog{};
+std::mutex g_catalog_mu;
+std::shared_ptr<const Catalog> g_catalog = std::make_shared<const Catalog>();
+std::atomic<bool> g_any_multi_category{false};
 Players g_players{};
 std::array<std::array<std::atomic<uint8_t>, kTeamMaxSlots>, kTeamCount> g_committed_random_cat{};
 std::mutex g_provider_mu;
@@ -392,18 +394,33 @@ Catalog BuildCatalogFromRpo(const rpo::catalog::Catalog* cat, std::span<const ui
   return out;
 }
 
-void SetCatalog(Catalog catalog) { g_catalog = std::move(catalog); }
+void SetCatalog(Catalog catalog) {
+  auto next = std::make_shared<const Catalog>(std::move(catalog));
+  const bool any_multi = next->any_multi_category;
+  {
+    std::lock_guard<std::mutex> lk(g_catalog_mu);
+    g_catalog = std::move(next);
+  }
+  g_any_multi_category.store(any_multi, std::memory_order_release);
+}
 
 void ClearCatalog() {
-  g_catalog = Catalog{};
+  {
+    std::lock_guard<std::mutex> lk(g_catalog_mu);
+    g_catalog = std::make_shared<const Catalog>();
+  }
+  g_any_multi_category.store(false, std::memory_order_release);
   ResetAllPlayers(g_players);
   ClearCommittedRandomCategories();
   HideAllOverlayBadges();
 }
 
-const Catalog& LiveCatalog() { return g_catalog; }
+std::shared_ptr<const Catalog> LiveCatalogSnapshot() {
+  std::lock_guard<std::mutex> lk(g_catalog_mu);
+  return g_catalog;
+}
 
-bool AnyFilteredCharacters() { return g_catalog.any_multi_category; }
+bool AnyFilteredCharacters() { return g_any_multi_category.load(std::memory_order_acquire); }
 
 void SetSlotCatalogProvider(SlotCatalogProvider provider, std::function<bool()> any_remote) {
   std::lock_guard<std::mutex> lk(g_provider_mu);
@@ -418,7 +435,7 @@ void ClearSlotCatalogProvider() {
 }
 
 bool AnyFilteredCharactersOrRemote() {
-  if (g_catalog.any_multi_category) return true;
+  if (g_any_multi_category.load(std::memory_order_acquire)) return true;
   std::function<bool()> any_remote;
   {
     std::lock_guard<std::mutex> lk(g_provider_mu);
@@ -438,7 +455,7 @@ std::shared_ptr<const Catalog> CatalogForPlayer(int player) {
       return cat;
     }
   }
-  return std::shared_ptr<const Catalog>(std::shared_ptr<void>{}, &g_catalog);
+  return LiveCatalogSnapshot();
 }
 
 Players& LivePlayers() { return g_players; }

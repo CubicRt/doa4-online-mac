@@ -82,6 +82,12 @@ uint32_t PickerCountWithRandom(uint32_t actual_count);
 // Maps quick-picker pad pressed bits (A=0, X=1, Y=2, Start=3; fallback 0) via doa2u_select::ConfirmButton.
 uint8_t ConfirmButtonFromPressed(uint32_t pressed);
 
+// True when `pressed` contains a confirm (A/X/Y/Start) or cancel (B) button that sub_825399A8 acts on.
+// Used to ensure same-frame directional category/filter steps never swallow confirm or cancel.
+inline bool HasActionButton(uint32_t pressed) {
+  return doa2u_select::ConfirmButton(pressed).has_value() || (pressed & doa2u_select::kBack) != 0u;
+}
+
 // Uniformly rolls a character from the 23 open retail characters (never Alpha-152), then uniformly rolls a costume
 // from 0..CostumeCountFor(character) - 1 (including local custom costumes). Falls back to {5, 0} if no open characters
 // exist in `s`.

@@ -73,10 +73,25 @@ bool SplitOversizedXma1Packet(std::span<const uint8_t> pkt,
 
 // Retail XAudio XMA1 priming delay (0x180 = 384 samples skipped at the start of every wave).
 inline constexpr uint32_t kXma1PrimingSamples = 384u;
+inline constexpr uint32_t kXmaPacketSize = 2048u;
 
-// True when a 2048-byte XMA1 packet is an empty continuation trailer (skip_bits > 16352, e.g. 0x4000 /
+// True when a 2048-byte XMA1 packet has no new frame starting inside it (skip_bits > 16352, e.g. 0x4000 /
 // first_frame_offset = 16416 at the end of 9 retail DOA4 bgm_stream.xwb waves including bgm_select intro).
 bool IsEmptyTrailingXma1Packet(std::span<const uint8_t> pkt) noexcept;
+
+// Computes how many continuation bits of the final frame from `prev_pkt` spill into `trailer_pkt` (0 when
+// `prev_pkt` ended cleanly with no pending cross-packet frame). Handles both frame-body overrun and 1..14 bit
+// split 15-bit frame headers.
+uint32_t PendingTrailingXma1Bits(std::span<const uint8_t> prev_pkt,
+                                 std::span<const uint8_t> trailer_pkt) noexcept;
+
+// When `trailer_pkt` has skip_bits > 16352 (which trips FFmpeg's MAX_FRAMESIZE clamp) AND `prev_pkt` had a
+// pending frame spilling into `trailer_pkt`, rewrites `trailer_pkt` into a compact sub-packet carrying those
+// exact continuation bits followed by a 0x7FFF end-of-packet sentinel. Returns false when no frame is pending
+// (so the caller should skip the empty trailer packet).
+bool RewriteTrailingXma1ContinuationPacket(std::span<const uint8_t> prev_pkt,
+                                           std::span<const uint8_t> trailer_pkt,
+                                           std::vector<uint8_t>& out_pkt);
 
 // Skips leading XMA1 encoder priming samples (`skip_remaining`) and trims trailing encoder padding past
 // `duration_samples` (when non-zero), appending kept stereo frames to `raw_stereo` and adding to `out_frames`.
@@ -270,6 +285,8 @@ class JukeboxPlayer {
   uint32_t xwb_skip_remaining_ = 0;
   uint64_t xwb_emitted_frames_ = 0;
   bool xwb_eof_drained_ = false;
+  std::array<uint8_t, kXmaPacketSize> xwb_prev_pkt_{};
+  bool xwb_has_prev_pkt_ = false;
   rex::apu::XmaStreamDecoder xma_dec_;
 
   adx::StreamDecoder adx_dec_;

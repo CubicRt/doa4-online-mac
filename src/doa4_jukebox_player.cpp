@@ -23,7 +23,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr uint32_t kXmaPacketSize = 2048u;
 constexpr size_t kMp3ChunkBytes = 16u * 1024u;
 constexpr size_t kDecodeBatchFrames = 1024u;
 constexpr size_t kPrefillTargetFrames = 4096u;
@@ -181,6 +180,86 @@ bool IsEmptyTrailingXma1Packet(std::span<const uint8_t> pkt) noexcept {
                        (uint32_t(pkt[2]) << 8) | uint32_t(pkt[3]);
   const uint32_t skip_bits = (hdr >> 11) & 0x7FFFu;
   return skip_bits > (kXmaPacketSize * 8u - 32u);
+}
+
+uint32_t PendingTrailingXma1Bits(std::span<const uint8_t> prev_pkt,
+                                 std::span<const uint8_t> trailer_pkt) noexcept {
+  if (prev_pkt.size() != kXmaPacketSize || trailer_pkt.size() != kXmaPacketSize) return 0u;
+  const uint32_t prev_hdr = (uint32_t(prev_pkt[0]) << 24) | (uint32_t(prev_pkt[1]) << 16) |
+                            (uint32_t(prev_pkt[2]) << 8) | uint32_t(prev_pkt[3]);
+  const uint32_t prev_skip_bits = (prev_hdr >> 11) & 0x7FFFu;
+  const uint32_t prev_skip_pkts = prev_hdr & 0xFFu;
+  constexpr uint32_t kTotalBits = static_cast<uint32_t>(kXmaPacketSize * 8u);
+  constexpr uint32_t kMaxBodyBits = kTotalBits - 32u;  // 16352
+  if (prev_skip_pkts != 0u || prev_skip_bits >= kMaxBodyBits) return 0u;
+
+  auto read_bit = [](std::span<const uint8_t> p, uint32_t bp) -> uint32_t {
+    return (p[bp >> 3] >> (7u - (bp & 7u))) & 1u;
+  };
+  auto read_bits = [&](std::span<const uint8_t> p, uint32_t bp, uint32_t n) -> uint32_t {
+    uint32_t v = 0u;
+    for (uint32_t i = 0; i < n; ++i) {
+      v = (v << 1) | read_bit(p, bp + i);
+    }
+    return v;
+  };
+
+  uint32_t bp = 32u + prev_skip_bits;
+  while (bp + 15u <= kTotalBits) {
+    const uint32_t fsz = read_bits(prev_pkt, bp, 15u);
+    if (fsz < 16u || fsz == 0x7FFFu) return 0u;
+    if (bp + fsz > kTotalBits) {
+      const uint32_t overrun = (bp + fsz) - kTotalBits;
+      return overrun <= kMaxBodyBits ? overrun : 0u;
+    }
+    if (read_bit(prev_pkt, bp + fsz - 1u) == 0u) return 0u;
+    bp += fsz;
+  }
+  if (bp < kTotalBits) {
+    const uint32_t rem = kTotalBits - bp;  // 1..14 header bits in prev_pkt
+    const uint32_t hi = read_bits(prev_pkt, bp, rem);
+    const uint32_t lo = read_bits(trailer_pkt, 32u, 15u - rem);
+    const uint32_t fsz = (hi << (15u - rem)) | lo;
+    if (fsz < 16u || fsz == 0x7FFFu || fsz <= rem) return 0u;
+    const uint32_t overrun = fsz - rem;
+    return overrun <= kMaxBodyBits ? overrun : 0u;
+  }
+  return 0u;
+}
+
+bool RewriteTrailingXma1ContinuationPacket(std::span<const uint8_t> prev_pkt,
+                                           std::span<const uint8_t> trailer_pkt,
+                                           std::vector<uint8_t>& out_pkt) {
+  out_pkt.clear();
+  if (!IsEmptyTrailingXma1Packet(trailer_pkt)) return false;
+  const uint32_t overrun = PendingTrailingXma1Bits(prev_pkt, trailer_pkt);
+  if (overrun == 0u) return false;
+
+  const uint32_t orig_hdr = (uint32_t(trailer_pkt[0]) << 24) | (uint32_t(trailer_pkt[1]) << 16) |
+                            (uint32_t(trailer_pkt[2]) << 8) | uint32_t(trailer_pkt[3]);
+  // Keep 4-bit sequence + 2-bit metadata, replace skip_bits with exact `overrun`, and clear skip_pkts.
+  const uint32_t new_hdr = (orig_hdr & 0xFC000700u) | ((overrun & 0x7FFFu) << 11);
+  // Copy exact continuation bits followed by >= 16 one-bits (0x7FFF end-of-packet sentinel) so FFmpeg finishes
+  // the final cross-packet frame without tripping MAX_FRAMESIZE or decoding uninitialized trailing bytes.
+  const size_t total_bytes =
+      std::min<size_t>(kXmaPacketSize, 4u + static_cast<size_t>((overrun + 7u) / 8u) + 2u);
+  out_pkt.assign(total_bytes, 0xFFu);
+  out_pkt[0] = static_cast<uint8_t>((new_hdr >> 24) & 0xFFu);
+  out_pkt[1] = static_cast<uint8_t>((new_hdr >> 16) & 0xFFu);
+  out_pkt[2] = static_cast<uint8_t>((new_hdr >> 8) & 0xFFu);
+  out_pkt[3] = static_cast<uint8_t>(new_hdr & 0xFFu);
+  const size_t full_bytes = static_cast<size_t>(overrun >> 3);
+  if (full_bytes > 0u) {
+    std::memcpy(out_pkt.data() + 4u, trailer_pkt.data() + 4u, full_bytes);
+  }
+  const uint32_t rem_bits = overrun & 7u;
+  if (rem_bits != 0u) {
+    const uint8_t keep_mask = static_cast<uint8_t>(0xFFu << (8u - rem_bits));
+    const uint8_t pad_ones = static_cast<uint8_t>(~keep_mask);
+    out_pkt[4u + full_bytes] =
+        static_cast<uint8_t>((trailer_pkt[4u + full_bytes] & keep_mask) | pad_ones);
+  }
+  return true;
 }
 
 void EmitTrimmedXwbFrames(const float* src, size_t frames, uint32_t channels, uint32_t duration_samples,
@@ -1067,6 +1146,7 @@ bool JukeboxPlayer::OpenDoa4Xwb(const TrackInfo& track, const fs::path& game_roo
   xwb_skip_remaining_ = first.duration_samples > 0u ? kXma1PrimingSamples : 0u;
   xwb_emitted_frames_ = 0u;
   xwb_eof_drained_ = false;
+  xwb_has_prev_pkt_ = false;
   src_sample_rate_ = first.sample_rate;
   src_channels_ = first.channels;
   io_buf_.resize(kXmaPacketSize);
@@ -1141,6 +1221,7 @@ void JukeboxPlayer::CloseCurrentTrack() {
   xwb_skip_remaining_ = 0u;
   xwb_emitted_frames_ = 0u;
   xwb_eof_drained_ = false;
+  xwb_has_prev_pkt_ = false;
   xma_dec_ = rex::apu::XmaStreamDecoder{};
 
   adx_dec_.Close();
@@ -1185,6 +1266,7 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
         xwb_wave_pos_ = 0u;
         xwb_emitted_frames_ = 0u;
         xwb_eof_drained_ = false;
+        xwb_has_prev_pkt_ = false;
         xwb_skip_remaining_ = xwb_loop_.duration_samples > 0u ? kXma1PrimingSamples : 0u;
         if (xwb_intro_.sample_rate != xwb_loop_.sample_rate ||
             xwb_intro_.channels != xwb_loop_.channels) {
@@ -1204,6 +1286,7 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
         xwb_wave_pos_ = 0u;
         xwb_emitted_frames_ = 0u;
         xwb_eof_drained_ = false;
+        xwb_has_prev_pkt_ = false;
         xwb_skip_remaining_ = xwb_loop_.duration_samples > 0u ? kXma1PrimingSamples : 0u;
         xma_dec_.Reset();
       }
@@ -1221,17 +1304,33 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
     xwb_wave_pos_ += want;
 
     const std::span<const uint8_t> pkt_span(io_buf_.data(), want);
-    // Skip empty continuation trailer packets (skip_bits > 16352, e.g. 0x4000 at wave end) so FFmpeg
-    // does not error and discard buffered samples before DrainEof().
+    std::vector<uint8_t> cont_pkt;
+    std::span<const uint8_t> decode_span = pkt_span;
+    // A trailing packet with skip_bits > 16352 (e.g. 0x4000) means "no new frame starts here", not "empty":
+    // if the previous packet had a pending frame spilling into this trailer (9 of 86 retail DOA4 BGM waves),
+    // rewrite the trailer to carry just those continuation bits + 0x7FFF sentinel so FFmpeg decodes the final
+    // frame instead of tripping MAX_FRAMESIZE; skip only when no frame is pending.
     if (xwb_wave_pos_ >= active.length && IsEmptyTrailingXma1Packet(pkt_span)) {
-      continue;
+      if (xwb_has_prev_pkt_ && active.channels <= 2u &&
+          RewriteTrailingXma1ContinuationPacket(xwb_prev_pkt_, pkt_span, cont_pkt)) {
+        decode_span = cont_pkt;
+        xwb_has_prev_pkt_ = false;
+      } else {
+        xwb_has_prev_pkt_ = false;
+        continue;
+      }
+    } else if (want == kXmaPacketSize) {
+      std::memcpy(xwb_prev_pkt_.data(), pkt_span.data(), kXmaPacketSize);
+      xwb_has_prev_pkt_ = true;
+    } else {
+      xwb_has_prev_pkt_ = false;
     }
 
     decode_scratch_.clear();
     bool dec_ok = true;
     std::vector<std::vector<uint8_t>> subpackets;
-    if (want == kXmaPacketSize && active.channels <= 2u &&
-        SplitOversizedXma1Packet(pkt_span, subpackets)) {
+    if (cont_pkt.empty() && want == kXmaPacketSize && active.channels <= 2u &&
+        SplitOversizedXma1Packet(decode_span, subpackets)) {
       for (const auto& sub : subpackets) {
         if (!xma_dec_.DecodePacket(sub, decode_scratch_)) {
           dec_ok = false;
@@ -1239,7 +1338,7 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
         }
       }
     } else {
-      dec_ok = static_cast<bool>(xma_dec_.DecodePacket(pkt_span, decode_scratch_));
+      dec_ok = static_cast<bool>(xma_dec_.DecodePacket(decode_span, decode_scratch_));
     }
     if (!dec_ok) {
       // Tolerate isolated corrupt padding at wave end only if we already looped/decoded; fail hard otherwise.

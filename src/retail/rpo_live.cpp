@@ -3006,6 +3006,12 @@ bool AnyRemoteOutfits() {
 }
 
 bool AnyRemoteMultiCategory() {
+  const uint64_t gen = CatalogGeneration();
+  static std::atomic<uint64_t> s_cached_gen{0};
+  static std::atomic<bool> s_cached_val{false};
+  if (s_cached_gen.load(std::memory_order_acquire) == gen) {
+    return s_cached_val.load(std::memory_order_relaxed);
+  }
   std::array<uint8_t, catalog::kCharCount> retail_max{};
   bool have_retail_max = false;
   if (const auto idx = LocalCatalogIndex()) {
@@ -3017,13 +3023,24 @@ bool AnyRemoteMultiCategory() {
     have_retail_max = n > 0;
   }
   if (!have_retail_max) return false;
-  Rooms& r = RM();
-  std::lock_guard<std::mutex> l(r.mu);
-  if (r.sid == 0) return false;
-  for (const auto& [num, cat] : r.member_catalogs) {
-    if (catalog::HasAnyMultiCategory(cat, retail_max)) return true;
+  bool any = false;
+  {
+    Rooms& r = RM();
+    std::lock_guard<std::mutex> l(r.mu);
+    if (r.sid != 0) {
+      for (const auto& [num, cat] : r.member_catalogs) {
+        if (catalog::HasAnyMultiCategory(cat, retail_max)) {
+          any = true;
+          break;
+        }
+      }
+    }
   }
-  return false;
+  if (CatalogGeneration() == gen) {
+    s_cached_val.store(any, std::memory_order_relaxed);
+    s_cached_gen.store(gen, std::memory_order_release);
+  }
+  return any;
 }
 
 uint64_t CatalogGeneration() {

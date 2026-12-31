@@ -1268,3 +1268,41 @@ src/rollback/rb_driver_glue.cpp|rex::memory::load_and_swap<uint32_t>(base + doa4
 src/rollback/rb_rung2_glue.cpp|std::memcpy(p + off, in + done, chunk);|1|control|rung 2 D3D counter write-back through save view at load (other threads parked)
 src/rollback/rb_rung2_glue.cpp|std::memcpy(rec.data() + done, p + off, chunk);|1|read|rung 2 D3D counter snapshot read
 src/rollback/rb_rung2_glue.cpp|if (p != nullptr) std::memcpy(to.data() + size_t(key - kDataFirstKey) * kPage, p, kPage);|1|host-buffer|KeepBytes: copies guest .data page into host vector
+src/doa4_costume_moves_hooks.cpp|const uint8_t desc_kind = desc_addr != 0u ? *rex::memory::GuestPtr<const uint8_t*>(base, desc_addr) : 0u;|1|read|sub_8233F568 reads loose-part descriptor kind before original runs
+src/doa4_costume_moves_hooks.cpp|const bool tag_mode = base[doa4::acc::kTagFlagAddr] != 0u;|1|read|sub_8233F568 checks Tag mode flag
+src/doa4_costume_moves_hooks.cpp|uint8_t* const part_kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);|1|not-a-write|sub_8233F568 derived pointer; write rowed at *part_kind_ptr = desc_kind;
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(part_kind_ptr, 1);|1|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|*part_kind_ptr = desc_kind;|1|announced|sub_8233F568 restores spliced DOAX2 loose-part kind in Tag mode: 1 byte
+src/doa4_costume_moves_hooks.cpp|const uint32_t selector = rex::memory::load_and_swap<uint32_t>(base + doa4::acc::kTagPartnerSelectorAddr);|1|read|sub_824227D0 reads Tag partner selector
+src/doa4_costume_moves_hooks.cpp|const uint8_t model_slot = base[partner_rec + doa4::acc::kTagPartnerModelSlotOffset];|1|read|sub_824227D0 reads Tag partner model slot
+src/doa4_costume_moves_hooks.cpp|uint8_t* const flags_ptr = rex::memory::GuestPtr<uint8_t*>(base, flags_addr);|1|not-a-write|sub_824227D0 derived pointer; write rowed at store_and_swap
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(flags_ptr, 2);|1|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|rex::memory::store_and_swap<uint16_t>(flags_ptr, uint16_t(flags & ~doa4::acc::kModelRecordReattachBit));|1|announced|sub_824227D0 clears mid-fight Tag reattach bit for spliced DOAX2 loose parts: 2 bytes
+src/doa4_costume_moves_hooks.cpp|const uint8_t count = std::min<uint8_t>(base[record + doa4::acc::kModelLoosePartCountOffset],|1|read|sub_82337708 reads loose-part count for Tag partner OOB guard
+src/doa4_costume_moves_hooks.cpp|uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);|1|not-a-write|sub_82337708 derived pointer; write rowed at *kind_ptr = 0u;
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(kind_ptr, 1);|1|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|*kind_ptr = 0u;|1|announced|sub_82337708 masks Tag partner spliced DOAX2 loose-part kind before original call: 1 byte
+src/doa4_costume_moves_hooks.cpp|uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, masked_addrs[i]);|1|not-a-write|sub_82337708 derived pointer; write rowed at *kind_ptr = 1u;
+src/doa4_costume_moves_hooks.cpp|DOA4_RB_ANNOUNCE(kind_ptr, 1);|2|not-a-write|announce of the next line
+src/doa4_costume_moves_hooks.cpp|*kind_ptr = 1u;|1|announced|sub_82337708 restores Tag partner spliced DOAX2 loose-part kind after original call: 1 byte
+src/doa4_jukebox_player.cpp|std::memcpy(out_pkt.data() + 4u, trailer_pkt.data() + 4u, full_bytes);|1|host-buffer|RewriteTrailingXma1ContinuationPacket copies continuation bytes into host vector
+src/doa4_jukebox_player.cpp|std::memcpy(xwb_prev_pkt_.data(), pkt_span.data(), kXmaPacketSize);|1|host-buffer|DecodeXwbChunk caches previous XMA1 packet in host array
+src/doa4_motto.cpp|std::fill(out.begin(), out.end(), uint8_t(0));|1|host-buffer|EncodeUtf16BeBuffer zeroes host output buffer
+src/doa4_motto.cpp|std::fill(out.begin(), out.end(), uint8_t(0));|2|host-buffer|EncodeUtf16BeBuffer zeroes host output buffer
+src/doa4_motto_hooks.cpp|uint8_t* const dst = rex::memory::GuestPtr<uint8_t*>(base, ctx.r5.u32);|1|not-a-write|sub_824C9878 derived pointer; write rowed at std::memcpy
+src/doa4_motto_hooks.cpp|DOA4_RB_ANNOUNCE(dst, encoded.size());|1|not-a-write|announce of the next line
+src/doa4_motto_hooks.cpp|std::memcpy(dst, encoded.data(), encoded.size());|1|announced|sub_824C9878 writes custom UTF-16BE motto into guest buffer: 44 bytes
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, saved_cos);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, live_cos);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);|1|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, 0u);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, dir_repeat);|2|helper|store_and_swap reaches memory::store, which announces (sdk-rbk include/rex/memory/utils.h:262)
+src/doa4_suits_hooks.cpp|std::min<uint8_t>(base[kCommittedTeamCounts], 2u),|1|read|sub_82523120 reads committed team 0 count
+src/doa4_suits_hooks.cpp|std::min<uint8_t>(base[kCommittedTeamCounts + 1u], 2u),|1|read|sub_82523120 reads committed team 1 count
+src/doa4_suits_hooks.cpp|const uint8_t ch = base[kCommittedCharacters + off];|3|read|sub_82523120 reads committed character for random accessory eligibility
+src/doa4_suits_hooks.cpp|const uint8_t cos = base[kCommittedCostumes + off];|3|read|sub_82523120 reads committed costume for random accessory eligibility
+src/doa4_suits_hooks.cpp|const uint16_t base_tpr = uint16_t((uint16_t(base[rec_ea]) << 8) | uint16_t(base[rec_ea + 1u]));|1|read|sub_82523120 reads model TPR file id
+src/doa4_suits_hooks.cpp|const uint16_t base_cat = uint16_t((uint16_t(base[rec_ea + 2u]) << 8) | uint16_t(base[rec_ea + 3u]));|1|read|sub_82523120 reads model CAT file id
+src/doa4_suits_hooks.cpp|const doa4::GuestBytes guest{[base](uint32_t a) { return base[a]; }, {}};|13|read|GuestBytes read-only view for select drawer
+src/retail/rpo_live.cpp|std::copy_n(rm->by_character.begin(), n, retail_max.begin());|1|host-buffer|CachedMemberFilterCatalog copies retail_max into host std::array

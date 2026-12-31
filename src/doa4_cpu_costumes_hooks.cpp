@@ -46,7 +46,7 @@ doa4::GuestBytes Guest(uint8_t* base) {
 }
 
 bool IsDoax2Costume(uint8_t character, uint8_t costume) {
-  return doa4::costume_filter::LiveCatalog().OwnerOf(int(character), costume) ==
+  return doa4::costume_filter::LiveCatalogSnapshot()->OwnerOf(int(character), costume) ==
          doa4::costume_filter::Category::kDoax2;
 }
 

@@ -533,6 +533,15 @@ void TestDirectionsAndLabels() {
   CHECK(qp::CategoryDirectionStep(0x20000, 0x20000) == +1);
   CHECK(qp::CategoryDirectionStep(0x10000, 0x1) == 0);  // stick active masks D-pad
 
+  // HasActionButton detects confirm (A/X/Y/Start) and cancel (B) so directional steps never swallow them.
+  CHECK(!qp::HasActionButton(0u));
+  CHECK(!qp::HasActionButton(0x1u | 0x4u | 0x10000u));
+  CHECK(qp::HasActionButton(sel::kA));
+  CHECK(qp::HasActionButton(sel::kX));
+  CHECK(qp::HasActionButton(sel::kY));
+  CHECK(qp::HasActionButton(sel::kStart));
+  CHECK(qp::HasActionButton(sel::kBack));
+
   // Open DOA2U second list triggers custom label even when costume < 10.
   const sel::Dims dims{2, 4};
   st.doa2u.open = true;

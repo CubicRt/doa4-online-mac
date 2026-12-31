@@ -1064,7 +1064,7 @@ bool IsCustomStageActiveInAqu(const uint8_t* base) {
   const uint8_t slot = base[kCurSlotAddr];
   if (slot < 2u && base[kStageIdTableAddr + slot] == g_aqu_stage_id) {
     const uint32_t dat_ptr = LoadBe32(base, kDatTable + slot * 4u);
-    if (dat_ptr != 0u && LoadBe32(base, dat_ptr + 0x04u) == 0x44325543u) {
+    if (dat_ptr != 0u && IsGuestRwMapped(dat_ptr, 8u) && LoadBe32(base, dat_ptr + 0x04u) == 0x44325543u) {
       return true;
     }
   }
@@ -7795,7 +7795,8 @@ REX_HOOK_RAW(sub_8255AB40) {
     return;
   }
   const uint32_t dat_ptr = doa4::doa2u_stages::LoadBe32(base, kDatTable + slot * 4u);
-  if (dat_ptr == 0u || doa4::doa2u_stages::LoadBe32(base, dat_ptr + 0x04u) != 0x44325543u) {
+  if (dat_ptr == 0u || !doa4::doa2u_stages::IsGuestRwMapped(dat_ptr, 8u) ||
+      doa4::doa2u_stages::LoadBe32(base, dat_ptr + 0x04u) != 0x44325543u) {
     doa4::doa2u_stages::RestoreAllPropWalls(base);
     doa4::doa2u_stages::ClearDynamicParticles();
     doa4::doa2u_stages::g_vbuf_ring.Restore(base, doa4::doa2u_stages::IsGuestRwMapped);

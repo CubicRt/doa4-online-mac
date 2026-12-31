@@ -6500,6 +6500,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       REXLOG_WARN("[doa4][RPO] local catalog encode failed ({} entries exceeded wire limit); publishing empty catalog",
                   local_cat.entries.size());
       local_cat.entries.clear();
+      encoded = cat::Encode(local_cat);
+      if (encoded.empty()) {
+        local_cat.random_select_accessories = false;
+      }
     }
     cat::LocalIndex idx = cat::BuildLocalIndex(local_cat, facts);
     const size_t entry_count = local_cat.entries.size();

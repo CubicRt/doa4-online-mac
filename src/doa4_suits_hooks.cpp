@@ -1594,6 +1594,8 @@ REX_HOOK_RAW(sub_825399A8) {
   // Costume Set Filter in the in-room quick picker: Up/Down switches category (ALL/DOA2U/DOA3/DOA4/DOAX2/CUSTOM)
   // while the DOA2U 2nd list is closed, and Left/Right navigates strictly within the active category + RANDOM.
   namespace cf = doa4::costume_filter;
+  uint32_t live_cos = costume;
+  bool suppress_dir_for_action = false;
   if (!g_qp_state.doa2u.open && character < doa4::costumes::kCharCount) {
     const auto qp_cat = CachedRpoLocalFilterCatalog();
     const uint32_t actual_count = rcs::ActualCountFromList(list_count);
@@ -1605,7 +1607,6 @@ REX_HOOK_RAW(sub_825399A8) {
         rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, saved_cos);
         return dup;
       };
-      uint32_t live_cos = costume;
       if (g_qp_state.category != cf::Category::kAll &&
           !qp_cat->CursorBelongsToCategory(int(character), actual_count, list_count, g_qp_state.category,
                                            random_enabled, live_cos)) {
@@ -1614,35 +1615,46 @@ REX_HOOK_RAW(sub_825399A8) {
                                                      g_qp_state.saved_cursor[size_t(g_qp_state.category)]);
         g_qp_state.saved_cursor[size_t(g_qp_state.category)] = live_cos;
         rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, live_cos);
+        const bool live_on_random = rcs::IsRandomCursor(live_cos, list_count);
+        cursor_dims = (!live_on_random && character < doa4::rpo::catalog::kCharCount)
+                          ? sel::DimsAt(guest, int(character), int(live_cos))
+                          : nullptr;
       }
-      const int cat_step = qp::CategoryDirectionStep(held, dir_repeat);
-      if (cat_step != 0) {
-        const cf::Category next_cat =
-            qp_cat->StepCategory(int(character), actual_count, g_qp_state.category, cat_step);
-        if (next_cat != g_qp_state.category) {
-          g_qp_state.saved_cursor[size_t(g_qp_state.category)] = live_cos;
-          g_qp_state.category = next_cat;
-          const uint32_t new_cos = qp_cat->LandingCostumeForCategory(
-              int(character), actual_count, list_count, next_cat, random_enabled, live_cos, is_dup,
-              g_qp_state.saved_cursor[size_t(next_cat)]);
-          g_qp_state.saved_cursor[size_t(next_cat)] = new_cos;
-          rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);
-          PlayQuickPickerSound(ctx, base, sel::kMoveSound);
-          run_draw_only();
-          return;
+      // Handle confirm/cancel before directional category/filter steps so a same-frame A/X/Y/Start/B press is
+      // never swallowed by run_draw_only(). When a non-ALL category is active, suppress dir_repeat during
+      // HandleCostumeInput so __imp__sub_825399A8 cannot perform an unfiltered costume step before confirming.
+      if (qp::HasActionButton(pressed)) {
+        suppress_dir_for_action = (g_qp_state.category != cf::Category::kAll);
+      } else {
+        const int cat_step = qp::CategoryDirectionStep(held, dir_repeat);
+        if (cat_step != 0) {
+          const cf::Category next_cat =
+              qp_cat->StepCategory(int(character), actual_count, g_qp_state.category, cat_step);
+          if (next_cat != g_qp_state.category) {
+            g_qp_state.saved_cursor[size_t(g_qp_state.category)] = live_cos;
+            g_qp_state.category = next_cat;
+            const uint32_t new_cos = qp_cat->LandingCostumeForCategory(
+                int(character), actual_count, list_count, next_cat, random_enabled, live_cos, is_dup,
+                g_qp_state.saved_cursor[size_t(next_cat)]);
+            g_qp_state.saved_cursor[size_t(next_cat)] = new_cos;
+            rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);
+            PlayQuickPickerSound(ctx, base, sel::kMoveSound);
+            run_draw_only();
+            return;
+          }
         }
-      }
-      if (g_qp_state.category != cf::Category::kAll) {
-        const int cos_step = qp::CostumeDirectionStep(held, dir_repeat);
-        if (cos_step != 0) {
-          const uint32_t new_cos = qp_cat->StepFilteredCostume(int(character), actual_count, list_count,
-                                                               g_qp_state.category, random_enabled, live_cos, cos_step,
-                                                               is_dup);
-          g_qp_state.saved_cursor[size_t(g_qp_state.category)] = new_cos;
-          rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);
-          PlayQuickPickerSound(ctx, base, sel::kMoveSound);
-          run_draw_only();
-          return;
+        if (g_qp_state.category != cf::Category::kAll) {
+          const int cos_step = qp::CostumeDirectionStep(held, dir_repeat);
+          if (cos_step != 0) {
+            const uint32_t new_cos = qp_cat->StepFilteredCostume(int(character), actual_count, list_count,
+                                                                 g_qp_state.category, random_enabled, live_cos,
+                                                                 cos_step, is_dup);
+            g_qp_state.saved_cursor[size_t(g_qp_state.category)] = new_cos;
+            rex::memory::store_and_swap<uint32_t>(base + picker + qp::kCostumeOffset, new_cos);
+            PlayQuickPickerSound(ctx, base, sel::kMoveSound);
+            run_draw_only();
+            return;
+          }
         }
       }
     } else {
@@ -1650,11 +1662,19 @@ REX_HOOK_RAW(sub_825399A8) {
     }
   }
 
-  const uint32_t cursor_taken = QuickPickerTakenMirrorRows(base, character, costume, cursor_dims);
+  const uint32_t cursor_taken = QuickPickerTakenMirrorRows(base, character, live_cos, cursor_dims);
   const sel::SelectStep step = qp::HandleCostumeInput(
-      g_qp_state, int(character), int(costume), cursor_dims, pressed,
-      [&] { return qp::CostumeDirectionStep(held, dir_repeat) != 0; },
-      [&] { __imp__sub_825399A8(ctx, base); },
+      g_qp_state, int(character), int(live_cos), cursor_dims, pressed,
+      [&] { return !suppress_dir_for_action && qp::CostumeDirectionStep(held, dir_repeat) != 0; },
+      [&] {
+        if (suppress_dir_for_action) {
+          rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, 0u);
+        }
+        __imp__sub_825399A8(ctx, base);
+        if (suppress_dir_for_action) {
+          rex::memory::store_and_swap<uint32_t>(base + pad_rec + qp::kPadDirRepeatOffset, dir_repeat);
+        }
+      },
       [&] { PlayQuickPickerSound(ctx, base, sel::kConfirmSound); }, cursor_taken);
 
   if (step == sel::SelectStep::kOpened) {
@@ -2027,7 +2047,7 @@ extern "C" bool doa4_costume_filter_costume_confirmed_by_opponent(PPCContext& ct
   const uint32_t list_count = SelectStructListCount(base, select_struct, uint32_t(character));
   const uint32_t actual_count = RandomCostumeSlotEnabled() ? rcs::ActualCountFromList(list_count) : list_count;
   const auto opp = CollectOpponentCommitted(ctx, base, select_struct, character, actual_count);
-  return cf::LiveCatalog().IsCostumeClaimedByCommitted(character, costume, opp);
+  return cf::LiveCatalogSnapshot()->IsCostumeClaimedByCommitted(character, costume, opp);
 }
 
 // Per-character RANDOM costume slot bridge for src/doa4_doa2u_hooks.cpp (sub_82525200 / sub_82525848).
@@ -2338,7 +2358,7 @@ REX_HOOK_RAW(sub_825267D0) {
   if (ch < doa4::costumes::kCharCount) {
     const uint32_t local_actual = rcs::ActualCountFromList(SelectStructListCount(base, s, ch));
     const auto opp = CollectOpponentCommitted(ctx, base, s, int(ch), local_actual);
-    if (doa4::costume_filter::LiveCatalog().IsCostumeClaimedByCommitted(int(ch), uint8_t(cand), opp)) {
+    if (doa4::costume_filter::LiveCatalogSnapshot()->IsCostumeClaimedByCommitted(int(ch), uint8_t(cand), opp)) {
       ctx.r3.u64 = 1;
       return;
     }
@@ -2517,17 +2537,18 @@ REX_HOOK_RAW(sub_82523120) {
           lc = rcs::ListCountWithRandom(base[doa4::costumes::kMaxTable + c]);
         }
         const uint32_t actual = rcs::ActualCountFromList(lc);
+        const auto live_cat = doa4::costume_filter::LiveCatalogSnapshot();
         std::vector<uint8_t> allowed;
         if (doa4::costume_filter::AnyFilteredCharacters()) {
           const doa4::costume_filter::Category fcat = doa4::costume_filter::CommittedRandomCategory(s.team, s.idx);
           if (fcat != doa4::costume_filter::Category::kAll) {
-            allowed = doa4::costume_filter::LiveCatalog().FilteredCostumes(int(c), actual, fcat);
+            allowed = live_cat->FilteredCostumes(int(c), actual, fcat);
           }
         }
         std::function<bool(uint8_t)> is_doax2;
-        if (doa4::random_costume::IsDoax2CappedCharacter(c)) {
-          is_doax2 = [c](uint8_t cos) {
-            return doa4::costume_filter::LiveCatalog().OwnerOf(int(c), cos) == doa4::costume_filter::Category::kDoax2;
+        if (!use_guest_mt && doa4::random_costume::IsDoax2CappedCharacter(c)) {
+          is_doax2 = [c, live_cat](uint8_t cos) {
+            return live_cat->OwnerOf(int(c), cos) == doa4::costume_filter::Category::kDoax2;
           };
         }
         return {actual, rmax,
@@ -2577,11 +2598,12 @@ REX_HOOK_RAW(sub_82523120) {
   }
   if (!online_room && doa4::acc::RuntimeLoaded()) {
     const bool roll_acc = RandomSelectAccessoriesLocal() && doa4::acc::RuntimeActive();
+    const auto live_cat = doa4::costume_filter::LiveCatalogSnapshot();
     for (int fs = 0; fs < 4; ++fs) {
       if (!is_offline_random_slot[size_t(fs)]) continue;
       const OfflineRandomAccPick& pick = offline_acc_picks[size_t(fs)];
       if (!roll_acc || !pick.valid || !doa4::acc_select::IsAccessoryGirl(pick.character) ||
-          !doa4::costume_filter::LiveCatalog().TakesAccessories(int(pick.character), pick.costume)) {
+          !live_cat->TakesAccessories(int(pick.character), pick.costume)) {
         doa4::acc::SetMatchSelection(fs, 0, 0, 0, {});
         continue;
       }
@@ -2882,6 +2904,9 @@ REX_HOOK_RAW(sub_825211D0) {
   } else {
     pool = doa4::random_costume::Pool(count, table_max, suits, suits_off);
   }
+  const auto live_cat = (!retail_only && !suits_off && !doa4::np::Active())
+                            ? doa4::costume_filter::LiveCatalogSnapshot()
+                            : nullptr;
   const auto is_doax2 = [&](uint32_t cos) -> bool {
     if (retail_only) {
       if (!slot_cat) return false;
@@ -2889,8 +2914,8 @@ REX_HOOK_RAW(sub_825211D0) {
       return e != nullptr && e->kind != doa4::rpo::catalog::EntryKind::kRetailAddition &&
              e->category == doa4::rpo::catalog::EntryCategory::kDoax2;
     }
-    if (suits_off) return false;
-    return doa4::costume_filter::LiveCatalog().OwnerOf(int(character), cos) == doa4::costume_filter::Category::kDoax2;
+    if (!live_cat) return false;
+    return live_cat->OwnerOf(int(character), cos) == doa4::costume_filter::Category::kDoax2;
   };
   uint32_t costume = 0;
   if (host_draws) {

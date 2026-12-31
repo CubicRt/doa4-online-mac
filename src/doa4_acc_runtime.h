@@ -103,6 +103,10 @@ bool SlotNeedsReloadFor(int load_slot, bool is_preview, int fighter_hint, uint8_
 // Returns true when guest RAM slot `load_slot` [0..3] currently holds (or is loading) non-empty accessories.
 bool GuestSlotHasAccessories(int load_slot);
 
+// Bitmask of loose-part indices [0..7] in guest RAM slot `load_slot` [0..3] belonging to spliced DOAX2
+// knockoff records (0 when bare or when no knockoff-eligible DOAX2 accessories were spliced).
+uint8_t GuestSlotAccessoryLoosePartMask(int load_slot);
+
 // Records what AccessorySelection guest RAM slot `load_slot` [0..3] is now loading (called after sub_823FE870
 // starts a load, so concurrent/subsequent sub_823FE9D0 and sub_823FE870 checks see the in-flight target).
 void RecordGuestSlotPending(int load_slot, bool is_preview, int fighter_hint, uint8_t character,
@@ -156,7 +160,12 @@ inline constexpr uint32_t kTagResetReturnPairTagThrow = 0x82509B40u;
 inline constexpr uint32_t kTagResetReturnReplay = 0x824238D4u;
 inline constexpr uint16_t kModelRecordReattachBit = 0x0080u;
 
-constexpr std::optional<int> TagKnockoffModelSlot(uint32_t part_addr) {
+struct TagKnockoffPart {
+  int slot = -1;
+  uint8_t part_index = 0;
+};
+
+constexpr std::optional<TagKnockoffPart> TagKnockoffModelPart(uint32_t part_addr) {
   if (part_addr < kModelFighterRecordsAddr) return std::nullopt;
   const uint32_t delta = part_addr - kModelFighterRecordsAddr;
   const uint32_t slot = delta / kModelFighterRecordStride;
@@ -166,12 +175,20 @@ constexpr std::optional<int> TagKnockoffModelSlot(uint32_t part_addr) {
       within >= kModelLoosePartsOffset + kModelLoosePartMaxCount * kModelLoosePartStride) {
     return std::nullopt;
   }
-  return static_cast<int>(slot);
+  const uint32_t part_off = within - kModelLoosePartsOffset;
+  if ((part_off % kModelLoosePartStride) != 0u) return std::nullopt;
+  return TagKnockoffPart{static_cast<int>(slot), static_cast<uint8_t>(part_off / kModelLoosePartStride)};
+}
+
+constexpr std::optional<int> TagKnockoffModelSlot(uint32_t part_addr) {
+  const auto part = TagKnockoffModelPart(part_addr);
+  return part ? std::optional<int>(part->slot) : std::nullopt;
 }
 
 constexpr bool ShouldRestoreTagKnockoffKind(uint8_t desc_kind, bool tag_mode, bool runtime_active,
-                                            bool rpo_blocked, bool slot_has_accessories) {
-  return desc_kind == 1u && tag_mode && runtime_active && !rpo_blocked && slot_has_accessories;
+                                            bool rpo_blocked, uint8_t acc_part_mask, uint8_t part_index) {
+  return desc_kind == 1u && tag_mode && runtime_active && !rpo_blocked && part_index < 8u &&
+         (acc_part_mask & static_cast<uint8_t>(1u << part_index)) != 0u;
 }
 
 constexpr bool ShouldMaskPartnerLoosePartKind(uint32_t fighter_index, uint8_t part_kind) {

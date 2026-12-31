@@ -184,13 +184,14 @@ Catalog BuildCatalogFromApply(const std::array<uint32_t, costumes::kCharCount>& 
 Catalog BuildCatalogFromRpo(const rpo::catalog::Catalog* cat, std::span<const uint8_t> retail_max);
 
 // Startup catalog registry (written during InstallLobbyCostumes and rebuilt on Extras toggles).
+// Published as an immutable shared_ptr snapshot so UI-thread rebuilds never race with guest-thread readers.
 void SetCatalog(Catalog catalog);
 void ClearCatalog();
-const Catalog& LiveCatalog();
+std::shared_ptr<const Catalog> LiveCatalogSnapshot();
 bool AnyFilteredCharacters();
 
 // Optional per-slot catalog provider for DOA ONLINE shared room select (mirrors doa2u_select::SetRemoteDimsProvider).
-// Returning a non-null shared_ptr overrides LiveCatalog() for that slot (both local and remote in a room).
+// Returning a non-null shared_ptr overrides LiveCatalogSnapshot() for that slot (both local and remote in a room).
 using SlotCatalogProvider = std::function<std::shared_ptr<const Catalog>(int player)>;
 void SetSlotCatalogProvider(SlotCatalogProvider provider, std::function<bool()> any_remote);
 void ClearSlotCatalogProvider();

@@ -582,11 +582,12 @@ REX_HOOK_RAW(sub_8233F568) {
   const uint32_t desc_addr = ctx.r4.u32;
   const uint8_t desc_kind = desc_addr != 0u ? *rex::memory::GuestPtr<const uint8_t*>(base, desc_addr) : 0u;
   __imp__sub_8233F568(ctx, base);
-  const auto slot = doa4::acc::TagKnockoffModelSlot(part_addr);
-  if (!slot.has_value()) return;
+  const auto part = doa4::acc::TagKnockoffModelPart(part_addr);
+  if (!part.has_value()) return;
   const bool tag_mode = base[doa4::acc::kTagFlagAddr] != 0u;
+  const uint8_t acc_mask = doa4::acc::GuestSlotAccessoryLoosePartMask(part->slot);
   if (doa4::acc::ShouldRestoreTagKnockoffKind(desc_kind, tag_mode, doa4::acc::RuntimeActive(),
-                                              doa4_rpo_acc_blocked(), doa4::acc::GuestSlotHasAccessories(*slot))) {
+                                              doa4_rpo_acc_blocked(), acc_mask, part->part_index)) {
     uint8_t* const part_kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);
     DOA4_RB_ANNOUNCE(part_kind_ptr, 1);
     *part_kind_ptr = desc_kind;
@@ -602,7 +603,10 @@ REX_HOOK_RAW(sub_824227D0) {
   const uint32_t selector = rex::memory::load_and_swap<uint32_t>(base + doa4::acc::kTagPartnerSelectorAddr);
   const uint32_t partner_rec = doa4::acc::TagPartnerRecordAddr(selector);
   const uint8_t model_slot = base[partner_rec + doa4::acc::kTagPartnerModelSlotOffset];
-  if (model_slot >= doa4::acc::kMatchSlotCount || !doa4::acc::GuestSlotHasAccessories(int(model_slot))) return;
+  if (model_slot >= doa4::acc::kMatchSlotCount ||
+      doa4::acc::GuestSlotAccessoryLoosePartMask(int(model_slot)) == 0u) {
+    return;
+  }
   const uint32_t flags_addr =
       doa4::acc::kModelFighterRecordsAddr + uint32_t(model_slot) * doa4::acc::kModelFighterRecordStride;
   uint8_t* const flags_ptr = rex::memory::GuestPtr<uint8_t*>(base, flags_addr);
@@ -622,12 +626,16 @@ REX_HOOK_RAW(sub_82337708) {
   // that carry restored kind=1 DOAX2 knockoff accessories.
   std::array<uint32_t, doa4::acc::kModelLoosePartMaxCount> masked_addrs{};
   size_t masked_count = 0;
-  if (fighter >= 2u && slot < doa4::acc::kMatchSlotCount && doa4::acc::RuntimeActive() && !doa4_rpo_acc_blocked() &&
-      doa4::acc::GuestSlotHasAccessories(int(slot))) {
+  const uint8_t acc_mask = (fighter >= 2u && slot < doa4::acc::kMatchSlotCount && doa4::acc::RuntimeActive() &&
+                            !doa4_rpo_acc_blocked())
+                               ? doa4::acc::GuestSlotAccessoryLoosePartMask(int(slot))
+                               : 0u;
+  if (acc_mask != 0u) {
     const uint32_t record = doa4::acc::kModelFighterRecordsAddr + slot * doa4::acc::kModelFighterRecordStride;
     const uint8_t count = std::min<uint8_t>(base[record + doa4::acc::kModelLoosePartCountOffset],
                                             uint8_t(doa4::acc::kModelLoosePartMaxCount));
     for (uint8_t i = 0; i < count; ++i) {
+      if ((acc_mask & static_cast<uint8_t>(1u << i)) == 0u) continue;
       const uint32_t part_addr =
           record + doa4::acc::kModelLoosePartsOffset + uint32_t(i) * doa4::acc::kModelLoosePartStride;
       uint8_t* const kind_ptr = rex::memory::GuestPtr<uint8_t*>(base, part_addr);

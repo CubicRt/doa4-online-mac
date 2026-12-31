@@ -983,6 +983,91 @@ void TestXwbGaplessHelpers() {
   out_frames = 0u;
   EmitTrimmedXwbFrames(chunk1.data(), 512u, 2u, 200u, skip_rem, emitted, out, out_frames);
   CHECK(out_frames == 0u && out.empty());
+
+  // Helper to write big-endian bits into a synthetic 2048-byte XMA1 packet.
+  auto put_bits = [](std::vector<uint8_t>& buf, uint32_t bp, uint32_t val, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+      const uint32_t bit = (val >> (n - 1u - i)) & 1u;
+      const uint32_t pos = bp + i;
+      if (bit != 0u) {
+        buf[pos >> 3] |= static_cast<uint8_t>(1u << (7u - (pos & 7u)));
+      } else {
+        buf[pos >> 3] &= static_cast<uint8_t>(~(1u << (7u - (pos & 7u))));
+      }
+    }
+  };
+  auto make_hdr = [](uint32_t seq, uint32_t skip_bits, uint32_t skip_pkts) -> uint32_t {
+    return ((seq & 0xFu) << 28) | (2u << 26) | ((skip_bits & 0x7FFFu) << 11) | (skip_pkts & 0xFFu);
+  };
+
+  // Case 1: prev_pkt has a frame overrunning into a 0x4000 trailer by 329 bits (uninitialized garbage past 32+329).
+  {
+    std::vector<uint8_t> prev(kXmaPacketSize, 0u);
+    put_bits(prev, 0u, make_hdr(5u, 0u, 0u), 32u);
+    // Frame 0: starts at bit 32, length 16000, more_frames = 1 at bit 16031.
+    put_bits(prev, 32u, 16000u, 15u);
+    put_bits(prev, 32u + 16000u - 1u, 1u, 1u);
+    // Frame 1: starts at bit 16032 (352 bits left in prev), length 681 -> overrun = 681 - 352 = 329 bits.
+    put_bits(prev, 16032u, 681u, 15u);
+
+    std::vector<uint8_t> trailer(kXmaPacketSize, 0x5Au);  // non-zero garbage past overrun
+    put_bits(trailer, 0u, make_hdr(6u, 0x4000u, 0u), 32u);
+    for (size_t i = 0; i < 41u; ++i) trailer[4u + i] = static_cast<uint8_t>(0x10u + i);
+    trailer[4u + 41u] = 0x00u;  // MSB=0 (bit 329, more_frames=0), lower 7 bits garbage 0
+
+    CHECK(PendingTrailingXma1Bits(prev, trailer) == 329u);
+    std::vector<uint8_t> rewritten;
+    CHECK(RewriteTrailingXma1ContinuationPacket(prev, trailer, rewritten));
+    // Expected size: 4 header + 42 payload bytes (ceil(329/8)) + 2 sentinel 0xFF bytes = 48.
+    CHECK(rewritten.size() == 48u);
+    const uint32_t out_hdr = (uint32_t(rewritten[0]) << 24) | (uint32_t(rewritten[1]) << 16) |
+                             (uint32_t(rewritten[2]) << 8) | uint32_t(rewritten[3]);
+    CHECK(((out_hdr >> 28) & 0xFu) == 6u);
+    CHECK(((out_hdr >> 11) & 0x7FFFu) == 329u);
+    CHECK((out_hdr & 0xFFu) == 0u);
+    CHECK(rewritten[4u] == 0x10u && rewritten[4u + 40u] == static_cast<uint8_t>(0x10u + 40u));
+    // Bit 329 is preserved (0 in MSB), lower 7 bits padded with 1s -> 0x7F, followed by 0xFF, 0xFF.
+    CHECK(rewritten[4u + 41u] == 0x7Fu);
+    CHECK(rewritten[46u] == 0xFFu && rewritten[47u] == 0xFFu);
+  }
+
+  // Case 2: prev_pkt ends cleanly with more_frames == 0 -> no pending bits, trailer skipped cleanly.
+  {
+    std::vector<uint8_t> prev(kXmaPacketSize, 0u);
+    put_bits(prev, 0u, make_hdr(1u, 0u, 0u), 32u);
+    put_bits(prev, 32u, 1000u, 15u);
+    put_bits(prev, 32u + 1000u - 1u, 0u, 1u);  // more_frames = 0
+
+    std::vector<uint8_t> trailer(kXmaPacketSize, 0u);
+    put_bits(trailer, 0u, make_hdr(2u, 0x4000u, 0u), 32u);
+
+    CHECK(PendingTrailingXma1Bits(prev, trailer) == 0u);
+    std::vector<uint8_t> rewritten;
+    CHECK(!RewriteTrailingXma1ContinuationPacket(prev, trailer, rewritten));
+    CHECK(rewritten.empty());
+  }
+
+  // Case 3: split 15-bit frame header (5 bits at end of prev_pkt, 10 bits at start of trailer_pkt).
+  {
+    std::vector<uint8_t> prev(kXmaPacketSize, 0u);
+    put_bits(prev, 0u, make_hdr(2u, 0u, 0u), 32u);
+    // Frame 0 ends at bit 16379 (leaving rem = 5 bits in prev_pkt).
+    put_bits(prev, 32u, 16347u, 15u);
+    put_bits(prev, 32u + 16347u - 1u, 1u, 1u);
+    // Frame 1 length = 400 (0b00000_0110010000): top 5 bits = 0 in prev, low 10 bits = 400 in trailer.
+    put_bits(prev, 16379u, 0u, 5u);
+
+    std::vector<uint8_t> trailer(kXmaPacketSize, 0u);
+    put_bits(trailer, 0u, make_hdr(3u, 0x4000u, 0u), 32u);
+    put_bits(trailer, 32u, 400u, 10u);
+
+    CHECK(PendingTrailingXma1Bits(prev, trailer) == 395u);  // 400 - 5
+    std::vector<uint8_t> rewritten;
+    CHECK(RewriteTrailingXma1ContinuationPacket(prev, trailer, rewritten));
+    const uint32_t out_hdr = (uint32_t(rewritten[0]) << 24) | (uint32_t(rewritten[1]) << 16) |
+                             (uint32_t(rewritten[2]) << 8) | uint32_t(rewritten[3]);
+    CHECK(((out_hdr >> 11) & 0x7FFFu) == 395u);
+  }
 }
 
 }  // namespace
