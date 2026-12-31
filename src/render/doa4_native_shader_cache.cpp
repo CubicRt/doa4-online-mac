@@ -373,74 +373,6 @@ uint32_t ComputeCfPairBound(const std::vector<uint32_t>& host_ucode_dwords) noex
   return bound;
 }
 
-Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
-                               const GuestVertexDeclKey* decl,
-                               uint8_t override_stream0_stride_dwords,
-                               bool force_positional_interp,
-                               bool filter_vs_to_ps_semantics,
-                               const std::vector<uint8_t>& ps_req_sorted,
-                               bool enable_alpha_test) noexcept {
-  std::vector<uint8_t> buf;
-  buf.reserve(256u + shader.interpolators.size() * 3u + shader.vfetch_patches.size() * 16u +
-              ps_req_sorted.size());
-
-  AppendU32Le(buf, kTranslatorVersion);
-  AppendU8(buf, static_cast<uint8_t>(shader.stage));
-  AppendU8(buf, shader.no_remap ? 1u : 0u);
-  AppendU8(buf, force_positional_interp ? 1u : 0u);
-  AppendU8(buf, override_stream0_stride_dwords);
-  AppendU8(buf, (shader.stage == XenosShaderStage::kPixel && enable_alpha_test) ? 1u : 0u);
-
-  const Sha256Digest ucode_digest =
-      !shader.host_ucode_dwords.empty()
-          ? ComputeSha256(shader.host_ucode_dwords.data(),
-                          shader.host_ucode_dwords.size() * sizeof(uint32_t))
-          : shader.ucode_hash;
-  buf.insert(buf.end(), ucode_digest.bytes, ucode_digest.bytes + 32u);
-
-  AppendU32Le(buf, shader.sq_program_cntl);
-  AppendU32Le(buf, shader.sq_context_misc);
-  AppendU32Le(buf, shader.sq_interpolator_cntl);
-
-  AppendU32Le(buf, static_cast<uint32_t>(shader.interpolators.size()));
-  for (const XenosInterpolatorBinding& b : shader.interpolators) {
-    AppendU8(buf, b.reg_index);
-    AppendU8(buf, b.semantic_id);
-    AppendU8(buf, b.comp_mask);
-  }
-
-  AppendU32Le(buf, static_cast<uint32_t>(shader.vfetch_patches.size()));
-  for (const XenosVfetchPatchSlot& s : shader.vfetch_patches) {
-    AppendU16Le(buf, s.instr_index);
-    AppendU8(buf, s.usage);
-    AppendU8(buf, s.usage_index);
-    AppendU32Le(buf, s.orig_dwords[0]);
-    AppendU32Le(buf, s.orig_dwords[1]);
-    AppendU32Le(buf, s.orig_dwords[2]);
-  }
-
-  AppendU8(buf, decl != nullptr ? 1u : 0u);
-  if (decl != nullptr) {
-    const uint32_t count = std::min<uint32_t>(decl->element_count, 32u);
-    AppendU32Le(buf, count);
-    for (uint32_t i = 0u; i < count; ++i) {
-      const GuestVertexElement& e = decl->elements[i];
-      AppendU16Le(buf, e.stream);
-      AppendU16Le(buf, e.offset);
-      AppendU32Le(buf, e.type);
-      AppendU8(buf, e.method);
-      AppendU8(buf, e.usage);
-      AppendU8(buf, e.usage_index);
-    }
-    buf.insert(buf.end(), decl->stream_strides_dwords, decl->stream_strides_dwords + 16u);
-  }
-
-  AppendU8(buf, filter_vs_to_ps_semantics ? 1u : 0u);
-  AppendU32Le(buf, static_cast<uint32_t>(ps_req_sorted.size()));
-  buf.insert(buf.end(), ps_req_sorted.begin(), ps_req_sorted.end());
-  return ComputeSha256(buf.data(), buf.size());
-}
-
 bool IsValidSpirvPayload(const uint8_t* bytes, size_t len) noexcept {
   return bytes != nullptr && len >= 20u && (len % 4u) == 0u && bytes[0] == 0x03u &&
          bytes[1] == 0x02u && bytes[2] == 0x23u && bytes[3] == 0x07u;
@@ -719,6 +651,7 @@ bool LoadFromDiskCache(const std::filesystem::path& path,
 
   loaded.ok = true;
   loaded.from_disk_cache = true;
+  loaded.stage = expected_stage;
   loaded.format = expected_format;
   *out = std::move(loaded);
   return true;
@@ -977,6 +910,81 @@ Sha256Digest ComputeSha256(const void* data, size_t len) noexcept {
   Sha256State state;
   state.Update(data, len);
   return state.Finalize();
+}
+
+Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
+                               const GuestVertexDeclKey* decl,
+                               uint8_t override_stream0_stride_dwords,
+                               bool force_positional_interp,
+                               bool filter_vs_to_ps_semantics,
+                               const std::vector<uint8_t>& ps_req_sorted,
+                               bool enable_alpha_test) noexcept {
+  std::vector<uint8_t> buf;
+  buf.reserve(256u + shader.interpolators.size() * 3u + shader.vfetch_patches.size() * 16u +
+              ps_req_sorted.size());
+
+  const bool filter_vs =
+      (shader.stage == XenosShaderStage::kVertex) && filter_vs_to_ps_semantics;
+
+  AppendU32Le(buf, kTranslatorVersion);
+  AppendU8(buf, static_cast<uint8_t>(shader.stage));
+  AppendU8(buf, shader.no_remap ? 1u : 0u);
+  AppendU8(buf, force_positional_interp ? 1u : 0u);
+  AppendU8(buf, override_stream0_stride_dwords);
+  AppendU8(buf, (shader.stage == XenosShaderStage::kPixel && enable_alpha_test) ? 1u : 0u);
+
+  const Sha256Digest ucode_digest =
+      !shader.host_ucode_dwords.empty()
+          ? ComputeSha256(shader.host_ucode_dwords.data(),
+                          shader.host_ucode_dwords.size() * sizeof(uint32_t))
+          : shader.ucode_hash;
+  buf.insert(buf.end(), ucode_digest.bytes, ucode_digest.bytes + 32u);
+
+  AppendU32Le(buf, shader.sq_program_cntl);
+  AppendU32Le(buf, shader.sq_context_misc);
+  AppendU32Le(buf, shader.sq_interpolator_cntl);
+
+  AppendU32Le(buf, static_cast<uint32_t>(shader.interpolators.size()));
+  for (const XenosInterpolatorBinding& b : shader.interpolators) {
+    AppendU8(buf, b.reg_index);
+    AppendU8(buf, b.semantic_id);
+    AppendU8(buf, b.comp_mask);
+  }
+
+  AppendU32Le(buf, static_cast<uint32_t>(shader.vfetch_patches.size()));
+  for (const XenosVfetchPatchSlot& s : shader.vfetch_patches) {
+    AppendU16Le(buf, s.instr_index);
+    AppendU8(buf, s.usage);
+    AppendU8(buf, s.usage_index);
+    AppendU32Le(buf, s.orig_dwords[0]);
+    AppendU32Le(buf, s.orig_dwords[1]);
+    AppendU32Le(buf, s.orig_dwords[2]);
+  }
+
+  AppendU8(buf, decl != nullptr ? 1u : 0u);
+  if (decl != nullptr) {
+    const uint32_t count = std::min<uint32_t>(decl->element_count, 32u);
+    AppendU32Le(buf, count);
+    for (uint32_t i = 0u; i < count; ++i) {
+      const GuestVertexElement& e = decl->elements[i];
+      AppendU16Le(buf, e.stream);
+      AppendU16Le(buf, e.offset);
+      AppendU32Le(buf, e.type);
+      AppendU8(buf, e.method);
+      AppendU8(buf, e.usage);
+      AppendU8(buf, e.usage_index);
+    }
+    buf.insert(buf.end(), decl->stream_strides_dwords, decl->stream_strides_dwords + 16u);
+  }
+
+  AppendU8(buf, filter_vs ? 1u : 0u);
+  if (filter_vs) {
+    AppendU32Le(buf, static_cast<uint32_t>(ps_req_sorted.size()));
+    buf.insert(buf.end(), ps_req_sorted.begin(), ps_req_sorted.end());
+  } else {
+    AppendU32Le(buf, 0u);
+  }
+  return ComputeSha256(buf.data(), buf.size());
 }
 
 bool ParseGuestShaderContainer(const uint8_t* blob_be, size_t max_bytes, ParsedGuestShader* out) {
@@ -1558,6 +1566,144 @@ void NativeShaderCache::ResetStats() noexcept {
   cache_misses_.store(0u, std::memory_order_relaxed);
 }
 
+struct NativeShaderCache::InFlightGuard {
+  NativeShaderCache* self;
+  const std::string& mem_key;
+  std::shared_ptr<InFlightEntry> entry;
+  bool finished = false;
+
+  void Finish(const CompiledTier2Shader& res, bool cache_if_ok) {
+    {
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      if (cache_if_ok && res.ok) {
+        self->memory_cache_[mem_key] = res;
+      }
+      const auto it = self->in_flight_.find(mem_key);
+      if (it != self->in_flight_.end() && it->second == entry) {
+        self->in_flight_.erase(it);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> elock(entry->m);
+      entry->result = res;
+      entry->done = true;
+    }
+    entry->cv.notify_all();
+    finished = true;
+  }
+
+  ~InFlightGuard() {
+    if (finished) {
+      return;
+    }
+    try {
+      std::lock_guard<std::mutex> lock(self->mutex_);
+      const auto it = self->in_flight_.find(mem_key);
+      if (it != self->in_flight_.end() && it->second == entry) {
+        self->in_flight_.erase(it);
+      }
+    } catch (...) {
+    }
+    {
+      std::lock_guard<std::mutex> elock(entry->m);
+      if (!entry->done) {
+        try {
+          entry->result.ok = false;
+          entry->result.error = "Shader compilation aborted unexpectedly";
+        } catch (...) {
+        }
+        entry->done = true;
+      }
+    }
+    entry->cv.notify_all();
+  }
+};
+
+CompiledTier2Shader NativeShaderCache::LoadCachedByDigest(const Sha256Digest& key_digest,
+                                                          XenosShaderStage stage,
+                                                          ShaderFormatKind format) {
+  if (format != ShaderFormatKind::kDxbc && format != ShaderFormatKind::kSpirv &&
+      format != ShaderFormatKind::kMsl) {
+    CompiledTier2Shader unsupported;
+    unsupported.format = format;
+    unsupported.error = "Unsupported shader bytecode format for cached digest lookup";
+    return unsupported;
+  }
+
+  const bool is_spirv = (format == ShaderFormatKind::kSpirv);
+  const bool is_msl = (format == ShaderFormatKind::kMsl);
+  const std::string key_hex = key_digest.Hex();
+  const std::string mem_key =
+      (is_msl ? "msl:" : (is_spirv ? "spv:" : "dxbc:")) + key_hex;
+
+  std::filesystem::path disk_path;
+  std::shared_ptr<InFlightEntry> flight_entry;
+  bool is_loader_owner = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = memory_cache_.find(mem_key);
+    if (it != memory_cache_.end()) {
+      if (it->second.stage != stage) {
+        CompiledTier2Shader mismatch;
+        mismatch.format = format;
+        mismatch.error = "Cached shader stage mismatch";
+        return mismatch;
+      }
+      cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+      return it->second;
+    }
+    const auto inflight_it = in_flight_.find(mem_key);
+    if (inflight_it != in_flight_.end()) {
+      flight_entry = inflight_it->second;
+    } else {
+      const std::filesystem::path& target_dir =
+          is_msl ? msl_cache_dir_ : (is_spirv ? spv_cache_dir_ : cache_dir_);
+      if (target_dir.empty()) {
+        CompiledTier2Shader not_found;
+        not_found.format = format;
+        return not_found;
+      }
+      disk_path = target_dir / (key_hex + (is_msl ? ".msl" : (is_spirv ? ".spv" : ".dxbc")));
+      flight_entry = std::make_shared<InFlightEntry>();
+      flight_entry->load_only = true;
+      in_flight_.emplace(mem_key, flight_entry);
+      is_loader_owner = true;
+    }
+  }
+
+  if (!is_loader_owner) {
+    std::unique_lock<std::mutex> wait_lock(flight_entry->m);
+    flight_entry->cv.wait(wait_lock, [&flight_entry]() { return flight_entry->done; });
+    if (!flight_entry->result.ok || flight_entry->result.stage != stage) {
+      CompiledTier2Shader not_found;
+      not_found.format = format;
+      return not_found;
+    }
+    cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+    return flight_entry->result;
+  }
+
+  InFlightGuard guard{this, mem_key, flight_entry};
+
+  CompiledTier2Shader disk_loaded;
+  bool loaded_ok = false;
+  {
+    ScopedUsAccumulator disk_timer{disk_read_us_};
+    loaded_ok = LoadFromDiskCache(disk_path, stage, format, &disk_loaded);
+  }
+  if (loaded_ok) {
+    disk_loaded.variant_key = key_digest;
+    cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+    guard.Finish(disk_loaded, true);
+    return disk_loaded;
+  }
+
+  CompiledTier2Shader not_found;
+  not_found.format = format;
+  guard.Finish(not_found, false);
+  return not_found;
+}
+
 CompiledTier2Shader NativeShaderCache::GetOrCompile(
     const ParsedGuestShader& shader,
     const GuestVertexDeclKey* decl,
@@ -1599,91 +1745,48 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
 
   std::filesystem::path disk_path;
   std::shared_ptr<InFlightEntry> flight_entry;
-  bool is_compiler_owner = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = memory_cache_.find(mem_key);
-    if (it != memory_cache_.end()) {
-      cache_hits_.fetch_add(1u, std::memory_order_relaxed);
-      return it->second;
-    }
-    const auto inflight_it = in_flight_.find(mem_key);
-    if (inflight_it != in_flight_.end()) {
-      flight_entry = inflight_it->second;
-    } else {
-      flight_entry = std::make_shared<InFlightEntry>();
-      in_flight_.emplace(mem_key, flight_entry);
-      is_compiler_owner = true;
-      const std::filesystem::path& target_dir =
-          is_msl ? msl_cache_dir_ : (is_spirv ? spv_cache_dir_ : cache_dir_);
-      if (!target_dir.empty()) {
-        disk_path =
-            target_dir / (key_hex + (is_msl ? ".msl" : (is_spirv ? ".spv" : ".dxbc")));
+  for (;;) {
+    bool is_compiler_owner = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      const auto it = memory_cache_.find(mem_key);
+      if (it != memory_cache_.end()) {
+        cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+        return it->second;
+      }
+      const auto inflight_it = in_flight_.find(mem_key);
+      if (inflight_it != in_flight_.end()) {
+        flight_entry = inflight_it->second;
+      } else {
+        flight_entry = std::make_shared<InFlightEntry>();
+        in_flight_.emplace(mem_key, flight_entry);
+        is_compiler_owner = true;
+        const std::filesystem::path& target_dir =
+            is_msl ? msl_cache_dir_ : (is_spirv ? spv_cache_dir_ : cache_dir_);
+        if (!target_dir.empty()) {
+          disk_path =
+              target_dir / (key_hex + (is_msl ? ".msl" : (is_spirv ? ".spv" : ".dxbc")));
+        }
       }
     }
-  }
 
-  if (!is_compiler_owner) {
+    if (is_compiler_owner) {
+      break;
+    }
+
     std::unique_lock<std::mutex> wait_lock(flight_entry->m);
     flight_entry->cv.wait(wait_lock, [&flight_entry]() { return flight_entry->done; });
+    if (flight_entry->load_only && !flight_entry->result.ok) {
+      flight_entry.reset();
+      continue;
+    }
     if (flight_entry->result.ok) {
       cache_hits_.fetch_add(1u, std::memory_order_relaxed);
     }
     return flight_entry->result;
   }
 
-  struct InFlightGuard {
-    NativeShaderCache* self;
-    const std::string& mem_key;
-    std::shared_ptr<InFlightEntry> entry;
-    bool finished = false;
-
-    void Finish(const CompiledTier2Shader& res, bool cache_if_ok) {
-      {
-        std::lock_guard<std::mutex> lock(self->mutex_);
-        if (cache_if_ok && res.ok) {
-          self->memory_cache_[mem_key] = res;
-        }
-        const auto it = self->in_flight_.find(mem_key);
-        if (it != self->in_flight_.end() && it->second == entry) {
-          self->in_flight_.erase(it);
-        }
-      }
-      {
-        std::lock_guard<std::mutex> elock(entry->m);
-        entry->result = res;
-        entry->done = true;
-      }
-      entry->cv.notify_all();
-      finished = true;
-    }
-
-    ~InFlightGuard() {
-      if (finished) {
-        return;
-      }
-      try {
-        std::lock_guard<std::mutex> lock(self->mutex_);
-        const auto it = self->in_flight_.find(mem_key);
-        if (it != self->in_flight_.end() && it->second == entry) {
-          self->in_flight_.erase(it);
-        }
-      } catch (...) {
-      }
-      {
-        std::lock_guard<std::mutex> elock(entry->m);
-        if (!entry->done) {
-          try {
-            entry->result.ok = false;
-            entry->result.error = "Shader compilation aborted unexpectedly";
-          } catch (...) {
-          }
-          entry->done = true;
-        }
-      }
-      entry->cv.notify_all();
-    }
-  } guard{this, mem_key, flight_entry};
+  InFlightGuard guard{this, mem_key, flight_entry};
 
   if (!disk_path.empty()) {
     CompiledTier2Shader disk_loaded;
@@ -1693,6 +1796,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       loaded_ok = LoadFromDiskCache(disk_path, shader.stage, format, &disk_loaded);
     }
     if (loaded_ok) {
+      disk_loaded.variant_key = key_digest;
       cache_hits_.fetch_add(1u, std::memory_order_relaxed);
       guard.Finish(disk_loaded, true);
       return disk_loaded;
@@ -1775,7 +1879,9 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
 
   compiled.ok = true;
   compiled.from_disk_cache = false;
+  compiled.stage = shader.stage;
   compiled.format = format;
+  compiled.variant_key = key_digest;
   compiled.num_samplers = translated.num_samplers;
   compiled.num_storage_buffers = translated.num_storage_buffers;
   compiled.num_uniform_buffers = translated.num_uniform_buffers;

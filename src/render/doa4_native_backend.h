@@ -19,6 +19,7 @@
 #include "render/doa4_native_2d.h"
 #include "render/doa4_native_3d.h"
 #include "render/doa4_native_config.h"
+#include "render/doa4_native_pso_manifest.h"
 #include "render/doa4_native_shader_cache.h"
 
 struct SDL_GPUBuffer;
@@ -232,34 +233,8 @@ class Doa4NativeBackend {
     bool operator==(const HelperPipelineKey&) const noexcept = default;
   };
 
-  struct Tier2DepthStencilKey {
-    bool enable_depth_test = false;
-    bool enable_depth_write = false;
-    uint8_t depth_func = 7u;
-    bool enable_stencil_test = false;
-    uint8_t front_stencil_func = 7u;
-    uint8_t front_fail_op = 0u;
-    uint8_t front_pass_op = 0u;
-    uint8_t front_depth_fail_op = 0u;
-    uint8_t back_stencil_func = 7u;
-    uint8_t back_fail_op = 0u;
-    uint8_t back_pass_op = 0u;
-    uint8_t back_depth_fail_op = 0u;
-    uint8_t stencil_compare_mask = 0xFFu;
-    uint8_t stencil_write_mask = 0xFFu;
-    bool operator==(const Tier2DepthStencilKey&) const noexcept = default;
-  };
-
-  struct Tier2RasterizerKey {
-    uint8_t cull_mode = 0u;
-    bool front_face_cw = false;
-    bool fill_wireframe = false;
-    bool enable_depth_bias = false;
-    uint32_t depth_bias_constant_bits = 0u;
-    uint32_t slope_scale_depth_bias_bits = 0u;
-    bool enable_depth_clip = true;
-    bool operator==(const Tier2RasterizerKey&) const noexcept = default;
-  };
+  using Tier2DepthStencilKey = ::doa4::native_render::Tier2DepthStencilKey;
+  using Tier2RasterizerKey = ::doa4::native_render::Tier2RasterizerKey;
 
   struct Tier2PipelineKey {
     uint64_t vs_shader_id = 0u;

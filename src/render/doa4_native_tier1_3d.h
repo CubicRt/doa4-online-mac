@@ -292,4 +292,44 @@ inline bool LookupTier1OverrideShader(const Tier1OverrideMatchInput& in,
   return false;
 }
 
+// Looks up a precompiled Tier 1 override shader by exact stage and ucode SHA-256 hash (for
+// startup PSO manifest prewarming where full guest shader metadata is not yet parsed).
+// Returns false and leaves *out untouched if not found, bytecode is empty, or out == nullptr.
+inline bool LookupTier1OverrideByHash(XenosShaderStage stage,
+                                      ShaderFormatKind format,
+                                      const Sha256Digest& ucode_hash,
+                                      Tier1OverrideShader* out) noexcept {
+  if (out == nullptr) {
+    return false;
+  }
+  for (const detail::Tier1OverrideEntry& entry : detail::kTier1OverrideTable) {
+    if (entry.stage != stage || entry.ucode_hash != ucode_hash) {
+      continue;
+    }
+    const ShaderBytecode bytecode = entry.get_bytecode(format);
+    if (bytecode.data == nullptr || bytecode.size == 0u) {
+      return false;
+    }
+    try {
+      Tier1OverrideShader matched{};
+      matched.bytecode = bytecode;
+      matched.const_vec4_count = entry.const_vec4_count;
+      matched.const_ranges.assign(entry.const_ranges.begin(), entry.const_ranges.end());
+      matched.samplers.assign(entry.samplers.begin(), entry.samplers.end());
+      matched.vfetch_buffers.assign(entry.vfetch_buffers.begin(), entry.vfetch_buffers.end());
+      matched.semantic_ids.assign(entry.semantic_ids.begin(), entry.semantic_ids.end());
+      matched.writes_depth = entry.writes_depth;
+      matched.uses_discard = entry.uses_discard;
+      matched.uses_param_gen = entry.uses_param_gen;
+      matched.param_gen_pos = entry.param_gen_pos;
+      matched.name = entry.name;
+      *out = std::move(matched);
+      return true;
+    } catch (...) {
+      return false;
+    }
+  }
+  return false;
+}
+
 }  // namespace doa4::native_render

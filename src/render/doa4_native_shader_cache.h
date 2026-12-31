@@ -62,7 +62,9 @@ bool ParseGuestShaderRuntimeObject(const uint8_t* guest_base,
 struct CompiledTier2Shader {
   bool ok = false;
   bool from_disk_cache = false;
+  XenosShaderStage stage = XenosShaderStage::kVertex;
   ShaderFormatKind format = ShaderFormatKind::kDxbc;
+  Sha256Digest variant_key{};
   std::vector<uint8_t> dxbc;
   uint32_t num_samplers = 0;
   uint32_t num_storage_buffers = 0;
@@ -101,6 +103,15 @@ bool SaveShaderVariantManifest(const std::filesystem::path& path,
 // entries, > 32 elements, > 32 semantics). Leaves out_entries untouched on failure.
 bool LoadShaderVariantManifest(const std::filesystem::path& path,
                                std::vector<ShaderVariantManifestEntry>& out_entries);
+
+// Computes the canonical SHA-256 variant digest used as the D4SC disk/memory cache key.
+Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
+                               const GuestVertexDeclKey* decl,
+                               uint8_t override_stream0_stride_dwords,
+                               bool force_positional_interp,
+                               bool filter_vs_to_ps_semantics,
+                               const std::vector<uint8_t>& ps_req_sorted,
+                               bool enable_alpha_test) noexcept;
 
 struct NativeShaderCacheStats {
   uint64_t translate_us = 0;
@@ -166,13 +177,21 @@ class NativeShaderCache {
                                    ShaderFormatKind format = ShaderFormatKind::kDxbc,
                                    bool enable_alpha_test = true);
 
+  // Loads a previously compiled Tier 2 shader directly by its SHA-256 variant digest from memory
+  // or disk cache without invoking any compiler or incrementing cache_misses_ on miss.
+  CompiledTier2Shader LoadCachedByDigest(const Sha256Digest& key_digest,
+                                         XenosShaderStage stage,
+                                         ShaderFormatKind format);
+
  private:
   struct InFlightEntry {
     std::mutex m;
     std::condition_variable cv;
     bool done = false;
+    bool load_only = false;
     CompiledTier2Shader result;
   };
+  struct InFlightGuard;
 
   mutable std::mutex mutex_;
   std::filesystem::path cache_dir_;

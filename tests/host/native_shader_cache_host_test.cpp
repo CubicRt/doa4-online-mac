@@ -41,6 +41,7 @@ int g_failures = 0;
 
 using doa4::native_render::CompiledTier2Shader;
 using doa4::native_render::ComputeSha256;
+using doa4::native_render::ComputeVariantKey;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
 using doa4::native_render::IsValidMslPayload;
@@ -1804,6 +1805,71 @@ void TestTier1OverrideShaderRegistry() {
     bad.expected_semantic_ids = wrong_dof;
     check_rejected_leaves_sentinel(bad);
   }
+
+  // LookupTier1OverrideByHash: exact stage + hash lookup for prewarm manifest recipes.
+  using doa4::native_render::LookupTier1OverrideByHash;
+  for (const ExpectedEntry& exp : kExpected) {
+    const Sha256Digest hash = ParseHexDigest32(exp.hex);
+#ifdef _WIN32
+    {
+      Tier1OverrideShader by_hash{};
+      CHECK(LookupTier1OverrideByHash(exp.stage, ShaderFormatKind::kDxbc, hash, &by_hash));
+      CHECK(by_hash.name != nullptr && by_hash.name[0] != '\0');
+      CHECK(by_hash.bytecode.data != nullptr && by_hash.bytecode.size >= 4u);
+      CHECK(std::memcmp(by_hash.bytecode.data, "DXBC", 4u) == 0);
+      CHECK(by_hash.const_ranges == exp.const_ranges);
+      CHECK(by_hash.samplers.size() == exp.samplers);
+      CHECK(by_hash.semantic_ids == exp.semantic_ids);
+    }
+#endif
+    {
+      Tier1OverrideShader by_hash{};
+      CHECK(LookupTier1OverrideByHash(exp.stage, ShaderFormatKind::kSpirv, hash, &by_hash));
+      CHECK(by_hash.name != nullptr && by_hash.name[0] != '\0');
+      static constexpr uint8_t kSpirvMagic[4] = {0x03u, 0x02u, 0x23u, 0x07u};
+      CHECK(by_hash.bytecode.data != nullptr && by_hash.bytecode.size >= 20u);
+      CHECK((by_hash.bytecode.size % 4u) == 0u);
+      CHECK(std::memcmp(by_hash.bytecode.data, kSpirvMagic, 4u) == 0);
+      CHECK(by_hash.const_ranges == exp.const_ranges);
+      CHECK(by_hash.samplers.size() == exp.samplers);
+      CHECK(by_hash.semantic_ids == exp.semantic_ids);
+    }
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    {
+      Tier1OverrideShader by_hash{};
+      CHECK(LookupTier1OverrideByHash(exp.stage, ShaderFormatKind::kMsl, hash, &by_hash));
+      CHECK(by_hash.bytecode.data != nullptr && by_hash.bytecode.size > 0u);
+      CHECK(IsValidMslPayload(by_hash.bytecode.data, by_hash.bytecode.size));
+    }
+#endif
+  }
+
+  // LookupTier1OverrideByHash rejects nullptr, wrong stage, unknown hash, and unknown format
+  // without mutating *out.
+  {
+    const Sha256Digest valid_hash = ParseHexDigest32(kExpected[0].hex);
+    CHECK(!LookupTier1OverrideByHash(XenosShaderStage::kPixel, ShaderFormatKind::kSpirv,
+                                     valid_hash, nullptr));
+
+    auto check_by_hash_rejected = [](XenosShaderStage st, ShaderFormatKind fmt,
+                                     const Sha256Digest& h) {
+      Tier1OverrideShader sentinel{};
+      sentinel.const_vec4_count = 144u;
+      sentinel.name = "by_hash_sentinel";
+      sentinel.bytecode.size = 777u;
+      CHECK(!LookupTier1OverrideByHash(st, fmt, h, &sentinel));
+      CHECK(sentinel.const_vec4_count == 144u);
+      CHECK(sentinel.bytecode.size == 777u);
+      CHECK(std::strcmp(sentinel.name, "by_hash_sentinel") == 0);
+    };
+
+    check_by_hash_rejected(XenosShaderStage::kVertex, ShaderFormatKind::kSpirv, valid_hash);
+    Sha256Digest unknown_hash{};
+    std::memset(unknown_hash.bytes, 0xCD, sizeof(unknown_hash.bytes));
+    check_by_hash_rejected(XenosShaderStage::kPixel, ShaderFormatKind::kSpirv, unknown_hash);
+    check_by_hash_rejected(XenosShaderStage::kPixel, static_cast<ShaderFormatKind>(99u),
+                           valid_hash);
+  }
 }
 
 RawInstr MakeVfetchMini(uint32_t dst_reg,
@@ -2297,6 +2363,232 @@ void TestShaderCacheStatsAndSdlFormatHelpers() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+void TestVariantKeyAndLoadCachedByDigest() {
+  const std::vector<uint32_t> vs_ucode = BuildSyntheticVsUcode();
+  const std::vector<uint32_t> vs_outs = {0x50u | (0u << 8u) | (0xFu << 12u)};
+  const std::vector<uint8_t> vs_blob =
+      BuildSyntheticVsContainer(vs_ucode, 0x00000003u, 0u, false, 1u, 5u, 0u, vs_outs);
+  ParsedGuestShader vs_parsed;
+  CHECK(ParseGuestShaderContainer(vs_blob.data(), vs_blob.size(), &vs_parsed));
+
+  const ParsedGuestShader ps_parsed = MakeDistinctSyntheticPs(6u);
+
+  GuestVertexDeclKey decl{};
+  decl.element_count = 1u;
+  decl.elements[0] = GuestVertexElement{2u, 16u, 0x2C23A6u, 0u, 5u, 0u};
+  decl.stream_strides_dwords[2] = 6u;
+
+  const Sha256Digest expected_vs_key =
+      ComputeVariantKey(vs_parsed, &decl, 0u, false, false, {}, false);
+  const Sha256Digest expected_ps_key =
+      ComputeVariantKey(ps_parsed, nullptr, 0u, false, false, {}, true);
+  CHECK(expected_vs_key != Sha256Digest{});
+  CHECK(expected_ps_key != Sha256Digest{});
+  CHECK(expected_vs_key != expected_ps_key);
+
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  // 1) Cold compile populates exact variant_key matching ComputeVariantKey.
+  NativeShaderCache cache1;
+  cache1.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs_miss = cache1.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
+  CHECK(vs_miss.ok);
+  CHECK(!vs_miss.from_disk_cache);
+  CHECK(vs_miss.variant_key == expected_vs_key);
+
+  const CompiledTier2Shader ps_miss = cache1.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
+  CHECK(ps_miss.ok);
+  CHECK(!ps_miss.from_disk_cache);
+  CHECK(ps_miss.variant_key == expected_ps_key);
+
+  // 2) Memory hit via GetOrCompile preserves exact variant_key.
+  const CompiledTier2Shader vs_mem = cache1.GetOrCompile(vs_parsed, &decl, 0u, false, false, {});
+  CHECK(vs_mem.ok);
+  CHECK(vs_mem.variant_key == expected_vs_key);
+
+  // 3) LoadCachedByDigest hits memory cache directly and increments cache_hits without misses.
+  cache1.ResetStats();
+  const uint64_t compiles_before = cache1.GetCompileCount();
+  const CompiledTier2Shader vs_by_mem =
+      cache1.LoadCachedByDigest(expected_vs_key, XenosShaderStage::kVertex, ShaderFormatKind::kDxbc);
+  CHECK(vs_by_mem.ok);
+  CHECK(vs_by_mem.variant_key == expected_vs_key);
+  CHECK(vs_by_mem.dxbc == vs_miss.dxbc);
+  CHECK(cache1.GetCompileCount() == compiles_before);
+  {
+    const NativeShaderCacheStats s = cache1.GetStats();
+    CHECK(s.cache_hits == 1u);
+    CHECK(s.cache_misses == 0u);
+    CHECK(s.compile_us == 0u);
+  }
+
+  // 4) LoadCachedByDigest rejects wrong stage even when digest is already in memory cache.
+  {
+    const CompiledTier2Shader wrong_stage_mem =
+        cache1.LoadCachedByDigest(expected_vs_key, XenosShaderStage::kPixel, ShaderFormatKind::kDxbc);
+    CHECK(!wrong_stage_mem.ok);
+    const NativeShaderCacheStats s = cache1.GetStats();
+    CHECK(s.cache_hits == 1u);
+    CHECK(s.cache_misses == 0u);
+  }
+
+  // 5) Fresh cache: GetOrCompile disk hit populates variant_key.
+  {
+    NativeShaderCache cache_get;
+    cache_get.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader ps_disk =
+        cache_get.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
+    CHECK(ps_disk.ok);
+    CHECK(ps_disk.from_disk_cache);
+    CHECK(ps_disk.variant_key == expected_ps_key);
+    CHECK(cache_get.GetCompileCount() == 0u);
+  }
+
+  // 6) Fresh cache: LoadCachedByDigest hits disk, populates memory cache, increments cache_hits_.
+  NativeShaderCache cache2;
+  cache2.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader vs_by_disk =
+      cache2.LoadCachedByDigest(expected_vs_key, XenosShaderStage::kVertex, ShaderFormatKind::kDxbc);
+  CHECK(vs_by_disk.ok);
+  CHECK(vs_by_disk.from_disk_cache);
+  CHECK(vs_by_disk.variant_key == expected_vs_key);
+  CHECK(vs_by_disk.dxbc == vs_miss.dxbc);
+  CHECK(vs_by_disk.num_storage_buffers == vs_miss.num_storage_buffers);
+  CHECK(vs_by_disk.semantic_ids == vs_miss.semantic_ids);
+  CHECK(cache2.GetCompileCount() == 0u);
+  {
+    const NativeShaderCacheStats s = cache2.GetStats();
+    CHECK(s.cache_hits == 1u);
+    CHECK(s.cache_misses == 0u);
+    CHECK(s.compile_us == 0u);
+  }
+
+  // Delete the .dxbc file on disk and verify second LoadCachedByDigest hits memory cache populated
+  // by the first call!
+  const std::filesystem::path vs_disk_file =
+      cache2.GetCacheDirectory() / (expected_vs_key.Hex() + ".dxbc");
+  CHECK(std::filesystem::exists(vs_disk_file));
+  CHECK(std::filesystem::remove(vs_disk_file, ec));
+  const CompiledTier2Shader vs_by_mem2 =
+      cache2.LoadCachedByDigest(expected_vs_key, XenosShaderStage::kVertex, ShaderFormatKind::kDxbc);
+  CHECK(vs_by_mem2.ok);
+  CHECK(vs_by_mem2.variant_key == expected_vs_key);
+  CHECK(vs_by_mem2.dxbc == vs_miss.dxbc);
+  {
+    const NativeShaderCacheStats s = cache2.GetStats();
+    CHECK(s.cache_hits == 2u);
+    CHECK(s.cache_misses == 0u);
+  }
+
+  // 7) Fresh cache: LoadCachedByDigest rejects wrong stage on disk without incrementing misses.
+  {
+    NativeShaderCache cache3;
+    cache3.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader wrong_stage_disk = cache3.LoadCachedByDigest(
+        expected_ps_key, XenosShaderStage::kVertex, ShaderFormatKind::kDxbc);
+    CHECK(!wrong_stage_disk.ok);
+    const NativeShaderCacheStats s = cache3.GetStats();
+    CHECK(s.cache_hits == 0u);
+    CHECK(s.cache_misses == 0u);
+    CHECK(cache3.GetCompileCount() == 0u);
+  }
+
+  // 8) Missing digest returns ok == false without incrementing cache_misses_ or writing to disk.
+  {
+    NativeShaderCache cache4;
+    cache4.SetCacheDirectory(tmp_root);
+    const Sha256Digest missing_digest = ComputeSha256("definitely_not_cached_digest", 28u);
+    const std::filesystem::path missing_file =
+        cache4.GetCacheDirectory() / (missing_digest.Hex() + ".dxbc");
+    CHECK(!std::filesystem::exists(missing_file));
+    const CompiledTier2Shader miss =
+        cache4.LoadCachedByDigest(missing_digest, XenosShaderStage::kPixel, ShaderFormatKind::kDxbc);
+    CHECK(!miss.ok);
+    CHECK(!std::filesystem::exists(missing_file));
+    const NativeShaderCacheStats s = cache4.GetStats();
+    CHECK(s.cache_hits == 0u);
+    CHECK(s.cache_misses == 0u);
+    CHECK(cache4.GetCompileCount() == 0u);
+
+    // Unsupported format also returns ok == false with zero misses.
+    const CompiledTier2Shader bad_fmt = cache4.LoadCachedByDigest(
+        expected_ps_key, XenosShaderStage::kPixel, static_cast<ShaderFormatKind>(99u));
+    CHECK(!bad_fmt.ok);
+    CHECK(cache4.GetStats().cache_misses == 0u);
+  }
+
+  // 9) Concurrent LoadCachedByDigest (missing on disk) + GetOrCompile for the same digest:
+  // GetOrCompile must still compile cleanly instead of inheriting load_only miss failure.
+  {
+    const ParsedGuestShader race_ps = MakeDistinctSyntheticPs(7u);
+    const Sha256Digest race_key = ComputeVariantKey(race_ps, nullptr, 0u, false, false, {}, true);
+    NativeShaderCache race_cache;
+    race_cache.SetCacheDirectory(tmp_root);
+    std::barrier gate(2);
+    CompiledTier2Shader load_res;
+    CompiledTier2Shader comp_res;
+    std::thread t_load([&]() {
+      gate.arrive_and_wait();
+      load_res = race_cache.LoadCachedByDigest(race_key, XenosShaderStage::kPixel,
+                                               ShaderFormatKind::kDxbc);
+    });
+    std::thread t_comp([&]() {
+      gate.arrive_and_wait();
+      comp_res = race_cache.GetOrCompile(race_ps, nullptr, 0u, false, false, {});
+    });
+    t_load.join();
+    t_comp.join();
+    CHECK(comp_res.ok);
+    CHECK(comp_res.variant_key == race_key);
+    if (load_res.ok) {
+      CHECK(load_res.variant_key == race_key);
+      CHECK(load_res.dxbc == comp_res.dxbc);
+    }
+  }
+
+  // 10) LoadCachedByDigest with SPIR-V format loads from v<ver>_spv/*.spv with variant_key set.
+  {
+    const std::filesystem::path dxbc_file =
+        cache1.GetCacheDirectory() / (expected_ps_key.Hex() + ".dxbc");
+    std::vector<uint8_t> valid_dxbc_raw;
+    CHECK(ReadRawFile(dxbc_file, valid_dxbc_raw));
+    const size_t bc_len_off = 56u;
+    CHECK(valid_dxbc_raw.size() > bc_len_off + 8u);
+    std::vector<uint8_t> fake_spv = {
+        0x03u, 0x02u, 0x23u, 0x07u, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+    };
+    std::vector<uint8_t> spv_d4sc(valid_dxbc_raw.begin(), valid_dxbc_raw.begin() + bc_len_off);
+    const uint32_t sz = static_cast<uint32_t>(fake_spv.size());
+    spv_d4sc.push_back(static_cast<uint8_t>(sz & 0xFFu));
+    spv_d4sc.push_back(static_cast<uint8_t>((sz >> 8u) & 0xFFu));
+    spv_d4sc.push_back(static_cast<uint8_t>((sz >> 16u) & 0xFFu));
+    spv_d4sc.push_back(static_cast<uint8_t>((sz >> 24u) & 0xFFu));
+    spv_d4sc.insert(spv_d4sc.end(), fake_spv.begin(), fake_spv.end());
+    PatchD4scCrc(spv_d4sc);
+    const std::filesystem::path spv_file =
+        cache1.GetSpvCacheDirectory() / (expected_ps_key.Hex() + ".spv");
+    CHECK(WriteRawFile(spv_file, spv_d4sc));
+
+    NativeShaderCache spv_cache;
+    spv_cache.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader spv_res = spv_cache.LoadCachedByDigest(
+        expected_ps_key, XenosShaderStage::kPixel, ShaderFormatKind::kSpirv);
+    CHECK(spv_res.ok);
+    CHECK(spv_res.from_disk_cache);
+    CHECK(spv_res.format == ShaderFormatKind::kSpirv);
+    CHECK(spv_res.variant_key == expected_ps_key);
+    CHECK(spv_res.dxbc == fake_spv);
+    CHECK(spv_cache.GetStats().cache_hits == 1u);
+    CHECK(spv_cache.GetStats().cache_misses == 0u);
+    CHECK(spv_cache.GetCompileCount() == 0u);
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 int main() {
   TestSha256Vectors();
   TestParseGuestShaderContainerVsAndPs();
@@ -2312,6 +2604,7 @@ int main() {
   TestCountXenosShaderIoContracts();
   TestSpirvD4scFormatIsolation();
   TestShaderCacheStatsAndSdlFormatHelpers();
+  TestVariantKeyAndLoadCachedByDigest();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

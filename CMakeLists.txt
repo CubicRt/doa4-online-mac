@@ -322,6 +322,7 @@ src/doa4_texture_guard_hooks.cpp
     src/render/doa4_native_ucode_hlsl.cpp
     src/render/doa4_native_ucode_glsl.cpp
     src/render/doa4_native_msl.cpp
+    src/render/doa4_native_pso_manifest.cpp
     src/render/doa4_native_shader_cache.cpp
 )
 
