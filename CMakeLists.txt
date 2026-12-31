@@ -3,6 +3,9 @@
 # SDK boilerplate lives in generated/rexglue.cmake.
 
 cmake_minimum_required(VERSION 3.25)
+if (APPLE)
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "Minimum macOS version to build for")
+endif ()
 project(dead_or_alive_4 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 23)
@@ -756,8 +759,10 @@ endif()
 # doa2u_asset.py --check-pin's, which the release workflow runs before building. A pin change reconfigures.
 if(WIN32)
     set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin.txt")
-else()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(DOA4_DOA2U_PIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/doa2u_importer_pin_linux.txt")
+else()
+    set(DOA4_DOA2U_PIN_FILE "")
 endif()
 if(EXISTS "${DOA4_DOA2U_PIN_FILE}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${DOA4_DOA2U_PIN_FILE}")
