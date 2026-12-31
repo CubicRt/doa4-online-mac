@@ -76,6 +76,14 @@ static_assert(ResolveNativeShaderFormat(Platform::kLinux, "d3d12") == ShaderForm
 static_assert(ResolveNativeShaderFormat(Platform::kLinux, "vulkan") == ShaderFormatKind::kSpirv);
 static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "") == ShaderFormatKind::kMsl);
 static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "d3d12") == ShaderFormatKind::kMsl);
+static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "metal") == ShaderFormatKind::kMsl);
+static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "METAL") == ShaderFormatKind::kMsl);
+static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "msl") == ShaderFormatKind::kMsl);
+static_assert(ResolveNativeShaderFormat(Platform::kMacOS, "MSL") == ShaderFormatKind::kMsl);
+static_assert(ResolveNativeShaderFormat(Platform::kWindows, "metal") == ShaderFormatKind::kDxbc);
+static_assert(ResolveNativeShaderFormat(Platform::kWindows, "msl") == ShaderFormatKind::kDxbc);
+static_assert(ResolveNativeShaderFormat(Platform::kLinux, "metal") == ShaderFormatKind::kSpirv);
+static_assert(ResolveNativeShaderFormat(Platform::kLinux, "msl") == ShaderFormatKind::kSpirv);
 
 static_assert(ShouldStanddownUnlockedFps(true, 120));
 static_assert(ShouldStanddownUnlockedFps(true, 240));
@@ -213,6 +221,14 @@ void TestResolveNativeShaderFormat() {
   CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "") == ShaderFormatKind::kMsl);
   CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "vulkan") == ShaderFormatKind::kSpirv);
   CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "d3d12") == ShaderFormatKind::kMsl);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "metal") == ShaderFormatKind::kMsl);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "METAL") == ShaderFormatKind::kMsl);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "msl") == ShaderFormatKind::kMsl);
+  CHECK(ResolveNativeShaderFormat(Platform::kMacOS, "MSL") == ShaderFormatKind::kMsl);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "metal") == ShaderFormatKind::kDxbc);
+  CHECK(ResolveNativeShaderFormat(Platform::kWindows, "msl") == ShaderFormatKind::kDxbc);
+  CHECK(ResolveNativeShaderFormat(Platform::kLinux, "metal") == ShaderFormatKind::kSpirv);
+  CHECK(ResolveNativeShaderFormat(Platform::kLinux, "msl") == ShaderFormatKind::kSpirv);
 }
 
 void TestShouldStanddownUnlockedFps() {

@@ -1,11 +1,14 @@
 // CMake-only host test for in-process glslang GLSL 450 -> SPIR-V compilation,
-// Tier 2 Xenos microcode -> GLSL 450 -> SPIR-V end-to-end pipeline, format-isolated
-// D4SC v9_spv disk caching, and concurrent multi-threaded prewarm compilation.
-// Built as target `doa4_spirv_compiler_test` with DOA4_HAS_GLSLANG=1.
+// SPIRV-Cross SPIR-V -> MSL 2.2 transpilation targeting SDL3 GPU Metal ABI,
+// Tier 1 & Tier 2 Xenos microcode -> GLSL 450 -> SPIR-V / MSL end-to-end pipelines,
+// format-isolated D4SC disk caching, and concurrent multi-threaded prewarm compilation.
+// Built as target `doa4_spirv_compiler_test` with DOA4_HAS_GLSLANG=1 and DOA4_HAS_SPIRV_CROSS=1.
 // Zero game bytes: all Xenos microcode sequences are hand-assembled synthetic instructions.
 
 #include "render/doa4_native_config.h"
+#include "render/doa4_native_msl.h"
 #include "render/doa4_native_shader_cache.h"
+#include "render/doa4_native_shaders.h"
 #include "render/doa4_native_tier1_3d.h"
 #include "render/doa4_native_ucode_hlsl.h"
 
@@ -18,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -43,23 +47,45 @@ int g_failures = 0;
 
 using doa4::native_render::CompiledTier2Shader;
 using doa4::native_render::ComputeSha256;
+using doa4::native_render::GetTier1Blur12Ps;
+using doa4::native_render::GetTier1Blur4Ps;
+using doa4::native_render::GetTier1BrightpassPs;
+using doa4::native_render::GetTier1ClearRectPixelShader;
+using doa4::native_render::GetTier1ClearRectVertexShader;
+using doa4::native_render::GetTier1CopyRgbaPs;
+using doa4::native_render::GetTier1DepthResolvePixelShader;
+using doa4::native_render::GetTier1DofCompositePs;
+using doa4::native_render::GetTier1DummyDepthPixelShader;
+using doa4::native_render::GetTier1FxaaPresentPixelShader;
+using doa4::native_render::GetTier1PixelShader;
+using doa4::native_render::GetTier1VertexShader;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
+using doa4::native_render::IsValidMslPayload;
+using doa4::native_render::kSdlMetalFirstVertexBufferSlot;
 using doa4::native_render::kSdlShaderFormatDxbc;
 using doa4::native_render::kSdlShaderFormatMetallib;
 using doa4::native_render::kSdlShaderFormatMsl;
 using doa4::native_render::kSdlShaderFormatSpirv;
 using doa4::native_render::kTranslatorVersion;
+using doa4::native_render::LookupTier1OverrideShader;
 using doa4::native_render::NativeShaderCache;
 using doa4::native_render::NativeShaderCacheStats;
+using doa4::native_render::NativeShaderKind;
 using doa4::native_render::ParsedGuestShader;
 using doa4::native_render::ParseGuestShaderContainer;
+using doa4::native_render::Sha256Digest;
+using doa4::native_render::ShaderBytecode;
+using doa4::native_render::ShaderEntrypointName;
 using doa4::native_render::ShaderFormatKind;
+using doa4::native_render::Tier1OverrideMatchInput;
+using doa4::native_render::Tier1OverrideShader;
 using doa4::native_render::ToSdlDeviceShaderFormats;
 using doa4::native_render::ToSdlShaderFormat;
 using doa4::native_render::TranslatedHlslResult;
 using doa4::native_render::TranslateXenosUcodeToGlsl;
 using doa4::native_render::TranslateXenosUcodeToHlsl;
+using doa4::native_render::TranspileSpirvToMsl;
 using doa4::native_render::XenosInterpolatorBinding;
 using doa4::native_render::XenosShaderStage;
 using doa4::native_render::XenosShaderTranslateInput;
@@ -363,16 +389,16 @@ RawInstr MakeAluConstRegScalar(AluScalarOpcode op,
   return MakeAlu(s);
 }
 
-void CompileAndCheck(const NativeShaderCache& cache,
-                     const char* name,
-                     const XenosShaderTranslateInput& in) {
+std::string CompileAndCheck(const NativeShaderCache& cache,
+                            const char* name,
+                            const XenosShaderTranslateInput& in) {
   const TranslatedHlslResult hlsl = TranslateXenosUcodeToHlsl(in);
   const TranslatedHlslResult glsl = TranslateXenosUcodeToGlsl(in);
   CHECK(hlsl.ok);
   CHECK(glsl.ok);
   if (!glsl.ok) {
     std::printf("TRANSLATE FAILED %s: %s\n", name, glsl.error.c_str());
-    return;
+    return {};
   }
   CHECK(glsl.num_samplers == hlsl.num_samplers);
   CHECK(glsl.num_storage_buffers == hlsl.num_storage_buffers);
@@ -393,6 +419,21 @@ void CompileAndCheck(const NativeShaderCache& cache,
   }
   CHECK(ok);
   CHECK(IsValidSpirv(spv));
+
+  std::vector<uint8_t> msl;
+  std::string msl_err;
+  const bool msl_ok = cache.CompileGlslToMsl(glsl.hlsl, in.stage, msl, msl_err,
+                                             glsl.num_uniform_buffers, glsl.num_samplers);
+  if (!msl_ok) {
+    std::printf("MSL TRANSPILE FAILED %s:\n%s\n--- GLSL ---\n%s\n--- END ---\n", name,
+                msl_err.c_str(), glsl.hlsl.c_str());
+    std::fflush(stdout);
+  }
+  CHECK(msl_ok);
+  CHECK(IsValidMslPayload(msl.data(), msl.size()));
+  const std::string msl_str(reinterpret_cast<const char*>(msl.data()), msl.size());
+  CHECK(msl_str.find('\0') == std::string::npos);
+  return msl_str;
 }
 
 void TestAllSyntheticVariantsCompileToSpirv() {
@@ -727,7 +768,8 @@ void TestAllSyntheticVariantsCompileToSpirv() {
     CHECK(glsl.ok);
     CHECK(glsl.hlsl.find("textureQueryLod(tex_0, uv).y") != std::string::npos);
     CHECK(glsl.hlsl.find("textureQueryLod(tex_0, uv).x") == std::string::npos);
-    CompileAndCheck(cache, "ps_get_computed_lod", in);
+    const std::string msl_lod = CompileAndCheck(cache, "ps_get_computed_lod", in);
+    CHECK(msl_lod.find("calculate_unclamped_lod") != std::string::npos);
   }
 
   // 5) Structured loop + CondCall + Return.
@@ -991,6 +1033,9 @@ void TestSpirvStatsAndSdlFormatHelpers() {
         (kSdlShaderFormatMsl | kSdlShaderFormatMetallib));
   CHECK(ToSdlDeviceShaderFormats(ShaderFormatKind::kMsl) !=
         ToSdlShaderFormat(ShaderFormatKind::kMsl));
+  CHECK(std::strcmp(ShaderEntrypointName(ShaderFormatKind::kDxbc), "main") == 0);
+  CHECK(std::strcmp(ShaderEntrypointName(ShaderFormatKind::kSpirv), "main") == 0);
+  CHECK(std::strcmp(ShaderEntrypointName(ShaderFormatKind::kMsl), "main0") == 0);
 
   const std::filesystem::path tmp_root = MakeUniqueTempDir();
   std::error_code ec;
@@ -1069,12 +1114,586 @@ void TestSpirvStatsAndSdlFormatHelpers() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+Sha256Digest ParseHexDigest32(std::string_view hex) {
+  Sha256Digest d{};
+  if (hex.size() != 64u) {
+    return d;
+  }
+  auto nib = [](char c) -> uint8_t {
+    if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');
+    if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
+    return 0u;
+  };
+  for (size_t i = 0u; i < 32u; ++i) {
+    d.bytes[i] = static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u]));
+  }
+  return d;
+}
+
+std::string ExtractMain0ParamList(std::string_view msl_src) {
+  const size_t pos = msl_src.find("main0(");
+  if (pos == std::string_view::npos) {
+    return {};
+  }
+  const size_t open = pos + 5u;
+  int depth = 0;
+  for (size_t i = open; i < msl_src.size(); ++i) {
+    if (msl_src[i] == '(') {
+      ++depth;
+    } else if (msl_src[i] == ')') {
+      --depth;
+      if (depth == 0) {
+        return std::string(msl_src.substr(open + 1u, i - open - 1u));
+      }
+    }
+  }
+  return {};
+}
+
+size_t CountOccurrences(std::string_view hay, std::string_view needle) {
+  size_t count = 0u;
+  size_t pos = 0u;
+  while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
+    ++count;
+    pos += needle.size();
+  }
+  return count;
+}
+
+bool ParamDeclHasBinding(std::string_view params,
+                         std::string_view type_or_name,
+                         std::string_view attr) {
+  size_t pos = params.find(type_or_name);
+  while (pos != std::string_view::npos) {
+    const size_t comma = params.find(',', pos);
+    const std::string_view seg =
+        (comma == std::string_view::npos) ? params.substr(pos) : params.substr(pos, comma - pos);
+    if (seg.find(attr) != std::string_view::npos) {
+      return true;
+    }
+    pos = params.find(type_or_name, pos + type_or_name.size());
+  }
+  return false;
+}
+
+void TestAll15Tier1MslShaders() {
+  auto check_tier1 = [](const char* label,
+                        ShaderBytecode msl_bc,
+                        ShaderBytecode spv_bc,
+                        std::initializer_list<const char*> required_tokens) {
+    CHECK(msl_bc.data != nullptr);
+    CHECK(msl_bc.size > 0u);
+    CHECK(spv_bc.data != nullptr);
+    CHECK(spv_bc.size >= 20u);
+    CHECK(msl_bc.num_samplers == spv_bc.num_samplers);
+    CHECK(msl_bc.num_uniform_buffers == spv_bc.num_uniform_buffers);
+    CHECK(IsValidMslPayload(msl_bc.data, msl_bc.size));
+    if (msl_bc.data == nullptr || msl_bc.size == 0u) {
+      return;
+    }
+    const std::string_view src(reinterpret_cast<const char*>(msl_bc.data), msl_bc.size);
+    CHECK(src.find('\0') == std::string_view::npos);
+    for (const char* tok : required_tokens) {
+      const bool found = (src.find(tok) != std::string_view::npos);
+      if (!found) {
+        std::printf("MISSING MSL TOKEN in %s: %s\n", label, tok);
+        std::fflush(stdout);
+      }
+      CHECK(found);
+    }
+  };
+
+  check_tier1("blit_2d.vert",
+              GetTier1VertexShader(ShaderFormatKind::kMsl),
+              GetTier1VertexShader(ShaderFormatKind::kSpirv),
+              {"[[attribute(0)]]", "[[attribute(1)]]", "[[attribute(2)]]", "[[attribute(3)]]",
+               "[[buffer(0)]]", "[[position]]", "main0"});
+  check_tier1("blit_untextured.frag",
+              GetTier1PixelShader(NativeShaderKind::kBlitUntextured, ShaderFormatKind::kMsl),
+              GetTier1PixelShader(NativeShaderKind::kBlitUntextured, ShaderFormatKind::kSpirv),
+              {"[[buffer(0)]]", "main0"});
+  check_tier1("blit_textured.frag",
+              GetTier1PixelShader(NativeShaderKind::kBlitTextured, ShaderFormatKind::kMsl),
+              GetTier1PixelShader(NativeShaderKind::kBlitTextured, ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "[[texture(1)]]", "[[sampler(1)]]",
+               "[[buffer(0)]]", "main0"});
+  check_tier1("blit_paletted.frag",
+              GetTier1PixelShader(NativeShaderKind::kBlitPaletted, ShaderFormatKind::kMsl),
+              GetTier1PixelShader(NativeShaderKind::kBlitPaletted, ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "[[texture(1)]]", "[[sampler(1)]]",
+               "[[buffer(0)]]", "main0"});
+  check_tier1("yuv_video.frag",
+              GetTier1PixelShader(NativeShaderKind::kYuvVideo, ShaderFormatKind::kMsl),
+              GetTier1PixelShader(NativeShaderKind::kYuvVideo, ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[texture(1)]]", "[[texture(2)]]", "[[sampler(0)]]",
+               "[[sampler(1)]]", "[[sampler(2)]]", "main0"});
+  check_tier1("dummy_depth.frag",
+              GetTier1DummyDepthPixelShader(ShaderFormatKind::kMsl),
+              GetTier1DummyDepthPixelShader(ShaderFormatKind::kSpirv),
+              {"main0"});
+  check_tier1("depth_resolve.frag",
+              GetTier1DepthResolvePixelShader(ShaderFormatKind::kMsl),
+              GetTier1DepthResolvePixelShader(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "main0"});
+  check_tier1("clear_rect.vert",
+              GetTier1ClearRectVertexShader(ShaderFormatKind::kMsl),
+              GetTier1ClearRectVertexShader(ShaderFormatKind::kSpirv),
+              {"[[vertex_id]]", "[[buffer(0)]]", "[[position]]", "main0"});
+  check_tier1("clear_rect.frag",
+              GetTier1ClearRectPixelShader(ShaderFormatKind::kMsl),
+              GetTier1ClearRectPixelShader(ShaderFormatKind::kSpirv),
+              {"[[buffer(0)]]", "main0"});
+  check_tier1("fxaa_present.frag",
+              GetTier1FxaaPresentPixelShader(ShaderFormatKind::kMsl),
+              GetTier1FxaaPresentPixelShader(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[texture(1)]]", "[[sampler(0)]]", "[[sampler(1)]]",
+               "[[buffer(0)]]", "main0"});
+  check_tier1("tier1_blur12.frag",
+              GetTier1Blur12Ps(ShaderFormatKind::kMsl),
+              GetTier1Blur12Ps(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "[[buffer(0)]]", "[[buffer(1)]]", "main0"});
+  check_tier1("tier1_blur4.frag",
+              GetTier1Blur4Ps(ShaderFormatKind::kMsl),
+              GetTier1Blur4Ps(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "[[buffer(0)]]", "[[buffer(1)]]", "main0"});
+  check_tier1("tier1_dof_composite.frag",
+              GetTier1DofCompositePs(ShaderFormatKind::kMsl),
+              GetTier1DofCompositePs(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[texture(1)]]", "[[texture(2)]]", "[[sampler(0)]]",
+               "[[sampler(1)]]", "[[sampler(2)]]", "[[buffer(0)]]", "[[buffer(1)]]", "main0"});
+  // tier1_copy_rgba.frag reads no float constants (dead PsConsts UBO at set=3 b=0); SPIRV-Cross
+  // omits the unused [[buffer(0)]] parameter while pinning active PsMeta strictly at [[buffer(1)]].
+  const ShaderBytecode copy_rgba_msl = GetTier1CopyRgbaPs(ShaderFormatKind::kMsl);
+  check_tier1("tier1_copy_rgba.frag",
+              copy_rgba_msl,
+              GetTier1CopyRgbaPs(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "[[buffer(1)]]", "main0"});
+  if (copy_rgba_msl.data != nullptr && copy_rgba_msl.size > 0u) {
+    const std::string_view copy_src(reinterpret_cast<const char*>(copy_rgba_msl.data),
+                                    copy_rgba_msl.size);
+    const std::string copy_params = ExtractMain0ParamList(copy_src);
+    CHECK(ParamDeclHasBinding(copy_params, "PsMeta", "[[buffer(1)]]"));
+    CHECK(copy_params.find("[[buffer(0)]]") == std::string::npos);
+  }
+  check_tier1("tier1_brightpass.frag",
+              GetTier1BrightpassPs(ShaderFormatKind::kMsl),
+              GetTier1BrightpassPs(ShaderFormatKind::kSpirv),
+              {"[[texture(0)]]", "[[sampler(0)]]", "[[buffer(0)]]", "[[buffer(1)]]", "main0"});
+
+  // Verify all 6 Tier 1 3D post-FX overrides match via LookupTier1OverrideShader for kMsl.
+  struct Tier1OverrideCase {
+    const char* hex;
+    uint32_t samplers;
+    std::vector<uint8_t> semantic_ids;
+  };
+  const std::vector<Tier1OverrideCase> kOverrides = {
+      {"0e9e3ededed39615458d428409e39af210f1abd6501217fde5539a602817f524",
+       1u,
+       {80u, 81u, 82u, 83u, 84u, 85u}},
+      {"05be24e372742bf5785cbcb90533cece54c204c4e2a8c55c8325f0b2ae73abf3",
+       1u,
+       {80u, 81u, 82u, 83u, 84u, 85u, 86u, 87u}},
+      {"6810b0708ffe6543127e4704057fd473e9ba9040fafdb00bc26636b068fb93e2",
+       1u,
+       {80u, 81u, 82u, 83u, 84u, 85u, 86u, 87u}},
+      {"28249c6ee96e51d5ec806edaf6b10c4a557b6d812b82c980734fcc7f8dd9fc8e", 3u, {80u}},
+      {"62c3ae9df9ddcf8b8fae7f5ef3d051d70c61fcba83616c8fc3c3f585039897a6", 1u, {80u}},
+      {"71029c6b0f18d403c95a26b08f51d1e821ed6cb2eeb02bd075192870b5564c10", 1u, {80u}},
+  };
+  for (const Tier1OverrideCase& tc : kOverrides) {
+    Tier1OverrideMatchInput spv_in{};
+    spv_in.stage = XenosShaderStage::kPixel;
+    spv_in.format = ShaderFormatKind::kSpirv;
+    spv_in.ucode_hash = ParseHexDigest32(tc.hex);
+    spv_in.expected_samplers = tc.samplers;
+    spv_in.expected_semantic_ids = tc.semantic_ids;
+    Tier1OverrideShader spv_out{};
+    CHECK(LookupTier1OverrideShader(spv_in, &spv_out));
+
+    Tier1OverrideMatchInput msl_in = spv_in;
+    msl_in.format = ShaderFormatKind::kMsl;
+    Tier1OverrideShader msl_out{};
+    CHECK(LookupTier1OverrideShader(msl_in, &msl_out));
+    CHECK(msl_out.name != nullptr && spv_out.name != nullptr &&
+          std::strcmp(msl_out.name, spv_out.name) == 0);
+    CHECK(msl_out.bytecode.data != nullptr);
+    CHECK(msl_out.bytecode.size > 0u);
+    CHECK(IsValidMslPayload(msl_out.bytecode.data, msl_out.bytecode.size));
+    CHECK(msl_out.bytecode.num_samplers == spv_out.bytecode.num_samplers);
+    CHECK(msl_out.bytecode.num_uniform_buffers == spv_out.bytecode.num_uniform_buffers);
+    CHECK(msl_out.const_ranges == spv_out.const_ranges);
+    CHECK(msl_out.semantic_ids == spv_out.semantic_ids);
+  }
+}
+
+void TestMslDeadUboAndMultiResourceBindings() {
+  NativeShaderCache cache;
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+
+  // Case A (Dead VsConsts UBO): reads NO shader constants c[i], reads 1 vfetch buffer Vb_0 (vf95)
+  // via gl_VertexIndex + flags.y (VsMeta at set=1 b=1), and exports oPos = r0.
+  {
+    const std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+    };
+    const std::vector<RawInstr> body = {
+        MakeVfetch(false, 95u, 0u, 0u, 0u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 1u;
+
+    const TranslatedHlslResult glsl = TranslateXenosUcodeToGlsl(in);
+    CHECK(glsl.ok);
+    CHECK(glsl.num_uniform_buffers == 2u);
+    CHECK(glsl.num_samplers == 0u);
+    CHECK(glsl.num_storage_buffers == 1u);
+
+    std::vector<uint8_t> msl;
+    std::string err;
+    CHECK(cache.CompileGlslToMsl(glsl.hlsl, in.stage, msl, err, glsl.num_uniform_buffers,
+                                 glsl.num_samplers));
+    CHECK(IsValidMslPayload(msl.data(), msl.size()));
+
+    const std::string_view msl_sv(reinterpret_cast<const char*>(msl.data()), msl.size());
+    const std::string params = ExtractMain0ParamList(msl_sv);
+    CHECK(!params.empty());
+    // VsConsts (buffer(0)) is dead/omitted; VsMeta must stay at [[buffer(1)]] and Vb_0 at [[buffer(2)]].
+    CHECK(params.find("[[buffer(0)]]") == std::string::npos);
+    CHECK(ParamDeclHasBinding(params, "VsMeta", "[[buffer(1)]]"));
+    CHECK(ParamDeclHasBinding(params, "Vb_0", "[[buffer(2)]]"));
+    CHECK(!ParamDeclHasBinding(params, "Vb_0", "[[buffer(1)]]"));
+    CHECK(CountOccurrences(params, "[[buffer(1)]]") == 1u);
+    CHECK(CountOccurrences(params, "[[buffer(2)]]") == 1u);
+  }
+
+  // Case B (Multi-sampler + Multi-vfetch VS): 2 samplers (tf0, tf1), 2 vfetch buffers (vf95, vf94),
+  // and reads vertex constant c[0] so BOTH VsConsts and VsMeta are active.
+  {
+    AluSpec add_tex;
+    add_tex.vec_op = AluVectorOpcode::kAdd;
+    add_tex.vec_dst = 5u;
+    add_tex.vec_mask = 0xFu;
+    add_tex.s1_temp = true;
+    add_tex.s1_reg = 3u;
+    add_tex.s2_temp = true;
+    add_tex.s2_reg = 4u;
+
+    AluSpec add_const;
+    add_const.vec_op = AluVectorOpcode::kAdd;
+    add_const.vec_dst = 5u;
+    add_const.vec_mask = 0xFu;
+    add_const.s1_temp = true;
+    add_const.s1_reg = 5u;
+    add_const.s2_temp = false;
+    add_const.s2_reg = 0u;  // c[0]
+
+    const std::vector<RawCf> cfs = {
+        MakeCfExec(1u, 4u, MakeSeq({true, true, true, true}), false),
+        MakeCfExec(5u, 3u, MakeSeq({false, false, false}), true),
+    };
+    const std::vector<RawInstr> body = {
+        MakeVfetch(false, 95u, 0u, 0u, 1u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+        MakeVfetch(false, 94u, 0u, 0u, 2u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                   SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+        MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 1u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 3u, dst_xyzw),
+        MakeTfetch(FetchOpcode::kTextureFetch, 1u, FetchOpDimension::k2D, 2u,
+                   MakeTexSrcSwiz(0u, 1u, 2u), 4u, dst_xyzw),
+        MakeAlu(add_tex),
+        MakeAlu(add_const),
+        MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 5u),
+    };
+    const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+    XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 6u;
+
+    const TranslatedHlslResult glsl = TranslateXenosUcodeToGlsl(in);
+    CHECK(glsl.ok);
+    CHECK(glsl.num_uniform_buffers == 2u);
+    CHECK(glsl.num_samplers == 2u);
+    CHECK(glsl.num_storage_buffers == 2u);
+
+    std::vector<uint8_t> msl;
+    std::string err;
+    CHECK(cache.CompileGlslToMsl(glsl.hlsl, in.stage, msl, err, glsl.num_uniform_buffers,
+                                 glsl.num_samplers));
+    CHECK(IsValidMslPayload(msl.data(), msl.size()));
+
+    const std::string_view msl_sv(reinterpret_cast<const char*>(msl.data()), msl.size());
+    const std::string params = ExtractMain0ParamList(msl_sv);
+    CHECK(!params.empty());
+    CHECK(ParamDeclHasBinding(params, "VsConsts", "[[buffer(0)]]"));
+    CHECK(ParamDeclHasBinding(params, "VsMeta", "[[buffer(1)]]"));
+    CHECK(ParamDeclHasBinding(params, "Vb_0", "[[buffer(2)]]"));
+    CHECK(ParamDeclHasBinding(params, "Vb_1", "[[buffer(3)]]"));
+    CHECK(params.find("[[texture(0)]]") != std::string::npos);
+    CHECK(params.find("[[sampler(0)]]") != std::string::npos);
+    CHECK(params.find("[[texture(1)]]") != std::string::npos);
+    CHECK(params.find("[[sampler(1)]]") != std::string::npos);
+    CHECK(params.find("[[buffer(0)]]") != std::string::npos);
+    CHECK(params.find("[[buffer(1)]]") != std::string::npos);
+    CHECK(params.find("[[buffer(2)]]") != std::string::npos);
+    CHECK(params.find("[[buffer(3)]]") != std::string::npos);
+  }
+}
+
+void TestMslEndToEndCacheConcurrencyAndNegativeCases() {
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const std::filesystem::path msl_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion) + "_msl");
+
+  const ParsedGuestShader ps0 = MakeSyntheticPs(0u);
+
+  // 1) Disk cache round-trip & corruption recovery.
+  NativeShaderCache cache1;
+  cache1.SetCacheDirectory(tmp_root);
+  CHECK(cache1.GetMslCacheDirectory() == msl_dir);
+  const CompiledTier2Shader r1 =
+      cache1.GetOrCompile(ps0, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+  CHECK(r1.ok);
+  CHECK(!r1.from_disk_cache);
+  CHECK(r1.format == ShaderFormatKind::kMsl);
+  CHECK(IsValidMslPayload(r1.dxbc.data(), r1.dxbc.size()));
+  CHECK(cache1.GetCompileCount() == 1u);
+
+  std::filesystem::path msl_file;
+  for (const auto& entry : std::filesystem::directory_iterator(msl_dir, ec)) {
+    if (entry.path().extension() == ".msl") {
+      msl_file = entry.path();
+      break;
+    }
+  }
+  CHECK(!msl_file.empty());
+
+  NativeShaderCache cache2;
+  cache2.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader r2 =
+      cache2.GetOrCompile(ps0, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+  CHECK(r2.ok);
+  CHECK(r2.from_disk_cache);
+  CHECK(r2.format == ShaderFormatKind::kMsl);
+  CHECK(r2.dxbc == r1.dxbc);
+  CHECK(cache2.GetCompileCount() == 0u);
+
+  // Flip one byte inside the .msl cache file -> fresh cache detects CRC/payload corruption and recompiles.
+  {
+    std::fstream fs(msl_file, std::ios::in | std::ios::out | std::ios::binary);
+    CHECK(fs.is_open());
+    fs.seekp(0, std::ios::end);
+    const std::streamoff sz = fs.tellp();
+    CHECK(sz > 20);
+    fs.seekg(sz - 4);
+    char b = 0;
+    fs.read(&b, 1);
+    b = static_cast<char>(b ^ 0xA5u);
+    fs.seekp(sz - 4);
+    fs.write(&b, 1);
+  }
+  NativeShaderCache cache3;
+  cache3.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader r3 =
+      cache3.GetOrCompile(ps0, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+  CHECK(r3.ok);
+  CHECK(!r3.from_disk_cache);
+  CHECK(r3.format == ShaderFormatKind::kMsl);
+  CHECK(r3.dxbc == r1.dxbc);
+  CHECK(cache3.GetCompileCount() == 1u);
+
+  NativeShaderCache cache4;
+  cache4.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader r4 =
+      cache4.GetOrCompile(ps0, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+  CHECK(r4.ok);
+  CHECK(r4.from_disk_cache);
+  CHECK(r4.dxbc == r1.dxbc);
+  CHECK(cache4.GetCompileCount() == 0u);
+
+  // 2) Concurrent 4-thread deduplication on the same uncached MSL shader.
+  {
+    const ParsedGuestShader shared = MakeSyntheticPs(8u);
+    NativeShaderCache conc;
+    conc.SetCacheDirectory(tmp_root);
+    constexpr size_t kThreads = 4u;
+    std::barrier gate(static_cast<std::ptrdiff_t>(kThreads));
+    std::vector<CompiledTier2Shader> out(kThreads);
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (size_t i = 0u; i < kThreads; ++i) {
+      threads.emplace_back([&, i]() {
+        gate.arrive_and_wait();
+        out[i] = conc.GetOrCompile(shared, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+      });
+    }
+    for (std::thread& t : threads) {
+      t.join();
+    }
+    CHECK(conc.GetCompileCount() == 1u);
+    for (size_t i = 0u; i < kThreads; ++i) {
+      CHECK(out[i].ok);
+      CHECK(out[i].format == ShaderFormatKind::kMsl);
+      CHECK(IsValidMslPayload(out[i].dxbc.data(), out[i].dxbc.size()));
+      CHECK(out[i].dxbc == out[0].dxbc);
+    }
+    size_t tmp_files = 0u;
+    for (const auto& entry : std::filesystem::directory_iterator(msl_dir, ec)) {
+      if (entry.path().filename().string().find(".tmp.") != std::string::npos) {
+        ++tmp_files;
+      }
+    }
+    CHECK(tmp_files == 0u);
+  }
+
+  // 3) Alpha-test variant isolation: enable_alpha_test=false vs true produce distinct valid MSL
+  //    and cache independently on disk & memory.
+  {
+    const ParsedGuestShader ps_at = MakeSyntheticPs(9u);
+    NativeShaderCache at_cache;
+    at_cache.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader opaque =
+        at_cache.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl, false);
+    const CompiledTier2Shader tested =
+        at_cache.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl, true);
+    CHECK(opaque.ok && tested.ok);
+    CHECK(!opaque.from_disk_cache && !tested.from_disk_cache);
+    CHECK(opaque.format == ShaderFormatKind::kMsl && tested.format == ShaderFormatKind::kMsl);
+    CHECK(IsValidMslPayload(opaque.dxbc.data(), opaque.dxbc.size()));
+    CHECK(IsValidMslPayload(tested.dxbc.data(), tested.dxbc.size()));
+    CHECK(opaque.dxbc != tested.dxbc);
+    const std::string_view opaque_sv(reinterpret_cast<const char*>(opaque.dxbc.data()),
+                                     opaque.dxbc.size());
+    const std::string_view tested_sv(reinterpret_cast<const char*>(tested.dxbc.data()),
+                                     tested.dxbc.size());
+    CHECK(opaque_sv.find("discard_fragment") == std::string_view::npos);
+    CHECK(tested_sv.find("discard_fragment") != std::string_view::npos);
+
+    NativeShaderCache at_fresh;
+    at_fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader opaque_disk =
+        at_fresh.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl, false);
+    const CompiledTier2Shader tested_disk =
+        at_fresh.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl, true);
+    CHECK(opaque_disk.ok && opaque_disk.from_disk_cache && opaque_disk.dxbc == opaque.dxbc);
+    CHECK(tested_disk.ok && tested_disk.from_disk_cache && tested_disk.dxbc == tested.dxbc);
+    CHECK(at_fresh.GetCompileCount() == 0u);
+  }
+
+  // 4) Negative tests: TranspileSpirvToMsl, CompileGlslToMsl, and IsValidMslPayload.
+  {
+    std::vector<uint8_t> out_msl;
+    std::string err;
+
+    // Null, truncated (<20 bytes), unaligned (22 bytes), bad-magic SPIR-V.
+    CHECK(!TranspileSpirvToMsl(nullptr, 0u, XenosShaderStage::kVertex, out_msl, err));
+    CHECK(!err.empty() && out_msl.empty());
+    CHECK(!TranspileSpirvToMsl(nullptr, 20u, XenosShaderStage::kVertex, out_msl, err));
+    CHECK(!err.empty() && out_msl.empty());
+
+    const uint8_t truncated_spv[16] = {0x03u, 0x02u, 0x23u, 0x07u};
+    CHECK(!TranspileSpirvToMsl(truncated_spv, sizeof(truncated_spv), XenosShaderStage::kVertex,
+                               out_msl, err));
+    CHECK(!err.empty() && out_msl.empty());
+
+    const uint8_t unaligned_spv[22] = {0x03u, 0x02u, 0x23u, 0x07u};
+    CHECK(!TranspileSpirvToMsl(unaligned_spv, sizeof(unaligned_spv), XenosShaderStage::kVertex,
+                               out_msl, err));
+    CHECK(!err.empty() && out_msl.empty());
+
+    const uint8_t bad_magic_spv[20] = {'D', 'X', 'B', 'C'};
+    CHECK(!TranspileSpirvToMsl(bad_magic_spv, sizeof(bad_magic_spv), XenosShaderStage::kVertex,
+                               out_msl, err));
+    CHECK(!err.empty() && out_msl.empty());
+
+    // Build a valid VS SPIR-V with 1 vfetch buffer for stage-mismatch and slot-14 collision checks.
+    const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                               FetchDestinationSwizzle::kY,
+                                               FetchDestinationSwizzle::kZ,
+                                               FetchDestinationSwizzle::kW);
+    const std::vector<uint32_t> vs_ucode = BuildShader(
+        {MakeCfExec(1u, 2u, MakeSeq({true, false}), true)},
+        {MakeVfetch(false, 95u, 0u, 0u, 0u, dst_xyzw, VertexFormat::k_32_32_32_FLOAT, false, false,
+                    SignedRepeatingFractionMode::kZeroClampMinusOne, false, 8u, 0),
+         MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 0u)});
+    XenosShaderTranslateInput vs_in;
+    vs_in.stage = XenosShaderStage::kVertex;
+    vs_in.host_ucode_dwords = vs_ucode.data();
+    vs_in.ucode_dword_count = static_cast<uint32_t>(vs_ucode.size());
+    vs_in.sq_program_cntl = 1u;
+    const TranslatedHlslResult vs_glsl = TranslateXenosUcodeToGlsl(vs_in);
+    CHECK(vs_glsl.ok);
+
+    NativeShaderCache mem;
+    std::vector<uint8_t> vs_spv;
+    CHECK(mem.CompileGlslToSpirv(vs_glsl.hlsl, XenosShaderStage::kVertex, vs_spv, err));
+    CHECK(IsValidSpirv(vs_spv));
+
+    // Stage mismatch: valid VS SPIR-V passed with kPixel.
+    CHECK(!TranspileSpirvToMsl(vs_spv.data(), vs_spv.size(), XenosShaderStage::kPixel, out_msl,
+                               err));
+    CHECK(!err.empty() && out_msl.empty());
+
+    // Vertex storage buffer colliding with kSdlMetalFirstVertexBufferSlot (14).
+    CHECK(kSdlMetalFirstVertexBufferSlot == 14u);
+    CHECK(!TranspileSpirvToMsl(vs_spv.data(), vs_spv.size(), XenosShaderStage::kVertex, out_msl,
+                               err, kSdlMetalFirstVertexBufferSlot, 0u));
+    CHECK(!err.empty() && out_msl.empty());
+
+    // CompileGlslToMsl rejects invalid GLSL cleanly.
+    CHECK(!mem.CompileGlslToMsl("#version 450\nnot valid glsl\n", XenosShaderStage::kPixel,
+                                out_msl, err));
+    CHECK(!err.empty() && out_msl.empty());
+
+    // IsValidMslPayload edge cases.
+    CHECK(!IsValidMslPayload(nullptr, 0u));
+    CHECK(!IsValidMslPayload(nullptr, 64u));
+    const char empty_s[] = "";
+    CHECK(!IsValidMslPayload(reinterpret_cast<const uint8_t*>(empty_s), 0u));
+    const char short_s[] = "#include <metal";
+    CHECK(!IsValidMslPayload(reinterpret_cast<const uint8_t*>(short_s), 15u));
+    const char embedded_nul[] = "#include <metal_stdlib>\0fragment void main0() {}\n";
+    CHECK(!IsValidMslPayload(reinterpret_cast<const uint8_t*>(embedded_nul),
+                             sizeof(embedded_nul) - 1u));
+    const char trailing_nul[] = "#include <metal_stdlib>\nfragment void main0() {}\n";
+    CHECK(!IsValidMslPayload(reinterpret_cast<const uint8_t*>(trailing_nul),
+                             sizeof(trailing_nul)));  // includes trailing NUL
+    CHECK(IsValidMslPayload(reinterpret_cast<const uint8_t*>(trailing_nul),
+                            sizeof(trailing_nul) - 1u));  // valid without trailing NUL
+    const char missing_inc[] = "using namespace metal;\nfragment void main0() {}\n";
+    CHECK(!IsValidMslPayload(reinterpret_cast<const uint8_t*>(missing_inc),
+                             sizeof(missing_inc) - 1u));
+    const char missing_main0[] = "#include <metal_stdlib>\nusing namespace metal;\nvoid entry(){}\n";
+    CHECK(!IsValidMslPayload(reinterpret_cast<const uint8_t*>(missing_main0),
+                             sizeof(missing_main0) - 1u));
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 }  // namespace
 
 int main() {
   TestAllSyntheticVariantsCompileToSpirv();
   TestSpirvDiskCacheAndConcurrency();
   TestSpirvStatsAndSdlFormatHelpers();
+  TestAll15Tier1MslShaders();
+  TestMslDeadUboAndMultiResourceBindings();
+  TestMslEndToEndCacheConcurrencyAndNegativeCases();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

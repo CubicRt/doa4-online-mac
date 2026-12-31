@@ -573,7 +573,8 @@ add_executable(doa4_spirv_compiler_test
     tests/host/native_spirv_compiler_test.cpp
     src/render/doa4_native_shader_cache.cpp
     src/render/doa4_native_ucode_hlsl.cpp
-    src/render/doa4_native_ucode_glsl.cpp)
+    src/render/doa4_native_ucode_glsl.cpp
+    src/render/doa4_native_msl.cpp)
 set_target_properties(doa4_spirv_compiler_test PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
 target_include_directories(doa4_spirv_compiler_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -584,13 +585,14 @@ endif()
 target_compile_definitions(doa4_spirv_compiler_test PRIVATE
     REX_PHYSICAL_OFFSET_IN_CODE=0
     DOA4_HAS_GLSLANG=1
+    DOA4_HAS_SPIRV_CROSS=1
     DOA4_HAS_NATIVE_SPIRV_SHADERS=1
     DOA4_HAS_NATIVE_MSL_SHADERS=1)
 if(TARGET doa4_native_shaders)
     add_dependencies(doa4_spirv_compiler_test doa4_native_shaders)
 endif()
 add_dependencies(doa4_spirv_compiler_test doa4_native_shaders_spirv)
-target_link_libraries(doa4_spirv_compiler_test PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
+target_link_libraries(doa4_spirv_compiler_test PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
 
 if(WIN32)
     # The window, taskbar, Explorer and Task Manager icon (src/dead_or_alive_4.rc).

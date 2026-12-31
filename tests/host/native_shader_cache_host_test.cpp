@@ -3,6 +3,7 @@
 // Built and run by run_native_shader_cache_test.bat (uses rex headers from %REXSDK_DIR%).
 // Zero game bytes: all Xbox 360 shader containers and Xenos microcode are synthetic.
 
+#include "render/doa4_native_msl.h"
 #include "render/doa4_native_shader_cache.h"
 #include "render/doa4_native_tier1_3d.h"
 
@@ -42,6 +43,7 @@ using doa4::native_render::CompiledTier2Shader;
 using doa4::native_render::ComputeSha256;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
+using doa4::native_render::IsValidMslPayload;
 using doa4::native_render::kMaxVariantManifestEntries;
 using doa4::native_render::kSdlShaderFormatDxbc;
 using doa4::native_render::kSdlShaderFormatMetallib;
@@ -56,6 +58,7 @@ using doa4::native_render::ParseGuestShaderContainer;
 using doa4::native_render::ParseGuestShaderRuntimeObject;
 using doa4::native_render::SaveShaderVariantManifest;
 using doa4::native_render::Sha256Digest;
+using doa4::native_render::ShaderEntrypointName;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShaderVariantManifestEntry;
 using doa4::native_render::ToSdlDeviceShaderFormats;
@@ -1647,6 +1650,21 @@ void TestTier1OverrideShaderRegistry() {
     CHECK(spv_out.bytecode.size >= 20u);
     CHECK((spv_out.bytecode.size % 4u) == 0u);
     CHECK(std::memcmp(spv_out.bytecode.data, kSpirvMagic, 4u) == 0);
+
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    Tier1OverrideMatchInput msl_in = in;
+    msl_in.format = doa4::native_render::ShaderFormatKind::kMsl;
+    Tier1OverrideShader msl_out{};
+    CHECK(LookupTier1OverrideShader(msl_in, &msl_out));
+    CHECK(msl_out.name != nullptr && std::strcmp(msl_out.name, out.name) == 0);
+    CHECK(msl_out.bytecode.num_samplers == out.bytecode.num_samplers);
+    CHECK(msl_out.bytecode.num_uniform_buffers == out.bytecode.num_uniform_buffers);
+    CHECK(msl_out.const_ranges == out.const_ranges);
+    CHECK(msl_out.semantic_ids == out.semantic_ids);
+    CHECK(msl_out.bytecode.data != nullptr);
+    CHECK(msl_out.bytecode.size > 0u);
+    CHECK(IsValidMslPayload(msl_out.bytecode.data, msl_out.bytecode.size));
+#endif
   }
 
   // Null out pointer is rejected safely.
@@ -1922,15 +1940,23 @@ void TestSpirvD4scFormatIsolation() {
       tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
   const std::filesystem::path v9_spv_dir =
       tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion) + "_spv");
+  const std::filesystem::path v9_msl_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion) + "_msl");
 
-  // Compile DXBC into v9/ using the default format parameter.
+  // Compile DXBC into v<ver>/ using the default format parameter and verify v<ver>_msl/ creation.
   NativeShaderCache dxbc_cache;
   dxbc_cache.SetCacheDirectory(tmp_root);
+  CHECK(dxbc_cache.GetCacheDirectory() == v9_dir);
+  CHECK(dxbc_cache.GetSpvCacheDirectory() == v9_spv_dir);
+  CHECK(dxbc_cache.GetMslCacheDirectory() == v9_msl_dir);
+  CHECK(std::filesystem::is_directory(v9_msl_dir));
   const CompiledTier2Shader dxbc_res =
       dxbc_cache.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {});
   CHECK(dxbc_res.ok);
   CHECK(dxbc_res.format == ShaderFormatKind::kDxbc);
   CHECK(dxbc_res.dxbc.size() >= 4u && std::memcmp(dxbc_res.dxbc.data(), "DXBC", 4u) == 0);
+  dxbc_cache.SetCacheDirectory({});
+  CHECK(dxbc_cache.GetMslCacheDirectory().empty());
 
   std::filesystem::path dxbc_path;
   for (const auto& entry : std::filesystem::directory_iterator(v9_dir, ec)) {
@@ -2018,7 +2044,7 @@ void TestSpirvD4scFormatIsolation() {
     CHECK(!res.from_disk_cache);
   }
 
-  // Cross-format isolation 4: valid SPIR-V D4SC placed in v9/*.dxbc must be rejected for kDxbc.
+  // Cross-format isolation 4: valid SPIR-V D4SC placed in v<ver>/*.dxbc must be rejected for kDxbc.
   CHECK(WriteRawFile(dxbc_path, valid_spv_raw));
   {
     NativeShaderCache fresh;
@@ -2031,7 +2057,100 @@ void TestSpirvD4scFormatIsolation() {
     CHECK(res.dxbc == dxbc_res.dxbc);
   }
 
-  // Unsupported format (kMsl) fails cleanly.
+  // Valid synthetic MSL payload (UTF-8, no trailing NUL) in v<ver>_msl/<stem>.msl hits disk.
+  const std::string fake_msl_str =
+      "#include <metal_stdlib>\nusing namespace metal;\n"
+      "fragment float4 main0() { return float4(1.0); }\n";
+  const std::vector<uint8_t> fake_msl(fake_msl_str.begin(), fake_msl_str.end());
+  CHECK(IsValidMslPayload(fake_msl.data(), fake_msl.size()));
+  const std::vector<uint8_t> valid_msl_raw = make_spv_d4sc(fake_msl);
+  const std::filesystem::path msl_path = v9_msl_dir / (dxbc_path.stem().string() + ".msl");
+  CHECK(WriteRawFile(msl_path, valid_msl_raw));
+  {
+    NativeShaderCache msl_cache;
+    msl_cache.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader msl_loaded =
+        msl_cache.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+    CHECK(msl_loaded.ok);
+    CHECK(msl_loaded.from_disk_cache);
+    CHECK(msl_loaded.format == ShaderFormatKind::kMsl);
+    CHECK(msl_loaded.dxbc == fake_msl);
+    CHECK(msl_cache.GetCompileCount() == 0u);
+  }
+
+  // Cross-format isolation 5: valid DXBC D4SC placed in v<ver>_msl/*.msl must be rejected.
+  CHECK(WriteRawFile(msl_path, valid_dxbc_raw));
+  {
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 6: valid SPIR-V D4SC placed in v<ver>_msl/*.msl must be rejected.
+  CHECK(WriteRawFile(msl_path, valid_spv_raw));
+  {
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 7: MSL payload with trailing '\0' byte placed in v<ver>_msl/*.msl must be rejected.
+  {
+    std::vector<uint8_t> nul_msl = fake_msl;
+    nul_msl.push_back(0x00u);
+    CHECK(!IsValidMslPayload(nul_msl.data(), nul_msl.size()));
+    CHECK(WriteRawFile(msl_path, make_spv_d4sc(nul_msl)));
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 8: MSL payload missing "main0" placed in v<ver>_msl/*.msl must be rejected.
+  {
+    const std::string bad_entry_str =
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "fragment float4 not_main() { return float4(1.0); }\n";
+    const std::vector<uint8_t> bad_entry(bad_entry_str.begin(), bad_entry_str.end());
+    CHECK(!IsValidMslPayload(bad_entry.data(), bad_entry.size()));
+    CHECK(WriteRawFile(msl_path, make_spv_d4sc(bad_entry)));
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Cross-format isolation 9 (reverse): valid MSL D4SC placed in v<ver>/*.dxbc must be rejected for kDxbc.
+  CHECK(WriteRawFile(dxbc_path, valid_msl_raw));
+  {
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kDxbc);
+    CHECK(res.ok);
+    CHECK(!res.from_disk_cache);
+    CHECK(res.format == ShaderFormatKind::kDxbc);
+    CHECK(res.dxbc == dxbc_res.dxbc);
+  }
+
+  // Cross-format isolation 10 (reverse): valid MSL D4SC placed in v<ver>_spv/*.spv must be rejected for kSpirv.
+  CHECK(WriteRawFile(spv_path, valid_msl_raw));
+  {
+    NativeShaderCache fresh;
+    fresh.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader res =
+        fresh.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kSpirv);
+    CHECK(!res.from_disk_cache);
+  }
+
+  // Uncached kMsl (GetOrCompile and CompileGlslToMsl) fail cleanly without SPIRV-Cross.
+#ifndef DOA4_HAS_SPIRV_CROSS
   {
     NativeShaderCache mem;
     mem.SetCacheDirectory({});
@@ -2039,7 +2158,15 @@ void TestSpirvD4scFormatIsolation() {
         mem.GetOrCompile(ps_parsed, nullptr, 0u, false, false, {}, ShaderFormatKind::kMsl);
     CHECK(!msl_res.ok);
     CHECK(!msl_res.error.empty());
+
+    std::vector<uint8_t> msl_out;
+    std::string msl_err;
+    CHECK(!mem.CompileGlslToMsl("#version 450\nvoid main(){}\n", XenosShaderStage::kVertex,
+                                msl_out, msl_err));
+    CHECK(!msl_err.empty());
+    CHECK(msl_out.empty());
   }
+#endif
 
   // CompileGlslToSpirv reports clean error when built without glslang.
 #ifndef DOA4_HAS_GLSLANG
@@ -2067,6 +2194,9 @@ void TestShaderCacheStatsAndSdlFormatHelpers() {
         (kSdlShaderFormatMsl | kSdlShaderFormatMetallib));
   CHECK(ToSdlDeviceShaderFormats(ShaderFormatKind::kMsl) !=
         ToSdlShaderFormat(ShaderFormatKind::kMsl));
+  CHECK(std::strcmp(ShaderEntrypointName(ShaderFormatKind::kDxbc), "main") == 0);
+  CHECK(std::strcmp(ShaderEntrypointName(ShaderFormatKind::kSpirv), "main") == 0);
+  CHECK(std::strcmp(ShaderEntrypointName(ShaderFormatKind::kMsl), "main0") == 0);
 
   const std::filesystem::path tmp_root = MakeUniqueTempDir();
   std::error_code ec;
