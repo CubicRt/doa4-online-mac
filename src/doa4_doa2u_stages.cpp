@@ -37,6 +37,7 @@
 #include "doa4_doa2u_stage_restore.h"
 #include "doa4_doa2u_stage_select.h"
 #include "doa4_doa2u_stage_snowman.h"
+#include "doa4_doa2u_stage_spectator.h"
 #include "doa4_doa2u_stage_tables.h"
 #include "doa4_doa2u_vbuf_ring.h"
 #include "doa4_sea_fish_motion.h"
@@ -106,6 +107,9 @@ REX_EXTERN(__imp__sub_825568A0);  // stage_FindEdgeSegmentHit(edge, outPos, para
 REX_EXTERN(__imp__sub_8250BE38);  // fighter_FindDownedMoveTableRow(side, outFlag): 1=m2 grab, 2=m3 slope-ride, 3=m4 end, 4=m5 cliff-plunge
 REX_EXTERN(__imp__sub_82427020);  // fighter_ClipLaunchAgainstWall(side)
 REX_EXTERN(__imp__sub_82559C50);  // edge_QueryNearestEdgePointOptionalOut(edge, outAngle, outDist, x, z)
+REX_EXTERN(__imp__sub_823EAF18);  // fight_ApplyRecordRingEntry (spectator packet unpacker)
+REX_EXTERN(__imp__sub_823F94F8);  // replay_FillEntryHeader (KO replay header0 writer)
+REX_EXTERN(__imp__sub_823F9610);  // replay_ApplyPlaybackHeaderFlags (KO replay header0 reader)
 }
 
 namespace doa4::doa2u_stages {
@@ -160,6 +164,23 @@ constexpr uint32_t kCameraStride       = 0x10F0u;
 constexpr uint32_t kActiveViewIdxAddr  = 0x8321AF6Du;
 constexpr uint32_t kCameraEyeOffset    = 0xA8u;
 constexpr uint32_t kCameraTargetOffset = 0xB8u;
+constexpr uint32_t kFightPhaseAddr           = 0x82FCC952u;  // u8: 0..5 fight phases, 6 online spectator
+constexpr uint32_t kReceivedPhaseAddr        = 0x82FCC8E6u;  // u8: g_net_ReceivedPhase
+constexpr uint32_t kCamRawFightPhaseAddr     = 0x82FCC7DFu;  // u8: g_cam_RawFightPhase (stays 6 inside cam_UpdateAllViews)
+constexpr uint32_t kPauseHoldAddr            = 0x83033A7Bu;  // u8: g_fight_PauseHoldByte
+constexpr uint32_t kLobbyWatchOnAddr         = 0x830335E8u;  // be32: g_match_LobbyWatchOn
+constexpr uint32_t kLobbyRoomSceneOnAddr     = 0x831A6354u;  // be32: g_ui_LobbyRoomSceneOn
+constexpr uint32_t kStageModeByteAddr        = 0x831A4F03u;  // u8: g_stage_ModeByte
+constexpr uint32_t kMatchStateRecordAddr     = 0x830AD358u;  // 99-byte g_match_StateRecord
+constexpr uint32_t kNetRecordReceivingAddr   = 0x830AD3BCu;  // u8: g_net_RecordReceiveState.receiving
+constexpr uint32_t kNetRecordLastPhaseAddr   = 0x830AD3BEu;  // u8: g_net_RecordReceiveState.lastPhase
+constexpr uint32_t kNetRecordAppliedCntAddr  = 0x830AD3CCu;  // be32: g_net_RecordReceiveState.appliedCount
+constexpr uint32_t kSpectatorStreamAddr      = 0x833F9F00u;  // g_net_Stream (state, blockIndex, subFrame, ringIndex, ring[24*100], slotStates[4])
+constexpr uint32_t kSpectatorRecordRingAddr  = 0x833F9F14u;  // 24 records * 100 bytes
+constexpr uint32_t kReplayPlaybackEntryAddr  = 0x830AD820u;  // be32: g_replay_PlaybackEntryPtr
+constexpr uint32_t kReplayRecordEntryAddr    = 0x830AD828u;  // be32: g_match_ReplayEntryPtr
+constexpr uint32_t kReplayBlendEntryAddr     = 0x830AD5C4u;  // be32: g_replay_BlendEntryPtr
+constexpr uint32_t kReplayFrameCountAddr     = 0x830AD83Cu;  // be32: g_replay_RecordedFrameCount
 constexpr uint32_t kFadeMagic          = 0x46414445u;  // 'FADE'
 constexpr uint32_t kMatTagByteMask     = 0xFF000000u;
 constexpr uint32_t kMatTagByte         = 0xD2000000u;
@@ -864,7 +885,9 @@ std::vector<FadeGroup> g_fade_groups;
 uint32_t g_fade_loaded_dat_ptr = 0u;
 uint32_t g_fade_loaded_fade_off = 0u;
 bool g_fade_active = false;
+bool g_prev_fade_valid = false;
 thread_local uint32_t g_mat_fade_alpha = 255u;
+SpectatorSyncTracker g_spectator_sync{};
 
 struct CustomStageSlot {
   std::string name;
@@ -992,6 +1015,44 @@ bool ActivateVirtualStageFiles(uint8_t* base, uint8_t virtual_id, bool for_previ
 }
 
 bool InOnlineRoom() { return doa4::rpo::gate::InRoom(); }
+
+uint8_t EffectiveFightPhaseNow(const uint8_t* base) {
+  return EffectiveFightPhase(base[kFightPhaseAddr], base[kReceivedPhaseAddr]);
+}
+
+bool IsOnlineSpectator(const uint8_t* base) {
+  return IsOnlineSpectatorState(base[kFightPhaseAddr], base[kCamRawFightPhaseAddr],
+                                base[kNetRecordReceivingAddr]);
+}
+
+bool IsStagePreviewNow(const uint8_t* base) {
+  return IsStagePreviewActive(base[kFightPhaseAddr], base[kReceivedPhaseAddr],
+                              base[kSceneStateAddr], g_in_stage_select);
+}
+
+uint8_t FightCameraViewIndex(const uint8_t* base) {
+  const bool lobby_watch = LoadBe32(base, kLobbyWatchOnAddr) != 0u;
+  return ResolveFightCameraViewIndex(base[kActiveViewIdxAddr], base[kSceneStateAddr], lobby_watch);
+}
+
+SpectatorSyncState CaptureSpectatorSyncState(const uint8_t* base) {
+  SpectatorSyncState s{};
+  s.stage_kind = g_active_stage_kind;
+  s.active_tier = g_active_tier;
+  s.selected_start_tier = g_selected_start_tier;
+  s.gl1_clear_weather = g_gl1_clear_weather;
+  s.on_cliff_slope = g_gl1_on_cliff_slope;
+  s.pair_slope_throw = g_gl1_pair_slope_throw;
+  s.cliff_victim_side = static_cast<uint8_t>(g_cliff_victim_side & 1u);
+  s.slope_cam_side_pos = (g_gl1_slope_cam_side >= 0.0f);
+  s.slope_mode_byte = (base[kStageModeByteAddr] != 0u);
+  s.gl2_landing_cam_frames = static_cast<uint8_t>(std::min<uint32_t>(g_gl2_landing_cam_frames, 255u));
+  s.snowman_present = g_gl1_snowman_present;
+  s.snowman_broken = g_gl1_snowman_broken;
+  s.crystal_broken = g_gl2_crystal_broken;
+  s.round_gen = static_cast<uint8_t>(g_online_round_counter & 0xFFu);
+  return s;
+}
 
 bool IsCustomStageActiveInAqu(const uint8_t* base) {
   if (NoStages()) return false;
@@ -1762,22 +1823,24 @@ void CheckGl2CrystalWallStun(uint8_t* base) {
   }
 }
 
-void ResetRoundStageState(uint8_t* base) {
+void ResetRoundStageState(uint8_t* base, bool for_spectator = false) {
   g_round_active_frames = 0u;
   // As DOA2U does it (0x1A9720): the GL1 snowman stands there in 1 of 16 rounds, never in Story and Sparring. Its mesh and
   // its 6 collision edges go together.
   constexpr uint32_t kGameModeAddr = 0x83035CC0u;
-  if (InOnlineRoom()) {
-    const uint64_t match_id = LoadBe64(base, kNetMatchBaseAddr + rpo::match::kNmMatchId);
-    if (match_id != g_online_match_id_seen) {
-      g_online_match_id_seen = match_id;
-      g_online_round_counter = 0u;
+  if (!for_spectator) {
+    if (InOnlineRoom()) {
+      const uint64_t match_id = LoadBe64(base, kNetMatchBaseAddr + rpo::match::kNmMatchId);
+      if (match_id != g_online_match_id_seen) {
+        g_online_match_id_seen = match_id;
+        g_online_round_counter = 0u;
+      } else {
+        ++g_online_round_counter;
+      }
+      g_gl1_snowman_present = SnowmanOnlineRound(match_id, g_online_round_counter, base[kGameModeAddr]);
     } else {
-      ++g_online_round_counter;
+      g_gl1_snowman_present = g_snowman_dice.NextRound(base[kGameModeAddr]);
     }
-    g_gl1_snowman_present = SnowmanOnlineRound(match_id, g_online_round_counter, base[kGameModeAddr]);
-  } else {
-    g_gl1_snowman_present = g_snowman_dice.NextRound(base[kGameModeAddr]);
   }
   g_gl1_snowman_broken = false;
   g_gl2_crystal_broken = {false, false, false, false, false};
@@ -1795,7 +1858,9 @@ void ResetRoundStageState(uint8_t* base) {
   g_gl2_landing_cam_frames = 0u;
   g_gl2_landing_burst_done = false;
   g_gl1_rabbit.inited = false;
-  g_swap.SlopeOff(base);
+  if (!for_spectator) {
+    g_swap.SlopeOff(base);
+  }
   SetGl1CliffRimWallsEnabled(base, true);
   SetPropWallEnabled(base, g_walls.snowman, g_gl1_snowman_present);
   for (uint32_t ci = 0; ci < 5u; ++ci) {
@@ -2046,8 +2111,7 @@ void UpdateDynamicParticles(uint8_t* base) {
   const float t = static_cast<float>(g_particle_time);
   const bool sim_frozen = !(dt > 0.0f);  // paused, or time scale 0: no counter below may advance
 
-  uint8_t view_idx = base[kActiveViewIdxAddr];
-  if (view_idx >= 4u) view_idx = 0u;
+  const uint8_t view_idx = FightCameraViewIndex(base);
   const uint32_t cam = kCameraBaseAddr + static_cast<uint32_t>(view_idx) * kCameraStride;
   const float eye[3] = {
     LoadBeFloat(base, cam + kCameraEyeOffset + 0u),
@@ -2072,8 +2136,8 @@ void UpdateDynamicParticles(uint8_t* base) {
   const float uy = fz * rx - fx * rz;
   const float uz = fx * ry - fy * rx;
 
-  constexpr uint32_t kFightPhaseAddr = 0x82FCC952u;
-  const bool in_fight = (base[kFightPhaseAddr] != 0u) && !g_in_stage_select;
+  const bool spectator = IsOnlineSpectator(base);
+  const bool in_fight = !IsStagePreviewNow(base);
   if (in_fight) {
     if (!sim_paused) {
       ++g_round_active_frames;
@@ -3421,7 +3485,8 @@ void UpdateDynamicParticles(uint8_t* base) {
         auto& tr = g_fighter_track[p];
         // Destructible snowman check at (0.71, 4.33) — only present on DOA2U's 1-in-16 Easter egg roll,
         // and only shatters when a fighter is hit/knocked/thrown into it!
-        if (g_gl1_snowman_present && !g_gl1_snowman_broken && g_round_active_frames > 20u && fbeing_hit[p]) {
+        if (!(spectator && g_spectator_sync.Active()) &&
+            g_gl1_snowman_present && !g_gl1_snowman_broken && g_round_active_frames > 20u && fbeing_hit[p]) {
           const float dx = fpos[p][0] - 0.71f;
           const float dz = fpos[p][2] - 4.33f;
           const float d = std::sqrt(dx * dx + dz * dz);
@@ -3539,8 +3604,11 @@ void UpdateDynamicParticles(uint8_t* base) {
           }
         };
 
-        // Keep Seaside Market slope/cliff variant bytes locked so vtable +0xEC and +0xF0 stay active!
-        g_swap.SlopeOn(base);
+        // Keep Seaside Market slope/cliff variant bytes locked on fighters so vtable +0xEC and +0xF0 stay active!
+        // Spectators receive stage variant & slope state from the host packet and must never mutate sim state.
+        if (!spectator) {
+          g_swap.SlopeOn(base);
+        }
 
         if (g_gl1_pair_slope_throw) {
           // Authentic DOA4/DOA2U pair slope-ride throw (e.g. Tina/Zack/Bass/Bayman 0x21 m2->m3->m5):
@@ -3569,13 +3637,15 @@ void UpdateDynamicParticles(uint8_t* base) {
             }
           }
           // Failsafe cleanup if throw somehow aborts without entering GL2
-          const uint8_t st0 = base[kFighterRecBaseAddr + 0x33u];
-          const uint8_t st1 = base[kFighterRecBaseAddr + kFighterRecStride + 0x33u];
-          if ((g_gl1_slope_frames > 24u && st0 == 0u && st1 == 0u) || g_gl1_slope_frames > 300u) {
-            g_gl1_on_cliff_slope = false;
-            g_gl1_pair_slope_throw = false;
-            g_swap.SlopeOff(base);
-            SetGl1CliffRimWallsEnabled(base, true);
+          if (!spectator) {
+            const uint8_t st0 = base[kFighterRecBaseAddr + 0x33u];
+            const uint8_t st1 = base[kFighterRecBaseAddr + kFighterRecStride + 0x33u];
+            if ((g_gl1_slope_frames > 24u && st0 == 0u && st1 == 0u) || g_gl1_slope_frames > 300u) {
+              g_gl1_on_cliff_slope = false;
+              g_gl1_pair_slope_throw = false;
+              g_swap.SlopeOff(base);
+              SetGl1CliffRimWallsEnabled(base, true);
+            }
           }
         } else {
           const float dy = vy - g_gl1_slope_prev_vy;
@@ -3605,43 +3675,42 @@ void UpdateDynamicParticles(uint8_t* base) {
                              j * 1.25f, 1.45f + 0.42f * hash01(g_gl1_slope_frames * 17u), 0.20f, 0.34f, 0.80f);
           }
 
-          // On the initial drop onto the snowy slope (es == 1, right after fighter_BeginLaunchPhysics),
-          // guide excessive horizontal knockback speed onto obj[165]'s upper snow face so even heavy
-          // strikes (4P+K) touch down on the snow slope within ~8 frames and visibly bounce & roll
-          // 3-4 times downhill with billowing snow sprays instead of sailing over the entire mountain!
-          if (cur_es == 1u && g_gl1_slope_frames <= 14u) {
-            const float svx = LoadBeFloat(base, 0x83101A8Cu + vside * 0x250u);
-            const float svy = LoadBeFloat(base, 0x83101A90u + vside * 0x250u);
-            const float svz = LoadBeFloat(base, 0x83101A94u + vside * 0x250u);
-            if (std::fabs(svx) > 0.04f) StoreBeFloat(base, 0x83101A8Cu + vside * 0x250u, std::clamp(svx, -0.04f, 0.04f));
-            if (svy > -0.08f) StoreBeFloat(base, 0x83101A90u + vside * 0x250u, -0.08f);
-            if (svz > 0.07f) StoreBeFloat(base, 0x83101A94u + vside * 0x250u, 0.07f);
-          }
-          {
-            const uint32_t want_f = Gl1SlopeUphillFacingU16(vx);
-            const uint32_t cur_f = LoadBe32(base, vfrec + 0x10u) & 0xFFFFu;
-            const int32_t diff = static_cast<int16_t>(static_cast<uint16_t>(cur_f - want_f));
-            if (std::abs(diff) > 0x1800) {
-              StoreBe32(base, vfrec + 0x10u, want_f);
-              StoreBe32(base, vfrec + 0x14u, want_f);
-              StoreBe32(base, vfrec + 0x18u, want_f);
+          // Fighter simulation steering & cliff-bottom watchdog: strictly host/fighters only (never spectators!).
+          if (!spectator) {
+            if (cur_es == 1u && g_gl1_slope_frames <= 14u) {
+              const float svx = LoadBeFloat(base, 0x83101A8Cu + vside * 0x250u);
+              const float svy = LoadBeFloat(base, 0x83101A90u + vside * 0x250u);
+              const float svz = LoadBeFloat(base, 0x83101A94u + vside * 0x250u);
+              if (std::fabs(svx) > 0.04f) StoreBeFloat(base, 0x83101A8Cu + vside * 0x250u, std::clamp(svx, -0.04f, 0.04f));
+              if (svy > -0.08f) StoreBeFloat(base, 0x83101A90u + vside * 0x250u, -0.08f);
+              if (svz > 0.07f) StoreBeFloat(base, 0x83101A94u + vside * 0x250u, 0.07f);
             }
-          }
+            {
+              const uint32_t want_f = Gl1SlopeUphillFacingU16(vx);
+              const uint32_t cur_f = LoadBe32(base, vfrec + 0x10u) & 0xFFFFu;
+              const int32_t diff = static_cast<int16_t>(static_cast<uint16_t>(cur_f - want_f));
+              if (std::abs(diff) > 0x1800) {
+                StoreBe32(base, vfrec + 0x10u, want_f);
+                StoreBe32(base, vfrec + 0x14u, want_f);
+                StoreBe32(base, vfrec + 0x18u, want_f);
+              }
+            }
 
-          // Safety watchdog: if the victim reaches the bottom of the snowy cliffside (or rolls past the
-          // diagonal right snow boundary into the chasm, or finishes rolling at st==12), trigger GL2 plunge!
-          if (g_gl1_slope_frames >= 24u &&
-              (vy <= -4.05f || vz >= 13.8f || vx > Gl1SlopeMaxX(vz) + 0.15f ||
-               (g_gl1_slope_frames >= 48u && cur_st == 12u) || g_gl1_slope_frames > 110u)) {
-            const uint32_t cur_phase = LoadBe32(base, 0x83101660u);
-            if (cur_phase > 1u) {
-              DOA4_RB_ANNOUNCE(base + vfrec + 0x50u, 1u);
-              base[vfrec + 0x50u] = 1u;  // edgeState = 1 (0x83033B94)
-              StoreBe32(base, 0x83101660u, vside);
+            // Safety watchdog: if the victim reaches the bottom of the snowy cliffside (or rolls past the
+            // diagonal right snow boundary into the chasm, or finishes rolling at st==12), trigger GL2 plunge!
+            if (g_gl1_slope_frames >= 24u &&
+                (vy <= -4.05f || vz >= 13.8f || vx > Gl1SlopeMaxX(vz) + 0.15f ||
+                 (g_gl1_slope_frames >= 48u && cur_st == 12u) || g_gl1_slope_frames > 110u)) {
+              const uint32_t cur_phase = LoadBe32(base, 0x83101660u);
+              if (cur_phase > 1u) {
+                DOA4_RB_ANNOUNCE(base + vfrec + 0x50u, 1u);
+                base[vfrec + 0x50u] = 1u;  // edgeState = 1 (0x83033B94)
+                StoreBe32(base, 0x83101660u, vside);
+              }
             }
           }
         }
-      } else if (in_fight && g_active_tier == 0u && g_round_active_frames > 20u) {
+      } else if (!spectator && in_fight && g_active_tier == 0u && g_round_active_frames > 20u) {
         // High-launcher / knockback safety net: if a fighter gets launched HIGH over the 0x2626 cliff rim
         // without grazing the wall vertically and drops onto the snowy cliffside, enter Seaside Market
         // slope roll-down immediately so they bounce & roll down into Blue Cave instead of getting stranded!
@@ -4174,7 +4243,9 @@ void UpdateDynamicParticles(uint8_t* base) {
   //     + Dramatic GL2 ice-floor crash snow/frost burst after a GL1->GL2 cliff drop!
   if (g_active_stage_kind == 1u && g_active_tier == 1u) {
     if (g_gl2_landing_cam_frames > 0u && !sim_paused) {
-      --g_gl2_landing_cam_frames;
+      if (!(spectator && g_spectator_sync.Active())) {
+        --g_gl2_landing_cam_frames;
+      }
       const uint32_t vside = g_cliff_victim_side & 1u;
       if (!g_gl2_landing_burst_done && in_fight && fvalid[vside] && fpos[vside][1] <= 0.48f) {
         g_gl2_landing_burst_done = true;
@@ -4218,7 +4289,8 @@ void UpdateDynamicParticles(uint8_t* base) {
         ? ((fpos[0][0] - fpos[1][0]) * (fpos[0][0] - fpos[1][0]) +
            (fpos[0][2] - fpos[1][2]) * (fpos[0][2] - fpos[1][2]))
         : 0.0f;
-    if (in_fight && g_round_active_frames > 35u && fdist_sq > 0.04f) {
+    if (!(spectator && g_spectator_sync.Active()) &&
+        in_fight && g_round_active_frames > 35u && fdist_sq > 0.04f) {
       CheckGl2CrystalWallStun(base);
     }
     UpdateDebrisPack(base, g_gl2_ice_shards, dt, 0.44f, 9.0f, true);
@@ -5433,6 +5505,7 @@ void ClearFadeOccluders() {
   g_fade_loaded_dat_ptr = 0u;
   g_fade_loaded_fade_off = 0u;
   g_fade_active = false;
+  g_prev_fade_valid = false;
 }
 
 void LoadFadeOccludersFromDat(const uint8_t* base, uint32_t dat_ptr) {
@@ -5603,8 +5676,7 @@ void UpdateOccluderFades(const uint8_t* base) {
   }
   if (!g_fade_active || g_fade_groups.empty()) return;
 
-  uint8_t view_idx = base[kActiveViewIdxAddr];
-  if (view_idx >= 4u) view_idx = 0u;
+  const uint8_t view_idx = FightCameraViewIndex(base);
   const uint32_t cam = kCameraBaseAddr + static_cast<uint32_t>(view_idx) * kCameraStride;
   const float eye[3] = {
     LoadBeFloat(base, cam + kCameraEyeOffset + 0u),
@@ -5633,14 +5705,13 @@ void UpdateOccluderFades(const uint8_t* base) {
   //      or behind the fighters can NEVER trigger.
   //   4) NO Pass-2 frustum wipeout (which falsely faded 20m curved background walls behind fighters).
   //   5) Smooth DOA4 0.10/frame fade with instant 1.0 snap on camera cuts (82549A30:56).
-  constexpr uint32_t kFightPhaseAddr = 0x82FCC952u;  // 0 outside fight (Stage Select), 1..6 active fight
   constexpr uint32_t kCamNearPlaneAddr = 0x83033154u;
   constexpr uint32_t kCamCosHalfHfovAddr = 0x830366A0u;
   constexpr uint32_t kFighterPelvisBaseAddr = 0x83032938u;  // stride 0x200 (82549E10)
   constexpr uint32_t kFighterPelvisStride = 0x200u;
   constexpr uint32_t kFighterActiveBaseAddr = 0x83033B40u;  // +0x20 byte, stride 0x9C (82549E10)
 
-  const bool in_preview = (base[kFightPhaseAddr] == 0u) || g_in_stage_select;
+  const bool in_preview = IsStagePreviewNow(base);
   if (in_preview) {
     for (auto& fg : g_fade_groups) fg.alpha = 1.0f;
     return;
@@ -5660,14 +5731,13 @@ void UpdateOccluderFades(const uint8_t* base) {
   // Detect camera cuts (eye displacement > 1.25m or look direction jump > 35 deg) for instant DOA4 snap
   static float s_prev_fade_eye[3] = {0.0f, 0.0f, 0.0f};
   static float s_prev_fade_fwd[3] = {0.0f, 0.0f, 1.0f};
-  static bool  s_prev_fade_valid = false;
   const float cut_dx = eye[0] - s_prev_fade_eye[0];
   const float cut_dy = eye[1] - s_prev_fade_eye[1];
   const float cut_dz = eye[2] - s_prev_fade_eye[2];
   const float fwd_dot = cam_fwd[0] * s_prev_fade_fwd[0] +
                         cam_fwd[1] * s_prev_fade_fwd[1] +
                         cam_fwd[2] * s_prev_fade_fwd[2];
-  const bool camera_cut = !s_prev_fade_valid ||
+  const bool camera_cut = !g_prev_fade_valid ||
                           (cut_dx * cut_dx + cut_dy * cut_dy + cut_dz * cut_dz) > (1.25f * 1.25f) ||
                           fwd_dot < 0.82f;
   s_prev_fade_eye[0] = eye[0];
@@ -5676,7 +5746,7 @@ void UpdateOccluderFades(const uint8_t* base) {
   s_prev_fade_fwd[0] = cam_fwd[0];
   s_prev_fade_fwd[1] = cam_fwd[1];
   s_prev_fade_fwd[2] = cam_fwd[2];
-  s_prev_fade_valid = true;
+  g_prev_fade_valid = true;
 
   auto add_ray = [&](float tx, float ty, float tz, bool is_sil) {
     const float dx = tx - eye[0], dy = ty - eye[1], dz = tz - eye[2];
@@ -6161,10 +6231,19 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
   const uint8_t tier = (want_tier != 0u && tier1_off != 0u) ? 1u : 0u;
 
   // Install lists no stage without its tables; the word comes from game memory, so it is not trusted with a null pointer.
+  const uint8_t prev_tier = g_active_tier;
   g_active_stage_kind = g_tables.Has(stage_kind) ? static_cast<uint8_t>(stage_kind) : uint8_t(0);
   g_active_tier = tier;
   g_active_dat_ptr = dat_ptr;
-  if (!g_gl1_entering_slope_displacement) {
+  if (tier != prev_tier) {
+    g_prev_fade_valid = false;
+  }
+  const bool is_spectator = IsOnlineSpectator(base);
+  const bool in_ko_replay = (EffectiveFightPhaseNow(base) == 4u);
+  const bool preserve_slope = ShouldPreserveSlopeModeOnReset(
+      is_spectator, g_active_stage_kind, tier, in_ko_replay,
+      g_gl1_entering_slope_displacement, base[kStageModeByteAddr] != 0u);
+  if (!preserve_slope) {
     g_round_active_frames = 0u;
     g_gl1_on_cliff_slope = false;
     g_gl1_slope_frames = 0u;
@@ -6205,6 +6284,7 @@ void RestoreTatami(uint8_t* base) {
   const PutBack done = PutTatamiBack(base, g_swap, g_walls, g_vbuf_ring, IsGuestRwMapped);
   g_active_virtual_stage_id = 0u;
   g_last_preview_virtual_id = 0u;
+  g_spectator_sync.Reset();
   if (g_ours_ran || done.Any()) {
     // Our own side of it: the sounds stop, and nothing keeps an address in the stage that is left.
     g_ours_ran = false;
@@ -6213,6 +6293,11 @@ void RestoreTatami(uint8_t* base) {
     g_gl1_on_cliff_slope = false;
     g_gl1_pair_slope_throw = false;
     g_gl1_entering_slope_displacement = false;
+    if (IsGuestRwMapped(kMatchStateRecordAddr + kSpectatorSyncOffset, kSpectatorSyncBytes) &&
+        base[kMatchStateRecordAddr + kSpectatorSyncOffset] == kSpectatorSyncMagic) {
+      DOA4_RB_ANNOUNCE(base + kMatchStateRecordAddr + kSpectatorSyncOffset, kSpectatorSyncBytes);
+      std::memset(base + kMatchStateRecordAddr + kSpectatorSyncOffset, 0, kSpectatorSyncBytes);
+    }
     if (!g_swap.OurStageLoaded(base, IsGuestRwMapped)) {
       g_active_stage_kind = 0u;
       g_active_tier = 0u;
@@ -6910,6 +6995,8 @@ void OnOnlineRoomSelectionEnd(uint8_t* base, uint8_t saved_raw_stage) {
 // Before the stages of a fight are asked for. Virtual IDs resolve into Tatami; retail stages put Tatami back.
 void OnFightStageLoad(uint8_t* base) {
   if (NoStages() || !g_swap.valid || !GateOpen(base)) return;
+  g_in_stage_select = false;
+  g_spectator_sync.Reset();
   g_replay_line_due = true;
   const uint8_t req = base[kNextStageAddr];
   const uint8_t second = base[kNextStageAddr + 1u];
@@ -7062,20 +7149,19 @@ void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr) {
     g_gl2_landing_cam_frames = 0u;
     return;
   }
-  constexpr uint32_t kFightPhaseAddr = 0x82FCC952u;
-  if (base[kFightPhaseAddr] == 0u || g_in_stage_select) {
+  if (IsStagePreviewNow(base)) {
     g_gl1_slope_cam_blend = 0.0f;
     g_gl1_slope_cam_inited = false;
     g_gl2_landing_cam_frames = 0u;
     return;
   }
-  uint8_t view_idx = base[kActiveViewIdxAddr];
-  if (view_idx >= 4u) view_idx = 0u;
+  const uint8_t view_idx = FightCameraViewIndex(base);
   const uint32_t active_cam = kCameraBaseAddr + static_cast<uint32_t>(view_idx) * kCameraStride;
   if (view_ptr != active_cam) return;
 
+  const uint8_t eff_phase = EffectiveFightPhaseNow(base);
   const bool on_gl1_slope = (g_active_tier == 0u && g_gl1_on_cliff_slope);
-  const bool on_gl2_land  = (g_active_tier == 1u && g_gl2_landing_cam_frames > 0u);
+  const bool on_gl2_land  = (g_active_tier == 1u && g_gl2_landing_cam_frames > 0u && eff_phase != 4u);
   if (!on_gl1_slope && !on_gl2_land) {
     g_gl1_slope_cam_blend = 0.0f;
     g_gl1_slope_cam_inited = false;
@@ -7204,6 +7290,15 @@ void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr) {
     const float out_fov = game_fov * (1.0f - alpha) + g_gl1_slope_cam_fov * alpha;
     StoreBeFloat(base, view_ptr + kCameraFovOffset, out_fov);
   }
+}
+
+void PackOnlineSpectatorTrailer(uint8_t* base, uint32_t record_addr) {
+  if (base == nullptr || NoStages() || !StagesAllowedNow(base) || record_addr == 0u) return;
+  if (!InOnlineRoom() || IsOnlineSpectator(base) || !IsCustomStageActiveInAqu(base)) return;
+  if (!IsGuestRwMapped(record_addr + kSpectatorSyncOffset, kSpectatorSyncBytes)) return;
+  const SpectatorSyncState state = CaptureSpectatorSyncState(base);
+  DOA4_RB_ANNOUNCE(base + record_addr + kSpectatorSyncOffset, kSpectatorSyncBytes);
+  PackSpectatorSyncTrailer(base + record_addr + kSpectatorSyncOffset, state);
 }
 
 void OnSparringReset(PPCContext& ctx, uint8_t* base) {
@@ -7591,7 +7686,10 @@ REX_HOOK_RAW(sub_825808B8) {
   if (rt_color == 0u || rt_depth == 0u) return;
 
   // --- GL2 Blue Cave Planar Mirror Reflection ---
-  if (g_active_stage_kind == 1u && g_active_tier == 1u) {
+  // Skip planar mirror RT pass during Avatar Lobby TV rendering (gfx_EndMirrorViewPass binds defaultTargets
+  // and clears the deferred draw queue, which would clobber the active Lobby TV off-screen render target).
+  if (g_active_stage_kind == 1u && g_active_tier == 1u &&
+      !(LoadBe32(base, kLobbyWatchOnAddr) != 0u && LoadBe32(base, kLobbyRoomSceneOnAddr) != 0u)) {
     if (g_gl2_refl_rt_tex == 0u || g_flat_normal_tex == 0u) {
       g_gl2_refl_rt_valid = false;
       return;
@@ -7685,19 +7783,22 @@ REX_HOOK_RAW(sub_8255AB40) {
   }
   // Always run the stock stub first so mesh2 / second outline are cleanly zeroed.
   __imp__sub_8255AB40(ctx, base);
-  doa4::doa2u_stages::RestoreAllPropWalls(base);
-  doa4::doa2u_stages::ClearDynamicParticles();
-  doa4::doa2u_stages::g_vbuf_ring.Restore(base, doa4::doa2u_stages::IsGuestRwMapped);
 
   constexpr uint32_t kDatTable = 0x831A64E4u;
   const uint8_t slot = base[doa4::doa2u_stages::kCurSlotAddr];
   if (slot >= 2u || base[doa4::doa2u_stages::kStageIdTableAddr + slot] != doa4::doa2u_stages::g_aqu_stage_id) {
+    doa4::doa2u_stages::RestoreAllPropWalls(base);
+    doa4::doa2u_stages::ClearDynamicParticles();
+    doa4::doa2u_stages::g_vbuf_ring.Restore(base, doa4::doa2u_stages::IsGuestRwMapped);
     doa4::doa2u_stages::SetAquCliffVtable(ctx, base, false);
     doa4::doa2u_stages::UpdateAquEnvironment(base);
     return;
   }
   const uint32_t dat_ptr = doa4::doa2u_stages::LoadBe32(base, kDatTable + slot * 4u);
   if (dat_ptr == 0u || doa4::doa2u_stages::LoadBe32(base, dat_ptr + 0x04u) != 0x44325543u) {
+    doa4::doa2u_stages::RestoreAllPropWalls(base);
+    doa4::doa2u_stages::ClearDynamicParticles();
+    doa4::doa2u_stages::g_vbuf_ring.Restore(base, doa4::doa2u_stages::IsGuestRwMapped);
     doa4::doa2u_stages::g_active_stage_kind = 0u;
     doa4::doa2u_stages::g_active_tier = 0u;
     doa4::doa2u_stages::SetAquCliffVtable(ctx, base, false);
@@ -7706,10 +7807,25 @@ REX_HOOK_RAW(sub_8255AB40) {
     return;
   }
 
-  // During a live cliff transition, keep g_active_tier = 1 (GL2); otherwise honor the user's chosen start tier!
-  const uint8_t target_tier = doa4::doa2u_stages::g_cliff_transition_in_progress
+  const bool is_spectator = doa4::doa2u_stages::IsOnlineSpectator(base);
+  const bool in_ko_replay = (doa4::doa2u_stages::EffectiveFightPhaseNow(base) == 4u);
+  const bool same_dat_ptr = (dat_ptr == doa4::doa2u_stages::g_active_dat_ptr && dat_ptr != 0u);
+  // Preserve the live tier during cliff transitions, online spectating, and KO replays on the same loaded D2UC;
+  // otherwise honor the user's chosen start tier.
+  const bool preserve_active_tier =
+      doa4::doa2u_stages::g_cliff_transition_in_progress ||
+      ((is_spectator || in_ko_replay) && same_dat_ptr && doa4::doa2u_stages::g_active_stage_kind == 1u);
+  const uint8_t target_tier = preserve_active_tier
       ? doa4::doa2u_stages::g_active_tier
       : doa4::doa2u_stages::g_selected_start_tier;
+  const bool keep_fx = doa4::doa2u_stages::ShouldKeepParticlesAndVbufsOnStageReset(
+      is_spectator, in_ko_replay, same_dat_ptr, doa4::doa2u_stages::g_active_stage_kind,
+      doa4::doa2u_stages::g_active_tier, target_tier);
+  if (!keep_fx) {
+    doa4::doa2u_stages::RestoreAllPropWalls(base);
+    doa4::doa2u_stages::ClearDynamicParticles();
+    doa4::doa2u_stages::g_vbuf_ring.Restore(base, doa4::doa2u_stages::IsGuestRwMapped);
+  }
   doa4::doa2u_stages::ActivateCustomTier(ctx, base, target_tier);
 }
 
@@ -7756,7 +7872,8 @@ REX_HOOK_RAW(sub_824F7EE8) {
   }
   const bool check_gl2 = doa4::doa2u_stages::IsCustomStageActiveInAqu(base) &&
                          doa4::doa2u_stages::g_active_stage_kind == 1u &&
-                         doa4::doa2u_stages::g_active_tier == 1u;
+                         doa4::doa2u_stages::g_active_tier == 1u &&
+                         !(doa4::doa2u_stages::IsOnlineSpectator(base) && doa4::doa2u_stages::g_spectator_sync.Active());
   if (check_gl2) {
     doa4::doa2u_stages::CheckGl2CrystalWallStun(base);
   }
@@ -7981,8 +8098,7 @@ REX_HOOK_RAW(sub_824F9048) {
       doa4::doa2u_stages::g_gl1_slope_prev_vy = vy0;
       doa4::doa2u_stages::g_gl1_slope_prev_edge_state = base[vfrec0 + 0x50u];
       {
-        uint8_t vi = base[doa4::doa2u_stages::kActiveViewIdxAddr];
-        if (vi >= 4u) vi = 0u;
+        const uint8_t vi = doa4::doa2u_stages::FightCameraViewIndex(base);
         const float cex = doa4::doa2u_stages::LoadBeFloat(base, doa4::doa2u_stages::kCameraBaseAddr + vi * doa4::doa2u_stages::kCameraStride + doa4::doa2u_stages::kCameraEyeOffset);
         const float fx0 = doa4::doa2u_stages::LoadBeFloat(base, vfrec0 + 0u);
         doa4::doa2u_stages::g_gl1_slope_cam_side = (cex >= fx0) ? 1.0f : -1.0f;
@@ -8017,8 +8133,7 @@ REX_HOOK_RAW(sub_824F9048) {
       doa4::doa2u_stages::g_gl1_entering_slope_displacement = true;
       doa4::doa2u_stages::g_gl1_slope_frames = 0u;
       {
-        uint8_t vi = base[doa4::doa2u_stages::kActiveViewIdxAddr];
-        if (vi >= 4u) vi = 0u;
+        const uint8_t vi = doa4::doa2u_stages::FightCameraViewIndex(base);
         const float cex = doa4::doa2u_stages::LoadBeFloat(base, doa4::doa2u_stages::kCameraBaseAddr + vi * doa4::doa2u_stages::kCameraStride + doa4::doa2u_stages::kCameraEyeOffset);
         const float fx0 = doa4::doa2u_stages::LoadBeFloat(base, vfrec0 + 0u);
         doa4::doa2u_stages::g_gl1_slope_cam_side = (cex >= fx0) ? 1.0f : -1.0f;
@@ -8090,6 +8205,7 @@ REX_HOOK_RAW(sub_824F9048) {
     __imp__sub_824F9048(ctx, base);
     doa4::doa2u_stages::g_cliff_transition_in_progress = false;
     doa4::doa2u_stages::ActivateCustomTier(ctx, base, 1u);
+    doa4::doa2u_stages::SnapCamerasForTierSwitch(base);
     // Engage smooth GL2 Blue Cave plunge & ice-floor crash landing camera (56 frames -> seamless cubic handoff!)
     doa4::doa2u_stages::g_gl2_landing_cam_frames = 56u;
     doa4::doa2u_stages::g_gl2_landing_burst_done = false;
@@ -9307,12 +9423,23 @@ REX_HOOK_RAW(sub_82403200) {
     return;
   }
   static uint8_t s_scene = 0xFFu;
+  static bool s_kept_in_lobby = false;
   const uint8_t scene = base[doa4::doa2u_stages::kSceneStateAddr];
   if (scene != s_scene && scene != 4u) {
     doa4::doa2u_stages::StopAmbientLoopSfx();
     doa4::doa2u_stages::LeaveStageSfx();
   }
-  if (scene != s_scene && (scene == 1u || scene == 2u)) doa4::doa2u_stages::RestoreTatami(base);
+  const bool keep_in_lobby = doa4::doa2u_stages::ShouldKeepCustomStageInLobby(
+      scene, doa4::doa2u_stages::InOnlineRoom(),
+      doa4::doa2u_stages::IsDoa2uMatchStageId(base[doa4::doa2u_stages::kRoomMatchStageAddr] & 0x7Fu),
+      doa4::doa2u_stages::LoadBe32(base, doa4::doa2u_stages::kLobbyWatchOnAddr) != 0u,
+      base[doa4::doa2u_stages::kNetRecordReceivingAddr] != 0u,
+      doa4::doa2u_stages::LoadBe32(base, doa4::doa2u_stages::kSpectatorStreamAddr));
+  if ((scene != s_scene && scene == 1u) ||
+      (scene == 2u && !keep_in_lobby && (scene != s_scene || s_kept_in_lobby))) {
+    doa4::doa2u_stages::RestoreTatami(base);
+  }
+  s_kept_in_lobby = (scene == 2u && keep_in_lobby);
   s_scene = scene;
   __imp__sub_82403200(ctx, base);
 }
@@ -9359,7 +9486,10 @@ REX_HOOK_RAW(sub_823EF9C0) {
     const uint8_t room_stage = InOnlineRoom() ? (base[kRoomMatchStageAddr] & 0x7Fu) : uint8_t(0xFFu);
     if (IsDoa2uMatchStageId(room_stage) && StagesAllowedNow(base) &&
         ActivateVirtualStageFiles(base, room_stage, false)) {
+      g_in_stage_select = false;
+      g_spectator_sync.Reset();
       g_active_virtual_stage_id = room_stage;
+      g_active_tier = g_selected_start_tier;
       for (uint32_t slot = 0u; slot < 2u; ++slot) {
         if (base[kStageIdTableAddr + slot] == room_stage) {
           DOA4_RB_ANNOUNCE(base + kStageIdTableAddr + slot, 1u);
@@ -9410,6 +9540,191 @@ REX_HOOK_RAW(sub_823F74C8) {
     s_told = true;
     REXLOG_WARN("[doa4][DOA2U_STAGES] After the fight: the game changed the replay rule itself, to {}; it is left so",
                 unsigned(offer.after));
+  }
+}
+
+// Spectator packet unpacker (fight_ApplyRecordRingEntry, 0x823EAF18): decode the 7-byte DOA2U sync trailer
+// before retail resolves ground heights so White Storm GL1 <-> GL2 tier switches, slope/landing cameras,
+// weather, destructible snowman/crystals, mid-match joins, and per-round resets stay 100% synced.
+REX_HOOK_RAW(sub_823EAF18) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_823EAF18(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_823EAF18(ctx, base);
+    return;
+  }
+  using namespace doa4::doa2u_stages;
+  const uint8_t pre_last_phase = base[kNetRecordLastPhaseAddr];
+  bool synced_this_frame = false;
+
+  if (IsCustomStageActiveInAqu(base) &&
+      base[kNetRecordReceivingAddr] != 0u &&
+      base[kPauseHoldAddr] == 0u &&
+      LoadBe32(base, kSpectatorStreamAddr + 0u) == 5u) {
+    const uint32_t cur_chunk = LoadBe32(base, kSpectatorStreamAddr + 4u);
+    const uint32_t ring_idx = LoadBe32(base, kSpectatorStreamAddr + 12u);
+    const uint32_t slot_state = LoadBe32(base, kSpectatorStreamAddr + 2420u + (cur_chunk & 3u) * 4u);
+    if (slot_state == 2u && ring_idx < 24u) {
+      const uint32_t rec_addr = kSpectatorRecordRingAddr + ring_idx * 100u;
+      SpectatorSyncState pkt{};
+      if (UnpackSpectatorSyncTrailer(base + rec_addr + kSpectatorSyncOffset, &pkt) &&
+          pkt.stage_kind != 0u && pkt.stage_kind == g_active_stage_kind) {
+        synced_this_frame = true;
+        const SpectatorSyncDecision d = g_spectator_sync.Step(
+            pkt, g_active_tier, g_gl1_clear_weather, g_gl1_snowman_broken, g_gl2_crystal_broken);
+
+        if (d.reset_round) {
+          ResetRoundStageState(base, /*for_spectator=*/true);
+        }
+
+        const bool start_or_weather_changed =
+            (g_active_stage_kind == 1u) &&
+            (d.update_weather || g_selected_start_tier != pkt.selected_start_tier);
+        g_selected_start_tier = pkt.selected_start_tier;
+        g_gl1_clear_weather = pkt.gl1_clear_weather;
+        if (g_active_stage_kind == 1u) {
+          g_fp_select_mode = (g_selected_start_tier != 0u) ? 2u : (g_gl1_clear_weather ? 1u : 0u);
+        }
+
+        if (d.switch_tier) {
+          ActivateCustomTier(ctx, base, d.target_tier);
+          SnapCamerasForTierSwitch(base);
+          g_gl1_slope_cam_inited = false;
+          g_gl2_landing_burst_done = false;
+          g_prev_fade_valid = false;
+          REXLOG_INFO("[doa4][DOA2U_STAGES] Online spectator synced tier -> {} (weather={}, round_gen={})",
+                      unsigned(d.target_tier), g_gl1_clear_weather ? "clear" : "blizzard", unsigned(pkt.round_gen));
+        } else if (start_or_weather_changed) {
+          UpdateAquEnvironment(base);
+        }
+
+        // Sync White Storm slope / landing camera state
+        g_gl1_on_cliff_slope = pkt.on_cliff_slope;
+        g_gl1_pair_slope_throw = pkt.pair_slope_throw;
+        g_cliff_victim_side = pkt.cliff_victim_side;
+        g_gl1_slope_cam_side = pkt.slope_cam_side_pos ? 1.0f : -1.0f;
+        g_gl2_landing_cam_frames = pkt.gl2_landing_cam_frames;
+        if (d.entered_slope) {
+          g_gl1_slope_frames = 0u;
+          g_gl1_slope_cam_blend = 0.0f;
+          g_gl1_slope_cam_inited = false;
+          SetGl1CliffRimWallsEnabled(base, false);
+        } else if (d.exited_slope) {
+          SetGl1CliffRimWallsEnabled(base, true);
+        }
+
+        // Sync White Storm destructibles (snowman & 5 GL2 ice crystals)
+        if (g_active_stage_kind == 1u) {
+          if (g_gl1_snowman_present != pkt.snowman_present) {
+            g_gl1_snowman_present = pkt.snowman_present;
+            SetPropWallEnabled(base, g_walls.snowman, g_gl1_snowman_present && !pkt.snowman_broken);
+          }
+          if (d.newly_broken_snowman) {
+            g_gl1_snowman_present = true;
+            TriggerGl1SnowmanShatter(base, 0.71f, 3.83f, 0.0f, 0.0f, 0.12f);
+          } else if (g_gl1_snowman_broken != pkt.snowman_broken) {
+            g_gl1_snowman_broken = pkt.snowman_broken;
+            SetPropWallEnabled(base, g_walls.snowman, g_gl1_snowman_present && !g_gl1_snowman_broken);
+          }
+          for (uint32_t ci = 0u; ci < 5u; ++ci) {
+            if ((d.newly_broken_crystals_mask & (1u << ci)) != 0u && g_tables.frozen_peaks != nullptr) {
+              const auto& cr = g_tables.frozen_peaks->crystals[ci];
+              TriggerGl2CrystalShatter(base, ci, cr.x, cr.z, cr.x, cr.z - 0.5f, 0.0f, 0.0f);
+            } else if (g_gl2_crystal_broken[ci] != pkt.crystal_broken[ci]) {
+              g_gl2_crystal_broken[ci] = pkt.crystal_broken[ci];
+              SetPropWallEnabled(base, g_walls.crystals[ci], !g_gl2_crystal_broken[ci]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  __imp__sub_823EAF18(ctx, base);
+
+  if (ctx.r3.u32 != 0u) {
+    const uint8_t post_phase = base[kReceivedPhaseAddr];
+    if (post_phase != 0u) {
+      g_in_stage_select = false;
+    }
+    // Legacy fallback when watching an unpatched host without the DOA2U sync trailer:
+    // detect round transitions cleanly so round props/floor/tier reset on new rounds.
+    if (!synced_this_frame && !g_spectator_sync.Active() &&
+        pre_last_phase != 1u && post_phase == 1u && IsCustomStageActiveInAqu(base)) {
+      ResetRoundStageState(base, /*for_spectator=*/true);
+      if (g_active_stage_kind == 1u && g_active_tier != g_selected_start_tier) {
+        ActivateCustomTier(ctx, base, g_selected_start_tier);
+        SnapCamerasForTierSwitch(base);
+      }
+    }
+  }
+}
+
+// KO Replay frame recorder (replay_FillEntryHeader, 0x823F94F8): stamp unused bits 12..15 of header0
+// with White Storm's active tier, slope state, and weather so KO replays across GL1 <-> GL2 match cleanly.
+REX_HOOK_RAW(sub_823F94F8) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_823F94F8(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_823F94F8(ctx, base);
+    return;
+  }
+  __imp__sub_823F94F8(ctx, base);
+  using namespace doa4::doa2u_stages;
+  if (!IsCustomStageActiveInAqu(base) || g_active_stage_kind != 1u) {
+    return;
+  }
+  const uint32_t entry = LoadBe32(base, kReplayRecordEntryAddr);
+  if (entry != 0u && IsGuestRwMapped(entry, 2u)) {
+    const uint16_t h0 = LoadBe16(base, entry);
+    StoreBe16(base, entry, EncodeReplayHeader0Doa2u(h0, g_active_tier, g_gl1_on_cliff_slope, g_gl1_clear_weather));
+  }
+}
+
+// KO Replay header playback (replay_ApplyPlaybackHeaderFlags, 0x823F9610): restore White Storm's
+// recorded tier, slope state, and weather per replay frame and signal scene break across GL1 <-> GL2.
+REX_HOOK_RAW(sub_823F9610) {
+  if (doa4::doa2u_stages::NoStages()) {
+    __imp__sub_823F9610(ctx, base);
+    return;
+  }
+  if (!doa4::doa2u_stages::StagesAllowedNow(base)) {
+    __imp__sub_823F9610(ctx, base);
+    return;
+  }
+  __imp__sub_823F9610(ctx, base);
+  using namespace doa4::doa2u_stages;
+  if (!IsCustomStageActiveInAqu(base) || g_active_stage_kind != 1u) {
+    return;
+  }
+  if (LoadBe32(base, kReplayFrameCountAddr) == 0u) return;
+  const uint32_t pb = LoadBe32(base, kReplayPlaybackEntryAddr);
+  if (pb == 0u || !IsGuestRwMapped(pb, 2u)) return;
+  ReplayHeader0Doa2u dec{};
+  if (!DecodeReplayHeader0Doa2u(LoadBe16(base, pb), &dec)) return;
+
+  const bool weather_changed = (g_gl1_clear_weather != dec.clear_weather);
+  g_gl1_clear_weather = dec.clear_weather;
+  g_gl1_on_cliff_slope = dec.on_slope;
+  if (dec.tier != g_active_tier) {
+    ActivateCustomTier(ctx, base, dec.tier);
+    SnapCamerasForTierSwitch(base);
+    g_gl1_slope_cam_inited = false;
+    g_prev_fade_valid = false;
+    ctx.r3.u64 = 0u;  // cross-tier replay boundary: do not interpolate poses across GL1 <-> GL2
+  } else if (weather_changed) {
+    UpdateAquEnvironment(base);
+  }
+  const uint32_t bl = LoadBe32(base, kReplayBlendEntryAddr);
+  if (bl != 0u && IsGuestRwMapped(bl, 2u)) {
+    ReplayHeader0Doa2u bdec{};
+    if (DecodeReplayHeader0Doa2u(LoadBe16(base, bl), &bdec) && bdec.tier != dec.tier) {
+      ctx.r3.u64 = 0u;
+    }
   }
 }
 

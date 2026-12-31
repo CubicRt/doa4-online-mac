@@ -53,6 +53,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../doa4_doa2u_stages.h"
 #include "../doa4_freecam_runtime.h"
 #include <mutex>
 #include <optional>
@@ -91,6 +92,7 @@ REX_EXTERN(__imp__sub_8242BD10);
 REX_EXTERN(sub_824060A8);
 REX_EXTERN(sub_8242D1B0);
 REX_EXTERN(__imp__sub_8242D1B0);
+REX_EXTERN(__imp__sub_823EACB8);
 REX_EXTERN(sub_8242EF30);
 REX_EXTERN(__imp__sub_8242CCD0);
 REX_EXTERN(__imp__sub_82447020);
@@ -691,6 +693,22 @@ REX_HOOK_RAW(sub_824F59B0) {
   }
 }
 
+// Host spectator packet packer (stream_RecordFightFrame, 0x823EACB8): pack the 7-byte DOA2U stage/tier/camera
+// trailer into unused bytes 92..98 of g_match_StateRecord before retail copies it into the spectator ring.
+// Covers Singles, Survival, Kumite, and Phase 4 KO Replays (Tag re-packs via sub_824F5F48 below).
+REX_HOOK_RAW(sub_823EACB8) {
+#if defined(DOA4_ROLLBACK)
+  const bool discard = rex::savestate::IsGpuDiscardActive();
+#else
+  const bool discard = false;
+#endif
+  doa4::rb::render_skip::hooks::ScopedPhase prof(doa4::rb::render_skip::Phase::kResNet, discard);
+  if (g_in_room.load(std::memory_order_relaxed)) {
+    doa4::doa2u_stages::PackOnlineSpectatorTrailer(base, 0x830AD358u);
+  }
+  __imp__sub_823EACB8(ctx, base);
+}
+
 // Tag spectator stage/camera sync (Host packer, sub_824F5F48; single caller sub_823EACB8 with r3 = record+76):
 // sub_823EAA68 already wrote Stage 6/8's 2-byte timer to buf+10..11 before sub_824F5F48 overwrites buf+0..11.
 // Pack the skipped stage-sync data into the unused 11-byte trailer at buf+12..22 (record+88..98).
@@ -724,6 +742,9 @@ REX_HOOK_RAW(sub_824F5F48) {
     base[buf + mt::kTagStageTrailerOffset + 2u] = saved_s8[1];
   } else if (magic == mt::kTagStageMagicStage6) {
     std::memcpy(base + buf + mt::kTagStageTrailerOffset + 1u, base + 0x830AD3E4u, 10u);
+  }
+  if (magic == mt::kTagStageMagicTier && buf >= 76u) {
+    doa4::doa2u_stages::PackOnlineSpectatorTrailer(base, buf - 76u);
   }
 }
 

@@ -63,6 +63,7 @@ void OnOnlineRoomSelectionEnd(uint8_t* base, uint8_t saved_raw_stage);
 void OnFightStageLoad(uint8_t* base);
 bool ComputeCustomPreviewCamera(const uint8_t* base, uint32_t tick, float eye[3], float target[3], float& fov_rad);
 void ApplyCustomFightCamera(uint8_t* base, uint32_t view_ptr);
+void PackOnlineSpectatorTrailer(uint8_t* base, uint32_t record_addr);
 void OnSparringReset(PPCContext& ctx, uint8_t* base);
 bool IsCustomStageActive(const uint8_t* base);
 bool IsDoa2uMatchStage(const uint8_t* base);

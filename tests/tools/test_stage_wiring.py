@@ -319,13 +319,14 @@ class StageWiring(unittest.TestCase):
                      "sub_82580060", "sub_8255AB40", "sub_823E1B30", "sub_82403200"}
     HOOKS_ASK = {"sub_82580350", "sub_82580788", "sub_825808B8", "sub_825C9E08", "sub_824F7EE8", "sub_824FAE10", "sub_824FABF8", "sub_824F8FE8",
                  "sub_824F8F30", "sub_824F9048", "sub_82559C50", "sub_82427020", "sub_825568A0", "sub_825005F8", "sub_827830B0",
-                 "sub_827835F8", "sub_82567D78", "sub_823F74C8", "sub_82401268", "sub_82401300"}
+                 "sub_827835F8", "sub_82567D78", "sub_823EAF18", "sub_823F74C8", "sub_823F94F8", "sub_823F9610", "sub_82401268", "sub_82401300"}
     HOOKS_ALWAYS_RESTORE = {"sub_823EF9C0"}
     FUNCTIONS_RESTORE = {"OnStageListInit", "OnStagePageOpen", "OnFightStageLoad", "OnStagePreview", "OnSparringReset",
                          "OnOnlineRoomSelectionBegin"}
     FUNCTIONS_ASK = {"HandleStageSelectUpDown", "ResolveStageSelectConfirm", "StageSelectTitleText",
                      "StageSelectPillLabel", "StageSelectShowArrows", "IsCustomStageActive",
-                     "ComputeCustomPreviewCamera", "ApplyCustomFightCamera", "IsDoa2uMatchStage"}
+                     "ComputeCustomPreviewCamera", "ApplyCustomFightCamera", "PackOnlineSpectatorTrailer",
+                     "IsDoa2uMatchStage"}
 
     # A hook asks the gate right after the NoStages() exit; closed, it runs the game's own function and nothing else.
     # The special ones do something more with the gate closed, each for the reason its comment in the source gives.
@@ -479,7 +480,10 @@ class StageWiring(unittest.TestCase):
         # a new choice begins; a fight somewhere else; the title and the online menus; a replay vs online spectator join
         self.assertRegex(text, r"void OnStageListInit\([^)]*\) \{ [^{}]*return; .*?RestoreTatami\(base\); ")
         self.assertIn("if (req != 0xFFu && req != g_aqu_stage_id && second != g_aqu_stage_id)", text)
-        self.assertIn("(scene == 1u || scene == 2u)) doa4::doa2u_stages::RestoreTatami(base);", hooks["sub_82403200"])
+        self.assertIn("ShouldKeepCustomStageInLobby(", hooks["sub_82403200"])
+        self.assertIn("if ((scene != s_scene && scene == 1u) || "
+                      "(scene == 2u && !keep_in_lobby && (scene != s_scene || s_kept_in_lobby))) "
+                      "{ doa4::doa2u_stages::RestoreTatami(base); }", hooks["sub_82403200"])
         replay = hooks["sub_823EF9C0"]
         self.assertIn("if (IsDoa2uMatchStageId(room_stage) && StagesAllowedNow(base) && ActivateVirtualStageFiles(base, room_stage, false))", replay)
         self.assertIn("base[kStageIdTableAddr + slot] = g_aqu_stage_id;", replay)

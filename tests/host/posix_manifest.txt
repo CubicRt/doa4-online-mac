@@ -74,6 +74,7 @@ doa2u_stage_motion | tests/host/doa2u_stage_motion_host_test.cpp src/doa4_doa2u_
 doa2u_stage_tables | tests/host/doa2u_stage_tables_host_test.cpp src/doa4_doa2u_stage_tables.cpp src/doa4_doa2u_stage_motion.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_restore | tests/host/doa2u_stage_restore_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_select | tests/host/doa2u_stage_select_host_test.cpp src/doa4_doa2u_stage_select.cpp | -D_GLIBCXX_ASSERTIONS
+doa2u_stage_spectator | tests/host/doa2u_stage_spectator_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_stage_thumbs | tests/host/doa2u_stage_thumbs_host_test.cpp src/doa4_doa2u_stage_thumbs.cpp src/doa4_afs_overlay.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
 doa2u_vbuf_ring | tests/host/doa2u_vbuf_ring_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 doa3_import_disc | tests/host/doa3_import_disc_host_test.cpp src/doa4_doa3_import_disc.cpp src/doa4_xdvdfs.cpp | -D_GLIBCXX_ASSERTIONS
