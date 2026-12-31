@@ -96,54 +96,10 @@ uint32_t FinalizeCrc32(uint32_t state) noexcept {
 
 bool CanonicalizeContentKey(const Tier2PipelineContentKey& in,
                             Tier2PipelineContentKey& out) noexcept {
-  const uint8_t vs_raw = static_cast<uint8_t>(in.vs_source);
-  const uint8_t ps_raw = static_cast<uint8_t>(in.ps_source);
-  const uint8_t topo_raw = static_cast<uint8_t>(in.topology);
-
-  if (vs_raw != static_cast<uint8_t>(PipelineShaderSource::kDiskCache) &&
-      vs_raw != static_cast<uint8_t>(PipelineShaderSource::kTier1Override)) {
+  if (!IsValidTier2PipelineContentKey(in)) {
     return false;
   }
-  if (ps_raw > static_cast<uint8_t>(PipelineShaderSource::kTier1Override)) {
-    return false;
-  }
-  if (topo_raw > static_cast<uint8_t>(NativePrimTopology::kPointList)) {
-    return false;
-  }
-  if (in.slope_bias_scale < 1u || in.slope_bias_scale > 8u) {
-    return false;
-  }
-  if (in.main_depth_kind > static_cast<uint8_t>(NativeDepthFormatKind::kD32FloatS8)) {
-    return false;
-  }
-
-  Tier2PipelineContentKey norm = in;
-  if (norm.ps_source == PipelineShaderSource::kDummyDepth) {
-    norm.ps_key = Sha256Digest{};
-  }
-  if (!norm.has_color) {
-    norm.color_fmt = 0;
-    norm.blend_key = NativeBlendKey{};
-  }
-  if (!norm.has_depth) {
-    norm.depth_fmt = 0;
-    norm.ds_key = Tier2DepthStencilKey{};
-  }
-  if (!norm.rast_key.enable_depth_bias) {
-    norm.rast_key.depth_bias_constant_bits = 0u;
-    norm.rast_key.slope_scale_depth_bias_bits = 0u;
-  } else {
-    if (norm.rast_key.depth_bias_constant_bits == 0x80000000u) {
-      norm.rast_key.depth_bias_constant_bits = 0u;
-    }
-    if (norm.rast_key.slope_scale_depth_bias_bits == 0x80000000u) {
-      norm.rast_key.slope_scale_depth_bias_bits = 0u;
-    }
-  }
-  if (!norm.has_depth || !norm.rast_key.enable_depth_bias) {
-    norm.slope_bias_scale = 1u;
-  }
-  out = norm;
+  out = CanonicalizeTier2PipelineContentKey(in);
   return true;
 }
 
@@ -315,6 +271,51 @@ bool WriteFileAtomic(const std::filesystem::path& final_path,
 }
 
 }  // namespace
+
+bool IsValidTier2PipelineContentKey(const Tier2PipelineContentKey& in) noexcept {
+  const uint8_t vs_raw = static_cast<uint8_t>(in.vs_source);
+  const uint8_t ps_raw = static_cast<uint8_t>(in.ps_source);
+  const uint8_t topo_raw = static_cast<uint8_t>(in.topology);
+  return (vs_raw == static_cast<uint8_t>(PipelineShaderSource::kDiskCache) ||
+          vs_raw == static_cast<uint8_t>(PipelineShaderSource::kTier1Override)) &&
+         (ps_raw <= static_cast<uint8_t>(PipelineShaderSource::kTier1Override)) &&
+         (topo_raw <= static_cast<uint8_t>(NativePrimTopology::kPointList)) &&
+         (in.slope_bias_scale >= 1u && in.slope_bias_scale <= 8u) &&
+         (in.main_depth_kind <= static_cast<uint8_t>(NativeDepthFormatKind::kD32FloatS8));
+}
+
+Tier2PipelineContentKey CanonicalizeTier2PipelineContentKey(
+    const Tier2PipelineContentKey& in) noexcept {
+  Tier2PipelineContentKey norm = in;
+  if (norm.ps_source == PipelineShaderSource::kDummyDepth) {
+    norm.ps_key = Sha256Digest{};
+  }
+  if (!norm.has_color) {
+    norm.color_fmt = 0;
+    norm.blend_key = NativeBlendKey{};
+  }
+  if (!norm.has_depth) {
+    norm.depth_fmt = 0;
+    norm.ds_key = Tier2DepthStencilKey{};
+  }
+  if (!norm.rast_key.enable_depth_bias) {
+    norm.rast_key.depth_bias_constant_bits = 0u;
+    norm.rast_key.slope_scale_depth_bias_bits = 0u;
+  } else {
+    if (norm.rast_key.depth_bias_constant_bits == 0x80000000u) {
+      norm.rast_key.depth_bias_constant_bits = 0u;
+    }
+    if (norm.rast_key.slope_scale_depth_bias_bits == 0x80000000u) {
+      norm.rast_key.slope_scale_depth_bias_bits = 0u;
+    }
+  }
+  if (!norm.has_depth || !norm.rast_key.enable_depth_bias) {
+    norm.slope_bias_scale = 1u;
+  } else {
+    norm.slope_bias_scale = std::clamp<uint8_t>(norm.slope_bias_scale, 1u, 8u);
+  }
+  return norm;
+}
 
 size_t Tier2PipelineContentKeyHash::operator()(
     const Tier2PipelineContentKey& k) const noexcept {

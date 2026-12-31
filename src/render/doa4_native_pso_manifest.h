@@ -97,6 +97,14 @@ constexpr bool SupportsParallelPipelineCreation(bool is_d3d12,
          (format == ShaderFormatKind::kSpirv);
 }
 
+// Validates enum and range invariants of a Tier2PipelineContentKey before persistence.
+bool IsValidTier2PipelineContentKey(const Tier2PipelineContentKey& in) noexcept;
+
+// Canonicalizes inactive fields of a Tier2PipelineContentKey identically to
+// SavePipelineManifest/LoadPipelineManifest so runtime keys always equal manifest-loaded keys.
+Tier2PipelineContentKey CanonicalizeTier2PipelineContentKey(
+    const Tier2PipelineContentKey& in) noexcept;
+
 // Loads, validates, zero-normalizes, and deduplicates a persistent D4PM pipeline manifest.
 // Always clears out_entries on entry and on any validation or I/O failure.
 bool LoadPipelineManifest(const std::filesystem::path& path,

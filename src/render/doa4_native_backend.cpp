@@ -810,42 +810,52 @@ void Doa4NativeBackend::SetShaderCacheDir(const std::filesystem::path& shader_ca
   shader_cache_.SetCacheDirectory(shader_cache_dir);
   const std::filesystem::path version_dir = shader_cache_.GetCacheDirectory();
   if (version_dir.empty()) {
-    std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
-    variant_manifest_path_.clear();
-    variant_manifest_loaded_ = false;
+    {
+      std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+      variant_manifest_path_.clear();
+      variant_manifest_loaded_ = false;
+    }
+    (void)LoadPipelineManifestForActiveFormat();
     return;
   }
 
   const std::filesystem::path manifest_path = version_dir / "variants.bin";
+  bool need_variant_load = true;
   {
     std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
     if (variant_manifest_loaded_ && variant_manifest_path_ == manifest_path) {
-      return;
+      need_variant_load = false;
     }
   }
 
-  std::vector<ShaderVariantManifestEntry> loaded;
-  (void)LoadShaderVariantManifest(manifest_path, loaded);
+  if (need_variant_load) {
+    std::vector<ShaderVariantManifestEntry> loaded;
+    (void)LoadShaderVariantManifest(manifest_path, loaded);
 
-  std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
-  variant_manifest_path_ = manifest_path;
-  variant_manifest_loaded_ = true;
-  for (ShaderVariantManifestEntry& entry : loaded) {
-    if (variant_manifest_total_entries_ >= kMaxVariantManifestEntries) {
-      break;
-    }
-    auto& vec = variant_manifest_[entry.ucode_hash];
-    bool dup = false;
-    for (const ShaderVariantManifestEntry& existing : vec) {
-      if (existing == entry) {
-        dup = true;
+    std::lock_guard<std::mutex> lock(variant_manifest_mutex_);
+    variant_manifest_path_ = manifest_path;
+    variant_manifest_loaded_ = true;
+    for (ShaderVariantManifestEntry& entry : loaded) {
+      if (variant_manifest_total_entries_ >= kMaxVariantManifestEntries) {
         break;
       }
+      auto& vec = variant_manifest_[entry.ucode_hash];
+      bool dup = false;
+      for (const ShaderVariantManifestEntry& existing : vec) {
+        if (existing == entry) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
+        vec.push_back(std::move(entry));
+        ++variant_manifest_total_entries_;
+      }
     }
-    if (!dup) {
-      vec.push_back(std::move(entry));
-      ++variant_manifest_total_entries_;
-    }
+  }
+
+  if (LoadPipelineManifestForActiveFormat() && device_ != nullptr) {
+    EnqueueStartupPipelinePrewarm();
   }
 }
 
@@ -922,6 +932,96 @@ void Doa4NativeBackend::FlushVariantManifest() {
   }
 }
 
+bool Doa4NativeBackend::LoadPipelineManifestForActiveFormat() {
+  const std::filesystem::path version_dir = shader_cache_.GetCacheDirectory();
+  const std::string_view filename = PipelineManifestFilename(shader_format_);
+  if (version_dir.empty() || filename.empty()) {
+    FlushPipelineManifest();
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    pipeline_manifest_path_.clear();
+    pipeline_manifest_loaded_ = false;
+    pipeline_manifest_dirty_ = false;
+    pipeline_manifest_set_.clear();
+    pipeline_manifest_ordered_.clear();
+    return false;
+  }
+
+  const std::filesystem::path manifest_path = version_dir / filename;
+  bool path_changed = false;
+  {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    if (pipeline_manifest_loaded_ && pipeline_manifest_path_ == manifest_path) {
+      return false;
+    }
+    path_changed = !pipeline_manifest_path_.empty() && (pipeline_manifest_path_ != manifest_path);
+  }
+
+  if (path_changed) {
+    FlushPipelineManifest();
+  }
+
+  std::vector<Tier2PipelineContentKey> loaded;
+  (void)LoadPipelineManifest(manifest_path, loaded);
+
+  std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+  if (pipeline_manifest_loaded_ && pipeline_manifest_path_ == manifest_path) {
+    return false;
+  }
+  if (!pipeline_manifest_path_.empty() && pipeline_manifest_path_ != manifest_path) {
+    pipeline_manifest_set_.clear();
+    pipeline_manifest_ordered_.clear();
+    pipeline_manifest_dirty_ = false;
+  }
+  pipeline_manifest_path_ = manifest_path;
+  pipeline_manifest_loaded_ = true;
+  for (const Tier2PipelineContentKey& entry : loaded) {
+    if (pipeline_manifest_ordered_.size() >= kMaxPipelineManifestEntries) {
+      break;
+    }
+    if (pipeline_manifest_set_.insert(entry).second) {
+      pipeline_manifest_ordered_.push_back(entry);
+    }
+  }
+  return true;
+}
+
+void Doa4NativeBackend::RecordObservedPipeline(const Tier2PipelineContentKey& raw_key) {
+  const Tier2PipelineContentKey ckey = CanonicalizeTier2PipelineContentKey(raw_key);
+  if (!IsValidTier2PipelineContentKey(ckey)) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+  if (pipeline_manifest_set_.contains(ckey)) {
+    return;
+  }
+  if (pipeline_manifest_ordered_.size() >= kMaxPipelineManifestEntries) {
+    return;
+  }
+  pipeline_manifest_set_.insert(ckey);
+  pipeline_manifest_ordered_.push_back(ckey);
+  pipeline_manifest_dirty_ = true;
+}
+
+void Doa4NativeBackend::FlushPipelineManifest() {
+  std::filesystem::path path;
+  std::vector<Tier2PipelineContentKey> entries;
+  {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    if (!pipeline_manifest_dirty_ || pipeline_manifest_path_.empty()) {
+      return;
+    }
+    path = pipeline_manifest_path_;
+    entries = pipeline_manifest_ordered_;
+    pipeline_manifest_dirty_ = false;
+  }
+  if (!SavePipelineManifest(path, entries)) {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    if (pipeline_manifest_path_ == path) {
+      pipeline_manifest_dirty_ = true;
+    }
+  }
+}
+
 void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader shader) {
   if (handle == 0u) {
     return;
@@ -947,11 +1047,12 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
     {
       std::lock_guard<std::mutex> lock(prewarm_mutex_);
       if (!prewarm_stop_ && !prewarm_workers_.empty() &&
-          prewarm_queue_.size() < kMaxPrewarmQueueSize) {
+          prewarm_shader_jobs_queued_ < kMaxPrewarmQueueSize) {
         PrewarmJob job;
         job.parsed = std::move(ptr);
         job.force_positional_interp = job.parsed->no_remap;
         prewarm_queue_.push_back(std::move(job));
+        ++prewarm_shader_jobs_queued_;
         notify = true;
       }
     }
@@ -972,7 +1073,7 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
         std::lock_guard<std::mutex> lock(prewarm_mutex_);
         if (!prewarm_stop_ && !prewarm_workers_.empty()) {
           for (const ShaderVariantManifestEntry& v : variants) {
-            if (prewarm_queue_.size() >= kMaxPrewarmQueueSize) {
+            if (prewarm_shader_jobs_queued_ >= kMaxPrewarmQueueSize) {
               break;
             }
             PrewarmJob job;
@@ -985,6 +1086,7 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
             job.filter_vs_to_ps_semantics = v.filter_vs_to_ps_semantics;
             job.ps_required_sems = v.ps_required_semantics;
             prewarm_queue_.push_back(std::move(job));
+            ++prewarm_shader_jobs_queued_;
             ++pushed;
           }
         }
@@ -1020,8 +1122,12 @@ void Doa4NativeBackend::ClearGuestShaders() {
   }
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
-    // Only drop unstarted background pre-warm jobs; never drop synchronous BatchLatch jobs.
-    prewarm_queue_.clear();
+    // Only drop unstarted guest-shader pre-warm jobs; preserve startup PSO prewarm and
+    // compiler warmup jobs (and never drop synchronous BatchLatch jobs).
+    std::erase_if(prewarm_queue_, [](const PrewarmJob& job) {
+      return !job.is_pso_prewarm && !job.is_warmup;
+    });
+    prewarm_shader_jobs_queued_ = 0u;
   }
 }
 
@@ -1051,6 +1157,7 @@ void Doa4NativeBackend::StartPrewarmWorkers() {
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
     prewarm_stop_ = false;
+    prewarm_stop_flag_.store(false, std::memory_order_release);
     prewarm_workers_.reserve(worker_count);
     for (unsigned i = 0u; i < worker_count; ++i) {
       prewarm_workers_.emplace_back(&Doa4NativeBackend::PrewarmWorkerLoop, this);
@@ -1069,11 +1176,14 @@ void Doa4NativeBackend::StartPrewarmWorkers() {
 }
 
 void Doa4NativeBackend::StopPrewarmWorkers() {
+  prewarm_stop_flag_.store(true, std::memory_order_release);
   std::vector<std::thread> workers;
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
     prewarm_stop_ = true;
     prewarm_queue_.clear();
+    prewarm_shader_jobs_queued_ = 0u;
+    prewarm_pso_jobs_queued_ = 0u;
     workers = std::move(prewarm_workers_);
     prewarm_workers_.clear();
   }
@@ -1112,10 +1222,337 @@ void Doa4NativeBackend::PrewarmWorkerLoop() {
       } else {
         job = std::move(prewarm_queue_.front());
         prewarm_queue_.pop_front();
+        if (job.is_pso_prewarm) {
+          if (prewarm_pso_jobs_queued_ > 0u) {
+            --prewarm_pso_jobs_queued_;
+          }
+        } else if (job.parsed) {
+          if (prewarm_shader_jobs_queued_ > 0u) {
+            --prewarm_shader_jobs_queued_;
+          }
+        }
       }
     }
     ExecutePrewarmJob(job);
   }
+}
+
+void Doa4NativeBackend::EnqueueStartupPipelinePrewarm() {
+  if (!device_ || !SupportsParallelPipelineCreation(is_d3d12_, shader_format_)) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_stop_ || prewarm_workers_.empty()) {
+      return;
+    }
+  }
+
+  const uint8_t active_depth_kind = static_cast<uint8_t>(main_depth_kind_);
+  const int32_t active_depth_fmt = main_depth_format_;
+  std::vector<Tier2PipelineContentKey> candidates;
+  {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    if (pipeline_manifest_ordered_.empty()) {
+      return;
+    }
+    candidates.reserve(pipeline_manifest_ordered_.size());
+    for (const Tier2PipelineContentKey& entry : pipeline_manifest_ordered_) {
+      if (entry.main_depth_kind != active_depth_kind) {
+        continue;
+      }
+      if (entry.has_depth && entry.depth_fmt != active_depth_fmt) {
+        continue;
+      }
+      candidates.push_back(entry);
+    }
+  }
+  if (candidates.empty()) {
+    return;
+  }
+
+  size_t pushed = 0u;
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_stop_ || prewarm_workers_.empty()) {
+      return;
+    }
+    for (const Tier2PipelineContentKey& ckey : candidates) {
+      if (prewarm_pso_jobs_queued_ >= kMaxPipelineManifestEntries) {
+        break;
+      }
+      PrewarmJob job{};
+      job.is_pso_prewarm = true;
+      job.pso_key = ckey;
+      prewarm_queue_.push_back(std::move(job));
+      ++prewarm_pso_jobs_queued_;
+      ++pushed;
+    }
+  }
+  if (pushed == 1u) {
+    prewarm_cv_.notify_one();
+  } else if (pushed > 1u) {
+    prewarm_cv_.notify_all();
+  }
+  if (pushed > 0u) {
+    REXLOG_INFO("[doa4][NATIVE] queued {} startup Tier 2 PSO prewarm jobs ({})", pushed,
+                ShaderFormatDisplayName(shader_format_));
+  }
+}
+
+SDL_GPUShader* Doa4NativeBackend::MaterializePrewarmShader(PipelineShaderSource source,
+                                                           const Sha256Digest& key,
+                                                           XenosShaderStage stage,
+                                                           bool& out_owned) {
+  out_owned = false;
+  if (!device_ || prewarm_stop_flag_.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  if (source == PipelineShaderSource::kDummyDepth) {
+    if (stage != XenosShaderStage::kPixel || !ps_dummy_depth_) {
+      return nullptr;
+    }
+    return ps_dummy_depth_;
+  }
+
+  const SDL_GPUShaderStage sdl_stage = (stage == XenosShaderStage::kVertex)
+                                           ? SDL_GPU_SHADERSTAGE_VERTEX
+                                           : SDL_GPU_SHADERSTAGE_FRAGMENT;
+  if (source == PipelineShaderSource::kTier1Override) {
+    Tier1OverrideShader tier1{};
+    if (!LookupTier1OverrideByHash(stage, shader_format_, key, &tier1) ||
+        tier1.bytecode.data == nullptr || tier1.bytecode.size == 0u ||
+        (shader_format_ == ShaderFormatKind::kSpirv && (tier1.bytecode.size % 4u) != 0u) ||
+        (shader_format_ == ShaderFormatKind::kMsl &&
+         !IsValidMslPayload(tier1.bytecode.data, tier1.bytecode.size))) {
+      return nullptr;
+    }
+    if (prewarm_stop_flag_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    SDL_GPUShaderCreateInfo info{};
+    info.code_size = tier1.bytecode.size;
+    info.code = tier1.bytecode.data;
+    info.entrypoint = ShaderEntrypointName(shader_format_);
+    info.format = ToSdlShaderFormat(shader_format_);
+    info.stage = sdl_stage;
+    info.num_samplers = tier1.bytecode.num_samplers;
+    info.num_storage_textures = 0u;
+    info.num_storage_buffers = static_cast<uint32_t>(tier1.vfetch_buffers.size());
+    info.num_uniform_buffers = tier1.bytecode.num_uniform_buffers;
+    SDL_GPUShader* shader = SDL_CreateGPUShader(device_, &info);
+    if (shader) {
+      out_owned = true;
+    }
+    return shader;
+  }
+
+  if (source == PipelineShaderSource::kDiskCache) {
+    const CompiledTier2Shader compiled =
+        shader_cache_.LoadCachedByDigest(key, stage, shader_format_);
+    if (!compiled.ok || compiled.dxbc.empty() ||
+        (shader_format_ == ShaderFormatKind::kSpirv && (compiled.dxbc.size() % 4u) != 0u) ||
+        (shader_format_ == ShaderFormatKind::kMsl &&
+         !IsValidMslPayload(compiled.dxbc.data(), compiled.dxbc.size()))) {
+      return nullptr;
+    }
+    if (prewarm_stop_flag_.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
+    SDL_GPUShaderCreateInfo info{};
+    info.code_size = compiled.dxbc.size();
+    info.code = compiled.dxbc.data();
+    info.entrypoint = ShaderEntrypointName(shader_format_);
+    info.format = ToSdlShaderFormat(shader_format_);
+    info.stage = sdl_stage;
+    info.num_samplers = compiled.num_samplers;
+    info.num_storage_textures = 0u;
+    info.num_storage_buffers = compiled.num_storage_buffers;
+    info.num_uniform_buffers = compiled.num_uniform_buffers;
+    SDL_GPUShader* shader = SDL_CreateGPUShader(device_, &info);
+    if (shader) {
+      out_owned = true;
+    }
+    return shader;
+  }
+
+  return nullptr;
+}
+
+void Doa4NativeBackend::ExecutePrewarmPsoJob(const Tier2PipelineContentKey& raw_ckey) {
+  if (prewarm_stop_flag_.load(std::memory_order_acquire) || !device_ ||
+      !SupportsParallelPipelineCreation(is_d3d12_, shader_format_)) {
+    return;
+  }
+  const Tier2PipelineContentKey ckey = CanonicalizeTier2PipelineContentKey(raw_ckey);
+  if (!IsValidTier2PipelineContentKey(ckey)) {
+    return;
+  }
+
+  std::shared_ptr<InFlightPsoEntry> flight;
+  {
+    std::lock_guard<std::mutex> lock(prewarmed_pipelines_mutex_);
+    if (prewarmed_pipelines_.contains(ckey) || adopted_pso_keys_.contains(ckey) ||
+        in_flight_psos_.contains(ckey)) {
+      return;
+    }
+    flight = std::make_shared<InFlightPsoEntry>();
+    in_flight_psos_.emplace(ckey, flight);
+  }
+
+  struct InFlightPsoGuard {
+    Doa4NativeBackend* self;
+    const Tier2PipelineContentKey& key;
+    std::shared_ptr<InFlightPsoEntry> entry;
+    bool finished = false;
+
+    void PublishAndFinish(SDL_GPUGraphicsPipeline* pipe) {
+      SDL_GPUGraphicsPipeline* to_release = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(self->prewarmed_pipelines_mutex_);
+        if (pipe != nullptr) {
+          if (!self->prewarm_stop_flag_.load(std::memory_order_acquire) &&
+              !self->prewarmed_pipelines_.contains(key) &&
+              !self->adopted_pso_keys_.contains(key)) {
+            try {
+              self->prewarmed_pipelines_.emplace(key, pipe);
+              self->prewarmed_psos_built_.fetch_add(1u, std::memory_order_relaxed);
+            } catch (...) {
+              to_release = pipe;
+            }
+          } else {
+            to_release = pipe;
+          }
+        }
+        if (auto it = self->in_flight_psos_.find(key);
+            it != self->in_flight_psos_.end() && it->second == entry) {
+          self->in_flight_psos_.erase(it);
+        }
+      }
+      if (to_release != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(self->device_, to_release);
+      }
+      {
+        std::lock_guard<std::mutex> elock(entry->m);
+        entry->done = true;
+      }
+      entry->cv.notify_all();
+      finished = true;
+    }
+
+    ~InFlightPsoGuard() {
+      if (finished) {
+        return;
+      }
+      try {
+        std::lock_guard<std::mutex> lock(self->prewarmed_pipelines_mutex_);
+        if (auto it = self->in_flight_psos_.find(key);
+            it != self->in_flight_psos_.end() && it->second == entry) {
+          self->in_flight_psos_.erase(it);
+        }
+      } catch (...) {
+      }
+      {
+        std::lock_guard<std::mutex> elock(entry->m);
+        entry->done = true;
+      }
+      entry->cv.notify_all();
+    }
+  } flight_guard{this, ckey, flight};
+
+  struct ScopedTempShader {
+    SDL_GPUDevice* dev = nullptr;
+    SDL_GPUShader* shader = nullptr;
+    bool owned = false;
+    void Reset() noexcept {
+      if (owned && shader != nullptr && dev != nullptr) {
+        SDL_ReleaseGPUShader(dev, shader);
+      }
+      shader = nullptr;
+      owned = false;
+    }
+    ~ScopedTempShader() { Reset(); }
+  };
+
+  ScopedTempShader vs_temp{device_, nullptr, false};
+  vs_temp.shader = MaterializePrewarmShader(ckey.vs_source, ckey.vs_key, XenosShaderStage::kVertex,
+                                            vs_temp.owned);
+  if (!vs_temp.shader || prewarm_stop_flag_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  ScopedTempShader ps_temp{device_, nullptr, false};
+  ps_temp.shader = MaterializePrewarmShader(ckey.ps_source, ckey.ps_key, XenosShaderStage::kPixel,
+                                            ps_temp.owned);
+  if (!ps_temp.shader || prewarm_stop_flag_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  SDL_GPUColorTargetDescription color_desc{};
+  SDL_GPUGraphicsPipelineCreateInfo pso_info{};
+  BuildTier2PipelineCreateInfo(ckey, vs_temp.shader, ps_temp.shader, color_desc, pso_info);
+  SDL_GPUGraphicsPipeline* pipe = SDL_CreateGPUGraphicsPipeline(device_, &pso_info);
+
+  // Immediately release owned temporary shaders (never ps_dummy_depth_).
+  ps_temp.Reset();
+  vs_temp.Reset();
+
+  if (pipe == nullptr) {
+    return;
+  }
+  if (prewarm_stop_flag_.load(std::memory_order_acquire)) {
+    SDL_ReleaseGPUGraphicsPipeline(device_, pipe);
+    return;
+  }
+  flight_guard.PublishAndFinish(pipe);
+}
+
+bool Doa4NativeBackend::TryAdoptPrewarmedPipeline(const Tier2PipelineContentKey& ckey,
+                                                  SDL_GPUGraphicsPipeline** out_pipeline) {
+  if (out_pipeline == nullptr) {
+    return false;
+  }
+  *out_pipeline = nullptr;
+
+  std::shared_ptr<InFlightPsoEntry> flight;
+  {
+    std::lock_guard<std::mutex> lock(prewarmed_pipelines_mutex_);
+    if (auto it = prewarmed_pipelines_.find(ckey); it != prewarmed_pipelines_.end()) {
+      *out_pipeline = it->second;
+      prewarmed_pipelines_.erase(it);
+      adopted_pso_keys_.insert(ckey);
+      if (*out_pipeline != nullptr) {
+        stats_.prewarmed_pso_hits += 1u;
+        return true;
+      }
+      return false;
+    }
+    if (auto fit = in_flight_psos_.find(ckey); fit != in_flight_psos_.end()) {
+      flight = fit->second;
+    } else {
+      adopted_pso_keys_.insert(ckey);
+      return false;
+    }
+  }
+
+  if (flight) {
+    std::unique_lock<std::mutex> wait_lock(flight->m);
+    flight->cv.wait(wait_lock, [&flight]() { return flight->done; });
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(prewarmed_pipelines_mutex_);
+    adopted_pso_keys_.insert(ckey);
+    if (auto it = prewarmed_pipelines_.find(ckey); it != prewarmed_pipelines_.end()) {
+      *out_pipeline = it->second;
+      prewarmed_pipelines_.erase(it);
+      if (*out_pipeline != nullptr) {
+        stats_.prewarmed_pso_hits += 1u;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
@@ -1130,6 +1567,11 @@ void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
 
   if (job.is_warmup) {
     shader_cache_.WarmupSpirvCompiler();
+    return;
+  }
+
+  if (job.is_pso_prewarm) {
+    ExecutePrewarmPsoJob(job.pso_key);
     return;
   }
 
@@ -1524,6 +1966,8 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
 
   if (!shader_cache_dir.empty()) {
     SetShaderCacheDir(shader_cache_dir);
+  } else {
+    (void)LoadPipelineManifestForActiveFormat();
   }
 
   main_color_ = CreateTexture2D(
@@ -1661,6 +2105,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
 
   if (IsSupportedShaderFormat(shader_format_)) {
     StartPrewarmWorkers();
+    EnqueueStartupPipelinePrewarm();
   }
   PrewarmUniformBufferPool();
   return true;
@@ -1693,6 +2138,27 @@ void Doa4NativeBackend::PrewarmUniformBufferPool() {
 void Doa4NativeBackend::Shutdown() {
   StopPrewarmWorkers();
   FlushVariantManifest();
+  FlushPipelineManifest();
+  {
+    std::unordered_map<Tier2PipelineContentKey, SDL_GPUGraphicsPipeline*,
+                       Tier2PipelineContentKeyHash>
+        unadopted;
+    {
+      std::lock_guard<std::mutex> lock(prewarmed_pipelines_mutex_);
+      unadopted.swap(prewarmed_pipelines_);
+      in_flight_psos_.clear();
+      adopted_pso_keys_.clear();
+    }
+    if (device_) {
+      for (auto& [key, pipeline] : unadopted) {
+        (void)key;
+        if (pipeline) {
+          SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
+        }
+      }
+    }
+  }
+  prewarmed_psos_built_.store(0u, std::memory_order_relaxed);
   if (device_) {
     for (auto& [key, pipeline] : pipeline_cache_) {
       (void)key;
@@ -1950,6 +2416,7 @@ Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
   s.pipeline_count = pipeline_cache_.size() + helper_pipeline_cache_.size() +
                      fxaa_pipelines_.size() + tier2_pipeline_cache_.size();
   s.shader_cache = shader_cache_.GetStats();
+  s.prewarmed_psos_built = prewarmed_psos_built_.load(std::memory_order_relaxed);
   return s;
 }
 
@@ -2418,80 +2885,133 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
   return true;
 }
 
-SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
-                                                                     SDL_GPUShader* vs,
-                                                                     SDL_GPUShader* ps) {
+void Doa4NativeBackend::BuildTier2PipelineCreateInfo(
+    const Tier2PipelineContentKey& ckey,
+    SDL_GPUShader* vs,
+    SDL_GPUShader* ps,
+    SDL_GPUColorTargetDescription& out_color_desc,
+    SDL_GPUGraphicsPipelineCreateInfo& out_info) const noexcept {
+  out_color_desc = {};
+  if (ckey.has_color) {
+    out_color_desc.format = static_cast<SDL_GPUTextureFormat>(ckey.color_fmt);
+    FillBlendStateDesc(out_color_desc.blend_state, ckey.blend_key);
+  }
+
+  out_info = {};
+  out_info.vertex_shader = vs;
+  out_info.fragment_shader = ps;
+  out_info.vertex_input_state = {};  // SV_VertexID + ByteAddressBuffer vfetch.
+  out_info.primitive_type = ToSdlPrimType(ckey.topology);
+  out_info.rasterizer_state.fill_mode =
+      ckey.rast_key.fill_wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
+  out_info.rasterizer_state.cull_mode = ToSdlCullMode(ckey.rast_key.cull_mode);
+  out_info.rasterizer_state.front_face = ckey.rast_key.front_face_cw
+                                             ? SDL_GPU_FRONTFACE_CLOCKWISE
+                                             : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+  out_info.rasterizer_state.enable_depth_bias = ckey.rast_key.enable_depth_bias;
+  out_info.rasterizer_state.depth_bias_constant_factor =
+      ckey.rast_key.enable_depth_bias
+          ? ScaleXenosDepthBiasConstantForFormat(
+                std::bit_cast<float>(ckey.rast_key.depth_bias_constant_bits),
+                static_cast<NativeDepthFormatKind>(ckey.main_depth_kind))
+          : 0.0f;
+  out_info.rasterizer_state.depth_bias_slope_factor =
+      ckey.rast_key.enable_depth_bias
+          ? (std::bit_cast<float>(ckey.rast_key.slope_scale_depth_bias_bits) *
+             static_cast<float>(std::max<uint8_t>(ckey.slope_bias_scale, 1u)))
+          : 0.0f;
+  out_info.rasterizer_state.depth_bias_clamp = 0.0f;
+  out_info.rasterizer_state.enable_depth_clip = ckey.rast_key.enable_depth_clip;
+  out_info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+  out_info.depth_stencil_state.enable_depth_test = ckey.has_depth && ckey.ds_key.enable_depth_test;
+  out_info.depth_stencil_state.enable_depth_write = ckey.has_depth && ckey.ds_key.enable_depth_write;
+  out_info.depth_stencil_state.compare_op =
+      out_info.depth_stencil_state.enable_depth_test ? ToSdlCompareOp(ckey.ds_key.depth_func)
+                                                     : SDL_GPU_COMPAREOP_ALWAYS;
+  out_info.depth_stencil_state.enable_stencil_test =
+      ckey.has_depth && ckey.ds_key.enable_stencil_test;
+  out_info.depth_stencil_state.front_stencil_state = SDL_GPUStencilOpState{
+      ToSdlStencilOp(ckey.ds_key.front_fail_op),
+      ToSdlStencilOp(ckey.ds_key.front_pass_op),
+      ToSdlStencilOp(ckey.ds_key.front_depth_fail_op),
+      ToSdlCompareOp(ckey.ds_key.front_stencil_func),
+  };
+  out_info.depth_stencil_state.back_stencil_state = SDL_GPUStencilOpState{
+      ToSdlStencilOp(ckey.ds_key.back_fail_op),
+      ToSdlStencilOp(ckey.ds_key.back_pass_op),
+      ToSdlStencilOp(ckey.ds_key.back_depth_fail_op),
+      ToSdlCompareOp(ckey.ds_key.back_stencil_func),
+  };
+  out_info.depth_stencil_state.compare_mask = ckey.ds_key.stencil_compare_mask;
+  out_info.depth_stencil_state.write_mask = ckey.ds_key.stencil_write_mask;
+
+  if (ckey.has_color) {
+    out_info.target_info.color_target_descriptions = &out_color_desc;
+    out_info.target_info.num_color_targets = 1u;
+  } else {
+    out_info.target_info.color_target_descriptions = nullptr;
+    out_info.target_info.num_color_targets = 0u;
+  }
+  out_info.target_info.has_depth_stencil_target = ckey.has_depth;
+  out_info.target_info.depth_stencil_format =
+      ckey.has_depth ? static_cast<SDL_GPUTextureFormat>(ckey.depth_fmt)
+                     : SDL_GPU_TEXTUREFORMAT_INVALID;
+}
+
+Tier2PipelineContentKey Doa4NativeBackend::BuildTier2PipelineContentKey(
+    const Tier2PipelineKey& key,
+    const Tier2ShaderEntry& vs_entry,
+    const Tier2ShaderEntry* ps_entry) const noexcept {
+  Tier2PipelineContentKey raw{};
+  raw.vs_source = vs_entry.content_source;
+  raw.vs_key = vs_entry.content_key;
+  if (ps_entry != nullptr) {
+    raw.ps_source = ps_entry->content_source;
+    raw.ps_key = ps_entry->content_key;
+  } else {
+    raw.ps_source = PipelineShaderSource::kDummyDepth;
+    raw.ps_key = Sha256Digest{};
+  }
+  raw.has_color = key.has_color;
+  raw.color_fmt = key.color_fmt;
+  raw.has_depth = key.has_depth;
+  raw.depth_fmt = key.depth_fmt;
+  raw.blend_key = key.blend_key;
+  raw.ds_key = key.ds_key;
+  raw.rast_key = key.rast_key;
+  raw.topology = key.topology;
+  raw.slope_bias_scale = key.slope_bias_scale;
+  raw.main_depth_kind = static_cast<uint8_t>(main_depth_kind_);
+  return CanonicalizeTier2PipelineContentKey(raw);
+}
+
+SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(
+    const Tier2PipelineKey& key,
+    const Tier2ShaderEntry& vs_entry,
+    const Tier2ShaderEntry* ps_entry,
+    SDL_GPUShader* ps_gpu) {
   if (auto it = tier2_pipeline_cache_.find(key); it != tier2_pipeline_cache_.end()) {
     return it->second;
   }
-  if (!vs || !ps) {
+  if (!vs_entry.shader || !ps_gpu) {
     return nullptr;
   }
 
+  const Tier2PipelineContentKey ckey = BuildTier2PipelineContentKey(key, vs_entry, ps_entry);
+  if (SupportsParallelPipelineCreation(is_d3d12_, shader_format_)) {
+    SDL_GPUGraphicsPipeline* adopted = nullptr;
+    if (TryAdoptPrewarmedPipeline(ckey, &adopted) && adopted != nullptr) {
+      tier2_pipeline_cache_.emplace(key, adopted);
+      UpdatePipelineCount();
+      RecordObservedPipeline(ckey);
+      return adopted;
+    }
+  }
+
   SDL_GPUColorTargetDescription color_desc{};
-  if (key.has_color) {
-    color_desc.format = static_cast<SDL_GPUTextureFormat>(key.color_fmt);
-    FillBlendStateDesc(color_desc.blend_state, key.blend_key);
-  }
-
   SDL_GPUGraphicsPipelineCreateInfo info{};
-  info.vertex_shader = vs;
-  info.fragment_shader = ps;
-  info.vertex_input_state = {};  // SV_VertexID + ByteAddressBuffer vfetch.
-  info.primitive_type = ToSdlPrimType(key.topology);
-  info.rasterizer_state.fill_mode =
-      key.rast_key.fill_wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
-  info.rasterizer_state.cull_mode = ToSdlCullMode(key.rast_key.cull_mode);
-  info.rasterizer_state.front_face = key.rast_key.front_face_cw
-                                         ? SDL_GPU_FRONTFACE_CLOCKWISE
-                                         : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
-  info.rasterizer_state.enable_depth_bias = key.rast_key.enable_depth_bias;
-  info.rasterizer_state.depth_bias_constant_factor =
-      key.rast_key.enable_depth_bias
-          ? ScaleXenosDepthBiasConstantForFormat(
-                std::bit_cast<float>(key.rast_key.depth_bias_constant_bits), main_depth_kind_)
-          : 0.0f;
-  info.rasterizer_state.depth_bias_slope_factor =
-      key.rast_key.enable_depth_bias
-          ? (std::bit_cast<float>(key.rast_key.slope_scale_depth_bias_bits) *
-             static_cast<float>(std::max<uint8_t>(key.slope_bias_scale, 1u)))
-          : 0.0f;
-  info.rasterizer_state.depth_bias_clamp = 0.0f;
-  info.rasterizer_state.enable_depth_clip = key.rast_key.enable_depth_clip;
-  info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-
-  info.depth_stencil_state.enable_depth_test = key.has_depth && key.ds_key.enable_depth_test;
-  info.depth_stencil_state.enable_depth_write = key.has_depth && key.ds_key.enable_depth_write;
-  info.depth_stencil_state.compare_op =
-      info.depth_stencil_state.enable_depth_test ? ToSdlCompareOp(key.ds_key.depth_func)
-                                                 : SDL_GPU_COMPAREOP_ALWAYS;
-  info.depth_stencil_state.enable_stencil_test = key.has_depth && key.ds_key.enable_stencil_test;
-  info.depth_stencil_state.front_stencil_state = SDL_GPUStencilOpState{
-      ToSdlStencilOp(key.ds_key.front_fail_op),
-      ToSdlStencilOp(key.ds_key.front_pass_op),
-      ToSdlStencilOp(key.ds_key.front_depth_fail_op),
-      ToSdlCompareOp(key.ds_key.front_stencil_func),
-  };
-  info.depth_stencil_state.back_stencil_state = SDL_GPUStencilOpState{
-      ToSdlStencilOp(key.ds_key.back_fail_op),
-      ToSdlStencilOp(key.ds_key.back_pass_op),
-      ToSdlStencilOp(key.ds_key.back_depth_fail_op),
-      ToSdlCompareOp(key.ds_key.back_stencil_func),
-  };
-  info.depth_stencil_state.compare_mask = key.ds_key.stencil_compare_mask;
-  info.depth_stencil_state.write_mask = key.ds_key.stencil_write_mask;
-
-  if (key.has_color) {
-    info.target_info.color_target_descriptions = &color_desc;
-    info.target_info.num_color_targets = 1u;
-  } else {
-    info.target_info.color_target_descriptions = nullptr;
-    info.target_info.num_color_targets = 0u;
-  }
-  info.target_info.has_depth_stencil_target = key.has_depth;
-  info.target_info.depth_stencil_format =
-      key.has_depth ? static_cast<SDL_GPUTextureFormat>(key.depth_fmt)
-                    : SDL_GPU_TEXTUREFORMAT_INVALID;
+  BuildTier2PipelineCreateInfo(ckey, vs_entry.shader, ps_gpu, color_desc, info);
 
   const auto pso_t0 = std::chrono::steady_clock::now();
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
@@ -2512,6 +3032,7 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2
   cur_frame_psos_created_ += 1u;
   tier2_pipeline_cache_.emplace(key, pipeline);
   UpdatePipelineCount();
+  RecordObservedPipeline(ckey);
   return pipeline;
 }
 
@@ -2702,6 +3223,8 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
       created.shader_id = next_tier2_shader_id_++;
       created.handle = handle;
       created.shader = t1_gpu_shader;
+      created.content_source = PipelineShaderSource::kTier1Override;
+      created.content_key = entry.parsed->ucode_hash;
       created.failed = false;
       created.num_samplers = tier1.bytecode.num_samplers;
       created.num_storage_buffers = static_cast<uint32_t>(tier1.vfetch_buffers.size());
@@ -2819,6 +3342,8 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   created.shader_id = next_tier2_shader_id_++;
   created.handle = handle;
   created.shader = gpu_shader;
+  created.content_source = PipelineShaderSource::kDiskCache;
+  created.content_key = compiled.variant_key;
   created.failed = false;
   created.num_samplers = compiled.num_samplers;
   created.num_storage_buffers = compiled.num_storage_buffers;
@@ -5123,7 +5648,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
         pkey.slope_bias_scale = slope_scale;
 
-        SDL_GPUGraphicsPipeline* pipeline = GetOrCreateTier2Pipeline(pkey, vs_entry->shader, ps_gpu);
+        SDL_GPUGraphicsPipeline* pipeline =
+            GetOrCreateTier2Pipeline(pkey, *vs_entry, ps_entry, ps_gpu);
         if (!pipeline) {
           break;
         }

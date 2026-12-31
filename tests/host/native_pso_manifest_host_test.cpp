@@ -32,6 +32,8 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::CanonicalizeTier2PipelineContentKey;
+using doa4::native_render::IsValidTier2PipelineContentKey;
 using doa4::native_render::kMaxPipelineManifestEntries;
 using doa4::native_render::kMaxPipelineManifestFileBytes;
 using doa4::native_render::kPipelineManifestFormatVersion;
@@ -725,6 +727,137 @@ void TestCorruptionAndValidationRejections() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+void TestCanonicalizeAndValidateContentKey() {
+  const Tier2PipelineContentKeyHash hasher{};
+
+  // Active rich key is already canonical and valid.
+  const Tier2PipelineContentKey rich = MakeRichKey(101u);
+  CHECK(IsValidTier2PipelineContentKey(rich));
+  CHECK(CanonicalizeTier2PipelineContentKey(rich) == rich);
+  CHECK(hasher(CanonicalizeTier2PipelineContentKey(rich)) == hasher(rich));
+
+  // !has_color clears color_fmt and blend_key; kDummyDepth clears ps_key;
+  // !enable_depth_bias clears bias bits and resets slope_bias_scale to 1.
+  Tier2PipelineContentKey dirty_depth_only = MakeRichKey(102u);
+  dirty_depth_only.ps_source = PipelineShaderSource::kDummyDepth;
+  dirty_depth_only.ps_key = MakeDigest(900u);
+  dirty_depth_only.has_color = false;
+  dirty_depth_only.color_fmt = 77;
+  dirty_depth_only.blend_key.enable_blend = true;
+  dirty_depth_only.blend_key.color_src = 9u;
+  dirty_depth_only.blend_key.write_mask = 0x05u;
+  dirty_depth_only.rast_key.enable_depth_bias = false;
+  dirty_depth_only.rast_key.depth_bias_constant_bits = 0x3F800000u;
+  dirty_depth_only.rast_key.slope_scale_depth_bias_bits = 0x40000000u;
+  dirty_depth_only.slope_bias_scale = 8u;
+
+  const Tier2PipelineContentKey canon_depth_only =
+      CanonicalizeTier2PipelineContentKey(dirty_depth_only);
+  CHECK(canon_depth_only.ps_key == Sha256Digest{});
+  CHECK(!canon_depth_only.has_color);
+  CHECK(canon_depth_only.color_fmt == 0);
+  CHECK(canon_depth_only.blend_key == NativeBlendKey{});
+  CHECK(canon_depth_only.rast_key.depth_bias_constant_bits == 0u);
+  CHECK(canon_depth_only.rast_key.slope_scale_depth_bias_bits == 0u);
+  CHECK(canon_depth_only.slope_bias_scale == 1u);
+  CHECK(CanonicalizeTier2PipelineContentKey(canon_depth_only) == canon_depth_only);
+
+  // !has_depth clears depth_fmt, ds_key, and slope_bias_scale; enable_depth_bias normalizes -0.0f.
+  Tier2PipelineContentKey dirty_color_only = MakeRichKey(103u);
+  dirty_color_only.vs_source = PipelineShaderSource::kTier1Override;
+  dirty_color_only.ps_source = PipelineShaderSource::kTier1Override;
+  dirty_color_only.has_depth = false;
+  dirty_color_only.depth_fmt = 46;
+  dirty_color_only.ds_key.enable_depth_test = true;
+  dirty_color_only.ds_key.enable_stencil_test = true;
+  dirty_color_only.ds_key.depth_func = 2u;
+  dirty_color_only.rast_key.enable_depth_bias = true;
+  dirty_color_only.rast_key.depth_bias_constant_bits = 0x80000000u;
+  dirty_color_only.rast_key.slope_scale_depth_bias_bits = 0x80000000u;
+  dirty_color_only.slope_bias_scale = 6u;
+
+  const Tier2PipelineContentKey canon_color_only =
+      CanonicalizeTier2PipelineContentKey(dirty_color_only);
+  CHECK(!canon_color_only.has_depth);
+  CHECK(canon_color_only.depth_fmt == 0);
+  CHECK(canon_color_only.ds_key == Tier2DepthStencilKey{});
+  CHECK(canon_color_only.rast_key.depth_bias_constant_bits == 0u);
+  CHECK(canon_color_only.rast_key.slope_scale_depth_bias_bits == 0u);
+  CHECK(canon_color_only.slope_bias_scale == 1u);
+  CHECK(CanonicalizeTier2PipelineContentKey(canon_color_only) == canon_color_only);
+
+  // Active depth + depth bias normalizes -0.0f to 0u, preserves non-zero bias and clamps scale.
+  Tier2PipelineContentKey neg_zero_bias = MakeRichKey(104u);
+  neg_zero_bias.rast_key.enable_depth_bias = true;
+  neg_zero_bias.rast_key.depth_bias_constant_bits = 0x80000000u;
+  neg_zero_bias.rast_key.slope_scale_depth_bias_bits = std::bit_cast<uint32_t>(2.0f);
+  neg_zero_bias.slope_bias_scale = 3u;
+  const Tier2PipelineContentKey canon_neg_zero =
+      CanonicalizeTier2PipelineContentKey(neg_zero_bias);
+  CHECK(canon_neg_zero.rast_key.depth_bias_constant_bits == 0u);
+  CHECK(canon_neg_zero.rast_key.slope_scale_depth_bias_bits == std::bit_cast<uint32_t>(2.0f));
+  CHECK(canon_neg_zero.slope_bias_scale == 3u);
+
+  {
+    Tier2PipelineContentKey out_of_range = MakeRichKey(105u);
+    out_of_range.slope_bias_scale = 0u;
+    CHECK(!IsValidTier2PipelineContentKey(out_of_range));
+    CHECK(CanonicalizeTier2PipelineContentKey(out_of_range).slope_bias_scale == 1u);
+    out_of_range.slope_bias_scale = 9u;
+    CHECK(!IsValidTier2PipelineContentKey(out_of_range));
+    CHECK(CanonicalizeTier2PipelineContentKey(out_of_range).slope_bias_scale == 8u);
+  }
+
+  // Validation rejects invalid enum/range values.
+  {
+    Tier2PipelineContentKey bad = rich;
+    bad.vs_source = PipelineShaderSource::kDummyDepth;
+    CHECK(!IsValidTier2PipelineContentKey(bad));
+  }
+  {
+    Tier2PipelineContentKey bad = rich;
+    bad.vs_source = static_cast<PipelineShaderSource>(99u);
+    CHECK(!IsValidTier2PipelineContentKey(bad));
+  }
+  {
+    Tier2PipelineContentKey bad = rich;
+    bad.ps_source = static_cast<PipelineShaderSource>(99u);
+    CHECK(!IsValidTier2PipelineContentKey(bad));
+  }
+  {
+    Tier2PipelineContentKey bad = rich;
+    bad.topology = static_cast<NativePrimTopology>(3u);
+    CHECK(!IsValidTier2PipelineContentKey(bad));
+  }
+  {
+    Tier2PipelineContentKey bad = rich;
+    bad.main_depth_kind = 2u;
+    CHECK(!IsValidTier2PipelineContentKey(bad));
+  }
+
+  // Confirm 100% parity between CanonicalizeTier2PipelineContentKey and Save/LoadPipelineManifest.
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+  const std::filesystem::path path = tmp_root / "canon_parity.bin";
+
+  const std::vector<Tier2PipelineContentKey> raw_inputs = {
+      rich, dirty_depth_only, dirty_color_only, neg_zero_bias,
+  };
+  CHECK(SavePipelineManifest(path, raw_inputs));
+  std::vector<Tier2PipelineContentKey> loaded;
+  CHECK(LoadPipelineManifest(path, loaded));
+  CHECK(loaded.size() == raw_inputs.size());
+  if (loaded.size() == raw_inputs.size()) {
+    for (size_t i = 0u; i < raw_inputs.size(); ++i) {
+      const Tier2PipelineContentKey expected = CanonicalizeTier2PipelineContentKey(raw_inputs[i]);
+      CHECK(loaded[i] == expected);
+      CHECK(hasher(loaded[i]) == hasher(expected));
+    }
+  }
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -732,6 +865,7 @@ int main() {
   TestContentKeyHashAndEquality();
   TestRoundTripNormalizationDedupAndCap();
   TestCorruptionAndValidationRejections();
+  TestCanonicalizeAndValidateContentKey();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -23,9 +23,11 @@
 #include "render/doa4_native_shader_cache.h"
 
 struct SDL_GPUBuffer;
+struct SDL_GPUColorTargetDescription;
 struct SDL_GPUCommandBuffer;
 struct SDL_GPUDevice;
 struct SDL_GPUGraphicsPipeline;
+struct SDL_GPUGraphicsPipelineCreateInfo;
 struct SDL_GPUSampler;
 struct SDL_GPUShader;
 struct SDL_GPUTexture;
@@ -77,6 +79,8 @@ class Doa4NativeBackend {
     uint64_t pushed_const_bytes = 0;
     uint64_t uncompacted_const_bytes = 0;
     uint64_t tier1_3d_hits = 0;
+    uint64_t prewarmed_pso_hits = 0;
+    uint64_t prewarmed_psos_built = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -202,10 +206,18 @@ class Doa4NativeBackend {
     }
   };
 
+  struct InFlightPsoEntry {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+  };
+
   struct PrewarmJob {
     std::shared_ptr<const ParsedGuestShader> parsed;
     bool has_decl = false;
     bool is_warmup = false;
+    bool is_pso_prewarm = false;
+    Tier2PipelineContentKey pso_key{};
     GuestVertexDeclKey decl{};
     bool force_positional_interp = false;
     bool filter_vs_to_ps_semantics = false;
@@ -267,6 +279,8 @@ class Doa4NativeBackend {
     uint64_t shader_id = 0u;
     uint32_t handle = 0u;
     SDL_GPUShader* shader = nullptr;
+    PipelineShaderSource content_source = PipelineShaderSource::kDiskCache;
+    Sha256Digest content_key{};
     bool failed = false;
     uint32_t num_samplers = 0u;
     uint32_t num_storage_buffers = 0u;
@@ -353,9 +367,19 @@ class Doa4NativeBackend {
                       bool xbox_gamma = false,
                       bool* out_lut_uploaded = nullptr);
   bool UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd, bool* out_uploaded = nullptr);
+  void BuildTier2PipelineCreateInfo(const Tier2PipelineContentKey& ckey,
+                                    SDL_GPUShader* vs,
+                                    SDL_GPUShader* ps,
+                                    SDL_GPUColorTargetDescription& out_color_desc,
+                                    SDL_GPUGraphicsPipelineCreateInfo& out_info) const noexcept;
+  Tier2PipelineContentKey BuildTier2PipelineContentKey(
+      const Tier2PipelineKey& key,
+      const Tier2ShaderEntry& vs_entry,
+      const Tier2ShaderEntry* ps_entry) const noexcept;
   SDL_GPUGraphicsPipeline* GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
-                                                    SDL_GPUShader* vs,
-                                                    SDL_GPUShader* ps);
+                                                    const Tier2ShaderEntry& vs_entry,
+                                                    const Tier2ShaderEntry* ps_entry,
+                                                    SDL_GPUShader* ps_gpu);
   SDL_GPUTexture* GetOrCreateRenderTarget(std::unordered_map<uint32_t, CachedTexture>& cache,
                                           uint32_t key,
                                           uint32_t width,
@@ -406,6 +430,14 @@ class Doa4NativeBackend {
   void StopPrewarmWorkers();
   void PrewarmWorkerLoop();
   void ExecutePrewarmJob(const PrewarmJob& job);
+  SDL_GPUShader* MaterializePrewarmShader(PipelineShaderSource source,
+                                          const Sha256Digest& key,
+                                          XenosShaderStage stage,
+                                          bool& out_owned);
+  void ExecutePrewarmPsoJob(const Tier2PipelineContentKey& ckey);
+  bool TryAdoptPrewarmedPipeline(const Tier2PipelineContentKey& ckey,
+                                 SDL_GPUGraphicsPipeline** out_pipeline);
+  void EnqueueStartupPipelinePrewarm();
   void RunBatchJobs(std::vector<PrewarmJob> jobs);
   void PrecompileFrameShaders(const Native3DFrameData& d3d);
   void RecordObservedVsVariant(const Sha256Digest& ucode_hash,
@@ -414,6 +446,9 @@ class Doa4NativeBackend {
                                bool filter_vs_to_ps_semantics,
                                const std::vector<uint8_t>& ps_required_sems);
   void FlushVariantManifest();
+  bool LoadPipelineManifestForActiveFormat();
+  void RecordObservedPipeline(const Tier2PipelineContentKey& raw_key);
+  void FlushPipelineManifest();
 
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
@@ -531,8 +566,23 @@ class Doa4NativeBackend {
   std::condition_variable prewarm_cv_;
   std::deque<PrewarmJob> batch_queue_;
   std::deque<PrewarmJob> prewarm_queue_;
+  size_t prewarm_shader_jobs_queued_ = 0u;
+  size_t prewarm_pso_jobs_queued_ = 0u;
   std::vector<std::thread> prewarm_workers_;
   bool prewarm_stop_ = false;
+  std::atomic<bool> prewarm_stop_flag_{false};
+
+  std::mutex prewarmed_pipelines_mutex_;
+  std::unordered_map<Tier2PipelineContentKey,
+                     SDL_GPUGraphicsPipeline*,
+                     Tier2PipelineContentKeyHash>
+      prewarmed_pipelines_;
+  std::unordered_map<Tier2PipelineContentKey,
+                     std::shared_ptr<InFlightPsoEntry>,
+                     Tier2PipelineContentKeyHash>
+      in_flight_psos_;
+  std::unordered_set<Tier2PipelineContentKey, Tier2PipelineContentKeyHash> adopted_pso_keys_;
+  std::atomic<uint64_t> prewarmed_psos_built_{0u};
 
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_vs_cache_;
   std::unordered_map<Tier2ShaderKey, Tier2ShaderEntry, Tier2ShaderKeyHash> tier2_ps_cache_;
@@ -548,6 +598,13 @@ class Doa4NativeBackend {
   size_t variant_manifest_total_entries_ = 0u;
   std::unordered_map<Sha256Digest, std::vector<ShaderVariantManifestEntry>, Sha256DigestHash>
       variant_manifest_;
+
+  std::mutex pipeline_manifest_mutex_;
+  std::filesystem::path pipeline_manifest_path_;
+  bool pipeline_manifest_loaded_ = false;
+  bool pipeline_manifest_dirty_ = false;
+  std::unordered_set<Tier2PipelineContentKey, Tier2PipelineContentKeyHash> pipeline_manifest_set_;
+  std::vector<Tier2PipelineContentKey> pipeline_manifest_ordered_;
 
   std::atomic<int32_t> aniso_override_{-1};
 
