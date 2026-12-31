@@ -66,7 +66,8 @@ constexpr bool AsciiEqualsIgnoreCase(std::string_view a, std::string_view b) noe
 }
 
 // Resolves the active shader format from platform default and optional DOA4_NATIVE_GPU_BACKEND
-// override ("vulkan" -> kSpirv; "d3d12" -> kDxbc on Windows; empty/unknown -> platform default).
+// override ("vulkan" -> kSpirv; "d3d12" -> kDxbc on Windows; "metal"/"msl" -> kMsl on macOS;
+// empty/unknown -> platform default).
 constexpr ShaderFormatKind ResolveNativeShaderFormat(
     Platform platform,
     std::string_view env_backend_override) noexcept {
@@ -75,6 +76,11 @@ constexpr ShaderFormatKind ResolveNativeShaderFormat(
   }
   if (platform == Platform::kWindows && AsciiEqualsIgnoreCase(env_backend_override, "d3d12")) {
     return ShaderFormatKind::kDxbc;
+  }
+  if (platform == Platform::kMacOS &&
+      (AsciiEqualsIgnoreCase(env_backend_override, "metal") ||
+       AsciiEqualsIgnoreCase(env_backend_override, "msl"))) {
+    return ShaderFormatKind::kMsl;
   }
   return DefaultShaderFormat(platform);
 }

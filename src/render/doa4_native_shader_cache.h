@@ -113,10 +113,12 @@ struct NativeShaderCacheStats {
 class NativeShaderCache {
  public:
   // Empty path disables disk persistence. Non-empty creates
-  // <dir>/doa4_native_shaders/v<kTranslatorVersion>/ (DXBC) and v<kTranslatorVersion>_spv/ (SPIR-V).
+  // <dir>/doa4_native_shaders/v<kTranslatorVersion>/ (DXBC), v<kTranslatorVersion>_spv/ (SPIR-V),
+  // and v<kTranslatorVersion>_msl/ (MSL).
   void SetCacheDirectory(std::filesystem::path dir);
   std::filesystem::path GetCacheDirectory() const;
   std::filesystem::path GetSpvCacheDirectory() const;
+  std::filesystem::path GetMslCacheDirectory() const;
 
   // Dynamically loads OS d3dcompiler_47.dll once via std::call_once on Windows and compiles
   // SM5_1 HLSL ("vs_5_1"/"ps_5_1", entry "main") to DXBC using D3DCOMPILE_OPTIMIZATION_LEVEL1
@@ -133,6 +135,16 @@ class NativeShaderCache {
                           XenosShaderStage stage,
                           std::vector<uint8_t>& out_spirv,
                           std::string& out_error) const;
+
+  // Compiles GLSL 450 Vulkan source to SPIR-V 1.0 (glslang) and transpiles to MSL 2.2 (SPIRV-Cross)
+  // targeting SDL3 GPU Metal's resource-binding ABI when built with DOA4_HAS_GLSLANG=1 and
+  // DOA4_HAS_SPIRV_CROSS=1. Returns false with a diagnostic message when unavailable or invalid.
+  bool CompileGlslToMsl(std::string_view glsl,
+                        XenosShaderStage stage,
+                        std::vector<uint8_t>& out_msl,
+                        std::string& out_error,
+                        uint32_t declared_uniform_buffers = 0u,
+                        uint32_t declared_samplers = 0u) const;
 
   // Idempotent one-time background warm-up for glslang process initialization when
   // DOA4_HAS_GLSLANG=1; safe to call concurrently from prewarm workers.
@@ -165,6 +177,7 @@ class NativeShaderCache {
   mutable std::mutex mutex_;
   std::filesystem::path cache_dir_;
   std::filesystem::path spv_cache_dir_;
+  std::filesystem::path msl_cache_dir_;
   std::unordered_map<std::string, CompiledTier2Shader> memory_cache_;
   std::unordered_map<std::string, std::shared_ptr<InFlightEntry>> in_flight_;
   mutable std::atomic<uint64_t> compile_count_{0};

@@ -17,6 +17,8 @@
 #include <rex/memory.h>
 #include <rex/xenos/ucode.h>
 
+#include "render/doa4_native_msl.h"
+
 #ifdef DOA4_HAS_GLSLANG
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
@@ -451,6 +453,9 @@ bool IsValidShaderPayload(const uint8_t* bytes, size_t len, ShaderFormatKind for
   if (format == ShaderFormatKind::kSpirv) {
     return IsValidSpirvPayload(bytes, len);
   }
+  if (format == ShaderFormatKind::kMsl) {
+    return IsValidMslPayload(bytes, len);
+  }
   return false;
 }
 
@@ -568,7 +573,8 @@ bool LoadFromDiskCache(const std::filesystem::path& path,
                        ShaderFormatKind expected_format,
                        CompiledTier2Shader* out) {
   if (expected_format != ShaderFormatKind::kDxbc &&
-      expected_format != ShaderFormatKind::kSpirv) {
+      expected_format != ShaderFormatKind::kSpirv &&
+      expected_format != ShaderFormatKind::kMsl) {
     return false;
   }
   std::error_code ec;
@@ -1308,14 +1314,17 @@ void NativeShaderCache::SetCacheDirectory(std::filesystem::path dir) {
   if (dir.empty()) {
     cache_dir_.clear();
     spv_cache_dir_.clear();
+    msl_cache_dir_.clear();
     return;
   }
   const std::string ver = std::to_string(kTranslatorVersion);
   cache_dir_ = dir / "doa4_native_shaders" / ("v" + ver);
   spv_cache_dir_ = dir / "doa4_native_shaders" / ("v" + ver + "_spv");
+  msl_cache_dir_ = dir / "doa4_native_shaders" / ("v" + ver + "_msl");
   std::error_code ec;
   std::filesystem::create_directories(cache_dir_, ec);
   std::filesystem::create_directories(spv_cache_dir_, ec);
+  std::filesystem::create_directories(msl_cache_dir_, ec);
 }
 
 std::filesystem::path NativeShaderCache::GetCacheDirectory() const {
@@ -1326,6 +1335,11 @@ std::filesystem::path NativeShaderCache::GetCacheDirectory() const {
 std::filesystem::path NativeShaderCache::GetSpvCacheDirectory() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return spv_cache_dir_;
+}
+
+std::filesystem::path NativeShaderCache::GetMslCacheDirectory() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return msl_cache_dir_;
 }
 
 bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
@@ -1499,6 +1513,33 @@ bool NativeShaderCache::CompileGlslToSpirv(std::string_view glsl,
 #endif
 }
 
+bool NativeShaderCache::CompileGlslToMsl(std::string_view glsl,
+                                         XenosShaderStage stage,
+                                         std::vector<uint8_t>& out_msl,
+                                         std::string& out_error,
+                                         uint32_t declared_uniform_buffers,
+                                         uint32_t declared_samplers) const {
+  out_msl.clear();
+  out_error.clear();
+#if defined(DOA4_HAS_GLSLANG) && defined(DOA4_HAS_SPIRV_CROSS)
+  std::vector<uint8_t> spirv;
+  if (!CompileGlslToSpirv(glsl, stage, spirv, out_error)) {
+    return false;
+  }
+  ScopedUsAccumulator compile_timer{compile_us_};
+  return TranspileSpirvToMsl(spirv.data(), spirv.size(), stage, out_msl, out_error,
+                             declared_uniform_buffers, declared_samplers);
+#else
+  (void)glsl;
+  (void)stage;
+  (void)declared_uniform_buffers;
+  (void)declared_samplers;
+  out_error =
+      "In-process GLSL-to-MSL compilation requires DOA4_HAS_GLSLANG=1 and DOA4_HAS_SPIRV_CROSS=1";
+  return false;
+#endif
+}
+
 NativeShaderCacheStats NativeShaderCache::GetStats() const noexcept {
   NativeShaderCacheStats s{};
   s.translate_us = translate_us_.load(std::memory_order_relaxed);
@@ -1526,7 +1567,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     const std::vector<uint8_t>& ps_required_semantics,
     ShaderFormatKind format,
     bool enable_alpha_test) {
-  if (format != ShaderFormatKind::kDxbc && format != ShaderFormatKind::kSpirv) {
+  if (format != ShaderFormatKind::kDxbc && format != ShaderFormatKind::kSpirv &&
+      format != ShaderFormatKind::kMsl) {
     CompiledTier2Shader unsupported;
     unsupported.format = format;
     unsupported.error = "Unsupported shader bytecode format for Tier 2 compilation";
@@ -1534,6 +1576,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   }
 
   const bool is_spirv = (format == ShaderFormatKind::kSpirv);
+  const bool is_msl = (format == ShaderFormatKind::kMsl);
+  const bool use_glsl = is_spirv || is_msl;
   const bool filter_vs =
       (shader.stage == XenosShaderStage::kVertex) && filter_vs_to_ps_semantics;
   const bool eff_alpha_test =
@@ -1550,7 +1594,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       ComputeVariantKey(shader, decl, override_stream0_stride_dwords, force_positional_interp,
                         filter_vs, ps_req_sorted, eff_alpha_test);
   const std::string key_hex = key_digest.Hex();
-  const std::string mem_key = (is_spirv ? "spv:" : "dxbc:") + key_hex;
+  const std::string mem_key =
+      (is_msl ? "msl:" : (is_spirv ? "spv:" : "dxbc:")) + key_hex;
 
   std::filesystem::path disk_path;
   std::shared_ptr<InFlightEntry> flight_entry;
@@ -1569,9 +1614,11 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       flight_entry = std::make_shared<InFlightEntry>();
       in_flight_.emplace(mem_key, flight_entry);
       is_compiler_owner = true;
-      const std::filesystem::path& target_dir = is_spirv ? spv_cache_dir_ : cache_dir_;
+      const std::filesystem::path& target_dir =
+          is_msl ? msl_cache_dir_ : (is_spirv ? spv_cache_dir_ : cache_dir_);
       if (!target_dir.empty()) {
-        disk_path = target_dir / (key_hex + (is_spirv ? ".spv" : ".dxbc"));
+        disk_path =
+            target_dir / (key_hex + (is_msl ? ".msl" : (is_spirv ? ".spv" : ".dxbc")));
       }
     }
   }
@@ -1693,7 +1740,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   TranslatedHlslResult translated;
   {
     ScopedUsAccumulator translate_timer{translate_us_};
-    translated = is_spirv ? TranslateXenosUcodeToGlsl(in) : TranslateXenosUcodeToHlsl(in);
+    translated = use_glsl ? TranslateXenosUcodeToGlsl(in) : TranslateXenosUcodeToHlsl(in);
   }
   if (!translated.ok) {
     compiled.error = translated.error;
@@ -1701,7 +1748,13 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     return compiled;
   }
 
-  if (is_spirv) {
+  if (is_msl) {
+    if (!CompileGlslToMsl(translated.hlsl, shader.stage, compiled.dxbc, compiled.error,
+                          translated.num_uniform_buffers, translated.num_samplers)) {
+      guard.Finish(compiled, false);
+      return compiled;
+    }
+  } else if (is_spirv) {
     if (!CompileGlslToSpirv(translated.hlsl, shader.stage, compiled.dxbc, compiled.error)) {
       guard.Finish(compiled, false);
       return compiled;

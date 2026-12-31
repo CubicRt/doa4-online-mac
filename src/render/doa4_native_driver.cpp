@@ -165,6 +165,8 @@ SDL_GPUDevice* CreateNativeGpuDevice(ShaderFormatKind format,
                          (fmt_flags & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
   SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
                          (fmt_flags & SDL_GPU_SHADERFORMAT_MSL) != 0);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_METALLIB_BOOLEAN,
+                         (fmt_flags & SDL_GPU_SHADERFORMAT_METALLIB) != 0);
   SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug_mode);
   SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
                          prefer_low_power);

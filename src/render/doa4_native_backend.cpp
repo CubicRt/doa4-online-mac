@@ -20,6 +20,7 @@
 #include <rex/logging/logger.h>
 
 #include "render/doa4_native_config.h"
+#include "render/doa4_native_msl.h"
 #include "render/doa4_native_shaders.h"
 #include "render/doa4_native_tier1_3d.h"
 #include "render/doa4_native_ucode_hlsl.h"
@@ -41,6 +42,23 @@ constexpr uint32_t kMaxVsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
+
+constexpr bool IsSupportedShaderFormat(ShaderFormatKind format) noexcept {
+  return format == ShaderFormatKind::kDxbc || format == ShaderFormatKind::kSpirv ||
+         format == ShaderFormatKind::kMsl;
+}
+
+constexpr const char* ShaderFormatDisplayName(ShaderFormatKind format) noexcept {
+  switch (format) {
+    case ShaderFormatKind::kSpirv:
+      return "SPIR-V";
+    case ShaderFormatKind::kMsl:
+      return "MSL";
+    case ShaderFormatKind::kDxbc:
+    default:
+      return "DXBC";
+  }
+}
 
 uint64_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
   const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -722,12 +740,13 @@ Doa4NativeBackend::~Doa4NativeBackend() {
 SDL_GPUShader* Doa4NativeBackend::CreateShaderFromBytecode(const ShaderBytecode& bc,
                                                            bool is_vertex) {
   if (!device_ || bc.data == nullptr || bc.size == 0u ||
-      (shader_format_ == ShaderFormatKind::kSpirv && (bc.size % 4u) != 0u)) {
+      (shader_format_ == ShaderFormatKind::kSpirv && (bc.size % 4u) != 0u) ||
+      (shader_format_ == ShaderFormatKind::kMsl && !IsValidMslPayload(bc.data, bc.size))) {
     if (!logged_missing_shaders_) {
       logged_missing_shaders_ = true;
       REXLOG_WARN(
           "[doa4][NATIVE] Tier 1 {} shader bytecode unavailable; draws will no-op",
-          shader_format_ == ShaderFormatKind::kSpirv ? "SPIR-V" : "DXBC");
+          ShaderFormatDisplayName(shader_format_));
     }
     return nullptr;
   }
@@ -735,7 +754,7 @@ SDL_GPUShader* Doa4NativeBackend::CreateShaderFromBytecode(const ShaderBytecode&
   SDL_GPUShaderCreateInfo info{};
   info.code_size = bc.size;
   info.code = bc.data;
-  info.entrypoint = "main";
+  info.entrypoint = ShaderEntrypointName(shader_format_);
   info.format = ToSdlShaderFormat(shader_format_);
   info.stage = is_vertex ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
   info.num_samplers = bc.num_samplers;
@@ -1036,7 +1055,8 @@ void Doa4NativeBackend::StartPrewarmWorkers() {
     for (unsigned i = 0u; i < worker_count; ++i) {
       prewarm_workers_.emplace_back(&Doa4NativeBackend::PrewarmWorkerLoop, this);
     }
-    if (shader_format_ == ShaderFormatKind::kSpirv) {
+    if (shader_format_ == ShaderFormatKind::kSpirv ||
+        shader_format_ == ShaderFormatKind::kMsl) {
       PrewarmJob warmup{};
       warmup.is_warmup = true;
       prewarm_queue_.push_back(std::move(warmup));
@@ -1193,8 +1213,7 @@ void Doa4NativeBackend::RunBatchJobs(std::vector<PrewarmJob> jobs) {
 }
 
 void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
-  if (d3d.draws_3d.empty() ||
-      (shader_format_ != ShaderFormatKind::kDxbc && shader_format_ != ShaderFormatKind::kSpirv)) {
+  if (d3d.draws_3d.empty() || !IsSupportedShaderFormat(shader_format_)) {
     return;
   }
 
@@ -1640,7 +1659,7 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
       CreateShaderFromBytecode(GetTier1FxaaPresentPixelShader(shader_format_), false);
   ps_dummy_depth_ = CreateShaderFromBytecode(GetTier1DummyDepthPixelShader(shader_format_), false);
 
-  if (shader_format_ == ShaderFormatKind::kDxbc || shader_format_ == ShaderFormatKind::kSpirv) {
+  if (IsSupportedShaderFormat(shader_format_)) {
     StartPrewarmWorkers();
   }
   PrewarmUniformBufferPool();
@@ -2654,11 +2673,13 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   Tier1OverrideShader tier1{};
   if (TryMatchTier1OverrideForGuest(*entry.parsed, shader_format_, is_vs && decl != nullptr,
                                     force_positional_interp, &tier1) &&
-      tier1.bytecode.data != nullptr && tier1.bytecode.size > 0u) {
+      tier1.bytecode.data != nullptr && tier1.bytecode.size > 0u &&
+      (shader_format_ != ShaderFormatKind::kMsl ||
+       IsValidMslPayload(tier1.bytecode.data, tier1.bytecode.size))) {
     SDL_GPUShaderCreateInfo t1_info{};
     t1_info.code_size = tier1.bytecode.size;
     t1_info.code = tier1.bytecode.data;
-    t1_info.entrypoint = "main";
+    t1_info.entrypoint = ShaderEntrypointName(shader_format_);
     t1_info.format = ToSdlShaderFormat(shader_format_);
     t1_info.stage = is_vs ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
     t1_info.num_samplers = tier1.bytecode.num_samplers;
@@ -2719,7 +2740,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     }
   }
 
-  if (shader_format_ != ShaderFormatKind::kDxbc && shader_format_ != ShaderFormatKind::kSpirv) {
+  if (!IsSupportedShaderFormat(shader_format_)) {
     stats_.shaders_tier2_failed += 1u;
     if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
       logged_tier2_shader_failures_ += 1u;
@@ -2738,7 +2759,9 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
       *entry.parsed, is_vs ? decl : nullptr, 0u, force_positional_interp, filter_vs, req_sorted,
       shader_format_, eff_alpha_test);
   if (!compiled.ok || compiled.dxbc.empty() ||
-      (shader_format_ == ShaderFormatKind::kSpirv && (compiled.dxbc.size() % 4u) != 0u)) {
+      (shader_format_ == ShaderFormatKind::kSpirv && (compiled.dxbc.size() % 4u) != 0u) ||
+      (shader_format_ == ShaderFormatKind::kMsl &&
+       !IsValidMslPayload(compiled.dxbc.data(), compiled.dxbc.size()))) {
     stats_.shaders_tier2_failed += 1u;
     if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
       logged_tier2_shader_failures_ += 1u;
@@ -2765,7 +2788,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   SDL_GPUShaderCreateInfo info{};
   info.code_size = compiled.dxbc.size();
   info.code = compiled.dxbc.data();
-  info.entrypoint = "main";
+  info.entrypoint = ShaderEntrypointName(shader_format_);
   info.format = ToSdlShaderFormat(shader_format_);
   info.stage = is_vs ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
   info.num_samplers = compiled.num_samplers;
