@@ -2207,7 +2207,10 @@ void Doa4NativeBackend::ResetXboxGammaLut() noexcept {
   gamma_lut_dirty_ = true;
 }
 
-bool Doa4NativeBackend::UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd) {
+bool Doa4NativeBackend::UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd, bool* out_uploaded) {
+  if (out_uploaded != nullptr) {
+    *out_uploaded = false;
+  }
   if (!device_ || !cmd || !gamma_lut_tex_ || !gamma_lut_transfer_buf_) {
     return false;
   }
@@ -2255,6 +2258,9 @@ bool Doa4NativeBackend::UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd) {
 
   SDL_UploadToGPUTexture(copy_pass, &src_info, &dst_region, true);
   SDL_EndGPUCopyPass(copy_pass);
+  if (out_uploaded != nullptr) {
+    *out_uploaded = true;
+  }
   return true;
 }
 
@@ -2267,14 +2273,18 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
                                        const PresentRect& dst_rect,
                                        bool clear_dst,
                                        NativePostEffect effect,
-                                       bool xbox_gamma) {
+                                       bool xbox_gamma,
+                                       bool* out_lut_uploaded) {
+  if (out_lut_uploaded != nullptr) {
+    *out_lut_uploaded = false;
+  }
   if (!device_ || !cmd || !src_tex || !dst_tex || src_tex == dst_tex || src_w == 0u ||
       src_h == 0u || dst_rect.x < 0 || dst_rect.y < 0 || dst_rect.w <= 0 || dst_rect.h <= 0 ||
       !ShouldUsePresentShader(effect, xbox_gamma) || !gamma_lut_tex_) {
     return false;
   }
 
-  if (!UploadGammaLutIfDirty(cmd)) {
+  if (!UploadGammaLutIfDirty(cmd, out_lut_uploaded)) {
     return false;
   }
 
@@ -5555,6 +5565,7 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
     return false;
   }
 
+  bool gamma_lut_uploaded = false;
   if (needs_intermediate) {
     bool fxaa_rendered = false;
     if (use_present_shader) {
@@ -5563,7 +5574,7 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
       fxaa_rendered = RenderFxaaPass(
           dl_cmd, src.texture, src.width, src.height, capture_rgba8_,
           static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM), full_rect,
-          /*clear_dst=*/false, post_effect, xbox_gamma);
+          /*clear_dst=*/false, post_effect, xbox_gamma, &gamma_lut_uploaded);
     }
     if (!fxaa_rendered) {
       SDL_GPUBlitInfo blit{};
@@ -5589,6 +5600,10 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
   if (!copy_pass) {
     REXLOG_WARN("[doa4][NATIVE] CapturePresentOutput: SDL_BeginGPUCopyPass failed: {}",
                 SDL_GetError());
+    if (gamma_lut_uploaded) {
+      std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+      gamma_lut_dirty_ = true;
+    }
     SDL_CancelGPUCommandBuffer(dl_cmd);
     return false;
   }
@@ -5619,6 +5634,10 @@ bool Doa4NativeBackend::CapturePresentOutput(uint32_t& out_w,
     REXLOG_WARN(
         "[doa4][NATIVE] CapturePresentOutput: SDL_SubmitGPUCommandBufferAndAcquireFence failed: {}",
         SDL_GetError());
+    if (gamma_lut_uploaded) {
+      std::lock_guard<std::mutex> lock(gamma_lut_mutex_);
+      gamma_lut_dirty_ = true;
+    }
     return false;
   }
 

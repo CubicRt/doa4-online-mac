@@ -73,7 +73,7 @@ struct MenuHost {
   void* dialog_owner = nullptr;  // the owner of the dialogs the menu opens: the HWND, or the SDL_Window outside Windows
   std::filesystem::path config_path;  // <exe dir>/dead_or_alive_4.toml
   // Graphics renderer (gpu_driver / gpu.driver): read once at start, saved for next start.
-  std::string running_renderer = "d3d12";
+  std::string running_renderer = "doa4_native";
   std::string* saved_renderer = nullptr;
   int running_scale = 1;              // resolution_scale the game started with
   // resolution_scale saved for the next start; owned by the app so it survives

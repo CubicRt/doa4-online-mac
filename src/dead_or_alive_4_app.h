@@ -1045,6 +1045,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Restore 0.3.8 default: snapshots learned dynamic VBs at VdSwap and excludes them from
     // PrefetchFrameUploads so CPU workers cannot race GPU tile draws (e.g. Experimental Playground).
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_submit_snapshot", "true");
+    (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.driver",
+                           doa4::native_render::kDriverName);
 
     // Resolve the player's base user_data_ folder (CLI --user_data_root/--app.user_root, else doa4_user_data, else
     // portable <exe_dir>/user or legacy fallback) BEFORE kInitOnly freezes app.user_root and app.cache_root.
@@ -4495,8 +4497,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> test_inject_on_{false};
   int test_inject_reads_logged_ = 0;
   int test_guide_bits_logged_ = 0;
-  std::string running_renderer_ = "d3d12";
-  std::string saved_renderer_ = "d3d12";
+  std::string running_renderer_ = "doa4_native";
+  std::string saved_renderer_ = "doa4_native";
   int running_scale_ = 1;
   int saved_scale_ = 1;  // what the menu last saved for the next start
   int32_t running_native_scale_pct_ = 0;

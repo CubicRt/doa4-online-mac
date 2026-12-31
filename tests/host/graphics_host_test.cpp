@@ -71,17 +71,17 @@ static void TestRenderScales() {
 
 static void TestRenderers() {
   CHECK(kRenderers.size() == 2);
-  CHECK(std::string(kRenderers[0].label) == "Xenos (D3D12)");
-  CHECK(std::string(kRenderers[0].value) == "d3d12");
-  CHECK(std::string(kRenderers[1].label) == "Native (SDL_GPU, Experimental)");
-  CHECK(std::string(kRenderers[1].value) == "doa4_native");
-  CHECK(RendererIndex("d3d12") == 0);
+  CHECK(std::string(kRenderers[0].label) == "Native (SDL_GPU)");
+  CHECK(std::string(kRenderers[0].value) == "doa4_native");
+  CHECK(std::string(kRenderers[1].label) == "Xenos (D3D12)");
+  CHECK(std::string(kRenderers[1].value) == "d3d12");
+  CHECK(RendererIndex("doa4_native") == 0);
   CHECK(RendererIndex("any") == 0);
   CHECK(RendererIndex("") == 0);
   CHECK(RendererIndex("vulkan") == 0);
   CHECK(RendererIndex("unknown") == 0);
-  CHECK(RendererIndex("DOA4_NATIVE") == 0);
-  CHECK(RendererIndex("doa4_native") == 1);
+  CHECK(RendererIndex("D3D12") == 0);
+  CHECK(RendererIndex("d3d12") == 1);
 }
 
 static void TestNativeRenderScales() {

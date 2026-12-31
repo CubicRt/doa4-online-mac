@@ -38,6 +38,7 @@ using doa4::native_render::ResolveNativeShaderFormat;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShouldCycleResolveAlias;
 using doa4::native_render::ShouldEmitNativeFurShell;
+using doa4::native_render::ShouldFallbackD3d12ToVulkan;
 using doa4::native_render::ShouldFoldExecuteIntoPresentCmd;
 using doa4::native_render::ShouldShutdownImGuiBackend;
 using doa4::native_render::ShouldStanddownUnlockedFps;
@@ -165,6 +166,17 @@ static_assert(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kMsl, 1u));
 static_assert(MaxIdleRtPoolBytes(ShaderFormatKind::kSpirv) == size_t{128u} * 1024u * 1024u);
 static_assert(MaxIdleRtPoolBytes(ShaderFormatKind::kDxbc) == size_t{512u} * 1024u * 1024u);
 static_assert(MaxIdleRtPoolBytes(ShaderFormatKind::kMsl) == size_t{512u} * 1024u * 1024u);
+
+static_assert(ShouldFallbackD3d12ToVulkan(Platform::kWindows, "", ShaderFormatKind::kDxbc));
+static_assert(ShouldFallbackD3d12ToVulkan(Platform::kWindows, "auto", ShaderFormatKind::kDxbc));
+static_assert(ShouldFallbackD3d12ToVulkan(Platform::kWindows, "unknown", ShaderFormatKind::kDxbc));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "d3d12", ShaderFormatKind::kDxbc));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "D3D12", ShaderFormatKind::kDxbc));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "D3d12", ShaderFormatKind::kDxbc));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "vulkan", ShaderFormatKind::kSpirv));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "", ShaderFormatKind::kSpirv));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kLinux, "", ShaderFormatKind::kDxbc));
+static_assert(!ShouldFallbackD3d12ToVulkan(Platform::kMacOS, "", ShaderFormatKind::kDxbc));
 
 void TestIsNativeDriverName() {
   CHECK(kDriverName == "doa4_native");
@@ -520,6 +532,22 @@ void TestVulkanVramPolicy() {
   CHECK(vk_cap < d3d_cap);
 }
 
+void TestShouldFallbackD3d12ToVulkan() {
+  // Explicit DOA4_NATIVE_GPU_BACKEND=d3d12 (case-insensitive) fails loud instead of switching to Vulkan.
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "d3d12", ShaderFormatKind::kDxbc));
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "D3D12", ShaderFormatKind::kDxbc));
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "d3D12", ShaderFormatKind::kDxbc));
+  // Empty or non-d3d12 overrides on Windows DXBC still allow fallback to Vulkan SPIR-V.
+  CHECK(ShouldFallbackD3d12ToVulkan(Platform::kWindows, "", ShaderFormatKind::kDxbc));
+  CHECK(ShouldFallbackD3d12ToVulkan(Platform::kWindows, "auto", ShaderFormatKind::kDxbc));
+  CHECK(ShouldFallbackD3d12ToVulkan(Platform::kWindows, "bogus", ShaderFormatKind::kDxbc));
+  // Non-DXBC or non-Windows never fall back from D3D12 to Vulkan.
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "vulkan", ShaderFormatKind::kSpirv));
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kWindows, "", ShaderFormatKind::kSpirv));
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kLinux, "", ShaderFormatKind::kDxbc));
+  CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kMacOS, "", ShaderFormatKind::kDxbc));
+}
+
 }  // namespace
 
 int main() {
@@ -537,6 +565,7 @@ int main() {
   TestNativeCompatGuestSettings();
   TestShouldUsePresentShader();
   TestVulkanVramPolicy();
+  TestShouldFallbackD3d12ToVulkan();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -281,7 +281,7 @@ constexpr float kDisplayModeComboWidth = 290.0f;
 constexpr float kRenderScaleComboWidth = 290.0f;
 constexpr float kFrameRateComboWidth = 290.0f;
 constexpr const char* kRendererNote =
-    "Xenos is the default renderer; Native is an experimental SDL_GPU backend.";
+    "Native (SDL_GPU) is the default renderer; Xenos is available as a fallback.";
 constexpr const char* kNativeUnlockedFpsNote =
     "Native renderer currently runs at 60 FPS (high-refresh interpolation coming later).";
 constexpr const char* kNativeShadowsLabel = "Shadows";

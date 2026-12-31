@@ -177,11 +177,13 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     rex::cvar::RegisterChangeCallback(
         "doa4_native_xbox_gamma", [](std::string_view, std::string_view val) {
           if (auto* drv = ActiveNativeDriver()) {
-            const bool on = (val == "true" || val == "1" || val == "yes" || val == "on");
+            const bool on = AsciiEqualsIgnoreCase(val, "true") || val == "1" ||
+                            AsciiEqualsIgnoreCase(val, "yes") || AsciiEqualsIgnoreCase(val, "on");
             drv->SetXboxGammaEnabled(on);
           }
         });
   });
+  has_surface_.store(false, std::memory_order_release);
   present_dirty_.store(false, std::memory_order_release);
   frame_ready_.store(false, std::memory_order_release);
   ui_wakeup_active_.store(false, std::memory_order_release);
@@ -241,8 +243,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
 
   SDL_GPUDevice* device =
       SDL_CreateGPUDevice(ToSdlDeviceShaderFormats(active_format), debug_mode, nullptr);
-  if (!device && CurrentPlatform() == Platform::kWindows &&
-      active_format == ShaderFormatKind::kDxbc) {
+  if (!device && ShouldFallbackD3d12ToVulkan(CurrentPlatform(), backend_override, active_format)) {
     REXLOG_WARN(
         "[doa4][NATIVE] D3D12 SDL_CreateGPUDevice failed ({}); falling back to Vulkan SPIR-V",
         SDL_GetError());
@@ -284,7 +285,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   const uint32_t render_w = extent.width;
   const uint32_t render_h = extent.height;
   const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
-  if (!backend_.Initialize(device_, render_w, render_h, shader_cache_dir, active_format)) {
+  const bool backend_ok =
+      backend_.Initialize(device_, render_w, render_h, shader_cache_dir, active_format);
+  if (!backend_ok) {
     REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
   }
   BindOrRefreshAnisoOverride();
@@ -326,6 +329,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   }
   ui_wakeup_active_.store(ShouldPostUiWakeupEvent(wakeup_ev), std::memory_order_release);
   in_present_ = false;
+  if (backend_ok) {
+    has_surface_.store(true, std::memory_order_release);
+  }
 
   return rex::Ok();
 }
@@ -1095,7 +1101,7 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  std::vector<EvictResourceCmd>&& evictions,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
-  if (!discard || !evictions.empty()) {
+  if (ShouldEnqueueNativeFrame(HasSurface(), discard, !evictions.empty())) {
     // Preserve one-shot & read-before-resolve RT-producing frames in FIFO order while compacting
     // redundant frames with coalesced uploads and deduplicated evictions.
     std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -1154,6 +1160,7 @@ void Doa4NativeGraphicsDriver::WakeUiLoop() noexcept {
 }
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
+  has_surface_.store(false, std::memory_order_release);
   ui_wakeup_active_.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(capture_mutex_);

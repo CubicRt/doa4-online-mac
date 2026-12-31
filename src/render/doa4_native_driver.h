@@ -53,6 +53,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   rex::gpu::IXenosGraphicsDriver* AsXenos() override { return nullptr; }
   bool RequiresMainThreadPresent() const override { return true; }
   [[nodiscard]] rex::Result<void> SetSurface(const rex::NativeWindow& window) override;
+  bool HasSurface() const noexcept { return has_surface_.load(std::memory_order_acquire); }
   [[nodiscard]] rex::Result<void> AttachTitle(const rex::TitleInfo& info,
                                               rex::IPhysicalMemory& memory,
                                               rex::IPhysicalWriteWatch& watch,
@@ -251,6 +252,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::unordered_map<SDL_GPUTexture*, OverlayTextureInfo> overlay_textures_;
   std::vector<SDL_GPUTexture*> overlay_tex_snapshot_;
 
+  std::atomic<bool> has_surface_{false};
   std::atomic<bool> frame_ready_{false};
   std::atomic<uint32_t> ui_wakeup_event_{0u};
   std::atomic<bool> ui_wakeup_active_{false};

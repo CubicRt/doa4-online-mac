@@ -55,6 +55,15 @@ constexpr bool ShouldSignalNativeFrame(bool gpu_discard_active,
   return !gpu_discard_active && !is_keepalive_swap;
 }
 
+// Returns true when SubmitNativeFrame should enqueue frame work or evictions onto the UI
+// pending queue. Headless runs (no surface) never call BeginPresent/ExecutePendingFrames, so
+// skipping enqueue prevents unbounded pending_queue_ growth while still pacing/signaling swaps.
+constexpr bool ShouldEnqueueNativeFrame(bool has_surface,
+                                        bool discard,
+                                        bool has_evictions) noexcept {
+  return has_surface && (!discard || has_evictions);
+}
+
 // Returns true iff an SDL custom event type returned by SDL_RegisterEvents(1) is valid to post
 // as a UI loop wakeup (in [SDL_EVENT_USER (0x8000), UINT32_MAX - 1], rejecting 0 and (Uint32)-1).
 constexpr bool ShouldPostUiWakeupEvent(uint32_t event_type) noexcept {

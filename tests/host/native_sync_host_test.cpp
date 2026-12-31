@@ -36,6 +36,7 @@ using doa4::native_render::kFenceCompletedFenceOffset;
 using doa4::native_render::kFenceCompletedSegmentPosOffset;
 using doa4::native_render::kKeepAliveSubmitSwapLr;
 using doa4::native_render::OverlayTexUpdateAction;
+using doa4::native_render::ShouldEnqueueNativeFrame;
 using doa4::native_render::ShouldPaceGuestSwap;
 using doa4::native_render::ShouldPostUiWakeupEvent;
 using doa4::native_render::ShouldRaiseNativeVblank;
@@ -68,6 +69,14 @@ static_assert(ShouldSignalNativeFrame(false, false));
 static_assert(!ShouldSignalNativeFrame(true, false));
 static_assert(!ShouldSignalNativeFrame(false, true));
 static_assert(!ShouldSignalNativeFrame(true, true));
+static_assert(ShouldEnqueueNativeFrame(true, false, false));
+static_assert(ShouldEnqueueNativeFrame(true, false, true));
+static_assert(ShouldEnqueueNativeFrame(true, true, true));
+static_assert(!ShouldEnqueueNativeFrame(true, true, false));
+static_assert(!ShouldEnqueueNativeFrame(false, false, false));
+static_assert(!ShouldEnqueueNativeFrame(false, false, true));
+static_assert(!ShouldEnqueueNativeFrame(false, true, false));
+static_assert(!ShouldEnqueueNativeFrame(false, true, true));
 
 static_assert(ShouldRaiseNativeVblank(true, false));
 static_assert(!ShouldRaiseNativeVblank(false, false));
@@ -308,12 +317,26 @@ void TestDispatchGuestSwapWithWatcher() {
   }
 }
 
+void TestShouldEnqueueNativeFrame() {
+  // With a surface attached, enqueue non-discard frames and discard frames that carry evictions.
+  CHECK(ShouldEnqueueNativeFrame(true, false, false) == true);
+  CHECK(ShouldEnqueueNativeFrame(true, false, true) == true);
+  CHECK(ShouldEnqueueNativeFrame(true, true, true) == true);
+  CHECK(ShouldEnqueueNativeFrame(true, true, false) == false);
+  // Headless (no surface): never enqueue frames or evictions into pending_queue_.
+  CHECK(ShouldEnqueueNativeFrame(false, false, false) == false);
+  CHECK(ShouldEnqueueNativeFrame(false, false, true) == false);
+  CHECK(ShouldEnqueueNativeFrame(false, true, false) == false);
+  CHECK(ShouldEnqueueNativeFrame(false, true, true) == false);
+}
+
 }  // namespace
 
 int main() {
   TestOffsets();
   TestComputeCompletedSegmentPos();
   TestKeepAliveAndSwapPolicy();
+  TestShouldEnqueueNativeFrame();
   TestVblankTickAction();
   TestShouldPostUiWakeupEvent();
   TestFramePacer60Hz();

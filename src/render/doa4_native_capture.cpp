@@ -2467,6 +2467,9 @@ std::span<const std::byte> AcquirePhysMemSpan() {
 
 void CaptureBeginFrame(uint8_t* base) {
   (void)base;
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr && !drv->HasSurface()) {
+    return;
+  }
   RefreshLowSpecOptionsSnapshot();
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
@@ -2501,10 +2504,16 @@ void CaptureBeginFrame(uint8_t* base) {
 }
 
 void CaptureRegisterVertexShader(uint8_t* base, uint32_t blob_addr, uint32_t handle) {
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr && !drv->HasSurface()) {
+    return;
+  }
   RegisterShaderBlob(base, blob_addr, handle, XenosShaderStage::kVertex);
 }
 
 void CaptureRegisterPixelShader(uint8_t* base, uint32_t blob_addr, uint32_t handle) {
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr && !drv->HasSurface()) {
+    return;
+  }
   RegisterShaderBlob(base, blob_addr, handle, XenosShaderStage::kPixel);
 }
 
@@ -3319,6 +3328,9 @@ void CaptureResolve(uint8_t* base,
                     uint32_t clear_color_addr,
                     float clear_z,
                     uint32_t clear_stencil) {
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr && !drv->HasSurface()) {
+    return;
+  }
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   FlushPendingImmediateDrawLocked(state, base);
@@ -3446,6 +3458,9 @@ void CaptureSetFurShellFilter(bool active, int32_t fur_mode) noexcept {
 }
 
 void CaptureEnsurePostDofTargetPopulated(uint8_t* base) {
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr && !drv->HasSurface()) {
+    return;
+  }
   if (base == nullptr || rex::savestate::IsGpuDiscardActive()) {
     return;
   }
@@ -3722,6 +3737,11 @@ void CaptureDestroyD3DResource(uint8_t* base, uint32_t res_addr) {
 
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr) {
   Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
+  if (drv != nullptr && !drv->HasSurface()) {
+    const bool effective_discard = gpu_discard_active || drv->IsGpuDiscardActive();
+    drv->OnGuestSwap(effective_discard);
+    return;
+  }
   const bool effective_discard =
       gpu_discard_active || (drv != nullptr && drv->IsGpuDiscardActive());
   NativeFrameBundle bundle;
@@ -4187,7 +4207,7 @@ void CapturePhotoAutofocusReadback(uint8_t* base) {
 
 void CapturePhotoFocusDepthReadback(uint8_t* base) {
   Doa4NativeGraphicsDriver* driver = ActiveNativeDriver();
-  if (driver == nullptr || base == nullptr) {
+  if (driver == nullptr || !driver->HasSurface() || base == nullptr) {
     return;
   }
   if (driver->IsGpuDiscardActive() || rex::savestate::IsGpuDiscardActive()) {

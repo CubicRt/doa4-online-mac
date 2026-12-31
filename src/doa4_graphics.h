@@ -17,8 +17,8 @@ struct Choice {
 
 // gpu_driver (gpu.driver), read once at start.
 inline constexpr std::array<Choice, 2> kRenderers = {{
+    {"Native (SDL_GPU)", "doa4_native"},
     {"Xenos (D3D12)", "d3d12"},
-    {"Native (SDL_GPU, Experimental)", "doa4_native"},
 }};
 
 // swap_post_effect (rexglue-sdk src/graphics/graphics_system.cpp:44-46).
@@ -68,7 +68,7 @@ inline constexpr std::array<Choice, 4> kFrameRates = {{
     {"Unlocked (Experimental)", "0"},
 }};
 
-// The kRenderers row for a gpu_driver value; 1 for "doa4_native", 0 (Xenos) otherwise.
+// The kRenderers row for a gpu_driver value; 1 for "d3d12", 0 ("doa4_native") otherwise.
 int RendererIndex(std::string_view value);
 
 // The kNativeRenderScales row for (resolution_scale, doa4_native_scale_pct).

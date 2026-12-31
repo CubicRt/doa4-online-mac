@@ -79,6 +79,15 @@ constexpr ShaderFormatKind ResolveNativeShaderFormat(
   return DefaultShaderFormat(platform);
 }
 
+// Returns true when a failed D3D12 SDL_CreateGPUDevice on Windows may fall back to Vulkan SPIR-V.
+// Explicit DOA4_NATIVE_GPU_BACKEND=d3d12 disables fallback so misconfigurations fail loud.
+constexpr bool ShouldFallbackD3d12ToVulkan(Platform platform,
+                                           std::string_view env_override,
+                                           ShaderFormatKind active_format) noexcept {
+  return platform == Platform::kWindows && active_format == ShaderFormatKind::kDxbc &&
+         !AsciiEqualsIgnoreCase(env_override, "d3d12");
+}
+
 // Returns true when unlocked FPS pacing must stand down because the native driver
 // is active and the user selected an unlocked FPS mode (120 / 240 / 0 = unlocked).
 constexpr bool ShouldStanddownUnlockedFps(bool is_native_driver,

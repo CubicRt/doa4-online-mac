@@ -226,7 +226,7 @@ bool IsGammaRampReadableCached(const uint8_t* base, uint32_t ramp) noexcept {
 // Never writes guest RAM; forwards verbatim to __imp__sub_82761560.
 REX_HOOK_RAW(sub_82761560) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
-  if (drv == nullptr) {
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82761560(ctx, base);
     return;
   }
@@ -267,7 +267,8 @@ REX_HOOK_RAW(sub_8275BFB0) {
 
 // D3DDevice_ClearF(dev=r3, flags=r4, pRect=r5, pColor=r6, Z=f1, Stencil=r8).
 REX_HOOK_RAW(sub_8274F0C0) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8274F0C0(ctx, base);
     return;
   }
@@ -278,7 +279,8 @@ REX_HOOK_RAW(sub_8274F0C0) {
 
 // D3DDevice_SetRenderTargetSlot(dev=r3, slot=r4, pRenderTarget=r5).
 REX_HOOK_RAW(sub_82758A48) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82758A48(ctx, base);
     return;
   }
@@ -288,7 +290,8 @@ REX_HOOK_RAW(sub_82758A48) {
 
 // D3DDevice_SetDepthStencilSurface(dev=r3, dsAddr=r4).
 REX_HOOK_RAW(sub_82758DB0) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82758DB0(ctx, base);
     return;
   }
@@ -298,7 +301,8 @@ REX_HOOK_RAW(sub_82758DB0) {
 
 // gfx_BeginFrameTiling(frameTarget=r3).
 REX_HOOK_RAW(sub_82779F68) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82779F68(ctx, base);
     return;
   }
@@ -311,7 +315,8 @@ REX_HOOK_RAW(sub_82779F68) {
 // D3DDevice_BeginTiling(dev=r3, flags=r4, count=r5, tileRects=r6, clearColor=r7, clearZ=f1,
 // clearStencil=r9).
 REX_HOOK_RAW(sub_8278E7C8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8278E7C8(ctx, base);
     return;
   }
@@ -327,7 +332,8 @@ REX_HOOK_RAW(sub_8278E7C8) {
 // D3DDevice_EndTiling(dev=r3, resolveFlags=r4, rects=r5, destTex=r6, clearColor=r7, clearZ=f1,
 // clearStencil=r9).
 REX_HOOK_RAW(sub_8278EB70) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8278EB70(ctx, base);
     return;
   }
@@ -344,7 +350,8 @@ REX_HOOK_RAW(sub_8278EB70) {
 
 // D3DDevice_BeginVertices(dev=r3, primType=r4, vertexCount=r5, stride=r6) -> vertexPtr in r3.
 REX_HOOK_RAW(sub_82750AC8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82750AC8(ctx, base);
     return;
   }
@@ -360,7 +367,8 @@ REX_HOOK_RAW(sub_82750AC8) {
 
 // D3DDevice_DrawIndexedVertices(dev=r3, primType=r4, startIndex=r6, indexCount=r7).
 REX_HOOK_RAW(sub_82750FA8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82750FA8(ctx, base);
     return;
   }
@@ -376,7 +384,8 @@ REX_HOOK_RAW(sub_82750FA8) {
 
 // D3DDevice_DrawVerticesAutoIndex(dev=r3, primType=r4, vertexCount=r6).
 REX_HOOK_RAW(sub_82750D68) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82750D68(ctx, base);
     return;
   }
@@ -391,7 +400,8 @@ REX_HOOK_RAW(sub_82750D68) {
 // D3DDevice_Resolve(dev=r3, flags=r4, pSourceRect=r5, pDestTexture=r6, pDestPoint=r7,
 // clearColor=r10, clearZ=f1, clearStencil=*(r1+92) per 8274FDD8.asm:6,279,854).
 REX_HOOK_RAW(sub_8274FDD8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8274FDD8(ctx, base);
     return;
   }
@@ -413,7 +423,8 @@ REX_HOOK_RAW(sub_8274FDD8) {
 
 // D3DResource_Unlock(res=r3, ...).
 REX_HOOK_RAW(sub_8274C840) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8274C840(ctx, base);
     return;
   }
@@ -423,7 +434,8 @@ REX_HOOK_RAW(sub_8274C840) {
 
 // gfx_DestroyD3DResource(resAddr=r3): inspect guest descriptors before freeing guest RAM.
 REX_HOOK_RAW(sub_8274C280) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8274C280(ctx, base);
     return;
   }
@@ -433,7 +445,8 @@ REX_HOOK_RAW(sub_8274C280) {
 
 // MmSetAddressProtect_thunk(guestVa=r3, regionSize=r4, protectBits=r5).
 REX_HOOK_RAW(sub_82791BD8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82791BD8(ctx, base);
     return;
   }
@@ -454,7 +467,8 @@ REX_HOOK_RAW(sub_82791BD8) {
 // savemenu_StepState(menu=r3, state=r4): read back 64x64 thumbnail and 1280x720 album photo
 // textures into guest RAM before the save menu encodes them into PNG/BMP/PTC.
 REX_HOOK_RAW(sub_82535150) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82535150(ctx, base);
     return;
   }
@@ -465,7 +479,8 @@ REX_HOOK_RAW(sub_82535150) {
 // gfx_RunPhotoAutofocus(focusPoints=r3): batch read back the 55 1x1 R32F depth textures of the
 // previous double-buffer set before the guest locks and sorts focus distances.
 REX_HOOK_RAW(sub_82453C30) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82453C30(ctx, base);
     return;
   }
@@ -477,7 +492,7 @@ REX_HOOK_RAW(sub_82453C30) {
 // (while letting the preceding white/1.0 shadow clear and final resolve execute normally).
 REX_HOOK_RAW(sub_8247D6F8) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
-  if (drv == nullptr) {
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8247D6F8(ctx, base);
     return;
   }
@@ -491,7 +506,8 @@ REX_HOOK_RAW(sub_8247D6F8) {
 // gfx_EndScenePassResolve: resolves the cleared white shadow RT into the shadow texture(s)
 // while shadow blur draws stay suppressed, then releases shadow draw suppression on exit.
 REX_HOOK_RAW(sub_8247E0A8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8247E0A8(ctx, base);
     return;
   }
@@ -503,7 +519,7 @@ REX_HOOK_RAW(sub_8247E0A8) {
 // while letting guest bookkeeping run unchanged (zero guest RAM divergence).
 REX_HOOK_RAW(sub_824595F8) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
-  if (drv == nullptr) {
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_824595F8(ctx, base);
     return;
   }
@@ -517,7 +533,7 @@ REX_HOOK_RAW(sub_824595F8) {
 // gfx_DrawStageFurShellsCallback: filter 8-shell stage fur draws on the host side (Off/Half/Full).
 REX_HOOK_RAW(sub_82456B50) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
-  if (drv == nullptr) {
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82456B50(ctx, base);
     return;
   }
@@ -531,7 +547,7 @@ REX_HOOK_RAW(sub_82456B50) {
 // gfx_DrawModelSlotFurShellsCallback: filter 8-shell character fur draws on the host side.
 REX_HOOK_RAW(sub_82456ED8) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
-  if (drv == nullptr) {
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82456ED8(ctx, base);
     return;
   }
@@ -547,7 +563,7 @@ REX_HOOK_RAW(sub_82456ED8) {
 // inside src/rollback/rb_render_skip_hooks.cpp).
 REX_HOOK_RAW(sub_82451F20) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
-  if (drv == nullptr) {
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_82451F20(ctx, base);
     return;
   }
@@ -566,7 +582,8 @@ REX_HOOK_RAW(sub_82451F20) {
 // gfx_RunPhotoDepthOfFieldPass fallback when DOA4_ROLLBACK is disabled (rollback builds chain
 // inside src/rollback/rb_render_skip_hooks.cpp).
 REX_HOOK_RAW(sub_824524A8) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_824524A8(ctx, base);
     return;
   }
@@ -576,7 +593,8 @@ REX_HOOK_RAW(sub_824524A8) {
 // gfx_BeginFrameTargets fallback when DOA4_ROLLBACK is disabled (rollback builds chain inside
 // src/rollback/rb_render_skip_hooks.cpp).
 REX_HOOK_RAW(sub_824F0F78) {
-  if (doa4::native_render::ActiveNativeDriver() == nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_824F0F78(ctx, base);
     return;
   }
@@ -589,7 +607,8 @@ REX_HOOK_RAW(sub_824F0F78) {
 REX_HOOK_RAW(sub_82751AF0) {
   const uint32_t bc = ctx.r3.u32;
   __imp__sub_82751AF0(ctx, base);
-  if (ctx.r3.u32 != 0u && doa4::native_render::ActiveNativeDriver() != nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (ctx.r3.u32 != 0u && drv != nullptr && drv->HasSurface()) {
     doa4::native_render::CaptureRegisterVertexShader(base, bc, ctx.r3.u32);
   }
 }
@@ -597,7 +616,8 @@ REX_HOOK_RAW(sub_82751AF0) {
 REX_HOOK_RAW(sub_827517E8) {
   const uint32_t bc = ctx.r3.u32;
   __imp__sub_827517E8(ctx, base);
-  if (ctx.r3.u32 != 0u && doa4::native_render::ActiveNativeDriver() != nullptr) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (ctx.r3.u32 != 0u && drv != nullptr && drv->HasSurface()) {
     doa4::native_render::CaptureRegisterPixelShader(base, bc, ctx.r3.u32);
   }
 }

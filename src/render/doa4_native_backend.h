@@ -370,8 +370,9 @@ class Doa4NativeBackend {
                       const PresentRect& dst_rect,
                       bool clear_dst,
                       NativePostEffect effect,
-                      bool xbox_gamma = false);
-  bool UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd);
+                      bool xbox_gamma = false,
+                      bool* out_lut_uploaded = nullptr);
+  bool UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd, bool* out_uploaded = nullptr);
   SDL_GPUGraphicsPipeline* GetOrCreateTier2Pipeline(const Tier2PipelineKey& key,
                                                     SDL_GPUShader* vs,
                                                     SDL_GPUShader* ps);
