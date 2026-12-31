@@ -78,8 +78,8 @@ No building required — just download, extract, and point the game at your disc
 - **Automatic connection & relay:** The game attempts a direct peer-to-peer connection first and automatically falls back to the server relay when a direct path isn't possible.
 - **Default room rules:** New rooms (and pressing **Default** on Create Match) default to **Single Match**, **60 seconds**, **Largest** health bar, and **Best of 5 (first to 3)**.
 - **Post-match ready-up:** Between matches, both fighters confirm ready-up (or back out) on a 20-second timer so AFK players never stall a room.
-- **Spectating:** Watch live matches from the lobby queue with improved packet-loss recovery and press **Back** to toggle the spectator camera icon.
-- **Lobby chat:** Press **X (Hold)** in the avatar lobby (outside the match queue) to open the text chat prompt. Voice chat is not supported.
+- **Spectating:** Watch live matches from the lobby queue with improved packet-loss recovery and press **Kick (B)** to toggle the spectator camera icon.
+- **Lobby chat:** Press **Enter** on your keyboard to type messages, and press **Back** to toggle the chat display. Voice chat is not supported.
 
 ### Supported modes
 
@@ -90,16 +90,16 @@ All retail DOA ONLINE room modes are playable:
 
 ### Costumes & stages online
 
-- **Full retail unlocks in rooms:** Every retail fighter (Alpha-152 only in lobbies created with **Alpha-152: Yes**), retail costume, and retail stage is automatically unlocked inside DOA ONLINE rooms without modifying your local save.
+- **Full retail unlocks in rooms:** Every retail fighter (Alpha-152 only in lobbies where she is enabled by the host), retail costume, and retail stage is automatically unlocked inside DOA ONLINE rooms without modifying your local save.
 - **Custom costumes work online:** Across every room mode and for spectators, you can wear:
   - **DOAX2 swimsuits** (all 367 suits)
   - **DOA2U costumes** (including hairstyles, underwear variants, and accessories)
   - **DOA3 costumes** (including hairstyle variants)
   - **Spartan-458 Custom Costumes** (COS. 8–15, with the four Christmas costumes)
-  - **Extras costumes** (Helena's opera dress, Kokoro's kimonos, Christie's cutscene costume)
+  - **Extra retail costumes** (Helena's opera dress, Kokoro's kimonos, Christie's cutscene costume)
   - The **`RANDOM` costume slot** at the end of each character's list
 - **Automatic catalog sync:** Players exchange compact costume catalogs when joining a room. Anyone who owns the same custom costume sees it regardless of install order; players without it seamlessly see **COS. 1** with no desyncs.
-- **Alternate stage tiers & DOA2U stages:** Lower-tier starting points (*Seaside Market – Beach*, *Ninja Hideout – Cavern*, *Temple – Basement*) can be selected with **Up/Down** on Stage Select in online rooms too. Imported DOA2U stages (*The Aquarium*, *The Island*, *The White Storm*) unlock on a second stage row (press **Up/Down** on **RANDOM**) whenever everyone in the lobby has them imported, or can be enforced with **Create Lobby -> DOA2U Stages: Required** (full rollback, Zack Cash awarded, unranked).
+- **DOA2U stages:** Imported DOA2U stages (*The Aquarium*, *The Island*, *The White Storm*) unlock on a second stage row (press **Up/Down** on **RANDOM**) whenever everyone in the lobby has them imported, or can be enforced with **Create Lobby -> DOA2U Stages: Required** (full rollback, Zack Cash awarded, unranked).
 
 ### Avatars, accessories, lobbies & Zack's Shop
 
@@ -108,7 +108,7 @@ All retail DOA ONLINE room modes are playable:
 
 ### Ranks & leaderboards
 
-- Every match in a public DOA ONLINE lobby is **ranked** (separate Single and Tag GP tracks), except matches with **Alpha-152** in them: those give Zack Cash but no GP, win streak, or leaderboard entry.
+- Every match in a public DOA ONLINE lobby is **ranked** (separate Single and Tag GP tracks), except matches with **Alpha-152** in them or on **DOA2U stages**: those give Zack Cash but no GP, win streak, or leaderboard entry.
 - **World Ranking** boards sync automatically, including **Time Attack**, **Survival**, **Time Attack Tag — All Stages**, **World Strength**, and **World Popularity**.
 
 ### Input delay & ping
@@ -212,7 +212,7 @@ Alpha-152 and Spartan-458 include extra colour variants and ten Christmas costum
 
 **Extra colours**
 
-- **Alpha-152** *(offline with **Alpha-152 playable** in Extras; in DOA ONLINE in lobbies created with **Alpha-152: Yes**)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
+- **Alpha-152** *(offline with **Alpha-152 playable** in Extras; in DOA ONLINE only in lobbies where she is enabled by the host)*: COS. 2 red, COS. 3 blue, COS. 4 lilac, COS. 5 light blue, COS. 6 dark purple (with matching teleport glow).
 - **Spartan-458** *(works offline and in DOA ONLINE)*: COS. 8 Halo 3 pink, COS. 9 Halo 3 orchid, COS. 10 Halo 2 orange, COS. 11 Halo 2 cyan.
 
 **Christmas costumes**
@@ -222,7 +222,7 @@ Alpha-152 and Spartan-458 include extra colour variants and ten Christmas costum
   - COS. 13 **Christmas Tree:** a star on her head. Her taunt switches the lights on instead of cloaking her, for as long as the cloak would last.
   - COS. 14 **Ugly Sweater**
   - COS. 15 **Nutcracker**
-- **Alpha-152** *(offline with **Alpha-152 playable** in Extras; in DOA ONLINE in lobbies created with **Alpha-152: Yes**)*, each with its own smoke and kick trail:
+- **Alpha-152** *(offline with **Alpha-152 playable** in Extras; in DOA ONLINE only in lobbies where she is enabled by the host)*, each with its own smoke and kick trail:
   - COS. 7 **Santa** (with a hat that swings)
   - COS. 8 **Candy Cane**
   - COS. 9 **Evergreen**
