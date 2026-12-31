@@ -48,7 +48,10 @@ TARGET_DIR_RE = re.compile(r"^(.*?)CMakeFiles/([^/]+)\.dir/")
 def norm_path(p: str) -> str:
     p = p.replace("${cmake_ninja_workdir}", "")
     p = p.replace("$:", ":").replace("$ ", " ")
-    return p.replace("\\", "/").lstrip("./")
+    p = p.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
 
 
 def find_ninja(build_dir: str, explicit: str | None = None) -> str:
@@ -250,7 +253,7 @@ def read_ninja_log(build_dir: str) -> tuple[str, dict[str, tuple[str, str, str, 
             if len(parts) < 5:
                 continue
             start_ms, end_ms, mtime_str, out_path, cmd_hash = parts[:5]
-            entries[norm_path(out_path)] = (start_ms, end_ms, mtime_str, cmd_hash)
+            entries[out_path] = (start_ms, end_ms, mtime_str, cmd_hash)
     return header, entries
 
 
@@ -336,13 +339,16 @@ def cmd_build(args: argparse.Namespace) -> int:
     total_bytes = 0
     with tarfile.open(args.out, "w") as tf:
         for out_path in sorted(log_entries):
-            if out_path in all_custom or out_path.startswith("rollback_gen/"):
+            norm = norm_path(out_path)
+            if out_path in all_custom or norm in all_custom or norm.startswith("rollback_gen/"):
                 continue
-            full_path = os.path.join(args.build_dir, *out_path.split("/"))
+            if os.path.isabs(out_path):
+                continue
+            full_path = os.path.join(args.build_dir, *norm.split("/"))
             if not os.path.isfile(full_path):
                 continue
             start_ms, end_ms, _mtime_str, cmd_hash = log_entries[out_path]
-            tf.add(full_path, arcname=out_path, recursive=False)
+            tf.add(full_path, arcname=norm, recursive=False)
             total_bytes += os.path.getsize(full_path)
             packed_entries.append([start_ms, end_ms, out_path, cmd_hash])
         manifest = {
@@ -439,22 +445,23 @@ def cmd_merge(args: argparse.Namespace) -> int:
                 rel = norm_path(out_path)
                 dst = _safe_extract_path(args.build_dir, rel)
                 if os.path.isfile(dst):
-                    restored[rel] = (str(start_ms), str(end_ms), str(cmd_hash))
+                    restored[out_path] = (str(start_ms), str(end_ms), str(cmd_hash))
 
     # 4. Enforce monotonic mtimes:
     #    existing generated files (<= t_existing) < non-obj/PCH (t_pch) < .obj/.o (t_obj) < wall clock
     t_pch = max(time.time(), t_existing) + 0.05
     t_obj = t_pch + 0.10
     deps_records: list[tuple[str, int]] = []
-    for rel in sorted(restored):
+    for out_path in sorted(restored):
+        rel = norm_path(out_path)
         dst = os.path.join(args.build_dir, *rel.split("/"))
         ts_sec = t_obj if is_obj_path(rel) else t_pch
         os.utime(dst, (ts_sec, ts_sec))
         st = os.stat(dst)
         n_ts = ninja_mtime(st)
-        start_ms, end_ms, cmd_hash = restored[rel]
-        log_entries[rel] = (start_ms, end_ms, str(n_ts), cmd_hash)
-        deps_records.append((rel, n_ts))
+        start_ms, end_ms, cmd_hash = restored[out_path]
+        log_entries[out_path] = (start_ms, end_ms, str(n_ts), cmd_hash)
+        deps_records.append((out_path, n_ts))
 
     # Wait briefly (~0.2s) so all subsequent link outputs have wall-clock mtime > t_obj
     wait_until = t_obj + 0.10

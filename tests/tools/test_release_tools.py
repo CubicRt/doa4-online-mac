@@ -6764,9 +6764,12 @@ def test_macos_attach_retry(root):
 def test_ci_shard_ninja(root):
     """tools/ci_shard_ninja.py partitions compile objects cleanly, merges shard logs/deps, and wires netplay-release.yml."""
     mod = load("ci_shard_ninja")
-    # 1. Shard spec parsing
+    # 1. Shard spec parsing & POSIX absolute path preservation
     check(mod.parse_shard_spec("sdk-tp") == ("sdk-tp", 1, 1), "ci_shard_ninja: sdk-tp parses as 1/1")
     check(mod.parse_shard_spec("host-2of3") == ("host", 2, 3), "ci_shard_ninja: host-2of3 parses as 2/3")
+    check(mod.norm_path("/home/runner/work/build/foo.h") == "/home/runner/work/build/foo.h",
+          "ci_shard_ninja: norm_path preserves leading slash on POSIX absolute paths")
+    check(mod.norm_path("./sub/a.o") == "sub/a.o", "ci_shard_ninja: norm_path strips leading ./")
     for bad in ("unknown", "host-0of2", "host-3of2", "host-1of0"):
         got = None
         try:
