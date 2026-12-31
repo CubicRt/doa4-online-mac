@@ -2,6 +2,8 @@
 
 ## 0.4.52 (2026-12-31)
 
+> **Note:** Please re-import your **DOA2U** and **DOAX2** costumes (**Esc -> Extras -> Import again...**) for the most up-to-date costumes and fixes.
+
 ### Added
 - **Custom Xbox 360 profile motto (offline & DOA ONLINE):** Set a custom motto in **Esc -> Extras** to display in-game on **Gambler's Paradise** and **D.W.A. Coliseum** (restoring the Xbox 360 retail dashboard motto feature). In DOA ONLINE lobbies, the lobby host's motto is displayed; leave the field blank to keep the default Xbox 360 launch motto.
 - **Per-game costume sets in DOA ONLINE:** Separate costumes by game (**ALL**, **DOA2U**, **DOA3**, **DOA4**, **DOAX2**, **CUSTOM**) in DOA ONLINE shared character select and the in-room Quick Picker, matching offline costume selection.
