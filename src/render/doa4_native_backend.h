@@ -22,6 +22,7 @@
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_pso_manifest.h"
 #include "render/doa4_native_shader_cache.h"
+#include "render/doa4_native_unlocked.h"
 
 struct SDL_GPUBuffer;
 struct SDL_GPUColorTargetDescription;
@@ -90,6 +91,8 @@ class Doa4NativeBackend {
     uint64_t prewarmed_psos_built = 0;
     uint64_t parallel_pso_batches = 0;
     uint64_t parallel_psos_created = 0;
+    uint64_t pred_frames_executed = 0;
+    uint64_t pred_cpu_us_total = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -124,6 +127,12 @@ class Doa4NativeBackend {
                             std::vector<uint64_t>& out_vb_keys,
                             std::vector<uint64_t>& out_ib_keys);
 
+  // UI-thread read-only lookup into the active shader caches (zero allocations/compiles).
+  void QueryDrawPredictionMeta(const Draw3DCmd& draw,
+                               uint64_t& out_vs_key,
+                               uint64_t& out_ps_key,
+                               uint32_t& out_used_mask) const noexcept;
+
   // On D3D12, may submit and replace `cmd` mid-frame to stay below SDL3's descriptor heap limits;
   // callers must pass a non-swapchain command buffer (before acquiring any swapchain texture on
   // it) and submit or reuse `cmd` if non-null on return.
@@ -132,7 +141,15 @@ class Doa4NativeBackend {
                     std::vector<TextureUploadCmd>& tex_uploads,
                     std::vector<BufferUploadCmd>& buf_uploads,
                     std::vector<EvictResourceCmd>& prior_evictions,
-                    std::vector<EvictResourceCmd>& post_evictions);
+                    std::vector<EvictResourceCmd>& post_evictions,
+                    bool defer_post_evictions = false,
+                    std::vector<EvictResourceCmd>* deferred_evictions_out = nullptr);
+  void ExecutePredictedFrame(SDL_GPUCommandBuffer*& cmd,
+                             const NativeFrameBundle& bundle,
+                             const NativePredConstPatch& patch,
+                             const NativeStatefulRtScan& rt_scan);
+  void ClearPredictedPresentOverride() noexcept;
+  void ReleasePredictedScratchRts();
   void ExecuteEvictionsOnly(std::vector<EvictResourceCmd>& evictions);
   void TrimIdlePools();
   bool BlitToSwapchain(SDL_GPUCommandBuffer* cmd,
@@ -300,6 +317,7 @@ class Doa4NativeBackend {
     uint32_t num_storage_buffers = 0u;
     uint32_t const_vec4_count = 256u;
     uint32_t uncompacted_const_vec4_count = 256u;
+    uint32_t pred_reg_used_mask = 0u;
     std::vector<XenosConstSlotRange> const_ranges;
     std::vector<XenosUsedSamplerBinding> samplers;
     std::vector<XenosUsedVfetchBinding> vfetch_buffers;
@@ -471,6 +489,20 @@ class Doa4NativeBackend {
   void FlushPipelineManifest();
   void MaybeSchedulePeriodicPipelineManifestFlush();
 
+  void ExecuteRenderCommands(
+      SDL_GPUCommandBuffer*& cmd,
+      const NativeFrameBundle& bundle,
+      uint64_t current_frame,
+      bool vtx_uploaded,
+      bool inline_3d_vb_uploaded,
+      bool inline_3d_ib_uploaded,
+      uint32_t inline_3d_vb_valid_bytes,
+      const NativePredConstPatch* pred_patch,
+      const NativeStatefulRtScan* rt_scan,
+      bool& out_drew_to_main_color,
+      uint32_t& out_color_resolves_count,
+      uint32_t& out_last_full_color_resolve_alias,
+      unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color = nullptr);
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
   void ReleaseCachedBuffer(CachedBuffer& entry, bool is_index);
@@ -491,6 +523,7 @@ class Doa4NativeBackend {
   bool gamma_lut_is_rgba8_ = false;
   bool supports_anisotropy_ = true;
   uint32_t present_alias_addr_ = 0u;
+  PresentSource pred_present_override_{};
   SDL_GPUTexture* capture_rgba8_ = nullptr;
   uint32_t capture_rgba8_w_ = 0u;
   uint32_t capture_rgba8_h_ = 0u;
@@ -545,6 +578,10 @@ class Doa4NativeBackend {
   uint32_t buf_transfer_capacity_ = 0;
   SDL_GPUTransferBuffer* burst_buf_transfer_buf_ = nullptr;
   uint32_t burst_buf_transfer_capacity_ = 0;
+  bool last_vtx_uploaded_ = false;
+  bool last_inline_3d_vb_uploaded_ = false;
+  bool last_inline_3d_ib_uploaded_ = false;
+  uint32_t last_inline_3d_vb_valid_bytes_ = 0u;
 
   std::unordered_map<uint64_t, CachedTexture> texture_cache_;
   uint64_t texture_cache_bytes_ = 0;
@@ -554,6 +591,8 @@ class Doa4NativeBackend {
   std::unordered_map<uint32_t, CachedTexture> offscreen_depths_;
   std::unordered_map<uint32_t, CachedTexture> rt_aliases_;
   std::unordered_map<uint32_t, CachedTexture> depth_aliases_;
+  std::unordered_map<uint32_t, CachedTexture> pred_rt_overrides_;
+  std::unordered_map<uint32_t, CachedTexture> pred_depth_overrides_;
   NativeResourcePool<RtPoolKey, SDL_GPUTexture*, RtPoolKeyHash> rt_pool_{
       32u, 512ull * 1024ull * 1024ull};
 

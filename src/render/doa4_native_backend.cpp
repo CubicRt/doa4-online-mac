@@ -2472,6 +2472,7 @@ void Doa4NativeBackend::Shutdown() {
     }
   }
   prewarmed_psos_built_.store(0u, std::memory_order_relaxed);
+  ReleasePredictedScratchRts();
   if (device_) {
     for (auto& [key, pipeline] : pipeline_cache_) {
       (void)key;
@@ -2678,6 +2679,11 @@ void Doa4NativeBackend::Shutdown() {
   main_color_ = nullptr;
   main_depth_ = nullptr;
   present_alias_addr_ = 0u;
+  pred_present_override_ = {};
+  last_vtx_uploaded_ = false;
+  last_inline_3d_vb_uploaded_ = false;
+  last_inline_3d_ib_uploaded_ = false;
+  last_inline_3d_vb_valid_bytes_ = 0u;
   capture_rgba8_ = nullptr;
   capture_rgba8_w_ = 0u;
   capture_rgba8_h_ = 0u;
@@ -3590,6 +3596,8 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
       } else {
         created.const_vec4_count = std::clamp<uint32_t>(tier1.const_vec4_count, 16u, 256u);
       }
+      created.pred_reg_used_mask =
+          is_vs ? ComputePredRegUsedMask(created.const_ranges, created.const_vec4_count) : 0u;
       created.samplers = std::move(tier1.samplers);
       created.vfetch_buffers = std::move(tier1.vfetch_buffers);
       created.semantic_ids = std::move(tier1.semantic_ids);
@@ -3709,6 +3717,8 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   } else {
     created.const_vec4_count = created.uncompacted_const_vec4_count;
   }
+  created.pred_reg_used_mask =
+      is_vs ? ComputePredRegUsedMask(created.const_ranges, created.const_vec4_count) : 0u;
   created.samplers = compiled.samplers;
   created.vfetch_buffers = compiled.vfetch_buffers;
   created.semantic_ids = compiled.semantic_ids;
@@ -3736,6 +3746,82 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2V
   // Match VSOut register layout 1:1 with PSIn (o1..oN == v1..vN in sorted TEXCOORD order).
   return GetOrCompileTier2Shader(vs_handle, vs_guest, decl, decl_hash, force_pos, true,
                                  ps_entry->semantic_ids);
+}
+
+void Doa4NativeBackend::QueryDrawPredictionMeta(const Draw3DCmd& draw,
+                                                uint64_t& out_vs_key,
+                                                uint64_t& out_ps_key,
+                                                uint32_t& out_used_mask) const noexcept {
+  out_vs_key = static_cast<uint64_t>(draw.vs_handle);
+  out_ps_key = static_cast<uint64_t>(draw.ps_handle);
+  out_used_mask = 0u;
+
+  auto vit = exec_guest_shaders_.find(draw.vs_handle);
+  if (vit == exec_guest_shaders_.end() || !vit->second.parsed) {
+    return;
+  }
+  const GuestShaderEntry& vs_guest = vit->second;
+  const bool depth_only = (draw.ps_handle == 0u);
+  const GuestShaderEntry* ps_guest_ptr = nullptr;
+  if (!depth_only) {
+    auto pit = exec_guest_shaders_.find(draw.ps_handle);
+    if (pit == exec_guest_shaders_.end() || !pit->second.parsed) {
+      return;
+    }
+    ps_guest_ptr = &pit->second;
+  }
+
+  const bool force_pos =
+      depth_only ? vs_guest.parsed->no_remap
+                 : (vs_guest.parsed->no_remap || ps_guest_ptr->parsed->no_remap ||
+                    (vs_guest.parsed->interpolators.empty() &&
+                     !ps_guest_ptr->parsed->interpolators.empty()) ||
+                    (!vs_guest.parsed->interpolators.empty() &&
+                     ps_guest_ptr->parsed->interpolators.empty()));
+
+  const Tier2ShaderEntry* ps_entry = nullptr;
+  if (!depth_only) {
+    Tier2ShaderKey ps_key{};
+    ps_key.handle = draw.ps_handle;
+    ps_key.generation = ps_guest_ptr->generation;
+    ps_key.decl_hash = 0u;
+    ps_key.force_positional_interp = force_pos;
+    ps_key.filter_vs_to_ps_semantics = false;
+    ps_key.enable_alpha_test = (draw.alpha_test[0] > 0.5f);
+    auto ps_it = tier2_ps_cache_.find(ps_key);
+    if (ps_it == tier2_ps_cache_.end() || ps_it->second.failed || !ps_it->second.shader) {
+      return;
+    }
+    ps_entry = &ps_it->second;
+    out_ps_key = ps_entry->shader_id;
+  } else {
+    out_ps_key = 0u;
+  }
+
+  const uint64_t decl_hash =
+      (draw.decl_hash != 0u && draw.decl.element_count > 0u) ? draw.decl_hash : 0u;
+  Tier2ShaderKey vs_key{};
+  vs_key.handle = draw.vs_handle;
+  vs_key.generation = vs_guest.generation;
+  vs_key.decl_hash = decl_hash;
+  vs_key.force_positional_interp = force_pos;
+  vs_key.filter_vs_to_ps_semantics = true;
+  vs_key.enable_alpha_test = false;
+  if (ps_entry && !ps_entry->semantic_ids.empty()) {
+    // ps_entry->semantic_ids is pre-sorted and deduplicated at creation time.
+    const size_t n = std::min<size_t>(ps_entry->semantic_ids.size(), vs_key.ps_required_sems.size());
+    for (size_t i = 0u; i < n; ++i) {
+      vs_key.ps_required_sems[i] = ps_entry->semantic_ids[i];
+    }
+    vs_key.ps_required_sems_count = static_cast<uint8_t>(n);
+  }
+  auto vs_it = tier2_vs_cache_.find(vs_key);
+  if (vs_it == tier2_vs_cache_.end() || vs_it->second.failed || !vs_it->second.shader) {
+    out_ps_key = static_cast<uint64_t>(draw.ps_handle);
+    return;
+  }
+  out_vs_key = vs_it->second.shader_id;
+  out_used_mask = vs_it->second.pred_reg_used_mask;
 }
 
 bool Doa4NativeBackend::EnsureTransferBuffer(SDL_GPUTransferBuffer** buf,
@@ -3916,11 +4002,22 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
   if (target == 0u) {
     return;
   }
+  auto erase_pred_rt = [&](std::unordered_map<uint32_t, CachedTexture>& m) {
+    if (auto it = m.find(target); it != m.end()) {
+      if (pred_present_override_.texture == it->second.texture) {
+        pred_present_override_ = {};
+      }
+      RecycleRtToPool(it->second);
+      m.erase(it);
+    }
+  };
   switch (ev.kind) {
     case EvictResourceCmd::Kind::kTextureAddr: {
       if (target == present_alias_addr_) {
         present_alias_addr_ = 0u;
       }
+      erase_pred_rt(pred_rt_overrides_);
+      erase_pred_rt(pred_depth_overrides_);
       if (auto it = rt_aliases_.find(target); it != rt_aliases_.end()) {
         RecycleRtToPool(it->second);
         rt_aliases_.erase(it);
@@ -3948,6 +4045,8 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       if (target == present_alias_addr_) {
         present_alias_addr_ = 0u;
       }
+      erase_pred_rt(pred_rt_overrides_);
+      erase_pred_rt(pred_depth_overrides_);
       auto erase_rt = [&](std::unordered_map<uint32_t, CachedTexture>& m) {
         if (auto it = m.find(target); it != m.end()) {
           RecycleRtToPool(it->second);
@@ -4012,10 +4111,39 @@ void Doa4NativeBackend::ExecuteEvictionsOnly(std::vector<EvictResourceCmd>& evic
   DrainPendingShaderEvictions();
 }
 
+void Doa4NativeBackend::ClearPredictedPresentOverride() noexcept {
+  pred_present_override_ = {};
+}
+
+void Doa4NativeBackend::ReleasePredictedScratchRts() {
+  pred_present_override_ = {};
+  for (auto& [key, entry] : pred_rt_overrides_) {
+    (void)key;
+    if (entry.texture) {
+      if (device_) {
+        RecycleRtToPool(entry);
+      }
+      entry.texture = nullptr;
+    }
+  }
+  pred_rt_overrides_.clear();
+  for (auto& [key, entry] : pred_depth_overrides_) {
+    (void)key;
+    if (entry.texture) {
+      if (device_) {
+        RecycleRtToPool(entry);
+      }
+      entry.texture = nullptr;
+    }
+  }
+  pred_depth_overrides_.clear();
+}
+
 void Doa4NativeBackend::TrimIdlePools() {
   if (!device_) {
     return;
   }
+  ReleasePredictedScratchRts();
   auto release_tex = [this](SDL_GPUTexture* t) {
     if (t) SDL_ReleaseGPUTexture(device_, t);
   };
@@ -4119,7 +4247,10 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                      std::vector<TextureUploadCmd>& tex_uploads,
                                      std::vector<BufferUploadCmd>& buf_uploads,
                                      std::vector<EvictResourceCmd>& prior_evictions,
-                                     std::vector<EvictResourceCmd>& post_evictions) {
+                                     std::vector<EvictResourceCmd>& post_evictions,
+                                     bool defer_post_evictions,
+                                     std::vector<EvictResourceCmd>* deferred_evictions_out) {
+  pred_present_override_ = {};
   const NativeFrameCommands& frame = bundle.cmds;
   const Native3DFrameData& d3d = bundle.d3d;
   if (!device_ || !cmd || !main_color_) {
@@ -4901,15 +5032,28 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     cur_frame_upload_us_ += upload_us;
   }
 
+  last_vtx_uploaded_ = vtx_uploaded;
+  last_inline_3d_vb_uploaded_ = inline_3d_vb_uploaded;
+  last_inline_3d_ib_uploaded_ = inline_3d_ib_uploaded;
+  last_inline_3d_vb_valid_bytes_ = inline_3d_vb_valid_bytes;
+
   if (frame.Empty() && d3d.Empty()) {
-    for (const EvictResourceCmd& ev : frame.evictions) {
-      ExecuteEviction(ev);
+    if (defer_post_evictions && deferred_evictions_out != nullptr) {
+      deferred_evictions_out->insert(deferred_evictions_out->end(), frame.evictions.begin(),
+                                     frame.evictions.end());
+      deferred_evictions_out->insert(deferred_evictions_out->end(), post_evictions.begin(),
+                                     post_evictions.end());
+      post_evictions.clear();
+    } else {
+      for (const EvictResourceCmd& ev : frame.evictions) {
+        ExecuteEviction(ev);
+      }
+      for (const EvictResourceCmd& ev : post_evictions) {
+        ExecuteEviction(ev);
+      }
+      post_evictions.clear();
+      DrainPendingShaderEvictions();
     }
-    for (const EvictResourceCmd& ev : post_evictions) {
-      ExecuteEviction(ev);
-    }
-    post_evictions.clear();
-    DrainPendingShaderEvictions();
     if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
       stats_.max_frame_upload_us = cur_frame_upload_us_;
     }
@@ -4954,6 +5098,163 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     stats_.pso_pre_us_total += pso_pre_us;
     cur_frame_pso_pre_us_ += pso_pre_us;
   }
+
+  bool drew_to_main_color = false;
+  uint32_t color_resolves_count = 0u;
+  uint32_t last_full_color_resolve_alias = 0u;
+  ExecuteRenderCommands(cmd, bundle, current_frame, vtx_uploaded, inline_3d_vb_uploaded,
+                        inline_3d_ib_uploaded, inline_3d_vb_valid_bytes, nullptr, nullptr,
+                        drew_to_main_color, color_resolves_count, last_full_color_resolve_alias);
+
+  // Execute current-frame evictions strictly after all render passes close so no in-pass handle
+  // is released, and even if a mid-frame descriptor split returned !cmd.
+  if (defer_post_evictions && deferred_evictions_out != nullptr) {
+    deferred_evictions_out->insert(deferred_evictions_out->end(), frame.evictions.begin(),
+                                   frame.evictions.end());
+    deferred_evictions_out->insert(deferred_evictions_out->end(), post_evictions.begin(),
+                                   post_evictions.end());
+    post_evictions.clear();
+  } else {
+    for (const EvictResourceCmd& ev : frame.evictions) {
+      ExecuteEviction(ev);
+    }
+    for (const EvictResourceCmd& ev : post_evictions) {
+      ExecuteEviction(ev);
+    }
+    post_evictions.clear();
+    DrainPendingShaderEvictions();
+    EnforceCacheCaps(current_frame);
+  }
+  MaybeSchedulePeriodicPipelineManifestFlush();
+
+  if (frame.front_buffer_addr != 0u && rt_aliases_.contains(frame.front_buffer_addr)) {
+    present_alias_addr_ = frame.front_buffer_addr;
+  } else if (last_full_color_resolve_alias != 0u &&
+             rt_aliases_.contains(last_full_color_resolve_alias)) {
+    present_alias_addr_ = last_full_color_resolve_alias;
+  } else if (drew_to_main_color && color_resolves_count == 0u && frame.front_buffer_addr == 0u) {
+    present_alias_addr_ = 0u;
+  }
+  stats_.frames_executed = current_frame;
+  if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
+    stats_.max_frame_upload_us = cur_frame_upload_us_;
+  }
+  if (cur_frame_pso_pre_us_ > stats_.max_frame_pso_pre_us) {
+    stats_.max_frame_pso_pre_us = cur_frame_pso_pre_us_;
+  }
+  const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - exec_t0)
+                                .count();
+  if (exec_elapsed > 0) {
+    const uint64_t us = static_cast<uint64_t>(exec_elapsed);
+    stats_.exec_cpu_us_total += us;
+    if (us > stats_.exec_max_us) {
+      stats_.exec_max_us = us;
+      stats_.worst_frame_upload_us = cur_frame_upload_us_;
+      stats_.worst_frame_pso_pre_us = cur_frame_pso_pre_us_;
+      stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
+      stats_.worst_frame_shader_us = cur_frame_shader_us_;
+      stats_.worst_frame_pso_us = cur_frame_pso_us_;
+    }
+    if (us >= kFrameSpikeThresholdUs) {
+      stats_.exec_spikes_gt16ms += 1u;
+    }
+    if (ShouldLogSlowFrame(us, logged_slow_frames_)) {
+      logged_slow_frames_ += 1u;
+      const NativeShaderCacheStats sc_now = shader_cache_.GetStats();
+      REXLOG_INFO(
+          "[doa4][NATIVE] slow frame {}: exec_ms={:.2f} upload_ms={:.2f} "
+          "pre_ms={:.2f}(ps_jobs={} vs_jobs={}) pso_pre_ms={:.2f} sh_ms={:.2f} pso_ms={:.2f}(+{}) "
+          "cache_delta_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f} hit:+{} miss:+{}",
+          current_frame, static_cast<double>(us) * 1e-3,
+          static_cast<double>(cur_frame_upload_us_) * 1e-3,
+          static_cast<double>(cur_frame_precompile_us_) * 1e-3, cur_frame_ps_jobs_,
+          cur_frame_vs_jobs_, static_cast<double>(cur_frame_pso_pre_us_) * 1e-3,
+          static_cast<double>(cur_frame_shader_us_) * 1e-3,
+          static_cast<double>(cur_frame_pso_us_) * 1e-3, cur_frame_psos_created_,
+          static_cast<double>(sc_now.translate_us - frame_sc_start.translate_us) * 1e-3,
+          static_cast<double>(sc_now.compile_us - frame_sc_start.compile_us) * 1e-3,
+          static_cast<double>(sc_now.disk_read_us - frame_sc_start.disk_read_us) * 1e-3,
+          sc_now.cache_hits - frame_sc_start.cache_hits,
+          sc_now.cache_misses - frame_sc_start.cache_misses);
+    }
+  }
+  stats_.exec_frames_timed += 1u;
+}
+
+void Doa4NativeBackend::ExecutePredictedFrame(SDL_GPUCommandBuffer*& cmd,
+                                              const NativeFrameBundle& bundle,
+                                              const NativePredConstPatch& patch,
+                                              const NativeStatefulRtScan& rt_scan) {
+  pred_present_override_ = {};
+  if (!device_ || !cmd || !main_color_) {
+    return;
+  }
+  if (bundle.cmds.Empty() && bundle.d3d.Empty()) {
+    return;
+  }
+  const auto pred_t0 = std::chrono::steady_clock::now();
+  bool drew_to_main_color = false;
+  uint32_t color_resolves_count = 0u;
+  uint32_t last_full_color_resolve_alias = 0u;
+  unlocked_detail::SmallAddrSet<16u> resolved_protected_color;
+
+  ExecuteRenderCommands(cmd, bundle, stats_.frames_executed, last_vtx_uploaded_,
+                        last_inline_3d_vb_uploaded_, last_inline_3d_ib_uploaded_,
+                        last_inline_3d_vb_valid_bytes_, &patch, &rt_scan, drew_to_main_color,
+                        color_resolves_count, last_full_color_resolve_alias,
+                        &resolved_protected_color);
+
+  const NativeFrameCommands& frame = bundle.cmds;
+  uint32_t chosen_alias = 0u;
+  if (frame.front_buffer_addr != 0u &&
+      (resolved_protected_color.Contains(frame.front_buffer_addr) ||
+       rt_aliases_.contains(frame.front_buffer_addr))) {
+    chosen_alias = frame.front_buffer_addr;
+  } else if (last_full_color_resolve_alias != 0u &&
+             (resolved_protected_color.Contains(last_full_color_resolve_alias) ||
+              rt_aliases_.contains(last_full_color_resolve_alias))) {
+    chosen_alias = last_full_color_resolve_alias;
+  }
+  if (chosen_alias != 0u && resolved_protected_color.Contains(chosen_alias)) {
+    if (auto it = pred_rt_overrides_.find(chosen_alias);
+        it != pred_rt_overrides_.end() && it->second.texture && it->second.width > 0u &&
+        it->second.height > 0u) {
+      pred_present_override_ = PresentSource{
+          it->second.texture,
+          it->second.width,
+          it->second.height,
+          it->second.format,
+      };
+    }
+  }
+
+  stats_.pred_frames_executed += 1u;
+  stats_.pred_cpu_us_total += ElapsedUs(pred_t0);
+}
+
+void Doa4NativeBackend::ExecuteRenderCommands(
+    SDL_GPUCommandBuffer*& cmd,
+    const NativeFrameBundle& bundle,
+    uint64_t current_frame,
+    bool vtx_uploaded,
+    bool inline_3d_vb_uploaded,
+    bool inline_3d_ib_uploaded,
+    uint32_t inline_3d_vb_valid_bytes,
+    const NativePredConstPatch* pred_patch,
+    const NativeStatefulRtScan* rt_scan,
+    bool& out_drew_to_main_color,
+    uint32_t& out_color_resolves_count,
+    uint32_t& out_last_full_color_resolve_alias,
+    unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color) {
+  const NativeFrameCommands& frame = bundle.cmds;
+  const Native3DFrameData& d3d = bundle.d3d;
+  const bool is_predicted = (pred_patch != nullptr);
+  const int32_t aniso_override = aniso_override_.load(std::memory_order_relaxed);
+  unlocked_detail::SmallAddrSet<16u> local_resolved_protected_color;
+  auto& resolved_protected_color =
+      out_resolved_protected_color ? *out_resolved_protected_color : local_resolved_protected_color;
+  unlocked_detail::SmallAddrSet<8u> resolved_protected_depth;
 
   // Exact dead-pass pre-scan for depth resolves: record every depth_alias address actually
   // sampled by a 3D draw in this frame so unused full-res D24S8->R32F depth resolves (e.g., when
@@ -5295,6 +5596,43 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     begin_pass(want_color, want_depth, do_color, rgba, do_depth, clear_z, do_stencil, clear_s);
   };
 
+  auto seed_partial_scratch_alias =
+      [&](const std::unordered_map<uint32_t, CachedTexture>& real_cache, uint32_t addr,
+          SDL_GPUTexture* dst_tex, uint32_t dst_w, uint32_t dst_h, int32_t dst_fmt,
+          bool& io_is_new) -> bool {
+    auto real_it = real_cache.find(addr);
+    if (real_it == real_cache.end() || !real_it->second.texture || real_it->second.width == 0u ||
+        real_it->second.height == 0u) {
+      return true;
+    }
+    SDL_GPUBlitInfo seed_blit{};
+    seed_blit.source.texture = real_it->second.texture;
+    seed_blit.source.x = 0u;
+    seed_blit.source.y = 0u;
+    seed_blit.source.w = real_it->second.width;
+    seed_blit.source.h = real_it->second.height;
+    seed_blit.destination.texture = dst_tex;
+    seed_blit.destination.x = 0u;
+    seed_blit.destination.y = 0u;
+    seed_blit.destination.w = dst_w;
+    seed_blit.destination.h = dst_h;
+    seed_blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+    seed_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    seed_blit.flip_mode = SDL_FLIP_NONE;
+    const bool seed_nearest =
+        (real_it->second.format == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
+        (dst_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
+        (real_it->second.width == dst_w && real_it->second.height == dst_h);
+    seed_blit.filter = seed_nearest ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
+    seed_blit.cycle = ShouldCycleResolveAlias(shader_format_, true, io_is_new);
+    if (!ensure_cmd_descriptors(1u, 1u)) {
+      return false;
+    }
+    SDL_BlitGPUTexture(cmd, &seed_blit);
+    io_is_new = false;
+    return true;
+  };
+
   uint32_t last_full_color_resolve_alias = 0u;
   uint32_t color_resolves_count = 0u;
   bool drew_to_main_color = false;
@@ -5517,11 +5855,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             uint32_t target_alias_h = 0u;
             ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,
                                    target_alias_h);
+            const bool protect_depth =
+                is_predicted && rt_scan && rt_scan->IsDepthAliasProtected(res.dest_tex_addr);
+            auto& target_depth_cache = protect_depth ? pred_depth_overrides_ : depth_aliases_;
             uint32_t alias_w = 0u;
             uint32_t alias_h = 0u;
             bool depth_alias_new = false;
             SDL_GPUTexture* depth_alias = GetOrCreateRenderTarget(
-                depth_aliases_, res.dest_tex_addr, target_alias_w, target_alias_h,
+                target_depth_cache, res.dest_tex_addr, target_alias_w, target_alias_h,
                 static_cast<int32_t>(kDepthAliasFormat),
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w,
                 &alias_h, &depth_alias_new);
@@ -5570,6 +5911,15 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                 const double inv_ah = 1.0 / static_cast<double>(alias_h);
                 const bool full_dst =
                     (dst_x == 0u && dst_y == 0u && dst_w == alias_w && dst_h == alias_h);
+                if (protect_depth && rt_scan->IsDepthAliasPartial(res.dest_tex_addr) &&
+                    !resolved_protected_depth.Contains(res.dest_tex_addr) && !full_dst) {
+                  if (!seed_partial_scratch_alias(depth_aliases_, res.dest_tex_addr, depth_alias,
+                                                  alias_w, alias_h,
+                                                  static_cast<int32_t>(kDepthAliasFormat),
+                                                  depth_alias_new)) {
+                    break;
+                  }
+                }
                 if (!ensure_cmd_descriptors(1u, 1u)) {
                   break;
                 }
@@ -5601,8 +5951,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                   SDL_BindGPUFragmentSamplers(rpass, 0u, &sb, 1u);
                   SDL_DrawGPUPrimitives(rpass, 6u, 1u, 0u, 0u);
                   SDL_EndGPURenderPass(rpass);
-                  stats_.depth_resolves_executed += 1u;
-                  stats_.resolves_executed += 1u;
+                  if (!is_predicted) {
+                    stats_.depth_resolves_executed += 1u;
+                    stats_.resolves_executed += 1u;
+                  }
+                  if (protect_depth) {
+                    resolved_protected_depth.Insert(res.dest_tex_addr);
+                  }
                 }
               }
             }
@@ -5622,11 +5977,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           uint32_t target_alias_h = 0u;
           ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,
                                  target_alias_h);
+          const bool protect_color =
+              is_predicted && rt_scan && rt_scan->IsColorAliasProtected(res.dest_tex_addr);
+          auto& target_color_cache = protect_color ? pred_rt_overrides_ : rt_aliases_;
           uint32_t alias_w = 0u;
           uint32_t alias_h = 0u;
           bool alias_new = false;
           SDL_GPUTexture* alias = GetOrCreateRenderTarget(
-              rt_aliases_, res.dest_tex_addr, target_alias_w, target_alias_h, active_fmt,
+              target_color_cache, res.dest_tex_addr, target_alias_w, target_alias_h, active_fmt,
               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w, &alias_h,
               &alias_new);
           if (alias) {
@@ -5654,6 +6012,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             if (src_w > 0u && src_h > 0u && dst_w > 0u && dst_h > 0u) {
               const bool full_dst =
                   (dst_x == 0u && dst_y == 0u && dst_w == alias_w && dst_h == alias_h);
+              if (protect_color && rt_scan->IsColorAliasPartial(res.dest_tex_addr) &&
+                  !resolved_protected_color.Contains(res.dest_tex_addr) && !full_dst) {
+                if (!seed_partial_scratch_alias(rt_aliases_, res.dest_tex_addr, alias, alias_w,
+                                                alias_h, active_fmt, alias_new)) {
+                  break;
+                }
+              }
               SDL_GPUBlitInfo blit{};
               blit.source.texture = active_rt;
               blit.source.x = src_x;
@@ -5679,7 +6044,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                 break;
               }
               SDL_BlitGPUTexture(cmd, &blit);
-              stats_.resolves_executed += 1u;
+              if (!is_predicted) {
+                stats_.resolves_executed += 1u;
+              }
+              if (protect_color) {
+                resolved_protected_color.Insert(res.dest_tex_addr);
+              }
               color_resolves_count += 1u;
               if (res.dest_tex_addr != 0u &&
                   (res.dest_tex_addr == frame.front_buffer_addr ||
@@ -5735,15 +6105,23 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         bool samplers_ok = true;
         for (uint32_t i = 0u; i < num_samplers; ++i) {
           SDL_GPUTexture* tex = nullptr;
-          if (draw.tex_rt_aliases[i] != 0u) {
-            if (auto it = rt_aliases_.find(draw.tex_rt_aliases[i]); it != rt_aliases_.end()) {
+          const uint32_t alias_addr = draw.tex_rt_aliases[i];
+          if (alias_addr != 0u) {
+            const auto& alias_map =
+                (is_predicted && rt_scan && rt_scan->IsColorAliasProtected(alias_addr) &&
+                 resolved_protected_color.Contains(alias_addr))
+                    ? pred_rt_overrides_
+                    : rt_aliases_;
+            if (auto it = alias_map.find(alias_addr); it != alias_map.end()) {
               tex = it->second.texture;
             }
           } else if (draw.tex_keys[i] != 0u) {
             if (auto it = texture_cache_.find(draw.tex_keys[i]); it != texture_cache_.end() &&
                 it->second.dimension == NativeTextureDimension::k2D) {
               tex = it->second.texture;
-              it->second.last_used_frame = current_frame;
+              if (!is_predicted) {
+                it->second.last_used_frame = current_frame;
+              }
             }
           }
           if (!tex) {
@@ -5836,12 +6214,14 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
 
         SDL_DrawGPUPrimitives(pass, draw.vertex_count, 1u, draw.first_vertex, 0u);
-        stats_.draws_executed += 1u;
+        if (!is_predicted) {
+          stats_.draws_executed += 1u;
+          if (draw.shader_kind == NativeShaderKind::kYuvVideo) {
+            stats_.yuv_draws_executed += 1u;
+          }
+        }
         if (active_rt == main_color_) {
           drew_to_main_color = true;
-        }
-        if (draw.shader_kind == NativeShaderKind::kYuvVideo) {
-          stats_.yuv_draws_executed += 1u;
         }
         break;
       }
@@ -5888,7 +6268,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
             index_buf_offset = it->second.offset;
             first_index = 0u;
             draw_count = draw.index_count;
-            it->second.last_used_frame = current_frame;
+            if (!is_predicted) {
+              it->second.last_used_frame = current_frame;
+            }
           } else {
             break;
           }
@@ -6019,7 +6401,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                 sz = (slot.byte_size > 0u && slot.byte_size <= it->second.size) ? slot.byte_size
                                                                                  : it->second.size;
                 em = static_cast<uint32_t>(slot.endian & 3u);
-                it->second.last_used_frame = current_frame;
+                if (!is_predicted) {
+                  it->second.last_used_frame = current_frame;
+                }
               }
             } else if (slot.byte_size > 0u && inline_3d_vb_uploaded && inline_3d_vb_) {
               const uint32_t in_off = slot.inline_offset;
@@ -6054,23 +6438,37 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           uint32_t h = 1u;
           uint32_t d = 1u;
           if (tb.is_depth_alias && tb.rt_alias != 0u && expected == NativeTextureDimension::k2D) {
-            if (auto it = depth_aliases_.find(tb.rt_alias);
-                it != depth_aliases_.end() && it->second.texture) {
+            auto& alias_map =
+                (is_predicted && rt_scan && rt_scan->IsDepthAliasProtected(tb.rt_alias) &&
+                 resolved_protected_depth.Contains(tb.rt_alias))
+                    ? pred_depth_overrides_
+                    : depth_aliases_;
+            if (auto it = alias_map.find(tb.rt_alias);
+                it != alias_map.end() && it->second.texture) {
               tex = it->second.texture;
               // Keep guest-space texel dims so unnormalized texel coords & offsets stay resolution-independent.
               w = (tb.dims[0] > 0u) ? tb.dims[0] : it->second.width;
               h = (tb.dims[1] > 0u) ? tb.dims[1] : it->second.height;
               d = 1u;
-              it->second.last_used_frame = current_frame;
+              if (!is_predicted) {
+                it->second.last_used_frame = current_frame;
+              }
             }
           } else if (tb.rt_alias != 0u && expected == NativeTextureDimension::k2D) {
-            if (auto it = rt_aliases_.find(tb.rt_alias);
-                it != rt_aliases_.end() && it->second.texture) {
+            auto& alias_map =
+                (is_predicted && rt_scan && rt_scan->IsColorAliasProtected(tb.rt_alias) &&
+                 resolved_protected_color.Contains(tb.rt_alias))
+                    ? pred_rt_overrides_
+                    : rt_aliases_;
+            if (auto it = alias_map.find(tb.rt_alias);
+                it != alias_map.end() && it->second.texture) {
               tex = it->second.texture;
               w = (tb.dims[0] > 0u) ? tb.dims[0] : it->second.width;
               h = (tb.dims[1] > 0u) ? tb.dims[1] : it->second.height;
               d = 1u;
-              it->second.last_used_frame = current_frame;
+              if (!is_predicted) {
+                it->second.last_used_frame = current_frame;
+              }
             }
           } else if (tb.tex_key != 0u) {
             if (auto it = texture_cache_.find(tb.tex_key);
@@ -6080,7 +6478,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               w = it->second.width;
               h = it->second.height;
               d = it->second.depth_or_layers;
-              it->second.last_used_frame = current_frame;
+              if (!is_predicted) {
+                it->second.last_used_frame = current_frame;
+              }
             }
           }
           if (!tex) {
@@ -6309,7 +6709,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         // Push VS b0 (sparse-packed or trimmed float4 c[N]) and b1 (VsMeta).
         float stage_c0_scratch[kVsConstMaxFloats];
         auto push_stage_c0 = [&](bool is_vs, const Tier2ShaderEntry* shader_entry,
-                                 uint32_t const_offset, uint32_t const_count) {
+                                 uint32_t const_offset, uint32_t const_count,
+                                 const float* override_ptr, uint32_t override_avail_floats,
+                                 uint32_t cache_offset_key) {
           const uint32_t max_floats = is_vs ? kVsConstMaxFloats : kPsConstMaxFloats;
           const uint32_t need_floats =
               std::clamp<uint32_t>(shader_entry->const_vec4_count * 4u, 64u, max_floats);
@@ -6318,6 +6720,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
               shader_entry->uncompacted_const_vec4_count * 4u, 64u, max_floats);
           const uint32_t uncompacted_bytes =
               uncompacted_floats * static_cast<uint32_t>(sizeof(float));
+
+          const uint32_t effective_src_off =
+              (cache_offset_key != UINT32_MAX) ? cache_offset_key : const_offset;
 
           bool& has_c0 = is_vs ? pass_state.has_vs_c0 : pass_state.has_ps_c0;
           uint64_t& cached_shader_id =
@@ -6333,14 +6738,17 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           // O(1) short-circuit before repacking/memcmp when the exact same shader + const_pool
           // slice was just pushed inside this pass.
           if (has_c0 && cached_shader_id == shader_entry->shader_id &&
-              cached_src_off == const_offset && cached_src_cnt == const_count &&
+              cached_src_off == effective_src_off && cached_src_cnt == const_count &&
               cached_bytes == need_bytes) {
             return;
           }
 
           const float* src_ptr = nullptr;
           uint32_t avail_floats = 0u;
-          if (const_count > 0u && const_offset < d3d.const_pool.size()) {
+          if (override_ptr != nullptr) {
+            src_ptr = override_ptr;
+            avail_floats = override_avail_floats;
+          } else if (const_count > 0u && const_offset < d3d.const_pool.size()) {
             src_ptr = d3d.const_pool.data() + const_offset;
             avail_floats = static_cast<uint32_t>(
                 std::min<size_t>(const_count, d3d.const_pool.size() - const_offset));
@@ -6368,7 +6776,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           if (has_c0 && cached_bytes == need_bytes &&
               std::memcmp(cached_data, push_ptr, need_bytes) == 0) {
             cached_shader_id = shader_entry->shader_id;
-            cached_src_off = const_offset;
+            cached_src_off = effective_src_off;
             cached_src_cnt = const_count;
             return;
           }
@@ -6379,15 +6787,31 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           }
           std::memcpy(cached_data, push_ptr, need_bytes);
           cached_shader_id = shader_entry->shader_id;
-          cached_src_off = const_offset;
+          cached_src_off = effective_src_off;
           cached_src_cnt = const_count;
           cached_bytes = need_bytes;
           has_c0 = true;
-          stats_.pushed_const_bytes += need_bytes;
-          stats_.uncompacted_const_bytes += uncompacted_bytes;
+          if (!is_predicted) {
+            stats_.pushed_const_bytes += need_bytes;
+            stats_.uncompacted_const_bytes += uncompacted_bytes;
+          }
         };
 
-        push_stage_c0(true, vs_entry, draw.vs_const_offset, draw.vs_const_count);
+        const float* vs_override_ptr = nullptr;
+        uint32_t vs_override_avail = 0u;
+        uint32_t vs_cache_off_key = UINT32_MAX;
+        if (pred_patch != nullptr && entry.index < pred_patch->draw_override_offset.size()) {
+          const uint32_t override_off = pred_patch->draw_override_offset[entry.index];
+          if (override_off != UINT32_MAX && override_off < pred_patch->patched_const_pool.size()) {
+            vs_override_ptr = pred_patch->patched_const_pool.data() + override_off;
+            vs_override_avail = static_cast<uint32_t>(std::min<size_t>(
+                draw.vs_const_count, pred_patch->patched_const_pool.size() - override_off));
+            // Bit 31 tags patched offsets (guaranteed < 0x80000000u) to prevent aliasing real ones.
+            vs_cache_off_key = 0x80000000u | override_off;
+          }
+        }
+        push_stage_c0(true, vs_entry, draw.vs_const_offset, draw.vs_const_count, vs_override_ptr,
+                      vs_override_avail, vs_cache_off_key);
         if (!pass_state.has_vs_meta ||
             std::memcmp(&pass_state.last_vs_meta, &vs_meta, sizeof(vs_meta)) != 0) {
           SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
@@ -6397,7 +6821,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
         if (!depth_only && ps_entry) {
           // Push PS b0 (sparse-packed or trimmed float4 c[N]) and b1 (PsMeta).
-          push_stage_c0(false, ps_entry, draw.ps_const_offset, draw.ps_const_count);
+          push_stage_c0(false, ps_entry, draw.ps_const_offset, draw.ps_const_count, nullptr, 0u,
+                        UINT32_MAX);
           if (!pass_state.has_ps_meta ||
               std::memcmp(&pass_state.last_ps_meta, &ps_meta, sizeof(ps_meta)) != 0) {
             SDL_PushGPUFragmentUniformData(cmd, 1u, &ps_meta, static_cast<Uint32>(sizeof(ps_meta)));
@@ -6443,7 +6868,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         } else {
           SDL_DrawGPUPrimitives(pass, draw_count, 1u, 0u, 0u);
         }
-        stats_.draws_3d_executed += 1u;
+        if (!is_predicted) {
+          stats_.draws_3d_executed += 1u;
+        }
         if (pass_color && active_rt == main_color_) {
           drew_to_main_color = true;
         }
@@ -6458,76 +6885,16 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   }
 
   end_pass();
-
-  // Execute current-frame evictions strictly after all render passes close so no in-pass handle
-  // is released, and even if a mid-frame descriptor split returned !cmd.
-  for (const EvictResourceCmd& ev : frame.evictions) {
-    ExecuteEviction(ev);
-  }
-  for (const EvictResourceCmd& ev : post_evictions) {
-    ExecuteEviction(ev);
-  }
-  post_evictions.clear();
-  DrainPendingShaderEvictions();
-  EnforceCacheCaps(current_frame);
-  MaybeSchedulePeriodicPipelineManifestFlush();
-
-  if (frame.front_buffer_addr != 0u && rt_aliases_.contains(frame.front_buffer_addr)) {
-    present_alias_addr_ = frame.front_buffer_addr;
-  } else if (last_full_color_resolve_alias != 0u &&
-             rt_aliases_.contains(last_full_color_resolve_alias)) {
-    present_alias_addr_ = last_full_color_resolve_alias;
-  } else if (drew_to_main_color && color_resolves_count == 0u && frame.front_buffer_addr == 0u) {
-    present_alias_addr_ = 0u;
-  }
-  stats_.frames_executed = current_frame;
-  if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
-    stats_.max_frame_upload_us = cur_frame_upload_us_;
-  }
-  if (cur_frame_pso_pre_us_ > stats_.max_frame_pso_pre_us) {
-    stats_.max_frame_pso_pre_us = cur_frame_pso_pre_us_;
-  }
-  const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now() - exec_t0)
-                                .count();
-  if (exec_elapsed > 0) {
-    const uint64_t us = static_cast<uint64_t>(exec_elapsed);
-    stats_.exec_cpu_us_total += us;
-    if (us > stats_.exec_max_us) {
-      stats_.exec_max_us = us;
-      stats_.worst_frame_upload_us = cur_frame_upload_us_;
-      stats_.worst_frame_pso_pre_us = cur_frame_pso_pre_us_;
-      stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
-      stats_.worst_frame_shader_us = cur_frame_shader_us_;
-      stats_.worst_frame_pso_us = cur_frame_pso_us_;
-    }
-    if (us >= kFrameSpikeThresholdUs) {
-      stats_.exec_spikes_gt16ms += 1u;
-    }
-    if (ShouldLogSlowFrame(us, logged_slow_frames_)) {
-      logged_slow_frames_ += 1u;
-      const NativeShaderCacheStats sc_now = shader_cache_.GetStats();
-      REXLOG_INFO(
-          "[doa4][NATIVE] slow frame {}: exec_ms={:.2f} upload_ms={:.2f} "
-          "pre_ms={:.2f}(ps_jobs={} vs_jobs={}) pso_pre_ms={:.2f} sh_ms={:.2f} pso_ms={:.2f}(+{}) "
-          "cache_delta_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f} hit:+{} miss:+{}",
-          current_frame, static_cast<double>(us) * 1e-3,
-          static_cast<double>(cur_frame_upload_us_) * 1e-3,
-          static_cast<double>(cur_frame_precompile_us_) * 1e-3, cur_frame_ps_jobs_,
-          cur_frame_vs_jobs_, static_cast<double>(cur_frame_pso_pre_us_) * 1e-3,
-          static_cast<double>(cur_frame_shader_us_) * 1e-3,
-          static_cast<double>(cur_frame_pso_us_) * 1e-3, cur_frame_psos_created_,
-          static_cast<double>(sc_now.translate_us - frame_sc_start.translate_us) * 1e-3,
-          static_cast<double>(sc_now.compile_us - frame_sc_start.compile_us) * 1e-3,
-          static_cast<double>(sc_now.disk_read_us - frame_sc_start.disk_read_us) * 1e-3,
-          sc_now.cache_hits - frame_sc_start.cache_hits,
-          sc_now.cache_misses - frame_sc_start.cache_misses);
-    }
-  }
-  stats_.exec_frames_timed += 1u;
+  out_drew_to_main_color = drew_to_main_color;
+  out_color_resolves_count = color_resolves_count;
+  out_last_full_color_resolve_alias = last_full_color_resolve_alias;
 }
 
 Doa4NativeBackend::PresentSource Doa4NativeBackend::ResolvePresentSource() const noexcept {
+  if (pred_present_override_.texture != nullptr && pred_present_override_.width > 0u &&
+      pred_present_override_.height > 0u) {
+    return pred_present_override_;
+  }
   PresentSource src{};
   if (!main_color_ || render_w_ == 0u || render_h_ == 0u) {
     return src;
