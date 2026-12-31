@@ -664,4 +664,485 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
   }
 }
 
+inline constexpr double kNextTickGuardMs = 2.0;
+inline constexpr int64_t kNextTickGuardNs = 2000000LL;
+inline constexpr int64_t kTickDurationNs = 16666667LL;
+
+struct NativeBudgetConfig {
+  double tick_ms = 1000.0 / 60.0;
+  double margin_one_ms = 0.8;
+  double margin_multi_ms = 1.8;
+  double next_tick_guard_ms = kNextTickGuardMs;
+  double rise_alpha = 0.35;
+  double fall_alpha = 0.10;
+  double skip_decay = 0.99;
+  double acquire_stall_threshold_ms = 2.0;
+  uint32_t stall_cooldown_ticks = 4u;
+  uint32_t multi_backoff_ticks = 120u;
+  uint32_t multi_backoff_max_ticks = 600u;
+  uint32_t multi_level_decay_ticks = 120u;
+  uint32_t late_streak_threshold = 2u;
+  uint32_t late_cooldown_ticks = 30u;
+  uint32_t late_cooldown_max_ticks = 240u;
+  uint32_t probe_interval = 60u;
+  double multi_cpu_limit_ms = 2.5;
+  uint32_t multi_cpu_streak_threshold = 4u;
+  uint32_t rollback_window_swaps = 30u;
+  uint32_t rollback_stepdown_count = 3u;
+  uint32_t rollback_storm_count = 8u;
+  uint32_t rollback_cooldown_ticks = 20u;
+};
+
+// Fence-driven adaptive headroom guard for SDL_GPU (no hardware timestamp queries).
+// Mirrors rex::gpu::unlocked::BudgetGuard's asymmetric EWMA, exponential backoff, miss window,
+// CPU-recording guard, and rollback-drain ring semantics, extended up to kMaxNativeExtraPasses (5).
+class NativeBudgetGuard {
+ public:
+  explicit NativeBudgetGuard(NativeBudgetConfig cfg = {}) noexcept : cfg_(cfg) {}
+
+  void Reset() noexcept {
+    have_real_ = false;
+    have_pred_ = false;
+    have_pred_cpu_ = false;
+    real_est_ms_ = 0.0;
+    pred_est_ms_ = 0.0;
+    pred_cpu_est_ms_ = 0.0;
+    skipped_streak_ = 0u;
+    cooldown_ = 0u;
+    last_extra_ = 1u;
+    max_extra_cap_ = kMaxNativeExtraPasses;
+    multi_backoff_ = 0u;
+    multi_backoff_level_ = 0u;
+    multi_failed_extra_ = 0u;
+    multi_steady_ticks_ = 0u;
+    multi_unproven_ = false;
+    consecutive_late_ticks_ = 0u;
+    consecutive_heavy_cpu_ticks_ = 0u;
+    late_backoff_level_ = 0u;
+    ClearMisses();
+    ClearRollbackDrains();
+  }
+
+  void OnSceneEnter() noexcept { Reset(); }
+
+  void ObserveRealFrame(double real_cpu_ms, double real_fence_wall_ms) noexcept {
+    if (!IsValidMs(real_cpu_ms) || !IsValidMs(real_fence_wall_ms)) {
+      return;
+    }
+    const double total_ms = std::min(real_cpu_ms + real_fence_wall_ms, cfg_.tick_ms * 2.0);
+    if (!have_real_) {
+      real_est_ms_ = total_ms;
+      have_real_ = true;
+      return;
+    }
+    UpdateEwma(real_est_ms_, total_ms);
+  }
+
+  void ObservePredFrame(double pred_cpu_ms,
+                        double pred_fence_wall_ms,
+                        uint32_t extra_count) noexcept {
+    bool updated_any = false;
+    if (IsValidMs(pred_fence_wall_ms)) {
+      const double clamped_wall = std::min(pred_fence_wall_ms, cfg_.tick_ms * 2.0);
+      if (!have_pred_) {
+        pred_est_ms_ = clamped_wall;
+        have_pred_ = true;
+      } else {
+        UpdateEwma(pred_est_ms_, clamped_wall);
+      }
+      updated_any = true;
+    }
+    if (IsValidMs(pred_cpu_ms)) {
+      const double clamped_cpu = std::min(pred_cpu_ms, cfg_.tick_ms * 2.0);
+      if (!have_pred_cpu_) {
+        pred_cpu_est_ms_ = clamped_cpu;
+        have_pred_cpu_ = true;
+      } else {
+        UpdateEwma(pred_cpu_est_ms_, clamped_cpu);
+      }
+      updated_any = true;
+
+      const uint32_t count = (extra_count == 0u) ? 1u : std::min(extra_count, kMaxNativeExtraPasses);
+      if (count <= 1u || count > max_extra_cap_) {
+        consecutive_heavy_cpu_ticks_ = 0u;
+      } else if (pred_cpu_ms > cfg_.multi_cpu_limit_ms) {
+        ++consecutive_heavy_cpu_ticks_;
+        const bool unproven_over = multi_unproven_ && count == max_extra_cap_;
+        if (unproven_over || consecutive_heavy_cpu_ticks_ >= cfg_.multi_cpu_streak_threshold) {
+          StepDownMulti(count);
+          consecutive_heavy_cpu_ticks_ = 0u;
+        }
+      } else {
+        consecutive_heavy_cpu_ticks_ = 0u;
+      }
+    }
+    if (updated_any) {
+      skipped_streak_ = 0u;
+    }
+  }
+
+  void NoteSubmittedExtra(uint32_t extra_count) noexcept {
+    last_extra_ = (extra_count == 0u) ? 1u : std::min(extra_count, kMaxNativeExtraPasses);
+    if (multi_backoff_ > 0u) {
+      --multi_backoff_;
+      if (multi_backoff_ == 0u && max_extra_cap_ < kMaxNativeExtraPasses) {
+        ++max_extra_cap_;
+        multi_unproven_ = true;
+        if (max_extra_cap_ < kMaxNativeExtraPasses) {
+          multi_backoff_ = cfg_.multi_backoff_ticks;
+        }
+      }
+    }
+  }
+
+  void NoteTickPacing(uint32_t extra_count,
+                      uint32_t presented_count,
+                      uint32_t late_or_dropped_count,
+                      uint32_t gpu_busy_skips) noexcept {
+    if (extra_count == 0u) {
+      return;
+    }
+    const uint32_t count = std::min(extra_count, kMaxNativeExtraPasses);
+    const uint32_t unpresented = (presented_count < count) ? (count - presented_count) : 0u;
+    const uint64_t reported_misses =
+        static_cast<uint64_t>(late_or_dropped_count) + static_cast<uint64_t>(gpu_busy_skips);
+    const uint32_t missed =
+        static_cast<uint32_t>(std::min<uint64_t>(reported_misses, static_cast<uint64_t>(unpresented)));
+    if (count > 1u) {
+      consecutive_late_ticks_ = 0u;
+      if (missed == 0u && presented_count >= count) {
+        late_backoff_level_ = 0u;
+      }
+      if (NoteMisses(count, missed)) {
+        ++late_bumps_;
+      }
+      return;
+    }
+    if (missed == 0u) {
+      if (presented_count > 0u) {
+        consecutive_late_ticks_ = 0u;
+        late_backoff_level_ = 0u;
+      }
+      return;
+    }
+    ++consecutive_late_ticks_;
+    if (late_backoff_level_ > 0u || consecutive_late_ticks_ >= cfg_.late_streak_threshold) {
+      ++late_bumps_;
+      consecutive_late_ticks_ = 0u;
+      const uint32_t shift = std::min<uint32_t>(late_backoff_level_, 4u);
+      const uint32_t scaled = cfg_.late_cooldown_ticks << shift;
+      const uint32_t backoff = std::min<uint32_t>(scaled, cfg_.late_cooldown_max_ticks);
+      cooldown_ = std::max(cooldown_, backoff);
+      if (late_backoff_level_ < 4u) {
+        ++late_backoff_level_;
+      }
+    }
+  }
+
+  void NoteRealFrameAcquireStall(double acquire_ms) noexcept {
+    if (!IsValidMs(acquire_ms) || !(acquire_ms >= cfg_.acquire_stall_threshold_ms)) {
+      return;
+    }
+    ++stall_bumps_;
+    const uint32_t effective_extra = std::min(last_extra_, max_extra_cap_);
+    if (effective_extra > 1u) {
+      StepDownMulti(effective_extra);
+      return;
+    }
+    cooldown_ = std::max(cooldown_, cfg_.stall_cooldown_ticks);
+    const double clamped_acquire = std::min(acquire_ms, cfg_.tick_ms * 2.0);
+    if (have_pred_) {
+      pred_est_ms_ = std::min(pred_est_ms_ + clamped_acquire * 0.5, cfg_.tick_ms * 2.0);
+    } else {
+      pred_est_ms_ = std::max(pred_est_ms_,
+                              cfg_.tick_ms - cfg_.margin_one_ms - cfg_.next_tick_guard_ms);
+      have_pred_ = true;
+    }
+  }
+
+  void NoteRollbackDrain(uint32_t current_swap, uint32_t target_extra) noexcept {
+    if (target_extra == 0u) {
+      return;
+    }
+    rb_swaps_[rb_next_] = current_swap;
+    rb_next_ = (rb_next_ + 1u) % kRollbackRing;
+    if (rb_count_ < kRollbackRing) {
+      ++rb_count_;
+    }
+    uint32_t recent = 0u;
+    for (uint32_t i = 0u; i < rb_count_; ++i) {
+      if ((current_swap - rb_swaps_[i]) <= cfg_.rollback_window_swaps) {
+        ++recent;
+      }
+    }
+    const uint32_t effective_cap = std::min(max_extra_cap_, target_extra);
+    if (effective_cap > 1u) {
+      if (recent >= cfg_.rollback_stepdown_count) {
+        ++rollback_bumps_;
+        StepDownMulti(effective_cap);
+        ClearRollbackDrains();
+      }
+    } else {
+      if (recent >= cfg_.rollback_storm_count) {
+        ++rollback_bumps_;
+        cooldown_ = std::max(cooldown_, cfg_.rollback_cooldown_ticks);
+        ClearRollbackDrains();
+      }
+    }
+  }
+
+  void NoteSkipped() noexcept {
+    ++skips_;
+    if (cooldown_ > 0u) {
+      --cooldown_;
+    } else {
+      ++skipped_streak_;
+    }
+    if (have_pred_) {
+      const double floor_ms = have_real_ ? real_est_ms_ * 0.75 : 0.5;
+      pred_est_ms_ = std::max(floor_ms, pred_est_ms_ * cfg_.skip_decay);
+    }
+  }
+
+  uint32_t AllowedExtraPasses(uint32_t target_extra) const noexcept {
+    const uint32_t clamped_target = std::min(target_extra, kMaxNativeExtraPasses);
+    if (clamped_target == 0u || cooldown_ > 0u) {
+      return 0u;
+    }
+    if (!have_real_ || !have_pred_) {
+      if (have_real_ &&
+          real_est_ms_ * 1.85 + cfg_.margin_one_ms + cfg_.next_tick_guard_ms > cfg_.tick_ms) {
+        return 0u;
+      }
+      return 1u;
+    }
+    const double pred_cost = std::max(EstimatedPredTotalMs(), 0.25);
+    const double avail_one =
+        cfg_.tick_ms - cfg_.margin_one_ms - cfg_.next_tick_guard_ms - real_est_ms_;
+    if (pred_cost <= avail_one) {
+      const uint32_t capped_target = std::min(clamped_target, max_extra_cap_);
+      if (capped_target <= 1u) {
+        return 1u;
+      }
+      const double avail_multi =
+          cfg_.tick_ms - cfg_.margin_multi_ms - cfg_.next_tick_guard_ms - real_est_ms_;
+      if (pred_cost > avail_multi) {
+        return 1u;
+      }
+      const double fit = std::floor(avail_multi / pred_cost);
+      const uint32_t total = (fit >= 1.0) ? static_cast<uint32_t>(fit) : 1u;
+      return std::min(capped_target, total);
+    }
+    if (cfg_.probe_interval > 0u && skipped_streak_ >= cfg_.probe_interval && avail_one >= 1.5) {
+      return 1u;
+    }
+    return 0u;
+  }
+
+  double EstimatedPredTotalMs() const noexcept {
+    if (have_pred_ && have_pred_cpu_) {
+      return pred_est_ms_ + pred_cpu_est_ms_;
+    }
+    if (have_pred_) {
+      return pred_est_ms_;
+    }
+    if (have_pred_cpu_) {
+      return pred_cpu_est_ms_;
+    }
+    if (have_real_) {
+      return std::max(real_est_ms_, 2.0);
+    }
+    return 4.0;
+  }
+
+  uint32_t max_extra_cap() const noexcept { return max_extra_cap_; }
+  double real_est_ms() const noexcept { return real_est_ms_; }
+  double pred_est_ms() const noexcept { return pred_est_ms_; }
+  double pred_cpu_est_ms() const noexcept { return pred_cpu_est_ms_; }
+  uint32_t cooldown() const noexcept { return cooldown_; }
+  uint64_t skips() const noexcept { return skips_; }
+  uint64_t stall_bumps() const noexcept { return stall_bumps_; }
+  uint64_t late_bumps() const noexcept { return late_bumps_; }
+  uint64_t rollback_bumps() const noexcept { return rollback_bumps_; }
+
+ private:
+  static bool IsValidMs(double ms) noexcept { return ms >= 0.0 && std::isfinite(ms); }
+
+  void UpdateEwma(double& est, double sample) const noexcept {
+    const double alpha = (sample > est) ? cfg_.rise_alpha : cfg_.fall_alpha;
+    est += alpha * (sample - est);
+  }
+
+  bool NoteMisses(uint32_t count, uint32_t missed) noexcept {
+    if (count > max_extra_cap_) {
+      return false;
+    }
+    const uint8_t share = static_cast<uint8_t>((missed * kAllMissed) / count);
+    miss_sum_ += static_cast<uint32_t>(share) - static_cast<uint32_t>(misses_[miss_next_]);
+    misses_[miss_next_] = share;
+    miss_next_ = (miss_next_ + 1u) % kMissWindow;
+    const bool failed_again = multi_unproven_ && count == max_extra_cap_ && missed == count;
+    if (failed_again || miss_sum_ * 3u >= kMissWindow * kAllMissed) {
+      StepDownMulti(count);
+      return true;
+    }
+    if (count == max_extra_cap_) {
+      multi_unproven_ = false;
+    }
+    if (multi_backoff_level_ > 0u && count >= multi_failed_extra_ &&
+        ++multi_steady_ticks_ >= cfg_.multi_level_decay_ticks) {
+      multi_steady_ticks_ = 0u;
+      --multi_backoff_level_;
+    }
+    return false;
+  }
+
+  void StepDownMulti(uint32_t failed_extra) noexcept {
+    max_extra_cap_ = (failed_extra > 1u) ? (failed_extra - 1u) : 1u;
+    const uint32_t shift = std::min<uint32_t>(multi_backoff_level_, 4u);
+    const uint32_t scaled = cfg_.multi_backoff_ticks << shift;
+    multi_backoff_ =
+        std::max(multi_backoff_, std::min<uint32_t>(scaled, cfg_.multi_backoff_max_ticks));
+    if (multi_backoff_level_ < 4u) {
+      ++multi_backoff_level_;
+    }
+    multi_failed_extra_ = failed_extra;
+    multi_steady_ticks_ = 0u;
+    multi_unproven_ = false;
+    ClearMisses();
+  }
+
+  void ClearMisses() noexcept {
+    misses_.fill(0u);
+    miss_sum_ = 0u;
+    miss_next_ = 0u;
+  }
+
+  void ClearRollbackDrains() noexcept {
+    rb_swaps_.fill(0u);
+    rb_count_ = 0u;
+    rb_next_ = 0u;
+  }
+
+  static constexpr uint32_t kMissWindow = 16u;
+  static constexpr uint32_t kAllMissed = 60u;  // LCM(1..5): exact share for extra_count 1..5
+  static constexpr uint32_t kRollbackRing = 16u;
+
+  NativeBudgetConfig cfg_{};
+  bool have_real_ = false;
+  bool have_pred_ = false;
+  bool have_pred_cpu_ = false;
+  double real_est_ms_ = 0.0;
+  double pred_est_ms_ = 0.0;
+  double pred_cpu_est_ms_ = 0.0;
+  uint32_t skipped_streak_ = 0u;
+  uint32_t cooldown_ = 0u;
+  uint32_t last_extra_ = 1u;
+  uint32_t max_extra_cap_ = kMaxNativeExtraPasses;
+  uint32_t multi_backoff_ = 0u;
+  uint32_t multi_backoff_level_ = 0u;
+  uint32_t multi_failed_extra_ = 0u;
+  uint32_t multi_steady_ticks_ = 0u;
+  bool multi_unproven_ = false;
+  uint32_t consecutive_late_ticks_ = 0u;
+  uint32_t consecutive_heavy_cpu_ticks_ = 0u;
+  std::array<uint8_t, kMissWindow> misses_{};
+  uint32_t miss_sum_ = 0u;
+  uint32_t miss_next_ = 0u;
+  std::array<uint32_t, kRollbackRing> rb_swaps_{};
+  uint32_t rb_count_ = 0u;
+  uint32_t rb_next_ = 0u;
+  uint32_t late_backoff_level_ = 0u;
+  uint64_t skips_ = 0u;
+  uint64_t stall_bumps_ = 0u;
+  uint64_t late_bumps_ = 0u;
+  uint64_t rollback_bumps_ = 0u;
+};
+
+enum class NativeSlotDecision : uint8_t {
+  kWait = 0,
+  kPresentNow,
+  kSkipBusyGpu,
+  kSkipLate,
+  kPreemptedByReal,
+  kCancelPastGuard,
+};
+
+struct NativeSlotEvalInput {
+  bool has_pending_real_frame = false;
+  bool rollback_cancelled = false;
+  bool prev_pred_fence_pending = false;
+  bool real_fence_pending = false;
+  int64_t now_ns = 0;
+  int64_t real_swap_ns = 0;
+  int64_t slot_target_ns = 0;
+  int64_t slot_latest_ns = 0;
+  int64_t est_pred_total_ns = 0;
+};
+
+constexpr NativeSlotDecision DecidePredictedSlotAction(const NativeSlotEvalInput& in) noexcept {
+  if (in.has_pending_real_frame || in.rollback_cancelled) {
+    return NativeSlotDecision::kPreemptedByReal;
+  }
+  const int64_t est = (in.est_pred_total_ns > 0) ? in.est_pred_total_ns : 0;
+  constexpr int64_t kGuardBudgetNs = kTickDurationNs - kNextTickGuardNs;
+  if (est >= kGuardBudgetNs) {
+    return NativeSlotDecision::kCancelPastGuard;
+  }
+  const int64_t elapsed_ns = (in.now_ns >= in.real_swap_ns) ? (in.now_ns - in.real_swap_ns) : 0;
+  if (elapsed_ns > (kGuardBudgetNs - est)) {
+    return NativeSlotDecision::kCancelPastGuard;
+  }
+  if (in.prev_pred_fence_pending) {
+    return NativeSlotDecision::kSkipBusyGpu;
+  }
+  if (in.now_ns < in.slot_target_ns) {
+    return NativeSlotDecision::kWait;
+  }
+  if (in.now_ns > in.slot_latest_ns) {
+    return NativeSlotDecision::kSkipLate;
+  }
+  if (in.real_fence_pending) {
+    return NativeSlotDecision::kWait;
+  }
+  return NativeSlotDecision::kPresentNow;
+}
+
+constexpr float PredictedSlotFraction(uint32_t pass_idx,
+                                      uint32_t extra_count,
+                                      float override_t = 0.0f) noexcept {
+  if (override_t > 0.0f) {
+    return (override_t < 1.0f) ? override_t : 1.0f;
+  }
+  const uint32_t n = (extra_count == 0u) ? 1u : extra_count;
+  const uint32_t idx = (pass_idx < n) ? pass_idx : (n - 1u);
+  return static_cast<float>(idx + 1u) / static_cast<float>(n + 1u);
+}
+
+constexpr int64_t PredictedSlotTargetNs(int64_t anchor_ns,
+                                        uint32_t pass_idx,
+                                        uint32_t extra_count) noexcept {
+  if consteval {
+    const uint32_t n = (extra_count == 0u) ? 1u : extra_count;
+    return anchor_ns + (1000000000LL * static_cast<int64_t>(pass_idx + 1u)) /
+                           static_cast<int64_t>(60u * (n + 1u));
+  } else {
+    return rex::gpu::unlocked::SlotTarget(anchor_ns, pass_idx, extra_count,
+                                          rex::gpu::unlocked::PaceLimits{1000000000LL});
+  }
+}
+
+constexpr int64_t PredictedSlotLatestNs(int64_t anchor_ns,
+                                        uint32_t pass_idx,
+                                        uint32_t extra_count) noexcept {
+  if consteval {
+    const uint32_t n = (extra_count == 0u) ? 1u : extra_count;
+    return anchor_ns + (1000000000LL * static_cast<int64_t>(2u * pass_idx + 3u)) /
+                           static_cast<int64_t>(120u * (n + 1u));
+  } else {
+    return rex::gpu::unlocked::SlotLatest(anchor_ns, pass_idx, extra_count,
+                                          rex::gpu::unlocked::PaceLimits{1000000000LL});
+  }
+}
+
 }  // namespace doa4::native_render

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -31,13 +32,19 @@ using doa4::native_render::BuildNativePredictedPlan;
 using doa4::native_render::ClearCmd;
 using doa4::native_render::ComputeNativeTargetExtraPasses;
 using doa4::native_render::ComputePredRegUsedMask;
+using doa4::native_render::DecidePredictedSlotAction;
 using doa4::native_render::Draw2DCmd;
 using doa4::native_render::Draw3DCmd;
 using doa4::native_render::kMaxNativeExtraPasses;
 using doa4::native_render::kNativeCameraCutThreshold;
 using doa4::native_render::kNativeDrawStepThreshold;
+using doa4::native_render::kNextTickGuardMs;
+using doa4::native_render::kNextTickGuardNs;
 using doa4::native_render::kPredXenosRegIndices;
+using doa4::native_render::kTickDurationNs;
 using doa4::native_render::Native3DFrameData;
+using doa4::native_render::NativeBudgetConfig;
+using doa4::native_render::NativeBudgetGuard;
 using doa4::native_render::NativeCaptureSlot;
 using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
@@ -46,8 +53,13 @@ using doa4::native_render::NativePredConstPatch;
 using doa4::native_render::NativePredictedPlan;
 using doa4::native_render::NativePresentMode;
 using doa4::native_render::NativePrimTopology;
+using doa4::native_render::NativeSlotDecision;
+using doa4::native_render::NativeSlotEvalInput;
 using doa4::native_render::NativeStatefulRtScan;
 using doa4::native_render::PatchDrawConstantsForFraction;
+using doa4::native_render::PredictedSlotFraction;
+using doa4::native_render::PredictedSlotLatestNs;
+using doa4::native_render::PredictedSlotTargetNs;
 using doa4::native_render::ResolveCmd;
 using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::ShouldStandDownForNativeVsync;
@@ -56,8 +68,11 @@ using rex::gpu::unlocked::CameraScratch;
 using rex::gpu::unlocked::DrawConsts;
 using rex::gpu::unlocked::kNoPartner;
 using rex::gpu::unlocked::kPredRegCount;
+using rex::gpu::unlocked::PaceLimits;
 using rex::gpu::unlocked::PairScratch;
 using rex::gpu::unlocked::Rate;
+using rex::gpu::unlocked::SlotLatest;
+using rex::gpu::unlocked::SlotTarget;
 using rex::gpu::unlocked::StandDown;
 
 void FillIdentityCam(float out[16], float tx) {
@@ -522,6 +537,378 @@ void TestAnalyzeFrameStatefulRts() {
   }
 }
 
+void TestDecidePredictedSlotActionLatencyInvariants() {
+  static_assert(kNextTickGuardMs == 2.0);
+  static_assert(kNextTickGuardNs == 2000000LL);
+  static_assert(kTickDurationNs == 16666667LL);
+  static_assert(PredictedSlotTargetNs(1000LL, 0u, 1u) == 1000LL + 8333333LL);
+  static_assert(PredictedSlotLatestNs(1000LL, 0u, 1u) == 1000LL + 12500000LL);
+  static_assert(DecidePredictedSlotAction(NativeSlotEvalInput{
+                    .now_ns = 8333333LL,
+                    .real_swap_ns = 0LL,
+                    .slot_target_ns = 8333333LL,
+                    .slot_latest_ns = 12500000LL,
+                    .est_pred_total_ns = 1500000LL,
+                }) == NativeSlotDecision::kPresentNow);
+
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 1u), 0.5f));
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 0u), 0.5f));
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 3u), 0.25f));
+  CHECK(ApproxEq(PredictedSlotFraction(1u, 3u), 0.5f));
+  CHECK(ApproxEq(PredictedSlotFraction(2u, 3u), 0.75f));
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 5u), 1.0f / 6.0f));
+  CHECK(ApproxEq(PredictedSlotFraction(4u, 5u), 5.0f / 6.0f));
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 3u, 0.42f), 0.42f));
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 3u, 1.5f), 1.0f));
+  CHECK(ApproxEq(PredictedSlotFraction(0u, 3u, std::numeric_limits<float>::infinity()), 1.0f));
+
+  const PaceLimits ns_limits{1000000000LL};
+  const int64_t anchor = 123456789LL;
+  for (uint32_t extra = 1u; extra <= kMaxNativeExtraPasses; ++extra) {
+    for (uint32_t idx = 0u; idx < extra; ++idx) {
+      CHECK(PredictedSlotTargetNs(anchor, idx, extra) == SlotTarget(anchor, idx, extra, ns_limits));
+      CHECK(PredictedSlotLatestNs(anchor, idx, extra) == SlotLatest(anchor, idx, extra, ns_limits));
+    }
+  }
+  CHECK(PredictedSlotTargetNs(anchor, 0u, 0u) == SlotTarget(anchor, 0u, 0u, ns_limits));
+  CHECK(PredictedSlotLatestNs(anchor, 0u, 0u) == SlotLatest(anchor, 0u, 0u, ns_limits));
+
+  const int64_t swap_ns = 1000000000LL;
+  const int64_t target_ns = PredictedSlotTargetNs(swap_ns, 0u, 1u);
+  const int64_t latest_ns = PredictedSlotLatestNs(swap_ns, 0u, 1u);
+  auto base_in = [&]() {
+    NativeSlotEvalInput in{};
+    in.now_ns = target_ns;
+    in.real_swap_ns = swap_ns;
+    in.slot_target_ns = target_ns;
+    in.slot_latest_ns = latest_ns;
+    in.est_pred_total_ns = 1500000LL;
+    return in;
+  };
+
+  // Real frame pending always preempts even at exact target with ready fences.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.has_pending_real_frame = true;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPreemptedByReal);
+  }
+  // Rollback cancellation always preempts.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.rollback_cancelled = true;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPreemptedByReal);
+  }
+  // Pre-tick guard boundary: exact fit passes, +1 ns cancels.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.est_pred_total_ns = 2000000LL;
+    in.now_ns = swap_ns + kTickDurationNs - kNextTickGuardNs - in.est_pred_total_ns;
+    in.slot_latest_ns = in.now_ns + 1000000LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
+    in.now_ns += 1LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
+  }
+  // Overflow-safe extreme estimate cancels instead of wrapping signed int64.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.est_pred_total_ns = std::numeric_limits<int64_t>::max();
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
+  }
+  // 1-deep fence gate: previous predicted fence still pending skips immediately.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.prev_pred_fence_pending = true;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kSkipBusyGpu);
+  }
+  // Before slot_target_ns -> wait.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.now_ns = target_ns - 1LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kWait);
+  }
+  // After slot_latest_ns -> skip late.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.now_ns = latest_ns + 1LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kSkipLate);
+  }
+  // Real fence pending inside [slot_target_ns, slot_latest_ns] -> wait (non-blocking retry).
+  {
+    NativeSlotEvalInput in = base_in();
+    in.real_fence_pending = true;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kWait);
+    in.now_ns = latest_ns;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kWait);
+    in.now_ns = latest_ns + 1LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kSkipLate);
+  }
+  // All clear inside [slot_target_ns, slot_latest_ns] -> present now.
+  {
+    NativeSlotEvalInput in = base_in();
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
+    in.now_ns = (target_ns + latest_ns) / 2LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
+    in.now_ns = latest_ns;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
+  }
+}
+
+void TestNativeBudgetGuardRampAndStepDown() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  // 1) Cold start returns 1 extra pass (never jumps straight to 3 or 5), ignores non-finite/negative inputs.
+  {
+    NativeBudgetGuard g;
+    CHECK(g.max_extra_cap() == kMaxNativeExtraPasses);
+    CHECK(g.AllowedExtraPasses(0u) == 0u);
+    CHECK(g.AllowedExtraPasses(3u) == 1u);
+    CHECK(g.AllowedExtraPasses(5u) == 1u);
+    g.ObserveRealFrame(nan, -1.0);
+    g.ObservePredFrame(inf, nan, 1u);
+    g.NoteRealFrameAcquireStall(nan);
+    g.NoteRealFrameAcquireStall(inf);
+    CHECK(g.real_est_ms() == 0.0);
+    CHECK(g.pred_est_ms() == 0.0);
+    CHECK(g.pred_cpu_est_ms() == 0.0);
+    CHECK(g.stall_bumps() == 0u);
+    CHECK(g.AllowedExtraPasses(5u) == 1u);
+  }
+
+  // 2) Fast GPU ramps cleanly to 3 and 5 extra passes.
+  {
+    NativeBudgetGuard g;
+    g.ObserveRealFrame(0.5, 1.0);  // total = 1.5 ms
+    g.ObservePredFrame(0.4, 1.2, 1u);
+    CHECK(std::fabs(g.real_est_ms() - 1.5) < 1e-6);
+    CHECK(std::fabs(g.pred_est_ms() - 1.2) < 1e-6);
+    CHECK(std::fabs(g.pred_cpu_est_ms() - 0.4) < 1e-6);
+    CHECK(std::fabs(g.EstimatedPredTotalMs() - 1.6) < 1e-6);
+    CHECK(g.AllowedExtraPasses(3u) == 3u);
+    CHECK(g.AllowedExtraPasses(5u) == 5u);
+  }
+
+  // 3) Heavy iGPU stands down to 0, then recovers / periodic probe fires after probe_interval skips.
+  {
+    NativeBudgetGuard g;
+    g.ObserveRealFrame(0.0, 9.0);
+    g.ObservePredFrame(0.0, 8.0, 1u);
+    CHECK(g.AllowedExtraPasses(3u) == 0u);
+    // Drop real to 4.0 ms; should leave headroom to run again.
+    for (int i = 0; i < 40; ++i) {
+      g.ObserveRealFrame(0.0, 4.0);
+    }
+    CHECK(g.AllowedExtraPasses(3u) >= 1u);
+
+    // Explicit periodic probe check: keep pred_est above avail_one across 59 skips so only probe fires at 60.
+    NativeBudgetGuard gp;
+    NativeBudgetConfig cfg{};
+    cfg.probe_interval = 60u;
+    gp = NativeBudgetGuard(cfg);
+    gp.ObserveRealFrame(0.0, 5.5);  // avail_one = 16.667 - 0.8 - 2.0 - 5.5 = 8.367 ms (>= 1.5)
+    gp.ObservePredFrame(0.0, 16.0, 1u);  // 16.0 * 0.99^60 = 8.755 > 8.367
+    for (uint32_t i = 0u; i < 60u; ++i) {
+      CHECK(gp.AllowedExtraPasses(3u) == 0u);
+      gp.NoteSkipped();
+    }
+    CHECK(gp.skips() == 60u);
+    CHECK(gp.AllowedExtraPasses(3u) == 1u);
+  }
+
+  // 4) Sustained misses in 16-tick window step down 5->4->3->2->1, plus single-pass late cooldown.
+  {
+    NativeBudgetGuard g;
+    g.ObserveRealFrame(0.4, 1.1);
+    g.ObservePredFrame(0.4, 1.2, 1u);
+    for (uint32_t expected_cap = 4u; expected_cap >= 1u; --expected_cap) {
+      const uint32_t submitted = expected_cap + 1u;
+      bool stepped = false;
+      for (int i = 0; i < 16; ++i) {
+        g.NoteTickPacing(submitted, 0u, submitted, 0u);
+        if (g.max_extra_cap() == expected_cap) {
+          stepped = true;
+          break;
+        }
+      }
+      CHECK(stepped);
+      CHECK(g.max_extra_cap() == expected_cap);
+    }
+    CHECK(g.late_bumps() == 4u);
+
+    // Inclusive vs disjoint gpu_busy_skips check: 16 ticks of (extra=3, presented=2, late=1, busy=1)
+    // means only 1 unpresented per tick (1/3), hitting step-down cleanly on tick 16, not prematurely.
+    NativeBudgetGuard gb;
+    gb.ObserveRealFrame(0.4, 1.1);
+    gb.ObservePredFrame(0.4, 1.2, 1u);
+    for (int i = 0; i < 15; ++i) {
+      gb.NoteTickPacing(3u, 2u, 1u, 1u);
+    }
+    CHECK(gb.max_extra_cap() == 5u);
+    gb.NoteTickPacing(3u, 2u, 1u, 1u);
+    CHECK(gb.max_extra_cap() == 2u);
+
+    // Single-pass late streak: 1 late tick tolerated, 2nd triggers cooldown=30, next late doubles to 60.
+    NativeBudgetGuard gl;
+    gl.NoteTickPacing(1u, 0u, 1u, 0u);
+    CHECK(gl.cooldown() == 0u);
+    gl.NoteTickPacing(1u, 0u, 1u, 0u);
+    CHECK(gl.cooldown() == 30u);
+    CHECK(gl.late_bumps() == 1u);
+    CHECK(gl.AllowedExtraPasses(1u) == 0u);
+    while (gl.cooldown() > 0u) {
+      gl.NoteSkipped();
+    }
+    gl.NoteTickPacing(1u, 0u, 1u, 0u);
+    CHECK(gl.cooldown() == 60u);
+    CHECK(gl.late_bumps() == 2u);
+  }
+
+  // 5) NoteRealFrameAcquireStall steps down 5->4->3->2->1 with exponential backoff, cooldown at cap 1.
+  {
+    NativeBudgetGuard g;
+    g.ObserveRealFrame(0.4, 1.1);
+    g.ObservePredFrame(0.4, 1.2, 1u);
+    g.NoteSubmittedExtra(5u);
+    g.NoteRealFrameAcquireStall(1.5);  // below 2.0 ms threshold
+    CHECK(g.max_extra_cap() == 5u);
+    CHECK(g.stall_bumps() == 0u);
+
+    g.NoteRealFrameAcquireStall(4.0);
+    CHECK(g.max_extra_cap() == 4u);
+    g.NoteSubmittedExtra(4u);
+    g.NoteRealFrameAcquireStall(4.0);
+    CHECK(g.max_extra_cap() == 3u);
+    g.NoteSubmittedExtra(3u);
+    g.NoteRealFrameAcquireStall(4.0);
+    CHECK(g.max_extra_cap() == 2u);
+    g.NoteSubmittedExtra(2u);
+    g.NoteRealFrameAcquireStall(4.0);
+    CHECK(g.max_extra_cap() == 1u);
+    CHECK(g.cooldown() == 0u);
+    g.NoteSubmittedExtra(1u);
+    g.NoteRealFrameAcquireStall(4.0);
+    CHECK(g.max_extra_cap() == 1u);
+    CHECK(g.cooldown() > 0u);
+    CHECK(g.stall_bumps() == 5u);
+    CHECK(g.AllowedExtraPasses(5u) == 0u);
+
+    // Verify exponential backoff duration progression: 120 -> 240 -> 480 -> 600 (clamped).
+    NativeBudgetGuard gb;
+    gb.NoteSubmittedExtra(5u);
+    gb.NoteRealFrameAcquireStall(4.0);
+    CHECK(gb.max_extra_cap() == 4u);
+    for (int i = 0; i < 119; ++i) {
+      gb.NoteSubmittedExtra(4u);
+    }
+    CHECK(gb.max_extra_cap() == 4u);
+    gb.NoteSubmittedExtra(4u);
+    CHECK(gb.max_extra_cap() == 5u);
+
+    gb.NoteSubmittedExtra(5u);
+    gb.NoteRealFrameAcquireStall(4.0);
+    CHECK(gb.max_extra_cap() == 4u);
+    for (int i = 0; i < 239; ++i) {
+      gb.NoteSubmittedExtra(4u);
+    }
+    CHECK(gb.max_extra_cap() == 4u);
+    gb.NoteSubmittedExtra(4u);
+    CHECK(gb.max_extra_cap() == 5u);
+
+    // Step down twice more (levels 2 -> 3 -> 4), verifying cap at 600 ticks.
+    gb.NoteSubmittedExtra(5u);
+    gb.NoteRealFrameAcquireStall(4.0);  // level 2 -> 480
+    for (int i = 0; i < 480; ++i) {
+      gb.NoteSubmittedExtra(4u);
+    }
+    CHECK(gb.max_extra_cap() == 5u);
+    gb.NoteSubmittedExtra(5u);
+    gb.NoteRealFrameAcquireStall(4.0);  // level 3 -> 600 (clamped from 960)
+    for (int i = 0; i < 599; ++i) {
+      gb.NoteSubmittedExtra(4u);
+    }
+    CHECK(gb.max_extra_cap() == 4u);
+    gb.NoteSubmittedExtra(4u);
+    CHECK(gb.max_extra_cap() == 5u);
+  }
+
+  // 6) Sustained pred_cpu_ms = 3.2 ms (> 2.5 ms) for 4 ticks steps down multi-pass cap, never below 1.
+  {
+    NativeBudgetGuard g;
+    g.ObserveRealFrame(0.4, 1.1);
+    g.ObservePredFrame(0.4, 1.0, 1u);
+    for (int i = 0; i < 3; ++i) {
+      g.ObservePredFrame(3.2, 1.0, 5u);
+    }
+    CHECK(g.max_extra_cap() == 5u);
+    g.ObservePredFrame(3.2, 1.0, 5u);
+    CHECK(g.max_extra_cap() == 4u);
+
+    for (uint32_t cur = 4u; cur >= 2u; --cur) {
+      for (int i = 0; i < 4; ++i) {
+        g.ObservePredFrame(3.2, 1.0, cur);
+      }
+      CHECK(g.max_extra_cap() == cur - 1u);
+    }
+    for (int i = 0; i < 8; ++i) {
+      g.ObservePredFrame(3.2, 1.0, 1u);
+    }
+    CHECK(g.max_extra_cap() == 1u);
+    CHECK(g.cooldown() == 0u);
+  }
+
+  // 7) NoteRollbackDrain: 2 ignored, 3 steps down, wrap-safe subtraction, 8 at cap 1 triggers cooldown.
+  {
+    NativeBudgetGuard g;
+    g.NoteRollbackDrain(10u, 5u);
+    g.NoteRollbackDrain(20u, 5u);
+    CHECK(g.max_extra_cap() == 5u);
+    CHECK(g.rollback_bumps() == 0u);
+    g.NoteRollbackDrain(40u, 5u);  // 40 - 10 == 30 (inclusive window) -> 3 in window
+    CHECK(g.max_extra_cap() == 4u);
+    CHECK(g.rollback_bumps() == 1u);
+
+    // Wrap-safe swap subtraction across UINT32_MAX -> 1.
+    const uint32_t near_max = std::numeric_limits<uint32_t>::max() - 2u;
+    g.NoteRollbackDrain(near_max, 4u);
+    g.NoteRollbackDrain(near_max + 2u, 4u);
+    g.NoteRollbackDrain(1u, 4u);
+    CHECK(g.max_extra_cap() == 3u);
+    CHECK(g.rollback_bumps() == 2u);
+
+    // Force down to cap 1, then verify 7 rollbacks do not cool down and 8th triggers cooldown=20.
+    g.NoteRollbackDrain(100u, 3u);
+    g.NoteRollbackDrain(101u, 3u);
+    g.NoteRollbackDrain(102u, 3u);
+    g.NoteRollbackDrain(103u, 2u);
+    g.NoteRollbackDrain(104u, 2u);
+    g.NoteRollbackDrain(105u, 2u);
+    CHECK(g.max_extra_cap() == 1u);
+    for (uint32_t i = 0u; i < 7u; ++i) {
+      g.NoteRollbackDrain(200u + i, 5u);
+      CHECK(g.cooldown() == 0u);
+    }
+    g.NoteRollbackDrain(207u, 5u);
+    CHECK(g.cooldown() == 20u);
+    CHECK(g.AllowedExtraPasses(5u) == 0u);
+  }
+
+  // 8) OnSceneEnter() resets learned estimates, caps, and cooldown cleanly.
+  {
+    NativeBudgetGuard g;
+    g.ObserveRealFrame(0.5, 9.0);
+    g.ObservePredFrame(3.2, 8.0, 5u);
+    g.NoteSubmittedExtra(5u);
+    g.NoteRealFrameAcquireStall(4.0);
+    g.OnSceneEnter();
+    CHECK(g.max_extra_cap() == kMaxNativeExtraPasses);
+    CHECK(g.real_est_ms() == 0.0);
+    CHECK(g.pred_est_ms() == 0.0);
+    CHECK(g.pred_cpu_est_ms() == 0.0);
+    CHECK(g.cooldown() == 0u);
+    CHECK(g.AllowedExtraPasses(5u) == 1u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -530,6 +917,8 @@ int main() {
   TestPredictPlanAndSharedConstOffsetNoConflict();
   TestCameraCutDrawStepDampAndFallback();
   TestAnalyzeFrameStatefulRts();
+  TestDecidePredictedSlotActionLatencyInvariants();
+  TestNativeBudgetGuardRampAndStepDown();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
