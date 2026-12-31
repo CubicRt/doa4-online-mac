@@ -107,11 +107,15 @@ void TestVsyncStanddownAndTargetExtraPasses() {
   CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kImmediate, 360.0f) == 5u);
   CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kImmediate, 500.0f) == 5u);
 
-  // VSync-only high-Hz display clamping.
+  // VSync-only high-Hz display clamping (including NTSC fractional 119.88 / 239.76 Hz).
   CHECK(ComputeNativeTargetExtraPasses(Rate::k240, NativePresentMode::kVsync, 120.0f) == 1u);
+  CHECK(ComputeNativeTargetExtraPasses(Rate::k240, NativePresentMode::kVsync, 119.88f) == 1u);
+  CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kVsync, 119.88f) == 1u);
   CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kVsync, 120.0f) == 1u);
   CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kVsync, 144.0f) == 1u);
   CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kVsync, 180.0f) == 2u);
+  CHECK(ComputeNativeTargetExtraPasses(Rate::kUnlocked, NativePresentMode::kVsync, 239.76f) == 3u);
+  CHECK(ComputeNativeTargetExtraPasses(Rate::k240, NativePresentMode::kVsync, 239.76f) == 3u);
   CHECK(ComputeNativeTargetExtraPasses(Rate::k240, NativePresentMode::kVsync, 60.0f) == 0u);
 }
 
@@ -348,6 +352,71 @@ void TestCameraCutDrawStepDampAndFallback() {
     const float d3_cam_tx =
         patch.patched_const_pool[static_cast<size_t>(patch.draw_override_offset[3]) + 24u * 4u];
     CHECK(ApproxEq(d3_cam_tx, 2.0f + 0.5f * (2.0f - 1.0f)));
+  }
+
+  // 3) Mismatched `used` masks within a group across N-2, N-1, N must not cause bogus reversal
+  //    damping from inactive registers that were non-zero in one tick and zeroed in another.
+  //    Here cn == pn == 1 so PairByConstants pairs by occurrence even though `used` differs:
+  //    - active c50.x moves steadily +0.5 -> +1.0 -> +1.5 (non-reversing, dot > 0)
+  //    - inactive c51.x is used ONLY in tick N-1 with value 10.0f (0 in N-2 and N), which would
+  //      contribute (0 - 10) * (10 - 0) = -100 to a naive 16-float group dot product!
+  {
+    Native3DFrameData p2_d3d{}, p_d3d{}, c_d3d{};
+    p2_d3d.const_pool.assign(kFloats, 0.0f);
+    p_d3d.const_pool.assign(kFloats, 0.0f);
+    c_d3d.const_pool.assign(kFloats, 0.0f);
+
+    float cam[16]{};
+    FillIdentityCam(cam, 0.0f);
+    WriteMat4(p2_d3d.const_pool, 0u, 21u, cam);
+    WriteMat4(p_d3d.const_pool, 0u, 21u, cam);
+    WriteMat4(c_d3d.const_pool, 0u, 21u, cam);
+
+    p2_d3d.const_pool[50u * 4u] = 0.5f;
+    p_d3d.const_pool[50u * 4u] = 1.0f;
+    c_d3d.const_pool[50u * 4u] = 1.5f;
+    p_d3d.const_pool[51u * 4u] = 10.0f;  // Only marked used in prev (tick N-1).
+
+    p2_d3d.draws_3d.push_back(make_draw(30u, 12u, 0u));
+    p_d3d.draws_3d.push_back(make_draw(30u, 12u, 0u));
+    c_d3d.draws_3d.push_back(make_draw(30u, 12u, 0u));
+
+    auto meta_c50_only = [](const Draw3DCmd& draw, uint64_t& vs, uint64_t& ps, uint32_t& used) {
+      vs = draw.vs_handle;
+      ps = draw.ps_handle;
+      used = 0xFu | (1u << 4u);  // c21..c24 + c50 only
+    };
+    auto meta_c50_c51 = [](const Draw3DCmd& draw, uint64_t& vs, uint64_t& ps, uint32_t& used) {
+      vs = draw.vs_handle;
+      ps = draw.ps_handle;
+      used = 0xFu | (3u << 4u);  // c21..c24 + c50 + c51
+    };
+
+    NativeCaptureSlot p2_slot{}, p_slot{}, c_slot{};
+    BuildNativeCaptureSlot(1u, p2_d3d, meta_c50_only, p2_slot);
+    BuildNativeCaptureSlot(2u, p_d3d, meta_c50_c51, p_slot);
+    BuildNativeCaptureSlot(3u, c_d3d, meta_c50_only, c_slot);
+
+    PairScratch ps{};
+    CameraScratch cs{};
+    std::vector<DrawConsts> vc, vp;
+    std::vector<uint32_t> prev_partners = {0u};
+    std::vector<uint32_t> cur_partners;
+    NativePredictedPlan plan{};
+    BuildNativePredictedPlan(c_slot, p_slot, &p2_slot, prev_partners, 0.25, ps, cs, vc, vp,
+                             cur_partners, plan);
+
+    CHECK(plan.status == StandDown::kNone);
+    CHECK(plan.draws.size() == 1u);
+    CHECK(plan.draws[0].rows == (0xFu | (1u << 4u)));
+    CHECK(ApproxEq(plan.draws[0].group_damp[1], 1.0f));
+
+    NativePredConstPatch patch{};
+    PatchDrawConstantsForFraction(0.5f, c_d3d, c_slot, p_slot, plan, patch);
+    CHECK(patch.draw_override_offset[0] != UINT32_MAX);
+    const float pred_c50_x =
+        patch.patched_const_pool[static_cast<size_t>(patch.draw_override_offset[0]) + 50u * 4u];
+    CHECK(ApproxEq(pred_c50_x, 1.5f + 0.5f * (1.5f - 1.0f)));
   }
 }
 

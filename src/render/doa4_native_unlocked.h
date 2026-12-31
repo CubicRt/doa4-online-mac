@@ -69,7 +69,8 @@ inline uint32_t ComputeNativeTargetExtraPasses(rex::gpu::unlocked::Rate rate,
   if (std::isfinite(display_hz) && display_hz >= 60.0f) {
     const float max_hz = 60.0f * static_cast<float>(kMaxNativeExtraPasses + 1u);
     const float clamped_hz = std::min(display_hz, max_hz);
-    const uint32_t mult = static_cast<uint32_t>(clamped_hz / 60.0f);
+    const float rounded_hz = std::floor(clamped_hz + 1.0f);
+    const uint32_t mult = static_cast<uint32_t>(rounded_hz / 60.0f);
     hz_extra = (mult > 1u) ? (mult - 1u) : 0u;
   }
   if (mode == NativePresentMode::kVsync) {
@@ -392,12 +393,35 @@ inline void BuildNativePredictedPlan(
             const uint32_t pp = prev_partners[partner];
             if (pp != rex::gpu::unlocked::kNoPartner && pp < prev2->draws.size()) {
               for (uint32_t g = 0u; g < rex::gpu::unlocked::kPredGroupCount; ++g) {
-                const uint32_t gmask = 0xFu << (g * 4u);
+                const uint32_t gbase = g * 4u;
+                const uint32_t gmask = 0xFu << gbase;
                 const uint32_t group_rows = dp.rows & gmask;
-                if (group_rows != 0u && (prev2->draws[pp].used & group_rows) == group_rows) {
+                if (group_rows == 0u || (prev2->draws[pp].used & group_rows) != group_rows) {
+                  continue;
+                }
+                if (group_rows == gmask) {
                   dp.group_damp[g] = static_cast<float>(rex::gpu::unlocked::DampFor(
                       cur.draws[i].regs + g * 16u, prev.draws[partner].regs + g * 16u,
                       prev2->draws[pp].regs + g * 16u, 16u, damp));
+                } else {
+                  float n_buf[16]{};
+                  float p_buf[16]{};
+                  float pp_buf[16]{};
+                  size_t packed = 0u;
+                  for (uint32_t r = 0u; r < 4u; ++r) {
+                    if ((group_rows & (1u << (gbase + r))) == 0u) {
+                      continue;
+                    }
+                    const size_t src_off = static_cast<size_t>(gbase + r) * 4u;
+                    std::memcpy(n_buf + packed, &cur.draws[i].regs[src_off], 4u * sizeof(float));
+                    std::memcpy(p_buf + packed, &prev.draws[partner].regs[src_off],
+                                4u * sizeof(float));
+                    std::memcpy(pp_buf + packed, &prev2->draws[pp].regs[src_off],
+                                4u * sizeof(float));
+                    packed += 4u;
+                  }
+                  dp.group_damp[g] = static_cast<float>(
+                      rex::gpu::unlocked::DampFor(n_buf, p_buf, pp_buf, packed, damp));
                 }
               }
             }
