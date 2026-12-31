@@ -5227,6 +5227,132 @@ void TestAyaneVaySkDNeckReal() {
   CKF(seen == 3, "checked %d of 3 vay_sk_d skirt colours (c0, c2, c4)", seen);
 }
 
+// kX046 (proto-4h): HangMaps must only apply to cloth-written vertices on the pelvis object, never to rigid non-cloth
+// panties sharing that object (whether in another decl like vay_sk_d or unwritten meshes in the same decl like vks_on_o
+// and the Chinese dresses). Otherwise HangMaps lifts the crotch panty vertices above the pelvis skin, causing skin to
+// poke through the crotch.
+void TestHangVertsPantiesNoPokeThroughReal() {
+  const std::string disc = GetEnvStr("DOA4_SUITCONV_DISC"), game = GetEnvStr("DOA4_SUITCONV_GAME_DIR");
+  if (disc.empty() || game.empty()) {
+    std::printf("hang_verts_panties_no_poke_through: SKIPPED (DOA4_SUITCONV_DISC / DOA4_SUITCONV_GAME_DIR unset)\n");
+    return;
+  }
+  Group("hang_verts_panties_no_poke_through");
+  std::string err;
+  const auto set = InputSet::Open(disc, game, CheckedDiscEntries(), CheckedGameEntries(), &err);
+  CKF(set != nullptr, "InputSet::Open failed: %s", err.c_str());
+  if (!set) return;
+  const std::set<std::string_view> designs{"vay_sk_d", "vks_on_o", "vks_on_p", "vhe_on_r",
+                                           "vcr_on_u", "vle_on_i", "vtn_on_s"};
+  std::set<std::string_view> checked;
+  for (const SuitRecipe& s : Suits()) {
+    if (!designs.count(s.design) || s.colour != 0) continue;
+    if (checked.count(s.design)) continue;
+    checked.insert(s.design);
+    const GirlRecipe* girl = FindGirl(s.girl);
+    CK(girl != nullptr);
+    if (!girl) continue;
+    const SuitInputs in = ReadSuitInputs(*set, s, *girl);
+    ConvertFailure f;
+    const auto r = ConvertSuit(s, *girl, in, Level::kX046, nullptr, nullptr, &f);
+    CKF(r.has_value(), "%s c0 kX046 converted (%s: %s)", s.design, f.stage.c_str(), f.what.c_str());
+    if (!r) continue;
+    auto cat = std::make_shared<const core::Bytes>(r->cat);
+    const core::Model m = core::LoadModel(s.design, r->tpr, cat);
+    const int64_t pelvis_oid = core::ChannelMapOf(m).out.At(0x9002);
+    const tpr::ObjGeo& g = m.geo.at(static_cast<size_t>(pelvis_oid));
+    CKF(g.decls.size() >= 2, "%s pelvis obj %lld has %zu decls (expected >= 2)", s.design,
+        static_cast<long long>(pelvis_oid), g.decls.size());
+    if (g.decls.size() < 2) continue;
+
+    // Collect every vertex (decl_index, vertex_index) written by cloth on pelvis_oid in the converted .cat.
+    std::set<std::pair<size_t, uint32_t>> cloth_written;
+    const be::Reader crd(r->cat);
+    static const char kMc[] = "MULTI_CLOTH";
+    for (size_t pos = 0;;) {
+      const auto it = std::search(r->cat.begin() + static_cast<std::ptrdiff_t>(pos), r->cat.end(), kMc, kMc + 11);
+      if (it == r->cat.end()) break;
+      const int64_t mc = it - r->cat.begin();
+      pos = static_cast<size_t>(mc) + 11;
+      const uint32_t n = crd.U32(mc + 0x18), ctab = crd.U32(mc + 0x1C);
+      for (uint32_t ci = 0; ci < n; ++ci) {
+        const int64_t co = mc + crd.U32(mc + ctab + 4 * ci);
+        const int64_t gw = co + crd.U32(co + 0x30);
+        if (static_cast<int64_t>(crd.U32(gw + 0x18)) != pelvis_oid) continue;
+        const uint32_t nwrite = crd.U32(gw + 0x24);
+        int64_t p = gw + crd.U32(gw + 0x14);
+        for (uint32_t seen = 0; seen < nwrite; p += 4) {
+          const uint32_t w = crd.U32(p);
+          if (w & 0x80000000u) continue;
+          const size_t dk = (w >> 24) & 0x7Fu;
+          const uint32_t off = w & 0xFFFFFFu;
+          if (dk < g.decls.size() && g.decls[dk].Stride() > 0 && (off % g.decls[dk].Stride()) == 0)
+            cloth_written.insert({dk, off / g.decls[dk].Stride()});
+          ++seen;
+        }
+      }
+    }
+    const uint32_t sec8 = r->cat.size() >= 12 ? crd.U32(8) : 0;
+    if (sec8 != 0) {
+      size_t k2 = 0;
+      for (uint64_t p = sec8; p + 8 <= r->cat.size() && r->cat[p] != 0xFF; p += 8) {
+        if (r->cat[p] != 2) continue;
+        const sheet::Kind2Sheet sh = sheet::DecodeSheet(r->cat, k2++);
+        if (static_cast<int64_t>(sh.obj) != pelvis_oid) continue;
+        for (uint32_t w : sh.map_words) {
+          if (w == 0xFFFFFFFFu) break;
+          const size_t dk = (w >> 24) & 0x7Fu;
+          const uint32_t off = w & 0xFFFFFEu;
+          if (dk < g.decls.size() && g.decls[dk].Stride() > 0 && (off % g.decls[dk].Stride()) == 0)
+            cloth_written.insert({dk, off / g.decls[dk].Stride()});
+        }
+      }
+    }
+    CKF(!cloth_written.empty(), "%s pelvis obj %lld has cloth-written vertices", s.design,
+        static_cast<long long>(pelvis_oid));
+
+    const be::Reader rd(m.x.data);
+    auto min_crotch_y = [&](size_t di, bool skip_cloth, int* count_out) {
+      const tpr::Decl& dc = g.decls[di];
+      const auto [vb_base, vb_sz] = tpr::BufSpan(m.vbs.at(dc.Vb()));
+      (void)vb_sz;
+      uint16_t pos_off = 0;
+      for (const auto& e : dc.elems)
+        if (e.a == 0 && e.e == 0 && e.f == 0) pos_off = e.b;
+      double min_y = 1e9;
+      int cnt = 0;
+      for (uint32_t j = 0; j < dc.head[5]; ++j) {
+        if (skip_cloth && cloth_written.count({di, j})) continue;
+        const int64_t o = int64_t(vb_base) + int64_t(j) * dc.Stride() + pos_off;
+        const double x = rd.F32(o), y = rd.F32(o + 4);
+        if (std::fabs(x) < 0.025) {
+          min_y = (std::min)(min_y, y);
+          ++cnt;
+        }
+      }
+      if (count_out) *count_out = cnt;
+      return min_y;
+    };
+
+    int skin_cnt = 0;
+    const double skin_min_y = min_crotch_y(0, false, &skin_cnt);
+    double panty_min_y = 1e9;
+    int panty_cnt = 0;
+    for (size_t di = 1; di < g.decls.size(); ++di) {
+      int c = 0;
+      const double y = min_crotch_y(di, true, &c);
+      panty_cnt += c;
+      if (c > 0) panty_min_y = (std::min)(panty_min_y, y);
+    }
+    CKF(skin_cnt > 0 && panty_cnt > 0, "%s crotch vertex counts skin=%d panty=%d", s.design, skin_cnt, panty_cnt);
+    // The rigid panty gusset must sit below (outside) the pelvis skin at the crotch centerline, not lifted above it.
+    CKF(panty_min_y < skin_min_y,
+        "%s (%s) crotch panty_min_y=%.5f must be < skin_min_y=%.5f (delta=%.5f m; >0 means skin pokes through)",
+        s.design, s.girl, panty_min_y, skin_min_y, panty_min_y - skin_min_y);
+  }
+  CKF(checked.size() == designs.size(), "checked %zu of %zu hang_objs panty designs", checked.size(), designs.size());
+}
+
 // Review Focus #5 (Wave 2 Task 1): kind-1 chain typ == 1 AABB collider bounds in PortShapes.
 void TestChainPortShapeType1Box() {
   Group("chain_port_shape_type1_box");
@@ -7516,6 +7642,113 @@ void TestHangMaps() {
   CKF(std::fabs(base.At(2)(core::Vec3{0.0, 0.70, 0.0})[1] - 0.69) < 1e-12, "base y %.6f", base.At(2)(core::Vec3{0.0, 0.70, 0.0})[1]);
 }
 
+// kX046 (proto-4h): Context::hang_verts selects hang_maps per (obj_id, decl_index, vertex_index) inside DecodePart.
+// Unwritten vertices in the same decl AND vertices in another decl of the same pelvis object stay on base_maps.
+void TestHangVertsPerVertexSelection() {
+  Group("hang_verts_per_vertex");
+  core::Model body, ref;
+  core::PyDict<int64_t, int64_t> chan2id;
+  int64_t next = 100;
+  auto joint = [&](int64_t bid, int64_t code, core::Vec3 x2, core::Vec3 d4) {
+    body.joint.Set(bid, x2);
+    chan2id.Set(code, next);
+    ref.joint.Set(next++, d4);
+  };
+  joint(14, 0x9006, {-0.08, 0.90, 0.0}, {-0.084, 0.93, 0.01});
+  joint(33, 0x900C, {0.08, 0.90, 0.0}, {0.084, 0.93, 0.01});
+  joint(17, 0x9007, {-0.08, 0.52, 0.0}, {-0.084, 0.50, 0.01});
+  joint(36, 0x900D, {0.08, 0.48, 0.0}, {0.084, 0.48, 0.01});
+  joint(9, 0x9003, {-0.08, 0.10, 0.0}, {-0.084, 0.10, 0.01});
+  joint(28, 0x9009, {0.08, 0.10, 0.0}, {0.084, 0.10, 0.01});
+  chan2id.Set(0x9002, 2);
+
+  core::Maps base;
+  base.torso = std::make_unique<core::TorsoFit>(
+      core::TorsoFit{0.90, 0.93, 1.40, 1.53, 0.0, 0.01, 0.0, 0.03, 1.05, 1.15, 1.2});
+  core::RetargetMap torso;
+  torso.kind = core::RetargetMap::kTorso;
+  torso.torso = base.torso.get();
+  base.maps.Set(2, torso);
+  const core::Maps hang = core::HangMaps(base, body, ref, chan2id);
+
+  // Synthetic suit with pelvis object 2 having decl 0 (2 verts: v0 cloth, v1 rigid panty) and decl 1 (1 rigid panty vert).
+  // Every vertex sits at local (0, -0.20, 0) + joint (0, 0.90, 0) = world (0, 0.70, 0): base->0.69, hang->0.71.
+  core::Model suit;
+  suit.name = "synth_hang_verts";
+  suit.geo.resize(3);
+  suit.info.resize(3);
+  suit.joint.Set(2, {0.0, 0.90, 0.0});
+  suit.x.data.assign(0x200, 0);
+  auto put_v = [&](size_t off) {
+    be::PackIntoU32(suit.x.data, off + 0, std::bit_cast<uint32_t>(0.0f));
+    be::PackIntoU32(suit.x.data, off + 4, std::bit_cast<uint32_t>(-0.20f));
+    be::PackIntoU32(suit.x.data, off + 8, std::bit_cast<uint32_t>(0.0f));
+  };
+  put_v(0x00);
+  put_v(0x0C);
+  put_v(0x40);
+  put_v(0x4C);
+  auto make_buf = [](uint32_t base_off, uint32_t sz) {
+    core::Bytes b(8, 0);
+    be::PackIntoU32(b, 0, base_off);
+    be::PackIntoU32(b, 4, sz);
+    return b;
+  };
+  suit.vbs = {make_buf(0x00, 24), make_buf(0x40, 24)};
+  suit.ibs = {make_buf(0x100, 0)};
+  auto make_decl = [](uint32_t vb_idx, uint32_t nverts) {
+    tpr::Decl d = StrideDecl(12);
+    d.head[0] = vb_idx;
+    d.head[2] = 0;
+    d.head[3] = 0;
+    d.head[5] = nverts;
+    d.elems = {{0, 0, 0x2A23B9u, 0, 0, 0, 0}, {0xFF, 0, 0xFFFFFFFFu, 0, 0, 0, 0}};
+    return d;
+  };
+  suit.geo[2].decls = {make_decl(0, 2), make_decl(1, 2)};
+  auto make_mesh = [](uint32_t di) {
+    core::Bytes m(0x80, 0);
+    be::PackIntoU32(m, 8, di);
+    return m;
+  };
+  suit.geo[2].meshes = {make_mesh(0), make_mesh(1)};
+  auto make_info_rec = [](uint32_t mi) {
+    core::Bytes r(32, 0);
+    be::PackIntoU32(r, 0, mi);
+    be::PackIntoU32(r, 8, 2);
+    return r;
+  };
+  suit.info[2].infos = {make_info_rec(0), make_info_rec(1)};
+
+  core::IdMap id_map;
+  id_map.Set(2, 2);
+  core::Context ctx;
+  ctx.hang_model = &suit;
+  ctx.hang_maps = &hang;
+  ctx.hang_verts[{2, 0}].insert(0u);  // only (obj 2, decl 0, vert 0) is cloth-written
+
+  core::PartArena arena;
+  const std::vector<core::Part*> parts = core::CollectParts(ctx, arena, suit, id_map, base, 0, chan2id, {});
+  CKF(parts.size() == 2, "got %zu parts (want 2)", parts.size());
+  if (parts.size() == 2) {
+    CKF(parts[0]->verts.size() == 2 && parts[1]->verts.size() == 2, "vert counts %zu, %zu",
+        parts[0]->verts.size(), parts[1]->verts.size());
+    if (parts[0]->verts.size() == 2 && parts[1]->verts.size() == 2) {
+      const core::Vec3 mp{0.0, 0.90 + double(-0.20f), 0.0};
+      const core::Vec3 want_hang = hang.At(2)(mp);
+      const core::Vec3 want_base = base.At(2)(mp);
+      CK(std::fabs(want_hang[1] - want_base[1]) > 0.01);  // maps genuinely diverge below yh2
+      // decl 0 vert 0 (cloth-written): HangMaps
+      CK(parts[0]->verts[0].pos == want_hang);
+      // decl 0 vert 1 (unwritten panty in same decl): base_maps
+      CK(parts[0]->verts[1].pos == want_base);
+      // decl 1 verts (unwritten panty in separate decl on same obj): base_maps
+      CK(parts[1]->verts[0].pos == want_base);
+      CK(parts[1]->verts[1].pos == want_base);
+    }
+  }
+}
+
 // EffectiveRowsAt: every suit keeps its table rows below kX046; from kX046 exactly the ClothFixFor designs change.
 void TestEffectiveRows() {
   Group("effective_rows");
@@ -7776,6 +8009,7 @@ void RunFixesGroups(int* checks, int* failures) {
   TestWave3SheetShapesAndMiniSkirtCoeff();
   TestTorsoFitNeckClamp();
   TestHangMaps();
+  TestHangVertsPerVertexSelection();
   TestEffectiveRows();
   TestNodeTargetChain();
   TestSpecularMapMeans();
@@ -7813,7 +8047,8 @@ void RunFixesGroups(int* checks, int* failures) {
                                  std::pair{"leisheet_vle_sk_h", &TestLeiSheetRealVleSkH},
                                  std::pair{"ayanesheet_guards", &TestAyaneSheetGuards},
                                  std::pair{"ayanesheet_vay_sk_d", &TestAyaneSheetRealVaySkD},
-                                 std::pair{"ayane_vay_sk_d_neck", &TestAyaneVaySkDNeckReal}}) {
+                                 std::pair{"ayane_vay_sk_d_neck", &TestAyaneVaySkDNeckReal},
+                                 std::pair{"hang_verts_panties_no_poke_through", &TestHangVertsPantiesNoPokeThroughReal}}) {
     try {
       fn();
     } catch (const std::exception& e) {

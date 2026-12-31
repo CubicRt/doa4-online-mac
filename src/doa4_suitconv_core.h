@@ -152,11 +152,12 @@ struct Context {
   bool expand = false;                         // EXPAND[0] (--expand-formats)
   std::optional<Bytes> dummy_mesh;             // DUMMY_MESH
   bool mesh_passes = false;                    // MESH_PASSES (--mesh-passes)
-  // kX046: the objects of hang_model in hang_objs (cloth hanging from the pelvis) are placed through hang_maps (HangMaps)
-  // instead of the maps the caller passes. All three unset: no such object.
+  // kX046: the cloth-written vertices of hang_model in hang_verts ({obj_id, decl_index} -> vertex indices) — cloth
+  // hanging from the pelvis — are placed through hang_maps (HangMaps) instead of the maps the caller passes; non-cloth
+  // vertices sharing the same object or decl (e.g. rigid panties under a skirt) stay on base_maps. All three unset: none.
   const struct Model* hang_model = nullptr;
   const struct Maps* hang_maps = nullptr;
-  std::set<int64_t> hang_objs;
+  std::map<std::pair<int64_t, int64_t>, std::set<uint32_t>> hang_verts;
 };
 
 // ---------------------------------------------------------------- skeleton and bone map

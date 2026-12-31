@@ -1060,8 +1060,10 @@ Part* DecodePart(const Context& ctx, PartArena& arena, const Model& model, int64
                  int64_t decl_index, const std::vector<size_t>& meshes, const IdMap* id_map, int64_t owner_doax2,
                  const Maps& base_maps, int64_t tex_offset, const PyDict<int64_t, int64_t>& chan2id,
                  const AttachInfo* attach) {
-  const Maps& maps =
-      ctx.hang_maps && ctx.hang_model == &model && ctx.hang_objs.count(obj_id) ? *ctx.hang_maps : base_maps;
+  const std::set<uint32_t>* hang_set = nullptr;
+  if (ctx.hang_maps && ctx.hang_model == &model) {
+    if (const auto it = ctx.hang_verts.find({obj_id, decl_index}); it != ctx.hang_verts.end()) hang_set = &it->second;
+  }
   Part* p = arena.New();
   p->has_srcv = true;
   const auto& pal16 = Idx(model.info, obj_id).palette;
@@ -1144,6 +1146,7 @@ Part* DecodePart(const Context& ctx, PartArena& arena, const Model& model, int64
     }
   };
   for (uint32_t j = 0; j < nverts; ++j) {
+    const Maps& maps = (hang_set && hang_set->count(j)) ? *ctx.hang_maps : base_maps;
     const int64_t o = static_cast<int64_t>(base) + static_cast<int64_t>(j) * stride;
     const Vec3 lp{rd.F32(o + pos_e[0].b), rd.F32(o + pos_e[0].b + 4), rd.F32(o + pos_e[0].b + 8)};
     Vec3 mp{lp[0] + own2[0], lp[1] + own2[1], lp[2] + own2[2]};
