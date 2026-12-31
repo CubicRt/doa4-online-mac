@@ -263,7 +263,7 @@ static void TestRecipeMatchesPicks() {
         s.design);
   }
   CK(n_port == 87 && n_gen == 8 && n_unstick == 51 && n_fit == 52);  // the sets above across all 367 suits
-  CK(kConverterWord == "proto-4e");  // proto-4d plus Kokoro's vco_cs_i ear fit, so proto-4d and older imports are told to re-import
+  CK(kConverterWord == "proto-4f");  // proto-4e plus Ayane vay_sk_d TopSnap fix, so proto-4e and older imports are told to re-import
 }
 
 // Every converted suit fits the room the running game gives it: her retail body / head-part split (the image's table at

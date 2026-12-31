@@ -1605,6 +1605,132 @@ void TestNeckOpenLoops() {
   CKF(pos_ok, "welded positions equal E's pos (11 rows; row 5 is vertex 7's, the last assigned)");
 }
 
+// Ayane DOAX2 vay_sk_d c0/c2/c4 neck blotch regression (proto-4f): when a suit accessory (such as vay_sk_d's halter
+// neck-tie ribbon, p->model == &suit) is attached to neck_oid with an open loop above the DOAX2 body skin neck's top
+// ring, TopSnap must ignore suit parts so the body neck's top ring still snaps up to the DOA4 head neck piece (and the
+// suit accessory itself is not distorted).
+void TestNeckTopSnapSkipsSuitParts() {
+  Group("neck_top_snap_skips_suit_parts");
+  constexpr int kSegs = 12;
+  constexpr double kPi = 3.141592653589793;
+  auto make_ring_mesh = [](double y_bot, double y_top, double r, std::vector<core::Vec3>* pos,
+                           std::vector<uint16_t>* idx) {
+    pos->clear();
+    idx->clear();
+    for (int i = 0; i < kSegs; ++i) {
+      const double a = 2.0 * kPi * double(i) / double(kSegs);
+      pos->push_back(core::Vec3{r * std::sin(a), y_bot, -r * std::cos(a)});
+      pos->push_back(core::Vec3{r * std::sin(a), y_top, -r * std::cos(a)});
+    }
+    for (int i = 0; i < kSegs; ++i) {
+      const int j = (i + 1) % kSegs;
+      const uint16_t b0 = uint16_t(2 * i), t0 = uint16_t(2 * i + 1);
+      const uint16_t b1 = uint16_t(2 * j), t1 = uint16_t(2 * j + 1);
+      idx->insert(idx->end(), {b0, t0, b1, t1, uint16_t(0xFFFF)});
+    }
+  };
+  auto pack_ib = [](const std::vector<uint16_t>& idx) {
+    tpr::Bytes b;
+    for (uint16_t v : idx) b.push_back(uint8_t(v >> 8)), b.push_back(uint8_t(v));
+    return b;
+  };
+  auto make_mesh_rec = [](uint32_t decl_i, uint32_t st, uint32_t cnt) {
+    tpr::Bytes m(0x20, 0);
+    be::PackIntoU32(m, 8, decl_i);
+    be::PackIntoU32(m, 0x10, st);
+    be::PackIntoU32(m, 0x14, cnt);
+    return m;
+  };
+
+  // Build synthetic DOA4 head neck piece (y in [0.00, 0.055], r = 0.050).
+  std::vector<core::Vec3> hp_pos;
+  std::vector<uint16_t> hp_idx;
+  make_ring_mesh(0.00, 0.055, 0.050, &hp_pos, &hp_idx);
+  core::Model head;
+  head.info.resize(1);
+  head.info[0].palette = {65535};
+  tpr::Bytes vb_bytes;
+  for (const auto& v : hp_pos) {
+    for (int k = 0; k < 3; ++k) {
+      const uint32_t bits = std::bit_cast<uint32_t>(float(v[k]));
+      vb_bytes.push_back(uint8_t(bits >> 24));
+      vb_bytes.push_back(uint8_t(bits >> 16));
+      vb_bytes.push_back(uint8_t(bits >> 8));
+      vb_bytes.push_back(uint8_t(bits));
+    }
+  }
+  const tpr::Bytes ib_bytes = pack_ib(hp_idx);
+  const uint32_t vb_sz = uint32_t(vb_bytes.size());
+  const uint32_t ib_off = (vb_sz + 15u) & ~15u;
+  head.x.data = vb_bytes;
+  head.x.data.resize(ib_off, 0);
+  head.x.data.insert(head.x.data.end(), ib_bytes.begin(), ib_bytes.end());
+  tpr::Bytes vb_desc(8, 0), ib_desc(8, 0);
+  be::PackIntoU32(vb_desc, 0, 0u);
+  be::PackIntoU32(vb_desc, 4, vb_sz);
+  be::PackIntoU32(ib_desc, 0, ib_off);
+  be::PackIntoU32(ib_desc, 4, uint32_t(ib_bytes.size()));
+  head.vbs.push_back(vb_desc);
+  head.ibs.push_back(ib_desc);
+  tpr::ObjGeo hg;
+  tpr::Decl dc;
+  dc.head[1] = 1;
+  dc.head[2] = 0;
+  dc.head[3] = uint32_t(hp_idx.size());
+  dc.head[5] = uint32_t(hp_pos.size());
+  dc.elems.push_back(tpr::DeclElem{0, 0, 0, 0, 0, 0, 0});
+  tpr::Bytes tail(16, 0);
+  be::PackIntoU32(tail, 0, 0u);   // vb index 0
+  be::PackIntoU32(tail, 4, 12u);  // stride 12
+  dc.tails.push_back(tail);
+  hg.decls.push_back(dc);
+  hg.meshes.push_back(make_mesh_rec(0u, 0u, uint32_t(hp_idx.size())));
+  head.geo.push_back(hg);
+
+  // Body skin neck on owner=17 (top open ring at y=0.045, below head top y=0.055) + suit ribbon on owner=17 with a
+  // higher open loop at y=0.060 (inside y_hi + 0.01 = 0.065) that previously stole TopSnap's highest open loop.
+  core::Model body_m, suit_m;
+  std::vector<core::Vec3> body_pos, ribbon_pos;
+  std::vector<uint16_t> body_idx, ribbon_idx;
+  make_ring_mesh(0.00, 0.045, 0.052, &body_pos, &body_idx);
+  make_ring_mesh(0.058, 0.060, 0.056, &ribbon_pos, &ribbon_idx);
+
+  core::Part body_part, ribbon_part;
+  body_part.owner = 17;
+  body_part.model = &body_m;
+  for (const auto& v : body_pos) body_part.verts.push_back(core::Vert{v, {}});
+  body_part.ib = pack_ib(body_idx);
+  body_part.icount = uint32_t(body_idx.size());
+  body_part.meshes.push_back(make_mesh_rec(0u, 0u, uint32_t(body_idx.size())));
+
+  ribbon_part.owner = 17;
+  ribbon_part.model = &suit_m;
+  for (const auto& v : ribbon_pos) ribbon_part.verts.push_back(core::Vert{v, {}});
+  ribbon_part.ib = pack_ib(ribbon_idx);
+  ribbon_part.icount = uint32_t(ribbon_idx.size());
+  ribbon_part.meshes.push_back(make_mesh_rec(0u, 0u, uint32_t(ribbon_idx.size())));
+
+  std::vector<std::optional<core::Object>> objects(18);
+  objects[17] = core::Object{{&body_part, &ribbon_part}, {}};
+  core::PyDict<int64_t, core::Vec3> bind4;
+  bind4.Set(17, core::Vec3{0.0, 0.0, 0.0});
+
+  neck::Cover(objects, bind4, 17, head, &suit_m, true);
+
+  double body_top_min_y = 1e9, body_top_max_y = -1e9;
+  for (int i = 0; i < kSegs; ++i) {
+    const double y = body_part.verts[size_t(2 * i + 1)].pos[1];
+    body_top_min_y = (std::min)(body_top_min_y, y);
+    body_top_max_y = (std::max)(body_top_max_y, y);
+  }
+  CKF(std::fabs(body_top_min_y - 0.056) < 1e-5 && std::fabs(body_top_max_y - 0.056) < 1e-5,
+      "body neck top ring snapped to 0.056 (got [%.6f, %.6f])", body_top_min_y, body_top_max_y);
+  for (size_t i = 0; i < ribbon_part.verts.size(); ++i) {
+    CKF(std::fabs(ribbon_part.verts[i].pos[1] - ribbon_pos[i][1]) < 1e-9,
+        "suit ribbon vertex %zu y unchanged (got %.6f, want %.6f)", i, ribbon_part.verts[i].pos[1], ribbon_pos[i][1]);
+  }
+}
+
 // ---- X040 Task 7a: the chain port (chains::Prep / Build / MergeHead and their seams) on synthetic inputs ----
 // Every expected value below is printed by np_runs/x040/task7/chain_pins.py: the frozen snapshot's chain_port.py (copied,
 // then imported from the copy) run under interpreter E (numpy 1.26.3) on the SAME synthetic fixture that MakeChainFixture
@@ -5035,6 +5161,72 @@ void TestAyaneSheetRealVaySkD() {
   }
 }
 
+void TestAyaneVaySkDNeckReal() {
+  const std::string disc = GetEnvStr("DOA4_SUITCONV_DISC"), game = GetEnvStr("DOA4_SUITCONV_GAME_DIR");
+  if (disc.empty() || game.empty()) {
+    std::printf("ayane_vay_sk_d_neck: SKIPPED (DOA4_SUITCONV_DISC / DOA4_SUITCONV_GAME_DIR unset)\n");
+    return;
+  }
+  Group("ayane_vay_sk_d_neck");
+  std::string err;
+  const auto set = InputSet::Open(disc, game, CheckedDiscEntries(), CheckedGameEntries(), &err);
+  CKF(set != nullptr, "InputSet::Open failed: %s", err.c_str());
+  if (!set) return;
+  int seen = 0;
+  for (const SuitRecipe& s : Suits()) {
+    if (std::string_view(s.design) != "vay_sk_d" || (s.colour != 0 && s.colour != 2 && s.colour != 4)) continue;
+    ++seen;
+    const GirlRecipe* girl = FindGirl(s.girl);
+    CK(girl != nullptr);
+    if (!girl) continue;
+    const SuitInputs in = ReadSuitInputs(*set, s, *girl);
+    ConvertFailure f;
+    const auto r = ConvertSuit(s, *girl, in, Level::kX046, nullptr, nullptr, &f);
+    CKF(r.has_value(), "vay_sk_d c%d kX046 converted (%s: %s)", s.colour, f.stage.c_str(), f.what.c_str());
+    if (!r) continue;
+    const core::Model m = core::LoadModel("vay_sk_d", r->tpr, nullptr);
+    CKF(m.geo.size() > 17 && m.geo[17].decls.size() >= 2, "vay_sk_d c%d geo[17] decls=%zu", s.colour,
+        m.geo.size() > 17 ? m.geo[17].decls.size() : size_t(0));
+    if (m.geo.size() <= 17 || m.geo[17].decls.size() < 2) continue;
+    // decl[0] (body skin neck) must have its top ring snapped upward to DOA4 ayaAA (~0.05597, not unsnapped 0.05503).
+    const tpr::Decl& d0 = m.geo[17].decls[0];
+    const auto [vb0_base, vb0_sz] = tpr::BufSpan(m.vbs.at(d0.Vb()));
+    (void)vb0_sz;
+    uint16_t pos_off = 0;
+    for (const auto& e : d0.elems)
+      if (e.a == 0 && e.e == 0 && e.f == 0) pos_off = e.b;
+    const be::Reader rd(m.x.data);
+    double max_y = -1e9;
+    for (uint32_t j = 0; j < d0.head[5]; ++j) {
+      max_y = (std::max)(max_y, double(rd.F32(int64_t(vb0_base) + int64_t(j) * d0.Stride() + pos_off + 4)));
+    }
+    CKF(max_y >= 0.0559, "vay_sk_d c%d neck decl[0] max_y=%.5f (expected >= 0.0559 after TopSnap)", s.colour, max_y);
+    // The carried aya00 head-piece copy (last decl of geo[17]) must have 0 non-degenerate triangles remaining.
+    const size_t copy_di = m.geo[17].decls.size() - 1;
+    const tpr::Decl& dc = m.geo[17].decls[copy_di];
+    const auto [ib_base, ib_sz] = tpr::BufSpan(m.ibs.at(dc.head[2]));
+    (void)ib_sz;
+    const std::vector<uint16_t> idx = rd.U16s(ib_base, dc.head[3]);
+    int non_degen = 0;
+    for (const auto& mesh : m.geo[17].meshes) {
+      if (core::U32(mesh, 8) != copy_di) continue;
+      const uint32_t st = core::U32(mesh, 0x10), cnt = core::U32(mesh, 0x14);
+      std::vector<uint16_t> run;
+      for (uint32_t k = 0; k < cnt && st + k < idx.size(); ++k) {
+        const uint16_t v = idx[st + k];
+        if (v == 0xFFFF) { run.clear(); continue; }
+        run.push_back(v);
+        if (run.size() >= 3) {
+          const uint16_t a = run[run.size() - 3], b = run[run.size() - 2], c = run[run.size() - 1];
+          if (a != b && b != c && a != c) ++non_degen;
+        }
+      }
+    }
+    CKF(non_degen == 0, "vay_sk_d c%d head_piece_copy non-degenerate tris=%d (expected 0)", s.colour, non_degen);
+  }
+  CKF(seen == 3, "checked %d of 3 vay_sk_d skirt colours (c0, c2, c4)", seen);
+}
+
 // Review Focus #5 (Wave 2 Task 1): kind-1 chain typ == 1 AABB collider bounds in PortShapes.
 void TestChainPortShapeType1Box() {
   Group("chain_port_shape_type1_box");
@@ -7545,6 +7737,7 @@ void RunFixesGroups(int* checks, int* failures) {
   TestNeckRoundKeys();
   TestNeckInterp();
   TestNeckOpenLoops();
+  TestNeckTopSnapSkipsSuitParts();
   TestChainGroupKey();
   TestChainSumOrder();
   TestChainRestPullBytes();
@@ -7603,7 +7796,8 @@ void RunFixesGroups(int* checks, int* failures) {
                                  std::pair{"leisheet_guards", &TestLeiSheetGuards},
                                  std::pair{"leisheet_vle_sk_h", &TestLeiSheetRealVleSkH},
                                  std::pair{"ayanesheet_guards", &TestAyaneSheetGuards},
-                                 std::pair{"ayanesheet_vay_sk_d", &TestAyaneSheetRealVaySkD}}) {
+                                 std::pair{"ayanesheet_vay_sk_d", &TestAyaneSheetRealVaySkD},
+                                 std::pair{"ayane_vay_sk_d_neck", &TestAyaneVaySkDNeckReal}}) {
     try {
       fn();
     } catch (const std::exception& e) {

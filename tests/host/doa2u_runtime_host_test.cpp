@@ -8813,6 +8813,270 @@ void CaseRealKas20PonytailBind() {
   if (g_failures) DumpLog();
 }
 
+// DOA4 Online: DOA2U additive effect objects (Zack C5 zac04 blue-fire taunt particles, zac02/zac06 alien trails)
+// were emitted with destBlend=2 (OG Xbox D3DBLEND_ONE) which on Xbox 360 Xenos maps to BlendFactor::kZero, producing
+// solid black squares around each flame quad, and with zwrite=1. Verify bind-time patching rewrites destBlend 2 -> 1
+// (kOne) and zwrite -> 0 exclusively on matching DOA2U additive submeshes while leaving non-matching submeshes and
+// unregistered retail models untouched.
+void CaseBindFixesAdditiveEffectBlend() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kRes2 = kResource2;
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kModelRetail = kModelB;
+
+  struct SubSpec {
+    uint32_t blend, src, dst, op, atest, aref, zwrite, unk, cull;
+  };
+  struct BuiltXpr {
+    uint32_t sub_addrs[2][4]{};
+    Hash hash{};
+  };
+
+  auto build_xpr = [&](uint32_t res) -> BuiltXpr {
+    BuiltXpr out{};
+    std::memset(base + res, 0, kModelBytes);
+    Put32(res + 0, 0x58505232u);
+    Put32(res + 4, 0xE00u);
+    Put32(res + 8, kModelBytes - 12u - 0xE00u);
+    Put32(res + 12, 3u);
+    constexpr uint32_t kUser0Off = 0x100u;
+    constexpr uint32_t kUser1Off = 0x200u;
+    constexpr uint32_t kUser2Off = 0x900u;
+    Put32(res + 16, 0x55534552u); Put32(res + 20, kUser0Off); Put32(res + 24, 0x100u);
+    Put32(res + 32, 0x55534552u); Put32(res + 36, kUser1Off); Put32(res + 40, 0x700u);
+    Put32(res + 48, 0x55534552u); Put32(res + 52, kUser2Off); Put32(res + 56, 0x400u);
+
+    const uint32_t user1 = res + kUser1Off + 12u;
+    const uint32_t user2 = res + kUser2Off + 12u;
+    const uint32_t geo_tbl = user1 + 0x40u;
+    const uint32_t info_tbl = user2 + 0x40u;
+    Put32(user1 + 20, 2u); Put32(user1 + 32, geo_tbl);
+    Put32(user2 + 20, 2u); Put32(user2 + 32, info_tbl);
+
+    const std::vector<std::vector<SubSpec>> objs = {
+        {
+            {1, 6, 2, 0, 0, 0, 1, 0, 0},  // sub 0: broken zac04 additive fire (dst=2, zw=1)
+            {1, 6, 7, 0, 1, 2, 1, 0, 0},  // sub 1: standard alpha-blended hair (untouched)
+            {0, 6, 2, 0, 0, 0, 1, 0, 0},  // sub 2: blend=0 (untouched)
+            {1, 6, 2, 0, 1, 2, 1, 0, 0},  // sub 3: alphaTest=1 (untouched)
+        },
+        {
+            {1, 6, 2, 0, 0, 0, 0, 0, 0},  // sub 0: broken additive with zw already 0 (dst -> 1)
+        },
+    };
+    uint32_t geo_cur = geo_tbl + 0x20u;
+    uint32_t info_cur = info_tbl + 0x20u;
+    for (uint32_t oi = 0; oi < 2u; ++oi) {
+      const uint32_t geo = geo_cur, info = info_cur;
+      Put32(geo_tbl + oi * 4u, geo);
+      Put32(info_tbl + oi * 4u, info);
+      const uint32_t n = uint32_t(objs[oi].size());
+      const uint32_t sub_tbl = geo + 0x40u, isub_tbl = info + 0x60u;
+      Put32(geo + 20, n); Put32(geo + 32, sub_tbl);
+      Put32(info + 20, n); Put32(info + 32, isub_tbl);
+      uint32_t sub_cur = sub_tbl + 0x20u, isub_cur = isub_tbl + 0x20u;
+      for (uint32_t si = 0; si < n; ++si) {
+        const auto& s = objs[oi][si];
+        out.sub_addrs[oi][si] = sub_cur;
+        Put32(sub_tbl + si * 4u, sub_cur);
+        Put32(isub_tbl + si * 4u, isub_cur);
+        Put32(sub_cur + 0x50u, s.blend);
+        Put32(sub_cur + 0x54u, s.src);
+        Put32(sub_cur + 0x58u, s.dst);
+        Put32(sub_cur + 0x5cu, s.op);
+        Put32(sub_cur + 0x60u, s.atest);
+        Put32(sub_cur + 0x64u, s.aref);
+        Put32(sub_cur + 0x68u, s.zwrite);
+        Put32(sub_cur + 0x6cu, s.unk);
+        Put32(sub_cur + 0x70u, s.cull);
+        Put32(isub_cur + 4u, si);
+        Put32(isub_cur + 8u, 8u);
+        sub_cur += 0x80u;
+        isub_cur += 0x20u;
+      }
+      geo_cur = sub_cur + 0x20u;
+      info_cur = isub_cur + 0x20u;
+    }
+    out.hash = doa4::Sha256(std::span<const uint8_t>(base + res, kModelBytes));
+    return out;
+  };
+
+  const BuiltXpr x1 = build_xpr(kRes1);
+  const BuiltXpr x2 = build_xpr(kRes2);
+  base[kRes2 + 0x180u] = 0x5Au;
+
+  Scratch s("additive_effect_blend");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "zac04", x1.hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+  auto get32 = [&](uint32_t addr) { return REX_LOAD_U32(addr); };
+  // Registered DOA2U model: matching additive submeshes patched (dst 2->1, zwrite->0).
+  CHECK(get32(x1.sub_addrs[0][0] + 0x58u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][0] + 0x68u) == 0u);
+  CHECK(get32(x1.sub_addrs[1][0] + 0x58u) == 1u);
+  CHECK(get32(x1.sub_addrs[1][0] + 0x68u) == 0u);
+  // Non-matching submeshes untouched.
+  CHECK(get32(x1.sub_addrs[0][1] + 0x58u) == 7u && get32(x1.sub_addrs[0][1] + 0x68u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][2] + 0x58u) == 2u && get32(x1.sub_addrs[0][2] + 0x68u) == 1u);
+  CHECK(get32(x1.sub_addrs[0][3] + 0x58u) == 2u && get32(x1.sub_addrs[0][3] + 0x68u) == 1u);
+  CHECK(CountLines("DOA2U additive effect blend fixed: model=00200000 submeshes=2") == 1);
+
+  // Unregistered retail model untouched.
+  Put32(kModelRetail, kRes2);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModelRetail, kRes2);
+    ctx.r3.u64 = 1;
+  }
+  CHECK(get32(x2.sub_addrs[0][0] + 0x58u) == 2u && get32(x2.sub_addrs[0][0] + 0x68u) == 1u);
+  CHECK(get32(x2.sub_addrs[1][0] + 0x58u) == 2u);
+  if (g_failures) DumpLog();
+}
+
+// DOA4 Online: Zack DOA2U C6 (zac05) bone-1 mohawk swing chains have ultra-loose dynamics (disp=0.75, ret=0.80,
+// al=0.0, cap=0.075) that collapse flat (-40..-65 deg) across his face during fast DOA4 jumps/dashes. Verify
+// TuneSwingChainDescriptor() tunes matching registered DOA2U zac05 descriptors in place (idempotently), keeps the
+// simulated spike upright under jump motion, and leaves retail/unregistered and non-matching chains (e.g. zac01) alone.
+void CaseZackC6MohawkChainTuningPreventsCollapse() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kRes1 = kResource;
+  constexpr uint32_t kResRetail = kResource2;
+  constexpr uint32_t kModel1 = kModel;
+  constexpr uint32_t kModelRetail = kModelB;
+  constexpr uint32_t kOwner1 = 0x00300000u;
+  constexpr uint32_t kOwnerRetail = 0x00360000u;
+  constexpr uint32_t kHolder1 = 0x00340000u;
+  constexpr uint32_t kHolderRetail = 0x00340010u;
+  constexpr uint32_t kDescZac05 = 0x00344000u;
+  constexpr uint32_t kDescZac01 = 0x00344100u;
+  constexpr uint32_t kDescRetail = 0x00344200u;
+  constexpr uint32_t kBind = 0x00346000u;
+
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  std::memset(base + kRes1, 0, kModelBytes);
+  Put32(kRes1, 0x58505232u);
+  Put32(kRes1 + 4u, 0x100u);
+  Put32(kRes1 + 8u, kModelBytes - 12u - 0x100u);
+  const Hash hash = doa4::Sha256(std::span<const uint8_t>(base + kRes1, kModelBytes));
+  std::memcpy(base + kResRetail, base + kRes1, kModelBytes);
+  base[kResRetail + 0x180u] = 0x77u;
+
+  Scratch s("zack_c6_mohawk_tune");
+  bool threw = false;
+  const auto res = InstallNoThrow({EyePackage(s, "zac05", hash, nullptr)}, &threw);
+  CHECK(!threw && res.loaded == 1);
+
+  Put32(kModel1, kRes1);
+  {
+    PPCContext ctx{};
+    doa4::SurfaceBindingScope scope(ctx, base, kModel1, kRes1);
+    ctx.r3.u64 = 1;
+  }
+  Put32(kModelRetail, kResRetail);
+  Put32(kHolder1, kModel1);
+  Put32(kHolderRetail, kModelRetail);
+  Put32(kOwner1 + 0x38708u, kHolder1);
+  Put32(kOwnerRetail + 0x38708u, kHolderRetail);
+  Put32(kBind, 0xffff002bu);  // pattern -1 (0xffff), obj 43
+
+  auto write_desc = [&](uint32_t addr, uint32_t owner, float disp, float rdec) {
+    std::memset(base + addr, 0, 0x80u);
+    base[addr + 0u] = 4u;  // count
+    base[addr + 1u] = 1u;  // bone 1 (head)
+    base[addr + 2u] = 1u;  // mode 1
+    put_f32(addr + 4u, 0.058f);
+    put_f32(addr + 8u, 0.01f);
+    put_f32(addr + 12u, disp);
+    put_f32(addr + 16u, 0.80f);
+    put_f32(addr + 20u, 0.0f);
+    put_f32(addr + 24u, 0.2302f);
+    put_f32(addr + 28u, 0.0665f);
+    put_f32(addr + 36u, 0.0f);
+    put_f32(addr + 40u, 0.10f);
+    put_f32(addr + 44u, 0.12f);
+    put_f32(addr + 52u, rdec);
+    put_f32(addr + 56u, 0.0f);
+    put_f32(addr + 60u, 0.50f);
+    put_f32(addr + 64u, 0.075f);
+    Put32(addr + 0x50u, kBind);
+    Put32(addr + 0x68u, owner);
+    Put32(addr + 0x6cu, 0u);
+  };
+
+  write_desc(kDescZac05, kOwner1, 0.75f, 0.844f);
+  write_desc(kDescZac01, kOwner1, 1.30f, 0.850f);
+  write_desc(kDescRetail, kOwnerRetail, 0.75f, 0.844f);
+
+  // 1. Registered zac05 descriptor is tuned in place and idempotent.
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescZac05);
+  CHECK(std::fabs(get_f32(kDescZac05 + 12u) - 0.25f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac05 + 16u) - 0.35f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac05 + 56u) - 0.15f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac05 + 64u) - 0.035f) < 1e-6f);
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescZac05);
+  CHECK(std::fabs(get_f32(kDescZac05 + 12u) - 0.25f) < 1e-6f);
+  CHECK(CountLines("DOA2U Zack C6 mohawk chain tuned: model=00200000") == 1);
+
+  // 2. Non-matching zac01 chain and unregistered retail model are untouched.
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescZac01);
+  CHECK(std::fabs(get_f32(kDescZac01 + 12u) - 1.30f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescZac01 + 16u) - 0.80f) < 1e-6f);
+  doa4::doa2u::TuneSwingChainDescriptor(base, kDescRetail);
+  CHECK(std::fabs(get_f32(kDescRetail + 12u) - 0.75f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kDescRetail + 16u) - 0.80f) < 1e-6f);
+
+  // 3. Physics check: simulate ch[0] under jump ascent (vy=0.10 m/frame, pitch=25 deg) before vs after tuning.
+  auto sim_min_local_elev_deg = [](float disp, float ret, float al, float cap) -> float {
+    const doa4::doa2u::ChainConfig cfg{0.058f, 0.01f, disp, ret, 0.844f, al, 1.0f, cap, true};
+    auto rot_x = [](doa4::doa2u::ChainVector v, float a) -> doa4::doa2u::ChainVector {
+      const float c = std::cos(a), s = std::sin(a);
+      return {v[0], v[1] * c - v[2] * s, v[1] * s + v[2] * c};
+    };
+    const doa4::doa2u::ChainVector anc_l{0.0f, 0.2302f, 0.0665f};
+    const doa4::doa2u::ChainVector rest_l{0.0f, 0.10f, 0.12f};
+    std::vector<doa4::doa2u::ChainNode> nodes(4);
+    doa4::doa2u::ChainEnvironment env{anc_l, rest_l, {0.0f, 0.0f, 0.0f}, -10.0f, {}};
+    nodes = doa4::doa2u::ResetChain(cfg, nodes, env);
+    float min_elev = 999.0f;
+    constexpr float kRad = 3.14159265358979323846f / 180.0f;
+    for (int f = 0; f < 65; ++f) {
+      const float pitch = (f < 30) ? 0.0f : (f < 45 ? 25.0f * kRad : (25.0f - float(f - 45) * 1.25f) * kRad);
+      const float py = (f < 30) ? 0.0f : (f < 45 ? float(f - 30) * 0.10f : std::max(0.0f, 1.50f - float(f - 45) * 0.08f));
+      const auto a_r = rot_x(anc_l, pitch);
+      env.anchor = {a_r[0], a_r[1] + py, a_r[2]};
+      env.rest = rot_x(rest_l, pitch);
+      nodes = doa4::doa2u::StepChain(cfg, nodes, env);
+      if (f >= 30) {
+        const doa4::doa2u::ChainVector tip_w{
+            (nodes[3][0] + nodes[3][4]) - nodes[0][0],
+            (nodes[3][1] + nodes[3][5]) - nodes[0][1],
+            (nodes[3][2] + nodes[3][6]) - nodes[0][2],
+        };
+        const auto tip_l = rot_x(tip_w, -pitch);
+        const float elev = std::atan2(tip_l[1], std::hypot(tip_l[0], tip_l[2])) / kRad;
+        if (elev < min_elev) min_elev = elev;
+      }
+    }
+    return min_elev;
+  };
+  const float untuned_min = sim_min_local_elev_deg(0.75f, 0.80f, 0.0f, 0.075f);
+  const float tuned_min = sim_min_local_elev_deg(get_f32(kDescZac05 + 12u), get_f32(kDescZac05 + 16u),
+                                                 get_f32(kDescZac05 + 56u), get_f32(kDescZac05 + 64u));
+  CHECK(untuned_min < -10.0f);
+  CHECK(tuned_min > 20.0f);
+  if (g_failures) DumpLog();
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -9007,6 +9271,8 @@ const Case kCases[] = {
     {"real_zack_alien_chrome_bind", CaseRealZackAlienChromeBind},
     {"bind_fixes_inverted_hair_alt_shell", CaseBindFixesInvertedHairAltShell},
     {"real_kas20_ponytail_bind", CaseRealKas20PonytailBind},
+    {"bind_fixes_additive_effect_blend", CaseBindFixesAdditiveEffectBlend},
+    {"zack_c6_mohawk_chain_tuning_prevents_collapse", CaseZackC6MohawkChainTuningPreventsCollapse},
 };
 
 int RunCase(const std::string& name) {

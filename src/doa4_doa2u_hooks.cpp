@@ -421,6 +421,7 @@ REX_HOOK_RAW(sub_82338668) {
   std::optional<swap_lock::Guard> guard;
   if (enabled) guard.emplace(swap_lock::StripeMask{uint16_t(1u << swap_lock::StripeOf(owner))}, swap_lock::kTimeout);
   if (doa4::doa2u::Active()) {
+    doa4::doa2u::TuneSwingChainDescriptor(base, ctx.r3.u32);
     doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
   } else {
     __imp__sub_82338668(ctx, base);
@@ -434,6 +435,7 @@ REX_HOOK_RAW(sub_82338668) {
 // Source chain step.
 REX_HOOK_RAW(sub_82338C30) {
   if (!doa4::doa2u::Active()) return __imp__sub_82338C30(ctx, base);
+  doa4::doa2u::TuneSwingChainDescriptor(base, ctx.r3.u32);
   doa4::doa2u_copy::CopyOf_sub_82338C30(ctx, base);
 }
 

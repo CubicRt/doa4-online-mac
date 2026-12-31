@@ -51,6 +51,9 @@ bool Active();
 // DOA4 Online: keeps same-fighter DOA2U/DOA3 paired two-layer hair drawing after that fighter's nearby body Pass-8
 // sheer clothing (matching DOA2U's FIFO Queue A body-before-head order) without disturbing stage or P1-vs-P2 sorting.
 void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint32_t>>& items);
+// DOA4 Online: tunes Zack's DOA2U C6 (zac05) bone-1 mohawk swing-chain descriptors in-place before native reset/step
+// so the 10 forward-pitched spikes keep their silhouette under fast DOA4 jump/dash/crouch animations.
+void TuneSwingChainDescriptor(uint8_t* base, uint32_t descriptor);
 // Host-test only: overrides the SHA-256 digests used to identify Ayane's DOA2U C20 visor placeholder textures
 // (Beach render-target placeholder + dummy depth buffer) so unit tests can exercise the full bind/paint/2-stage/sh12
 // path on synthetic XPR2 buffers without embedding retail texture bytes.

@@ -141,6 +141,8 @@ uint64_t zack_alien_chrome_fixes=0;         // DOA4 Online: Zack DOA2U/DOA3 alie
 uint64_t zack_alien_chrome_material_fixes=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit chrome material fixes
 uint64_t zack_alien_chrome_shader_bindings=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit sh=12 shader binds
 uint64_t inverted_hair_alt_fixes=0;         // DOA4 Online (issue #84): Kasumi DOA2U h1 inverted ALT ponytail fixes
+uint64_t additive_effect_blend_fixes=0;     // DOA4 Online: DOA2U additive effect destBlend (D3D9 ONE=2 -> Xenos kOne=1) fixes
+uint64_t zack_c6_hair_chain_tunings=0;      // DOA4 Online: Zack DOA2U C6 (zac05) mohawk swing-chain stiffness tunings
 // Snapshot of active bound DOA2U resource ranges and paired two-layer hair ObjInfo pointers for Pass-8 draw ordering.
 // Rebuilt under registry_mutex -> pass8_sort_mutex on bind/retire; read under pass8_sort_mutex in AdjustPass8SortKeys.
 struct Pass8SortState {
@@ -265,6 +267,54 @@ uint32_t fix_eyelash_alpha_blend(uint8_t* base,uint32_t resource,uint32_t bytes)
         if(in_bounds(isub,20u)) pass_mask|=REX_LOAD_U32(isub+8u);
       }
       REX_STORE_U32(info+0x4cu,pass_mask);
+    }
+  }
+  return patched;
+}
+// DOA4 Online: DOA2U additive effect objects (Zack C5 zac04's 23 blue-fire taunt particles and Zack Alien zac02/zac06's
+// antenna trail) were emitted by the importer's doa2u_body_writer with destBlend=2 (OG Xbox/D3D9 D3DBLEND_ONE=2). On
+// Xbox 360 Xenos, BlendFactor(2) is kZero instead of kOne (1), evaluating SrcColor*SrcAlpha + DstColor*0 and rendering
+// solid opaque black squares around each additive billboard. Also disable Z-writes (sub+0x68: 1 -> 0) to match DOA2U's
+// runtime additive effect state so overlapping fire quads do not depth-occlude one another. Across all DOA2U .tpr files
+// this render-state tuple (blend=1, src=6, dst=2, op=0, alphaTest=0) matches exclusively those 25 additive submeshes
+// (0 false positives).
+uint32_t fix_additive_effect_blend(uint8_t* base,uint32_t resource,uint32_t bytes) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u);
+  if(uint64_t(user1_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u);
+  if(obj_count==0u || obj_count>256u) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u)) return 0u;
+
+  uint32_t patched=0u;
+  for(uint32_t oi=0;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    if(!in_bounds(geo,64u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u);
+    if(sub_count==0u || sub_count>256u) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u)) continue;
+    for(uint32_t si=0;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u)) continue;
+      if(REX_LOAD_U32(sub+0x50u)==1u &&
+         REX_LOAD_U32(sub+0x54u)==6u &&
+         REX_LOAD_U32(sub+0x58u)==2u &&
+         REX_LOAD_U32(sub+0x5cu)==0u &&
+         REX_LOAD_U32(sub+0x60u)==0u &&
+         REX_LOAD_U32(sub+0x68u)<=1u) {
+        REX_STORE_U32(sub+0x58u,1u);
+        REX_STORE_U32(sub+0x68u,0u);
+        ++patched;
+      }
     }
   }
   return patched;
@@ -1383,6 +1433,8 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       paired_hair_alpharef_fixes+=hair_ar_fixed;
       const uint32_t eyelash_fixed=fix_eyelash_alpha_blend(base,resource,found->second->package->bytes);
       eyelash_blend_fixes+=eyelash_fixed;
+      const uint32_t additive_fixed=fix_additive_effect_blend(base,resource,found->second->package->bytes);
+      additive_effect_blend_fixes+=additive_fixed;
       const uint32_t dress_mat_fixed=fix_kasumi_c14_white_dress_material(base,resource,found->second->package->bytes);
       kasumi_c14_dress_material_fixes+=dress_mat_fixed;
       const bool is_ayane_visor=(found->second->chrome_reflect_kind==ChromeReflectKind::kAyaneC20Visor);
@@ -1410,6 +1462,9 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
                   object,resource,found->second->generation,found->second->package->mapping.size());
       if(eyelash_fixed) {
         REXLOG_INFO("DOA2U eyelash alpha blend enabled: model={:08X} submeshes={}",object,eyelash_fixed);
+      }
+      if(additive_fixed) {
+        REXLOG_INFO("DOA2U additive effect blend fixed: model={:08X} submeshes={}",object,additive_fixed);
       }
       if(dress_mat_fixed) {
         REXLOG_INFO("DOA2U Kasumi C14 white-dress material neutralized: model={:08X} submeshes={}",object,dress_mat_fixed);
@@ -3427,6 +3482,49 @@ void AdjustPass8SortKeys(const uint8_t* base, std::vector<std::pair<float, uint3
     }
   }
 }
+void TuneSwingChainDescriptor(uint8_t* base, uint32_t descriptor) {
+  if(!base || descriptor<0x10000u) return;
+  // Fast path (no locks): Zack DOA2U C6 (zac05) mohawk chains are 4-node bone-1 mode-1 anchored (-1) chains with
+  // ultra-loose dynamics (disp=0.75, ret=0.80, rdec=0.844, al=0.0, wind=0.5, cap=0.075) and forward-pitched rest
+  // vectors (rest.y>=0.095, rest.z>=0.02). Under fast DOA4 jumps/dashes/crouches they accumulate downward inertia and
+  // collapse flat (-40..-65 deg) across Zack's face. Tuning disp/ret/al/cap in place keeps the mohawk silhouette upright
+  // with natural bounce; subsequent calls exit immediately because disp is already 0.25. Matches exclusively zac05's
+  // 10 mohawk chains across all 251 DOA2U costumes (0 false positives).
+  if(REX_LOAD_U8(descriptor)!=4u || REX_LOAD_U8(descriptor+1u)!=1u || REX_LOAD_U8(descriptor+2u)!=1u) return;
+  const auto load_f32=[base](uint32_t addr)->float { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  const auto approx=[](float a,float b,float eps)->bool { return std::fabs(a-b)<eps; };
+  const float disp=load_f32(descriptor+12u),ret=load_f32(descriptor+16u);
+  if(!approx(disp,0.75f,1e-3f) || !approx(ret,0.80f,1e-3f)) return;
+  const float g=load_f32(descriptor+8u),rest_y=load_f32(descriptor+40u),rest_z=load_f32(descriptor+44u);
+  const float rdec=load_f32(descriptor+52u),al=load_f32(descriptor+56u),wind=load_f32(descriptor+60u),
+              cap=load_f32(descriptor+64u);
+  if(!approx(g,0.01f,1e-4f) || !approx(rdec,0.844f,1e-3f) || !approx(al,0.0f,1e-4f) ||
+     !approx(wind,0.5f,1e-3f) || !approx(cap,0.075f,1e-3f) || rest_y<0.095f || rest_z<0.02f) return;
+  const uint32_t binding=REX_LOAD_U32(descriptor+0x50u);
+  if(binding<0x10000u || REX_LOAD_U16(binding)!=0xffffu) return;
+  const uint32_t owner=REX_LOAD_U32(descriptor+0x68u),index=REX_LOAD_U32(descriptor+0x6cu);
+  if(owner<0x10000u || index>1u) return;
+  const uint32_t holder=REX_LOAD_U32(owner+0x38708u+index*4u);
+  if(holder<0x10000u) return;
+  const uint32_t model=REX_LOAD_U32(holder);
+  {
+    std::lock_guard lock(registry_mutex);
+    const auto found=registry.find(model);
+    if(found==registry.end() || !found->second->ready || REX_LOAD_U32(model)!=found->second->resource) return;
+  }
+  REX_STORE_U32(descriptor+12u,std::bit_cast<uint32_t>(0.25f));
+  REX_STORE_U32(descriptor+16u,std::bit_cast<uint32_t>(0.35f));
+  REX_STORE_U32(descriptor+56u,std::bit_cast<uint32_t>(0.15f));
+  REX_STORE_U32(descriptor+64u,std::bit_cast<uint32_t>(0.035f));
+  uint64_t total=0u;
+  {
+    std::lock_guard lock(registry_mutex);
+    total=++zack_c6_hair_chain_tunings;
+  }
+  if(total==1u) {
+    REXLOG_INFO("DOA2U Zack C6 mohawk chain tuned: model={:08X} disp=0.25 ret=0.35 al=0.15 cap=0.035",model);
+  }
+}
 }  // namespace doa2u
 
 void ReportDoa2uSurface() {
@@ -3447,5 +3545,7 @@ void ReportDoa2uSurface() {
   REXLOG_INFO("DOA2U Zack alien chrome summary: submeshes={} material_submeshes={} shader_binds={}",
               zack_alien_chrome_fixes,zack_alien_chrome_material_fixes,zack_alien_chrome_shader_bindings);
   REXLOG_INFO("DOA2U inverted hair ALT summary: submeshes={}",inverted_hair_alt_fixes);
+  REXLOG_INFO("DOA2U additive effect blend summary: submeshes={}",additive_effect_blend_fixes);
+  REXLOG_INFO("DOA2U Zack C6 mohawk chain tuning summary: chains={}",zack_c6_hair_chain_tunings);
 }
 }  // namespace doa4
