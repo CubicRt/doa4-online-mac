@@ -352,7 +352,7 @@ void RunConvert(Job& job) {
     if (!ref_codes.count(code)) ctx.twist_rigid_body.insert(obj);  // rule A2
 
   stage("maps");
-  const c::Maps maps = c::FitMaps(body, ref, chan2id, gr.leg_midline, job.level >= Level::kX044);
+  const c::Maps maps = c::FitMaps(body, ref, chan2id, gr.leg_midline, job.level >= Level::kX044, job.level >= Level::kX046);
   if (tr.on()) {
     tr.K("torso_y_scale", trace::Hx(maps.info.torso_y_scale));
     tr.K("torso_x_scale_hips", trace::Hx(maps.info.torso_x_scale_hips));

@@ -47,7 +47,7 @@ void TestArcIdAndGirlsBudget() {
   CK(std::strcmp(ArcName(ArcId::kItm), "itm") == 0);
   CK(std::strcmp(ArcFileName(ArcId::kItm), "itm.afs") == 0);
   CK(ArcIsDisc(ArcId::kItm));
-  CK(kConverterWord == "proto-4f");
+  CK(kConverterWord == "proto-4g");
 
   struct ExpectBudget {
     const char* name;

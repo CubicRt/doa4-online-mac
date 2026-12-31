@@ -16,7 +16,7 @@
 
 namespace doa4::suitconv {
 
-// The importer's version word, written into the manifest ("converter proto-4f"). A build marker, not converter output: an
+// The importer's version word, written into the manifest ("converter proto-4g"). A build marker, not converter output: an
 // installed manifest with another word gets the re-import line (suits_import::ReimportNote). proto-1e (Task 6c) marked the
 // Helena type-2 map fix of Task 6b; proto-2a (X040 Task 2) marks the 0.4.0 fixes level (Level::kX040); proto-2b (X040 Task
 // 10c) the 24 extra suits; proto-3a (X041 Task 2) the Stage 1 fixes level (Level::kX041); proto-3b (X042 Task 6) the Stage 2
@@ -39,10 +39,13 @@ namespace doa4::suitconv {
 // following the torso map (that one suit changes, the other 366 keep their bytes); proto-4f fixes neck::Cover TopSnap to
 // exclude suit accessories attached to neck_oid (Ayane's vay_sk_d c0/c2/c4 halter neck-tie ribbon stole TopSnap's highest
 // open loop from her skin neck ring, leaving 31 mismatched aya00 head-piece copy triangles on her throat; those 3 .tpr
-// files change, all other 364 suits and all .cat files keep their bytes).
+// files change, all other 364 suits and all .cat files keep their bytes); proto-4g adds TorsoFit neck_z_clamp at kX046 so
+// Z smoothly blends from the shoulder shift (zs4 - zs2) to the retail-vs-DOAX2 neck top-ring Z offset (dz_neck) across the
+// neck column, closing the ~1.0-1.6 mm neck Z seam gap on Lisa, Helena, Christie, Tina, and Lei Fang so WeldToRetailNeck
+// seals 100% of their neck top rings cleanly.
 // The oracles' manifests carry their own word (oracle_042's says "converter x042-oracle"), so the gated oracle comparisons
 // treat the converter line as their one exception. The online checksum (suits::ImportChecksum) never reads it.
-inline constexpr std::string_view kConverterWord = "proto-4f";
+inline constexpr std::string_view kConverterWord = "proto-4g";
 
 // A cooperative cancel flag, shared by the caller and the converter's worker threads.
 class CancelToken {

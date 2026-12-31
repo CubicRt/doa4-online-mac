@@ -442,9 +442,11 @@ def _aquarium(sources, upscaled, log):
     merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 117, 1, 0xD2F9003E, scale=1.0, alpha_mode=3, zwrite=False, vcolor_boost=0.92, tex_override=35, fade_boundary=True))
     merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 119, 1, 0xD2F9003F, scale=1.0, alpha_mode=3, zwrite=False, vcolor_boost=0.92, tex_override=35, fade_boundary=True))
     # 7. 10 pulsing additive jellyfish (obj[40] inner core tex 46 + outer bell tex 47 + trailing tentacles tex 48 at exact DOA2U 0x780440 positions)
+    #    Keep tentacles (tex 48, inherently dimmer rgb_max=131 / a_max=181) unlit at full 0xFF alpha matching DOA2U 0x224CA0 (1.0f),
+    #    so outward/downward cylinder normals and the 0xD8 cap don't dim distant jellyfish tentacles into the dark water.
     merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 40, 10, 0xD2F9002B, scale=1.35, alpha_mode=3, sub_tex_filter=46, vcolor_boost=1.18))
     merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 40, 10, 0xD2F9002F, scale=1.35, alpha_mode=3, sub_tex_filter=47, vcolor_boost=1.15))
-    merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 40, 10, 0xD2F90092, scale=1.35, alpha_mode=3, sub_tex_filter=48, vcolor_boost=1.24))
+    merged_meshes.append(_build_dynamic_sea_swimmer_pack(raw2u, 40, 10, 0xD2F90092, scale=1.35, alpha_mode=3, sub_tex_filter=48, vcolor_boost=1.0, unlit=True, alpha_byte=0xFF))
     # 8. 5 swaying underwater kelp/coral clusters (obj[88] at exact DOA2U 0x77EDF0 positions)
     merged_meshes.append(_build_dynamic_sea_kelp(raw2u, custom_tag=0xD2F9002C, tables=tables))
     # 9. Special swimmer (obj[50], tex 107, 424 verts — 16-state AI + 11-pose APV morph targets!)
