@@ -6862,9 +6862,12 @@ void TestBoneJointSeamsReal() {
         const NeckFit n = MeasureNeckFit(core::LoadModel("ref", *in.ref_tpr, in.ref_cat), core::LoadModel("converted", r->tpr, cat));
         std::printf("bone_joint_seams %s c%d kX046: %d neck vertices shared with retail, worst %.2f um\n", suit->design,
                     suit->colour, n.shared, n.worst * 1e6);
-        // the two girls whose DOAX2 neck is the retail mesh: the head file closes on it only if they coincide
-        const bool same_mesh = it->first == "vco" || it->first == "vht";
-        CKF(same_mesh ? n.shared >= 100 : n.shared < 10, "%s: %d shared neck vertices", suit->design, n.shared);
+        // Girls whose DOAX2 neck mesh matches retail (vco, vht, vhe, vls) share >= 100 vertices once neck_z_clamp aligns Z
+        // (proto-4g); vcr/vle/vtn share their top seam ring (>= 6 vertices); vks/vay use neck::Cover.
+        const bool same_mesh = it->first == "vco" || it->first == "vht" || it->first == "vhe" || it->first == "vls";
+        const bool top_ring_welded = it->first == "vcr" || it->first == "vle" || it->first == "vtn";
+        CKF(same_mesh ? n.shared >= 100 : (top_ring_welded ? n.shared >= 6 : n.shared < 10),
+            "%s: %d shared neck vertices", suit->design, n.shared);
         CKF(n.worst < 1e-6, "%s: the neck is %.2f um off the head's edge", suit->design, n.worst * 1e6);
       }
       if (level == Level::kX045)
@@ -7440,6 +7443,19 @@ void TestTorsoFitNeckClamp() {
   CKF(std::fabs(arm[0] - 0.25 * tf.xs) < 1e-9, "arm seam x stays xs: %.6f", arm[0]);
   CKF(std::fabs(arm[1] - (tf.ys4 + 0.025)) < 1e-9, "arm seam y stays 1:1: %.6f", arm[1]);
   CKF(std::fabs(arm[2] - (0.010 + tf.zs4)) < 1e-9, "arm seam z clamped to shoulder shift: %.6f", arm[2]);
+
+  // With neck_z_clamp (kX046 / proto-4g): neck top ring blends Z from shoulder shift (zs4 - zs2) to dz_neck,
+  // while arm seam (w=0) and below-shoulder stay untouched.
+  tf.neck_z_clamp = true;
+  tf.dz_neck = 0.0;  // e.g. Lisa/Helena/Tina: shoulder shift != 0, neck top ring already aligned with retail Z
+  const core::Vec3 nk_z = m(core::Vec3{0.045, tf.yt2, -0.040});
+  CKF(std::fabs(nk_z[0] - 0.045) < 1e-9, "neck_z_clamp x stays 1.0x: %.6f", nk_z[0]);
+  CKF(std::fabs(nk_z[1] - 0.595) < 1e-9, "neck_z_clamp y hits yt4: %.6f", nk_z[1]);
+  CKF(std::fabs(nk_z[2] - (-0.040 + tf.dz_neck)) < 1e-9, "neck_z_clamp neck z hits dz_neck: %.6f", nk_z[2]);
+  const core::Vec3 arm_z = m(core::Vec3{0.25, tf.ys2 + 0.025, 0.010});
+  CKF(std::fabs(arm_z[2] - (0.010 + tf.zs4)) < 1e-9, "neck_z_clamp arm seam z unchanged: %.6f", arm_z[2]);
+  const core::Vec3 lo_z = m(core::Vec3{0.10, 0.30, 0.02});
+  CKF(std::fabs(lo_z[2] - lo[2]) < 1e-9, "neck_z_clamp below-shoulder z unchanged: %.6f", lo_z[2]);
 }
 
 // ---- kX046: hang maps, sheet tuning, waist origin (in TestChestColliderRetarget), node-target chains, specular means ----

@@ -26,6 +26,7 @@
 #include "../../src/doa2u_bridge.h"
 #include "../../src/doa2u_guest_accessory.h"
 #include "../../src/doa2u_guest_chain.h"
+#include "../../src/doa2u_guest_effects.h"
 #include "../../src/doa2u_guest_material.h"
 #include "../../src/doa2u_material_shaders.h"
 #include "../../src/doa2u_runtime.h"
@@ -9077,6 +9078,67 @@ void CaseZackC6MohawkChainTuningPreventsCollapse() {
   if (g_failures) DumpLog();
 }
 
+// Zack DOA3 Silver Alien (zac02) taunt light regression: chain 0 has only 4 nodes (indices 0..3), whereas DOA2U
+// zac02/zac06 have 6 nodes (0..5). trail() (kind == 9) must read the tip from nodes + (count - 1) * 64 using
+// REX_LOAD_U8(owner + 16), never hardcoded node index 5 (which read OOB into the trail pool and launched the orb upward).
+void CaseTrailEffectReadsTipFromChainNodeCount() {
+  uint8_t* base = Guest();
+  constexpr uint32_t kEffOwner = 0x00300000u;
+  constexpr uint32_t kEffDesc = 0x00340000u;
+  constexpr uint32_t kNodes = 0x00342000u;
+  constexpr uint32_t kPool = 0x00342100u;  // immediately after 4 nodes (256 bytes), matching heap adjacency
+  auto put_f32 = [&](uint32_t addr, float v) { Put32(addr, std::bit_cast<uint32_t>(v)); };
+  auto get_f32 = [&](uint32_t addr) { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+
+  auto run_once = [&](uint8_t node_count, float tip_x, float tip_y, float tip_z,
+                      float seg_x, float seg_y, float seg_z) {
+    std::memset(base + kEffOwner, 0, 0x38800u);
+    std::memset(base + kEffDesc, 0, 0x80u);
+    std::memset(base + kNodes, 0, 0x800u);
+    // Sentinel bogus values at node 5 (OOB for 4-node chain) to prove node 5 is NOT read when count == 4.
+    put_f32(kNodes + 5u * 64u + 0u, 99.0f);
+    put_f32(kNodes + 5u * 64u + 4u, 88.0f);
+    put_f32(kNodes + 5u * 64u + 8u, 77.0f);
+    put_f32(kNodes + 5u * 64u + 16u, 10.0f);
+    put_f32(kNodes + 5u * 64u + 20u, 20.0f);
+    put_f32(kNodes + 5u * 64u + 24u, 30.0f);
+    // Populate actual tip node (count - 1).
+    const uint32_t tip = kNodes + uint32_t(node_count - 1u) * 64u;
+    put_f32(tip + 0u, tip_x);
+    put_f32(tip + 4u, tip_y);
+    put_f32(tip + 8u, tip_z);
+    put_f32(tip + 16u, seg_x);
+    put_f32(tip + 20u, seg_y);
+    put_f32(tip + 24u, seg_z);
+
+    base[kEffOwner + 16u] = node_count;       // chain 0 node count
+    Put32(kEffOwner + 88u, kNodes);           // chain 0 nodes pointer
+    base[kEffOwner + 0x38748u] = 1u;          // phase == 1 (taunt light enabled)
+    base[kEffOwner + 0x3873eu] = 0u;          // player 0
+    REX_STORE_U16(0x83029060u, 240u);         // P0 HP
+    Put32(kEffDesc + 4u + 16u, kPool);        // s+16 = trail ring buffer pool
+    REX_STORE_U16(kEffDesc + 4u + 4u, 0x25u); // orb object id
+    Put32(kEffDesc + 72u, kEffOwner);
+    Put32(kEffDesc + 76u, 0u);
+
+    PPCContext ctx{};
+    ctx.r1.u64 = kStack;
+    doa4::doa2u::EvaluateSourceEffect(ctx, base, kEffDesc, 9u);
+  };
+
+  // 1. 4-node DOA3 Silver Alien (zac02): reads node 3, ignoring sentinel at node 5.
+  run_once(4u, 1.25f, 1.80f, -0.40f, 0.05f, 0.10f, -0.02f);
+  CHECK(std::fabs(get_f32(kPool + 0u) - 1.30f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 4u) - 1.90f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 8u) - (-0.42f)) < 1e-6f);
+
+  // 2. 6-node DOA2U Alien (zac02/zac06): reads node 5.
+  run_once(6u, -0.50f, 2.10f, 0.30f, 0.02f, 0.04f, 0.06f);
+  CHECK(std::fabs(get_f32(kPool + 0u) - (-0.48f)) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 4u) - 2.14f) < 1e-6f);
+  CHECK(std::fabs(get_f32(kPool + 8u) - 0.36f) < 1e-6f);
+}
+
 struct Case {
   const char* name;
   void (*run)();
@@ -9273,6 +9335,7 @@ const Case kCases[] = {
     {"real_kas20_ponytail_bind", CaseRealKas20PonytailBind},
     {"bind_fixes_additive_effect_blend", CaseBindFixesAdditiveEffectBlend},
     {"zack_c6_mohawk_chain_tuning_prevents_collapse", CaseZackC6MohawkChainTuningPreventsCollapse},
+    {"trail_effect_reads_tip_from_chain_node_count", CaseTrailEffectReadsTipFromChainNodeCount},
 };
 
 int RunCase(const std::string& name) {

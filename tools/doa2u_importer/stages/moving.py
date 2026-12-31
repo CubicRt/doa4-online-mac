@@ -1116,7 +1116,8 @@ def _build_dynamic_bc_cloud_refl(tex_idx=15, custom_tag=0xD2F90016):
 
 def _build_dynamic_sea_swimmer_pack(raw, oi, n_copies, custom_tag, scale=1.0, alpha_mode=0,
                                     sub_tex_filter=None, vcolor_boost=1.0, tint_rgb=(1.0, 1.0, 1.0),
-                                    zwrite=None, tex_override=None, fade_boundary=False):
+                                    zwrite=None, tex_override=None, fade_boundary=False,
+                                    unlit=False, alpha_byte=None):
     """Pack n_copies of a real DOA2U stage_SEA.xpr animated creature or chain-link model (Slot 0 or Slot 1)
     into a dedicated dynamic VBUF. Vertex 0 is permanent sentinel 0xD250CAFE; copy 0 stores exact local
     coordinates so C++ snapshots it once and animates all n_copies with smooth spline swimming / morphs."""
@@ -1183,13 +1184,16 @@ def _build_dynamic_sea_swimmer_pack(raw, oi, n_copies, custom_tag, scale=1.0, al
     for new_vi, old_vi in enumerate(used):
         if s_idx == 0:
             x, y, z, nx, ny, nz, u, v = struct.unpack_from('<8f', raw, vb_fo + old_vi * 32)
-            # Crisp aquatic top-down lighting (bright dorsal back, cooler shadowed belly)
-            ndotl = max(0.0, nx * 0.25 + ny * 0.85 + nz * 0.35)
-            lum = min(1.0, (0.56 + 0.44 * ndotl) * vcolor_boost)
+            if unlit:
+                lum = min(1.0, vcolor_boost)
+            else:
+                # Crisp aquatic top-down lighting (bright dorsal back, cooler shadowed belly)
+                ndotl = max(0.0, nx * 0.25 + ny * 0.85 + nz * 0.35)
+                lum = min(1.0, (0.56 + 0.44 * ndotl) * vcolor_boost)
             r8 = min(255, int(round(lum * tr * 255.0)))
             g8 = min(255, int(round(lum * tg * 255.0)))
             b8 = min(255, int(round(lum * tb * 255.0)))
-            a8 = 0xD8 if alpha_mode == 3 else 0xFF
+            a8 = (0xD8 if alpha_mode == 3 else 0xFF) if alpha_byte is None else alpha_byte
             col = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8
         else:
             x, y, z, col_raw, u, v = struct.unpack_from('<3fI2f', raw, vb_fo + old_vi * 24)
