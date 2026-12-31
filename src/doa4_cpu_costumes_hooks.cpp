@@ -66,12 +66,14 @@ void OnAfterTimeAttackTagSetup(uint8_t* base) {
 // Survival (Single & Tag): sub_823F4688(r3 = cpu_charId) -> r3 = model.
 REX_HOOK_RAW(sub_823F4688) {
   const uint8_t cpu_char = static_cast<uint8_t>(ctx.r3.u32 & 0xFFu);
+  const uint32_t caller_lr = static_cast<uint32_t>(ctx.lr);
   __imp__sub_823F4688(ctx, base);
   if (!cc::ShouldRandomize(cc::Mode::kSurvival, doa4::np::Active(), doa4::vanilla::Running(), false)) return;
   const uint8_t orig_model = static_cast<uint8_t>(ctx.r3.u32 & 0xFFu);
+  const bool reuse_preloaded = (caller_lr == cc::kSurvivalSingleReloadCallerLr);
   const uint8_t picked = cc::RandomizeSurvivalPick(Guest(base), cpu_char, orig_model,
                                                    doa4::suits::InstalledGuardState(), doa4::rpo::gate::HostDraw31,
-                                                   &IsDoax2Costume);
+                                                   &IsDoax2Costume, reuse_preloaded);
   ctx.r3.u64 = picked;
 }
 

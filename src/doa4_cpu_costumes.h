@@ -30,7 +30,7 @@
 
 namespace doa4::cpu_costumes {
 
-// Verified guest addresses (generated/default/dead_or_alive_4_recomp.{21,33,122,129,134}.cpp).
+// Verified guest addresses (generated/default/dead_or_alive_4_recomp.{21,33,34,78,106,122,129,134,142}.cpp).
 inline constexpr uint32_t kGameModeAddr = 0x83035CC0;         // 3 = Story, 4 = Time Attack, 5 = Survival
 inline constexpr uint32_t kTagFlagAddr = 0x8303683A;          // 0 = Single, 1 = Tag
 inline constexpr uint32_t kPlayersAddr = 0x83033B40;          // 156 bytes/player; [0]==1 -> P1 side 0, else side 1
@@ -42,6 +42,13 @@ inline constexpr uint32_t kSinglePlayerRecAddr = 0x830ACFCC;  // +1 charId, +2 m
 inline constexpr uint32_t kNumBoutsAddr = 0x830ACF8E;         // bout count in Story & Story-table Time Attack
 inline constexpr uint32_t kOppCharsAddr = 0x830AD0F0;         // Time Attack Single [0..7] & Story mirror [0..N-1]
 inline constexpr uint32_t kOppModelsAddr = 0x830AD034;        // Time Attack Single [0..7] & Story/cutscene mirror [0..N-1]
+inline constexpr uint32_t kTeamTableAddr = 0x830AD108;        // side * 77 + fighter * 5: +0 charId, +1 model, +3 loadSlot
+inline constexpr uint32_t kTeamSideStride = 77;
+inline constexpr uint32_t kTeamStandbyOffset = 5;             // standby fighter slot 1 (preloaded by sub_823F4B08)
+inline constexpr uint32_t kLoadSlotsAddr = 0x830ADBEC;        // 4 model load slots, stride 44 (sub_823FE9D0)
+inline constexpr uint32_t kLoadSlotStride = 44;               // +0 status (0xFF=idle), +3/+4 pending, +5/+6 loaded
+inline constexpr uint32_t kLoadSlotCount = 4;
+inline constexpr uint32_t kSurvivalSingleReloadCallerLr = 0x823F407Cu;  // sub_823F3E80 KO call to sub_823F4688
 inline constexpr uint32_t kTaSingleBoutCount = 8;
 inline constexpr uint32_t kTaTagPairsAddr = 0x830AD1A8;       // 5 opponent pairs x 2 = 10 fighter charIds
 inline constexpr uint32_t kTaTagFighterCount = 10;
@@ -240,12 +247,44 @@ inline std::array<AvoidFighter, 2> ReadTagPlayers(const GuestBytes& g) {
           AvoidFighter{g.Read(kTagPlayerCharsAddr + off + 1), g.Read(kTagPlayerModelsAddr + off + 1)}};
 }
 
+// Exact match predicate of retail sub_823FE9D0 (dead_or_alive_4_recomp.142.cpp):
+// returns true iff load slot `slot` is currently loading or holds `(character, model)`.
+inline bool IsModelInLoadSlot(const GuestBytes& g, uint32_t slot, uint8_t character, uint8_t model) {
+  if (slot >= kLoadSlotCount || character >= costumes::kCharCount || model == 0xFF) return false;
+  const uint32_t addr = kLoadSlotsAddr + slot * kLoadSlotStride;
+  if (g.Read(addr + 0) != 0xFF) {
+    return g.Read(addr + 3) == character && g.Read(addr + 4) == model;
+  }
+  return g.Read(addr + 5) == character && g.Read(addr + 6) == model;
+}
+
+// Survival Single preloads the next challenger via sub_823F4B08 -> sub_823F4688 into team[opp_side][1]
+// and an unused load slot, then calls sub_823F4688 a second time on KO in sub_823F3E80 (lr=0x823F407C).
+// Retail sub_823F4688 is deterministic so sub_823E4748 hits the preloaded slot without touching the
+// KO'd opponent's live slot; re-rolling a different model here misses the cache, evicts load slot 1
+// (the KO'd fighter on screen), and stalls in sub_823E4B90's blocking reload loop.
+inline std::optional<uint8_t> PreloadedSurvivalSingleModel(const GuestBytes& g, uint8_t cpu_char,
+                                                           const costumes::GuardState* guard) {
+  if (cpu_char >= costumes::kCharCount || g.Read(kTagFlagAddr) != 0) return std::nullopt;
+  const uint32_t opp_side = PlayerSide(g) ^ 1u;
+  const uint32_t entry = kTeamTableAddr + opp_side * kTeamSideStride + kTeamStandbyOffset;
+  if (g.Read(entry + 0) != cpu_char) return std::nullopt;
+  const uint8_t model = g.Read(entry + 1);
+  const uint8_t load_slot = g.Read(entry + 3);
+  if (!IsModelSelectable(cpu_char, model, guard)) return std::nullopt;
+  if (!IsModelInLoadSlot(g, load_slot, cpu_char, model)) return std::nullopt;
+  return model;
+}
+
 // Survival (Single & Tag): post-pass for sub_823F4688(cpu_char) -> model.
 template <typename Draw31>
 uint8_t RandomizeSurvivalPick(const GuestBytes& g, uint8_t cpu_char, uint8_t fallback_model,
                               const costumes::GuardState* guard, Draw31&& draw31,
-                              IsDoax2Fn is_doax2 = nullptr) {
+                              IsDoax2Fn is_doax2 = nullptr, bool reuse_preloaded = false) {
   if (cpu_char >= costumes::kCharCount) return fallback_model;
+  if (reuse_preloaded) {
+    if (const auto preloaded = PreloadedSurvivalSingleModel(g, cpu_char, guard)) return *preloaded;
+  }
   if (g.Read(kTagFlagAddr) != 0) {
     const auto avoid = ReadTagPlayers(g);
     if (const auto m = PickModel(g, cpu_char, avoid, guard, draw31, is_doax2)) return *m;
