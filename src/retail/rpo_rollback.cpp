@@ -50,17 +50,19 @@ int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peer
   // - Mildly behind (-0.75f, -0.45f]: gentle catch-up (16,367..16,617 us, ~60.2-61.1 Hz, never below 60 FPS) so a
   //   1-frame round-transition hitch does not leave the match asymmetrically split for entire rounds.
   // - Multi-peer Tag (peers.size() > 1): keep the wide +2.50f upper deadband so multi-peer variance never drops below
-  //   60 FPS; 1v1 adds an imperceptible micro-brake (+40..+125 us, >= 59.55 Hz) at [+1.25f, +2.50f) so a peer ahead
-  //   of a VSync-capped opponent still converges cleanly without mutual braking among synced peers.
+  //   60 FPS; 1v1 adds an imperceptible micro-brake (+30..+125 us, >= 59.55 Hz) at [+0.65f, +2.50f) so a peer sitting
+  //   ~0.7-1.0 frame ahead of a 60 Hz-locked opponent still converges cleanly without mutual braking among synced peers
+  //   (since ahead_A + ahead_B ~ 0, both peers cannot simultaneously reach +0.65f).
   if (smoothed <= -0.75f) return 16000;
   if (smoothed <= -0.45f) {
     const int shave = std::clamp(static_cast<int>(std::lround((-0.45 - static_cast<double>(smoothed)) * 1000.0)), 50, 300);
     return 16667 - shave;
   }
   if (peers.size() == 1) {
-    if (smoothed < 1.25f) return 16667;
+    if (smoothed < 0.65f) return 16667;
     if (smoothed < 2.50f) {
-      const int micro = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.25) * 100.0)), 40, 125);
+      const int micro =
+          std::clamp(30 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 0.65) * 52.0)), 30, 125);
       return 16667 + micro;
     }
     const int extra = std::clamp(125 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 125, 500);
@@ -75,6 +77,13 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
                        std::optional<uint32_t> max_rtt_ms, float* ema_ahead) {
   const PeerPaceSample sample{min_remote_max_frame, max_rtt_ms};
   return ComputeFramePaceUs(local_tick, std::span<const PeerPaceSample>(&sample, 1), delay, ema_ahead);
+}
+
+double CatchupVblankRateHz(int pace_us) {
+  if (pace_us <= 0 || pace_us >= 16667) return 0.0;
+  const double raw_hz = 1000000.0 / static_cast<double>(pace_us);
+  const double quantized = std::round(raw_hz * 4.0) / 4.0;
+  return std::clamp(quantized, 60.25, 62.5);
 }
 
 int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us) {

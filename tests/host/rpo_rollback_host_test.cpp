@@ -282,16 +282,23 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
   CHECK(us == 16000);
 
-  // 1v1 synced upper deadband (+1.00f < +1.25f): still exact 16667 us (no mutual braking under quantization + jitter).
-  ema = 1.00f;
-  us = ComputeFramePaceUs(100, 100, 2, 33, &ema);  // raw_ahead = 100 - 98 - 1.0 = +1.00
+  // 1v1 synced upper deadband (+0.55f < +0.65f): still exact 16667 us (no mutual braking under quantization + jitter).
+  ema = 0.55f;
+  us = ComputeFramePaceUs(100, 100, 2, 48, &ema);  // raw_ahead = 100 - 98 - 1.44 = +0.56
   CHECK(us == 16667);
 
-  // 1v1 mildly ahead (+1.68f in [+1.25f, +2.50f)): gentle micro-brake (16707..16792 us, >= 59.55 Hz) so a peer ahead
-  // of a VSync-capped opponent still converges; multi-peer Tag holds exact 16667 us up to +2.50f.
+  // 1v1 ahead by ~0.7..1.0 frame (079.log M2/M6/M8 ran at +0.68..+0.88 while opponent ran at -0.68..-1.32):
+  // gentle micro-brake (16697..16792 us, >= 59.55 Hz) so an ahead peer still converges even against a 60 Hz-locked
+  // opponent; multi-peer Tag still holds exact 16667 us up to +2.50f.
+  ema = 0.68f;
+  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);  // raw_ahead = 100 - 98 - 1.32 = +0.68
+  CHECK(us >= 16697 && us <= 16792);
+  ema = 1.00f;
+  us = ComputeFramePaceUs(100, 100, 2, 33, &ema);  // raw_ahead = 100 - 98 - 1.0 = +1.00
+  CHECK(us >= 16697 && us <= 16792);
   ema = 1.68f;
   us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
-  CHECK(us >= 16707 && us <= 16792);
+  CHECK(us >= 16697 && us <= 16792);
   {
     const std::array<PeerPaceSample, 2> tag_peers = {{{99u, 44u}, {99u, 44u}}};
     float tag_ema = 1.68f;
@@ -1784,6 +1791,91 @@ void TestLeadModelSpeed() {
   CHECK(fast.c[0].eng.Summary().max_depth == slow.c[0].eng.Summary().max_depth);
 }
 
+void TestCatchupVblankRateAndPhaseConvergence() {
+  // CatchupVblankRateHz: 0.0 (title 60 Hz default) when inactive, synced, or braking; quantized catch-up Hz when
+  // pace_us < 16667, clamped to [60.25, 62.5].
+  CHECK(CatchupVblankRateHz(0) == 0.0);
+  CHECK(CatchupVblankRateHz(-100) == 0.0);
+  CHECK(CatchupVblankRateHz(16667) == 0.0);
+  CHECK(CatchupVblankRateHz(16707) == 0.0);
+  CHECK(CatchupVblankRateHz(17167) == 0.0);
+  CHECK(CatchupVblankRateHz(16000) == 62.5);
+  CHECK(CatchupVblankRateHz(10000) == 62.5);  // clamped
+  const double mild = CatchupVblankRateHz(16517);
+  CHECK(mild >= 60.25 && mild <= 61.0);
+  const double tiny = CatchupVblankRateHz(16617);
+  CHECK(tiny == 60.25);
+
+  // Closed-loop two-peer simulation reproducing 079.log vs 261.log (44 ms RTT, delay=1, peer A starting 1.0 frame
+  // ahead of peer B). Both scenarios must converge so neither side stays locked in permanent asymmetric rollbacks.
+  auto simulate = [](bool peer_b_can_speed_up, int max_ticks) {
+    constexpr double kRttMs = 44.0;
+    constexpr double kOneWayUs = kRttMs * 500.0;  // 22,000 us
+    constexpr uint32_t kDelay = 1u;
+    // Track continuous wall-clock time (us) at which each peer reaches tick k.
+    std::vector<double> send_time_a(static_cast<size_t>(max_ticks) + 20, 1e18);
+    std::vector<double> send_time_b(static_cast<size_t>(max_ticks) + 20, 1e18);
+    double t_a = 0.0;
+    double t_b = 16667.0;  // B starts 1.0 full frame behind A!
+    float ema_a = 0.68f;
+    float ema_b = -0.68f;
+    uint32_t tick_a = 10u, tick_b = 10u;
+    for (uint32_t k = 1; k <= 10u; ++k) {
+      send_time_a[k] = t_a - double(10u - k) * 16667.0;
+      send_time_b[k] = t_b - double(10u - k) * 16667.0;
+    }
+    auto max_arrived = [&](const std::vector<double>& sends, uint32_t up_to, double now) {
+      uint32_t best = 0;
+      for (uint32_t k = 1; k <= up_to; ++k) {
+        if (sends[k] + kOneWayUs <= now) best = k + kDelay;
+      }
+      return best;
+    };
+    while (tick_a < uint32_t(max_ticks) && tick_b < uint32_t(max_ticks)) {
+      if (t_a <= t_b) {
+        const uint32_t rm = max_arrived(send_time_b, tick_b, t_a);
+        const int pace = ComputeFramePaceUs(tick_a, rm, kDelay, uint32_t(kRttMs), &ema_a);
+        const double hz = CatchupVblankRateHz(pace);
+        const double vblank_us = hz > 0.0 ? (1000000.0 / hz) : 16666.6667;
+        const double step_us = std::max(double(pace > 0 ? pace : 16667), vblank_us);
+        send_time_a[tick_a + 1u] = t_a + 2000.0;
+        ++tick_a;
+        t_a += step_us;
+      } else {
+        const uint32_t rm = max_arrived(send_time_a, tick_a, t_b);
+        const int pace = ComputeFramePaceUs(tick_b, rm, kDelay, uint32_t(kRttMs), &ema_b);
+        const double hz = peer_b_can_speed_up ? CatchupVblankRateHz(pace) : 0.0;
+        const double vblank_us = hz > 0.0 ? (1000000.0 / hz) : 16666.6667;
+        const double step_us = std::max(double(pace > 0 ? pace : 16667), vblank_us);
+        send_time_b[tick_b + 1u] = t_b + 2000.0;
+        ++tick_b;
+        t_b += step_us;
+      }
+    }
+    // Phase difference (frames) at same tick = (send_time_b[n] - send_time_a[n]) / 16667.0
+    const uint32_t n = std::min(tick_a, tick_b) - 1u;
+    struct SimResult {
+      double phase_diff;
+      float final_ema_a;
+      float final_ema_b;
+    };
+    return SimResult{fabs(send_time_b[n] - send_time_a[n]) / 16666.6667, ema_a, ema_b};
+  };
+
+  // Scenario A: both peers have live vblank catch-up -> 1.0-frame split closes within 2 seconds (120 ticks).
+  const auto res_both = simulate(/*peer_b_can_speed_up=*/true, 120);
+  CHECK(res_both.phase_diff < 0.35);
+  CHECK(res_both.final_ema_a < 0.50f);
+  CHECK(res_both.final_ema_b > -0.50f);
+
+  // Scenario B: peer B is hard-locked at 60 Hz (e.g. VSync on 60 Hz monitor or older build) ->
+  // peer A's gentle 1v1 micro-braking still pushes across the depth-2 packet boundary (~0.56f at 44 ms RTT)
+  // within 10 seconds (600 ticks), dropping peer A's EMA out of the +0.68 depth-2 regime (old code stayed stuck at 1.00).
+  const auto res_locked_b = simulate(/*peer_b_can_speed_up=*/false, 600);
+  CHECK(res_locked_b.phase_diff < 0.60);
+  CHECK(res_locked_b.final_ema_a < 0.65f);
+}
+
 }  // namespace
 
 int main() {
@@ -1824,6 +1916,7 @@ int main() {
   TestStallResendRangeCooldownAndDiag();
   TestProactiveResendDoesNotStarveStallBurst();
   TestTrailingHeadSlowFpsSuppressesResends();
+  TestCatchupVblankRateAndPhaseConvergence();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

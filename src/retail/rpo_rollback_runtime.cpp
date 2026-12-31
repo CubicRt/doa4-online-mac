@@ -103,6 +103,8 @@ struct RuntimeState {
   int64_t resim_start_us = 0;
   float ahead_ema = 0.0f;
   int last_pace_us = 0;
+  double applied_vblank_rate_hz = 0.0;
+  double baseline_vblank_rate_hz = 0.0;
   uint32_t last_paced_tick = 0;
   uint32_t last_known_rtt_ms = 0;
   uint32_t last_fight_state = 0;
@@ -400,6 +402,35 @@ void ClearRemoteInputBits(uint8_t* base, uint32_t tick, uint32_t local_idx) {
   base[bits_addr] = static_cast<uint8_t>(base[bits_addr] & static_cast<uint8_t>(1u << local_idx));
 }
 
+void ApplyCatchupVblankRate(RuntimeState& s, double target_hz) {
+  double prev_applied = 0.0;
+  double restore_hz = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (target_hz == s.applied_vblank_rate_hz) return;
+    prev_applied = s.applied_vblank_rate_hz;
+    if (target_hz <= 0.0) {
+      restore_hz = s.baseline_vblank_rate_hz;
+      s.applied_vblank_rate_hz = 0.0;
+    } else {
+      if (prev_applied == 0.0) {
+        const double cur = rex::cvar::Query<double>("vblank_rate");
+        if (cur > 0.0 && (cur < 59.5 || cur > 60.5)) return;  // respect explicit non-60 user override
+        s.baseline_vblank_rate_hz = cur;
+      }
+      s.applied_vblank_rate_hz = target_hz;
+    }
+  }
+  char buf[24];
+  const double write_hz = target_hz > 0.0 ? target_hz : restore_hz;
+  if (write_hz <= 0.0) {
+    std::snprintf(buf, sizeof buf, "0");
+  } else {
+    std::snprintf(buf, sizeof buf, "%.2f", write_hz);
+  }
+  (void)rex::GetSettingsRegistry().SetText(rex::SettingLayer::kRuntime, "gpu.vblank_rate", buf);
+}
+
 void PaceLiveFrame(int target_us, int64_t* next_deadline_us) {
   const int64_t now = NowUs();
   const int64_t rem = rb_core::AdvancePaceDeadlineUs(now, target_us, next_deadline_us);
@@ -487,6 +518,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     }
     doa4::rpo::live::LobbyReplayOff();
     doa4::rp::live::RollbackOff();
+    ApplyCatchupVblankRate(s, 0.0);
     g_active.store(false, std::memory_order_release);
     g_resim_active.store(false, std::memory_order_release);
     g_current_cut_key.store(-1, std::memory_order_release);
@@ -670,6 +702,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   if (!active_now) {
     doa4::rpo::live::LobbyReplayOff();
     doa4::rp::live::RollbackOff();
+    ApplyCatchupVblankRate(s, 0.0);
     g_current_cut_key.store(-1, std::memory_order_release);
     g_current_sim_tick_key.store(-1, std::memory_order_release);
     return FrameHeadAction::kInactive;
@@ -873,6 +906,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   }
   g_current_sim_tick_key.store(rb_core::MakeCutKey(epoch, current_tick), std::memory_order_release);
 
+  ApplyCatchupVblankRate(s, rb_core::CatchupVblankRateHz(pace_us));
   PaceLiveFrame(pace_us, &s.pace_deadline_us);
 
   return FrameHeadAction::kNormalLive;

@@ -137,15 +137,21 @@ struct PeerPaceSample {
 //   - Smooths into *ema_ahead (0.85 / 0.15).
 //   - Behind (<= -0.75f) -> 16000 us catch-up (~62.5 Hz);
 //     mildly behind (-0.75f, -0.45f] -> 16367..16617 us gentle catch-up (~60.2-61.1 Hz, never below 60 FPS);
-//     deadband (-0.45f, +1.25f) in 1v1 or (-0.45f, +2.50f) in multi-peer Tag -> exact 16667 us (60.000 Hz);
-//     1v1 mildly ahead [+1.25f, +2.50f) -> 16707..16792 us micro-brake (~59.55-59.85 Hz) so asymmetric 1-frame
-//     stalls converge even if the lagging peer is VSync-locked at 60 Hz;
+//     deadband (-0.45f, +0.65f) in 1v1 or (-0.45f, +2.50f) in multi-peer Tag -> exact 16667 us (60.000 Hz);
+//     1v1 mildly ahead [+0.65f, +2.50f) -> 16697..16792 us micro-brake (~59.55-59.89 Hz) so asymmetric ~0.7-1.0 frame
+//     offsets converge even if the lagging peer is VSync-locked at 60 Hz;
 //     ahead (>= +2.50f) -> gentle braking capped at 17167 us (>= 58.25 Hz).
 int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t delay, float* ema_ahead);
 
 // Single-peer convenience wrapper around ComputeFramePaceUs(local_tick, peers, delay, ema_ahead).
 int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay,
                        std::optional<uint32_t> max_rtt_ms, float* ema_ahead);
+
+// Guest vblank rate (Hz) to apply to gpu.vblank_rate during rollback catch-up:
+//   - Returns 0.0 (title 60 Hz default) when pace_us <= 0 or pace_us >= 16667 (inactive, synced, or braking).
+//   - Returns 1e6 / pace_us quantized to 0.25 Hz steps and clamped to [60.25, 62.5] Hz when pace_us < 16667,
+//     so the SDK's 60 Hz guest VBlank thread actually permits catch-up instead of capping PaceLiveFrame at 60.00 Hz.
+double CatchupVblankRateHz(int pace_us);
 
 // Phase-locked live-frame deadline step:
 //   - Resets *next_deadline_us = 0 and returns 0 when target_us <= 0.
