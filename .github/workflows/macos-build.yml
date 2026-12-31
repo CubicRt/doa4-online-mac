@@ -121,7 +121,10 @@ jobs:
         working-directory: doa4-recomp
         run: |
           set -o pipefail
-          DOA4_CI=1 REXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk python3 -I tools/run_host_tests_posix.py --cxx clang++ 2>&1 | tee host_tests.log
+          # Scope to the four pure doa4_native POSIX host tests: posix_manifest.txt also contains
+          # x86-64-only (-march=x86-64-v2 -mno-fma, <cpuid.h>) and Linux-only (renameat2, /sys/...)
+          # suites that cannot compile or run on macos-15 ARM64.
+          DOA4_CI=1 REXSDK_DIR=$GITHUB_WORKSPACE/rexglue-sdk python3 -I tools/run_host_tests_posix.py --cxx clang++ --only native_2d native_3d native_renderer_config native_sync 2>&1 | tee host_tests.log
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
