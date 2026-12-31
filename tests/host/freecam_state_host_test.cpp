@@ -1360,6 +1360,130 @@ void TestOnlineLeaderQueryAndHudOverlayGuards() {
   CHECK(!ShouldShowFreeCamHudOverlay(true, true, true, true));
 }
 
+void TestClothWriteCoordinatorPausedSyncAndSkip() {
+  ClothWriteCoordinator coord;
+  ClothSlotSnapshot snap{};
+  snap.multi_cloth = 0x10245750u;
+  snap.model_object = 0x830B5350u;
+  snap.cloth_count = 6;
+  snap.do_reset = 0u;
+  snap.do_step = 0u;
+  snap.do_write_vb = 1u;
+  snap.input_hash = 0x1122334455667788ull;
+
+  // Unpaused frame: defer to normal worker queue and keep cache invalidated.
+  snap.parity = 0u;
+  CHECK(coord.PlanPausedSlot(4u, false, snap) == PausedClothWriteAction::kDeferToGame);
+
+  // Paused frame 1 (parity 1): must write synchronously in deterministic order.
+  snap.parity = 1u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+
+  // Paused frame 2 (parity 0): second double buffer must also sync once deterministically.
+  snap.parity = 0u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+
+  // Paused frames 3..N (alternating parity 1, 0, 1, 0): both double buffers are clean -> skip!
+  for (int f = 0; f < 10; ++f) {
+    snap.parity = static_cast<uint8_t>((f + 1) & 1);
+    CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kSkipClean);
+  }
+
+  // If frozen inputs change (e.g. bonePalette/fighterMatrix/grid changed), both parities re-sync.
+  snap.input_hash = 0x99AABBCCDDEEFF00ull;
+  snap.parity = 1u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+  snap.parity = 0u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+  snap.parity = 1u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kSkipClean);
+
+  // Step +1 frame (paused=false, do_step=1): invalidates paused cache so re-pausing re-syncs both parities.
+  snap.do_step = 1u;
+  snap.parity = 0u;
+  CHECK(coord.PlanPausedSlot(4u, false, snap) == PausedClothWriteAction::kDeferToGame);
+
+  snap.do_step = 0u;
+  snap.parity = 1u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+  snap.parity = 0u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+  snap.parity = 1u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kSkipClean);
+
+  // Reset request while paused must defer and invalidate cache.
+  snap.do_reset = 1u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kDeferToGame);
+  snap.do_reset = 0u;
+  CHECK(coord.PlanPausedSlot(4u, true, snap) == PausedClothWriteAction::kWriteSyncNow);
+
+  // Out-of-range slot, null multi_cloth, or no write requested defers safely.
+  CHECK(coord.PlanPausedSlot(kClothSlotCount, true, snap) == PausedClothWriteAction::kDeferToGame);
+  ClothSlotSnapshot no_write = snap;
+  no_write.do_write_vb = 0u;
+  CHECK(coord.PlanPausedSlot(4u, true, no_write) == PausedClothWriteAction::kDeferToGame);
+  ClothSlotSnapshot no_mc = snap;
+  no_mc.multi_cloth = 0u;
+  CHECK(coord.PlanPausedSlot(4u, true, no_mc) == PausedClothWriteAction::kDeferToGame);
+}
+
+void TestClothWriteCoordinatorLiveMultiSheetOrdering() {
+  ClothWriteCoordinator coord;
+
+  // Slot 0: 1-sheet body skirt (not deferred).
+  // Slot 4: 6-sheet Ayane head hair (deferred so overlapping sheets 0&1 and 4&5 never race).
+  // Slot 5: 4-sheet Helena head hair (deferred independently).
+  QueuedClothJobRef jobs[11]{};
+  jobs[0] = {0x10000000u, 0x830B5340u, 0, true, true};
+  for (int i = 0; i < 6; ++i) {
+    jobs[1 + i] = {0x20000000u + uint32_t(i) * 0x1000u, 0x830B5350u, 4, true, true};
+  }
+  for (int i = 0; i < 4; ++i) {
+    jobs[7 + i] = {0x30000000u + uint32_t(i) * 0x1000u, 0x830B5354u, 5, true, true};
+  }
+
+  const uint32_t mask = coord.BeginLiveFrame(jobs, 11u);
+  CHECK((mask & (1u << 0)) == 0u);  // single-sheet slot 0 left alone
+  CHECK((mask & (1u << 4)) != 0u);  // multi-sheet slot 4 deferred
+  CHECK((mask & (1u << 5)) != 0u);  // multi-sheet slot 5 deferred
+
+  // Unknown or non-deferred cloth pointer never triggers a deferred write.
+  CHECK(coord.OnWorkerClothStepped(0x10000000u) == -1);
+  CHECK(coord.OnWorkerClothStepped(0xDEADBEEFu) == -1);
+
+  // Workers complete slot 4 and slot 5 in scrambled out-of-order sequence:
+  // only the FINAL completion for each slot returns that slot index.
+  CHECK(coord.OnWorkerClothStepped(0x20001000u) == -1);  // slot 4 (1/6)
+  CHECK(coord.OnWorkerClothStepped(0x30002000u) == -1);  // slot 5 (1/4)
+  CHECK(coord.OnWorkerClothStepped(0x20005000u) == -1);  // slot 4 (2/6)
+  CHECK(coord.OnWorkerClothStepped(0x20000000u) == -1);  // slot 4 (3/6)
+  CHECK(coord.OnWorkerClothStepped(0x30000000u) == -1);  // slot 5 (2/4)
+  CHECK(coord.OnWorkerClothStepped(0x20003000u) == -1);  // slot 4 (4/6)
+  CHECK(coord.OnWorkerClothStepped(0x30003000u) == -1);  // slot 5 (3/4)
+  CHECK(coord.OnWorkerClothStepped(0x20004000u) == -1);  // slot 4 (5/6)
+  CHECK(coord.OnWorkerClothStepped(0x30001000u) == 5);   // slot 5 (4/4 -> triggers sync write!)
+  CHECK(coord.OnWorkerClothStepped(0x20002000u) == 4);   // slot 4 (6/6 -> triggers sync write!)
+
+  // Extra calls after completion do not double-trigger.
+  CHECK(coord.OnWorkerClothStepped(0x20002000u) == -1);
+  CHECK(coord.OnWorkerClothStepped(0x30001000u) == -1);
+
+  // Queue-cap truncation: only 3 of a slot's sheets fit in queue -> triggers on 3rd completion.
+  QueuedClothJobRef trunc[3]{
+      {0x40000000u, 0x830B5350u, 4, true, true},
+      {0x40001000u, 0x830B5350u, 4, true, true},
+      {0x40002000u, 0x830B5350u, 4, true, true},
+  };
+  CHECK(coord.BeginLiveFrame(trunc, 3u) == (1u << 4));
+  CHECK(coord.OnWorkerClothStepped(0x40002000u) == -1);
+  CHECK(coord.OnWorkerClothStepped(0x40000000u) == -1);
+  CHECK(coord.OnWorkerClothStepped(0x40001000u) == 4);
+
+  // Reset clears paused cache and deferred tracking cleanly.
+  coord.Reset();
+  CHECK(coord.OnWorkerClothStepped(0x40001000u) == -1);
+}
+
 }  // namespace
 
 int main() {
@@ -1388,6 +1512,8 @@ int main() {
   TestChatAndMenuSuspendIndependent();
   TestShouldHideGameHudNowRespectsPauseMenu();
   TestOnlineLeaderQueryAndHudOverlayGuards();
+  TestClothWriteCoordinatorPausedSyncAndSkip();
+  TestClothWriteCoordinatorLiveMultiSheetOrdering();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

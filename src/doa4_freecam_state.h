@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -284,6 +285,81 @@ class SessionState {
   bool chat_suspended_ = false;
   int pad_slot_ = 0;
   InputDevice last_device_ = InputDevice::kController;
+};
+
+// Coordinates deterministic cloth vertex-buffer writes across DOA4's 12 cloth slots
+// (g_cloth_Slots at 0x83301940, stride 0xC0) and 47-entry worker job queue (0x83302240).
+//
+// DOA4's ayaAA.cat (Ayane's head: sheets 0&1 share 32 verts, sheets 4&5 share 20 verts) and
+// chrthree.afs[165..177] (Helena's heads: sheets 0&1 and 2&3 each share 7 verts) contain
+// overlapping GRID_WRITE offsets within one MULTI_CLOTH. While paused (g_fight_PauseHoldByte != 0),
+// cloth_StepSlotSync skips physics but cloth_WriteSlotVerticesSync still queues all sheets every
+// frame to the 5 cloth workers, causing parallel cloth_WriteGridToVertexBuffers races (and
+// mid-loop vertex tears) that make hair visibly flicker even when frozen.
+//
+// Two-part fix:
+// 1. Paused slots with frozen inputs (do_step == 0 && do_reset == 0) write their sheets in strict
+//    ascending order 0..clothCount-1 synchronously once per double-buffer parity (0 and 1), then
+//    skip redundant VB writes until unpaused, stepped, or inputs change.
+// 2. Live multi-sheet slots (>= 2 sheets writing the same modelObject) keep cloth_StepCloth fully
+//    parallel across the 5 cloth workers, deferring cloth_WriteSlotVerticesSync(slot, 0) to the
+//    worker that finishes the final step for that slot so overlapping writes always run in
+//    deterministic sheet order 0..clothCount-1 with zero data race.
+inline constexpr size_t kClothSlotCount = 12u;
+inline constexpr size_t kClothJobQueueCapacity = 47u;
+
+enum class PausedClothWriteAction : uint8_t {
+  kDeferToGame = 0,
+  kWriteSyncNow,
+  kSkipClean,
+};
+
+struct ClothSlotSnapshot {
+  uint32_t multi_cloth = 0u;
+  uint32_t model_object = 0u;
+  int32_t cloth_count = 0;
+  uint32_t do_reset = 0u;
+  uint32_t do_step = 0u;
+  uint32_t do_write_vb = 0u;
+  uint8_t parity = 0u;
+  uint64_t input_hash = 0u;
+};
+
+struct QueuedClothJobRef {
+  uint32_t cloth_ptr = 0u;
+  uint32_t model_object = 0u;
+  int32_t slot = -1;
+  bool has_step = false;
+  bool has_write_vb = false;
+};
+
+class ClothWriteCoordinator {
+ public:
+  void Reset();
+
+  PausedClothWriteAction PlanPausedSlot(size_t slot, bool paused, const ClothSlotSnapshot& snap);
+
+  uint32_t BeginLiveFrame(const QueuedClothJobRef* jobs, size_t count);
+
+  int OnWorkerClothStepped(uint32_t cloth_ptr);
+
+ private:
+  struct PausedCache {
+    bool valid = false;
+    uint8_t clean_parity_mask = 0u;
+    uint32_t multi_cloth = 0u;
+    uint32_t model_object = 0u;
+    int32_t cloth_count = 0;
+    uint64_t input_hash = 0u;
+  };
+  struct DeferredEntry {
+    uint32_t cloth_ptr = 0u;
+    int32_t slot = -1;
+  };
+  std::array<PausedCache, kClothSlotCount> paused_cache_{};
+  std::array<DeferredEntry, kClothJobQueueCapacity> deferred_entries_{};
+  size_t deferred_entry_count_ = 0u;
+  std::array<std::atomic<int>, kClothSlotCount> pending_steps_{};
 };
 
 }  // namespace doa4::freecam

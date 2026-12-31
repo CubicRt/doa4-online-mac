@@ -21,6 +21,7 @@
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
 #include "retail/rpo_rollback_runtime.h"
+#include "rollback/rb_announce.h"
 #include "rollback/rb_render_skip_hooks.h"
 #if defined(DOA4_ROLLBACK)
 #include <rex/savestate.h>
@@ -36,6 +37,9 @@ REX_EXTERN(__imp__sub_82778868);
 REX_EXTERN(__imp__sub_823C5BC8);
 REX_EXTERN(__imp__sub_8237C4D0);
 REX_EXTERN(__imp__sub_8237CAE8);
+REX_EXTERN(__imp__sub_823709D8);
+REX_EXTERN(__imp__sub_82357438);
+REX_EXTERN(sub_82370408);
 REX_EXTERN(sub_82986C98);
 REX_EXTERN(sub_82986C70);
 REX_EXTERN(sub_8243C3B0);
@@ -101,6 +105,25 @@ constexpr size_t kSubtitleTweenCount = 7u;
 constexpr uint32_t kSubtitleRemainingAddr = 0x830AB55Cu;
 constexpr uint32_t kSubtitleActiveAddr = 0x830AB560u;
 
+// Cloth slots (g_cloth_Slots at 0x83301940, 12 slots, stride 0xC0) & worker job queue (0x83302240).
+constexpr uint32_t kClothSlotsBaseAddr = 0x83301940u;
+constexpr uint32_t kClothSlotStride = 0xC0u;
+constexpr uint32_t kClothSlotFighterMatrixOff = 0x40u;
+constexpr uint32_t kClothSlotMultiClothOff = 0x80u;
+constexpr uint32_t kClothSlotBonePaletteOff = 0x8Cu;
+constexpr uint32_t kClothSlotModelObjectOff = 0x90u;
+constexpr uint32_t kClothSlotVbIndexPtrOff = 0x94u;
+constexpr uint32_t kClothSlotDoResetOff = 0xA8u;
+constexpr uint32_t kClothSlotDoStepOff = 0xACu;
+constexpr uint32_t kClothSlotDoWriteVbOff = 0xB0u;
+constexpr uint32_t kClothJobQueueCountAddr = 0x8330225Cu;
+constexpr uint32_t kClothJobQueueEntriesAddr = 0x83302260u;
+constexpr uint32_t kClothJobQueueStride = 0x80u;
+constexpr uint32_t kClothJobClothPtrOff = 0x00u;
+constexpr uint32_t kClothJobDoStepOff = 0x58u;
+constexpr uint32_t kClothJobDoWriteVbOff = 0x5Cu;
+constexpr uint32_t kClothJobModelObjectOff = 0x60u;
+
 constexpr double kStreamFrameSeconds = 0.016683351;  // snd_GetStreamPositionInFrames 0x82384CF0
 
 constexpr float kRadToDeg = 57.29577951308232f;
@@ -165,6 +188,7 @@ struct RuntimeState {
 };
 
 RuntimeState g_rt;
+ClothWriteCoordinator g_cloth_coord;
 std::atomic<bool> g_active{false};
 std::atomic<bool> g_pinned{false};
 std::atomic<bool> g_camera_override{false};
@@ -188,7 +212,26 @@ uint32_t LoadBeU32(const uint8_t* base, uint32_t addr) {
 }
 
 void StoreBeU32(uint8_t* base, uint32_t addr, uint32_t v) {
+  DOA4_RB_ANNOUNCE(base + addr, 4u);
   rex::memory::store_and_swap<uint32_t>(base + addr, v);
+}
+
+uint64_t HashBytesFnv1a(uint64_t h, const uint8_t* p, size_t n) {
+  for (size_t i = 0; i < n; ++i) {
+    h ^= p[i];
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+void CallWriteSlotVerticesSync(PPCContext& ctx, uint8_t* base, int slot) {
+  const uint32_t host_csr = ctx.fpscr.GetCSR();
+  PPCContext saved = ctx;
+  ctx.r3.s64 = slot;
+  ctx.r4.u64 = 0u;  // param_2 == 0: write sheets 0..clothCount-1 synchronously on this thread
+  sub_82370408(ctx, base);
+  ctx = saved;
+  ctx.fpscr.SetCSR(host_csr);
 }
 
 uint64_t LoadBeU64(const uint8_t* base, uint32_t addr) {
@@ -981,6 +1024,7 @@ void Shutdown() {
   g_rt.audio_paused_by_freecam = false;
   g_rt.music_paused_by_freecam = false;
   g_rt.stream_clock.Reset();
+  g_cloth_coord.Reset();
   g_rt.chord_filter.ClearAll();
   g_rt.exit_guard.ClearAll();
   g_active.store(false, std::memory_order_release);
@@ -1127,6 +1171,110 @@ bool TrySuppressPausedFxSpawn(PPCContext& ctx, uint8_t* base) {
   return true;
 }
 
+void OnClothJobQueueFill(PPCContext& ctx, uint8_t* base) {
+  if (!base) {
+    __imp__sub_823709D8(ctx, base);
+    return;
+  }
+
+  const bool paused = base[kPauseFlagAddr] != 0u;
+  std::array<int32_t, kClothSlotCount> expected_jobs{};
+  std::array<uint32_t, kClothSlotCount> expected_model{};
+
+  for (size_t s = 0; s < kClothSlotCount; ++s) {
+    const uint32_t slot_addr = kClothSlotsBaseAddr + uint32_t(s) * kClothSlotStride;
+    ClothSlotSnapshot snap{};
+    snap.multi_cloth = LoadBeU32(base, slot_addr + kClothSlotMultiClothOff);
+    snap.model_object = LoadBeU32(base, slot_addr + kClothSlotModelObjectOff);
+    snap.do_reset = LoadBeU32(base, slot_addr + kClothSlotDoResetOff);
+    snap.do_step = LoadBeU32(base, slot_addr + kClothSlotDoStepOff);
+    snap.do_write_vb = LoadBeU32(base, slot_addr + kClothSlotDoWriteVbOff);
+    if (ValidGuestPtr(snap.multi_cloth)) {
+      snap.cloth_count = static_cast<int32_t>(LoadBeU32(base, snap.multi_cloth + 0x18u));
+    }
+    const uint32_t vb_idx_ptr = LoadBeU32(base, slot_addr + kClothSlotVbIndexPtrOff);
+    snap.parity = ValidGuestPtr(vb_idx_ptr) ? static_cast<uint8_t>(LoadBeU32(base, vb_idx_ptr) & 1u) : 0u;
+
+    if (paused && ValidGuestPtr(snap.multi_cloth) && snap.cloth_count > 0 &&
+        snap.do_reset == 0u && snap.do_step == 0u && snap.do_write_vb != 0u) {
+      uint64_t h = 14695981039346656037ull;
+      h = HashBytesFnv1a(h, base + slot_addr + kClothSlotFighterMatrixOff, 64u);
+      const uint32_t bone_pal = LoadBeU32(base, slot_addr + kClothSlotBonePaletteOff);
+      if (ValidGuestPtr(bone_pal) && bone_pal + 2048u < kGuestFlatEnd) {
+        h = HashBytesFnv1a(h, base + bone_pal, 2048u);
+      }
+      if (LoadBeU32(base, snap.multi_cloth + 0x14u) != 0u) {
+        const uint32_t ctab = LoadBeU32(base, snap.multi_cloth + 0x1Cu);
+        if (ValidGuestPtr(ctab)) {
+          const uint32_t c0 = LoadBeU32(base, ctab);
+          if (ValidGuestPtr(c0)) {
+            const uint32_t gd = LoadBeU32(base, c0 + 0x28u);
+            if (ValidGuestPtr(gd) && gd + 64u < kGuestFlatEnd) {
+              h = HashBytesFnv1a(h, base + gd, 64u);
+            }
+          }
+        }
+      }
+      snap.input_hash = h;
+    }
+
+    const PausedClothWriteAction act = g_cloth_coord.PlanPausedSlot(s, paused, snap);
+    if (act == PausedClothWriteAction::kSkipClean) {
+      StoreBeU32(base, slot_addr + kClothSlotDoWriteVbOff, 0u);
+    } else if (act == PausedClothWriteAction::kWriteSyncNow) {
+      StoreBeU32(base, slot_addr + kClothSlotDoWriteVbOff, 0u);
+      CallWriteSlotVerticesSync(ctx, base, static_cast<int>(s));
+    } else if (ValidGuestPtr(snap.multi_cloth) && snap.cloth_count > 0 &&
+               (snap.do_step != 0u || snap.do_write_vb != 0u)) {
+      expected_jobs[s] = snap.cloth_count;
+      expected_model[s] = snap.model_object;
+    }
+  }
+
+  __imp__sub_823709D8(ctx, base);
+
+  const uint32_t raw_count = LoadBeU32(base, kClothJobQueueCountAddr);
+  const size_t q_count = std::min<size_t>(raw_count, kClothJobQueueCapacity);
+  if (q_count == 0u) {
+    g_cloth_coord.BeginLiveFrame(nullptr, 0u);
+    return;
+  }
+
+  std::array<QueuedClothJobRef, kClothJobQueueCapacity> refs{};
+  size_t q = 0u;
+  for (size_t s = 0; s < kClothSlotCount && q < q_count; ++s) {
+    for (int32_t i = 0; i < expected_jobs[s] && q < q_count; ++i, ++q) {
+      const uint32_t entry = kClothJobQueueEntriesAddr + uint32_t(q) * kClothJobQueueStride;
+      const uint32_t model_obj = LoadBeU32(base, entry + kClothJobModelObjectOff);
+      refs[q].cloth_ptr = LoadBeU32(base, entry + kClothJobClothPtrOff);
+      refs[q].model_object = model_obj;
+      refs[q].slot = (model_obj == expected_model[s]) ? static_cast<int32_t>(s) : -1;
+      refs[q].has_step = LoadBeU32(base, entry + kClothJobDoStepOff) != 0u;
+      refs[q].has_write_vb = LoadBeU32(base, entry + kClothJobDoWriteVbOff) != 0u;
+    }
+  }
+
+  const uint32_t defer_mask = g_cloth_coord.BeginLiveFrame(refs.data(), q_count);
+  if (defer_mask != 0u) {
+    for (size_t i = 0; i < q_count; ++i) {
+      if (refs[i].slot >= 0 && (defer_mask & (1u << refs[i].slot)) != 0u) {
+        const uint32_t entry = kClothJobQueueEntriesAddr + uint32_t(i) * kClothJobQueueStride;
+        StoreBeU32(base, entry + kClothJobDoWriteVbOff, 0u);
+      }
+    }
+  }
+}
+
+void OnClothStepCloth(PPCContext& ctx, uint8_t* base) {
+  const uint32_t cloth_ptr = ctx.r3.u32;
+  __imp__sub_82357438(ctx, base);
+  if (!base) return;
+  const int sync_slot = g_cloth_coord.OnWorkerClothStepped(cloth_ptr);
+  if (sync_slot >= 0) {
+    CallWriteSlotVerticesSync(ctx, base, sync_slot);
+  }
+}
+
 }  // namespace doa4::freecam::runtime
 
 // Hook 1: cam_BuildViewProjectionForSlot (0x8231A4D8, r3 = view_ptr).
@@ -1226,4 +1374,20 @@ REX_HOOK_RAW(sub_8237C4D0) {
 REX_HOOK_RAW(sub_8237CAE8) {
   if (doa4::freecam::runtime::TrySuppressPausedFxSpawn(ctx, base)) return;
   __imp__sub_8237CAE8(ctx, base);
+}
+
+// Hooks 10 & 11: cloth_JobQueueFill (0x823709D8) and cloth_StepCloth (0x82357438).
+// Eliminates the multi-worker overlapping-vertex write race in multi-sheet MULTI_CLOTH
+// models (Ayane's ayaAA.cat: sheets 0&1 share 32 verts, sheets 4&5 share 20 verts; Helena's
+// chrthree.afs[165..177]: sheets 0&1 and 2&3 each share 7 verts):
+// - While paused, syncs each double-buffer parity once in deterministic ascending sheet order
+//   0..clothCount-1 and skips redundant frozen VB writes until unpaused, stepped, or inputs change.
+// - While live, keeps cloth_StepCloth parallel across all 5 cloth workers and runs
+//   cloth_WriteSlotVerticesSync(slot, 0) once on the final worker completion for each multi-sheet slot.
+REX_HOOK_RAW(sub_823709D8) {
+  doa4::freecam::runtime::OnClothJobQueueFill(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82357438) {
+  doa4::freecam::runtime::OnClothStepCloth(ctx, base);
 }

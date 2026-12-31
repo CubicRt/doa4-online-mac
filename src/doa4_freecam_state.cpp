@@ -585,4 +585,94 @@ FrameActions SessionState::StepFrame(const SceneSnapshot& s, bool feature_enable
   return out;
 }
 
+void ClothWriteCoordinator::Reset() {
+  for (auto& c : paused_cache_) c = PausedCache{};
+  deferred_entry_count_ = 0u;
+  for (auto& p : pending_steps_) p.store(0, std::memory_order_relaxed);
+}
+
+PausedClothWriteAction ClothWriteCoordinator::PlanPausedSlot(size_t slot, bool paused,
+                                                             const ClothSlotSnapshot& snap) {
+  if (slot >= kClothSlotCount) return PausedClothWriteAction::kDeferToGame;
+  PausedCache& c = paused_cache_[slot];
+  if (!paused || snap.multi_cloth == 0u || snap.cloth_count <= 0 ||
+      snap.do_reset != 0u || snap.do_step != 0u) {
+    c = PausedCache{};
+    return PausedClothWriteAction::kDeferToGame;
+  }
+  if (snap.do_write_vb == 0u) {
+    return PausedClothWriteAction::kDeferToGame;
+  }
+  const uint8_t bit = static_cast<uint8_t>(1u << (snap.parity & 1u));
+  if (c.valid && c.multi_cloth == snap.multi_cloth && c.model_object == snap.model_object &&
+      c.cloth_count == snap.cloth_count && c.input_hash == snap.input_hash) {
+    if ((c.clean_parity_mask & bit) != 0u) {
+      return PausedClothWriteAction::kSkipClean;
+    }
+    c.clean_parity_mask |= bit;
+    return PausedClothWriteAction::kWriteSyncNow;
+  }
+  c.valid = true;
+  c.clean_parity_mask = bit;
+  c.multi_cloth = snap.multi_cloth;
+  c.model_object = snap.model_object;
+  c.cloth_count = snap.cloth_count;
+  c.input_hash = snap.input_hash;
+  return PausedClothWriteAction::kWriteSyncNow;
+}
+
+uint32_t ClothWriteCoordinator::BeginLiveFrame(const QueuedClothJobRef* jobs, size_t count) {
+  deferred_entry_count_ = 0u;
+  for (auto& p : pending_steps_) p.store(0, std::memory_order_relaxed);
+  if (!jobs || count == 0u) return 0u;
+
+  const size_t n = std::min(count, kClothJobQueueCapacity);
+  std::array<int, kClothSlotCount> step_counts{};
+  std::array<int, kClothSlotCount> step_write_counts{};
+  for (size_t i = 0; i < n; ++i) {
+    const int32_t s = jobs[i].slot;
+    if (s < 0 || s >= static_cast<int32_t>(kClothSlotCount)) continue;
+    if (jobs[i].has_step) {
+      ++step_counts[static_cast<size_t>(s)];
+      if (jobs[i].has_write_vb) ++step_write_counts[static_cast<size_t>(s)];
+    }
+  }
+
+  uint32_t defer_mask = 0u;
+  for (size_t s = 0; s < kClothSlotCount; ++s) {
+    if (step_write_counts[s] >= 2 && step_counts[s] == step_write_counts[s]) {
+      defer_mask |= (1u << s);
+      pending_steps_[s].store(step_counts[s], std::memory_order_release);
+    }
+  }
+  if (defer_mask == 0u) return 0u;
+
+  for (size_t i = 0; i < n; ++i) {
+    const int32_t s = jobs[i].slot;
+    if (s < 0 || s >= static_cast<int32_t>(kClothSlotCount)) continue;
+    if ((defer_mask & (1u << s)) == 0u) continue;
+    if (jobs[i].has_step && jobs[i].cloth_ptr != 0u &&
+        deferred_entry_count_ < kClothJobQueueCapacity) {
+      deferred_entries_[deferred_entry_count_++] = DeferredEntry{jobs[i].cloth_ptr, s};
+    }
+  }
+  return defer_mask;
+}
+
+int ClothWriteCoordinator::OnWorkerClothStepped(uint32_t cloth_ptr) {
+  if (cloth_ptr == 0u || deferred_entry_count_ == 0u) return -1;
+  for (size_t i = 0; i < deferred_entry_count_; ++i) {
+    if (deferred_entries_[i].cloth_ptr != cloth_ptr) continue;
+    const int32_t s = deferred_entries_[i].slot;
+    if (s < 0 || s >= static_cast<int32_t>(kClothSlotCount)) return -1;
+    const int prev = pending_steps_[static_cast<size_t>(s)].fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) return s;
+    if (prev <= 0) {
+      pending_steps_[static_cast<size_t>(s)].fetch_add(1, std::memory_order_relaxed);
+    }
+    return -1;
+  }
+  return -1;
+}
+
 }  // namespace doa4::freecam
