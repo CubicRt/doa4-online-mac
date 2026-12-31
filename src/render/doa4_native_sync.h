@@ -2,6 +2,8 @@
 // Standalone C++23 header with zero SDL or SDK dependencies; POSIX-testable.
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -167,6 +169,54 @@ class FramePacer60Hz {
   int64_t anchor_ns_ = 0;
   int64_t frame_index_ = 0;
   int64_t last_now_ns_ = 0;
+};
+
+// Fixed-capacity FIFO ring for DOA4_LAG_TRACE=1 host present marks.
+// Caller synchronizes cross-thread access; zero dynamic allocation.
+template <typename T, size_t Capacity>
+class NativeLagMarkRing {
+ public:
+  static_assert(Capacity > 0u, "NativeLagMarkRing capacity must be non-zero");
+
+  bool Push(const T& item) noexcept {
+    if (count_ >= Capacity) {
+      ++dropped_;
+      return false;
+    }
+    buf_[tail_] = item;
+    tail_ = (tail_ + 1u) % Capacity;
+    ++count_;
+    return true;
+  }
+
+  uint32_t Drain(T* out, uint32_t max_count) noexcept {
+    if (out == nullptr || max_count == 0u || count_ == 0u) {
+      return 0u;
+    }
+    uint32_t n = 0u;
+    while (n < max_count && count_ > 0u) {
+      out[n++] = buf_[head_];
+      head_ = (head_ + 1u) % Capacity;
+      --count_;
+    }
+    return n;
+  }
+
+  uint64_t Dropped() const noexcept { return dropped_; }
+
+  void Clear() noexcept {
+    head_ = 0u;
+    tail_ = 0u;
+    count_ = 0u;
+    dropped_ = 0u;
+  }
+
+ private:
+  std::array<T, Capacity> buf_{};
+  size_t head_ = 0u;
+  size_t tail_ = 0u;
+  size_t count_ = 0u;
+  uint64_t dropped_ = 0u;
 };
 
 }  // namespace doa4::native_render

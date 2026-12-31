@@ -2812,6 +2812,36 @@ void TestSnapshotBeFloatsIfChanged() {
   }
 }
 
+void TestPendingNativeFrameQueueSwapOrdinal() {
+  using doa4::native_render::PendingNativeFrame;
+  using doa4::native_render::PendingNativeFrameQueue;
+
+  PendingNativeFrameQueue q;
+  // Two purely redundant frames compact into one while preserving the newer frame's swap_ordinal.
+  NativeFrameBundle b1{};
+  b1.cmds.front_buffer_addr = 0x10000000u;
+  NativeFrameBundle b2{};
+  b2.cmds.front_buffer_addr = 0x10000000u;
+  q.Enqueue(std::move(b1), {}, {}, {}, false, 41u);
+  q.Enqueue(std::move(b2), {}, {}, {}, false, 42u);
+  std::vector<PendingNativeFrame> drained;
+  std::vector<EvictResourceCmd> orphans;
+  q.DrainAll(drained, orphans);
+  CHECK(drained.size() == 1u);
+  CHECK(drained[0].swap_ordinal == 42u);
+
+  // RestoreUnconsumedFront preserves original ordinals on remaining frames while stub has 0.
+  PendingNativeFrame f_rem{};
+  f_rem.swap_ordinal = 77u;
+  std::vector<PendingNativeFrame> rem;
+  rem.push_back(std::move(f_rem));
+  std::vector<TextureUploadCmd> stub_tex(1u);
+  q.RestoreUnconsumedFront(std::move(rem), std::move(stub_tex), {}, {}, {});
+  q.DrainAll(drained, orphans);
+  CHECK(drained.size() == 1u || drained.size() == 2u);
+  CHECK(drained.back().swap_ordinal == 77u);
+}
+
 }  // namespace
 
 int main() {
@@ -2840,6 +2870,7 @@ int main() {
   TestPhysSpanMask512();
   TestGuestPageValidationCache();
   TestSnapshotBeFloatsIfChanged();
+  TestPendingNativeFrameQueueSwapOrdinal();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

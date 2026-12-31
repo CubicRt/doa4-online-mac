@@ -363,14 +363,13 @@ void TestPresentPacingPoolTrimAndPooledRtInitOps() {
     CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
   }
 
-  // Unfocused visible window uses non-blocking acquire and throttles to ~30 Hz active / ~4 Hz idle.
+  // Unfocused visible window uses non-blocking acquire immediately on fresh guest frames
+  // (60 FPS for multi-monitor/gamepad play) and throttles idle repaints to ~4 Hz (250 ms).
   {
     NativePresentPolicyInput in{};
     in.focused = false;
     in.has_guest_frame = true;
-    in.elapsed_since_present_ns = kUnfocusedActivePresentIntervalNs - 1LL;
-    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
-    in.elapsed_since_present_ns = kUnfocusedActivePresentIntervalNs;
+    in.elapsed_since_present_ns = 1000000LL;  // 1 ms
     CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentNonBlocking);
   }
   {
@@ -548,6 +547,49 @@ void TestShouldFallbackD3d12ToVulkan() {
   CHECK(!ShouldFallbackD3d12ToVulkan(Platform::kMacOS, "", ShaderFormatKind::kDxbc));
 }
 
+void TestPresentModeAndLatencyPolicy() {
+  using namespace doa4::native_render;
+  const NativePresentModeSupport both{true, true};
+  const NativePresentModeSupport imm_only{true, false};
+  const NativePresentModeSupport mbx_only{false, true};
+  const NativePresentModeSupport vsync_only{false, false};
+
+  // Default policy (no override): present_vsync=true -> VSYNC; false -> IMMEDIATE -> MAILBOX -> VSYNC.
+  CHECK(ChooseNativePresentMode(true, both, "") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentMode(true, imm_only, "") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentMode(true, mbx_only, "") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentMode(false, both, "") == NativePresentMode::kImmediate);
+  CHECK(ChooseNativePresentMode(false, imm_only, "") == NativePresentMode::kImmediate);
+  CHECK(ChooseNativePresentMode(false, mbx_only, "") == NativePresentMode::kMailbox);
+  CHECK(ChooseNativePresentMode(false, vsync_only, "") == NativePresentMode::kVsync);
+
+  // Explicit DOA4_NATIVE_PRESENT_MODE override (case-insensitive) when supported; falls back cleanly.
+  CHECK(ChooseNativePresentMode(false, both, "mailbox") == NativePresentMode::kMailbox);
+  CHECK(ChooseNativePresentMode(true, both, "MAILBOX") == NativePresentMode::kMailbox);
+  CHECK(ChooseNativePresentMode(true, both, "immediate") == NativePresentMode::kImmediate);
+  CHECK(ChooseNativePresentMode(false, both, "VSYNC") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentMode(false, mbx_only, "immediate") == NativePresentMode::kMailbox);
+  CHECK(ChooseNativePresentMode(false, vsync_only, "mailbox") == NativePresentMode::kVsync);
+  // Unknown override falls back to normal present_vsync policy.
+  CHECK(ChooseNativePresentMode(false, both, "unknown") == NativePresentMode::kImmediate);
+  CHECK(ChooseNativePresentMode(true, both, "unknown") == NativePresentMode::kVsync);
+
+  // LagPresentMark flags match np_lag.py / sdk pace_stats.h bit definitions.
+  CHECK(EncodeNativeLagPresentFlags(NativePresentMode::kImmediate) == 1u);
+  CHECK(EncodeNativeLagPresentFlags(NativePresentMode::kMailbox) == 0u);
+  CHECK(EncodeNativeLagPresentFlags(NativePresentMode::kVsync) == 4u);
+
+  // Allowed frames in flight defaults to 2 and parses valid overrides in [1, 3].
+  CHECK(ResolveNativeAllowedFramesInFlight("") == 2u);
+  CHECK(ResolveNativeAllowedFramesInFlight("1") == 1u);
+  CHECK(ResolveNativeAllowedFramesInFlight("2") == 2u);
+  CHECK(ResolveNativeAllowedFramesInFlight("3") == 3u);
+  CHECK(ResolveNativeAllowedFramesInFlight("0") == 2u);
+  CHECK(ResolveNativeAllowedFramesInFlight("4") == 2u);
+  CHECK(ResolveNativeAllowedFramesInFlight("-1") == 2u);
+  CHECK(ResolveNativeAllowedFramesInFlight("abc") == 2u);
+}
+
 }  // namespace
 
 int main() {
@@ -566,6 +608,7 @@ int main() {
   TestShouldUsePresentShader();
   TestVulkanVramPolicy();
   TestShouldFallbackD3d12ToVulkan();
+  TestPresentModeAndLatencyPolicy();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

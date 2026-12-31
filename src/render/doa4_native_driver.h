@@ -15,6 +15,7 @@
 
 #include <rex/gpu/graphics_driver.h>
 #include <rex/guest.h>
+#include <rex/pace_stats.h>
 #include <rex/result.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -64,7 +65,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   [[nodiscard]] bool BeginPresent() override;
   void RenderOverlays(ImDrawData& draw_data) override;
   void EndPresent() override;
-  void OnGuestSwap(bool gpu_discard_active);
+  void OnGuestSwap(bool gpu_discard_active, bool swap_already_recorded = false);
   void WakeUiLoop() noexcept;
   rex::IPhysicalMemory* PhysicalMemory() const noexcept;
   void WatchPhysicalRange(uint32_t phys_addr, uint32_t length, bool allow_soft_watch = true);
@@ -101,6 +102,10 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);
   rex::u64 GetSwapCount() const override;
   rex::u32 GetLastGuestSwap(rex::i64* qpc_out) const override;
+  void SetLagMarksEnabled(bool enabled) noexcept;
+  bool IsLagMarksEnabled() const noexcept;
+  uint32_t DrainLagMarks(rex::pace_stats::LagPresentMark* out, uint32_t max_count);
+  uint64_t LagMarksDropped() const noexcept;
   rex::savestate::GpuDrain DrainGpu(rex::u32 timeout_ms) override;
   void BeginGpuDiscard() override;
   void EndGpuDiscard() override;
@@ -230,10 +235,16 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void DrainOrphanEvictionsOnUiThread();
   void ServicePendingCaptureOnUiThread();
   void BindOrRefreshAnisoOverride();
+  void BindOrRefreshPresentVsync();
+  void ApplyPresentModeOnUiThread(bool present_vsync);
+  uint32_t RecordGuestSwap() noexcept;
   void ReleaseSurfaceResources();
 
   SDL_GPUDevice* device_ = nullptr;
   ShaderFormatKind shader_format_ = ShaderFormatKind::kDxbc;
+  NativePresentMode active_present_mode_ = NativePresentMode::kVsync;
+  uint32_t allowed_frames_in_flight_ = 2u;
+  bool applied_present_vsync_ = false;
   SDL_Window* window_ = nullptr;
   SDL_GPUCommandBuffer* cmd_ = nullptr;
   SDL_GPUTexture* swapchain_tex_ = nullptr;
@@ -267,6 +278,23 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::u64> present_count_{0};
   std::atomic<rex::i64> last_swap_qpc_{0};
   std::atomic<rex::u32> last_swap_ordinal_{0};
+  uint32_t last_executed_swap_ordinal_ = 0u;  // UI-thread only
+  uint32_t present_swap_ordinal_ = 0u;        // UI-thread only (BeginPresent..EndPresent)
+  uint64_t diag_focused_presents_ = 0u;
+  uint64_t diag_unfocused_presents_ = 0u;
+  uint64_t diag_skip_occluded_ = 0u;
+  uint64_t diag_acquire_fails_ = 0u;
+  uint64_t diag_wake_us_sum_ = 0u;
+  uint64_t diag_wake_samples_ = 0u;
+  uint64_t diag_wake_gt5ms_ = 0u;
+  uint64_t diag_acquire_us_sum_ = 0u;
+  uint64_t diag_acquire_gt5ms_ = 0u;
+  std::atomic<int64_t> last_swap_steady_ns_{0};
+  std::atomic<bool> lag_marks_enabled_{false};
+  mutable std::mutex lag_marks_mutex_;
+  NativeLagMarkRing<rex::pace_stats::LagPresentMark, 1024u> lag_marks_{};
+  std::atomic<bool> present_vsync_requested_{false};
+  std::string present_mode_override_{};
   std::atomic<rex::u64> detached_tex_failed_cap_{0};
   std::atomic<uint64_t> watch_arms_{0};
   std::atomic<uint64_t> soft_watch_hits_{0};
@@ -319,6 +347,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   rex::ScopeGuard post_effect_watch_{};
   rex::ScopeGuard aniso_watch_{};
   bool aniso_watch_bound_ = false;
+  rex::ScopeGuard present_vsync_watch_{};
+  bool present_vsync_watch_bound_ = false;
 };
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();

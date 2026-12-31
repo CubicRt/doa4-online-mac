@@ -87,6 +87,30 @@ constexpr const char* PostEffectName(NativePostEffect effect) noexcept {
   }
 }
 
+constexpr const char* PresentModeName(NativePresentMode mode) noexcept {
+  switch (mode) {
+    case NativePresentMode::kImmediate:
+      return "immediate";
+    case NativePresentMode::kMailbox:
+      return "mailbox";
+    case NativePresentMode::kVsync:
+    default:
+      return "vsync";
+  }
+}
+
+constexpr SDL_GPUPresentMode ToSdlPresentMode(NativePresentMode mode) noexcept {
+  switch (mode) {
+    case NativePresentMode::kImmediate:
+      return SDL_GPU_PRESENTMODE_IMMEDIATE;
+    case NativePresentMode::kMailbox:
+      return SDL_GPU_PRESENTMODE_MAILBOX;
+    case NativePresentMode::kVsync:
+    default:
+      return SDL_GPU_PRESENTMODE_VSYNC;
+  }
+}
+
 int64_t SteadyNowNs() noexcept {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
@@ -168,6 +192,10 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     SetPostEffect(ParseSwapPostEffect(compat_settings_.swap_post_effect.Get()));
   }
   BindOrRefreshAnisoOverride();
+  BindOrRefreshPresentVsync();
+  present_mode_override_ = ReadEnvString("DOA4_NATIVE_PRESENT_MODE");
+  allowed_frames_in_flight_ =
+      ResolveNativeAllowedFramesInFlight(ReadEnvString("DOA4_NATIVE_FRAMES_IN_FLIGHT"));
   if (!rex::cvar::GetFlagByName("doa4_native_xbox_gamma").empty()) {
     xbox_gamma_enabled_.store(rex::cvar::Query<bool>("doa4_native_xbox_gamma"),
                               std::memory_order_relaxed);
@@ -195,6 +223,12 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   present_count_.store(0, std::memory_order_release);
   last_swap_qpc_.store(0, std::memory_order_release);
   last_swap_ordinal_.store(0, std::memory_order_release);
+  last_executed_swap_ordinal_ = 0u;
+  present_swap_ordinal_ = 0u;
+  {
+    std::lock_guard<std::mutex> lock(lag_marks_mutex_);
+    lag_marks_.Clear();
+  }
   detached_tex_failed_cap_.store(0, std::memory_order_release);
   watch_arms_.store(0u, std::memory_order_release);
   soft_watch_hits_.store(0u, std::memory_order_release);
@@ -256,6 +290,10 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   }
 
   auto* sdl_window = static_cast<SDL_Window*>(window.sdl);
+  if (!SDL_SetGPUAllowedFramesInFlight(device, allowed_frames_in_flight_)) {
+    REXLOG_WARN("[doa4][NATIVE] SDL_SetGPUAllowedFramesInFlight({}) failed: {}",
+                allowed_frames_in_flight_, SDL_GetError());
+  }
   if (!SDL_ClaimWindowForGPUDevice(device, sdl_window)) {
     const std::string err = std::format("SDL_ClaimWindowForGPUDevice failed: {}", SDL_GetError());
     SDL_DestroyGPUDevice(device);
@@ -263,21 +301,28 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     device_ = nullptr;
     return rex::Err(rex::ErrorCategory::kPlatform, err);
   }
-  // Prefer MAILBOX (DXGI FLIP_DISCARD syncInterval=0, tear-free) over blocking VSYNC so main-thread
-  // presentation matches the 60 Hz guest cleanly without stalling the Win32 UI message pump.
-  bool mailbox_active = false;
-  if (SDL_WindowSupportsGPUPresentMode(device, sdl_window, SDL_GPU_PRESENTMODE_MAILBOX)) {
-    mailbox_active = SDL_SetGPUSwapchainParameters(
-        device, sdl_window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_MAILBOX);
-  }
 
   device_ = device;
   shader_format_ = active_format;
   window_ = sdl_window;
+  BindOrRefreshPresentVsync();
+  ApplyPresentModeOnUiThread(present_vsync_requested_.load(std::memory_order_acquire));
   has_presented_once_ = false;
   was_window_active_ = false;
   force_present_ = true;
   last_present_ns_ = 0;
+  last_executed_swap_ordinal_ = 0u;
+  present_swap_ordinal_ = 0u;
+  diag_focused_presents_ = 0u;
+  diag_unfocused_presents_ = 0u;
+  diag_skip_occluded_ = 0u;
+  diag_acquire_fails_ = 0u;
+  diag_wake_us_sum_ = 0u;
+  diag_wake_samples_ = 0u;
+  diag_wake_gt5ms_ = 0u;
+  diag_acquire_us_sum_ = 0u;
+  diag_acquire_gt5ms_ = 0u;
+  last_swap_steady_ns_.store(0, std::memory_order_relaxed);
 
   const RenderExtent extent = ComputeNativeRenderExtent(
       rex::cvar::Query<int32_t>("resolution_scale"),
@@ -303,13 +348,17 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
 
   if (!logged_backend_) {
     logged_backend_ = true;
+    // Match Xenos GPU Present thread priority (GraphicsSystem::Start) so guest CPU workers cannot
+    // preempt main-thread presentation after WakeUiLoop().
+    rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kAboveNormal);
     const char* backend_name = SDL_GetGPUDeviceDriver(device_);
     REXLOG_INFO(
         "[doa4][NATIVE] SDL_GPU backend='{}' shader_format={} render={}x{} swapchain_format={} "
-        "debug={} msaa=1 post_effect={} present_mode={}",
+        "debug={} msaa=1 post_effect={} present_mode={} present_vsync={} frames_in_flight={}",
         backend_name ? backend_name : "unknown", ShaderFormatName(active_format), render_w,
         render_h, static_cast<int>(swap_fmt), debug_mode, PostEffectName(GetPostEffect()),
-        mailbox_active ? "mailbox" : "vsync");
+        PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false",
+        allowed_frames_in_flight_);
   }
 
   {
@@ -558,6 +607,9 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     }
     backend_.ExecuteFrame(exec_cmd, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
                           f.post_evictions);
+    if (f.swap_ordinal != 0u) {
+      last_executed_swap_ordinal_ = f.swap_ordinal;
+    }
     if (exec_cmd) {
       SDL_SubmitGPUCommandBuffer(exec_cmd);
     }
@@ -595,6 +647,11 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     return false;
   }
 
+  const bool want_present_vsync = present_vsync_requested_.load(std::memory_order_acquire);
+  if (want_present_vsync != applied_present_vsync_) {
+    ApplyPresentModeOnUiThread(want_present_vsync);
+  }
+
   const SDL_WindowFlags wf = SDL_GetWindowFlags(window_);
   const bool focused = (wf & SDL_WINDOW_INPUT_FOCUS) != 0;
   const bool minimized = (wf & SDL_WINDOW_MINIMIZED) != 0;
@@ -630,8 +687,22 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   });
 
   if (action == NativePresentAction::kSkip) {
+    if (minimized || occluded) {
+      ++diag_skip_occluded_;
+    }
     if (cap_pending) {
-      in_present_ = true;
+      if (has_guest_frames) {
+    const int64_t swap_ns = last_swap_steady_ns_.load(std::memory_order_acquire);
+    if (swap_ns > 0 && now_ns >= swap_ns) {
+      const uint64_t wake_us = static_cast<uint64_t>((now_ns - swap_ns) / 1000LL);
+      diag_wake_us_sum_ += wake_us;
+      ++diag_wake_samples_;
+      if (wake_us > 5000u) {
+        ++diag_wake_gt5ms_;
+      }
+    }
+  }
+  in_present_ = true;
       const uint64_t frames_before = backend_.FramesExecuted();
       ExecutePendingFramesOnUiThread();
       const uint64_t frames_after = backend_.FramesExecuted();
@@ -646,6 +717,17 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     return false;
   }
 
+  if (has_guest_frames) {
+    const int64_t swap_ns = last_swap_steady_ns_.load(std::memory_order_acquire);
+    if (swap_ns > 0 && now_ns >= swap_ns) {
+      const uint64_t wake_us = static_cast<uint64_t>((now_ns - swap_ns) / 1000LL);
+      diag_wake_us_sum_ += wake_us;
+      ++diag_wake_samples_;
+      if (wake_us > 5000u) {
+        ++diag_wake_gt5ms_;
+      }
+    }
+  }
   in_present_ = true;
   const uint64_t frames_before = backend_.FramesExecuted();
   int64_t pre_acquire_work_us = 0;
@@ -682,6 +764,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       PendingNativeFrame& f = local_frames[0];
       backend_.ExecuteFrame(cmd_, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
                             f.post_evictions);
+      if (f.swap_ordinal != 0u) {
+        last_executed_swap_ordinal_ = f.swap_ordinal;
+      }
       if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
           !f.post_evictions.empty()) {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -725,14 +810,24 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   swapchain_tex_ = nullptr;
   swap_w_ = 0;
   swap_h_ = 0;
+  const auto acq_t0 = std::chrono::steady_clock::now();
   const bool ok = (action == NativePresentAction::kPresentBlocking)
                       ? SDL_WaitAndAcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_,
                                                               &swap_w_, &swap_h_)
                       : SDL_AcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_, &swap_w_,
                                                        &swap_h_);
+  const uint64_t acq_us = static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - acq_t0)
+          .count());
+  diag_acquire_us_sum_ += acq_us;
+  if (acq_us > 5000u) {
+    ++diag_acquire_gt5ms_;
+  }
   // Review Focus #1 guard: always submit an acquired command buffer even when the swapchain
   // texture is unavailable (e.g., minimized, zero-sized, or busy unfocused GPU) so SDL never leaks it.
   if (!IsSwapchainDrawable(ok, swapchain_tex_ != nullptr, swap_w_, swap_h_)) {
+    ++diag_acquire_fails_;
     SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
@@ -757,11 +852,17 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     return false;
   }
 
+  if (focused) {
+    ++diag_focused_presents_;
+  } else {
+    ++diag_unfocused_presents_;
+  }
   const auto present_work_t0 = std::chrono::steady_clock::now();
 
   if ((has_guest_frames || has_orphans) && !ran_pending_frames) {
     ExecutePendingFramesOnUiThread();
   }
+  present_swap_ordinal_ = last_executed_swap_ordinal_;
 
   // Service any cross-thread CaptureGuestOutput request right after ExecuteFrame and before
   // BlitToSwapchain / RenderOverlays so the newest guest frame is captured with zero overlays.
@@ -956,28 +1057,48 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   if (!cmd_) {
     return;
   }
-  SDL_SubmitGPUCommandBuffer(cmd_);
+  if (lag_marks_enabled_.load(std::memory_order_relaxed)) {
+    rex::pace_stats::LagPresentMark mark{};
+    mark.swap_index = present_swap_ordinal_;
+    mark.flags = EncodeNativeLagPresentFlags(active_present_mode_);
+    mark.qpc_before = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
+    SDL_SubmitGPUCommandBuffer(cmd_);
+    mark.qpc_after = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
+    std::lock_guard<std::mutex> lock(lag_marks_mutex_);
+    lag_marks_.Push(mark);
+  } else {
+    SDL_SubmitGPUCommandBuffer(cmd_);
+  }
   cmd_ = nullptr;
   swapchain_tex_ = nullptr;
   swap_w_ = 0;
   swap_h_ = 0;
+  present_swap_ordinal_ = 0u;
   present_count_.fetch_add(1, std::memory_order_relaxed);
 }
 
-void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active) {
+uint32_t Doa4NativeGraphicsDriver::RecordGuestSwap() noexcept {
+  swap_count_.fetch_add(1, std::memory_order_acq_rel);
+  rex::u32 next_ord = last_swap_ordinal_.load(std::memory_order_relaxed) + 1u;
+  if (next_ord == 0u) {
+    next_ord = 1u;
+  }
+  last_swap_qpc_.store(static_cast<rex::i64>(rex::Clock::GetHostTickCount()),
+                       std::memory_order_relaxed);
+  last_swap_steady_ns_.store(SteadyNowNs(), std::memory_order_release);
+  last_swap_ordinal_.store(next_ord, std::memory_order_release);
+  return next_ord;
+}
+
+void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active, bool swap_already_recorded) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
   if (discard) {
     gpu_discard_frames_.fetch_add(1, std::memory_order_relaxed);
   }
   if (ShouldSignalNativeFrame(discard, false)) {
-    swap_count_.fetch_add(1, std::memory_order_acq_rel);
-    rex::u32 next_ord = last_swap_ordinal_.load(std::memory_order_relaxed) + 1;
-    if (next_ord == 0) {
-      next_ord = 1;
+    if (!swap_already_recorded) {
+      (void)RecordGuestSwap();
     }
-    last_swap_qpc_.store(static_cast<rex::i64>(rex::Clock::GetHostTickCount()),
-                         std::memory_order_relaxed);
-    last_swap_ordinal_.store(next_ord, std::memory_order_release);
     frame_ready_.store(true, std::memory_order_release);
     WakeUiLoop();
   }
@@ -1101,14 +1222,21 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  std::vector<EvictResourceCmd>&& evictions,
                                                  bool gpu_discard_active) {
   const bool discard = gpu_discard_active || gpu_discard_active_.load(std::memory_order_acquire);
+  uint32_t swap_ordinal = 0u;
+  const bool signal = ShouldSignalNativeFrame(discard, false);
+  if (signal) {
+    // Stamp swap_ordinal and QPC strictly before enqueueing so the UI thread never drains or
+    // presents a frame with an unassigned ordinal or a present timestamp earlier than t_guest_swap.
+    swap_ordinal = RecordGuestSwap();
+  }
   if (ShouldEnqueueNativeFrame(HasSurface(), discard, !evictions.empty())) {
     // Preserve one-shot & read-before-resolve RT-producing frames in FIFO order while compacting
     // redundant frames with coalesced uploads and deduplicated evictions.
     std::lock_guard<std::mutex> lock(frame_mutex_);
     pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
-                           std::move(evictions), discard);
+                           std::move(evictions), discard, swap_ordinal);
   }
-  OnGuestSwap(discard);
+  OnGuestSwap(discard, signal);
   return !discard;
 }
 
@@ -1143,6 +1271,62 @@ void Doa4NativeGraphicsDriver::BindOrRefreshAnisoOverride() {
     } else {
       backend_.SetAnisoOverride(-1);
     }
+  }
+}
+
+void Doa4NativeGraphicsDriver::BindOrRefreshPresentVsync() {
+  if (!present_vsync_watch_bound_ && settings_registry_ != nullptr) {
+    auto res = settings_registry_->Find("gpu.present_vsync");
+    if (res && *res != nullptr && (*res)->GetType() == rex::SettingType::kBool) {
+      auto* setting = static_cast<rex::Setting<bool>*>(*res);
+      present_vsync_watch_ = setting->Bind([this](const bool& val) {
+        present_vsync_requested_.store(val, std::memory_order_release);
+        present_dirty_.store(true, std::memory_order_release);
+        WakeUiLoop();
+      });
+      present_vsync_watch_bound_ = true;
+      return;
+    }
+  }
+  if (!present_vsync_watch_bound_) {
+    const std::string raw = rex::cvar::GetFlagByName("present_vsync");
+    const bool val = !raw.empty() ? rex::cvar::Query<bool>("present_vsync") : false;
+    present_vsync_requested_.store(val, std::memory_order_release);
+  }
+}
+
+void Doa4NativeGraphicsDriver::ApplyPresentModeOnUiThread(bool present_vsync) {
+  if (!device_ || !window_) {
+    applied_present_vsync_ = present_vsync;
+    return;
+  }
+  NativePresentModeSupport support{};
+  support.immediate =
+      SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_IMMEDIATE);
+  support.mailbox =
+      SDL_WindowSupportsGPUPresentMode(device_, window_, SDL_GPU_PRESENTMODE_MAILBOX);
+  const NativePresentMode target =
+      ChooseNativePresentMode(present_vsync, support, present_mode_override_);
+
+  NativePresentMode applied = NativePresentMode::kVsync;
+  if (SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                    ToSdlPresentMode(target))) {
+    applied = target;
+  } else if (target == NativePresentMode::kImmediate && support.mailbox &&
+             SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                           SDL_GPU_PRESENTMODE_MAILBOX)) {
+    applied = NativePresentMode::kMailbox;
+  } else {
+    (void)SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                                        SDL_GPU_PRESENTMODE_VSYNC);
+    applied = NativePresentMode::kVsync;
+  }
+  const bool changed = (applied != active_present_mode_) || (present_vsync != applied_present_vsync_);
+  active_present_mode_ = applied;
+  applied_present_vsync_ = present_vsync;
+  if (logged_backend_ && changed) {
+    REXLOG_INFO("[doa4][NATIVE] present_mode updated: present_mode={} present_vsync={}",
+                PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false");
   }
 }
 
@@ -1230,6 +1414,23 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     const double wf_pre_ms = static_cast<double>(stats.worst_frame_precompile_us) * 1e-3;
     const double wf_sh_ms = static_cast<double>(stats.worst_frame_shader_us) * 1e-3;
     const double wf_pso_ms = static_cast<double>(stats.worst_frame_pso_us) * 1e-3;
+    const double avg_wake_ms =
+        diag_wake_samples_ > 0u
+            ? (static_cast<double>(diag_wake_us_sum_) / static_cast<double>(diag_wake_samples_)) *
+                  1e-3
+            : 0.0;
+    const uint64_t total_acq_calls =
+        diag_focused_presents_ + diag_unfocused_presents_ + diag_acquire_fails_;
+    const double avg_acq_ms =
+        total_acq_calls > 0u
+            ? (static_cast<double>(diag_acquire_us_sum_) / static_cast<double>(total_acq_calls)) *
+                  1e-3
+            : 0.0;
+    REXLOG_INFO(
+        "[doa4][NATIVE] present diag: focused={} unfocused={} skip_occl={} acq_fail={} "
+        "wake_ms={:.3f}(gt5={}/{}) acq_ms={:.3f}(gt5={})",
+        diag_focused_presents_, diag_unfocused_presents_, diag_skip_occluded_, diag_acquire_fails_,
+        avg_wake_ms, diag_wake_gt5ms_, diag_wake_samples_, avg_acq_ms, diag_acquire_gt5ms_);
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} max_ms={:.2f} gt16={} "
         "pool_hits=tex:{}/rt:{} untile_ms={:.1f} watch_arms={} "
@@ -1278,6 +1479,18 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   was_window_active_ = false;
   force_present_ = true;
   last_present_ns_ = 0;
+  last_executed_swap_ordinal_ = 0u;
+  present_swap_ordinal_ = 0u;
+  diag_focused_presents_ = 0u;
+  diag_unfocused_presents_ = 0u;
+  diag_skip_occluded_ = 0u;
+  diag_acquire_fails_ = 0u;
+  diag_wake_us_sum_ = 0u;
+  diag_wake_samples_ = 0u;
+  diag_wake_gt5ms_ = 0u;
+  diag_acquire_us_sum_ = 0u;
+  diag_acquire_gt5ms_ = 0u;
+  last_swap_steady_ns_.store(0, std::memory_order_relaxed);
   overlay_textures_.clear();
   overlay_tex_snapshot_.clear();
 
@@ -1323,6 +1536,8 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   g_active_driver.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   aniso_watch_ = rex::ScopeGuard{};
   aniso_watch_bound_ = false;
+  present_vsync_watch_ = rex::ScopeGuard{};
+  present_vsync_watch_bound_ = false;
   post_effect_watch_ = rex::ScopeGuard{};
   ReleaseSurfaceResources();
   if (settings_registry_ != nullptr) {
@@ -1372,6 +1587,29 @@ rex::u32 Doa4NativeGraphicsDriver::GetLastGuestSwap(rex::i64* qpc_out) const {
     *qpc_out = last_swap_qpc_.load(std::memory_order_relaxed);
   }
   return ord;
+}
+
+void Doa4NativeGraphicsDriver::SetLagMarksEnabled(bool enabled) noexcept {
+  lag_marks_enabled_.store(enabled, std::memory_order_release);
+  if (!enabled) {
+    std::lock_guard<std::mutex> lock(lag_marks_mutex_);
+    lag_marks_.Clear();
+  }
+}
+
+bool Doa4NativeGraphicsDriver::IsLagMarksEnabled() const noexcept {
+  return lag_marks_enabled_.load(std::memory_order_acquire);
+}
+
+uint32_t Doa4NativeGraphicsDriver::DrainLagMarks(rex::pace_stats::LagPresentMark* out,
+                                                 uint32_t max_count) {
+  std::lock_guard<std::mutex> lock(lag_marks_mutex_);
+  return lag_marks_.Drain(out, max_count);
+}
+
+uint64_t Doa4NativeGraphicsDriver::LagMarksDropped() const noexcept {
+  std::lock_guard<std::mutex> lock(lag_marks_mutex_);
+  return lag_marks_.Dropped();
 }
 
 rex::savestate::GpuDrain Doa4NativeGraphicsDriver::DrainGpu(rex::u32 timeout_ms) {

@@ -240,6 +240,79 @@ constexpr size_t MaxIdleRtPoolBytes(ShaderFormatKind format) noexcept {
                                               : (size_t{512u} * 1024u * 1024u);
 }
 
+// Host swapchain present mode policy (mirrors rex::gpu::ChoosePresentSync /
+// ChooseVulkanPresentMode so present_vsync behaves identically on doa4_native and Xenos).
+enum class NativePresentMode : uint8_t {
+  kVsync = 0,
+  kImmediate = 1,
+  kMailbox = 2,
+};
+
+struct NativePresentModeSupport {
+  bool immediate = false;
+  bool mailbox = false;
+};
+
+// Selects the host SDL_GPU present mode from gpu.present_vsync, swapchain support, and an
+// optional DOA4_NATIVE_PRESENT_MODE override ("immediate", "mailbox", "vsync").
+constexpr NativePresentMode ChooseNativePresentMode(
+    bool present_vsync,
+    const NativePresentModeSupport& support,
+    std::string_view env_override = {}) noexcept {
+  if (AsciiEqualsIgnoreCase(env_override, "vsync")) {
+    return NativePresentMode::kVsync;
+  }
+  if (AsciiEqualsIgnoreCase(env_override, "immediate")) {
+    if (support.immediate) {
+      return NativePresentMode::kImmediate;
+    }
+    return support.mailbox ? NativePresentMode::kMailbox : NativePresentMode::kVsync;
+  }
+  if (AsciiEqualsIgnoreCase(env_override, "mailbox")) {
+    return support.mailbox ? NativePresentMode::kMailbox : NativePresentMode::kVsync;
+  }
+  if (present_vsync) {
+    return NativePresentMode::kVsync;
+  }
+  if (support.immediate) {
+    return NativePresentMode::kImmediate;
+  }
+  if (support.mailbox) {
+    return NativePresentMode::kMailbox;
+  }
+  return NativePresentMode::kVsync;
+}
+
+// Encodes rex::pace_stats::LagPresentMark::flags bits matching tools/np_lag.py:
+// bit 0 = tearing allowed (IMMEDIATE), bit 1 = exclusive fullscreen (unused), bit 2 = interval 1.
+constexpr uint32_t EncodeNativeLagPresentFlags(NativePresentMode mode) noexcept {
+  switch (mode) {
+    case NativePresentMode::kImmediate:
+      return 1u;
+    case NativePresentMode::kVsync:
+      return 4u;
+    case NativePresentMode::kMailbox:
+    default:
+      return 0u;
+  }
+}
+
+// Resolves SDL_SetGPUAllowedFramesInFlight from DOA4_NATIVE_FRAMES_IN_FLIGHT ("1", "2", "3").
+// Defaults to 2 (double-buffered swapchain): matches D3D12's minimum clamp of 2 and avoids
+// Vulkan non-blocking acquire skipping ~12% of presents when querying a 1-frame-old fence.
+constexpr uint32_t ResolveNativeAllowedFramesInFlight(std::string_view env_override) noexcept {
+  if (env_override == "1") {
+    return 1u;
+  }
+  if (env_override == "2") {
+    return 2u;
+  }
+  if (env_override == "3") {
+    return 3u;
+  }
+  return 2u;
+}
+
 // Swapchain presentation decision for main-thread presentation (prevents redundant FXAA blits
 // when no new guest frame arrived, avoids blocking the UI thread when unfocused, and skips
 // swapchain work completely when minimized or occluded).
@@ -259,7 +332,6 @@ struct NativePresentPolicyInput {
 };
 
 inline constexpr int64_t kFocusedIdlePresentIntervalNs = 16000000LL;
-inline constexpr int64_t kUnfocusedActivePresentIntervalNs = 33000000LL;
 inline constexpr int64_t kUnfocusedIdlePresentIntervalNs = 250000000LL;
 
 constexpr NativePresentAction DecideNativePresentAction(
@@ -275,9 +347,11 @@ constexpr NativePresentAction DecideNativePresentAction(
     }
     return NativePresentAction::kSkip;
   }
-  const int64_t min_interval =
-      in.has_guest_frame ? kUnfocusedActivePresentIntervalNs : kUnfocusedIdlePresentIntervalNs;
-  if (in.force_present || clock_jumped || in.elapsed_since_present_ns >= min_interval) {
+  // Visible unfocused windows still present fresh guest frames immediately via non-blocking
+  // acquire (matching Xenos 60 FPS for multi-monitor/gamepad play and spectators while never
+  // stalling the UI pump if WDDM is busy), and throttle only idle overlay-only repaints to 4 Hz.
+  if (in.has_guest_frame || in.force_present || clock_jumped ||
+      in.elapsed_since_present_ns >= kUnfocusedIdlePresentIntervalNs) {
     return NativePresentAction::kPresentNonBlocking;
   }
   return NativePresentAction::kSkip;

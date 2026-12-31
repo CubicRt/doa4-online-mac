@@ -2043,6 +2043,7 @@ struct PendingNativeFrame {
   std::vector<BufferUploadCmd> buf_uploads{};
   std::vector<EvictResourceCmd> pre_evictions{};
   std::vector<EvictResourceCmd> post_evictions{};
+  uint32_t swap_ordinal = 0u;
 };
 
 // Bounded RT-preserving FIFO frame queue between the guest submission thread and the UI present
@@ -2069,7 +2070,8 @@ class PendingNativeFrameQueue {
                std::vector<TextureUploadCmd>&& tex_uploads,
                std::vector<BufferUploadCmd>&& buf_uploads,
                std::vector<EvictResourceCmd>&& evictions,
-               bool is_discard) {
+               bool is_discard,
+               uint32_t swap_ordinal = 0u) {
     if (is_discard) {
       if (!evictions.empty()) {
         if (!frames_.empty()) {
@@ -2087,6 +2089,7 @@ class PendingNativeFrameQueue {
     next.bundle = std::move(bundle);
     next.tex_uploads = std::move(tex_uploads);
     next.buf_uploads = std::move(buf_uploads);
+    next.swap_ordinal = swap_ordinal;
     for (const EvictResourceCmd& ev : evictions) {
       if (ev.run_before_copy) {
         next.pre_evictions.push_back(ev);
@@ -2355,6 +2358,9 @@ class PendingNativeFrameQueue {
     if (!older.buf_uploads.empty()) {
       CoalesceBufferUploads(older.buf_uploads, std::move(newer.buf_uploads));
       newer.buf_uploads = std::move(older.buf_uploads);
+    }
+    if (newer.swap_ordinal == 0u && older.swap_ordinal != 0u) {
+      newer.swap_ordinal = older.swap_ordinal;
     }
 
     frames_.erase(frames_.begin() + static_cast<ptrdiff_t>(idx));

@@ -52,7 +52,7 @@ static_assert(!ShouldSpawnPresentThread(true, true));
 static_assert(OnRunSleepMs(false, false) == 1u);
 static_assert(OnRunSleepMs(false, true) == 1u);
 static_assert(OnRunSleepMs(true, true) == 0u);
-static_assert(OnRunSleepMs(true, false) == 5u);
+static_assert(OnRunSleepMs(true, false) == 0u);
 
 static void TestAcceptsGraphicsDriver() {
   CHECK(AcceptsGraphicsDriver(GraphicsFamily::kXenos, true) == true);
@@ -91,10 +91,10 @@ static void TestOnRunSleepMs() {
   // Non-main-thread drivers (Xenos) keep the original 1 ms App::OnRun() sleep.
   CHECK(OnRunSleepMs(false, false) == 1u);
   CHECK(OnRunSleepMs(false, true) == 1u);
-  // Main-thread present with a presented frame sleeps 0 ms (no extra OS timer jitter).
+  // Main-thread present relies on RunFrameWaitTimeoutMs (16 ms SDL_WaitEventTimeout) and never
+  // adds a post-skip sleep that would delay WakeUiLoop() after unrelated input/window events.
   CHECK(OnRunSleepMs(true, true) == 0u);
-  // Review Focus #2: minimized / skipped swapchain sleeps 5 ms (kSkipDelay) to prevent spin.
-  CHECK(OnRunSleepMs(true, false) == 5u);
+  CHECK(OnRunSleepMs(true, false) == 0u);
 }
 
 int main() {

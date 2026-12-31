@@ -330,6 +330,43 @@ void TestShouldEnqueueNativeFrame() {
   CHECK(ShouldEnqueueNativeFrame(false, true, true) == false);
 }
 
+void TestLagMarkRing() {
+  using doa4::native_render::NativeLagMarkRing;
+  NativeLagMarkRing<uint32_t, 4u> ring;
+  uint32_t out[8] = {};
+  CHECK(ring.Drain(out, 8u) == 0u);
+  CHECK(ring.Dropped() == 0u);
+
+  // Push 3 items, drain 2, push 3 more (wraps around), verify FIFO order and drop count.
+  CHECK(ring.Push(10u));
+  CHECK(ring.Push(20u));
+  CHECK(ring.Push(30u));
+  CHECK(ring.Drain(out, 2u) == 2u);
+  CHECK(out[0] == 10u);
+  CHECK(out[1] == 20u);
+
+  CHECK(ring.Push(40u));
+  CHECK(ring.Push(50u));
+  CHECK(ring.Push(60u));
+  // Capacity is 4 (holding 30, 40, 50, 60); next push drops and increments Dropped().
+  CHECK(!ring.Push(70u));
+  CHECK(!ring.Push(80u));
+  CHECK(ring.Dropped() == 2u);
+
+  CHECK(ring.Drain(out, 8u) == 4u);
+  CHECK(out[0] == 30u);
+  CHECK(out[1] == 40u);
+  CHECK(out[2] == 50u);
+  CHECK(out[3] == 60u);
+  CHECK(ring.Drain(out, 8u) == 0u);
+
+  // Clear empties buffered marks and resets dropped counter.
+  CHECK(ring.Push(99u));
+  ring.Clear();
+  CHECK(ring.Drain(out, 8u) == 0u);
+  CHECK(ring.Dropped() == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -342,6 +379,7 @@ int main() {
   TestFramePacer60Hz();
   TestDecideOverlayTextureUpdate();
   TestDispatchGuestSwapWithWatcher();
+  TestLagMarkRing();
   // Match XenosGraphicsDriverBase::AttachTitle host-thread count (GPU Commands + GPU VSync)
   // so guest object handles (+4) and 256 KB host-thread stacks stay aligned in crossplay.
   CHECK(doa4::native_render::kCompatHostThreadCount == 2u);
