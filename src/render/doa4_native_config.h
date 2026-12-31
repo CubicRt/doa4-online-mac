@@ -94,20 +94,19 @@ constexpr bool ShouldFallbackD3d12ToVulkan(Platform platform,
          !AsciiEqualsIgnoreCase(env_override, "d3d12");
 }
 
-// Returns true when unlocked FPS pacing must stand down because the native driver
-// is active and the user selected an unlocked FPS mode (120 / 240 / 0 = unlocked).
-constexpr bool ShouldStanddownUnlockedFps(bool is_native_driver,
-                                          int32_t unlocked_fps_setting) noexcept {
-  if (!is_native_driver) return false;
-  return unlocked_fps_setting == 0 || unlocked_fps_setting > 60;
+// Returns true when unlocked FPS pacing must stand down. Always false now that doa4_native
+// supports >60 FPS natively with live switching (signature retained for call-site compatibility).
+constexpr bool ShouldStanddownUnlockedFps(bool /*is_native_driver*/,
+                                          int32_t /*unlocked_fps_setting*/) noexcept {
+  return false;
 }
 
-// Returns true when the menu should prompt the user to restart for an unlocked FPS
-// change; suppressed when the native driver stands down unlocked FPS.
+// Returns true when the menu should prompt the user to restart for an unlocked FPS change;
+// suppressed on doa4_native because rate switching is live (no restart needed).
 constexpr bool ShowUnlockedFpsRestartPrompt(bool is_native_driver,
                                             int32_t saved_fps,
                                             int32_t running_fps) noexcept {
-  if (ShouldStanddownUnlockedFps(is_native_driver, saved_fps)) return false;
+  if (is_native_driver) return false;
   return saved_fps != running_fps;
 }
 
@@ -312,6 +311,18 @@ constexpr NativePresentMode ChooseNativePresentMode(
     return NativePresentMode::kMailbox;
   }
   return NativePresentMode::kVsync;
+}
+
+// Selects the host SDL_GPU present mode while factoring in active >60 FPS frame prediction.
+// Explicit DOA4_NATIVE_PRESENT_MODE overrides always win; otherwise, when unlocked_active is true,
+// VSync is bypassed in favor of IMMEDIATE -> MAILBOX -> VSYNC so sub-frame pacing stays responsive.
+constexpr NativePresentMode ChooseNativePresentModeForRate(
+    bool user_present_vsync,
+    bool unlocked_active,
+    const NativePresentModeSupport& support,
+    std::string_view env_override = {}) noexcept {
+  return ChooseNativePresentMode(unlocked_active ? false : user_present_vsync, support,
+                                 env_override);
 }
 
 // Encodes rex::pace_stats::LagPresentMark::flags bits matching tools/np_lag.py:

@@ -22,6 +22,8 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::ChooseNativePresentMode;
+using doa4::native_render::ChooseNativePresentModeForRate;
 using doa4::native_render::ComputeNativePrewarmWorkerCount;
 using doa4::native_render::ComputeNativeRenderExtent;
 using doa4::native_render::ComputePresentRect;
@@ -31,6 +33,8 @@ using doa4::native_render::IsSwapchainDrawable;
 using doa4::native_render::kDriverName;
 using doa4::native_render::MaxIdleRtPoolBytes;
 using doa4::native_render::NativePostEffect;
+using doa4::native_render::NativePresentMode;
+using doa4::native_render::NativePresentModeSupport;
 using doa4::native_render::NormalizeNativeFurMode;
 using doa4::native_render::Platform;
 using doa4::native_render::PresentRect;
@@ -85,13 +89,17 @@ static_assert(ResolveNativeShaderFormat(Platform::kWindows, "msl") == ShaderForm
 static_assert(ResolveNativeShaderFormat(Platform::kLinux, "metal") == ShaderFormatKind::kSpirv);
 static_assert(ResolveNativeShaderFormat(Platform::kLinux, "msl") == ShaderFormatKind::kSpirv);
 
-static_assert(ShouldStanddownUnlockedFps(true, 120));
-static_assert(ShouldStanddownUnlockedFps(true, 240));
-static_assert(ShouldStanddownUnlockedFps(true, 0));
+static_assert(!ShouldStanddownUnlockedFps(true, 120));
+static_assert(!ShouldStanddownUnlockedFps(true, 240));
+static_assert(!ShouldStanddownUnlockedFps(true, 0));
 static_assert(!ShouldStanddownUnlockedFps(true, 60));
 static_assert(!ShouldStanddownUnlockedFps(false, 120));
+static_assert(!ShouldStanddownUnlockedFps(false, 240));
+static_assert(!ShouldStanddownUnlockedFps(false, 0));
+static_assert(!ShouldStanddownUnlockedFps(false, 60));
 
 static_assert(!ShowUnlockedFpsRestartPrompt(true, 120, 60));
+static_assert(!ShowUnlockedFpsRestartPrompt(true, 60, 120));
 static_assert(!ShowUnlockedFpsRestartPrompt(true, 240, 60));
 static_assert(!ShowUnlockedFpsRestartPrompt(true, 0, 60));
 static_assert(!ShowUnlockedFpsRestartPrompt(true, 60, 60));
@@ -232,9 +240,9 @@ void TestResolveNativeShaderFormat() {
 }
 
 void TestShouldStanddownUnlockedFps() {
-  CHECK(ShouldStanddownUnlockedFps(true, 120) == true);
-  CHECK(ShouldStanddownUnlockedFps(true, 240) == true);
-  CHECK(ShouldStanddownUnlockedFps(true, 0) == true);
+  CHECK(ShouldStanddownUnlockedFps(true, 120) == false);
+  CHECK(ShouldStanddownUnlockedFps(true, 240) == false);
+  CHECK(ShouldStanddownUnlockedFps(true, 0) == false);
   CHECK(ShouldStanddownUnlockedFps(true, 60) == false);
   CHECK(ShouldStanddownUnlockedFps(false, 120) == false);
   CHECK(ShouldStanddownUnlockedFps(false, 240) == false);
@@ -244,6 +252,7 @@ void TestShouldStanddownUnlockedFps() {
 
 void TestShowUnlockedFpsRestartPrompt() {
   CHECK(ShowUnlockedFpsRestartPrompt(true, 120, 60) == false);
+  CHECK(ShowUnlockedFpsRestartPrompt(true, 60, 120) == false);
   CHECK(ShowUnlockedFpsRestartPrompt(true, 240, 60) == false);
   CHECK(ShowUnlockedFpsRestartPrompt(true, 0, 60) == false);
   CHECK(ShowUnlockedFpsRestartPrompt(true, 60, 60) == false);
@@ -630,6 +639,23 @@ void TestPresentModeAndLatencyPolicy() {
   CHECK(ResolveNativeAllowedFramesInFlight("abc") == 3u);
 }
 
+void TestChooseNativePresentModeForRate() {
+  const NativePresentModeSupport both{true, true};
+  const NativePresentModeSupport mbx_only{false, true};
+  const NativePresentModeSupport vsync_only{false, false};
+
+  CHECK(ChooseNativePresentModeForRate(true, true, both, "") == NativePresentMode::kImmediate);
+  CHECK(ChooseNativePresentModeForRate(true, true, mbx_only, "") == NativePresentMode::kMailbox);
+  CHECK(ChooseNativePresentModeForRate(true, true, vsync_only, "") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentModeForRate(true, true, both, "vsync") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentModeForRate(true, false, both, "") == NativePresentMode::kVsync);
+  CHECK(ChooseNativePresentModeForRate(true, true, both, "mailbox") ==
+        NativePresentMode::kMailbox);
+  CHECK(ChooseNativePresentModeForRate(false, false, both, "") == NativePresentMode::kImmediate);
+  CHECK(ChooseNativePresentModeForRate(true, true, both, "unknown") ==
+        NativePresentMode::kImmediate);
+}
+
 }  // namespace
 
 int main() {
@@ -649,6 +675,7 @@ int main() {
   TestVulkanVramPolicy();
   TestShouldFallbackD3d12ToVulkan();
   TestPresentModeAndLatencyPolicy();
+  TestChooseNativePresentModeForRate();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

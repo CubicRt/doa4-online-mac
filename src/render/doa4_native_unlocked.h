@@ -1,0 +1,643 @@
+// Pure >60 FPS policy, prediction constant extraction/patching, and stateful RT analysis helpers
+// for the doa4_native renderer. Standalone C++23 header with zero SDL or Win32 dependencies;
+// POSIX-testable with -DREX_UNLOCKED_HOST_TEST=1.
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <vector>
+
+#include <rex/gpu/unlocked/mode.h>
+#include <rex/gpu/unlocked/pacing.h>
+#include <rex/gpu/unlocked/pairing.h>
+#include <rex/gpu/unlocked/predict_math.h>
+#include <rex/gpu/unlocked/scene.h>
+
+#include "render/doa4_native_3d.h"
+#include "render/doa4_native_config.h"
+#include "render/doa4_native_ucode_common.h"
+
+namespace doa4::native_render {
+
+inline constexpr uint32_t kMaxNativeExtraPasses = 5u;
+inline constexpr float kNativeCameraCutThreshold = 3.0f;
+inline constexpr float kNativeDrawStepThreshold = 2.0f;
+
+// Xenos float4 register index corresponding to each bit in DrawConsts::used (7 x 4x4 groups):
+//   0..3:   c21-c24 (rigid MVP / main camera VP)
+//   4..7:   c50-c53 (bone 0 world matrix)
+//   8..11:  c54-c57 (bone 1 world matrix)
+//   12..15: c58-c61 (bone 2 world matrix)
+//   16..19: c62-c65 (bone 3 world matrix)
+//   20..23: c29-c32 (skinned / reflection / world-space camera VP)
+//   24..27: c12-c15 (shadow-map MVP)
+inline constexpr uint32_t kPredXenosRegIndices[rex::gpu::unlocked::kPredRegCount] = {
+    21u, 22u, 23u, 24u,  //
+    50u, 51u, 52u, 53u,  //
+    54u, 55u, 56u, 57u,  //
+    58u, 59u, 60u, 61u,  //
+    62u, 63u, 64u, 65u,  //
+    29u, 30u, 31u, 32u,  //
+    12u, 13u, 14u, 15u,  //
+};
+
+// VSync-only displays below 90 Hz cannot present intermediate predicted frames without blocking
+// the 60 Hz guest cadence; >= 90 Hz VSync-only displays (e.g. 120 Hz ProMotion / 144 Hz Wayland)
+// stay active with extra passes clamped to floor(display_hz / 60) - 1.
+constexpr bool ShouldStandDownForNativeVsync(NativePresentMode mode, float display_hz) noexcept {
+  return mode == NativePresentMode::kVsync && !(display_hz >= 90.0f);
+}
+
+// Computes the target number of predicted extra passes per 60 Hz simulation tick.
+inline uint32_t ComputeNativeTargetExtraPasses(rex::gpu::unlocked::Rate rate,
+                                               NativePresentMode mode,
+                                               float display_hz) noexcept {
+  if (rate == rex::gpu::unlocked::Rate::k60) {
+    return 0u;
+  }
+  if (ShouldStandDownForNativeVsync(mode, display_hz)) {
+    return 0u;
+  }
+  const uint32_t base = rex::gpu::unlocked::TargetExtraPasses(rate);
+  uint32_t hz_extra = 0u;
+  if (std::isfinite(display_hz) && display_hz >= 60.0f) {
+    const float max_hz = 60.0f * static_cast<float>(kMaxNativeExtraPasses + 1u);
+    const float clamped_hz = std::min(display_hz, max_hz);
+    const uint32_t mult = static_cast<uint32_t>(clamped_hz / 60.0f);
+    hz_extra = (mult > 1u) ? (mult - 1u) : 0u;
+  }
+  if (mode == NativePresentMode::kVsync) {
+    if (rate == rex::gpu::unlocked::Rate::kUnlocked) {
+      return std::min(hz_extra, kMaxNativeExtraPasses);
+    }
+    return std::min(std::min(base, hz_extra), kMaxNativeExtraPasses);
+  }
+  if (rate == rex::gpu::unlocked::Rate::kUnlocked) {
+    return std::min(std::max(base, hz_extra), kMaxNativeExtraPasses);
+  }
+  return std::min(base, kMaxNativeExtraPasses);
+}
+
+// Builds the 28-bit DrawConsts::used bitmask from a vertex shader's compacted const_ranges,
+// or from its uncompacted const_vec4_count when const_ranges is empty.
+inline uint32_t ComputePredRegUsedMask(std::span<const XenosConstSlotRange> const_ranges,
+                                       uint32_t const_vec4_count) noexcept {
+  uint32_t mask = 0u;
+  if (!const_ranges.empty()) {
+    for (uint32_t bit = 0u; bit < rex::gpu::unlocked::kPredRegCount; ++bit) {
+      const uint32_t reg = kPredXenosRegIndices[bit];
+      for (const XenosConstSlotRange& r : const_ranges) {
+        const uint32_t start = static_cast<uint32_t>(r.guest_start);
+        const uint32_t end = start + static_cast<uint32_t>(r.count);
+        if (reg >= start && reg < end) {
+          mask |= (1u << bit);
+          break;
+        }
+      }
+    }
+  } else {
+    for (uint32_t bit = 0u; bit < rex::gpu::unlocked::kPredRegCount; ++bit) {
+      if (kPredXenosRegIndices[bit] < const_vec4_count) {
+        mask |= (1u << bit);
+      }
+    }
+  }
+  return mask;
+}
+
+struct NativeDrawCap {
+  rex::gpu::unlocked::DrawKey key{};
+  float regs[rex::gpu::unlocked::kPredFloatCount]{};
+  uint32_t used = 0u;
+};
+
+struct NativeCaptureSlot {
+  uint32_t swap = UINT32_MAX;
+  std::vector<NativeDrawCap> draws;
+  float cam[16]{};
+  bool cam_computed = false;
+  bool have_cam = false;
+
+  void Reset() noexcept {
+    swap = UINT32_MAX;
+    draws.clear();
+    std::memset(cam, 0, sizeof(cam));
+    cam_computed = false;
+    have_cam = false;
+  }
+};
+
+struct NativeDrawPredPlan {
+  uint32_t partner = rex::gpu::unlocked::kNoPartner;
+  uint32_t rows = 0u;
+  bool camera_fallback = false;
+  float group_damp[rex::gpu::unlocked::kPredGroupCount]{1.0f, 1.0f, 1.0f, 1.0f,
+                                                        1.0f, 1.0f, 1.0f};
+};
+
+struct NativePredictedPlan {
+  rex::gpu::unlocked::StandDown status = rex::gpu::unlocked::StandDown::kOff;
+  float cam_n[16]{};
+  float cam_p[16]{};
+  float cam_damp = 1.0f;
+  std::vector<NativeDrawPredPlan> draws;
+  uint32_t paired_count = 0u;
+  uint32_t fallback_count = 0u;
+  uint32_t patched_draw_count = 0u;
+};
+
+struct NativePredConstPatch {
+  std::vector<uint32_t> draw_override_offset;
+  std::vector<float> patched_const_pool;
+
+  void Clear() noexcept {
+    draw_override_offset.clear();
+    patched_const_pool.clear();
+  }
+};
+
+struct NativeStatefulRtScan {
+  std::vector<uint32_t> protected_color_aliases;
+  std::vector<uint32_t> protected_depth_aliases;
+  std::vector<uint32_t> partial_color_aliases;
+  std::vector<uint32_t> partial_depth_aliases;
+  bool has_persistent_offscreen_load = false;
+
+  static bool ContainsAddr(const std::vector<uint32_t>& list, uint32_t addr) noexcept {
+    for (uint32_t v : list) {
+      if (v == addr) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool IsColorAliasProtected(uint32_t addr) const noexcept {
+    return addr != 0u && ContainsAddr(protected_color_aliases, addr);
+  }
+  bool IsDepthAliasProtected(uint32_t addr) const noexcept {
+    return addr != 0u && ContainsAddr(protected_depth_aliases, addr);
+  }
+  bool IsColorAliasPartial(uint32_t addr) const noexcept {
+    return addr != 0u && ContainsAddr(partial_color_aliases, addr);
+  }
+  bool IsDepthAliasPartial(uint32_t addr) const noexcept {
+    return addr != 0u && ContainsAddr(partial_depth_aliases, addr);
+  }
+
+  void Clear() noexcept {
+    protected_color_aliases.clear();
+    protected_depth_aliases.clear();
+    partial_color_aliases.clear();
+    partial_depth_aliases.clear();
+    has_persistent_offscreen_load = false;
+  }
+};
+
+namespace unlocked_detail {
+
+inline constexpr uint32_t kClearColorMask = 0x0Fu;
+
+inline bool IsFullDestResolve(const ResolveCmd& r) noexcept {
+  if (r.has_dest_point && (r.dest_point[0] != 0 || r.dest_point[1] != 0)) {
+    return false;
+  }
+  if (!r.has_src_rect) {
+    return true;
+  }
+  const int64_t sw = static_cast<int64_t>(r.src_rect[2]) - static_cast<int64_t>(r.src_rect[0]);
+  const int64_t sh = static_cast<int64_t>(r.src_rect[3]) - static_cast<int64_t>(r.src_rect[1]);
+  if (sw <= 0 || sh <= 0) {
+    return false;
+  }
+  return (r.dest_w == 0u || static_cast<uint64_t>(sw) >= static_cast<uint64_t>(r.dest_w)) &&
+         (r.dest_h == 0u || static_cast<uint64_t>(sh) >= static_cast<uint64_t>(r.dest_h));
+}
+
+template <size_t InlineCap>
+struct SmallAddrSet {
+  uint32_t inline_items[InlineCap]{};
+  size_t inline_count = 0u;
+  std::vector<uint32_t> overflow;
+
+  bool Contains(uint32_t addr) const noexcept {
+    for (size_t i = 0u; i < inline_count; ++i) {
+      if (inline_items[i] == addr) {
+        return true;
+      }
+    }
+    return NativeStatefulRtScan::ContainsAddr(overflow, addr);
+  }
+
+  void Insert(uint32_t addr) {
+    if (addr == 0u || Contains(addr)) {
+      return;
+    }
+    if (inline_count < InlineCap) {
+      inline_items[inline_count++] = addr;
+    } else {
+      overflow.push_back(addr);
+    }
+  }
+};
+
+}  // namespace unlocked_detail
+
+// Extracts compact predicted VS constant snapshots for every 3D draw in `d3d`.
+// `lookup_meta(draw, out_vs_key, out_ps_key, out_used_mask)` resolves shader IDs and the 28-bit
+// register mask without allocating or compiling.
+template <typename MetaLookupFn>
+inline void BuildNativeCaptureSlot(uint32_t swap,
+                                   const Native3DFrameData& d3d,
+                                   MetaLookupFn&& lookup_meta,
+                                   NativeCaptureSlot& out) {
+  out.Reset();
+  out.swap = swap;
+  out.draws.resize(d3d.draws_3d.size());
+  const size_t pool_size = d3d.const_pool.size();
+  for (size_t i = 0u; i < d3d.draws_3d.size(); ++i) {
+    const Draw3DCmd& draw = d3d.draws_3d[i];
+    NativeDrawCap& cap = out.draws[i];
+    uint64_t vs_key = static_cast<uint64_t>(draw.vs_handle);
+    uint64_t ps_key = static_cast<uint64_t>(draw.ps_handle);
+    uint32_t used_mask = 0u;
+    lookup_meta(draw, vs_key, ps_key, used_mask);
+    cap.key = rex::gpu::unlocked::DrawKey{
+        vs_key,
+        ps_key,
+        static_cast<uint32_t>(draw.topology),
+        draw.is_indexed ? draw.index_count : draw.vertex_count,
+    };
+
+    const uint32_t avail_floats =
+        (draw.vs_const_offset < pool_size)
+            ? static_cast<uint32_t>(
+                  std::min<size_t>(draw.vs_const_count, pool_size - draw.vs_const_offset))
+            : 0u;
+    const float* src = (avail_floats > 0u) ? (d3d.const_pool.data() + draw.vs_const_offset) : nullptr;
+    uint32_t effective_used = 0u;
+    for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+      const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
+      if (src != nullptr && (used_mask & (1u << r)) != 0u && reg_float_off + 4u <= avail_floats) {
+        std::memcpy(&cap.regs[r * 4u], src + reg_float_off, 4u * sizeof(float));
+        effective_used |= (1u << r);
+      } else {
+        cap.regs[r * 4u + 0u] = 0.0f;
+        cap.regs[r * 4u + 1u] = 0.0f;
+        cap.regs[r * 4u + 2u] = 0.0f;
+        cap.regs[r * 4u + 3u] = 0.0f;
+      }
+    }
+    cap.used = effective_used;
+  }
+}
+
+// Pairs tick N (`cur`) with tick N-1 (`prev`), detects camera cuts and per-draw jumps, computes
+// per-group reversal damping when `prev2` is available, and identifies camera-fallback rows for
+// unpaired draws carrying the tick's global camera VP. Reuses all caller-owned scratch/vectors.
+inline void BuildNativePredictedPlan(
+    NativeCaptureSlot& cur,
+    NativeCaptureSlot& prev,
+    const NativeCaptureSlot* prev2,
+    std::span<const uint32_t> prev_partners,
+    double damp,
+    rex::gpu::unlocked::PairScratch& pair_scratch,
+    rex::gpu::unlocked::CameraScratch& cam_scratch,
+    std::vector<rex::gpu::unlocked::DrawConsts>& view_cur,
+    std::vector<rex::gpu::unlocked::DrawConsts>& view_prev,
+    std::vector<uint32_t>& cur_partners_out,
+    NativePredictedPlan& out_plan) {
+  out_plan.status = rex::gpu::unlocked::StandDown::kOff;
+  std::memset(out_plan.cam_n, 0, sizeof(out_plan.cam_n));
+  std::memset(out_plan.cam_p, 0, sizeof(out_plan.cam_p));
+  out_plan.cam_damp = 1.0f;
+  out_plan.draws.clear();
+  out_plan.paired_count = 0u;
+  out_plan.fallback_count = 0u;
+  out_plan.patched_draw_count = 0u;
+
+  if (prev.swap == UINT32_MAX) {
+    cur_partners_out.clear();
+    out_plan.status = rex::gpu::unlocked::StandDown::kNoPrevTick;
+    return;
+  }
+
+  view_cur.resize(cur.draws.size());
+  for (size_t i = 0u; i < cur.draws.size(); ++i) {
+    view_cur[i] =
+        rex::gpu::unlocked::DrawConsts{cur.draws[i].key, cur.draws[i].regs, cur.draws[i].used};
+  }
+  view_prev.resize(prev.draws.size());
+  for (size_t i = 0u; i < prev.draws.size(); ++i) {
+    view_prev[i] =
+        rex::gpu::unlocked::DrawConsts{prev.draws[i].key, prev.draws[i].regs, prev.draws[i].used};
+  }
+
+  if (!cur.cam_computed) {
+    cur.have_cam = rex::gpu::unlocked::SelectCamera(view_cur, cur.cam, cam_scratch);
+    cur.cam_computed = true;
+  }
+  if (!prev.cam_computed) {
+    prev.have_cam = rex::gpu::unlocked::SelectCamera(view_prev, prev.cam, cam_scratch);
+    prev.cam_computed = true;
+  }
+  if (!cur.have_cam || !prev.have_cam) {
+    cur_partners_out.clear();
+    out_plan.status = rex::gpu::unlocked::StandDown::kNoCamera;
+    return;
+  }
+
+  const float cam_step = rex::gpu::unlocked::CameraStep(cur.cam, prev.cam);
+  if (rex::gpu::unlocked::IsCut(cam_step, kNativeCameraCutThreshold)) {
+    cur_partners_out.clear();
+    out_plan.status = rex::gpu::unlocked::StandDown::kCut;
+    return;
+  }
+
+  std::memcpy(out_plan.cam_n, cur.cam, sizeof(out_plan.cam_n));
+  std::memcpy(out_plan.cam_p, prev.cam, sizeof(out_plan.cam_p));
+  const bool have_prev2 = (prev2 != nullptr && prev2->swap != UINT32_MAX);
+  if (have_prev2 && prev2->have_cam) {
+    out_plan.cam_damp =
+        static_cast<float>(rex::gpu::unlocked::DampFor(cur.cam, prev.cam, prev2->cam, 16u, damp));
+  }
+
+  rex::gpu::unlocked::PairByConstants(view_cur, view_prev, cur_partners_out, pair_scratch);
+
+  static constexpr uint32_t kIdentityPacked[rex::gpu::unlocked::kPredRegCount] = {
+      0u,  1u,  2u,  3u,  4u,  5u,  6u,  7u,  8u,  9u,  10u, 11u, 12u, 13u,
+      14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u,
+  };
+
+  out_plan.draws.resize(cur.draws.size());
+  for (size_t i = 0u; i < cur.draws.size(); ++i) {
+    NativeDrawPredPlan dp{};
+    const uint32_t partner =
+        (i < cur_partners_out.size()) ? cur_partners_out[i] : rex::gpu::unlocked::kNoPartner;
+    if (partner != rex::gpu::unlocked::kNoPartner && partner < prev.draws.size()) {
+      dp.partner = partner;
+      const uint32_t both = cur.draws[i].used & prev.draws[partner].used;
+      if (both != 0u) {
+        const float draw_step = rex::gpu::unlocked::DrawStep(view_cur[i], view_prev[partner]);
+        if (draw_step <= kNativeDrawStepThreshold) {
+          dp.rows = both;
+          ++out_plan.paired_count;
+          if (have_prev2 && partner < prev_partners.size()) {
+            const uint32_t pp = prev_partners[partner];
+            if (pp != rex::gpu::unlocked::kNoPartner && pp < prev2->draws.size()) {
+              for (uint32_t g = 0u; g < rex::gpu::unlocked::kPredGroupCount; ++g) {
+                const uint32_t gmask = 0xFu << (g * 4u);
+                const uint32_t group_rows = dp.rows & gmask;
+                if (group_rows != 0u && (prev2->draws[pp].used & group_rows) == group_rows) {
+                  dp.group_damp[g] = static_cast<float>(rex::gpu::unlocked::DampFor(
+                      cur.draws[i].regs + g * 16u, prev.draws[partner].regs + g * 16u,
+                      prev2->draws[pp].regs + g * 16u, 16u, damp));
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      const uint32_t fb_rows = rex::gpu::unlocked::CameraFallbackRows(
+          cur.draws[i].regs, cur.draws[i].used, kIdentityPacked, out_plan.cam_n);
+      if (fb_rows != 0u) {
+        dp.rows = fb_rows;
+        dp.camera_fallback = true;
+        dp.group_damp[0] = out_plan.cam_damp;
+        dp.group_damp[5] = out_plan.cam_damp;
+        ++out_plan.fallback_count;
+      }
+    }
+    if (dp.rows != 0u) {
+      ++out_plan.patched_draw_count;
+    }
+    out_plan.draws[i] = dp;
+  }
+
+  out_plan.status = rex::gpu::unlocked::StandDown::kNone;
+}
+
+// Writes independent per-draw extrapolated VS constant slices into `out_patch` without mutating
+// `d3d.const_pool`. Draws sharing the same `vs_const_offset` receive separate override slices (or
+// UINT32_MAX when unpatched).
+inline void PatchDrawConstantsForFraction(float t,
+                                          const Native3DFrameData& d3d,
+                                          const NativeCaptureSlot& cur,
+                                          const NativeCaptureSlot& prev,
+                                          const NativePredictedPlan& plan,
+                                          NativePredConstPatch& out_patch) {
+  out_patch.Clear();
+  const size_t draw_count = d3d.draws_3d.size();
+  out_patch.draw_override_offset.assign(draw_count, UINT32_MAX);
+  if (plan.status != rex::gpu::unlocked::StandDown::kNone || !(t > 0.0f)) {
+    return;
+  }
+
+  const size_t pool_size = d3d.const_pool.size();
+  constexpr size_t kMaxOverrideOffset = 0x80000000u;
+
+  for (size_t i = 0u; i < draw_count && i < cur.draws.size() && i < plan.draws.size(); ++i) {
+    const NativeDrawPredPlan& dp = plan.draws[i];
+    if (dp.rows == 0u) {
+      continue;
+    }
+    const Draw3DCmd& draw = d3d.draws_3d[i];
+    if (draw.vs_const_count == 0u || draw.vs_const_offset >= pool_size) {
+      continue;
+    }
+    if (!dp.camera_fallback &&
+        (dp.partner == rex::gpu::unlocked::kNoPartner || dp.partner >= prev.draws.size())) {
+      continue;
+    }
+    if (out_patch.patched_const_pool.size() >= kMaxOverrideOffset ||
+        draw.vs_const_count > kMaxOverrideOffset - out_patch.patched_const_pool.size()) {
+      continue;
+    }
+
+    const uint32_t avail_floats =
+        static_cast<uint32_t>(std::min<size_t>(draw.vs_const_count, pool_size - draw.vs_const_offset));
+    const uint32_t override_off = static_cast<uint32_t>(out_patch.patched_const_pool.size());
+    out_patch.patched_const_pool.resize(out_patch.patched_const_pool.size() + draw.vs_const_count,
+                                        0.0f);
+    float* dst = out_patch.patched_const_pool.data() + override_off;
+    std::memcpy(dst, d3d.const_pool.data() + draw.vs_const_offset,
+                static_cast<size_t>(avail_floats) * sizeof(float));
+
+    bool any_patched = false;
+    if (dp.camera_fallback) {
+      uint32_t pred_bits[rex::gpu::unlocked::kPredFloatCount]{};
+      rex::gpu::unlocked::PredictCameraFallbackRows(plan.cam_n, plan.cam_p, dp.rows,
+                                                    t * plan.cam_damp, pred_bits);
+      for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+        if ((dp.rows & (1u << r)) == 0u) {
+          continue;
+        }
+        const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
+        if (reg_float_off + 4u > avail_floats) {
+          continue;
+        }
+        std::memcpy(dst + reg_float_off, &pred_bits[r * 4u], 4u * sizeof(uint32_t));
+        any_patched = true;
+      }
+    } else {
+      const NativeDrawCap& nc = cur.draws[i];
+      const NativeDrawCap& pc = prev.draws[dp.partner];
+      for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+        if ((dp.rows & (1u << r)) == 0u) {
+          continue;
+        }
+        const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
+        if (reg_float_off + 4u > avail_floats) {
+          continue;
+        }
+        const uint32_t g = r >> 2u;
+        const float tr = t * dp.group_damp[g];
+        for (uint32_t k = 0u; k < 4u; ++k) {
+          uint32_t n_bits = 0u;
+          uint32_t p_bits = 0u;
+          std::memcpy(&n_bits, &nc.regs[r * 4u + k], sizeof(uint32_t));
+          std::memcpy(&p_bits, &pc.regs[r * 4u + k], sizeof(uint32_t));
+          const uint32_t pred = rex::gpu::unlocked::PredictBits(n_bits, p_bits, tr);
+          std::memcpy(&dst[reg_float_off + k], &pred, sizeof(uint32_t));
+        }
+        any_patched = true;
+      }
+    }
+
+    if (any_patched) {
+      out_patch.draw_override_offset[i] = override_off;
+    } else {
+      out_patch.patched_const_pool.resize(override_off);
+    }
+  }
+}
+
+// Scans a frame's command list to flag color/depth RT aliases that are read before a full-dest
+// resolve or written by a partial resolve (so predicted passes redirect writes to scratch targets),
+// and detects draws to an offscreen color RT before any full color clear on that RT in this frame.
+inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeStatefulRtScan& out) {
+  out.Clear();
+  unlocked_detail::SmallAddrSet<64u> full_resolved_color;
+  unlocked_detail::SmallAddrSet<32u> full_resolved_depth;
+  unlocked_detail::SmallAddrSet<32u> cleared_offscreen_rts;
+  uint32_t active_rt_key = 0u;
+
+  auto push_unique = [](std::vector<uint32_t>& vec, uint32_t addr) {
+    if (addr != 0u && !NativeStatefulRtScan::ContainsAddr(vec, addr)) {
+      vec.push_back(addr);
+    }
+  };
+  auto note_sample = [&](uint32_t addr, bool is_depth) {
+    if (addr == 0u) {
+      return;
+    }
+    if (is_depth) {
+      if (!full_resolved_depth.Contains(addr)) {
+        push_unique(out.protected_depth_aliases, addr);
+      }
+    } else {
+      if (!full_resolved_color.Contains(addr)) {
+        push_unique(out.protected_color_aliases, addr);
+      }
+    }
+  };
+  auto note_draw = [&]() {
+    if (active_rt_key != 0u && !cleared_offscreen_rts.Contains(active_rt_key)) {
+      out.has_persistent_offscreen_load = true;
+    }
+  };
+
+  const NativeFrameCommands& cmds = bundle.cmds;
+  const Native3DFrameData& d3d = bundle.d3d;
+  for (const NativeCmdEntry& entry : cmds.order) {
+    switch (entry.type) {
+      case NativeCmdType::kSetRt: {
+        if (entry.index >= cmds.set_rts.size()) {
+          break;
+        }
+        const SetRenderTargetCmd& rt = cmds.set_rts[entry.index];
+        active_rt_key = (!rt.has_color_target || rt.is_main_rt) ? 0u : rt.rt_guest_addr;
+        break;
+      }
+      case NativeCmdType::kClear: {
+        if (entry.index >= cmds.clears.size()) {
+          break;
+        }
+        const ClearCmd& clr = cmds.clears[entry.index];
+        if (active_rt_key != 0u && !clr.has_rect &&
+            (clr.flags & unlocked_detail::kClearColorMask) != 0u) {
+          cleared_offscreen_rts.Insert(active_rt_key);
+        }
+        break;
+      }
+      case NativeCmdType::kResolve: {
+        if (entry.index >= cmds.resolves.size()) {
+          break;
+        }
+        const ResolveCmd& r = cmds.resolves[entry.index];
+        if (r.dest_tex_addr != 0u) {
+          if (unlocked_detail::IsFullDestResolve(r)) {
+            if (r.is_depth) {
+              full_resolved_depth.Insert(r.dest_tex_addr);
+            } else {
+              full_resolved_color.Insert(r.dest_tex_addr);
+            }
+          } else {
+            if (r.is_depth) {
+              push_unique(out.partial_depth_aliases, r.dest_tex_addr);
+              push_unique(out.protected_depth_aliases, r.dest_tex_addr);
+            } else {
+              push_unique(out.partial_color_aliases, r.dest_tex_addr);
+              push_unique(out.protected_color_aliases, r.dest_tex_addr);
+            }
+          }
+        }
+        if (active_rt_key != 0u && (r.clear_flags & unlocked_detail::kClearColorMask) != 0u) {
+          cleared_offscreen_rts.Insert(active_rt_key);
+        }
+        break;
+      }
+      case NativeCmdType::kDraw2D: {
+        if (entry.index >= cmds.draws.size()) {
+          break;
+        }
+        note_draw();
+        const Draw2DCmd& d = cmds.draws[entry.index];
+        for (uint32_t slot = 0u; slot < 3u; ++slot) {
+          note_sample(d.tex_rt_aliases[slot], false);
+        }
+        break;
+      }
+      case NativeCmdType::kDraw3D: {
+        if (entry.index >= d3d.draws_3d.size()) {
+          break;
+        }
+        note_draw();
+        const Draw3DCmd& d = d3d.draws_3d[entry.index];
+        for (uint32_t slot = 0u; slot < 16u; ++slot) {
+          if (d.ps_textures[slot].rt_alias != 0u) {
+            note_sample(d.ps_textures[slot].rt_alias, d.ps_textures[slot].is_depth_alias);
+          }
+        }
+        for (uint32_t slot = 0u; slot < 4u; ++slot) {
+          if (d.vs_textures[slot].rt_alias != 0u) {
+            note_sample(d.vs_textures[slot].rt_alias, d.vs_textures[slot].is_depth_alias);
+          }
+        }
+        break;
+      }
+      case NativeCmdType::kSetDs:
+      case NativeCmdType::kEvict:
+        break;
+    }
+  }
+}
+
+}  // namespace doa4::native_render
