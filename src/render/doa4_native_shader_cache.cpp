@@ -840,10 +840,11 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID src_data,
                                         D3dBlob** error_msgs);
 
 // D3DCOMPILE_* flags from Windows SDK d3dcompiler.h:
-// LEVEL1 (0u) is the default FXC optimization level for small shaders (< 8 KiB HLSL).
-// SKIP_OPTIMIZATION (1u << 2u) skips FXC's quadratic global SSA/CSE passes on large translated
-// shaders (>= 8 KiB HLSL) and irreducible CF state machines (cutting 1.8-2.5s cold stalls down to
-// tens of milliseconds while the GPU driver's D3D12 PSO compiler optimizes DXBC into native ISA);
+// LEVEL1 (0u) is the default FXC optimization level for tiny shaders (< 2 KiB HLSL).
+// SKIP_OPTIMIZATION (1u << 2u) skips FXC's quadratic global SSA/CSE passes on mid-size and large
+// translated shaders (>= 2 KiB HLSL) and irreducible CF state machines (cutting cold compile
+// stalls down to single-digit / tens of milliseconds while the GPU driver's D3D12 PSO compiler
+// optimizes DXBC into native ISA);
 // LEVEL0 (1u << 14u) serves as an automatic fallback if SKIP_OPTIMIZATION fails.
 constexpr UINT kD3dCompileSkipOptimization = 1u << 2u;
 constexpr UINT kD3dCompileOptimizationLevel0 = 1u << 14u;
@@ -862,7 +863,7 @@ PFN_D3DCompile LoadOsD3dCompile() noexcept {
 }
 #endif
 
-constexpr size_t kFastCompileHlslBytesThreshold = 8192u;
+constexpr size_t kFastCompileHlslBytesThreshold = 2048u;
 
 struct ScopedUsAccumulator {
   std::atomic<uint64_t>& target;
@@ -1864,9 +1865,10 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
       return compiled;
     }
   } else {
-    // Large translated shaders (>= 8 KiB HLSL) and irreducible CF state-machine fallbacks can stall
-    // FXC's global SSA optimizer for 1-2.5s on cold compile; use fast SKIP_OPTIMIZATION compile
-    // (with automatic LEVEL0 fallback) and let the GPU driver optimize DXBC at PSO creation time.
+    // Mid-size and large translated shaders (>= 2 KiB HLSL) and irreducible CF state-machine
+    // fallbacks can stall FXC's global SSA optimizer on cold compile; use fast SKIP_OPTIMIZATION
+    // compile (with automatic LEVEL0 fallback) and let the GPU driver optimize DXBC at PSO
+    // creation time.
     const bool use_opt_level_0 =
         translated.used_cf_state_machine ||
         (translated.hlsl.size() >= kFastCompileHlslBytesThreshold);

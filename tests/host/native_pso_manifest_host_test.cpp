@@ -32,7 +32,11 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::BuildTier2PipelineState;
+using doa4::native_render::CanonicalDepthBiasFloatBits;
 using doa4::native_render::CanonicalizeTier2PipelineContentKey;
+using doa4::native_render::ComputeDepthBiasSlopeScale;
+using doa4::native_render::Draw3DCmd;
 using doa4::native_render::IsValidTier2PipelineContentKey;
 using doa4::native_render::kMaxPipelineManifestEntries;
 using doa4::native_render::kMaxPipelineManifestFileBytes;
@@ -46,9 +50,12 @@ using doa4::native_render::kTranslatorVersion;
 using doa4::native_render::LoadPipelineManifest;
 using doa4::native_render::NativeBlendKey;
 using doa4::native_render::NativePrimTopology;
+using doa4::native_render::NativeTextureFormat;
 using doa4::native_render::PipelineManifestFilename;
 using doa4::native_render::PipelineShaderSource;
 using doa4::native_render::SavePipelineManifest;
+using doa4::native_render::SetDepthStencilCmd;
+using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::Sha256Digest;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShouldFlushPipelineManifest;
@@ -56,6 +63,9 @@ using doa4::native_render::SupportsParallelPipelineCreation;
 using doa4::native_render::Tier2DepthStencilKey;
 using doa4::native_render::Tier2PipelineContentKey;
 using doa4::native_render::Tier2PipelineContentKeyHash;
+using doa4::native_render::Tier2PipelineState;
+using doa4::native_render::Tier2PipelineTargetInfo;
+using doa4::native_render::Tier2PipelineTargetTracker;
 using doa4::native_render::Tier2RasterizerKey;
 
 // Compile-time verification of constants and constexpr policy helpers.
@@ -888,6 +898,293 @@ void TestCanonicalizeAndValidateContentKey() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+void TestBuildTier2PipelineStateAndTargetTracker() {
+  // 1) CanonicalDepthBiasFloatBits: +0.0f and -0.0f both map to 0u; non-zero floats preserve bits.
+  CHECK(CanonicalDepthBiasFloatBits(0.0f) == 0u);
+  CHECK(CanonicalDepthBiasFloatBits(-0.0f) == 0u);
+  CHECK(CanonicalDepthBiasFloatBits(1.5f) == std::bit_cast<uint32_t>(1.5f));
+  CHECK(CanonicalDepthBiasFloatBits(-0.00025f) == std::bit_cast<uint32_t>(-0.00025f));
+
+  // 2) ComputeDepthBiasSlopeScale across disabled, 1x, 2x, 3x, asymmetric, clamp, and zero-guest.
+  CHECK(ComputeDepthBiasSlopeScale(false, true, 3840u, 2160u, 1280u, 720u) == 1u);
+  CHECK(ComputeDepthBiasSlopeScale(true, false, 3840u, 2160u, 1280u, 720u) == 1u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 1280u, 720u, 1280u, 720u) == 1u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 640u, 360u, 1280u, 720u) == 1u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 1920u, 1080u, 1280u, 720u) == 1u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 2560u, 1440u, 1280u, 720u) == 2u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 3840u, 2160u, 1280u, 720u) == 3u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 2048u, 720u, 1024u, 720u) == 2u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 16384u, 8192u, 1280u, 720u) == 8u);
+  CHECK(ComputeDepthBiasSlopeScale(true, true, 1280u, 720u, 0u, 0u) == 8u);
+
+  // 3) BuildTier2PipelineState full color+depth+bias, depth-only, color-only, and bias-disabled.
+  Draw3DCmd draw{};
+  draw.blend_key.enable_blend = true;
+  draw.blend_key.color_src = 6u;
+  draw.blend_key.color_dst = 7u;
+  draw.blend_key.color_op = 0u;
+  draw.blend_key.alpha_src = 1u;
+  draw.blend_key.alpha_dst = 0u;
+  draw.blend_key.alpha_op = 0u;
+  draw.blend_key.write_mask = 0x0Eu;
+  draw.ds_key.enable_depth_test = true;
+  draw.ds_key.enable_depth_write = true;
+  draw.ds_key.depth_func = 1u;
+  draw.ds_key.enable_stencil_test = true;
+  draw.ds_key.front_stencil_func = 2u;
+  draw.ds_key.front_fail_op = 1u;
+  draw.ds_key.front_pass_op = 2u;
+  draw.ds_key.front_depth_fail_op = 3u;
+  draw.ds_key.back_stencil_func = 4u;
+  draw.ds_key.back_fail_op = 5u;
+  draw.ds_key.back_pass_op = 6u;
+  draw.ds_key.back_depth_fail_op = 7u;
+  draw.ds_key.stencil_compare_mask = 0xA5u;
+  draw.ds_key.stencil_write_mask = 0x5Au;
+  draw.raster_key.cull_mode = 2u;
+  draw.raster_key.front_face_cw = true;
+  draw.raster_key.fill_wireframe = false;
+  draw.raster_key.enable_depth_bias = true;
+  draw.raster_key.depth_bias_constant = -0.0f;
+  draw.raster_key.slope_scale_depth_bias = 1.25f;
+  draw.raster_key.enable_depth_clip = false;
+  draw.topology = NativePrimTopology::kLineList;
+
+  {
+    Tier2PipelineTargetInfo target{};
+    target.has_color = true;
+    target.color_fmt = 12;
+    target.has_depth = true;
+    target.depth_fmt = 46;
+    target.depth_w = 3840u;
+    target.depth_h = 2160u;
+    target.depth_guest_w = 1280u;
+    target.depth_guest_h = 720u;
+
+    const Tier2PipelineState st = BuildTier2PipelineState(draw, target);
+    CHECK(st.has_color);
+    CHECK(st.color_fmt == 12);
+    CHECK(st.has_depth);
+    CHECK(st.depth_fmt == 46);
+    CHECK(st.blend_key == draw.blend_key);
+    CHECK(st.ds_key.enable_depth_test);
+    CHECK(st.ds_key.enable_depth_write);
+    CHECK(st.ds_key.depth_func == 1u);
+    CHECK(st.ds_key.enable_stencil_test);
+    CHECK(st.ds_key.front_stencil_func == 2u);
+    CHECK(st.ds_key.front_fail_op == 1u);
+    CHECK(st.ds_key.front_pass_op == 2u);
+    CHECK(st.ds_key.front_depth_fail_op == 3u);
+    CHECK(st.ds_key.back_stencil_func == 4u);
+    CHECK(st.ds_key.back_fail_op == 5u);
+    CHECK(st.ds_key.back_pass_op == 6u);
+    CHECK(st.ds_key.back_depth_fail_op == 7u);
+    CHECK(st.ds_key.stencil_compare_mask == 0xA5u);
+    CHECK(st.ds_key.stencil_write_mask == 0x5Au);
+    CHECK(st.rast_key.cull_mode == 2u);
+    CHECK(st.rast_key.front_face_cw);
+    CHECK(!st.rast_key.fill_wireframe);
+    CHECK(st.rast_key.enable_depth_bias);
+    CHECK(st.rast_key.depth_bias_constant_bits == 0u);  // -0.0f normalized to 0u
+    CHECK(st.rast_key.slope_scale_depth_bias_bits == std::bit_cast<uint32_t>(1.25f));
+    CHECK(!st.rast_key.enable_depth_clip);
+    CHECK(st.topology == NativePrimTopology::kLineList);
+    CHECK(st.slope_bias_scale == 3u);
+  }
+
+  // Depth-only (!has_color): clears color_fmt and blend_key, retains depth state and slope scale.
+  {
+    Tier2PipelineTargetInfo target{};
+    target.has_color = false;
+    target.color_fmt = 99;
+    target.has_depth = true;
+    target.depth_fmt = 46;
+    target.depth_w = 2560u;
+    target.depth_h = 1440u;
+    target.depth_guest_w = 1280u;
+    target.depth_guest_h = 720u;
+
+    const Tier2PipelineState st = BuildTier2PipelineState(draw, target);
+    CHECK(!st.has_color);
+    CHECK(st.color_fmt == 0);
+    CHECK(st.blend_key == NativeBlendKey{});
+    CHECK(st.has_depth);
+    CHECK(st.depth_fmt == 46);
+    CHECK(st.ds_key.enable_depth_test);
+    CHECK(st.slope_bias_scale == 2u);
+  }
+
+  // Color-only (!has_depth): clears depth_fmt and ds_key, forces slope_bias_scale == 1u.
+  {
+    Tier2PipelineTargetInfo target{};
+    target.has_color = true;
+    target.color_fmt = 28;
+    target.has_depth = false;
+    target.depth_fmt = 46;
+    target.depth_w = 3840u;
+    target.depth_h = 2160u;
+    target.depth_guest_w = 1280u;
+    target.depth_guest_h = 720u;
+
+    const Tier2PipelineState st = BuildTier2PipelineState(draw, target);
+    CHECK(st.has_color);
+    CHECK(st.color_fmt == 28);
+    CHECK(st.blend_key == draw.blend_key);
+    CHECK(!st.has_depth);
+    CHECK(st.depth_fmt == 0);
+    CHECK(st.ds_key == Tier2DepthStencilKey{});
+    CHECK(st.slope_bias_scale == 1u);
+  }
+
+  // Disabled depth bias zeroes bias bits even when float fields are non-zero.
+  {
+    Draw3DCmd no_bias = draw;
+    no_bias.raster_key.enable_depth_bias = false;
+    no_bias.raster_key.depth_bias_constant = 0.002f;
+    no_bias.raster_key.slope_scale_depth_bias = 2.5f;
+    Tier2PipelineTargetInfo target{};
+    target.has_color = true;
+    target.color_fmt = 12;
+    target.has_depth = true;
+    target.depth_fmt = 46;
+    target.depth_w = 3840u;
+    target.depth_h = 2160u;
+    target.depth_guest_w = 1280u;
+    target.depth_guest_h = 720u;
+
+    const Tier2PipelineState st = BuildTier2PipelineState(no_bias, target);
+    CHECK(!st.rast_key.enable_depth_bias);
+    CHECK(st.rast_key.depth_bias_constant_bits == 0u);
+    CHECK(st.rast_key.slope_scale_depth_bias_bits == 0u);
+    CHECK(st.slope_bias_scale == 1u);
+  }
+
+  // 4) Tier2PipelineTargetTracker parity with ExecuteFrame kSetRt / kSetDs / kDraw3D.
+  {
+    Tier2PipelineTargetTracker tr{};
+    tr.Reset(3840u, 2160u, 12, true, 46);
+    bool depth_only = true;
+    Tier2PipelineTargetInfo info = tr.ResolveDrawTargetInfo(0x82001000u, depth_only);
+    CHECK(!depth_only);
+    CHECK(info.has_color);
+    CHECK(info.color_fmt == 12);
+    CHECK(info.has_depth);
+    CHECK(info.depth_fmt == 46);
+    CHECK(info.depth_w == 3840u && info.depth_h == 2160u);
+    CHECK(info.depth_guest_w == 1280u && info.depth_guest_h == 720u);
+
+    // ps_handle == 0 on main RT+DS -> depth-only draw with matching depth.
+    info = tr.ResolveDrawTargetInfo(0u, depth_only);
+    CHECK(depth_only);
+    CHECK(!info.has_color);
+    CHECK(info.color_fmt == 0);
+    CHECK(info.has_depth);
+    CHECK(info.depth_fmt == 46);
+
+    // Offscreen 640x360 RT while main 3840x2160 DS is bound -> depth dimension mismatch!
+    SetRenderTargetCmd off_rt{};
+    off_rt.has_color_target = true;
+    off_rt.is_main_rt = false;
+    off_rt.width = 640u;
+    off_rt.height = 360u;
+    off_rt.format = NativeTextureFormat::kR16G16B16A16Float;
+    tr.ApplySetRt(off_rt, 28);
+    CHECK(!tr.DepthMatchesColor());
+    info = tr.ResolveDrawTargetInfo(0x82001000u, depth_only);
+    CHECK(!depth_only);
+    CHECK(info.has_color);
+    CHECK(info.color_fmt == 28);
+    CHECK(!info.has_depth);
+    CHECK(info.depth_fmt == 0);
+
+    // With mismatched offscreen RT and ps_handle == 0 -> neither color nor depth active (skip!).
+    info = tr.ResolveDrawTargetInfo(0u, depth_only);
+    CHECK(depth_only);
+    CHECK(!info.has_color);
+    CHECK(!info.has_depth);
+
+    // Binding matching 640x360 offscreen DS restores depth match with 1:1 guest scale.
+    SetDepthStencilCmd off_ds{};
+    off_ds.enabled = true;
+    off_ds.is_main_ds = false;
+    off_ds.width = 640u;
+    off_ds.height = 360u;
+    tr.ApplySetDs(off_ds);
+    CHECK(tr.DepthMatchesColor());
+    info = tr.ResolveDrawTargetInfo(0x82001000u, depth_only);
+    CHECK(!depth_only);
+    CHECK(info.has_color && info.color_fmt == 28);
+    CHECK(info.has_depth && info.depth_fmt == 46);
+    CHECK(info.depth_w == 640u && info.depth_guest_w == 640u);
+    CHECK(BuildTier2PipelineState(draw, info).slope_bias_scale == 1u);
+
+    // Unbinding color RT (!has_color_target) forces depth_only even with non-zero ps_handle.
+    SetRenderTargetCmd no_color{};
+    no_color.has_color_target = false;
+    no_color.width = 640u;
+    no_color.height = 360u;
+    tr.ApplySetRt(no_color, 0);
+    CHECK(tr.DepthMatchesColor());
+    info = tr.ResolveDrawTargetInfo(0x82001000u, depth_only);
+    CHECK(depth_only);
+    CHECK(!info.has_color && info.color_fmt == 0);
+    CHECK(info.has_depth && info.depth_fmt == 46);
+
+    // Full-screen (>= 1280x720) offscreen RT scales to render_w x render_h and matches main DS.
+    SetDepthStencilCmd main_ds{};
+    main_ds.enabled = true;
+    main_ds.is_main_ds = true;
+    main_ds.width = 1280u;
+    main_ds.height = 720u;
+    tr.ApplySetDs(main_ds);
+    SetRenderTargetCmd fs_off_rt{};
+    fs_off_rt.has_color_target = true;
+    fs_off_rt.is_main_rt = false;
+    fs_off_rt.width = 1280u;
+    fs_off_rt.height = 720u;
+    tr.ApplySetRt(fs_off_rt, 31);
+    CHECK(tr.DepthMatchesColor());
+    info = tr.ResolveDrawTargetInfo(0x82001000u, depth_only);
+    CHECK(info.has_color && info.color_fmt == 31);
+    CHECK(info.has_depth && info.depth_fmt == 46);
+    CHECK(BuildTier2PipelineState(draw, info).slope_bias_scale == 3u);
+
+    // Disabling DS clears depth match.
+    SetDepthStencilCmd disable_ds{};
+    disable_ds.enabled = false;
+    tr.ApplySetDs(disable_ds);
+    CHECK(!tr.DepthMatchesColor());
+
+    // Zero-dim offscreen RT and DS both clamp to 1x1 and match each other.
+    SetRenderTargetCmd zero_rt{};
+    zero_rt.has_color_target = true;
+    zero_rt.is_main_rt = false;
+    zero_rt.width = 0u;
+    zero_rt.height = 0u;
+    tr.ApplySetRt(zero_rt, 12);
+    SetDepthStencilCmd zero_ds{};
+    zero_ds.enabled = true;
+    zero_ds.is_main_ds = false;
+    zero_ds.width = 0u;
+    zero_ds.height = 0u;
+    tr.ApplySetDs(zero_ds);
+    CHECK(tr.DepthMatchesColor());
+    info = tr.ResolveDrawTargetInfo(0x82001000u, depth_only);
+    CHECK(info.has_color && info.has_depth);
+    CHECK(info.depth_w == 1u && info.depth_h == 1u);
+    CHECK(info.depth_guest_w == 1u && info.depth_guest_h == 1u);
+
+    // When has_main_depth == false, main DS stays disabled, while offscreen DS still enables.
+    tr.Reset(1280u, 720u, 12, false, 46);
+    CHECK(!tr.DepthMatchesColor());
+    tr.ApplySetDs(main_ds);
+    CHECK(!tr.DepthMatchesColor());
+    tr.ApplySetRt(off_rt, 28);
+    tr.ApplySetDs(off_ds);
+    CHECK(tr.DepthMatchesColor());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -896,6 +1193,7 @@ int main() {
   TestRoundTripNormalizationDedupAndCap();
   TestCorruptionAndValidationRejections();
   TestCanonicalizeAndValidateContentKey();
+  TestBuildTier2PipelineStateAndTargetTracker();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

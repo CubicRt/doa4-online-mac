@@ -82,6 +82,8 @@ class Doa4NativeBackend {
     uint64_t tier1_3d_hits = 0;
     uint64_t prewarmed_pso_hits = 0;
     uint64_t prewarmed_psos_built = 0;
+    uint64_t parallel_pso_batches = 0;
+    uint64_t parallel_psos_created = 0;
   };
 
   Doa4NativeBackend() = default;
@@ -218,8 +220,12 @@ class Doa4NativeBackend {
     bool has_decl = false;
     bool is_warmup = false;
     bool is_pso_prewarm = false;
+    bool is_pso_batch = false;
     bool is_manifest_flush = false;
     Tier2PipelineContentKey pso_key{};
+    SDL_GPUShader* batch_vs = nullptr;
+    SDL_GPUShader* batch_ps = nullptr;
+    SDL_GPUGraphicsPipeline** out_pipeline = nullptr;
     GuestVertexDeclKey decl{};
     bool force_positional_interp = false;
     bool filter_vs_to_ps_semantics = false;
@@ -369,6 +375,10 @@ class Doa4NativeBackend {
                       bool xbox_gamma = false,
                       bool* out_lut_uploaded = nullptr);
   bool UploadGammaLutIfDirty(SDL_GPUCommandBuffer* cmd, bool* out_uploaded = nullptr);
+  Tier2PipelineKey BuildTier2PipelineKey(uint64_t vs_shader_id,
+                                         uint64_t ps_shader_id,
+                                         const Draw3DCmd& draw,
+                                         const Tier2PipelineTargetInfo& target) const noexcept;
   void BuildTier2PipelineCreateInfo(const Tier2PipelineContentKey& ckey,
                                     SDL_GPUShader* vs,
                                     SDL_GPUShader* ps,
@@ -443,6 +453,7 @@ class Doa4NativeBackend {
   void EnqueueStartupPipelinePrewarm();
   void RunBatchJobs(std::vector<PrewarmJob> jobs);
   void PrecompileFrameShaders(const Native3DFrameData& d3d);
+  void PrecompileFramePipelines(const NativeFrameCommands& frame, const Native3DFrameData& d3d);
   void RecordObservedVsVariant(const Sha256Digest& ucode_hash,
                                const GuestVertexDeclKey* decl,
                                bool force_positional_interp,

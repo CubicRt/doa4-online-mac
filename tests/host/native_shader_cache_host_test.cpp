@@ -794,6 +794,114 @@ void TestLargeHlslFastCompileThreshold() {
   CHECK(compiled.dxbc == dxbc_fast);
 }
 
+void TestMidSizeAndTinyHlslCompileThreshold() {
+  auto make_alu_add = [](uint32_t dst_reg, uint32_t s0_reg, uint32_t s1_reg) {
+    RawInstr ins;
+    ins.d0 = (dst_reg & 0x3Fu) | (0xFu << 16u) |
+             (static_cast<uint32_t>(AluScalarOpcode::kRetainPrev) << 26u);
+    ins.d1 = 0u;
+    ins.d2 = (s0_reg & 0xFFu) | ((s1_reg & 0xFFu) << 8u) |
+             (static_cast<uint32_t>(AluVectorOpcode::kAdd) << 24u) | (1u << 29u) | (1u << 30u);
+    return ins;
+  };
+  auto build_straight_line_vs = [&](uint32_t exec_chunks, uint32_t instrs_per_chunk) {
+    const uint32_t cf_triples = (exec_chunks + 1u + 1u) / 2u;
+    std::vector<RawCf> cfs;
+    cfs.reserve(exec_chunks + 1u);
+    std::vector<RawInstr> body;
+    body.reserve(exec_chunks * instrs_per_chunk + 1u);
+    for (uint32_t c = 0u; c < exec_chunks; ++c) {
+      const uint32_t addr = cf_triples + static_cast<uint32_t>(body.size());
+      cfs.push_back(MakeCfExec(addr, instrs_per_chunk, 0u, false));
+      for (uint32_t k = 0u; k < instrs_per_chunk; ++k) {
+        body.push_back(make_alu_add(1u, 1u, 0u));
+      }
+    }
+    cfs.push_back(MakeCfExec(cf_triples + static_cast<uint32_t>(body.size()), 1u, 0u, true));
+    body.push_back(MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kVSPosition), 0xFu, 1u));
+    return BuildShader(cfs, body);
+  };
+
+  // 1) Mid-size straight-line VS (2048 <= hlsl.size() < 8192): must use fast SKIP_OPTIMIZATION.
+  {
+    const std::vector<uint32_t> ucode = build_straight_line_vs(8u, 6u);
+    doa4::native_render::XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 2u;
+    const doa4::native_render::TranslatedHlslResult tr =
+        doa4::native_render::TranslateXenosUcodeToHlsl(in);
+    CHECK(tr.ok);
+    CHECK(!tr.used_cf_state_machine);
+    CHECK(tr.hlsl.size() >= 2048u);
+    CHECK(tr.hlsl.size() < 8192u);
+
+    NativeShaderCache cache;
+    cache.SetCacheDirectory({});
+    std::vector<uint8_t> dxbc_fast;
+    std::vector<uint8_t> dxbc_opt;
+    std::string err;
+    const auto t_opt0 = std::chrono::steady_clock::now();
+    CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_opt, err, false));
+    const double opt_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_opt0)
+            .count();
+    const auto t_fast0 = std::chrono::steady_clock::now();
+    CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_fast, err, true));
+    const double fast_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_fast0)
+            .count();
+    CHECK(dxbc_fast.size() >= 4u && std::memcmp(dxbc_fast.data(), "DXBC", 4u) == 0);
+    CHECK(dxbc_opt.size() >= 4u && std::memcmp(dxbc_opt.data(), "DXBC", 4u) == 0);
+    CHECK(dxbc_fast != dxbc_opt);
+    std::printf("[fxc-bench] mid-size VS (%zu B HLSL): LEVEL1=%.2f ms, SKIP_OPT=%.2f ms\n",
+                tr.hlsl.size(), opt_ms, fast_ms);
+
+    ParsedGuestShader parsed;
+    parsed.stage = XenosShaderStage::kVertex;
+    parsed.host_ucode_dwords = ucode;
+    parsed.ucode_hash = ComputeSha256(ucode.data(), ucode.size() * sizeof(uint32_t));
+    parsed.sq_program_cntl = 2u;
+    const CompiledTier2Shader compiled = cache.GetOrCompile(parsed, nullptr, 0u, false, false, {});
+    CHECK(compiled.ok);
+    CHECK(compiled.dxbc == dxbc_fast);
+  }
+
+  // 2) Tiny straight-line VS (< 2048 B HLSL): must still compile via LEVEL1.
+  {
+    const std::vector<uint32_t> ucode = build_straight_line_vs(1u, 3u);
+    doa4::native_render::XenosShaderTranslateInput in;
+    in.stage = XenosShaderStage::kVertex;
+    in.host_ucode_dwords = ucode.data();
+    in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+    in.sq_program_cntl = 2u;
+    const doa4::native_render::TranslatedHlslResult tr =
+        doa4::native_render::TranslateXenosUcodeToHlsl(in);
+    CHECK(tr.ok);
+    CHECK(!tr.used_cf_state_machine);
+    CHECK(tr.hlsl.size() < 2048u);
+
+    NativeShaderCache cache;
+    cache.SetCacheDirectory({});
+    std::vector<uint8_t> dxbc_fast;
+    std::vector<uint8_t> dxbc_opt;
+    std::string err;
+    CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_fast, err, true));
+    CHECK(cache.CompileHlslToDxbc(tr.hlsl, XenosShaderStage::kVertex, dxbc_opt, err, false));
+    CHECK(dxbc_fast != dxbc_opt);
+
+    ParsedGuestShader parsed;
+    parsed.stage = XenosShaderStage::kVertex;
+    parsed.host_ucode_dwords = ucode;
+    parsed.ucode_hash = ComputeSha256(ucode.data(), ucode.size() * sizeof(uint32_t));
+    parsed.sq_program_cntl = 2u;
+    const CompiledTier2Shader compiled = cache.GetOrCompile(parsed, nullptr, 0u, false, false, {});
+    CHECK(compiled.ok);
+    CHECK(compiled.dxbc == dxbc_opt);
+  }
+}
+
 ParsedGuestShader MakeDistinctSyntheticPs(uint32_t tf_slot) {
   const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
                                              FetchDestinationSwizzle::kY,
@@ -2599,6 +2707,7 @@ int main() {
   TestDiskCacheRoundtripAndCorruption();
   TestIrreducibleOptLevel0Fallback();
   TestLargeHlslFastCompileThreshold();
+  TestMidSizeAndTinyHlslCompileThreshold();
   TestConcurrentGetOrCompileDeduplicatesSameKey();
   TestConcurrentGetOrCompileDistinctShadersParallel();
   TestShaderVariantManifestRoundtripAndGuards();

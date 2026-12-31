@@ -453,13 +453,6 @@ constexpr uint32_t AlignUpU32(uint32_t value, uint32_t align) noexcept {
   return (value + mask) & ~mask;
 }
 
-uint32_t CanonicalFloatBits(float v) noexcept {
-  if (v == 0.0f) {
-    return 0u;
-  }
-  return std::bit_cast<uint32_t>(v);
-}
-
 constexpr size_t Fnv1aByte(size_t hash, uint8_t b) noexcept {
   if constexpr (sizeof(size_t) >= 8u) {
     hash ^= static_cast<size_t>(b);
@@ -1650,6 +1643,17 @@ void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
     return;
   }
 
+  if (job.is_pso_batch) {
+    if (job.out_pipeline != nullptr && device_ != nullptr && job.batch_vs != nullptr &&
+        job.batch_ps != nullptr) {
+      SDL_GPUColorTargetDescription color_desc{};
+      SDL_GPUGraphicsPipelineCreateInfo pso_info{};
+      BuildTier2PipelineCreateInfo(job.pso_key, job.batch_vs, job.batch_ps, color_desc, pso_info);
+      *job.out_pipeline = SDL_CreateGPUGraphicsPipeline(device_, &pso_info);
+    }
+    return;
+  }
+
   if (job.parsed) {
     const GuestVertexDeclKey* decl_ptr = job.has_decl ? &job.decl : nullptr;
     const CompiledTier2Shader res =
@@ -2011,6 +2015,225 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
       }
     }
   }
+}
+
+void Doa4NativeBackend::PrecompileFramePipelines(const NativeFrameCommands& frame,
+                                                 const Native3DFrameData& d3d) {
+  if (!device_ || !main_color_ || d3d.draws_3d.empty() ||
+      !IsSupportedShaderFormat(shader_format_) ||
+      !SupportsParallelPipelineCreation(is_d3d12_, shader_format_)) {
+    return;
+  }
+
+  struct PendingPsoJob {
+    Tier2PipelineKey pkey{};
+    Tier2PipelineContentKey ckey{};
+    SDL_GPUShader* vs_gpu = nullptr;
+    SDL_GPUShader* ps_gpu = nullptr;
+  };
+
+  Tier2PipelineTargetTracker targets{};
+  targets.Reset(render_w_, render_h_, static_cast<int32_t>(kMainColorFormat),
+                main_depth_ != nullptr, main_depth_format_, kMaxOffscreenRtDim);
+
+  std::unordered_set<Tier2PipelineKey, Tier2PipelineKeyHash> seen_keys;
+  std::vector<PendingPsoJob> pending_psos;
+  bool adopted_any = false;
+
+  for (const NativeCmdEntry& entry : frame.order) {
+    switch (entry.type) {
+      case NativeCmdType::kSetRt: {
+        if (entry.index >= frame.set_rts.size()) {
+          break;
+        }
+        const SetRenderTargetCmd& rt = frame.set_rts[entry.index];
+        int32_t resolved_offscreen_fmt = 0;
+        if (rt.has_color_target && !rt.is_main_rt) {
+          resolved_offscreen_fmt =
+              static_cast<int32_t>(ToSdlColorTargetFormat(device_, rt.format));
+        }
+        targets.ApplySetRt(rt, resolved_offscreen_fmt);
+        break;
+      }
+
+      case NativeCmdType::kSetDs: {
+        if (entry.index >= frame.set_ds.size()) {
+          break;
+        }
+        targets.ApplySetDs(frame.set_ds[entry.index]);
+        break;
+      }
+
+      case NativeCmdType::kDraw3D: {
+        if (entry.index >= d3d.draws_3d.size()) {
+          break;
+        }
+        const Draw3DCmd& draw = d3d.draws_3d[entry.index];
+        if (draw.raster_key.cull_mode == 3u) {
+          break;
+        }
+
+        bool depth_only = false;
+        const Tier2PipelineTargetInfo target_info =
+            targets.ResolveDrawTargetInfo(draw.ps_handle, depth_only);
+        if (!target_info.has_color && !target_info.has_depth) {
+          break;
+        }
+        if (draw.is_indexed) {
+          if (draw.inline_ib_count == 0u &&
+              (draw.ib_cache_key == 0u || draw.index_count == 0u)) {
+            break;
+          }
+        } else if (draw.vertex_count == 0u) {
+          break;
+        }
+
+        const uint32_t target_w =
+            target_info.has_color ? targets.active_w : targets.active_depth_w;
+        const uint32_t target_h =
+            target_info.has_color ? targets.active_h : targets.active_depth_h;
+        if (target_w == 0u || target_h == 0u) {
+          break;
+        }
+
+        const GuestShaderEntry* vs_guest_ptr = nullptr;
+        const GuestShaderEntry* ps_guest_ptr = nullptr;
+        if (auto vit = exec_guest_shaders_.find(draw.vs_handle);
+            vit != exec_guest_shaders_.end()) {
+          vs_guest_ptr = &vit->second;
+        }
+        if (!depth_only) {
+          if (auto pit = exec_guest_shaders_.find(draw.ps_handle);
+              pit != exec_guest_shaders_.end()) {
+            ps_guest_ptr = &pit->second;
+          }
+        }
+        if (!vs_guest_ptr || !vs_guest_ptr->parsed ||
+            (!depth_only && (!ps_guest_ptr || !ps_guest_ptr->parsed))) {
+          break;
+        }
+        const GuestShaderEntry& vs_guest = *vs_guest_ptr;
+
+        const bool force_pos =
+            depth_only ? vs_guest.parsed->no_remap
+                       : (vs_guest.parsed->no_remap || ps_guest_ptr->parsed->no_remap ||
+                          (vs_guest.parsed->interpolators.empty() &&
+                           !ps_guest_ptr->parsed->interpolators.empty()) ||
+                          (!vs_guest.parsed->interpolators.empty() &&
+                           ps_guest_ptr->parsed->interpolators.empty()));
+
+        const Tier2ShaderEntry* ps_entry = nullptr;
+        SDL_GPUShader* ps_gpu = ps_dummy_depth_;
+        uint64_t ps_id = 0u;
+        if (!depth_only) {
+          const bool draw_alpha_test = (draw.alpha_test[0] > 0.5f);
+          ps_entry = GetOrCompileTier2Shader(draw.ps_handle, *ps_guest_ptr, nullptr, 0u, force_pos,
+                                             false, {}, draw_alpha_test);
+          if (!ps_entry || !ps_entry->shader) {
+            break;
+          }
+          ps_gpu = ps_entry->shader;
+          ps_id = ps_entry->shader_id;
+        } else if (!ps_dummy_depth_) {
+          break;
+        }
+
+        const GuestVertexDeclKey* decl_ptr =
+            (draw.decl_hash != 0u && draw.decl.element_count > 0u) ? &draw.decl : nullptr;
+        const Tier2ShaderEntry* vs_entry = GetOrCompileTier2VsForPs(
+            vs_guest, draw.vs_handle, decl_ptr, decl_ptr ? draw.decl_hash : 0u, force_pos,
+            ps_entry);
+        if (!vs_entry || !vs_entry->shader) {
+          break;
+        }
+
+        const Tier2PipelineKey pkey =
+            BuildTier2PipelineKey(vs_entry->shader_id, ps_id, draw, target_info);
+        if (tier2_pipeline_cache_.contains(pkey)) {
+          break;
+        }
+        if (!seen_keys.insert(pkey).second) {
+          break;
+        }
+
+        const Tier2PipelineContentKey ckey =
+            BuildTier2PipelineContentKey(pkey, *vs_entry, ps_entry);
+        SDL_GPUGraphicsPipeline* adopted = nullptr;
+        uint64_t adopt_wait_us = 0u;
+        const bool hit = TryAdoptPrewarmedPipeline(ckey, &adopted, &adopt_wait_us);
+        if (adopt_wait_us > 0u) {
+          stats_.create_pso_us += adopt_wait_us;
+          cur_frame_pso_us_ += adopt_wait_us;
+        }
+        if (hit && adopted != nullptr) {
+          tier2_pipeline_cache_.emplace(pkey, adopted);
+          RecordObservedPipeline(ckey);
+          adopted_any = true;
+          break;
+        }
+
+        pending_psos.push_back(PendingPsoJob{pkey, ckey, vs_entry->shader, ps_gpu});
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  if (adopted_any) {
+    UpdatePipelineCount();
+  }
+  if (pending_psos.size() <= 1u) {
+    return;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (prewarm_workers_.empty() || prewarm_stop_) {
+      return;
+    }
+  }
+
+  std::vector<SDL_GPUGraphicsPipeline*> results(pending_psos.size(), nullptr);
+  std::vector<PrewarmJob> batch_jobs;
+  batch_jobs.reserve(pending_psos.size());
+  for (size_t i = 0u; i < pending_psos.size(); ++i) {
+    PrewarmJob job{};
+    job.is_pso_batch = true;
+    job.pso_key = pending_psos[i].ckey;
+    job.batch_vs = pending_psos[i].vs_gpu;
+    job.batch_ps = pending_psos[i].ps_gpu;
+    job.out_pipeline = &results[i];
+    batch_jobs.push_back(std::move(job));
+  }
+
+  const auto pso_t0 = std::chrono::steady_clock::now();
+  RunBatchJobs(std::move(batch_jobs));
+  const uint64_t pso_us = ElapsedUs(pso_t0);
+  stats_.create_pso_us += pso_us;
+  cur_frame_pso_us_ += pso_us;
+
+  for (size_t i = 0u; i < pending_psos.size(); ++i) {
+    if (results[i] != nullptr) {
+      tier2_pipeline_cache_.emplace(pending_psos[i].pkey, results[i]);
+      stats_.psos_created += 1u;
+      cur_frame_psos_created_ += 1u;
+      stats_.parallel_psos_created += 1u;
+      RecordObservedPipeline(pending_psos[i].ckey);
+    } else {
+      if (logged_tier2_pipeline_failures_ < kMaxTier2FailureLogs) {
+        logged_tier2_pipeline_failures_ += 1u;
+        REXLOG_WARN(
+            "[doa4][NATIVE] Tier 2 parallel PSO creation failed (vs={} ps={} color={} depth={})",
+            pending_psos[i].pkey.vs_shader_id, pending_psos[i].pkey.ps_shader_id,
+            pending_psos[i].pkey.has_color, pending_psos[i].pkey.has_depth);
+      }
+      tier2_pipeline_cache_.emplace(pending_psos[i].pkey, nullptr);
+    }
+  }
+  stats_.parallel_pso_batches += 1u;
+  UpdatePipelineCount();
 }
 
 bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
@@ -2973,6 +3196,27 @@ bool Doa4NativeBackend::RenderFxaaPass(SDL_GPUCommandBuffer* cmd,
   SDL_DrawGPUPrimitives(pass, 6u, 1u, 0u, 0u);
   SDL_EndGPURenderPass(pass);
   return true;
+}
+
+Doa4NativeBackend::Tier2PipelineKey Doa4NativeBackend::BuildTier2PipelineKey(
+    uint64_t vs_shader_id,
+    uint64_t ps_shader_id,
+    const Draw3DCmd& draw,
+    const Tier2PipelineTargetInfo& target) const noexcept {
+  const Tier2PipelineState st = BuildTier2PipelineState(draw, target);
+  Tier2PipelineKey pkey{};
+  pkey.vs_shader_id = vs_shader_id;
+  pkey.ps_shader_id = ps_shader_id;
+  pkey.has_color = st.has_color;
+  pkey.color_fmt = st.color_fmt;
+  pkey.has_depth = st.has_depth;
+  pkey.depth_fmt = st.depth_fmt;
+  pkey.blend_key = st.blend_key;
+  pkey.ds_key = st.ds_key;
+  pkey.rast_key = st.rast_key;
+  pkey.topology = st.topology;
+  pkey.slope_bias_scale = st.slope_bias_scale;
+  return pkey;
 }
 
 void Doa4NativeBackend::BuildTier2PipelineCreateInfo(
@@ -4680,6 +4924,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     exec_guest_shaders_version_ = guest_shaders_version_.load(std::memory_order_relaxed);
   }
 
+  PrecompileFramePipelines(frame, d3d);
+
   // Exact dead-pass pre-scan for depth resolves: record every depth_alias address actually
   // sampled by a 3D draw in this frame so unused full-res D24S8->R32F depth resolves (e.g., when
   // doa4_native_dof == false or during menus) are skipped cleanly with zero visual impact.
@@ -5697,52 +5943,17 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
           break;
         }
 
-        Tier2PipelineKey pkey{};
-        pkey.vs_shader_id = vs_entry->shader_id;
-        pkey.ps_shader_id = ps_id;
-        pkey.has_color = pass_color;
-        pkey.color_fmt = pass_color ? active_fmt : 0;
-        pkey.has_depth = has_depth;
-        pkey.depth_fmt = has_depth ? main_depth_format_ : 0;
-        pkey.blend_key = pass_color ? draw.blend_key : NativeBlendKey{};
-        if (has_depth) {
-          pkey.ds_key.enable_depth_test = draw.ds_key.enable_depth_test;
-          pkey.ds_key.enable_depth_write = draw.ds_key.enable_depth_write;
-          pkey.ds_key.depth_func = draw.ds_key.depth_func;
-          pkey.ds_key.enable_stencil_test = draw.ds_key.enable_stencil_test;
-          pkey.ds_key.front_stencil_func = draw.ds_key.front_stencil_func;
-          pkey.ds_key.front_fail_op = draw.ds_key.front_fail_op;
-          pkey.ds_key.front_pass_op = draw.ds_key.front_pass_op;
-          pkey.ds_key.front_depth_fail_op = draw.ds_key.front_depth_fail_op;
-          pkey.ds_key.back_stencil_func = draw.ds_key.back_stencil_func;
-          pkey.ds_key.back_fail_op = draw.ds_key.back_fail_op;
-          pkey.ds_key.back_pass_op = draw.ds_key.back_pass_op;
-          pkey.ds_key.back_depth_fail_op = draw.ds_key.back_depth_fail_op;
-          pkey.ds_key.stencil_compare_mask = draw.ds_key.stencil_compare_mask;
-          pkey.ds_key.stencil_write_mask = draw.ds_key.stencil_write_mask;
-        }
-        pkey.rast_key.cull_mode = draw.raster_key.cull_mode;
-        pkey.rast_key.front_face_cw = draw.raster_key.front_face_cw;
-        pkey.rast_key.fill_wireframe = draw.raster_key.fill_wireframe;
-        pkey.rast_key.enable_depth_bias = draw.raster_key.enable_depth_bias;
-        pkey.rast_key.depth_bias_constant_bits =
-            draw.raster_key.enable_depth_bias
-                ? CanonicalFloatBits(draw.raster_key.depth_bias_constant)
-                : 0u;
-        pkey.rast_key.slope_scale_depth_bias_bits =
-            draw.raster_key.enable_depth_bias
-                ? CanonicalFloatBits(draw.raster_key.slope_scale_depth_bias)
-                : 0u;
-        pkey.rast_key.enable_depth_clip = draw.raster_key.enable_depth_clip;
-        pkey.topology = draw.topology;
-        uint8_t slope_scale = 1u;
-        if (draw.raster_key.enable_depth_bias && has_depth &&
-            (active_depth_w > active_depth_guest_w || active_depth_h > active_depth_guest_h)) {
-          const uint32_t sx = active_depth_w / std::max<uint32_t>(active_depth_guest_w, 1u);
-          const uint32_t sy = active_depth_h / std::max<uint32_t>(active_depth_guest_h, 1u);
-          slope_scale = static_cast<uint8_t>(std::clamp<uint32_t>(std::max(sx, sy), 1u, 8u));
-        }
-        pkey.slope_bias_scale = slope_scale;
+        Tier2PipelineTargetInfo target_info{};
+        target_info.has_color = pass_color;
+        target_info.color_fmt = pass_color ? active_fmt : 0;
+        target_info.has_depth = has_depth;
+        target_info.depth_fmt = has_depth ? main_depth_format_ : 0;
+        target_info.depth_w = active_depth_w;
+        target_info.depth_h = active_depth_h;
+        target_info.depth_guest_w = active_depth_guest_w;
+        target_info.depth_guest_h = active_depth_guest_h;
+        const Tier2PipelineKey pkey =
+            BuildTier2PipelineKey(vs_entry->shader_id, ps_id, draw, target_info);
 
         SDL_GPUGraphicsPipeline* pipeline =
             GetOrCreateTier2Pipeline(pkey, *vs_entry, ps_entry, ps_gpu);
