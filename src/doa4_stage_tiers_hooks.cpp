@@ -659,6 +659,7 @@ REX_HOOK_RAW(sub_8252C2A8) {
 // ---- 4c. Match Stage Load Resolution (Offline, Fight Again, Online Fighter & Spectator) ----
 
 REX_HOOK_RAW(sub_823E45F8) {
+  doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera();
   doa4::doa2u_stages::OnFightStageLoad(base);  // online too: Tatami is Tatami before a match's stage is asked for
   if (!doa4::np::Online()) {
     const uint8_t req = base[kLoadStagePrimaryAddr];
@@ -821,6 +822,11 @@ REX_HOOK_RAW(sub_8231F140) {
 }
 
 namespace doa4::stage_tiers::hooks {
+
+void ClearStageSelectPreviewCamera() {
+  g_preview_ttl.store(0u, std::memory_order_release);
+  g_preview_stage.store(0xFFu, std::memory_order_release);
+}
 
 void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
   if (!base || doa4::np::Online()) return;

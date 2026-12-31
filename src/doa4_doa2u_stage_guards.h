@@ -115,4 +115,54 @@ size_t PickFloorChunk(const Chunks& chunks, size_t count, uint32_t addr) {
   return chunks.size();
 }
 
+// Walks the submesh material pointers of a guest GfxMeshSet (+0x14 count, +0x20 pointer array; matches
+// gfx_DrawMaterialGroup at 0x82781B80). Returns the number of valid mapped materials visited.
+template <typename MappedFn, typename VisitFn>
+uint32_t ForEachMeshSetMaterial(const uint8_t* base, uint32_t mesh_set, MappedFn mapped, VisitFn visit) {
+  constexpr uint32_t kMaxSubmeshes = 4096u;
+  constexpr uint32_t kMeshSetHeaderBytes = 0x24u;
+  constexpr uint32_t kMaterialMinBytes = 0xD0u;
+  if (base == nullptr || mesh_set == 0u || !mapped(mesh_set, kMeshSetHeaderBytes)) return 0u;
+  const uint32_t count = ReadBe32(base, mesh_set + 0x14u);
+  const uint32_t arr = ReadBe32(base, mesh_set + 0x20u);
+  if (count == 0u || count > kMaxSubmeshes || arr == 0u || !mapped(arr, count * 4u)) return 0u;
+  uint32_t visited = 0u;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const uint32_t mat = ReadBe32(base, arr + i * 4u);
+    if (mat != 0u && mapped(mat, kMaterialMinBytes)) {
+      visit(mat);
+      ++visited;
+    }
+  }
+  return visited;
+}
+
+// True for 0xD2F9xxxx dynamic materials whose TPR file stores unpositioned local/morph template meshes at world
+// origin (0,0,0) until UpdateDynamicParticles transforms each instance into its live pose (e.g. New Zack Island's
+// 3-pose morph seagulls, coconuts, ducks; Frozen Peaks' rabbit; Aquarium's fish schools, sharks, jellyfish, chains).
+inline bool IsTemplateInstancedDynamicTag(uint32_t tag) {
+  if (tag >= 0xD2F90080u && tag <= 0xD2F90091u) return true;  // 18 Aquarium fish species
+  if (tag >= 0xD2F9003Cu && tag <= 0xD2F9003Fu) return true;  // Aquarium shark/whale dorsal caustic shells
+  switch (tag) {
+    case 0xD2F90005u:  // BC 3-pose morph seagulls
+    case 0xD2F90009u:  // BC coconuts
+    case 0xD2F9000Du:  // BC rubber duck body
+    case 0xD2F9000Eu:  // BC rubber duck eyes
+    case 0xD2F9000Fu:  // BC rubber duck beak
+    case 0xD2F9001Au:  // GL1 white snow rabbit
+    case 0xD2F90027u:  // SEA chains
+    case 0xD2F90028u:  // SEA shark 0
+    case 0xD2F90029u:  // SEA shark 1
+    case 0xD2F9002Au:  // SEA whale shark
+    case 0xD2F9002Bu:  // SEA jellyfish bell
+    case 0xD2F9002Du:  // SEA special swimmer
+    case 0xD2F9002Fu:  // SEA jellyfish tent
+    case 0xD2F9003Au:  // SEA shark 2
+    case 0xD2F90092u:  // SEA jellyfish arms
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace doa4::doa2u_stages::guards

@@ -44,6 +44,7 @@
 #include "doa4_freecam_runtime.h"
 #include "doa4_host_sfx.h"
 #include "doa4_sdk.h"
+#include "doa4_stage_tiers_hooks.h"
 #include "doa4_unlocked_fps.h"
 #include "doa4_utf8.h"
 #include "doa4_vanilla.h"
@@ -913,6 +914,7 @@ uint8_t& g_aqu_stage_id = g_swap.stage;  // Tatami (23 = 0x17; verified dynamica
 uint8_t g_saf_stage_id = 0x18u;  // Savannah (sunny daylight outdoor env; verified dynamically)
 
 bool g_in_stage_select = false;
+bool g_dynamic_prebind_pending = true;
 
 std::atomic<bool> g_stage_process{false};  // SetStageProcess
 SnowmanDice g_snowman_dice(true, 0u);      // SetStageProcess
@@ -5218,6 +5220,7 @@ void UpdateDynamicParticles(uint8_t* base) {
 }
 
 void ClearDynamicParticles() {
+  g_dynamic_prebind_pending = true;
   g_snow_mat_ptr = 0u;
   g_snow_vb_addr = 0u;
   g_snow_quad_count = 0u;
@@ -5309,6 +5312,673 @@ void ClearDynamicParticles() {
   clear_debris(g_gl1_snow_chunks);
   clear_debris(g_gl1_snow_hat);
   clear_debris(g_gl2_ice_shards);
+}
+
+// Binds one DOA2U dynamic material (0xD2F9xxxx VBUF or hidden texture-anchor tag) and snapshots its initial vertices.
+// Returns true ONLY when a template-instanced dynamic VBUF (whose TPR holds raw unpositioned meshes at world origin,
+// e.g. New Zack Island's 3-pose morph seagulls) was newly bound on this call and has not yet been updated by
+// UpdateDynamicParticles.
+bool BindDynamicMaterial(uint8_t* base, uint32_t mat) {
+  if (base == nullptr || mat == 0u) return false;
+  const uint32_t tag = LoadBe32(base, mat + 0x04u);
+  if ((tag & kMatTagByteMask) != kMatTagByte) return false;
+
+  if (tag == kMatFlatNormalTag) {
+    g_flat_normal_tex = LoadBe32(base, mat + 0xCCu);
+    return false;
+  }
+  if (tag == kMatGl2PlanarReflTag) {
+    g_gl2_refl_rt_tex = LoadBe32(base, mat + 0xCCu);
+    return false;
+  }
+  if (tag >= kMatSeaCaustSeq1Base && tag < kMatSeaCaustSeq1Base + 32u) {
+    g_sea_caustic1_tex[tag - kMatSeaCaustSeq1Base] = LoadBe32(base, mat + 0xCCu);
+    return false;
+  }
+  if (tag >= kMatSeaCaustSeq2Base && tag < kMatSeaCaustSeq2Base + 31u) {
+    g_sea_caustic2_tex[tag - kMatSeaCaustSeq2Base] = LoadBe32(base, mat + 0xCCu);
+    return false;
+  }
+  if ((tag & 0xFFFF0000u) != 0xD2F90000u) return false;
+
+  bool newly_bound = false;
+  if (tag == kMatSnowTag) {
+    if (mat != g_snow_mat_ptr || g_snow_vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 8u && (nv % 4u) == 0u) {
+        g_snow_mat_ptr = mat;
+        g_snow_vb_addr = addr;
+        g_snow_quad_count = nv / 4u;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic snow VBUF @ {:#010x} ({} quads, mat {:#010x})",
+                    addr, g_snow_quad_count, mat);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBreathTag) {
+    if (mat != g_breath_mat_ptr || g_breath_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 64u * 4u);
+      if (addr != 0u) {
+        g_breath_mat_ptr = mat;
+        g_breath_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic fighter cold-breath VBUF @ {:#010x} (mat {:#010x})", addr, mat);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGlintTag) {
+    if (mat != g_glint_mat_ptr || g_glint_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 640u * 4u);
+      if (addr != 0u) {
+        g_glint_mat_ptr = mat;
+        g_glint_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water glint VBUF @ {:#010x} (640 quads, mat {:#010x})", addr, mat);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatSplashTag) {
+    if (mat != g_splash_mat_ptr || g_splash_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 192u * 4u);
+      if (addr != 0u) {
+        g_splash_mat_ptr = mat;
+        g_splash_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water splash Pool A VBUF @ {:#010x} (192 quads)", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBcRipplesTag) {
+    if (mat != g_bc_ripples_mat_ptr || g_bc_ripples_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
+      if (addr != 0u) {
+        g_bc_ripples_mat_ptr = mat;
+        g_bc_ripples_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water ripple Pool B VBUF @ {:#010x} (96 quads)", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBcSandPrintsTag) {
+    if (mat != g_bc_sand_prints_mat_ptr || g_bc_sand_prints_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
+      if (addr != 0u) {
+        g_bc_sand_prints_mat_ptr = mat;
+        g_bc_sand_prints_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC sand footprints VBUF @ {:#010x} (96 quads)", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGlSunFlareTag) {
+    if (mat != g_gl_sun_flare_mat_ptr || g_gl_sun_flare_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 12u * 4u);
+      if (addr != 0u) {
+        g_gl_sun_flare_mat_ptr = mat;
+        g_gl_sun_flare_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1/GL2 alpine sun glare & lens flare VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGl2IceMotesTag) {
+    if (mat != g_gl2_motes_mat_ptr || g_gl2_motes_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 300u * 4u);
+      if (addr != 0u) {
+        g_gl2_motes_mat_ptr = mat;
+        g_gl2_motes_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL2 300 ice motes / GL1 snowman powder VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGl2CSparksTag) {
+    if (mat != g_gl2_csparks_mat_ptr || g_gl2_csparks_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 160u * 4u);
+      if (addr != 0u) {
+        g_gl2_csparks_mat_ptr = mat;
+        g_gl2_csparks_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL2 160 colored crystal sparkles VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBcSunGlareTag) {
+    if (mat != g_bc_sun_glare_mat_ptr || g_bc_sun_glare_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 4u * 4u);
+      if (addr != 0u) {
+        g_bc_sun_glare_mat_ptr = mat;
+        g_bc_sun_glare_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC sun glare VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBcLensFlareTag) {
+    if (mat != g_bc_lens_flare_mat_ptr || g_bc_lens_flare_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 14u * 4u);
+      if (addr != 0u) {
+        g_bc_lens_flare_mat_ptr = mat;
+        g_bc_lens_flare_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC 14-element lens flare VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBcSandFloorTag) {
+    bool found = false;
+    for (uint32_t ci = 0; ci < g_bc_sand_floor_count; ++ci) {
+      if (g_bc_sand_floor[ci].mat_ptr == mat && g_bc_sand_floor[ci].vb_addr != 0u) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      uint32_t nv = 0u, vstride = 20u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv, &vstride);
+      if (addr != 0u && nv >= 2u) {
+        const size_t slot = guards::PickFloorChunk(g_bc_sand_floor, g_bc_sand_floor_count, addr);
+        if (slot < g_bc_sand_floor.size()) {
+          auto& ch = g_bc_sand_floor[slot];
+          const bool need_snap = (ch.n_verts != nv || ch.snap_vb_addr != addr || ch.stride != vstride ||
+                                  !guards::RebindFloor(base, ch.verts, ch.reset_pending));
+          ch.reset_pending = false;
+          ch.mat_ptr = mat;
+          ch.vb_addr = addr;
+          ch.snap_vb_addr = addr;
+          ch.n_verts = nv;
+          ch.stride = vstride;
+          if (need_snap) {
+            ch.verts.clear();
+            const size_t hm_total = static_cast<size_t>(kBcSandHmW) * static_cast<size_t>(kBcSandHmH);
+            if (g_bc_sand_hm_sum.size() != hm_total) {
+              g_bc_sand_hm_sum.assign(hm_total, 0.0f);
+              g_bc_sand_hm_cnt.assign(hm_total, 0u);
+            }
+            for (uint32_t vi = 1u; vi < nv; ++vi) {
+              const uint32_t vo = addr + vi * vstride;
+              const float vx = LoadBeFloat(base, vo + 0u);
+              const float vy = LoadBeFloat(base, vo + 4u);
+              const float vz = LoadBeFloat(base, vo + 8u);
+              const uint32_t hn = LoadBe32(base, vo + 12u);
+              float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+              UnpackHend3n(hn, nx, ny, nz);
+              if (ny >= 0.55f && vy >= -0.35f && vy <= 1.60f) {
+                const int ix = static_cast<int>(std::lround((vx - kBcSandHmX0) / kBcSandHmCell));
+                const int iz = static_cast<int>(std::lround((vz - kBcSandHmZ0) / kBcSandHmCell));
+                if (ix >= 0 && ix < kBcSandHmW && iz >= 0 && iz < kBcSandHmH) {
+                  const size_t hidx = static_cast<size_t>(iz * kBcSandHmW + ix);
+                  if (g_bc_sand_hm_cnt[hidx] < 60000u) {
+                    g_bc_sand_hm_sum[hidx] += vy;
+                    g_bc_sand_hm_cnt[hidx] += 1u;
+                  }
+                }
+              }
+              if (vx < -18.0f || vx > 26.0f || vz < -20.0f || vz > 38.0f || vy < 0.14f || vy > 1.20f) continue;
+              if (ny < 0.65f) continue;
+              ch.verts.push_back(Gl1SnowVert{vo, vx, vy, vz, nx, ny, nz, hn, 0.0f});
+            }
+            RebuildBcSandHeightmapFromAccum();
+            // Snap any resting coconuts/ducks immediately to the newly refined rendered sand surface
+            if (g_coconuts_inited) {
+              for (auto& c : g_coconuts) {
+                if (c.held_palm < 0 && std::abs(c.vy) < 0.01f) {
+                  c.y = BcSandFloorY(c.x, c.z) + 0.068f;
+                }
+              }
+            }
+            if (g_crabs_inited) {
+              for (auto& dk : g_crabs) {
+                if (std::abs(dk.vy) < 0.01f) {
+                  const float sy = BcSandFloorY(dk.x, dk.z);
+                  const float sr = sy + 0.042f;
+                  dk.y = (sy < kBcWaterSurfaceY + 0.045f) ? std::max(sr, kBcWaterSurfaceY + 0.018f) : sr;
+                }
+              }
+            }
+          }
+          if (slot == g_bc_sand_floor_count) ++g_bc_sand_floor_count;
+          REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC deformable sand floor chunk #{} @ {:#010x} ({} arena verts / {} total)",
+                      slot, addr, ch.verts.size(), nv);
+        }
+      }
+    }
+    return false;
+  }
+  if (tag == kMatBcSailsTag) {
+    auto& sl = g_bc_sails;
+    if (mat != sl.mat_ptr || sl.vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 2u) {
+        sl.mat_ptr = mat;
+        sl.vb_addr = addr;
+        sl.n_verts = nv;
+        if (addr != sl.snap_vb_addr || sl.base_verts.size() != nv - 1u) {
+          sl.snap_vb_addr = addr;
+          sl.base_verts.resize(nv - 1u);
+          for (uint32_t vi = 1u; vi < nv; ++vi) {
+            const uint32_t vo = addr + vi * 20u;
+            BcSailVert& bv = sl.base_verts[vi - 1u];
+            bv.x = LoadBeFloat(base, vo + 0u);
+            bv.y = LoadBeFloat(base, vo + 4u);
+            bv.z = LoadBeFloat(base, vo + 8u);
+            const uint32_t raw_col = LoadBe32(base, vo + 12u);
+            const uint32_t a8 = (raw_col >> 24) & 0xFFu;
+            bv.sail_idx = static_cast<uint8_t>((a8 >> 7) & 1u);
+            bv.flex = static_cast<float>(a8 & 0x7Fu) / 127.0f;
+            StoreBe32(base, vo + 12u, 0xFF000000u | (raw_col & 0x00FFFFFFu));
+          }
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC wind-billowing catamaran sails VBUF @ {:#010x} ({} verts)",
+                    addr, nv);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatFootprintsTag) {
+    if (g_active_tier != 0u) return false;
+    if (mat != g_footprints_mat_ptr || g_footprints_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
+      if (addr != 0u) {
+        g_footprints_mat_ptr = mat;
+        g_footprints_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1 snow footprints VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGl1SnowFloorTag) {
+    if (g_active_tier != 0u) return false;
+    bool found = false;
+    for (uint32_t ci = 0; ci < g_gl1_snow_floor_count; ++ci) {
+      if (g_gl1_snow_floor[ci].mat_ptr == mat && g_gl1_snow_floor[ci].vb_addr != 0u) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      uint32_t nv = 0u, vstride = 20u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv, &vstride);
+      if (addr != 0u && nv >= 2u) {
+        const size_t slot = guards::PickFloorChunk(g_gl1_snow_floor, g_gl1_snow_floor_count, addr);
+        if (slot < g_gl1_snow_floor.size()) {
+          auto& ch = g_gl1_snow_floor[slot];
+          const bool need_snap = (ch.n_verts != nv || ch.snap_vb_addr != addr || ch.stride != vstride ||
+                                  !guards::RebindFloor(base, ch.verts, ch.reset_pending));
+          ch.reset_pending = false;
+          ch.mat_ptr = mat;
+          ch.vb_addr = addr;
+          ch.snap_vb_addr = addr;
+          ch.n_verts = nv;
+          ch.stride = vstride;
+          if (need_snap) {
+            ch.verts.clear();
+            for (uint32_t vi = 1u; vi < nv; ++vi) {
+              const uint32_t vo = addr + vi * vstride;
+              const float vx = LoadBeFloat(base, vo + 0u);
+              const float vy = LoadBeFloat(base, vo + 4u);
+              const float vz = LoadBeFloat(base, vo + 8u);
+              if (std::fabs(vx) > 9.5f || vz < -9.5f || vz > 7.8f || vy < -0.65f || vy > 0.75f) continue;
+              const uint32_t hn = LoadBe32(base, vo + 12u);
+              float nx = 0.0f, ny = 1.0f, nz = 0.0f;
+              UnpackHend3n(hn, nx, ny, nz);
+              if (ny < 0.65f) continue;
+              ch.verts.push_back(Gl1SnowVert{vo, vx, vy, vz, nx, ny, nz, hn, 0.0f});
+            }
+          }
+          if (slot == g_gl1_snow_floor_count) ++g_gl1_snow_floor_count;
+          REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1 deformable snow floor chunk #{} @ {:#010x} ({} arena verts / {} total)",
+                      slot, addr, ch.verts.size(), nv);
+        }
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGl1RabbitTag) {
+    if (g_active_tier != 0u) return false;
+    auto& rb = g_gl1_rabbit;
+    if (mat != rb.mat_ptr || rb.vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 2u) {
+        rb.mat_ptr = mat;
+        rb.vb_addr = addr;
+        rb.n_verts = nv;
+        newly_bound = true;
+        if (addr != rb.snap_vb_addr || rb.tpl.size() != nv - 1u) {
+          rb.snap_vb_addr = addr;
+          rb.tpl.resize(nv - 1u);
+          for (uint32_t vi = 1u; vi < nv; ++vi) {
+            const uint32_t vo = addr + vi * 20u;
+            rb.tpl[vi - 1u].x = LoadBeFloat(base, vo + 0u);
+            rb.tpl[vi - 1u].y = LoadBeFloat(base, vo + 4u);
+            rb.tpl[vi - 1u].z = LoadBeFloat(base, vo + 8u);
+            const uint32_t col = LoadBe32(base, vo + 12u);
+            const uint32_t a = (col >> 24) & 0xFFu;
+            rb.tpl[vi - 1u].bone = static_cast<uint8_t>(((a & 0x0Fu) < 15u) ? (a & 0x0Fu) : 0u);
+            rb.tpl[vi - 1u].weight15 = static_cast<uint8_t>((a != 0xFFu) ? ((a >> 4) & 0x0Fu) : 15u);
+            StoreBe32(base, vo + 12u, 0xFF000000u | (col & 0x00FFFFFFu));
+          }
+          rb.inited = false;
+          REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1 DOA2U White Snow Rabbit VBUF @ {:#010x} ({} verts)",
+                      addr, nv);
+        }
+      }
+    }
+    return newly_bound && guards::IsTemplateInstancedDynamicTag(tag);
+  }
+  if (tag == kMatFighterReflTag) {
+    if (g_active_stage_kind == 1u && g_active_tier != 1u) return false;
+    if (mat != g_fighter_refl_mat_ptr || g_fighter_refl_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 8u * 4u);
+      if (addr != 0u) {
+        g_fighter_refl_mat_ptr = mat;
+        g_fighter_refl_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic mirrored fighter reflection VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatSnowChunksTag) {
+    if (g_active_tier != 0u) return false;
+    BindDebrisPack(base, mat, g_gl1_snow_chunks, 0x80u, "GL1 snowman chunks");
+    return false;
+  }
+  if (tag == kMatSnowHatTag) {
+    if (g_active_tier != 0u) return false;
+    BindDebrisPack(base, mat, g_gl1_snow_hat, 0xF0u, "GL1 snowman winter hat");
+    return false;
+  }
+  if (tag == kMatIceShardsTag) {
+    if (g_active_tier != 1u) return false;
+    BindDebrisPack(base, mat, g_gl2_ice_shards, 0xD0u, "GL2 ice crystal shards");
+    return false;
+  }
+  if (tag == kMatWaterfallTag) {
+    if (g_active_tier != 1u) return false;
+    auto& ws = g_gl2_waterfall;
+    if (mat != ws.mat_ptr || ws.vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 2u) {
+        ws.mat_ptr = mat;
+        ws.vb_addr = addr;
+        ws.n_verts = nv;
+        if (addr != ws.snap_vb_addr || ws.base_verts.size() != nv - 1u) {
+          ws.snap_vb_addr = addr;
+          ws.base_verts.resize(nv - 1u);
+          for (uint32_t vi = 1u; vi < nv; ++vi) {
+            const uint32_t vo = addr + vi * 20u;
+            DynWaterVert& bv = ws.base_verts[vi - 1u];
+            bv.x = LoadBeFloat(base, vo + 0u);
+            bv.y = LoadBeFloat(base, vo + 4u);
+            bv.z = LoadBeFloat(base, vo + 8u);
+            bv.col = LoadBe32(base, vo + 12u);
+            bv.u = HalfToFloat(LoadBe16(base, vo + 16u));
+            bv.v = HalfToFloat(LoadBe16(base, vo + 18u));
+          }
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL2 waterfalls VBUF @ {:#010x} ({} verts)", addr, nv);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatGullsTag) {
+    if (mat != g_gulls_mat_ptr || g_gulls_vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      const uint32_t per_bird = (nv > 1u) ? ((nv - 1u) / kBcGullCount) : 0u;
+      if (addr != 0u && per_bird >= 122u && 1u + kBcGullCount * per_bird == nv) {
+        g_gulls_mat_ptr = mat;
+        g_gulls_vb_addr = addr;
+        g_bc_gull_verts = per_bird;
+        newly_bound = true;
+        if (addr != g_gulls_snap_vb_addr || g_gull_mid.size() != g_bc_gull_verts) {
+          g_gulls_snap_vb_addr = addr;
+          g_gull_up.resize(g_bc_gull_verts);
+          g_gull_mid.resize(g_bc_gull_verts);
+          g_gull_down.resize(g_bc_gull_verts);
+          auto snap_pose = [&](uint32_t copy_idx, std::vector<DynGullVert>& dst) {
+            const uint32_t base_v = 1u + copy_idx * g_bc_gull_verts;
+            for (uint32_t vi = 0; vi < g_bc_gull_verts; ++vi) {
+              const uint32_t vo = addr + (base_v + vi) * 20u;
+              dst[vi].x = LoadBeFloat(base, vo + 0u);
+              dst[vi].y = LoadBeFloat(base, vo + 4u);
+              dst[vi].z = LoadBeFloat(base, vo + 8u);
+            }
+          };
+          snap_pose(0u, g_gull_up);
+          snap_pose(1u, g_gull_mid);
+          snap_pose(2u, g_gull_down);
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC 3-pose morph seagulls VBUF @ {:#010x} ({} gulls x {} verts)",
+                    addr, kBcGullCount, g_bc_gull_verts);
+      }
+    }
+    return newly_bound && guards::IsTemplateInstancedDynamicTag(tag);
+  }
+  if ((tag == kMatPalmFrondATag || tag == kMatPalmFrondBTag) && g_tables.zack_island) {
+    const auto& crowns = g_tables.zack_island->palm_crowns;
+    auto& ps = g_bc_palms[(tag == kMatPalmFrondATag) ? 0u : 1u];
+    if (mat != ps.mat_ptr || ps.vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 2u) {
+        ps.mat_ptr = mat;
+        ps.vb_addr = addr;
+        ps.n_verts = nv;
+        if (addr != ps.snap_vb_addr || ps.base_verts.size() != nv - 1u) {
+          ps.snap_vb_addr = addr;
+          ps.base_verts.resize(nv - 1u);
+          for (uint32_t vi = 1u; vi < nv; ++vi) {
+            const uint32_t vo = addr + vi * 20u;
+            DynPalmVert& bv = ps.base_verts[vi - 1u];
+            bv.x = LoadBeFloat(base, vo + 0u);
+            bv.y = LoadBeFloat(base, vo + 4u);
+            bv.z = LoadBeFloat(base, vo + 8u);
+            const uint32_t raw_col = LoadBe32(base, vo + 12u);
+            const uint32_t a = (raw_col >> 24) & 0xFFu;
+            bv.palm_idx = static_cast<uint8_t>((a >= 0xF0u && a < 0xF6u) ? (a - 0xF0u) : 0u);
+            bv.col = 0xFF000000u | (raw_col & 0x00FFFFFFu);
+            StoreBe32(base, vo + 12u, bv.col);
+            const float dx = bv.x - crowns[bv.palm_idx][0];
+            const float dy = bv.y - crowns[bv.palm_idx][1];
+            const float dz = bv.z - crowns[bv.palm_idx][2];
+            const float nr = std::clamp(std::sqrt(dx * dx + dy * dy + dz * dz) / 3.0f, 0.0f, 1.35f);
+            bv.bend_w = nr * nr;
+          }
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC swaying palm fronds slot {} @ {:#010x} ({} verts)",
+                    (tag == kMatPalmFrondATag) ? 0u : 1u, addr, nv);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatCoconutsTag) {
+    if (mat != g_coconuts_mat_ptr || g_coconuts_vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv > 1u && ((nv - 1u) % kBcCoconutCount) == 0u) {
+        const uint32_t unv = (nv - 1u) / kBcCoconutCount;
+        g_coconuts_mat_ptr = mat;
+        g_coconuts_vb_addr = addr;
+        g_coconuts_unit_nv = unv;
+        newly_bound = true;
+        if (addr != g_coconuts_snap_vb_addr || g_coconut_template.size() != unv) {
+          g_coconuts_snap_vb_addr = addr;
+          g_coconut_template.resize(unv);
+          for (uint32_t vi = 0; vi < unv; ++vi) {
+            const uint32_t vo = addr + (1u + vi) * 20u;
+            g_coconut_template[vi].x = LoadBeFloat(base, vo + 0u);
+            g_coconut_template[vi].y = LoadBeFloat(base, vo + 4u);
+            g_coconut_template[vi].z = LoadBeFloat(base, vo + 8u);
+          }
+          if (!g_coconuts_inited) InitBcCoconuts();
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC coconuts VBUF @ {:#010x} ({} x {} verts)",
+                    addr, kBcCoconutCount, unv);
+      }
+    }
+    return newly_bound && guards::IsTemplateInstancedDynamicTag(tag);
+  }
+  if (tag == kMatCrabsTag || tag == kMatDuckEyesTag || tag == kMatDuckBeakTag) {
+    uint32_t& mat_ptr      = (tag == kMatCrabsTag) ? g_crabs_mat_ptr      : (tag == kMatDuckEyesTag) ? g_duck_eyes_mat_ptr      : g_duck_beak_mat_ptr;
+    uint32_t& vb_addr      = (tag == kMatCrabsTag) ? g_crabs_vb_addr      : (tag == kMatDuckEyesTag) ? g_duck_eyes_vb_addr      : g_duck_beak_vb_addr;
+    uint32_t& unit_nv      = (tag == kMatCrabsTag) ? g_crabs_unit_nv      : (tag == kMatDuckEyesTag) ? g_duck_eyes_unit_nv      : g_duck_beak_unit_nv;
+    uint32_t& snap_vb_addr = (tag == kMatCrabsTag) ? g_crabs_snap_vb_addr : (tag == kMatDuckEyesTag) ? g_duck_eyes_snap_vb_addr : g_duck_beak_snap_vb_addr;
+    auto& tmpl             = (tag == kMatCrabsTag) ? g_crab_template      : (tag == kMatDuckEyesTag) ? g_duck_eyes_template     : g_duck_beak_template;
+    if (mat != mat_ptr || vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv > 1u && ((nv - 1u) % kBcCrabCount) == 0u) {
+        const uint32_t unv = (nv - 1u) / kBcCrabCount;
+        mat_ptr = mat;
+        vb_addr = addr;
+        unit_nv = unv;
+        newly_bound = true;
+        if (addr != snap_vb_addr || tmpl.size() != unv) {
+          snap_vb_addr = addr;
+          tmpl.resize(unv);
+          for (uint32_t vi = 0; vi < unv; ++vi) {
+            const uint32_t vo = addr + (1u + vi) * 20u;
+            tmpl[vi].x = LoadBeFloat(base, vo + 0u);
+            tmpl[vi].y = LoadBeFloat(base, vo + 4u);
+            tmpl[vi].z = LoadBeFloat(base, vo + 8u);
+          }
+          if (tag == kMatCrabsTag && !g_crabs_inited) InitBcCrabs();
+        }
+        const char* part_name = (tag == kMatCrabsTag) ? "body" : (tag == kMatDuckEyesTag) ? "eyes" : "beak";
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC rubber duck ({}) VBUF @ {:#010x} ({} x {} verts)",
+                    part_name, addr, kBcCrabCount, unv);
+      }
+    }
+    return newly_bound && guards::IsTemplateInstancedDynamicTag(tag);
+  }
+  if (tag == kMatWaterATag || tag == kMatWaterBTag ||
+      tag == kMatFoam0Tag  || tag == kMatFoam1Tag  ||
+      tag == kMatFoam2Tag  || tag == kMatCloudReflTag) {
+    const size_t wi = (tag == kMatWaterATag)   ? 0u
+                    : (tag == kMatWaterBTag)   ? 1u
+                    : (tag == kMatFoam0Tag)    ? 2u
+                    : (tag == kMatFoam1Tag)    ? 3u
+                    : (tag == kMatFoam2Tag)    ? 4u : 5u;
+    auto& ws = g_bc_water[wi];
+    if (mat != ws.mat_ptr || ws.vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 2u) {
+        ws.mat_ptr = mat;
+        ws.vb_addr = addr;
+        ws.n_verts = nv;
+        if (addr != ws.snap_vb_addr || ws.base_verts.size() != nv - 1u) {
+          ws.snap_vb_addr = addr;
+          ws.base_verts.resize(nv - 1u);
+          for (uint32_t vi = 1u; vi < nv; ++vi) {
+            const uint32_t vo = addr + vi * 20u;
+            DynWaterVert& bv = ws.base_verts[vi - 1u];
+            bv.x = LoadBeFloat(base, vo + 0u);
+            bv.y = LoadBeFloat(base, vo + 4u);
+            bv.z = LoadBeFloat(base, vo + 8u);
+            bv.col = LoadBe32(base, vo + 12u);
+            bv.u = HalfToFloat(LoadBe16(base, vo + 16u));
+            bv.v = HalfToFloat(LoadBe16(base, vo + 18u));
+          }
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water/surf slot {} @ {:#010x} ({} verts)", wi, addr, nv);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatSeaGodraysTag || tag == kMatSeaSurfaceTag ||
+      tag == kMatSeaCausticsTag || tag == kMatSeaKelpTag) {
+    const size_t si = (tag == kMatSeaGodraysTag)  ? 0u
+                    : (tag == kMatSeaSurfaceTag)  ? 1u
+                    : (tag == kMatSeaCausticsTag) ? 2u : 3u;
+    auto& se = g_sea_env[si];
+    if (mat != se.mat_ptr || se.vb_addr == 0u) {
+      uint32_t nv = 0u;
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
+      if (addr != 0u && nv >= 2u) {
+        se.mat_ptr = mat;
+        se.vb_addr = addr;
+        se.n_verts = nv;
+        if (addr != se.snap_vb_addr || se.base_verts.size() != nv - 1u) {
+          se.snap_vb_addr = addr;
+          se.base_verts.resize(nv - 1u);
+          for (uint32_t vi = 1u; vi < nv; ++vi) {
+            const uint32_t vo = addr + vi * 20u;
+            DynWaterVert& bv = se.base_verts[vi - 1u];
+            bv.x = LoadBeFloat(base, vo + 0u);
+            bv.y = LoadBeFloat(base, vo + 4u);
+            bv.z = LoadBeFloat(base, vo + 8u);
+            bv.col = LoadBe32(base, vo + 12u);
+            bv.u = HalfToFloat(LoadBe16(base, vo + 16u));
+            bv.v = HalfToFloat(LoadBe16(base, vo + 18u));
+          }
+        }
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic SEA env slot {} @ {:#010x} ({} verts)", si, addr, nv);
+      }
+    }
+    return false;
+  }
+  if (tag == kMatSeaBubblesTag) {
+    if (mat != g_sea_bubbles_mat_ptr || g_sea_bubbles_vb_addr == 0u) {
+      const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
+      if (addr != 0u) {
+        g_sea_bubbles_mat_ptr = mat;
+        g_sea_bubbles_vb_addr = addr;
+        REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic SEA bubbles VBUF @ {:#010x}", addr);
+      }
+    }
+    return false;
+  }
+  if (tag >= kMatSeaFishSpBase && tag < kMatSeaFishSpBase + kFishSpecies && g_tables.aquarium) {
+    const size_t sp_i = static_cast<size_t>(tag - kMatSeaFishSpBase);
+    auto& slot = g_sea_fish_species[sp_i];
+    const bool was_unbound = (mat != slot.mat_ptr || slot.vb_addr == 0u);
+    BindSeaSwimmerSlot(base, mat, slot, static_cast<uint32_t>(g_tables.aquarium->species_counts[sp_i]), "fishSpecies");
+    newly_bound = was_unbound && (slot.vb_addr != 0u);
+    return newly_bound && guards::IsTemplateInstancedDynamicTag(tag);
+  }
+  if (tag == kMatSeaChainsTag || tag == kMatSeaSharkATag || tag == kMatSeaSharkBTag ||
+      tag == kMatSeaShark2Tag || tag == kMatSeaWhaleTag || tag == kMatSeaJellyBellTag ||
+      tag == kMatSeaJellyTentTag || tag == kMatSeaJellyArmsTag || tag == kMatSeaSpecialTag ||
+      (tag >= kMatSeaCaust0Tag && tag <= kMatSeaCaust3Tag)) {
+    struct SeaBindSpec { uint32_t tag; size_t idx; uint32_t copies; const char* name; };
+    static constexpr SeaBindSpec kSeaSpecs[] = {
+      { kMatSeaChainsTag,    0u, 28u, "chains" },
+      { kMatSeaSharkATag,    1u,  1u, "shark0" },
+      { kMatSeaSharkBTag,    2u,  1u, "shark1" },
+      { kMatSeaShark2Tag,    3u,  1u, "shark2" },
+      { kMatSeaWhaleTag,     4u,  1u, "whaleShark" },
+      { kMatSeaJellyBellTag, 5u, 10u, "jellyBell" },
+      { kMatSeaJellyTentTag, 6u, 10u, "jellyTent" },
+      { kMatSeaSpecialTag,   7u,  1u, "specialSwimmer" },
+      { kMatSeaCaust0Tag,    8u,  1u, "shark0Caust" },
+      { kMatSeaCaust1Tag,    9u,  1u, "shark1Caust" },
+      { kMatSeaCaust2Tag,   10u,  1u, "shark2Caust" },
+      { kMatSeaCaust3Tag,   11u,  1u, "whaleCaust" },
+      { kMatSeaJellyArmsTag, 12u, 10u, "jellyArms" },
+    };
+    for (const auto& sp : kSeaSpecs) {
+      if (sp.tag == tag) {
+        auto& slot = g_sea_swimmers[sp.idx];
+        const bool was_unbound = (mat != slot.mat_ptr || slot.vb_addr == 0u);
+        BindSeaSwimmerSlot(base, mat, slot, sp.copies, sp.name);
+        newly_bound = was_unbound && (slot.vb_addr != 0u);
+        break;
+      }
+    }
+    return newly_bound && guards::IsTemplateInstancedDynamicTag(tag);
+  }
+  return false;
+}
+
+uint32_t PrebindMeshSetDynamicMaterials(uint8_t* base, uint32_t mesh_set) {
+  return guards::ForEachMeshSetMaterial(base, mesh_set, IsGuestRwMapped,
+                                        [base](uint32_t mat) { BindDynamicMaterial(base, mat); });
 }
 
 int64_t NowMs() {
@@ -6256,6 +6926,7 @@ void ActivateCustomTier(PPCContext& ctx, uint8_t* base, uint8_t want_tier) {
   // restore AQU's original vtable on GL2 Lower (tier 1) and all other custom stages.
   SetAquCliffVtable(ctx, base, (g_active_stage_kind == 1u && tier == 0u));
   UpdateAquEnvironment(base);
+  g_dynamic_prebind_pending = true;
 }
 
 }  // namespace
@@ -7338,6 +8009,7 @@ void StopSounds() {
 // of ours: its files stay for the fight. Another stage: Tatami is put back. An invitation leaves the page this way too, with
 // nothing picked; sub_82403200 puts Tatami back when the online menus begin.
 REX_HOOK_RAW(sub_825381A0) {
+  doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera();
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_825381A0(ctx, base);
     return;
@@ -7359,6 +8031,7 @@ REX_HOOK_RAW(sub_825381A0) {
 // load: the character page, which begins in this same step, stops the picture before anything is drawn, and empties both
 // stage slots a frame later. OnStagePageOpen brings our cards and the cursor back.
 REX_HOOK_RAW(sub_82538178) {
+  doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera();
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_82538178(ctx, base);
     return;
@@ -7374,6 +8047,7 @@ REX_HOOK_RAW(sub_82538178) {
 // The character page ends with a step back. After a fight on one of ours, "Character Select" opens that page with our files
 // and list still in place, and B leads from there to the main menu without the stage page.
 REX_HOOK_RAW(sub_82522F30) {
+  doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera();
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_82522F30(ctx, base);
     return;
@@ -7501,26 +8175,62 @@ REX_HOOK_RAW(sub_82580350) {
     __imp__sub_82580350(ctx, base);
     return;
   }
-  doa4::doa2u_stages::UpdateOccluderFades(base);
-  doa4::doa2u_stages::UpdateDynamicParticles(base);
+  constexpr uint32_t kObj0Addr = 0x82E885B0u;
   constexpr uint32_t kObj1Addr = 0x82E885D8u;
   constexpr uint32_t kShadowNodeVtbl = 0x8229BB10u;
 
   const PPCContext saved = ctx;
-  const uint32_t sp = (ctx.r1.u32 - 128u) & ~15u;
+  const uint32_t sp = (ctx.r1.u32 - 144u) & ~15u;
   ctx.r1.u32 = sp;
-  const uint32_t list_addr = sp + 16u;  // 8 bytes: {head, tail}
-  const uint32_t mat_addr  = sp + 32u;  // 64 bytes: 4x4 identity matrix
+  const uint32_t list_addr  = sp + 16u;  // 8 bytes: {head, tail} for ObjGeo[1]
+  const uint32_t list0_addr = sp + 24u;  // 8 bytes: scratch {head, tail} for ObjGeo[0] pre-bind
+  const uint32_t mat_addr   = sp + 32u;  // 64 bytes: 4x4 identity matrix
   doa4::doa2u_stages::StoreBe32(base, list_addr + 0u, 0u);
   doa4::doa2u_stages::StoreBe32(base, list_addr + 4u, 0u);
   for (uint32_t i = 0; i < 16u; ++i) {
     doa4::doa2u_stages::StoreBeFloat(base, mat_addr + i * 4u, (i % 5u == 0u) ? 1.0f : 0.0f);
   }
 
+  // On Frame 1 after a stage load or tier change, pre-bind ObjGeo[1] and ObjGeo[0] dynamic materials BEFORE
+  // UpdateDynamicParticles runs so template-instanced meshes (e.g. New Zack Island's 3-pose morph seagulls at
+  // world origin, ducks, coconuts, Aquarium fish/sharks/jellyfish, Frozen Peaks rabbit/snow) are already placed
+  // in their live Frame 1 poses before a single triangle is queued or published to the VBUF ring.
+  uint32_t mesh_set_0 = 0u;
+  const bool do_prebind =
+      doa4::doa2u_stages::g_dynamic_prebind_pending && !doa4::rpo::rollback::ResimActive();
+  if (do_prebind) {
+    doa4::doa2u_stages::StoreBe32(base, list0_addr + 0u, 0u);
+    doa4::doa2u_stages::StoreBe32(base, list0_addr + 4u, 0u);
+    ctx.r3.u64 = kObj0Addr;
+    ctx.r4.u64 = list0_addr;
+    ctx.r5.u64 = mat_addr;
+    __imp__sub_8254D5F0(ctx, base);
+    const uint32_t node0 = doa4::doa2u_stages::LoadBe32(base, list0_addr + 0u);
+    if (node0 != 0u && doa4::doa2u_stages::IsGuestRwMapped(node0, 12u)) {
+      mesh_set_0 = doa4::doa2u_stages::LoadBe32(base, node0 + 8u);
+    }
+  }
+
   ctx.r3.u64 = kObj1Addr;
   ctx.r4.u64 = list_addr;
   ctx.r5.u64 = mat_addr;
   __imp__sub_8254D5F0(ctx, base);
+
+  if (do_prebind) {
+    uint32_t mesh_set_1 = 0u;
+    const uint32_t node1 = doa4::doa2u_stages::LoadBe32(base, list_addr + 0u);
+    if (node1 != 0u && doa4::doa2u_stages::IsGuestRwMapped(node1, 12u)) {
+      mesh_set_1 = doa4::doa2u_stages::LoadBe32(base, node1 + 8u);
+    }
+    const uint32_t visited1 = doa4::doa2u_stages::PrebindMeshSetDynamicMaterials(base, mesh_set_1);
+    const uint32_t visited0 = doa4::doa2u_stages::PrebindMeshSetDynamicMaterials(base, mesh_set_0);
+    if (visited1 + visited0 > 0u) {
+      doa4::doa2u_stages::g_dynamic_prebind_pending = false;
+    }
+  }
+
+  doa4::doa2u_stages::UpdateOccluderFades(base);
+  doa4::doa2u_stages::UpdateDynamicParticles(base);
 
   ctx.r3.u64 = 8u;
   __imp__sub_827819A0(ctx, base);
@@ -8438,6 +9148,7 @@ REX_HOOK_RAW(sub_825005F8) {
 
 // Hook fight_PlaceFightersAtStageStart (0x823E1B30): reset Frozen Peaks tier & destructible/beach round state on each new round.
 REX_HOOK_RAW(sub_823E1B30) {
+  doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera();
   if (doa4::doa2u_stages::NoStages()) {
     __imp__sub_823E1B30(ctx, base);
     return;
@@ -8579,691 +9290,42 @@ REX_HOOK_RAW(sub_827830B0) {
         return;
       }
 
-      // --- 0xD2F9xxxx: Dynamic VBUFs ---
-      if ((tag & 0xFFFF0000u) == 0xD2F90000u) PublishDynamicVbuf(base, mat);
-      if (tag == kMatSnowTag) {
-        if (mat != g_snow_mat_ptr || g_snow_vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 8u && (nv % 4u) == 0u) {
-            g_snow_mat_ptr = mat;
-            g_snow_vb_addr = addr;
-            g_snow_quad_count = nv / 4u;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic snow VBUF @ {:#010x} ({} quads, mat {:#010x})",
-                        addr, g_snow_quad_count, mat);
-          }
+      // --- 0xD2F9xxxx: Dynamic VBUFs & caustic texture stubs ---
+      if ((tag & 0xFFFF0000u) == 0xD2F90000u) {
+        if (tag >= kMatSeaCaustSeq1Base && tag < kMatSeaCaustSeq1Base + 32u) {
+          g_sea_caustic1_tex[tag - kMatSeaCaustSeq1Base] = LoadBe32(base, mat + 0xCCu);
+          ctx.r3.u64 = 0u;
+          return;
         }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBreathTag) {
-        if (mat != g_breath_mat_ptr || g_breath_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 64u * 4u);
-          if (addr != 0u) {
-            g_breath_mat_ptr = mat;
-            g_breath_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic fighter cold-breath VBUF @ {:#010x} (mat {:#010x})", addr, mat);
-          }
+        if (tag >= kMatSeaCaustSeq2Base && tag < kMatSeaCaustSeq2Base + 31u) {
+          g_sea_caustic2_tex[tag - kMatSeaCaustSeq2Base] = LoadBe32(base, mat + 0xCCu);
+          ctx.r3.u64 = 0u;
+          return;
         }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGlintTag) {
-        if (mat != g_glint_mat_ptr || g_glint_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 640u * 4u);
-          if (addr != 0u) {
-            g_glint_mat_ptr = mat;
-            g_glint_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water glint VBUF @ {:#010x} (640 quads, mat {:#010x})", addr, mat);
-          }
+        if (tag == kMatFootprintsTag || tag == kMatGl1SnowFloorTag || tag == kMatGl1RabbitTag ||
+            tag == kMatSnowChunksTag || tag == kMatSnowHatTag) {
+          if (g_active_tier != 0u) { ctx.r3.u64 = 0u; return; }
+        } else if (tag == kMatFighterReflTag) {
+          if (g_active_stage_kind == 1u && g_active_tier != 1u) { ctx.r3.u64 = 0u; return; }
+        } else if (tag == kMatIceShardsTag || tag == kMatWaterfallTag) {
+          if (g_active_tier != 1u) { ctx.r3.u64 = 0u; return; }
         }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSplashTag) {
-        if (mat != g_splash_mat_ptr || g_splash_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 192u * 4u);
-          if (addr != 0u) {
-            g_splash_mat_ptr = mat;
-            g_splash_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water splash Pool A VBUF @ {:#010x} (192 quads)", addr);
-          }
+        // Bind BEFORE PublishDynamicVbuf so any first-bind vertex cleanup/parking happens before snapshotting.
+        // If a template-instanced VBUF was somehow not pre-bound before UpdateDynamicParticles ran this frame,
+        // skip drawing its unpositioned raw (0,0,0) template mesh for this call.
+        if (BindDynamicMaterial(base, mat)) {
+          ctx.r3.u64 = 0u;
+          return;
         }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBcRipplesTag) {
-        if (mat != g_bc_ripples_mat_ptr || g_bc_ripples_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
-          if (addr != 0u) {
-            g_bc_ripples_mat_ptr = mat;
-            g_bc_ripples_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water ripple Pool B VBUF @ {:#010x} (96 quads)", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBcSandPrintsTag) {
-        if (mat != g_bc_sand_prints_mat_ptr || g_bc_sand_prints_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
-          if (addr != 0u) {
-            g_bc_sand_prints_mat_ptr = mat;
-            g_bc_sand_prints_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC sand footprints VBUF @ {:#010x} (96 quads)", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGlSunFlareTag) {
-        if (mat != g_gl_sun_flare_mat_ptr || g_gl_sun_flare_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 12u * 4u);
-          if (addr != 0u) {
-            g_gl_sun_flare_mat_ptr = mat;
-            g_gl_sun_flare_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1/GL2 alpine sun glare & lens flare VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGl2IceMotesTag) {
-        if (mat != g_gl2_motes_mat_ptr || g_gl2_motes_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 300u * 4u);
-          if (addr != 0u) {
-            g_gl2_motes_mat_ptr = mat;
-            g_gl2_motes_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL2 300 ice motes / GL1 snowman powder VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGl2CSparksTag) {
-        if (mat != g_gl2_csparks_mat_ptr || g_gl2_csparks_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 160u * 4u);
-          if (addr != 0u) {
-            g_gl2_csparks_mat_ptr = mat;
-            g_gl2_csparks_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL2 160 colored crystal sparkles VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBcSunGlareTag) {
-        if (mat != g_bc_sun_glare_mat_ptr || g_bc_sun_glare_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 4u * 4u);
-          if (addr != 0u) {
-            g_bc_sun_glare_mat_ptr = mat;
-            g_bc_sun_glare_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC sun glare VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBcLensFlareTag) {
-        if (mat != g_bc_lens_flare_mat_ptr || g_bc_lens_flare_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 14u * 4u);
-          if (addr != 0u) {
-            g_bc_lens_flare_mat_ptr = mat;
-            g_bc_lens_flare_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC 14-element lens flare VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBcSandFloorTag) {
-        bool found = false;
-        for (uint32_t ci = 0; ci < g_bc_sand_floor_count; ++ci) {
-          if (g_bc_sand_floor[ci].mat_ptr == mat && g_bc_sand_floor[ci].vb_addr != 0u) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          uint32_t nv = 0u, vstride = 20u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv, &vstride);
-          if (addr != 0u && nv >= 2u) {
-            const size_t slot = guards::PickFloorChunk(g_bc_sand_floor, g_bc_sand_floor_count, addr);
-            if (slot < g_bc_sand_floor.size()) {
-              auto& ch = g_bc_sand_floor[slot];
-              const bool need_snap = (ch.n_verts != nv || ch.snap_vb_addr != addr || ch.stride != vstride ||
-                                      !guards::RebindFloor(base, ch.verts, ch.reset_pending));
-              ch.reset_pending = false;
-              ch.mat_ptr = mat;
-              ch.vb_addr = addr;
-              ch.snap_vb_addr = addr;
-              ch.n_verts = nv;
-              ch.stride = vstride;
-              if (need_snap) {
-                ch.verts.clear();
-                const size_t hm_total = static_cast<size_t>(kBcSandHmW) * static_cast<size_t>(kBcSandHmH);
-                if (g_bc_sand_hm_sum.size() != hm_total) {
-                  g_bc_sand_hm_sum.assign(hm_total, 0.0f);
-                  g_bc_sand_hm_cnt.assign(hm_total, 0u);
-                }
-                for (uint32_t vi = 1u; vi < nv; ++vi) {
-                  const uint32_t vo = addr + vi * vstride;
-                  const float vx = LoadBeFloat(base, vo + 0u);
-                  const float vy = LoadBeFloat(base, vo + 4u);
-                  const float vz = LoadBeFloat(base, vo + 8u);
-                  const uint32_t hn = LoadBe32(base, vo + 12u);
-                  float nx = 0.0f, ny = 1.0f, nz = 0.0f;
-                  UnpackHend3n(hn, nx, ny, nz);
-                  if (ny >= 0.55f && vy >= -0.35f && vy <= 1.60f) {
-                    const int ix = static_cast<int>(std::lround((vx - kBcSandHmX0) / kBcSandHmCell));
-                    const int iz = static_cast<int>(std::lround((vz - kBcSandHmZ0) / kBcSandHmCell));
-                    if (ix >= 0 && ix < kBcSandHmW && iz >= 0 && iz < kBcSandHmH) {
-                      const size_t hidx = static_cast<size_t>(iz * kBcSandHmW + ix);
-                      if (g_bc_sand_hm_cnt[hidx] < 60000u) {
-                        g_bc_sand_hm_sum[hidx] += vy;
-                        g_bc_sand_hm_cnt[hidx] += 1u;
-                      }
-                    }
-                  }
-                  if (vx < -18.0f || vx > 26.0f || vz < -20.0f || vz > 38.0f || vy < 0.14f || vy > 1.20f) continue;
-                  if (ny < 0.65f) continue;
-                  ch.verts.push_back(Gl1SnowVert{vo, vx, vy, vz, nx, ny, nz, hn, 0.0f});
-                }
-                RebuildBcSandHeightmapFromAccum();
-                // Snap any resting coconuts/ducks immediately to the newly refined rendered sand surface
-                if (g_coconuts_inited) {
-                  for (auto& c : g_coconuts) {
-                    if (c.held_palm < 0 && std::abs(c.vy) < 0.01f) {
-                      c.y = BcSandFloorY(c.x, c.z) + 0.068f;
-                    }
-                  }
-                }
-                if (g_crabs_inited) {
-                  for (auto& dk : g_crabs) {
-                    if (std::abs(dk.vy) < 0.01f) {
-                      const float sy = BcSandFloorY(dk.x, dk.z);
-                      const float sr = sy + 0.042f;
-                      dk.y = (sy < kBcWaterSurfaceY + 0.045f) ? std::max(sr, kBcWaterSurfaceY + 0.018f) : sr;
-                    }
-                  }
-                }
-              }
-              if (slot == g_bc_sand_floor_count) ++g_bc_sand_floor_count;
-              REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC deformable sand floor chunk #{} @ {:#010x} ({} arena verts / {} total)",
-                          slot, addr, ch.verts.size(), nv);
-            }
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatBcSailsTag) {
-        auto& sl = g_bc_sails;
-        if (mat != sl.mat_ptr || sl.vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 2u) {
-            sl.mat_ptr = mat;
-            sl.vb_addr = addr;
-            sl.n_verts = nv;
-            if (addr != sl.snap_vb_addr || sl.base_verts.size() != nv - 1u) {
-              sl.snap_vb_addr = addr;
-              sl.base_verts.resize(nv - 1u);
-              for (uint32_t vi = 1u; vi < nv; ++vi) {
-                const uint32_t vo = addr + vi * 20u;
-                BcSailVert& bv = sl.base_verts[vi - 1u];
-                bv.x = LoadBeFloat(base, vo + 0u);
-                bv.y = LoadBeFloat(base, vo + 4u);
-                bv.z = LoadBeFloat(base, vo + 8u);
-                const uint32_t raw_col = LoadBe32(base, vo + 12u);
-                const uint32_t a8 = (raw_col >> 24) & 0xFFu;
-                bv.sail_idx = static_cast<uint8_t>((a8 >> 7) & 1u);
-                bv.flex = static_cast<float>(a8 & 0x7Fu) / 127.0f;
-                StoreBe32(base, vo + 12u, 0xFF000000u | (raw_col & 0x00FFFFFFu));
-              }
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC wind-billowing catamaran sails VBUF @ {:#010x} ({} verts)",
-                        addr, nv);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatFootprintsTag) {
-        if (g_active_tier != 0u) { ctx.r3.u64 = 0u; return; }
-        if (mat != g_footprints_mat_ptr || g_footprints_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
-          if (addr != 0u) {
-            g_footprints_mat_ptr = mat;
-            g_footprints_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1 snow footprints VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGl1SnowFloorTag) {
-        if (g_active_tier != 0u) { ctx.r3.u64 = 0u; return; }
-        bool found = false;
-        for (uint32_t ci = 0; ci < g_gl1_snow_floor_count; ++ci) {
-          if (g_gl1_snow_floor[ci].mat_ptr == mat && g_gl1_snow_floor[ci].vb_addr != 0u) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          uint32_t nv = 0u, vstride = 20u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv, &vstride);
-          if (addr != 0u && nv >= 2u) {
-            const size_t slot = guards::PickFloorChunk(g_gl1_snow_floor, g_gl1_snow_floor_count, addr);
-            if (slot < g_gl1_snow_floor.size()) {
-              auto& ch = g_gl1_snow_floor[slot];
-              const bool need_snap = (ch.n_verts != nv || ch.snap_vb_addr != addr || ch.stride != vstride ||
-                                      !guards::RebindFloor(base, ch.verts, ch.reset_pending));
-              ch.reset_pending = false;
-              ch.mat_ptr = mat;
-              ch.vb_addr = addr;
-              ch.snap_vb_addr = addr;
-              ch.n_verts = nv;
-              ch.stride = vstride;
-              if (need_snap) {
-                ch.verts.clear();
-                for (uint32_t vi = 1u; vi < nv; ++vi) {
-                  const uint32_t vo = addr + vi * vstride;
-                  const float vx = LoadBeFloat(base, vo + 0u);
-                  const float vy = LoadBeFloat(base, vo + 4u);
-                  const float vz = LoadBeFloat(base, vo + 8u);
-                  if (std::fabs(vx) > 9.5f || vz < -9.5f || vz > 7.8f || vy < -0.65f || vy > 0.75f) continue;
-                  const uint32_t hn = LoadBe32(base, vo + 12u);
-                  float nx = 0.0f, ny = 1.0f, nz = 0.0f;
-                  UnpackHend3n(hn, nx, ny, nz);
-                  if (ny < 0.65f) continue;
-                  ch.verts.push_back(Gl1SnowVert{vo, vx, vy, vz, nx, ny, nz, hn, 0.0f});
-                }
-              }
-              if (slot == g_gl1_snow_floor_count) ++g_gl1_snow_floor_count;
-              REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1 deformable snow floor chunk #{} @ {:#010x} ({} arena verts / {} total)",
-                          slot, addr, ch.verts.size(), nv);
-            }
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGl1RabbitTag) {
-        if (g_active_tier != 0u) { ctx.r3.u64 = 0u; return; }
-        auto& rb = g_gl1_rabbit;
-        if (mat != rb.mat_ptr || rb.vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 2u) {
-            rb.mat_ptr = mat;
-            rb.vb_addr = addr;
-            rb.n_verts = nv;
-            if (addr != rb.snap_vb_addr || rb.tpl.size() != nv - 1u) {
-              rb.snap_vb_addr = addr;
-              rb.tpl.resize(nv - 1u);
-              for (uint32_t vi = 1u; vi < nv; ++vi) {
-                const uint32_t vo = addr + vi * 20u;
-                rb.tpl[vi - 1u].x = LoadBeFloat(base, vo + 0u);
-                rb.tpl[vi - 1u].y = LoadBeFloat(base, vo + 4u);
-                rb.tpl[vi - 1u].z = LoadBeFloat(base, vo + 8u);
-                const uint32_t col = LoadBe32(base, vo + 12u);
-                const uint32_t a = (col >> 24) & 0xFFu;
-                rb.tpl[vi - 1u].bone = static_cast<uint8_t>(((a & 0x0Fu) < 15u) ? (a & 0x0Fu) : 0u);
-                rb.tpl[vi - 1u].weight15 = static_cast<uint8_t>((a != 0xFFu) ? ((a >> 4) & 0x0Fu) : 15u);
-                StoreBe32(base, vo + 12u, 0xFF000000u | (col & 0x00FFFFFFu));
-              }
-              rb.inited = false;
-              REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL1 DOA2U White Snow Rabbit VBUF @ {:#010x} ({} verts)",
-                          addr, nv);
-            }
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatFighterReflTag) {
-        if (g_active_stage_kind == 1u && g_active_tier != 1u) { ctx.r3.u64 = 0u; return; }
-        if (mat != g_fighter_refl_mat_ptr || g_fighter_refl_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 8u * 4u);
-          if (addr != 0u) {
-            g_fighter_refl_mat_ptr = mat;
-            g_fighter_refl_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic mirrored fighter reflection VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSnowChunksTag) {
-        if (g_active_tier != 0u) { ctx.r3.u64 = 0u; return; }
-        BindDebrisPack(base, mat, g_gl1_snow_chunks, 0x80u, "GL1 snowman chunks");
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSnowHatTag) {
-        if (g_active_tier != 0u) { ctx.r3.u64 = 0u; return; }
-        BindDebrisPack(base, mat, g_gl1_snow_hat, 0xF0u, "GL1 snowman winter hat");
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatIceShardsTag) {
-        if (g_active_tier != 1u) { ctx.r3.u64 = 0u; return; }
-        BindDebrisPack(base, mat, g_gl2_ice_shards, 0xD0u, "GL2 ice crystal shards");
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatWaterfallTag) {
-        if (g_active_tier != 1u) { ctx.r3.u64 = 0u; return; }
-        auto& ws = g_gl2_waterfall;
-        if (mat != ws.mat_ptr || ws.vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 2u) {
-            ws.mat_ptr = mat;
-            ws.vb_addr = addr;
-            ws.n_verts = nv;
-            if (addr != ws.snap_vb_addr || ws.base_verts.size() != nv - 1u) {
-              ws.snap_vb_addr = addr;
-              ws.base_verts.resize(nv - 1u);
-              for (uint32_t vi = 1u; vi < nv; ++vi) {
-                const uint32_t vo = addr + vi * 20u;
-                DynWaterVert& bv = ws.base_verts[vi - 1u];
-                bv.x = LoadBeFloat(base, vo + 0u);
-                bv.y = LoadBeFloat(base, vo + 4u);
-                bv.z = LoadBeFloat(base, vo + 8u);
-                bv.col = LoadBe32(base, vo + 12u);
-                bv.u = HalfToFloat(LoadBe16(base, vo + 16u));
-                bv.v = HalfToFloat(LoadBe16(base, vo + 18u));
-              }
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic GL2 waterfalls VBUF @ {:#010x} ({} verts)", addr, nv);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatGullsTag) {
-        if (mat != g_gulls_mat_ptr || g_gulls_vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          const uint32_t per_bird = (nv > 1u) ? ((nv - 1u) / kBcGullCount) : 0u;
-          if (addr != 0u && per_bird >= 122u && 1u + kBcGullCount * per_bird == nv) {
-            g_gulls_mat_ptr = mat;
-            g_gulls_vb_addr = addr;
-            g_bc_gull_verts = per_bird;
-            if (addr != g_gulls_snap_vb_addr || g_gull_mid.size() != g_bc_gull_verts) {
-              g_gulls_snap_vb_addr = addr;
-              g_gull_up.resize(g_bc_gull_verts);
-              g_gull_mid.resize(g_bc_gull_verts);
-              g_gull_down.resize(g_bc_gull_verts);
-              auto snap_pose = [&](uint32_t copy_idx, std::vector<DynGullVert>& dst) {
-                const uint32_t base_v = 1u + copy_idx * g_bc_gull_verts;
-                for (uint32_t vi = 0; vi < g_bc_gull_verts; ++vi) {
-                  const uint32_t vo = addr + (base_v + vi) * 20u;
-                  dst[vi].x = LoadBeFloat(base, vo + 0u);
-                  dst[vi].y = LoadBeFloat(base, vo + 4u);
-                  dst[vi].z = LoadBeFloat(base, vo + 8u);
-                }
-              };
-              snap_pose(0u, g_gull_up);
-              snap_pose(1u, g_gull_mid);
-              snap_pose(2u, g_gull_down);
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC 3-pose morph seagulls VBUF @ {:#010x} ({} gulls x {} verts)",
-                        addr, kBcGullCount, g_bc_gull_verts);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if ((tag == kMatPalmFrondATag || tag == kMatPalmFrondBTag) && g_tables.zack_island) {
-        const auto& crowns = g_tables.zack_island->palm_crowns;
-        auto& ps = g_bc_palms[(tag == kMatPalmFrondATag) ? 0u : 1u];
-        if (mat != ps.mat_ptr || ps.vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 2u) {
-            ps.mat_ptr = mat;
-            ps.vb_addr = addr;
-            ps.n_verts = nv;
-            if (addr != ps.snap_vb_addr || ps.base_verts.size() != nv - 1u) {
-              ps.snap_vb_addr = addr;
-              ps.base_verts.resize(nv - 1u);
-              for (uint32_t vi = 1u; vi < nv; ++vi) {
-                const uint32_t vo = addr + vi * 20u;
-                DynPalmVert& bv = ps.base_verts[vi - 1u];
-                bv.x = LoadBeFloat(base, vo + 0u);
-                bv.y = LoadBeFloat(base, vo + 4u);
-                bv.z = LoadBeFloat(base, vo + 8u);
-                const uint32_t raw_col = LoadBe32(base, vo + 12u);
-                const uint32_t a = (raw_col >> 24) & 0xFFu;
-                bv.palm_idx = static_cast<uint8_t>((a >= 0xF0u && a < 0xF6u) ? (a - 0xF0u) : 0u);
-                bv.col = 0xFF000000u | (raw_col & 0x00FFFFFFu);
-                StoreBe32(base, vo + 12u, bv.col);
-                const float dx = bv.x - crowns[bv.palm_idx][0];
-                const float dy = bv.y - crowns[bv.palm_idx][1];
-                const float dz = bv.z - crowns[bv.palm_idx][2];
-                const float nr = std::clamp(std::sqrt(dx * dx + dy * dy + dz * dz) / 3.0f, 0.0f, 1.35f);
-                bv.bend_w = nr * nr;
-              }
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC swaying palm fronds slot {} @ {:#010x} ({} verts)",
-                        (tag == kMatPalmFrondATag) ? 0u : 1u, addr, nv);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatCoconutsTag) {
-        if (mat != g_coconuts_mat_ptr || g_coconuts_vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv > 1u && ((nv - 1u) % kBcCoconutCount) == 0u) {
-            const uint32_t unv = (nv - 1u) / kBcCoconutCount;
-            g_coconuts_mat_ptr = mat;
-            g_coconuts_vb_addr = addr;
-            g_coconuts_unit_nv = unv;
-            if (addr != g_coconuts_snap_vb_addr || g_coconut_template.size() != unv) {
-              g_coconuts_snap_vb_addr = addr;
-              g_coconut_template.resize(unv);
-              for (uint32_t vi = 0; vi < unv; ++vi) {
-                const uint32_t vo = addr + (1u + vi) * 20u;
-                g_coconut_template[vi].x = LoadBeFloat(base, vo + 0u);
-                g_coconut_template[vi].y = LoadBeFloat(base, vo + 4u);
-                g_coconut_template[vi].z = LoadBeFloat(base, vo + 8u);
-              }
-              if (!g_coconuts_inited) InitBcCoconuts();
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC coconuts VBUF @ {:#010x} ({} x {} verts)",
-                        addr, kBcCoconutCount, unv);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatCrabsTag || tag == kMatDuckEyesTag || tag == kMatDuckBeakTag) {
-        uint32_t& mat_ptr      = (tag == kMatCrabsTag) ? g_crabs_mat_ptr      : (tag == kMatDuckEyesTag) ? g_duck_eyes_mat_ptr      : g_duck_beak_mat_ptr;
-        uint32_t& vb_addr      = (tag == kMatCrabsTag) ? g_crabs_vb_addr      : (tag == kMatDuckEyesTag) ? g_duck_eyes_vb_addr      : g_duck_beak_vb_addr;
-        uint32_t& unit_nv      = (tag == kMatCrabsTag) ? g_crabs_unit_nv      : (tag == kMatDuckEyesTag) ? g_duck_eyes_unit_nv      : g_duck_beak_unit_nv;
-        uint32_t& snap_vb_addr = (tag == kMatCrabsTag) ? g_crabs_snap_vb_addr : (tag == kMatDuckEyesTag) ? g_duck_eyes_snap_vb_addr : g_duck_beak_snap_vb_addr;
-        auto& tmpl             = (tag == kMatCrabsTag) ? g_crab_template      : (tag == kMatDuckEyesTag) ? g_duck_eyes_template     : g_duck_beak_template;
-        if (mat != mat_ptr || vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv > 1u && ((nv - 1u) % kBcCrabCount) == 0u) {
-            const uint32_t unv = (nv - 1u) / kBcCrabCount;
-            mat_ptr = mat;
-            vb_addr = addr;
-            unit_nv = unv;
-            if (addr != snap_vb_addr || tmpl.size() != unv) {
-              snap_vb_addr = addr;
-              tmpl.resize(unv);
-              for (uint32_t vi = 0; vi < unv; ++vi) {
-                const uint32_t vo = addr + (1u + vi) * 20u;
-                tmpl[vi].x = LoadBeFloat(base, vo + 0u);
-                tmpl[vi].y = LoadBeFloat(base, vo + 4u);
-                tmpl[vi].z = LoadBeFloat(base, vo + 8u);
-              }
-              if (tag == kMatCrabsTag && !g_crabs_inited) InitBcCrabs();
-            }
-            const char* part_name = (tag == kMatCrabsTag) ? "body" : (tag == kMatDuckEyesTag) ? "eyes" : "beak";
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC rubber duck ({}) VBUF @ {:#010x} ({} x {} verts)",
-                        part_name, addr, kBcCrabCount, unv);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatWaterATag || tag == kMatWaterBTag ||
-          tag == kMatFoam0Tag  || tag == kMatFoam1Tag  ||
-          tag == kMatFoam2Tag  || tag == kMatCloudReflTag) {
-        const size_t wi = (tag == kMatWaterATag)   ? 0u
-                        : (tag == kMatWaterBTag)   ? 1u
-                        : (tag == kMatFoam0Tag)    ? 2u
-                        : (tag == kMatFoam1Tag)    ? 3u
-                        : (tag == kMatFoam2Tag)    ? 4u : 5u;
-        auto& ws = g_bc_water[wi];
-        if (mat != ws.mat_ptr || ws.vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 2u) {
-            ws.mat_ptr = mat;
-            ws.vb_addr = addr;
-            ws.n_verts = nv;
-            if (addr != ws.snap_vb_addr || ws.base_verts.size() != nv - 1u) {
-              ws.snap_vb_addr = addr;
-              ws.base_verts.resize(nv - 1u);
-              for (uint32_t vi = 1u; vi < nv; ++vi) {
-                const uint32_t vo = addr + vi * 20u;
-                DynWaterVert& bv = ws.base_verts[vi - 1u];
-                bv.x = LoadBeFloat(base, vo + 0u);
-                bv.y = LoadBeFloat(base, vo + 4u);
-                bv.z = LoadBeFloat(base, vo + 8u);
-                bv.col = LoadBe32(base, vo + 12u);
-                bv.u = HalfToFloat(LoadBe16(base, vo + 16u));
-                bv.v = HalfToFloat(LoadBe16(base, vo + 18u));
-              }
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic BC water/surf slot {} @ {:#010x} ({} verts)", wi, addr, nv);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSeaGodraysTag || tag == kMatSeaSurfaceTag ||
-          tag == kMatSeaCausticsTag || tag == kMatSeaKelpTag) {
-        const size_t si = (tag == kMatSeaGodraysTag)  ? 0u
-                        : (tag == kMatSeaSurfaceTag)  ? 1u
-                        : (tag == kMatSeaCausticsTag) ? 2u : 3u;
-        auto& se = g_sea_env[si];
-        if (mat != se.mat_ptr || se.vb_addr == 0u) {
-          uint32_t nv = 0u;
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 0u, &nv);
-          if (addr != 0u && nv >= 2u) {
-            se.mat_ptr = mat;
-            se.vb_addr = addr;
-            se.n_verts = nv;
-            if (addr != se.snap_vb_addr || se.base_verts.size() != nv - 1u) {
-              se.snap_vb_addr = addr;
-              se.base_verts.resize(nv - 1u);
-              for (uint32_t vi = 1u; vi < nv; ++vi) {
-                const uint32_t vo = addr + vi * 20u;
-                DynWaterVert& bv = se.base_verts[vi - 1u];
-                bv.x = LoadBeFloat(base, vo + 0u);
-                bv.y = LoadBeFloat(base, vo + 4u);
-                bv.z = LoadBeFloat(base, vo + 8u);
-                bv.col = LoadBe32(base, vo + 12u);
-                bv.u = HalfToFloat(LoadBe16(base, vo + 16u));
-                bv.v = HalfToFloat(LoadBe16(base, vo + 18u));
-              }
-            }
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic SEA env slot {} @ {:#010x} ({} verts)", si, addr, nv);
-          }
-        }
-        // Swap DOA2U's exact 32-frame seafloor caustic flipbook texture (0x77ECC0) at 30 Hz!
-        if (tag == kMatSeaCausticsTag) {
+        PublishDynamicVbuf(base, mat);
+        // Swap DOA2U's exact 30 Hz caustic flipbook textures on Aquarium seafloor, water dome & big swimmers!
+        if (tag == kMatSeaCausticsTag || (tag >= kMatSeaCaust0Tag && tag <= kMatSeaCaust3Tag)) {
           const uint32_t tex_ptr = g_sea_caustic1_tex[(g_particle_frame >> 1) & 31u];
           if (tex_ptr != 0u) {
             StoreBe32(base, mat + 0xCCu, tex_ptr);
           }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      // Capture exact runtime D3DBaseTexture* pointers for DOA2U's 32-frame & 31-frame caustic flipbooks (hidden stub mats)
-      if (tag >= kMatSeaCaustSeq1Base && tag < kMatSeaCaustSeq1Base + 32u) {
-        g_sea_caustic1_tex[tag - kMatSeaCaustSeq1Base] = LoadBe32(base, mat + 0xCCu);
-        ctx.r3.u64 = 0u;
-        return;
-      }
-      if (tag >= kMatSeaCaustSeq2Base && tag < kMatSeaCaustSeq2Base + 31u) {
-        g_sea_caustic2_tex[tag - kMatSeaCaustSeq2Base] = LoadBe32(base, mat + 0xCCu);
-        ctx.r3.u64 = 0u;
-        return;
-      }
-      // Overhead ocean ceiling dome (obj[3, 13]): 31-frame animated water surface flipbook (0x77ED00) at 30 Hz!
-      if (tag == kMatSeaWaterDomeTag) {
-        const uint32_t tex_ptr = g_sea_caustic2_tex[(g_particle_frame >> 1) % 31u];
-        if (tex_ptr != 0u) {
-          StoreBe32(base, mat + 0xCCu, tex_ptr);
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSeaBubblesTag) {
-        if (mat != g_sea_bubbles_mat_ptr || g_sea_bubbles_vb_addr == 0u) {
-          const uint32_t addr = ResolveDynamicVbufAddr(base, mat, 96u * 4u);
-          if (addr != 0u) {
-            g_sea_bubbles_mat_ptr = mat;
-            g_sea_bubbles_vb_addr = addr;
-            REXLOG_INFO("[doa4][DOA2U_STAGES] Bound dynamic SEA bubbles VBUF @ {:#010x}", addr);
-          }
-        }
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSeaSparksTag) {  // never moved: its points stay out of sight, where the file has them
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      // ALL 18 authentic DOA2U fish species VBUFs (557 fish across 38 schools!)
-      if (tag >= kMatSeaFishSpBase && tag < kMatSeaFishSpBase + kFishSpecies && g_tables.aquarium) {
-        const size_t sp_i = static_cast<size_t>(tag - kMatSeaFishSpBase);
-        BindSeaSwimmerSlot(base, mat, g_sea_fish_species[sp_i], static_cast<uint32_t>(g_tables.aquarium->species_counts[sp_i]), "fishSpecies");
-        __imp__sub_827830B0(ctx, base);
-        return;
-      }
-      if (tag == kMatSeaChainsTag || tag == kMatSeaSharkATag || tag == kMatSeaSharkBTag ||
-          tag == kMatSeaShark2Tag || tag == kMatSeaWhaleTag || tag == kMatSeaJellyBellTag ||
-          tag == kMatSeaJellyTentTag || tag == kMatSeaJellyArmsTag || tag == kMatSeaSpecialTag ||
-          (tag >= kMatSeaCaust0Tag && tag <= kMatSeaCaust3Tag)) {
-        struct SeaBindSpec { uint32_t tag; size_t idx; uint32_t copies; const char* name; };
-        static constexpr SeaBindSpec kSeaSpecs[] = {
-          { kMatSeaChainsTag,    0u, 28u, "chains" },
-          { kMatSeaSharkATag,    1u,  1u, "shark0" },
-          { kMatSeaSharkBTag,    2u,  1u, "shark1" },
-          { kMatSeaShark2Tag,    3u,  1u, "shark2" },
-          { kMatSeaWhaleTag,     4u,  1u, "whaleShark" },
-          { kMatSeaJellyBellTag, 5u, 10u, "jellyBell" },
-          { kMatSeaJellyTentTag, 6u, 10u, "jellyTent" },
-          { kMatSeaSpecialTag,   7u,  1u, "specialSwimmer" },
-          { kMatSeaCaust0Tag,    8u,  1u, "shark0Caust" },
-          { kMatSeaCaust1Tag,    9u,  1u, "shark1Caust" },
-          { kMatSeaCaust2Tag,   10u,  1u, "shark2Caust" },
-          { kMatSeaCaust3Tag,   11u,  1u, "whaleCaust" },
-          { kMatSeaJellyArmsTag, 12u, 10u, "jellyArms" },
-        };
-        for (const auto& sp : kSeaSpecs) {
-          if (sp.tag == tag) {
-            BindSeaSwimmerSlot(base, mat, g_sea_swimmers[sp.idx], sp.copies, sp.name);
-            break;
-          }
-        }
-        // Projected 30Hz 32-frame dorsal caustics on all 4 big swimmers!
-        if (tag >= kMatSeaCaust0Tag && tag <= kMatSeaCaust3Tag) {
-          const uint32_t tex_ptr = g_sea_caustic1_tex[(g_particle_frame >> 1) & 31u];
+        } else if (tag == kMatSeaWaterDomeTag) {
+          const uint32_t tex_ptr = g_sea_caustic2_tex[(g_particle_frame >> 1) % 31u];
           if (tex_ptr != 0u) {
             StoreBe32(base, mat + 0xCCu, tex_ptr);
           }

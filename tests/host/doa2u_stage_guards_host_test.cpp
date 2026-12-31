@@ -181,12 +181,85 @@ void TestPick() {
   CHECK(gd::PickFloorChunk(c, 3u, 0x40u) == 3u);
 }
 
+void TestMeshSetPrebind() {
+  Mem m;
+  auto mapped = [&m](uint32_t a, uint32_t n) { return m.ok(a, n); };
+
+  // Build a GfxMeshSet (+0x14 submeshCount, +0x20 submeshes array ptr) with 3 material pointers (one null).
+  constexpr uint32_t kMeshSet = 0x0400u;
+  constexpr uint32_t kArr = 0x0500u;
+  constexpr uint32_t kMatA = 0x0600u;
+  constexpr uint32_t kMatB = 0x0800u;
+  gd::WriteBe32(m.p(), kMeshSet + 0x14u, 3u);
+  gd::WriteBe32(m.p(), kMeshSet + 0x20u, kArr);
+  gd::WriteBe32(m.p(), kArr + 0u, kMatA);
+  gd::WriteBe32(m.p(), kArr + 4u, 0u);  // null entry skipped cleanly
+  gd::WriteBe32(m.p(), kArr + 8u, kMatB);
+
+  std::vector<uint32_t> visited;
+  const uint32_t n = gd::ForEachMeshSetMaterial(m.p(), kMeshSet, mapped, [&](uint32_t mat) {
+    visited.push_back(mat);
+  });
+  CHECK(n == 2u);
+  CHECK(visited.size() == 2u && visited[0] == kMatA && visited[1] == kMatB);
+
+  // Unmapped / zero / huge count mesh sets refuse cleanly without visiting anything.
+  visited.clear();
+  CHECK(gd::ForEachMeshSetMaterial(m.p(), 0u, mapped, [&](uint32_t mat) { visited.push_back(mat); }) == 0u);
+  CHECK(visited.empty());
+  gd::WriteBe32(m.p(), kMeshSet + 0x14u, 50000u);  // exceeds safety cap
+  CHECK(gd::ForEachMeshSetMaterial(m.p(), kMeshSet, mapped, [&](uint32_t mat) { visited.push_back(mat); }) == 0u);
+  CHECK(visited.empty());
+  gd::WriteBe32(m.p(), kMeshSet + 0x14u, 2u);
+  gd::WriteBe32(m.p(), kMeshSet + 0x20u, kMem - 4u);  // array overflows guest buffer
+  CHECK(gd::ForEachMeshSetMaterial(m.p(), kMeshSet, mapped, [&](uint32_t mat) { visited.push_back(mat); }) == 0u);
+  CHECK(visited.empty());
+  gd::WriteBe32(m.p(), kMeshSet + 0x20u, kArr);
+  gd::WriteBe32(m.p(), kArr + 0u, kMem - 0x40u);  // material struct (+0xD0) overflows guest buffer -> skipped
+  gd::WriteBe32(m.p(), kArr + 4u, kMatB);
+  CHECK(gd::ForEachMeshSetMaterial(m.p(), kMeshSet, mapped, [&](uint32_t mat) { visited.push_back(mat); }) == 1u);
+  CHECK(visited.size() == 1u && visited[0] == kMatB);
+
+  // Template-instanced dynamic tags (raw template vertices at origin until UpdateDynamicParticles places them).
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90005u));  // BC morph seagulls (the Island V-wing flash!)
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90009u));  // BC coconuts
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9000Du));  // BC rubber duck body
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9000Eu));  // BC rubber duck eyes
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9000Fu));  // BC rubber duck beak
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9001Au));  // GL1 snow rabbit
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90027u));  // SEA chains
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90028u));  // SEA shark A
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90029u));  // SEA shark B
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9002Au));  // SEA whale shark
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9002Bu));  // SEA jelly bell
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9002Du));  // SEA special swimmer
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9002Fu));  // SEA jelly tent
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9003Au));  // SEA shark C
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9003Cu));  // SEA caustic overlay 0
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F9003Fu));  // SEA caustic overlay 3
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90080u));  // SEA fish species 0
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90091u));  // SEA fish species 17
+  CHECK(gd::IsTemplateInstancedDynamicTag(0xD2F90092u));  // SEA jelly arms
+
+  // In-place deformed world-space meshes, already-parked particles, and static tags must NOT be classified as raw templates.
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F90001u));  // snow quads (parked)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F90003u));  // BC water A (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F9000Au));  // BC palm fronds (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F90019u));  // GL1 snow floor (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F90030u));  // BC sand floor (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F90033u));  // BC sails (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F90024u));  // SEA godrays (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2F9003Bu));  // SEA water dome (in-place)
+  CHECK(!gd::IsTemplateInstancedDynamicTag(0xD2010000u));  // static stage material
+}
+
 }  // namespace
 
 int main() {
   TestWallSource();
   TestFloor();
   TestPick();
+  TestMeshSetPrebind();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
