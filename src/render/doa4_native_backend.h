@@ -63,6 +63,14 @@ class Doa4NativeBackend {
     uint64_t blit_cpu_us_total = 0;
     uint64_t exec_max_us = 0;
     uint64_t exec_spikes_gt16ms = 0;
+    uint64_t precompile_us = 0;
+    uint64_t create_shader_us = 0;
+    uint64_t create_pso_us = 0;
+    uint64_t psos_created = 0;
+    uint64_t worst_frame_precompile_us = 0;
+    uint64_t worst_frame_shader_us = 0;
+    uint64_t worst_frame_pso_us = 0;
+    NativeShaderCacheStats shader_cache{};
     uint64_t tex_pool_hits = 0;
     uint64_t rt_pool_hits = 0;
     uint64_t pushed_const_bytes = 0;
@@ -195,6 +203,7 @@ class Doa4NativeBackend {
   struct PrewarmJob {
     std::shared_ptr<const ParsedGuestShader> parsed;
     bool has_decl = false;
+    bool is_warmup = false;
     GuestVertexDeclKey decl{};
     bool force_positional_interp = false;
     bool filter_vs_to_ps_semantics = false;
@@ -558,6 +567,13 @@ class Doa4NativeBackend {
   BackendEvictionFeedback evicted_feedback_{};
 
   Stats stats_{};
+  uint64_t cur_frame_precompile_us_ = 0;
+  uint64_t cur_frame_shader_us_ = 0;
+  uint64_t cur_frame_pso_us_ = 0;
+  uint32_t cur_frame_ps_jobs_ = 0;
+  uint32_t cur_frame_vs_jobs_ = 0;
+  uint32_t cur_frame_psos_created_ = 0;
+  uint32_t logged_slow_frames_ = 0;
 };
 
 }  // namespace doa4::native_render

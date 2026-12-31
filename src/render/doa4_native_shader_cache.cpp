@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -922,6 +923,27 @@ PFN_D3DCompile LoadOsD3dCompile() noexcept {
 
 constexpr size_t kFastCompileHlslBytesThreshold = 8192u;
 
+struct ScopedUsAccumulator {
+  std::atomic<uint64_t>& target;
+  std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+
+  ~ScopedUsAccumulator() noexcept {
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    if (elapsed > 0) {
+      target.fetch_add(static_cast<uint64_t>(elapsed), std::memory_order_relaxed);
+    }
+  }
+};
+
+#ifdef DOA4_HAS_GLSLANG
+void EnsureGlslangInitialized() {
+  static std::once_flag s_glslang_init_once;
+  std::call_once(s_glslang_init_once, []() { glslang::InitializeProcess(); });
+}
+#endif
+
 }  // namespace
 
 uint64_t Sha256Digest::Low64() const noexcept {
@@ -1324,6 +1346,7 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
   const UINT opt_flags =
       use_opt_level_0 ? kD3dCompileSkipOptimization : kD3dCompileOptimizationLevel1;
   compile_count_.fetch_add(1u, std::memory_order_relaxed);
+  ScopedUsAccumulator compile_timer{compile_us_};
   HRESULT hr = compile_fn(hlsl.data(), hlsl.size(), "doa4_native", nullptr, nullptr, "main",
                           target, opt_flags, 0u, &code, &errors);
   if (use_opt_level_0 && (FAILED(hr) || code == nullptr || code->vtbl == nullptr)) {
@@ -1389,6 +1412,15 @@ bool NativeShaderCache::CompileHlslToDxbc(std::string_view hlsl,
 #endif
 }
 
+void NativeShaderCache::WarmupSpirvCompiler() const noexcept {
+#ifdef DOA4_HAS_GLSLANG
+  try {
+    EnsureGlslangInitialized();
+  } catch (...) {
+  }
+#endif
+}
+
 bool NativeShaderCache::CompileGlslToSpirv(std::string_view glsl,
                                             XenosShaderStage stage,
                                             std::vector<uint8_t>& out_spirv,
@@ -1401,8 +1433,8 @@ bool NativeShaderCache::CompileGlslToSpirv(std::string_view glsl,
     return false;
   }
 
-  static std::once_flag s_glslang_init_once;
-  std::call_once(s_glslang_init_once, []() { glslang::InitializeProcess(); });
+  ScopedUsAccumulator compile_timer{compile_us_};
+  EnsureGlslangInitialized();
 
   const EShLanguage lang =
       (stage == XenosShaderStage::kVertex) ? EShLangVertex : EShLangFragment;
@@ -1465,6 +1497,24 @@ bool NativeShaderCache::CompileGlslToSpirv(std::string_view glsl,
 #endif
 }
 
+NativeShaderCacheStats NativeShaderCache::GetStats() const noexcept {
+  NativeShaderCacheStats s{};
+  s.translate_us = translate_us_.load(std::memory_order_relaxed);
+  s.compile_us = compile_us_.load(std::memory_order_relaxed);
+  s.disk_read_us = disk_read_us_.load(std::memory_order_relaxed);
+  s.cache_hits = cache_hits_.load(std::memory_order_relaxed);
+  s.cache_misses = cache_misses_.load(std::memory_order_relaxed);
+  return s;
+}
+
+void NativeShaderCache::ResetStats() noexcept {
+  translate_us_.store(0u, std::memory_order_relaxed);
+  compile_us_.store(0u, std::memory_order_relaxed);
+  disk_read_us_.store(0u, std::memory_order_relaxed);
+  cache_hits_.store(0u, std::memory_order_relaxed);
+  cache_misses_.store(0u, std::memory_order_relaxed);
+}
+
 CompiledTier2Shader NativeShaderCache::GetOrCompile(
     const ParsedGuestShader& shader,
     const GuestVertexDeclKey* decl,
@@ -1504,6 +1554,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = memory_cache_.find(mem_key);
     if (it != memory_cache_.end()) {
+      cache_hits_.fetch_add(1u, std::memory_order_relaxed);
       return it->second;
     }
     const auto inflight_it = in_flight_.find(mem_key);
@@ -1523,6 +1574,9 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   if (!is_compiler_owner) {
     std::unique_lock<std::mutex> wait_lock(flight_entry->m);
     flight_entry->cv.wait(wait_lock, [&flight_entry]() { return flight_entry->done; });
+    if (flight_entry->result.ok) {
+      cache_hits_.fetch_add(1u, std::memory_order_relaxed);
+    }
     return flight_entry->result;
   }
 
@@ -1581,11 +1635,19 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
 
   if (!disk_path.empty()) {
     CompiledTier2Shader disk_loaded;
-    if (LoadFromDiskCache(disk_path, shader.stage, format, &disk_loaded)) {
+    bool loaded_ok = false;
+    {
+      ScopedUsAccumulator disk_timer{disk_read_us_};
+      loaded_ok = LoadFromDiskCache(disk_path, shader.stage, format, &disk_loaded);
+    }
+    if (loaded_ok) {
+      cache_hits_.fetch_add(1u, std::memory_order_relaxed);
       guard.Finish(disk_loaded, true);
       return disk_loaded;
     }
   }
+
+  cache_misses_.fetch_add(1u, std::memory_order_relaxed);
 
   CompiledTier2Shader compiled;
   compiled.format = format;
@@ -1622,8 +1684,11 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     }
   }
 
-  const TranslatedHlslResult translated =
-      is_spirv ? TranslateXenosUcodeToGlsl(in) : TranslateXenosUcodeToHlsl(in);
+  TranslatedHlslResult translated;
+  {
+    ScopedUsAccumulator translate_timer{translate_us_};
+    translated = is_spirv ? TranslateXenosUcodeToGlsl(in) : TranslateXenosUcodeToHlsl(in);
+  }
   if (!translated.ok) {
     compiled.error = translated.error;
     guard.Finish(compiled, false);
@@ -1671,5 +1736,12 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   guard.Finish(compiled, true);
   return compiled;
 }
+
+#ifdef DOA4_HAS_GLSLANG
+void EnsureGlslangInitialized() {
+  static std::once_flag s_glslang_init_once;
+  std::call_once(s_glslang_init_once, []() { glslang::InitializeProcess(); });
+}
+#endif
 
 }  // namespace doa4::native_render

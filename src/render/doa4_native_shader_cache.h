@@ -102,6 +102,14 @@ bool SaveShaderVariantManifest(const std::filesystem::path& path,
 bool LoadShaderVariantManifest(const std::filesystem::path& path,
                                std::vector<ShaderVariantManifestEntry>& out_entries);
 
+struct NativeShaderCacheStats {
+  uint64_t translate_us = 0;
+  uint64_t compile_us = 0;
+  uint64_t disk_read_us = 0;
+  uint64_t cache_hits = 0;
+  uint64_t cache_misses = 0;
+};
+
 class NativeShaderCache {
  public:
   // Empty path disables disk persistence. Non-empty creates
@@ -126,9 +134,16 @@ class NativeShaderCache {
                           std::vector<uint8_t>& out_spirv,
                           std::string& out_error) const;
 
+  // Idempotent one-time background warm-up for glslang process initialization when
+  // DOA4_HAS_GLSLANG=1; safe to call concurrently from prewarm workers.
+  void WarmupSpirvCompiler() const noexcept;
+
   uint64_t GetCompileCount() const noexcept {
     return compile_count_.load(std::memory_order_relaxed);
   }
+
+  NativeShaderCacheStats GetStats() const noexcept;
+  void ResetStats() noexcept;
 
   CompiledTier2Shader GetOrCompile(const ParsedGuestShader& shader,
                                    const GuestVertexDeclKey* decl,
@@ -152,6 +167,11 @@ class NativeShaderCache {
   std::unordered_map<std::string, CompiledTier2Shader> memory_cache_;
   std::unordered_map<std::string, std::shared_ptr<InFlightEntry>> in_flight_;
   mutable std::atomic<uint64_t> compile_count_{0};
+  mutable std::atomic<uint64_t> translate_us_{0};
+  mutable std::atomic<uint64_t> compile_us_{0};
+  mutable std::atomic<uint64_t> disk_read_us_{0};
+  mutable std::atomic<uint64_t> cache_hits_{0};
+  mutable std::atomic<uint64_t> cache_misses_{0};
 };
 
 }  // namespace doa4::native_render

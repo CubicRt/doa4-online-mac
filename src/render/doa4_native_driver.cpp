@@ -27,6 +27,7 @@
 #include "doa4_sdk.h"
 #include "render/doa4_native_capture.h"
 #include "render/doa4_native_config.h"
+#include "render/doa4_native_shaders.h"
 #include "render/doa4_native_sync.h"
 #include "rollback/rb_wait.h"
 
@@ -44,19 +45,6 @@ constexpr Platform CurrentPlatform() noexcept {
 #else
   return Platform::kLinux;
 #endif
-}
-
-constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept {
-  switch (kind) {
-    case ShaderFormatKind::kDxbc:
-      return SDL_GPU_SHADERFORMAT_DXBC;
-    case ShaderFormatKind::kSpirv:
-      return SDL_GPU_SHADERFORMAT_SPIRV;
-    case ShaderFormatKind::kMsl:
-      // imgui_impl_sdlgpu3 loads precompiled METALLIB shaders on macOS Metal.
-      return SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_METALLIB;
-  }
-  return SDL_GPU_SHADERFORMAT_DXBC;
 }
 
 constexpr const char* ShaderFormatName(ShaderFormatKind kind) noexcept {
@@ -252,14 +240,14 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   const bool debug_mode = IsEnvFlagEnabled("DOA4_NATIVE_GPU_DEBUG");
 
   SDL_GPUDevice* device =
-      SDL_CreateGPUDevice(ToSdlShaderFormat(active_format), debug_mode, nullptr);
+      SDL_CreateGPUDevice(ToSdlDeviceShaderFormats(active_format), debug_mode, nullptr);
   if (!device && CurrentPlatform() == Platform::kWindows &&
       active_format == ShaderFormatKind::kDxbc) {
     REXLOG_WARN(
         "[doa4][NATIVE] D3D12 SDL_CreateGPUDevice failed ({}); falling back to Vulkan SPIR-V",
         SDL_GetError());
     active_format = ShaderFormatKind::kSpirv;
-    device = SDL_CreateGPUDevice(ToSdlShaderFormat(active_format), debug_mode, nullptr);
+    device = SDL_CreateGPUDevice(ToSdlDeviceShaderFormats(active_format), debug_mode, nullptr);
   }
   if (!device) {
     return rex::Err(rex::ErrorCategory::kPlatform,
@@ -1226,6 +1214,15 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     const double avg_uncompacted_const_kb =
         ComputeNativeAvgKbPerFrame(stats.uncompacted_const_bytes, stats.frames_executed);
     const double exec_max_ms = static_cast<double>(stats.exec_max_us) * 1e-3;
+    const double sc_tr_ms = static_cast<double>(stats.shader_cache.translate_us) * 1e-3;
+    const double sc_cmp_ms = static_cast<double>(stats.shader_cache.compile_us) * 1e-3;
+    const double sc_disk_ms = static_cast<double>(stats.shader_cache.disk_read_us) * 1e-3;
+    const double pre_ms = static_cast<double>(stats.precompile_us) * 1e-3;
+    const double create_sh_ms = static_cast<double>(stats.create_shader_us) * 1e-3;
+    const double create_pso_ms = static_cast<double>(stats.create_pso_us) * 1e-3;
+    const double wf_pre_ms = static_cast<double>(stats.worst_frame_precompile_us) * 1e-3;
+    const double wf_sh_ms = static_cast<double>(stats.worst_frame_shader_us) * 1e-3;
+    const double wf_pso_ms = static_cast<double>(stats.worst_frame_pso_us) * 1e-3;
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} max_ms={:.2f} gt16={} "
         "pool_hits=tex:{}/rt:{} untile_ms={:.1f} watch_arms={} "
@@ -1233,7 +1230,10 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         "destroy_evict=vb:{}/ib:{}/tex:{}/rt:{} dirty=vb_big:{}(max={}B)/ib:{}/tex:{} "
         "stream_vb=hits:{}/prom:{}/dem:{} midmut={}(max={}B) avg_kb=const:{:.1f}/inline_vb:{:.1f} "
         "pushed_const_kb={:.1f}/pre_compact_kb={:.1f} tier1_3d_hits={} "
-        "page_cache=hit:{}/miss:{}/unc:{} epoch={}",
+        "page_cache=hit:{}/miss:{}/unc:{} epoch={} "
+        "shader_timing_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f}/hit:{}/miss:{} "
+        "backend_timing_ms=pre:{:.1f}/sh:{:.1f}/pso:{:.1f}(n={}) "
+        "worst_frame_ms=pre:{:.2f}/sh:{:.2f}/pso:{:.2f}",
         exec_cpu_ms, exec_max_ms, stats.exec_spikes_gt16ms, stats.tex_pool_hits, stats.rt_pool_hits,
         untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
         stats.evictions_tex, stats.evictions_vb, stats.evictions_ib, stats.evictions_rt,
@@ -1244,7 +1244,10 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         cap_tel.stream_vb_midframe_mutations, cap_tel.max_stream_vb_midframe_mut_bytes,
         avg_const_kb, avg_inline_vb_kb, avg_pushed_const_kb, avg_uncompacted_const_kb,
         stats.tier1_3d_hits, cap_tel.page_cache_hits, cap_tel.page_cache_misses,
-        cap_tel.page_cache_uncacheable, CaptureProtectEpoch());
+        cap_tel.page_cache_uncacheable, CaptureProtectEpoch(),
+        sc_tr_ms, sc_cmp_ms, sc_disk_ms, stats.shader_cache.cache_hits,
+        stats.shader_cache.cache_misses, pre_ms, create_sh_ms, create_pso_ms, stats.psos_created,
+        wf_pre_ms, wf_sh_ms, wf_pso_ms);
     backend_.Shutdown();
     for (const auto& [tex, info] : overlay_textures_) {
       (void)info;

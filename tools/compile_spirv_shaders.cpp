@@ -57,10 +57,10 @@ constexpr TBuiltInResource kDefaultBuiltInResource = {
     4096,  // maxFragmentUniformComponents
     32,    // maxDrawBuffers
     128,   // maxVertexUniformVectors
-    8,     // maxVaryingVectors
+    16,    // maxVaryingVectors
     16,    // maxFragmentUniformVectors
     16,    // maxVertexOutputVectors
-    15,    // maxFragmentInputVectors
+    16,    // maxFragmentInputVectors
     -8,    // minProgramTexelOffset
     7,     // maxProgramTexelOffset
     8,     // maxClipDistances
@@ -75,7 +75,7 @@ constexpr TBuiltInResource kDefaultBuiltInResource = {
     8,     // maxComputeImageUniforms
     8,     // maxComputeAtomicCounters
     1,     // maxComputeAtomicCounterBuffers
-    60,    // maxVaryingComponents
+    64,    // maxVaryingComponents
     64,    // maxVertexOutputComponents
     64,    // maxGeometryInputComponents
     128,   // maxGeometryOutputComponents

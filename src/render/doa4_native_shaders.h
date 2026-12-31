@@ -25,6 +25,42 @@
 
 namespace doa4::native_render {
 
+// SDL3 SDL_GPUShaderFormat bit values mirrored as uint32_t so standalone host tests that do not
+// carry thirdparty/sdl3/include on their include path can include and test this header directly.
+// Verified against SDL_GPU_SHADERFORMAT_* whenever <SDL3/SDL_gpu.h> is included before this header.
+inline constexpr uint32_t kSdlShaderFormatSpirv = 1u << 1u;
+inline constexpr uint32_t kSdlShaderFormatDxbc = 1u << 2u;
+inline constexpr uint32_t kSdlShaderFormatMsl = 1u << 4u;
+inline constexpr uint32_t kSdlShaderFormatMetallib = 1u << 5u;
+
+#if defined(SDL_gpu_h_)
+static_assert(sizeof(SDL_GPUShaderFormat) == sizeof(uint32_t));
+static_assert(kSdlShaderFormatSpirv == SDL_GPU_SHADERFORMAT_SPIRV);
+static_assert(kSdlShaderFormatDxbc == SDL_GPU_SHADERFORMAT_DXBC);
+static_assert(kSdlShaderFormatMsl == SDL_GPU_SHADERFORMAT_MSL);
+static_assert(kSdlShaderFormatMetallib == SDL_GPU_SHADERFORMAT_METALLIB);
+#endif
+
+constexpr uint32_t ToSdlShaderFormat(ShaderFormatKind kind) noexcept {
+  switch (kind) {
+    case ShaderFormatKind::kSpirv:
+      return kSdlShaderFormatSpirv;
+    case ShaderFormatKind::kMsl:
+      return kSdlShaderFormatMsl;
+    case ShaderFormatKind::kDxbc:
+    default:
+      return kSdlShaderFormatDxbc;
+  }
+}
+
+constexpr uint32_t ToSdlDeviceShaderFormats(ShaderFormatKind kind) noexcept {
+  // imgui_impl_sdlgpu3 loads precompiled METALLIB shaders on macOS Metal.
+  if (kind == ShaderFormatKind::kMsl) {
+    return kSdlShaderFormatMsl | kSdlShaderFormatMetallib;
+  }
+  return ToSdlShaderFormat(kind);
+}
+
 struct ShaderBytecode {
   const uint8_t* data = nullptr;
   size_t size = 0;

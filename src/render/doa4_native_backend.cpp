@@ -42,16 +42,11 @@ constexpr uint32_t kMaxPsSamplersPer3DDraw = 16u;
 constexpr uint32_t kMaxVsStorageBufsPer3DDraw = 8u;
 constexpr uint32_t kMaxTier2FailureLogs = 16u;
 
-constexpr SDL_GPUShaderFormat ToSdlShaderFormat(ShaderFormatKind kind) noexcept {
-  switch (kind) {
-    case ShaderFormatKind::kSpirv:
-      return SDL_GPU_SHADERFORMAT_SPIRV;
-    case ShaderFormatKind::kMsl:
-      return SDL_GPU_SHADERFORMAT_MSL;
-    case ShaderFormatKind::kDxbc:
-    default:
-      return SDL_GPU_SHADERFORMAT_DXBC;
-  }
+uint64_t ElapsedUs(std::chrono::steady_clock::time_point t0) noexcept {
+  const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                           std::chrono::steady_clock::now() - t0)
+                           .count();
+  return elapsed > 0 ? static_cast<uint64_t>(elapsed) : 0u;
 }
 
 bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
@@ -744,7 +739,10 @@ SDL_GPUShader* Doa4NativeBackend::CreateShaderFromBytecode(const ShaderBytecode&
   info.num_storage_buffers = 0u;
   info.num_uniform_buffers = bc.num_uniform_buffers;
 
+  const auto sh_t0 = std::chrono::steady_clock::now();
   SDL_GPUShader* shader = SDL_CreateGPUShader(device_, &info);
+  const uint64_t sh_us = ElapsedUs(sh_t0);
+  stats_.create_shader_us += sh_us;
   if (!shader && !logged_missing_shaders_) {
     logged_missing_shaders_ = true;
     REXLOG_WARN("[doa4][NATIVE] SDL_CreateGPUShader failed (is_vertex={}): {}", is_vertex,
@@ -916,6 +914,12 @@ void Doa4NativeBackend::RegisterGuestShader(uint32_t handle, ParsedGuestShader s
     guest_shaders_version_.fetch_add(1u, std::memory_order_release);
   }
   if (ptr->stage == XenosShaderStage::kPixel) {
+    // Skip wasting background worker compiles on shaders served directly by Tier 1 overrides.
+    Tier1OverrideShader t1_probe{};
+    if (TryMatchTier1OverrideForGuest(*ptr, shader_format_, false, ptr->no_remap, &t1_probe) &&
+        t1_probe.bytecode.data != nullptr && t1_probe.bytecode.size > 0u) {
+      return;
+    }
     bool notify = false;
     {
       std::lock_guard<std::mutex> lock(prewarm_mutex_);
@@ -1020,11 +1024,23 @@ void Doa4NativeBackend::StartPrewarmWorkers() {
   StopPrewarmWorkers();
   const unsigned hw = std::thread::hardware_concurrency();
   const unsigned worker_count = std::clamp<unsigned>(hw / 2u, 2u, 8u);
-  std::lock_guard<std::mutex> lock(prewarm_mutex_);
-  prewarm_stop_ = false;
-  prewarm_workers_.reserve(worker_count);
-  for (unsigned i = 0u; i < worker_count; ++i) {
-    prewarm_workers_.emplace_back(&Doa4NativeBackend::PrewarmWorkerLoop, this);
+  bool notify_warmup = false;
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    prewarm_stop_ = false;
+    prewarm_workers_.reserve(worker_count);
+    for (unsigned i = 0u; i < worker_count; ++i) {
+      prewarm_workers_.emplace_back(&Doa4NativeBackend::PrewarmWorkerLoop, this);
+    }
+    if (shader_format_ == ShaderFormatKind::kSpirv) {
+      PrewarmJob warmup{};
+      warmup.is_warmup = true;
+      prewarm_queue_.push_back(std::move(warmup));
+      notify_warmup = true;
+    }
+  }
+  if (notify_warmup) {
+    prewarm_cv_.notify_one();
   }
 }
 
@@ -1088,6 +1104,11 @@ void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
     }
   } guard{job.latch.get()};
 
+  if (job.is_warmup) {
+    shader_cache_.WarmupSpirvCompiler();
+    return;
+  }
+
   if (job.parsed) {
     const GuestVertexDeclKey* decl_ptr = job.has_decl ? &job.decl : nullptr;
     const CompiledTier2Shader res =
@@ -1104,22 +1125,42 @@ void Doa4NativeBackend::RunBatchJobs(std::vector<PrewarmJob> jobs) {
   if (jobs.empty()) {
     return;
   }
-  if (jobs.size() == 1u) {
-    ExecutePrewarmJob(jobs[0]);
-    return;
+  // Schedule largest microcode payloads first (LPT) to minimize tail latency across workers.
+  if (jobs.size() > 2u) {
+    std::stable_sort(jobs.begin(), jobs.end(), [](const PrewarmJob& a, const PrewarmJob& b) {
+      const size_t sa = a.parsed ? a.parsed->host_ucode_dwords.size() : 0u;
+      const size_t sb = b.parsed ? b.parsed->host_ucode_dwords.size() : 0u;
+      return sa > sb;
+    });
   }
 
+  const size_t job_count = jobs.size();
   auto latch = std::make_shared<BatchLatch>();
-  latch->remaining.store(jobs.size(), std::memory_order_relaxed);
+  latch->remaining.store(job_count, std::memory_order_relaxed);
+  bool run_inline_only = false;
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
-    // Push in reverse order so jobs[0] executes first from the front of batch_queue_.
-    for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
-      it->latch = latch;
-      batch_queue_.push_front(std::move(*it));
+    if (prewarm_workers_.empty() || prewarm_stop_) {
+      run_inline_only = true;
+    } else {
+      // Push in reverse order so jobs[0] (largest payload) executes first from batch_queue_.
+      for (auto it = jobs.rbegin(); it != jobs.rend(); ++it) {
+        it->latch = latch;
+        batch_queue_.push_front(std::move(*it));
+      }
     }
   }
-  prewarm_cv_.notify_all();
+  if (run_inline_only) {
+    for (const PrewarmJob& job : jobs) {
+      ExecutePrewarmJob(job);
+    }
+    return;
+  }
+  if (job_count == 1u) {
+    prewarm_cv_.notify_one();
+  } else {
+    prewarm_cv_.notify_all();
+  }
 
   // Help execute batch jobs on the UI thread while background workers drain the rest.
   for (;;) {
@@ -1188,6 +1229,18 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
       return;
     }
   }
+
+  const auto pre_t0 = std::chrono::steady_clock::now();
+  struct PrecompileTimerGuard {
+    uint64_t& total_us;
+    uint64_t& frame_us;
+    std::chrono::steady_clock::time_point t0;
+    ~PrecompileTimerGuard() noexcept {
+      const uint64_t us = ElapsedUs(t0);
+      total_us += us;
+      frame_us += us;
+    }
+  } pre_timer{stats_.precompile_us, cur_frame_precompile_us_, pre_t0};
 
   struct ResolvedDraw {
     const Draw3DCmd* draw = nullptr;
@@ -1264,7 +1317,8 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
     }
   }
 
-  if (ps_jobs.size() >= 2u) {
+  cur_frame_ps_jobs_ += static_cast<uint32_t>(ps_jobs.size());
+  if (!ps_jobs.empty()) {
     RunBatchJobs(std::move(ps_jobs));
   }
 
@@ -1334,6 +1388,15 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
       continue;
     }
 
+    // Probe Tier 1 override before queuing VS batch compilation (matches PS above).
+    Tier1OverrideShader t1_probe{};
+    if (TryMatchTier1OverrideForGuest(*rd.vs_guest.parsed, shader_format_, decl_ptr != nullptr,
+                                      rd.force_pos, &t1_probe) &&
+        t1_probe.bytecode.data != nullptr && t1_probe.bytecode.size > 0u) {
+      candidate_ready.push_back(PendingReadyCombo{ready_key, -1});
+      continue;
+    }
+
     const int32_t job_idx = static_cast<int32_t>(vs_jobs.size());
     seen_vs_job.emplace(std::move(vs_key), job_idx);
 
@@ -1360,9 +1423,10 @@ void Doa4NativeBackend::PrecompileFrameShaders(const Native3DFrameData& d3d) {
     candidate_ready.push_back(PendingReadyCombo{ready_key, job_idx});
   }
 
+  cur_frame_vs_jobs_ += static_cast<uint32_t>(vs_jobs.size());
   std::vector<uint8_t> vs_job_ok;
   bool ran_vs_batch = false;
-  if (vs_jobs.size() >= 2u) {
+  if (!vs_jobs.empty()) {
     vs_job_ok.assign(vs_jobs.size(), 0u);
     for (size_t i = 0u; i < vs_jobs.size(); ++i) {
       vs_jobs[i].out_ok = &vs_job_ok[i];
@@ -1820,6 +1884,7 @@ Doa4NativeBackend::Stats Doa4NativeBackend::GetStats() const noexcept {
   s.ibs_cached = ib_cache_.size();
   s.pipeline_count = pipeline_cache_.size() + helper_pipeline_cache_.size() +
                      fxaa_pipelines_.size() + tier2_pipeline_cache_.size();
+  s.shader_cache = shader_cache_.GetStats();
   return s;
 }
 
@@ -1944,7 +2009,11 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreatePipeline(NativeShaderKind
   info.target_info.num_color_targets = 1u;
   info.target_info.has_depth_stencil_target = false;
 
+  const auto pso_t0 = std::chrono::steady_clock::now();
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+  const uint64_t pso_us = ElapsedUs(pso_t0);
+  stats_.create_pso_us += pso_us;
+  cur_frame_pso_us_ += pso_us;
   if (!pipeline) {
     if (!logged_pipeline_failure_) {
       logged_pipeline_failure_ = true;
@@ -1952,6 +2021,8 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreatePipeline(NativeShaderKind
     }
     return nullptr;
   }
+  stats_.psos_created += 1u;
+  cur_frame_psos_created_ += 1u;
   pipeline_cache_.emplace(key, pipeline);
   UpdatePipelineCount();
   return pipeline;
@@ -2027,7 +2098,11 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateHelperPipeline(
   info.target_info.depth_stencil_format =
       key.has_depth ? kMainDepthFormat : SDL_GPU_TEXTUREFORMAT_INVALID;
 
+  const auto pso_t0 = std::chrono::steady_clock::now();
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+  const uint64_t pso_us = ElapsedUs(pso_t0);
+  stats_.create_pso_us += pso_us;
+  cur_frame_pso_us_ += pso_us;
   if (!pipeline) {
     if (!logged_pipeline_failure_) {
       logged_pipeline_failure_ = true;
@@ -2036,6 +2111,8 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateHelperPipeline(
     }
     return nullptr;
   }
+  stats_.psos_created += 1u;
+  cur_frame_psos_created_ += 1u;
   helper_pipeline_cache_.emplace(key, pipeline);
   UpdatePipelineCount();
   return pipeline;
@@ -2078,7 +2155,10 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateFxaaPipeline(int32_t dst_
   info.target_info.has_depth_stencil_target = false;
   info.target_info.depth_stencil_format = SDL_GPU_TEXTUREFORMAT_INVALID;
 
+  const auto pso_t0 = std::chrono::steady_clock::now();
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+  const uint64_t pso_us = ElapsedUs(pso_t0);
+  stats_.create_pso_us += pso_us;
   if (!pipeline) {
     if (!logged_pipeline_failure_) {
       logged_pipeline_failure_ = true;
@@ -2087,6 +2167,7 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateFxaaPipeline(int32_t dst_
     }
     return nullptr;
   }
+  stats_.psos_created += 1u;
   fxaa_pipelines_.emplace(dst_fmt, pipeline);
   UpdatePipelineCount();
   return pipeline;
@@ -2329,7 +2410,11 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2
       key.has_depth ? static_cast<SDL_GPUTextureFormat>(key.depth_fmt)
                     : SDL_GPU_TEXTUREFORMAT_INVALID;
 
+  const auto pso_t0 = std::chrono::steady_clock::now();
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+  const uint64_t pso_us = ElapsedUs(pso_t0);
+  stats_.create_pso_us += pso_us;
+  cur_frame_pso_us_ += pso_us;
   if (!pipeline) {
     if (logged_tier2_pipeline_failures_ < kMaxTier2FailureLogs) {
       logged_tier2_pipeline_failures_ += 1u;
@@ -2340,6 +2425,8 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(const Tier2
     tier2_pipeline_cache_.emplace(key, nullptr);
     return nullptr;
   }
+  stats_.psos_created += 1u;
+  cur_frame_psos_created_ += 1u;
   tier2_pipeline_cache_.emplace(key, pipeline);
   UpdatePipelineCount();
   return pipeline;
@@ -2491,7 +2578,11 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     t1_info.num_storage_buffers = static_cast<uint32_t>(tier1.vfetch_buffers.size());
     t1_info.num_uniform_buffers = tier1.bytecode.num_uniform_buffers;
 
+    const auto sh_t0 = std::chrono::steady_clock::now();
     SDL_GPUShader* t1_gpu_shader = SDL_CreateGPUShader(device_, &t1_info);
+    const uint64_t sh_us = ElapsedUs(sh_t0);
+    stats_.create_shader_us += sh_us;
+    cur_frame_shader_us_ += sh_us;
     if (t1_gpu_shader) {
       stats_.tier1_3d_hits += 1u;
       if (is_vs) {
@@ -2590,7 +2681,11 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   info.num_storage_buffers = compiled.num_storage_buffers;
   info.num_uniform_buffers = compiled.num_uniform_buffers;
 
+  const auto sh_t0 = std::chrono::steady_clock::now();
   SDL_GPUShader* gpu_shader = SDL_CreateGPUShader(device_, &info);
+  const uint64_t sh_us = ElapsedUs(sh_t0);
+  stats_.create_shader_us += sh_us;
+  cur_frame_shader_us_ += sh_us;
   if (!gpu_shader) {
     stats_.shaders_tier2_failed += 1u;
     if (logged_tier2_shader_failures_ < kMaxTier2FailureLogs) {
@@ -3056,6 +3151,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
   const auto exec_t0 = std::chrono::steady_clock::now();
   const uint64_t current_frame = stats_.frames_executed + 1u;
+  cur_frame_precompile_us_ = 0u;
+  cur_frame_shader_us_ = 0u;
+  cur_frame_pso_us_ = 0u;
+  cur_frame_ps_jobs_ = 0u;
+  cur_frame_vs_jobs_ = 0u;
+  cur_frame_psos_created_ = 0u;
+  const NativeShaderCacheStats frame_sc_start = shader_cache_.GetStats();
 
   const int32_t aniso_override = aniso_override_.load(std::memory_order_relaxed);
 
@@ -3815,7 +3917,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     if (exec_elapsed > 0) {
       const uint64_t us = static_cast<uint64_t>(exec_elapsed);
       stats_.exec_cpu_us_total += us;
-      stats_.exec_max_us = std::max(stats_.exec_max_us, us);
+      if (us > stats_.exec_max_us) {
+        stats_.exec_max_us = us;
+        stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
+        stats_.worst_frame_shader_us = cur_frame_shader_us_;
+        stats_.worst_frame_pso_us = cur_frame_pso_us_;
+      }
       if (us >= kFrameSpikeThresholdUs) {
         stats_.exec_spikes_gt16ms += 1u;
       }
@@ -5227,9 +5334,31 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   if (exec_elapsed > 0) {
     const uint64_t us = static_cast<uint64_t>(exec_elapsed);
     stats_.exec_cpu_us_total += us;
-    stats_.exec_max_us = std::max(stats_.exec_max_us, us);
+    if (us > stats_.exec_max_us) {
+      stats_.exec_max_us = us;
+      stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
+      stats_.worst_frame_shader_us = cur_frame_shader_us_;
+      stats_.worst_frame_pso_us = cur_frame_pso_us_;
+    }
     if (us >= kFrameSpikeThresholdUs) {
       stats_.exec_spikes_gt16ms += 1u;
+    }
+    if (us >= 100000u && logged_slow_frames_ < 16u) {
+      logged_slow_frames_ += 1u;
+      const NativeShaderCacheStats sc_now = shader_cache_.GetStats();
+      REXLOG_INFO(
+          "[doa4][NATIVE] slow frame {}: exec_ms={:.2f} pre_ms={:.2f}(ps_jobs={} vs_jobs={}) "
+          "sh_ms={:.2f} pso_ms={:.2f}(+{}) cache_delta_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f} "
+          "hit:+{} miss:+{}",
+          current_frame, static_cast<double>(us) * 1e-3,
+          static_cast<double>(cur_frame_precompile_us_) * 1e-3, cur_frame_ps_jobs_,
+          cur_frame_vs_jobs_, static_cast<double>(cur_frame_shader_us_) * 1e-3,
+          static_cast<double>(cur_frame_pso_us_) * 1e-3, cur_frame_psos_created_,
+          static_cast<double>(sc_now.translate_us - frame_sc_start.translate_us) * 1e-3,
+          static_cast<double>(sc_now.compile_us - frame_sc_start.compile_us) * 1e-3,
+          static_cast<double>(sc_now.disk_read_us - frame_sc_start.disk_read_us) * 1e-3,
+          sc_now.cache_hits - frame_sc_start.cache_hits,
+          sc_now.cache_misses - frame_sc_start.cache_misses);
     }
   }
   stats_.exec_frames_timed += 1u;

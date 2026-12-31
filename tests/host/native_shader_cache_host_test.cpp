@@ -43,9 +43,14 @@ using doa4::native_render::ComputeSha256;
 using doa4::native_render::GuestVertexDeclKey;
 using doa4::native_render::GuestVertexElement;
 using doa4::native_render::kMaxVariantManifestEntries;
+using doa4::native_render::kSdlShaderFormatDxbc;
+using doa4::native_render::kSdlShaderFormatMetallib;
+using doa4::native_render::kSdlShaderFormatMsl;
+using doa4::native_render::kSdlShaderFormatSpirv;
 using doa4::native_render::kTranslatorVersion;
 using doa4::native_render::LoadShaderVariantManifest;
 using doa4::native_render::NativeShaderCache;
+using doa4::native_render::NativeShaderCacheStats;
 using doa4::native_render::ParsedGuestShader;
 using doa4::native_render::ParseGuestShaderContainer;
 using doa4::native_render::ParseGuestShaderRuntimeObject;
@@ -53,6 +58,8 @@ using doa4::native_render::SaveShaderVariantManifest;
 using doa4::native_render::Sha256Digest;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShaderVariantManifestEntry;
+using doa4::native_render::ToSdlDeviceShaderFormats;
+using doa4::native_render::ToSdlShaderFormat;
 using doa4::native_render::XenosConstSlotRange;
 using doa4::native_render::XenosShaderStage;
 using rex::xenos::FetchOpDimension;
@@ -2047,6 +2054,100 @@ void TestSpirvD4scFormatIsolation() {
   std::filesystem::remove_all(tmp_root, ec);
 }
 
+void TestShaderCacheStatsAndSdlFormatHelpers() {
+  // Verify per-shader vs device-creation SDL format mapping (preserving MSL | METALLIB).
+  CHECK(ToSdlShaderFormat(ShaderFormatKind::kDxbc) == kSdlShaderFormatDxbc);
+  CHECK(ToSdlShaderFormat(ShaderFormatKind::kSpirv) == kSdlShaderFormatSpirv);
+  CHECK(ToSdlShaderFormat(ShaderFormatKind::kMsl) == kSdlShaderFormatMsl);
+  CHECK(ToSdlDeviceShaderFormats(ShaderFormatKind::kDxbc) == kSdlShaderFormatDxbc);
+  CHECK(ToSdlDeviceShaderFormats(ShaderFormatKind::kSpirv) == kSdlShaderFormatSpirv);
+  CHECK(ToSdlDeviceShaderFormats(ShaderFormatKind::kMsl) ==
+        (kSdlShaderFormatMsl | kSdlShaderFormatMetallib));
+  CHECK(ToSdlDeviceShaderFormats(ShaderFormatKind::kMsl) !=
+        ToSdlShaderFormat(ShaderFormatKind::kMsl));
+
+  const std::filesystem::path tmp_root = MakeUniqueTempDir();
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_root, ec);
+
+  const ParsedGuestShader ps = MakeDistinctSyntheticPs(3u);
+
+  // 1) Cold compile (memory + disk miss) records miss + compile timing.
+  NativeShaderCache cache1;
+  cache1.SetCacheDirectory(tmp_root);
+  const NativeShaderCacheStats init_stats = cache1.GetStats();
+  CHECK(init_stats.translate_us == 0u);
+  CHECK(init_stats.compile_us == 0u);
+  CHECK(init_stats.disk_read_us == 0u);
+  CHECK(init_stats.cache_hits == 0u);
+  CHECK(init_stats.cache_misses == 0u);
+
+  const CompiledTier2Shader r1 = cache1.GetOrCompile(ps, nullptr, 0u, false, false, {});
+  CHECK(r1.ok);
+  CHECK(!r1.from_disk_cache);
+  const NativeShaderCacheStats cold_stats = cache1.GetStats();
+  CHECK(cold_stats.cache_misses == 1u);
+  CHECK(cold_stats.cache_hits == 0u);
+  CHECK(cold_stats.compile_us > 0u);
+
+  // 2) Repeat lookup hits memory cache.
+  const CompiledTier2Shader r2 = cache1.GetOrCompile(ps, nullptr, 0u, false, false, {});
+  CHECK(r2.ok);
+  const NativeShaderCacheStats mem_hit_stats = cache1.GetStats();
+  CHECK(mem_hit_stats.cache_misses == 1u);
+  CHECK(mem_hit_stats.cache_hits == 1u);
+  CHECK(mem_hit_stats.compile_us == cold_stats.compile_us);
+  CHECK(mem_hit_stats.translate_us == cold_stats.translate_us);
+
+  // 3) ResetStats clears all counters.
+  cache1.ResetStats();
+  const NativeShaderCacheStats cleared = cache1.GetStats();
+  CHECK(cleared.translate_us == 0u);
+  CHECK(cleared.compile_us == 0u);
+  CHECK(cleared.disk_read_us == 0u);
+  CHECK(cleared.cache_hits == 0u);
+  CHECK(cleared.cache_misses == 0u);
+
+  // 4) Fresh cache hits disk with zero translate/compile time.
+  NativeShaderCache cache2;
+  cache2.SetCacheDirectory(tmp_root);
+  const CompiledTier2Shader r3 = cache2.GetOrCompile(ps, nullptr, 0u, false, false, {});
+  CHECK(r3.ok);
+  CHECK(r3.from_disk_cache);
+  const NativeShaderCacheStats disk_stats = cache2.GetStats();
+  CHECK(disk_stats.cache_hits == 1u);
+  CHECK(disk_stats.cache_misses == 0u);
+  CHECK(disk_stats.compile_us == 0u);
+  CHECK(disk_stats.translate_us == 0u);
+
+  // 5) 4 concurrent threads requesting the same uncached shader yield 1 miss + 3 coalesced hits.
+  {
+    const ParsedGuestShader shared = MakeDistinctSyntheticPs(4u);
+    NativeShaderCache conc;
+    conc.SetCacheDirectory(tmp_root);
+    constexpr size_t kThreads = 4u;
+    std::barrier gate(static_cast<std::ptrdiff_t>(kThreads));
+    std::vector<CompiledTier2Shader> out(kThreads);
+    std::vector<std::thread> threads;
+    for (size_t i = 0u; i < kThreads; ++i) {
+      threads.emplace_back([&, i]() {
+        gate.arrive_and_wait();
+        out[i] = conc.GetOrCompile(shared, nullptr, 0u, false, false, {});
+      });
+    }
+    for (std::thread& t : threads) t.join();
+    const NativeShaderCacheStats conc_stats = conc.GetStats();
+    CHECK(conc_stats.cache_misses == 1u);
+    CHECK(conc_stats.cache_hits == kThreads - 1u);
+    CHECK(conc_stats.compile_us > 0u);
+    for (const CompiledTier2Shader& r : out) {
+      CHECK(r.ok);
+    }
+  }
+
+  std::filesystem::remove_all(tmp_root, ec);
+}
+
 int main() {
   TestSha256Vectors();
   TestParseGuestShaderContainerVsAndPs();
@@ -2061,6 +2162,7 @@ int main() {
   TestTier1OverrideShaderRegistry();
   TestCountXenosShaderIoContracts();
   TestSpirvD4scFormatIsolation();
+  TestShaderCacheStatsAndSdlFormatHelpers();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

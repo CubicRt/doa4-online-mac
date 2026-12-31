@@ -36,6 +36,12 @@ struct Native3DVsMetaUniforms {
 };
 static_assert(sizeof(Native3DVsMetaUniforms) == 256u);
 static_assert(sizeof(Native3DVsMetaUniforms) % 16u == 0u);
+static_assert(offsetof(Native3DVsMetaUniforms, bools) == 0u);
+static_assert(offsetof(Native3DVsMetaUniforms, loops) == 16u);
+static_assert(offsetof(Native3DVsMetaUniforms, vf_info) == 80u);
+static_assert(offsetof(Native3DVsMetaUniforms, ndc_scale) == 208u);
+static_assert(offsetof(Native3DVsMetaUniforms, ndc_offset) == 224u);
+static_assert(offsetof(Native3DVsMetaUniforms, flags) == 240u);
 
 // Binary layout matching HLSL `cbuffer PsMeta : register(b1, space3)` 1:1.
 struct Native3DPsMetaUniforms {
@@ -47,6 +53,11 @@ struct Native3DPsMetaUniforms {
 };
 static_assert(sizeof(Native3DPsMetaUniforms) == 608u);
 static_assert(sizeof(Native3DPsMetaUniforms) % 16u == 0u);
+static_assert(offsetof(Native3DPsMetaUniforms, bools) == 0u);
+static_assert(offsetof(Native3DPsMetaUniforms, loops) == 16u);
+static_assert(offsetof(Native3DPsMetaUniforms, alpha_test) == 80u);
+static_assert(offsetof(Native3DPsMetaUniforms, tex_swiz) == 96u);
+static_assert(offsetof(Native3DPsMetaUniforms, tex_dims) == 352u);
 
 enum class XenosShaderStage : uint8_t {
   kVertex = 0,
