@@ -1737,11 +1737,4 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   return compiled;
 }
 
-#ifdef DOA4_HAS_GLSLANG
-void EnsureGlslangInitialized() {
-  static std::once_flag s_glslang_init_once;
-  std::call_once(s_glslang_init_once, []() { glslang::InitializeProcess(); });
-}
-#endif
-
 }  // namespace doa4::native_render
