@@ -4009,7 +4009,7 @@ def test_workflows_take_generated_from_the_pin(root):
     macos_workflow = os.path.join(REPO, ".github", "workflows", "macos-build.yml")
     macos_attach = os.path.join(REPO, ".github", "workflows", "macos-attach.yml")
     for path, jobs, gen_path, reusable_forwards in (
-            (WORKFLOW, 5, "doa4-recomp/generated", 0),
+            (WORKFLOW, 7, "doa4-recomp/generated", 0),
             (LINUX_WORKFLOW, 1, "doa4-recomp/generated", 0),
             (macos_workflow, 1, "generated", 0),
             (macos_attach, 0, None, 1)):
@@ -4028,7 +4028,7 @@ def test_workflows_take_generated_from_the_pin(root):
         if gen_path == "doa4-recomp/generated":
             # the game's own checkout empties its folder, so in each job it comes first
             order = "".join("G" if i in gets else "c" if "path: doa4-recomp," in s else "" for i, s in enumerate(steps))
-            check(re.fullmatch("c(cG){5}c" if jobs == 5 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
+            check(re.fullmatch(f"c(cG){{{jobs}}}c" if jobs > 1 else "cG", order) is not None, f"{name}: each building or testing job checks out the game, then the generated code (the tests read it too): {order}")
         check(t.count("secrets.GENERATED_READ_KEY") == jobs + reusable_forwards, f"{name}: no other step sees the key")
         if reusable_forwards:
             check("uses: ./.github/workflows/macos-build.yml" in t, f"{name}: forwards key only to reusable macos-build.yml")
@@ -6759,6 +6759,119 @@ def test_macos_attach_retry(root):
     # 9. Invalid tag refused
     ok, reason = mod.should_retry(jobs_payload(), queue_ann, [], "not-a-tag", attempt=1, max_attempts=24)
     check(not ok, f"macos_retry_check: invalid tag refused: {reason}")
+
+
+def test_ci_shard_ninja(root):
+    """tools/ci_shard_ninja.py partitions compile objects cleanly, merges shard logs/deps, and wires netplay-release.yml."""
+    mod = load("ci_shard_ninja")
+    # 1. Shard spec parsing
+    check(mod.parse_shard_spec("sdk-tp") == ("sdk-tp", 1, 1), "ci_shard_ninja: sdk-tp parses as 1/1")
+    check(mod.parse_shard_spec("host-2of3") == ("host", 2, 3), "ci_shard_ninja: host-2of3 parses as 2/3")
+    for bad in ("unknown", "host-0of2", "host-3of2", "host-1of0"):
+        got = None
+        try:
+            mod.parse_shard_spec(bad)
+        except ValueError:
+            got = "ValueError"
+        check(got == "ValueError", f"ci_shard_ninja: rejects invalid shard spec {bad!r}")
+    # 2. Target-grouped sdk-rex bin-packing keeps each target's objects together and disjoint
+    fake_groups = {
+        "sdk-tp": ["rexglue-sdk/thirdparty/a/CMakeFiles/a.dir/x.c.obj"],
+        "sdk-rex": [
+            "rexglue-sdk/src/kernel/CMakeFiles/rexkernel.dir/a.cpp.obj",
+            "rexglue-sdk/src/kernel/CMakeFiles/rexkernel.dir/b.cpp.obj",
+            "rexglue-sdk/src/base/CMakeFiles/rexbase.dir/c.cpp.obj",
+            "rexglue-sdk/src/base/CMakeFiles/rexbase.dir/d.cpp.obj",
+        ],
+        "host": [f"CMakeFiles/dead_or_alive_4_common.dir/src/f{i}.cpp.obj" for i in range(6)],
+        "recomp": [f"CMakeFiles/dead_or_alive_4_recompiled.dir/r{i}.cpp.obj" for i in range(4)],
+    }
+    s1 = set(mod.select_shard_objects(fake_groups, "sdk-rex-1of2"))
+    s2 = set(mod.select_shard_objects(fake_groups, "sdk-rex-2of2"))
+    check(s1.isdisjoint(s2) and (s1 | s2) == set(fake_groups["sdk-rex"]),
+          f"ci_shard_ninja: sdk-rex 2-way split is disjoint and complete: {s1}, {s2}")
+    t1 = {mod.target_key(p) for p in s1}
+    t2 = {mod.target_key(p) for p in s2}
+    check(t1.isdisjoint(t2), f"ci_shard_ninja: sdk-rex never splits a PCH target across shards: {t1}, {t2}")
+    # 3. Workflow wiring for sharded cloud CI (preserving self-hosted bypass)
+    t = workflow_text()
+    for job_name in ("build-win-compile", "build-linux-compile"):
+        m = re.search(rf"(?ms)^  {job_name}:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+        check(m is not None, f"netplay-release: has {job_name} job")
+        jb = m.group(1) if m else ""
+        check("vars.USE_SELF_HOSTED_BUILD != 'true'" in jb, f"netplay-release {job_name}: skipped on self-hosted runners")
+        check("tools/ci_shard_ninja.py build" in jb, f"netplay-release {job_name}: runs ci_shard_ninja.py build")
+    m_win = re.search(r"(?ms)^  build:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    m_lin = re.search(r"(?ms)^  build-linux:\n(.*?)(?=^  [a-zA-Z0-9_-]+:|\Z)", t)
+    wj = m_win.group(1) if m_win else ""
+    lj = m_lin.group(1) if m_lin else ""
+    check("tools/ci_shard_ninja.py merge" in wj and "shard-win-*" in wj,
+          "netplay-release build: downloads shard-win-* and runs ci_shard_ninja.py merge")
+    check("tools/ci_shard_ninja.py merge" in lj and "shard-linux-*" in lj,
+          "netplay-release build-linux: downloads shard-linux-* and runs ci_shard_ninja.py merge")
+    # 4. End-to-end synthetic multi-shard build + merge when ninja is available on this machine
+    ninja = shutil.which("ninja")
+    if not ninja and os.name == "nt":
+        vsw = r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
+        if os.path.isfile(vsw):
+            vs = subprocess.run([vsw, "-latest", "-products", "*", "-property", "installationPath"],
+                                capture_output=True, text=True).stdout.strip()
+            cand = os.path.join(vs, "Common7", "IDE", "CommonExtensions", "Microsoft", "CMake", "Ninja", "ninja.exe")
+            if os.path.isfile(cand):
+                ninja = cand
+    if ninja:
+        ws = os.path.join(root, "shard_ws")
+        shards_dir = os.path.join(root, "shards")
+        os.makedirs(shards_dir, exist_ok=True)
+        py = sys.executable.replace("\\", "/")
+        ext = ".obj" if os.name == "nt" else ".o"
+        deps_block = (
+            "  deps = msvc\n  msvc_deps_prefix = Note: including file: \n"
+            if os.name == "nt" else
+            "  depfile = $out.d\n  deps = gcc\n"
+        )
+        cc_cmd = (
+            f'"{py}" -c "import os,sys; os.makedirs(os.path.dirname(sys.argv[1]),exist_ok=True); '
+            f'open(sys.argv[1],\'wb\').write(b\'O\'); print(\'Note: including file: hdr.h\')" $out'
+            if os.name == "nt" else
+            f'"{py}" -c "import os,sys; os.makedirs(os.path.dirname(sys.argv[1]),exist_ok=True); '
+            f'open(sys.argv[1],\'wb\').write(b\'O\'); open(sys.argv[1]+\'.d\',\'w\').write(sys.argv[1]+\': hdr.h\\n\')" $out'
+        )
+        bn = (
+            f"rule CUSTOM_COMMAND\n"
+            f'  command = "{py}" -c "import os,sys; os.makedirs(os.path.dirname(sys.argv[1]),exist_ok=True); open(sys.argv[1],\'w\').write(\'g\')" $out\n'
+            f"rule CXX_COMPILER__dead_or_alive_4_common_unscanned_Release\n"
+            f"  command = {cc_cmd}\n  description = Building CXX object $out\n{deps_block}"
+            f"rule CXX_EXECUTABLE_LINKER__dead_or_alive_4_Release\n"
+            f'  command = "{py}" -c "import sys; open(sys.argv[1],\'wb\').write(b\'E\')" $out\n'
+            f"  description = Linking CXX executable $out\n"
+            f"build rollback_gen/gen.cpp: CUSTOM_COMMAND hdr.h\n"
+            f"build CMakeFiles/dead_or_alive_4_common.dir/a.cpp{ext}: CXX_COMPILER__dead_or_alive_4_common_unscanned_Release rollback_gen/gen.cpp\n"
+            f"build CMakeFiles/dead_or_alive_4_common.dir/b.cpp{ext}: CXX_COMPILER__dead_or_alive_4_common_unscanned_Release hdr.h\n"
+            f"build dead_or_alive_4: CXX_EXECUTABLE_LINKER__dead_or_alive_4_Release "
+            f"CMakeFiles/dead_or_alive_4_common.dir/a.cpp{ext} CMakeFiles/dead_or_alive_4_common.dir/b.cpp{ext}\n"
+        )
+        for sh in ("host-1of2", "host-2of2"):
+            shutil.rmtree(ws, ignore_errors=True)
+            os.makedirs(ws, exist_ok=True)
+            write(os.path.join(ws, "hdr.h"), b"// h\n")
+            write(os.path.join(ws, "build.ninja"), bn.encode("utf-8"))
+            rc, out = run(os.path.join(TOOLS, "ci_shard_ninja.py"), "build", "--ninja", ninja,
+                          "--build-dir", ws, "--shard", sh, "--jobs", "2",
+                          "--out", os.path.join(shards_dir, sh, "shard.tar"),
+                          "--targets", "dead_or_alive_4")
+            check(rc == 0, f"ci_shard_ninja build {sh}: rc={rc}\n{out}")
+        shutil.rmtree(ws, ignore_errors=True)
+        os.makedirs(ws, exist_ok=True)
+        write(os.path.join(ws, "hdr.h"), b"// h\n")
+        write(os.path.join(ws, "build.ninja"), bn.encode("utf-8"))
+        rc, out = run(os.path.join(TOOLS, "ci_shard_ninja.py"), "merge", "--ninja", ninja,
+                      "--build-dir", ws, "--shards-dir", shards_dir, "--fail-on-recompile",
+                      "--targets", "dead_or_alive_4")
+        check(rc == 0 and "(0 compiles," in out, f"ci_shard_ninja merge: 0 compiles expected: rc={rc}\n{out}")
+        p_link = subprocess.run([ninja, "-C", ws, "dead_or_alive_4"], capture_output=True, text=True)
+        check(p_link.returncode == 0 and "Building CXX" not in p_link.stdout and "Linking CXX" in p_link.stdout,
+              f"ci_shard_ninja link after merge: links with 0 compiles: rc={p_link.returncode}\n{p_link.stdout}")
 
 
 def main():

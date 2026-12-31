@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.4.52 (2026-12-31)
+
+### Added
+- **Custom Xbox 360 profile motto (offline & DOA ONLINE):** Set a custom motto in **Esc -> Extras** to display in-game on **Gambler's Paradise** and **D.W.A. Coliseum** (restoring the Xbox 360 retail dashboard motto feature). In DOA ONLINE lobbies, the lobby host's motto is displayed; leave the field blank to keep the default Xbox 360 launch motto.
+- **Per-game costume sets in DOA ONLINE:** Separate costumes by game (**ALL**, **DOA2U**, **DOA3**, **DOA4**, **DOAX2**, **CUSTOM**) in DOA ONLINE shared character select and the in-room Quick Picker, matching offline costume selection.
+- **Random hairstyles & accessories on RANDOM select:** New option in **Esc -> Extras** (**Random hairstyles & accessories**) that lets **RANDOM** fighter/costume rolls pick from available hairstyles and accessories (offline and online; DOAX2 swimsuit accessories remain offline-only). Leave it off to keep retail-default hats/glasses behavior on random select.
+- **Online ready-up ping volume slider:** Adjust the challenger ready-up chime volume from 0% to 200% in **Esc -> Online**.
+
+### Changed
+- **Balanced swimwear randomizer odds:** Capped the DOAX2 swimsuit pool's share on **RANDOM** costume rolls for Christie, Kokoro, and Lisa so swimwear rolls are in line with the other fighters while keeping legacy P2P and replays deterministic.
+
+### Fixed
+- **Alpha-152 disappearing near walls:** Fixed Alpha-152's character model vanishing when walking between a stage wall and the camera (such as on Ninja Hideout), for both offline and online play.
+- **DOAX2 accessories not falling off in Tag mode:** Fixed tag-mode DOAX2 swimsuit accessories failing to knock off on heavy hits and kept knocked-off accessories off across tag-outs without restoring a costume's own knocked-off parts.
+- **DOA4 BGM looping gaps and clipped endings:** Fixed audio tracks that failed to loop cleanly by decoding split-header XMA1 packets, preserving trailing continuation frames, draining decoder EOF samples, and trimming to each wave's exact duration.
+- **Crash after leaving Character Select (`#86`):** Fixed D3D12 and Vulkan readback-resolve resource lifetime, SRV bounds, and submission fence synchronization hazards that could crash or hang after exiting Character Select, and guarded stage probe reads across transitions.
+- **Online spectator sync on DOA2U stages:** Synchronized DOA2U stage tiers (including The White Storm), cameras, Lobby TV rendering, and KO replays for online spectators.
+- **Imported costume visual fixes:** Fixed Zack's DOA2U C6 mohawk hair physics, Zack's C5 blue fire taunt blending, Kasumi's DOA2U C13 Santa hat (`library_version` 6 -- re-import DOA2U costumes to apply), and Ayane's DOAX2 halter neck seam.
+- **Online clock-phase convergence:** Added live vblank catch-up for tighter online frame-phase alignment across peers.
+- **Lower D3D12 windowed input lag:** Enabled waitable max-latency-1 D3D12 swap chains to reduce windowed presentation latency.
+
+### Improved
+- **Unlocked FPS smoothness:** Reduced frame-pacing hitching in unlocked FPS mode during online rollback churn and CPU recording load.
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.52`.
+
 ## 0.4.51 (2026-12-30)
 
 ### Fixed
