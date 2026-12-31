@@ -21,6 +21,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace doa4::native_render {
@@ -111,7 +113,7 @@ bool CanonicalizeContentKey(const Tier2PipelineContentKey& in,
   if (in.slope_bias_scale < 1u || in.slope_bias_scale > 8u) {
     return false;
   }
-  if (in.main_depth_kind > 2u) {
+  if (in.main_depth_kind > static_cast<uint8_t>(NativeDepthFormatKind::kD32FloatS8)) {
     return false;
   }
 
@@ -130,6 +132,16 @@ bool CanonicalizeContentKey(const Tier2PipelineContentKey& in,
   if (!norm.rast_key.enable_depth_bias) {
     norm.rast_key.depth_bias_constant_bits = 0u;
     norm.rast_key.slope_scale_depth_bias_bits = 0u;
+  } else {
+    if (norm.rast_key.depth_bias_constant_bits == 0x80000000u) {
+      norm.rast_key.depth_bias_constant_bits = 0u;
+    }
+    if (norm.rast_key.slope_scale_depth_bias_bits == 0x80000000u) {
+      norm.rast_key.slope_scale_depth_bias_bits = 0u;
+    }
+  }
+  if (!norm.has_depth || !norm.rast_key.enable_depth_bias) {
+    norm.slope_bias_scale = 1u;
   }
   out = norm;
   return true;
@@ -260,7 +272,7 @@ bool WriteFileAtomic(const std::filesystem::path& final_path,
 #ifdef _WIN32
   const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
 #else
-  const unsigned long pid = 0ul;
+  const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
   const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
   const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
@@ -407,7 +419,6 @@ bool LoadPipelineManifest(const std::filesystem::path& path,
   for (uint32_t i = 0u; i < entry_count; ++i) {
     Tier2PipelineContentKey entry{};
     if (!DeserializeRecord(p + static_cast<size_t>(i) * kPipelineManifestRecordBytes, entry)) {
-      out_entries.clear();
       return false;
     }
     if (seen.insert(entry).second) {
@@ -421,7 +432,7 @@ bool LoadPipelineManifest(const std::filesystem::path& path,
 
 bool SavePipelineManifest(const std::filesystem::path& path,
                           const std::vector<Tier2PipelineContentKey>& entries) {
-  if (path.empty()) {
+  if (path.empty() || !path.has_filename()) {
     return false;
   }
 

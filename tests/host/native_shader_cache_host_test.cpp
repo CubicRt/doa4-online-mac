@@ -2520,31 +2520,34 @@ void TestVariantKeyAndLoadCachedByDigest() {
   }
 
   // 9) Concurrent LoadCachedByDigest (missing on disk) + GetOrCompile for the same digest:
-  // GetOrCompile must still compile cleanly instead of inheriting load_only miss failure.
+  // Run across 8 distinct cold shaders so both thread interleavings are reliably exercised;
+  // GetOrCompile must always compile cleanly instead of inheriting load_only miss failure.
   {
-    const ParsedGuestShader race_ps = MakeDistinctSyntheticPs(7u);
-    const Sha256Digest race_key = ComputeVariantKey(race_ps, nullptr, 0u, false, false, {}, true);
     NativeShaderCache race_cache;
     race_cache.SetCacheDirectory(tmp_root);
-    std::barrier gate(2);
-    CompiledTier2Shader load_res;
-    CompiledTier2Shader comp_res;
-    std::thread t_load([&]() {
-      gate.arrive_and_wait();
-      load_res = race_cache.LoadCachedByDigest(race_key, XenosShaderStage::kPixel,
-                                               ShaderFormatKind::kDxbc);
-    });
-    std::thread t_comp([&]() {
-      gate.arrive_and_wait();
-      comp_res = race_cache.GetOrCompile(race_ps, nullptr, 0u, false, false, {});
-    });
-    t_load.join();
-    t_comp.join();
-    CHECK(comp_res.ok);
-    CHECK(comp_res.variant_key == race_key);
-    if (load_res.ok) {
-      CHECK(load_res.variant_key == race_key);
-      CHECK(load_res.dxbc == comp_res.dxbc);
+    for (uint32_t iter = 0u; iter < 8u; ++iter) {
+      const ParsedGuestShader race_ps = MakeDistinctSyntheticPs(7u + iter);
+      const Sha256Digest race_key = ComputeVariantKey(race_ps, nullptr, 0u, false, false, {}, true);
+      std::barrier gate(2);
+      CompiledTier2Shader load_res;
+      CompiledTier2Shader comp_res;
+      std::thread t_load([&]() {
+        gate.arrive_and_wait();
+        load_res = race_cache.LoadCachedByDigest(race_key, XenosShaderStage::kPixel,
+                                                 ShaderFormatKind::kDxbc);
+      });
+      std::thread t_comp([&]() {
+        gate.arrive_and_wait();
+        comp_res = race_cache.GetOrCompile(race_ps, nullptr, 0u, false, false, {});
+      });
+      t_load.join();
+      t_comp.join();
+      CHECK(comp_res.ok);
+      CHECK(comp_res.variant_key == race_key);
+      if (load_res.ok) {
+        CHECK(load_res.variant_key == race_key);
+        CHECK(load_res.dxbc == comp_res.dxbc);
+      }
     }
   }
 

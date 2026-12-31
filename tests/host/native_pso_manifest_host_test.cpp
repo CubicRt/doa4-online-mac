@@ -266,7 +266,7 @@ void TestContentKeyHashAndEquality() {
   check_mutation([](auto& k) { k.rast_key.enable_depth_clip = true; });
   check_mutation([](auto& k) { k.topology = NativePrimTopology::kLineList; });
   check_mutation([](auto& k) { k.slope_bias_scale = 2u; });
-  check_mutation([](auto& k) { k.main_depth_kind = 2u; });
+  check_mutation([](auto& k) { k.main_depth_kind = 0u; });
 
   std::unordered_set<Tier2PipelineContentKey, Tier2PipelineContentKeyHash> set;
   CHECK(set.insert(base).second);
@@ -282,8 +282,14 @@ void TestRoundTripNormalizationDedupAndCap() {
 
   const std::filesystem::path nested_path = tmp_root / "sub" / "pipelines_dxbc.bin";
 
-  // Empty path rejected; LoadPipelineManifest clears out_entries on entry and error.
+  // Empty and trailing-separator directory paths rejected; LoadPipelineManifest clears out_entries.
   CHECK(!SavePipelineManifest({}, {}));
+  {
+    const std::filesystem::path dir_only = tmp_root / "dir_only" / "";
+    CHECK(!dir_only.has_filename());
+    CHECK(!SavePipelineManifest(dir_only, {}));
+    CHECK(!std::filesystem::exists(tmp_root / "dir_only"));
+  }
   {
     std::vector<Tier2PipelineContentKey> out = {MakeRichKey(1u)};
     CHECK(!LoadPipelineManifest({}, out));
@@ -301,6 +307,40 @@ void TestRoundTripNormalizationDedupAndCap() {
     std::vector<Tier2PipelineContentKey> out = {MakeRichKey(1u)};
     CHECK(LoadPipelineManifest(nested_path, out));
     CHECK(out.empty());
+  }
+
+  // Bare relative filename (empty parent_path) round-trips cleanly.
+  {
+    struct ScopedCwd {
+      std::filesystem::path prev;
+      explicit ScopedCwd(const std::filesystem::path& target) {
+        std::error_code cwd_ec;
+        prev = std::filesystem::current_path(cwd_ec);
+        if (!cwd_ec) {
+          std::filesystem::current_path(target, cwd_ec);
+        }
+      }
+      ~ScopedCwd() {
+        if (!prev.empty()) {
+          std::error_code cwd_ec;
+          std::filesystem::current_path(prev, cwd_ec);
+        }
+      }
+    };
+    const std::filesystem::path bare_dir = tmp_root / "bare_cwd";
+    std::filesystem::create_directories(bare_dir, ec);
+    const Tier2PipelineContentKey bare_entry = MakeRichKey(55u);
+    {
+      ScopedCwd cwd_guard(bare_dir);
+      const std::filesystem::path bare_name("bare_pipelines.bin");
+      CHECK(bare_name.parent_path().empty());
+      CHECK(bare_name.has_filename());
+      CHECK(SavePipelineManifest(bare_name, {bare_entry}));
+      std::vector<Tier2PipelineContentKey> bare_loaded;
+      CHECK(LoadPipelineManifest(bare_name, bare_loaded));
+      CHECK(bare_loaded.size() == 1u && bare_loaded[0] == bare_entry);
+    }
+    CHECK(std::filesystem::exists(bare_dir / "bare_pipelines.bin"));
   }
 
   // Round-trip covering kDiskCache, kDummyDepth, and kTier1Override entries.
@@ -334,6 +374,7 @@ void TestRoundTripNormalizationDedupAndCap() {
   e_dummy_clean.blend_key = NativeBlendKey{};
   e_dummy_clean.rast_key.depth_bias_constant_bits = 0u;
   e_dummy_clean.rast_key.slope_scale_depth_bias_bits = 0u;
+  e_dummy_clean.slope_bias_scale = 1u;  // Normalizes to 1 when !enable_depth_bias.
 
   Tier2PipelineContentKey e_tier1{};
   e_tier1.vs_source = PipelineShaderSource::kTier1Override;
@@ -346,13 +387,19 @@ void TestRoundTripNormalizationDedupAndCap() {
   e_tier1.depth_fmt = 88;  // Must normalize to 0 because !has_depth.
   e_tier1.ds_key.enable_depth_test = true;
   e_tier1.ds_key.depth_func = 2u;
+  e_tier1.rast_key.enable_depth_bias = true;
+  e_tier1.rast_key.depth_bias_constant_bits = 0x80000000u;      // -0.0f -> 0u
+  e_tier1.rast_key.slope_scale_depth_bias_bits = 0x80000000u;   // -0.0f -> 0u
   e_tier1.topology = NativePrimTopology::kPointList;
-  e_tier1.slope_bias_scale = 1u;
-  e_tier1.main_depth_kind = 2u;
+  e_tier1.slope_bias_scale = 6u;  // Normalizes to 1 because !has_depth.
+  e_tier1.main_depth_kind = 1u;
 
   Tier2PipelineContentKey e_tier1_clean = e_tier1;
   e_tier1_clean.depth_fmt = 0;
   e_tier1_clean.ds_key = Tier2DepthStencilKey{};
+  e_tier1_clean.rast_key.depth_bias_constant_bits = 0u;
+  e_tier1_clean.rast_key.slope_scale_depth_bias_bits = 0u;
+  e_tier1_clean.slope_bias_scale = 1u;
 
   // Include duplicates (both exact and post-normalization) to verify dedup + order preservation.
   const std::vector<Tier2PipelineContentKey> in_entries = {
@@ -412,6 +459,11 @@ void TestRoundTripNormalizationDedupAndCap() {
   {
     Tier2PipelineContentKey bad = e_disk;
     bad.slope_bias_scale = 9u;
+    CHECK(!SavePipelineManifest(nested_path, {bad}));
+  }
+  {
+    Tier2PipelineContentKey bad = e_disk;
+    bad.main_depth_kind = 2u;
     CHECK(!SavePipelineManifest(nested_path, {bad}));
   }
   {
@@ -622,7 +674,13 @@ void TestCorruptionAndValidationRejections() {
     expect_fail(bad);
   }
 
-  // Invalid main_depth_kind (3).
+  // Invalid main_depth_kind (2 and 3; NativeDepthFormatKind only defines 0 and 1).
+  {
+    std::vector<uint8_t> bad = valid_raw;
+    bad[rec + 105u] = 2u;
+    PatchManifestCrc(bad);
+    expect_fail(bad);
+  }
   {
     std::vector<uint8_t> bad = valid_raw;
     bad[rec + 105u] = 3u;
