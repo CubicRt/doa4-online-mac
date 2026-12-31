@@ -125,6 +125,8 @@ void CapturePhotoAutofocusReadback(uint8_t* base);
 void CapturePhotoFocusDepthReadback(uint8_t* base);
 void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_buffer_addr = 0u);
 struct CaptureTelemetry {
+  static constexpr uint64_t kUntileSpikeThresholdUs = 8000u;
+
   uint64_t stream_vb_hits = 0u;
   uint64_t stream_vb_promotions = 0u;
   uint64_t stream_vb_demotions = 0u;
@@ -139,12 +141,33 @@ struct CaptureTelemetry {
   uint64_t destroy_tex_evicts = 0u;
   uint64_t destroy_rt_evicts = 0u;
   uint64_t untile_us_total = 0u;
+  uint64_t max_frame_untile_us = 0u;
+  uint64_t untile_spikes_gt8ms = 0u;
+  uint64_t max_frame_drain_us = 0u;
+  uint64_t max_frame_tex_uploads = 0u;
   uint64_t const_pool_bytes_total = 0u;
   uint64_t inline_vb_bytes_total = 0u;
   uint64_t capture_frames = 0u;
   uint64_t page_cache_hits = 0u;
   uint64_t page_cache_misses = 0u;
   uint64_t page_cache_uncacheable = 0u;
+
+  constexpr void CommitFrameSpikes(uint64_t frame_untile_us,
+                                   uint64_t frame_drain_us,
+                                   uint64_t frame_tex_uploads) noexcept {
+    if (frame_untile_us > max_frame_untile_us) {
+      max_frame_untile_us = frame_untile_us;
+    }
+    if (frame_untile_us >= kUntileSpikeThresholdUs) {
+      untile_spikes_gt8ms += 1u;
+    }
+    if (frame_drain_us > max_frame_drain_us) {
+      max_frame_drain_us = frame_drain_us;
+    }
+    if (frame_tex_uploads > max_frame_tex_uploads) {
+      max_frame_tex_uploads = frame_tex_uploads;
+    }
+  }
 
   constexpr void Accumulate(const CaptureTelemetry& other) noexcept {
     stream_vb_hits += other.stream_vb_hits;
@@ -165,6 +188,16 @@ struct CaptureTelemetry {
     destroy_tex_evicts += other.destroy_tex_evicts;
     destroy_rt_evicts += other.destroy_rt_evicts;
     untile_us_total += other.untile_us_total;
+    if (other.max_frame_untile_us > max_frame_untile_us) {
+      max_frame_untile_us = other.max_frame_untile_us;
+    }
+    untile_spikes_gt8ms += other.untile_spikes_gt8ms;
+    if (other.max_frame_drain_us > max_frame_drain_us) {
+      max_frame_drain_us = other.max_frame_drain_us;
+    }
+    if (other.max_frame_tex_uploads > max_frame_tex_uploads) {
+      max_frame_tex_uploads = other.max_frame_tex_uploads;
+    }
     const_pool_bytes_total += other.const_pool_bytes_total;
     inline_vb_bytes_total += other.inline_vb_bytes_total;
     capture_frames += other.capture_frames;

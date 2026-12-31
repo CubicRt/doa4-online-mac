@@ -67,10 +67,16 @@ class Doa4NativeBackend {
     uint64_t blit_cpu_us_total = 0;
     uint64_t exec_max_us = 0;
     uint64_t exec_spikes_gt16ms = 0;
+    uint64_t upload_us_total = 0;
+    uint64_t pso_pre_us_total = 0;
+    uint64_t max_frame_upload_us = 0;
+    uint64_t max_frame_pso_pre_us = 0;
     uint64_t precompile_us = 0;
     uint64_t create_shader_us = 0;
     uint64_t create_pso_us = 0;
     uint64_t psos_created = 0;
+    uint64_t worst_frame_upload_us = 0;
+    uint64_t worst_frame_pso_pre_us = 0;
     uint64_t worst_frame_precompile_us = 0;
     uint64_t worst_frame_shader_us = 0;
     uint64_t worst_frame_pso_us = 0;
@@ -632,6 +638,8 @@ class Doa4NativeBackend {
   BackendEvictionFeedback evicted_feedback_{};
 
   Stats stats_{};
+  uint64_t cur_frame_upload_us_ = 0;
+  uint64_t cur_frame_pso_pre_us_ = 0;
   uint64_t cur_frame_precompile_us_ = 0;
   uint64_t cur_frame_shader_us_ = 0;
   uint64_t cur_frame_pso_us_ = 0;

@@ -403,6 +403,9 @@ struct CaptureState {
   bool fur_filter_active = false;
   int32_t fur_filter_mode = 2;
   uint32_t fur_shell_index = 0u;
+  uint64_t cur_frame_untile_us = 0u;
+  uint64_t cur_frame_drain_us = 0u;
+  uint64_t cur_frame_tex_uploads = 0u;
   CaptureTelemetry telemetry{};
 };
 
@@ -1159,7 +1162,12 @@ bool DecodeGuestTextureTimedLocked(CaptureState& state,
                       std::chrono::steady_clock::now() - t0)
                       .count();
   if (dt > 0) {
-    state.telemetry.untile_us_total += static_cast<uint64_t>(dt);
+    const uint64_t us = static_cast<uint64_t>(dt);
+    state.telemetry.untile_us_total += us;
+    state.cur_frame_untile_us += us;
+  }
+  if (ok) {
+    state.cur_frame_tex_uploads += 1u;
   }
   return ok;
 }
@@ -1644,13 +1652,30 @@ void DrainPhysicalWriteWatchesLocked(CaptureState& state) {
     return;
   }
   PhysicalDirtyPageTracker& tracker = drv->WriteTracker();
-  if (tracker.DirtyGen() != state.last_write_dirty_gen &&
+  const bool check_dirty = tracker.DirtyGen() != state.last_write_dirty_gen;
+  const bool check_soft = tracker.SoftDirtyGen() != state.last_soft_dirty_gen;
+  if (!check_dirty && !check_soft) {
+    return;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  bool drained_any = false;
+  if (check_dirty &&
       tracker.DrainDirtyPages(state.last_write_dirty_gen, state.dirty_watch_ranges_scratch)) {
     ApplyDirtyWatchRangesLocked(state, state.dirty_watch_ranges_scratch, true);
+    drained_any = true;
   }
   if (tracker.SoftDirtyGen() != state.last_soft_dirty_gen &&
       tracker.DrainSoftDirtyPages(state.last_soft_dirty_gen, state.dirty_watch_ranges_scratch)) {
     ApplyDirtyWatchRangesLocked(state, state.dirty_watch_ranges_scratch, false);
+    drained_any = true;
+  }
+  if (drained_any) {
+    const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+    if (dt > 0) {
+      state.cur_frame_drain_us += static_cast<uint64_t>(dt);
+    }
   }
 }
 
@@ -3789,6 +3814,13 @@ void CaptureSubmitSwap(uint8_t* base, bool gpu_discard_active, uint32_t front_bu
       state.pending_post_evict_ib_phys.clear();
       state.pending_post_evict_rt_addrs.clear();
     }
+    if (!effective_discard) {
+      state.telemetry.CommitFrameSpikes(state.cur_frame_untile_us, state.cur_frame_drain_us,
+                                        state.cur_frame_tex_uploads);
+    }
+    state.cur_frame_untile_us = 0u;
+    state.cur_frame_drain_us = 0u;
+    state.cur_frame_tex_uploads = 0u;
     bundle.cmds = std::move(state.current_frame);
     bundle.cmds.front_buffer_addr = front_buffer_addr;
     bundle.d3d = std::move(state.current_d3d);
@@ -4044,6 +4076,9 @@ void CaptureReset() {
   ResetSuppressionStateLocked(state);
   RefreshLowSpecOptionsSnapshot();
   state.telemetry = {};
+  state.cur_frame_untile_us = 0u;
+  state.cur_frame_drain_us = 0u;
+  state.cur_frame_tex_uploads = 0u;
   g_capture_tex_failed.store(0u, std::memory_order_relaxed);
   g_capture_tex_fail_logged.store(0u, std::memory_order_relaxed);
 }

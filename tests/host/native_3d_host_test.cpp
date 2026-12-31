@@ -1739,8 +1739,25 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   CHECK(bad_win.RecordSample(1000001000LL, 1000u, 1u, 1u));
   CHECK(bad_win.Snapshot().window_frames == 3u);
 
-  // CaptureTelemetry::Accumulate sums counters and takes max of max_dirty_vb_bytes
-  // and max_stream_vb_midframe_mut_bytes.
+  // Slow-frame log policy: >= 25 ms threshold, capped at 32 logs per session.
+  using doa4::native_render::kMaxSlowFrameLogs;
+  using doa4::native_render::kSlowFrameLogThresholdUs;
+  using doa4::native_render::ShouldLogSlowFrame;
+  static_assert(kSlowFrameLogThresholdUs == 25000u);
+  static_assert(kMaxSlowFrameLogs == 32u);
+  static_assert(!ShouldLogSlowFrame(0u, 0u));
+  static_assert(!ShouldLogSlowFrame(24999u, 0u));
+  static_assert(ShouldLogSlowFrame(25000u, 0u));
+  static_assert(ShouldLogSlowFrame(25000u, 31u));
+  static_assert(!ShouldLogSlowFrame(25000u, 32u));
+  static_assert(!ShouldLogSlowFrame(500000u, 32u));
+  CHECK(!ShouldLogSlowFrame(24999u, 0u));
+  CHECK(ShouldLogSlowFrame(25000u, 0u));
+  CHECK(ShouldLogSlowFrame(100000u, 31u));
+  CHECK(!ShouldLogSlowFrame(100000u, 32u));
+  CHECK(!ShouldLogSlowFrame(100000u, 33u));
+
+  // CaptureTelemetry::Accumulate sums counters and takes max of peak gauges.
   CaptureTelemetry a{};
   a.stream_vb_hits = 10u;
   a.stream_vb_promotions = 2u;
@@ -1759,6 +1776,10 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   a.const_pool_bytes_total = 40960u;
   a.inline_vb_bytes_total = 81920u;
   a.capture_frames = 100u;
+  a.max_frame_untile_us = 12000u;
+  a.untile_spikes_gt8ms = 3u;
+  a.max_frame_drain_us = 4500u;
+  a.max_frame_tex_uploads = 24u;
 
   CaptureTelemetry b{};
   b.stream_vb_hits = 20u;
@@ -1778,6 +1799,10 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   b.const_pool_bytes_total = 10240u;
   b.inline_vb_bytes_total = 20480u;
   b.capture_frames = 50u;
+  b.max_frame_untile_us = 9000u;  // smaller than a -> keep a's max
+  b.untile_spikes_gt8ms = 2u;
+  b.max_frame_drain_us = 1500u;  // smaller than a -> keep a's max
+  b.max_frame_tex_uploads = 10u;  // smaller than a -> keep a's max
 
   a.Accumulate(b);
   CHECK(a.stream_vb_hits == 30u);
@@ -1797,13 +1822,52 @@ void TestNativeFrameTimingWindowAndTelemetryHelpers() {
   CHECK(a.const_pool_bytes_total == 51200u);
   CHECK(a.inline_vb_bytes_total == 102400u);
   CHECK(a.capture_frames == 150u);
+  CHECK(a.max_frame_untile_us == 12000u);
+  CHECK(a.untile_spikes_gt8ms == 5u);
+  CHECK(a.max_frame_drain_us == 4500u);
+  CHECK(a.max_frame_tex_uploads == 24u);
 
   CaptureTelemetry c{};
   c.max_dirty_vb_bytes = 1048576u;  // larger than a -> update max
   c.max_stream_vb_midframe_mut_bytes = 65536u;
+  c.max_frame_untile_us = 21000u;
+  c.untile_spikes_gt8ms = 4u;
+  c.max_frame_drain_us = 7700u;
+  c.max_frame_tex_uploads = 48u;
   a.Accumulate(c);
   CHECK(a.max_dirty_vb_bytes == 1048576u);
   CHECK(a.max_stream_vb_midframe_mut_bytes == 65536u);
+  CHECK(a.max_frame_untile_us == 21000u);
+  CHECK(a.untile_spikes_gt8ms == 9u);
+  CHECK(a.max_frame_drain_us == 7700u);
+  CHECK(a.max_frame_tex_uploads == 48u);
+
+  // CaptureTelemetry::CommitFrameSpikes updates per-frame peaks and >= 8 ms untile spike count.
+  static_assert(CaptureTelemetry::kUntileSpikeThresholdUs == 8000u);
+  CaptureTelemetry spikes{};
+  spikes.CommitFrameSpikes(7999u, 1200u, 4u);
+  CHECK(spikes.max_frame_untile_us == 7999u);
+  CHECK(spikes.untile_spikes_gt8ms == 0u);
+  CHECK(spikes.max_frame_drain_us == 1200u);
+  CHECK(spikes.max_frame_tex_uploads == 4u);
+
+  spikes.CommitFrameSpikes(8000u, 500u, 12u);
+  CHECK(spikes.max_frame_untile_us == 8000u);
+  CHECK(spikes.untile_spikes_gt8ms == 1u);
+  CHECK(spikes.max_frame_drain_us == 1200u);
+  CHECK(spikes.max_frame_tex_uploads == 12u);
+
+  spikes.CommitFrameSpikes(15250u, 3400u, 2u);
+  CHECK(spikes.max_frame_untile_us == 15250u);
+  CHECK(spikes.untile_spikes_gt8ms == 2u);
+  CHECK(spikes.max_frame_drain_us == 3400u);
+  CHECK(spikes.max_frame_tex_uploads == 12u);
+
+  spikes.CommitFrameSpikes(0u, 0u, 0u);
+  CHECK(spikes.max_frame_untile_us == 15250u);
+  CHECK(spikes.untile_spikes_gt8ms == 2u);
+  CHECK(spikes.max_frame_drain_us == 3400u);
+  CHECK(spikes.max_frame_tex_uploads == 12u);
 }
 
 void TestPhysicalDirtyPageTrackerSoftWatch() {

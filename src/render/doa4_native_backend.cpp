@@ -2705,6 +2705,15 @@ void Doa4NativeBackend::Shutdown() {
   render_w_ = 0u;
   render_h_ = 0u;
   stats_ = {};
+  cur_frame_upload_us_ = 0u;
+  cur_frame_pso_pre_us_ = 0u;
+  cur_frame_precompile_us_ = 0u;
+  cur_frame_shader_us_ = 0u;
+  cur_frame_pso_us_ = 0u;
+  cur_frame_ps_jobs_ = 0u;
+  cur_frame_vs_jobs_ = 0u;
+  cur_frame_psos_created_ = 0u;
+  logged_slow_frames_ = 0u;
   is_d3d12_ = false;
   shader_format_ = ShaderFormatKind::kDxbc;
   device_ = nullptr;
@@ -4135,6 +4144,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 
   const auto exec_t0 = std::chrono::steady_clock::now();
   const uint64_t current_frame = stats_.frames_executed + 1u;
+  cur_frame_upload_us_ = 0u;
+  cur_frame_pso_pre_us_ = 0u;
   cur_frame_precompile_us_ = 0u;
   cur_frame_shader_us_ = 0u;
   cur_frame_pso_us_ = 0u;
@@ -4173,6 +4184,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   uint32_t inline_3d_vb_valid_bytes = 0u;
 
   if (need_tex_uploads || need_vtx_upload || need_buf_uploads) {
+    const auto upload_t0 = std::chrono::steady_clock::now();
     struct PlannedTexSlice {
       uint64_t key = 0u;
       uint32_t phys_addr = 0u;
@@ -4884,6 +4896,9 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         }
       }
     }
+    const uint64_t upload_us = ElapsedUs(upload_t0);
+    stats_.upload_us_total += upload_us;
+    cur_frame_upload_us_ += upload_us;
   }
 
   if (frame.Empty() && d3d.Empty()) {
@@ -4895,6 +4910,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     }
     post_evictions.clear();
     DrainPendingShaderEvictions();
+    if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
+      stats_.max_frame_upload_us = cur_frame_upload_us_;
+    }
+    if (cur_frame_pso_pre_us_ > stats_.max_frame_pso_pre_us) {
+      stats_.max_frame_pso_pre_us = cur_frame_pso_pre_us_;
+    }
     const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                   std::chrono::steady_clock::now() - exec_t0)
                                   .count();
@@ -4903,6 +4924,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       stats_.exec_cpu_us_total += us;
       if (us > stats_.exec_max_us) {
         stats_.exec_max_us = us;
+        stats_.worst_frame_upload_us = cur_frame_upload_us_;
+        stats_.worst_frame_pso_pre_us = cur_frame_pso_pre_us_;
         stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
         stats_.worst_frame_shader_us = cur_frame_shader_us_;
         stats_.worst_frame_pso_us = cur_frame_pso_us_;
@@ -4924,7 +4947,13 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     exec_guest_shaders_version_ = guest_shaders_version_.load(std::memory_order_relaxed);
   }
 
-  PrecompileFramePipelines(frame, d3d);
+  {
+    const auto pso_pre_t0 = std::chrono::steady_clock::now();
+    PrecompileFramePipelines(frame, d3d);
+    const uint64_t pso_pre_us = ElapsedUs(pso_pre_t0);
+    stats_.pso_pre_us_total += pso_pre_us;
+    cur_frame_pso_pre_us_ += pso_pre_us;
+  }
 
   // Exact dead-pass pre-scan for depth resolves: record every depth_alias address actually
   // sampled by a 3D draw in this frame so unused full-res D24S8->R32F depth resolves (e.g., when
@@ -6452,6 +6481,12 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     present_alias_addr_ = 0u;
   }
   stats_.frames_executed = current_frame;
+  if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
+    stats_.max_frame_upload_us = cur_frame_upload_us_;
+  }
+  if (cur_frame_pso_pre_us_ > stats_.max_frame_pso_pre_us) {
+    stats_.max_frame_pso_pre_us = cur_frame_pso_pre_us_;
+  }
   const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                 std::chrono::steady_clock::now() - exec_t0)
                                 .count();
@@ -6460,6 +6495,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     stats_.exec_cpu_us_total += us;
     if (us > stats_.exec_max_us) {
       stats_.exec_max_us = us;
+      stats_.worst_frame_upload_us = cur_frame_upload_us_;
+      stats_.worst_frame_pso_pre_us = cur_frame_pso_pre_us_;
       stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
       stats_.worst_frame_shader_us = cur_frame_shader_us_;
       stats_.worst_frame_pso_us = cur_frame_pso_us_;
@@ -6467,16 +6504,18 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     if (us >= kFrameSpikeThresholdUs) {
       stats_.exec_spikes_gt16ms += 1u;
     }
-    if (us >= 100000u && logged_slow_frames_ < 16u) {
+    if (ShouldLogSlowFrame(us, logged_slow_frames_)) {
       logged_slow_frames_ += 1u;
       const NativeShaderCacheStats sc_now = shader_cache_.GetStats();
       REXLOG_INFO(
-          "[doa4][NATIVE] slow frame {}: exec_ms={:.2f} pre_ms={:.2f}(ps_jobs={} vs_jobs={}) "
-          "sh_ms={:.2f} pso_ms={:.2f}(+{}) cache_delta_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f} "
-          "hit:+{} miss:+{}",
+          "[doa4][NATIVE] slow frame {}: exec_ms={:.2f} upload_ms={:.2f} "
+          "pre_ms={:.2f}(ps_jobs={} vs_jobs={}) pso_pre_ms={:.2f} sh_ms={:.2f} pso_ms={:.2f}(+{}) "
+          "cache_delta_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f} hit:+{} miss:+{}",
           current_frame, static_cast<double>(us) * 1e-3,
+          static_cast<double>(cur_frame_upload_us_) * 1e-3,
           static_cast<double>(cur_frame_precompile_us_) * 1e-3, cur_frame_ps_jobs_,
-          cur_frame_vs_jobs_, static_cast<double>(cur_frame_shader_us_) * 1e-3,
+          cur_frame_vs_jobs_, static_cast<double>(cur_frame_pso_pre_us_) * 1e-3,
+          static_cast<double>(cur_frame_shader_us_) * 1e-3,
           static_cast<double>(cur_frame_pso_us_) * 1e-3, cur_frame_psos_created_,
           static_cast<double>(sc_now.translate_us - frame_sc_start.translate_us) * 1e-3,
           static_cast<double>(sc_now.compile_us - frame_sc_start.compile_us) * 1e-3,

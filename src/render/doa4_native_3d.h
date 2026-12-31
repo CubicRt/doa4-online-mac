@@ -1871,6 +1871,13 @@ constexpr double ComputeNativeAvgKbPerFrame(uint64_t total_bytes, uint64_t frame
   return static_cast<double>(total_bytes) / (static_cast<double>(frames) * 1024.0);
 }
 
+inline constexpr uint64_t kSlowFrameLogThresholdUs = 25000u;
+inline constexpr uint32_t kMaxSlowFrameLogs = 32u;
+
+constexpr bool ShouldLogSlowFrame(uint64_t exec_us, uint32_t logged_count) noexcept {
+  return exec_us >= kSlowFrameLogThresholdUs && logged_count < kMaxSlowFrameLogs;
+}
+
 struct NativeTimingWindowSnapshot {
   double gpu_thread_cpu_ms = 0.0;
   double window_seconds = 0.0;

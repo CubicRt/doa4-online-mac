@@ -732,7 +732,7 @@ void TestIrreducibleOptLevel0Fallback() {
 }
 
 void TestLargeHlslFastCompileThreshold() {
-  // Build a straight-line VS (no CF state machine) whose translated HLSL exceeds the 8 KiB
+  // Build a straight-line VS (no CF state machine) whose translated HLSL exceeds the 2 KiB
   // fast-compile threshold so GetOrCompile takes the SKIP_OPTIMIZATION path.
   auto make_alu_add = [](uint32_t dst_reg, uint32_t s0_reg, uint32_t s1_reg) {
     RawInstr ins;

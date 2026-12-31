@@ -1471,9 +1471,17 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     const double pre_ms = static_cast<double>(stats.precompile_us) * 1e-3;
     const double create_sh_ms = static_cast<double>(stats.create_shader_us) * 1e-3;
     const double create_pso_ms = static_cast<double>(stats.create_pso_us) * 1e-3;
+    const double upload_ms = static_cast<double>(stats.upload_us_total) * 1e-3;
+    const double max_upload_ms = static_cast<double>(stats.max_frame_upload_us) * 1e-3;
+    const double pso_pre_ms = static_cast<double>(stats.pso_pre_us_total) * 1e-3;
+    const double max_pso_pre_ms = static_cast<double>(stats.max_frame_pso_pre_us) * 1e-3;
+    const double wf_upload_ms = static_cast<double>(stats.worst_frame_upload_us) * 1e-3;
+    const double wf_pso_pre_ms = static_cast<double>(stats.worst_frame_pso_pre_us) * 1e-3;
     const double wf_pre_ms = static_cast<double>(stats.worst_frame_precompile_us) * 1e-3;
     const double wf_sh_ms = static_cast<double>(stats.worst_frame_shader_us) * 1e-3;
     const double wf_pso_ms = static_cast<double>(stats.worst_frame_pso_us) * 1e-3;
+    const double cap_max_untile_ms = static_cast<double>(cap_tel.max_frame_untile_us) * 1e-3;
+    const double cap_max_drain_ms = static_cast<double>(cap_tel.max_frame_drain_us) * 1e-3;
     const double avg_wake_ms =
         diag_wake_samples_ > 0u
             ? (static_cast<double>(diag_wake_us_sum_) / static_cast<double>(diag_wake_samples_)) *
@@ -1501,7 +1509,10 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         "page_cache=hit:{}/miss:{}/unc:{} epoch={} "
         "shader_timing_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f}/hit:{}/miss:{} "
         "backend_timing_ms=pre:{:.1f}/sh:{:.1f}/pso:{:.1f}(n={}) "
-        "worst_frame_ms=pre:{:.2f}/sh:{:.2f}/pso:{:.2f}",
+        "upload_ms={:.1f}(max={:.2f}) pso_pre_ms={:.1f}(max={:.2f}) "
+        "pso_prewarm=built:{}/hit:{} pso_par=batches:{}/n:{} "
+        "worst_frame_ms=upload:{:.2f}/pre:{:.2f}/pso_pre:{:.2f}/sh:{:.2f}/pso:{:.2f} "
+        "cap_max_ms=untile:{:.2f}(gt8={})/drain:{:.2f} max_tex_frame={}",
         exec_cpu_ms, exec_max_ms, stats.exec_spikes_gt16ms, stats.tex_pool_hits, stats.rt_pool_hits,
         untile_ms, watch_arms, soft_hits, write_faults, write_faults_total,
         stats.evictions_tex, stats.evictions_vb, stats.evictions_ib, stats.evictions_rt,
@@ -1515,7 +1526,10 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
         cap_tel.page_cache_uncacheable, CaptureProtectEpoch(),
         sc_tr_ms, sc_cmp_ms, sc_disk_ms, stats.shader_cache.cache_hits,
         stats.shader_cache.cache_misses, pre_ms, create_sh_ms, create_pso_ms, stats.psos_created,
-        wf_pre_ms, wf_sh_ms, wf_pso_ms);
+        upload_ms, max_upload_ms, pso_pre_ms, max_pso_pre_ms, stats.prewarmed_psos_built,
+        stats.prewarmed_pso_hits, stats.parallel_pso_batches, stats.parallel_psos_created,
+        wf_upload_ms, wf_pre_ms, wf_pso_pre_ms, wf_sh_ms, wf_pso_ms, cap_max_untile_ms,
+        cap_tel.untile_spikes_gt8ms, cap_max_drain_ms, cap_tel.max_frame_tex_uploads);
     backend_.Shutdown();
     for (const auto& [tex, info] : overlay_textures_) {
       (void)info;
