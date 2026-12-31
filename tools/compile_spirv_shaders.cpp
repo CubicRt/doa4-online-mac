@@ -1,5 +1,9 @@
-// Build-time Tier 1 GLSL 450 -> SPIR-V 1.0 header generator using vendored glslang.
-// Emits a deterministic C++ header with alignas(4) uint8_t byte arrays (zero external Vulkan SDK).
+// Build-time Tier 1 GLSL 450 -> SPIR-V 1.0 (and optional MSL 2.2) header generator using vendored
+// glslang and SPIRV-Cross.
+// Emits deterministic C++ headers with uint8_t byte arrays (zero external Vulkan SDK or DXC).
+
+#include "render/doa4_native_msl.h"
+#include "render/doa4_native_ucode_hlsl.h"
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
@@ -22,25 +26,28 @@ constexpr size_t kBytesPerLine = 12u;
 struct ShaderSpec {
   const char* filename;
   EShLanguage stage;
-  const char* symbol;
+  const char* spv_symbol;
+  const char* msl_symbol;
+  uint32_t num_samplers;
+  uint32_t num_uniform_buffers;
 };
 
 constexpr ShaderSpec kShaders[] = {
-    {"blit_2d.vert", EShLangVertex, "kBlit2dVsSpv"},
-    {"blit_untextured.frag", EShLangFragment, "kBlitUntexturedPsSpv"},
-    {"blit_textured.frag", EShLangFragment, "kBlitTexturedPsSpv"},
-    {"blit_paletted.frag", EShLangFragment, "kBlitPalettedPsSpv"},
-    {"yuv_video.frag", EShLangFragment, "kYuvVideoPsSpv"},
-    {"dummy_depth.frag", EShLangFragment, "kDummyDepthPsSpv"},
-    {"depth_resolve.frag", EShLangFragment, "kDepthResolvePsSpv"},
-    {"clear_rect.vert", EShLangVertex, "kClearRectVsSpv"},
-    {"clear_rect.frag", EShLangFragment, "kClearRectPsSpv"},
-    {"fxaa_present.frag", EShLangFragment, "kFxaaPresentPsSpv"},
-    {"tier1_blur12.frag", EShLangFragment, "kTier1Blur12PsSpv"},
-    {"tier1_blur4.frag", EShLangFragment, "kTier1Blur4PsSpv"},
-    {"tier1_dof_composite.frag", EShLangFragment, "kTier1DofCompositePsSpv"},
-    {"tier1_copy_rgba.frag", EShLangFragment, "kTier1CopyRgbaPsSpv"},
-    {"tier1_brightpass.frag", EShLangFragment, "kTier1BrightpassPsSpv"},
+    {"blit_2d.vert", EShLangVertex, "kBlit2dVsSpv", "kBlit2dVsMsl", 0u, 1u},
+    {"blit_untextured.frag", EShLangFragment, "kBlitUntexturedPsSpv", "kBlitUntexturedPsMsl", 0u, 1u},
+    {"blit_textured.frag", EShLangFragment, "kBlitTexturedPsSpv", "kBlitTexturedPsMsl", 2u, 1u},
+    {"blit_paletted.frag", EShLangFragment, "kBlitPalettedPsSpv", "kBlitPalettedPsMsl", 2u, 1u},
+    {"yuv_video.frag", EShLangFragment, "kYuvVideoPsSpv", "kYuvVideoPsMsl", 3u, 0u},
+    {"dummy_depth.frag", EShLangFragment, "kDummyDepthPsSpv", "kDummyDepthPsMsl", 0u, 0u},
+    {"depth_resolve.frag", EShLangFragment, "kDepthResolvePsSpv", "kDepthResolvePsMsl", 1u, 0u},
+    {"clear_rect.vert", EShLangVertex, "kClearRectVsSpv", "kClearRectVsMsl", 0u, 1u},
+    {"clear_rect.frag", EShLangFragment, "kClearRectPsSpv", "kClearRectPsMsl", 0u, 1u},
+    {"fxaa_present.frag", EShLangFragment, "kFxaaPresentPsSpv", "kFxaaPresentPsMsl", 2u, 1u},
+    {"tier1_blur12.frag", EShLangFragment, "kTier1Blur12PsSpv", "kTier1Blur12PsMsl", 1u, 2u},
+    {"tier1_blur4.frag", EShLangFragment, "kTier1Blur4PsSpv", "kTier1Blur4PsMsl", 1u, 2u},
+    {"tier1_dof_composite.frag", EShLangFragment, "kTier1DofCompositePsSpv", "kTier1DofCompositePsMsl", 3u, 2u},
+    {"tier1_copy_rgba.frag", EShLangFragment, "kTier1CopyRgbaPsSpv", "kTier1CopyRgbaPsMsl", 1u, 2u},
+    {"tier1_brightpass.frag", EShLangFragment, "kTier1BrightpassPsSpv", "kTier1BrightpassPsMsl", 1u, 2u},
 };
 
 constexpr TBuiltInResource kDefaultBuiltInResource = {
@@ -266,7 +273,7 @@ bool CompileShader(const std::filesystem::path& shader_dir,
   return true;
 }
 
-void AppendByteArray(std::string& out, const char* symbol, const std::vector<uint32_t>& words) {
+std::vector<uint8_t> WordsToLittleEndianBytes(const std::vector<uint32_t>& words) {
   std::vector<uint8_t> bytes;
   bytes.reserve(words.size() * 4u);
   for (uint32_t w : words) {
@@ -275,7 +282,14 @@ void AppendByteArray(std::string& out, const char* symbol, const std::vector<uin
     bytes.push_back(static_cast<uint8_t>((w >> 16u) & 0xFFu));
     bytes.push_back(static_cast<uint8_t>((w >> 24u) & 0xFFu));
   }
-  out += "alignas(4) inline constexpr uint8_t ";
+  return bytes;
+}
+
+void AppendByteArray(std::string& out,
+                     const char* decl_prefix,
+                     const char* symbol,
+                     const std::vector<uint8_t>& bytes) {
+  out += decl_prefix;
   out += symbol;
   out += "[] = {\n";
   char buf[8];
@@ -320,20 +334,23 @@ bool WriteIfChanged(const std::filesystem::path& out_path, const std::string& co
 int main(int argc, char** argv) {
   std::filesystem::path shader_dir;
   std::filesystem::path out_path;
+  std::filesystem::path msl_out_path;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg(argv[i]);
     if (arg == "--shader-dir" && i + 1 < argc) {
       shader_dir = argv[++i];
     } else if (arg == "--out" && i + 1 < argc) {
       out_path = argv[++i];
+    } else if (arg == "--msl-out" && i + 1 < argc) {
+      msl_out_path = argv[++i];
     } else {
-      std::fprintf(stderr, "Usage: %s --shader-dir <dir> --out <header>\n",
+      std::fprintf(stderr, "Usage: %s --shader-dir <dir> --out <header> [--msl-out <msl_header>]\n",
                    argc > 0 ? argv[0] : "doa4_glsl_to_spv");
       return 1;
     }
   }
   if (shader_dir.empty() || out_path.empty()) {
-    std::fprintf(stderr, "Usage: %s --shader-dir <dir> --out <header>\n",
+    std::fprintf(stderr, "Usage: %s --shader-dir <dir> --out <header> [--msl-out <msl_header>]\n",
                  argc > 0 ? argv[0] : "doa4_glsl_to_spv");
     return 1;
   }
@@ -344,6 +361,11 @@ int main(int argc, char** argv) {
       "#pragma once\n\n"
       "#include <cstdint>\n\n"
       "namespace doa4::native_render::spirv {\n\n";
+  std::string msl_header =
+      "// Generated by tools/compile_spirv_shaders.cpp. Do not edit by hand.\n"
+      "#pragma once\n\n"
+      "#include <cstdint>\n\n"
+      "namespace doa4::native_render::msl {\n\n";
 
   bool ok = true;
   for (const ShaderSpec& spec : kShaders) {
@@ -354,7 +376,22 @@ int main(int argc, char** argv) {
       ok = false;
       break;
     }
-    AppendByteArray(header, spec.symbol, words);
+    const std::vector<uint8_t> spv_bytes = WordsToLittleEndianBytes(words);
+    AppendByteArray(header, "alignas(4) inline constexpr uint8_t ", spec.spv_symbol, spv_bytes);
+    if (!msl_out_path.empty()) {
+      const doa4::native_render::XenosShaderStage stage =
+          (spec.stage == EShLangVertex) ? doa4::native_render::XenosShaderStage::kVertex
+                                        : doa4::native_render::XenosShaderStage::kPixel;
+      std::vector<uint8_t> msl_bytes;
+      if (!doa4::native_render::TranspileSpirvToMsl(spv_bytes.data(), spv_bytes.size(), stage,
+                                                    msl_bytes, error, spec.num_uniform_buffers,
+                                                    spec.num_samplers)) {
+        std::fprintf(stderr, "doa4_glsl_to_spv: %s: %s\n", spec.filename, error.c_str());
+        ok = false;
+        break;
+      }
+      AppendByteArray(msl_header, "inline constexpr uint8_t ", spec.msl_symbol, msl_bytes);
+    }
   }
   glslang::FinalizeProcess();
 
@@ -364,6 +401,12 @@ int main(int argc, char** argv) {
   header += "}  // namespace doa4::native_render::spirv\n";
   if (!WriteIfChanged(out_path, header)) {
     return 1;
+  }
+  if (!msl_out_path.empty()) {
+    msl_header += "}  // namespace doa4::native_render::msl\n";
+    if (!WriteIfChanged(msl_out_path, msl_header)) {
+      return 1;
+    }
   }
   return 0;
 }

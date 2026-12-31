@@ -1,5 +1,5 @@
-// Build-time compiled Tier 1 DXBC (SM5_1) and SPIR-V (GLSL 450) shader accessors and uniform
-// layouts for SDL_GPU.
+// Build-time compiled Tier 1 DXBC (SM5_1), SPIR-V (GLSL 450), and MSL (Metal 2.2) shader accessors
+// and uniform layouts for SDL_GPU.
 #pragma once
 
 #include <cstddef>
@@ -21,6 +21,14 @@
 #define DOA4_NATIVE_HAVE_SPIRV_SHADERS 1
 #else
 #define DOA4_NATIVE_HAVE_SPIRV_SHADERS 0
+#endif
+
+#if defined(DOA4_HAS_NATIVE_MSL_SHADERS) || \
+    (defined(__has_include) && __has_include("doa4_native_shaders_msl.h"))
+#include "doa4_native_shaders_msl.h"
+#define DOA4_NATIVE_HAVE_MSL_SHADERS 1
+#else
+#define DOA4_NATIVE_HAVE_MSL_SHADERS 0
 #endif
 
 namespace doa4::native_render {
@@ -59,6 +67,12 @@ constexpr uint32_t ToSdlDeviceShaderFormats(ShaderFormatKind kind) noexcept {
     return kSdlShaderFormatMsl | kSdlShaderFormatMetallib;
   }
   return ToSdlShaderFormat(kind);
+}
+
+// SDL3 GPU shader entry point name: SPIRV-Cross renames GLSL `main` to `main0` in MSL
+// (matching SDL_gpu_metal.m:856), whereas DXBC and SPIR-V use `main`.
+constexpr const char* ShaderEntrypointName(ShaderFormatKind kind) noexcept {
+  return (kind == ShaderFormatKind::kMsl) ? "main0" : "main";
 }
 
 struct ShaderBytecode {
@@ -106,6 +120,13 @@ inline ShaderBytecode GetTier1VertexShader(ShaderFormatKind format) noexcept {
     return {nullptr, 0u, 0u, 1u};
 #endif
   }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kBlit2dVsMsl, sizeof(msl::kBlit2dVsMsl), 0u, 1u};
+#else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
   if (format == ShaderFormatKind::kDxbc) {
 #if DOA4_NATIVE_HAVE_DXBC_SHADERS
     return {dxbc::kBlit2dVsDxbc, sizeof(dxbc::kBlit2dVsDxbc), 0u, 1u};
@@ -131,6 +152,28 @@ inline ShaderBytecode GetTier1PixelShader(NativeShaderKind kind,
         return {spirv::kBlitPalettedPsSpv, sizeof(spirv::kBlitPalettedPsSpv), 2u, 1u};
       case NativeShaderKind::kYuvVideo:
         return {spirv::kYuvVideoPsSpv, sizeof(spirv::kYuvVideoPsSpv), 3u, 0u};
+      case NativeShaderKind::kUnknown:
+      default:
+        return {nullptr, 0u, 0u, 0u};
+    }
+#else
+    (void)kind;
+    return {nullptr, 0u, 0u, 0u};
+#endif
+  }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    switch (kind) {
+      case NativeShaderKind::kBlitUntextured:
+        return {msl::kBlitUntexturedPsMsl, sizeof(msl::kBlitUntexturedPsMsl), 0u, 1u};
+      case NativeShaderKind::kBlitTextured:
+      case NativeShaderKind::kBlit8Bit:
+      case NativeShaderKind::kBlit8BitScreen:
+        return {msl::kBlitTexturedPsMsl, sizeof(msl::kBlitTexturedPsMsl), 2u, 1u};
+      case NativeShaderKind::kBlitPaletted:
+        return {msl::kBlitPalettedPsMsl, sizeof(msl::kBlitPalettedPsMsl), 2u, 1u};
+      case NativeShaderKind::kYuvVideo:
+        return {msl::kYuvVideoPsMsl, sizeof(msl::kYuvVideoPsMsl), 3u, 0u};
       case NativeShaderKind::kUnknown:
       default:
         return {nullptr, 0u, 0u, 0u};
@@ -174,6 +217,13 @@ inline ShaderBytecode GetTier1DummyDepthPixelShader(ShaderFormatKind format) noe
     return {nullptr, 0u, 0u, 0u};
 #endif
   }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kDummyDepthPsMsl, sizeof(msl::kDummyDepthPsMsl), 0u, 0u};
+#else
+    return {nullptr, 0u, 0u, 0u};
+#endif
+  }
   if (format == ShaderFormatKind::kDxbc) {
 #if DOA4_NATIVE_HAVE_DXBC_SHADERS
     return {dxbc::kDummyDepthPsDxbc, sizeof(dxbc::kDummyDepthPsDxbc), 0u, 0u};
@@ -188,6 +238,13 @@ inline ShaderBytecode GetTier1DepthResolvePixelShader(ShaderFormatKind format) n
   if (format == ShaderFormatKind::kSpirv) {
 #if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     return {spirv::kDepthResolvePsSpv, sizeof(spirv::kDepthResolvePsSpv), 1u, 0u};
+#else
+    return {nullptr, 0u, 1u, 0u};
+#endif
+  }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kDepthResolvePsMsl, sizeof(msl::kDepthResolvePsMsl), 1u, 0u};
 #else
     return {nullptr, 0u, 1u, 0u};
 #endif
@@ -210,6 +267,13 @@ inline ShaderBytecode GetTier1ClearRectVertexShader(ShaderFormatKind format) noe
     return {nullptr, 0u, 0u, 1u};
 #endif
   }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kClearRectVsMsl, sizeof(msl::kClearRectVsMsl), 0u, 1u};
+#else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
   if (format == ShaderFormatKind::kDxbc) {
 #if DOA4_NATIVE_HAVE_DXBC_SHADERS
     return {dxbc::kClearRectVsDxbc, sizeof(dxbc::kClearRectVsDxbc), 0u, 1u};
@@ -224,6 +288,13 @@ inline ShaderBytecode GetTier1ClearRectPixelShader(ShaderFormatKind format) noex
   if (format == ShaderFormatKind::kSpirv) {
 #if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     return {spirv::kClearRectPsSpv, sizeof(spirv::kClearRectPsSpv), 0u, 1u};
+#else
+    return {nullptr, 0u, 0u, 1u};
+#endif
+  }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kClearRectPsMsl, sizeof(msl::kClearRectPsMsl), 0u, 1u};
 #else
     return {nullptr, 0u, 0u, 1u};
 #endif
@@ -246,6 +317,13 @@ inline ShaderBytecode GetTier1FxaaPresentPixelShader(ShaderFormatKind format) no
     return {nullptr, 0u, 2u, 1u};
 #endif
   }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kFxaaPresentPsMsl, sizeof(msl::kFxaaPresentPsMsl), 2u, 1u};
+#else
+    return {nullptr, 0u, 2u, 1u};
+#endif
+  }
   if (format == ShaderFormatKind::kDxbc) {
 #if DOA4_NATIVE_HAVE_DXBC_SHADERS
     return {dxbc::kFxaaPresentPsDxbc, sizeof(dxbc::kFxaaPresentPsDxbc), 2u, 1u};
@@ -260,6 +338,13 @@ inline ShaderBytecode GetTier1Blur12Ps(ShaderFormatKind format) noexcept {
   if (format == ShaderFormatKind::kSpirv) {
 #if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     return {spirv::kTier1Blur12PsSpv, sizeof(spirv::kTier1Blur12PsSpv), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kTier1Blur12PsMsl, sizeof(msl::kTier1Blur12PsMsl), 1u, 2u};
 #else
     return {nullptr, 0u, 1u, 2u};
 #endif
@@ -282,6 +367,13 @@ inline ShaderBytecode GetTier1Blur4Ps(ShaderFormatKind format) noexcept {
     return {nullptr, 0u, 1u, 2u};
 #endif
   }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kTier1Blur4PsMsl, sizeof(msl::kTier1Blur4PsMsl), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
   if (format == ShaderFormatKind::kDxbc) {
 #if DOA4_NATIVE_HAVE_DXBC_SHADERS
     return {dxbc::kTier1Blur4PsDxbc, sizeof(dxbc::kTier1Blur4PsDxbc), 1u, 2u};
@@ -296,6 +388,13 @@ inline ShaderBytecode GetTier1DofCompositePs(ShaderFormatKind format) noexcept {
   if (format == ShaderFormatKind::kSpirv) {
 #if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     return {spirv::kTier1DofCompositePsSpv, sizeof(spirv::kTier1DofCompositePsSpv), 3u, 2u};
+#else
+    return {nullptr, 0u, 3u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kTier1DofCompositePsMsl, sizeof(msl::kTier1DofCompositePsMsl), 3u, 2u};
 #else
     return {nullptr, 0u, 3u, 2u};
 #endif
@@ -318,6 +417,13 @@ inline ShaderBytecode GetTier1CopyRgbaPs(ShaderFormatKind format) noexcept {
     return {nullptr, 0u, 1u, 2u};
 #endif
   }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kTier1CopyRgbaPsMsl, sizeof(msl::kTier1CopyRgbaPsMsl), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
   if (format == ShaderFormatKind::kDxbc) {
 #if DOA4_NATIVE_HAVE_DXBC_SHADERS
     return {dxbc::kTier1CopyRgbaPsDxbc, sizeof(dxbc::kTier1CopyRgbaPsDxbc), 1u, 2u};
@@ -332,6 +438,13 @@ inline ShaderBytecode GetTier1BrightpassPs(ShaderFormatKind format) noexcept {
   if (format == ShaderFormatKind::kSpirv) {
 #if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     return {spirv::kTier1BrightpassPsSpv, sizeof(spirv::kTier1BrightpassPsSpv), 1u, 2u};
+#else
+    return {nullptr, 0u, 1u, 2u};
+#endif
+  }
+  if (format == ShaderFormatKind::kMsl) {
+#if DOA4_NATIVE_HAVE_MSL_SHADERS
+    return {msl::kTier1BrightpassPsMsl, sizeof(msl::kTier1BrightpassPsMsl), 1u, 2u};
 #else
     return {nullptr, 0u, 1u, 2u};
 #endif

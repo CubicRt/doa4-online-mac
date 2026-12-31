@@ -524,11 +524,16 @@ endif()
 if(NOT TARGET glslang OR NOT TARGET glslang::SPIRV)
     message(FATAL_ERROR "vendored glslang and glslang::SPIRV targets are required to build Tier 1 SPIR-V shaders (pass -DREXSDK_DIR=...)")
 endif()
-add_executable(doa4_glsl_to_spv tools/compile_spirv_shaders.cpp)
+add_executable(doa4_glsl_to_spv
+    tools/compile_spirv_shaders.cpp
+    src/render/doa4_native_msl.cpp)
 set_target_properties(doa4_glsl_to_spv PROPERTIES CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
-target_link_libraries(doa4_glsl_to_spv PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler)
+target_include_directories(doa4_glsl_to_spv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(doa4_glsl_to_spv PRIVATE DOA4_HAS_SPIRV_CROSS=1)
+target_link_libraries(doa4_glsl_to_spv PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
 set(DOA4_NATIVE_GLSL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/render/shaders/glsl)
 set(DOA4_NATIVE_SPIRV_HEADER ${DOA4_NATIVE_SHADER_OUT_DIR}/doa4_native_shaders_spirv.h)
+set(DOA4_NATIVE_MSL_HEADER ${DOA4_NATIVE_SHADER_OUT_DIR}/doa4_native_shaders_msl.h)
 set(DOA4_NATIVE_GLSL_SOURCES
     ${DOA4_NATIVE_GLSL_DIR}/blit_2d.vert
     ${DOA4_NATIVE_GLSL_DIR}/blit_untextured.frag
@@ -547,17 +552,18 @@ set(DOA4_NATIVE_GLSL_SOURCES
     ${DOA4_NATIVE_GLSL_DIR}/tier1_copy_rgba.frag
     ${DOA4_NATIVE_GLSL_DIR}/tier1_brightpass.frag)
 add_custom_command(
-    OUTPUT ${DOA4_NATIVE_SPIRV_HEADER}
+    OUTPUT ${DOA4_NATIVE_SPIRV_HEADER} ${DOA4_NATIVE_MSL_HEADER}
     COMMAND $<TARGET_FILE:doa4_glsl_to_spv>
             --shader-dir ${DOA4_NATIVE_GLSL_DIR}
             --out ${DOA4_NATIVE_SPIRV_HEADER}
+            --msl-out ${DOA4_NATIVE_MSL_HEADER}
     DEPENDS doa4_glsl_to_spv ${DOA4_NATIVE_GLSL_SOURCES}
-    COMMENT "native render: compiling Tier 1 GLSL 450 shaders into ${DOA4_NATIVE_SPIRV_HEADER}"
+    COMMENT "native render: compiling Tier 1 GLSL 450 shaders into SPIR-V and MSL headers"
     VERBATIM)
-add_custom_target(doa4_native_shaders_spirv DEPENDS ${DOA4_NATIVE_SPIRV_HEADER})
+add_custom_target(doa4_native_shaders_spirv DEPENDS ${DOA4_NATIVE_SPIRV_HEADER} ${DOA4_NATIVE_MSL_HEADER})
 add_dependencies(dead_or_alive_4_common doa4_native_shaders_spirv)
 target_include_directories(dead_or_alive_4_common PRIVATE ${DOA4_NATIVE_SHADER_OUT_DIR})
-target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_HAS_NATIVE_SPIRV_SHADERS=1 DOA4_HAS_GLSLANG=1 DOA4_HAS_SPIRV_CROSS=1)
+target_compile_definitions(dead_or_alive_4_common PRIVATE DOA4_HAS_NATIVE_SPIRV_SHADERS=1 DOA4_HAS_NATIVE_MSL_SHADERS=1 DOA4_HAS_GLSLANG=1 DOA4_HAS_SPIRV_CROSS=1)
 target_link_libraries(dead_or_alive_4_common PRIVATE glslang::SPIRV glslang MachineIndependent GenericCodeGen OSDependent OGLCompiler spirv_cross_msl)
 
 add_executable(doa4_spirv_compiler_test
@@ -575,7 +581,8 @@ endif()
 target_compile_definitions(doa4_spirv_compiler_test PRIVATE
     REX_PHYSICAL_OFFSET_IN_CODE=0
     DOA4_HAS_GLSLANG=1
-    DOA4_HAS_NATIVE_SPIRV_SHADERS=1)
+    DOA4_HAS_NATIVE_SPIRV_SHADERS=1
+    DOA4_HAS_NATIVE_MSL_SHADERS=1)
 if(TARGET doa4_native_shaders)
     add_dependencies(doa4_spirv_compiler_test doa4_native_shaders)
 endif()
