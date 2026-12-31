@@ -502,6 +502,24 @@ if(WIN32)
     add_dependencies(dead_or_alive_4_common doa4_native_shaders)
 endif()
 
+# Vendored minimal SPIRV-Cross (Apache 2.0, core + GLSL + MSL) for macOS Metal (ShaderFormatKind::kMsl)
+# build-time Tier 1 and runtime Tier 2 SPIR-V -> MSL 2.2 translation (zero external DXC / metal-shader-converter).
+set(DOA4_SPIRV_CROSS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/spirv-cross)
+add_library(spirv_cross_msl STATIC
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_cross.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_parser.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_cross_parsed_ir.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_cfg.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_glsl.cpp
+    ${DOA4_SPIRV_CROSS_DIR}/spirv_msl.cpp)
+set_target_properties(spirv_cross_msl PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_include_directories(spirv_cross_msl PUBLIC ${DOA4_SPIRV_CROSS_DIR})
+if(MSVC AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+    target_compile_options(spirv_cross_msl PRIVATE /w $<$<CONFIG:DEBUG>:/bigobj>)
+else()
+    target_compile_options(spirv_cross_msl PRIVATE -w)
+endif()
+
 if(NOT TARGET glslang OR NOT TARGET glslang::SPIRV)
     message(FATAL_ERROR "vendored glslang and glslang::SPIRV targets are required to build Tier 1 SPIR-V shaders (pass -DREXSDK_DIR=...)")
 endif()
