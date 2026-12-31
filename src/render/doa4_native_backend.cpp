@@ -5123,8 +5123,11 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     }
     post_evictions.clear();
     DrainPendingShaderEvictions();
-    EnforceCacheCaps(current_frame);
   }
+  // Safe even when post-evictions are deferred: EnforceCacheCaps/SelectLruEvictions never evict
+  // entries with last_used_frame >= current_frame, so every resource used by tick N (and its
+  // predicted replays) stays resident while keeping caches strictly bounded under sustained >60 FPS.
+  EnforceCacheCaps(current_frame);
   MaybeSchedulePeriodicPipelineManifestFlush();
 
   if (frame.front_buffer_addr != 0u && rt_aliases_.contains(frame.front_buffer_addr)) {
