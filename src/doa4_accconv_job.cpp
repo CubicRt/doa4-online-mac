@@ -82,7 +82,11 @@ DWORD LastOsError() { return DWORD(errno); }
 bool IsBlocked(DWORD e) { return e == EBUSY; }
 
 bool RenameNoReplace(const fs::path& from, const fs::path& to, DWORD* err) {
+#if defined(__APPLE__)
+  if (renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0) return true;
+#else
   if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
+#endif
   *err = DWORD(errno);
   return false;
 }

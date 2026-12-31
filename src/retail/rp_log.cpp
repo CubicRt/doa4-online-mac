@@ -79,6 +79,8 @@ struct CallLog {
   FILE* file = nullptr;
   uint64_t seq = 0;
   Fold fold;
+  bool batch_flush = false;      // kOnline rpo.log without DOA4_NP_DIR: batch frequent guest-call flushes
+  uint32_t unflushed_lines = 0;  // lines written since the last fflush() when batch_flush is true
 };
 CallLog& Calls() {
   static CallLog* log = new CallLog;
@@ -90,13 +92,26 @@ CallLog& Calls() {
 std::atomic<bool> g_lifted{false};
 
 // Under the lock.
-void Put(CallLog& log, const std::vector<FoldLine>& lines) {
+void Put(CallLog& log, const std::vector<FoldLine>& lines, bool force_flush = false) {
+  bool important = false;
   for (const FoldLine& l : lines) {
     ++log.seq;
     std::fprintf(log.file, "%llu f=%u %.*s\n", static_cast<unsigned long long>(log.seq), l.frame, int(l.text.size()),
                  l.text.data());
+    ++log.unflushed_lines;
+    if (log.batch_flush && !important &&
+        (l.text.rfind("rpo ", 0) == 0 || l.text.rfind("rpo.log:", 0) == 0)) {
+      important = true;
+    }
   }
-  if (!lines.empty()) std::fflush(log.file);  // a crash or exit(1) keeps every line written so far
+  constexpr uint32_t kBatchFlushLines = 32;
+  const bool need_flush = force_flush ? (log.unflushed_lines > 0 || !lines.empty())
+                                      : (!lines.empty() &&
+                                         (!log.batch_flush || important || log.unflushed_lines >= kBatchFlushLines));
+  if (need_flush) {
+    std::fflush(log.file);  // a crash or exit(1) keeps important/harness lines and bounds online log buffering
+    log.unflushed_lines = 0;
+  }
 }
 
 void WriteLine(std::string_view line) {
@@ -218,7 +233,7 @@ void FlushLog() {
     CallLog& log = Calls();
     std::lock_guard<std::mutex> lock(log.mutex);
     if (!log.file) return;
-    Put(log, log.fold.Flush(doa4::intro_skip::Frames()));
+    Put(log, log.fold.Flush(doa4::intro_skip::Frames()), /*force_flush=*/true);
   }
   live::GapCounts();  // round 5, --diag only: the gap functions' entry counts (rp_gap.cpp), with the log's lock released
 }
@@ -287,6 +302,7 @@ void AtStart(const std::filesystem::path& user_data, bool session_process) {
       CallLog& log = Calls();
       std::lock_guard<std::mutex> lock(log.mutex);
       log.file = f;
+      log.batch_flush = np_dir.empty();  // real online play: batch frequent XNet/XAM line flushes; harness flushes every line
     }
     LogLine(OnlineStartLine());
 #ifdef DOA4_RPO_TEST_BUILD

@@ -226,6 +226,7 @@ type activeMatch struct {
 	confirmed     bool
 	confirmAt     time.Time
 	unrankedAlpha bool              // sticky OR: true if either peer attested Alpha-152 in an Alpha-enabled room
+	unrankedStage bool              // sticky OR: true if either peer attested DOA2U stage in a stage-eligible room
 	tooFast       bool              // a win was reported sooner than lim.MinDuration after createdAt
 	superseded    bool              // its fight is known to be over: ends on the next tick (or with a pending grace)
 	oldSeq        map[uint64]uint32 // the participants' numbers in the matches this one superseded
@@ -394,6 +395,8 @@ func (m *activeMatch) contradicted() bool {
 	return (fa && fb) || ((fa || fb) && (ra || rb))
 }
 
+func (m *activeMatch) unranked() bool { return m.unrankedAlpha || m.unrankedStage }
+
 func (m *activeMatch) hasParticipant(xuid uint64) bool {
 	return slices.Contains(m.teamA, xuid) || slices.Contains(m.teamB, xuid)
 }
@@ -547,12 +550,13 @@ func (t *Table) Start(
 	roomMembers map[uint64]bool,
 	snap func(xuid uint64, track uint8) PlayerSnapshot,
 ) (confirmed bool, err error) {
-	return t.StartWithFlags(sid, matchSeq, sender, track, mode, rounds, teamA, teamB, false, roomMembers, snap)
+	return t.StartWithFlags(sid, matchSeq, sender, track, mode, rounds, teamA, teamB, false, false, roomMembers, snap)
 }
 
 // StartWithFlags registers a peer's MATCH_START or MATCH_START_EX attestation.
-// unrankedAlpha is OR'd onto the active match so that if either peer attests
-// Alpha-152 usage, the match settles as unranked (cash only, no GP/streak).
+// unrankedAlpha and unrankedStage are OR'd onto the active match so that if
+// either peer attests Alpha-152 or DOA2U stage usage, the match settles as
+// unranked (cash only, no GP/streak).
 func (t *Table) StartWithFlags(
 	sid [8]byte,
 	matchSeq uint32,
@@ -560,6 +564,7 @@ func (t *Table) StartWithFlags(
 	track, mode, rounds uint8,
 	teamA, teamB []uint64,
 	unrankedAlpha bool,
+	unrankedStage bool,
 	roomMembers map[uint64]bool,
 	snap func(xuid uint64, track uint8) PlayerSnapshot,
 ) (confirmed bool, err error) {
@@ -655,6 +660,7 @@ func (t *Table) StartWithFlags(
 	t.forgetUnansweredLocked(m, sender)
 
 	m.unrankedAlpha = m.unrankedAlpha || unrankedAlpha
+	m.unrankedStage = m.unrankedStage || unrankedStage
 	m.seqByUser[sender] = matchSeq
 	if senderOnA {
 		m.startedA[sender] = true
@@ -1271,7 +1277,7 @@ func (t *Table) settleNormalLocked(m *activeMatch, outcome uint8) Settlement {
 		unrated = UnratedPairLimit
 	}
 	if unrated != "" {
-		if m.unrankedAlpha {
+		if m.unranked() {
 			t.recordRoomWinLocked(m, t.ensureRoomRunLocked(m.sid), outcome == wire.MatchOutcomeTeamAWin)
 		}
 		s := t.settleNoOpLocked(m, wire.MatchStatusTimeout)
@@ -1295,7 +1301,7 @@ func (t *Table) settleNormalLocked(m *activeMatch, outcome uint8) Settlement {
 			}
 			winDelta, lossPenalty := computeDeltas(m.rounds, m.mode, ownTeamGP, oppTeamGP, ps.Streak, survRound)
 			lossCashBase := winDelta / 2
-			if m.unrankedAlpha {
+			if m.unranked() {
 				cashBase := lossCashBase
 				if won {
 					cashBase = winDelta
@@ -1359,7 +1365,7 @@ func (t *Table) recordRoomWinLocked(m *activeMatch, run *roomRun, teamAWon bool)
 
 	switch m.mode {
 	case ModeTournament:
-		if m.unrankedAlpha {
+		if m.unranked() {
 			run.tourneyTainted = true
 			return
 		}
@@ -1374,7 +1380,7 @@ func (t *Table) recordRoomWinLocked(m *activeMatch, run *roomRun, teamAWon bool)
 		if len(run.teamClaimed) > 0 {
 			resetTeamRun(run)
 		}
-		if m.unrankedAlpha {
+		if m.unranked() {
 			run.teamTainted = true
 			return
 		}
@@ -1392,7 +1398,7 @@ func (t *Table) recordRoomWinLocked(m *activeMatch, run *roomRun, teamAWon bool)
 			run.teamBWins++
 		}
 	case ModeSurvival:
-		if !m.unrankedAlpha {
+		if !m.unranked() {
 			for _, w := range winners {
 				run.survivalWins[w]++
 			}
@@ -1419,7 +1425,7 @@ func unchangedChange(ps PlayerSnapshot, matchSeq uint32) PlayerChange {
 // settleForfeitLocked charges payers the loss and the disconnect penalty; every
 // other participant keeps his GP and streak.
 func (t *Table) settleForfeitLocked(m *activeMatch, payers map[uint64]bool) Settlement {
-	if m.unrankedAlpha {
+	if m.unranked() {
 		if run := t.roomRuns[m.sid]; run != nil {
 			switch m.mode {
 			case ModeSurvival:

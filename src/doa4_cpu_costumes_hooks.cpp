@@ -17,6 +17,7 @@
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
+#include "doa4_costume_filter.h"
 #include "doa4_cpu_costumes.h"
 #include "doa4_guest.h"
 #include "doa4_sdk.h"
@@ -44,14 +45,19 @@ doa4::GuestBytes Guest(uint8_t* base) {
                           }};
 }
 
+bool IsDoax2Costume(uint8_t character, uint8_t costume) {
+  return doa4::costume_filter::LiveCatalogSnapshot()->OwnerOf(int(character), costume) ==
+         doa4::costume_filter::Category::kDoax2;
+}
+
 }  // namespace
 
 namespace doa4::cpu_costumes {
 
 void OnAfterTimeAttackTagSetup(uint8_t* base) {
   if (!ShouldRandomize(Mode::kTimeAttack, doa4::np::Active(), doa4::vanilla::Running(), false)) return;
-  const uint32_t n =
-      RandomizeTimeAttackTag(Guest(base), doa4::suits::InstalledGuardState(), doa4::rpo::gate::HostDraw31);
+  const uint32_t n = RandomizeTimeAttackTag(Guest(base), doa4::suits::InstalledGuardState(),
+                                            doa4::rpo::gate::HostDraw31, &IsDoax2Costume);
   REXLOG_INFO("[doa4][CPU-COSTUMES] Time Attack Tag: randomized {} opponent costumes", n);
 }
 
@@ -64,7 +70,8 @@ REX_HOOK_RAW(sub_823F4688) {
   if (!cc::ShouldRandomize(cc::Mode::kSurvival, doa4::np::Active(), doa4::vanilla::Running(), false)) return;
   const uint8_t orig_model = static_cast<uint8_t>(ctx.r3.u32 & 0xFFu);
   const uint8_t picked = cc::RandomizeSurvivalPick(Guest(base), cpu_char, orig_model,
-                                                   doa4::suits::InstalledGuardState(), doa4::rpo::gate::HostDraw31);
+                                                   doa4::suits::InstalledGuardState(), doa4::rpo::gate::HostDraw31,
+                                                   &IsDoax2Costume);
   ctx.r3.u64 = picked;
 }
 
@@ -72,8 +79,8 @@ REX_HOOK_RAW(sub_823F4688) {
 REX_HOOK_RAW(sub_823F5648) {
   __imp__sub_823F5648(ctx, base);
   if (!cc::ShouldRandomize(cc::Mode::kTimeAttack, doa4::np::Active(), doa4::vanilla::Running(), false)) return;
-  const uint32_t n =
-      cc::RandomizeTimeAttackSingle(Guest(base), doa4::suits::InstalledGuardState(), doa4::rpo::gate::HostDraw31);
+  const uint32_t n = cc::RandomizeTimeAttackSingle(Guest(base), doa4::suits::InstalledGuardState(),
+                                                   doa4::rpo::gate::HostDraw31, &IsDoax2Costume);
   REXLOG_INFO("[doa4][CPU-COSTUMES] Time Attack Single: randomized {} opponent costumes", n);
 }
 
@@ -83,8 +90,8 @@ REX_HOOK_RAW(sub_823F22A0) {
   const cc::Mode mode = cc::ModeFromByte(base[cc::kGameModeAddr]);
   const bool story_on = rex::cvar::Query<bool>("doa4_story_random_cpu_costumes");
   if (!cc::ShouldRandomize(mode, doa4::np::Active(), doa4::vanilla::Running(), story_on)) return;
-  const uint32_t n =
-      cc::RandomizeStoryOrStoryTa(Guest(base), mode, doa4::suits::InstalledGuardState(), doa4::rpo::gate::HostDraw31);
+  const uint32_t n = cc::RandomizeStoryOrStoryTa(Guest(base), mode, doa4::suits::InstalledGuardState(),
+                                                 doa4::rpo::gate::HostDraw31, &IsDoax2Costume);
   REXLOG_INFO("[doa4][CPU-COSTUMES] {}: randomized {} opponent costumes",
               mode == cc::Mode::kStory ? "Story Mode" : "Time Attack", n);
 }

@@ -67,7 +67,9 @@
 #include "doa4_freecam_runtime.h"
 #include "doa4_gamefiles.h"
 #include "doa4_graphics.h"
+#include "doa4_jukebox_import_gate.h"
 #include "doa4_language.h"
+#include "doa4_motto.h"
 #include "doa4_online_chat.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
@@ -106,6 +108,19 @@ void DrawStarIcon(ImDrawList* draw, ImVec2 center, float outer_r, ImU32 fill) {
   for (int i = 0; i < 10; ++i) {
     draw->AddTriangleFilled(center, pts[i], pts[(i + 1) % 10], fill);
   }
+}
+
+// Draws a crisp simplified Discord (Clyde) silhouette centered at `center` with radius `r`.
+// Uses overlapping rounded rect + circles (no concave polygons or external cutouts) for ASCII-only ProggyClean.
+void DrawDiscordIcon(ImDrawList* draw, ImVec2 center, float r, ImU32 fill, ImU32 eye_col) {
+  draw->AddRectFilled(ImVec2(center.x - 0.84f * r, center.y - 0.48f * r),
+                      ImVec2(center.x + 0.84f * r, center.y + 0.38f * r), fill, 0.32f * r);
+  draw->AddCircleFilled(ImVec2(center.x - 0.44f * r, center.y - 0.36f * r), 0.26f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x + 0.44f * r, center.y - 0.36f * r), 0.26f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x - 0.50f * r, center.y + 0.34f * r), 0.32f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x + 0.50f * r, center.y + 0.34f * r), 0.32f * r, fill, 12);
+  draw->AddCircleFilled(ImVec2(center.x - 0.32f * r, center.y - 0.02f * r), 0.18f * r, eye_col, 12);
+  draw->AddCircleFilled(ImVec2(center.x + 0.32f * r, center.y - 0.02f * r), 0.18f * r, eye_col, 12);
 }
 }  // namespace
 
@@ -259,6 +274,10 @@ constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Sto
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
     "cutscenes. Applies on the next Story run.";
+constexpr const char* kRandomSelectAccessoriesLabel = "Random accessories & hairstyles on random select";
+constexpr const char* kRandomSelectAccessoriesNote =
+    "When picking Random Character or Random Costume, characters may load with random hairstyles and accessories "
+    "(retail, DOA2U/DOA3, and offline DOAX2). When off, only retail defaults are used.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
 struct UnlockRow {
@@ -330,6 +349,7 @@ constexpr std::array<const char*, 2> kSpeakersNote = {
     "stereo otherwise. 5.1 surround always sends six channels."};
 constexpr float kVolumeSliderWidth = 260.0f;
 constexpr const char* kMuteMusicLabel = "Mute BGM";
+constexpr const char* kJoinDiscordLabel = "Join Discord";
 constexpr const char* kStarGitHubLabel = "Star on GitHub";
 constexpr const char* kVolumeSessionNote = "In an online session the volume is kept until the game closes.";
 constexpr const char* kFollowSpeedLabel = "Slow the sound with the game (online)";
@@ -356,12 +376,23 @@ constexpr const char* kLocalNameSaved = "Saved. Applies right away to your profi
 constexpr const char* kLocalNameReset = "Reset to default (User).";
 constexpr const char* kLocalNameBad =
     "Use 1-15 letters, numbers, spaces, '-', '_' or '.' (no leading, trailing or double spaces).";
+constexpr float kMottoFieldWidth = 240.0f;
+constexpr const char* kMottoLabel = "Motto";
+constexpr const char* kMottoRule =
+    "Shown on Gambler's Paradise and The D.W.A. Coliseum (up to 21 characters; empty = default Xbox 360 launch "
+    "motto). Online lobbies use the host's motto set before creating the lobby.";
+constexpr const char* kMottoSaved = "Saved. Applies on the next stage load (and new online lobbies you host).";
+constexpr const char* kMottoReset = "Cleared. Default Xbox 360 launch motto will be shown.";
+constexpr const char* kMottoBad = "Use up to 21 characters (no control characters or non-BMP emoji).";
 constexpr const char* kGameFilesNote = "A new location is used from the next start.";
 constexpr float kButtonPromptsComboWidth = 260.0f;
 constexpr const char* kButtonPromptsNote =
     "Shown in menus, tutorials and the Command List. Icons by Kenney (kenney.nl, CC0).";
 constexpr const char* kButtonNotesNote = "The game's Type A layout. Its Button Config (Options) can change these.";
 constexpr const char* kNoControllerNote = "No controller in this slot.";
+constexpr const char* kDisableGuideLabel = "Disable Guide button / PlayStation touchpad";
+constexpr const char* kDisableGuideNote =
+    "Stops controller Guide, Share, and PS touchpad from opening this menu (Esc still works).";
 constexpr const char* kKeyboardLabel = "Use keyboard as controller";
 constexpr const char* kPadListenText = "Press a button... (Esc cancels)";
 constexpr const char* kKeyListenText = "Press a key or mouse button... (Esc cancels)";
@@ -919,9 +950,25 @@ bool MenuDialog::SuitsImportEnabled(std::string* why) const {
 
 void MenuDialog::StartSuitsImport() {
   if (!host_.suits_import) return;
-  std::string why;
-  if (!SuitsImportEnabled(&why)) {
-    REXLOG_INFO("[doa4][SUITS] import: start refused: {}", why);
+  std::string costume_why;
+  const bool costumes_ok = SuitsImportEnabled(&costume_why);
+  if (host_.suits_music.runner && host_.suits_music.want_costumes && host_.suits_music.want_music &&
+      host_.suits_music.start) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoaX2, !host_.suits_import->source().empty(), *host_.suits_music.want_costumes,
+        *host_.suits_music.want_music, costume_why, session_locked, host_.suits_music.runner->busy());
+    if (!gate.start_enabled) {
+      REXLOG_INFO("[doa4][SUITS] import: start refused: {}", gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.suits_music.want_costumes && gate.costumes_enabled;
+    const bool do_music = *host_.suits_music.want_music && gate.music_enabled;
+    host_.suits_music.start(do_costumes, do_music, host_.suits_import->source());
+    return;
+  }
+  if (!costumes_ok) {
+    REXLOG_INFO("[doa4][SUITS] import: start refused: {}", costume_why);
     return;
   }
   const MenuHost::SuitsImportInfo info = host_.suits_import_info ? host_.suits_import_info() : MenuHost::SuitsImportInfo{};
@@ -1113,37 +1160,70 @@ void MenuDialog::OnDraw(ImGuiIO& io) {
     if (ImGui::Button((CloseLabel() + "###close").c_str())) {
       host_.defer(host_.close_menu);
     }
+    const std::string discord_url = online_view::DiscordInviteUrl(online_view::kDiscordInviteCode);
     const std::string star_url = online_view::RepoPageUrl(DOA4_RELEASE_REPO);
-    if (!star_url.empty()) {
+    if (!discord_url.empty() || !star_url.empty()) {
       const ImGuiStyle& st = ImGui::GetStyle();
       const float icon_w = ImGui::GetFontSize();
       const float gap = st.ItemInnerSpacing.x;
-      const float text_w = ImGui::CalcTextSize(kStarGitHubLabel).x;
-      const float star_w = st.FramePadding.x * 2 + icon_w + gap + text_w;
+      const float discord_w =
+          discord_url.empty() ? 0.0f : st.FramePadding.x * 2 + icon_w + gap + ImGui::CalcTextSize(kJoinDiscordLabel).x;
+      const float star_w =
+          star_url.empty() ? 0.0f : st.FramePadding.x * 2 + icon_w + gap + ImGui::CalcTextSize(kStarGitHubLabel).x;
+      const float total_w =
+          discord_w + star_w + (!discord_url.empty() && !star_url.empty() ? st.ItemSpacing.x : 0.0f);
       ImGui::SameLine();
       const float avail = ImGui::GetContentRegionAvail().x;
-      if (avail > star_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - star_w));
-      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
-      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
-      const bool clicked = ImGui::Button("##star_github", ImVec2(star_w, 0.0f));
-      const ImVec2 bmin = ImGui::GetItemRectMin();
-      const ImVec2 bmax = ImGui::GetItemRectMax();
-      const float mid_y = (bmin.y + bmax.y) * 0.5f;
+      if (avail > total_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - total_w));
       ImDrawList* draw = ImGui::GetWindowDrawList();
-      DrawStarIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
-                   IM_COL32(245, 200, 66, 255));
-      draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
-                    ImGui::GetColorU32(ImGuiCol_Text), kStarGitHubLabel);
-      ImGui::PopStyleColor(3);
-      if (clicked) {
-        REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
-        host_.defer([close = host_.close_menu, star_url] {
-          if (close) close();
-          photo::OpenUrl(star_url);
-        });
+      if (!discord_url.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.345f, 0.396f, 0.949f, 0.78f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.416f, 0.467f, 0.980f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.278f, 0.322f, 0.800f, 1.00f));
+        const bool clicked = ImGui::Button("##join_discord", ImVec2(discord_w, 0.0f));
+        const ImVec2 bmin = ImGui::GetItemRectMin();
+        const ImVec2 bmax = ImGui::GetItemRectMax();
+        const float mid_y = (bmin.y + bmax.y) * 0.5f;
+        const ImU32 eye_col = ImGui::IsItemActive()    ? IM_COL32(71, 82, 204, 255)
+                              : ImGui::IsItemHovered() ? IM_COL32(98, 111, 235, 255)
+                                                       : IM_COL32(76, 87, 212, 255);
+        DrawDiscordIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
+                        IM_COL32(255, 255, 255, 255), eye_col);
+        draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
+                      ImGui::GetColorU32(ImGuiCol_Text), kJoinDiscordLabel);
+        ImGui::PopStyleColor(3);
+        if (clicked) {
+          REXLOG_INFO("[doa4][menu] Join Discord: {}", discord_url);
+          host_.defer([close = host_.close_menu, discord_url] {
+            if (close) close();
+            photo::OpenUrl(discord_url);
+          });
+        }
+        ImGui::SetItemTooltip("Join the DOA4 Online Discord server to find matches, get support, and share feedback!");
       }
-      ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to open the GitHub repo and star the project!");
+      if (!star_url.empty()) {
+        if (!discord_url.empty()) ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.24f, 0.28f, 0.70f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.32f, 0.36f, 0.44f, 0.90f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.20f, 0.25f, 1.00f));
+        const bool clicked = ImGui::Button("##star_github", ImVec2(star_w, 0.0f));
+        const ImVec2 bmin = ImGui::GetItemRectMin();
+        const ImVec2 bmax = ImGui::GetItemRectMax();
+        const float mid_y = (bmin.y + bmax.y) * 0.5f;
+        DrawStarIcon(draw, ImVec2(bmin.x + st.FramePadding.x + icon_w * 0.5f, mid_y), icon_w * 0.46f,
+                     IM_COL32(245, 200, 66, 255));
+        draw->AddText(ImVec2(bmin.x + st.FramePadding.x + icon_w + gap, mid_y - ImGui::GetFontSize() * 0.5f),
+                      ImGui::GetColorU32(ImGuiCol_Text), kStarGitHubLabel);
+        ImGui::PopStyleColor(3);
+        if (clicked) {
+          REXLOG_INFO("[doa4][menu] Star on GitHub: {}", star_url);
+          host_.defer([close = host_.close_menu, star_url] {
+            if (close) close();
+            photo::OpenUrl(star_url);
+          });
+        }
+        ImGui::SetItemTooltip("Enjoying DOA4 Online? Click to open the GitHub repo and star the project!");
+      }
     }
     // The quit confirm, in the menu window's own ID stack (HK73). Invariant: on every drawn frame the popup is open
     // exactly when confirm_open_ is set. A popup left in ImGui's popup stack by a menu closed with the confirm up (the
@@ -1179,6 +1259,15 @@ void MenuDialog::DrawQuitConfirm() {
            host_.suits_import && host_.suits_import->busy(),
            host_.doa3_import && host_.doa3_import->busy())) {
     ImGui::TextUnformatted(line);
+  }
+  const bool any_music_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+                              (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
+                              (host_.doa3_music.runner && host_.doa3_music.runner->busy());
+  if (any_music_busy) {
+    ImGui::TextUnformatted("A music import is in progress and will be cancelled.");
+  }
+  if (host_.storage_compact.runner && host_.storage_compact.runner->busy()) {
+    ImGui::TextUnformatted("Storage optimization is in progress and will be cancelled.");
   }
   PushQuitColours();
   const bool quit = ImGui::Button("Quit");
@@ -1251,7 +1340,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
                    display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
   w.push_back(text(kNativeUnlockedFpsNote));
-  w.push_back(text("VSync has no effect at 120+ FPS. Active in offline fights."));
+  w.push_back(text("VSync has no effect at 120+ FPS. Active in offline and online fights."));
+  w.push_back(text("Active in offline and online fights; auto-adapts to GPU headroom."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
   for (int i = 0; i < int(graphics::kNativeRenderScales.size()); ++i) {
     w.push_back(text(fmt::format("Applies after a restart (running at {}).", graphics::NativeScaleShortName(i))));
@@ -1318,6 +1408,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     w.push_back(text(fmt::format("Auto-detected: {}.", c.label)));
     w.push_back(text(fmt::format("Applies after a restart. Now showing: {}.", c.label)));
   }
+  w.push_back(toggle(kDisableGuideLabel));
+  w.push_back(text(kDisableGuideNote));
   w.push_back(toggles(std::array<std::string, 4>{"Player 1", "Player 2", "Player 3", "Player 4"}));
   w.push_back(toggle("Vibration (Player 4)"));
   w.push_back(text(kNoControllerNote));
@@ -1334,7 +1426,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(row({text("Keyboard is"), toggle("P1##kbd"), toggle("P2##kbd"), toggle("P3##kbd"), toggle("P4##kbd")}));
   w.push_back(button("Reset keyboard"));
   // Free Camera section in Controls tab.
-  w.push_back(row({toggle("Enable Free Camera (offline only)"), text("(disabled during online sessions)")}));
+  w.push_back(row({toggle("Enable Free Camera (offline & online spectating)"), text("(disabled during online sessions)")}));
+  w.push_back(toggle("Pause match on Free Camera activation (offline only)"));
   w.push_back(row({text("Look sensitivity"), display::MenuPx(kVolumeSliderWidth, ImGui::GetFontSize()),
                    button("Reset")}));
   {
@@ -1391,6 +1484,9 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
   w.push_back(toggle(kHideDuplicateCostumesLabel));  // kHideDuplicateCostumesNote beside it is wrapped: not measured
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
+  w.push_back(toggle(kRandomSelectAccessoriesLabel));  // kRandomSelectAccessoriesNote below it is wrapped: not measured
+  w.push_back(row({text(kMottoLabel), display::MenuPx(kMottoFieldWidth, ImGui::GetFontSize()),
+                   button("Save##stage_motto"), button("Clear##stage_motto")}));
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
   for (const bool running : {false, true}) w.push_back(text(AlphaRestartNote(running)));  // the "Restart now" button: above
@@ -1412,8 +1508,9 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     w.push_back(row({button("Game"), button("Controls"), button("Extras"), button("Online"), button("Friends (99)"),
                      button("Photo"), button("Achievements")}));
   }
+  const float discord_button_w = button(kJoinDiscordLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
   const float star_button_w = button(kStarGitHubLabel) + ImGui::GetFontSize() + st.ItemInnerSpacing.x;
-  w.push_back(row({button(CloseLabel()), star_button_w}));  // footer bar under every tab
+  w.push_back(row({button(CloseLabel()), discord_button_w, star_button_w}));  // footer bar under every tab
   float widest = 0;
   for (float x : w) widest = std::max(widest, x);
   return widest;
@@ -1614,9 +1711,9 @@ void MenuDialog::DrawVideoSettings() {
     if (doa4::native_render::ShouldStanddownUnlockedFps(host_.native_renderer, saved_fps)) {
       ImGui::TextColored(kNoteColor, "%s", kNativeUnlockedFpsNote);
     } else if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
-      ImGui::TextColored(kNoteColor, "VSync has no effect at 120+ FPS. Active in offline fights.");
+      ImGui::TextColored(kNoteColor, "VSync has no effect at 120+ FPS. Active in offline and online fights.");
     } else if (saved_fps != 60) {
-      ImGui::TextColored(kNoteColor, "Active in offline fights; auto-adapts to GPU headroom.");
+      ImGui::TextColored(kNoteColor, "Active in offline and online fights; auto-adapts to GPU headroom.");
     }
     if (doa4::native_render::ShowUnlockedFpsRestartPrompt(host_.native_renderer, saved_fps,
                                                           host_.running_frame_rate)) {
@@ -1981,6 +2078,14 @@ void MenuDialog::DrawButtonPromptsSection() {
 }
 
 void MenuDialog::DrawPadSection() {
+  {
+    bool disable_guide = rex::cvar::Query<bool>("doa4_disable_guide_button");
+    if (ImGui::Checkbox(kDisableGuideLabel, &disable_guide)) {
+      SetPresentationSetting("doa4_disable_guide_button", disable_guide ? "true" : "false", false);
+    }
+    ImGui::TextDisabled("%s", kDisableGuideNote);
+    ImGui::Spacing();
+  }
   for (int slot = 0; slot < 4; ++slot) {
     if (slot) ImGui::SameLine();
     std::string label = fmt::format("Player {}", slot + 1);
@@ -2341,7 +2446,7 @@ void MenuDialog::DrawFreeCameraSection() {
   const bool online_locked = SessionLocked();
   bool enabled = rex::cvar::Query<bool>("doa4_freecam_enabled");
   ImGui::BeginDisabled(online_locked);
-  if (ImGui::Checkbox("Enable Free Camera (offline only)", &enabled)) {
+  if (ImGui::Checkbox("Enable Free Camera (offline & online spectating)", &enabled)) {
     if (SetPresentationSetting("doa4_freecam_enabled", enabled ? "true" : "false", false)) {
       freecam::runtime::ReloadSettingsFromCvars();
       REXLOG_INFO("[doa4][FREECAM] doa4_freecam_enabled = {}", enabled);
@@ -2355,7 +2460,7 @@ void MenuDialog::DrawFreeCameraSection() {
 
   bool pause_on_enter = rex::cvar::Query<bool>("doa4_freecam_pause_on_enter");
   ImGui::BeginDisabled(online_locked);
-  if (ImGui::Checkbox("Pause match on Free Camera activation", &pause_on_enter)) {
+  if (ImGui::Checkbox("Pause match on Free Camera activation (offline only)", &pause_on_enter)) {
     if (SetPresentationSetting("doa4_freecam_pause_on_enter", pause_on_enter ? "true" : "false", false)) {
       freecam::runtime::ReloadSettingsFromCvars();
       REXLOG_INFO("[doa4][FREECAM] doa4_freecam_pause_on_enter = {}", pause_on_enter);
@@ -2803,6 +2908,24 @@ void MenuDialog::DrawExtrasTab() {
           ImGui::PopStyleColor();
           ImGui::Unindent();
         }
+        {
+          bool rnd_acc = rex::cvar::Query<bool>("doa4_random_select_accessories");
+          ImGui::BeginDisabled(extras_locked);
+          if (ImGui::Checkbox(kRandomSelectAccessoriesLabel, &rnd_acc)) {
+            if (SetPresentationSetting("doa4_random_select_accessories", rnd_acc ? "true" : "false", false)) {
+              REXLOG_INFO("[doa4][EXTRAS] doa4_random_select_accessories = {}", rnd_acc);
+              if (host_.on_random_select_accessories_toggled) host_.on_random_select_accessories_toggled();
+            }
+          }
+          ImGui::EndDisabled();
+          ImGui::Indent();
+          ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+          ImGui::TextWrapped("%s", kRandomSelectAccessoriesNote);
+          ImGui::PopStyleColor();
+          ImGui::Unindent();
+        }
+        ImGui::SeparatorText("Custom stage motto");
+        DrawMottoSettings(extras_locked);
         ImGui::SeparatorText("Extra costumes");
         ImGui::TextWrapped(
             "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
@@ -2916,6 +3039,7 @@ void MenuDialog::DrawExtrasTab() {
     DrawSuitsImport();
     DrawDoa2uImport();
     DrawDoa3Import();
+    DrawStorageCompact();
   }
 }
 
@@ -2937,6 +3061,23 @@ void MenuDialog::DrawSuitsImport() {
   std::string why;
   const bool choosing = flow.stage() == suits_import::Stage::kChoose;
   const bool enabled = SuitsImportEnabled(&why);
+  hooks.costumes_enabled = enabled;
+  hooks.costumes_disabled_text = why;
+  const bool has_music = host_.suits_music.runner && host_.suits_music.want_costumes && host_.suits_music.want_music;
+  if (has_music) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    hooks.want_costumes = host_.suits_music.want_costumes;
+    hooks.want_music = host_.suits_music.want_music;
+    hooks.music_enabled = !session_locked;
+    hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
+    auto* mr = host_.suits_music.runner;
+    hooks.music_busy = mr->busy();
+    if (hooks.music_busy) hooks.music_progress = mr->progress();
+    hooks.music_result = mr->result();
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+    suits_import::DrawSuitImport(flow, hooks);
+    return;
+  }
   ImGui::BeginDisabled(choosing && !enabled);
   suits_import::DrawSuitImport(flow, hooks);
   ImGui::EndDisabled();
@@ -2951,15 +3092,28 @@ void MenuDialog::DrawDoa2uImport() {
   const MenuHost::Doa2uImportInfo info = host_.doa2u_import_info ? host_.doa2u_import_info() : MenuHost::Doa2uImportInfo{};
   doa2u_import::DrawHooks hooks;
   hooks.defer = GuardedDefer();
-  hooks.start_import = [this] { StartDoa2uImport(); };
-  hooks.import_label = "Import DOA2U (NTSC) costumes...";
+  hooks.start_import = [this] { StartDoa2uImport(false); };
+  hooks.import_label = "Import DOA2U (NTSC) costumes and stages...";
+  if (doa2u_import::UpdateOffered(info.section)) hooks.update_stages = [this] { StartDoa2uImport(true); };
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa2uImportEnabled(&hooks.disabled_text);
-  if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
-  // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
-  const bool ready = flow.stage() == doa2u_import::Stage::kResult && flow.result() &&
-                     flow.result()->outcome == doa2u_import::Outcome::kReady;
-  if (!info.reimport_note.empty() && !ready) hooks.notes.push_back(info.reimport_note);
+  hooks.textures = host_.stage_textures;
+  if (host_.doa2u_music.runner && host_.doa2u_music.want_costumes && host_.doa2u_music.want_music) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    hooks.want_costumes = host_.doa2u_music.want_costumes;
+    hooks.want_stages = host_.doa2u_music.want_stages;
+    hooks.want_music = host_.doa2u_music.want_music;
+    hooks.costumes_enabled = hooks.enabled;
+    hooks.costumes_disabled_text = hooks.disabled_text;
+    hooks.music_enabled = !session_locked;
+    hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
+    auto* mr = host_.doa2u_music.runner;
+    hooks.music_busy = mr->busy();
+    if (hooks.music_busy) hooks.music_progress = mr->progress();
+    hooks.music_result = mr->result();
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+  }
+  hooks.notes = doa2u_import::SectionNotes(info.section, flow.result() ? &*flow.result() : nullptr);
   ImGui::Spacing();
   doa2u_import::DrawDoa2uImport(flow, hooks);
 }
@@ -2984,11 +3138,35 @@ bool MenuDialog::Doa2uImportEnabled(std::string* why) const {
   return reason.empty();
 }
 
-void MenuDialog::StartDoa2uImport() {
+void MenuDialog::StartDoa2uImport(bool stage_update) {
   if (!host_.doa2u_import) return;
-  std::string why;
-  if (!Doa2uImportEnabled(&why)) {
-    REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", why);
+  std::string costume_why;
+  const bool costumes_ok = Doa2uImportEnabled(&costume_why);
+  if (!stage_update && host_.doa2u_music.runner && host_.doa2u_music.want_costumes && host_.doa2u_music.want_music &&
+      (host_.doa2u_music.start_with_stages || host_.doa2u_music.start)) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    const bool has_stages = host_.doa2u_music.want_stages != nullptr;
+    const bool want_stages = has_stages && *host_.doa2u_music.want_stages;
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoa2u, !host_.doa2u_import->source().empty(), *host_.doa2u_music.want_costumes,
+        *host_.doa2u_music.want_music, costume_why, session_locked, host_.doa2u_music.runner->busy(),
+        has_stages, want_stages);
+    if (!gate.start_enabled) {
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.doa2u_music.want_costumes && gate.costumes_enabled;
+    const bool do_stages = want_stages && gate.stages_enabled;
+    const bool do_music = *host_.doa2u_music.want_music && gate.music_enabled;
+    if (host_.doa2u_music.start_with_stages) {
+      host_.doa2u_music.start_with_stages(do_costumes, do_stages, do_music, host_.doa2u_import->source());
+    } else {
+      host_.doa2u_music.start(do_costumes, do_music, host_.doa2u_import->source());
+    }
+    return;
+  }
+  if (!costumes_ok) {
+    REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: {}", costume_why);
     return;
   }
   const MenuHost::Doa2uImportInfo info = host_.doa2u_import_info ? host_.doa2u_import_info() : MenuHost::Doa2uImportInfo{};
@@ -2996,8 +3174,13 @@ void MenuDialog::StartDoa2uImport() {
     REXLOG_INFO("[doa4][DOA2U-IMPORT] import: start refused: the game files or the user data folder is not known yet");
     return;
   }
-  REXLOG_INFO("[doa4][DOA2U-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
-  host_.doa2u_import->Start(info.game_root, info.user_data, info.exe_folder);
+  REXLOG_INFO("[doa4][DOA2U-IMPORT] {}: game files {}, user data {}", stage_update ? "stage update" : "import", Utf8(info.game_root),
+              Utf8(info.user_data));
+  if (stage_update) {
+    host_.doa2u_import->StartStageUpdate(info.game_root, info.user_data, info.exe_folder);
+  } else {
+    host_.doa2u_import->Start(info.game_root, info.user_data, info.exe_folder);
+  }
 }
 
 void MenuDialog::DrawDoa3Import() {
@@ -3010,6 +3193,20 @@ void MenuDialog::DrawDoa3Import() {
   hooks.import_label = "Import DOA3 (Japan) costumes...";
   hooks.restart = [this] { Restart(online_view::Control::kUpdateRestart); };  // the session lock applies as for the update's
   hooks.enabled = Doa3ImportEnabled(&hooks.disabled_text);
+  if (host_.doa3_music.runner && host_.doa3_music.want_costumes && host_.doa3_music.want_music) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    hooks.want_costumes = host_.doa3_music.want_costumes;
+    hooks.want_music = host_.doa3_music.want_music;
+    hooks.costumes_enabled = hooks.enabled;
+    hooks.costumes_disabled_text = hooks.disabled_text;
+    hooks.music_enabled = !session_locked;
+    hooks.music_disabled_text = session_locked ? online_view::kLockedText : "";
+    auto* mr = host_.doa3_music.runner;
+    hooks.music_busy = mr->busy();
+    if (hooks.music_busy) hooks.music_progress = mr->progress();
+    hooks.music_result = mr->result();
+    hooks.cancel_music = [mr] { mr->Cancel(); };
+  }
   if (!info.swap_problem.empty()) hooks.notes.push_back(info.swap_problem);
   // A ready import in this process supersedes the older-importer note (it replaces what that note is about).
   const bool ready = flow.stage() == doa3_import::Stage::kResult && flow.result() &&
@@ -3038,9 +3235,25 @@ bool MenuDialog::Doa3ImportEnabled(std::string* why) const {
 
 void MenuDialog::StartDoa3Import() {
   if (!host_.doa3_import) return;
-  std::string why;
-  if (!Doa3ImportEnabled(&why)) {
-    REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", why);
+  std::string costume_why;
+  const bool costumes_ok = Doa3ImportEnabled(&costume_why);
+  if (host_.doa3_music.runner && host_.doa3_music.want_costumes && host_.doa3_music.want_music &&
+      host_.doa3_music.start) {
+    const bool session_locked = Locked(online_view::Control::kExtras);
+    const auto gate = jukebox_import::EvaluateGate(
+        jukebox::Game::kDoa3, !host_.doa3_import->source().empty(), *host_.doa3_music.want_costumes,
+        *host_.doa3_music.want_music, costume_why, session_locked, host_.doa3_music.runner->busy());
+    if (!gate.start_enabled) {
+      REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", gate.start_why);
+      return;
+    }
+    const bool do_costumes = *host_.doa3_music.want_costumes && gate.costumes_enabled;
+    const bool do_music = *host_.doa3_music.want_music && gate.music_enabled;
+    host_.doa3_music.start(do_costumes, do_music, host_.doa3_import->source());
+    return;
+  }
+  if (!costumes_ok) {
+    REXLOG_INFO("[doa4][DOA3-IMPORT] import: start refused: {}", costume_why);
     return;
   }
   const MenuHost::Doa3ImportInfo info = host_.doa3_import_info ? host_.doa3_import_info() : MenuHost::Doa3ImportInfo{};
@@ -3050,6 +3263,113 @@ void MenuDialog::StartDoa3Import() {
   }
   REXLOG_INFO("[doa4][DOA3-IMPORT] import: game files {}, user data {}", Utf8(info.game_root), Utf8(info.user_data));
   host_.doa3_import->Start(info.game_root, info.user_data, info.exe_folder);
+}
+
+void MenuDialog::DrawStorageCompact() {
+  if (!host_.storage_compact.runner || !host_.storage_compact.inspect || !host_.storage_compact.start) {
+    return;
+  }
+  auto* cr = host_.storage_compact.runner;
+  const bool busy = cr->busy();
+  const auto res = cr->result();
+  const storage_compact::StorageSummary summary =
+      busy ? storage_compact::StorageSummary{} : host_.storage_compact.inspect();
+  if (!busy && !summary.HasWork() && summary.pending_restart_swaps == 0 && !res.has_value()) {
+    return;
+  }
+
+  const auto fmt_size = [](uint64_t bytes) -> std::string {
+    const double mb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+    if (mb >= 1024.0) return fmt::format("{:.2f} GB", mb / 1024.0);
+    return fmt::format("{:.0f} MB", mb);
+  };
+
+  ImGui::Spacing();
+  ImGui::SeparatorText("Imported content storage");
+  if (busy) {
+    const auto prog = cr->progress();
+    const std::string overlay =
+        (prog.total > 0)
+            ? fmt::format("{} ({}/{})", prog.phase.empty() ? "Optimizing" : prog.phase, prog.done, prog.total)
+            : (prog.phase.empty() ? std::string("Optimizing...") : prog.phase);
+    ImGui::ProgressBar(prog.fraction, ImVec2(-1.0f, 0.0f), overlay.c_str());
+    if (ImGui::Button("Cancel optimization")) {
+      cr->Cancel();
+    }
+    return;
+  }
+
+  if (summary.HasWork()) {
+    ImGui::TextWrapped("Shrink existing imported content without needing your original game discs:");
+    const ImVec4 muted = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+    ImGui::PushStyleColor(ImGuiCol_Text, muted);
+    for (const auto& cf : summary.costume_folders) {
+      ImGui::TextWrapped("  - %s: %s -> ~%s (lossless zstd)", cf.label.c_str(), fmt_size(cf.current_bytes).c_str(),
+                         fmt_size(cf.est_after_bytes).c_str());
+    }
+    if (summary.legacy_music_tracks > 0) {
+      ImGui::TextWrapped("  - Jukebox music (%zu track%s): %s -> ~%s (Opus 96 kbps)", summary.legacy_music_tracks,
+                         summary.legacy_music_tracks == 1 ? "" : "s", fmt_size(summary.legacy_music_bytes).c_str(),
+                         fmt_size(summary.est_music_after_bytes).c_str());
+    }
+    if (summary.reuse_cache_bytes > 0) {
+      ImGui::TextWrapped("  - Importer reuse cache: %s -> 0 MB", fmt_size(summary.reuse_cache_bytes).c_str());
+    }
+    ImGui::PopStyleColor();
+
+    const bool other_busy = (host_.suits_import && host_.suits_import->busy()) ||
+                            (host_.doa2u_import && host_.doa2u_import->busy()) ||
+                            (host_.doa3_import && host_.doa3_import->busy()) ||
+                            (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+                            (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
+                            (host_.doa3_music.runner && host_.doa3_music.runner->busy());
+    const bool locked = Locked(online_view::Control::kExtras);
+    const bool disabled = other_busy || locked;
+    ImGui::BeginDisabled(disabled);
+    if (!disabled) {
+      ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.56f, 0.30f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.68f, 0.37f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.11f, 0.45f, 0.24f, 1.0f));
+    }
+    const std::string btn = fmt::format("Optimize storage ({} -> ~{})", fmt_size(summary.TotalBeforeBytes()),
+                                        fmt_size(summary.TotalEstAfterBytes()));
+    if (ImGui::Button(btn.c_str())) {
+      host_.storage_compact.start();
+    }
+    if (!disabled) {
+      ImGui::PopStyleColor(3);
+    }
+    ImGui::EndDisabled();
+    if (locked) ImGui::TextDisabled("%s", online_view::kLockedText);
+  }
+
+  const bool restart_ready =
+      summary.pending_restart_swaps > 0 || (res.has_value() && res->restart_needed);
+  if (restart_ready) {
+    ImGui::PushStyleColor(ImGuiCol_Text, kNoteColor);
+    ImGui::TextWrapped("Compact costume packs are verified and ready — restart to switch over and reclaim disk space.");
+    ImGui::PopStyleColor();
+    const bool locked = Locked(online_view::Control::kUpdateRestart);
+    ImGui::BeginDisabled(locked);
+    if (ImGui::Button("Restart now##storage_compact")) {
+      Restart(online_view::Control::kUpdateRestart);
+    }
+    ImGui::EndDisabled();
+  }
+
+  if (res.has_value()) {
+    if (res->outcome == storage_compact::Outcome::kReady) {
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.88f, 0.55f, 1.0f));
+      ImGui::TextWrapped("%s", res->detail.empty() ? "Storage optimization complete." : res->detail.c_str());
+      ImGui::PopStyleColor();
+    } else if (res->outcome == storage_compact::Outcome::kCancelled) {
+      ImGui::TextDisabled("Storage optimization cancelled.");
+    } else {
+      ImGui::PushStyleColor(ImGuiCol_Text, kErrorColor);
+      ImGui::TextWrapped("Storage optimization failed: %s", res->detail.c_str());
+      ImGui::PopStyleColor();
+    }
+  }
 }
 
 void MenuDialog::DrawWipeUnlocks(const std::optional<uint32_t>& profile, bool locked) {
@@ -3139,26 +3459,27 @@ void MenuDialog::TestAction(std::string_view action) {
   }
 }
 
+std::function<void()> MenuDialog::MakeOpenReleaseNotes() {
+  // Read release notes: after this frame, with the menu closed first, as Open session logs below (a window in front
+  // stalls the UI-thread repaint). An empty url (a repo name that fails the check) leaves the button disabled; enabled
+  // or not otherwise is the view's call (view.release_notes_enabled), not re-checked here.
+  const std::string url = online_view::ReleasesPageUrl(DOA4_RELEASE_REPO);
+  if (url.empty()) return {};
+  return [this, url] {
+    REXLOG_INFO("[doa4][menu] Read release notes: {}", url);
+    host_.defer([close = host_.close_menu, url] {
+      if (close) close();
+      photo::OpenUrl(url);
+    });
+  };
+}
+
 void MenuDialog::DrawOnlineTab() {
   online_view::In in;
   online_view::View view;
   if (host_.online.state) {
     in = host_.online.state(true);
     view = online_view::Describe(in);
-  }
-  // Read release notes: after this frame, with the menu closed first, as Open session logs below (a window in front
-  // stalls the UI-thread repaint). An empty url (a repo name that fails the check) leaves the button disabled; enabled
-  // or not otherwise is the view's call (view.release_notes_enabled), not re-checked here.
-  const std::string url = online_view::ReleasesPageUrl(DOA4_RELEASE_REPO);
-  std::function<void()> open_notes;
-  if (!url.empty()) {
-    open_notes = [this, url] {
-      REXLOG_INFO("[doa4][menu] Read release notes: {}", url);
-      host_.defer([close = host_.close_menu, url] {
-        if (close) close();
-        photo::OpenUrl(url);
-      });
-    };
   }
   online_tab_.Draw(
       host_.online, in, view,
@@ -3172,7 +3493,8 @@ void MenuDialog::DrawOnlineTab() {
           photo::OpenInExplorer(dir);
         });
       },
-      open_notes, [this] { Restart(online_view::Control::kUpdateRestart); }, UnsavedUnlocksWarning(*host_.extras));
+      MakeOpenReleaseNotes(), [this] { Restart(online_view::Control::kUpdateRestart); },
+      UnsavedUnlocksWarning(*host_.extras));
 }
 
 void MenuDialog::DrawFriendsTab(const friends_view::In& in, const friends_view::View& view) {
@@ -3471,6 +3793,58 @@ void MenuDialog::DrawPlayerNameSettings() {
   }
 }
 
+void MenuDialog::DrawMottoSettings(bool locked) {
+  if (!motto_seeded_) {
+    motto_seeded_ = true;
+    const std::string saved = rex::cvar::Query<std::string>("doa4_motto");
+    std::snprintf(motto_buf_, sizeof motto_buf_, "%s", saved.c_str());
+  }
+  ImGui::BeginDisabled(locked);
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kMottoLabel);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(kMottoFieldWidth, ImGui::GetFontSize()));
+  const bool enter =
+      ImGui::InputText("##stage_motto", motto_buf_, sizeof motto_buf_, ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  const bool clicked_save = ImGui::Button("Save##stage_motto");
+  ImGui::SameLine();
+  const bool clicked_clear = ImGui::Button("Clear##stage_motto");
+  ImGui::EndDisabled();
+  if (clicked_clear) {
+    motto_buf_[0] = '\0';
+    if (SetPresentationSetting("doa4_motto", "", true)) {
+      motto::SetLocalMotto("");
+      motto_ok_ = true;
+      motto_note_ = kMottoReset;
+    } else {
+      motto_ok_ = false;
+      motto_note_ = status_.empty() ? "Could not clear motto." : status_;
+    }
+  } else if (enter || clicked_save) {
+    const std::string_view candidate(motto_buf_);
+    if (!motto::IsValidMotto(candidate)) {
+      motto_ok_ = false;
+      motto_note_ = kMottoBad;
+    } else if (SetPresentationSetting("doa4_motto", candidate, true)) {
+      motto::SetLocalMotto(candidate);
+      motto_ok_ = true;
+      motto_note_ = candidate.empty() ? kMottoReset : kMottoSaved;
+    } else {
+      motto_ok_ = false;
+      motto_note_ = status_.empty() ? "Could not save motto." : status_;
+    }
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped("%s", kMottoRule);
+  ImGui::PopStyleColor();
+  if (!motto_note_.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, motto_ok_ ? kDoneColor : kErrorColor);
+    ImGui::TextWrapped("%s", motto_note_.c_str());
+    ImGui::PopStyleColor();
+  }
+}
+
 void MenuDialog::SetSkipIntro(bool on) {
   SetPresentationSetting("doa4_skip_intro", on ? "true" : "false", false);
 }
@@ -3717,10 +4091,10 @@ void MenuDialog::DrawGameTab() {
       ImGui::SeparatorText("Updates");
       ImGui::PushID("game_updates");
       OnlineTab::DrawUpdateControls(
-          host_.online, *online_in, *online_view_desc, save_fn, {},
+          host_.online, *online_in, *online_view_desc, save_fn, MakeOpenReleaseNotes(),
           [this] { Restart(online_view::Control::kUpdateRestart); },
           host_.extras ? UnsavedUnlocksWarning(*host_.extras) : nullptr,
-          /*show_release_notes=*/false, /*show_notice_checkbox=*/false, /*show_inline_version=*/true);
+          /*show_release_notes=*/true, /*show_notice_checkbox=*/false, /*show_inline_version=*/true);
       ImGui::PopID();
     }
     ImGui::SeparatorText("Language");
@@ -3802,8 +4176,11 @@ void MenuDialog::DrawGameTab() {
     const bool doa2u_busy = host_.doa2u_import && host_.doa2u_import->busy();
     const bool doa3_busy = host_.doa3_import && host_.doa3_import->busy();
     const bool suits_busy = host_.suits_import && host_.suits_import->busy();
+    const bool music_busy = (host_.suits_music.runner && host_.suits_music.runner->busy()) ||
+                            (host_.doa2u_music.runner && host_.doa2u_music.runner->busy()) ||
+                            (host_.doa3_music.runner && host_.doa3_music.runner->busy());
     const bool saves_change_disabled =
-        host_.user_data_from_command_line || session_locked || doa2u_busy || doa3_busy || suits_busy;
+        host_.user_data_from_command_line || session_locked || doa2u_busy || doa3_busy || suits_busy || music_busy;
     ImGui::TextWrapped("%s", Utf8(host_.user_data).c_str());
     if (host_.user_data_from_command_line) {
       ImGui::TextWrapped("%s", "Chosen on the command line (--user_data_root).");
@@ -4221,17 +4598,7 @@ void MenuDialog::OnInputEvent(rex::InputEvent& e) {
   }
 }
 
-void MenuDialog::Restart(online_view::Control control) {
-  if (online_view::Refuse(control, SessionLocked(), "restart", &status_,
-                          [](const std::string& line) { REXLOG_INFO("{}", line); })) {
-    return;
-  }
-  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end a running import.
-  if (online_view::RefuseRelaunch(host_.doa2u_import && host_.doa2u_import->busy(), "restart", &status_,
-                                  [](const std::string& line) { REXLOG_INFO("{}", line); },
-                                  host_.doa3_import && host_.doa3_import->busy())) {
-    return;
-  }
+bool MenuDialog::StartGameAgain() {
 #if !defined(_WIN32)
   // np::restart::Relaunch without a handoff: the new instance waits for this one to exit
   // (DeadOrAlive4App::OnPreSetup) before it opens the save data and the shader cache.
@@ -4239,7 +4606,7 @@ void MenuDialog::Restart(online_view::Control control) {
   if (!doa4::np::restart::Relaunch(nullptr, false, &error)) {
     status_ = "Restart failed (" + error + ").";
     REXLOG_ERROR("[doa4][menu] restart: {}", error);
-    return;
+    return false;
   }
   REXLOG_INFO("[doa4][menu] restarting");
 #else
@@ -4247,7 +4614,7 @@ void MenuDialog::Restart(online_view::Control control) {
   DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
   if (length == 0 || length == MAX_PATH) {
     status_ = "Restart failed: cannot find the game's executable.";
-    return;
+    return false;
   }
   std::wstring command_line = GetCommandLineW();
   STARTUPINFOW startup_info{};
@@ -4270,12 +4637,31 @@ void MenuDialog::Restart(online_view::Control control) {
   if (!created) {
     status_ = fmt::format("Restart failed (Windows error {}).", error);
     REXLOG_ERROR("[doa4][menu] restart: CreateProcessW failed, error {}", error);
-    return;
+    return false;
   }
   REXLOG_INFO("[doa4][menu] restarting: new process {}", process.dwProcessId);
   CloseHandle(process.hThread);
   CloseHandle(process.hProcess);
 #endif
+  return true;
+}
+
+void MenuDialog::Restart(online_view::Control control) {
+  if (online_view::Refuse(control, SessionLocked(), "restart", &status_,
+                          [](const std::string& line) { REXLOG_INFO("{}", line); })) {
+    return;
+  }
+  // The relaunch lock (one-pick spec 11.1, plan-check S9): this process ends below, which would end a running import.
+  if (online_view::RefuseRelaunch(host_.doa2u_import && host_.doa2u_import->busy(), "restart", &status_,
+                                  [](const std::string& line) { REXLOG_INFO("{}", line); },
+                                  host_.doa3_import && host_.doa3_import->busy())) {
+    return;
+  }
+  if (host_.before_relaunch) host_.before_relaunch();
+  if (!StartGameAgain()) {
+    if (host_.relaunch_called_off) host_.relaunch_called_off();
+    return;
+  }
   if (host_.request_close) {
     host_.defer(host_.request_close);
   } else {

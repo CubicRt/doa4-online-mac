@@ -269,6 +269,8 @@ void NetOverlay::OnDraw(ImGuiIO& io) {
 
       switch (content.ready_mode) {
         case 1:  // kChallengerWait
+          ImGui::TextColored(ImVec4(0.35f, 0.90f, 1.0f, 1.0f), "YOUR TURN!");
+          ImGui::SameLine(0.0f, 14.0f);
           draw_badge("A", kColorA);
           ImGui::TextUnformatted("Ready Up");
           ImGui::SameLine(0.0f, 18.0f);

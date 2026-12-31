@@ -103,6 +103,9 @@ struct RuntimeState {
   int64_t resim_start_us = 0;
   float ahead_ema = 0.0f;
   int last_pace_us = 0;
+  double applied_vblank_rate_hz = 0.0;
+  double baseline_vblank_rate_hz = 0.0;
+  uint32_t last_paced_tick = 0;
   uint32_t last_known_rtt_ms = 0;
   uint32_t last_fight_state = 0;
   uint64_t no_pred_async = 0;
@@ -307,13 +310,15 @@ void DrainCarrierInputsLocked(RuntimeState& s, uint64_t match_id) {
   if (!carrier || match_id == 0) return;
   std::vector<uint8_t> d;
   uint32_t from_num = 0;
+  int64_t now_us = 0;
   for (int i = 0; i < 64; ++i) {
     if (!carrier->RecvInputForGame(match_id, &d, &from_num)) break;
     const auto info = mt::ParseInput(d);
     if (!info || info->match_id != match_id || d.size() != 25 + rb_core::kInputBytes) continue;
+    if (now_us == 0) now_us = NowUs();
     rb_core::InputBytes payload{};
     std::memcpy(payload.data(), d.data() + 25, rb_core::kInputBytes);
-    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload);
+    s.eng.OnRemoteInput(info->match_id, info->sender, info->frame, payload, now_us);
   }
 }
 
@@ -395,6 +400,35 @@ void ClearRemoteInputBits(uint8_t* base, uint32_t tick, uint32_t local_idx) {
   const uint32_t bits_addr = kNetmatch + mt::kNmBits + (tick & 0x1Fu);
   DOA4_RB_ANNOUNCE(base + bits_addr, 1);
   base[bits_addr] = static_cast<uint8_t>(base[bits_addr] & static_cast<uint8_t>(1u << local_idx));
+}
+
+void ApplyCatchupVblankRate(RuntimeState& s, double target_hz) {
+  double prev_applied = 0.0;
+  double restore_hz = 0.0;
+  {
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (target_hz == s.applied_vblank_rate_hz) return;
+    prev_applied = s.applied_vblank_rate_hz;
+    if (target_hz <= 0.0) {
+      restore_hz = s.baseline_vblank_rate_hz;
+      s.applied_vblank_rate_hz = 0.0;
+    } else {
+      if (prev_applied == 0.0) {
+        const double cur = rex::cvar::Query<double>("vblank_rate");
+        if (cur > 0.0 && (cur < 59.5 || cur > 60.5)) return;  // respect explicit non-60 user override
+        s.baseline_vblank_rate_hz = cur;
+      }
+      s.applied_vblank_rate_hz = target_hz;
+    }
+  }
+  char buf[24];
+  const double write_hz = target_hz > 0.0 ? target_hz : restore_hz;
+  if (write_hz <= 0.0) {
+    std::snprintf(buf, sizeof buf, "0");
+  } else {
+    std::snprintf(buf, sizeof buf, "%.2f", write_hz);
+  }
+  (void)rex::GetSettingsRegistry().SetText(rex::SettingLayer::kRuntime, "gpu.vblank_rate", buf);
 }
 
 void PaceLiveFrame(int target_us, int64_t* next_deadline_us) {
@@ -484,6 +518,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     }
     doa4::rpo::live::LobbyReplayOff();
     doa4::rp::live::RollbackOff();
+    ApplyCatchupVblankRate(s, 0.0);
     g_active.store(false, std::memory_order_release);
     g_resim_active.store(false, std::memory_order_release);
     g_current_cut_key.store(-1, std::memory_order_release);
@@ -596,6 +631,10 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
     active_now = s.eng.Active();
     if (!active_now || finished_summary.has_value()) {
       stall_end_line = TakeStallLogLocked(s, now_us, /*answered=*/false, /*clear=*/true);
+      s.ahead_ema = 0.0f;
+      s.last_pace_us = 0;
+      s.last_paced_tick = 0;
+      s.pace_deadline_us = 0;
     }
     if (!active_now) {
       EndGpuDiscardLocked(s);
@@ -605,6 +644,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         s.buffering_armed = false;
       }
       s.ahead_ema = 0.0f;
+      s.last_pace_us = 0;
+      s.last_paced_tick = 0;
       s.pace_deadline_us = 0;
       s.last_meter_us = 0;
       s.last_known_rtt_ms = 0;
@@ -661,6 +702,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   if (!active_now) {
     doa4::rpo::live::LobbyReplayOff();
     doa4::rp::live::RollbackOff();
+    ApplyCatchupVblankRate(s, 0.0);
     g_current_cut_key.store(-1, std::memory_order_release);
     g_current_sim_tick_key.store(-1, std::memory_order_release);
     return FrameHeadAction::kInactive;
@@ -696,8 +738,8 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       if (const auto again = doa4::rpo::live::LobbyReplayRewind(plan->load_cut_tick); !again.empty()) {
         std::string types;
         for (const uint8_t t : again) types += (types.empty() ? "" : " ") + std::to_string(t);
-        REXLOG_INFO("[doa4][RPO] rb lobby: {} datagram(s) undone by the load {} -> {}, given to the game again (types {})",
-                    again.size(), current_tick, plan->load_cut_tick, types);
+        REXLOG_DEBUG("[doa4][RPO] rb lobby: {} datagram(s) undone by the load {} -> {}, given to the game again (types {})",
+                     again.size(), current_tick, plan->load_cut_tick, types);
       }
       uint32_t local_sent_max = 0;
       bool after_hold = false;
@@ -803,9 +845,16 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       std::optional<uint32_t> max_rtt_opt;
       const size_t peer_count = CollectPeerPaceSamples(v, me.index, s.eng, &peer_samples, &max_rtt_opt);
       if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
-      pace_us = rb_core::ComputeFramePaceUs(
-          current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
-          &s.ahead_ema);
+      if (!s.stall_active && current_tick > s.last_paced_tick) {
+        pace_us = rb_core::ComputeFramePaceUs(
+            current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
+            &s.ahead_ema);
+        s.last_paced_tick = current_tick;
+      } else {
+        // Hold exact 60 Hz during stalls or non-advancing ticks without feeding duplicate stalled samples into
+        // ahead_ema (avoids EMA poisoning and post-stall braking).
+        pace_us = (s.last_pace_us > 0) ? 16667 : 0;
+      }
       s.last_pace_us = pace_us;
       const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
       const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
@@ -815,6 +864,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
           s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
     } else {
       s.last_pace_us = 0;
+      s.last_paced_tick = 0;
       s.ahead_ema = 0.0f;
       s.pace_deadline_us = 0;
     }
@@ -856,6 +906,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   }
   g_current_sim_tick_key.store(rb_core::MakeCutKey(epoch, current_tick), std::memory_order_release);
 
+  ApplyCatchupVblankRate(s, rb_core::CatchupVblankRateHz(pace_us));
   PaceLiveFrame(pace_us, &s.pace_deadline_us);
 
   return FrameHeadAction::kNormalLive;
@@ -875,8 +926,9 @@ bool OnType9Receive(uint8_t* base, uint32_t pkt_addr, uint32_t from_addr) {
     // Plain type-9 input data frame: record into 128-tick history even if raw_frame < tick + 1.
     rb_core::InputBytes payload{};
     std::memcpy(payload.data(), base + pkt_addr + 25u, rb_core::kInputBytes);
+    const int64_t recv_us = NowUs();
     std::lock_guard<std::mutex> lk(s.mu);
-    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload);
+    s.eng.OnRemoteInput(pkt_match, sender, raw_frame, payload, recv_us);
     return false;
   }
 
@@ -1107,6 +1159,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
       std::memcpy(packed.data(), base + addr, rb_core::kInputBytes);
       s.eng.RecordLocalInput(t, packed);
     }
+    int64_t ring_now_us = 0;
     for (uint32_t t = start_t; t <= next_tick; ++t) {
       const uint32_t slot = t & 0x1Fu;
       const uint8_t bits = base[kNetmatch + mt::kNmBits + slot];
@@ -1114,10 +1167,11 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
         if (i == local_idx) continue;
         if ((bits & static_cast<uint8_t>(1u << i)) == 0u) continue;
         if (s.eng.HasRealInput(i, t)) continue;
+        if (ring_now_us == 0) ring_now_us = NowUs();
         rb_core::InputBytes packed{};
         const uint32_t addr = kInputRing + i * kRingPlayerStride + slot * kRingSlotStride;
         std::memcpy(packed.data(), base + addr, rb_core::kInputBytes);
-        s.eng.OnRemoteInput(v.match_id, v.ids[i], t, packed);
+        s.eng.OnRemoteInput(v.match_id, v.ids[i], t, packed, ring_now_us);
       }
     }
   }
@@ -1146,9 +1200,7 @@ bool OnMatchStepPre(::PPCContext& ctx, uint8_t* base, bool fight, uint32_t pad_b
       } else if (!fallback) {
         const int64_t cur_cut = rb_core::MakeCutKey(epoch, v.tick);
         const int64_t old_cut = rb_core::MakeCutKey(epoch, confirmed);
-        const bool cur_ok = doa4::rb::CanRollbackToRpoCut(cur_cut);
-        const bool old_ok = (old_cut >= cur_cut) || doa4::rb::CanRollbackToRpoCut(old_cut);
-        allow_predict = cur_ok && old_ok;
+        allow_predict = doa4::rb::CanRollbackToRpoCuts(cur_cut, old_cut);
         if (!allow_predict) {
           std::lock_guard<std::mutex> lk(s.mu);
           ++s.no_pred_cut;

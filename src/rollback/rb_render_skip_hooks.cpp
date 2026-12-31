@@ -24,7 +24,6 @@
 extern "C" {
 REX_EXTERN(__imp__sub_824F0F78);
 REX_EXTERN(__imp__sub_823FBE18);
-REX_EXTERN(__imp__sub_823EACB8);
 REX_EXTERN(__imp__sub_82449EA8);
 REX_EXTERN(__imp__sub_82308A10);
 REX_EXTERN(__imp__sub_82566430);
@@ -219,10 +218,7 @@ REX_HOOK_RAW(sub_823FBE18) {
   rsh::ScopedPhase prof(rs::Phase::kResNet, rex::savestate::IsGpuDiscardActive());
   __imp__sub_823FBE18(ctx, base);
 }
-REX_HOOK_RAW(sub_823EACB8) {
-  rsh::ScopedPhase prof(rs::Phase::kResNet, rex::savestate::IsGpuDiscardActive());
-  __imp__sub_823EACB8(ctx, base);
-}
+// sub_823EACB8 is hooked (with ScopedPhase kResNet) in retail/rpo_match_hooks.cpp.
 REX_HOOK_RAW(sub_82449EA8) {
   rsh::ScopedPhase prof(rs::Phase::kResNet, rex::savestate::IsGpuDiscardActive());
   __imp__sub_82449EA8(ctx, base);

@@ -12,6 +12,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -33,6 +35,8 @@
 
 #include <rex/app/app.h>
 #include <rex/app/title_app.h>
+#include <rex/apu/audio_decode.h>
+#include <rex/apu/audio_system.h>
 #include <rex/cli.h>
 #include <rex/filesystem/file.h>
 #include <rex/filesystem/file_open.h>
@@ -79,6 +83,10 @@
 #include "rollback/rb_announce.h"  // DOA4_RB_ANNOUNCE (T10h): empty in the plain target
 
 #include "doa4_sdk.h"
+#include "doa4_doa2u_stage_gate.h"
+#include "doa4_doa2u_stage_library.h"
+#include "doa4_doa2u_stage_thumbs.h"
+#include "doa4_doa2u_stages.h"
 #include "doa4_button_prompts.h"
 #include "doa4_config.h"
 #include "doa4_cpu_info.h"
@@ -97,14 +105,22 @@
 #include "doa4_graphics.h"
 #include "doa4_hotkeys.h"
 #include "doa4_intro_skip.h"
+#include "doa4_jukebox_art.h"
+#include "doa4_jukebox_containers.h"
+#include "doa4_jukebox_import.h"
+#include "doa4_jukebox_import_gate.h"
+#include "doa4_jukebox_overlay.h"
+#include "doa4_jukebox_runtime.h"
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
 #include "doa4_language.h"
+#include "doa4_motto.h"
 #include "retail/rpo_max_ping_hooks.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
 #include "doa4_alpha_select.h"
 #include "doa4_move_guard.h"
+#include "doa4_easy_leaderboard.h"
 #include "doa4_easy_mode.h"
 #include "doa4_jannlee_taunt.h"
 #include "doa4_teleport_light.h"
@@ -140,6 +156,9 @@
 #include "doa2u_runtime.h"
 #include "doa4_doa2u_import_flow.h"
 #include "doa4_doa2u_import_swap.h"
+#include "doa4_doa2u_stage_choice.h"
+#include "doa4_doa2u_upscale_job.h"
+#include "doa4_gpu_info.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa3_import_disc.h"
 #include "doa4_doa3_import_flow.h"
@@ -156,6 +175,7 @@
 #include "doa4_acc_overlay.h"
 #include "doa4_acc_runtime.h"
 #include "doa4_suitconv_job.h"
+#include "doa4_storage_compact.h"
 #include "doa4_suits.h"
 #include "doa4_suits_hooks.h"
 #include "doa4_suits_import_flow.h"
@@ -190,6 +210,7 @@
 #include "retail/rpo_live.h"
 #include "retail/rpo_match.h"
 #include "retail/rpo_ready.h"
+#include "retail/rpo_ready_notify.h"
 #include "retail/rpo_rollback_runtime.h"
 
 REXCVAR_DECLARE(bool, log_noisy);
@@ -220,6 +241,11 @@ extern "C" void doa4_set_fiber_beat_enabled(bool on);                         //
 class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListener {
  public:
   DeadOrAlive4App() : TitleApp("dead_or_alive_4", kPPCImageConfig) {}
+  // An exception that leaves the main loop skips OnStop; the stages' sounds and their upscaling must not outlive the app even then.
+  ~DeadOrAlive4App() override {
+    EndUpscaling(kDoa2uShutdownBound);
+    doa4::doa2u_stages::StopSounds();
+  }
 
   // True while first-run setup or a start-up import offer is open before LaunchTitle().
   bool NeedsSetup() const { return needs_setup_; }
@@ -262,6 +288,161 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     std::function<void()> on_trigger_;
   };
 
+  class StartupStatusDialog final : public doa4::ui::ImGuiDialog {
+   public:
+    StartupStatusDialog(rex::ui::IUISystem* ui, std::string title, std::string detail, bool cancellable)
+        : doa4::ui::ImGuiDialog(ui),
+          title_(std::move(title)),
+          detail_(std::move(detail)),
+          cancellable_(cancellable),
+          shown_(std::chrono::steady_clock::now()) {}
+
+    bool WantsExclusiveInput() const override { return true; }
+
+    void SetProgress(float fraction, std::string detail) {
+      fraction_ = fraction;
+      detail_ = std::move(detail);
+    }
+
+   protected:
+    void OnDraw(ImGuiIO& io) override {
+      const float width = (std::min)(520.0f, (std::max)(320.0f, io.DisplaySize.x - 48.0f));
+      ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
+                              ImVec2(0.5f, 0.5f));
+      ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
+      ImGui::SetNextWindowBgAlpha(0.92f);
+      const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
+                                     ImGuiWindowFlags_NoNav;
+      if (ImGui::Begin("##doa4_startup_status", nullptr, flags)) {
+        ImGui::TextUnformatted(title_.c_str());
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(detail_.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Spacing();
+        if (fraction_ >= 0.0f) {
+          ImGui::ProgressBar((std::clamp)(fraction_, 0.0f, 1.0f), ImVec2(-1.0f, 0.0f));
+        } else {
+          const auto elapsed_ms =
+              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - shown_).count();
+          const int dots = static_cast<int>((elapsed_ms / 400) % 4);
+          std::string working = "Working";
+          working.append(static_cast<size_t>(dots), '.');
+          ImGui::TextDisabled("%s", working.c_str());
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", cancellable_ ? "Please wait - closing this window will cancel safely."
+                                               : "Please wait...");
+      }
+      ImGui::End();
+    }
+
+   private:
+    std::string title_;
+    std::string detail_;
+    bool cancellable_ = false;
+    float fraction_ = -1.0f;
+    std::chrono::steady_clock::time_point shown_;
+  };
+
+  // Runs a potentially slow startup step off the UI thread while continuing to pump RunFrame() so the OS never
+  // flags the window as Not Responding and closing the window can cancel cleanly.
+  template <typename Fn>
+  void RunStartupTaskWithPump(std::string title, std::string detail, Fn&& fn,
+                              std::atomic<bool>* cancel = nullptr,
+                              std::function<std::pair<float, std::string>()> poll_progress = {}) {
+    if (!HasUIWindow()) {
+      fn();
+      return;
+    }
+    const bool prev_busy = startup_busy_;
+    const bool prev_setup_open = setup_open_.exchange(true, std::memory_order_acq_rel);
+    startup_busy_ = true;
+    rex::ScopeGuard restore_guard([&] {
+      startup_busy_ = prev_busy;
+      setup_open_.store(prev_setup_open, std::memory_order_release);
+    });
+
+    std::atomic<bool> done{false};
+    std::exception_ptr ep;
+    std::thread worker([&] {
+      try {
+        fn();
+      } catch (...) {
+        ep = std::current_exception();
+      }
+      done.store(true, std::memory_order_release);
+      PostToUI([] {});
+    });
+    rex::ScopeGuard join_guard([&] {
+      if (cancel) cancel->store(true, std::memory_order_release);
+      if (worker.joinable()) worker.join();
+    });
+
+    ManagedDialog<StartupStatusDialog> dialog;
+    const auto started = std::chrono::steady_clock::now();
+    constexpr auto kDialogDelay = std::chrono::milliseconds(200);
+    while (!done.load(std::memory_order_acquire)) {
+      const auto now = std::chrono::steady_clock::now();
+      if (!dialog && !rex::app::IsShutdownRequested() && now - started >= kDialogDelay && HasUIWindow()) {
+        dialog.Attach(FindUI(),
+                      std::make_unique<StartupStatusDialog>(FindUI(), title, detail, cancel != nullptr));
+      }
+      if (dialog && poll_progress) {
+        auto [frac, cur_detail] = poll_progress();
+        dialog->SetProgress(frac, cur_detail.empty() ? detail : std::move(cur_detail));
+      }
+      if (!RunFrame()) {
+        if (cancel) cancel->store(true, std::memory_order_release);
+        if (!done.load(std::memory_order_acquire)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+      } else if (rex::app::IsShutdownRequested()) {
+        if (cancel) cancel->store(true, std::memory_order_release);
+      }
+    }
+    if (worker.joinable()) worker.join();
+    dialog.Reset();
+    if (ep) std::rethrow_exception(ep);
+  }
+
+  bool AutoPackCostumeFolderAtStart(const std::filesystem::path& folder, const char* display_name,
+                                    std::string* pack_err, uint64_t* before, uint64_t* after) {
+    std::atomic<bool> cancel{false};
+    std::mutex progress_mu;
+    size_t prog_done = 0;
+    size_t prog_total = 0;
+    std::string prog_file;
+    bool ok = false;
+    const std::string title = std::string("Optimizing ") + display_name;
+    const std::string initial_detail =
+        std::string("Compressing ") + display_name + " for faster loading and smaller disk use...";
+    RunStartupTaskWithPump(
+        title, initial_detail,
+        [&] {
+          ok = doa4::storage_compact::PackCostumeFolderInPlace(
+              folder, doa4::suits::kZPackDefaultLevel, cancel, pack_err, before, after,
+              [&](size_t d, size_t t, const std::string& file) {
+                std::lock_guard<std::mutex> lock(progress_mu);
+                prog_done = d;
+                prog_total = t;
+                prog_file = file;
+              });
+        },
+        &cancel,
+        [&]() -> std::pair<float, std::string> {
+          std::lock_guard<std::mutex> lock(progress_mu);
+          if (prog_total == 0) return {-1.0f, initial_detail};
+          const float frac = (std::min)(1.0f, static_cast<float>(prog_done) / static_cast<float>(prog_total));
+          std::string line = std::to_string(prog_done) + " / " + std::to_string(prog_total) + " files";
+          if (!prog_file.empty()) line += " (" + prog_file + ")";
+          return {frac, std::move(line)};
+        });
+    return ok;
+  }
+
   // Posts work to the UI thread (safe from any thread; no-op once UI is unavailable).
   void PostToUI(std::function<void()> fn) {
     if (rex::ui::IUISystem* u = FindUI()) {
@@ -288,6 +469,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!u || !u->HasWindow()) return false;
     return u->IsExclusiveInputActive() &&
            !menu_open_.load(std::memory_order_acquire) &&
+           !jukebox_open_.load(std::memory_order_acquire) &&
            !setup_open_.load(std::memory_order_acquire) &&
            !chat_typing_.load(std::memory_order_acquire) &&
            !u->IsAnyOverlayVisible();
@@ -340,7 +522,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Online chat: Open chat key opens typing anywhere in an online room (including 3D avatar lobby,
     // character/stage select, fights, spectating, and post-match) when no modal is open and Always hide is off.
     if (e.type == rex::InputEvent::Type::kKeyDown && !e.repeat && !typing &&
-        !menu_open_.load(std::memory_order_acquire) && !setup_open_.load(std::memory_order_acquire) &&
+        !menu_open_.load(std::memory_order_acquire) &&
+        !jukebox_open_.load(std::memory_order_acquire) &&
+        !setup_open_.load(std::memory_order_acquire) &&
         !IsXamDialogOpen() && !rex::cvar::Query<bool>("doa4_chat_always_hide")) {
       rex::ui::IUISystem* ui = FindUI();
       if (ui && !ui->IsAnyOverlayVisible()) {
@@ -369,8 +553,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (!e.repeat) ToggleMenu();
       return;
     }
-    // Free Camera keyboard & right-mouse-drag capture (active, offline, menu closed, not typing).
+    // Free Camera keyboard & right-mouse-drag capture (active, menu closed, not typing).
     if (doa4::freecam::runtime::Active() && !menu_open_.load(std::memory_order_acquire) &&
+        !jukebox_open_.load(std::memory_order_acquire) &&
         !setup_open_.load(std::memory_order_acquire) && !typing) {
       if (e.type == rex::InputEvent::Type::kKeyDown || e.type == rex::InputEvent::Type::kKeyUp) {
         // Global hotkeys (Esc menu, F1 free-cam toggle, F12 photo, F11 fullscreen, etc.) always take precedence.
@@ -444,6 +629,37 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #endif
   }
 
+  template <typename FlowT>
+  static void RestoreRememberedSource(FlowT* flow, const char* cvar_name) {
+    if (!flow) return;
+    const std::string saved_str = rex::cvar::Query<std::string>(cvar_name);
+    if (saved_str.empty()) return;
+    const std::filesystem::path saved = doa4::PathFromUtf8(saved_str);
+    std::error_code ec;
+    if (std::filesystem::exists(saved, ec) && !ec) {
+      flow->SetSource(saved);
+      return;
+    }
+    const std::filesystem::path parent = saved.parent_path();
+    ec.clear();
+    if (!parent.empty() && std::filesystem::is_directory(parent, ec) && !ec) {
+      flow->SetLastDir(parent);
+    }
+  }
+
+  void RememberSuitsSource(const std::filesystem::path& source) {
+    if (source.empty() || SessionLocked()) return;
+    (void)SaveSuitsSource(source);
+  }
+  void RememberDoa2uSource(const std::filesystem::path& source) {
+    if (source.empty() || SessionLocked()) return;
+    (void)SaveDoa2uSource(source);
+  }
+  void RememberDoa3Source(const std::filesystem::path& source) {
+    if (source.empty() || SessionLocked()) return;
+    (void)SaveDoa3Source(source);
+  }
+
   void BeginStartupSuits(doa4::suits_import::Mode mode) {
     EndStartupSuits();
     // The test script's DOAX2 source (DOA4_SETUP_TEST doax2=<path>): the pick effects return it without a dialog.
@@ -451,11 +667,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.pick_folder = [this, script](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (script.doax2) return script.doax2;
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.start = [](doa4::suitconv::ImportRequest request) {
       return doa4::suits_import::StartJobRunner(std::move(request));
@@ -468,6 +688,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.save_pending = [this](bool pending) { return SaveSuitsImportPending(pending); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][SETUP] {}", line); };
     suits_flow_ = std::make_unique<doa4::suits_import::Flow>(mode, std::move(fx));
+    RestoreRememberedSource(suits_flow_.get(), "doa4_suits_source");
   }
 
   void EndStartupSuits() {
@@ -493,11 +714,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::suits_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive Xtreme 2 disc image");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
       if (const auto t = test_source()) return t;
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the extracted DOAX2 folder");
+      if (picked) RememberSuitsSource(*picked);
+      return picked;
     };
     fx.start = [](doa4::suitconv::ImportRequest request) {
       return doa4::suits_import::StartJobRunner(std::move(request));
@@ -517,6 +742,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.save_pending = [this](bool pending) { return SaveSuitsImportPending(pending); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][SUITS] {}", line); };
     menu_suits_flow_ = std::make_unique<doa4::suits_import::Flow>(doa4::suits_import::Mode::kMenu, std::move(fx));
+    RestoreRememberedSource(menu_suits_flow_.get(), "doa4_suits_source");
     return menu_suits_flow_.get();
   }
 
@@ -526,6 +752,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void LatchSuitsRestart() {
     if (suits_restart_pending_ || !menu_suits_flow_ || !menu_suits_flow_->folder_may_have_changed()) return;
     suits_restart_pending_ = true;
+    // Mark fresh DOAX2 import for automatic D4SPACK2 zstd compaction at next startup before LoadImport locks files.
+    if (const auto& res = menu_suits_flow_->result();
+        res && (res->outcome == doa4::suitconv::Outcome::kImported ||
+                res->outcome == doa4::suitconv::Outcome::kImportedWithSkips ||
+                res->outcome == doa4::suitconv::Outcome::kSwapPending)) {
+      std::error_code ec;
+      const std::filesystem::path work = UserData() / "costumes_work";
+      std::filesystem::create_directories(work, ec);
+      std::ofstream(work / "doax2_pack_pending", std::ios::binary | std::ios::trunc) << "1\n";
+    }
     REXLOG_INFO("[doa4][SUITS] restart needed: Host and Join stay off until the game restarts");
   }
 
@@ -553,10 +789,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa2u_flow_) return doa2u_flow_.get();
     doa4::doa2u_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate (NTSC) disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 2 Ultimate (NTSC) disc image");
+      if (picked) RememberDoa2uSource(*picked);
+      return picked;
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA2U folder");
+      if (picked) RememberDoa2uSource(*picked);
+      return picked;
     };
     // A worker left running by a Shutdown that timed out may still call these two (5a fix round 1): they capture nothing.
     fx.start_job = doa4::doa2u_import::StartChildJob;
@@ -576,17 +816,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
     fx.save_pending = [this](bool pending) { return SaveDoa2uImportPending(pending); };
     fx.save_source = [this](const std::filesystem::path& source) { return SaveDoa2uSource(source); };
-    fx.swap_done = [this] { return doa2u_swap_done_.load(); };
+    fx.swap_done = [this] { return Doa2uSwapsDone(); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U-IMPORT] {}", line); };
     // The importer download (P2, P11). pin and get_importer are set together (T3-m2: a pin without get_importer would end
     // every Start in kFailed with the pending flag kept set). get_importer captures nothing (the worker may outlive the
     // app, flow.h Effects); exe_folder is what DownloadNote() reads (left empty, a release exe would always show it).
     fx.pin = doa4::doa2u_importer::GameReleasePin();
     fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
-      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(doa4::doa2u_importer::kImporterPackage), c, p);
     };
     fx.exe_folder = ExeFolder();
+    fx.stop_upscaler = upscale_stopper_;  // the upscaling may begin later than this flow
+    fx.wants_upscaled = [this] { return UpscalingWanted(); };
     doa2u_flow_ = std::make_unique<doa4::doa2u_import::Flow>(std::move(fx));
+    RestoreRememberedSource(doa2u_flow_.get(), "doa4_doa2u_source");
     return doa2u_flow_.get();
   }
 
@@ -613,7 +856,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
   void OpenDoa2uOffer(const std::filesystem::path& game_root) {
     REXLOG_INFO("[doa4][SETUP] setup screen: DOA2U offer");
-    // "Import the DOA2U costumes again" uses the saved source (doa4_doa2u_source); the screen shows it.
+    // "Import the DOA2U costumes and stages again" uses the saved source (doa4_doa2u_source); the screen shows it.
     EnsureDoa2uFlow()->SetSource(doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa2u_source")));
     setup_resume_ = [this, game_root] { FinishStartSetup(game_root); };
     needs_setup_ = true;
@@ -647,35 +890,207 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // Game exit (plan-check S10; OnStop, after EndMenuSuits).
   static constexpr std::chrono::milliseconds kDoa2uShutdownBound{1500};
-  void EndDoa2uImport() {
+  void EndDoa2uImport(std::chrono::steady_clock::duration left) {
+    const auto bound = std::chrono::duration_cast<std::chrono::milliseconds>(left);
     if (!doa2u_flow_) return;
     const bool busy = doa2u_flow_->busy();
     if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import busy at shutdown: cancelling");
-    const bool ended = doa2u_flow_->Shutdown(kDoa2uShutdownBound);
+    const bool ended = doa2u_flow_->Shutdown(bound);
     if (doa2u_worker_.joinable()) {
       if (ended) {
         doa2u_worker_.join();
       } else {  // blocked in a read: it posts nothing more (Shutdown marked its run abandoned); the Job Object ends the child
         doa2u_worker_.detach();
-        REXLOG_WARN("[doa4][DOA2U-IMPORT] the import's worker did not end within {} ms: detached",
-                    kDoa2uShutdownBound.count());
+        REXLOG_WARN("[doa4][DOA2U-IMPORT] the import's worker did not end within {} ms: detached", bound.count());
       }
     }
     doa2u_flow_.reset();
     if (busy) REXLOG_INFO("[doa4][DOA2U-IMPORT] import stopped at shutdown (pending stays set: the next start offers it)");
   }
 
-  // The Extras notes (5a M8): computed once, at the first ask after the swap at start has run (ReimportNote reads two
-  // files), never per frame. Before the swap has run, none: doa2u_swap_problem_ is read only after doa2u_swap_done_.
+  // ---- The background upscaling of the DOA2U stages (doa4_doa2u_upscale_job.h; when, and what is shown: doa4_doa2u_stage_choice.h) ----
+  // One job, in a lobby process, made at the first UiTick at which the game's memory can be read and both swaps at start have run.
+  // Everything here is the UI thread's. The upscaling ends for whatever comes: nothing that locks a button or asks a question knows
+  // of it (Doa2uImportBusy, QuitConfirmLines, updater::Busy).
+  static bool UpscalingPossible() {
+    static const bool vulkan = doa4::gpu_info::HasVulkan();
+    return vulkan;
+  }
+  // The setting as it stands, however it was changed: on a screen of ours, in the game's settings list or in the file.
+  bool UpscalingWanted() const {
+    return doa4::doa2u_stages::StageTexturesOf(rex::cvar::Query<std::string>("doa4_doa2u_stage_textures")) ==
+               doa4::doa2u_stages::StageTextures::kUpscaled &&
+           UpscalingPossible();
+  }
+  bool StartUpscaling() {
+    if (!doa4::doa2u_import::kWindows || !guest_ready_ || !Doa2uSwapsDone() || !Doa2uLobby()) return false;
+    doa4::doa2u_upscale::UpscaleSetup setup;
+    setup.exe_folder = ExeFolder();
+    setup.user_data = user_data_;
+    setup.game_root = SuitsGameRoot();
+    setup.adapter = doa4::gpu_info::AdapterText(doa4::gpu_info::Read());
+    setup.importer_pin = doa4::doa2u_importer::GameReleasePin();
+    setup.upscaler_pin = doa4::doa2u_importer::UpscalerPin();
+    doa4::doa2u_upscale::UpscaleEffects fx;
+    // The worker may run on after this app: the first two capture nothing.
+    fx.start_job = doa4::doa2u_import::StartChildJob;
+    fx.get_package = [](const auto& package, const auto& exe, const auto& pin, const auto& c, const auto& p) {
+      return doa4::doa2u_importer::GetPackage(package, exe, pin, doa4::doa2u_importer::GameDeps(package), c, p);
+    };
+    fx.run_async = [this](std::function<void()> work) { doa4::doa2u_upscale::StartAfter(upscale_worker_, std::move(work)); };
+    fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U_STAGES] {}", line); };
+    REXLOG_INFO("[doa4][DOA2U_STAGES] doa2u stages: textures '{}', graphics {}, Vulkan {}",
+                rex::cvar::Query<std::string>("doa4_doa2u_stage_textures"), setup.adapter, UpscalingPossible() ? "yes" : "no");
+    upscale_job_ = std::make_unique<doa4::doa2u_upscale::UpscaleJob>(std::move(setup), std::move(fx));
+    upscale_stopper_.Set(upscale_job_->Stopper());
+    return true;
+  }
+  // All of the gate but other_copy.
+  doa4::doa2u_upscale::UpscaleGate UpscalingGate() {
+    // Not doa2u_stages::StagesAllowed, which answers another question: where the stages may be listed.
+    doa4::doa2u_upscale::GateInput in;
+    in.guest_ready = guest_ready_;
+    if (guest_ready_) {
+      in.scene = guest_.Read(doa4::unlocked_fps::kSceneStateAddr);
+      in.replay = guest_.Read(doa4::unlocked_fps::kReplayFlagAddr);
+      in.online_word = guest_.ReadBe32(doa4::easy_mode::kOnlineFlagAddr);
+    }
+    in.in_room = doa4::rpo::gate::InRoom();
+    in.lobby_past_hosting = lobby_ && doa4::online_view::LobbyPastHosting(lobby_->status().state);
+    // The DOAX2 swimsuit import neither uses the graphics chip nor these folders, so it may run beside this.
+    in.doa2u_import = Doa2uImportBusy();
+    in.doa3_import = Doa3ImportBusy();
+    return doa4::doa2u_upscale::GateOf(in);
+  }
+  void TickUpscaling() {
+    if (update_ended_upscaling_) {
+      if (!doa4::doa2u_upscale::UpdateCalledOff(doa4::updater::Busy(), doa4::updater::RestartPending())) return;
+      update_ended_upscaling_ = false;
+      if (upscale_job_) upscale_job_->Resume();
+    }
+    if (!upscale_job_ && !StartUpscaling()) return;
+    const auto clock = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    doa4::doa2u_upscale::UpscaleGate gate = UpscalingGate();
+    gate.other_copy = upscale_lock_.Held(clock, doa4::doa2u_upscale::AskForLock(upscale_job_->state(), gate),
+                                         [this] { return doa4::doa2u_upscale::StagesLockHeld(user_data_); });
+    upscale_job_->Want(UpscalingWanted());
+    upscale_job_->Tick(clock(), gate);
+  }
+
+  // Before this game starts itself anew (RelaunchGame, the Esc menu's Restart), and when that failed.
+  void EndUpscalingForRelaunch() {
+    if (upscale_job_) upscale_job_->Shutdown(kDoa2uShutdownBound);
+  }
+  void RelaunchCalledOff() {
+    if (upscale_job_ && !update_ended_upscaling_) upscale_job_->Resume();
+  }
+  // On the updater's thread, just before it puts the new files in place, so that nothing of the old version works on, or starts, while
+  // the game waits to be restarted as the new one. It keeps no file free: an update replaces only files directly in the game folder,
+  // and the importer and the upscaler have folders of their own. The updater goes on in any case, at once when the game closes,
+  // whose OnStop waits for it. TickUpscaling takes this back when the update failed.
+  void EndUpscalingForUpdate() {
+    doa4::doa2u_upscale::RunThereAndWait([this](std::function<void()> fn) { PostToUI(std::move(fn)); },
+                                         [this] {
+                                           update_ended_upscaling_ = true;
+                                           if (upscale_job_) upscale_job_->Shutdown(kDoa2uShutdownBound);
+                                         },
+                                         [] { return doa4::updater::Cancelling(); }, kDoa2uShutdownBound + std::chrono::milliseconds(500));
+  }
+  // The end of the game. The import's flow may outlive the job: its Stopper then finds nothing to stop.
+  void EndUpscaling(std::chrono::milliseconds bound) {
+    if (!upscale_job_) return;
+    const bool ended = upscale_job_->Shutdown(bound);
+    if (upscale_worker_.joinable()) {
+      if (ended) {
+        upscale_worker_.join();
+      } else {
+        upscale_worker_.detach();
+        REXLOG_WARN("[doa4][DOA2U_STAGES] doa2u stages: the upscaling's worker did not end within {} ms: detached", bound.count());
+      }
+    }
+    upscale_job_.reset();
+  }
+
+  // The choice of the stages' textures, for the start-up screens and Extras (doa2u_import::DrawStageTextures).
+  doa4::doa2u_upscale::ChoiceHooks StageTextures(bool extras) {
+    doa4::doa2u_upscale::ChoiceHooks hooks;
+    hooks.view = [this, extras](bool can_import) { return StageTexturesView(extras, can_import); };
+    hooks.choose = [this](bool upscaled) { SaveStageTextures(upscaled); };
+    hooks.stop = [this] {
+      if (upscale_job_) upscale_job_->Stop();
+    };
+    hooks.try_again = [this] {
+      if (upscale_job_) upscale_job_->TryAgain();
+    };
+    return hooks;
+  }
+  doa4::doa2u_upscale::ChoiceView StageTexturesView(bool extras, bool can_import) {
+    doa4::doa2u_upscale::ChoiceInput in;
+    in.extras = extras;
+    in.supported = doa4::doa2u_import::kWindows;
+    in.vulkan = UpscalingPossible();
+    in.config_locked = session_.has_value();
+    in.can_import = can_import;
+    in.importing = Doa2uImportBusy();
+    in.update_offered = doa4::doa2u_import::UpdateOffered(doa2u_info_.section);
+    in.setting = rex::cvar::Query<std::string>("doa4_doa2u_stage_textures");
+    in.started_with = Doa2uSwapsDone() ? stages_textures_ : std::nullopt;
+    if (upscale_job_) {
+      in.state = upscale_job_->state();
+      in.line = upscale_job_->Line();
+      in.try_again = upscale_job_->try_again_offered();
+    }
+    in.save_error = textures_save_error_.For(in.setting);
+    // This is asked each frame, so the files are read only when they may have changed, and again when a look could not read them.
+    const std::array<int, 4> key{doa2u_flow_ ? doa2u_flow_->results() : 0, int(in.importing), int(in.state), int(Doa2uSwapsDone())};
+    const auto now = std::chrono::steady_clock::now();
+    if (key != textures_read_for_ || (textures_read_.set.unread && doa4::doa2u_upscale::ReadAgain(now - textures_read_at_, guest_ready_, UpscalingGate()))) {
+      textures_read_for_ = key;
+      textures_read_at_ = now;
+      const auto pin = doa4::doa2u_importer::UpscalerPin();
+      textures_read_.set = doa4::doa2u_upscale::ReadNewestSet(UserData());
+      textures_read_.upscaler = doa4::doa2u_importer::Decide(doa4::doa2u_importer::kUpscalerPackage, ExeFolder(), pin);
+      textures_read_.upscaler_bytes = pin ? pin->zip_bytes : 0;
+    }
+    in.set = textures_read_.set;
+    in.upscaler = textures_read_.upscaler;
+    in.upscaler_bytes = textures_read_.upscaler_bytes;
+    return doa4::doa2u_upscale::DescribeChoice(in);
+  }
+  void SaveStageTextures(bool upscaled) {
+    const std::string value = upscaled ? "upscaled" : "original";
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_doa2u_stage_textures", doa4::TomlString(value));
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_doa2u_stage_textures", value);
+      REXLOG_INFO("[doa4][DOA2U_STAGES] saved doa4_doa2u_stage_textures = {}", value);
+    } else {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] could not save doa4_doa2u_stage_textures ({})", error);
+    }
+    textures_save_error_.Set(error, rex::cvar::Query<std::string>("doa4_doa2u_stage_textures"));
+    if (upscale_job_) upscale_job_->Want(UpscalingWanted());
+  }
+
+  // Both swaps at start have run, the costumes' and the stages': what a DOA2U Start waits for, and what the Extras notes read.
+  bool Doa2uSwapsDone() const { return doa2u_swap_done_.load() && stages_swap_done_.load(); }
+
+  // What Extras says beside the choice. ReadSection reads a few small files (its comment), so never per frame: once at the first
+  // ask after both swaps at start (the swap problems and stages_listed_ are read only then), and once after each run that ended.
   doa4::MenuHost::Doa2uImportInfo Doa2uMenuInfo() {
-    if (!doa2u_notes_ready_ && doa2u_swap_done_.load()) {
-      doa2u_notes_ready_ = true;
-      doa2u_info_.swap_problem = doa2u_swap_problem_;
-      // P10: a release exe compares with its pin's library_version, a self-built one with the bundled version.json.
-      const std::optional<doa4::doa2u_importer::Pin> pin = doa4::doa2u_importer::GameReleasePin();
-      doa2u_info_.reimport_note = doa4::doa2u_import::ReimportNote(
-          user_data_, ExeFolder(), pin ? std::optional<int>(pin->library_version) : std::nullopt,
-          doa4::doa2u_import::PinConversionVersion(ExeFolder(), pin));
+    doa4::doa2u_import::Flow& flow = *EnsureDoa2uFlow();
+    if (Doa2uSwapsDone() && doa2u_section_for_ != flow.results()) {
+      if (!doa2u_section_for_ && flow.stage() == doa4::doa2u_import::Stage::kChoose && flow.source().empty()) {
+        // The disc or folder of the last import is filled in, once, so that Clear stays cleared.
+        const std::string saved = rex::cvar::Query<std::string>("doa4_doa2u_source");
+        std::error_code ec;
+        if (!saved.empty() && std::filesystem::exists(doa4::PathFromUtf8(saved), ec)) flow.SetSource(doa4::PathFromUtf8(saved));
+      }
+      doa2u_section_for_ = flow.results();
+      // P10: a release exe compares with its pin's versions, a self-built one with those of the importer beside it.
+      doa2u_info_.section = doa4::doa2u_import::ReadSection(
+          user_data_, ExeFolder(), doa4::doa2u_importer::GameReleasePin(),
+          {.swap_problem = doa2u_swap_problem_, .stages_swap_problem = stages_swap_problem_, .stages_damaged = stages_damaged_,
+           .custom_stages = stages_listed_.custom},
+          flow.answered());
     }
     doa4::MenuHost::Doa2uImportInfo info = doa2u_info_;
     info.game_root = SuitsGameRoot();
@@ -689,10 +1104,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (doa3_flow_) return doa3_flow_.get();
     doa4::doa3_import::Effects fx;
     fx.pick_iso = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 (Japan) disc image");
+      auto picked = doa4::setup::PickIsoFile(OwnerWindow(), start, L"Choose your Dead or Alive 3 (Japan) disc image");
+      if (picked) RememberDoa3Source(*picked);
+      return picked;
     };
     fx.pick_folder = [this](const std::filesystem::path& start) -> std::optional<std::filesystem::path> {
-      return doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");
+      auto picked = doa4::photo::PickFolder(OwnerWindow(), start, L"Dead or Alive 4 - choose the DOA3 folder");
+      if (picked) RememberDoa3Source(*picked);
+      return picked;
     };
     fx.start_job = doa4::doa3_import::StartChildJob;
     fx.extract_disc = [](const std::filesystem::path& image, const std::filesystem::path& target,
@@ -710,11 +1129,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fx.swap_done = [this] { return doa3_swap_done_.load(); };
     fx.log = [](const std::string& line) { REXLOG_INFO("[doa4][DOA3-IMPORT] {}", line); };
     fx.pin = doa4::doa2u_importer::GameReleasePin();
-    fx.get_importer = [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
-      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(), c, p);
-    };
+    // Our own download of the same importer would have this one refused. Holds nothing of the app: the worker may run on after it.
+    fx.get_importer = doa4::doa2u_upscale::StopUpscalingFirst(upscale_stopper_, [](const auto& exe, const auto& pin, const auto& c, const auto& p) {
+      return doa4::doa2u_importer::GetImporter(exe, pin, doa4::doa2u_importer::GameDeps(doa4::doa2u_importer::kImporterPackage), c, p);
+    });
     fx.exe_folder = ExeFolder();
     doa3_flow_ = std::make_unique<doa4::doa3_import::Flow>(std::move(fx));
+    RestoreRememberedSource(doa3_flow_.get(), "doa4_doa3_source");
     return doa3_flow_.get();
   }
 
@@ -767,6 +1188,450 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     info.user_data = user_data_;
     info.exe_folder = ExeFolder();
     return info;
+  }
+
+  // ---- Jukebox music import runners & runtime controller (Tasks 6-7) ----------------------------------
+  void StartJukeboxArtBackfill() {
+    StopJukeboxArtBackfill();
+    jukebox_art_stop_.store(false, std::memory_order_release);
+    const std::filesystem::path game_root = SuitsGameRoot();
+    const std::filesystem::path user_data = UserData();
+    if (user_data.empty()) return;
+    struct Job {
+      doa4::jukebox::Game game;
+      std::filesystem::path source;
+    };
+    std::vector<Job> jobs;
+    if (!game_root.empty()) {
+      jobs.push_back({doa4::jukebox::Game::kDoa4, game_root});
+    }
+    auto add_remembered = [&](doa4::jukebox::Game g, const char* cvar_name) {
+      const std::string saved = rex::cvar::Query<std::string>(cvar_name);
+      if (saved.empty()) return;
+      const std::filesystem::path p = doa4::PathFromUtf8(saved);
+      std::error_code ec;
+      if (std::filesystem::exists(p, ec) && !ec) {
+        jobs.push_back({g, p});
+      }
+    };
+    add_remembered(doa4::jukebox::Game::kDoa2u, "doa4_doa2u_source");
+    add_remembered(doa4::jukebox::Game::kDoa3, "doa4_doa3_source");
+    add_remembered(doa4::jukebox::Game::kDoaX2, "doa4_suits_source");
+    if (jobs.empty()) return;
+
+    jukebox_art_worker_ = std::thread([this, user_data, jobs = std::move(jobs)] {
+      for (const Job& job : jobs) {
+        if (jukebox_art_stop_.load(std::memory_order_acquire)) break;
+        const bool ok = doa4::jukebox_art::EnsureGameSplashArtCached(job.game, job.source,
+                                                                     user_data, false);
+        if (ok) {
+          REXLOG_INFO("[doa4][JUKEBOX] splash art ready for {}",
+                      doa4::jukebox::GameDisplayName(job.game));
+        }
+      }
+    });
+  }
+
+  void StopJukeboxArtBackfill() {
+    jukebox_art_stop_.store(true, std::memory_order_release);
+    if (jukebox_art_worker_.joinable()) {
+      jukebox_art_worker_.join();
+    }
+  }
+
+  void BeforeMusicSwapRelease(doa4::jukebox::Game game) {
+    if (jukebox_runtime_) jukebox_runtime_->BeginGameSwap(game);
+  }
+  void AfterMusicSwap(doa4::jukebox::Game game) {
+    if (jukebox_runtime_) jukebox_runtime_->EndGameSwap(game);
+  }
+  void OnMusicCatalogReloaded() {
+    if (jukebox_runtime_) jukebox_runtime_->ReloadCatalog();
+  }
+
+  // Captures nothing so even a worker detached after a shutdown timeout can never touch `this`.
+  static doa4::jukebox_import::DecodeCallbacks MakeJukeboxDecoders() {
+    doa4::jukebox_import::DecodeCallbacks cbs;
+    cbs.decode_xma = [](std::span<const uint8_t> data, uint32_t sample_rate, uint32_t channels,
+                        uint32_t block_size) -> std::optional<doa4::jukebox_import::DecodedPcm16> {
+      rex::apu::XmaFormat fmt;
+      fmt.codec = rex::apu::XmaCodec::kXma2;
+      fmt.sample_rate = sample_rate;
+      fmt.channels = channels;
+      fmt.block_size = block_size;
+      auto res = rex::apu::DecodeXmaBuffer(data, fmt);
+      if (!res) return std::nullopt;
+      doa4::jukebox_import::DecodedPcm16 out;
+      out.samples = std::move(res->samples);
+      out.sample_rate = res->sample_rate;
+      out.channels = res->channels;
+      return out;
+    };
+    cbs.decode_mp3 = [](const std::filesystem::path& mp3_path,
+                        const doa4::jukebox_import::PcmFloatSink& sink) -> bool {
+      if (!sink) return false;
+      std::error_code ec;
+      const uint64_t file_size = std::filesystem::file_size(mp3_path, ec);
+      if (ec || file_size == 0u) return false;
+
+      std::ifstream ifs(mp3_path, std::ios::binary);
+      if (!ifs.is_open()) return false;
+
+      // Skip leading ID3v2 header bytes before feeding FFmpeg's MP3 parser to avoid "Header missing" warnings.
+      size_t skip_front = 0u;
+      std::array<uint8_t, 10> hdr{};
+      ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+      const auto hdr_read = static_cast<size_t>(ifs.gcount());
+      if (hdr_read == hdr.size()) {
+        const auto tags = doa4::jukebox::containers::ParseId3Tags(
+            std::span<const uint8_t>(hdr.data(), hdr_read), {});
+        skip_front = tags.id3v2_size;
+      }
+      if (skip_front >= file_size) return false;
+
+      // Trim trailing ID3v1 ("TAG", 128 bytes) and APEv1/v2 ("APETAGEX") tags when present so EOF is not fed metadata.
+      uint64_t audio_end = file_size;
+      auto load_le32 = [](const uint8_t* p) -> uint32_t {
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+      };
+      for (int pass = 0; pass < 2; ++pass) {
+        bool trimmed = false;
+        if (audio_end - skip_front >= 128u) {
+          std::array<uint8_t, 3> tag_sig{};
+          ifs.clear();
+          ifs.seekg(static_cast<std::streamoff>(audio_end - 128u), std::ios::beg);
+          ifs.read(reinterpret_cast<char*>(tag_sig.data()), 3);
+          if (ifs.gcount() == 3 && tag_sig[0] == 'T' && tag_sig[1] == 'A' && tag_sig[2] == 'G') {
+            audio_end -= 128u;
+            trimmed = true;
+          }
+        }
+        if (!trimmed && audio_end - skip_front >= 32u) {
+          std::array<uint8_t, 32> ape_ftr{};
+          ifs.clear();
+          ifs.seekg(static_cast<std::streamoff>(audio_end - 32u), std::ios::beg);
+          ifs.read(reinterpret_cast<char*>(ape_ftr.data()), static_cast<std::streamsize>(ape_ftr.size()));
+          if (ifs.gcount() == static_cast<std::streamsize>(ape_ftr.size()) &&
+              std::memcmp(ape_ftr.data(), "APETAGEX", 8) == 0) {
+            const uint32_t version = load_le32(ape_ftr.data() + 8);
+            const uint32_t tag_size = load_le32(ape_ftr.data() + 12);
+            const uint32_t flags = load_le32(ape_ftr.data() + 20);
+            const bool is_footer = (flags & 0x20000000u) == 0u;
+            const bool has_header = (flags & 0x80000000u) != 0u;
+            if ((version == 1000u || version == 2000u) && is_footer && tag_size >= 32u) {
+              const uint64_t total_ape = uint64_t(tag_size) + (has_header ? 32u : 0u);
+              if (total_ape <= audio_end - skip_front) {
+                audio_end -= total_ape;
+                trimmed = true;
+              }
+            }
+          }
+        }
+        if (!trimmed) break;
+      }
+      if (audio_end <= skip_front) return false;
+
+      rex::apu::Mp3StreamDecoder decoder;
+      if (!decoder.Open()) return false;
+
+      ifs.clear();
+      ifs.seekg(static_cast<std::streamoff>(skip_front), std::ios::beg);
+      if (!ifs) return false;
+
+      constexpr size_t kChunkBytes = 16u * 1024u;
+      std::vector<uint8_t> chunk(kChunkBytes);
+      std::vector<float> pcm;
+      uint32_t sample_rate = 0u;
+      uint32_t channels = 0u;
+      bool decoded_any = false;
+      uint64_t remaining = audio_end - skip_front;
+
+      while (remaining > 0u) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, remaining));
+        ifs.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(want));
+        const auto got = static_cast<size_t>(ifs.gcount());
+        if (got == 0u) return false;
+        remaining -= got;
+        const bool is_last_chunk = (remaining == 0u);
+
+        pcm.clear();
+        auto dec_res = decoder.DecodeBytes(std::span<const uint8_t>(chunk.data(), got), pcm, sample_rate, channels);
+        if (!dec_res) {
+          if (is_last_chunk && decoded_any) {
+            // Tolerate trailing non-ID3v1/APEv2 metadata or junk padding after valid audio has been decoded.
+            break;
+          }
+          return false;
+        }
+
+        if (!pcm.empty() && sample_rate > 0u && channels > 0u) {
+          const size_t frames = pcm.size() / channels;
+          if (frames > 0u) {
+            decoded_any = true;
+            if (!sink(pcm.data(), frames, sample_rate, channels)) return false;
+          }
+        }
+      }
+      return decoded_any;
+    };
+    return cbs;
+  }
+
+  doa4::jukebox_import::Runner* MusicRunnerFor(doa4::jukebox::Game game) {
+    switch (game) {
+      case doa4::jukebox::Game::kDoaX2:
+        return &doax2_music_runner_;
+      case doa4::jukebox::Game::kDoa2u:
+        return &doa2u_music_runner_;
+      case doa4::jukebox::Game::kDoa3:
+        return &doa3_music_runner_;
+      case doa4::jukebox::Game::kDoa4:
+      case doa4::jukebox::Game::kCount:
+        return nullptr;
+    }
+    return nullptr;
+  }
+
+  bool StartMusicImport(doa4::jukebox::Game game, const std::filesystem::path& source,
+                        const std::filesystem::path& user_data,
+                        std::function<void()> on_done_not_cancelled = {}) {
+    doa4::jukebox_import::Runner* runner = MusicRunnerFor(game);
+    if (!runner) return false;
+    const char* name = doa4::jukebox::GameDisplayName(game);
+    if (source.empty() || user_data.empty()) {
+      REXLOG_WARN("[doa4][JUKEBOX] {} music import refused: source or user data folder is empty", name);
+      return false;
+    }
+    doa4::jukebox_import::Runner::RunRequest req;
+    req.game = game;
+    req.source = source;
+    req.user_data = user_data;
+    if (game == doa4::jukebox::Game::kDoaX2) {
+      req.decoders = MakeJukeboxDecoders();
+    }
+    req.before_swap_release = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
+    req.after_swap = [this, art_src = source, art_ud = user_data](doa4::jukebox::Game g) {
+      AfterMusicSwap(g);
+      // Best-effort copyright-safe splash art refresh from the user's own local source.
+      doa4::jukebox_art::EnsureGameSplashArtCached(g, art_src, art_ud, true);
+    };
+    req.post = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    req.on_result = [this, name, on_done = std::move(on_done_not_cancelled)](
+                        const doa4::jukebox_import::MusicResult& res) {
+      if (res.outcome == doa4::jukebox_import::MusicOutcome::kReady) {
+        REXLOG_INFO("[doa4][JUKEBOX] {} music import ready ({} tracks)", name, res.tracks_imported);
+        OnMusicCatalogReloaded();
+      } else if (res.outcome == doa4::jukebox_import::MusicOutcome::kCancelled) {
+        REXLOG_INFO("[doa4][JUKEBOX] {} music import cancelled", name);
+        return;
+      } else {
+        REXLOG_WARN("[doa4][JUKEBOX] {} music import failed: {}", name, res.detail);
+      }
+      if (on_done) on_done();
+    };
+    if (!runner->Start(std::move(req))) {
+      REXLOG_WARN("[doa4][JUKEBOX] {} music import not started: already busy", name);
+      return false;
+    }
+    REXLOG_INFO("[doa4][JUKEBOX] {} music import started from {}", name, doa4::Utf8(source));
+    return true;
+  }
+
+  void StartSuitsFromUi(const std::filesystem::path& game_root, int workers, bool do_costumes, bool do_music,
+                        const std::filesystem::path& source, bool is_menu) {
+    if (!do_costumes && !do_music) return;
+    RememberSuitsSource(source);
+    auto resume_if_first_run = [this, is_menu] {
+      if (!is_menu && needs_setup_) {
+        PostToUI([this] { ResumeFromSetup(); });
+      }
+    };
+    auto start_costumes = [this, game_root, workers, source, is_menu, resume_if_first_run] {
+      doa4::suits_import::Flow* flow = is_menu ? menu_suits_flow_.get() : suits_flow_.get();
+      if (!flow || flow->busy() || flow->stage() != doa4::suits_import::Stage::kChoose || flow->source() != source) {
+        if (!flow || !flow->busy()) resume_if_first_run();
+        return;
+      }
+      if (doa4::vanilla::Running()) {
+        REXLOG_INFO("[doa4][SUITS] chained import skipped: {}", doa4::vanilla::kOffText);
+        resume_if_first_run();
+        return;
+      }
+      if (SessionLocked() || !doa4::online_view::Describe(OnlineViewIn(false)).suits_import_enabled) {
+        REXLOG_INFO("[doa4][SUITS] chained import skipped: online state changed");
+        resume_if_first_run();
+        return;
+      }
+      const std::filesystem::path ud = UserData();
+      if (game_root.empty() || ud.empty()) {
+        REXLOG_INFO("[doa4][SUITS] import refused: game files or user data folder is not known yet");
+        resume_if_first_run();
+        return;
+      }
+      REXLOG_INFO("[doa4][SUITS] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
+      flow->Start(game_root, ud, workers);
+    };
+    if (!do_music) {
+      doax2_music_runner_.Reset();
+      start_costumes();
+      return;
+    }
+    const bool started = StartMusicImport(
+        doa4::jukebox::Game::kDoaX2, source, UserData(),
+        do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+    if (!started && !is_menu && !doax2_music_runner_.busy() && (!suits_flow_ || !suits_flow_->busy())) {
+      resume_if_first_run();
+    }
+  }
+
+  // Shared gate for async chained DOA2U costume starts (MenuDialog & kFirstRun) so Rule R60 holds in all lobby/session states.
+  std::string Doa2uChainedImportDisabledWhy() {
+    const doa4::online_view::In in = OnlineViewIn(false);
+    doa4::online_view::Doa2uImportGate gate;
+    gate.flow = doa2u_flow_ != nullptr;
+    gate.windows = doa4::doa2u_import::kWindows;
+    gate.busy = gate.flow && doa2u_flow_->busy();
+    gate.doa3_import_busy = Doa3ImportBusy();
+    gate.vanilla = doa4::vanilla::Running();
+    gate.session_locked = doa4::online_view::LockedInSession(doa4::online_view::Control::kExtras, SessionLocked());
+    gate.online = &in;
+    gate.lobby = Doa2uLobby();
+    return doa4::online_view::Doa2uImportDisabledWhy(gate);
+  }
+
+  void StartDoa2uFromMenu(bool do_costumes, bool do_stages, bool do_music, const std::filesystem::path& source) {
+    if (!do_costumes && !do_stages && !do_music) return;
+    RememberDoa2uSource(source);
+    const std::filesystem::path game_root = SuitsGameRoot();
+    const bool do_python = do_costumes || do_stages;
+    auto start_python = [this, game_root, source, do_costumes, do_stages] {
+      if (!doa2u_flow_ || doa2u_flow_->busy() || doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
+          doa2u_flow_->source() != source) {
+        return;
+      }
+      const std::string why = Doa2uChainedImportDisabledWhy();
+      if (!why.empty()) {
+        REXLOG_INFO("[doa4][DOA2U-IMPORT] chained import skipped: {}", why);
+        return;
+      }
+      const std::filesystem::path ud = UserData();
+      if (game_root.empty() || ud.empty()) {
+        REXLOG_INFO("[doa4][DOA2U-IMPORT] import refused: game files or user data folder is not known yet");
+        return;
+      }
+      REXLOG_INFO("[doa4][DOA2U-IMPORT] import (costumes={}, stages={}): game files {}, user data {}",
+                  do_costumes, do_stages, doa4::Utf8(game_root), doa4::Utf8(ud));
+      doa2u_flow_->Start(game_root, ud, ExeFolder(), do_costumes, do_stages);
+    };
+    if (!do_music) {
+      doa2u_music_runner_.Reset();
+      start_python();
+      return;
+    }
+    StartMusicImport(doa4::jukebox::Game::kDoa2u, source, UserData(),
+                     do_python ? std::function<void()>(std::move(start_python)) : std::function<void()>{});
+  }
+
+  void StartDoa3FromMenu(bool do_costumes, bool do_music, const std::filesystem::path& source) {
+    if (!do_costumes && !do_music) return;
+    RememberDoa3Source(source);
+    const std::filesystem::path game_root = SuitsGameRoot();
+    auto start_costumes = [this, game_root, source] {
+      if (!doa3_flow_ || doa3_flow_->busy() || doa3_flow_->stage() != doa4::doa3_import::Stage::kChoose ||
+          doa3_flow_->source() != source) {
+        return;
+      }
+      const doa4::online_view::In in = OnlineViewIn(false);
+      doa4::online_view::Doa3ImportGate gate;
+      gate.flow = true;
+      gate.windows = doa4::doa3_import::kWindows;
+      gate.busy = doa3_flow_->busy();
+      gate.doa2u_import_busy = Doa2uImportBusy();
+      gate.vanilla = doa4::vanilla::Running();
+      gate.session_locked = doa4::online_view::LockedInSession(doa4::online_view::Control::kExtras, SessionLocked());
+      gate.online = &in;
+      gate.lobby = Doa2uLobby();
+      const std::string why = doa4::online_view::Doa3ImportDisabledWhy(gate);
+      if (!why.empty()) {
+        REXLOG_INFO("[doa4][DOA3-IMPORT] chained import skipped: {}", why);
+        return;
+      }
+      const std::filesystem::path ud = UserData();
+      if (game_root.empty() || ud.empty()) {
+        REXLOG_INFO("[doa4][DOA3-IMPORT] import refused: game files or user data folder is not known yet");
+        return;
+      }
+      REXLOG_INFO("[doa4][DOA3-IMPORT] import: game files {}, user data {}", doa4::Utf8(game_root), doa4::Utf8(ud));
+      doa3_flow_->Start(game_root, ud, ExeFolder());
+    };
+    if (!do_music) {
+      doa3_music_runner_.Reset();
+      start_costumes();
+      return;
+    }
+    StartMusicImport(doa4::jukebox::Game::kDoa3, source, UserData(),
+                     do_costumes ? std::function<void()>(std::move(start_costumes)) : std::function<void()>{});
+  }
+
+  void EndJukeboxImports() {
+    auto stop_one = [](const char* name, doa4::jukebox_import::Runner& runner) {
+      const bool busy = runner.busy();
+      if (busy) REXLOG_INFO("[doa4][JUKEBOX] {} music import running at shutdown: cancelling", name);
+      const bool joined = runner.Shutdown(std::chrono::milliseconds(5000));
+      if (!joined) {
+        REXLOG_WARN("[doa4][JUKEBOX] {} music import worker did not stop within 5000 ms: detached", name);
+      } else if (busy) {
+        REXLOG_INFO("[doa4][JUKEBOX] {} music import stopped", name);
+      }
+    };
+    stop_one("DOAX2", doax2_music_runner_);
+    stop_one("DOA2U", doa2u_music_runner_);
+    stop_one("DOA3", doa3_music_runner_);
+    const bool sc_busy = storage_compact_runner_.busy();
+    if (sc_busy) REXLOG_INFO("[doa4][STORAGE] optimizer running at shutdown: cancelling");
+    storage_compact_runner_.Shutdown();
+    if (sc_busy) REXLOG_INFO("[doa4][STORAGE] optimizer stopped");
+  }
+
+  void StartStorageOptimization() {
+    if (storage_compact_runner_.busy() || Doa2uImportBusy() || Doa3ImportBusy() ||
+        (menu_suits_flow_ && menu_suits_flow_->busy()) || doax2_music_runner_.busy() ||
+        doa2u_music_runner_.busy() || doa3_music_runner_.busy()) {
+      return;
+    }
+    const std::filesystem::path ud = UserData();
+    if (ud.empty()) return;
+    doa4::storage_compact::Runner::Request req;
+    req.user_data = ud;
+    req.decoders = MakeJukeboxDecoders();
+    req.before_music_swap = [this](doa4::jukebox::Game g) { BeforeMusicSwapRelease(g); };
+    req.after_music_swap = [this](doa4::jukebox::Game g) { AfterMusicSwap(g); };
+    auto on_done = [this](const doa4::storage_compact::Result& res) {
+      PostToUI([this, res] {
+        storage_cache_valid_ = false;
+        if (res.outcome == doa4::storage_compact::Outcome::kReady) {
+          REXLOG_INFO("[doa4][STORAGE] {}", res.detail);
+          if (res.music_changed) OnMusicCatalogReloaded();
+        } else if (res.outcome == doa4::storage_compact::Outcome::kCancelled) {
+          REXLOG_INFO("[doa4][STORAGE] optimization cancelled");
+        } else {
+          REXLOG_WARN("[doa4][STORAGE] optimization failed: {}", res.detail);
+        }
+      });
+    };
+    if (storage_compact_runner_.Start(req, std::move(on_done))) {
+      REXLOG_INFO("[doa4][STORAGE] started unified storage optimization");
+    }
+  }
+
+  doa4::storage_compact::StorageSummary CachedStorageSummary() {
+    const uint64_t now = ReadyNowMs();
+    if (!storage_cache_valid_ || (now - storage_cache_ms_) > 1500u) {
+      storage_cache_ = doa4::storage_compact::InspectStorage(UserData());
+      storage_cache_ms_ = now;
+      storage_cache_valid_ = true;
+    }
+    return storage_cache_;
   }
 
   // The start-up section is over (UI thread, after a frame): close the screen, end the import flow, resume the start.
@@ -866,18 +1731,41 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         ResumeFromSetup();
       };
     }
+    if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kSuitsOffer) {
+      host.suits_music = &doax2_music_runner_;
+      host.suits_want_costumes = &doax2_want_costumes_;
+      host.suits_want_music = &doax2_want_music_;
+      host.suits_costumes_enabled = !doa4::vanilla::Running();
+      host.suits_costumes_disabled_text =
+          doa4::vanilla::Running() ? std::string(doa4::vanilla::kOffText) : std::string();
+      host.suits_start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+        StartSuitsFromUi(SuitsGameRoot(), 0, do_costumes, do_music, source, /*is_menu=*/false);
+      };
+    }
     if (mode == doa4::SetupHost::Mode::kFirstRun || mode == doa4::SetupHost::Mode::kDoa2uOffer) {
       host.doa2u = EnsureDoa2uFlow();  // the DOA2U section or offer (the app's one flow, borrowed)
-      host.doa2u_again = [this] {  // "Import the DOA2U costumes again": the saved source, in the background
+      host.stage_textures = StageTextures(false);
+      host.doa2u_again = [this] {  // "Import the DOA2U costumes and stages again": the saved source, in the background
         if (doa2u_flow_ && doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
           doa2u_flow_->Start(game_files_, UserData(), ExeFolder());
         }
         ResumeFromSetup();
       };
-      host.doa2u_skip = [this] {  // "Start without DOA2U costumes": pending cleared, not offered again
+      host.doa2u_skip = [this] {  // "Start without importing": pending cleared, not offered again
         SaveDoa2uImportPending(false);
         ResumeFromSetup();
       };
+    }
+    if (mode == doa4::SetupHost::Mode::kFirstRun) {
+      host.doa2u_music = &doa2u_music_runner_;
+      host.doa2u_want_costumes = &doa2u_want_costumes_;
+      host.doa2u_want_stages = &doa2u_want_stages_;
+      host.doa2u_want_music = &doa2u_want_music_;
+      host.doa2u_costumes_enabled = doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+      host.doa2u_costumes_disabled_text =
+          !doa4::doa2u_import::kWindows ? std::string(doa4::doa2u_import::kUnsupportedLine)
+          : doa4::vanilla::Running()    ? std::string(doa4::vanilla::kOffText)
+                                        : std::string();
     }
     if (mode == doa4::SetupHost::Mode::kDoa3Offer) {
       host.doa3 = EnsureDoa3Flow();  // the DOA3 offer only (Q1=A: omitted from kFirstRun)
@@ -930,9 +1818,20 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     return error;
   }
+  std::string SaveSuitsSource(const std::filesystem::path& source) {
+    const std::string text = doa4::Utf8Generic(source);
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "doa4_suits_source", doa4::TomlString(text));
+    if (error.empty()) {
+      rex::cvar::SetFlagByName("doa4_suits_source", text);
+      REXLOG_INFO("[doa4][SUITS] saved doa4_suits_source = {}", text);
+    } else {
+      REXLOG_WARN("[doa4][SUITS] could not save doa4_suits_source ({})", error);
+    }
+    return error;
+  }
 
   // The DOA2U import's two settings (one-pick spec 4.6), saved like doa4_suits_import_pending: the Flow's save_pending and
-  // save_source effects, and the offer's "Start without DOA2U costumes". The source is saved with forward slashes, as
+  // save_source effects, and the offer's "Start without importing". The source is saved with forward slashes, as
   // doa4_game_files is (SaveGameFiles says why).
   std::string SaveDoa2uImportPending(bool pending) {
     const std::string error =
@@ -1009,6 +1908,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       doa2u_cleanup_notes_ = doa4::doa2u_importer::CleanUpAtStart(doa4::updater::ExeDir());
     }
 #endif
+    if (doa4::doa2u_importer::UpscalerPin()) {
+      for (std::string& note : doa4::doa2u_importer::CleanUpAtStart(doa4::doa2u_importer::kUpscalerPackage, doa4::updater::ExeDir())) {
+        doa2u_cleanup_notes_.push_back(std::move(note));
+      }
+    }
     portable_cleanup_notes_ = doa4::portable::CleanUpMigratingAtStart(ExeFolder());
     // A mistake in dead_or_alive_4.toml is repaired BEFORE anything reads the file: App::Init loads it right after this
     // function returns (SDK app.cpp), and one mistake makes it drop every setting (doa4_config.h, RepairConfigAtStart).
@@ -1039,8 +1943,15 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_width", "1280");
     (void)settings.SetText(rex::SettingLayer::kTitle, "ui.video_mode_height", "720");
     (void)settings.SetText(rex::SettingLayer::kTitle, "apu.limiter", "true");
+    // Metal allocates and resolves all attachments at the draw scale.
+    // Keep the shared pitch and clear calculations in the same units.
+#if defined(__APPLE__)
+    constexpr auto scale_threshold = "0";
+#else
+    constexpr auto scale_threshold = "320";
+#endif
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.draw_resolution_scale_threshold",
-                           "320");
+                           scale_threshold);
     (void)settings.SetText(rex::SettingLayer::kTitle, "gpu.xenos.gpu_upload_prefetch", "true");
     // Restore 0.3.8 default: snapshots learned dynamic VBs at VdSwap and excludes them from
     // PrefetchFrameUploads so CPU workers cannot race GPU tile draws (e.g. Experimental Playground).
@@ -1241,8 +2152,10 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StartNetplaySession(title);
     doa4::rp::AtStart(UserData(), session_.has_value());
     doa4::ta_tag_all::SetLocalRecordsDir(UserData());
+    doa4::easy_lb::SetStorageDir(UserData());
     doa4::ta_tag_all::SetLocalPlayerName(rex::cvar::Query<std::string>("doa4_player_name"));
     doa4::ta_tag_all::InstallLocalNameHook();
+    doa4::motto::SetLocalMotto(rex::cvar::Query<std::string>("doa4_motto"));
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
     doa4::intro_skip::Arm(skip_intro);
     REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",
@@ -1264,10 +2177,30 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     MountCacheDevice(title);
     SetUpTitleWord(title);
+    SetUpStageProcess();
+    CompleteStageSwap();  // before Install, which keeps the stages' files open for the whole run
+    stages_listed_ = doa4::doa2u_stages::Install(
+        title.GetFileSystem(), std::filesystem::absolute(title.GetTitlePaths().game_root.Get()),
+        title.GetMembase().TranslateVirtual<uint8_t*>(0), [this] { return InstalledStages(); });
+    stages_swap_done_ = true;  // whatever the outcome
+    doa4::rpo::live::SetLocalDoa2uStages(doa4::doa2u_stages::LocalStageDigests());
     SetUpButtonPrompts(title);  // after the title word (served over its spr.afs), before SetUpSuits (whose labels go on top)
+    SetUpStageThumbs(title);    // real DOA2U Stage Select cards into Sheet 8 (spStgN/spStgW), before SetUpLabels
     StartDoa2uImportTestSeam();
     StartDoa3ImportTestSeam();
     SetUpSuits(title);
+    if (rex::app::IsShutdownRequested()) {
+      startup_shutdown_abort_ = true;
+      return std::unexpected(rex::Error(rex::ErrorCategory::kRuntime, "startup canceled by shutdown request"));
+    }
+    if (!jukebox_runtime_) jukebox_runtime_ = std::make_unique<doa4::jukebox::Runtime>();
+    jukebox_runtime_->Initialize(SuitsGameRoot(), UserData(), REX_INTERFACE(rex::apu::IAudioSystem));
+    StartJukeboxArtBackfill();
+    doa4::jukebox::SetActiveRuntime(jukebox_runtime_.get());
+    doa4::jukebox::SetOpenUiCallback([this] { PostToUI([this] { OpenJukebox(); }); });
+    doa4::jukebox::SetSettingsRowVisibilityCallback([this](bool want) {
+      PostToUI([this, want] { SetJukeboxSettingsLabelOverlay(want); });
+    });
     doa4_file_readers_log("start-up");
     doa4::rpo::live::SetFriendNoticePrefs(rex::cvar::Query<bool>("doa4_friends_notices"),
                                           rex::cvar::Query<bool>("doa4_friends_online_notices"));
@@ -1301,7 +2234,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         }
       }
     }
+#if !defined(__APPLE__)
     StartUpdateNotice();
+#endif
 
     // ---- Phase 3 (OnPreLaunchModule): final guard and lagtrace before main guest thread ----
     if (launch_refused_) {
@@ -1328,6 +2263,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::np::Shutdown();
   }
 
+  void ReportError(std::string_view message) override {
+    if (startup_shutdown_abort_ && rex::app::IsShutdownRequested()) {
+      REXLOG_INFO("[doa4][LIFE] startup canceled by shutdown request");
+      return;
+    }
+    TitleApp::ReportError(message);
+  }
+
   void OnStop() override {
     if (stopped_once_) return;
     stopped_once_ = true;
@@ -1340,6 +2283,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #endif
     doa4::lagtrace::Stop();
     doa4_file_readers_log("exit");
+    if (upscale_job_) upscale_job_->Shutdown(std::chrono::milliseconds(0));  // only asks; EndUpscaling below waits
     doa4::updater::Shutdown(1000);
     menu_tick_stop_.store(true, std::memory_order_release);
     if (menu_tick_.joinable()) menu_tick_.join();
@@ -1381,8 +2325,25 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     photo_notice_.Reset();
     net_overlay_.Reset();
     menu_.Reset();
+    // Disarm & stop music runners before shutting down Jukebox runtime and costume flows they can chain into.
+    StopJukeboxArtBackfill();
+    EndJukeboxImports();
+    doa4::jukebox::SetOpenUiCallback(nullptr);
+    doa4::jukebox::SetSettingsRowVisibilityCallback(nullptr);
+    doa4::jukebox::HideSettingsRow();
+    jukebox_settings_label_overlay_.Reset();
+    jukebox_dialog_.Reset();
+    jukebox_open_.store(false, std::memory_order_release);
+    doa4::jukebox::SetActiveRuntime(nullptr);
+    if (jukebox_runtime_) {
+      jukebox_runtime_->Shutdown();
+      jukebox_runtime_.reset();
+    }
     EndMenuSuits();
-    EndDoa2uImport();
+    // One bound for both. The import gets what is left, which is nearly all: the two do not run beside each other.
+    const auto until = std::chrono::steady_clock::now() + kDoa2uShutdownBound;
+    EndUpscaling(kDoa2uShutdownBound);
+    EndDoa2uImport(std::max(until - std::chrono::steady_clock::now(), std::chrono::steady_clock::duration::zero()));
     EndDoa3Import();
     diag_overlay_.Reset();
     hitbox_overlay_.Reset();
@@ -1409,6 +2370,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     gfx_stop_.store(true, std::memory_order_release);
     if (gfx_test_thread_.joinable()) gfx_test_thread_.join();
     if (extras_thread_.joinable()) extras_thread_.join();
+    // While SDL is up, but after all that must be saved: should a sound device hang, the watchdog ends the wait.
+    doa4::doa2u_stages::StopSounds();
     TitleApp::OnStop();
   }
 
@@ -1675,16 +2638,61 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 game_files_ = folder;
                 setup_resume_ = [this, folder] { FinishStartSetup(folder); };
                 if (doa2u_flow_ && !doa2u_flow_->source().empty()) {
-                  if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U import: starting (it waits for the swap at start)");
-                    doa2u_flow_->Start(folder, UserData(), ExeFolder());
-                  } else {
-                    REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                  const bool doa2u_costumes =
+                      doa2u_want_costumes_ && doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+                  const bool doa2u_stages =
+                      doa2u_want_stages_ && doa4::doa2u_import::kWindows && !doa4::vanilla::Running();
+                  const bool doa2u_python = doa2u_costumes || doa2u_stages;
+                  const bool doa2u_music = doa2u_want_music_;
+                  const std::filesystem::path doa2u_src = doa2u_flow_->source();
+                  if (doa2u_python && doa2u_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U music + importer: starting music first (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData(),
+                                     [this, folder, doa2u_src, doa2u_costumes, doa2u_stages] {
+                      if (!doa2u_flow_ || doa2u_flow_->busy() ||
+                          doa2u_flow_->stage() != doa4::doa2u_import::Stage::kChoose ||
+                          doa2u_flow_->source() != doa2u_src) {
+                        return;
+                      }
+                      const std::string why = Doa2uChainedImportDisabledWhy();
+                      if (!why.empty()) {
+                        REXLOG_INFO("[doa4][SETUP] DOA2U chained import skipped: {}", why);
+                        return;
+                      }
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import (costumes={}, stages={}): starting (it waits for the swap at start)",
+                                  doa2u_costumes, doa2u_stages);
+                      doa2u_flow_->Start(folder, UserData(), ExeFolder(), doa2u_costumes, doa2u_stages);
+                    });
+                  } else if (doa2u_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOA2U music import: starting in background (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoa2u, doa2u_src, UserData());
+                  } else if (doa2u_python) {
+                    if (doa4::doa2u_import::StartAllowed(Doa2uLobby())) {
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import (costumes={}, stages={}): starting (it waits for the swap at start)",
+                                  doa2u_costumes, doa2u_stages);
+                      doa2u_flow_->Start(folder, UserData(), ExeFolder(), doa2u_costumes, doa2u_stages);
+                    } else {
+                      REXLOG_INFO("[doa4][SETUP] DOA2U import: not started (not a lobby process)");
+                    }
                   }
                 }
                 if (suits_flow_ && !suits_flow_->source().empty()) {
-                  REXLOG_INFO("[doa4][SETUP] swimsuit import: starting");
-                  suits_flow_->Start(folder, UserData(), 0);
+                  const bool doax2_costumes = doax2_want_costumes_ && !doa4::vanilla::Running();
+                  const bool doax2_music = doax2_want_music_;
+                  const std::filesystem::path doax2_src = suits_flow_->source();
+                  if (doax2_costumes && doax2_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOAX2 music + swimsuits import: starting music first");
+                    StartSuitsFromUi(folder, 0, true, true, doax2_src, /*is_menu=*/false);
+                  } else if (doax2_music) {
+                    REXLOG_INFO("[doa4][SETUP] DOAX2 music import: starting in background (non-blocking)");
+                    StartMusicImport(doa4::jukebox::Game::kDoaX2, doax2_src, UserData());
+                    PostToUI([this] { ResumeFromSetup(); });
+                  } else if (doax2_costumes) {
+                    REXLOG_INFO("[doa4][SETUP] swimsuit import: starting");
+                    suits_flow_->Start(folder, UserData(), 0);
+                  } else {
+                    PostToUI([this] { ResumeFromSetup(); });
+                  }
                 } else {
                   PostToUI([this] { ResumeFromSetup(); });
                 }
@@ -1926,6 +2934,63 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 doa4::prompts::kSprBase, doa4::prompts::kSprCmdlst, notes.empty() ? "" : " (in part: see above)");
   }
 
+  // Real DOA2U Stage Select cards & retail-font title banners (doa4_doa2u_stage_thumbs.h): reads spStgsel.xpr from
+  // the player's DOA2U copy (when configured), composes retail-font title banners from DOA4's own Sheet 8 pair-1,
+  // appends them to Sheet 8 (spStgN.xpr / spStgW.xpr) over title_spr_, and extends Sheet 8's guest sprite/plane tables.
+  void SetUpStageThumbs(rex::kernel::TitleRuntime& title) {
+    if (stages_listed_.names.empty() || doa4::np::Online() || doa4::vanilla::Running()) return;
+    const std::filesystem::path doa2u_source = doa4::PathFromUtf8(rex::cvar::Query<std::string>("doa4_doa2u_source"));
+    const std::filesystem::path game_root = std::filesystem::absolute(title.GetTitlePaths().game_root.Get());
+    doa4::doa2u_thumbs::ThumbBuildResult built =
+        doa4::doa2u_thumbs::BuildStageThumbOverlay(game_root, doa2u_source, stages_listed_.names, title_spr_);
+    if (!built.thumb_warning.empty()) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select thumbnails skipped ({}); keeping fallback cards",
+                  built.thumb_warning);
+    }
+    if (!built.overlay || !built.error.empty()) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 assets not composed ({}); keeping fallbacks",
+                  built.error.empty() ? "unknown error" : built.error);
+      return;
+    }
+    auto* memory = &static_cast<rex::kernel::GuestAddressSpace&>(title.GetGuestHeap());
+    // Verify retail Sheet 8 tables BEFORE installing the VFS overlay so VFS and guest tables stay atomic.
+    const uint16_t cur_entries = static_cast<uint16_t>((uint16_t(guest_.Read(doa4::doa2u_thumbs::kSheet8EntryCountAddr)) << 8) |
+                                                       uint16_t(guest_.Read(doa4::doa2u_thumbs::kSheet8EntryCountAddr + 1u)));
+    if (guest_.ReadBe32(doa4::doa2u_thumbs::kSheet8RectsPtrAddr) != doa4::doa2u_thumbs::kSheet8OrigRectsAddr ||
+        guest_.ReadBe32(doa4::doa2u_thumbs::kSheet8PlanesPtrAddr) != doa4::doa2u_thumbs::kSheet8OrigPlanesAddr ||
+        cur_entries != doa4::doa2u_thumbs::kSheet8OrigEntryCount ||
+        guest_.ReadBe32(doa4::doa2u_thumbs::kSheet8SlotSizeAddr) != doa4::doa2u_thumbs::kSheet8OrigSlotSize) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 tables do not match retail layout; keeping fallbacks");
+      return;
+    }
+    const std::string vfs_err = doa4::afs::InstallOverlays(
+        title.GetFileSystem(), {{doa4::doa2u_thumbs::kSprArchive, built.overlay}},
+        {{doa4::doa2u_thumbs::kSprArchive,
+          {{doa4::doa2u_thumbs::kSprStgN, "spStgN.xpr (DOA2U stage thumbnails & titles)"},
+           {doa4::doa2u_thumbs::kSprStgW, "spStgW.xpr (DOA2U stage thumbnails & titles)"}}}});
+    if (!vfs_err.empty()) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 overlay failed ({}); keeping fallbacks", vfs_err);
+      return;
+    }
+    std::vector<std::pair<uint8_t, uint32_t>> sprites;
+    std::vector<std::pair<uint8_t, uint32_t>> title_sprites;
+    std::string ext_err = doa4::doa2u_thumbs::InstallSheet8Extension(
+        guest_, [memory](uint32_t size) { return memory->SystemHeapAlloc(size); }, built.virtual_base_ids,
+        built.new_xpr_size, &sprites, built.title_virtual_ids, &title_sprites);
+    if (!ext_err.empty()) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] Stage Select Sheet 8 extension failed ({}); restoring previous spr.afs", ext_err);
+      if (title_spr_) {
+        doa4::afs::InstallOverlays(title.GetFileSystem(), {{doa4::doa2u_thumbs::kSprArchive, title_spr_}}, {});
+      }
+      return;
+    }
+    title_spr_ = built.overlay;  // SetUpLabels composes on top of this one
+    doa4::doa2u_stages::SetStageThumbSprites(sprites);
+    doa4::doa2u_stages::SetStageTitleSprites(title_sprites);
+    REXLOG_INFO("[doa4][DOA2U_STAGES] Stage Select Sheet 8: {} DOA2U card(s) + {} retail-font title(s) composed into spr.afs entries {} and {}",
+                sprites.size(), title_sprites.size(), doa4::doa2u_thumbs::kSprStgN, doa4::doa2u_thumbs::kSprStgW);
+  }
+
   // Extras copies (doa4_extras_copies.h; extras-copies plan D1, Task 9): with Helena's opera dress or Kokoro's kimonos
   // switched on, the three retail costumes are read from this PC's chrtwo.afs and given their reflection and shadow
   // copies, once, here: in every process kind (lobby, online match, record, replay; there is no hash mode), and in
@@ -2073,7 +3138,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // IInputSystem::GetState(0): what XamInputGetState returns for user 0 (the session's local pad without a test script).
   // GetState applies both UI blocks and SetUserNeutralHold(0, ...), so a held slot 0 is sent as a neutral pad.
   bool ReadLocalPad(doa4::np::Pad* pad) {
-    if (menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire)) return false;
+    if (menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire) ||
+        setup_open_.load(std::memory_order_acquire)) return false;
     rex::hid::IInputSystem* input = Input();
     if (!input) return false;
     auto reading = input->GetState(0);
@@ -2232,13 +3299,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // before the swap the updater asks again whether this game is still offline (fix round I-1). The question runs on the
   // updater's thread: it reads the lobby through lobby_live_ (set once, when the lobby is created) and its thread-safe
   // status(); OnShutdown stops the updater first, so the question is never asked after the lobby is gone.
+  bool OfflineForUpdate() const {
+    if (InOnlineSession()) return false;
+    const doa4::np::online::Lobby* l = lobby_live_.load(std::memory_order_acquire);
+    return !l || l->status().state == doa4::np::online::State::kOffline;
+  }
   doa4::updater::Request UpdateRequest(bool confirm) {
     doa4::updater::Request r;
     r.log = [](const std::string& line) { REXLOG_INFO("{}", line); };
     r.may_swap = [this] {
-      if (InOnlineSession()) return false;
-      const doa4::np::online::Lobby* l = lobby_live_.load(std::memory_order_acquire);
-      return !l || l->status().state == doa4::np::online::State::kOffline;
+      if (!OfflineForUpdate()) return false;
+      EndUpscalingForUpdate();
+      return OfflineForUpdate();  // that took a moment
     };
     r.confirm = confirm;
     // Task 15: the button's answer refreshes the start-up notice's memory (UI thread, PollUpdateNotice)
@@ -2747,6 +3819,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // F9: the match box on or off (in memory only; the Online tab checkbox saves the setting).
   void ToggleNetStats() {
+    if (startup_busy_) return;
     const bool now = !rex::cvar::Query<bool>("netplay_match_box");
     rex::cvar::SetFlagByName("netplay_match_box", now ? "true" : "false");
     REXLOG_INFO("[doa4][NET] F9: match box {}", now ? "on" : "off");
@@ -2756,6 +3829,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // F7: the FPS line (in memory only; the Game tab checkbox saves the setting).
   void ToggleFps() {
+    if (startup_busy_) return;
     const bool now = !rex::cvar::Query<bool>("doa4_show_fps");
     rex::cvar::SetFlagByName("doa4_show_fps", now ? "true" : "false");
     REXLOG_INFO("[doa4][UI] F7: FPS line {}", now ? "on" : "off");
@@ -2771,15 +3845,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void UiTick() {
     if (net_closing_.load(std::memory_order_acquire)) return;
     UpdateCursor();
+    if (startup_busy_) return;
     SyncCostumeCounts();
     LatchSuitsRestart();
     if (doa2u_flow_) doa2u_flow_->Tick();
     if (doa3_flow_) doa3_flow_->Tick();
+    TickUpscaling();
     PollExtrasRequest();
     SaveLanguageChoice();
     SaveAgeChoice();
     SaveCreateMaxPingChoice();
     SaveAlphaNoticeSeen();
+    SaveDoa2uNoticeSeen();
     PollUpdateNotice();
     PollOnlineNotice();
     PollRetailUpnp();
@@ -2793,9 +3870,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     if (photo_notice_) photo_notice_->CheckExpiry();
     // match-box Task 2 (MB-T2d): before PaintOverlayDuringHold, so the hold watch sees the new content on this tick
-    const bool ready_now = doa4::rpo::ready::PublishedHud(ReadyNowMs()).mode != doa4::rpo::ready::HudMode::kNone;
+    const auto ready_hud = doa4::rpo::ready::PublishedHud(ReadyNowMs());
+    const bool ready_now = ready_hud.mode != doa4::rpo::ready::HudMode::kNone;
     const bool ready_changed = ready_now != ready_hud_active_;
     ready_hud_active_ = ready_now;
+    const bool turn_ping_taken = doa4::rpo::ready::TakeChallengerTurnNotification();
+    if (doa4::rpo::ready::ShouldNotifyChallengerTurn(turn_ping_taken, ready_hud.mode, HasUIWindow(),
+                                                     rex::cvar::Query<bool>("doa4_ready_turn_ping"))) {
+      doa4::rpo::ready::NotifyChallengerTurn(OwnerWindow(), rex::cvar::Query<int32_t>("doa4_ready_turn_ping_volume"));
+      REXLOG_INFO("[doa4][RPO] ready: challenger turn notification pinged");
+    }
     const bool friend_toast_now = !doa4::rpo::live::CurrentFriendToast().empty();
     const bool friend_toast_changed = friend_toast_now != friend_toast_active_;
     friend_toast_active_ = friend_toast_now;
@@ -2962,6 +4046,21 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     REXLOG_INFO("[doa4][RPO] saved online_alpha152_notice_seen = true");
   }
 
+  void SaveDoa2uNoticeSeen() {
+    if (!doa4::rpo::max_ping_hooks::TakePendingDoa2uNoticeSave()) return;
+    if (!doa4::language::SavesChoices(session_.has_value(), guest_touched_)) {
+      REXLOG_INFO("[doa4][RPO] online_doa2u_stages_notice_seen true not saved (a session process never saves)");
+      return;
+    }
+    const std::string error = doa4::SaveTomlKey(ConfigPath(), "online_doa2u_stages_notice_seen", "true");
+    if (!error.empty()) {
+      REXLOG_WARN("[doa4][RPO] online_doa2u_stages_notice_seen true not saved: {}", error);
+      return;
+    }
+    rex::cvar::SetFlagByName("online_doa2u_stages_notice_seen", "true");
+    REXLOG_INFO("[doa4][RPO] saved online_doa2u_stages_notice_seen = true");
+  }
+
   void PollExtrasRequest() {
     static const char* const path = doa4::np::TestSwitch("DOA4_EXTRAS_REQUEST");
     if (!path || !path[0]) return;
@@ -2985,7 +4084,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::display::CursorInputs in;
     in.focused = ui->IsFocused();
     if (freecam_rmb_down_) return;
-    in.menu_open = menu_open_.load(std::memory_order_acquire);
+    in.menu_open = menu_open_.load(std::memory_order_acquire) ||
+                   jukebox_open_.load(std::memory_order_acquire);
     in.setup_open = setup_open_.load(std::memory_order_acquire);
     in.sdk_overlay_open = ui->IsAnyOverlayVisible();
     in.mnk_mode = CachedMnkMode();
@@ -3047,6 +4147,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     rex::ui::IUISystem* ui = FindUI();
     doa4::AddMenuFont(&ui->GetFonts());
     doa4::AddCostumeBadgeFont(&ui->GetFonts());
+    doa4::jukebox_ui::AddSettingsLabelFont(&ui->GetFonts());
     doa4::AddChatFont(&ui->GetFonts());
     doa4::AddFrameDataFonts(&ui->GetFonts());
 
@@ -3087,7 +4188,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       ToggleMenu();
     });
     (void)PortBind("bind_doa4_fullscreen", [this] {
-      if (setup_ || portable_dialog_ || !HasUIWindow()) return;
+      if (setup_ || portable_dialog_ || startup_busy_ || !HasUIWindow()) return;
       const std::string error = ApplyScreenMode(std::nullopt);
       if (!error.empty()) REXLOG_WARN("[doa4][UI] fullscreen hotkey: {}", error);
     });
@@ -3213,12 +4314,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // HK9 (UI thread, every 16 ms): the Guide button of every pad slot, Free Camera pad input, and the test switches.
   void PadTick() {
-    if (menu_tick_stop_.load(std::memory_order_acquire)) return;
+    if (menu_tick_stop_.load(std::memory_order_acquire) || startup_busy_) return;
     doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     rex::netplay::IHidTitleControl* hid = HidControl();
     if (hid) {
       rex::ui::IUISystem* ui = FindUI();
       const bool focus = ui && ui->IsFocused();
+      doa4::freecam::runtime::SetWindowFocused(focus);
+      const bool guide_enabled = !rex::cvar::Query<bool>("doa4_disable_guide_button");
       std::array<bool, 4> slot_input_down{};
       bool exit_hold_changed = false;
       for (int slot = 0; slot < 4; ++slot) {
@@ -3262,7 +4365,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           }
         }
         const bool guide = (raw.state.buttons & doa4::pad_menu::kGuide) != 0;
-        if (guide_watch_[slot].Step(guide, focus)) GuideToggle(slot);
+        if (guide_watch_[slot].Step(guide, focus, guide_enabled)) GuideToggle(slot);
         const rex::hid::PadCalibration cal = hid->GetPadCalibration(static_cast<uint32_t>(slot));
         const rex::hid::StickAxes fc_left =
             rex::hid::ApplyStickCalibration(cal.left, raw.state.thumb_lx, raw.state.thumb_ly);
@@ -3273,24 +4376,172 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                               fc_right.x, fc_right.y, focus);
       }
       const bool freecam_now = doa4::freecam::runtime::Active();
-      if (freecam_now != freecam_was_active_) {
-        if (freecam_was_active_ && !freecam_now) {
-          for (int slot = 0; slot < 4; ++slot) {
-            if (slot_input_down[slot]) {
-              freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
-            }
+      const doa4::freecam::FreeCamHoldTransition tr =
+          freecam_hold_sync_.OnPadTick(freecam_now, exit_hold_changed);
+      if (tr.exited_flying) {
+        for (int slot = 0; slot < 4; ++slot) {
+          if (slot_input_down[slot]) {
+            freecam_exit_hold_[slot] = doa4::pad_menu::kCloseHoldTicks;
           }
-          SetFreeCamMouseLock(false);
         }
-        freecam_was_active_ = freecam_now;
-        PublishCloseHold();
-      } else if (exit_hold_changed) {
-        PublishCloseHold();
       }
+      if (tr.release_mouse_lock) SetFreeCamMouseLock(false);
+      if (tr.hold_keys_down) hid->HoldKeysDownNow();
+      if (tr.publish_hold) PublishCloseHold();
     }
     SyncFreeCamOverlay();
     TestSwitchTick(hid);
+#if defined(__APPLE__)
+    MacOfflineTestTick(hid);
+#endif
   }
+
+#if defined(__APPLE__)
+  // Local regression-test seam. It is explicitly opt-in, expires held buttons
+  // even if the driver dies, and never injects into an online/replay session.
+  // The test driver's atomic command file contains: sequence mask hold_ms action [mask_p2].
+  // Dual-pad mode is a separate explicit opt-in and isolates guest input from physical devices.
+  // Action 1 captures a frame; 2/3 switch windowed/fullscreen in memory only; 4 reads stage status.
+  void MacOfflineTestTick(rex::netplay::IHidTitleControl* hid) {
+    static const char* path = std::getenv("DOA4_MAC_TEST_CONTROL");
+    if (!path || !*path || !hid) return;
+    using Clock = std::chrono::steady_clock;
+    static auto next_poll = Clock::time_point{};
+    static auto release_at = Clock::time_point{};
+    static uint64_t last_seq = 0;
+    static bool held = false;
+    static bool dual_enabled = false;
+    static const bool dual_requested = [] {
+      const char* dual = std::getenv("DOA4_MAC_TEST_DUAL_PAD");
+      const char* rp = std::getenv("DOA4_RP");
+      return dual && std::string_view(dual) == "1" && rp && std::string_view(rp) == "off";
+    }();
+    const auto now = Clock::now();
+    const bool offline = doa4::rp::Get().mode == doa4::rp::Mode::kOff &&
+                         !std::getenv("DOA4_NP") && !InOnlineSession() &&
+                         !doa4::np::Active();
+    if (dual_requested && offline != dual_enabled) {
+      dual_enabled = offline;
+      hid->SetMacOfflineDualPad(dual_enabled, 0, 0);
+      held = false;
+    }
+    if (held && (!offline || now >= release_at)) {
+      if (dual_enabled) hid->SetMacOfflineDualPad(true, 0, 0);
+      else hid->SetTestButtons(0);
+      held = false;
+    }
+    if (!offline || now < next_poll) return;
+    next_poll = now + std::chrono::milliseconds(40);
+    std::ifstream command(path);
+    uint64_t seq = 0;
+    unsigned mask = 0, hold_ms = 0, photo = 0, mask_p2 = 0;
+    if (!(command >> seq >> mask >> hold_ms >> photo) ||
+        seq <= last_seq || mask > 0xffff || hold_ms > 10000 || photo > 4 ||
+        (dual_enabled && (!(command >> mask_p2) || mask_p2 > 0xffff))) return;
+    last_seq = seq;
+    if (dual_enabled) {
+      hid->SetMacOfflineDualPad(true, static_cast<uint16_t>(mask), static_cast<uint16_t>(mask_p2));
+    } else {
+      hid->SetTestButtons(static_cast<uint16_t>(mask));
+    }
+    held = mask != 0 || mask_p2 != 0;
+    release_at = now + std::chrono::milliseconds(hold_ms);
+    if (photo == 4 && guest_.read) {
+      // Read the stage-selection fields used by the existing stage-tier hooks.
+      // Never change guest RAM: this is confirmation for the controller script.
+      const uint32_t stage = guest_.ReadBe32(0x8310B710u);
+      const uint32_t cursor = guest_.ReadBe32(0x8310B718u);
+      const uint32_t exit_reason = guest_.ReadBe32(0x8310B63Cu);
+      const uint8_t stage_slot = guest_.Read(0x82FCC967u);
+      const uint8_t active = stage_slot < 2u ? guest_.Read(0x83035CC4u + stage_slot) : 0xffu;
+      REXLOG_INFO("[doa4][MAC-TEST] stage status seq={} selected={} cursor={} exit={} active={}",
+                  seq, stage, cursor, exit_reason, active);
+      namespace fd = doa4::frame_data;
+      const uint8_t scene = guest_.Read(fd::kSceneStateAddr);
+      // Read-only offline test telemetry works for the original single-pad
+      // CPU fixture as well as dual-pad; no normal gameplay path reads this.
+      if (scene == 3u) {
+        namespace sel = doa4::doa2u_select;
+        const uint32_t columns = guest_.ReadBe32(0x831030A4u);
+        const uint32_t rows = guest_.ReadBe32(0x831030A0u);
+        // From sub_825249A0: each select struct's pad-byte pointer is one of
+        // four fixed entries at 0x82E76354+8*i. Never dereference another value.
+        for (uint32_t i = 0; i < sel::kPlayers; ++i) {
+          const uint32_t s = sel::kStructBase + sel::kStructStride * i;
+          const uint32_t ptr = guest_.ReadBe32(s + sel::kPadPointerOffset);
+          const bool mapped = ptr >= 0x82E76354u && ptr <= 0x82E7636Cu &&
+                              (ptr - 0x82E76354u) % 8u == 0u;
+          const uint8_t pad = mapped ? guest_.Read(ptr) : 0xffu;
+          // sub_82525848 increments +32 after a costume commitment; +36
+          // is the number of selections this human must complete.
+          REXLOG_INFO("[doa4][MAC-TEST] select status seq={} columns={} rows={} slot={} human={} pad={} state={} cell={} char={} committed={} limit={}",
+                      seq, columns, rows, i, guest_.Read(0x830B8C84u + i), pad,
+                      guest_.ReadBe32(s), guest_.Read(s + 28u), guest_.Read(s + sel::kCharacterOffset),
+                      guest_.ReadBe32(s + 32u), guest_.ReadBe32(s + 36u));
+        }
+      }
+      // The select roster uses two teams of 15 slots (doa4_suits_hooks.cpp).
+      // Read only the first two entries per team, including after the final
+      // costume commit has transitioned to stage select.
+      {
+        REXLOG_INFO("[doa4][MAC-TEST] select roster seq={} counts=({}, {}) chars=({}, {}, {}, {}) costumes=({}, {}, {}, {})",
+                    seq, guest_.Read(0x83103064u), guest_.Read(0x83103065u),
+                    guest_.Read(0x83103074u), guest_.Read(0x83103075u),
+                    guest_.Read(0x83103074u + 15u), guest_.Read(0x83103075u + 15u),
+                    guest_.Read(0x831030BCu), guest_.Read(0x831030BDu),
+                    guest_.Read(0x831030BCu + 15u), guest_.Read(0x831030BDu + 15u));
+      }
+      if (scene == fd::kSceneFight) {
+        const auto fighter_pos = [&](uint32_t fighter, uint32_t offset) {
+          return std::bit_cast<float>(guest_.ReadBe32(fd::kFighterRecordBase +
+                                                     fighter * fd::kFighterRecordStride + offset));
+        };
+        const float y0 = fighter_pos(0, fd::kFighterPosYOffset);
+        const float y1 = fighter_pos(1, fd::kFighterPosYOffset);
+        // Preserve the original phase/heights log prefix for existing parsers.
+        REXLOG_INFO("[doa4][MAC-TEST] fight position seq={} phase={} heights=({}, {}) x=({}, {}) z=({}, {})",
+                    seq, guest_.Read(fd::kFightStateAddr), y0, y1,
+                    fighter_pos(0, fd::kFighterPosXOffset), fighter_pos(1, fd::kFighterPosXOffset),
+                    fighter_pos(0, fd::kFighterPosZOffset), fighter_pos(1, fd::kFighterPosZOffset));
+        namespace ac = doa4::alpha_colours;
+        namespace sr = doa4::np::start_rules;
+        const uint8_t c0 = guest_.Read(ac::kPlayers + ac::kPlayerCharacter);
+        const uint8_t c1 = guest_.Read(ac::kPlayers + ac::kPlayerSize + ac::kPlayerCharacter);
+        const uint8_t tag = guest_.Read(sr::kTagFlag);
+        // The menu/rules mode distinguishes actual Watch Single/Tag
+        // (0x0F/0x10; see doa4_move_guard.h) from Versus. Watch can keep
+        // pad0's selection/camera ownership flag set, despite all fighters
+        // actually being AI-controlled. Read only, under test action4.
+        REXLOG_INFO("[doa4][MAC-TEST] fight mode seq={} menu={} active={}",
+                    seq, guest_.Read(0x82FCC93Bu), guest_.Read(0x83035CC0u));
+        REXLOG_INFO("[doa4][MAC-TEST] fight fighters seq={} chars=({}, {}) human=({}, {}) time={} tag={}",
+                    seq, c0, c1, guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
+                    guest_.Read(sr::kTimeSeconds), tag);
+        if (tag) {
+          // Active fighter records change on legitimate tag-outs. The even
+          // and odd inactive partner records let a CPU Tag benchmark verify
+          // both teams without incorrectly requiring the same active fighter.
+          REXLOG_INFO("[doa4][MAC-TEST] fight tag roster seq={} active=({}, {}) mates=({}, {}) human=({}, {}, {}, {}) time={} tag={}",
+                      seq, c0, c1,
+                      guest_.Read(ac::kTagEven + ac::kTagCharacter),
+                      guest_.Read(ac::kTagOdd + ac::kTagCharacter),
+                      guest_.Read(0x830B8C84u), guest_.Read(0x830B8C85u),
+                      guest_.Read(0x830B8C86u), guest_.Read(0x830B8C87u),
+                      guest_.Read(sr::kTimeSeconds), tag);
+        }
+      }
+    }
+    if (photo == 2 || photo == 3) {
+      const bool ok = rex::cvar::SetFlagByName("fullscreen", photo == 3 ? "true" : "false");
+      REXLOG_INFO("[doa4][MAC-TEST] fullscreen {} runtime switch {}", photo == 3, ok);
+    }
+    REXLOG_INFO("[doa4][MAC-TEST] command {} mask {} hold {}ms action {}",
+                seq, mask, hold_ms, photo);
+    if (dual_enabled) {
+      REXLOG_INFO("[doa4][MAC-TEST] command {} p2 mask {}", seq, mask_p2);
+    }
+  }
+#endif
 
   void GuideToggle(int slot) {
     if (chat_typing_.load(std::memory_order_acquire)) return;
@@ -3419,13 +4670,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         REXLOG_INFO("[doa4][UI] hotkey {} = {} (saved)", v.name, value);
       }
     }
-    if (!doa4::hotkeys::TomlSetsKey(text, "guide_button")) {
-      if (rex::cvar::SetFlagByName("guide_button", "true")) {
-        REXLOG_INFO("[doa4][UI] guide_button = true (the settings file does not set it; not saved)");
-      } else {
-        REXLOG_WARN("[doa4][UI] guide_button: could not set true");
-      }
-    }
+    // Note: on ReXGlue v0.13, GetRawPadState() always reports kPadGuide for PadTick()/GuideWatch regardless of
+    // hid.guide_button, whereas hid.guide_button only gates whether 0x0400 leaks into guest/netplay GetState() reads.
+    // Keep the SDK default (false) unless dead_or_alive_4.toml explicitly enables it.
     return text;
   }
 
@@ -3487,6 +4734,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // F12: the current frame, saved by the worker.
   void TakePhoto() {
+    if (startup_busy_) return;
     if (photo_) photo_->RequestHotkeyPhoto();
   }
 
@@ -3666,7 +4914,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleMenu(std::optional<int> pad_slot = std::nullopt) {
-    if (setup_ || portable_dialog_) return;  // a pre-launch screen is up: nothing else to show yet
+    if (setup_ || portable_dialog_ || startup_busy_) return;  // a pre-launch screen is up: nothing else to show yet
     if (menu_) {
       CloseMenu(pad_slot ? CloseRoute::kGuide : CloseRoute::kKeyOrMouse, pad_slot);
       return;
@@ -3717,7 +4965,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return extras_copies_at_start_.load(std::memory_order_acquire);
     };
     host.rpo_in_room = [] { return doa4::rpo::live::CurrentSid() != 0; };
-    host.on_extra_costume_toggled = [this] { PublishRpoLocalCatalog(); };
+    host.on_extra_costume_toggled = [this] {
+      RebuildLocalCostumeFilterCatalog();
+      PublishRpoLocalCatalog();
+    };
+    host.on_random_select_accessories_toggled = [this] { PublishRpoLocalCatalog(); };
     host.patcher = &patcher_;
     host.protect = protect_;
     host.suits_summary = suits_status_.Summary();
@@ -3735,9 +4987,35 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.doa2u_import = EnsureDoa2uFlow();
     host.doa2u_lobby = Doa2uLobby();
     host.doa2u_import_info = [this] { return Doa2uMenuInfo(); };
+    host.stage_textures = StageTextures(true);
+    host.before_relaunch = [this] { EndUpscalingForRelaunch(); };
+    host.relaunch_called_off = [this] { RelaunchCalledOff(); };
     host.doa3_import = EnsureDoa3Flow();
     host.doa3_lobby = Doa2uLobby();
     host.doa3_import_info = [this] { return Doa3MenuInfo(); };
+    host.suits_music.runner = &doax2_music_runner_;
+    host.suits_music.want_costumes = &doax2_want_costumes_;
+    host.suits_music.want_music = &doax2_want_music_;
+    host.suits_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+      StartSuitsFromUi(SuitsGameRoot(), 2, do_costumes, do_music, source, /*is_menu=*/true);
+    };
+    host.doa2u_music.runner = &doa2u_music_runner_;
+    host.doa2u_music.want_costumes = &doa2u_want_costumes_;
+    host.doa2u_music.want_stages = &doa2u_want_stages_;
+    host.doa2u_music.want_music = &doa2u_want_music_;
+    host.doa2u_music.start_with_stages = [this](bool do_costumes, bool do_stages, bool do_music,
+                                                const std::filesystem::path& source) {
+      StartDoa2uFromMenu(do_costumes, do_stages, do_music, source);
+    };
+    host.doa3_music.runner = &doa3_music_runner_;
+    host.doa3_music.want_costumes = &doa3_want_costumes_;
+    host.doa3_music.want_music = &doa3_want_music_;
+    host.doa3_music.start = [this](bool do_costumes, bool do_music, const std::filesystem::path& source) {
+      StartDoa3FromMenu(do_costumes, do_music, source);
+    };
+    host.storage_compact.runner = &storage_compact_runner_;
+    host.storage_compact.inspect = [this] { return CachedStorageSummary(); };
+    host.storage_compact.start = [this] { StartStorageOptimization(); };
     host.save_dir = SaveFolder();
     host.backup_root = BackupFolder();
     host.extras = &extras_;
@@ -3946,12 +5224,62 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
     }
     menu_open_.store(false, std::memory_order_release);
-    doa4::freecam::runtime::SetMenuSuspended(false);
+    doa4::freecam::runtime::SetMenuSuspended(jukebox_open_.load(std::memory_order_acquire));
     menu_.Reset();
     if (slot && close_hold_.Holds(*slot)) {
       REXLOG_INFO("[doa4][UI] menu closed (pad slot {} held neutral until its buttons 0x{:04X} are up)", *slot, buttons);
     } else {
       REXLOG_INFO("[doa4][UI] menu closed");
+    }
+  }
+
+  void OpenJukebox() {
+    if (jukebox_dialog_ || menu_ || setup_ || portable_dialog_ || !HasUIWindow() || !jukebox_runtime_) {
+      return;
+    }
+    rex::ui::IUISystem* ui = FindUI();
+    close_hold_.Clear();
+    PublishCloseHold();
+    doa4::jukebox_ui::JukeboxHost host;
+    host.runtime = jukebox_runtime_.get();
+    host.hid = [] { return HidControl(); };
+    host.defer = [this](std::function<void()> fn) { PostToUI(std::move(fn)); };
+    host.is_paused = [this] { return menu_open_.load(std::memory_order_acquire); };
+    host.close = [this](bool arm_release_guard, std::optional<doa4::jukebox_ui::PadPress> press) {
+      CloseJukebox(arm_release_guard, press);
+    };
+    jukebox_dialog_.Attach(ui, std::make_unique<doa4::jukebox_ui::JukeboxDialog>(ui, std::move(host)));
+    jukebox_open_.store(true, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(true);
+    SetFreeCamMouseLock(false);
+    REXLOG_INFO("[doa4][JUKEBOX] UI opened");
+  }
+
+  void CloseJukebox(bool arm_release_guard, std::optional<doa4::jukebox_ui::PadPress> pad_press) {
+    if (!jukebox_dialog_) return;
+    std::optional<int> slot;
+    uint16_t buttons = 0;
+    if (arm_release_guard) {
+      if (!pad_press) pad_press = jukebox_dialog_->PadPressNow();
+      if (pad_press && pad_press->slot >= 0 && pad_press->slot < 4) {
+        slot = pad_press->slot;
+        buttons = pad_press->buttons;
+      }
+    }
+    close_hold_.Start(slot ? doa4::pad_menu::CloseBy::kPad : doa4::pad_menu::CloseBy::kKeyboardOrMouse,
+                      slot, buttons);
+    PublishCloseHold();
+    if (!slot) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
+    jukebox_open_.store(false, std::memory_order_release);
+    doa4::freecam::runtime::SetMenuSuspended(menu_open_.load(std::memory_order_acquire));
+    jukebox_dialog_.Reset();
+    if (slot && close_hold_.Holds(*slot)) {
+      REXLOG_INFO("[doa4][JUKEBOX] UI closed (pad slot {} held neutral until buttons 0x{:04X} are up)",
+                  *slot, buttons);
+    } else {
+      REXLOG_INFO("[doa4][JUKEBOX] UI closed");
     }
   }
 
@@ -3982,17 +5310,31 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleFreeCam() {
-    if (setup_ || portable_dialog_ || !guest_ready_ || menu_open_.load(std::memory_order_acquire)) return;
+    if (setup_ || portable_dialog_ || startup_busy_ || !guest_ready_ ||
+        menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire) ||
+        chat_typing_.load(std::memory_order_acquire)) {
+      return;
+    }
     doa4::freecam::runtime::SetSessionLocked(SessionLocked());
     (void)doa4::freecam::runtime::ToggleFromHotkey();
-    if (!doa4::freecam::runtime::Active()) SetFreeCamMouseLock(false);
-    PublishCloseHold();
+    const doa4::freecam::FreeCamHoldTransition tr =
+        freecam_hold_sync_.OnHotkeyToggle(doa4::freecam::runtime::Active());
+    if (tr.release_mouse_lock) SetFreeCamMouseLock(false);
+    if (tr.hold_keys_down) {
+      if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
+    }
+    if (tr.publish_hold) PublishCloseHold();
     SyncFreeCamOverlay();
   }
 
   void SyncFreeCamOverlay() {
     const auto snap = doa4::freecam::runtime::GetHudSnapshot();
-    const bool want = snap.active && snap.hud_visible && !menu_open_.load(std::memory_order_acquire) && HasUIWindow();
+    const bool want =
+        doa4::freecam::ShouldShowFreeCamHudOverlay(snap.active, snap.hud_visible,
+                                                   menu_open_.load(std::memory_order_acquire),
+                                                   chat_typing_.load(std::memory_order_acquire)) &&
+        !jukebox_open_.load(std::memory_order_acquire) && HasUIWindow();
     if (!want) {
       if (freecam_overlay_) freecam_overlay_.Reset();
       return;
@@ -4096,7 +5438,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     st.typing = typing;
     st.pinned_open = vout.pinned_open;
     st.top_left = vout.top_left;
-    st.allow_arrow_scroll = typing || (!tout.visible && !AreArrowKeysUsedByController());
+    st.allow_arrow_scroll =
+        typing || (!tout.visible && !AreArrowKeysUsedByController() && !doa4::freecam::runtime::Active());
     st.position = oc::ParseChatPosition(rex::cvar::Query<std::string>("doa4_chat_position"));
     const std::string close_key = oc::ResolveCloseChatKey(rex::cvar::Query<std::string>("doa4_chat_close_key"));
     st.close_key_name = close_key;
@@ -4134,12 +5477,14 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                   [this] {
                     // Deferred so we never mutate ImGuiHost::dialogs_ inside OnDraw.
                     if (chat_typing_.exchange(false, std::memory_order_acq_rel)) {
+                      doa4::freecam::runtime::SetChatSuspended(false);
                       chat_opening_char_.Disarm();
                       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
                       PostToUI([this] {
                         if (!chat_typing_.load(std::memory_order_acquire)) {
                           if (chat_overlay_) chat_overlay_->EndTyping();
                           chat_input_guard_.Reset();
+                          SyncFreeCamOverlay();
                         }
                       });
                     }
@@ -4151,8 +5496,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void OpenOnlineChatTyping(std::string_view open_key) {
     if (!HasUIWindow() || chat_typing_.load(std::memory_order_acquire)) return;
+    SetFreeCamMouseLock(false);
+    doa4::freecam::runtime::SetChatSuspended(true);
     chat_opening_char_.Arm(open_key, int64_t(ReadyNowMs()));
     chat_typing_.store(true, std::memory_order_release);
+    SyncFreeCamOverlay();
     EnsureChatOverlayAttached();
     if (chat_overlay_) chat_overlay_->BeginTyping();
     if (!chat_input_guard_) {
@@ -4165,11 +5513,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   void CloseOnlineChatTyping() {
     chat_opening_char_.Disarm();
     const bool was_typing = chat_typing_.exchange(false, std::memory_order_acq_rel);
+    doa4::freecam::runtime::SetChatSuspended(false);
     if (chat_overlay_) chat_overlay_->EndTyping();
     if (was_typing) {
       if (rex::netplay::IHidTitleControl* hid = HidControl()) hid->HoldKeysDownNow();
     }
     chat_input_guard_.Reset();
+    SyncFreeCamOverlay();
   }
 
   void SyncOnlineChat() {
@@ -4180,7 +5530,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     const doa4::rpo::chat::LiveSnapshot snap = doa4::rpo::chat::Snapshot();
     const bool menu_or_setup =
-        menu_open_.load(std::memory_order_acquire) || setup_open_.load(std::memory_order_acquire);
+        menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire) ||
+        setup_open_.load(std::memory_order_acquire);
     const bool always_hide = rex::cvar::Query<bool>("doa4_chat_always_hide");
     if (!snap.in_room) {
       chat_sender_colors_.Reset();
@@ -4198,6 +5550,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   }
 
   void ToggleDiagOverlay() {
+    if (startup_busy_) return;
     if (diag_overlay_) {
       diag_overlay_.Reset();
       doa4_set_fiber_beat_enabled(false);
@@ -4219,6 +5572,19 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!costume_filter_overlay_) {
       rex::ui::IUISystem* ui = FindUI();
       costume_filter_overlay_.Attach(ui, std::make_unique<doa4::CostumeFilterOverlayDialog>(ui));
+    }
+  }
+
+  void SetJukeboxSettingsLabelOverlay(bool enabled) {
+    if (!enabled) {
+      jukebox_settings_label_overlay_.Reset();
+      return;
+    }
+    if (!guest_ready_ || !HasUIWindow()) return;
+    if (!jukebox_settings_label_overlay_) {
+      rex::ui::IUISystem* ui = FindUI();
+      jukebox_settings_label_overlay_.Attach(
+          ui, std::make_unique<doa4::jukebox_ui::SettingsLabelOverlayDialog>(ui));
     }
   }
 
@@ -4252,7 +5618,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   // F10: live hitboxes/hurtboxes overlay (in memory only; the Game tab checkbox saves the setting).
   void ToggleHitboxOverlay() {
-    if (setup_ || portable_dialog_ || !guest_ready_) return;
+    if (setup_ || portable_dialog_ || startup_busy_ || !guest_ready_) return;
     const bool now = !rex::cvar::Query<bool>("doa4_show_hitboxes");
     rex::cvar::SetFlagByName("doa4_show_hitboxes", now ? "true" : "false");
     SetHitboxOverlay(now);
@@ -4281,7 +5647,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   // F2: cycle live Tekken 8-style frame data overlay Off -> Simple -> Detailed -> Off (in memory only;
   // the Game tab dropdown saves the setting).
   void CycleFrameDataMode() {
-    if (setup_ || portable_dialog_ || !guest_ready_) return;
+    if (setup_ || portable_dialog_ || startup_busy_ || !guest_ready_) return;
     const auto cur = doa4::frame_data::ParseDisplayMode(rex::cvar::Query<std::string>("doa4_frame_data"));
     const auto next = doa4::frame_data::NextDisplayMode(cur);
     rex::cvar::SetFlagByName("doa4_frame_data", doa4::frame_data::DisplayModeName(next));
@@ -4350,13 +5716,18 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   bool RelaunchGame(const std::filesystem::path* handoff, bool after_session, std::string* error) {
     ClearTestInject("relaunch");
+    EndUpscalingForRelaunch();
     if (session_ || guest_touched_) CheckConfigUnchanged();
-    return doa4::np::restart::Relaunch(handoff, after_session, error);
+    if (doa4::np::restart::Relaunch(handoff, after_session, error)) return true;
+    RelaunchCalledOff();
+    return false;
   }
 
  private:
   inline static DeadOrAlive4App* active_app_ = nullptr;
   bool needs_setup_ = false;
+  bool startup_busy_ = false;
+  bool startup_shutdown_abort_ = false;
   bool had_handoff_ = false;
   bool after_session_ = false;
   bool stopped_once_ = false;
@@ -4417,13 +5788,49 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool suits_restart_pending_ = false;
   std::unique_ptr<doa4::doa2u_import::Flow> doa2u_flow_;
   std::thread doa2u_worker_;
-  bool doa2u_notes_ready_ = false;
+  std::optional<int> doa2u_section_for_;  // the Flow::results() that doa2u_info_.section was read for
   doa4::MenuHost::Doa2uImportInfo doa2u_info_;
   std::vector<std::string> doa2u_cleanup_notes_;
+  // The background upscaling, UI thread only.
+  doa4::doa2u_upscale::StopperSlot upscale_stopper_;
+  std::unique_ptr<doa4::doa2u_upscale::UpscaleJob> upscale_job_;
+  std::thread upscale_worker_;
+  doa4::doa2u_upscale::LockWatch upscale_lock_;
+  bool update_ended_upscaling_ = false;
+  // What StageTexturesView last read, and when and for what.
+  struct TexturesRead {
+    doa4::doa2u_upscale::NewestSet set;
+    doa4::doa2u_importer::Need upscaler = doa4::doa2u_importer::Need::kUse;
+    uint64_t upscaler_bytes = 0;
+  };
+  TexturesRead textures_read_;
+  std::optional<std::array<int, 4>> textures_read_for_;
+  std::chrono::steady_clock::time_point textures_read_at_{};
+  doa4::doa2u_upscale::SaveError textures_save_error_;
   std::unique_ptr<doa4::doa3_import::Flow> doa3_flow_;
   std::thread doa3_worker_;
   bool doa3_notes_ready_ = false;
   doa4::MenuHost::Doa3ImportInfo doa3_info_;
+  std::unique_ptr<doa4::jukebox::Runtime> jukebox_runtime_;
+  std::thread jukebox_art_worker_;
+  std::atomic<bool> jukebox_art_stop_{false};
+  ManagedDialog<doa4::jukebox_ui::JukeboxDialog> jukebox_dialog_;
+  ManagedDialog<doa4::jukebox_ui::SettingsLabelOverlayDialog> jukebox_settings_label_overlay_;
+  std::atomic<bool> jukebox_open_{false};
+  doa4::jukebox_import::Runner doax2_music_runner_;
+  doa4::jukebox_import::Runner doa2u_music_runner_;
+  doa4::jukebox_import::Runner doa3_music_runner_;
+  doa4::storage_compact::Runner storage_compact_runner_;
+  doa4::storage_compact::StorageSummary storage_cache_;
+  uint64_t storage_cache_ms_ = 0;
+  bool storage_cache_valid_ = false;
+  bool doax2_want_costumes_ = true;
+  bool doax2_want_music_ = true;
+  bool doa2u_want_costumes_ = true;
+  bool doa2u_want_stages_ = true;
+  bool doa2u_want_music_ = true;
+  bool doa3_want_costumes_ = true;
+  bool doa3_want_music_ = true;
   std::function<void()> setup_resume_;
   std::thread setup_test_tick_;
   std::atomic<bool> setup_test_tick_stop_{false};
@@ -4448,7 +5855,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   doa4::online_chat::FightToastState chat_fight_toast_;
   doa4::online_chat::OpeningCharSuppressor chat_opening_char_;
   doa4::online_chat::SenderColorPalette chat_sender_colors_;
-  bool freecam_was_active_ = false;
+  doa4::freecam::FreeCamHoldSync freecam_hold_sync_;
   bool freecam_rmb_down_ = false;
   bool freecam_has_mouse_pos_ = false;
   float freecam_last_mx_ = 0.0f;
@@ -4529,6 +5936,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }();
   std::array<uint32_t, doa4::rpo::catalog::kCharCount> rpo_image_records_{};
   std::vector<doa4::rpo::gate::LocalAppliedItem> rpo_applied_items_;
+  std::vector<bool> rpo_applied_takes_accessories_;
   bool rpo_extras_installed_ = false;
   doa4::tweaks::TweakPatcher patcher_;
   doa4::suits::ImportStatus suits_status_;
@@ -4539,12 +5947,63 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #else
   static constexpr bool kDoa2uTestNp = false;
 #endif
+#ifdef DOA4_STAGES_TEST_NP
+  static constexpr bool kStagesTestNp = true;
+#else
+  static constexpr bool kStagesTestNp = false;
+#endif
+  // Whether this process may list the DOA2U stages (doa4_doa2u_stage_gate.h); needs kind_, np_mode_ and session_.
+  void SetUpStageProcess() {
+    const char* test_np = kStagesTestNp ? std::getenv("DOA4_STAGES_TEST_NP") : nullptr;
+    const bool test = doa4::doa2u_stages::StagesTestProcess(kStagesTestNp, test_np ? test_np : "", session_.has_value(), np_mode_,
+                                                            std::getenv("DOA4_RP") != nullptr);
+    if (test) REXLOG_WARN("[doa4][DOA2U_STAGES] Test switch DOA4_STAGES_TEST_NP=1: this recording may use the stages");
+    doa4::doa2u_stages::SetStageProcess(doa4::doa2u_stages::StageProcess(
+        kind_ == doa4::colour_costumes::ProcessKind::kLobby, session_.has_value(), test), test);
+  }
+  // A finished import of the DOA2U stages is put in place as stages/doa2u, in the lobby process outside a session.
+  void CompleteStageSwap() {
+    if (!session_.has_value() && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      stages_swap_problem_ = doa4::doa2u_import::CompleteSwapAtStartFor(
+          doa4::doa2u_import::kStageSwap, UserData(),
+          [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U_STAGES] {}", line); }, {});
+      if (!stages_swap_problem_.empty()) {
+        REXLOG_WARN("[doa4][DOA2U_STAGES] the finished import: {}", stages_swap_problem_);
+      }
+    }
+  }
+  // For Install, which asks only in a process that may list stages.
+  doa4::doa2u_stages::StageSet InstalledStages() {
+    const std::string setting = rex::cvar::Query<std::string>("doa4_doa2u_stage_textures");
+    bool known = true;
+    const auto textures = doa4::doa2u_stages::StageTexturesOf(setting, &known);
+    if (!known) {
+      REXLOG_WARN("[doa4][DOA2U_STAGES] doa4_doa2u_stage_textures is '{}', not upscaled or original: upscaled is used", setting);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    doa4::doa2u_stages::StageSet set = doa4::doa2u_stages::LoadStageSet(UserData(), textures);
+    stages_damaged_ = !set.problems.empty();
+    if (!set.stages.empty()) stages_textures_ = textures;
+    if (!set.stages.empty()) {
+      REXLOG_INFO("[doa4][DOA2U_STAGES] Installed set, version {}: {} stage(s), {} with upscaled textures, checked in {} ms",
+                  set.stages_version, set.stages.size(),
+                  std::count_if(set.stages.begin(), set.stages.end(), [](const auto& stage) { return stage.upscaled; }),
+                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    }
+    return set;
+  }
   bool first_run_shown_ = false;
   std::string suits_swap_problem_;
   std::string doa2u_swap_problem_;
   std::atomic<bool> doa2u_swap_done_{false};
   std::string doa3_swap_problem_;
   std::atomic<bool> doa3_swap_done_{false};
+  // For the Extras tab, which reads these only after stages_swap_done_ (set after Install).
+  std::string stages_swap_problem_;
+  bool stages_damaged_ = false;  // a file of the installed set could not be used
+  std::optional<doa4::doa2u_stages::StageTextures> stages_textures_;  // the setting that the installed set was read with
+  doa4::doa2u_stages::ListedStages stages_listed_;
+  std::atomic<bool> stages_swap_done_{false};
   std::string suits_checksum_;
   // spr.afs as the title word and the button prompts serve it (SetUpLabels goes on top)
   std::shared_ptr<const doa4::afs::Overlay> title_spr_;
@@ -4585,6 +6044,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     }
     ColourSetup colour;
     InstallSuitsAndColours(title, &colour);
+    if (rex::app::IsShutdownRequested()) return;
     if (colour.test_unequal) return;
     const bool match_process = kind_ == doa4::colour_costumes::ProcessKind::kMatch;
     if (match_process && !colour.extra_block_error.empty()) {
@@ -4626,18 +6086,22 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     };
     opt.temp_tag = cc::MakeTempTag();
     opt.threads = (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency()));
-    rex::ui::IUISystem* ui = FindUI();
-    const bool has_ui = ui && ui->HasWindow();
-    const std::string title = has_ui ? ui->GetSettings().title.Get() : std::string();
-    bool titled = false;
-    opt.on_start = [ui, has_ui, &title, &titled](size_t to_make) {
+    std::mutex make_mu;
+    std::string make_detail = "Checking colour costume files...";
+    opt.on_start = [&make_mu, &make_detail](size_t to_make) {
       REXLOG_INFO("[doa4][COLOURS] making: {} files to make", to_make);
-      if (!has_ui) return;
-      titled = true;
-      (void)ui->GetSettings().title.Set(title + " - Preparing colour costumes");
+      std::lock_guard<std::mutex> lock(make_mu);
+      make_detail = "Generating " + std::to_string(to_make) + " colour costume files...";
     };
-    const cc::MakeReport report = cc::MakeMissing(cc::Slots(), cc::MakeDefs(), colour_dir, game_root, guest_, opt);
-    if (titled) (void)ui->GetSettings().title.Set(title);
+    cc::MakeReport report;
+    RunStartupTaskWithPump(
+        "Preparing colour costumes", "Checking colour costume files...",
+        [&] { report = cc::MakeMissing(cc::Slots(), cc::MakeDefs(), colour_dir, game_root, guest_, opt); },
+        nullptr,
+        [&]() -> std::pair<float, std::string> {
+          std::lock_guard<std::mutex> lock(make_mu);
+          return {-1.0f, make_detail};
+        });
     REXLOG_INFO("[doa4][COLOURS] making: {} already made, {} made in {:.2f} s, {} not made", report.good, report.made,
                 report.seconds, report.not_made);
     for (const std::string& note : report.notes) {
@@ -4677,14 +6141,41 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // the resolved folder, so a run can check the folder it really read (plan F17).
     const std::string colour_override = rex::cvar::Query<std::string>("doa4_colour_costumes_dir");
     const std::filesystem::path colour_dir = doa4::colour_costumes::ColourFolder(UserData(), colour_override);
+    // Complete any staged colour_costumes D4SPACK2 swap BEFORE MakeColourFiles / Load opens handles on it.
+    if (colour_override.empty() && !session && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      doa4::storage_compact::CompleteCostumePackSwapsAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][STORAGE] {}", line); }, "colour_costumes");
+    }
     const auto made = MakeColourFiles(colour_dir, game_root, !colour_override.empty());
-    doa4::colour_costumes::Status colours =
-        doa4::colour_costumes::Load(colour_dir, game_root, guest_, made ? &*made : nullptr);
-    // A slot still without its file (the folder cannot be written, or this process makes no files) is made in memory: a
-    // stand-in would show Alpha-152's own teal smoke round a recoloured body.
-    doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
-                                        doa4::colour_costumes::MakeSlotFile,
-                                        (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())), &colours);
+    if (rex::app::IsShutdownRequested()) return;
+    // Brand-new colour_costumes files generated on default path: pack immediately to D4SPACK2 (~21.5 MB vs 184 MB)
+    // so Spartan/Alpha colours load in ~30-45 ms on Character Select without 200-350 ms runtime repaint stalls.
+    const doa4::colour_costumes::MakeReport* load_made = made ? &*made : nullptr;
+    if (colour_override.empty() && made && made->made > 0 && made->not_made == 0) {
+      std::string pack_err;
+      uint64_t before = 0, after = 0;
+      if (AutoPackCostumeFolderAtStart(colour_dir, "colour costumes", &pack_err, &before, &after)) {
+        if (before > 0) {
+          REXLOG_INFO("[doa4][STORAGE] auto-packed new colour costumes to D4SPACK2 ({} -> {} bytes)", before, after);
+        }
+        load_made = nullptr;  // packed file timestamps differ from loose files; re-verify cleanly from suits.zpack
+      } else if (rex::app::IsShutdownRequested()) {
+        REXLOG_INFO("[doa4][STORAGE] auto-pack colour costumes canceled by window close");
+        return;
+      } else if (!pack_err.empty()) {
+        REXLOG_WARN("[doa4][STORAGE] auto-pack colour costumes skipped: {}", pack_err);
+      }
+    }
+    doa4::colour_costumes::Status colours;
+    RunStartupTaskWithPump("Loading costumes", "Loading colour costumes...", [&] {
+      colours = doa4::colour_costumes::Load(colour_dir, game_root, guest_, load_made);
+      // A slot still without its file (the folder cannot be written, or this process makes no files) is made in memory.
+      doa4::colour_costumes::MakeInMemory(doa4::colour_costumes::MakeDefs(), game_root, guest_,
+                                          doa4::colour_costumes::MakeSlotFile,
+                                          (std::min)(4u, (std::max)(1u, std::thread::hardware_concurrency())),
+                                          &colours);
+    });
+    if (rex::app::IsShutdownRequested()) return;
     REXLOG_INFO("[doa4][COLOURS] {}; folder {}", colours.Summary(), doa4::Utf8(colour_dir));
     for (const std::string& note : colours.notes) REXLOG_WARN("[doa4][COLOURS] {}", note);
     colour->load_notes = colours.notes;
@@ -4714,7 +6205,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       REXLOG_ERROR("[doa4][SUITS] a session process was asked to complete a swap; skipped");
     } else if (s.complete_swap) {
       std::error_code waiting_ec;
-      if (std::filesystem::exists(UserData() / "doax2_suits.new", waiting_ec)) {
+      const bool had_new_suits = std::filesystem::exists(UserData() / "doax2_suits.new", waiting_ec);
+      if (had_new_suits) {
         REXLOG_INFO("[doa4][SUITS] a finished import is waiting: putting it in place (this can take a few seconds)");
       }
       const std::string why = doa4::suitconv::CompletePendingSwap(
@@ -4722,23 +6214,88 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (!why.empty()) {
         REXLOG_WARN("[doa4][SUITS] the finished import could not be put in place: {}", why);
         suits_swap_problem_ = why;
+      } else {
+        const std::filesystem::path pack_marker = UserData() / "costumes_work" / "doax2_pack_pending";
+        const bool pack_marked = std::filesystem::exists(pack_marker, waiting_ec);
+        if (had_new_suits || pack_marked) {
+          std::string pack_err;
+          uint64_t before = 0, after = 0;
+          if (AutoPackCostumeFolderAtStart(UserData() / "doax2_suits", "DOAX2 swimsuits", &pack_err, &before, &after)) {
+            if (before > 0) {
+              REXLOG_INFO("[doa4][STORAGE] auto-packed new DOAX2 swimsuits to D4SPACK2 ({} -> {} bytes)", before,
+                          after);
+            }
+            std::filesystem::remove(pack_marker, waiting_ec);
+          } else if (rex::app::IsShutdownRequested()) {
+            REXLOG_INFO("[doa4][STORAGE] auto-pack DOAX2 swimsuits canceled by window close");
+            return;
+          } else if (!pack_err.empty()) {
+            REXLOG_WARN("[doa4][STORAGE] auto-pack DOAX2 swimsuits skipped: {}", pack_err);
+          }
+        }
       }
     }
     // The DOA2U one-pick import (one-pick spec 4.5): a finished import (N + its marker M) is put in place as
     // costumes/doa2u here, in the lobby process outside a session, before InstallLobbyCostumes opens that folder.
     if (!session && kind_ == doa4::colour_costumes::ProcessKind::kLobby) {
+      std::error_code sw_ec;
+      const std::filesystem::path work = UserData() / "costumes_work";
+      const bool had_doa2u_swap = std::filesystem::exists(work / "doa2u.ready", sw_ec) ||
+                                  std::filesystem::exists(work / "doa2u.finished.ready", sw_ec);
+      const bool had_doa3_swap = std::filesystem::exists(work / "doa3.ready", sw_ec) ||
+                                 std::filesystem::exists(work / "doa3.finished.ready", sw_ec);
       const std::string why = doa4::doa2u_import::CompleteSwapAtStart(
           UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA2U] {}", line); });
       if (!why.empty()) {
         REXLOG_WARN("[doa4][DOA2U] the finished import: {}", why);
-        doa2u_swap_problem_ = why;  // Task 5 shows it in the Extras note
+        doa2u_swap_problem_ = why;  // the Extras tab shows it
+      } else if (had_doa2u_swap) {
+        std::string pack_err;
+        uint64_t before = 0, after = 0;
+        if (AutoPackCostumeFolderAtStart(UserData() / "costumes" / "doa2u", "DOA2U costumes", &pack_err, &before,
+                                         &after)) {
+          if (before > 0) {
+            REXLOG_INFO("[doa4][STORAGE] auto-packed new DOA2U costumes to D4SPACK2 ({} -> {} bytes)", before, after);
+          }
+        } else if (rex::app::IsShutdownRequested()) {
+          REXLOG_INFO("[doa4][STORAGE] auto-pack DOA2U costumes canceled by window close");
+          return;
+        } else if (!pack_err.empty()) {
+          REXLOG_WARN("[doa4][STORAGE] auto-pack DOA2U costumes skipped: {}", pack_err);
+        }
       }
       const std::string doa3_why = doa4::doa3_import::CompleteSwapAtStart(
           UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][DOA3] {}", line); });
       if (!doa3_why.empty()) {
         REXLOG_WARN("[doa4][DOA3] the finished import: {}", doa3_why);
         doa3_swap_problem_ = doa3_why;
+      } else if (had_doa3_swap) {
+        std::string pack_err;
+        uint64_t before = 0, after = 0;
+        if (AutoPackCostumeFolderAtStart(UserData() / "costumes" / "doa3", "DOA3 costumes", &pack_err, &before,
+                                         &after)) {
+          if (before > 0) {
+            REXLOG_INFO("[doa4][STORAGE] auto-packed new DOA3 costumes to D4SPACK2 ({} -> {} bytes)", before, after);
+          }
+        } else if (rex::app::IsShutdownRequested()) {
+          REXLOG_INFO("[doa4][STORAGE] auto-pack DOA3 costumes canceled by window close");
+          return;
+        } else if (!pack_err.empty()) {
+          REXLOG_WARN("[doa4][STORAGE] auto-pack DOA3 costumes skipped: {}", pack_err);
+        }
       }
+      // After a clean DOA2U/DOA3 swap with no remaining pending imports, auto-prune the reuse cache (~878 MB).
+      if ((had_doa2u_swap || had_doa3_swap) && why.empty() && doa3_why.empty() &&
+          !std::filesystem::exists(work / "doa2u.ready", sw_ec) &&
+          !std::filesystem::exists(work / "doa3.ready", sw_ec)) {
+        const uint64_t freed = doa4::storage_compact::PruneImporterReuseCache(UserData());
+        if (freed > 0) {
+          REXLOG_INFO("[doa4][STORAGE] auto-pruned importer reuse cache after swap ({} bytes freed)", freed);
+        }
+      }
+      // Complete any costume packs staged by the in-game Esc -> Extras optimizer while handles were open.
+      doa4::storage_compact::CompleteCostumePackSwapsAtStart(
+          UserData(), [](const std::string& line) { REXLOG_INFO("[doa4][STORAGE] {}", line); });
     }
     doa2u_swap_done_ = true;  // whatever the outcome (plan-check S3: a DOA2U Start waits for this)
     doa3_swap_done_ = true;   // whatever the outcome (a DOA3 Start waits for this)
@@ -4751,15 +6308,23 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       doa4::costumes::WriteSuitSplits(guest_);
     }
     if (!session || suit_state != SuitSession::kNone) {
-      suits_status_ = doa4::suits::LoadImport(UserData() / "doax2_suits", game_root, guest_,
-                                              /*suit_split_override=*/true);
+      RunStartupTaskWithPump("Loading costumes", "Loading DOAX2 swimsuits...", [&] {
+        suits_status_ = doa4::suits::LoadImport(UserData() / "doax2_suits", game_root, guest_,
+                                                /*suit_split_override=*/true);
+      });
+      if (rex::app::IsShutdownRequested()) return;
     }
     // Phase 1 has no online accessory sync; only initialize runtime accessories in interactive lobby launches
     // so DOA4_RP=online record/replay runs never diverge from un-synced accessory folders/overlay sizing.
     if (kind_ == doa4::colour_costumes::ProcessKind::kLobby && !session && !doa4::vanilla::Running()) {
       doa4::acc::SetAccessoriesEnabled(rex::cvar::Query<bool>("doa4_doax2_accessories"));
       std::string acc_note;
-      if (doa4::acc::InitializeRuntime(UserData(), &acc_note)) {
+      bool acc_ok = false;
+      RunStartupTaskWithPump("Loading costumes", "Loading DOAX2 accessories...", [&] {
+        acc_ok = doa4::acc::InitializeRuntime(UserData(), &acc_note);
+      });
+      if (rex::app::IsShutdownRequested()) return;
+      if (acc_ok) {
         if (doa4::acc::RuntimeLoaded()) {
           REXLOG_INFO("[doa4][ACC] {}: {}; guest .tpr slot buffer ceiling bumped {:#x} -> {:#x} (+{:#x})",
                       doa4::acc::AccessoriesEnabled() ? "active" : "loaded (disabled via Extras toggle)",
@@ -5069,7 +6634,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           if (suit_keys.count(a.key) && a.variants > 1) {
             dims_by_char[int(a.character)].push_back({int(a.model), doa4::doa2u_select::Dims{1, int(a.variants), 0, true}});
             policies_by_char[int(a.character)].push_back(
-                {int(a.model), doa4::random_costume_slot::PartsPolicy{doa4::random_costume_slot::PartsKind::kHairstyle,
+                {int(a.model), doa4::random_costume_slot::PartsPolicy{doa4::random_costume_slot::PartsKind::kColor,
                                                                      uint8_t(a.variants), 1, 0}});
           }
         }
@@ -5207,19 +6772,64 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
       flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
     }
+    flags.random_select_accessories = rex::cvar::Query<bool>("doa4_random_select_accessories");
     cat::Catalog local_cat = doa4::rpo::gate::BuildLocalCatalog(*retail_max, flags, rpo_applied_items_);
     std::vector<uint8_t> encoded = cat::Encode(local_cat);
     if (!local_cat.entries.empty() && encoded.empty()) {
       REXLOG_WARN("[doa4][RPO] local catalog encode failed ({} entries exceeded wire limit); publishing empty catalog",
                   local_cat.entries.size());
       local_cat.entries.clear();
+      encoded = cat::Encode(local_cat);
+      if (encoded.empty()) {
+        local_cat.random_select_accessories = false;
+      }
     }
     cat::LocalIndex idx = cat::BuildLocalIndex(local_cat, facts);
     const size_t entry_count = local_cat.entries.size();
     const size_t encoded_bytes = encoded.size();
     doa4::rpo::live::SetLocalCatalogIndex(std::move(idx), std::move(encoded));
-    REXLOG_INFO("[doa4][RPO] local catalog published: {} entries, {} bytes (opera_copies={}, kimonos_copies={})",
-                entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies);
+    REXLOG_INFO("[doa4][RPO] local catalog published: {} entries, {} bytes (opera_copies={}, kimonos_copies={}, rnd_acc={})",
+                entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies,
+                flags.random_select_accessories);
+  }
+
+  // Rebuilds the offline Costume Set Filter catalog whenever an Extras costume box toggles so shifted costume indices
+  // on Helena / Kokoro / Christie keep their exact category and TakesAccessories flags.
+  void RebuildLocalCostumeFilterCatalog() {
+    if (rpo_applied_items_.empty()) return;
+    doa4::rpo::gate::RetailMax rm;
+    rm.count = doa4::rpo::catalog::kCharCount;
+    std::array<uint8_t, doa4::rpo::catalog::kCharCount> rm_bytes{};
+    for (uint8_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
+      rm.by_character[c] = doa4::random_costume_slot::RetailMaxOf(c);
+      rm_bytes[c] = rm.by_character[c];
+    }
+    doa4::rpo::gate::LocalExtrasFlags flags;
+    if (guest_ready_ && patcher_.captured()) {
+      flags.helena_opera = patcher_.IsOn(guest_, doa4::tweaks::kHelenaOpera);
+      flags.kokoro_kimonos = patcher_.IsOn(guest_, doa4::tweaks::kKokoroKimonos);
+      flags.christie_costume = patcher_.IsOn(guest_, doa4::tweaks::kChristieCostume);
+    } else {
+      flags.helena_opera = rex::cvar::Query<bool>("doa4_helena_opera");
+      flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
+      flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
+    }
+    const doa4::rpo::catalog::Catalog local_cat =
+        doa4::rpo::gate::BuildLocalCatalog(rm, flags, rpo_applied_items_);
+    doa4::costume_filter::Catalog rebuilt = doa4::costume_filter::BuildCatalogFromRpo(&local_cat, rm_bytes);
+    for (const doa4::rpo::catalog::CatalogEntry& e : local_cat.entries) {
+      if (e.kind == doa4::rpo::catalog::EntryKind::kRetailAddition || e.character >= doa4::costume_filter::kCharCount) {
+        continue;
+      }
+      for (size_t i = 0; i < rpo_applied_items_.size() && i < rpo_applied_takes_accessories_.size(); ++i) {
+        if (rpo_applied_items_[i].character == e.character && rpo_applied_items_[i].model == e.first_model) {
+          auto& acc_vec = rebuilt.accessories[size_t(e.character)];
+          if (e.costume_index < acc_vec.size()) acc_vec[e.costume_index] = rpo_applied_takes_accessories_[i];
+          break;
+        }
+      }
+    }
+    doa4::costume_filter::SetCatalog(std::move(rebuilt));
   }
 
   doa4::acc::BaseFileResolver MakeAccBaseFileResolver(
@@ -5344,7 +6954,21 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (vanilla) {
       REXLOG_INFO("[doa4][VANILLA] costume library: off (no rows, chrone.afs is not grown, no colour slot)");
     } else {
-      loaded = lib::Load(UserData(), heads);
+      lib::PrecheckedMap prechecked_legacy;
+      if (suits_status_.path == UserData() / "doax2_suits") {
+        for (const doa4::suits::LoadedSuit& ls : suits_status_.suits) {
+          if (ls.tpr) {
+            prechecked_legacy[ls.suit.tpr.name] = {ls.suit.tpr.size, ls.suit.tpr.sha1, ls.tpr};
+          }
+          if (ls.cat) {
+            prechecked_legacy[ls.suit.cat.name] = {ls.suit.cat.size, ls.suit.cat.sha1, ls.cat};
+          }
+        }
+      }
+      RunStartupTaskWithPump("Loading costumes", "Loading costume library...", [&] {
+        loaded = lib::Load(UserData(), heads, prechecked_legacy.empty() ? nullptr : &prechecked_legacy);
+      });
+      if (rex::app::IsShutdownRequested()) return;
       for (const std::string& s : loaded.skipped) REXLOG_WARN("[doa4][LIBRARY] skipped {}", s);
       if (doa4::duplicate_costumes::Running()) {
         hidden_duplicates = doa4::duplicate_costumes::FilterOutfits(loaded.outfits);
@@ -5734,6 +7358,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
     doa4::random_costume_slot::ClearLocalPolicies();
     doa4::costume_filter::ClearCatalog();
+    rpo_applied_items_.clear();
+    rpo_applied_takes_accessories_.clear();
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -5763,11 +7389,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (!vanilla) {
         doa4::costume_filter::SetCatalog(doa4::costume_filter::BuildCatalogFromApply(
             max_before, applied.applied, applied_rows, layout.list));
-        if (doa4::costume_filter::AnyFilteredCharacters()) {
-          doa4::costume_filter::SetOverlayVisibilityCallback([this](bool want) {
-            PostToUI([this, want] { SetCostumeFilterOverlay(want); });
-          });
-        }
         if (doa4::acc::RuntimeLoaded()) {
           doa4::acc_overlay::SetOverlayVisibilityCallback([this](bool) {
             PostToUI([this] { SetAccOverlay(doa4::acc_overlay::AnyPanelVisible()); });
@@ -5852,7 +7473,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       guard = applied.guard;
       applied_records = applied.applied;  // Task 21
       rpo_applied_items_.clear();
+      rpo_applied_takes_accessories_.clear();
       rpo_applied_items_.reserve(applied.applied.size());
+      rpo_applied_takes_accessories_.reserve(applied.applied.size());
       for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
         const size_t k = applied_rows[j];
         if (k >= layout.list.size()) continue;
@@ -5863,6 +7486,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         item.costume = a.costume;
         item.model = a.model;
         item.replaced = a.replaced;
+        item.category = doa4::costume_filter::ToRpoEntryCategory(doa4::costume_filter::CategoryForEntry(e));
         if (e.outfit) {
           item.underwear = uint8_t(e.outfit->underwear);
           item.rows = uint8_t(e.outfit->parts.size());
@@ -5875,6 +7499,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           item.identity = e.costume.identity;
         }
         rpo_applied_items_.push_back(item);
+        rpo_applied_takes_accessories_.push_back(doa4::costume_filter::TakesAccessoriesForEntry(e));
       }
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
       // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
@@ -5915,8 +7540,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Task 5: capture startup facts and publish this PC's costume catalog + remote DOA2U dims provider before OnlineStart.
     rpo_extras_installed_ = extras_installed;
     for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = bounded_image_records[c];
+    // Always register the Costume Set Filter overlay callback in lobby processes (even vanilla / 0-import) so remote
+    // peers' set filter badges render cleanly during DOA ONLINE shared select.
+    doa4::costume_filter::SetOverlayVisibilityCallback([this](bool want) {
+      PostToUI([this, want] { SetCostumeFilterOverlay(want); });
+    });
     PublishRpoLocalCatalog();
-    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) doa4::suits::InstallRpoRemoteDimsProvider(guest_);
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {
+      doa4::suits::InstallRpoRemoteDimsProvider(guest_);
+      doa4::suits::InstallRpoCostumeFilterProvider(guest_);
+    }
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
     // archives as the game reads them (the installed overlays, the second table's rows).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);

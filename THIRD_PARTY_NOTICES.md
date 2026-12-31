@@ -159,7 +159,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### miniz (MIT)
 
 Copyright 2013-2014 RAD Game Tools and Valve Software; Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
-Upstream: https://github.com/richgel999/miniz (version 3.0.2). Used to unpack the DOA2U importer the game downloads.
+Upstream: https://github.com/richgel999/miniz (version 3.0.2). Used to unpack the DOA2U importer and the upscaler the game downloads.
 Licence file: `third_party/miniz/LICENSE`, reproduced here.
 
 ```
@@ -397,6 +397,100 @@ file: `third_party/spirv-cross/LICENSE`, reproduced here.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+### libopus (BSD 3-Clause)
+
+Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon. Upstream: https://opus-codec.org/ (version 1.5.2,
+`third_party/opus/VERSION.txt`). Used to encode and stream-decode Jukebox imported music tracks at 96 kbps VBR Ogg Opus.
+Licence file: `third_party/opus/COPYING`, reproduced here.
+
+```
+Copyright 2001-2023 Xiph.Org, Skype Limited, Octasic,
+                    Jean-Marc Valin, Timothy B. Terriberry,
+                    CSIRO, Gregory Maxwell, Mark Borgerding,
+                    Erik de Castro Lopo, Mozilla, Amazon
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+- Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+- Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+- Neither the name of Internet Society, IETF or IETF Trust, nor the
+names of specific contributors, may be used to endorse or promote
+products derived from this software without specific prior written
+permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Opus is subject to the royalty-free patent licenses which are
+specified at:
+
+Xiph.Org Foundation:
+https://datatracker.ietf.org/ipr/1524/
+
+Microsoft Corporation:
+https://datatracker.ietf.org/ipr/1914/
+
+Broadcom Corporation:
+https://datatracker.ietf.org/ipr/1526/
+```
+
+### Zstandard / libzstd (BSD 3-Clause)
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved. Upstream: https://github.com/facebook/zstd
+(version 1.6.0, `third_party/zstd/VERSION.txt`). Used for lossless per-character deduplicated compression and fast
+on-demand decompression of imported costume packs (`D4SPACK2`). Licence file: `third_party/zstd/LICENSE`, reproduced
+here.
+
+```
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ### DOA2U recomp: Wi-Fi media streaming mode (MIT)
@@ -777,6 +871,31 @@ The parts under `doa2u/engine/_internal/`, with the licence each ships with:
     `unicorn-2.1.4.dist-info/METADATA` says "License: BSD License" and, in its description, "Distributed under free
     software license GPLv2" (the Unicorn engine, https://www.unicorn-engine.org, by Nguyen Anh Quynh and others).
 
+## Downloaded for upscaled DOA2U stage textures: the upscaler (`DOA2U-upscaler-<id>.zip`, unpacked into `upscaler/`)
+
+When the player chooses upscaled textures for the DOA2U stages, the game downloads this separate file from its release's
+page and runs the program in it on the player's PC. The program and its model are unchanged files of the official
+release v0.2.5.0 of Real-ESRGAN (https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.5.0). Every licence text named
+here ships word for word in `upscaler/licenses/` and is in this repository in `tools/doa2u_upscaler_licenses/`, whose
+`README.txt` gives the exact source of each.
+
+- The model `realesrgan-x4plus`: Real-ESRGAN, "Copyright (c) 2021, Xintao Wang", BSD 3-Clause (`Real-ESRGAN.txt`).
+- The program `realesrgan-ncnn-vulkan`: Real-ESRGAN-ncnn-vulkan, "Copyright (c) 2021 Xintao Wang", based on
+  realsr-ncnn-vulkan, "Copyright (c) 2019 nihui", MIT (`Real-ESRGAN-ncnn-vulkan.txt`).
+- Built into the program:
+  - ncnn, "Copyright (C) 2017 THL A29 Limited, a Tencent company", BSD 3-Clause, with the parts its text names
+    (`ncnn.txt`).
+  - glslang, by The Khronos Group and others: BSD 3-Clause and the other licences its text names (`glslang.txt`).
+  - libwebp, "Copyright (c) 2010, Google Inc.", BSD 3-Clause (`libwebp.txt`), with its patent grant
+    (`libwebp-patents.txt`).
+  - stb_image and stb_image_write (the Linux program), "Copyright (c) 2017 Sean Barrett", MIT or public domain
+    (`stb.txt`).
+  - dirent (the Windows program), by Toni Ronkko, MIT (`dirent.txt`).
+  - GCC's C++ library (the Linux program): GPL version 3 with the GCC Runtime Library Exception.
+- `vcomp140.dll` (Windows): Microsoft's OpenMP runtime, which the program cannot start without; a redistributable file of
+  Visual C++, passed on under Microsoft's terms for it. The debug version in the official archive (`vcomp140d.dll`) may
+  not be passed on and is left out. The Windows program also has Microsoft's C and C++ runtime built in.
+
 ## Art in this repository
 
 ### Kenney "Input Prompts" (CC0)
@@ -816,7 +935,8 @@ The same names are in the README's Credits section.
 - sheikproject (https://github.com/sheikproject): the DOAX2 swimsuit converter is built on their version of the
   original Blender script to import models into DOA4, found on the XeNTaX forums. That script could load a basic
   armature and the models; sheikproject heavily modified and updated it, and the converter's recipe follows their
-  version. The original script's author is not known.
+  version. The original script's author is not known. The DOA2U stage converter's code for
+  the Xbox 360's picture tiling comes from the same script.
 - Kenney (https://kenney.nl): the PlayStation, Nintendo Switch and Steam Deck button icons ("Input Prompts", CC0; above).
 - Thanks to everyone who helped playtest the online play.
 - GGPO: no GGPO code is taken. GekkoNet is inspired by it and carries no GGPO code, so no GGPO notice is needed.

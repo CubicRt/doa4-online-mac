@@ -28,6 +28,11 @@
 // doa4_doa2u_preview_lookup_args below, called by the one hook in doa4_suits_hooks.cpp. The fix 2b swap lock is also
 // held around the copy in sub_82338668's wrapper.
 
+#if defined(__APPLE__)
+#include <atomic>
+#include <cstdlib>
+#include <rex/logging/log_category.h>
+#endif
 #include <array>
 #include <bit>
 #include <chrono>
@@ -332,6 +337,25 @@ REX_HOOK_RAW(sub_82474818) {
 // on DOA2U/DOA3 models, guards Set 4 (shadow), and optionally substitutes a local-only tinted light
 // pool slot on Set 1 (main color pass) when Frame Data 3D character tint is enabled.
 REX_HOOK_RAW(sub_82354160) {
+#if defined(__APPLE__)
+  // Distinguish a missing guest reflection draw from a Metal sampling issue.
+  // Observe each fighter/pass pair once without changing the guest arguments.
+  static const bool trace_maps = [] {
+    const char* value = std::getenv("XE_METAL_MAP_TRACE");
+    return value && value[0] == '1';
+  }();
+  if (trace_maps && ctx.r3.u32 < 4 && ctx.r5.u32 >= 1 && ctx.r5.u32 <= 4) {
+    const uint8_t active = base[0x82FCC967u];
+    if (active < 2 && base[0x83035CC4u + active] == 0x1A) {
+      static std::atomic<uint32_t> seen{0};
+      const uint32_t bit = 1u << (ctx.r3.u32 * 4 + ctx.r5.u32 - 1);
+      if (!(seen.load(std::memory_order_relaxed) & bit) &&
+          !(seen.fetch_or(bit, std::memory_order_relaxed) & bit)) {
+        REXLOG_INFO("[doa4][Waterfall] fighter={} slot={} pass={}", ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+      }
+    }
+  }
+#endif
   if (auto* tint = doa4::frame_data_light_tint_hook.load(std::memory_order_acquire)) {
     ctx.r6.u64 = tint(base, ctx.r3.u32, ctx.r5.u32, ctx.r6.u32);
   }
@@ -397,6 +421,7 @@ REX_HOOK_RAW(sub_82338668) {
   std::optional<swap_lock::Guard> guard;
   if (enabled) guard.emplace(swap_lock::StripeMask{uint16_t(1u << swap_lock::StripeOf(owner))}, swap_lock::kTimeout);
   if (doa4::doa2u::Active()) {
+    doa4::doa2u::TuneSwingChainDescriptor(base, ctx.r3.u32);
     doa4::doa2u_copy::CopyOf_sub_82338668(ctx, base);
   } else {
     __imp__sub_82338668(ctx, base);
@@ -410,6 +435,7 @@ REX_HOOK_RAW(sub_82338668) {
 // Source chain step.
 REX_HOOK_RAW(sub_82338C30) {
   if (!doa4::doa2u::Active()) return __imp__sub_82338C30(ctx, base);
+  doa4::doa2u::TuneSwingChainDescriptor(base, ctx.r3.u32);
   doa4::doa2u_copy::CopyOf_sub_82338C30(ctx, base);
 }
 
@@ -777,7 +803,7 @@ int ReadPadRepeatDir(PPCContext& ctx, uint8_t* base, uint32_t s, bool horizontal
 // Whether the accessory picker may open on this costume: an imported swimsuit or one from a player's own pack folder.
 bool TakesAccessories(int character, int costume, const sel::Dims* dims) {
   if (character < 0 || character >= int(doa4::costumes::kCharCount) || costume < 0) return false;
-  if (cf::LiveCatalog().TakesAccessories(character, uint32_t(costume))) return true;
+  if (cf::LiveCatalogSnapshot()->TakesAccessories(character, uint32_t(costume))) return true;
   return dims != nullptr && dims->mirror_variants;
 }
 
@@ -979,7 +1005,7 @@ REX_HOOK_RAW(sub_8252BC40) {
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
   const bool doa2u_active = sel::AnyOutfitsOrRemote();
-  const bool filter_active = cf::AnyFilteredCharacters();
+  const bool filter_active = cf::AnyFilteredCharactersOrRemote();
   const bool random_active = doa4_costume_filter_random_enabled();
   const bool room_blocked = doa4_rpo_acc_blocked();
   if (room_blocked) {
@@ -1008,7 +1034,8 @@ REX_HOOK_RAW(sub_82525200) {
       const uint32_t actual_count =
           random_enabled ? doa4::random_costume_slot::ActualCountFromList(unfiltered_list_count)
                          : unfiltered_list_count;
-      const cf::Catalog& catalog = cf::LiveCatalog();
+      const auto slot_cat = cf::CatalogForPlayer(player);
+      const cf::Catalog& catalog = *slot_cat;
       if (catalog.HasMultipleCategories(int(character), actual_count)) {
         const uint64_t saved_lr = ctx.lr;
         const uint64_t saved_r31 = ctx.r31.u64;
@@ -1319,7 +1346,7 @@ REX_HOOK_RAW(sub_825249A0) {
     ResetAllOnlineRoomAccessoryState();
   }
   const bool acc_active = !room_blocked && acc::RuntimeActive();
-  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters() && !acc_active) return __imp__sub_825249A0(ctx, base);
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharactersOrRemote() && !acc_active) return __imp__sub_825249A0(ctx, base);
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
   sel::ResetPlayer(sel::LivePlayers(), player);
@@ -1347,7 +1374,7 @@ REX_HOOK_RAW(sub_82524D78) {
     ResetAllOnlineRoomAccessoryState();
   }
   const bool acc_active = !room_blocked && acc::RuntimeActive();
-  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters() && !acc_active) return __imp__sub_82524D78(ctx, base);
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharactersOrRemote() && !acc_active) return __imp__sub_82524D78(ctx, base);
   const uint32_t s = ctx.r5.u32;
   const int player = sel::PlayerIndex(s);
   sel::ResetPlayer(sel::LivePlayers(), player);

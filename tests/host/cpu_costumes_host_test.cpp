@@ -374,6 +374,27 @@ void TestStoryAndStoryTimeAttackIncludingAlphaColours() {
   CHECK(fg.Read(cc::kStoryBoutsAddr + 1 * 20 + 12) == 0xCC);
 }
 
+void TestDoax2CapForLisaKokoroChristie() {
+  namespace cc = doa4::cpu_costumes;
+  FakeGuest fg;
+  // Lisa (15): 5 DOA4 (models 0..4) + 13 DOAX2 (models 5..17), each 1 variant.
+  std::vector<std::vector<uint8_t>> lisa_cos;
+  for (uint8_t m = 0; m < 18; ++m) lisa_cos.push_back({m});
+  fg.SetCharCostumes(15, lisa_cos);
+  auto is_doax2 = [](uint8_t ch, uint8_t cos) -> bool { return ch == 15 && cos >= 5; };
+
+  const uint32_t total_w = 10u * 5u * 13u;
+  uint32_t doax2_hits = 0u;
+  for (uint32_t r = 0u; r < total_w; ++r) {
+    uint32_t step = 0u;
+    const auto m = cc::PickModel(
+        fg.Bytes(), 15, {}, nullptr, [&]() -> uint32_t { return step++ == 0u ? r : 0u; }, is_doax2);
+    CHECK(m.has_value() && *m < 18u);
+    if (*m >= 5u) ++doax2_hits;
+  }
+  CHECK(doax2_hits * 10u == total_w * 3u);
+}
+
 }  // namespace
 
 int main() {
@@ -383,6 +404,7 @@ int main() {
   TestSurvivalSingleAndTag();
   TestTimeAttackSingleAndTag();
   TestStoryAndStoryTimeAttackIncludingAlphaColours();
+  TestDoax2CapForLisaKokoroChristie();
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -17,8 +17,14 @@
 // bits immediately after the call.
 
 #include "doa4_fire_audio.h"
+#include "doa4_jukebox_runtime.h"
 #include "doa4_music_mute.h"
+#include "doa4_doa2u_stages.h"
 
+#include <bit>
+#include <cmath>
+
+#include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 
@@ -35,15 +41,44 @@ REX_EXTERN(__imp__sub_827723A0);
 REX_EXTERN(__imp__sub_82776988);
 }
 
+namespace {
+
+float ReadGuestBgmVolume(const uint8_t* base) noexcept {
+  const std::optional<uint32_t> addr = doa4::music_mute::BgmVolumeAddr(base);
+  if (!addr) return 0.8f;
+  const uint8_t* p = base + *addr;
+  const uint32_t bits = (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
+                        (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+  const float vol = std::bit_cast<float>(bits);
+  return (std::isfinite(vol) && vol >= 0.0f) ? vol : 0.0f;
+}
+
+bool ShouldMuteGuestBgm() noexcept {
+  const bool user_mute = REXCVAR_GET(doa4_mute_music);
+  doa4::jukebox::SetMusicMuted(user_mute);
+  return user_mute || doa4::jukebox::IsHostTrackActive();
+}
+
+}  // namespace
+
 REX_HOOK_RAW(sub_82771650) {
-  doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
+  if (const auto volume = doa4::music_mute::EffectsVolume(base)) doa4::doa2u_stages::SetHostSeVolume(*volume);
+  doa4::jukebox::SetGuestBgmVolume(ReadGuestBgmVolume(base));
+  doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
   __imp__sub_82771650(ctx, base);
 }
 
 REX_HOOK_RAW(sub_827723A0) {
+  // The voice arena lives in physical guest memory, whose host alias can
+  // have a nonzero offset (notably on Apple Silicon).
+  auto map = [base](uint32_t addr, uint32_t size, bool write) -> uint8_t* {
+    if (!base || !doa4::fire_audio::detail::ValidRange(addr, size, doa4::fire_audio::kGuestFlatEnd) ||
+        !doa4::sdk::IsGuestMapped(addr, size, write)) return nullptr;
+    return rex::memory::GuestPtr(base, addr);
+  };
   const std::optional<uint32_t> voice_bank =
       doa4::fire_audio::ShouldAttenuateGuest(base)
-          ? doa4::fire_audio::ResolveVoiceBank(base, ctx.r3.u32)
+          ? doa4::fire_audio::ResolveVoiceBankMapped(ctx.r3.u32, map)
           : std::nullopt;
   doa4::fire_audio::FireVoiceAttenuator fire_atten;
   if (voice_bank) {
@@ -55,14 +90,14 @@ REX_HOOK_RAW(sub_827723A0) {
     ctx.r3.u64 = saved_r3;
     ctx.f1.f64 = saved_f1;
     ctx.lr = saved_lr;
-    fire_atten.Apply(base, *voice_bank);
+    fire_atten.ApplyMapped(*voice_bank, map);
   }
   {
-    doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
+    doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
     __imp__sub_827723A0(ctx, base);
   }
   if (voice_bank) {
-    fire_atten.Restore(base);
+    fire_atten.RestoreMapped(map);
     const uint64_t saved_r3 = ctx.r3.u64;
     const uint64_t saved_lr = ctx.lr;
     ctx.r3.u64 = *voice_bank + doa4::fire_audio::kVoiceBankCsOff;
@@ -73,6 +108,6 @@ REX_HOOK_RAW(sub_827723A0) {
 }
 
 REX_HOOK_RAW(sub_82776988) {
-  doa4::music_mute::ScopedBgmMute mute(base, REXCVAR_GET(doa4_mute_music));
+  doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
   __imp__sub_82776988(ctx, base);
 }

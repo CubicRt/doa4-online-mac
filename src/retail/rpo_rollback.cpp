@@ -45,10 +45,29 @@ int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peer
   }
   const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
   *ema_ahead = smoothed;
-  // Wide deadband (-0.75f, +2.50f) holds exact 16,667 us (60.000 Hz) so normal jitter and Tag multi-peer variance
-  // never drop the game clock below 60 FPS. Catch-up starts at -0.75f; gentle braking starts at +2.50f and caps at
-  // +500 us (17,167 us, >= 58.25 Hz) to prevent runaway drift into window stalls without dropping to 55 FPS.
+  // Synced peers sit inside (-0.45f, +0.80f) due to integer-frame quantization of max_remote_frame.
+  // - Behind (<= -0.75f): 16,000 us catch-up (~62.5 Hz).
+  // - Mildly behind (-0.75f, -0.45f]: gentle catch-up (16,367..16,617 us, ~60.2-61.1 Hz, never below 60 FPS) so a
+  //   1-frame round-transition hitch does not leave the match asymmetrically split for entire rounds.
+  // - Multi-peer Tag (peers.size() > 1): keep the wide +2.50f upper deadband so multi-peer variance never drops below
+  //   60 FPS; 1v1 adds an imperceptible micro-brake (+30..+125 us, >= 59.55 Hz) at [+0.65f, +2.50f) so a peer sitting
+  //   ~0.7-1.0 frame ahead of a 60 Hz-locked opponent still converges cleanly without mutual braking among synced peers
+  //   (since ahead_A + ahead_B ~ 0, both peers cannot simultaneously reach +0.65f).
   if (smoothed <= -0.75f) return 16000;
+  if (smoothed <= -0.45f) {
+    const int shave = std::clamp(static_cast<int>(std::lround((-0.45 - static_cast<double>(smoothed)) * 1000.0)), 50, 300);
+    return 16667 - shave;
+  }
+  if (peers.size() == 1) {
+    if (smoothed < 0.65f) return 16667;
+    if (smoothed < 2.50f) {
+      const int micro =
+          std::clamp(30 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 0.65) * 52.0)), 30, 125);
+      return 16667 + micro;
+    }
+    const int extra = std::clamp(125 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 125, 500);
+    return 16667 + extra;
+  }
   if (smoothed < 2.50f) return 16667;
   const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 0, 500);
   return 16667 + extra;
@@ -58,6 +77,13 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
                        std::optional<uint32_t> max_rtt_ms, float* ema_ahead) {
   const PeerPaceSample sample{min_remote_max_frame, max_rtt_ms};
   return ComputeFramePaceUs(local_tick, std::span<const PeerPaceSample>(&sample, 1), delay, ema_ahead);
+}
+
+double CatchupVblankRateHz(int pace_us) {
+  if (pace_us <= 0 || pace_us >= 16667) return 0.0;
+  const double raw_hz = 1000000.0 / static_cast<double>(pace_us);
+  const double quantized = std::round(raw_hz * 4.0) / 4.0;
+  return std::clamp(quantized, 60.25, 62.5);
 }
 
 int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us) {
@@ -290,13 +316,17 @@ bool RollbackEngine::GetLocalInput(uint32_t tick, InputBytes* out) const {
   return true;
 }
 
-void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes) {
+void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes,
+                                   int64_t now_us) {
   if (!active_ || match_id != match_id_) return;
   const int idx = FindParticipant(sender_xuid);
   if (idx < 0 || static_cast<uint32_t>(idx) == local_index_) return;
 
   Participant& p = participants_[static_cast<size_t>(idx)];
-  if (tick > p.max_remote_frame) p.max_remote_frame = tick;
+  if (tick > p.max_remote_frame) {
+    p.max_remote_frame = tick;
+    if (now_us > 0) p.last_remote_advance_us = now_us;
+  }
 
   Slot& s = p.ring[tick & kHistoryMask];
   if (s.has_real && s.real_tick >= tick) return;  // already received, or a packet so late that its slot holds a newer tick
@@ -553,8 +583,11 @@ void RollbackEngine::ClearRoundFallback() {
 
 bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_age_ticks, int64_t now_us,
                                           int64_t cooldown_us, uint32_t* out_participant_idx, uint32_t* out_tick,
-                                          uint32_t stall_min_age_ticks) {
+                                          uint32_t stall_min_age_ticks, int64_t trailing_quiet_us) {
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_) return false;
+  // At the rollback window edge, yield to CollectMissingTicksForStall (OnMatchStepPre) so it issues a
+  // multi-tick both-paths burst instead of OnFrameHead sending a single-tick single-path request first.
+  if (window_ > 0 && (current_tick - confirmed_tick_) >= window_) return false;
   const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
   if (current_tick < first_unconfirmed + min_age_ticks) return false;
   const uint32_t effective_stall_age = stall_min_age_ticks > min_age_ticks ? stall_min_age_ticks : min_age_ticks;
@@ -571,6 +604,10 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
       const bool is_gap = p.max_remote_frame > t;
       const uint32_t req_age = is_gap ? min_age_ticks : effective_stall_age;
       if (current_tick < t + req_age) break;
+      if (!is_gap && trailing_quiet_us > 0 && p.last_remote_advance_us > 0 &&
+          (now_us <= p.last_remote_advance_us || (now_us - p.last_remote_advance_us) < trailing_quiet_us)) {
+        break;  // peer frontier is actively advancing sequentially (slow-FPS stream, not a blackout)
+      }
       if (p.last_resend_tick == t && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
         break;  // already requested this participant's earliest missing tick recently
       }
@@ -586,7 +623,8 @@ bool RollbackEngine::NeedsProactiveResend(uint32_t current_tick, uint32_t min_ag
 }
 
 size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_t now_us, int64_t cooldown_us,
-                                                   std::span<StallResendReq> out, bool* out_any_gap) {
+                                                   std::span<StallResendReq> out, bool* out_any_gap,
+                                                   int64_t trailing_quiet_us) {
   if (out_any_gap) *out_any_gap = false;
   if (!active_ || member_count_ < 2 || current_tick <= confirmed_tick_ || out.empty()) return 0;
   const uint32_t first_unconfirmed = confirmed_tick_ + 1u;
@@ -604,8 +642,14 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
       }
     }
     if (earliest_missing == 0) continue;
-    if (out_any_gap && p.max_remote_frame > earliest_missing) *out_any_gap = true;
-    if (p.last_resend_tick == earliest_missing && p.last_resend_us > 0 && (now_us - p.last_resend_us) < cooldown_us) {
+    const bool is_gap = p.max_remote_frame > earliest_missing;
+    if (out_any_gap && is_gap) *out_any_gap = true;
+    if (!is_gap && trailing_quiet_us > 0 && p.last_remote_advance_us > 0 &&
+        (now_us <= p.last_remote_advance_us || (now_us - p.last_remote_advance_us) < trailing_quiet_us)) {
+      continue;  // peer frontier is actively advancing sequentially (slow-FPS stream, not a blackout)
+    }
+    if (p.last_stall_resend_tick == earliest_missing && p.last_stall_resend_us > 0 &&
+        (now_us - p.last_stall_resend_us) < cooldown_us) {
       continue;
     }
     size_t peer_emitted = 0;
@@ -617,8 +661,8 @@ size_t RollbackEngine::CollectMissingTicksForStall(uint32_t current_tick, int64_
       ++peer_emitted;
     }
     if (peer_emitted > 0) {
-      p.last_resend_tick = earliest_missing;
-      p.last_resend_us = now_us;
+      p.last_stall_resend_tick = earliest_missing;
+      p.last_stall_resend_us = now_us;
     }
   }
   return count;

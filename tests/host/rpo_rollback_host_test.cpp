@@ -271,21 +271,44 @@ void TestFramePaceAndRbCapWire() {
   us = ComputeFramePaceUs(100, 101, 2, 17, &ema);  // raw_ahead = 100 - 99 - 0.51 = 0.49
   CHECK(us == 16667);
 
-  // Genuinely behind peer (<= -0.75f): gentle 16000 us catch-up (~62.5 Hz).
+  // Mildly behind peer (-0.75f < ema <= -0.45f, e.g. 1-frame round-transition hitch at 120 ms RTT):
+  // gentle catch-up (16367..16617 us, ~60.2-61.1 Hz, never below 60 FPS).
+  ema = -0.60f;
+  us = ComputeFramePaceUs(100, 100, 3, 120, &ema);  // raw_ahead = 100 - 97 - 3.60 = -0.60
+  CHECK(us >= 16367 && us <= 16617);
+
+  // Genuinely behind peer (<= -0.75f): 16000 us catch-up (~62.5 Hz).
   ema = -1.5f;
   us = ComputeFramePaceUs(98, 100, 2, 44, &ema);
   CHECK(us == 16000);
 
-  // +1.68 frames ahead at 44 ms RTT (remote_max=99 -> raw_ahead=+1.68): still inside wide deadband (-0.75, +2.50)
-  // so normal Tag variance never slows the 60 Hz clock!
-  ema = 1.68f;
-  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  // 1v1 synced upper deadband (+0.55f < +0.65f): still exact 16667 us (no mutual braking under quantization + jitter).
+  ema = 0.55f;
+  us = ComputeFramePaceUs(100, 100, 2, 48, &ema);  // raw_ahead = 100 - 98 - 1.44 = +0.56
   CHECK(us == 16667);
 
-  // +3.0 frames ahead (ema >= 2.50): gentle braking above 16667 us, capped at +500 us (17167 us, >= 58.25 Hz).
+  // 1v1 ahead by ~0.7..1.0 frame (079.log M2/M6/M8 ran at +0.68..+0.88 while opponent ran at -0.68..-1.32):
+  // gentle micro-brake (16697..16792 us, >= 59.55 Hz) so an ahead peer still converges even against a 60 Hz-locked
+  // opponent; multi-peer Tag still holds exact 16667 us up to +2.50f.
+  ema = 0.68f;
+  us = ComputeFramePaceUs(100, 100, 2, 44, &ema);  // raw_ahead = 100 - 98 - 1.32 = +0.68
+  CHECK(us >= 16697 && us <= 16792);
+  ema = 1.00f;
+  us = ComputeFramePaceUs(100, 100, 2, 33, &ema);  // raw_ahead = 100 - 98 - 1.0 = +1.00
+  CHECK(us >= 16697 && us <= 16792);
+  ema = 1.68f;
+  us = ComputeFramePaceUs(100, 99, 2, 44, &ema);
+  CHECK(us >= 16697 && us <= 16792);
+  {
+    const std::array<PeerPaceSample, 2> tag_peers = {{{99u, 44u}, {99u, 44u}}};
+    float tag_ema = 1.68f;
+    CHECK(ComputeFramePaceUs(100u, tag_peers, 2u, &tag_ema) == 16667);
+  }
+
+  // +3.0 frames ahead (ema >= 2.50): gentle braking above micro-brake band, capped at +500 us (17167 us, >= 58.25 Hz).
   ema = 3.0f;
   us = ComputeFramePaceUs(100, 98, 2, 33, &ema);  // raw_ahead = 100 - 96 - 1.0 = 3.0
-  CHECK(us > 16667 && us < 17167);
+  CHECK(us > 16792 && us < 17167);
 
   // +4.0 frames ahead: brakes harder than +3.0f, still <= 17167 us.
   ema = 4.0f;
@@ -1611,6 +1634,150 @@ void TestStallResendRangeCooldownAndDiag() {
   CHECK(eng.Summary().window_stalls == 0u);
 }
 
+void TestProactiveResendDoesNotStarveStallBurst() {
+  // Regression for dead_or_alive_4_237.log Match 5 (L8876: wstall frames=10 resends=0):
+  // 1) Even if NeedsProactiveResend fired 10 ms earlier on tick 15 (before hitting window edge),
+  //    CollectMissingTicksForStall on tick 16 MUST NOT be suppressed by NeedsProactiveResend's cooldown.
+  // 2) Once at the window edge (current_tick - confirmed_tick_ >= window_), NeedsProactiveResend yields
+  //    so OnFrameHead does not send a redundant single-path request ahead of OnMatchStepPre's both-paths burst.
+  RollbackEngine eng;
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+  eng.SyncMatch(0xBB02u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+  for (uint32_t t = 1; t <= 20; ++t) eng.RecordLocalInput(t, MakeInput(1));
+  for (uint32_t t = 1; t <= 8; ++t) eng.OnRemoteInput(0xBB02u, 0x2222u, t, MakeInput(2));
+  CHECK(eng.ConfirmedTick() == 8u);
+
+  uint32_t p_idx = 99u, req_t = 0u;
+  // Tick 15 (7 ticks past confirmed=8 < window 8): proactive resend fires at t=1000000 us.
+  CHECK(eng.NeedsProactiveResend(15u, 2u, 1000000, 60000, &p_idx, &req_t, 6u));
+  CHECK(p_idx == 1u && req_t == 9u);
+
+  // 16 ms later, tick 16 hits the window edge (16 - 8 == 8 >= window):
+  // NeedsProactiveResend yields (returns false), and CollectMissingTicksForStall fires immediately!
+  CHECK(!eng.NeedsProactiveResend(16u, 2u, 1016000, 60000, &p_idx, &req_t, 6u));
+  std::array<StallResendReq, kMaxWindow> reqs{};
+  bool any_gap = false;
+  const size_t n = eng.CollectMissingTicksForStall(16u, 1016000, 50000, reqs, &any_gap);
+  CHECK(n == kMaxStallBurst);
+  CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 9u);
+  // Stall cooldown still throttles back-to-back stall bursts within 50 ms.
+  CHECK(eng.CollectMissingTicksForStall(16u, 1032000, 50000, reqs, &any_gap) == 0u);
+  CHECK(eng.CollectMissingTicksForStall(16u, 1070000, 50000, reqs, &any_gap) == kMaxStallBurst);
+}
+
+void TestTrailingHeadSlowFpsSuppressesResends() {
+  // Regression for 0.4.48/0.4.49 Match 4 (45 FPS peer, 0% packet loss, gap=0):
+  // When a peer is streaming sequential ticks slower than 60 Hz (e.g. 22 ms/tick = 45 FPS), its frontier
+  // (max_remote_frame) keeps advancing steadily without gaps. Trailing-head resends (both CollectMissingTicksForStall
+  // and NeedsProactiveResend) MUST stay suppressed while silence < kTrailingHeadQuietUs (80 ms), yet still rescue:
+  //   1) real trailing-head blackouts once silence >= kTrailingHeadQuietUs (and duplicates must not reset silence),
+  //   2) confirmed out-of-order gaps (is_gap == true) immediately,
+  //   3) another silent peer in a multi-peer Tag room, and
+  //   4) match startup before any remote tick has arrived.
+  const uint64_t xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0, 0};
+
+  // 1) Steady 45 FPS peer (1 tick every 22 ms) pinned at window edge for 10 ticks -> 0 resends!
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB10u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    int64_t now = 1000000;
+    for (uint32_t t = 1; t <= 125; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) eng.OnRemoteInput(0xBB10u, 0x2222u, t, MakeInput(2), now);
+    CHECK(eng.ConfirmedTick() == 100u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    uint32_t p_idx = 99u, req_t = 0u;
+    for (uint32_t step = 0; step < 10; ++step) {
+      const uint32_t confirmed = 100u + step;
+      // 16 ms after previous tick arrived: local is 7..8 ticks ahead, peer's next tick arrives in 6 ms.
+      const int64_t check_us = now + 16000;
+      CHECK(!eng.NeedsProactiveResend(confirmed + 7u, 2u, check_us, 60000, &p_idx, &req_t, 6u));
+      CHECK(eng.CollectMissingTicksForStall(confirmed + 8u, check_us, 50000, reqs, &any_gap) == 0u);
+      CHECK(!any_gap);
+      now += 22000;  // 45 FPS arrival
+      eng.OnRemoteInput(0xBB10u, 0x2222u, confirmed + 1u, MakeInput(2), now);
+    }
+    CHECK(eng.ConfirmedTick() == 110u);
+    CHECK(eng.Summary().proactive_resends == 0u);
+
+    // 2) Duplicate / old packet arriving mid-blackout MUST NOT refresh last_remote_advance_us.
+    eng.OnRemoteInput(0xBB10u, 0x2222u, 110u, MakeInput(2), now + 50000);
+    eng.OnRemoteInput(0xBB10u, 0x2222u, 109u, MakeInput(2), now + 60000);
+
+    // Still < kTrailingHeadQuietUs (79.999 ms since tick 110 advanced frontier): suppressed.
+    CHECK(!eng.NeedsProactiveResend(117u, 2u, now + kTrailingHeadQuietUs - 1, 60000, &p_idx, &req_t, 6u));
+    CHECK(eng.CollectMissingTicksForStall(118u, now + kTrailingHeadQuietUs - 1, 50000, reqs, &any_gap) == 0u);
+
+    // Once >= kTrailingHeadQuietUs (80 ms) of frontier silence elapses: BOTH rescue paths fire!
+    CHECK(eng.NeedsProactiveResend(117u, 2u, now + kTrailingHeadQuietUs, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 111u);
+    const size_t n = eng.CollectMissingTicksForStall(118u, now + kTrailingHeadQuietUs, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(!any_gap);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 111u);
+  }
+
+  // 3) Out-of-order gap (is_gap == true) fires IMMEDIATELY even if frontier advanced 10 ms ago.
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB11u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 120; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) eng.OnRemoteInput(0xBB11u, 0x2222u, t, MakeInput(2), 2000000);
+    // Tick 101 dropped, tick 102 arrives 22 ms later -> frontier advances to 102, opening a confirmed gap at 101!
+    eng.OnRemoteInput(0xBB11u, 0x2222u, 102u, MakeInput(2), 2022000);
+
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(103u, 2u, 2032000, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 101u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(108u, 2032000, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(any_gap == true);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 101u);
+    CHECK(reqs[1].tick == 103u);  // tick 102 already present
+  }
+
+  // 4) 3-player Tag: a slow-FPS Peer 1 must not suppress resends for a blacked-out Peer 2.
+  {
+    RollbackEngine eng;
+    const uint64_t tag_xuids[kMaxParticipants] = {0x1111u, 0x2222u, 0x3333u, 0};
+    eng.SyncMatch(0xBB12u, 3u, 3u, tag_xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 120; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    for (uint32_t t = 1; t <= 100; ++t) {
+      eng.OnRemoteInput(0xBB12u, 0x2222u, t, MakeInput(2), 3000000);  // Peer 1: active 16 ms ago
+      eng.OnRemoteInput(0xBB12u, 0x3333u, t, MakeInput(3), 2900000);  // Peer 2: silent 116 ms ago
+    }
+    const int64_t check_us = 3016000;
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(107u, 2u, check_us, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 2u && req_t == 101u);
+
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(108u, check_us, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(reqs[0].participant_idx == 2u && reqs[0].tick == 101u);
+  }
+
+  // 5) Startup (no remote tick ever arrived -> last_remote_advance_us == 0): NOT suppressed.
+  {
+    RollbackEngine eng;
+    eng.SyncMatch(0xBB13u, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 12; ++t) eng.RecordLocalInput(t, MakeInput(1));
+    uint32_t p_idx = 99u, req_t = 0u;
+    CHECK(eng.NeedsProactiveResend(7u, 2u, 4000000, 60000, &p_idx, &req_t, 6u));
+    CHECK(p_idx == 1u && req_t == 1u);
+    std::array<StallResendReq, kMaxWindow> reqs{};
+    bool any_gap = false;
+    const size_t n = eng.CollectMissingTicksForStall(8u, 4000000, 50000, reqs, &any_gap);
+    CHECK(n == kMaxStallBurst);
+    CHECK(reqs[0].participant_idx == 1u && reqs[0].tick == 1u);
+  }
+}
+
 void TestLeadModelSpeed() {
   // 1 frame for the fight at 1.5 frames one way: the intro waits on every step. With a lead of 2 it does not.
   LeadModel slow(1), fast(1), one_sided(1);
@@ -1622,6 +1789,91 @@ void TestLeadModelSpeed() {
   CHECK(slow.Different() == 0 && fast.Different() == 0 && one_sided.Different() == 0);
   // the fight itself runs on the match's delay again: as many ticks to roll back as before
   CHECK(fast.c[0].eng.Summary().max_depth == slow.c[0].eng.Summary().max_depth);
+}
+
+void TestCatchupVblankRateAndPhaseConvergence() {
+  // CatchupVblankRateHz: 0.0 (title 60 Hz default) when inactive, synced, or braking; quantized catch-up Hz when
+  // pace_us < 16667, clamped to [60.25, 62.5].
+  CHECK(CatchupVblankRateHz(0) == 0.0);
+  CHECK(CatchupVblankRateHz(-100) == 0.0);
+  CHECK(CatchupVblankRateHz(16667) == 0.0);
+  CHECK(CatchupVblankRateHz(16707) == 0.0);
+  CHECK(CatchupVblankRateHz(17167) == 0.0);
+  CHECK(CatchupVblankRateHz(16000) == 62.5);
+  CHECK(CatchupVblankRateHz(10000) == 62.5);  // clamped
+  const double mild = CatchupVblankRateHz(16517);
+  CHECK(mild >= 60.25 && mild <= 61.0);
+  const double tiny = CatchupVblankRateHz(16617);
+  CHECK(tiny == 60.25);
+
+  // Closed-loop two-peer simulation reproducing 079.log vs 261.log (44 ms RTT, delay=1, peer A starting 1.0 frame
+  // ahead of peer B). Both scenarios must converge so neither side stays locked in permanent asymmetric rollbacks.
+  auto simulate = [](bool peer_b_can_speed_up, int max_ticks) {
+    constexpr double kRttMs = 44.0;
+    constexpr double kOneWayUs = kRttMs * 500.0;  // 22,000 us
+    constexpr uint32_t kDelay = 1u;
+    // Track continuous wall-clock time (us) at which each peer reaches tick k.
+    std::vector<double> send_time_a(static_cast<size_t>(max_ticks) + 20, 1e18);
+    std::vector<double> send_time_b(static_cast<size_t>(max_ticks) + 20, 1e18);
+    double t_a = 0.0;
+    double t_b = 16667.0;  // B starts 1.0 full frame behind A!
+    float ema_a = 0.68f;
+    float ema_b = -0.68f;
+    uint32_t tick_a = 10u, tick_b = 10u;
+    for (uint32_t k = 1; k <= 10u; ++k) {
+      send_time_a[k] = t_a - double(10u - k) * 16667.0;
+      send_time_b[k] = t_b - double(10u - k) * 16667.0;
+    }
+    auto max_arrived = [&](const std::vector<double>& sends, uint32_t up_to, double now) {
+      uint32_t best = 0;
+      for (uint32_t k = 1; k <= up_to; ++k) {
+        if (sends[k] + kOneWayUs <= now) best = k + kDelay;
+      }
+      return best;
+    };
+    while (tick_a < uint32_t(max_ticks) && tick_b < uint32_t(max_ticks)) {
+      if (t_a <= t_b) {
+        const uint32_t rm = max_arrived(send_time_b, tick_b, t_a);
+        const int pace = ComputeFramePaceUs(tick_a, rm, kDelay, uint32_t(kRttMs), &ema_a);
+        const double hz = CatchupVblankRateHz(pace);
+        const double vblank_us = hz > 0.0 ? (1000000.0 / hz) : 16666.6667;
+        const double step_us = std::max(double(pace > 0 ? pace : 16667), vblank_us);
+        send_time_a[tick_a + 1u] = t_a + 2000.0;
+        ++tick_a;
+        t_a += step_us;
+      } else {
+        const uint32_t rm = max_arrived(send_time_a, tick_a, t_b);
+        const int pace = ComputeFramePaceUs(tick_b, rm, kDelay, uint32_t(kRttMs), &ema_b);
+        const double hz = peer_b_can_speed_up ? CatchupVblankRateHz(pace) : 0.0;
+        const double vblank_us = hz > 0.0 ? (1000000.0 / hz) : 16666.6667;
+        const double step_us = std::max(double(pace > 0 ? pace : 16667), vblank_us);
+        send_time_b[tick_b + 1u] = t_b + 2000.0;
+        ++tick_b;
+        t_b += step_us;
+      }
+    }
+    // Phase difference (frames) at same tick = (send_time_b[n] - send_time_a[n]) / 16667.0
+    const uint32_t n = std::min(tick_a, tick_b) - 1u;
+    struct SimResult {
+      double phase_diff;
+      float final_ema_a;
+      float final_ema_b;
+    };
+    return SimResult{fabs(send_time_b[n] - send_time_a[n]) / 16666.6667, ema_a, ema_b};
+  };
+
+  // Scenario A: both peers have live vblank catch-up -> 1.0-frame split closes within 2 seconds (120 ticks).
+  const auto res_both = simulate(/*peer_b_can_speed_up=*/true, 120);
+  CHECK(res_both.phase_diff < 0.35);
+  CHECK(res_both.final_ema_a < 0.50f);
+  CHECK(res_both.final_ema_b > -0.50f);
+
+  // Scenario B: peer B is hard-locked at 60 Hz (e.g. VSync on 60 Hz monitor or older build) ->
+  // peer A's gentle 1v1 micro-braking still pushes across the depth-2 packet boundary (~0.56f at 44 ms RTT)
+  // within 10 seconds (600 ticks), dropping peer A's EMA out of the +0.68 depth-2 regime (old code stayed stuck at 1.00).
+  const auto res_locked_b = simulate(/*peer_b_can_speed_up=*/false, 600);
+  CHECK(res_locked_b.phase_diff < 0.60);
+  CHECK(res_locked_b.final_ema_a < 0.65f);
 }
 
 }  // namespace
@@ -1662,6 +1914,9 @@ int main() {
   TestLeadModelSpeed();
   TestPerPeerFramePaceMixedPingTag();
   TestStallResendRangeCooldownAndDiag();
+  TestProactiveResendDoesNotStarveStallBurst();
+  TestTrailingHeadSlowFpsSuppressesResends();
+  TestCatchupVblankRateAndPhaseConvergence();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

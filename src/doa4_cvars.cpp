@@ -49,9 +49,9 @@ REXCVAR_DEFINE_BOOL(doa4_frame_data_tint, true, "DOA4",
 
 // Controls tab: Free Camera mode enable toggle, pause-on-activation toggle, look sensitivity, and remappable controller/keyboard binds. Host-only: never carried.
 REXCVAR_DEFINE_BOOL(doa4_freecam_enabled, true, "DOA4",
-                    "Enable Free Camera mode keybinds (offline only; disabled during online play)");
+                    "Enable Free Camera mode keybinds (offline & online spectating)");
 REXCVAR_DEFINE_BOOL(doa4_freecam_pause_on_enter, false, "DOA4",
-                    "Automatically pause the match when Free Camera mode is activated");
+                    "Automatically pause the match when Free Camera mode is activated (offline only)");
 REXCVAR_DEFINE_INT32(doa4_freecam_look_sens, 100, "DOA4",
                      "Free Camera look sensitivity percentage (25-300; 100 = default)")
     .range(25, 300);
@@ -103,6 +103,8 @@ REXCVAR_DEFINE_STRING(doa4_game_files, "", "DOA4",
 // next start offers the import again.
 REXCVAR_DEFINE_BOOL(doa4_suits_import_pending, false, "DOA4",
                     "A DOAX2 swimsuit import was started and has not finished; the next start offers it again");
+REXCVAR_DEFINE_STRING(doa4_suits_source, "", "DOA4",
+                      "The DOAX2 folder or disc image the last DOAX2 import used");
 
 // DOA2U costume import (doa4_doa2u_import_flow.h, one-pick plan Task 5): set when an import starts, cleared when it
 // ends ready; while set, the next start offers the import again. The source is the last DOA2U folder or disc image
@@ -111,6 +113,10 @@ REXCVAR_DEFINE_BOOL(doa4_doa2u_import_pending, false, "DOA4",
                     "A DOA2U costume import was started and has not finished; the next start offers it again");
 REXCVAR_DEFINE_STRING(doa4_doa2u_source, "", "DOA4",
                       "The DOA2U folder or disc image the last DOA2U costume import used");
+// The textures of the imported DOA2U stages (doa4_doa2u_stage_library.h), read when the game starts. A stage without
+// upscaled ones has its original ones.
+REXCVAR_DEFINE_STRING(doa4_doa2u_stage_textures, "upscaled", "DOA4",
+                      "Textures of the imported DOA2U stages: upscaled or original (offline; from the next start)");
 
 // DOA3 costume import (doa4_doa3_import_flow.h): set when an import starts, cleared when it ends ready; while set, the
 // next start offers the import again. The source is the last DOA3 folder or disc image picked, so the offer can run it
@@ -244,6 +250,9 @@ REXCVAR_DEFINE_INT32(online_create_max_ping, 0, "DOA4",
 // DOA ONLINE Create Lobby: whether the player has seen the one-time Alpha-152 unranked lobby notice. Host-only, never carried.
 REXCVAR_DEFINE_BOOL(online_alpha152_notice_seen, false, "DOA4",
                     "DOA ONLINE: whether the one-time Alpha-152 unranked lobby notice has been shown");
+// DOA ONLINE Create Lobby: whether the player has seen the one-time DOA2U stages unranked lobby notice. Host-only, never carried.
+REXCVAR_DEFINE_BOOL(online_doa2u_stages_notice_seen, false, "DOA4",
+                    "DOA ONLINE: whether the one-time DOA2U stages unranked lobby notice has been shown");
 // Extras tab, Imported costumes: toggle DOAX2 swimsuit accessories picker & rendering (offline; DOA ONLINE rooms never show
 // accessories). Host-only (never carried into a session): turning off keeps DOAX2 swimsuits usable without showing the
 // Level 3 accessory picker or rendering accessories.
@@ -265,3 +274,24 @@ REXCVAR_DEFINE_INT32(doa4_native_fur, 2, "DOA4",
     .range(0, 2);
 REXCVAR_DEFINE_BOOL(doa4_native_xbox_gamma, true, "DOA4",
                     "Native renderer: apply Xbox 360 display gamma ramp (DC_LUT) on present (host-only, live)");
+// Controls tab, Controller: disable the controller Guide / Share / PlayStation touchpad menu trigger across all pads.
+// Host-only, live (applies on the next pad poll), never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_disable_guide_button, false, "DOA4",
+                    "Disable controller Guide button / PlayStation touchpad from opening the DOA4 menu");
+// Online tab, Ready-up: audio chime + unfocused taskbar flash when it is your turn to ready up as a challenger
+// in DOA ONLINE (rpo_ready.h). Host-only, live, never carried into a session.
+REXCVAR_DEFINE_BOOL(doa4_ready_turn_ping, true, "DOA4",
+                    "Play a chime and flash the taskbar when it is your turn to ready up as a challenger online");
+REXCVAR_DEFINE_INT32(doa4_ready_turn_ping_volume, 100, "DOA4",
+                     "Volume percentage for the online challenger ready-up ping chime (0-200; 100 = default)")
+    .range(0, 200);
+// Extras tab, Custom motto: Xbox 360 profile motto shown on Gambler's Paradise (stage 0x11), The D.W.A. Coliseum
+// (stage 0x14), and DOA ONLINE lobbies (uses the lobby host's motto). Empty restores the default Xbox 360 launch motto.
+// Host-only, never carried into a legacy P2P netplay session.
+REXCVAR_DEFINE_STRING(doa4_motto, "", "DOA4",
+                      "Custom stage/lobby motto (up to 21 characters; empty = default Xbox 360 launch motto)");
+// Extras tab: randomize accessories and hairstyles when picking Random Character (?) or Random Costume (RANDOM).
+// Applies offline (including DOAX2 accessories on eligible swimsuits) and in DOA ONLINE rooms (retail + DOA2U/DOA3
+// hairstyles/accessories synced via v3 catalog header flag). Host-only, never carried into a legacy P2P session.
+REXCVAR_DEFINE_BOOL(doa4_random_select_accessories, false, "DOA4",
+                    "Roll random accessories and hairstyles on Random Character / Random Costume select");
