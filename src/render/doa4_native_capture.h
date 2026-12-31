@@ -142,6 +142,9 @@ struct CaptureTelemetry {
   uint64_t const_pool_bytes_total = 0u;
   uint64_t inline_vb_bytes_total = 0u;
   uint64_t capture_frames = 0u;
+  uint64_t page_cache_hits = 0u;
+  uint64_t page_cache_misses = 0u;
+  uint64_t page_cache_uncacheable = 0u;
 
   constexpr void Accumulate(const CaptureTelemetry& other) noexcept {
     stream_vb_hits += other.stream_vb_hits;
@@ -165,6 +168,9 @@ struct CaptureTelemetry {
     const_pool_bytes_total += other.const_pool_bytes_total;
     inline_vb_bytes_total += other.inline_vb_bytes_total;
     capture_frames += other.capture_frames;
+    page_cache_hits += other.page_cache_hits;
+    page_cache_misses += other.page_cache_misses;
+    page_cache_uncacheable += other.page_cache_uncacheable;
   }
 };
 

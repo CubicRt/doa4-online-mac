@@ -2708,6 +2708,25 @@ void TestGuestPageValidationCache() {
   CHECK(cache.IsPageValid(7u, 5u));
   cache.Clear();
   CHECK(!cache.IsPageValid(7u, 5u));
+
+  // Epoch 0 means uncacheable (pre-load / teardown): never marks or hits.
+  cache.MarkPageValid(3u, 0u);
+  CHECK(!cache.IsPageValid(3u, 0u));
+  cache.MarkPageValid(3u, 10u);
+  CHECK(cache.IsPageValid(3u, 10u));
+  CHECK(!cache.IsPageValid(3u, 0u));
+  cache.MarkPageValid(3u, 0u);
+  CHECK(cache.IsPageValid(3u, 10u));
+
+  // Monotonic large epochs (e.g. combined SDK + local epoch) distinguish cleanly.
+  const uint64_t e1 = (1ull << 40u) + 1u;
+  const uint64_t e2 = e1 + 1u;
+  cache.MarkPageValid(9u, e1);
+  CHECK(cache.IsPageValid(9u, e1));
+  CHECK(!cache.IsPageValid(9u, e2));
+  cache.MarkPageValid(9u, e2);
+  CHECK(!cache.IsPageValid(9u, e1));
+  CHECK(cache.IsPageValid(9u, e2));
 }
 
 void TestSnapshotBeFloatsIfChanged() {
@@ -2769,6 +2788,27 @@ void TestSnapshotBeFloatsIfChanged() {
     CHECK(std::bit_cast<uint32_t>(dst_le[count - 1u]) == new_last);
     CHECK(last_raw_be[count] == 0x11223344u);
     CHECK(std::bit_cast<uint32_t>(dst_le[count]) == 0xDEADBEEFu);
+
+    // Unaligned guest_be pointer (data() + 1) must produce identical results.
+    std::vector<uint8_t> unaligned_buf(1u + guest_be.size(), 0xAAu);
+    std::memcpy(unaligned_buf.data() + 1u, guest_be.data(), guest_be.size());
+    const uint8_t* unaligned_src = unaligned_buf.data() + 1u;
+    std::vector<uint32_t> unaligned_raw(count + 1u, 0x22334455u);
+    std::vector<float> unaligned_dst(count + 1u, std::bit_cast<float>(0xBADDCAFEu));
+    CHECK(SnapshotBeFloatsIfChanged(unaligned_src, unaligned_raw.data(), unaligned_dst.data(),
+                                    count));
+    for (uint32_t i = 0u; i < count; ++i) {
+      CHECK(unaligned_raw[i] == last_raw_be[i]);
+      CHECK(std::bit_cast<uint32_t>(unaligned_dst[i]) == std::bit_cast<uint32_t>(dst_le[i]));
+    }
+    CHECK(unaligned_raw[count] == 0x22334455u);
+    CHECK(std::bit_cast<uint32_t>(unaligned_dst[count]) == 0xBADDCAFEu);
+    std::vector<float> unaligned_sentinel(count + 1u, std::bit_cast<float>(0xFEEDFACEu));
+    CHECK(!SnapshotBeFloatsIfChanged(unaligned_src, unaligned_raw.data(),
+                                     unaligned_sentinel.data(), count));
+    for (uint32_t i = 0u; i <= count; ++i) {
+      CHECK(std::bit_cast<uint32_t>(unaligned_sentinel[i]) == 0xFEEDFACEu);
+    }
   }
 }
 

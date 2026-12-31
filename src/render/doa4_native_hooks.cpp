@@ -143,12 +143,21 @@ bool IsGuestRangeReadable(const uint8_t* base, uint32_t guest_addr, size_t byte_
     if ((mbi.Protect & kReadableMask) == 0) {
       return false;
     }
-    const uint8_t* const region_end =
-        static_cast<const uint8_t*>(mbi.BaseAddress) + mbi.RegionSize;
-    if (region_end <= cur) {
+    const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(cur);
+    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(end);
+    const uintptr_t region_base_addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (mbi.RegionSize == 0u ||
+        region_base_addr > std::numeric_limits<uintptr_t>::max() - mbi.RegionSize) {
       return false;
     }
-    cur = region_end;
+    const uintptr_t region_end_addr = region_base_addr + mbi.RegionSize;
+    if (region_end_addr <= cur_addr) {
+      return false;
+    }
+    if (region_end_addr >= end_addr) {
+      return true;
+    }
+    cur = reinterpret_cast<const uint8_t*>(region_end_addr);
   }
   return true;
 #else
@@ -186,6 +195,9 @@ bool IsGammaRampReadableCached(const uint8_t* base, uint32_t ramp) noexcept {
     return false;
   }
   const uint64_t epoch = doa4::native_render::CaptureProtectEpoch();
+  if (epoch == 0u) {
+    return IsGuestRangeReadable(base, ramp, doa4::native_render::kXboxGammaRampBytes);
+  }
   GammaRampValidCache& cache = GetGammaRampValidCache();
   {
     std::lock_guard<std::mutex> lock(cache.mutex);
@@ -198,9 +210,11 @@ bool IsGammaRampReadableCached(const uint8_t* base, uint32_t ramp) noexcept {
   }
   {
     std::lock_guard<std::mutex> lock(cache.mutex);
-    cache.base = base;
-    cache.ramp_addr = ramp;
-    cache.epoch = epoch;
+    if (epoch >= cache.epoch) {
+      cache.base = base;
+      cache.ramp_addr = ramp;
+      cache.epoch = epoch;
+    }
   }
   return true;
 }

@@ -108,7 +108,7 @@ constexpr uint32_t kGlobalScreenTextureIndex = 0x8357A140u;  // uint (0 or 1)
 
 std::atomic<uint64_t> g_capture_tex_failed{0u};
 std::atomic<uint32_t> g_capture_tex_fail_logged{0u};
-std::atomic<uint64_t> g_protect_epoch{1u};
+std::atomic<uint64_t> g_local_protect_epoch{0u};
 std::atomic<bool> g_pending_immediate_draw_active{false};
 std::atomic<bool> g_low_spec_shadows{true};
 std::atomic<bool> g_low_spec_dof{true};
@@ -590,15 +590,15 @@ std::pair<std::unordered_map<uint64_t, CachedTexSpan>::iterator, bool> InsertOrA
     CaptureState& state,
     uint64_t key,
     const CachedTexSpan& span) {
-  if (auto existing = state.uploaded_tex_keys.find(key);
-      existing != state.uploaded_tex_keys.end()) {
-    RemoveTexSpansLocked(state, existing->second);
-    existing->second = span;
+  auto [it, inserted] = state.uploaded_tex_keys.emplace(key, span);
+  if (inserted) {
     AddTexSpansLocked(state, span);
-    return {existing, false};
+  } else {
+    RemoveTexSpansLocked(state, it->second);
+    it->second = span;
+    AddTexSpansLocked(state, span);
   }
-  AddTexSpansLocked(state, span);
-  return state.uploaded_tex_keys.emplace(key, span);
+  return {it, inserted};
 }
 
 void EraseTexKeyLocked(CaptureState& state, uint64_t key) {
@@ -628,14 +628,14 @@ MapIter EraseVbKeyIterLocked(CaptureState& state, MapIter it) {
 }
 
 void EmplaceOrAssignVbKeyLocked(CaptureState& state, uint64_t key, const CachedVbSpan& span) {
-  if (auto existing = state.uploaded_vb_keys.find(key); existing != state.uploaded_vb_keys.end()) {
-    state.vb_span_mask.RemoveSpan(existing->second.start, existing->second.end);
-    existing->second = span;
+  auto [it, inserted] = state.uploaded_vb_keys.emplace(key, span);
+  if (inserted) {
     state.vb_span_mask.AddSpan(span.start, span.end);
-    return;
+  } else {
+    state.vb_span_mask.RemoveSpan(it->second.start, it->second.end);
+    it->second = span;
+    state.vb_span_mask.AddSpan(span.start, span.end);
   }
-  state.vb_span_mask.AddSpan(span.start, span.end);
-  state.uploaded_vb_keys.emplace(key, span);
 }
 
 void EraseEntriesForVbPhysLocked(CaptureState& state, uint32_t phys_base) {
@@ -658,14 +658,14 @@ MapIter EraseIbKeyIterLocked(CaptureState& state, MapIter it) {
 }
 
 void EmplaceOrAssignIbKeyLocked(CaptureState& state, uint64_t key, const CachedIbEntry& entry) {
-  if (auto existing = state.uploaded_ib_keys.find(key); existing != state.uploaded_ib_keys.end()) {
-    state.ib_span_mask.RemoveSpan(existing->second.start, existing->second.end);
-    existing->second = entry;
+  auto [it, inserted] = state.uploaded_ib_keys.emplace(key, entry);
+  if (inserted) {
     state.ib_span_mask.AddSpan(entry.start, entry.end);
-    return;
+  } else {
+    state.ib_span_mask.RemoveSpan(it->second.start, it->second.end);
+    it->second = entry;
+    state.ib_span_mask.AddSpan(entry.start, entry.end);
   }
-  state.ib_span_mask.AddSpan(entry.start, entry.end);
-  state.uploaded_ib_keys.emplace(key, entry);
 }
 
 void EraseEntriesForIbPhysLocked(CaptureState& state, uint32_t phys_base) {
@@ -950,11 +950,19 @@ uint32_t ReadTexBaseFlush(CaptureState& state,
     const uint32_t read_addr = tex_addr + kTexBaseFlushOffset;
     const uint32_t page_idx = read_addr >> GuestPageValidationCache::kPageShift;
     const uint64_t epoch = CaptureProtectEpoch();
-    if (state.page_validation_cache.IsPageValid(page_idx, epoch)) {
+    if (epoch != 0u && state.page_validation_cache.IsPageValid(page_idx, epoch)) {
+      state.telemetry.page_cache_hits += 1u;
       return LoadBeU32(rex::memory::GuestPtr(base, read_addr));
     }
+    if (epoch == 0u) {
+      state.telemetry.page_cache_uncacheable += 1u;
+    } else {
+      state.telemetry.page_cache_misses += 1u;
+    }
     if (doa4::sdk::IsGuestMapped(read_addr, 4u, false)) {
-      state.page_validation_cache.MarkPageValid(page_idx, epoch);
+      if (epoch != 0u) {
+        state.page_validation_cache.MarkPageValid(page_idx, epoch);
+      }
       return LoadBeU32(rex::memory::GuestPtr(base, read_addr));
     }
   }
@@ -4020,11 +4028,15 @@ void CaptureReset() {
 }
 
 uint64_t CaptureProtectEpoch() noexcept {
-  return g_protect_epoch.load(std::memory_order_acquire);
+  const uint64_t sdk_epoch = doa4::sdk::GuestMemoryAccessEpoch();
+  if (sdk_epoch == 0u) {
+    return 0u;
+  }
+  return sdk_epoch + g_local_protect_epoch.load(std::memory_order_acquire);
 }
 
 void CaptureBumpProtectEpoch() noexcept {
-  g_protect_epoch.fetch_add(1u, std::memory_order_acq_rel);
+  g_local_protect_epoch.fetch_add(1u, std::memory_order_acq_rel);
 }
 
 uint64_t CaptureGetTexFailedCount() noexcept {

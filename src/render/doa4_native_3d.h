@@ -1718,7 +1718,7 @@ class GuestPageValidationCache {
   void Clear() noexcept { std::memset(slots_, 0, sizeof(slots_)); }
 
   bool IsPageValid(uint32_t page_idx, uint64_t epoch) const noexcept {
-    if (page_idx == std::numeric_limits<uint32_t>::max()) {
+    if (epoch == 0u || page_idx == std::numeric_limits<uint32_t>::max()) {
       return false;
     }
     const Slot& s = slots_[page_idx & (kSlots - 1u)];
@@ -1726,7 +1726,7 @@ class GuestPageValidationCache {
   }
 
   void MarkPageValid(uint32_t page_idx, uint64_t epoch) noexcept {
-    if (page_idx == std::numeric_limits<uint32_t>::max()) {
+    if (epoch == 0u || page_idx == std::numeric_limits<uint32_t>::max()) {
       return;
     }
     Slot& s = slots_[page_idx & (kSlots - 1u)];
