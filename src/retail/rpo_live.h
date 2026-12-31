@@ -592,6 +592,8 @@ void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encode
 std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex();
 std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number);
 bool AnyRemoteOutfits();
+bool AnyRemoteMultiCategory();
+uint64_t CatalogGeneration();
 
 // DOA2U stages: thread-safe local stage digest list + room-scoped remote peer stage sets and intersection.
 void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages);

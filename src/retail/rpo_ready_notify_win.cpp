@@ -19,14 +19,28 @@
 
 namespace doa4::rpo::ready {
 
-void NotifyChallengerTurn(void* owner_window) {
+void PlayTurnChimeAudio(int volume_percent) {
+  const int vol = ClampTurnChimeVolumePercent(volume_percent);
+  if (vol <= 0) return;
+
   // Keep the synthesized WAV buffer alive for the lifetime of the process so SND_MEMORY | SND_ASYNC
-  // never reads freed memory while playing asynchronously.
-  static const std::vector<uint8_t> kChimeWav = BuildTurnChimeWav();
-  if (kChimeWav.size() <= 44u ||
-      !PlaySoundW(reinterpret_cast<LPCWSTR>(kChimeWav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
+  // never reads freed memory while playing asynchronously. Stop any in-flight playback before
+  // rebuilding the cached buffer for a new volume level.
+  static int s_cached_vol = -1;
+  static std::vector<uint8_t> s_chime_wav;
+  if (s_cached_vol != vol) {
+    PlaySoundW(nullptr, nullptr, 0);
+    s_chime_wav = BuildTurnChimeWav(vol);
+    s_cached_vol = vol;
+  }
+  if (s_chime_wav.size() <= 44u ||
+      !PlaySoundW(reinterpret_cast<LPCWSTR>(s_chime_wav.data()), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
     MessageBeep(MB_ICONASTERISK);
   }
+}
+
+void NotifyChallengerTurn(void* owner_window, int volume_percent) {
+  PlayTurnChimeAudio(volume_percent);
 
   if (owner_window != nullptr) {
     HWND hwnd = static_cast<HWND>(owner_window);

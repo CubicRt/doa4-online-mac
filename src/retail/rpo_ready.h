@@ -128,7 +128,19 @@ constexpr bool ShouldNotifyChallengerTurn(bool latch_taken, HudMode mode, bool h
   return latch_taken && mode == HudMode::kChallengerWait && has_window && ping_enabled;
 }
 
-// Builds an in-memory 44.1 kHz 16-bit mono PCM WAV two-note chime for challenger turn pings.
-std::vector<uint8_t> BuildTurnChimeWav();
+// Ready-up turn ping chime volume percentage (0% = muted audio while still flashing unfocused taskbar; 100% = default).
+inline constexpr int kTurnChimeVolumeMin = 0;
+inline constexpr int kTurnChimeVolumeDefault = 100;
+inline constexpr int kTurnChimeVolumeMax = 200;
+
+constexpr int ClampTurnChimeVolumePercent(int volume_percent) {
+  return volume_percent < kTurnChimeVolumeMin
+             ? kTurnChimeVolumeMin
+             : (volume_percent > kTurnChimeVolumeMax ? kTurnChimeVolumeMax : volume_percent);
+}
+
+// Builds an in-memory 44.1 kHz 16-bit mono PCM WAV two-note chime for challenger turn pings,
+// scaled by `volume_percent` (clamped to [kTurnChimeVolumeMin, kTurnChimeVolumeMax]; 100 = default gain).
+std::vector<uint8_t> BuildTurnChimeWav(int volume_percent = kTurnChimeVolumeDefault);
 
 }  // namespace doa4::rpo::ready

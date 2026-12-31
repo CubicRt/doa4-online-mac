@@ -133,6 +133,60 @@ bool TryGetDynamicEntryInfo(uint8_t ptid, uint32_t entry_id, uint64_t* out_offse
 uint64_t SlotGeneration(int slot, bool is_preview);
 std::optional<std::pair<uint16_t, uint16_t>> DynamicPairForSlot(int slot, bool is_preview);
 RuntimeStats GetRuntimeStats();
+// Tag-mode DOAX2 accessory knockoff helpers (sub_8233F568, sub_82337708, sub_824227D0).
+// Retail DOA4's sub_8233F568 clears type-0 knockoff kind (1 -> 0) whenever the Tag mode flag (0x8303683A)
+// is non-zero. Restoring kind=1 for slots wearing spliced DOAX2 accessories enables Tag-mode knockoff;
+// masking kind=1 during partner (fighterIndex >= 2) ticks prevents OOB reads into the 2-entry active fighter
+// table inside sub_8233F8C8, and clearing bit 0x80 on mid-fight tag-out resets (sub_824227D0) keeps knocked-off
+// accessories off until the next round instead of teleporting them back onto the head.
+inline constexpr uint32_t kModelFighterRecordsAddr = 0x8321FB80u;
+inline constexpr uint32_t kModelFighterRecordStride = 0x38760u;
+inline constexpr uint32_t kModelLoosePartsOffset = 0x3C30u;
+inline constexpr uint32_t kModelLoosePartStride = 0xE0u;
+inline constexpr uint32_t kModelLoosePartCountOffset = 0x05u;
+inline constexpr uint32_t kModelLoosePartMaxCount = 4u;
+inline constexpr uint32_t kTagFlagAddr = 0x8303683Au;
+inline constexpr uint32_t kTagPartnerSelectorAddr = 0x831A5FC4u;
+inline constexpr uint32_t kTagPartnerRecordOddAddr = 0x830BC6C0u;
+inline constexpr uint32_t kTagPartnerRecordEvenAddr = 0x830BCEB0u;
+inline constexpr uint32_t kTagPartnerModelSlotOffset = 8u;
+inline constexpr uint32_t kTagResetReturnStandingTagOut = 0x8241ECECu;
+inline constexpr uint32_t kTagResetReturnGenericTagThrow = 0x8241ED6Cu;
+inline constexpr uint32_t kTagResetReturnPairTagThrow = 0x82509B40u;
+inline constexpr uint32_t kTagResetReturnReplay = 0x824238D4u;
+inline constexpr uint16_t kModelRecordReattachBit = 0x0080u;
+
+constexpr std::optional<int> TagKnockoffModelSlot(uint32_t part_addr) {
+  if (part_addr < kModelFighterRecordsAddr) return std::nullopt;
+  const uint32_t delta = part_addr - kModelFighterRecordsAddr;
+  const uint32_t slot = delta / kModelFighterRecordStride;
+  if (slot >= kMatchSlotCount) return std::nullopt;
+  const uint32_t within = delta % kModelFighterRecordStride;
+  if (within < kModelLoosePartsOffset ||
+      within >= kModelLoosePartsOffset + kModelLoosePartMaxCount * kModelLoosePartStride) {
+    return std::nullopt;
+  }
+  return static_cast<int>(slot);
+}
+
+constexpr bool ShouldRestoreTagKnockoffKind(uint8_t desc_kind, bool tag_mode, bool runtime_active,
+                                            bool rpo_blocked, bool slot_has_accessories) {
+  return desc_kind == 1u && tag_mode && runtime_active && !rpo_blocked && slot_has_accessories;
+}
+
+constexpr bool ShouldMaskPartnerLoosePartKind(uint32_t fighter_index, uint8_t part_kind) {
+  return fighter_index >= 2u && part_kind == 1u;
+}
+
+constexpr bool IsMidFightTagPartnerResetReturn(uint32_t lr) {
+  return lr == kTagResetReturnStandingTagOut || lr == kTagResetReturnGenericTagThrow ||
+         lr == kTagResetReturnPairTagThrow || lr == kTagResetReturnReplay;
+}
+
+constexpr uint32_t TagPartnerRecordAddr(uint32_t selector) {
+  return selector == 1u ? kTagPartnerRecordOddAddr : kTagPartnerRecordEvenAddr;
+}
+
 void ClearAllSelections();
 void ClearRuntime();
 

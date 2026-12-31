@@ -1005,7 +1005,7 @@ REX_HOOK_RAW(sub_8252BC40) {
 // the preview instead of committing (sub_82526CF0(struct, 0) as the cursor branch, .19:35794-35800).
 REX_HOOK_RAW(sub_82525200) {
   const bool doa2u_active = sel::AnyOutfitsOrRemote();
-  const bool filter_active = cf::AnyFilteredCharacters();
+  const bool filter_active = cf::AnyFilteredCharactersOrRemote();
   const bool random_active = doa4_costume_filter_random_enabled();
   const bool room_blocked = doa4_rpo_acc_blocked();
   if (room_blocked) {
@@ -1034,7 +1034,8 @@ REX_HOOK_RAW(sub_82525200) {
       const uint32_t actual_count =
           random_enabled ? doa4::random_costume_slot::ActualCountFromList(unfiltered_list_count)
                          : unfiltered_list_count;
-      const cf::Catalog& catalog = cf::LiveCatalog();
+      const auto slot_cat = cf::CatalogForPlayer(player);
+      const cf::Catalog& catalog = *slot_cat;
       if (catalog.HasMultipleCategories(int(character), actual_count)) {
         const uint64_t saved_lr = ctx.lr;
         const uint64_t saved_r31 = ctx.r31.u64;
@@ -1345,7 +1346,7 @@ REX_HOOK_RAW(sub_825249A0) {
     ResetAllOnlineRoomAccessoryState();
   }
   const bool acc_active = !room_blocked && acc::RuntimeActive();
-  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters() && !acc_active) return __imp__sub_825249A0(ctx, base);
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharactersOrRemote() && !acc_active) return __imp__sub_825249A0(ctx, base);
   const uint32_t s = ctx.r4.u32;
   const int player = sel::PlayerIndex(s);
   sel::ResetPlayer(sel::LivePlayers(), player);
@@ -1373,7 +1374,7 @@ REX_HOOK_RAW(sub_82524D78) {
     ResetAllOnlineRoomAccessoryState();
   }
   const bool acc_active = !room_blocked && acc::RuntimeActive();
-  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharacters() && !acc_active) return __imp__sub_82524D78(ctx, base);
+  if (!sel::AnyOutfitsOrRemote() && !cf::AnyFilteredCharactersOrRemote() && !acc_active) return __imp__sub_82524D78(ctx, base);
   const uint32_t s = ctx.r5.u32;
   const int player = sel::PlayerIndex(s);
   sel::ResetPlayer(sel::LivePlayers(), player);

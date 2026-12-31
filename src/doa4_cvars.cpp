@@ -266,3 +266,16 @@ REXCVAR_DEFINE_BOOL(doa4_disable_guide_button, false, "DOA4",
 // in DOA ONLINE (rpo_ready.h). Host-only, live, never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_ready_turn_ping, true, "DOA4",
                     "Play a chime and flash the taskbar when it is your turn to ready up as a challenger online");
+REXCVAR_DEFINE_INT32(doa4_ready_turn_ping_volume, 100, "DOA4",
+                     "Volume percentage for the online challenger ready-up ping chime (0-200; 100 = default)")
+    .range(0, 200);
+// Extras tab, Custom motto: Xbox 360 profile motto shown on Gambler's Paradise (stage 0x11), The D.W.A. Coliseum
+// (stage 0x14), and DOA ONLINE lobbies (uses the lobby host's motto). Empty restores the default Xbox 360 launch motto.
+// Host-only, never carried into a legacy P2P netplay session.
+REXCVAR_DEFINE_STRING(doa4_motto, "", "DOA4",
+                      "Custom stage/lobby motto (up to 21 characters; empty = default Xbox 360 launch motto)");
+// Extras tab: randomize accessories and hairstyles when picking Random Character (?) or Random Costume (RANDOM).
+// Applies offline (including DOAX2 accessories on eligible swimsuits) and in DOA ONLINE rooms (retail + DOA2U/DOA3
+// hairstyles/accessories synced via v3 catalog header flag). Host-only, never carried into a legacy P2P session.
+REXCVAR_DEFINE_BOOL(doa4_random_select_accessories, false, "DOA4",
+                    "Roll random accessories and hairstyles on Random Character / Random Costume select");

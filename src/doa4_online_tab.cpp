@@ -18,6 +18,8 @@
 #include "doa4_updater.h"  // Message() only (the app starts checks)
 #include "net/np_rules.h"
 #include "retail/rpo_delay.h"
+#include "retail/rpo_ready.h"
+#include "retail/rpo_ready_notify.h"
 
 namespace doa4 {
 
@@ -39,6 +41,7 @@ constexpr const char* kReleaseNotesLabel = "Read release notes";
 constexpr const char* kRollbackEnableLabel = "Enable rollback netcode";
 constexpr const char* kRollbackWindowLabel = "Max rollback";
 constexpr const char* kReadyTurnPingLabel = "Ping when it's your turn to ready up";
+constexpr const char* kReadyTurnPingVolumeLabel = "Ping volume";
 constexpr const char* kReadyTurnPingNote =
     "Plays a chime and flashes the taskbar when it's your turn as a challenger in DOA ONLINE.";
 constexpr const char* kChatDisplayLabel = "Chat display";
@@ -328,6 +331,41 @@ void OnlineTab::Draw(const OnlineHost& host, const online_view::In& in, const on
       save_then_set("doa4_ready_turn_ping", value, false);
     }
   }
+  {
+    ImGui::BeginDisabled(!turn_ping);
+    int ping_vol = rpo::ready::ClampTurnChimeVolumePercent(rex::cvar::Query<int32_t>("doa4_ready_turn_ping_volume"));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kReadyTurnPingVolumeLabel);
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()));
+    if (ImGui::SliderInt("##ready_turn_ping_volume", &ping_vol, rpo::ready::kTurnChimeVolumeMin,
+                         rpo::ready::kTurnChimeVolumeMax, "%d %%", ImGuiSliderFlags_AlwaysClamp)) {
+      rex::cvar::SetFlagByName("doa4_ready_turn_ping_volume", std::to_string(ping_vol));
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+      const int final_vol =
+          rpo::ready::ClampTurnChimeVolumePercent(rex::cvar::Query<int32_t>("doa4_ready_turn_ping_volume"));
+      if (!in.in_session) {
+        save_then_set("doa4_ready_turn_ping_volume", std::to_string(final_vol), false);
+      }
+      rpo::ready::PlayTurnChimeAudio(final_vol);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Test##ready_turn_ping_volume")) {
+      rpo::ready::PlayTurnChimeAudio(ping_vol);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##ready_turn_ping_volume")) {
+      const std::string def = std::to_string(rpo::ready::kTurnChimeVolumeDefault);
+      if (in.in_session) {
+        rex::cvar::SetFlagByName("doa4_ready_turn_ping_volume", def);
+      } else {
+        save_then_set("doa4_ready_turn_ping_volume", def, false);
+      }
+      rpo::ready::PlayTurnChimeAudio(rpo::ready::kTurnChimeVolumeDefault);
+    }
+    ImGui::EndDisabled();
+  }
   ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
   ImGui::TextWrapped("%s", kReadyTurnPingNote);
   ImGui::PopStyleColor();
@@ -484,6 +522,8 @@ float OnlineTab::WidestRow(const online_view::In& in, const online_view::View& v
       display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()) + st.ItemInnerSpacing.x + text("frames"),
       toggle(StatsLabel()),
       toggle(kReadyTurnPingLabel),
+      row({text(kReadyTurnPingVolumeLabel), display::MenuPx(kCodeFieldWidth, ImGui::GetFontSize()),
+           button("Test##ready_turn_ping_volume"), button("Reset##ready_turn_ping_volume")}),
       view.show_update_button ? row({button("Check for Updates"), button("Restart game"), button(kReleaseNotesLabel),
                                      text(view.update_note.empty() ? updater::kOnlineText : view.update_note)})
                               : row({text(view.update_line), button("Restart game"), button(kReleaseNotesLabel)}),

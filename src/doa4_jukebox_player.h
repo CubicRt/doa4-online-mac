@@ -30,6 +30,7 @@ class XmaStreamDecoder {
   bool Open(const XmaFormat&) { return false; }
   void Reset() {}
   bool DecodePacket(std::span<const uint8_t>, std::vector<float>&) { return false; }
+  void DrainEof(std::vector<float>&) {}
 };
 class Mp3StreamDecoder {
  public:
@@ -69,6 +70,19 @@ float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept;
 // xma_decode_packet buffer never overflows. Returns false when no split is needed.
 bool SplitOversizedXma1Packet(std::span<const uint8_t> pkt,
                               std::vector<std::vector<uint8_t>>& out_subpackets);
+
+// Retail XAudio XMA1 priming delay (0x180 = 384 samples skipped at the start of every wave).
+inline constexpr uint32_t kXma1PrimingSamples = 384u;
+
+// True when a 2048-byte XMA1 packet is an empty continuation trailer (skip_bits > 16352, e.g. 0x4000 /
+// first_frame_offset = 16416 at the end of 9 retail DOA4 bgm_stream.xwb waves including bgm_select intro).
+bool IsEmptyTrailingXma1Packet(std::span<const uint8_t> pkt) noexcept;
+
+// Skips leading XMA1 encoder priming samples (`skip_remaining`) and trims trailing encoder padding past
+// `duration_samples` (when non-zero), appending kept stereo frames to `raw_stereo` and adding to `out_frames`.
+void EmitTrimmedXwbFrames(const float* src, size_t frames, uint32_t channels, uint32_t duration_samples,
+                          uint32_t& skip_remaining, uint64_t& emitted_frames,
+                          std::vector<float>& raw_stereo, size_t& out_frames);
 
 struct PlaybackTiming {
   double position_sec = 0.0;
@@ -253,6 +267,9 @@ class JukeboxPlayer {
   XwbWaveSpan xwb_intro_{};
   XwbWaveSpan xwb_loop_{};
   uint64_t xwb_wave_pos_ = 0;
+  uint32_t xwb_skip_remaining_ = 0;
+  uint64_t xwb_emitted_frames_ = 0;
+  bool xwb_eof_drained_ = false;
   rex::apu::XmaStreamDecoder xma_dec_;
 
   adx::StreamDecoder adx_dec_;

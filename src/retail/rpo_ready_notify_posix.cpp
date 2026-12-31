@@ -11,17 +11,17 @@
 
 namespace doa4::rpo::ready {
 
-void NotifyChallengerTurn(void* owner_window) {
-  if (owner_window != nullptr) {
-    auto* win = static_cast<SDL_Window*>(owner_window);
-    if ((SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) == 0) {
-      SDL_FlashWindow(win, SDL_FLASH_UNTIL_FOCUSED);
-    }
-  }
+void PlayTurnChimeAudio(int volume_percent) {
+  const int vol = ClampTurnChimeVolumePercent(volume_percent);
+  if (vol <= 0 || !SDL_WasInit(SDL_INIT_AUDIO)) return;
 
-  if (!SDL_WasInit(SDL_INIT_AUDIO)) return;
-  static const std::vector<uint8_t> kChimeWav = BuildTurnChimeWav();
-  if (kChimeWav.size() <= 44u) return;
+  static int s_cached_vol = -1;
+  static std::vector<uint8_t> s_chime_wav;
+  if (s_cached_vol != vol) {
+    s_chime_wav = BuildTurnChimeWav(vol);
+    s_cached_vol = vol;
+  }
+  if (s_chime_wav.size() <= 44u) return;
 
   static SDL_AudioStream* s_stream = []() -> SDL_AudioStream* {
     SDL_AudioSpec spec{};
@@ -37,7 +37,17 @@ void NotifyChallengerTurn(void* owner_window) {
   if (s_stream == nullptr) return;
 
   SDL_ClearAudioStream(s_stream);
-  SDL_PutAudioStreamData(s_stream, kChimeWav.data() + 44u, static_cast<int>(kChimeWav.size() - 44u));
+  SDL_PutAudioStreamData(s_stream, s_chime_wav.data() + 44u, static_cast<int>(s_chime_wav.size() - 44u));
+}
+
+void NotifyChallengerTurn(void* owner_window, int volume_percent) {
+  if (owner_window != nullptr) {
+    auto* win = static_cast<SDL_Window*>(owner_window);
+    if ((SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) == 0) {
+      SDL_FlashWindow(win, SDL_FLASH_UNTIL_FOCUSED);
+    }
+  }
+  PlayTurnChimeAudio(volume_percent);
 }
 
 }  // namespace doa4::rpo::ready

@@ -104,6 +104,7 @@ struct Process {
   std::mutex catalog_mu;
   std::shared_ptr<const catalog::LocalIndex> local_catalog_index;
   std::vector<uint8_t> local_catalog_bytes;
+  std::atomic<uint64_t> catalog_generation{1};
   // DOA2U stages: local stage digests for AtPostSetup and live updates (leaf mutex).
   std::mutex stages_mu;
   std::vector<doa4::doa2u_stages::StageDigest> local_stages;
@@ -847,6 +848,7 @@ void ResetForTest() {
     std::lock_guard<std::mutex> l(p.catalog_mu);
     p.local_catalog_index.reset();
     p.local_catalog_bytes.clear();
+    p.catalog_generation.fetch_add(1, std::memory_order_release);
   }
   {
     std::lock_guard<std::mutex> l(p.stages_mu);
@@ -1189,6 +1191,7 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.member_conn_types.clear();
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
+  P().catalog_generation.fetch_add(1, std::memory_order_release);
   r.member_stages.clear();
   r.joined.reset();  // Task 15
   r.room_cap = 0;
@@ -1239,22 +1242,29 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     }
     if (mc.number == 0 || mc.number == own) continue;
     if (mc.catalog.empty()) {
-      r.member_catalogs.erase(mc.number);
+      if (r.member_catalogs.erase(mc.number) > 0) {
+        P().catalog_generation.fetch_add(1, std::memory_order_release);
+      }
       continue;
     }
     std::optional<catalog::Catalog> decoded = catalog::Decode(mc.catalog);
     if (!decoded) {
-      r.member_catalogs.erase(mc.number);
+      if (r.member_catalogs.erase(mc.number) > 0) {
+        P().catalog_generation.fetch_add(1, std::memory_order_release);
+      }
       ++r.counters.catalogs_bad;
       if (r.bad_catalog_logged.size() < 64 && r.bad_catalog_logged.insert(mc.number).second) {
         lines.push_back("rooms: bad catalog from player " + std::to_string(mc.number));
       }
       continue;
     }
-    if (decoded->entries.empty()) {
-      r.member_catalogs.erase(mc.number);
+    if (decoded->entries.empty() && !decoded->random_select_accessories) {
+      if (r.member_catalogs.erase(mc.number) > 0) {
+        P().catalog_generation.fetch_add(1, std::memory_order_release);
+      }
     } else if (r.member_catalogs.contains(mc.number) || r.member_catalogs.size() < 64) {
       r.member_catalogs[mc.number] = std::move(*decoded);
+      P().catalog_generation.fetch_add(1, std::memory_order_release);
     }
   }
   bool stages_dirty = false;
@@ -1314,6 +1324,7 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
                                        [num = it->first](const wire::Member& x) { return x.number == num; });
       if (!present) {
         it = r.member_catalogs.erase(it);
+        P().catalog_generation.fetch_add(1, std::memory_order_release);
       } else {
         ++it;
       }
@@ -1427,6 +1438,7 @@ void ResetRoomsForTest() {
   r.gate_host = false;
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
+  P().catalog_generation.fetch_add(1, std::memory_order_release);
   r.member_stages.clear();
   r.room_cap = 0;
   r.in_match = false;
@@ -1518,6 +1530,7 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
       r.member_conn_types.clear();
       r.member_catalogs.clear();
       r.bad_catalog_logged.clear();
+      P().catalog_generation.fetch_add(1, std::memory_order_release);
       r.member_stages.clear();
     }
     fire = r.sid == 0 && sid != 0;
@@ -1668,6 +1681,7 @@ uint32_t BeginJoin(uint64_t sid) {
       r.member_conn_types.clear();
       r.member_catalogs.clear();
       r.bad_catalog_logged.clear();
+      P().catalog_generation.fetch_add(1, std::memory_order_release);
       r.member_stages.clear();
     }
     fire = r.sid == 0;  // sid != 0 (checked above)
@@ -2959,6 +2973,7 @@ void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encode
     std::lock_guard<std::mutex> l(p.catalog_mu);
     p.local_catalog_index = std::move(sp);
     p.local_catalog_bytes = encoded;
+    p.catalog_generation.fetch_add(1, std::memory_order_release);
   }
   if (Client* c = TheClient()) c->SetLocalCatalog(std::move(encoded));
 }
@@ -2974,7 +2989,9 @@ std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number) {
   std::lock_guard<std::mutex> l(r.mu);
   if (r.sid == 0) return std::nullopt;
   const auto it = r.member_catalogs.find(number);
-  if (it == r.member_catalogs.end() || it->second.entries.empty()) return std::nullopt;
+  if (it == r.member_catalogs.end() || (it->second.entries.empty() && !it->second.random_select_accessories)) {
+    return std::nullopt;
+  }
   return it->second;
 }
 
@@ -2986,6 +3003,31 @@ bool AnyRemoteOutfits() {
     if (catalog::HasAnyOutfits(cat)) return true;
   }
   return false;
+}
+
+bool AnyRemoteMultiCategory() {
+  std::array<uint8_t, catalog::kCharCount> retail_max{};
+  bool have_retail_max = false;
+  if (const auto idx = LocalCatalogIndex()) {
+    retail_max = idx->facts.retail_max;
+    have_retail_max = true;
+  } else if (const gate::RetailMax* rm = gate::CapturedRetailMax()) {
+    const size_t n = std::min<size_t>(rm->count, retail_max.size());
+    std::copy_n(rm->by_character.begin(), n, retail_max.begin());
+    have_retail_max = n > 0;
+  }
+  if (!have_retail_max) return false;
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  if (r.sid == 0) return false;
+  for (const auto& [num, cat] : r.member_catalogs) {
+    if (catalog::HasAnyMultiCategory(cat, retail_max)) return true;
+  }
+  return false;
+}
+
+uint64_t CatalogGeneration() {
+  return P().catalog_generation.load(std::memory_order_acquire);
 }
 
 void SetLocalDoa2uStages(std::vector<doa4::doa2u_stages::StageDigest> stages) {

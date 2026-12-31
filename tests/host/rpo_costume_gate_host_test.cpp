@@ -1381,6 +1381,27 @@ static void RoomRandomPickTests() {
     const gate::FixedPick p = gate::RoomRandomPick(s_alpha, m, &custom, [&] { return draws[i++]; });
     CHECK(p.character == 5 && p.costume == 4 && i == 4);
   }
+  // Lisa (15) with 5 retail + 13 kDoax2 in catalog: RoomRandomPick caps DOAX2 at exact 30%.
+  {
+    gate::RetailMax ml = m;
+    ml.by_character[15] = 5;
+    cat::Catalog lisa_cat;
+    for (uint8_t k = 0; k < 13; ++k) {
+      lisa_cat.entries.push_back(
+          {15, cat::EntryKind::kCustomAppended, uint8_t(5 + k), uint8_t(20 + k), 1, 1, FakeHash(uint8_t(80 + k)), 0,
+           0, cat::EntryCategory::kDoax2});
+    }
+    const uint32_t total_w = 10u * 5u * 13u;
+    uint32_t doax2_hits = 0u;
+    for (uint32_t r = 0u; r < total_w; ++r) {
+      const uint32_t draws[] = {15u, r};  // cell 15 = char 15 (Lisa)
+      size_t i = 0;
+      const gate::FixedPick p = gate::RoomRandomPick(s, ml, &lisa_cat, [&] { return draws[i++]; });
+      CHECK(p.character == 15 && p.costume < 18u);
+      if (p.costume >= 5u) ++doax2_hits;
+    }
+    CHECK(doax2_hits * 10u == total_w * 3u);
+  }
 }
 
 // ---- the test seam: every value back to its initial state ----

@@ -68,6 +68,7 @@
 #include "doa4_graphics.h"
 #include "doa4_jukebox_import_gate.h"
 #include "doa4_language.h"
+#include "doa4_motto.h"
 #include "doa4_online_chat.h"
 #include "doa4_photo_win.h"
 #include "doa4_portable.h"
@@ -272,6 +273,10 @@ constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Sto
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
     "cutscenes. Applies on the next Story run.";
+constexpr const char* kRandomSelectAccessoriesLabel = "Random accessories & hairstyles on random select";
+constexpr const char* kRandomSelectAccessoriesNote =
+    "When picking Random Character or Random Costume, characters may load with random hairstyles and accessories "
+    "(retail, DOA2U/DOA3, and offline DOAX2). When off, only retail defaults are used.";
 constexpr ImVec4 kDoneColor(0.45f, 0.9f, 0.5f, 1.0f);
 
 struct UnlockRow {
@@ -358,6 +363,14 @@ constexpr const char* kLocalNameSaved = "Saved. Applies right away to your profi
 constexpr const char* kLocalNameReset = "Reset to default (User).";
 constexpr const char* kLocalNameBad =
     "Use 1-15 letters, numbers, spaces, '-', '_' or '.' (no leading, trailing or double spaces).";
+constexpr float kMottoFieldWidth = 240.0f;
+constexpr const char* kMottoLabel = "Motto";
+constexpr const char* kMottoRule =
+    "Shown on Gambler's Paradise and The D.W.A. Coliseum (up to 21 characters; empty = default Xbox 360 launch "
+    "motto). Online lobbies use the host's motto set before creating the lobby.";
+constexpr const char* kMottoSaved = "Saved. Applies on the next stage load (and new online lobbies you host).";
+constexpr const char* kMottoReset = "Cleared. Default Xbox 360 launch motto will be shown.";
+constexpr const char* kMottoBad = "Use up to 21 characters (no control characters or non-BMP emoji).";
 constexpr const char* kGameFilesNote = "A new location is used from the next start.";
 constexpr float kButtonPromptsComboWidth = 260.0f;
 constexpr const char* kButtonPromptsNote =
@@ -1441,6 +1454,9 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
   w.push_back(toggle(kHideDuplicateCostumesLabel));  // kHideDuplicateCostumesNote beside it is wrapped: not measured
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
+  w.push_back(toggle(kRandomSelectAccessoriesLabel));  // kRandomSelectAccessoriesNote below it is wrapped: not measured
+  w.push_back(row({text(kMottoLabel), display::MenuPx(kMottoFieldWidth, ImGui::GetFontSize()),
+                   button("Save##stage_motto"), button("Clear##stage_motto")}));
   w.push_back(row({text("Applies after a restart"), button("Restart now")}));
   for (const tweaks::Tweak& t : tweaks::AllTweaks()) w.push_back(toggle(t.label));
   for (const bool running : {false, true}) w.push_back(text(AlphaRestartNote(running)));  // the "Restart now" button: above
@@ -2712,6 +2728,24 @@ void MenuDialog::DrawExtrasTab() {
           ImGui::PopStyleColor();
           ImGui::Unindent();
         }
+        {
+          bool rnd_acc = rex::cvar::Query<bool>("doa4_random_select_accessories");
+          ImGui::BeginDisabled(extras_locked);
+          if (ImGui::Checkbox(kRandomSelectAccessoriesLabel, &rnd_acc)) {
+            if (SetPresentationSetting("doa4_random_select_accessories", rnd_acc ? "true" : "false", false)) {
+              REXLOG_INFO("[doa4][EXTRAS] doa4_random_select_accessories = {}", rnd_acc);
+              if (host_.on_random_select_accessories_toggled) host_.on_random_select_accessories_toggled();
+            }
+          }
+          ImGui::EndDisabled();
+          ImGui::Indent();
+          ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+          ImGui::TextWrapped("%s", kRandomSelectAccessoriesNote);
+          ImGui::PopStyleColor();
+          ImGui::Unindent();
+        }
+        ImGui::SeparatorText("Custom stage motto");
+        DrawMottoSettings(extras_locked);
         ImGui::SeparatorText("Extra costumes");
         ImGui::TextWrapped(
             "Added after each character's own costumes. Turning one on also unlocks that character's other costumes. "
@@ -3575,6 +3609,58 @@ void MenuDialog::DrawPlayerNameSettings() {
   if (!local_name_note_.empty()) {
     ImGui::PushStyleColor(ImGuiCol_Text, local_name_ok_ ? kDoneColor : kErrorColor);
     ImGui::TextWrapped("%s", local_name_note_.c_str());
+    ImGui::PopStyleColor();
+  }
+}
+
+void MenuDialog::DrawMottoSettings(bool locked) {
+  if (!motto_seeded_) {
+    motto_seeded_ = true;
+    const std::string saved = rex::cvar::Query<std::string>("doa4_motto");
+    std::snprintf(motto_buf_, sizeof motto_buf_, "%s", saved.c_str());
+  }
+  ImGui::BeginDisabled(locked);
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(kMottoLabel);
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(display::MenuPx(kMottoFieldWidth, ImGui::GetFontSize()));
+  const bool enter =
+      ImGui::InputText("##stage_motto", motto_buf_, sizeof motto_buf_, ImGuiInputTextFlags_EnterReturnsTrue);
+  ImGui::SameLine();
+  const bool clicked_save = ImGui::Button("Save##stage_motto");
+  ImGui::SameLine();
+  const bool clicked_clear = ImGui::Button("Clear##stage_motto");
+  ImGui::EndDisabled();
+  if (clicked_clear) {
+    motto_buf_[0] = '\0';
+    if (SetPresentationSetting("doa4_motto", "", true)) {
+      motto::SetLocalMotto("");
+      motto_ok_ = true;
+      motto_note_ = kMottoReset;
+    } else {
+      motto_ok_ = false;
+      motto_note_ = status_.empty() ? "Could not clear motto." : status_;
+    }
+  } else if (enter || clicked_save) {
+    const std::string_view candidate(motto_buf_);
+    if (!motto::IsValidMotto(candidate)) {
+      motto_ok_ = false;
+      motto_note_ = kMottoBad;
+    } else if (SetPresentationSetting("doa4_motto", candidate, true)) {
+      motto::SetLocalMotto(candidate);
+      motto_ok_ = true;
+      motto_note_ = candidate.empty() ? kMottoReset : kMottoSaved;
+    } else {
+      motto_ok_ = false;
+      motto_note_ = status_.empty() ? "Could not save motto." : status_;
+    }
+  }
+  ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+  ImGui::TextWrapped("%s", kMottoRule);
+  ImGui::PopStyleColor();
+  if (!motto_note_.empty()) {
+    ImGui::PushStyleColor(ImGuiCol_Text, motto_ok_ ? kDoneColor : kErrorColor);
+    ImGui::TextWrapped("%s", motto_note_.c_str());
     ImGui::PopStyleColor();
   }
 }

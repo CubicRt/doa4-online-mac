@@ -135,6 +135,7 @@ struct MenuHost {
   // to rebuild and republish the local costume catalog.
   std::function<bool()> rpo_in_room;
   std::function<void()> on_extra_costume_toggled;
+  std::function<void()> on_random_select_accessories_toggled;
   tweaks::ProtectFn protect;
   // DOAX2 swimsuits: the import's one-line status, and each suit not loaded with why.
   std::string suits_summary;
@@ -339,6 +340,7 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   std::function<void(std::function<void()>)> GuardedDefer();
   void DrawGameTab();
   void DrawPlayerNameSettings();
+  void DrawMottoSettings(bool locked);
   bool SessionLocked() const;
   bool Locked(online_view::Control control) const;  // LockedInSession(control, SessionLocked())
   // Logs the Online tab's state and the locks once per change (every frame the menu draws, whichever tab is shown).
@@ -455,6 +457,10 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   bool local_name_seeded_ = false;
   std::string local_name_note_;
   bool local_name_ok_ = true;
+  char motto_buf_[96] = {};
+  bool motto_seeded_ = false;
+  std::string motto_note_;
+  bool motto_ok_ = true;
   OnlineTab online_tab_;
   FriendsTab friends_tab_;
   std::string logged_tab_line_;  // the last "[doa4][NET] tab: ..." line written

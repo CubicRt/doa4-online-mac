@@ -443,6 +443,34 @@ void TestChallengerTurnNotificationAndChimeWav() {
   }
   CHECK(peak_note1 > 3000 && peak_note1 < 30000);
   CHECK(peak_note2 > 3000 && peak_note2 < 30000);
+
+  // Volume scaling: 0% is pure silence, 50% is ~half peak of 100%, 200% is ~double without clipping,
+  // and out-of-range inputs clamp cleanly to [kTurnChimeVolumeMin, kTurnChimeVolumeMax].
+  auto peak_of = [](const std::vector<uint8_t>& buf) -> int32_t {
+    int32_t peak = 0;
+    const size_t n = (buf.size() - 44u) / 2u;
+    for (size_t i = 0; i < n; ++i) {
+      const uint16_t raw = static_cast<uint16_t>(buf[44u + i * 2u]) |
+                           (static_cast<uint16_t>(buf[45u + i * 2u]) << 8);
+      const int32_t s16 = static_cast<int16_t>(raw);
+      const int32_t mag = s16 < 0 ? -s16 : s16;
+      if (mag > peak) peak = mag;
+    }
+    return peak;
+  };
+  const int32_t peak_100 = peak_of(wav);
+  const int32_t peak_0 = peak_of(BuildTurnChimeWav(0));
+  const int32_t peak_neg = peak_of(BuildTurnChimeWav(-50));
+  const int32_t peak_50 = peak_of(BuildTurnChimeWav(50));
+  const int32_t peak_200 = peak_of(BuildTurnChimeWav(200));
+  const int32_t peak_over = peak_of(BuildTurnChimeWav(999));
+  CHECK(peak_0 == 0);
+  CHECK(peak_neg == 0);
+  CHECK(peak_50 > 0 && peak_50 < peak_100);
+  CHECK(std::abs(peak_50 * 2 - peak_100) <= 4);
+  CHECK(peak_200 > peak_100 && peak_200 < 32767);
+  CHECK(std::abs(peak_200 - peak_100 * 2) <= 4);
+  CHECK(peak_over == peak_200);
 }
 
 void TestShouldNotifyChallengerTurn() {

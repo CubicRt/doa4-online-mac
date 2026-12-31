@@ -112,6 +112,7 @@
 #include "doa4_lagtrace.h"
 #include "doa4_age_sync.h"
 #include "doa4_language.h"
+#include "doa4_motto.h"
 #include "retail/rpo_max_ping_hooks.h"
 #include "doa4_lowmem.h"
 #include "doa4_alpha_colours.h"
@@ -1971,6 +1972,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::easy_lb::SetStorageDir(UserData());
     doa4::ta_tag_all::SetLocalPlayerName(rex::cvar::Query<std::string>("doa4_player_name"));
     doa4::ta_tag_all::InstallLocalNameHook();
+    doa4::motto::SetLocalMotto(rex::cvar::Query<std::string>("doa4_motto"));
     const bool skip_intro = rex::cvar::Query<bool>("doa4_skip_intro");
     doa4::intro_skip::Arm(skip_intro);
     REXLOG_INFO("[doa4][INTRO] skip the intro: {} (doa4_skip_intro at start-up){}", skip_intro ? "on" : "off",
@@ -3667,7 +3669,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const bool turn_ping_taken = doa4::rpo::ready::TakeChallengerTurnNotification();
     if (doa4::rpo::ready::ShouldNotifyChallengerTurn(turn_ping_taken, ready_hud.mode, HasUIWindow(),
                                                      rex::cvar::Query<bool>("doa4_ready_turn_ping"))) {
-      doa4::rpo::ready::NotifyChallengerTurn(OwnerWindow());
+      doa4::rpo::ready::NotifyChallengerTurn(OwnerWindow(), rex::cvar::Query<int32_t>("doa4_ready_turn_ping_volume"));
       REXLOG_INFO("[doa4][RPO] ready: challenger turn notification pinged");
     }
     const bool friend_toast_now = !doa4::rpo::live::CurrentFriendToast().empty();
@@ -4721,7 +4723,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       return extras_copies_at_start_.load(std::memory_order_acquire);
     };
     host.rpo_in_room = [] { return doa4::rpo::live::CurrentSid() != 0; };
-    host.on_extra_costume_toggled = [this] { PublishRpoLocalCatalog(); };
+    host.on_extra_costume_toggled = [this] {
+      RebuildLocalCostumeFilterCatalog();
+      PublishRpoLocalCatalog();
+    };
+    host.on_random_select_accessories_toggled = [this] { PublishRpoLocalCatalog(); };
     host.patcher = &patcher_;
     host.protect = protect_;
     host.suits_summary = suits_status_.Summary();
@@ -5680,6 +5686,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       }();
   std::array<uint32_t, doa4::rpo::catalog::kCharCount> rpo_image_records_{};
   std::vector<doa4::rpo::gate::LocalAppliedItem> rpo_applied_items_;
+  std::vector<bool> rpo_applied_takes_accessories_;
   bool rpo_extras_installed_ = false;
   doa4::tweaks::TweakPatcher patcher_;
   doa4::suits::ImportStatus suits_status_;
@@ -6348,7 +6355,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           if (suit_keys.count(a.key) && a.variants > 1) {
             dims_by_char[int(a.character)].push_back({int(a.model), doa4::doa2u_select::Dims{1, int(a.variants), 0, true}});
             policies_by_char[int(a.character)].push_back(
-                {int(a.model), doa4::random_costume_slot::PartsPolicy{doa4::random_costume_slot::PartsKind::kHairstyle,
+                {int(a.model), doa4::random_costume_slot::PartsPolicy{doa4::random_costume_slot::PartsKind::kColor,
                                                                      uint8_t(a.variants), 1, 0}});
           }
         }
@@ -6486,6 +6493,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
       flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
     }
+    flags.random_select_accessories = rex::cvar::Query<bool>("doa4_random_select_accessories");
     cat::Catalog local_cat = doa4::rpo::gate::BuildLocalCatalog(*retail_max, flags, rpo_applied_items_);
     std::vector<uint8_t> encoded = cat::Encode(local_cat);
     if (!local_cat.entries.empty() && encoded.empty()) {
@@ -6497,8 +6505,48 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const size_t entry_count = local_cat.entries.size();
     const size_t encoded_bytes = encoded.size();
     doa4::rpo::live::SetLocalCatalogIndex(std::move(idx), std::move(encoded));
-    REXLOG_INFO("[doa4][RPO] local catalog published: {} entries, {} bytes (opera_copies={}, kimonos_copies={})",
-                entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies);
+    REXLOG_INFO("[doa4][RPO] local catalog published: {} entries, {} bytes (opera_copies={}, kimonos_copies={}, rnd_acc={})",
+                entry_count, encoded_bytes, facts.helena_opera_copies, facts.kokoro_kimonos_copies,
+                flags.random_select_accessories);
+  }
+
+  // Rebuilds the offline Costume Set Filter catalog whenever an Extras costume box toggles so shifted costume indices
+  // on Helena / Kokoro / Christie keep their exact category and TakesAccessories flags.
+  void RebuildLocalCostumeFilterCatalog() {
+    if (rpo_applied_items_.empty()) return;
+    doa4::rpo::gate::RetailMax rm;
+    rm.count = doa4::rpo::catalog::kCharCount;
+    std::array<uint8_t, doa4::rpo::catalog::kCharCount> rm_bytes{};
+    for (uint8_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) {
+      rm.by_character[c] = doa4::random_costume_slot::RetailMaxOf(c);
+      rm_bytes[c] = rm.by_character[c];
+    }
+    doa4::rpo::gate::LocalExtrasFlags flags;
+    if (guest_ready_ && patcher_.captured()) {
+      flags.helena_opera = patcher_.IsOn(guest_, doa4::tweaks::kHelenaOpera);
+      flags.kokoro_kimonos = patcher_.IsOn(guest_, doa4::tweaks::kKokoroKimonos);
+      flags.christie_costume = patcher_.IsOn(guest_, doa4::tweaks::kChristieCostume);
+    } else {
+      flags.helena_opera = rex::cvar::Query<bool>("doa4_helena_opera");
+      flags.kokoro_kimonos = rex::cvar::Query<bool>("doa4_kokoro_kimonos");
+      flags.christie_costume = rex::cvar::Query<bool>("doa4_christie_costume");
+    }
+    const doa4::rpo::catalog::Catalog local_cat =
+        doa4::rpo::gate::BuildLocalCatalog(rm, flags, rpo_applied_items_);
+    doa4::costume_filter::Catalog rebuilt = doa4::costume_filter::BuildCatalogFromRpo(&local_cat, rm_bytes);
+    for (const doa4::rpo::catalog::CatalogEntry& e : local_cat.entries) {
+      if (e.kind == doa4::rpo::catalog::EntryKind::kRetailAddition || e.character >= doa4::costume_filter::kCharCount) {
+        continue;
+      }
+      for (size_t i = 0; i < rpo_applied_items_.size() && i < rpo_applied_takes_accessories_.size(); ++i) {
+        if (rpo_applied_items_[i].character == e.character && rpo_applied_items_[i].model == e.first_model) {
+          auto& acc_vec = rebuilt.accessories[size_t(e.character)];
+          if (e.costume_index < acc_vec.size()) acc_vec[e.costume_index] = rpo_applied_takes_accessories_[i];
+          break;
+        }
+      }
+    }
+    doa4::costume_filter::SetCatalog(std::move(rebuilt));
   }
 
   doa4::acc::BaseFileResolver MakeAccBaseFileResolver(
@@ -7013,6 +7061,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4::doa2u_select::ClearOutfits();  // DOA2U Task 7: filled below from this call's Apply only
     doa4::random_costume_slot::ClearLocalPolicies();
     doa4::costume_filter::ClearCatalog();
+    rpo_applied_items_.clear();
+    rpo_applied_takes_accessories_.clear();
     if (!extras.empty()) {
       const doa4::costumes::ApplyResult applied = doa4::costumes::ApplyExcept(
           guest_, alloc, extras, split_refused, doa4::costumes::kMaxCostumesLimit, /*bounded_records=*/true,
@@ -7042,11 +7092,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (!vanilla) {
         doa4::costume_filter::SetCatalog(doa4::costume_filter::BuildCatalogFromApply(
             max_before, applied.applied, applied_rows, layout.list));
-        if (doa4::costume_filter::AnyFilteredCharacters()) {
-          doa4::costume_filter::SetOverlayVisibilityCallback([this](bool want) {
-            PostToUI([this, want] { SetCostumeFilterOverlay(want); });
-          });
-        }
         if (doa4::acc::RuntimeLoaded()) {
           doa4::acc_overlay::SetOverlayVisibilityCallback([this](bool) {
             PostToUI([this] { SetAccOverlay(doa4::acc_overlay::AnyPanelVisible()); });
@@ -7131,7 +7176,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       guard = applied.guard;
       applied_records = applied.applied;  // Task 21
       rpo_applied_items_.clear();
+      rpo_applied_takes_accessories_.clear();
       rpo_applied_items_.reserve(applied.applied.size());
+      rpo_applied_takes_accessories_.reserve(applied.applied.size());
       for (size_t j = 0; j < applied.applied.size() && j < applied_rows.size(); ++j) {
         const size_t k = applied_rows[j];
         if (k >= layout.list.size()) continue;
@@ -7142,6 +7189,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
         item.costume = a.costume;
         item.model = a.model;
         item.replaced = a.replaced;
+        item.category = doa4::costume_filter::ToRpoEntryCategory(doa4::costume_filter::CategoryForEntry(e));
         if (e.outfit) {
           item.underwear = uint8_t(e.outfit->underwear);
           item.rows = uint8_t(e.outfit->parts.size());
@@ -7154,6 +7202,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
           item.identity = e.costume.identity;
         }
         rpo_applied_items_.push_back(item);
+        rpo_applied_takes_accessories_.push_back(doa4::costume_filter::TakesAccessoriesForEntry(e));
       }
       // Ruling C15: every library costume in the tables is counted in the suit counts (g_suit_costumes gets the same
       // array), read back from the installed counts. Ruling C77: per character the retail maximum, the colour slots and
@@ -7194,8 +7243,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // Task 5: capture startup facts and publish this PC's costume catalog + remote DOA2U dims provider before OnlineStart.
     rpo_extras_installed_ = extras_installed;
     for (size_t c = 0; c < doa4::rpo::catalog::kCharCount; ++c) rpo_image_records_[c] = bounded_image_records[c];
+    // Always register the Costume Set Filter overlay callback in lobby processes (even vanilla / 0-import) so remote
+    // peers' set filter badges render cleanly during DOA ONLINE shared select.
+    doa4::costume_filter::SetOverlayVisibilityCallback([this](bool want) {
+      PostToUI([this, want] { SetCostumeFilterOverlay(want); });
+    });
     PublishRpoLocalCatalog();
-    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) doa4::suits::InstallRpoRemoteDimsProvider(guest_);
+    if (doa4::rp::Get().mode == doa4::rp::Mode::kOnline) {
+      doa4::suits::InstallRpoRemoteDimsProvider(guest_);
+      doa4::suits::InstallRpoCostumeFilterProvider(guest_);
+    }
     // The final guard state: Apply's counts (else the image's), and every model whose body files are empty slots in the
     // archives as the game reads them (the installed overlays, the second table's rows).
     const std::string guard_note = doa4::suits::MarkEmptySlots(&guard, guest_, game_root, installed);

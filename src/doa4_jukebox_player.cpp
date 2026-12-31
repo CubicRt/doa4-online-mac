@@ -175,6 +175,35 @@ float Doa4XsbVolumeToLinear(uint8_t xsb_vol) noexcept {
   return kBankRec0BgmVol * kCategoryScale * (kXactCurveScale * u * u);
 }
 
+bool IsEmptyTrailingXma1Packet(std::span<const uint8_t> pkt) noexcept {
+  if (pkt.size() != kXmaPacketSize) return false;
+  const uint32_t hdr = (uint32_t(pkt[0]) << 24) | (uint32_t(pkt[1]) << 16) |
+                       (uint32_t(pkt[2]) << 8) | uint32_t(pkt[3]);
+  const uint32_t skip_bits = (hdr >> 11) & 0x7FFFu;
+  return skip_bits > (kXmaPacketSize * 8u - 32u);
+}
+
+void EmitTrimmedXwbFrames(const float* src, size_t frames, uint32_t channels, uint32_t duration_samples,
+                          uint32_t& skip_remaining, uint64_t& emitted_frames,
+                          std::vector<float>& raw_stereo, size_t& out_frames) {
+  if (!src || frames == 0u || channels == 0u) return;
+  const size_t skip = std::min<size_t>(frames, skip_remaining);
+  skip_remaining -= static_cast<uint32_t>(skip);
+  size_t avail = frames - skip;
+  if (duration_samples > 0u) {
+    if (emitted_frames >= duration_samples) {
+      avail = 0u;
+    } else {
+      avail = std::min<size_t>(avail, static_cast<size_t>(duration_samples - emitted_frames));
+    }
+  }
+  if (avail > 0u) {
+    AppendAsStereo(src + skip * channels, avail, channels, raw_stereo);
+    emitted_frames += avail;
+    out_frames += avail;
+  }
+}
+
 bool SplitOversizedXma1Packet(std::span<const uint8_t> pkt,
                               std::vector<std::vector<uint8_t>>& out_subpackets) {
   out_subpackets.clear();
@@ -1035,6 +1064,9 @@ bool JukeboxPlayer::OpenDoa4Xwb(const TrackInfo& track, const fs::path& game_roo
 
   xwb_file_ = std::move(ifs);
   xwb_wave_pos_ = 0u;
+  xwb_skip_remaining_ = first.duration_samples > 0u ? kXma1PrimingSamples : 0u;
+  xwb_emitted_frames_ = 0u;
+  xwb_eof_drained_ = false;
   src_sample_rate_ = first.sample_rate;
   src_channels_ = first.channels;
   io_buf_.resize(kXmaPacketSize);
@@ -1106,6 +1138,9 @@ void JukeboxPlayer::CloseCurrentTrack() {
   xwb_has_intro_ = false;
   xwb_in_intro_ = false;
   xwb_wave_pos_ = 0u;
+  xwb_skip_remaining_ = 0u;
+  xwb_emitted_frames_ = 0u;
+  xwb_eof_drained_ = false;
   xma_dec_ = rex::apu::XmaStreamDecoder{};
 
   adx_dec_.Close();
@@ -1129,12 +1164,28 @@ void JukeboxPlayer::CloseCurrentTrack() {
 bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_frames) {
   raw_stereo.clear();
   out_frames = 0u;
-  for (int guard = 0; guard < 16; ++guard) {
+  for (int guard = 0; guard < 32; ++guard) {
     const XwbWaveSpan& cur = xwb_in_intro_ ? xwb_intro_ : xwb_loop_;
-    if (xwb_wave_pos_ >= cur.length) {
+    const bool reached_dur = cur.duration_samples > 0u && xwb_emitted_frames_ >= cur.duration_samples;
+    if (xwb_wave_pos_ >= cur.length || reached_dur) {
+      if (!reached_dur && !xwb_eof_drained_) {
+        xwb_eof_drained_ = true;
+        decode_scratch_.clear();
+        xma_dec_.DrainEof(decode_scratch_);
+        if (!decode_scratch_.empty() && cur.channels > 0u) {
+          const size_t frames = decode_scratch_.size() / cur.channels;
+          EmitTrimmedXwbFrames(decode_scratch_.data(), frames, cur.channels, cur.duration_samples,
+                               xwb_skip_remaining_, xwb_emitted_frames_, raw_stereo, out_frames);
+          if (out_frames > 0u) return true;
+        }
+        continue;
+      }
       if (xwb_in_intro_) {
         xwb_in_intro_ = false;
         xwb_wave_pos_ = 0u;
+        xwb_emitted_frames_ = 0u;
+        xwb_eof_drained_ = false;
+        xwb_skip_remaining_ = xwb_loop_.duration_samples > 0u ? kXma1PrimingSamples : 0u;
         if (xwb_intro_.sample_rate != xwb_loop_.sample_rate ||
             xwb_intro_.channels != xwb_loop_.channels) {
           rex::apu::XmaFormat fmt;
@@ -1151,6 +1202,9 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
         }
       } else {
         xwb_wave_pos_ = 0u;
+        xwb_emitted_frames_ = 0u;
+        xwb_eof_drained_ = false;
+        xwb_skip_remaining_ = xwb_loop_.duration_samples > 0u ? kXma1PrimingSamples : 0u;
         xma_dec_.Reset();
       }
       continue;
@@ -1166,8 +1220,14 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
     }
     xwb_wave_pos_ += want;
 
-    decode_scratch_.clear();
     const std::span<const uint8_t> pkt_span(io_buf_.data(), want);
+    // Skip empty continuation trailer packets (skip_bits > 16352, e.g. 0x4000 at wave end) so FFmpeg
+    // does not error and discard buffered samples before DrainEof().
+    if (xwb_wave_pos_ >= active.length && IsEmptyTrailingXma1Packet(pkt_span)) {
+      continue;
+    }
+
+    decode_scratch_.clear();
     bool dec_ok = true;
     std::vector<std::vector<uint8_t>> subpackets;
     if (want == kXmaPacketSize && active.channels <= 2u &&
@@ -1188,11 +1248,9 @@ bool JukeboxPlayer::DecodeXwbChunk(std::vector<float>& raw_stereo, size_t& out_f
     }
     if (!decode_scratch_.empty() && active.channels > 0u) {
       const size_t frames = decode_scratch_.size() / active.channels;
-      if (frames > 0u) {
-        AppendAsStereo(decode_scratch_.data(), frames, active.channels, raw_stereo);
-        out_frames = frames;
-        return true;
-      }
+      EmitTrimmedXwbFrames(decode_scratch_.data(), frames, active.channels, active.duration_samples,
+                           xwb_skip_remaining_, xwb_emitted_frames_, raw_stereo, out_frames);
+      if (out_frames > 0u) return true;
     }
   }
   return false;

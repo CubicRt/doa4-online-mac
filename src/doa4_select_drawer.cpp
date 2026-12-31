@@ -262,10 +262,11 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
   const uint32_t character = rex::memory::load<uint8_t>(base + select + sel::kCharacterOffset);
   const uint32_t actual_count =
       random_slot ? doa4::random_costume_slot::ActualCountFromList(count) : count;
-  const bool can_filter = player_idx >= 0 && !open && cf::AnyFilteredCharacters() &&
+  const auto slot_cat = cf::CatalogForPlayer(player_idx);
+  const bool can_filter = player_idx >= 0 && !open && cf::AnyFilteredCharactersOrRemote() &&
                           character < doa4::costumes::kCharCount &&
                           doa4_costume_filter_slot_allowed(base, player_idx) &&
-                          cf::LiveCatalog().HasMultipleCategories(int(character), actual_count);
+                          slot_cat->HasMultipleCategories(int(character), actual_count);
   const bool random_blocked = random_slot && !open && player_idx >= 0 && character < doa4::costumes::kCharCount &&
                               doa4_costume_filter_random_blocked(ctx, base, select, player_idx, int(character));
   if (can_filter) {
@@ -275,9 +276,9 @@ uint32_t Begin(PPCContext& __restrict ctx, uint8_t* base, Window& window) {
     PublishLiveBadge(ctx, base, select, player_idx, in_state2, cat);
     if (cat != cf::Category::kAll) {
       const uint32_t filtered_count =
-          cf::LiveCatalog().FilteredListCount(int(character), actual_count, cat, random_slot);
+          slot_cat->FilteredListCount(int(character), actual_count, cat, random_slot);
       const uint32_t filtered_cursor =
-          cf::LiveCatalog().RealToFilteredRow(int(character), actual_count, count, cat, random_slot, cursor);
+          slot_cat->RealToFilteredRow(int(character), actual_count, count, cat, random_slot, cursor);
       const uint32_t prev_f = known ? g_filter_previous[player].load(std::memory_order_relaxed) : 0u;
       const sw::ListView view = sw::ListWindow(false, 0, 0, 0, filtered_cursor, filtered_count, prev_f);
       window.first = view.first;

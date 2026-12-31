@@ -1096,6 +1096,53 @@ void TestPairStepFor() {
   }
 }
 
+void TestTagKnockoffHelpers() {
+  for (int slot = 0; slot < 4; ++slot) {
+    const uint32_t base = acc::kModelFighterRecordsAddr + uint32_t(slot) * acc::kModelFighterRecordStride;
+    for (uint32_t i = 0; i < acc::kModelLoosePartMaxCount; ++i) {
+      const uint32_t part = base + acc::kModelLoosePartsOffset + i * acc::kModelLoosePartStride;
+      const auto got = acc::TagKnockoffModelSlot(part);
+      CK(got.has_value() && *got == slot);
+    }
+    // Addresses inside the model record outside loose parts return nullopt.
+    CK(!acc::TagKnockoffModelSlot(base).has_value());
+    CK(!acc::TagKnockoffModelSlot(base + acc::kModelLoosePartsOffset - 1u).has_value());
+    CK(!acc::TagKnockoffModelSlot(base + acc::kModelLoosePartsOffset +
+                                  acc::kModelLoosePartMaxCount * acc::kModelLoosePartStride).has_value());
+  }
+  // Out-of-bounds slots rejected.
+  CK(!acc::TagKnockoffModelSlot(acc::kModelFighterRecordsAddr - 4u).has_value());
+  CK(!acc::TagKnockoffModelSlot(acc::kModelFighterRecordsAddr + 4u * acc::kModelFighterRecordStride +
+                                acc::kModelLoosePartsOffset).has_value());
+
+  // Only desc_kind == 1 in Tag mode with offline active DOAX2 accessories on the slot is restored.
+  CK(acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(0u, true, true, false, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(4u, true, true, false, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(5u, true, true, false, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, false, true, false, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, false, false, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, true, true, true));
+  CK(!acc::ShouldRestoreTagKnockoffKind(1u, true, true, false, false));
+
+  // Partner OOB guard masks kind=1 only for fighterIndex >= 2.
+  CK(!acc::ShouldMaskPartnerLoosePartKind(0u, 1u));
+  CK(!acc::ShouldMaskPartnerLoosePartKind(1u, 1u));
+  CK(acc::ShouldMaskPartnerLoosePartKind(2u, 1u));
+  CK(acc::ShouldMaskPartnerLoosePartKind(3u, 1u));
+  CK(!acc::ShouldMaskPartnerLoosePartKind(2u, 0u));
+  CK(!acc::ShouldMaskPartnerLoosePartKind(2u, 5u));
+
+  // Mid-fight tag partner reset return addresses vs intro/victory script (0x8237FDB8).
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnStandingTagOut));
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnGenericTagThrow));
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnPairTagThrow));
+  CK(acc::IsMidFightTagPartnerResetReturn(acc::kTagResetReturnReplay));
+  CK(!acc::IsMidFightTagPartnerResetReturn(0x8237FDB8u));
+  CK(acc::TagPartnerRecordAddr(1u) == acc::kTagPartnerRecordOddAddr);
+  CK(acc::TagPartnerRecordAddr(0u) == acc::kTagPartnerRecordEvenAddr);
+}
+
 int main() {
   TestDynamicMemorySource();
   TestMissingAndInvalidFolder();
@@ -1104,6 +1151,7 @@ int main() {
   TestPostUnlockRaceInResolveDynamicPair();
   TestGuestLoadedSlotReloadChecks();
   TestPairStepFor();
+  TestTagKnockoffHelpers();
   if (g_failures == 0) {
     std::printf("PASSED: %d checks, 0 failures\n", g_checks);
     return 0;

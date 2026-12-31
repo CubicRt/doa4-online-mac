@@ -231,7 +231,9 @@ void NoteChallengerTurn() { g_turn_notify_pending.store(true, std::memory_order_
 
 bool TakeChallengerTurnNotification() { return g_turn_notify_pending.exchange(false, std::memory_order_acq_rel); }
 
-std::vector<uint8_t> BuildTurnChimeWav() {
+std::vector<uint8_t> BuildTurnChimeWav(int volume_percent) {
+  const int clamped_pct = ClampTurnChimeVolumePercent(volume_percent);
+  const double gain = 0.30 * (static_cast<double>(clamped_pct) / 100.0);
   constexpr uint32_t kRate = kTurnChimeSampleRate;
   constexpr uint32_t kTotalMs = 360u;
   constexpr uint32_t kSamples = (kRate * kTotalMs) / 1000u;
@@ -288,7 +290,7 @@ std::vector<uint8_t> BuildTurnChimeWav() {
     } else if (t >= 0.175) {
       sample = synth_note(t - 0.175, 0.185, 1046.50, 11.0);
     }
-    const double scaled = std::clamp(sample * 0.30, -1.0, 1.0);
+    const double scaled = std::clamp(sample * gain, -1.0, 1.0);
     const int16_t pcm = static_cast<int16_t>(std::lround(scaled * 32767.0));
     push_u16(static_cast<uint16_t>(pcm));
   }

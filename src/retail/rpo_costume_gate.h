@@ -206,11 +206,13 @@ struct LocalAppliedItem {
   uint8_t rows = 1;
   std::array<uint8_t, 20> identity{};
   uint8_t default_row = 0;
+  catalog::EntryCategory category = catalog::EntryCategory::kCustom;
 };
 struct LocalExtrasFlags {
   bool helena_opera = false;
   bool kokoro_kimonos = false;
   bool christie_costume = false;
+  bool random_select_accessories = false;
 };
 catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
                                    std::span<const LocalAppliedItem> applied);

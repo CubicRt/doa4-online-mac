@@ -8,6 +8,8 @@
 #include <random>
 #include <utility>
 
+#include "../doa4_random_costume.h"
+
 namespace doa4::rpo::gate {
 
 namespace {
@@ -388,6 +390,7 @@ int MemberForSelectSlot(int slot, bool is_tag, bool swap, bool team0_two_players
 catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtrasFlags& extras,
                                    std::span<const LocalAppliedItem> applied) {
   catalog::Catalog out;
+  out.random_select_accessories = extras.random_select_accessories;
   const uint8_t limit = std::min<uint8_t>(retail_max.count, catalog::kCharCount);
   for (uint8_t c = 0; c < limit; ++c) {
     // 1. Replacing custom entries keep their original retail slot index.
@@ -397,6 +400,7 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
       catalog::CatalogEntry e;
       e.character = c;
       e.kind = catalog::EntryKind::kCustomReplaced;
+      e.category = item.category;
       e.costume_index = uint8_t(item.costume);
       e.first_model = uint8_t(item.model);
       e.underwear = 1;
@@ -439,6 +443,7 @@ catalog::Catalog BuildLocalCatalog(const RetailMax& retail_max, const LocalExtra
       catalog::CatalogEntry e;
       e.character = c;
       e.kind = catalog::EntryKind::kCustomAppended;
+      e.category = item.category;
       e.costume_index = uint8_t(next_costume++);
       e.first_model = uint8_t(item.model);
       e.underwear = u;
@@ -472,6 +477,17 @@ FixedPick RoomRandomPick(const RetailSelect& s, const RetailMax& max, const cata
     if (c >= max.count || c >= kMaxCharacters) continue;
     const uint8_t count = catalog::TotalCountFor(cat, c, max.by_character[c]);
     if (count == 0) continue;
+    if (cat != nullptr && random_costume::IsDoax2CappedCharacter(c)) {
+      const uint32_t costume = random_costume::PickWeightedIndex(
+          c, count,
+          [cat, c](uint32_t cos) {
+            const catalog::CatalogEntry* e = catalog::FindByCostume(*cat, c, uint8_t(cos));
+            return e != nullptr && e->kind != catalog::EntryKind::kRetailAddition &&
+                   e->category == catalog::EntryCategory::kDoax2;
+          },
+          draw);
+      return {c, costume};
+    }
     return {c, (draw() & 0x7FFFFFFFu) % count};
   }
   return {5, 0};

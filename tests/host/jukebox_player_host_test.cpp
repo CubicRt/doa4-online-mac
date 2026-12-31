@@ -942,6 +942,49 @@ void TestOpusPlaybackAndTiming(const fs::path& tmp) {
   player.Shutdown();
 }
 
+void TestXwbGaplessHelpers() {
+  // Empty trailing continuation packet (e.g., bgm_select intro Wave 40 pkt 6: 0x62000000 -> skip_bits=16384).
+  std::vector<uint8_t> pkt(2048u, 0u);
+  pkt[0] = 0x62u;
+  CHECK(IsEmptyTrailingXma1Packet(pkt));
+  // Normal packet (skip_bits = 0) is NOT an empty trailer.
+  pkt[0] = 0x08u;
+  CHECK(!IsEmptyTrailingXma1Packet(pkt));
+  // Short packet rejected.
+  CHECK(!IsEmptyTrailingXma1Packet(std::span<const uint8_t>(pkt.data(), 100u)));
+
+  // Priming skip (384 frames) + duration_samples trim across chunks.
+  uint32_t skip_rem = kXma1PrimingSamples;
+  uint64_t emitted = 0u;
+  std::vector<float> out;
+  size_t out_frames = 0u;
+  std::vector<float> chunk1(512u * 2u);
+  for (size_t i = 0; i < 512u; ++i) {
+    chunk1[i * 2u + 0u] = float(i);
+    chunk1[i * 2u + 1u] = -float(i);
+  }
+  EmitTrimmedXwbFrames(chunk1.data(), 512u, 2u, 200u, skip_rem, emitted, out, out_frames);
+  CHECK(skip_rem == 0u);
+  CHECK(emitted == 128u);
+  CHECK(out_frames == 128u);
+  CHECK(out.size() == 128u * 2u);
+  CHECK(out[0] == 384.0f && out[1] == -384.0f);
+
+  // Second chunk trims strictly at duration_samples = 200 (keeps only 72 more frames).
+  out.clear();
+  out_frames = 0u;
+  EmitTrimmedXwbFrames(chunk1.data(), 512u, 2u, 200u, skip_rem, emitted, out, out_frames);
+  CHECK(emitted == 200u);
+  CHECK(out_frames == 72u);
+  CHECK(out.size() == 72u * 2u);
+
+  // Subsequent chunks emit nothing once duration_samples reached.
+  out.clear();
+  out_frames = 0u;
+  EmitTrimmedXwbFrames(chunk1.data(), 512u, 2u, 200u, skip_rem, emitted, out, out_frames);
+  CHECK(out_frames == 0u && out.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -957,6 +1000,7 @@ int main() {
   TestImportAfterSwapRaii(tmp);
   TestPlaybackTiming(tmp);
   TestSplitOversizedXma1Packet();
+  TestXwbGaplessHelpers();
   TestOpusPlaybackAndTiming(tmp);
 
   fs::remove_all(tmp, ec);

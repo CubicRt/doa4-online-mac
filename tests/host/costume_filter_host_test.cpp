@@ -703,16 +703,58 @@ void TestSingleCostumeRandomBlockedByOpponent() {
 }
 
 void TestSlotFilterAllowedSharedRoomSelect() {
-  // Offline play and DOA ONLINE Mode 3 private select (in_shared_room_select == false) allow players 0..3.
+  // Offline play, Mode 3 private select, and DOA ONLINE shared room select all allow players 0..3
+  // (shared room select simulates both local and remote slots in lockstep using each owner's v3 catalog).
   for (int p = 0; p < kPlayers; ++p) {
     CHECK(SlotFilterAllowed(p, /*in_shared_room_select=*/false));
-    // DOA ONLINE shared room select disables filtering for ALL slots (local and remote) to prevent cursor divergence.
-    CHECK(!SlotFilterAllowed(p, /*in_shared_room_select=*/true));
+    CHECK(SlotFilterAllowed(p, /*in_shared_room_select=*/true));
   }
   CHECK(!SlotFilterAllowed(-1, false));
   CHECK(!SlotFilterAllowed(kPlayers, false));
   CHECK(!SlotFilterAllowed(-1, true));
   CHECK(!SlotFilterAllowed(kPlayers, true));
+}
+
+void TestBuildCatalogFromRpoAndSlotProvider() {
+  namespace rcat = doa4::rpo::catalog;
+  CHECK(ToRpoEntryCategory(Category::kDoa2u) == rcat::EntryCategory::kDoa2u);
+  CHECK(ToRpoEntryCategory(Category::kDoa3) == rcat::EntryCategory::kDoa3);
+  CHECK(ToRpoEntryCategory(Category::kDoax2) == rcat::EntryCategory::kDoax2);
+  CHECK(ToRpoEntryCategory(Category::kCustom) == rcat::EntryCategory::kCustom);
+  CHECK(CategoryFromRpoEntry(rcat::EntryKind::kRetailAddition, rcat::EntryCategory::kDoa2u) == Category::kDoa4);
+  CHECK(CategoryFromRpoEntry(rcat::EntryKind::kCustomAppended, rcat::EntryCategory::kDoax2) == Category::kDoax2);
+  CHECK(CategoryFromRpoEntry(rcat::EntryKind::kCustomReplaced, rcat::EntryCategory::kCustom) == Category::kCustom);
+
+  std::array<uint8_t, rcat::kCharCount> rmax{};
+  rmax.fill(5);
+  rcat::Catalog peer;
+  peer.entries.push_back({7, rcat::EntryKind::kRetailAddition, 5, 3, 1, 1, {}, 3, 0, rcat::EntryCategory::kDoa2u});
+  peer.entries.push_back({7, rcat::EntryKind::kCustomAppended, 6, 20, 1, 4, {}, 0, 0, rcat::EntryCategory::kDoax2});
+  peer.entries.push_back({7, rcat::EntryKind::kCustomAppended, 7, 24, 2, 2, {}, 0, 0, rcat::EntryCategory::kDoa2u});
+  peer.entries.push_back({16, rcat::EntryKind::kCustomReplaced, 1, 2, 1, 1, {}, 0, 0, rcat::EntryCategory::kCustom});
+
+  const Catalog built = BuildCatalogFromRpo(&peer, rmax);
+  CHECK(built.any_multi_category);
+  CHECK(built.OwnerOf(7, 0) == Category::kDoa4);
+  CHECK(built.OwnerOf(7, 5) == Category::kDoa4);  // kRetailAddition -> DOA4
+  CHECK(built.OwnerOf(7, 6) == Category::kDoax2);
+  CHECK(built.OwnerOf(7, 7) == Category::kDoa2u);
+  CHECK(built.OwnerOf(16, 1) == Category::kCustom);
+  CHECK(!built.TakesAccessories(7, 6));  // online RPO catalog never enables DOAX2 accessories
+
+  // Vanilla local catalog + remote provider -> AnyFilteredCharactersOrRemote() is true and CatalogForPlayer(1) overrides.
+  ClearCatalog();
+  CHECK(!AnyFilteredCharacters());
+  CHECK(!AnyFilteredCharactersOrRemote());
+  auto remote_sp = std::make_shared<const Catalog>(built);
+  SetSlotCatalogProvider(
+      [remote_sp](int player) -> std::shared_ptr<const Catalog> { return player == 1 ? remote_sp : nullptr; },
+      [] { return true; });
+  CHECK(AnyFilteredCharactersOrRemote());
+  CHECK(CatalogForPlayer(1)->OwnerOf(7, 6) == Category::kDoax2);
+  CHECK(CatalogForPlayer(0)->OwnerOf(7, 6) == Category::kDoa4);  // falls back to LiveCatalog()
+  ClearSlotCatalogProvider();
+  CHECK(!AnyFilteredCharactersOrRemote());
 }
 
 }  // namespace
@@ -733,6 +775,7 @@ int main() {
   TestCursorBelongsToCategoryAndDesyncRecovery();
   TestSingleCostumeRandomBlockedByOpponent();
   TestSlotFilterAllowedSharedRoomSelect();
+  TestBuildCatalogFromRpoAndSlotProvider();
 
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
