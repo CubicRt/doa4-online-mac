@@ -63,13 +63,15 @@ float GuestPwlGammaToLinear(float g) {
 
 float GuestApplySign(float v, uint sign_mode, bool signed_int) {
   float result = v;
-  if (sign_mode == 1u && signed_int) {
-    float b = v * 255.0;
-    result = (v >= 0.5) ? max((b - 256.0) / 127.0, -1.0) : (b / 127.0);
-  } else if (sign_mode == 2u) {
-    result = v * 2.0 - 1.0;
-  } else if (sign_mode == 3u) {
-    result = GuestPwlGammaToLinear(v);
+  if (sign_mode != 0u) {
+    if (sign_mode == 2u) {
+      result = v * 2.0 - 1.0;
+    } else if (sign_mode == 3u) {
+      result = GuestPwlGammaToLinear(v);
+    } else if (sign_mode == 1u && signed_int) {
+      float b = v * 255.0;
+      result = (v >= 0.5) ? max((b - 256.0) / 127.0, -1.0) : (b / 127.0);
+    }
   }
   return result;
 }
@@ -88,11 +90,14 @@ vec4 GuestApplyTexSwiz(vec4 v, uvec4 swiz_pack) {
   vec4 r = v;
   uint packed = swiz_pack.x;
   if ((packed & 0x100000u) != 0u) {
-    vec4 sw = vec4(
-        GuestSelectChannel(v, (packed >> 0u) & 7u),
-        GuestSelectChannel(v, (packed >> 3u) & 7u),
-        GuestSelectChannel(v, (packed >> 6u) & 7u),
-        GuestSelectChannel(v, (packed >> 9u) & 7u));
+    vec4 sw = v;
+    if ((packed & 0xFFFu) != 0x688u) {
+      sw = vec4(
+          GuestSelectChannel(v, (packed >> 0u) & 7u),
+          GuestSelectChannel(v, (packed >> 3u) & 7u),
+          GuestSelectChannel(v, (packed >> 6u) & 7u),
+          GuestSelectChannel(v, (packed >> 9u) & 7u));
+    }
     r = sw;
     if ((packed & 0xFF000u) != 0u) {
       bool signed_int = (packed & 0x200000u) != 0u;

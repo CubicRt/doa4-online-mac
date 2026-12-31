@@ -2842,6 +2842,46 @@ void TestPendingNativeFrameQueueSwapOrdinal() {
   CHECK(drained.back().swap_ordinal == 77u);
 }
 
+void TestDepthFormatFallbackAndSwizzleFastPath() {
+  using doa4::native_render::ChooseNativeDepthFormat;
+  using doa4::native_render::IsIdentityUnsignedTexSwizzle;
+  using doa4::native_render::kIdentityTexSwizzleMask;
+  using doa4::native_render::kXenosDepthBiasFloat32Factor;
+  using doa4::native_render::NativeDepthFormatKind;
+  using doa4::native_render::PackPsTexExpAdjustBits;
+  using doa4::native_render::ScaleXenosDepthBiasConstantForFormat;
+
+  CHECK(ChooseNativeDepthFormat(true, true) == NativeDepthFormatKind::kD24UnormS8);
+  CHECK(ChooseNativeDepthFormat(true, false) == NativeDepthFormatKind::kD24UnormS8);
+  CHECK(ChooseNativeDepthFormat(false, true) == NativeDepthFormatKind::kD32FloatS8);
+  CHECK(ChooseNativeDepthFormat(false, false) == NativeDepthFormatKind::kD24UnormS8);
+
+  CHECK(ScaleXenosDepthBiasConstantForFormat(0.0f, NativeDepthFormatKind::kD24UnormS8) == 0.0f);
+  CHECK(ScaleXenosDepthBiasConstantForFormat(0.0f, NativeDepthFormatKind::kD32FloatS8) == 0.0f);
+  const float d24_bias =
+      ScaleXenosDepthBiasConstantForFormat(-1.0e-5f, NativeDepthFormatKind::kD24UnormS8);
+  const float d32_bias =
+      ScaleXenosDepthBiasConstantForFormat(-1.0e-5f, NativeDepthFormatKind::kD32FloatS8);
+  CHECK(d24_bias < 0.0f && d32_bias < 0.0f);
+  CHECK(std::fabs(d32_bias) <= std::fabs(d24_bias));
+  CHECK(ScaleXenosDepthBiasConstantForFormat(2.0f, NativeDepthFormatKind::kD32FloatS8) ==
+        kXenosDepthBiasFloat32Factor);
+
+  CHECK(kIdentityTexSwizzleMask == (0u | (1u << 3u) | (2u << 6u) | (3u << 9u)));
+  const uint8_t id_swiz[4] = {0u, 1u, 2u, 3u};
+  const uint8_t alt_swiz[4] = {2u, 1u, 0u, 3u};
+  const uint8_t no_sign[4] = {0u, 0u, 0u, 0u};
+  const uint8_t gamma_sign[4] = {3u, 3u, 3u, 0u};
+  CHECK(IsIdentityUnsignedTexSwizzle(id_swiz, no_sign));
+  CHECK(!IsIdentityUnsignedTexSwizzle(alt_swiz, no_sign));
+  CHECK(!IsIdentityUnsignedTexSwizzle(id_swiz, gamma_sign));
+
+  CHECK(PackPsTexExpAdjustBits(0.0f) == 0u);
+  CHECK(PackPsTexExpAdjustBits(1.0f) == 0u);
+  CHECK(PackPsTexExpAdjustBits(2.0f) == std::bit_cast<uint32_t>(2.0f));
+  CHECK(PackPsTexExpAdjustBits(0.5f) == std::bit_cast<uint32_t>(0.5f));
+}
+
 }  // namespace
 
 int main() {
@@ -2871,6 +2911,7 @@ int main() {
   TestGuestPageValidationCache();
   TestSnapshotBeFloatsIfChanged();
   TestPendingNativeFrameQueueSwapOrdinal();
+  TestDepthFormatFallbackAndSwizzleFastPath();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

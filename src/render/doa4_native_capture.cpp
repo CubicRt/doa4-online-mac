@@ -2531,7 +2531,8 @@ void CaptureClearF(uint8_t* base,
   if (base == nullptr || rex::savestate::IsGpuDiscardActive() || (flags & kClearAnyMask) == 0u) {
     return;
   }
-  if (state.suppress_internal_clears || (state.in_begin_frame_tiling && state.tiling_active)) {
+  if (state.suppress_internal_clears || (state.in_begin_frame_tiling && state.tiling_active) ||
+      state.suppress_resolve_count > 0u) {
     return;
   }
   EmitClearLocked(state, base, flags, rect_addr, color_addr, clear_z, clear_stencil);

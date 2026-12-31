@@ -12,6 +12,7 @@
 
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gpu.h>
+#include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_video.h>
 #include <backends/imgui_impl_sdlgpu3.h>
 #include <imgui.h>
@@ -149,6 +150,40 @@ bool IsEnvFlagDefaultTrue(const char* name) noexcept {
 #endif
 }
 
+SDL_GPUDevice* CreateNativeGpuDevice(ShaderFormatKind format,
+                                     bool debug_mode,
+                                     bool prefer_low_power,
+                                     bool relaxed_fallback = false) {
+  SDL_PropertiesID props = SDL_CreateProperties();
+  if (props == 0) {
+    return SDL_CreateGPUDevice(ToSdlDeviceShaderFormats(format), debug_mode, nullptr);
+  }
+  const SDL_GPUShaderFormat fmt_flags = ToSdlDeviceShaderFormats(format);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
+                         (fmt_flags & SDL_GPU_SHADERFORMAT_DXBC) != 0);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
+                         (fmt_flags & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
+                         (fmt_flags & SDL_GPU_SHADERFORMAT_MSL) != 0);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug_mode);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_PREFERLOWPOWER_BOOLEAN,
+                         prefer_low_power);
+  // doa4_native uses zero compute/UAV slots, zero SV_ClipDistance, and zero indirect draws;
+  // relaxing these requirements enables older D3D12 Resource Binding Tier 1 and Vulkan 1.0 iGPUs.
+  SDL_SetBooleanProperty(
+      props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
+  SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+  SDL_SetBooleanProperty(
+      props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+  if (relaxed_fallback) {
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_ANISOTROPY_BOOLEAN, false);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+  }
+  SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
+  SDL_DestroyProperties(props);
+  return device;
+}
+
 class ScopedImGuiContext {
  public:
   explicit ScopedImGuiContext(ImGuiContext* ctx) : previous_(ImGui::GetCurrentContext()) {
@@ -274,15 +309,32 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   ShaderFormatKind active_format =
       ResolveNativeShaderFormat(CurrentPlatform(), backend_override);
   const bool debug_mode = IsEnvFlagEnabled("DOA4_NATIVE_GPU_DEBUG");
+  const bool prefer_low_power = IsEnvFlagEnabled("DOA4_NATIVE_PREFER_LOW_POWER");
 
-  SDL_GPUDevice* device =
-      SDL_CreateGPUDevice(ToSdlDeviceShaderFormats(active_format), debug_mode, nullptr);
+  bool supports_anisotropy = true;
+  SDL_GPUDevice* device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, false);
+  if (!device) {
+    device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, true);
+    if (device) {
+      supports_anisotropy = false;
+      REXLOG_WARN(
+          "[doa4][NATIVE] Created {} device with relaxed low-spec features (anisotropy/depthClamp off)",
+          ShaderFormatName(active_format));
+    }
+  }
   if (!device && ShouldFallbackD3d12ToVulkan(CurrentPlatform(), backend_override, active_format)) {
     REXLOG_WARN(
         "[doa4][NATIVE] D3D12 SDL_CreateGPUDevice failed ({}); falling back to Vulkan SPIR-V",
         SDL_GetError());
     active_format = ShaderFormatKind::kSpirv;
-    device = SDL_CreateGPUDevice(ToSdlDeviceShaderFormats(active_format), debug_mode, nullptr);
+    supports_anisotropy = true;
+    device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, false);
+    if (!device) {
+      device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, true);
+      if (device) {
+        supports_anisotropy = false;
+      }
+    }
   }
   if (!device) {
     return rex::Err(rex::ErrorCategory::kPlatform,
@@ -330,8 +382,8 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   const uint32_t render_w = extent.width;
   const uint32_t render_h = extent.height;
   const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
-  const bool backend_ok =
-      backend_.Initialize(device_, render_w, render_h, shader_cache_dir, active_format);
+  const bool backend_ok = backend_.Initialize(device_, render_w, render_h, shader_cache_dir,
+                                              active_format, supports_anisotropy);
   if (!backend_ok) {
     REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
   }
@@ -352,11 +404,17 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
     // preempt main-thread presentation after WakeUiLoop().
     rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kAboveNormal);
     const char* backend_name = SDL_GetGPUDeviceDriver(device_);
+    const char* adapter_name = nullptr;
+    if (const SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(device_); dev_props != 0) {
+      adapter_name = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr);
+    }
     REXLOG_INFO(
-        "[doa4][NATIVE] SDL_GPU backend='{}' shader_format={} render={}x{} swapchain_format={} "
-        "debug={} msaa=1 post_effect={} present_mode={} present_vsync={} frames_in_flight={}",
-        backend_name ? backend_name : "unknown", ShaderFormatName(active_format), render_w,
-        render_h, static_cast<int>(swap_fmt), debug_mode, PostEffectName(GetPostEffect()),
+        "[doa4][NATIVE] SDL_GPU backend='{}' adapter='{}' shader_format={} render={}x{} "
+        "swapchain_format={} debug={} low_power={} msaa=1 post_effect={} present_mode={} "
+        "present_vsync={} frames_in_flight={}",
+        backend_name ? backend_name : "unknown", adapter_name ? adapter_name : "unknown",
+        ShaderFormatName(active_format), render_w, render_h, static_cast<int>(swap_fmt), debug_mode,
+        prefer_low_power ? "true" : "false", PostEffectName(GetPostEffect()),
         PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false",
         allowed_frames_in_flight_);
   }

@@ -151,7 +151,8 @@ class NativeShaderCache {
                                    bool force_positional_interp,
                                    bool filter_vs_to_ps_semantics,
                                    const std::vector<uint8_t>& ps_required_semantics,
-                                   ShaderFormatKind format = ShaderFormatKind::kDxbc);
+                                   ShaderFormatKind format = ShaderFormatKind::kDxbc,
+                                   bool enable_alpha_test = true);
 
  private:
   struct InFlightEntry {

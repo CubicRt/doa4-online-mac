@@ -15,7 +15,7 @@
 namespace doa4::native_render {
 
 // Bumped whenever generated HLSL codegen or meta uniform ABI changes (invalidates disk cache).
-inline constexpr uint32_t kTranslatorVersion = 9u;
+inline constexpr uint32_t kTranslatorVersion = 10u;
 
 // Bit 20 of Native3DPsMetaUniforms::tex_swiz[k][0] marks explicit swizzle/sign data present;
 // when clear (zero-initialized struct), shader treats the texture as identity RGBA unsigned.
@@ -85,6 +85,7 @@ struct XenosShaderTranslateInput {
   uint32_t sq_context_misc = 0;
   bool no_remap = false;
   bool force_positional_interp = false;
+  bool enable_alpha_test = true;  // PS only: false omits discard epilogue to restore hardware Early-Z.
   std::vector<XenosInterpolatorBinding> interpolators;
   bool filter_vs_to_ps_semantics = false;
   std::vector<uint8_t> ps_required_semantics;

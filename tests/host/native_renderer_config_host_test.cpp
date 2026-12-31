@@ -22,6 +22,7 @@ int g_failures = 0;
     }                                                             \
   } while (0)
 
+using doa4::native_render::ComputeNativePrewarmWorkerCount;
 using doa4::native_render::ComputeNativeRenderExtent;
 using doa4::native_render::ComputePresentRect;
 using doa4::native_render::DefaultShaderFormat;
@@ -36,6 +37,7 @@ using doa4::native_render::PresentRect;
 using doa4::native_render::RenderExtent;
 using doa4::native_render::ResolveNativeShaderFormat;
 using doa4::native_render::ShaderFormatKind;
+using doa4::native_render::ShouldClearSwapchainOnBlit;
 using doa4::native_render::ShouldCycleResolveAlias;
 using doa4::native_render::ShouldEmitNativeFurShell;
 using doa4::native_render::ShouldFallbackD3d12ToVulkan;
@@ -147,9 +149,13 @@ static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, false));
 static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, true));
 static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, true));
 static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, false));
-static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, false));
-static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, true));
-static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, true));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, false));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, true));
+static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, true));
+static_assert(!ShouldClearSwapchainOnBlit(1280, 720, PresentRect{0, 0, 1280, 720}));
+static_assert(ShouldClearSwapchainOnBlit(1920, 1080, PresentRect{0, 40, 1920, 1000}));
+static_assert(ComputeNativePrewarmWorkerCount(2u) == 1u);
+static_assert(ComputeNativePrewarmWorkerCount(8u) == 4u);
 static_assert(!ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, false));
 static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, true, false));
 static_assert(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, true));
@@ -492,22 +498,40 @@ void TestShouldUsePresentShader() {
 }
 
 void TestVulkanVramPolicy() {
-  // Vulkan (SPIR-V) executes FIFO with SDL3 layout/memory barriers, so resolve alias passes
-  // never cycle duplicate 5K VkImages; D3D12 (DXBC) and Metal (MSL) preserve full_dst || is_new.
+  // Both Vulkan (SPIR-V) and D3D12 (DXBC) execute FIFO with SDL3 resource barriers, so resolve
+  // alias passes never cycle duplicate full-res RTs under frames_in_flight=3. Metal preserves
+  // full_dst || is_new.
   CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, false));
   CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, false));
   CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, false, true));
   CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kSpirv, true, true));
 
   CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, false));
-  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, false));
-  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, true));
-  CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, true));
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, false));
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, false, true));
+  CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kDxbc, true, true));
 
   CHECK(!ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, false));
   CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, true, false));
   CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, false, true));
   CHECK(ShouldCycleResolveAlias(ShaderFormatKind::kMsl, true, true));
+
+  // Full-swapchain present blit skips full-surface clear; letterbox/pillarbox margins keep clear.
+  CHECK(!ShouldClearSwapchainOnBlit(1280, 720, PresentRect{0, 0, 1280, 720}));
+  CHECK(ShouldClearSwapchainOnBlit(1920, 1080, PresentRect{0, 40, 1920, 1000}));
+  CHECK(ShouldClearSwapchainOnBlit(2560, 1080, PresentRect{320, 0, 1920, 1080}));
+  CHECK(ShouldClearSwapchainOnBlit(0, 720, PresentRect{0, 0, 0, 720}));
+
+  // Low-core CPUs cap shader-prewarm workers to 1; higher-core CPUs clamp hw/2 to [2, 8].
+  CHECK(ComputeNativePrewarmWorkerCount(0u) == 1u);
+  CHECK(ComputeNativePrewarmWorkerCount(1u) == 1u);
+  CHECK(ComputeNativePrewarmWorkerCount(2u) == 1u);
+  CHECK(ComputeNativePrewarmWorkerCount(4u) == 1u);
+  CHECK(ComputeNativePrewarmWorkerCount(5u) == 2u);
+  CHECK(ComputeNativePrewarmWorkerCount(6u) == 3u);
+  CHECK(ComputeNativePrewarmWorkerCount(8u) == 4u);
+  CHECK(ComputeNativePrewarmWorkerCount(16u) == 8u);
+  CHECK(ComputeNativePrewarmWorkerCount(32u) == 8u);
 
   // Only single-frame Vulkan execution folds onto the swapchain-owning present command buffer.
   CHECK(!ShouldFoldExecuteIntoPresentCmd(ShaderFormatKind::kSpirv, 0u));
@@ -579,15 +603,15 @@ void TestPresentModeAndLatencyPolicy() {
   CHECK(EncodeNativeLagPresentFlags(NativePresentMode::kMailbox) == 0u);
   CHECK(EncodeNativeLagPresentFlags(NativePresentMode::kVsync) == 4u);
 
-  // Allowed frames in flight defaults to 2 and parses valid overrides in [1, 3].
-  CHECK(ResolveNativeAllowedFramesInFlight("") == 2u);
+  // Allowed frames in flight defaults to 3 (triple-buffered swapchain) and parses valid overrides in [1, 3].
+  CHECK(ResolveNativeAllowedFramesInFlight("") == 3u);
   CHECK(ResolveNativeAllowedFramesInFlight("1") == 1u);
   CHECK(ResolveNativeAllowedFramesInFlight("2") == 2u);
   CHECK(ResolveNativeAllowedFramesInFlight("3") == 3u);
-  CHECK(ResolveNativeAllowedFramesInFlight("0") == 2u);
-  CHECK(ResolveNativeAllowedFramesInFlight("4") == 2u);
-  CHECK(ResolveNativeAllowedFramesInFlight("-1") == 2u);
-  CHECK(ResolveNativeAllowedFramesInFlight("abc") == 2u);
+  CHECK(ResolveNativeAllowedFramesInFlight("0") == 3u);
+  CHECK(ResolveNativeAllowedFramesInFlight("4") == 3u);
+  CHECK(ResolveNativeAllowedFramesInFlight("-1") == 3u);
+  CHECK(ResolveNativeAllowedFramesInFlight("abc") == 3u);
 }
 
 }  // namespace

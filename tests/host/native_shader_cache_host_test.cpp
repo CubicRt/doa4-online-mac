@@ -1340,7 +1340,7 @@ uint16_t ReadTestLeU16(const std::vector<uint8_t>& buf, size_t off) {
 }
 
 void TestD4scV9ConstRangesRoundTripAndStaleRejection() {
-  CHECK(kTranslatorVersion == 9u);
+  CHECK(kTranslatorVersion == 10u);
 
   const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
                                              FetchDestinationSwizzle::kY,
@@ -1382,8 +1382,10 @@ void TestD4scV9ConstRangesRoundTripAndStaleRejection() {
   std::error_code ec;
   std::filesystem::remove_all(tmp_root, ec);
 
-  const std::filesystem::path v9_dir = tmp_root / "doa4_native_shaders" / "v9";
-  const std::filesystem::path v8_dir = tmp_root / "doa4_native_shaders" / "v8";
+  const std::filesystem::path v9_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion));
+  const std::filesystem::path v8_dir =
+      tmp_root / "doa4_native_shaders" / ("v" + std::to_string(kTranslatorVersion - 1u));
   std::filesystem::create_directories(v8_dir, ec);
 
   // Compile and persist into v9/.
@@ -2143,6 +2145,23 @@ void TestShaderCacheStatsAndSdlFormatHelpers() {
     for (const CompiledTier2Shader& r : out) {
       CHECK(r.ok);
     }
+  }
+
+  // 6) Distinct enable_alpha_test variants cache and compile independently on disk & memory.
+  {
+    const ParsedGuestShader ps_at = MakeDistinctSyntheticPs(5u);
+    NativeShaderCache at_cache;
+    at_cache.SetCacheDirectory(tmp_root);
+    const CompiledTier2Shader opaque =
+        at_cache.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kDxbc, false);
+    const CompiledTier2Shader tested =
+        at_cache.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kDxbc, true);
+    CHECK(opaque.ok && tested.ok);
+    CHECK(!opaque.from_disk_cache && !tested.from_disk_cache);
+    CHECK(opaque.dxbc != tested.dxbc);
+    const CompiledTier2Shader opaque_hit =
+        at_cache.GetOrCompile(ps_at, nullptr, 0u, false, false, {}, ShaderFormatKind::kDxbc, false);
+    CHECK(opaque_hit.ok && opaque_hit.dxbc == opaque.dxbc);
   }
 
   std::filesystem::remove_all(tmp_root, ec);

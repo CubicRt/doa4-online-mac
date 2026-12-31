@@ -153,9 +153,29 @@ struct NativeRasterizerKey {
   constexpr bool operator==(const NativeRasterizerKey&) const noexcept = default;
 };
 
+// Supported native main depth-stencil surface formats. Prefers D24_UNORM_S8_UINT (matching Xenos
+// 24-bit depth + 8-bit stencil); falls back to D32_FLOAT_S8_UINT on AMD Vulkan drivers (RADV /
+// AMDVLK) that do not expose VK_FORMAT_D24_UNORM_S8_UINT.
+enum class NativeDepthFormatKind : uint8_t {
+  kD24UnormS8 = 0,
+  kD32FloatS8 = 1,
+};
+
+constexpr NativeDepthFormatKind ChooseNativeDepthFormat(bool supports_d24_s8,
+                                                        bool supports_d32f_s8) noexcept {
+  if (supports_d24_s8) {
+    return NativeDepthFormatKind::kD24UnormS8;
+  }
+  if (supports_d32f_s8) {
+    return NativeDepthFormatKind::kD32FloatS8;
+  }
+  return NativeDepthFormatKind::kD24UnormS8;
+}
+
 // Converts a normalized Xenos PA_SU_POLY_OFFSET_FRONT_OFFSET float into integer
 // D24_UNORM_S8_UINT ULP units expected by SDL_gpu_d3d12.c (SDL_lroundf).
 inline constexpr float kXenosDepthBiasUnorm24Factor = 16777215.0f;
+inline constexpr float kXenosDepthBiasFloat32Factor = 8388608.0f;
 
 inline float ScaleXenosDepthBiasConstantUnorm24(float front_offset) noexcept {
   if (!std::isfinite(front_offset) || front_offset == 0.0f) {
@@ -164,6 +184,41 @@ inline float ScaleXenosDepthBiasConstantUnorm24(float front_offset) noexcept {
   const float scaled = std::ceil(std::fabs(front_offset) * kXenosDepthBiasUnorm24Factor);
   const float clamped = std::fmin(scaled, kXenosDepthBiasUnorm24Factor);
   return std::copysign(clamped, front_offset);
+}
+
+inline float ScaleXenosDepthBiasConstantForFormat(float front_offset,
+                                                  NativeDepthFormatKind depth_fmt) noexcept {
+  if (depth_fmt == NativeDepthFormatKind::kD24UnormS8) {
+    return ScaleXenosDepthBiasConstantUnorm24(front_offset);
+  }
+  if (!std::isfinite(front_offset) || front_offset == 0.0f) {
+    return 0.0f;
+  }
+  const float scaled = std::ceil(std::fabs(front_offset) * kXenosDepthBiasFloat32Factor);
+  const float clamped = std::fmin(scaled, kXenosDepthBiasFloat32Factor);
+  return std::copysign(clamped, front_offset);
+}
+
+// Packed 12-bit identity RGBA swizzle constant: (0 | (1 << 3) | (2 << 6) | (3 << 9)) == 0x688.
+inline constexpr uint32_t kIdentityTexSwizzleMask = 0x688u;
+
+// Returns true when all 4 channels use identity RGBA swizzle and unsigned sign_mode (0),
+// allowing the PS meta uniform to leave kTexSwizValidFlag clear and skip shader swizzle/sign ALU.
+constexpr bool IsIdentityUnsignedTexSwizzle(const uint8_t swizzle[4],
+                                            const uint8_t sign_mode[4]) noexcept {
+  return (swizzle[0] & 0x07u) == 0u && (swizzle[1] & 0x07u) == 1u &&
+         (swizzle[2] & 0x07u) == 2u && (swizzle[3] & 0x07u) == 3u &&
+         (sign_mode[0] & 0x03u) == 0u && (sign_mode[1] & 0x03u) == 0u &&
+         (sign_mode[2] & 0x03u) == 0u && (sign_mode[3] & 0x03u) == 0u;
+}
+
+// Encodes texture exp_adjust_scale into PsMeta tex_swiz[slot].y. Returns 0u when the scale is
+// an identity no-op (0.0f or 1.0f) so the pixel shader skips the runtime multiply branch.
+inline uint32_t PackPsTexExpAdjustBits(float exp_adjust_scale) noexcept {
+  if (exp_adjust_scale == 0.0f || exp_adjust_scale == 1.0f) {
+    return 0u;
+  }
+  return std::bit_cast<uint32_t>(exp_adjust_scale);
 }
 
 // Decodes host-endian Xenos PA_SU_SC_MODE_CNTL, polygon offset registers, and clip_disable.

@@ -1557,7 +1557,7 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
 }
 
 void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
-  CHECK(kTranslatorVersion == 9u);
+  CHECK(kTranslatorVersion == 10u);
   std::vector<RawCf> cfs = {
       MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
   };
@@ -2950,7 +2950,7 @@ void TestFastCodegenScalarGprsBranchlessBswapAndVecMul() {
 }
 
 void TestSparseConstSlotCompactionAndRelativeBypass() {
-  CHECK(kTranslatorVersion == 9u);
+  CHECK(kTranslatorVersion == 10u);
 
   auto run_vs_ucode = [](const std::vector<uint32_t>& ucode) {
     XenosShaderTranslateInput in;
@@ -3438,6 +3438,48 @@ void TestUcodeToGlsl450AndSpirvContracts() {
   }
 }
 
+void TestPsEarlyZAlphaTestOmissionAndSwizzleFastPath() {
+  const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
+                                             FetchDestinationSwizzle::kY,
+                                             FetchDestinationSwizzle::kZ,
+                                             FetchDestinationSwizzle::kW);
+  std::vector<RawCf> cfs = {
+      MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
+  };
+  std::vector<RawInstr> body = {
+      MakeTfetch(FetchOpcode::kTextureFetch, 0u, FetchOpDimension::k2D, 0u,
+                 MakeTexSrcSwiz(0u, 1u, 2u), 1u, dst_xyzw),
+      MakeAluExportMov(static_cast<uint32_t>(ExportRegister::kPSColor0), 0xFu, 1u),
+  };
+  const std::vector<uint32_t> ucode = BuildShader(cfs, body);
+  XenosShaderTranslateInput in;
+  in.stage = XenosShaderStage::kPixel;
+  in.host_ucode_dwords = ucode.data();
+  in.ucode_dword_count = static_cast<uint32_t>(ucode.size());
+  in.sq_program_cntl = 2u << 8u;
+  in.interpolators.push_back(XenosInterpolatorBinding{0u, 80u, 0xFu});
+
+  // Default (enable_alpha_test == true): emits runtime alpha-test discard epilogue.
+  in.enable_alpha_test = true;
+  const TranslatedHlslResult hlsl_at = TranslateXenosUcodeToHlsl(in);
+  const TranslatedHlslResult glsl_at = TranslateXenosUcodeToGlsl(in);
+  CHECK(hlsl_at.ok && glsl_at.ok);
+  CHECK(Contains(hlsl_at.hlsl, "if (!alpha_pass) discard;"));
+  CHECK(Contains(glsl_at.hlsl, "if (!alpha_pass) discard;"));
+  CHECK(Contains(hlsl_at.hlsl, "(packed & 0xFFFu) != 0x688u"));
+  CHECK(Contains(glsl_at.hlsl, "(packed & 0xFFFu) != 0x688u"));
+
+  // Opaque (enable_alpha_test == false): omits discard epilogue completely for hardware Early-Z.
+  in.enable_alpha_test = false;
+  const TranslatedHlslResult hlsl_opaque = TranslateXenosUcodeToHlsl(in);
+  const TranslatedHlslResult glsl_opaque = TranslateXenosUcodeToGlsl(in);
+  CHECK(hlsl_opaque.ok && glsl_opaque.ok);
+  CHECK(!Contains(hlsl_opaque.hlsl, "discard"));
+  CHECK(!Contains(glsl_opaque.hlsl, "discard"));
+  CHECK(!hlsl_opaque.uses_discard && !glsl_opaque.uses_discard);
+  RecordCompiled("ps_opaque_early_z_no_discard", XenosShaderStage::kPixel, hlsl_opaque);
+}
+
 void TestWindowsD3dcompileSmoke() {
   HMODULE dll = LoadLibraryA("d3dcompiler_47.dll");
   CHECK(dll != nullptr);
@@ -3520,6 +3562,7 @@ int main() {
   TestSparseConstSlotCompactionAndRelativeBypass();
   TestFastCodegenScalarGprsBranchlessBswapAndVecMul();
   TestUcodeToGlsl450AndSpirvContracts();
+  TestPsEarlyZAlphaTestOmissionAndSwizzleFastPath();
 #ifdef _WIN32
   TestWindowsD3dcompileSmoke();
 #endif

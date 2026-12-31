@@ -88,7 +88,8 @@ class Doa4NativeBackend {
                   uint32_t render_w,
                   uint32_t render_h,
                   const std::filesystem::path& shader_cache_dir = {},
-                  ShaderFormatKind shader_format = ShaderFormatKind::kDxbc);
+                  ShaderFormatKind shader_format = ShaderFormatKind::kDxbc,
+                  bool supports_anisotropy = true);
   void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
   void SetAnisoOverride(int32_t aniso_override) noexcept;
   bool UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);
@@ -207,6 +208,7 @@ class Doa4NativeBackend {
     GuestVertexDeclKey decl{};
     bool force_positional_interp = false;
     bool filter_vs_to_ps_semantics = false;
+    bool enable_alpha_test = false;
     std::vector<uint8_t> ps_required_sems;
     std::shared_ptr<BatchLatch> latch;
     uint8_t* out_ok = nullptr;
@@ -280,7 +282,9 @@ class Doa4NativeBackend {
     uint64_t decl_hash = 0u;
     bool force_positional_interp = false;
     bool filter_vs_to_ps_semantics = false;
-    std::vector<uint8_t> ps_required_sems;
+    bool enable_alpha_test = false;
+    uint8_t ps_required_sems_count = 0u;
+    std::array<uint8_t, 32u> ps_required_sems{};
     bool operator==(const Tier2ShaderKey&) const noexcept = default;
   };
 
@@ -296,7 +300,7 @@ class Doa4NativeBackend {
     std::vector<XenosConstSlotRange> const_ranges;
     std::vector<XenosUsedSamplerBinding> samplers;
     std::vector<XenosUsedVfetchBinding> vfetch_buffers;
-    std::vector<uint8_t> semantic_ids;
+    std::vector<uint8_t> semantic_ids;  // Pre-sorted and deduplicated at creation time.
   };
 
   struct SamplerKeyHash {
@@ -318,6 +322,7 @@ class Doa4NativeBackend {
     uint32_t vs_handle = 0u;
     uint32_t ps_handle = 0u;
     uint64_t decl_hash = 0u;
+    bool enable_alpha_test = false;
     bool operator==(const ReadyDrawShaderKey&) const noexcept = default;
   };
   struct ReadyDrawShaderKeyHash {
@@ -392,7 +397,8 @@ class Doa4NativeBackend {
       uint64_t decl_hash,
       bool force_positional_interp,
       bool filter_vs_to_ps_semantics,
-      const std::vector<uint8_t>& ps_required_sems);
+      const std::vector<uint8_t>& ps_required_sems,
+      bool enable_alpha_test = false);
   const Tier2ShaderEntry* GetOrCompileTier2VsForPs(const GuestShaderEntry& vs_guest,
                                                    uint32_t vs_handle,
                                                    const GuestVertexDeclKey* decl,
@@ -449,6 +455,10 @@ class Doa4NativeBackend {
 
   SDL_GPUTexture* main_color_ = nullptr;
   SDL_GPUTexture* main_depth_ = nullptr;
+  NativeDepthFormatKind main_depth_kind_ = NativeDepthFormatKind::kD24UnormS8;
+  int32_t main_depth_format_ = 0;  // SDL_GPUTextureFormat resolved in Initialize()
+  bool gamma_lut_is_rgba8_ = false;
+  bool supports_anisotropy_ = true;
   uint32_t present_alias_addr_ = 0u;
   SDL_GPUTexture* capture_rgba8_ = nullptr;
   uint32_t capture_rgba8_w_ = 0u;
@@ -538,6 +548,9 @@ class Doa4NativeBackend {
   std::vector<uint32_t> pending_shader_evictions_;
   uint64_t next_guest_shader_gen_ = 1u;
   std::atomic<uint64_t> guest_shaders_version_{0u};
+  // UI-thread-only cached snapshot of guest_shaders_ to avoid per-3D-draw mutex/refcount traffic.
+  std::unordered_map<uint32_t, GuestShaderEntry> exec_guest_shaders_;
+  uint64_t exec_guest_shaders_version_ = UINT64_MAX;
 
   std::mutex prewarm_mutex_;
   std::condition_variable prewarm_cv_;

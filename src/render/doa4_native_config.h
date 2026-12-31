@@ -214,16 +214,41 @@ constexpr bool ShouldUsePresentShader(NativePostEffect effect, bool xbox_gamma) 
 }
 
 // Returns true when full-dest or newly acquired resolve aliases should request SDL_GPU texture
-// cycling. On Vulkan (SPIR-V), SDL3 executes FIFO on a single queue and inserts layout/memory
-// barriers automatically (SDL_gpu_vulkan.c:6119), so disabling cycling avoids allocating duplicate
-// 5K VkImages inside VULKAN_INTERNAL_CycleActiveTexture. D3D12/Metal preserve full_dst || is_new.
+// cycling. Both Vulkan (SPIR-V) and D3D12 (DXBC) execute FIFO on a single command queue and
+// insert layout/state resource barriers automatically (SDL_gpu_vulkan.c:6119,
+// SDL_gpu_d3d12.c:4315), so disabling cycling avoids allocating 2-3x duplicate full-res RTs
+// under frames_in_flight=3 (critical on 459 MiB-2 GiB iGPUs). Metal preserves full_dst || is_new.
 constexpr bool ShouldCycleResolveAlias(ShaderFormatKind format,
                                        bool full_dst,
                                        bool is_new) noexcept {
-  if (format == ShaderFormatKind::kSpirv) {
+  if (format == ShaderFormatKind::kSpirv || format == ShaderFormatKind::kDxbc) {
     return false;
   }
   return full_dst || is_new;
+}
+
+// Returns true when the present blit destination rect leaves letterbox/pillarbox margins that
+// must be cleared before drawing. Full-swapchain coverage skips the full-surface clear write.
+constexpr bool ShouldClearSwapchainOnBlit(int32_t swap_w,
+                                          int32_t swap_h,
+                                          const PresentRect& dst) noexcept {
+  if (swap_w <= 0 || swap_h <= 0) {
+    return true;
+  }
+  return !(dst.x == 0 && dst.y == 0 && dst.w == swap_w && dst.h == swap_h);
+}
+
+// Chooses background shader-prewarm worker count so dual-core/low-core CPUs (<= 4 logical threads)
+// keep 1 worker without starving the guest main thread and UI present thread.
+constexpr uint32_t ComputeNativePrewarmWorkerCount(uint32_t hw_concurrency) noexcept {
+  if (hw_concurrency <= 4u) {
+    return 1u;
+  }
+  const uint32_t half = hw_concurrency / 2u;
+  if (half < 2u) {
+    return 2u;
+  }
+  return (half > 8u) ? 8u : half;
 }
 
 // Returns true when a single queued Vulkan frame should execute directly on the swapchain-owning
@@ -298,8 +323,9 @@ constexpr uint32_t EncodeNativeLagPresentFlags(NativePresentMode mode) noexcept 
 }
 
 // Resolves SDL_SetGPUAllowedFramesInFlight from DOA4_NATIVE_FRAMES_IN_FLIGHT ("1", "2", "3").
-// Defaults to 2 (double-buffered swapchain): matches D3D12's minimum clamp of 2 and avoids
-// Vulkan non-blocking acquire skipping ~12% of presents when querying a 1-frame-old fence.
+// Defaults to 3 (triple-buffered swapchain, matching Xenos kSwapChainBufferCount=3): prevents
+// Windows DWM holding 1 buffer from starving slower iGPUs into 20-30 ms Present() stalls while
+// adding zero latency under 60 Hz guest pacing.
 constexpr uint32_t ResolveNativeAllowedFramesInFlight(std::string_view env_override) noexcept {
   if (env_override == "1") {
     return 1u;
@@ -310,7 +336,7 @@ constexpr uint32_t ResolveNativeAllowedFramesInFlight(std::string_view env_overr
   if (env_override == "3") {
     return 3u;
   }
-  return 2u;
+  return 3u;
 }
 
 // Swapchain presentation decision for main-thread presentation (prevents redundant FXAA blits

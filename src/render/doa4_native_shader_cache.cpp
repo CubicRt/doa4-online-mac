@@ -376,7 +376,8 @@ Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
                                uint8_t override_stream0_stride_dwords,
                                bool force_positional_interp,
                                bool filter_vs_to_ps_semantics,
-                               const std::vector<uint8_t>& ps_req_sorted) noexcept {
+                               const std::vector<uint8_t>& ps_req_sorted,
+                               bool enable_alpha_test) noexcept {
   std::vector<uint8_t> buf;
   buf.reserve(256u + shader.interpolators.size() * 3u + shader.vfetch_patches.size() * 16u +
               ps_req_sorted.size());
@@ -386,6 +387,7 @@ Sha256Digest ComputeVariantKey(const ParsedGuestShader& shader,
   AppendU8(buf, shader.no_remap ? 1u : 0u);
   AppendU8(buf, force_positional_interp ? 1u : 0u);
   AppendU8(buf, override_stream0_stride_dwords);
+  AppendU8(buf, (shader.stage == XenosShaderStage::kPixel && enable_alpha_test) ? 1u : 0u);
 
   const Sha256Digest ucode_digest =
       !shader.host_ucode_dwords.empty()
@@ -1522,7 +1524,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
     bool force_positional_interp,
     bool filter_vs_to_ps_semantics,
     const std::vector<uint8_t>& ps_required_semantics,
-    ShaderFormatKind format) {
+    ShaderFormatKind format,
+    bool enable_alpha_test) {
   if (format != ShaderFormatKind::kDxbc && format != ShaderFormatKind::kSpirv) {
     CompiledTier2Shader unsupported;
     unsupported.format = format;
@@ -1533,6 +1536,8 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   const bool is_spirv = (format == ShaderFormatKind::kSpirv);
   const bool filter_vs =
       (shader.stage == XenosShaderStage::kVertex) && filter_vs_to_ps_semantics;
+  const bool eff_alpha_test =
+      (shader.stage == XenosShaderStage::kPixel) ? enable_alpha_test : false;
   std::vector<uint8_t> ps_req_sorted;
   if (filter_vs) {
     ps_req_sorted = ps_required_semantics;
@@ -1543,7 +1548,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
 
   const Sha256Digest key_digest =
       ComputeVariantKey(shader, decl, override_stream0_stride_dwords, force_positional_interp,
-                        filter_vs, ps_req_sorted);
+                        filter_vs, ps_req_sorted, eff_alpha_test);
   const std::string key_hex = key_digest.Hex();
   const std::string mem_key = (is_spirv ? "spv:" : "dxbc:") + key_hex;
 
@@ -1665,6 +1670,7 @@ CompiledTier2Shader NativeShaderCache::GetOrCompile(
   in.sq_context_misc = shader.sq_context_misc;
   in.no_remap = shader.no_remap;
   in.force_positional_interp = force_positional_interp;
+  in.enable_alpha_test = eff_alpha_test;
   in.interpolators = shader.interpolators;
   in.filter_vs_to_ps_semantics = filter_vs;
   in.ps_required_semantics = ps_req_sorted;
