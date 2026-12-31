@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -217,6 +218,7 @@ class Doa4NativeBackend {
     bool has_decl = false;
     bool is_warmup = false;
     bool is_pso_prewarm = false;
+    bool is_manifest_flush = false;
     Tier2PipelineContentKey pso_key{};
     GuestVertexDeclKey decl{};
     bool force_positional_interp = false;
@@ -436,7 +438,8 @@ class Doa4NativeBackend {
                                           bool& out_owned);
   void ExecutePrewarmPsoJob(const Tier2PipelineContentKey& ckey);
   bool TryAdoptPrewarmedPipeline(const Tier2PipelineContentKey& ckey,
-                                 SDL_GPUGraphicsPipeline** out_pipeline);
+                                 SDL_GPUGraphicsPipeline** out_pipeline,
+                                 uint64_t* out_wait_us = nullptr);
   void EnqueueStartupPipelinePrewarm();
   void RunBatchJobs(std::vector<PrewarmJob> jobs);
   void PrecompileFrameShaders(const Native3DFrameData& d3d);
@@ -449,6 +452,7 @@ class Doa4NativeBackend {
   bool LoadPipelineManifestForActiveFormat();
   void RecordObservedPipeline(const Tier2PipelineContentKey& raw_key);
   void FlushPipelineManifest();
+  void MaybeSchedulePeriodicPipelineManifestFlush();
 
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
@@ -599,10 +603,14 @@ class Doa4NativeBackend {
   std::unordered_map<Sha256Digest, std::vector<ShaderVariantManifestEntry>, Sha256DigestHash>
       variant_manifest_;
 
+  std::mutex pipeline_manifest_write_mutex_;
   std::mutex pipeline_manifest_mutex_;
   std::filesystem::path pipeline_manifest_path_;
   bool pipeline_manifest_loaded_ = false;
   bool pipeline_manifest_dirty_ = false;
+  size_t pipeline_manifest_new_since_flush_ = 0u;
+  std::chrono::steady_clock::time_point pipeline_manifest_last_flush_{};
+  std::atomic<bool> pipeline_manifest_flush_queued_{false};
   std::unordered_set<Tier2PipelineContentKey, Tier2PipelineContentKeyHash> pipeline_manifest_set_;
   std::vector<Tier2PipelineContentKey> pipeline_manifest_ordered_;
 

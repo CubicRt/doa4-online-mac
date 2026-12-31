@@ -941,6 +941,7 @@ bool Doa4NativeBackend::LoadPipelineManifestForActiveFormat() {
     pipeline_manifest_path_.clear();
     pipeline_manifest_loaded_ = false;
     pipeline_manifest_dirty_ = false;
+    pipeline_manifest_new_since_flush_ = 0u;
     pipeline_manifest_set_.clear();
     pipeline_manifest_ordered_.clear();
     return false;
@@ -971,6 +972,10 @@ bool Doa4NativeBackend::LoadPipelineManifestForActiveFormat() {
     pipeline_manifest_set_.clear();
     pipeline_manifest_ordered_.clear();
     pipeline_manifest_dirty_ = false;
+    pipeline_manifest_new_since_flush_ = 0u;
+    pipeline_manifest_last_flush_ = std::chrono::steady_clock::now();
+  } else if (pipeline_manifest_last_flush_ == std::chrono::steady_clock::time_point{}) {
+    pipeline_manifest_last_flush_ = std::chrono::steady_clock::now();
   }
   pipeline_manifest_path_ = manifest_path;
   pipeline_manifest_loaded_ = true;
@@ -1000,9 +1005,11 @@ void Doa4NativeBackend::RecordObservedPipeline(const Tier2PipelineContentKey& ra
   pipeline_manifest_set_.insert(ckey);
   pipeline_manifest_ordered_.push_back(ckey);
   pipeline_manifest_dirty_ = true;
+  ++pipeline_manifest_new_since_flush_;
 }
 
 void Doa4NativeBackend::FlushPipelineManifest() {
+  std::lock_guard<std::mutex> write_lock(pipeline_manifest_write_mutex_);
   std::filesystem::path path;
   std::vector<Tier2PipelineContentKey> entries;
   {
@@ -1013,12 +1020,59 @@ void Doa4NativeBackend::FlushPipelineManifest() {
     path = pipeline_manifest_path_;
     entries = pipeline_manifest_ordered_;
     pipeline_manifest_dirty_ = false;
+    pipeline_manifest_new_since_flush_ = 0u;
+    pipeline_manifest_last_flush_ = std::chrono::steady_clock::now();
   }
   if (!SavePipelineManifest(path, entries)) {
     std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
     if (pipeline_manifest_path_ == path) {
       pipeline_manifest_dirty_ = true;
     }
+  }
+}
+
+void Doa4NativeBackend::MaybeSchedulePeriodicPipelineManifestFlush() {
+  if (pipeline_manifest_flush_queued_.load(std::memory_order_acquire)) {
+    return;
+  }
+  bool should_flush = false;
+  {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    if (!pipeline_manifest_dirty_ || pipeline_manifest_path_.empty()) {
+      return;
+    }
+    uint64_t elapsed_ms = 0u;
+    if (pipeline_manifest_last_flush_ != std::chrono::steady_clock::time_point{}) {
+      const auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now() - pipeline_manifest_last_flush_)
+                          .count();
+      elapsed_ms = (dt > 0) ? static_cast<uint64_t>(dt) : 0u;
+    }
+    should_flush = ShouldFlushPipelineManifest(
+        pipeline_manifest_dirty_, pipeline_manifest_new_since_flush_, elapsed_ms);
+  }
+  if (!should_flush) {
+    return;
+  }
+  bool expected = false;
+  if (!pipeline_manifest_flush_queued_.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    return;
+  }
+  bool queued = false;
+  {
+    std::lock_guard<std::mutex> lock(prewarm_mutex_);
+    if (!prewarm_stop_ && !prewarm_workers_.empty()) {
+      PrewarmJob job{};
+      job.is_manifest_flush = true;
+      prewarm_queue_.push_back(std::move(job));
+      queued = true;
+    }
+  }
+  if (queued) {
+    prewarm_cv_.notify_one();
+  } else {
+    pipeline_manifest_flush_queued_.store(false, std::memory_order_release);
   }
 }
 
@@ -1122,10 +1176,10 @@ void Doa4NativeBackend::ClearGuestShaders() {
   }
   {
     std::lock_guard<std::mutex> lock(prewarm_mutex_);
-    // Only drop unstarted guest-shader pre-warm jobs; preserve startup PSO prewarm and
-    // compiler warmup jobs (and never drop synchronous BatchLatch jobs).
+    // Only drop unstarted guest-shader pre-warm jobs; preserve startup PSO prewarm,
+    // compiler warmup, and async manifest flush jobs (and never drop BatchLatch jobs).
     std::erase_if(prewarm_queue_, [](const PrewarmJob& job) {
-      return !job.is_pso_prewarm && !job.is_warmup;
+      return !job.is_pso_prewarm && !job.is_warmup && !job.is_manifest_flush;
     });
     prewarm_shader_jobs_queued_ = 0u;
   }
@@ -1204,6 +1258,7 @@ void Doa4NativeBackend::StopPrewarmWorkers() {
     }
     prewarm_stop_ = false;
   }
+  pipeline_manifest_flush_queued_.store(false, std::memory_order_release);
 }
 
 void Doa4NativeBackend::PrewarmWorkerLoop() {
@@ -1508,7 +1563,11 @@ void Doa4NativeBackend::ExecutePrewarmPsoJob(const Tier2PipelineContentKey& raw_
 }
 
 bool Doa4NativeBackend::TryAdoptPrewarmedPipeline(const Tier2PipelineContentKey& ckey,
-                                                  SDL_GPUGraphicsPipeline** out_pipeline) {
+                                                  SDL_GPUGraphicsPipeline** out_pipeline,
+                                                  uint64_t* out_wait_us) {
+  if (out_wait_us != nullptr) {
+    *out_wait_us = 0u;
+  }
   if (out_pipeline == nullptr) {
     return false;
   }
@@ -1536,8 +1595,13 @@ bool Doa4NativeBackend::TryAdoptPrewarmedPipeline(const Tier2PipelineContentKey&
   }
 
   if (flight) {
+    const auto wait_t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> wait_lock(flight->m);
     flight->cv.wait(wait_lock, [&flight]() { return flight->done; });
+    const uint64_t wait_us = ElapsedUs(wait_t0);
+    if (out_wait_us != nullptr) {
+      *out_wait_us = wait_us;
+    }
   }
 
   {
@@ -1567,6 +1631,17 @@ void Doa4NativeBackend::ExecutePrewarmJob(const PrewarmJob& job) {
 
   if (job.is_warmup) {
     shader_cache_.WarmupSpirvCompiler();
+    return;
+  }
+
+  if (job.is_manifest_flush) {
+    struct FlushFlagGuard {
+      std::atomic<bool>& flag;
+      ~FlushFlagGuard() { flag.store(false, std::memory_order_release); }
+    } flush_guard{pipeline_manifest_flush_queued_};
+    if (!prewarm_stop_flag_.load(std::memory_order_acquire)) {
+      FlushPipelineManifest();
+    }
     return;
   }
 
@@ -1964,6 +2039,12 @@ bool Doa4NativeBackend::Initialize(SDL_GPUDevice* device,
   render_w_ = render_w;
   render_h_ = render_h;
 
+  {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    pipeline_manifest_last_flush_ = std::chrono::steady_clock::now();
+  }
+  pipeline_manifest_flush_queued_.store(false, std::memory_order_release);
+
   if (!shader_cache_dir.empty()) {
     SetShaderCacheDir(shader_cache_dir);
   } else {
@@ -2139,6 +2220,15 @@ void Doa4NativeBackend::Shutdown() {
   StopPrewarmWorkers();
   FlushVariantManifest();
   FlushPipelineManifest();
+  {
+    std::lock_guard<std::mutex> lock(pipeline_manifest_mutex_);
+    if (pipeline_manifest_path_.empty()) {
+      pipeline_manifest_set_.clear();
+      pipeline_manifest_ordered_.clear();
+      pipeline_manifest_dirty_ = false;
+      pipeline_manifest_new_since_flush_ = 0u;
+    }
+  }
   {
     std::unordered_map<Tier2PipelineContentKey, SDL_GPUGraphicsPipeline*,
                        Tier2PipelineContentKeyHash>
@@ -3001,7 +3091,13 @@ SDL_GPUGraphicsPipeline* Doa4NativeBackend::GetOrCreateTier2Pipeline(
   const Tier2PipelineContentKey ckey = BuildTier2PipelineContentKey(key, vs_entry, ps_entry);
   if (SupportsParallelPipelineCreation(is_d3d12_, shader_format_)) {
     SDL_GPUGraphicsPipeline* adopted = nullptr;
-    if (TryAdoptPrewarmedPipeline(ckey, &adopted) && adopted != nullptr) {
+    uint64_t adopt_wait_us = 0u;
+    const bool hit = TryAdoptPrewarmedPipeline(ckey, &adopted, &adopt_wait_us);
+    if (adopt_wait_us > 0u) {
+      stats_.create_pso_us += adopt_wait_us;
+      cur_frame_pso_us_ += adopt_wait_us;
+    }
+    if (hit && adopted != nullptr) {
       tier2_pipeline_cache_.emplace(key, adopted);
       UpdatePipelineCount();
       RecordObservedPipeline(ckey);
@@ -6134,6 +6230,7 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   post_evictions.clear();
   DrainPendingShaderEvictions();
   EnforceCacheCaps(current_frame);
+  MaybeSchedulePeriodicPipelineManifestFlush();
 
   if (frame.front_buffer_addr != 0u && rt_aliases_.contains(frame.front_buffer_addr)) {
     present_alias_addr_ = frame.front_buffer_addr;

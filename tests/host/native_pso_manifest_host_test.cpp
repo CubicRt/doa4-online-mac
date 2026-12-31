@@ -36,6 +36,8 @@ using doa4::native_render::CanonicalizeTier2PipelineContentKey;
 using doa4::native_render::IsValidTier2PipelineContentKey;
 using doa4::native_render::kMaxPipelineManifestEntries;
 using doa4::native_render::kMaxPipelineManifestFileBytes;
+using doa4::native_render::kPipelineManifestFlushEntryThreshold;
+using doa4::native_render::kPipelineManifestFlushIntervalMs;
 using doa4::native_render::kPipelineManifestFormatVersion;
 using doa4::native_render::kPipelineManifestHeaderBytes;
 using doa4::native_render::kPipelineManifestMagic;
@@ -49,6 +51,7 @@ using doa4::native_render::PipelineShaderSource;
 using doa4::native_render::SavePipelineManifest;
 using doa4::native_render::Sha256Digest;
 using doa4::native_render::ShaderFormatKind;
+using doa4::native_render::ShouldFlushPipelineManifest;
 using doa4::native_render::SupportsParallelPipelineCreation;
 using doa4::native_render::Tier2DepthStencilKey;
 using doa4::native_render::Tier2PipelineContentKey;
@@ -60,6 +63,17 @@ static_assert(kPipelineManifestMagic == 0x4D503444u);
 static_assert(kPipelineManifestFormatVersion == 1u);
 static_assert(kMaxPipelineManifestEntries == 4096u);
 static_assert(kMaxPipelineManifestFileBytes == 4u * 1024u * 1024u);
+static_assert(kPipelineManifestFlushEntryThreshold == 32u);
+static_assert(kPipelineManifestFlushIntervalMs == 15000u);
+
+static_assert(!ShouldFlushPipelineManifest(false, 0u, 0u));
+static_assert(!ShouldFlushPipelineManifest(false, 32u, 15000u));
+static_assert(!ShouldFlushPipelineManifest(false, 1000u, 999999u));
+static_assert(!ShouldFlushPipelineManifest(true, 0u, 0u));
+static_assert(!ShouldFlushPipelineManifest(true, 31u, 14999u));
+static_assert(ShouldFlushPipelineManifest(true, 32u, 0u));
+static_assert(ShouldFlushPipelineManifest(true, 0u, 15000u));
+static_assert(ShouldFlushPipelineManifest(true, 32u, 15000u));
 
 static_assert(SupportsParallelPipelineCreation(true, ShaderFormatKind::kDxbc));
 static_assert(!SupportsParallelPipelineCreation(false, ShaderFormatKind::kDxbc));
@@ -209,6 +223,22 @@ void TestFilenameAndParallelPolicy() {
   CHECK(!SupportsParallelPipelineCreation(true, ShaderFormatKind::kMsl));
   CHECK(!SupportsParallelPipelineCreation(true, static_cast<ShaderFormatKind>(99u)));
   CHECK(!SupportsParallelPipelineCreation(false, static_cast<ShaderFormatKind>(99u)));
+
+  // Periodic manifest flush policy checks.
+  CHECK(!ShouldFlushPipelineManifest(false, 0u, 0u));
+  CHECK(!ShouldFlushPipelineManifest(false, kPipelineManifestFlushEntryThreshold, 0u));
+  CHECK(!ShouldFlushPipelineManifest(false, 0u, kPipelineManifestFlushIntervalMs));
+  CHECK(!ShouldFlushPipelineManifest(false, kPipelineManifestFlushEntryThreshold + 10u,
+                                     kPipelineManifestFlushIntervalMs + 1000u));
+  CHECK(!ShouldFlushPipelineManifest(true, 0u, 0u));
+  CHECK(!ShouldFlushPipelineManifest(true, kPipelineManifestFlushEntryThreshold - 1u,
+                                     kPipelineManifestFlushIntervalMs - 1u));
+  CHECK(ShouldFlushPipelineManifest(true, kPipelineManifestFlushEntryThreshold, 0u));
+  CHECK(ShouldFlushPipelineManifest(true, kPipelineManifestFlushEntryThreshold + 5u, 100u));
+  CHECK(ShouldFlushPipelineManifest(true, 0u, kPipelineManifestFlushIntervalMs));
+  CHECK(ShouldFlushPipelineManifest(true, 1u, kPipelineManifestFlushIntervalMs + 5000u));
+  CHECK(ShouldFlushPipelineManifest(true, kPipelineManifestFlushEntryThreshold,
+                                    kPipelineManifestFlushIntervalMs));
 }
 
 void TestContentKeyHashAndEquality() {
