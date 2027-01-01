@@ -7350,6 +7350,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     // off unless the file doa2u-capture.enabled is in the user data logs folder.
     const lib::Layout::PackageList packages =
         layout.Packages(UserData(), extras, split_refused, library_installed, rows.offline_suit_rows);
+    doa4::doa2u::SetXboxLogoGlowPausedQuery(&doa4::freecam::runtime::ShouldFreezeTimers);
     const doa4::doa2u::InstallResult doa2u_result = doa4::doa2u::InstallAtStartUp(UserData() / "logs", packages.files);
     for (const auto& [name, reason] : doa2u_result.refused) REXLOG_WARN("[doa4][DOA2U] refused {}: {}", name, reason);
     REXLOG_INFO("[doa4][DOA2U] {}", lib::PackageCountLine(doa2u_result));

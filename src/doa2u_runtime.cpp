@@ -82,6 +82,8 @@ struct Instance {
   uint32_t visor_tx_base_idx=UINT32_MAX,visor_tx_base_desc=0;
   uint32_t visor_tx_env_idx=UINT32_MAX,visor_tx_env_desc=0;
   std::vector<uint32_t> visor_reflect_submeshes;  // Sorted guest addresses of promoted sh=12 reflection submeshes
+  uint32_t xbox_logo_tx_idx=UINT32_MAX,xbox_logo_tx_desc=0;
+  std::vector<uint32_t> xbox_logo_submeshes;      // Sorted guest addresses of DOA2U Xbox logo pulsing submeshes
   uint32_t inverted_hair_alt_repaired=0;          // Issue #84: inverted-normal hair ALT shells repaired pre-bind
 };
 struct Package {
@@ -140,6 +142,8 @@ uint64_t ayane_c20_visor_shader_bindings=0; // DOA4 Online (issue #77): Ayane DO
 uint64_t zack_alien_chrome_fixes=0;         // DOA4 Online: Zack DOA2U/DOA3 alien suit chrome reflection fixes
 uint64_t zack_alien_chrome_material_fixes=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit chrome material fixes
 uint64_t zack_alien_chrome_shader_bindings=0;// DOA4 Online: Zack DOA2U/DOA3 alien suit sh=12 shader binds
+uint64_t xbox_logo_glow_submeshes=0;         // DOA4 Online: DOA2U Xbox logo costumes (CAT op 11) matched submeshes
+uint64_t xbox_logo_glow_draws=0;             // DOA4 Online: DOA2U Xbox logo animated material/emissive draw updates
 uint64_t inverted_hair_alt_fixes=0;         // DOA4 Online (issue #84): Kasumi DOA2U h1 inverted ALT ponytail fixes
 uint64_t additive_effect_blend_fixes=0;     // DOA4 Online: DOA2U additive effect destBlend (D3D9 ONE=2 -> Xenos kOne=1) fixes
 uint64_t zack_c6_hair_chain_tunings=0;      // DOA4 Online: Zack DOA2U C6 (zac05) mohawk swing-chain stiffness tunings
@@ -1086,6 +1090,221 @@ uint32_t fix_zack_alien_chrome_material(uint8_t* base,uint32_t resource,uint32_t
   }
   return patched;
 }
+// DOA4 Online: DOA2U Xbox logo costumes (aya11, hel13, kas09/29/49/69, kas10/30/50/70, kor06, lei14/34, tin16) pulse
+// their front, back, and panty Xbox symbols via OG Xbox .cat setup opcode 11 (DOA2.xbe FUN_0005d0e0 / FUN_0005d000 /
+// FUN_0005cba0): a 4-keyframe piecewise-linear material animation (duration=13 -> 390 ticks, 5 ticks/frame @ 60 Hz =
+// 78 frames / 1.30 s) matching every material tagged 0xFF39871E. All 14 assets share the exact same 128x128 DXT5
+// (Xenos fmt=20) Xbox logo texture (6 submeshes per costume, 0 non-logo submeshes, 0 false positives across all
+// DOA2U/DOA3 .tpr files). Because DOA4's importer ignores CAT opcode 11 and omits material emission, detect the logo
+// texture at bind time, collect its submeshes after relocation, and on each normal color draw upload the interpolated
+// DOA2U keyframes via sub_827831A0 (halving diffuse to match DOA4's diffuse_scale=0.5) plus stage-independent emissive
+// directly into device->vsConstants[68] (c68) while dirtying g_gfx_LightState.isAmbientDirty so subsequent submeshes
+// never inherit the emissive offset.
+constexpr std::array<uint8_t,32> kDoa2uXboxLogoTextureHash={
+    0xb0,0x89,0x9a,0xd1,0xa2,0xcf,0x5e,0x21,0x1d,0x6a,0xfa,0x6a,0x61,0x14,0xb1,0xd1,
+    0xeb,0xf1,0xc2,0x8f,0x3d,0x22,0x44,0xfe,0x43,0x99,0x82,0x84,0x26,0x7c,0x5e,0xf9};
+std::array<uint8_t,32> xbox_logo_texture_hash=kDoa2uXboxLogoTextureHash;
+std::atomic<bool (*)()> xbox_logo_paused_query{nullptr};
+bool xbox_logo_clock_init=false;
+uint32_t xbox_logo_last_guest_frame=0;
+uint32_t xbox_logo_paused_offset=0;
+
+struct XboxLogoGlowFrame {
+  std::array<float,3> amb{};
+  std::array<float,3> diff{};
+  std::array<float,3> spec{};
+  std::array<float,3> em{};
+  float power=50.0f;
+};
+XboxLogoGlowFrame eval_xbox_logo_glow(uint32_t frame) {
+  // Exact DOA2U CAT opcode 11 keyframes (times 0, 25, 75, 100 over 78 frames = 1.30 s @ 60 Hz).
+  // Interpolate linearly in DOA2U's native sRGB lighting space (FUN_0005cba0), then linearize <= 1.0 components
+  // (pow(v, 2.2)) for DOA4's linear FP10 HDR pipeline (and halve diffuse to match DOA4's diffuse_scale = 0.5)
+  // so the perceived dim trough (~25%) to bright glow peak (~75%) matches DOA2U without clipping flat.
+  constexpr uint32_t kPeriodFrames=78u;
+  constexpr float kTimes[4]={0.0f,25.0f,75.0f,100.0f};
+  constexpr XboxLogoGlowFrame kKeys[4]={
+      {{1.0f,1.0f,1.0f},{1.0f,1.0f,1.0f},{0.119f,0.530f,0.226f},{0.0f,0.5f,0.0f},50.0f},
+      {{0.5f,0.7f,0.5f},{0.5f,0.7f,0.5f},{0.119f,0.530f,0.226f},{0.0f,0.3f,0.0f},50.0f},
+      {{0.5f,2.5f,2.5f},{0.5f,2.5f,0.5f},{0.119f,0.530f,0.226f},{0.0f,1.0f,0.0f},1.0f},
+      {{1.0f,1.0f,1.0f},{1.0f,1.0f,1.0f},{0.119f,0.530f,0.226f},{0.0f,0.5f,0.0f},50.0f},
+  };
+  const float pct=float(frame%kPeriodFrames)*(100.0f/float(kPeriodFrames));
+  size_t seg=0u;
+  if(pct>=kTimes[2]) seg=2u;
+  else if(pct>=kTimes[1]) seg=1u;
+  const float span=kTimes[seg+1u]-kTimes[seg];
+  const float u=std::clamp((pct-kTimes[seg])/span,0.0f,1.0f);
+  const auto& a=kKeys[seg];
+  const auto& b=kKeys[seg+1u];
+  auto lerp=[u](float x,float y)->float { return x+(y-x)*u; };
+  auto to_linear=[](float v)->float {
+    if(v<=0.0f) return 0.0f;
+    return (v<=1.0f)?std::pow(v,2.2f):v;
+  };
+  XboxLogoGlowFrame out{};
+  for(size_t c=0u;c<3u;++c) {
+    out.amb[c]=to_linear(lerp(a.amb[c],b.amb[c]));
+    out.diff[c]=0.5f*to_linear(lerp(a.diff[c],b.diff[c]));
+    out.spec[c]=lerp(a.spec[c],b.spec[c]);
+    out.em[c]=to_linear(lerp(a.em[c],b.em[c]));
+  }
+  out.power=lerp(a.power,b.power);
+  return out;
+}
+bool detect_xbox_logo_texture(uint8_t* base,uint32_t resource,uint32_t bytes,Instance& inst) {
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return false;
+  const uint32_t hdr_sz=REX_LOAD_U32(resource+4u);
+  const uint32_t payload=12u+hdr_sz;
+  if(payload<32u || payload>bytes) return false;
+  const uint32_t res_cnt=REX_LOAD_U32(resource+12u);
+  if(res_cnt==0u || res_cnt>4096u || uint64_t(16u)+uint64_t(res_cnt)*16u>payload) return false;
+
+  constexpr uint32_t kTagTx2d=0x54583244u;
+  constexpr uint32_t kDxt5_128Bytes=128u*128u;  // 32x32 blocks * 16 bytes
+  uint32_t tx_idx=0u;
+  for(uint32_t i=0u;i<res_cnt;++i) {
+    const uint32_t ent=resource+16u+i*16u;
+    if(REX_LOAD_U32(ent)!=kTagTx2d) continue;
+    const uint32_t cur_tx=tx_idx++;
+    const uint32_t off=REX_LOAD_U32(ent+4u),sz=REX_LOAD_U32(ent+8u);
+    if(sz<40u || uint64_t(12u)+off+40u>payload) continue;
+    const uint32_t desc=resource+12u+off;
+    const uint32_t w4=REX_LOAD_U32(desc+16u);
+    const uint32_t w5=REX_LOAD_U32(desc+20u);
+    const uint32_t w6=REX_LOAD_U32(desc+24u);
+    const uint32_t w8=REX_LOAD_U32(desc+32u);
+    const uint32_t tiled=(w4>>31)&1u;
+    const uint32_t pitch_texels=((w4>>22)&0x1ffu)*32u;
+    const uint32_t fmt=w5&0x3fu;
+    const uint32_t width=(w6&0x1fffu)+1u;
+    const uint32_t height=((w6>>13)&0x1fffu)+1u;
+    if(tiled!=0u || pitch_texels!=128u || fmt!=20u || width!=128u || height!=128u || w8!=0u) continue;
+    const uint32_t data_off=w5&0xfffff000u;
+    if(uint64_t(payload)+data_off+kDxt5_128Bytes>bytes) continue;
+    const uint32_t px_addr=resource+payload+data_off;
+    const auto digest=Sha256(std::span<const uint8_t>(REX_RAW_ADDR(px_addr),kDxt5_128Bytes));
+    if(digest==xbox_logo_texture_hash) {
+      inst.xbox_logo_tx_idx=cur_tx;
+      inst.xbox_logo_tx_desc=desc;
+      return true;
+    }
+  }
+  return false;
+}
+uint32_t collect_xbox_logo_submeshes(uint8_t* base,uint32_t resource,uint32_t bytes,Instance& inst) {
+  inst.xbox_logo_submeshes.clear();
+  if(inst.xbox_logo_tx_idx==UINT32_MAX || !inst.xbox_logo_tx_desc) return 0u;
+  if(!resource || bytes<64u || REX_LOAD_U32(resource)!=0x58505232u) return 0u;
+  if(REX_LOAD_U32(resource+12u)<3u) return 0u;
+  constexpr uint32_t kTagUser=0x55534552u;
+  if(REX_LOAD_U32(resource+32u)!=kTagUser) return 0u;
+  const auto in_bounds=[&](uint32_t ptr,uint64_t len)->bool {
+    return ptr>=resource && uint64_t(ptr-resource)+len<=uint64_t(bytes);
+  };
+  const uint32_t user1_off=REX_LOAD_U32(resource+36u);
+  if(uint64_t(user1_off)+48u>bytes) return 0u;
+  const uint32_t user1=resource+user1_off+12u;
+  const uint32_t obj_count=REX_LOAD_U32(user1+20u);
+  if(obj_count==0u || obj_count>256u) return 0u;
+  const uint32_t geo_tbl=REX_LOAD_U32(user1+32u);
+  if(!in_bounds(geo_tbl,uint64_t(obj_count)*4u)) return 0u;
+
+  std::vector<uint32_t> targets;
+  for(uint32_t oi=0u;oi<obj_count;++oi) {
+    const uint32_t geo=REX_LOAD_U32(geo_tbl+oi*4u);
+    if(!in_bounds(geo,64u)) continue;
+    const uint32_t sub_count=REX_LOAD_U32(geo+20u);
+    if(sub_count==0u || sub_count>256u) continue;
+    const uint32_t sub_tbl=REX_LOAD_U32(geo+32u);
+    if(!in_bounds(sub_tbl,uint64_t(sub_count)*4u)) continue;
+    for(uint32_t si=0u;si<sub_count;++si) {
+      const uint32_t sub=REX_LOAD_U32(sub_tbl+si*4u);
+      if(!in_bounds(sub,0x74u)) continue;
+      if(REX_LOAD_U32(sub+0x30u)!=2u || REX_LOAD_U32(sub+0x18u)!=1u) continue;
+      const uint32_t tex_rel=REX_LOAD_U32(sub+0x1cu);
+      if(!tex_rel) continue;
+      const uint32_t st0=sub+tex_rel;
+      if(!in_bounds(st0,0x40u)) continue;
+      if(REX_LOAD_U32(st0+0x08u)!=inst.xbox_logo_tx_idx) continue;
+      const uint32_t st0_desc=REX_LOAD_U32(st0+0x0cu);
+      if(st0_desc!=0u && st0_desc!=inst.xbox_logo_tx_desc) continue;
+      targets.push_back(sub);
+    }
+  }
+  std::sort(targets.begin(),targets.end());
+  targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
+  inst.xbox_logo_submeshes=std::move(targets);
+  return uint32_t(inst.xbox_logo_submeshes.size());
+}
+uint32_t xbox_logo_effective_frame(uint8_t* base) {
+  constexpr uint32_t kFrameCounter=0x831013E4u;
+  constexpr uint32_t kPauseFlagAddr=0x82FCCC3Fu;
+  const uint32_t guest_frame=REX_LOAD_U32(kFrameCounter);
+  const auto paused_fn=xbox_logo_paused_query.load(std::memory_order_acquire);
+  const bool sim_paused=(paused_fn && paused_fn()) || (REX_LOAD_U8(kPauseFlagAddr)!=0u);
+  std::lock_guard lock(registry_mutex);
+  if(!xbox_logo_clock_init) {
+    xbox_logo_clock_init=true;
+    xbox_logo_last_guest_frame=guest_frame;
+    xbox_logo_paused_offset=0u;
+  } else if(guest_frame!=xbox_logo_last_guest_frame) {
+    if(sim_paused) {
+      xbox_logo_paused_offset+=guest_frame-xbox_logo_last_guest_frame;
+    }
+    xbox_logo_last_guest_frame=guest_frame;
+  }
+  return guest_frame-xbox_logo_paused_offset;
+}
+void apply_xbox_logo_glow_draw(PPCContext& ctx,uint8_t* base) {
+  constexpr uint32_t kLightState=0x8357BFB0u;
+  constexpr uint32_t kLightStateAlpha=kLightState+0x19Cu;
+  constexpr uint32_t kLightStateAmbDirty=kLightState+0x1BCu;
+  constexpr uint32_t kDevicePtrAddr=0x83579C28u+60u;
+  constexpr uint32_t kVsConst68Off=3008u;
+  constexpr uint32_t kPendingMask0Off=16u;
+  constexpr uint64_t kVsConst68DirtyBit=0x0000400000000000ULL;
+
+  const auto load_f32=[&](uint32_t addr)->float { return std::bit_cast<float>(REX_LOAD_U32(addr)); };
+  const auto store_f32=[&](uint32_t addr,float v) { REX_STORE_U32(addr,std::bit_cast<uint32_t>(v)); };
+
+  float alpha=load_f32(kLightStateAlpha);
+  if(!std::isfinite(alpha) || alpha<0.0f) alpha=1.0f;
+
+  const XboxLogoGlowFrame glow=eval_xbox_logo_glow(xbox_logo_effective_frame(base));
+
+  const uint32_t saved_r1=ctx.r1.u32;
+  const uint32_t new_r1=(saved_r1-0x120u)&~0xFu;
+  ctx.r1.u64=new_r1;
+  DOA4_RB_ANNOUNCE(REX_RAW_ADDR(new_r1),0xC0u);
+  REX_STORE_U32(new_r1,saved_r1);
+
+  const uint32_t proxy=new_r1+0x40u;
+  const uint32_t mat=proxy+0x40u;
+  std::memset(REX_RAW_ADDR(proxy),0,0x80u);
+  REX_STORE_U32(proxy+0x20u,0x40u);
+  store_f32(mat+0x00u,glow.amb[0]);  store_f32(mat+0x04u,glow.amb[1]);  store_f32(mat+0x08u,glow.amb[2]);
+  store_f32(mat+0x10u,glow.diff[0]); store_f32(mat+0x14u,glow.diff[1]); store_f32(mat+0x18u,glow.diff[2]);
+  store_f32(mat+0x20u,glow.spec[0]); store_f32(mat+0x24u,glow.spec[1]); store_f32(mat+0x28u,glow.spec[2]);
+  store_f32(mat+0x30u,glow.power);
+
+  // Force fresh ambient upload before adding emissive so c68 never double-accumulates on back-to-back logo draws.
+  REX_STORE_U32(kLightStateAmbDirty,1u);
+  ctx.r3.u64=proxy;
+  ctx.f1.f64=double(alpha);
+  sub_827831A0(ctx,base);
+
+  const uint32_t device=REX_LOAD_U32(kDevicePtrAddr);
+  if(device>=0x10000u) {
+    for(uint32_t c=0u;c<3u;++c) {
+      store_f32(device+kVsConst68Off+c*4u,load_f32(device+kVsConst68Off+c*4u)+glow.em[c]);
+    }
+    REX_STORE_U64(device+kPendingMask0Off,REX_LOAD_U64(device+kPendingMask0Off)|kVsConst68DirtyBit);
+  }
+  // Dirty ambient cache so the next submesh recomputes clean stage ambient without emissive bleed.
+  REX_STORE_U32(kLightStateAmbDirty,1u);
+  ctx.r1.u64=saved_r1;
+}
 // DOA4 Online (issue #84): Kasumi's DOA2U high-ponytail hair packages (kas20/24/25/31/35) have an inner shell
 // (OBJ 0 sub[25], zw=1, cull=2, inward normals) and an outer shell (OBJ 0 sub[26], zw=1, cull=2, outward normals,
 // opposite quad diagonals), but the converter's ALT hair layer (OBJ 31 sub[1], zw=0) copied the INWARD inner shell
@@ -1402,6 +1621,7 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
           if(!prepare_ayane_c20_visor_textures(base,resource,(*selected)->bytes,*instance)) {
             prepare_zack_alien_chrome_textures(base,resource,(*selected)->bytes,*instance);
           }
+          detect_xbox_logo_texture(base,resource,(*selected)->bytes,*instance);
           instance->inverted_hair_alt_repaired=prepare_inverted_hair_alt_shells(base,resource,(*selected)->bytes);
           std::lock_guard lock(registry_mutex);
           instance->generation=++next_generation; registry[object]=instance;
@@ -1454,6 +1674,8 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
           ? fix_zack_alien_chrome_material(base,resource,found->second->package->bytes,*found->second)
           : 0u;
       zack_alien_chrome_material_fixes+=zack_mat_fixed;
+      const uint32_t xbox_logo_found=collect_xbox_logo_submeshes(base,resource,found->second->package->bytes,*found->second);
+      xbox_logo_glow_submeshes+=xbox_logo_found;
       const uint32_t hair_alt_fixed=found->second->inverted_hair_alt_repaired;
       inverted_hair_alt_fixes+=hair_alt_fixed;
       found->second->ready=true; ++total_bindings;
@@ -1476,6 +1698,10 @@ void binding(PPCContext& ctx,uint8_t* base,uint32_t object,uint32_t resource,boo
       if(zack_ref_fixed || is_zack_chrome) {
         REXLOG_INFO("DOA2U Zack alien chrome reflection patched: model={:08X} submeshes={} material_submeshes={}",
                     object,zack_ref_fixed,zack_mat_fixed);
+      }
+      if(xbox_logo_found) {
+        REXLOG_INFO("DOA2U Xbox logo glow enabled: model={:08X} tx={} submeshes={}",
+                    object,found->second->xbox_logo_tx_idx,xbox_logo_found);
       }
       if(hair_ar_fixed) {
         REXLOG_INFO("DOA2U paired hair ALPHAREF raised: model={:08X} submeshes={} paired_objs={}",
@@ -1670,6 +1896,16 @@ void material(PPCContext& ctx,uint8_t* base,uint32_t submesh){
             ++zack_alien_chrome_shader_bindings;
           }
         }
+      }
+      return;
+    }
+    if(!selected_instance->xbox_logo_submeshes.empty() &&
+       std::binary_search(selected_instance->xbox_logo_submeshes.begin(),
+                          selected_instance->xbox_logo_submeshes.end(),submesh)) {
+      if(!REX_LOAD_U32(shaders+0x940u) && REX_LOAD_U32(shaders+0x9d4u) && REX_LOAD_U32(shaders+0x9d8u)) {
+        apply_xbox_logo_glow_draw(ctx,base);
+        std::lock_guard lock(registry_mutex);
+        ++xbox_logo_glow_draws;
       }
       return;
     }
@@ -3262,6 +3498,12 @@ void SetZackAlienChromeHashesForTest(const std::array<uint8_t, 32>& silver_hash,
   zack_alien_silver_hash=silver_hash;
   zack_alien_gold_hash=gold_hash;
 }
+void SetXboxLogoGlowPausedQuery(bool (*fn)()) {
+  xbox_logo_paused_query.store(fn,std::memory_order_release);
+}
+void SetXboxLogoTextureHashForTest(const std::array<uint8_t, 32>& logo_hash) {
+  xbox_logo_texture_hash=logo_hash;
+}
 void SetCaptureLogsFolder(const std::filesystem::path& logs) { capture_logs=logs; }
 bool Active() { return active.load(std::memory_order_acquire); }
 
@@ -3544,6 +3786,8 @@ void ReportDoa2uSurface() {
               ayane_c20_visor_fixes,ayane_c20_visor_material_fixes,ayane_c20_visor_shader_bindings);
   REXLOG_INFO("DOA2U Zack alien chrome summary: submeshes={} material_submeshes={} shader_binds={}",
               zack_alien_chrome_fixes,zack_alien_chrome_material_fixes,zack_alien_chrome_shader_bindings);
+  REXLOG_INFO("DOA2U Xbox logo glow summary: submeshes={} draws={}",
+              xbox_logo_glow_submeshes,xbox_logo_glow_draws);
   REXLOG_INFO("DOA2U inverted hair ALT summary: submeshes={}",inverted_hair_alt_fixes);
   REXLOG_INFO("DOA2U additive effect blend summary: submeshes={}",additive_effect_blend_fixes);
   REXLOG_INFO("DOA2U Zack C6 mohawk chain tuning summary: chains={}",zack_c6_hair_chain_tunings);
