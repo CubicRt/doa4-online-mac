@@ -233,6 +233,25 @@ void TestSilencerCrossfadePreservesSafeSourceAndRestoresBits() {
   CHECK(ReadBe32(mem.data(), src0 + sm::kBgmSourceVolumeOff) == vol0_bits);
   CHECK(ReadBe32(mem.data(), src1 + sm::kBgmSourceVolumeOff) == 0x80000000u);
   CHECK(ReadBe32(mem.data(), src2 + sm::kBgmSourceVolumeOff) == vol2_bits);
+
+  // Partial unmapped slot: ApplyMapped and RestoreMapped skip unmapped slots safely while
+  // still silencing and restoring mapped blocked slots.
+  SetupSourceSlot(mem.data(), kManagerAddr, 0u, 1u, 0x1001u, sm::kCueAerosmithEatTheRich, vol0_bits);
+  SetupSourceSlot(mem.data(), kManagerAddr, 1u, 1u, 0x1002u, sm::kCueAerosmithAmazing, vol1_bits);
+  SetupSourceSlot(mem.data(), kManagerAddr, 2u, 1u, 0x1003u, sm::kCueAerosmithEatTheRich, vol2_bits);
+  auto partial_map = [&](uint32_t addr, uint32_t size, bool) -> uint8_t* {
+    if (addr == src1) return nullptr;
+    return sm::detail::ValidRange(addr, size, kMemSize) ? mem.data() + addr : nullptr;
+  };
+  CHECK(silencer.ApplyMapped(kManagerAddr, partial_map) == 2u);
+  CHECK(ReadBe32(mem.data(), src0 + sm::kBgmSourceVolumeOff) == 0u);
+  CHECK(ReadBe32(mem.data(), src1 + sm::kBgmSourceVolumeOff) == vol1_bits);
+  CHECK(ReadBe32(mem.data(), src2 + sm::kBgmSourceVolumeOff) == 0u);
+  silencer.RestoreMapped(partial_map);
+  CHECK(silencer.active_count() == 0u);
+  CHECK(ReadBe32(mem.data(), src0 + sm::kBgmSourceVolumeOff) == vol0_bits);
+  CHECK(ReadBe32(mem.data(), src1 + sm::kBgmSourceVolumeOff) == vol1_bits);
+  CHECK(ReadBe32(mem.data(), src2 + sm::kBgmSourceVolumeOff) == vol2_bits);
 }
 
 }  // namespace

@@ -7,6 +7,9 @@
 // Verified from compiled PPC:
 //   - sub_829D2538 (mwply_StartFnameLocked(MwplyHandle* ply, char* fileName)): starts playback
 //     on an already-initialized MwplyHandle.
+//   - sub_829D4130 (mwply_ExecSfdServer(MwplyHandle* ply)): steps the SFD server on each movie
+//     frame (sub_8242B778), binding stereo ADX / 5.1 AIX sub-drivers before CRI's audio tick
+//     (sub_829BC540) and video_ApplyMovieVolumeDb (sub_8242B948) run.
 //   - sub_829D08F0 (mwply_SetVolume(MwplyHandle* ply, int volumeDbTenths)): sets volume on both
 //     SFD audio and the ADX/AIX surround sub-drivers; called every frame by
 //     video_ApplyMovieVolumeDb (sub_8242B948).
@@ -32,6 +35,7 @@ REXCVAR_DECLARE(bool, doa4_streamer_mode);
 
 extern "C" {
 REX_EXTERN(__imp__sub_829D2538);
+REX_EXTERN(__imp__sub_829D4130);
 REX_EXTERN(__imp__sub_829D08F0);
 REX_EXTERN(__imp__sub_8242B6A8);
 }
@@ -77,12 +81,20 @@ REX_HOOK_RAW(sub_829D2538) {
   const uint32_t ply = ctx.r3.u32;
   const std::string path = ReadGuestPathSafe(base, ctx.r4.u32);
   const bool blocked = doa4::streamer_mode::OnMovieStart(path);
-  const bool mute_now = blocked && REXCVAR_GET(doa4_streamer_mode);
-  if (mute_now) {
+  if (blocked && REXCVAR_GET(doa4_streamer_mode)) {
     ForceMuteMovieNow(ctx, base, ply);
   }
   __imp__sub_829D2538(ctx, base);
-  if (mute_now) {
+  if (blocked && REXCVAR_GET(doa4_streamer_mode)) {
+    ForceMuteMovieNow(ctx, base, ply);
+  }
+}
+
+REX_HOOK_RAW(sub_829D4130) {
+  const uint32_t ply = ctx.r3.u32;
+  __imp__sub_829D4130(ctx, base);
+  // Clamp freshly bound stereo ADX / 5.1 AIX sub-drivers before sub_829BC540 ticks CRI audio.
+  if (doa4::streamer_mode::IsActiveMovieBlocked() && REXCVAR_GET(doa4_streamer_mode)) {
     ForceMuteMovieNow(ctx, base, ply);
   }
 }

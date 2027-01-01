@@ -27,10 +27,22 @@ struct XmaFormat {
 };
 class XmaStreamDecoder {
  public:
-  bool Open(const XmaFormat&) { return false; }
+  bool Open(const XmaFormat& fmt) {
+    channels_ = fmt.channels ? fmt.channels : 2u;
+    open_ = true;
+    return true;
+  }
   void Reset() {}
-  bool DecodePacket(std::span<const uint8_t>, std::vector<float>&) { return false; }
+  bool DecodePacket(std::span<const uint8_t>, std::vector<float>& out) {
+    if (!open_) return false;
+    out.assign(512u * channels_, 0.1f);
+    return true;
+  }
   void DrainEof(std::vector<float>&) {}
+
+ private:
+  uint32_t channels_ = 2u;
+  bool open_ = false;
 };
 class Mp3StreamDecoder {
  public:

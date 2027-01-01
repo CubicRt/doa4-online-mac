@@ -41,7 +41,6 @@ std::function<void()> g_open_ui_cb;
 std::atomic<bool> g_host_track_active{false};
 std::atomic<float> g_guest_bgm_vol{0.8f};
 std::atomic<bool> g_music_muted{false};
-std::atomic<bool> g_streamer_mode{false};
 
 std::mutex g_settings_row_mu;
 SettingsRowState g_settings_row{};
@@ -121,7 +120,6 @@ void Runtime::Initialize(const fs::path& game_root, const fs::path& user_data,
     engine_.ResetShuffle();
     preview_active_ = false;
     streamer_mode_ = REXCVAR_GET(doa4_streamer_mode);
-    g_streamer_mode.store(streamer_mode_, std::memory_order_relaxed);
     has_last_guest_ctx_ = false;
     last_guest_ctx_ = PlayContext{};
     now_playing_.reset();
@@ -188,7 +186,6 @@ void Runtime::SetMusicMuted(bool muted) noexcept {
 void Runtime::SetStreamerMode(bool enabled) {
   std::unique_lock<std::mutex> lk(mu_);
   streamer_mode_ = enabled;
-  g_streamer_mode.store(enabled, std::memory_order_release);
   if (!initialized_ || !enabled) return;
   if (!now_playing_ || !doa4::streamer_mode::IsBlockedJukeboxTrackId(now_playing_->track_id)) {
     return;
@@ -514,7 +511,6 @@ void SetMusicMuted(bool muted) noexcept {
 }
 
 void SetStreamerMode(bool enabled) {
-  g_streamer_mode.store(enabled, std::memory_order_release);
   std::lock_guard<std::mutex> lk(g_runtime_mu);
   if (g_active_runtime) {
     g_active_runtime->SetStreamerMode(enabled);

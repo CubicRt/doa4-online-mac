@@ -2639,10 +2639,13 @@ void MenuDialog::DrawExtrasTab() {
   {
     // Host-only live audio toggle (like doa4_mute_music): stays enabled in online sessions and uses
     // SetPresentationSetting so it updates in memory without touching dead_or_alive_4.toml during a session (R60).
+    const bool locked = SessionLocked();
     bool streamer_mode = rex::cvar::Query<bool>("doa4_streamer_mode");
     if (ImGui::Checkbox(kStreamerModeLabel, &streamer_mode)) {
       if (SetPresentationSetting("doa4_streamer_mode", streamer_mode ? "true" : "false", false)) {
-        REXLOG_INFO("[doa4][STREAMER] doa4_streamer_mode = {}", streamer_mode);
+        if (locked) {
+          REXLOG_INFO("[doa4][UI] doa4_streamer_mode = {} (this session only, not saved)", streamer_mode);
+        }
         if (host_.on_streamer_mode_toggled) host_.on_streamer_mode_toggled(streamer_mode);
       }
     }
@@ -2650,6 +2653,7 @@ void MenuDialog::DrawExtrasTab() {
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     ImGui::TextWrapped("%s", kStreamerModeNote);
     ImGui::PopStyleColor();
+    if (locked) ImGui::TextColored(kNoteColor, "%s", kFollowSpeedSessionNote);
   }
 
   if (ImGui::CollapsingHeader("Overlays", ImGuiTreeNodeFlags_DefaultOpen)) {

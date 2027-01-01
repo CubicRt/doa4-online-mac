@@ -94,25 +94,22 @@ REX_HOOK_RAW(sub_82771650) {
     ctx.lr = saved_lr;
   };
   doa4::streamer_mode::BgmSourceSilencer streamer_silencer;
-  bool hold_bgm_cs = false;
   if (bgm_manager) {
+    // Hold bgmSources->cs unconditionally while Streamer mode is on so snd_StepPendingBgmSource
+    // cannot activate a blocked Aerosmith cue between ApplyMapped and sub_82771650's source loop.
+    // sub_82771650 copies bgmSources->criticalSection by value onto its stack before calling
+    // RtlEnter/LeaveCriticalSection; keeping recursion_count >= 2 guarantees its stack-copied
+    // RtlLeaveCriticalSection always takes the (--recursion_count != 0) early return and never
+    // calls KeSetEvent on a stack address if another thread contends.
     enter_bgm_cs(*bgm_manager);
-    if (streamer_silencer.ApplyMapped(*bgm_manager, map) > 0u) {
-      // sub_82771650 copies bgmSources->criticalSection by value onto its stack before calling
-      // RtlEnter/LeaveCriticalSection. Keeping recursion_count >= 2 while held ensures its
-      // stack-copied RtlLeaveCriticalSection always takes the (--recursion_count != 0) early
-      // return and never calls KeSetEvent on a stack address if another thread contends.
-      enter_bgm_cs(*bgm_manager);
-      hold_bgm_cs = true;
-    } else {
-      leave_bgm_cs(*bgm_manager);
-    }
+    enter_bgm_cs(*bgm_manager);
+    streamer_silencer.ApplyMapped(*bgm_manager, map);
   }
   {
     doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
     __imp__sub_82771650(ctx, base);
   }
-  if (hold_bgm_cs) {
+  if (bgm_manager) {
     streamer_silencer.RestoreMapped(map);
     leave_bgm_cs(*bgm_manager);
     leave_bgm_cs(*bgm_manager);
