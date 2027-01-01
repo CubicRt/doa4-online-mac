@@ -1074,6 +1074,14 @@ func (t *Table) IsDoa2uStagesRequired(sid [8]byte) bool {
 	return r != nil && r.doa2uStagesRequired
 }
 
+// IsCrossplay reports whether the live room sid is a crossplay room.
+func (t *Table) IsCrossplay(sid [8]byte) bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	r := t.bySid[sid]
+	return r != nil && r.crossplay
+}
+
 // ActiveSharedStages returns a copy of the optional-room active-bout stage lock
 // for sid (nil if not locked or not live).
 func (t *Table) ActiveSharedStages(sid [8]byte) []wire.StageEntry {

@@ -225,8 +225,9 @@ type activeMatch struct {
 	timeoutAt     time.Time
 	confirmed     bool
 	confirmAt     time.Time
-	unrankedAlpha bool              // sticky OR: true if either peer attested Alpha-152 in an Alpha-enabled room
-	unrankedStage bool              // sticky OR: true if either peer attested DOA2U stage in a stage-eligible room
+	unrankedAlpha     bool              // sticky OR: true if either peer attested Alpha-152 in an Alpha-enabled room
+	unrankedStage     bool              // sticky OR: true if either peer attested DOA2U stage in a stage-eligible room
+	unrankedCrossplay bool              // sticky OR: true if the server marked the room as crossplay
 	tooFast       bool              // a win was reported sooner than lim.MinDuration after createdAt
 	superseded    bool              // its fight is known to be over: ends on the next tick (or with a pending grace)
 	oldSeq        map[uint64]uint32 // the participants' numbers in the matches this one superseded
@@ -395,7 +396,9 @@ func (m *activeMatch) contradicted() bool {
 	return (fa && fb) || ((fa || fb) && (ra || rb))
 }
 
-func (m *activeMatch) unranked() bool { return m.unrankedAlpha || m.unrankedStage }
+func (m *activeMatch) unranked() bool {
+	return m.unrankedAlpha || m.unrankedStage || m.unrankedCrossplay
+}
 
 func (m *activeMatch) hasParticipant(xuid uint64) bool {
 	return slices.Contains(m.teamA, xuid) || slices.Contains(m.teamB, xuid)
@@ -568,6 +571,24 @@ func (t *Table) StartWithFlags(
 	roomMembers map[uint64]bool,
 	snap func(xuid uint64, track uint8) PlayerSnapshot,
 ) (confirmed bool, err error) {
+	return t.StartWithPolicy(sid, matchSeq, sender, track, mode, rounds, teamA, teamB, unrankedAlpha, unrankedStage, false, roomMembers, snap)
+}
+
+// StartWithPolicy registers a peer's MATCH_START or MATCH_START_EX attestation
+// with explicit server-enforced unranked policy flags (Alpha-152, DOA2U stage,
+// and crossplay). Each flag is sticky-OR'd onto the active match.
+func (t *Table) StartWithPolicy(
+	sid [8]byte,
+	matchSeq uint32,
+	sender uint64,
+	track, mode, rounds uint8,
+	teamA, teamB []uint64,
+	unrankedAlpha bool,
+	unrankedStage bool,
+	unrankedCrossplay bool,
+	roomMembers map[uint64]bool,
+	snap func(xuid uint64, track uint8) PlayerSnapshot,
+) (confirmed bool, err error) {
 	if track > 1 {
 		return false, fmt.Errorf("%w: track %d", ErrInvalidMatch, track)
 	}
@@ -661,6 +682,7 @@ func (t *Table) StartWithFlags(
 
 	m.unrankedAlpha = m.unrankedAlpha || unrankedAlpha
 	m.unrankedStage = m.unrankedStage || unrankedStage
+	m.unrankedCrossplay = m.unrankedCrossplay || unrankedCrossplay
 	m.seqByUser[sender] = matchSeq
 	if senderOnA {
 		m.startedA[sender] = true

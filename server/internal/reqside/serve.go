@@ -1918,12 +1918,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
+		unrankedCrossplay := s.rooms.IsCrossplay(m.Sid)
 		xuids, _ := s.rooms.MemberXuids(m.Sid)
 		roomMembers := make(map[uint64]bool, len(xuids))
 		for _, x := range xuids {
 			roomMembers[x] = true
 		}
-		if _, err := s.matches.Start(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, roomMembers, s.st.MatchSnapshot); err != nil {
+		if _, err := s.matches.StartWithPolicy(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, false, false, unrankedCrossplay, roomMembers, s.st.MatchSnapshot); err != nil {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
@@ -1940,12 +1941,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
+		unrankedCrossplay := s.rooms.IsCrossplay(m.Sid)
 		xuids, _ := s.rooms.MemberXuids(m.Sid)
 		roomMembers := make(map[uint64]bool, len(xuids))
 		for _, x := range xuids {
 			roomMembers[x] = true
 		}
-		if _, err := s.matches.StartWithFlags(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, unrankedAlpha, unrankedStage, roomMembers, s.st.MatchSnapshot); err != nil {
+		if _, err := s.matches.StartWithPolicy(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, unrankedAlpha, unrankedStage, unrankedCrossplay, roomMembers, s.st.MatchSnapshot); err != nil {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
@@ -1973,6 +1975,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		m, err := wire.UnmarshalRoomBonusClaim(f.Body)
 		if !s.okBody(err) {
 			return false
+		}
+		if s.rooms.IsCrossplay(m.Sid) {
+			s.log.Count("room_bonus_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
 		}
 		set, err := s.matches.ClaimRoomBonus(m.Sid, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, s.st.MatchSnapshot)
 		if err != nil {

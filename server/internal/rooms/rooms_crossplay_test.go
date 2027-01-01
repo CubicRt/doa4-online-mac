@@ -162,3 +162,58 @@ func TestCrossplayConsoleHostForcesCrossplayFlagAndClaimPreservesIt(t *testing.T
 		t.Fatalf("PC SearchFor order = %+v, want normal room (%x) ahead of crossplay room (%x)", list, sidNormal, sid)
 	}
 }
+
+func TestRoomClaimPreservesCrossplay(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4})
+	pcHost := memCP(1, "pc-054", "rev1-1", false)
+	xbox := memCP(2, "360-rev1-1", "rev1-1", true)
+	pcOther := memCP(3, "pc-055", "rev1-1", false)
+	pcNonCrossplay := memCP(4, "pc-054", "", false)
+
+	sid := sidOf(30)
+	if _, st, cause := f.tab.CreateWhy(pcHost, "a1", sid, 4, 0, nil, encRec(t, map[string]string{"rpo_crossplay": "1"}), nil, nil); st != StatusDone {
+		t.Fatalf("CreateWhy crossplay room = (%d, %q), want Done", st, cause)
+	}
+	if !f.tab.IsCrossplay(sid) {
+		t.Fatalf("IsCrossplay before claim = false, want true")
+	}
+	if _, st, _ := f.tab.Join(xbox, sid); st != StatusDone {
+		t.Fatalf("xbox Join = %d, want StatusDone", st)
+	}
+
+	// Drop PC host so room becomes host-absent (rooms.Table has no HostLost; Delete invokes evictHost).
+	if st, _, _ := f.tab.Delete(pcHost.Number, sid); st != StatusDone {
+		t.Fatalf("PC host Delete = %d, want StatusDone", st)
+	}
+	if !f.tab.IsCrossplay(sid) {
+		t.Fatalf("IsCrossplay while hostAbsent = false, want true")
+	}
+
+	// Console peer claims the room while attempting to omit/clear rpo_crossplay.
+	if _, st, cause := f.tab.ClaimWhy(xbox, "ax", sid, 4, 0, encRec(t, map[string]string{"rpo_crossplay": "0"}), nil); st != StatusDone {
+		t.Fatalf("xbox ClaimWhy = (%d, %q), want Done", st, cause)
+	}
+	if !f.tab.IsCrossplay(sid) {
+		t.Fatalf("IsCrossplay after ClaimWhy = false, want true")
+	}
+	if f.tab.IsCrossplay(sidOf(99)) {
+		t.Fatalf("IsCrossplay on unknown sid = true, want false")
+	}
+
+	// Another PC in rev1-1 sees the claimed room with rpo_crossplay="1" and can join.
+	got := f.tab.SearchFor(pcOther.Number, pcOther.Build, pcOther.CrossplayGroup, pcOther.Console, 25, nil)
+	if len(got) != 1 || got[0].Sid != sid || decRec(t, got[0].Record)["rpo_crossplay"] != "1" {
+		t.Fatalf("pcOther SearchFor after claim = %+v, want room %x with rpo_crossplay=1", got, sid)
+	}
+	if _, st, _ := f.tab.Join(pcOther, sid); st != StatusDone {
+		t.Fatalf("pcOther Join after claim = %d, want StatusDone", st)
+	}
+
+	// Non-crossplay PC build cannot see or join the claimed crossplay room.
+	if got := f.tab.SearchFor(pcNonCrossplay.Number, pcNonCrossplay.Build, pcNonCrossplay.CrossplayGroup, pcNonCrossplay.Console, 25, nil); len(got) != 0 {
+		t.Fatalf("pcNonCrossplay SearchFor after claim = %+v, want 0 rooms", got)
+	}
+	if _, st, _ := f.tab.Join(pcNonCrossplay, sid); st != StatusRefused {
+		t.Fatalf("pcNonCrossplay Join after claim = %d, want StatusRefused", st)
+	}
+}
