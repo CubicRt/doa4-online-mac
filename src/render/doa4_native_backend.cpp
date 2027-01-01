@@ -2439,6 +2439,75 @@ void Doa4NativeBackend::PrewarmUniformBufferPool() {
   }
 }
 
+bool Doa4NativeBackend::ResizeRenderExtent(uint32_t render_w, uint32_t render_h) {
+  if (!device_ || render_w == 0u || render_h == 0u || render_w > kMaxOffscreenRtDim ||
+      render_h > kMaxOffscreenRtDim) {
+    return false;
+  }
+  if (render_w_ == render_w && render_h_ == render_h && main_color_ != nullptr &&
+      main_depth_ != nullptr) {
+    return true;
+  }
+
+  SDL_WaitForGPUIdle(device_);
+
+  SDL_GPUTexture* const new_color = CreateTexture2D(
+      device_, kMainColorFormat,
+      SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, render_w, render_h);
+  if (!new_color) {
+    REXLOG_WARN("[doa4][NATIVE] ResizeRenderExtent failed to create main color RT {}x{}: {}",
+                render_w, render_h, SDL_GetError());
+    return false;
+  }
+
+  const SDL_GPUTextureUsageFlags depth_usage =
+      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+  const SDL_GPUTextureFormat resolved_depth_fmt =
+      static_cast<SDL_GPUTextureFormat>(main_depth_format_);
+  SDL_GPUTexture* const new_depth =
+      CreateTexture2D(device_, resolved_depth_fmt, depth_usage, render_w, render_h);
+  if (!new_depth) {
+    REXLOG_WARN("[doa4][NATIVE] ResizeRenderExtent failed to create main depth RT {}x{}: {}",
+                render_w, render_h, SDL_GetError());
+    SDL_ReleaseGPUTexture(device_, new_color);
+    return false;
+  }
+
+  ReleasePredictedScratchRts();
+  if (main_color_) SDL_ReleaseGPUTexture(device_, main_color_);
+  if (main_depth_) SDL_ReleaseGPUTexture(device_, main_depth_);
+  if (capture_rgba8_) {
+    SDL_ReleaseGPUTexture(device_, capture_rgba8_);
+    capture_rgba8_ = nullptr;
+    capture_rgba8_w_ = 0u;
+    capture_rgba8_h_ = 0u;
+  }
+  auto release_rt_map = [this](std::unordered_map<uint32_t, CachedTexture>& cache) {
+    for (auto& [key, entry] : cache) {
+      (void)key;
+      if (entry.texture) {
+        SDL_ReleaseGPUTexture(device_, entry.texture);
+      }
+    }
+    cache.clear();
+  };
+  release_rt_map(offscreen_rts_);
+  release_rt_map(offscreen_depths_);
+  release_rt_map(rt_aliases_);
+  release_rt_map(depth_aliases_);
+  rt_pool_.DrainAll([this](SDL_GPUTexture* t) {
+    if (t) SDL_ReleaseGPUTexture(device_, t);
+  });
+
+  present_alias_addr_ = 0u;
+  pred_present_override_ = {};
+  main_color_ = new_color;
+  main_depth_ = new_depth;
+  render_w_ = render_w;
+  render_h_ = render_h;
+  return true;
+}
+
 void Doa4NativeBackend::Shutdown() {
   StopPrewarmWorkers();
   FlushVariantManifest();
@@ -5847,7 +5916,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
           uint32_t target_rt_w = 0u;
           uint32_t target_rt_h = 0u;
           ComputeScaledAliasDims(rt.width, rt.height, render_w_, render_h_, target_rt_w,
-                                 target_rt_h);
+                                 target_rt_h, rt.offscreen_scale_pct);
           const bool protect_offscreen =
               is_predicted && rt_scan && rt_scan->IsOffscreenRtProtected(rt.rt_guest_addr);
           auto& target_offscreen_cache =
@@ -5909,7 +5978,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
           uint32_t target_ds_w = 0u;
           uint32_t target_ds_h = 0u;
           ComputeScaledAliasDims(ds.width, ds.height, render_w_, render_h_, target_ds_w,
-                                 target_ds_h);
+                                 target_ds_h, ds.offscreen_scale_pct);
           uint32_t new_w = 0u;
           uint32_t new_h = 0u;
           SDL_GPUTexture* off_ds = GetOrCreateRenderTarget(
@@ -5966,7 +6035,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
             uint32_t target_alias_w = 0u;
             uint32_t target_alias_h = 0u;
             ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,
-                                   target_alias_h);
+                                   target_alias_h, res.offscreen_scale_pct);
             const bool protect_depth =
                 is_predicted && rt_scan && rt_scan->IsDepthAliasProtected(res.dest_tex_addr);
             auto& target_depth_cache = protect_depth ? pred_depth_overrides_ : depth_aliases_;
@@ -6096,7 +6165,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
           uint32_t target_alias_w = 0u;
           uint32_t target_alias_h = 0u;
           ComputeScaledAliasDims(res.dest_w, res.dest_h, render_w_, render_h_, target_alias_w,
-                                 target_alias_h);
+                                 target_alias_h, res.offscreen_scale_pct);
           const bool protect_color =
               is_predicted && rt_scan && rt_scan->IsColorAliasProtected(res.dest_tex_addr);
           auto& target_color_cache = protect_color ? pred_rt_overrides_ : rt_aliases_;

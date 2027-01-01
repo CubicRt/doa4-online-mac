@@ -57,6 +57,18 @@ int NativeFurIndex(int32_t value) {
   return 2;
 }
 
+int NativeReflectionsIndex(int32_t value) {
+  if (value <= 0) return 0;
+  if (value == 1) return 1;
+  return 2;
+}
+
+int NativeShadowScaleIndex(int32_t value) {
+  if (value <= 75) return 0;
+  if (value <= 150) return 1;
+  return 2;
+}
+
 int AntiAliasingIndex(std::string_view value) {
   for (size_t i = 0; i < kAntiAliasing.size(); ++i) {
     if (value == kAntiAliasing[i].value) return int(i);

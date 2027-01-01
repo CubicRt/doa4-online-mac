@@ -103,6 +103,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativePostEffect GetPostEffect() const noexcept;
   void SetXboxGammaEnabled(bool enabled) noexcept;
   bool GetXboxGammaEnabled() const noexcept;
+  void SetRenderAspect(NativeAspect aspect) noexcept;
+  NativeAspect GetRenderAspect() const noexcept;
   void UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);
   rex::u64 GetSwapCount() const override;
   rex::u32 GetLastGuestSwap(rex::i64* qpc_out) const override;
@@ -307,6 +309,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void BindOrRefreshPresentVsync();
   void ApplyPresentModeOnUiThread(bool present_vsync);
   void ApplyUnlockedRateChangeOnUiThread(int32_t want_rate, bool want_present_vsync);
+  void ApplyPendingRenderExtentOnUiThread();
   void RefreshDisplayHzOnUiThread() noexcept;
   void FlushDeferredPostEvictionsOnUiThread();
   void CaptureActiveBundleFromFrame(NativeFrameBundle&& bundle);
@@ -493,6 +496,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool has_presented_once_ = false;
   bool was_window_active_ = false;
   bool force_present_ = true;
+  std::atomic<uint8_t> requested_aspect_{0u};
+  NativeAspect applied_aspect_{NativeAspect::k16x9};
   int64_t last_present_ns_ = 0;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   std::mutex watch_range_mutex_;

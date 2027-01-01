@@ -167,26 +167,60 @@ struct RenderExtent {
   constexpr bool operator==(const RenderExtent&) const noexcept = default;
 };
 
-// Computes the native internal render target extent from resolution_scale (1..5) and
-// explicit doa4_native_scale_pct (0 = follow resolution_scale; >0 clamps to [50, 400]
-// with even dimensions).
+enum class NativeAspect : uint8_t {
+  k16x9 = 0,
+  k21x9 = 1,
+  k32x9 = 2,
+};
+
+inline constexpr uint32_t kMaxNativeRenderDim = 8192u;
+
+// Computes the native internal render target extent from resolution_scale (1..5), explicit
+// doa4_native_scale_pct (0 = follow resolution_scale; >0 clamps to [50, 400] with even dims),
+// and the active ultrawide aspect ratio (16:9, 21:9 = exact 64:27 matching DOA4's camera_aspect
+// 27/64, or 32:9 = 2x width), clamped to kMaxNativeRenderDim while preserving exact aspect.
 constexpr RenderExtent ComputeNativeRenderExtent(int32_t resolution_scale,
-                                                 int32_t scale_pct) noexcept {
+                                                 int32_t scale_pct,
+                                                 NativeAspect aspect) noexcept {
+  uint32_t base_w = 1280u;
+  uint32_t base_h = 720u;
   if (scale_pct <= 0) {
     const int32_t clamped_scale =
         resolution_scale < 1 ? 1 : (resolution_scale > 5 ? 5 : resolution_scale);
-    return RenderExtent{
-        1280u * static_cast<uint32_t>(clamped_scale),
-        720u * static_cast<uint32_t>(clamped_scale),
-    };
+    base_w = 1280u * static_cast<uint32_t>(clamped_scale);
+    base_h = 720u * static_cast<uint32_t>(clamped_scale);
+  } else {
+    const int32_t clamped_pct = scale_pct < 50 ? 50 : (scale_pct > 400 ? 400 : scale_pct);
+    const uint32_t pct = static_cast<uint32_t>(clamped_pct);
+    base_w = ((1280u * pct + 50u) / 100u + 1u) & ~1u;
+    base_h = ((720u * pct + 50u) / 100u + 1u) & ~1u;
   }
-  const int32_t clamped_pct = scale_pct < 50 ? 50 : (scale_pct > 400 ? 400 : scale_pct);
-  const uint32_t pct = static_cast<uint32_t>(clamped_pct);
-  uint32_t width = (1280u * pct + 50u) / 100u;
-  uint32_t height = (720u * pct + 50u) / 100u;
-  width = (width + 1u) & ~1u;
-  height = (height + 1u) & ~1u;
-  return RenderExtent{width, height};
+
+  if (aspect == NativeAspect::k21x9) {
+    // Nearest even integer to base_w * 4 / 3 (exact match to DOA4 21:9 inverse scale 4/3).
+    uint32_t wide_w = ((base_w * 4u + 3u) / 6u) * 2u;
+    uint32_t wide_h = base_h;
+    if (wide_w > kMaxNativeRenderDim) {
+      wide_w = kMaxNativeRenderDim;
+      wide_h = ((kMaxNativeRenderDim * 27u + 64u) / 128u) * 2u;
+    }
+    return RenderExtent{wide_w, wide_h};
+  }
+  if (aspect == NativeAspect::k32x9) {
+    uint32_t wide_w = base_w * 2u;
+    uint32_t wide_h = base_h;
+    if (wide_w > kMaxNativeRenderDim) {
+      wide_w = kMaxNativeRenderDim;
+      wide_h = ((kMaxNativeRenderDim * 9u + 32u) / 64u) * 2u;
+    }
+    return RenderExtent{wide_w, wide_h};
+  }
+  return RenderExtent{base_w, base_h};
+}
+
+constexpr RenderExtent ComputeNativeRenderExtent(int32_t resolution_scale,
+                                                 int32_t scale_pct) noexcept {
+  return ComputeNativeRenderExtent(resolution_scale, scale_pct, NativeAspect::k16x9);
 }
 
 // Normalizes doa4_native_fur into [0, 2] (0 = Off, 1 = Half, 2 = Full).
@@ -198,6 +232,36 @@ constexpr int32_t NormalizeNativeFurMode(int32_t raw) noexcept {
     return 2;
   }
   return raw;
+}
+
+// Normalizes doa4_native_reflections into [0, 2] (0 = Off, 1 = Half, 2 = Full).
+constexpr int32_t NormalizeNativeReflectionsMode(int32_t raw) noexcept {
+  if (raw < 0) {
+    return 0;
+  }
+  if (raw > 2) {
+    return 2;
+  }
+  return raw;
+}
+
+// Returns the offscreen RT scale percentage applied to planar mirror/water reflection targets.
+// Mode 1 (Half) halves reflection RT width & height (75% fewer pixels); Off keeps 100% for the
+// transparent clear/resolve path while draws are suppressed; Full keeps 100%.
+constexpr uint32_t ResolveNativeReflectionScalePct(int32_t reflections_mode) noexcept {
+  return (NormalizeNativeReflectionsMode(reflections_mode) == 1) ? 50u : 100u;
+}
+
+// Normalizes doa4_native_shadow_scale into the three supported presets: 50 (Low), 100 (Native),
+// or 200 (High).
+constexpr int32_t NormalizeNativeShadowScalePct(int32_t raw) noexcept {
+  if (raw <= 75) {
+    return 50;
+  }
+  if (raw <= 150) {
+    return 100;
+  }
+  return 200;
 }
 
 // Returns whether a fur shell draw (shell_index 0..7) should be emitted on the host side.

@@ -114,6 +114,8 @@ std::atomic<bool> g_low_spec_shadows{true};
 std::atomic<bool> g_low_spec_dof{true};
 std::atomic<bool> g_low_spec_bloom{true};
 std::atomic<int32_t> g_low_spec_fur{2};
+std::atomic<int32_t> g_low_spec_reflections{2};
+std::atomic<int32_t> g_low_spec_shadow_scale{100};
 
 void RefreshLowSpecOptionsSnapshot() noexcept {
   g_low_spec_shadows.store(rex::cvar::Query<bool>("doa4_native_shadows"),
@@ -122,6 +124,12 @@ void RefreshLowSpecOptionsSnapshot() noexcept {
   g_low_spec_bloom.store(rex::cvar::Query<bool>("doa4_native_bloom"), std::memory_order_relaxed);
   g_low_spec_fur.store(NormalizeNativeFurMode(rex::cvar::Query<int32_t>("doa4_native_fur")),
                        std::memory_order_relaxed);
+  g_low_spec_reflections.store(
+      NormalizeNativeReflectionsMode(rex::cvar::Query<int32_t>("doa4_native_reflections")),
+      std::memory_order_relaxed);
+  g_low_spec_shadow_scale.store(
+      NormalizeNativeShadowScalePct(rex::cvar::Query<int32_t>("doa4_native_shadow_scale")),
+      std::memory_order_relaxed);
 }
 
 void RecordCaptureTexFailure(const char* reason, uint32_t tex_addr, const uint32_t fetch[6]) {
@@ -400,6 +408,12 @@ struct CaptureState {
   uint32_t suppress_resolve_count = 0u;
   uint64_t suppress_resolve_mask = 0u;  // bit i = 1 iff nesting level i suppresses resolves
   uint32_t shadow_pass_suppress_depth = 0u;
+  uint32_t shadow_pass_scale_depth = 0u;
+  uint32_t reflection_pass_depth = 0u;
+  uint64_t reflection_suppress_mask = 0u;
+  uint64_t reflection_scale_mask = 0u;
+  uint16_t offscreen_scale_stack[16] = {};
+  uint32_t offscreen_scale_depth = 0u;
   bool fur_filter_active = false;
   int32_t fur_filter_mode = 2;
   uint32_t fur_shell_index = 0u;
@@ -414,9 +428,37 @@ void ResetSuppressionStateLocked(CaptureState& state) noexcept {
   state.suppress_resolve_count = 0u;
   state.suppress_resolve_mask = 0u;
   state.shadow_pass_suppress_depth = 0u;
+  state.shadow_pass_scale_depth = 0u;
+  state.reflection_pass_depth = 0u;
+  state.reflection_suppress_mask = 0u;
+  state.reflection_scale_mask = 0u;
+  state.offscreen_scale_depth = 0u;
   state.fur_filter_active = false;
   state.fur_filter_mode = 2;
   state.fur_shell_index = 0u;
+}
+
+inline uint16_t ActiveOffscreenScalePctLocked(const CaptureState& state) noexcept {
+  if (state.offscreen_scale_depth == 0u) {
+    return 100u;
+  }
+  const uint32_t idx =
+      (state.offscreen_scale_depth <= 16u) ? (state.offscreen_scale_depth - 1u) : 15u;
+  return state.offscreen_scale_stack[idx];
+}
+
+void PushOffscreenScaleLocked(CaptureState& state, uint16_t scale_pct) noexcept {
+  if (state.offscreen_scale_depth < 16u) {
+    state.offscreen_scale_stack[state.offscreen_scale_depth] = scale_pct;
+  }
+  ++state.offscreen_scale_depth;
+}
+
+void PopOffscreenScaleLocked(CaptureState& state) noexcept {
+  if (state.offscreen_scale_depth == 0u) {
+    return;
+  }
+  --state.offscreen_scale_depth;
 }
 
 inline bool IsSuppressingDrawsLocked(const CaptureState& state) noexcept {
@@ -2608,8 +2650,10 @@ void CaptureSetRenderTargetSlot(uint8_t* base, uint32_t dev, uint32_t slot, uint
   state.current_rt_h = h;
   state.known_rt_addrs.insert(target_addr);
   state.frame_referenced_rt_addrs.insert(target_addr);
+  const uint16_t off_scale = is_main ? 100u : ActiveOffscreenScalePctLocked(state);
   const uint32_t rt_idx = static_cast<uint32_t>(state.current_frame.set_rts.size());
-  state.current_frame.set_rts.push_back(SetRenderTargetCmd{target_addr, w, h, is_main, fmt, true});
+  state.current_frame.set_rts.push_back(
+      SetRenderTargetCmd{target_addr, w, h, is_main, fmt, true, off_scale});
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetRt, rt_idx});
 }
 
@@ -2649,8 +2693,9 @@ void CaptureSetDepthStencilTarget(uint8_t* base, uint32_t dev, uint32_t ds_addr)
   state.current_ds_h = h;
   state.known_rt_addrs.insert(ds_addr);
   state.frame_referenced_rt_addrs.insert(ds_addr);
+  const uint16_t off_scale = is_main ? 100u : ActiveOffscreenScalePctLocked(state);
   const uint32_t ds_idx = static_cast<uint32_t>(state.current_frame.set_ds.size());
-  state.current_frame.set_ds.push_back(SetDepthStencilCmd{ds_addr, w, h, is_main, true});
+  state.current_frame.set_ds.push_back(SetDepthStencilCmd{ds_addr, w, h, is_main, true, off_scale});
   state.current_frame.order.push_back(NativeCmdEntry{NativeCmdType::kSetDs, ds_idx});
 }
 
@@ -2741,6 +2786,7 @@ void CaptureEndTilingBefore(uint8_t* base,
   res.dest_point[0] = 0;
   res.dest_point[1] = 0;
   res.is_depth = false;
+  res.offscreen_scale_pct = ActiveOffscreenScalePctLocked(state);
 
   const uint32_t dest_fetch3 =
       LoadBeU32(rex::memory::GuestPtr(base, dest_tex_addr + kTexFetch3Offset));
@@ -3416,6 +3462,7 @@ void CaptureResolve(uint8_t* base,
     state.depth_alias_addrs.erase(dest_tex_addr);
   }
   state.dirty_tex_addrs.erase(dest_tex_addr);
+  res.offscreen_scale_pct = ActiveOffscreenScalePctLocked(state);
 
   const uint32_t res_idx = static_cast<uint32_t>(state.current_frame.resolves.size());
   state.current_frame.resolves.push_back(res);
@@ -3436,6 +3483,8 @@ CaptureLowSpecOptions CaptureGetLowSpecOptions() noexcept {
   opts.dof = g_low_spec_dof.load(std::memory_order_relaxed);
   opts.bloom = g_low_spec_bloom.load(std::memory_order_relaxed);
   opts.fur_mode = g_low_spec_fur.load(std::memory_order_relaxed);
+  opts.reflections_mode = g_low_spec_reflections.load(std::memory_order_relaxed);
+  opts.shadow_scale_pct = g_low_spec_shadow_scale.load(std::memory_order_relaxed);
   return opts;
 }
 
@@ -3449,6 +3498,18 @@ void CapturePopSuppressDraws() noexcept {
   CaptureState& state = GetState();
   std::lock_guard<std::mutex> lock(state.mutex);
   PopSuppressDrawsLocked(state);
+}
+
+void CapturePushOffscreenScalePct(uint16_t scale_pct) noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  PushOffscreenScaleLocked(state, scale_pct);
+}
+
+void CapturePopOffscreenScalePct() noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  PopOffscreenScaleLocked(state);
 }
 
 void CaptureBeginShadowPassSuppression(uint8_t* base) {
@@ -3467,6 +3528,70 @@ void CaptureEndShadowPassSuppression() noexcept {
   }
   --state.shadow_pass_suppress_depth;
   PopSuppressDrawsLocked(state);
+}
+
+void CaptureBeginShadowPassScale(uint16_t scale_pct) noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  ++state.shadow_pass_scale_depth;
+  PushOffscreenScaleLocked(state, scale_pct);
+}
+
+void CaptureEndShadowPassScale() noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.shadow_pass_scale_depth == 0u) {
+    return;
+  }
+  --state.shadow_pass_scale_depth;
+  PopOffscreenScaleLocked(state);
+}
+
+void CaptureBeginReflectionPass(uint8_t* base, bool suppress_draws, uint16_t scale_pct) {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  FlushPendingImmediateDrawLocked(state, base);
+  const bool apply_scale = (scale_pct != 100u);
+  if (state.reflection_pass_depth < 64u) {
+    const uint64_t bit = uint64_t{1u} << state.reflection_pass_depth;
+    if (suppress_draws) {
+      state.reflection_suppress_mask |= bit;
+    } else {
+      state.reflection_suppress_mask &= ~bit;
+    }
+    if (apply_scale) {
+      state.reflection_scale_mask |= bit;
+    } else {
+      state.reflection_scale_mask &= ~bit;
+    }
+  }
+  ++state.reflection_pass_depth;
+  if (suppress_draws) {
+    PushSuppressDrawsLocked(state, false);
+  }
+  if (apply_scale) {
+    PushOffscreenScaleLocked(state, scale_pct);
+  }
+}
+
+void CaptureEndReflectionPass() noexcept {
+  CaptureState& state = GetState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.reflection_pass_depth == 0u) {
+    return;
+  }
+  --state.reflection_pass_depth;
+  if (state.reflection_pass_depth < 64u) {
+    const uint64_t bit = uint64_t{1u} << state.reflection_pass_depth;
+    if ((state.reflection_suppress_mask & bit) != 0u) {
+      state.reflection_suppress_mask &= ~bit;
+      PopSuppressDrawsLocked(state);
+    }
+    if ((state.reflection_scale_mask & bit) != 0u) {
+      state.reflection_scale_mask &= ~bit;
+      PopOffscreenScaleLocked(state);
+    }
+  }
 }
 
 void CaptureSetFurShellFilter(bool active, int32_t fur_mode) noexcept {

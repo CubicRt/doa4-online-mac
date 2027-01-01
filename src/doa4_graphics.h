@@ -60,6 +60,20 @@ inline constexpr std::array<Choice, 3> kNativeFurChoices = {{
     {"Full (8 shells)", "2"},
 }};
 
+// doa4_native_reflections (0 = Off, 1 = Half, 2 = Full), applied live on the host side.
+inline constexpr std::array<Choice, 3> kNativeReflectionChoices = {{
+    {"Off", "0"},
+    {"Half", "1"},
+    {"Full", "2"},
+}};
+
+// doa4_native_shadow_scale (50 = Low, 100 = Native, 200 = High), applied live on the host side.
+inline constexpr std::array<Choice, 3> kNativeShadowScaleChoices = {{
+    {"Low (50%)", "50"},
+    {"Native (100%)", "100"},
+    {"High (200%)", "200"},
+}};
+
 // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked), read once at start.
 inline constexpr std::array<Choice, 4> kFrameRates = {{
     {"60 FPS (Default)", "60"},
@@ -83,6 +97,12 @@ const char* NativeScaleShortName(int idx);
 
 // The kNativeFurChoices row for a doa4_native_fur value, clamped to [0, 2].
 int NativeFurIndex(int32_t value);
+
+// The kNativeReflectionChoices row for a doa4_native_reflections value, clamped to [0, 2].
+int NativeReflectionsIndex(int32_t value);
+
+// The kNativeShadowScaleChoices row for a doa4_native_shadow_scale value (50/100/200).
+int NativeShadowScaleIndex(int32_t value);
 
 // The kFrameRates row for an unlocked_frame_rate value; 0 (60 FPS) when unknown.
 int FrameRateIndex(int32_t value);

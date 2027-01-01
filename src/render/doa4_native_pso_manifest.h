@@ -296,7 +296,8 @@ struct Tier2PipelineTargetTracker {
     } else {
       uint32_t target_rt_w = 0u;
       uint32_t target_rt_h = 0u;
-      ComputeScaledAliasDims(rt.width, rt.height, render_w, render_h, target_rt_w, target_rt_h);
+      ComputeScaledAliasDims(rt.width, rt.height, render_w, render_h, target_rt_w, target_rt_h,
+                             rt.offscreen_scale_pct);
       active_has_color = true;
       active_w = std::clamp(target_rt_w, 1u, max_offscreen_dim);
       active_h = std::clamp(target_rt_h, 1u, max_offscreen_dim);
@@ -320,7 +321,8 @@ struct Tier2PipelineTargetTracker {
     } else {
       uint32_t target_ds_w = 0u;
       uint32_t target_ds_h = 0u;
-      ComputeScaledAliasDims(ds.width, ds.height, render_w, render_h, target_ds_w, target_ds_h);
+      ComputeScaledAliasDims(ds.width, ds.height, render_w, render_h, target_ds_w, target_ds_h,
+                             ds.offscreen_scale_pct);
       active_depth_enabled = true;
       active_depth_w = std::clamp(target_ds_w, 1u, max_offscreen_dim);
       active_depth_h = std::clamp(target_ds_h, 1u, max_offscreen_dim);

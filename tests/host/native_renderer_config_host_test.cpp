@@ -32,13 +32,17 @@ using doa4::native_render::IsNativeDriverName;
 using doa4::native_render::IsSwapchainDrawable;
 using doa4::native_render::kDriverName;
 using doa4::native_render::MaxIdleRtPoolBytes;
+using doa4::native_render::NativeAspect;
 using doa4::native_render::NativePostEffect;
 using doa4::native_render::NativePresentMode;
 using doa4::native_render::NativePresentModeSupport;
 using doa4::native_render::NormalizeNativeFurMode;
+using doa4::native_render::NormalizeNativeReflectionsMode;
+using doa4::native_render::NormalizeNativeShadowScalePct;
 using doa4::native_render::Platform;
 using doa4::native_render::PresentRect;
 using doa4::native_render::RenderExtent;
+using doa4::native_render::ResolveNativeReflectionScalePct;
 using doa4::native_render::ResolveNativeShaderFormat;
 using doa4::native_render::ShaderFormatKind;
 using doa4::native_render::ShouldClearSwapchainOnBlit;
@@ -137,6 +141,41 @@ static_assert(ExtentEq(ComputeNativeRenderExtent(1, 300), {3840u, 2160u}));
 static_assert(ExtentEq(ComputeNativeRenderExtent(1, 400), {5120u, 2880u}));
 static_assert(ExtentEq(ComputeNativeRenderExtent(1, 10), {640u, 360u}));
 static_assert(ExtentEq(ComputeNativeRenderExtent(1, 999), {5120u, 2880u}));
+
+// Native-aspect ultrawide extents (64:27 for 21:9 matching camera_aspect 27/64, 32:9 for 32:9).
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 100, NativeAspect::k16x9), {1280u, 720u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 50, NativeAspect::k21x9), {854u, 360u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 75, NativeAspect::k21x9), {1280u, 540u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 100, NativeAspect::k21x9), {1706u, 720u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 200, NativeAspect::k21x9), {3414u, 1440u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 300, NativeAspect::k21x9), {5120u, 2160u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 400, NativeAspect::k21x9), {6826u, 2880u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(5, 0, NativeAspect::k21x9), {8192u, 3456u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 50, NativeAspect::k32x9), {1280u, 360u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 75, NativeAspect::k32x9), {1920u, 540u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 100, NativeAspect::k32x9), {2560u, 720u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 200, NativeAspect::k32x9), {5120u, 1440u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 300, NativeAspect::k32x9), {7680u, 2160u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(1, 400, NativeAspect::k32x9), {8192u, 2304u}));
+static_assert(ExtentEq(ComputeNativeRenderExtent(5, 0, NativeAspect::k32x9), {8192u, 2304u}));
+
+static_assert(NormalizeNativeReflectionsMode(-1) == 0);
+static_assert(NormalizeNativeReflectionsMode(0) == 0);
+static_assert(NormalizeNativeReflectionsMode(1) == 1);
+static_assert(NormalizeNativeReflectionsMode(2) == 2);
+static_assert(NormalizeNativeReflectionsMode(9) == 2);
+static_assert(ResolveNativeReflectionScalePct(0) == 100u);
+static_assert(ResolveNativeReflectionScalePct(1) == 50u);
+static_assert(ResolveNativeReflectionScalePct(2) == 100u);
+static_assert(NormalizeNativeShadowScalePct(0) == 50);
+static_assert(NormalizeNativeShadowScalePct(50) == 50);
+static_assert(NormalizeNativeShadowScalePct(75) == 50);
+static_assert(NormalizeNativeShadowScalePct(76) == 100);
+static_assert(NormalizeNativeShadowScalePct(100) == 100);
+static_assert(NormalizeNativeShadowScalePct(150) == 100);
+static_assert(NormalizeNativeShadowScalePct(151) == 200);
+static_assert(NormalizeNativeShadowScalePct(200) == 200);
+static_assert(NormalizeNativeShadowScalePct(400) == 200);
 
 static_assert(NormalizeNativeFurMode(-1) == 0);
 static_assert(NormalizeNativeFurMode(0) == 0);
@@ -656,6 +695,47 @@ void TestChooseNativePresentModeForRate() {
         NativePresentMode::kImmediate);
 }
 
+void TestUltrawideAndOffscreenTuningPolicy() {
+  // 21:9 native render extents follow DOA4's 64:27 camera aspect with even dims <= 8192.
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 0, NativeAspect::k21x9), {1706u, 720u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(2, 0, NativeAspect::k21x9), {3414u, 1440u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(3, 0, NativeAspect::k21x9), {5120u, 2160u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(4, 0, NativeAspect::k21x9), {6826u, 2880u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(5, 0, NativeAspect::k21x9), {8192u, 3456u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 50, NativeAspect::k21x9), {854u, 360u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 75, NativeAspect::k21x9), {1280u, 540u}));
+
+  // 32:9 native render extents double horizontal resolution, clamped to 8192 preserving aspect.
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 0, NativeAspect::k32x9), {2560u, 720u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(2, 0, NativeAspect::k32x9), {5120u, 1440u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(3, 0, NativeAspect::k32x9), {7680u, 2160u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(4, 0, NativeAspect::k32x9), {8192u, 2304u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 50, NativeAspect::k32x9), {1280u, 360u}));
+  CHECK(ExtentEq(ComputeNativeRenderExtent(1, 75, NativeAspect::k32x9), {1920u, 540u}));
+
+  // Reflection mode & shadow scale normalization.
+  CHECK(NormalizeNativeReflectionsMode(-5) == 0);
+  CHECK(NormalizeNativeReflectionsMode(0) == 0);
+  CHECK(NormalizeNativeReflectionsMode(1) == 1);
+  CHECK(NormalizeNativeReflectionsMode(2) == 2);
+  CHECK(NormalizeNativeReflectionsMode(99) == 2);
+  CHECK(ResolveNativeReflectionScalePct(-1) == 100u);
+  CHECK(ResolveNativeReflectionScalePct(0) == 100u);
+  CHECK(ResolveNativeReflectionScalePct(1) == 50u);
+  CHECK(ResolveNativeReflectionScalePct(2) == 100u);
+  CHECK(ResolveNativeReflectionScalePct(5) == 100u);
+
+  CHECK(NormalizeNativeShadowScalePct(-10) == 50);
+  CHECK(NormalizeNativeShadowScalePct(50) == 50);
+  CHECK(NormalizeNativeShadowScalePct(75) == 50);
+  CHECK(NormalizeNativeShadowScalePct(76) == 100);
+  CHECK(NormalizeNativeShadowScalePct(100) == 100);
+  CHECK(NormalizeNativeShadowScalePct(150) == 100);
+  CHECK(NormalizeNativeShadowScalePct(151) == 200);
+  CHECK(NormalizeNativeShadowScalePct(200) == 200);
+  CHECK(NormalizeNativeShadowScalePct(999) == 200);
+}
+
 }  // namespace
 
 int main() {
@@ -676,6 +756,7 @@ int main() {
   TestShouldFallbackD3d12ToVulkan();
   TestPresentModeAndLatencyPolicy();
   TestChooseNativePresentModeForRate();
+  TestUltrawideAndOffscreenTuningPolicy();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

@@ -305,6 +305,8 @@ constexpr const char* kNativeShadowsLabel = "Shadows";
 constexpr const char* kNativeDofLabel = "Depth of Field";
 constexpr const char* kNativeBloomLabel = "Bloom";
 constexpr const char* kNativeFurLabel = "Stage fur";
+constexpr const char* kNativeReflectionsLabel = "Reflections";
+constexpr const char* kNativeShadowScaleLabel = "Shadow res";
 constexpr const char* kNativeXboxGammaLabel = "Xbox 360 gamma (DC_LUT)";
 constexpr const char* kNativeQualityNote =
     "Applies live with zero effect on online play or rollback determinism.";
@@ -362,6 +364,8 @@ constexpr const char* kSkippableEndingsNote = "Every story ending can be skipped
 constexpr std::array<const char*, 2> kAspectNote = {
     "Pick your screen's shape. 21:9 and 32:9 widen the 3D view over",
     "the whole screen; the HUD and menus stay 16:9, centred."};
+constexpr const char* kAspectNativeNote =
+    "Native renderer: renders at true wide resolution without stretching.";
 constexpr const char* kAspectMatchNote = "Online matches always run at 16:9.";
 constexpr const char* kDiscordLabel = "Show \"Playing Dead or Alive 4 Online\" on Discord";
 constexpr const char* kDiscordNote = "Needs the Discord app running on this PC. Applies at once.";
@@ -1318,7 +1322,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   }
   w.push_back(display::MenuPx(kDisplayModeComboWidth, ImGui::GetFontSize()));
   for (const char* t : {kDisplayModeNote, kVsyncNote, kOutputSizeNote, kSkipIntroNote, kGameFilesNote,
-                        kSkippableEndingsNote, kAspectMatchNote}) {
+                        kSkippableEndingsNote, kAspectNativeNote, kAspectMatchNote}) {
     w.push_back(text(t));
   }
   for (const char* t : kAspectNote) w.push_back(text(t));
@@ -1332,7 +1336,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   }
   w.push_back(toggle("VSync"));
   w.push_back(row({text(kOutputSizeLabel), display::MenuPx(kOutputSizeComboWidth, ImGui::GetFontSize())}));
-  w.push_back(row({display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()), text("Internal")}));
+  w.push_back(row({display::MenuPx(kRenderScaleComboWidth, ImGui::GetFontSize()), text("Internal (8192x3456)")}));
   w.push_back(row({display::MenuPx(kFrameRateComboWidth, ImGui::GetFontSize()), toggle(ShowFpsLabel())}) +
               display::MenuPx(14.0f, ImGui::GetFontSize()));
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
@@ -1369,6 +1373,16 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     std::vector<float> fur_row = {text(kNativeFurLabel)};
     for (const auto& c : graphics::kNativeFurChoices) fur_row.push_back(toggle(c.label));
     w.push_back(row(fur_row));
+  }
+  {
+    std::vector<float> refl_row = {text(kNativeReflectionsLabel)};
+    for (const auto& c : graphics::kNativeReflectionChoices) refl_row.push_back(toggle(c.label));
+    w.push_back(row(refl_row));
+  }
+  {
+    std::vector<float> shadow_row = {text(kNativeShadowScaleLabel)};
+    for (const auto& c : graphics::kNativeShadowScaleChoices) shadow_row.push_back(toggle(c.label));
+    w.push_back(row(shadow_row));
   }
   w.push_back(toggle(kNativeXboxGammaLabel));
   w.push_back(text(kNativeQualityNote));
@@ -1602,7 +1616,16 @@ void MenuDialog::DrawVideoSettings() {
     }
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Internal");
+    if (ultrawide::Active()) {
+      const auto active_aspect = (ultrawide::Running() == ultrawide::Aspect::k32x9)
+                                     ? doa4::native_render::NativeAspect::k32x9
+                                     : doa4::native_render::NativeAspect::k21x9;
+      const auto wide_extent = doa4::native_render::ComputeNativeRenderExtent(
+          host_.running_scale, host_.running_native_scale_pct, active_aspect);
+      ImGui::TextDisabled("Internal (%ux%u)", wide_extent.width, wide_extent.height);
+    } else {
+      ImGui::TextDisabled("Internal");
+    }
     if (saved_extent != running_extent) {
       const auto running_preset_extent = doa4::native_render::ComputeNativeRenderExtent(
           1, graphics::NativeScalePercentForIndex(running_idx));
@@ -1650,7 +1673,16 @@ void MenuDialog::DrawVideoSettings() {
     }
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    ImGui::TextDisabled("Internal");
+    if (ultrawide::Active()) {
+      const auto active_aspect = (ultrawide::Running() == ultrawide::Aspect::k32x9)
+                                     ? doa4::native_render::NativeAspect::k32x9
+                                     : doa4::native_render::NativeAspect::k21x9;
+      const auto wide_extent = doa4::native_render::ComputeNativeRenderExtent(
+          host_.running_scale, host_.running_native_scale_pct, active_aspect);
+      ImGui::TextDisabled("Internal (%ux%u)", wide_extent.width, wide_extent.height);
+    } else {
+      ImGui::TextDisabled("Internal");
+    }
     if (saved_scale != host_.running_scale) {
       ImGui::TextColored(kNoteColor, "Applies after a restart (running at x%d).",
                          host_.running_scale);
@@ -1825,6 +1857,39 @@ void MenuDialog::DrawVideoSettings() {
         SetPresentationSetting("doa4_native_fur", graphics::kNativeFurChoices[i].value, false);
       }
     }
+    ImGui::PushID("reflections");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kNativeReflectionsLabel);
+    ImGui::SameLine();
+    const int refl_idx =
+        graphics::NativeReflectionsIndex(rex::cvar::Query<int32_t>("doa4_native_reflections"));
+    for (int i = 0; i < int(graphics::kNativeReflectionChoices.size()); ++i) {
+      if (i) ImGui::SameLine();
+      if (ImGui::RadioButton(graphics::kNativeReflectionChoices[i].label, refl_idx == i) &&
+          refl_idx != i) {
+        SetPresentationSetting("doa4_native_reflections", graphics::kNativeReflectionChoices[i].value,
+                               false);
+      }
+    }
+    ImGui::PopID();
+    ImGui::PushID("shadow_scale");
+    ImGui::BeginDisabled(!shadows);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kNativeShadowScaleLabel);
+    ImGui::SameLine();
+    const int shadow_scale_idx =
+        graphics::NativeShadowScaleIndex(rex::cvar::Query<int32_t>("doa4_native_shadow_scale"));
+    for (int i = 0; i < int(graphics::kNativeShadowScaleChoices.size()); ++i) {
+      if (i) ImGui::SameLine();
+      if (ImGui::RadioButton(graphics::kNativeShadowScaleChoices[i].label,
+                             shadow_scale_idx == i) &&
+          shadow_scale_idx != i) {
+        SetPresentationSetting("doa4_native_shadow_scale",
+                               graphics::kNativeShadowScaleChoices[i].value, false);
+      }
+    }
+    ImGui::EndDisabled();
+    ImGui::PopID();
     bool xbox_gamma = rex::cvar::Query<bool>("doa4_native_xbox_gamma");
     if (ImGui::Checkbox(kNativeXboxGammaLabel, &xbox_gamma) &&
         SetPresentationSetting("doa4_native_xbox_gamma", xbox_gamma ? "true" : "false", false) &&
@@ -3680,6 +3745,7 @@ void MenuDialog::DrawAspectSettings() {
   ImGui::EndDisabled();
   if (SessionLocked() && uw::Lobby()) ImGui::TextColored(kNoteColor, "%s", online_view::kLockedText);
   for (const char* line : kAspectNote) ImGui::TextDisabled("%s", line);
+  if (host_.native_renderer) ImGui::TextDisabled("%s", kAspectNativeNote);
   ImGui::TextDisabled("%s", kAspectMatchNote);
   if (uw::Lobby() && saved != uw::Running()) {
     ImGui::TextColored(kNoteColor, "Applies after a restart (running at %s).", uw::AspectText(uw::Running()));

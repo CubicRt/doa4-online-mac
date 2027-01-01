@@ -907,6 +907,43 @@ void TestComputeScaledAliasDims() {
     CHECK(out_w == c.exp_w);
     CHECK(out_h == c.exp_h);
   }
+
+  // Offscreen RT scaling (reflections 50%, shadows 50%/200%) must affect only offscreen targets
+  // >= 32x32, leaving full-screen (>= 1280x720) and tiny autofocus/probe targets (< 32) untouched.
+  struct OffscreenScaleCase {
+    uint32_t guest_w;
+    uint32_t guest_h;
+    uint32_t render_w;
+    uint32_t render_h;
+    uint32_t offscreen_pct;
+    uint32_t exp_w;
+    uint32_t exp_h;
+  };
+  const OffscreenScaleCase off_cases[] = {
+      // Full-screen targets always use render_w x render_h (including native ultrawide).
+      {1280u, 720u, 1706u, 720u, 50u, 1706u, 720u},
+      {1280u, 720u, 5120u, 1440u, 200u, 5120u, 1440u},
+      // Water/mirror reflection RTs at 50% and 100%.
+      {512u, 512u, 3840u, 2160u, 50u, 256u, 256u},
+      {512u, 512u, 3840u, 2160u, 100u, 512u, 512u},
+      {256u, 256u, 1280u, 720u, 50u, 128u, 128u},
+      // Shadow RTs at 50%, 100%, 200%.
+      {256u, 256u, 1280u, 720u, 200u, 512u, 512u},
+      // Tiny targets (< 32) are never scaled down or up.
+      {1u, 1u, 1280u, 720u, 50u, 1u, 1u},
+      {16u, 16u, 1280u, 720u, 50u, 16u, 16u},
+      {16u, 16u, 1280u, 720u, 200u, 16u, 16u},
+      // Odd/small >= 32 offscreen dimensions clamp safely and stay even.
+      {32u, 32u, 1280u, 720u, 50u, 16u, 16u},
+  };
+  for (const OffscreenScaleCase& c : off_cases) {
+    uint32_t out_w = 0xDEADBEEFu;
+    uint32_t out_h = 0xDEADBEEFu;
+    ComputeScaledAliasDims(c.guest_w, c.guest_h, c.render_w, c.render_h, out_w, out_h,
+                           c.offscreen_pct);
+    CHECK(out_w == c.exp_w);
+    CHECK(out_h == c.exp_h);
+  }
 }
 
 void TestComputeScaledResolveDestRect() {

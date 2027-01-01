@@ -784,9 +784,10 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   diag_submit_gt5ms_ = 0u;
   last_swap_steady_ns_.store(0, std::memory_order_relaxed);
 
+  applied_aspect_ = static_cast<NativeAspect>(requested_aspect_.load(std::memory_order_acquire));
   const RenderExtent extent = ComputeNativeRenderExtent(
       rex::cvar::Query<int32_t>("resolution_scale"),
-      rex::cvar::Query<int32_t>("doa4_native_scale_pct"));
+      rex::cvar::Query<int32_t>("doa4_native_scale_pct"), applied_aspect_);
   const uint32_t render_w = extent.width;
   const uint32_t render_h = extent.height;
   const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
@@ -1832,6 +1833,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   } else if (want_present_vsync != applied_present_vsync_) {
     ApplyPresentModeOnUiThread(want_present_vsync);
   }
+  ApplyPendingRenderExtentOnUiThread();
 
   const int64_t now_ns = SteadyNowNs();
   present_track_real_fence_ = false;
@@ -3104,6 +3106,45 @@ void Doa4NativeGraphicsDriver::SetXboxGammaEnabled(bool enabled) noexcept {
 
 bool Doa4NativeGraphicsDriver::GetXboxGammaEnabled() const noexcept {
   return xbox_gamma_enabled_.load(std::memory_order_relaxed);
+}
+
+void Doa4NativeGraphicsDriver::SetRenderAspect(NativeAspect aspect) noexcept {
+  const uint8_t raw = static_cast<uint8_t>(aspect);
+  const uint8_t prev = requested_aspect_.exchange(raw, std::memory_order_acq_rel);
+  if (prev != raw) {
+    present_dirty_.store(true, std::memory_order_release);
+    WakeUiLoop();
+  }
+}
+
+NativeAspect Doa4NativeGraphicsDriver::GetRenderAspect() const noexcept {
+  return static_cast<NativeAspect>(requested_aspect_.load(std::memory_order_acquire));
+}
+
+void Doa4NativeGraphicsDriver::ApplyPendingRenderExtentOnUiThread() {
+  const NativeAspect want_aspect =
+      static_cast<NativeAspect>(requested_aspect_.load(std::memory_order_acquire));
+  if (want_aspect == applied_aspect_ || !device_) {
+    return;
+  }
+  const RenderExtent extent = ComputeNativeRenderExtent(
+      rex::cvar::Query<int32_t>("resolution_scale"),
+      rex::cvar::Query<int32_t>("doa4_native_scale_pct"), want_aspect);
+  if (extent.width == backend_.RenderWidth() && extent.height == backend_.RenderHeight()) {
+    applied_aspect_ = want_aspect;
+    return;
+  }
+  StandDownAndFlushPredictionOnUiThread();
+  DrainAndReleaseAllFencesOnUiThread(false);
+  applied_aspect_ = want_aspect;
+  if (backend_.ResizeRenderExtent(extent.width, extent.height)) {
+    force_present_ = true;
+    const char* aspect_name = (want_aspect == NativeAspect::k32x9)
+                                  ? "32:9"
+                                  : ((want_aspect == NativeAspect::k21x9) ? "21:9" : "16:9");
+    REXLOG_INFO("[doa4][NATIVE] render extent updated to {}x{} (aspect={})", extent.width,
+                extent.height, aspect_name);
+  }
 }
 
 void Doa4NativeGraphicsDriver::UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len) {

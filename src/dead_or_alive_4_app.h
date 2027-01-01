@@ -7758,6 +7758,13 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!rex::GetSettingsRegistry().SetText(rex::SettingLayer::kLock, "gpu.xenos.present_letterbox", "false")) {
       REXLOG_WARN("[doa4][ULTRAWIDE] could not switch present_letterbox off: the picture may be pillarboxed");
     }
+    if (auto* native_drv = doa4::native_render::ActiveNativeDriver()) {
+      const doa4::native_render::NativeAspect native_aspect =
+          (uw::Running() == uw::Aspect::k32x9)
+              ? doa4::native_render::NativeAspect::k32x9
+              : doa4::native_render::NativeAspect::k21x9;
+      native_drv->SetRenderAspect(native_aspect);
+    }
     REXLOG_INFO("[doa4][ULTRAWIDE] running at {} (camera {:#010x}, 2D scale {:#010x})", uw::AspectText(uw::Running()), value,
                 uw::Values().scale);
   }

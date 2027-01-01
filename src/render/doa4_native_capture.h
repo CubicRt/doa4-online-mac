@@ -69,14 +69,46 @@ struct CaptureLowSpecOptions {
   bool dof = true;
   bool bloom = true;
   int32_t fur_mode = 2;
+  int32_t reflections_mode = 2;
+  int32_t shadow_scale_pct = 100;
 };
 CaptureLowSpecOptions CaptureGetLowSpecOptions() noexcept;
 void CapturePushSuppressDraws(bool suppress_resolves) noexcept;
 void CapturePopSuppressDraws() noexcept;
+void CapturePushOffscreenScalePct(uint16_t scale_pct) noexcept;
+void CapturePopOffscreenScalePct() noexcept;
 void CaptureBeginShadowPassSuppression(uint8_t* base);
 void CaptureEndShadowPassSuppression() noexcept;
+void CaptureBeginShadowPassScale(uint16_t scale_pct) noexcept;
+void CaptureEndShadowPassScale() noexcept;
+void CaptureBeginReflectionPass(uint8_t* base, bool suppress_draws, uint16_t scale_pct);
+void CaptureEndReflectionPass() noexcept;
 void CaptureSetFurShellFilter(bool active, int32_t fur_mode) noexcept;
 void CaptureEnsurePostDofTargetPopulated(uint8_t* base);
+
+struct ScopedOffscreenScalePct {
+  explicit ScopedOffscreenScalePct(uint16_t scale_pct) noexcept : active_(scale_pct != 100u) {
+    if (active_) {
+      CapturePushOffscreenScalePct(scale_pct);
+    }
+  }
+  ScopedOffscreenScalePct(bool enabled, uint16_t scale_pct) noexcept
+      : active_(enabled && scale_pct != 100u) {
+    if (active_) {
+      CapturePushOffscreenScalePct(scale_pct);
+    }
+  }
+  ~ScopedOffscreenScalePct() noexcept {
+    if (active_) {
+      CapturePopOffscreenScalePct();
+    }
+  }
+  ScopedOffscreenScalePct(const ScopedOffscreenScalePct&) = delete;
+  ScopedOffscreenScalePct& operator=(const ScopedOffscreenScalePct&) = delete;
+
+ private:
+  bool active_ = false;
+};
 
 struct ScopedCaptureSuppress {
   explicit ScopedCaptureSuppress(bool suppress_resolves) noexcept : active_(true) {

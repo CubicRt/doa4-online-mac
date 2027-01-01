@@ -107,6 +107,9 @@ class Doa4NativeBackend {
                   const std::filesystem::path& shader_cache_dir = {},
                   ShaderFormatKind shader_format = ShaderFormatKind::kDxbc,
                   bool supports_anisotropy = true);
+  bool ResizeRenderExtent(uint32_t render_w, uint32_t render_h);
+  uint32_t RenderWidth() const noexcept { return render_w_; }
+  uint32_t RenderHeight() const noexcept { return render_h_; }
   void SetShaderCacheDir(const std::filesystem::path& shader_cache_dir);
   void SetAnisoOverride(int32_t aniso_override) noexcept;
   bool UpdateXboxGammaRamp(const uint8_t* ramp_be, size_t byte_len);

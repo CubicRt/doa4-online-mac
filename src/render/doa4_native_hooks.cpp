@@ -48,8 +48,11 @@ REX_EXTERN(__imp__sub_8274C280);
 REX_EXTERN(__imp__sub_82791BD8);
 REX_EXTERN(__imp__sub_82535150);
 REX_EXTERN(__imp__sub_82453C30);
+REX_EXTERN(__imp__sub_8247D360);
 REX_EXTERN(__imp__sub_8247D6F8);
 REX_EXTERN(__imp__sub_8247E0A8);
+REX_EXTERN(__imp__sub_82474170);
+REX_EXTERN(__imp__sub_82470E68);
 REX_EXTERN(__imp__sub_824595F8);
 REX_EXTERN(__imp__sub_82456B50);
 REX_EXTERN(__imp__sub_82456ED8);
@@ -488,23 +491,44 @@ REX_HOOK_RAW(sub_82453C30) {
   __imp__sub_82453C30(ctx, base);
 }
 
+// gfx_ClearScenePassTargets: scale the 256x256 shadow RT clear on the host side when
+// doa4_native_shadow_scale != 100 (and shadows are enabled).
+REX_HOOK_RAW(sub_8247D360) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
+    __imp__sub_8247D360(ctx, base);
+    return;
+  }
+  const auto opts = doa4::native_render::CaptureGetLowSpecOptions();
+  const bool apply_scale = !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() &&
+                           opts.shadows && opts.shadow_scale_pct != 100;
+  doa4::native_render::ScopedOffscreenScalePct scale_guard(
+      apply_scale, static_cast<uint16_t>(opts.shadow_scale_pct));
+  __imp__sub_8247D360(ctx, base);
+}
+
 // gfx_SetupScenePassView: when doa4_native_shadows == false, suppress host shadow-caster draws
-// (while letting the preceding white/1.0 shadow clear and final resolve execute normally).
+// (while letting the preceding white/1.0 shadow clear and final resolve execute normally); when
+// enabled with doa4_native_shadow_scale != 100, scale shadow RT/DS/resolve targets on the host.
 REX_HOOK_RAW(sub_8247D6F8) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
   if (drv == nullptr || !drv->HasSurface()) {
     __imp__sub_8247D6F8(ctx, base);
     return;
   }
+  const bool active = !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive();
+  const auto opts = doa4::native_render::CaptureGetLowSpecOptions();
+  if (active && opts.shadows && opts.shadow_scale_pct != 100) {
+    doa4::native_render::CaptureBeginShadowPassScale(static_cast<uint16_t>(opts.shadow_scale_pct));
+  }
   __imp__sub_8247D6F8(ctx, base);
-  if (!drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive() &&
-      !doa4::native_render::CaptureGetLowSpecOptions().shadows) {
+  if (active && !opts.shadows) {
     doa4::native_render::CaptureBeginShadowPassSuppression(base);
   }
 }
 
 // gfx_EndScenePassResolve: resolves the cleared white shadow RT into the shadow texture(s)
-// while shadow blur draws stay suppressed, then releases shadow draw suppression on exit.
+// while shadow blur draws stay suppressed, then releases shadow suppression / RT scale on exit.
 REX_HOOK_RAW(sub_8247E0A8) {
   auto* const drv = doa4::native_render::ActiveNativeDriver();
   if (drv == nullptr || !drv->HasSurface()) {
@@ -513,6 +537,43 @@ REX_HOOK_RAW(sub_8247E0A8) {
   }
   __imp__sub_8247E0A8(ctx, base);
   doa4::native_render::CaptureEndShadowPassSuppression();
+  doa4::native_render::CaptureEndShadowPassScale();
+}
+
+// gfx_ClearPassTargets: first step of every DOA4 planar mirror/water reflection pass. Clears
+// pass->colorTarget to transparent black & depth to 1.0 (at 50% scale when reflections == Half),
+// then engages host draw suppression (Off) or 50% offscreen RT scale (Half) until
+// gfx_EndMirrorViewPass (sub_82470E68). Zero guest RAM changes (100% rollback VSM identical).
+REX_HOOK_RAW(sub_82474170) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
+    __imp__sub_82474170(ctx, base);
+    return;
+  }
+  const bool active = !drv->IsGpuDiscardActive() && !rex::savestate::IsGpuDiscardActive();
+  const auto opts = doa4::native_render::CaptureGetLowSpecOptions();
+  const uint16_t refl_scale = static_cast<uint16_t>(
+      doa4::native_render::ResolveNativeReflectionScalePct(opts.reflections_mode));
+  {
+    doa4::native_render::ScopedOffscreenScalePct clear_scale(active && refl_scale != 100u,
+                                                             refl_scale);
+    __imp__sub_82474170(ctx, base);
+  }
+  if (active && opts.reflections_mode < 2) {
+    doa4::native_render::CaptureBeginReflectionPass(base, opts.reflections_mode == 0, refl_scale);
+  }
+}
+
+// gfx_EndMirrorViewPass: releases any reflection draw suppression or 50% RT scale before default
+// render targets are restored (safe no-op for non-mirror texture passes).
+REX_HOOK_RAW(sub_82470E68) {
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  if (drv == nullptr || !drv->HasSurface()) {
+    __imp__sub_82470E68(ctx, base);
+    return;
+  }
+  doa4::native_render::CaptureEndReflectionPass();
+  __imp__sub_82470E68(ctx, base);
 }
 
 // gfx_RunBloomBlur: when doa4_native_bloom == false, suppress host bloom draws & resolves

@@ -396,7 +396,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               // Native renderer (doa4_native) resolution scale & host-side quality/gamma toggles;
                                               // zero guest RAM writes (100% rollback VSM hash identical), never carried
                                               "doa4_native_scale_pct", "doa4_native_shadows", "doa4_native_dof",
-                                              "doa4_native_bloom", "doa4_native_fur", "doa4_native_xbox_gamma",
+                                              "doa4_native_bloom", "doa4_native_fur", "doa4_native_reflections",
+                                              "doa4_native_shadow_scale", "doa4_native_xbox_gamma",
                                               // host-only Controls toggle: disable controller Guide / Share / PS touchpad menu trigger; never carried
                                               "doa4_disable_guide_button",
                                               // host-only Online tab toggle & volume: challenger ready-up turn chime / taskbar flash; never carried

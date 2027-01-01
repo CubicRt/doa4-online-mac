@@ -537,6 +537,7 @@ struct SetRenderTargetCmd {
   bool is_main_rt = true;
   NativeTextureFormat format = NativeTextureFormat::kR8G8B8A8Unorm;
   bool has_color_target = true;
+  uint16_t offscreen_scale_pct = 100u;
 };
 
 struct SetDepthStencilCmd {
@@ -545,6 +546,7 @@ struct SetDepthStencilCmd {
   uint32_t height = 720;
   bool is_main_ds = true;
   bool enabled = true;
+  uint16_t offscreen_scale_pct = 100u;
 };
 
 struct EvictResourceCmd {
@@ -585,6 +587,7 @@ struct ResolveCmd {
   float clear_color[4] = {};
   float clear_depth = 1.0f;
   uint32_t clear_stencil = 0;
+  uint16_t offscreen_scale_pct = 100u;
 };
 
 struct Draw2DCmd {
@@ -766,16 +769,29 @@ struct ScaledRect {
 };
 
 // Scales full-screen RT/depth aliases (>= 1280x720) to the native render resolution; preserves
-// smaller offscreen RTs at their exact guest dimensions.
+// smaller offscreen RTs at their exact guest dimensions unless an explicit offscreen_scale_pct
+// (e.g. 50% low-spec reflections/shadows or 200% sharp shadows) is active for targets >= 32x32.
 constexpr void ComputeScaledAliasDims(uint32_t guest_w,
                                       uint32_t guest_h,
                                       uint32_t render_w,
                                       uint32_t render_h,
                                       uint32_t& out_w,
-                                      uint32_t& out_h) noexcept {
+                                      uint32_t& out_h,
+                                      uint32_t offscreen_scale_pct = 100u) noexcept {
   if (guest_w >= 1280u && guest_h >= 720u && render_w > 0u && render_h > 0u) {
     out_w = render_w;
     out_h = render_h;
+    return;
+  }
+  if (offscreen_scale_pct != 100u && offscreen_scale_pct > 0u && guest_w >= 32u &&
+      guest_h >= 32u) {
+    const uint32_t pct = std::clamp<uint32_t>(offscreen_scale_pct, 25u, 400u);
+    uint32_t w = (guest_w * pct + 50u) / 100u;
+    uint32_t h = (guest_h * pct + 50u) / 100u;
+    w = (w + 1u) & ~1u;
+    h = (h + 1u) & ~1u;
+    out_w = std::clamp<uint32_t>(w, 16u, 8192u);
+    out_h = std::clamp<uint32_t>(h, 16u, 8192u);
     return;
   }
   out_w = guest_w;

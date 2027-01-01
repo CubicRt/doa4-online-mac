@@ -272,6 +272,12 @@ REXCVAR_DEFINE_BOOL(doa4_native_bloom, true, "DOA4",
 REXCVAR_DEFINE_INT32(doa4_native_fur, 2, "DOA4",
                      "Native renderer: stage and character fur shell quality (0 = Off, 1 = Half, 2 = Full; host-only, live)")
     .range(0, 2);
+REXCVAR_DEFINE_INT32(doa4_native_reflections, 2, "DOA4",
+                     "Native renderer: planar mirror and water reflection quality (0 = Off, 1 = Half, 2 = Full; host-only, live)")
+    .range(0, 2);
+REXCVAR_DEFINE_INT32(doa4_native_shadow_scale, 100, "DOA4",
+                     "Native renderer: dynamic shadow map resolution scale percentage (50 = Low, 100 = Native, 200 = High; host-only, live)")
+    .range(50, 200);
 REXCVAR_DEFINE_BOOL(doa4_native_xbox_gamma, true, "DOA4",
                     "Native renderer: apply Xbox 360 display gamma ramp (DC_LUT) on present (host-only, live)");
 // Controls tab, Controller: disable the controller Guide / Share / PlayStation touchpad menu trigger across all pads.

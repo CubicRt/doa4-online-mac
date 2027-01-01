@@ -49,6 +49,9 @@
 #include "doa4_utf8.h"
 #include "doa4_vanilla.h"
 #include "net/np_session.h"
+#include "render/doa4_native_capture.h"
+#include "render/doa4_native_config.h"
+#include "render/doa4_native_driver.h"
 #include "retail/rpo_addr.h"
 #include "retail/rpo_costume_gate.h"
 #include "retail/rpo_live.h"
@@ -8427,9 +8430,28 @@ REX_HOOK_RAW(sub_825808B8) {
     StoreBeFloat(base, plane_ptr + 0x28u, 0.0f);
     StoreBeFloat(base, plane_ptr + 0x2Cu, 1.0f);
 
+    auto* const native_drv = doa4::native_render::ActiveNativeDriver();
+    const bool native_refl_active =
+        native_drv != nullptr && native_drv->HasSurface() && !native_drv->IsGpuDiscardActive();
+    int32_t native_refl_mode = 2;
+    uint16_t native_refl_scale = 100u;
+    if (native_refl_active) {
+      native_refl_mode = doa4::native_render::CaptureGetLowSpecOptions().reflections_mode;
+      native_refl_scale = static_cast<uint16_t>(
+          doa4::native_render::ResolveNativeReflectionScalePct(native_refl_mode));
+    }
+
     g_in_gl2_mirror_pass = true;
     ctx.r3.u64 = kTexPassAddr;
-    __imp__sub_82474170(ctx, base);  // gfx_ClearPassTargets
+    {
+      doa4::native_render::ScopedOffscreenScalePct clear_scale(
+          native_refl_active && native_refl_scale != 100u, native_refl_scale);
+      __imp__sub_82474170(ctx, base);  // gfx_ClearPassTargets
+    }
+    if (native_refl_active && native_refl_mode < 2) {
+      doa4::native_render::CaptureBeginReflectionPass(base, native_refl_mode == 0,
+                                                      native_refl_scale);
+    }
 
     StoreBe32(base, kModelDrawFlags, 10u);  // bit 2 (skip frustum) | bit 8 (use 0x82E6EE10 mirror matrix)
     ctx.r3.u64 = kTexPassAddr;
@@ -8466,11 +8488,18 @@ REX_HOOK_RAW(sub_825808B8) {
     for (uint32_t i = 0; i < 4u; ++i) StoreBe32(base, kCharReflConst + i * 4u, saved_refl_c[i]);
     for (uint32_t i = 0; i < 32u; ++i) StoreBe32(base, kActiveFrustum + i * 4u, saved_frustum[i]);
 
+    if (native_refl_active && native_refl_mode < 2) {
+      doa4::native_render::CaptureEndReflectionPass();
+    }
     ctx.r3.u64 = kTexPassAddr;
     __imp__sub_82470E68(ctx, base);  // gfx_EndMirrorViewPass
     ctx.r3.u64 = kTexPassAddr;
     ctx.r4.u64 = g_gl2_refl_rt_tex;
-    __imp__sub_82474658(ctx, base);  // gfx_EndPassResolveToTexture
+    {
+      doa4::native_render::ScopedOffscreenScalePct res_scale(
+          native_refl_active && native_refl_scale != 100u, native_refl_scale);
+      __imp__sub_82474658(ctx, base);  // gfx_EndPassResolveToTexture
+    }
     g_gl2_refl_rt_valid = true;
     ctx = saved;
     return;

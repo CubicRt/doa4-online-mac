@@ -11,10 +11,14 @@
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
+#include <rex/savestate.h>
 
 #include "doa4_water_reflection_edge.h"
 #include "doa4_water_reflection_pass_scope.h"
 #include "generated/default/dead_or_alive_4_funcs.h"
+#include "render/doa4_native_capture.h"
+#include "render/doa4_native_config.h"
+#include "render/doa4_native_driver.h"
 #include "rollback/rb_announce.h"
 
 extern "C" {
@@ -354,6 +358,15 @@ REX_HOOK_RAW(sub_82474658) {
     g_last_replaced_xpr_tex.store(ctx.r4.u32, std::memory_order_release);
     ctx.r4.u64 = hires_tex;
   }
+  auto* const drv = doa4::native_render::ActiveNativeDriver();
+  uint16_t refl_scale = 100u;
+  if (drv != nullptr && drv->HasSurface() && !drv->IsGpuDiscardActive() &&
+      !rex::savestate::IsGpuDiscardActive()) {
+    const auto opts = doa4::native_render::CaptureGetLowSpecOptions();
+    refl_scale = static_cast<uint16_t>(
+        doa4::native_render::ResolveNativeReflectionScalePct(opts.reflections_mode));
+  }
+  doa4::native_render::ScopedOffscreenScalePct scale_guard(refl_scale != 100u, refl_scale);
   __imp__sub_82474658(ctx, base);
 }
 

@@ -159,6 +159,38 @@ static void TestNativeFurChoices() {
   CHECK(NativeFurIndex(99) == 2);
 }
 
+static void TestNativeReflectionsAndShadowScaleChoices() {
+  CHECK(kNativeReflectionChoices.size() == 3);
+  CHECK(std::string(kNativeReflectionChoices[0].label) == "Off");
+  CHECK(std::string(kNativeReflectionChoices[0].value) == "0");
+  CHECK(std::string(kNativeReflectionChoices[1].label) == "Half");
+  CHECK(std::string(kNativeReflectionChoices[1].value) == "1");
+  CHECK(std::string(kNativeReflectionChoices[2].label) == "Full");
+  CHECK(std::string(kNativeReflectionChoices[2].value) == "2");
+  CHECK(NativeReflectionsIndex(-5) == 0);
+  CHECK(NativeReflectionsIndex(0) == 0);
+  CHECK(NativeReflectionsIndex(1) == 1);
+  CHECK(NativeReflectionsIndex(2) == 2);
+  CHECK(NativeReflectionsIndex(9) == 2);
+
+  CHECK(kNativeShadowScaleChoices.size() == 3);
+  CHECK(std::string(kNativeShadowScaleChoices[0].label) == "Low (50%)");
+  CHECK(std::string(kNativeShadowScaleChoices[0].value) == "50");
+  CHECK(std::string(kNativeShadowScaleChoices[1].label) == "Native (100%)");
+  CHECK(std::string(kNativeShadowScaleChoices[1].value) == "100");
+  CHECK(std::string(kNativeShadowScaleChoices[2].label) == "High (200%)");
+  CHECK(std::string(kNativeShadowScaleChoices[2].value) == "200");
+  CHECK(NativeShadowScaleIndex(0) == 0);
+  CHECK(NativeShadowScaleIndex(50) == 0);
+  CHECK(NativeShadowScaleIndex(75) == 0);
+  CHECK(NativeShadowScaleIndex(76) == 1);
+  CHECK(NativeShadowScaleIndex(100) == 1);
+  CHECK(NativeShadowScaleIndex(150) == 1);
+  CHECK(NativeShadowScaleIndex(151) == 2);
+  CHECK(NativeShadowScaleIndex(200) == 2);
+  CHECK(NativeShadowScaleIndex(400) == 2);
+}
+
 static void TestFrameRatesAndUnlockedGate() {
   CHECK(kFrameRates.size() == 4);
   CHECK(FrameRateIndex(60) == 0);
@@ -254,6 +286,7 @@ int main() {
   TestRenderers();
   TestNativeRenderScales();
   TestNativeFurChoices();
+  TestNativeReflectionsAndShadowScaleChoices();
   TestFrameRatesAndUnlockedGate();
   if (g_failures) {
     std::printf("%d check(s) failed\n", g_failures);
