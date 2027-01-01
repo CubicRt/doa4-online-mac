@@ -97,7 +97,8 @@ constexpr bool AllowRandomCostumeSlot(bool np_online, bool select_window, bool r
 }
 
 // Pristine retail Tag stage list bytes captured before Extras tweaks (0x82C32AF7 default cursor + 17 bytes at
-// 0x82C32AF9 stride 16), used to shield crossplay Tag stage select even when doa4_tag_all_stages is enabled offline.
+// 0x82C32AF9 stride 16); default_cursor shields crossplay Tag default cursor (0x82C32AF7) when doa4_tag_all_stages
+// is enabled offline, while all 17 retail stages remain open online via OpenTagWindow/CloseTagWindow.
 inline constexpr size_t kTagStageCount = 17;
 struct RetailTagStages {
   uint8_t default_cursor = 0;
@@ -106,6 +107,11 @@ struct RetailTagStages {
 std::optional<RetailTagStages> CaptureRetailTagStages(uint8_t default_cursor, std::span<const uint8_t> allowed17);
 void SetRetailTagStages(std::optional<RetailTagStages> stages);
 const RetailTagStages* CapturedRetailTagStages();
+// Returns the retail Tag default cursor byte (0x82C32AF7) in crossplay rooms when captured, else current_cursor.
+constexpr uint8_t CrossplayTagDefaultCursor(bool crossplay, uint8_t current_cursor,
+                                            const RetailTagStages* retail) noexcept {
+  return (crossplay && retail != nullptr) ? retail->default_cursor : current_cursor;
+}
 
 // True when the active match has at least one fighter wearing a non-retail costume (set at match start in
 // sub_825237A8 for Mode 3 and sub_82523120 for shared select; cleared on OnRoomLeft() and ResetForTest()).

@@ -1271,7 +1271,21 @@ REX_HOOK_RAW(sub_82537458) {
   const std::array<uint8_t, kTagStages> closed = allowed;
   const uint32_t opened = gate::OpenTagWindow(allowed);
   scatter(closed, allowed);
+  // In crossplay, temporarily restore only the Tag default cursor (0x82C32AF7) so offline doa4_tag_all_stages
+  // (which patches it to 0xFF/Random) cannot diverge from stock Xbox 360 while all 17 stages remain open.
+  const uint8_t saved_cursor = base[kTagDefaultCursor];
+  const uint8_t target_cursor =
+      gate::CrossplayTagDefaultCursor(crossplay, saved_cursor, gate::CapturedRetailTagStages());
+  const bool swapped_cursor = target_cursor != saved_cursor;
+  if (swapped_cursor) {
+    DOA4_RB_ANNOUNCE(base + kTagDefaultCursor, 1);
+    base[kTagDefaultCursor] = target_cursor;
+  }
   __imp__sub_82537458(ctx, base);
+  if (swapped_cursor && base[kTagDefaultCursor] != saved_cursor) {
+    DOA4_RB_ANNOUNCE(base + kTagDefaultCursor, 1);
+    base[kTagDefaultCursor] = saved_cursor;
+  }
   allowed = gather();
   const std::array<uint8_t, kTagStages> found = allowed;
   gate::CloseTagWindow(allowed, opened);

@@ -1724,6 +1724,15 @@ static void CrossplaySelectBypassTests() {
   gate::SetRetailTagStages(cap);
   const gate::RetailTagStages* got = gate::CapturedRetailTagStages();
   CHECK(got != nullptr && got->default_cursor == 0x14u && got->allowed == tag17);
+
+  // CrossplayTagDefaultCursor restores only the retail Tag default cursor (0x82C32AF7) in crossplay rooms when
+  // captured, leaving offline/PC-PC rooms and missing-capture states at the current byte.
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/false, 0xFFu, got) == 0xFFu);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/false, 0xFFu, nullptr) == 0xFFu);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/true, 0xFFu, nullptr) == 0xFFu);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/true, 0xFFu, got) == 0x14u);
+  CHECK(gate::CrossplayTagDefaultCursor(/*crossplay=*/true, 0x14u, got) == 0x14u);
+
   gate::ResetForTest();
   CHECK(gate::CapturedRetailTagStages() == nullptr);
 }
