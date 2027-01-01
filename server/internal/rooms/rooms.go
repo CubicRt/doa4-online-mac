@@ -111,14 +111,16 @@ type Config struct {
 
 // Member is a player as the table keeps it.
 type Member struct {
-	Number   uint32
-	Xuid     uint64
-	Name     string
-	Build    string
-	Fp       [32]byte
-	HasFp    bool
-	ConnType uint8
-	Stages   []wire.StageEntry
+	Number         uint32
+	Xuid           uint64
+	Name           string
+	Build          string
+	CrossplayGroup string
+	Console        bool
+	Fp             [32]byte
+	HasFp          bool
+	ConnType       uint8
+	Stages         []wire.StageEntry
 }
 
 // RoomMember is a member in a snapshot, with the host flag (MEMBER flags bit 0).
@@ -157,16 +159,18 @@ type Listing struct {
 
 // RoomSlotInfo summarizes a live room's public/private slot occupancy and state.
 type RoomSlotInfo struct {
-	Sid          [8]byte
-	HostNumber   uint32
-	Build        string
-	PubSlots     uint8
-	PrivSlots    uint8
-	FilledPub    uint8
-	FilledPriv   uint8
-	EffectiveCap uint8
-	Started      bool
-	HostAbsent   bool
+	Sid            [8]byte
+	HostNumber     uint32
+	Build          string
+	Crossplay      bool
+	CrossplayGroup string
+	PubSlots       uint8
+	PrivSlots      uint8
+	FilledPub      uint8
+	FilledPriv     uint8
+	EffectiveCap   uint8
+	Started        bool
+	HostAbsent     bool
 }
 
 // ActiveInvite describes an unexpired invite grant for a player in a live room.
@@ -238,6 +242,8 @@ type room struct {
 	maxPingMs           uint16
 	alpha152            bool
 	doa2uStagesRequired bool
+	crossplay           bool
+	crossplayGroup      string
 	requiredStages      []wire.StageEntry
 	activeSharedStages  []wire.StageEntry
 	members             []roomEntryMember // when !hostAbsent, members[0] is the host
@@ -315,6 +321,7 @@ const (
 	CauseMaxPing     = "max_ping"     // status 2: invalid rpo_max_ping value in record
 	CauseAlpha152    = "alpha152"     // status 2: invalid rpo_alpha152 value in record
 	CauseDoa2uStages = "doa2u_stages" // status 2: invalid rpo_doa2u_stages value or host has no stages
+	CauseCrossplay   = "crossplay"    // status 2: invalid rpo_crossplay value, missing group, or non-vanilla option
 )
 
 // Create makes a room hosted by host. given non-nil (ROOM_CREATE has_token 1)
@@ -363,6 +370,22 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 		t.mu.Unlock()
 		return token, StatusRefused, CauseDoa2uStages
 	}
+	crossplay, ok := parseCrossplay(record)
+	if !ok {
+		t.mu.Unlock()
+		return token, StatusRefused, CauseCrossplay
+	}
+	if host.Console {
+		crossplay = true
+	}
+	var cpGroup string
+	if crossplay {
+		if host.CrossplayGroup == "" || alpha152 || doa2uStages {
+			t.mu.Unlock()
+			return token, StatusRefused, CauseCrossplay
+		}
+		cpGroup = host.CrossplayGroup
+	}
 	var reqStages []wire.StageEntry
 	if doa2uStages {
 		reqStages = cloneStages(hostStages)
@@ -407,11 +430,13 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 		pubSlots:     pubSlots,
 		privSlots:    privSlots,
 		effectiveCap: effectiveCap,
-		record:              withRoomAttrsRecord(record, maxPing, alpha152, doa2uStages),
+		record:              withRoomAttrsRecord(record, maxPing, alpha152, doa2uStages, crossplay),
 		qos:                 clone(qos),
 		maxPingMs:           maxPing,
 		alpha152:            alpha152,
 		doa2uStagesRequired: doa2uStages,
+		crossplay:           crossplay,
+		crossplayGroup:      cpGroup,
 		requiredStages:      reqStages,
 		members:      []roomEntryMember{{Member: host, slot: hostSlot}},
 		last:         t.now(),
@@ -427,15 +452,34 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 	return token, StatusDone, ""
 }
 
+// CanJoinRoom reports whether a player with (askerBuild, askerCrossplayGroup,
+// askerConsole) is allowed to see and join a room with (roomBuild,
+// roomCrossplayGroup, roomCrossplay).
+//   - Crossplay rooms match exclusively by non-empty CrossplayGroup (both PC
+//     and Xbox 360 clients in that group).
+//   - Normal PC rooms match by exact Build and never admit console builds.
+func CanJoinRoom(roomBuild, roomCrossplayGroup string, roomCrossplay bool,
+	askerBuild, askerCrossplayGroup string, askerConsole bool) bool {
+	if roomCrossplay {
+		return roomCrossplayGroup != "" && askerCrossplayGroup == roomCrossplayGroup
+	}
+	return !askerConsole && roomBuild == askerBuild
+}
+
 // Search lists up to max rooms of the asker's build that the asker is not in
 // and that have a public slot, taken or not (the user's rule, 2026-12-23): those
 // the asker can enter now first, then the others, each group normal rooms ahead
-// of special-rule rooms (alpha152 || doa2uStagesRequired), oldest first within
-// each group. A client whose Quick Match would offer a full one (freeOnly) gets
-// those with a free public slot only. Returned Listing.Record carries rewritten
-// live slot counts and appends rpo_doa2u_compat="0" when askerStages fails the
-// room's active stage requirement.
+// of special-rule rooms (alpha152 || doa2uStagesRequired || crossplay), oldest
+// first within each group. A client whose Quick Match would offer a full one
+// (freeOnly) gets those with a free public slot only. Returned Listing.Record
+// carries rewritten live slot counts and appends rpo_doa2u_compat="0" when
+// askerStages fails the room's active stage requirement.
 func (t *Table) Search(asker uint32, build string, max int, askerStages []wire.StageEntry) []Listing {
+	return t.SearchFor(asker, build, "", false, max, askerStages)
+}
+
+// SearchFor is Search that also honors crossplay groups and console isolation.
+func (t *Table) SearchFor(asker uint32, build, crossplayGroup string, isConsole bool, max int, askerStages []wire.StageEntry) []Listing {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if max <= 0 {
@@ -445,7 +489,8 @@ func (t *Table) Search(asker uint32, build string, max int, askerStages []wire.S
 	rs := make([]*room, 0, len(t.bySid))
 	var full []*room
 	for _, r := range t.bySid {
-		if r.hostAbsent || r.build != build || r.pubSlots == 0 || r.has(asker) {
+		if r.hostAbsent || !CanJoinRoom(r.build, r.crossplayGroup, r.crossplay, build, crossplayGroup, isConsole) ||
+			r.pubSlots == 0 || r.has(asker) {
 			continue
 		}
 		switch room := len(r.members) < int(r.effectiveCap); {
@@ -457,8 +502,8 @@ func (t *Table) Search(asker uint32, build string, max int, askerStages []wire.S
 	}
 	sortRooms := func(list []*room) {
 		sort.Slice(list, func(i, j int) bool {
-			specialI := list[i].alpha152 || list[i].doa2uStagesRequired
-			specialJ := list[j].alpha152 || list[j].doa2uStagesRequired
+			specialI := list[i].alpha152 || list[i].doa2uStagesRequired || list[i].crossplay
+			specialJ := list[j].alpha152 || list[j].doa2uStagesRequired || list[j].crossplay
 			if specialI != specialJ {
 				return !specialI
 			}
@@ -534,7 +579,7 @@ func (t *Table) join(m Member, sid [8]byte, withToken *[16]byte, enforceMaxPing 
 		t.mu.Unlock()
 		return token, StatusNoRoom, 0
 	}
-	if m.Build != r.build {
+	if !CanJoinRoom(r.build, r.crossplayGroup, r.crossplay, m.Build, m.CrossplayGroup, m.Console) {
 		t.mu.Unlock()
 		return token, StatusRefused, 0
 	}
@@ -710,7 +755,7 @@ func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv 
 		total = 255
 	}
 	r.total = uint8(total)
-	r.record = withRoomAttrsRecord(record, r.maxPingMs, r.alpha152, r.doa2uStagesRequired)
+	r.record = withRoomAttrsRecord(record, r.maxPingMs, r.alpha152, r.doa2uStagesRequired, r.crossplay)
 	r.qos = clone(qos)
 	r.last = t.now()
 	snap := t.changed(r)
@@ -770,6 +815,11 @@ func (t *Table) Lookup(asker uint32, build string, sid [8]byte, hostInviteOnly b
 // LookupWithStages is Lookup that also enforces the room's active DOA2U stage
 // requirement against askerStages (even when asker holds a valid invite).
 func (t *Table) LookupWithStages(asker uint32, build string, sid [8]byte, hostInviteOnly bool, askerStages []wire.StageEntry) LookupResult {
+	return t.LookupFor(asker, build, "", false, sid, hostInviteOnly, askerStages)
+}
+
+// LookupFor is LookupWithStages that also honors crossplay groups and console isolation.
+func (t *Table) LookupFor(asker uint32, build, crossplayGroup string, isConsole bool, sid [8]byte, hostInviteOnly bool, askerStages []wire.StageEntry) LookupResult {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	r := t.bySid[sid]
@@ -777,7 +827,7 @@ func (t *Table) LookupWithStages(asker uint32, build string, sid [8]byte, hostIn
 		return LookupResult{Status: StatusNoRoom}
 	}
 	res := LookupResult{Slots: r.slotInfo()}
-	if r.build != build {
+	if !CanJoinRoom(r.build, r.crossplayGroup, r.crossplay, build, crossplayGroup, isConsole) {
 		res.Status = StatusRefused
 		return res
 	}
@@ -1243,16 +1293,18 @@ func (r *room) slotInfo() RoomSlotInfo {
 		hostNum = r.members[0].Number
 	}
 	return RoomSlotInfo{
-		Sid:          r.sid,
-		HostNumber:   hostNum,
-		Build:        r.build,
-		PubSlots:     r.pubSlots,
-		PrivSlots:    r.privSlots,
-		FilledPub:    uint8(r.filledPub()),
-		FilledPriv:   uint8(r.filledPriv()),
-		EffectiveCap: r.effectiveCap,
-		Started:      r.started,
-		HostAbsent:   r.hostAbsent,
+		Sid:            r.sid,
+		HostNumber:     hostNum,
+		Build:          r.build,
+		Crossplay:      r.crossplay,
+		CrossplayGroup: r.crossplayGroup,
+		PubSlots:       r.pubSlots,
+		PrivSlots:      r.privSlots,
+		FilledPub:      uint8(r.filledPub()),
+		FilledPriv:     uint8(r.filledPriv()),
+		EffectiveCap:   r.effectiveCap,
+		Started:        r.started,
+		HostAbsent:     r.hostAbsent,
 	}
 }
 
@@ -1424,6 +1476,7 @@ const (
 	alpha152RecordKey    = "rpo_alpha152"
 	doa2uStagesRecordKey = "rpo_doa2u_stages"
 	doa2uCompatRecordKey = "rpo_doa2u_compat"
+	crossplayRecordKey   = "rpo_crossplay"
 )
 
 // HasMatchingStages reports whether playerStages contains every (Name, Fingerprint)
@@ -1575,15 +1628,40 @@ func parseDoa2uStages(record []byte) (bool, bool) {
 	}
 }
 
-// withRoomAttrsRecord returns a copy of record with canonical rpo_max_ping,
-// rpo_alpha152, and rpo_doa2u_stages entries (set when enabled, omitted when
-// disabled) and always strips client-supplied rpo_doa2u_compat.
-func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152, doa2uStages bool) []byte {
+// parseCrossplay reads and validates the canonical rpo_crossplay value from an
+// encoded room record. Non-record raw blobs and records omitting the key map to
+// (false, true). When present, the value must be exactly "0" or "1".
+func parseCrossplay(record []byte) (bool, bool) {
 	if len(record) == 0 {
-		if maxPingMs == 0 && !alpha152 && !doa2uStages {
+		return false, true
+	}
+	rec, err := wire.DecodeRecord(record)
+	if err != nil {
+		return false, true
+	}
+	raw, ok := rec[crossplayRecordKey]
+	if !ok {
+		return false, true
+	}
+	switch raw {
+	case "0":
+		return false, true
+	case "1":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// withRoomAttrsRecord returns a copy of record with canonical rpo_max_ping,
+// rpo_alpha152, rpo_doa2u_stages, and rpo_crossplay entries (set when enabled,
+// omitted when disabled) and always strips client-supplied rpo_doa2u_compat.
+func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152, doa2uStages, crossplay bool) []byte {
+	if len(record) == 0 {
+		if maxPingMs == 0 && !alpha152 && !doa2uStages && !crossplay {
 			return clone(record)
 		}
-		rec := make(map[string]string, 3)
+		rec := make(map[string]string, 4)
 		if maxPingMs > 0 {
 			rec[maxPingRecordKey] = strconv.Itoa(int(maxPingMs))
 		}
@@ -1592,6 +1670,9 @@ func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152, doa2uStages 
 		}
 		if doa2uStages {
 			rec[doa2uStagesRecordKey] = "1"
+		}
+		if crossplay {
+			rec[crossplayRecordKey] = "1"
 		}
 		enc, err := wire.EncodeRecord(rec)
 		if err != nil {
@@ -1603,12 +1684,13 @@ func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152, doa2uStages 
 	if err != nil {
 		return clone(record)
 	}
-	if maxPingMs == 0 && !alpha152 && !doa2uStages {
+	if maxPingMs == 0 && !alpha152 && !doa2uStages && !crossplay {
 		_, hasPing := rec[maxPingRecordKey]
 		_, hasAlpha := rec[alpha152RecordKey]
 		_, hasStages := rec[doa2uStagesRecordKey]
 		_, hasCompat := rec[doa2uCompatRecordKey]
-		if !hasPing && !hasAlpha && !hasStages && !hasCompat {
+		_, hasCrossplay := rec[crossplayRecordKey]
+		if !hasPing && !hasAlpha && !hasStages && !hasCompat && !hasCrossplay {
 			return clone(record)
 		}
 	}
@@ -1626,6 +1708,11 @@ func withRoomAttrsRecord(record []byte, maxPingMs uint16, alpha152, doa2uStages 
 		delete(rec, doa2uStagesRecordKey)
 	} else {
 		rec[doa2uStagesRecordKey] = "1"
+	}
+	if !crossplay {
+		delete(rec, crossplayRecordKey)
+	} else {
+		rec[crossplayRecordKey] = "1"
 	}
 	delete(rec, doa2uCompatRecordKey)
 	enc, err := wire.EncodeRecord(rec)
