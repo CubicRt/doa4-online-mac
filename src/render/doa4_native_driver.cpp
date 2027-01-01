@@ -779,6 +779,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   diag_wake_gt5ms_ = 0u;
   diag_acquire_us_sum_ = 0u;
   diag_acquire_gt5ms_ = 0u;
+  diag_submit_us_sum_ = 0u;
+  diag_submit_samples_ = 0u;
+  diag_submit_gt5ms_ = 0u;
   last_swap_steady_ns_.store(0, std::memory_order_relaxed);
 
   const RenderExtent extent = ComputeNativeRenderExtent(
@@ -1058,12 +1061,13 @@ void Doa4NativeGraphicsDriver::DrainOrphanEvictionsOnUiThread() {
 
 void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     std::vector<PendingNativeFrame>& local_frames,
-    bool track_real_fence) {
+    bool allow_prediction_capture) {
   const bool cap_pending_now = capture_pending_.load(std::memory_order_acquire);
   for (size_t i = 0u; i < local_frames.size(); ++i) {
     PendingNativeFrame& f = local_frames[i];
     const bool is_final = (i + 1u == local_frames.size());
-    const bool defer_evict = (applied_unlocked_rate_ != 60 && is_final && !cap_pending_now);
+    const bool defer_evict =
+        (applied_unlocked_rate_ != 60 && is_final && !cap_pending_now && allow_prediction_capture);
     // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
     // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
     SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
@@ -1085,21 +1089,12 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     }
     const bool cmd_ok = (exec_cmd != nullptr);
     if (exec_cmd) {
-      if (track_real_fence && is_final) {
-        // Track pure GPU render completion on exec_cmd (uncontaminated by swapchain acquire/present).
-        DeferOrRetireFence(real_fence_);
-        real_fence_watch_id_ = 0u;
-        real_submit_ns_ = SteadyNowNs();
-        real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(exec_cmd);
-        real_fence_observed_ = false;
-        if (real_fence_ != nullptr) {
-          real_fence_watch_id_ = ++next_fence_watch_id_;
-          pacer_.WatchFence(NativeSubtickPacer::kWatchReal, device_, fence_signaled_polarity_,
-                            real_fence_, real_fence_watch_id_);
-        }
-      } else {
-        SDL_SubmitGPUCommandBuffer(exec_cmd);
+      if (allow_prediction_capture && is_final) {
+        // Stamp when the final real-frame GPU work enters the queue; real_fence_ is acquired on
+        // the swapchain-presenting cmd_ in EndPresent() so it covers BlitToSwapchain + ImGui too.
+        real_exec_submit_ns_ = SteadyNowNs();
       }
+      SDL_SubmitGPUCommandBuffer(exec_cmd);
     }
     if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
         !f.post_evictions.empty()) {
@@ -1131,7 +1126,7 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
   }
 }
 
-void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread(bool track_real_fence) {
+void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread(bool allow_prediction_capture) {
   std::vector<PendingNativeFrame> local_frames;
   std::vector<EvictResourceCmd> local_orphans;
   {
@@ -1141,7 +1136,7 @@ void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread(bool track_real_fe
   if (!local_orphans.empty()) {
     backend_.ExecuteEvictionsOnly(local_orphans);
   }
-  ExecuteDrainedFramesOnUiThread(local_frames, track_real_fence);
+  ExecuteDrainedFramesOnUiThread(local_frames, allow_prediction_capture);
 }
 
 void Doa4NativeGraphicsDriver::FlushDeferredPostEvictionsOnUiThread() {
@@ -1269,13 +1264,20 @@ void Doa4NativeGraphicsDriver::DrainAndReleaseAllFencesOnUiThread(bool gpu_alrea
   }
   real_fence_ = nullptr;
   real_fence_watch_id_ = 0u;
+  real_exec_submit_ns_ = 0;
   real_submit_ns_ = 0;
   real_fence_observed_ = false;
   pred_fence_ = nullptr;
   pred_fence_watch_id_ = 0u;
+  pred_exec_submit_ns_ = 0;
   pred_submit_ns_ = 0;
   pred_fence_observed_ = false;
   pred_fence_allocated_scratch_ = false;
+  pred_pending_extra_count_ = 1u;
+  pred_pending_cpu_ms_ = 0.0;
+  pred_pending_allocated_scratch_ = false;
+  present_track_real_fence_ = false;
+  present_allow_prediction_ = false;
   pending_release_fences_.clear();
   retired_fences_.clear();
 }
@@ -1362,21 +1364,29 @@ void Doa4NativeGraphicsDriver::ResetUnlockedStateOnUiThread() noexcept {
   pred_real_cpu_ms_ = 0.0;
   next_fence_watch_id_ = 0u;
   real_fence_watch_id_ = 0u;
+  real_exec_submit_ns_ = 0;
   real_submit_ns_ = 0;
   real_fence_observed_ = false;
   pred_fence_watch_id_ = 0u;
+  pred_exec_submit_ns_ = 0;
   pred_submit_ns_ = 0;
   pred_fence_observed_ = false;
   pred_fence_extra_count_ = 1u;
   pred_fence_cpu_ms_ = 0.0;
   pred_fence_allocated_scratch_ = false;
+  pred_pending_extra_count_ = 1u;
+  pred_pending_cpu_ms_ = 0.0;
+  pred_pending_allocated_scratch_ = false;
   present_is_predicted_ = false;
   present_had_real_frame_ = false;
+  present_track_real_fence_ = false;
+  present_allow_prediction_ = false;
   last_present_was_predicted_ = false;
   uf_fight_ticks_ = 0u;
   uf_made_ = 0u;
   uf_presented_ = 0u;
   uf_late_ = 0u;
+  uf_late_real_submit_ = 0u;
   uf_busy_skip_ = 0u;
   uf_acq_skip_ = 0u;
   uf_cut_ = 0u;
@@ -1639,25 +1649,19 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
           in_present_ = false;
           return false;
         }
-        // Track pure GPU render completion on pred_exec_cmd (uncontaminated by swapchain present).
-        DeferOrRetireFence(pred_fence_);
-        pred_fence_watch_id_ = 0u;
-        pred_submit_ns_ = SteadyNowNs();
-        pred_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(pred_exec_cmd);
-        pred_fence_observed_ = false;
-        pred_fence_extra_count_ = pred_extra_count_;
-        pred_fence_allocated_scratch_ = allocated_scratch;
-        if (pred_fence_ != nullptr) {
-          pred_fence_watch_id_ = ++next_fence_watch_id_;
-          pacer_.WatchFence(NativeSubtickPacer::kWatchPred, device_, fence_signaled_polarity_,
-                            pred_fence_, pred_fence_watch_id_);
-        }
+        // Stamp when predicted 3D work enters the queue; pred_fence_ is acquired on the
+        // swapchain-presenting cmd_ in EndPresent() so it covers BlitToSwapchain + ImGui too.
+        pred_exec_submit_ns_ = SteadyNowNs();
+        SDL_SubmitGPUCommandBuffer(pred_exec_cmd);
+        pred_pending_extra_count_ = pred_extra_count_;
+        pred_pending_allocated_scratch_ = allocated_scratch;
         const bool letterbox = compat_settings_.present_letterbox.Get();
         const int32_t swap_fmt =
             static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
         if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt, letterbox,
                                       GetPostEffect(), GetXboxGammaEnabled())) {
-          pred_fence_cpu_ms_ = -1.0;
+          pred_exec_submit_ns_ = 0;
+          pred_pending_cpu_ms_ = -1.0;
           backend_.ClearPredictedPresentOverride();
           if (SDL_SubmitGPUCommandBuffer(cmd_)) {
             FlushRetiredFencesOnUiThread();
@@ -1675,9 +1679,11 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
         const auto pred_cpu_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                      std::chrono::steady_clock::now() - pred_cpu_t0)
                                      .count();
-        pred_fence_cpu_ms_ = static_cast<double>(pred_cpu_us > 0 ? pred_cpu_us : 0) * 1e-3;
+        pred_pending_cpu_ms_ = static_cast<double>(pred_cpu_us > 0 ? pred_cpu_us : 0) * 1e-3;
         present_is_predicted_ = true;
         present_had_real_frame_ = false;
+        present_track_real_fence_ = false;
+        present_allow_prediction_ = false;
         has_presented_once_ = true;
         last_present_ns_ = SteadyNowNs();
         return true;
@@ -1726,8 +1732,9 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
 
   if (pred_real_swap_ns_ > 0 && real_submit_ns > pred_real_swap_ns_ &&
       (real_submit_ns - pred_real_swap_ns_) >= (kTickDurationNs - kNextTickGuardNs - 1000000LL)) {
-    // Real frame itself finished too close to the next 60 Hz tick (e.g. OS/DWM stall); skip
+    // Real frame itself finished too close to the next 60 Hz tick (e.g. OS/DWM/OBS stall); skip
     // prediction prep for this tick without tripping false budget/late cooldowns.
+    ++uf_late_real_submit_;
     StandDownAndFlushPredictionOnUiThread();
     return;
   }
@@ -1827,6 +1834,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
 
   const int64_t now_ns = SteadyNowNs();
+  present_track_real_fence_ = false;
+  present_allow_prediction_ = false;
+  real_exec_submit_ns_ = 0;
   HandlePendingRollbackOnUiThread();
   PollGpuFencesNonBlocking(now_ns);
 
@@ -1840,10 +1850,19 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
   if (!was_window_active_ && now_active) {
     force_present_ = true;
-    // Clear any unfocused/background DWM throttle history immediately upon regaining focus so
-    // foreground >60 FPS resumes on the very next tick without cooldown hangover.
+    // Clear any unfocused/background DWM throttle history and stale pre-unfocus capture slots
+    // immediately upon regaining focus so foreground >60 FPS resumes cleanly without cooldown
+    // hangover or pairing against seconds-old draw constants.
     if (applied_unlocked_rate_ != 60) {
       budget_guard_.Reset();
+      for (auto& slot : capture_slots_) {
+        slot.Reset();
+      }
+      partners_[0].clear();
+      partners_[1].clear();
+      partners_swap_[0] = UINT32_MAX;
+      partners_swap_[1] = UINT32_MAX;
+      scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
       if (real_fence_ != nullptr) {
         real_fence_observed_ = true;
       }
@@ -1874,7 +1893,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       elapsed_ns,
   });
 
-  if (minimized || occluded) {
+  const bool stand_down_window = ShouldStandDownPredictionForWindowState(
+      focused || env_force_scene_on_, minimized, occluded);
+  if (stand_down_window) {
     if (pred_schedule_active_ || has_active_bundle_ || !deferred_post_evictions_.empty()) {
       pacer_.Disarm();
       ClearPredictedSchedule(false);
@@ -1882,6 +1903,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       backend_.ClearPredictedPresentOverride();
       active_bundle_.Clear();
       has_active_bundle_ = false;
+      rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
     }
   } else if (has_guest_frames) {
     // Latency Invariant #2: real 60 Hz frames always preempt predicted sub-frames.
@@ -2093,13 +2115,15 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   const auto present_work_t0 = std::chrono::steady_clock::now();
 
   if ((has_guest_frames || has_orphans) && !ran_pending_frames) {
-    // Only acquire a GPU timing fence during active fight scenes (zero extra fence overhead in
-    // menus/loading screens). ReadScene() atomically clears kSceneFalseSeen, so read it once here
-    // and pass it via pending_real_scene_word_ to PreparePredictionAfterRealPresent().
+    // Only acquire a GPU timing fence during active focused fight scenes (zero extra fence
+    // overhead in menus, loading screens, or background windows). ReadScene() atomically clears
+    // kSceneFalseSeen, so read it once here and pass it via pending_real_scene_word_ to
+    // PreparePredictionAfterRealPresent().
+    const bool allow_pred = (applied_unlocked_rate_ != 60 && !stand_down_window);
     bool track_real_fence = false;
     pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
     has_pending_real_scene_word_ = false;
-    if (applied_unlocked_rate_ != 60 && has_guest_frames) {
+    if (allow_pred && has_guest_frames) {
       if (env_force_scene_on_) {
         track_real_fence = true;
       } else {
@@ -2108,7 +2132,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
         track_real_fence = rex::gpu::unlocked::SceneAllows(pending_real_scene_word_);
       }
     }
-    ExecutePendingFramesOnUiThread(track_real_fence);
+    present_allow_prediction_ = allow_pred;
+    present_track_real_fence_ = track_real_fence;
+    ExecutePendingFramesOnUiThread(allow_pred);
   }
   present_swap_ordinal_ = last_executed_swap_ordinal_;
 
@@ -2146,6 +2172,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       FlushDeferredPostEvictionsOnUiThread();
       active_bundle_.Clear();
       has_active_bundle_ = false;
+      present_track_real_fence_ = false;
+      present_allow_prediction_ = false;
+      real_exec_submit_ns_ = 0;
       SDL_SubmitGPUCommandBuffer(cmd_);
       cmd_ = nullptr;
       swapchain_tex_ = nullptr;
@@ -2325,12 +2354,65 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   if (!cmd_) {
     present_is_predicted_ = false;
     present_had_real_frame_ = false;
+    present_track_real_fence_ = false;
+    present_allow_prediction_ = false;
+    real_exec_submit_ns_ = 0;
+    pred_exec_submit_ns_ = 0;
     return;
   }
+  auto record_submit_diag = [this](int64_t t0, int64_t t1) {
+    const uint64_t submit_us = (t1 > t0) ? static_cast<uint64_t>((t1 - t0) / 1000LL) : 0u;
+    diag_submit_us_sum_ += submit_us;
+    ++diag_submit_samples_;
+    if (submit_us > 5000u) {
+      ++diag_submit_gt5ms_;
+    }
+  };
   if (present_is_predicted_) {
     // Latency Invariant #5: predicted sub-frames never emit LagPresentMark.
-    if (SDL_SubmitGPUCommandBuffer(cmd_)) {
+    // Acquire pred_fence_ on cmd_ so GPU completion covers both pred_exec_cmd and the 4K
+    // BlitToSwapchain/post-process pass, preventing back-to-back predicted submits from piling up
+    // behind the prior slot's blit on the command queue.
+    DeferOrRetireFence(pred_fence_);
+    pred_fence_watch_id_ = 0u;
+    pred_fence_observed_ = false;
+    const int64_t submit_t0 = SteadyNowNs();
+    pred_submit_ns_ =
+        (pred_exec_submit_ns_ > 0 && pred_exec_submit_ns_ <= submit_t0) ? pred_exec_submit_ns_
+                                                                        : submit_t0;
+    pred_exec_submit_ns_ = 0;
+    pred_fence_extra_count_ = pred_pending_extra_count_;
+    pred_fence_allocated_scratch_ = pred_pending_allocated_scratch_;
+    pred_fence_cpu_ms_ = pred_pending_cpu_ms_;
+    pred_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
+    const bool submitted = (pred_fence_ != nullptr);
+    const int64_t submit_t1 = SteadyNowNs();
+    record_submit_diag(submit_t0, submit_t1);
+    if (submitted) {
+      // Flush previously retired fences BEFORE retiring pred_fence_ so cmd_'s own fence waits for
+      // a subsequent swapchain submit to clean cmd_ before SDL_ReleaseGPUFence.
       FlushRetiredFencesOnUiThread();
+    }
+    if (pred_fence_ != nullptr) {
+      const double submit_cpu_ms =
+          (submit_t1 >= submit_t0) ? static_cast<double>(submit_t1 - submit_t0) * 1e-6 : 0.0;
+      if (IsGpuFenceComplete(device_, pred_fence_, fence_signaled_polarity_)) {
+        const double observed_cpu_ms = pred_fence_allocated_scratch_ ? -1.0 : pred_fence_cpu_ms_;
+        const double observed_gpu_ms =
+            ShouldObserveImmediateFenceWallMs(submit_cpu_ms)
+                ? ((submit_t1 >= pred_submit_ns_)
+                       ? static_cast<double>(submit_t1 - pred_submit_ns_) * 1e-6
+                       : 0.0)
+                : -1.0;
+        budget_guard_.ObservePredFrame(observed_cpu_ms, observed_gpu_ms, pred_fence_extra_count_);
+        pred_fence_observed_ = true;
+        pred_fence_allocated_scratch_ = false;
+        RetireCompletedFence(pred_fence_);
+      } else {
+        pred_fence_watch_id_ = ++next_fence_watch_id_;
+        pacer_.WatchFence(NativeSubtickPacer::kWatchPred, device_, fence_signaled_polarity_,
+                          pred_fence_, pred_fence_watch_id_);
+      }
     }
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
@@ -2339,6 +2421,8 @@ void Doa4NativeGraphicsDriver::EndPresent() {
     present_swap_ordinal_ = 0u;
     present_is_predicted_ = false;
     present_had_real_frame_ = false;
+    present_track_real_fence_ = false;
+    present_allow_prediction_ = false;
     last_present_was_predicted_ = true;
     present_count_.fetch_add(1, std::memory_order_relaxed);
     rex::gpu::unlocked::AddPresentedCount(1);
@@ -2359,25 +2443,72 @@ void Doa4NativeGraphicsDriver::EndPresent() {
     return;
   }
 
-  const bool run_prepare =
-      (applied_unlocked_rate_ != 60 && present_had_real_frame_ && has_active_bundle_);
+  const bool run_prepare = (applied_unlocked_rate_ != 60 && present_allow_prediction_ &&
+                            present_had_real_frame_ && has_active_bundle_);
+  const bool acquire_real_fence = (present_track_real_fence_ && present_had_real_frame_);
+  present_track_real_fence_ = false;
+  present_allow_prediction_ = false;
+  const int64_t submit_t0 = SteadyNowNs();
+  if (acquire_real_fence) {
+    // Acquire real_fence_ on cmd_ so GPU completion covers both exec_cmd and BlitToSwapchain +
+    // ImGui, preventing Slot 0's pred_exec_cmd from piling up behind real cmd_ and inflating
+    // pred_gpu_ms with real post-process/capture backlog.
+    DeferOrRetireFence(real_fence_);
+    real_fence_watch_id_ = 0u;
+    real_fence_observed_ = false;
+    real_submit_ns_ =
+        (real_exec_submit_ns_ > 0 && real_exec_submit_ns_ <= submit_t0) ? real_exec_submit_ns_
+                                                                        : submit_t0;
+  }
+  real_exec_submit_ns_ = 0;
+
   bool submitted = false;
   if (lag_marks_enabled_.load(std::memory_order_relaxed)) {
     rex::pace_stats::LagPresentMark mark{};
     mark.swap_index = present_swap_ordinal_;
     mark.flags = EncodeNativeLagPresentFlags(active_present_mode_);
     mark.qpc_before = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
-    submitted = SDL_SubmitGPUCommandBuffer(cmd_);
+    if (acquire_real_fence) {
+      real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
+      submitted = (real_fence_ != nullptr);
+    } else {
+      submitted = SDL_SubmitGPUCommandBuffer(cmd_);
+    }
     mark.qpc_after = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
     std::lock_guard<std::mutex> lock(lag_marks_mutex_);
     lag_marks_.Push(mark);
+  } else if (acquire_real_fence) {
+    real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
+    submitted = (real_fence_ != nullptr);
   } else {
     submitted = SDL_SubmitGPUCommandBuffer(cmd_);
   }
+  const int64_t submit_t1 = SteadyNowNs();
+  record_submit_diag(submit_t0, submit_t1);
   if (submitted) {
+    // Flush previously retired fences BEFORE retiring real_fence_ so cmd_'s own fence waits for a
+    // subsequent swapchain submit to clean cmd_ before SDL_ReleaseGPUFence.
     FlushRetiredFencesOnUiThread();
   }
-  const int64_t real_present_submit_ns = run_prepare ? SteadyNowNs() : 0;
+  if (acquire_real_fence && real_fence_ != nullptr) {
+    const double submit_cpu_ms =
+        (submit_t1 >= submit_t0) ? static_cast<double>(submit_t1 - submit_t0) * 1e-6 : 0.0;
+    if (IsGpuFenceComplete(device_, real_fence_, fence_signaled_polarity_)) {
+      if (ShouldObserveImmediateFenceWallMs(submit_cpu_ms)) {
+        const double wall_ms = (submit_t1 >= real_submit_ns_)
+                                   ? static_cast<double>(submit_t1 - real_submit_ns_) * 1e-6
+                                   : 0.0;
+        budget_guard_.ObserveRealFrame(pred_real_cpu_ms_, wall_ms);
+      }
+      real_fence_observed_ = true;
+      RetireCompletedFence(real_fence_);
+    } else {
+      real_fence_watch_id_ = ++next_fence_watch_id_;
+      pacer_.WatchFence(NativeSubtickPacer::kWatchReal, device_, fence_signaled_polarity_,
+                        real_fence_, real_fence_watch_id_);
+    }
+  }
+  const int64_t real_present_submit_ns = run_prepare ? submit_t1 : 0;
   cmd_ = nullptr;
   swapchain_tex_ = nullptr;
   swap_w_ = 0;
@@ -2738,13 +2869,13 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
     REXLOG_INFO(
         "[doa4][NATIVE] unlocked: rate={} mode={} display_hz={:.1f} fight_ticks={} made={} "
-        "presented={} late={} busy_skip={} acq_skip={} cut={} nocam={} noprev={} vsync_sd={} "
-        "rb_cancels={} skips={} stall_bumps={} late_bumps={} rb_bumps={} cap={} "
+        "presented={} late={} late_real={} busy_skip={} acq_skip={} cut={} nocam={} noprev={} "
+        "vsync_sd={} rb_cancels={} skips={} stall_bumps={} late_bumps={} rb_bumps={} cap={} "
         "real_ms={:.2f} pred_gpu_ms={:.2f} pred_cpu_ms={:.2f} prot_off={} prot_alias={} "
         "pred_exec={}",
         applied_unlocked_rate_, PresentModeName(active_present_mode_), display_hz_, uf_fight_ticks_,
-        uf_made_, uf_presented_, uf_late_, uf_busy_skip_, uf_acq_skip_, uf_cut_, uf_nocam_,
-        uf_noprev_, uf_vsync_sd_, uf_rb_cancels_, budget_guard_.skips(),
+        uf_made_, uf_presented_, uf_late_, uf_late_real_submit_, uf_busy_skip_, uf_acq_skip_,
+        uf_cut_, uf_nocam_, uf_noprev_, uf_vsync_sd_, uf_rb_cancels_, budget_guard_.skips(),
         budget_guard_.stall_bumps(), budget_guard_.late_bumps(), budget_guard_.rollback_bumps(),
         budget_guard_.max_extra_cap(), budget_guard_.real_est_ms(), budget_guard_.pred_est_ms(),
         budget_guard_.pred_cpu_est_ms(), uf_prot_offscreen_max_, uf_prot_alias_max_,
@@ -2801,11 +2932,18 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
             ? (static_cast<double>(diag_acquire_us_sum_) / static_cast<double>(total_acq_calls)) *
                   1e-3
             : 0.0;
+    const double avg_submit_ms =
+        diag_submit_samples_ > 0u
+            ? (static_cast<double>(diag_submit_us_sum_) /
+               static_cast<double>(diag_submit_samples_)) *
+                  1e-3
+            : 0.0;
     REXLOG_INFO(
         "[doa4][NATIVE] present diag: focused={} unfocused={} skip_occl={} acq_fail={} "
-        "wake_ms={:.3f}(gt5={}/{}) acq_ms={:.3f}(gt5={})",
+        "wake_ms={:.3f}(gt5={}/{}) acq_ms={:.3f}(gt5={}) submit_ms={:.3f}(gt5={})",
         diag_focused_presents_, diag_unfocused_presents_, diag_skip_occluded_, diag_acquire_fails_,
-        avg_wake_ms, diag_wake_gt5ms_, diag_wake_samples_, avg_acq_ms, diag_acquire_gt5ms_);
+        avg_wake_ms, diag_wake_gt5ms_, diag_wake_samples_, avg_acq_ms, diag_acquire_gt5ms_,
+        avg_submit_ms, diag_submit_gt5ms_);
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} max_ms={:.2f} gt16={} "
         "pool_hits=tex:{}/rt:{} untile_ms={:.1f} watch_arms={} "
@@ -2874,6 +3012,9 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   diag_wake_gt5ms_ = 0u;
   diag_acquire_us_sum_ = 0u;
   diag_acquire_gt5ms_ = 0u;
+  diag_submit_us_sum_ = 0u;
+  diag_submit_samples_ = 0u;
+  diag_submit_gt5ms_ = 0u;
   last_swap_steady_ns_.store(0, std::memory_order_relaxed);
   overlay_textures_.clear();
   overlay_tex_snapshot_.clear();

@@ -54,6 +54,26 @@ constexpr bool ShouldStandDownForNativeVsync(NativePresentMode mode, float displ
   return mode == NativePresentMode::kVsync && !(display_hz >= 90.0f);
 }
 
+// Stand down >60 FPS predicted sub-frames whenever the window is unfocused, minimized, or
+// occluded so background windows (e.g. while switching to OBS/Discord) keep smooth 60 Hz real
+// presentation without hammering 240+ FPS predicted presents into DWM or capture hooks.
+constexpr bool ShouldStandDownPredictionForWindowState(bool focused,
+                                                       bool minimized,
+                                                       bool occluded) noexcept {
+  return !focused || minimized || occluded;
+}
+
+inline constexpr double kSubmitStallFenceDiscardMs = 2.0;
+
+// When a swapchain fence is already signaled on return from SDL_SubmitGPUCommandBufferAndAcquireFence,
+// a long CPU submit stall (e.g. OBS/DWM blocking IDXGISwapChain::Present) makes the submit-to-return
+// wall duration an upper bound contaminated by CPU blocking rather than true GPU execution time.
+// Fast GPUs whose non-blocking Present returns within kSubmitStallFenceDiscardMs still record valid
+// GPU samples; stalled submits discard the GPU sample instead of poisoning BudgetGuard EWMAs.
+constexpr bool ShouldObserveImmediateFenceWallMs(double submit_cpu_ms) noexcept {
+  return submit_cpu_ms >= 0.0 && submit_cpu_ms <= kSubmitStallFenceDiscardMs;
+}
+
 // Computes the target number of predicted extra passes per 60 Hz simulation tick.
 inline uint32_t ComputeNativeTargetExtraPasses(rex::gpu::unlocked::Rate rate,
                                                NativePresentMode mode,
@@ -111,6 +131,41 @@ inline uint32_t ComputePredRegUsedMask(std::span<const XenosConstSlotRange> cons
   }
   return mask;
 }
+
+// Builds the exact 28-bit DrawConsts::used bitmask from ScanStaticConstUsage (matching Xenos
+// Shader::ConstantRegisterMap::GetPackedFloatConstantIndex). Unlike compacted const_ranges,
+// this never marks unused registers when packed_vec4_count == full_vec4_count or when a shader
+// reads zero float constants.
+inline uint32_t ComputePredRegUsedMaskFromStaticUsage(
+    const ucode_detail::StaticConstUsage& usage) noexcept {
+  if (usage.has_dynamic_const) {
+    return (1u << rex::gpu::unlocked::kPredRegCount) - 1u;
+  }
+  if (!usage.ok || !usage.has_const) {
+    return 0u;
+  }
+  uint32_t mask = 0u;
+  for (uint32_t bit = 0u; bit < rex::gpu::unlocked::kPredRegCount; ++bit) {
+    const uint32_t reg = kPredXenosRegIndices[bit];
+    if (reg < 256u && usage.used[reg]) {
+      mask |= (1u << bit);
+    }
+  }
+  return mask;
+}
+
+inline uint32_t ComputePredRegUsedMaskFromUcode(const uint32_t* host_ucode_dwords,
+                                                uint32_t ucode_dword_count) noexcept {
+  return ComputePredRegUsedMaskFromStaticUsage(
+      ucode_detail::ScanStaticConstUsage(host_ucode_dwords, ucode_dword_count));
+}
+
+inline constexpr uint32_t kPredBoneRowsMask = 0x000FFFF0u;  // groups 1..4: c50-c65 (bits 4..19)
+inline constexpr double kBoneDetMinAbs = 1e-4;
+inline constexpr double kBoneDetStepRatioMin = 0.5;
+inline constexpr double kBoneDetStepRatioMax = 2.0;
+inline constexpr double kBoneDetExtrapRatioMin = 0.25;
+inline constexpr double kBoneDetExtrapRatioMax = 3.0;
 
 struct NativeDrawCap {
   rex::gpu::unlocked::DrawKey key{};
@@ -210,6 +265,43 @@ namespace unlocked_detail {
 
 inline constexpr uint32_t kClearColorMask = 0x0Fu;
 
+inline double Det3x3FromMat4Rows(const float* m16) noexcept {
+  const double a00 = static_cast<double>(m16[0]);
+  const double a01 = static_cast<double>(m16[1]);
+  const double a02 = static_cast<double>(m16[2]);
+  const double a10 = static_cast<double>(m16[4]);
+  const double a11 = static_cast<double>(m16[5]);
+  const double a12 = static_cast<double>(m16[6]);
+  const double a20 = static_cast<double>(m16[8]);
+  const double a21 = static_cast<double>(m16[9]);
+  const double a22 = static_cast<double>(m16[10]);
+  return a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) +
+         a02 * (a10 * a21 - a11 * a20);
+}
+
+inline double Det3x3Extrapolated(const float* n16, const float* p16, double t) noexcept {
+  const double a00 =
+      static_cast<double>(n16[0]) + t * (static_cast<double>(n16[0]) - static_cast<double>(p16[0]));
+  const double a01 =
+      static_cast<double>(n16[1]) + t * (static_cast<double>(n16[1]) - static_cast<double>(p16[1]));
+  const double a02 =
+      static_cast<double>(n16[2]) + t * (static_cast<double>(n16[2]) - static_cast<double>(p16[2]));
+  const double a10 =
+      static_cast<double>(n16[4]) + t * (static_cast<double>(n16[4]) - static_cast<double>(p16[4]));
+  const double a11 =
+      static_cast<double>(n16[5]) + t * (static_cast<double>(n16[5]) - static_cast<double>(p16[5]));
+  const double a12 =
+      static_cast<double>(n16[6]) + t * (static_cast<double>(n16[6]) - static_cast<double>(p16[6]));
+  const double a20 =
+      static_cast<double>(n16[8]) + t * (static_cast<double>(n16[8]) - static_cast<double>(p16[8]));
+  const double a21 =
+      static_cast<double>(n16[9]) + t * (static_cast<double>(n16[9]) - static_cast<double>(p16[9]));
+  const double a22 = static_cast<double>(n16[10]) +
+                     t * (static_cast<double>(n16[10]) - static_cast<double>(p16[10]));
+  return a00 * (a11 * a22 - a12 * a21) - a01 * (a10 * a22 - a12 * a20) +
+         a02 * (a10 * a21 - a11 * a20);
+}
+
 inline bool IsFullDestResolve(const ResolveCmd& r) noexcept {
   if (r.has_dest_point && (r.dest_point[0] != 0 || r.dest_point[1] != 0)) {
     return false;
@@ -254,6 +346,42 @@ struct SmallAddrSet {
 };
 
 }  // namespace unlocked_detail
+
+// Verifies that linear component-wise extrapolation of a 3x3 bone transform (c50-c65) neither
+// flips handedness nor explodes/collapses volume (e.g. 90-180 deg wall-kick facing snaps or
+// bone-slot swaps that pass DrawStep <= 2.0 yet scale/twist skinned vertices into a vortex).
+// Degenerate/non-matrix registers (|det(N)| <= kBoneDetMinAbs) are left untouched.
+inline bool IsBoneMatrixExtrapolationSafe(const float* n16,
+                                          const float* p16,
+                                          double group_damp = 1.0) noexcept {
+  if (n16 == nullptr || p16 == nullptr) {
+    return false;
+  }
+  const double det_n = unlocked_detail::Det3x3FromMat4Rows(n16);
+  if (!std::isfinite(det_n) || std::fabs(det_n) <= kBoneDetMinAbs) {
+    return true;
+  }
+  const double det_p = unlocked_detail::Det3x3FromMat4Rows(p16);
+  if (!std::isfinite(det_p) || std::fabs(det_p) <= kBoneDetMinAbs) {
+    return false;
+  }
+  const double step_ratio = det_n / det_p;
+  if (!(step_ratio >= kBoneDetStepRatioMin && step_ratio <= kBoneDetStepRatioMax)) {
+    return false;
+  }
+  const double d = std::isfinite(group_damp) ? std::clamp(group_damp, 0.0, 1.0) : 1.0;
+  for (double base_t : {0.5, 0.75}) {
+    const double det_ext = unlocked_detail::Det3x3Extrapolated(n16, p16, base_t * d);
+    if (!std::isfinite(det_ext)) {
+      return false;
+    }
+    const double ratio = det_ext / det_n;
+    if (!(ratio >= kBoneDetExtrapRatioMin && ratio <= kBoneDetExtrapRatioMax)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // Extracts compact predicted VS constant snapshots for every 3D draw in `d3d`.
 // `lookup_meta(draw, out_vs_key, out_ps_key, out_used_mask)` resolves shader IDs and the 28-bit
@@ -393,7 +521,6 @@ inline void BuildNativePredictedPlan(
         const float draw_step = rex::gpu::unlocked::DrawStep(view_cur[i], view_prev[partner]);
         if (draw_step <= kNativeDrawStepThreshold) {
           dp.rows = both;
-          ++out_plan.paired_count;
           if (have_prev2 && partner < prev_partners.size()) {
             const uint32_t pp = prev_partners[partner];
             if (pp != rex::gpu::unlocked::kNoPartner && pp < prev2->draws.size()) {
@@ -430,6 +557,28 @@ inline void BuildNativePredictedPlan(
                 }
               }
             }
+          }
+          // Hold all 4 bone groups (c50-c65) at tick N if any bone's 3x3 linear extrapolation
+          // flips handedness or explodes/collapses volume, while keeping world camera VP (c29-c32)
+          // extrapolated so skinned characters stay locked to the camera without vortex artifacts.
+          bool bone_safe = true;
+          for (uint32_t g = 1u; g <= 4u; ++g) {
+            const uint32_t rot_mask = 0x7u << (g * 4u);
+            if ((dp.rows & rot_mask) != rot_mask) {
+              continue;
+            }
+            if (!IsBoneMatrixExtrapolationSafe(cur.draws[i].regs + g * 16u,
+                                               prev.draws[partner].regs + g * 16u,
+                                               static_cast<double>(dp.group_damp[g]))) {
+              bone_safe = false;
+              break;
+            }
+          }
+          if (!bone_safe) {
+            dp.rows &= ~kPredBoneRowsMask;
+          }
+          if (dp.rows != 0u) {
+            ++out_plan.paired_count;
           }
         }
       }

@@ -1262,6 +1262,7 @@ inline bool BuildAcyclicDagIpdom(const std::vector<ControlFlowInstruction>& cfs,
 struct StaticConstUsage {
   bool ok = false;
   bool has_const = false;
+  bool has_dynamic_const = false;
   uint32_t max_reg = 0u;
   bool used[256]{};
 };
@@ -1314,6 +1315,7 @@ inline StaticConstUsage ScanStaticConstUsage(const uint32_t* host_ucode_dwords,
         AluInstruction aop{};
         std::memcpy(&aop, ptr, sizeof(aop));
         if (aop.IsConst0Addressed() || aop.IsConst1Addressed()) {
+          out.has_dynamic_const = true;
           return out;
         }
         const AluVectorOpcode vop = aop.GetVectorOpcode();

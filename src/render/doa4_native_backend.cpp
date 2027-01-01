@@ -3597,7 +3597,10 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
         created.const_vec4_count = std::clamp<uint32_t>(tier1.const_vec4_count, 16u, 256u);
       }
       created.pred_reg_used_mask =
-          is_vs ? ComputePredRegUsedMask(created.const_ranges, created.const_vec4_count) : 0u;
+          is_vs ? ComputePredRegUsedMaskFromUcode(
+                      entry.parsed->host_ucode_dwords.data(),
+                      static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()))
+                : 0u;
       created.samplers = std::move(tier1.samplers);
       created.vfetch_buffers = std::move(tier1.vfetch_buffers);
       created.semantic_ids = std::move(tier1.semantic_ids);
@@ -3718,7 +3721,10 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     created.const_vec4_count = created.uncompacted_const_vec4_count;
   }
   created.pred_reg_used_mask =
-      is_vs ? ComputePredRegUsedMask(created.const_ranges, created.const_vec4_count) : 0u;
+      is_vs ? ComputePredRegUsedMaskFromUcode(
+                  entry.parsed->host_ucode_dwords.data(),
+                  static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()))
+            : 0u;
   created.samplers = compiled.samplers;
   created.vfetch_buffers = compiled.vfetch_buffers;
   created.semantic_ids = compiled.semantic_ids;

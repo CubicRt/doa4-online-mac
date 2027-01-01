@@ -299,8 +299,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
 
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
   void ExecuteDrainedFramesOnUiThread(std::vector<PendingNativeFrame>& local_frames,
-                                      bool track_real_fence = false);
-  void ExecutePendingFramesOnUiThread(bool track_real_fence = false);
+                                      bool allow_prediction_capture = false);
+  void ExecutePendingFramesOnUiThread(bool allow_prediction_capture = false);
   void DrainOrphanEvictionsOnUiThread();
   void ServicePendingCaptureOnUiThread();
   void BindOrRefreshAnisoOverride();
@@ -374,6 +374,9 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   uint64_t diag_wake_gt5ms_ = 0u;
   uint64_t diag_acquire_us_sum_ = 0u;
   uint64_t diag_acquire_gt5ms_ = 0u;
+  uint64_t diag_submit_us_sum_ = 0u;
+  uint64_t diag_submit_samples_ = 0u;
+  uint64_t diag_submit_gt5ms_ = 0u;
   std::atomic<int64_t> last_swap_steady_ns_{0};
   std::atomic<bool> lag_marks_enabled_{false};
   mutable std::mutex lag_marks_mutex_;
@@ -421,15 +424,20 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   uint64_t next_fence_watch_id_ = 0u;
   SDL_GPUFence* real_fence_ = nullptr;
   uint64_t real_fence_watch_id_ = 0u;
+  int64_t real_exec_submit_ns_ = 0;
   int64_t real_submit_ns_ = 0;
   bool real_fence_observed_ = false;
   SDL_GPUFence* pred_fence_ = nullptr;
   uint64_t pred_fence_watch_id_ = 0u;
+  int64_t pred_exec_submit_ns_ = 0;
   int64_t pred_submit_ns_ = 0;
   bool pred_fence_observed_ = false;
   uint32_t pred_fence_extra_count_ = 1u;
   double pred_fence_cpu_ms_ = 0.0;
   bool pred_fence_allocated_scratch_ = false;
+  uint32_t pred_pending_extra_count_ = 1u;
+  double pred_pending_cpu_ms_ = 0.0;
+  bool pred_pending_allocated_scratch_ = false;
   // Vendored SDL 3.4.14 D3D12/Metal non-swapchain SubmitAndAcquireFence fences have refcount=1
   // while their command buffer still sits in renderer->submittedCommandBuffers[]. Never call
   // SDL_ReleaseGPUFence until a subsequent swapchain SDL_SubmitGPUCommandBuffer (or WaitForGPUIdle)
@@ -438,11 +446,14 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::vector<SDL_GPUFence*> retired_fences_{};
   bool present_is_predicted_ = false;
   bool present_had_real_frame_ = false;
+  bool present_track_real_fence_ = false;
+  bool present_allow_prediction_ = false;
   bool last_present_was_predicted_ = false;
   uint64_t uf_fight_ticks_ = 0u;
   uint64_t uf_made_ = 0u;
   uint64_t uf_presented_ = 0u;
   uint64_t uf_late_ = 0u;
+  uint64_t uf_late_real_submit_ = 0u;
   uint64_t uf_busy_skip_ = 0u;
   uint64_t uf_acq_skip_ = 0u;
   uint64_t uf_cut_ = 0u;

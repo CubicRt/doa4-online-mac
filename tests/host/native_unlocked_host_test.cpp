@@ -32,16 +32,21 @@ using doa4::native_render::BuildNativePredictedPlan;
 using doa4::native_render::ClearCmd;
 using doa4::native_render::ComputeNativeTargetExtraPasses;
 using doa4::native_render::ComputePredRegUsedMask;
+using doa4::native_render::ComputePredRegUsedMaskFromStaticUsage;
+using doa4::native_render::ComputePredRegUsedMaskFromUcode;
 using doa4::native_render::DecidePredictedSlotAction;
 using doa4::native_render::Draw2DCmd;
 using doa4::native_render::Draw3DCmd;
+using doa4::native_render::IsBoneMatrixExtrapolationSafe;
 using doa4::native_render::kMaxNativeExtraPasses;
 using doa4::native_render::kNativeCameraCutThreshold;
 using doa4::native_render::kNativeDrawStepThreshold;
 using doa4::native_render::kNextTickGuardMs;
 using doa4::native_render::kNextTickGuardNs;
+using doa4::native_render::kPredBoneRowsMask;
 using doa4::native_render::kPredXenosRegIndices;
 using doa4::native_render::kSlotGpuGuardNs;
+using doa4::native_render::kSubmitStallFenceDiscardMs;
 using doa4::native_render::kTickDurationNs;
 using doa4::native_render::Native3DFrameData;
 using doa4::native_render::NativeBudgetConfig;
@@ -63,8 +68,11 @@ using doa4::native_render::PredictedSlotLatestNs;
 using doa4::native_render::PredictedSlotTargetNs;
 using doa4::native_render::ResolveCmd;
 using doa4::native_render::SetRenderTargetCmd;
+using doa4::native_render::ShouldObserveImmediateFenceWallMs;
 using doa4::native_render::ShouldStandDownForNativeVsync;
+using doa4::native_render::ShouldStandDownPredictionForWindowState;
 using doa4::native_render::XenosConstSlotRange;
+using doa4::native_render::ucode_detail::StaticConstUsage;
 using rex::gpu::unlocked::CameraScratch;
 using rex::gpu::unlocked::DrawConsts;
 using rex::gpu::unlocked::kNoPartner;
@@ -1072,6 +1080,215 @@ void TestNativeBudgetGuardRampAndStepDown() {
   }
 }
 
+void FillRotYMat4(float out[16], float radians, float tx, float ty, float tz) {
+  std::memset(out, 0, 16u * sizeof(float));
+  const float c = std::cos(radians);
+  const float s = std::sin(radians);
+  out[0] = c;
+  out[2] = s;
+  out[5] = 1.0f;
+  out[8] = -s;
+  out[10] = c;
+  out[12] = tx;
+  out[13] = ty;
+  out[14] = tz;
+  out[15] = 1.0f;
+}
+
+void TestWindowFocusAndSubmitStallPolicies() {
+  // Focused, visible window allows prediction; unfocused/minimized/occluded stands down.
+  CHECK(ShouldStandDownPredictionForWindowState(/*focused=*/true, /*minimized=*/false,
+                                                /*occluded=*/false) == false);
+  CHECK(ShouldStandDownPredictionForWindowState(/*focused=*/false, /*minimized=*/false,
+                                                /*occluded=*/false) == true);
+  CHECK(ShouldStandDownPredictionForWindowState(/*focused=*/true, /*minimized=*/true,
+                                                /*occluded=*/false) == true);
+  CHECK(ShouldStandDownPredictionForWindowState(/*focused=*/true, /*minimized=*/false,
+                                                /*occluded=*/true) == true);
+  CHECK(ShouldStandDownPredictionForWindowState(/*focused=*/false, /*minimized=*/true,
+                                                /*occluded=*/true) == true);
+
+  // Already-signaled swapchain fence timing observation: accept fast submits, discard CPU stalls.
+  CHECK(kSubmitStallFenceDiscardMs == 2.0);
+  CHECK(ShouldObserveImmediateFenceWallMs(0.0) == true);
+  CHECK(ShouldObserveImmediateFenceWallMs(0.15) == true);
+  CHECK(ShouldObserveImmediateFenceWallMs(2.0) == true);
+  CHECK(ShouldObserveImmediateFenceWallMs(2.01) == false);
+  CHECK(ShouldObserveImmediateFenceWallMs(12.5) == false);
+  CHECK(ShouldObserveImmediateFenceWallMs(-0.1) == false);
+  CHECK(ShouldObserveImmediateFenceWallMs(std::numeric_limits<double>::quiet_NaN()) == false);
+  CHECK(ShouldObserveImmediateFenceWallMs(std::numeric_limits<double>::infinity()) == false);
+}
+
+void TestComputePredRegUsedMaskFromStaticUsage() {
+  // 1) Dense static skinned VS (packed == full so const_ranges would be cleared in HLSL/GLSL):
+  //    reads only c29-c32 and c50-c57 (2 bones) — must NOT mark c12-15, c21-24, or c58-65!
+  StaticConstUsage dense{};
+  dense.ok = true;
+  dense.has_const = true;
+  dense.max_reg = 57u;
+  for (uint32_t r = 0u; r < 12u; ++r) dense.used[r] = true;
+  for (uint32_t r = 29u; r <= 32u; ++r) dense.used[r] = true;
+  for (uint32_t r = 50u; r <= 57u; ++r) dense.used[r] = true;
+  const uint32_t dense_mask = ComputePredRegUsedMaskFromStaticUsage(dense);
+  const uint32_t expect_dense = (0xFFu << 4u) | (0xFu << 20u);
+  CHECK(dense_mask == expect_dense);
+  CHECK((dense_mask & 0xFu) == 0u);          // c21-24 unused
+  CHECK((dense_mask & (0xFu << 24u)) == 0u); // c12-15 unused
+  CHECK((dense_mask & (0xFFu << 12u)) == 0u);// c58-65 unused
+
+  // 2) Static shader with zero float constants read (!has_const): must return 0 (NOT c12-15!).
+  StaticConstUsage no_consts{};
+  no_consts.ok = true;
+  no_consts.has_const = false;
+  CHECK(ComputePredRegUsedMaskFromStaticUsage(no_consts) == 0u);
+
+  // 3) Dynamic constant addressing (a0/aL): matches Xenos float_dynamic_addressing -> all 28 bits.
+  StaticConstUsage dyn{};
+  dyn.ok = false;
+  dyn.has_dynamic_const = true;
+  CHECK(ComputePredRegUsedMaskFromStaticUsage(dyn) == ((1u << kPredRegCount) - 1u));
+
+  // 4) Invalid/malformed ucode (!ok && !has_dynamic_const): safe 0 mask.
+  StaticConstUsage invalid{};
+  invalid.ok = false;
+  invalid.has_dynamic_const = false;
+  CHECK(ComputePredRegUsedMaskFromStaticUsage(invalid) == 0u);
+  CHECK(ComputePredRegUsedMaskFromUcode(nullptr, 0u) == 0u);
+}
+
+void TestBoneMatrixExtrapolationGuard() {
+  constexpr float kPi = 3.14159265358979323846f;
+  constexpr uint32_t kVec4s = 70u;
+  constexpr uint32_t kFloats = kVec4s * 4u;
+
+  // Direct unit checks on IsBoneMatrixExtrapolationSafe.
+  float m_id[16]{};
+  float m_45[16]{};
+  float m_60[16]{};
+  float m_90[16]{};
+  float m_120[16]{};
+  float m_180[16]{};
+  FillRotYMat4(m_id, 0.0f, 1.0f, 0.0f, 0.0f);
+  FillRotYMat4(m_45, kPi / 4.0f, 1.0f, 0.0f, 0.0f);
+  FillRotYMat4(m_60, kPi / 3.0f, 1.0f, 0.0f, 0.0f);
+  FillRotYMat4(m_90, kPi / 2.0f, 1.0f, 0.0f, 0.0f);
+  FillRotYMat4(m_120, (2.0f * kPi) / 3.0f, 1.0f, 0.0f, 0.0f);
+  FillRotYMat4(m_180, kPi, 1.0f, 0.0f, 0.0f);
+
+  // Smooth fast kicks (45-60 deg/tick = 2700-3600 deg/s) stay smooth.
+  CHECK(IsBoneMatrixExtrapolationSafe(m_45, m_id, 1.0) == true);
+  CHECK(IsBoneMatrixExtrapolationSafe(m_60, m_id, 1.0) == true);
+  // 90/120/180 deg wall-kick snaps & bone swaps are caught (even though DrawStep <= 2.0!).
+  CHECK(IsBoneMatrixExtrapolationSafe(m_90, m_id, 1.0) == false);
+  CHECK(IsBoneMatrixExtrapolationSafe(m_120, m_id, 1.0) == false);
+  CHECK(IsBoneMatrixExtrapolationSafe(m_180, m_id, 1.0) == false);
+  CHECK(IsBoneMatrixExtrapolationSafe(m_180, m_id, 0.5) == false);
+
+  // Handedness flip (det_n = +1, det_p = -1) is caught.
+  float m_mirror[16]{};
+  std::memcpy(m_mirror, m_id, sizeof(m_mirror));
+  m_mirror[0] = -1.0f;
+  CHECK(IsBoneMatrixExtrapolationSafe(m_id, m_mirror, 1.0) == false);
+
+  // Degenerate/zero non-matrix register block is ignored (does not break synthetic draws).
+  float m_zero[16]{};
+  m_zero[0] = 2.0f;
+  CHECK(IsBoneMatrixExtrapolationSafe(m_zero, m_id, 1.0) == true);
+
+  // Integration check in BuildNativePredictedPlan:
+  // Draw 0: camera anchor (c21-24).
+  // Draw 1: 4-bone skinned character (c29-32 + c50-65) doing a smooth 45 deg spin -> all rows kept.
+  // Draw 2: 4-bone skinned character (c29-32 + c50-65) where bone 2 snaps 180 deg on wall kick ->
+  //         ALL bone rows (c50-65) are held at tick N while world camera VP (c29-32) stays patched!
+  auto make_draw = [&](uint32_t vs, uint32_t idx_cnt, uint32_t const_off) {
+    Draw3DCmd d{};
+    d.vs_handle = vs;
+    d.ps_handle = 1u;
+    d.topology = NativePrimTopology::kTriangleList;
+    d.is_indexed = true;
+    d.index_count = idx_cnt;
+    d.vs_const_offset = const_off;
+    d.vs_const_count = kFloats;
+    return d;
+  };
+  auto meta_fn = [](const Draw3DCmd& d, uint64_t& vs, uint64_t& ps, uint32_t& used) {
+    vs = d.vs_handle;
+    ps = d.ps_handle;
+    used = (d.vs_handle == 10u) ? 0xFu : (kPredBoneRowsMask | (0xFu << 20u));
+  };
+
+  float cam_p[16]{};
+  float cam_n[16]{};
+  FillIdentityCam(cam_p, 1.0f);
+  FillIdentityCam(cam_n, 1.25f);
+
+  Native3DFrameData prev_d3d{};
+  Native3DFrameData cur_d3d{};
+  prev_d3d.const_pool.assign(3u * kFloats, 0.0f);
+  cur_d3d.const_pool.assign(3u * kFloats, 0.0f);
+
+  // Draw 0: rigid camera anchor.
+  WriteMat4(prev_d3d.const_pool, 0u, 21u, cam_p);
+  WriteMat4(cur_d3d.const_pool, 0u, 21u, cam_n);
+  prev_d3d.draws_3d.push_back(make_draw(10u, 36u, 0u));
+  cur_d3d.draws_3d.push_back(make_draw(10u, 36u, 0u));
+
+  // Draw 1: smooth 4-bone skinned draw (all 4 bones rotate 45 deg).
+  WriteMat4(prev_d3d.const_pool, kFloats, 29u, cam_p);
+  WriteMat4(cur_d3d.const_pool, kFloats, 29u, cam_n);
+  for (uint32_t b = 0u; b < 4u; ++b) {
+    WriteMat4(prev_d3d.const_pool, kFloats, 50u + b * 4u, m_id);
+    WriteMat4(cur_d3d.const_pool, kFloats, 50u + b * 4u, m_45);
+  }
+  prev_d3d.draws_3d.push_back(make_draw(20u, 300u, kFloats));
+  cur_d3d.draws_3d.push_back(make_draw(20u, 300u, kFloats));
+
+  // Draw 2: 4-bone skinned wall-kick draw where bone 2 flips 180 deg (DrawStep == 2.0 <= 2.0!).
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 29u, cam_p);
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 29u, cam_n);
+  for (uint32_t b = 0u; b < 4u; ++b) {
+    WriteMat4(prev_d3d.const_pool, 2u * kFloats, 50u + b * 4u, m_id);
+    WriteMat4(cur_d3d.const_pool, 2u * kFloats, 50u + b * 4u, (b == 2u) ? m_180 : m_45);
+  }
+  prev_d3d.draws_3d.push_back(make_draw(20u, 450u, 2u * kFloats));
+  cur_d3d.draws_3d.push_back(make_draw(20u, 450u, 2u * kFloats));
+
+  NativeCaptureSlot prev_slot{};
+  NativeCaptureSlot cur_slot{};
+  BuildNativeCaptureSlot(1u, prev_d3d, meta_fn, prev_slot);
+  BuildNativeCaptureSlot(2u, cur_d3d, meta_fn, cur_slot);
+
+  PairScratch pair_scratch{};
+  CameraScratch cam_scratch{};
+  std::vector<DrawConsts> view_cur;
+  std::vector<DrawConsts> view_prev;
+  std::vector<uint32_t> cur_partners;
+  NativePredictedPlan plan{};
+  BuildNativePredictedPlan(cur_slot, prev_slot, nullptr, {}, 1.0, pair_scratch, cam_scratch,
+                           view_cur, view_prev, cur_partners, plan);
+
+  CHECK(plan.status == StandDown::kNone);
+  CHECK(plan.draws.size() == 3u);
+  // Smooth draw keeps both bones and world camera VP.
+  CHECK(plan.draws[1].rows == (kPredBoneRowsMask | (0xFu << 20u)));
+  // Wall-kick 180-deg flip draw holds ALL 4 bone groups (zero vortex / joint tear) while keeping
+  // c29-c32 camera VP extrapolated so character stays locked to camera.
+  CHECK((plan.draws[2].rows & kPredBoneRowsMask) == 0u);
+  CHECK(plan.draws[2].rows == (0xFu << 20u));
+
+  NativePredConstPatch patch{};
+  PatchDrawConstantsForFraction(0.75f, cur_d3d, cur_slot, prev_slot, plan, patch);
+  CHECK(patch.draw_override_offset[2] != UINT32_MAX);
+  const size_t off2 = static_cast<size_t>(patch.draw_override_offset[2]);
+  // Camera VP c32.x extrapolated: 1.25 + 0.75 * 0.25 = 1.4375.
+  CHECK(ApproxEq(patch.patched_const_pool[off2 + 32u * 4u], 1.4375f));
+  // Bone 2 (c58.x) held at tick N (-1.0), NOT exploded to -2.5!
+  CHECK(ApproxEq(patch.patched_const_pool[off2 + 58u * 4u], -1.0f));
+  // Bone 0 (c50.x) also held at tick N (cos 45 deg), preventing joint tear against bone 2!
+  CHECK(ApproxEq(patch.patched_const_pool[off2 + 50u * 4u], m_45[0]));
+}
+
 }  // namespace
 
 int main() {
@@ -1082,6 +1299,9 @@ int main() {
   TestAnalyzeFrameStatefulRts();
   TestDecidePredictedSlotActionLatencyInvariants();
   TestNativeBudgetGuardRampAndStepDown();
+  TestWindowFocusAndSubmitStallPolicies();
+  TestComputePredRegUsedMaskFromStaticUsage();
+  TestBoneMatrixExtrapolationGuard();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
