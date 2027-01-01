@@ -586,6 +586,33 @@ void TestAnalyzeFrameStatefulRts() {
     CHECK(scan.has_persistent_offscreen_load == true);
     CHECK(scan.IsOffscreenRtProtected(0x6000u) == true);
   }
+
+  // 8) Resolve with color clear_flags on an un-cleared offscreen RT must protect that RT before
+  //    marking it cleared so prediction does not clear/overwrite the real offscreen RT.
+  {
+    NativeFrameBundle br;
+    NativeStatefulRtScan scan;
+    SetRenderTargetCmd rt_r{};
+    rt_r.is_main_rt = false;
+    rt_r.has_color_target = true;
+    rt_r.rt_guest_addr = 0x7000u;
+    br.cmds.set_rts.push_back(rt_r);
+    br.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kSetRt, 0u});
+    ResolveCmd res_clr{};
+    res_clr.dest_tex_addr = 0x7100u;
+    res_clr.dest_w = 256u;
+    res_clr.dest_h = 256u;
+    res_clr.clear_flags = 1u;  // kClearColorMask
+    br.cmds.resolves.push_back(res_clr);
+    br.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kResolve, 0u});
+    Draw2DCmd d_after{};
+    d_after.blend_key.write_mask = 0xFu;
+    br.cmds.draws.push_back(d_after);
+    br.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw2D, 0u});
+    AnalyzeFrameStatefulRts(br, scan);
+    CHECK(scan.has_persistent_offscreen_load == true);
+    CHECK(scan.IsOffscreenRtProtected(0x7000u) == true);
+  }
 }
 
 void TestDecidePredictedSlotActionLatencyInvariants() {
@@ -804,6 +831,28 @@ void TestNativeBudgetGuardRampAndStepDown() {
     CHECK(gc.pred_cpu_est_ms() == 0.0);
     gc.ObservePredFrame(1.2, 0.5, 3u);
     CHECK(std::fabs(gc.pred_cpu_est_ms() - 1.2) < 1e-6);
+
+    // Transient CPU spike (> slot0_fit_ms) must decay via NoteSkipped and reset on recovery probe.
+    NativeBudgetGuard gcpu(cfg);
+    gcpu.ObserveRealFrame(1.0, 1.0);
+    gcpu.ObservePredFrame(16.0, 0.8, 1u);
+    const double cpu_before = gcpu.pred_cpu_est_ms();
+    for (uint32_t i = 0u; i < 60u; ++i) {
+      CHECK(gcpu.AllowedExtraPasses(3u) == 0u);
+      gcpu.NoteSkipped();
+    }
+    CHECK(gcpu.pred_cpu_est_ms() < cpu_before);
+    CHECK(gcpu.AllowedExtraPasses(3u) == 1u);
+    gcpu.NoteSubmittedExtra(1u);
+    CHECK(gcpu.pred_cpu_est_ms() <= 1.5);
+    CHECK(gcpu.EstimatedPredTotalMs() <= 3.5);
+
+    // Multi-pass final-slot guard alignment: real=0.5, pred=4.0 fits avail_multi/4.0 = 3,
+    // but 240 FPS Slot 2 remaining window is 16.667/4 - 0.5 = 3.667 < 4.0, so must clamp to 2.
+    NativeBudgetGuard gm;
+    gm.ObserveRealFrame(0.2, 0.3);
+    gm.ObservePredFrame(1.0, 3.0, 1u);
+    CHECK(gm.AllowedExtraPasses(3u) == 2u);
   }
 
   // 4) Sustained misses in 16-tick window step down 5->4->3->2->1, plus single-pass late cooldown.

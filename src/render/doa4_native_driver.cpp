@@ -261,7 +261,7 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::EnsureWin32WaitHandlesLocked(
   }
   if (win_hr_timer_ == nullptr) {
     win_hr_timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                                           TIMER_ALL_ACCESS);
+                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
     if (win_hr_timer_ == nullptr) {
       win_hr_timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
     }
@@ -1600,7 +1600,9 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
                                       pred_const_patch_);
         SDL_GPUCommandBuffer* pred_exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
         if (!pred_exec_cmd) {
-          SDL_SubmitGPUCommandBuffer(cmd_);
+          if (SDL_SubmitGPUCommandBuffer(cmd_)) {
+            FlushRetiredFencesOnUiThread();
+          }
           cmd_ = nullptr;
           swapchain_tex_ = nullptr;
           swap_w_ = 0;
@@ -1616,7 +1618,9 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
                                        active_rt_scan_, &allocated_scratch);
         if (!pred_exec_cmd) {
           backend_.ClearPredictedPresentOverride();
-          SDL_SubmitGPUCommandBuffer(cmd_);
+          if (SDL_SubmitGPUCommandBuffer(cmd_)) {
+            FlushRetiredFencesOnUiThread();
+          }
           cmd_ = nullptr;
           swapchain_tex_ = nullptr;
           swap_w_ = 0;

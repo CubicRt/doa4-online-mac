@@ -633,6 +633,10 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
           }
         }
         if (active_rt_key != 0u && (r.clear_flags & unlocked_detail::kClearColorMask) != 0u) {
+          // If this offscreen color RT was not cleared earlier in the frame, resolving with
+          // color clear_flags clears/overwrites previous-frame content; protect it before
+          // marking it cleared for subsequent draws.
+          note_offscreen_write();
           cleared_offscreen_rts.Insert(active_rt_key);
         }
         break;
@@ -801,11 +805,14 @@ class NativeBudgetGuard {
   void NoteSubmittedExtra(uint32_t extra_count) noexcept {
     last_extra_ = (extra_count == 0u) ? 1u : std::min(extra_count, kMaxNativeExtraPasses);
     if (cfg_.probe_interval > 0u && skipped_streak_ >= cfg_.probe_interval) {
-      // Recovery probe: clear stale pre-skip spike so DecidePredictedSlotAction allows the probe
-      // to execute and measure fresh GPU cost instead of self-canceling on stale EWMA history.
+      // Recovery probe: clear stale pre-skip spikes (both GPU and CPU EWMAs) so
+      // DecidePredictedSlotAction allows the probe to execute and measure fresh costs.
       if (have_pred_) {
         const double probe_reset_ms = have_real_ ? std::max(real_est_ms_ * 0.75, 1.5) : 2.0;
         pred_est_ms_ = std::min(pred_est_ms_, probe_reset_ms);
+      }
+      if (have_pred_cpu_) {
+        pred_cpu_est_ms_ = std::min(pred_cpu_est_ms_, 1.5);
       }
       skipped_streak_ = 0u;
     }
@@ -928,6 +935,9 @@ class NativeBudgetGuard {
       const double floor_ms = have_real_ ? real_est_ms_ * 0.75 : 0.5;
       pred_est_ms_ = std::max(floor_ms, pred_est_ms_ * cfg_.skip_decay);
     }
+    if (have_pred_cpu_) {
+      pred_cpu_est_ms_ = std::max(0.25, pred_cpu_est_ms_ * cfg_.skip_decay);
+    }
   }
 
   uint32_t AllowedExtraPasses(uint32_t target_extra) const noexcept {
@@ -962,8 +972,19 @@ class NativeBudgetGuard {
         return 1u;
       }
       const double fit = std::floor(avail_multi / pred_cost);
-      const uint32_t total = (fit >= 1.0) ? static_cast<uint32_t>(fit) : 1u;
-      return std::min(capped_target, total);
+      uint32_t total = (fit >= 1.0) ? static_cast<uint32_t>(fit) : 1u;
+      total = std::min(capped_target, total);
+      // Ensure the final slot (firing at tick_ms * total / (total + 1)) fits within
+      // kSlotGpuGuardNs so DecidePredictedSlotAction will not deterministically cancel it.
+      while (total > 1u) {
+        const double last_slot_rem_ms =
+            cfg_.tick_ms / static_cast<double>(total + 1u) - slot_gpu_guard_ms;
+        if (pred_cost <= last_slot_rem_ms) {
+          break;
+        }
+        --total;
+      }
+      return total;
     }
     if (cfg_.probe_interval > 0u && skipped_streak_ >= cfg_.probe_interval && avail_one >= 1.5) {
       return 1u;
