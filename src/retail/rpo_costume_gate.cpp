@@ -291,6 +291,8 @@ bool ClampCrossplaySnapshot(std::span<uint8_t> snap, const RetailSelect& s, cons
     const uint8_t c = s.profile_char[i];
     snap[2 + i] = (c == kAlpha152Char) ? uint8_t(0) : ClampCount(c, snap[2 + i], max);
   }
+  snap[25] = 1;
+  snap[26] = 1;
   return true;
 }
 

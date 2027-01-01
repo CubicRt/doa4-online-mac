@@ -88,9 +88,10 @@ bool RetailOnly();
 // Crossplay select-parity gates:
 // - PC-PC rooms use fixed all-unlock select parity (grids, counts, stage rules, Tag all-stages, quick picker,
 //   custom catalogs, and +1 RANDOM costume row).
-// - Xbox 360 crossplay rooms bypass PC select-parity overrides and the +1 RANDOM costume row so PC simulates
-//   shared lockstep select identically to a retail Xbox 360 Rev 1 console.
+// - Xbox 360 crossplay rooms bypass PC character/costume select-parity overrides and the +1 RANDOM costume row so PC
+//   matches retail Xbox 360 Rev 1 lockstep grids and costume counts, while keeping all 17 retail stages open online.
 constexpr bool UseRoomSelectParity(bool in_room, bool crossplay) { return in_room && !crossplay; }
+constexpr bool UseRoomAllStages(bool in_room) noexcept { return in_room; }
 constexpr bool AllowRandomCostumeSlot(bool np_online, bool select_window, bool random_slot, bool crossplay) {
   return !np_online && select_window && random_slot && !crossplay;
 }
@@ -190,7 +191,9 @@ void WriteFixedRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMa
 bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
 // Clamps PC's outgoing unlock snapshot (sub_82523A38, 36 bytes) down to retail maxima for crossplay rooms:
 // locked entries (0) and partial unlocks stay untouched (never raised), entries above RetailMax clamp down to
-// RetailMax, Alpha-152 clamps to 0, and header/stage-flag/tail bytes stay untouched. False unless kSnapshotBytes.
+// RetailMax, Alpha-152 clamps to 0, header/tail bytes stay untouched, and stage unlock flags snap[25] (Tatami)
+// and snap[26] (Biolab Core) are set to 1 so all 17 retail stages are always open online in crossplay.
+// False unless kSnapshotBytes.
 bool ClampCrossplaySnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max);
 
 // ---- Room select parity with per-player custom costume catalogs (Task 5) ----

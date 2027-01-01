@@ -683,56 +683,6 @@ class ScopedRetailSelectTable {
   bool swapped_ = false;
 };
 
-// Temporarily restores the pristine pre-Extras Tag stage list (0x82C32AF7 cursor + 17 bytes at 0x82C32AF9) across
-// stage list init in crossplay rooms so offline doa4_tag_all_stages cannot diverge from stock Xbox 360's 3 Tag stages.
-class ScopedRetailTagStages {
- public:
-  ScopedRetailTagStages(uint8_t* base, bool active) : base_(base) {
-    if (!active) return;
-    const gate::RetailTagStages* tag = gate::CapturedRetailTagStages();
-    if (!tag) return;
-    saved_cursor_ = base_[kTagDefaultCursor];
-    bool differs = saved_cursor_ != tag->default_cursor;
-    for (uint32_t k = 0; k < kTagStages; ++k) {
-      saved_allowed_[k] = base_[kTagAllowed + kTagStride * k];
-      if (saved_allowed_[k] != tag->allowed[k]) differs = true;
-    }
-    if (!differs) return;
-    if (saved_cursor_ != tag->default_cursor) {
-      DOA4_RB_ANNOUNCE(base_ + kTagDefaultCursor, 1);
-      base_[kTagDefaultCursor] = tag->default_cursor;
-    }
-    for (uint32_t k = 0; k < kTagStages; ++k) {
-      if (saved_allowed_[k] != tag->allowed[k]) {
-        DOA4_RB_ANNOUNCE(base_ + kTagAllowed + kTagStride * k, 1);
-        base_[kTagAllowed + kTagStride * k] = tag->allowed[k];
-      }
-    }
-    swapped_ = true;
-  }
-  ~ScopedRetailTagStages() {
-    if (!swapped_) return;
-    if (base_[kTagDefaultCursor] != saved_cursor_) {
-      DOA4_RB_ANNOUNCE(base_ + kTagDefaultCursor, 1);
-      base_[kTagDefaultCursor] = saved_cursor_;
-    }
-    for (uint32_t k = 0; k < kTagStages; ++k) {
-      if (base_[kTagAllowed + kTagStride * k] != saved_allowed_[k]) {
-        DOA4_RB_ANNOUNCE(base_ + kTagAllowed + kTagStride * k, 1);
-        base_[kTagAllowed + kTagStride * k] = saved_allowed_[k];
-      }
-    }
-  }
-  ScopedRetailTagStages(const ScopedRetailTagStages&) = delete;
-  ScopedRetailTagStages& operator=(const ScopedRetailTagStages&) = delete;
-
- private:
-  uint8_t* base_ = nullptr;
-  uint8_t saved_cursor_ = 0;
-  std::array<uint8_t, kTagStages> saved_allowed_{};
-  bool swapped_ = false;
-};
-
 constexpr uint32_t GridOf(uint32_t slot) { return kSelectGrids + slot * uint32_t(gate::kGridBytes); }
 constexpr uint32_t RowOf(uint32_t slot) { return doa4::costumes::kCountCopy + slot * doa4::costumes::kCountCopyRow; }
 
@@ -1131,6 +1081,10 @@ REX_HOOK_RAW(sub_82525E80) {
   const uint32_t slot = (row - doa4::costumes::kCountCopy) / doa4::costumes::kCountCopyRow;
   if (!fixed) {
     WriteCountRow(base, row, "sub_82525E80", slot);
+    if (gate::UseRoomAllStages(in_room) && row >= doa4::costumes::kCountCopy && slot < kSelectSlots &&
+        Be32(base, kOnlineWord) != 0) {
+      OpenStageFlags(base, slot);
+    }
     return;
   }
   const uint32_t cells = Be32(base, select + 4);  // the original stored its cell count there
@@ -1163,6 +1117,7 @@ REX_HOOK_RAW(sub_82523C18) {
   if (!fixed) {
     for (uint32_t p = 0; p < doa4::costumes::kCountCopyPlayers; ++p) {
       WriteCountRow(base, doa4::costumes::kCountCopy + p * doa4::costumes::kCountCopyRow, "sub_82523C18", p);
+      if (gate::UseRoomAllStages(in_room)) OpenStageFlags(base, p);
     }
     return;
   }
@@ -1207,6 +1162,7 @@ REX_HOOK_RAW(sub_82521478) {
   SyncSelectSwitch(base, in_room);
   const uint32_t word = Be32(base, kOnlineWord);
   const bool write = fixed && word != 0;
+  const bool write_stages = gate::UseRoomAllStages(in_room) && word != 0;
   static std::atomic<int> lines{0};
   const bool line = fixed && TakeParityLine(lines);
   const uint64_t before = line ? AllSlotsDigest(base) : 0;
@@ -1222,13 +1178,14 @@ REX_HOOK_RAW(sub_82521478) {
       rex::memory::store_and_swap<uint32_t>(base + kGridPairs + 8 * p, GridOf(p));
       rex::memory::store_and_swap<uint32_t>(base + kGridPairs + 8 * p + 4, uint32_t(gate::kGridCells));
     }
+  } else if (write_stages) {
+    for (uint32_t p = 0; p < kSelectSlots; ++p) OpenStageFlags(base, p);
   }
   {
     const ScopedRetailSelectTable retail_table(base, crossplay);
-    const ScopedRetailTagStages retail_tag(base, crossplay);
     __imp__sub_82521478(ctx, base);
   }
-  if (write) {
+  if (write_stages) {
     for (uint32_t p = 0; p < kSelectSlots; ++p) OpenStageFlags(base, p);
   }
   if (line) LogParity(base, "sub_82521478", "kept", room, before);
@@ -1283,13 +1240,10 @@ REX_HOOK_RAW(sub_82537458) {
   if (!doa4::np::Online() && !crossplay) {
     ctx.r3.u64 = doa4::stage_tiers::NormalizeForStageList(ctx.r3.u32);
   }
-  const Fixed fixed = FixedIf(gate::RetailOnly());
+  const bool open_all_stages = gate::UseRoomAllStages(gate::RetailOnly());
   const uint32_t init_stage_arg = ctx.r3.u32;
-  if (!fixed) {
-    {
-      const ScopedRetailTagStages retail_tag(base, gate::InRoom() && crossplay);
-      __imp__sub_82537458(ctx, base);
-    }
+  if (!open_all_stages) {
+    __imp__sub_82537458(ctx, base);
     const uint32_t ret_r3 = ctx.r3.u32;
     ctx.r3.u64 = init_stage_arg;
     doa4::doa2u_stages::OnStageListInit(ctx, base);
@@ -1338,7 +1292,7 @@ REX_HOOK_RAW(sub_82537458) {
 // The stage rules (r3 = 1 open, 0 not). sub_82524490: Nassau Station. sub_82524540(r3 = stage id): 12 Biolab Core and 23
 // Tatami, any other id is the original's. sub_82537350, below, is Tatami's rule by the save.
 REX_HOOK_RAW(sub_82524490) {
-  if (FixedIf(gate::RetailOnly())) {
+  if (gate::UseRoomAllStages(gate::RetailOnly())) {
     ctx.r3.u64 = 1;
     return;
   }
@@ -1347,7 +1301,7 @@ REX_HOOK_RAW(sub_82524490) {
 
 REX_HOOK_RAW(sub_82524540) {
   const uint32_t stage = ctx.r3.u32;
-  if ((stage == 12 || stage == 23) && FixedIf(gate::RetailOnly())) {
+  if ((stage == 12 || stage == 23) && gate::UseRoomAllStages(gate::RetailOnly())) {
     ctx.r3.u64 = 1;
     return;
   }
@@ -2933,7 +2887,7 @@ REX_HOOK_RAW(sub_823ED878) {
 // profile (lwz 23752(0x8303xxxx) = unlocks::kProfilePointer), so ours answers from the same bytes. In a DOA ONLINE room
 // the answer is 1 (the fixed set's stage rules).
 REX_HOOK_RAW(sub_82537350) {
-  if (FixedIf(gate::RetailOnly())) {
+  if (gate::UseRoomAllStages(gate::RetailOnly())) {
     ctx.r3.u64 = 1;
     return;
   }

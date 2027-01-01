@@ -1639,12 +1639,14 @@ static void Alpha152RoomParityTests() {
 
 // ---- Crossplay select-parity bypass & retail Tag-stage capture ----
 static void CrossplaySelectBypassTests() {
-  // PC-PC rooms keep fixed all-unlock select parity; Xbox 360 crossplay rooms disable it so
-  // PC matches console lockstep grids, costume counts, and stage unlocks.
+  // PC-PC rooms keep fixed all-unlock select parity; Xbox 360 crossplay rooms disable character/costume
+  // parity so PC matches console lockstep grids and costume counts, while keeping all 17 retail stages open.
   CHECK(!gate::UseRoomSelectParity(/*in_room=*/false, /*crossplay=*/false));
   CHECK(!gate::UseRoomSelectParity(/*in_room=*/false, /*crossplay=*/true));
   CHECK(gate::UseRoomSelectParity(/*in_room=*/true, /*crossplay=*/false));
   CHECK(!gate::UseRoomSelectParity(/*in_room=*/true, /*crossplay=*/true));
+  CHECK(!gate::UseRoomAllStages(/*in_room=*/false));
+  CHECK(gate::UseRoomAllStages(/*in_room=*/true));
 
   // Per-character RANDOM costume row stays active offline and in PC-PC rooms, but is off in
   // crossplay rooms so PC never adds a +1 costume row that stock Xbox 360 lacks.
@@ -1660,7 +1662,8 @@ static void CrossplaySelectBypassTests() {
                                       /*crossplay=*/false));
 
   // ClampCrossplaySnapshot clamps outgoing PC unlock snapshots DOWN to retail max (and Alpha-152 to 0)
-  // without ever raising locked characters/costumes or touching Tatami/Biolab/header/tail bytes.
+  // without ever raising locked characters/costumes or touching header/tail bytes, while forcing Tatami
+  // (byte 25) and Biolab Core (byte 26) to 1 so all 17 retail stages remain open online in crossplay.
   const gate::RetailSelect s = Select();
   const gate::RetailMax m = SelectMax();
   {
@@ -1689,8 +1692,8 @@ static void CrossplaySelectBypassTests() {
         snap[2 + i] = uint8_t(m.by_character[c] + 5u);  // custom/extra counts above RetailMax: clamp down
       }
     }
-    snap[25] = 0;  // Tatami locked in save: must stay 0
-    snap[26] = 1;  // Biolab unlocked in save: must stay 1
+    snap[25] = 0;  // Tatami locked in save: must be forced to 1
+    snap[26] = 0;  // Biolab locked in save: must be forced to 1
     CHECK(gate::ClampCrossplaySnapshot(snap, s, m));
     CHECK(snap[0] == 0xA0u && snap[1] == 0xA1u);
     CHECK(snap[2 + 0] == 0u);
@@ -1700,7 +1703,7 @@ static void CrossplaySelectBypassTests() {
       if (i == kAlphaProfile) continue;
       CHECK(snap[2 + i] == m.by_character[s.profile_char[i]]);
     }
-    CHECK(snap[25] == 0u && snap[26] == 1u);
+    CHECK(snap[25] == 1u && snap[26] == 1u);
     for (size_t i = 27; i < gate::kSnapshotBytes; ++i) CHECK(snap[i] == uint8_t(0xA0u + i));
   }
 
