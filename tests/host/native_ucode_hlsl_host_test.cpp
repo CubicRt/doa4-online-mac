@@ -1557,7 +1557,7 @@ void TestNonPrefixVsPsLinkageAndSignedIntFlag() {
 }
 
 void TestPsTexSwizSelectBeforeSignAndExpAdjust() {
-  CHECK(kTranslatorVersion == 10u);
+  CHECK(kTranslatorVersion == 11u);
   std::vector<RawCf> cfs = {
       MakeCfExec(1u, 2u, MakeSeq({true, false}), true),
   };
@@ -2950,7 +2950,7 @@ void TestFastCodegenScalarGprsBranchlessBswapAndVecMul() {
 }
 
 void TestSparseConstSlotCompactionAndRelativeBypass() {
-  CHECK(kTranslatorVersion == 10u);
+  CHECK(kTranslatorVersion == 11u);
 
   auto run_vs_ucode = [](const std::vector<uint32_t>& ucode) {
     XenosShaderTranslateInput in;

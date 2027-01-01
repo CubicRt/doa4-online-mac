@@ -1452,7 +1452,7 @@ uint16_t ReadTestLeU16(const std::vector<uint8_t>& buf, size_t off) {
 }
 
 void TestD4scV9ConstRangesRoundTripAndStaleRejection() {
-  CHECK(kTranslatorVersion == 10u);
+  CHECK(kTranslatorVersion == 11u);
 
   const uint32_t dst_xyzw = MakeFetchDstSwiz(FetchDestinationSwizzle::kX,
                                              FetchDestinationSwizzle::kY,

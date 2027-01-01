@@ -415,15 +415,21 @@ void TestPresentPacingPoolTrimAndPooledRtInitOps() {
     CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
   }
 
-  // Focused + idle skips redundant blits below ~60 Hz, presents at/above 16 ms or on force_present.
+  // Focused + idle skips redundant blits across a full 60 Hz frame (> 16.67 ms), and uses
+  // non-blocking acquire at/above kFocusedIdlePresentIntervalNs so idle repaints cannot steal a
+  // VSync slot from a slightly late guest frame. Explicit force_present and clock jumps still
+  // present blocking.
   {
+    CHECK(kFocusedIdlePresentIntervalNs > 16667000LL);
     NativePresentPolicyInput in{};
     in.focused = true;
     in.has_guest_frame = false;
+    in.elapsed_since_present_ns = 16667000LL;  // 16.67 ms (1 full 60 Hz tick)
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
     in.elapsed_since_present_ns = kFocusedIdlePresentIntervalNs - 1LL;
     CHECK(DecideNativePresentAction(in) == NativePresentAction::kSkip);
     in.elapsed_since_present_ns = kFocusedIdlePresentIntervalNs;
-    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
+    CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentNonBlocking);
     in.elapsed_since_present_ns = 0LL;
     in.force_present = true;
     CHECK(DecideNativePresentAction(in) == NativePresentAction::kPresentBlocking);
@@ -736,6 +742,58 @@ void TestUltrawideAndOffscreenTuningPolicy() {
   CHECK(NormalizeNativeShadowScalePct(999) == 200);
 }
 
+void TestAspectResizeRetryTracker() {
+  using doa4::native_render::kMaxAspectResizeRetries;
+  using doa4::native_render::NativeAspect;
+  using doa4::native_render::NativeAspectResizeTracker;
+
+  NativeAspectResizeTracker tracker{};
+  CHECK(!tracker.NeedsResize(NativeAspect::k16x9));
+  CHECK(tracker.NeedsResize(NativeAspect::k21x9));
+
+  // Transient failure retries and then succeeds on attempt 2.
+  {
+    const auto r1 = tracker.RecordAttempt(NativeAspect::k21x9, false);
+    CHECK(!r1.accepted);
+    CHECK(!r1.gave_up);
+    CHECK(r1.attempts == 1u);
+    CHECK(tracker.NeedsResize(NativeAspect::k21x9));
+
+    const auto r2 = tracker.RecordAttempt(NativeAspect::k21x9, true);
+    CHECK(r2.accepted);
+    CHECK(!r2.gave_up);
+    CHECK(r2.attempts == 0u);
+    CHECK(!tracker.NeedsResize(NativeAspect::k21x9));
+    CHECK(tracker.applied == NativeAspect::k21x9);
+  }
+
+  // Persistent failure gives up after kMaxAspectResizeRetries (3) to prevent infinite retry loops.
+  {
+    const auto f1 = tracker.RecordAttempt(NativeAspect::k32x9, false);
+    CHECK(!f1.accepted && !f1.gave_up && f1.attempts == 1u);
+    CHECK(tracker.NeedsResize(NativeAspect::k32x9));
+
+    const auto f2 = tracker.RecordAttempt(NativeAspect::k32x9, false);
+    CHECK(!f2.accepted && !f2.gave_up && f2.attempts == 2u);
+    CHECK(tracker.NeedsResize(NativeAspect::k32x9));
+
+    const auto f3 = tracker.RecordAttempt(NativeAspect::k32x9, false);
+    CHECK(!f3.accepted && f3.gave_up && f3.attempts == kMaxAspectResizeRetries);
+    CHECK(!tracker.NeedsResize(NativeAspect::k32x9));
+    CHECK(tracker.applied == NativeAspect::k32x9);
+  }
+
+  // Changing requested aspect resets the failure counter cleanly.
+  {
+    tracker.Reset(NativeAspect::k16x9);
+    CHECK(tracker.RecordAttempt(NativeAspect::k21x9, false).attempts == 1u);
+    CHECK(tracker.RecordAttempt(NativeAspect::k21x9, false).attempts == 2u);
+    const auto switched = tracker.RecordAttempt(NativeAspect::k32x9, false);
+    CHECK(!switched.gave_up && switched.attempts == 1u);
+    CHECK(tracker.NeedsResize(NativeAspect::k32x9));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -757,6 +815,7 @@ int main() {
   TestPresentModeAndLatencyPolicy();
   TestChooseNativePresentModeForRate();
   TestUltrawideAndOffscreenTuningPolicy();
+  TestAspectResizeRetryTracker();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

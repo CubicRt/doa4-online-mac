@@ -4618,16 +4618,24 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
         const uint32_t mip_block_h = (block_dim == 4u) ? AlignUpU32(md.height, 4u) : md.height;
         // Pinned SDL3 D3D12 copies dst_region.w/h verbatim into D3D12_SUBRESOURCE_FOOTPRINT,
         // which requires 4x4 block-multiple extents for BC mips (including 2x2/1x1). Vulkan and
-        // Metal copy dst_region.w/h into imageExtent/sourceSize, which must not exceed the mip
-        // dimensions, so only apply 4x4 dst_region alignment on D3D12.
-        const uint32_t mip_upload_w = (block_dim == 4u && is_d3d12_) ? mip_block_w : md.width;
-        const uint32_t mip_upload_h = (block_dim == 4u && is_d3d12_) ? mip_block_h : md.height;
+        // Metal copy dst_region.w/h into imageExtent/sourceSize, which must be a multiple of the
+        // 4x4 block extent (unless reaching the mip edge) and must not exceed the mip dimensions.
+        const uint32_t mip_edge_w = std::max(1u, tex_w >> m);
+        const uint32_t mip_edge_h = std::max(1u, tex_h >> m);
+        const uint32_t mip_upload_w = (block_dim == 4u)
+                                          ? (is_d3d12_ ? mip_block_w
+                                                       : std::min(mip_block_w, mip_edge_w))
+                                          : md.width;
+        const uint32_t mip_upload_h = (block_dim == 4u)
+                                          ? (is_d3d12_ ? mip_block_h
+                                                       : std::min(mip_block_h, mip_edge_h))
+                                          : md.height;
         const uint32_t max_mip_w = (block_dim == 4u && is_d3d12_)
-                                       ? AlignUpU32(std::max(1u, tex_w >> m), 4u)
-                                       : std::max(1u, tex_w >> m);
+                                       ? AlignUpU32(mip_edge_w, 4u)
+                                       : mip_edge_w;
         const uint32_t max_mip_h = (block_dim == 4u && is_d3d12_)
-                                       ? AlignUpU32(std::max(1u, tex_h >> m), 4u)
-                                       : std::max(1u, tex_h >> m);
+                                       ? AlignUpU32(mip_edge_h, 4u)
+                                       : mip_edge_h;
         const uint32_t expected_slices = is_cube ? 6u : (is_3d ? std::max(1u, slices >> m) : 1u);
         const uint32_t mip_slices = is_cube ? 6u : (is_3d ? md.depth_or_layers : 1u);
         if (mip_upload_w == 0u || mip_upload_h == 0u || mip_upload_w > max_mip_w ||

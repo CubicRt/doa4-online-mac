@@ -8,21 +8,12 @@
 #include <limits>
 #include <mutex>
 
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
-
 #include <rex/memory.h>
 #include <rex/ppc/context.h>
 #include <rex/ppc/hook.h>
 #include <rex/savestate.h>
 
+#include "doa4_sdk.h"
 #include "render/doa4_native_capture.h"
 #include "render/doa4_native_driver.h"
 #include "render/doa4_native_sync.h"
@@ -129,56 +120,9 @@ bool IsGuestRangeReadable(const uint8_t* base, uint32_t guest_addr, size_t byte_
       static_cast<size_t>(end_last_addr - start_addr) != byte_len - 1u) {
     return false;
   }
-  const uint8_t* cur = start;
-  const uint8_t* const end = start + byte_len;
-#if defined(_WIN32)
-  while (cur < end) {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(cur, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
-      return false;
-    }
-    if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-      return false;
-    }
-    constexpr DWORD kReadableMask = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                                    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                                    PAGE_EXECUTE_WRITECOPY;
-    if ((mbi.Protect & kReadableMask) == 0) {
-      return false;
-    }
-    const uintptr_t cur_addr = reinterpret_cast<uintptr_t>(cur);
-    const uintptr_t end_addr = reinterpret_cast<uintptr_t>(end);
-    const uintptr_t region_base_addr = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-    if (mbi.RegionSize == 0u ||
-        region_base_addr > std::numeric_limits<uintptr_t>::max() - mbi.RegionSize) {
-      return false;
-    }
-    const uintptr_t region_end_addr = region_base_addr + mbi.RegionSize;
-    if (region_end_addr <= cur_addr) {
-      return false;
-    }
-    if (region_end_addr >= end_addr) {
-      return true;
-    }
-    cur = reinterpret_cast<const uint8_t*>(region_end_addr);
-  }
-  return true;
-#else
-  const size_t page_size = std::max<size_t>(rex::memory::GetPageSize(), 1u);
-  while (cur < end) {
-    size_t region_len = 0u;
-    rex::memory::PageAccess access = rex::memory::PageAccess::kNoAccess;
-    if (!rex::memory::QueryProtect(const_cast<uint8_t*>(cur), region_len, access) ||
-        region_len == 0u || access == rex::memory::PageAccess::kNoAccess) {
-      return false;
-    }
-    const size_t page_off = reinterpret_cast<uintptr_t>(cur) & (page_size - 1u);
-    const size_t remaining =
-        static_cast<size_t>(reinterpret_cast<uintptr_t>(end) - reinterpret_cast<uintptr_t>(cur));
-    cur += std::min<size_t>(remaining, page_size - page_off);
-  }
-  return true;
-#endif
+  // Query under the guest heap lock (matching doa4_native_capture.cpp) so a concurrent revoke
+  // cannot race a page-protection check against CaptureProtectEpoch().
+  return doa4::sdk::IsGuestMapped(guest_addr, static_cast<uint32_t>(byte_len), false);
 }
 
 struct GammaRampValidCache {

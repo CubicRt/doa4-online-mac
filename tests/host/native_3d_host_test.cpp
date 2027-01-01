@@ -2920,6 +2920,7 @@ void TestDepthFormatFallbackAndSwizzleFastPath() {
   CHECK(ChooseNativeDepthFormat(false, true) == NativeDepthFormatKind::kD32FloatS8);
   CHECK(ChooseNativeDepthFormat(false, false) == NativeDepthFormatKind::kD24UnormS8);
 
+  CHECK(kXenosDepthBiasFloat32Factor == kXenosDepthBiasUnorm24Factor);
   CHECK(ScaleXenosDepthBiasConstantForFormat(0.0f, NativeDepthFormatKind::kD24UnormS8) == 0.0f);
   CHECK(ScaleXenosDepthBiasConstantForFormat(0.0f, NativeDepthFormatKind::kD32FloatS8) == 0.0f);
   const float d24_bias =
@@ -2927,9 +2928,9 @@ void TestDepthFormatFallbackAndSwizzleFastPath() {
   const float d32_bias =
       ScaleXenosDepthBiasConstantForFormat(-1.0e-5f, NativeDepthFormatKind::kD32FloatS8);
   CHECK(d24_bias < 0.0f && d32_bias < 0.0f);
-  CHECK(std::fabs(d32_bias) <= std::fabs(d24_bias));
+  CHECK(d32_bias == d24_bias);
   CHECK(ScaleXenosDepthBiasConstantForFormat(2.0f, NativeDepthFormatKind::kD32FloatS8) ==
-        kXenosDepthBiasFloat32Factor);
+        kXenosDepthBiasUnorm24Factor);
 
   CHECK(kIdentityTexSwizzleMask == (0u | (1u << 3u) | (2u << 6u) | (3u << 9u)));
   const uint8_t id_swiz[4] = {0u, 1u, 2u, 3u};

@@ -697,66 +697,91 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   const bool debug_mode = IsEnvFlagEnabled("DOA4_NATIVE_GPU_DEBUG");
   const bool prefer_low_power = IsEnvFlagEnabled("DOA4_NATIVE_PREFER_LOW_POWER");
 
-  bool supports_anisotropy = true;
-  SDL_GPUDevice* device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, false);
-  if (!device) {
-    device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, true);
-    if (device) {
-      supports_anisotropy = false;
-      REXLOG_WARN(
-          "[doa4][NATIVE] Created {} device with relaxed low-spec features (anisotropy/depthClamp off)",
-          ShaderFormatName(active_format));
-    }
-  }
-  if (!device && ShouldFallbackD3d12ToVulkan(CurrentPlatform(), backend_override, active_format)) {
-    REXLOG_WARN(
-        "[doa4][NATIVE] D3D12 SDL_CreateGPUDevice failed ({}); falling back to Vulkan SPIR-V",
-        SDL_GetError());
-    active_format = ShaderFormatKind::kSpirv;
-    supports_anisotropy = true;
-    device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, false);
-    if (!device) {
-      device = CreateNativeGpuDevice(active_format, debug_mode, prefer_low_power, true);
-      if (device) {
-        supports_anisotropy = false;
-      }
-    }
-  }
-  if (!device) {
-    return rex::Err(rex::ErrorCategory::kPlatform,
-                    std::format("SDL_CreateGPUDevice failed: {}", SDL_GetError()));
-  }
-
   auto* sdl_window = static_cast<SDL_Window*>(window.sdl);
-  if (!SDL_SetGPUAllowedFramesInFlight(device, allowed_frames_in_flight_)) {
-    REXLOG_WARN("[doa4][NATIVE] SDL_SetGPUAllowedFramesInFlight({}) failed: {}",
-                allowed_frames_in_flight_, SDL_GetError());
+  const NativeAspect initial_aspect =
+      static_cast<NativeAspect>(requested_aspect_.load(std::memory_order_acquire));
+  aspect_resize_.Reset(initial_aspect);
+  const RenderExtent extent = ComputeNativeRenderExtent(
+      rex::cvar::Query<int32_t>("resolution_scale"),
+      rex::cvar::Query<int32_t>("doa4_native_scale_pct"), initial_aspect);
+  const uint32_t render_w = extent.width;
+  const uint32_t render_h = extent.height;
+  const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
+
+  auto init_device_and_backend = [&](ShaderFormatKind fmt, bool& out_supports_aniso,
+                                     std::string& out_error) -> bool {
+    out_supports_aniso = true;
+    SDL_GPUDevice* device = CreateNativeGpuDevice(fmt, debug_mode, prefer_low_power, false);
+    if (!device) {
+      device = CreateNativeGpuDevice(fmt, debug_mode, prefer_low_power, true);
+      if (device) {
+        out_supports_aniso = false;
+        REXLOG_WARN(
+            "[doa4][NATIVE] Created {} device with relaxed low-spec features "
+            "(anisotropy/depthClamp off)",
+            ShaderFormatName(fmt));
+      }
+    }
+    if (!device) {
+      out_error = std::format("SDL_CreateGPUDevice ({}) failed: {}", ShaderFormatName(fmt),
+                              SDL_GetError());
+      return false;
+    }
+    if (!SDL_SetGPUAllowedFramesInFlight(device, allowed_frames_in_flight_)) {
+      REXLOG_WARN("[doa4][NATIVE] SDL_SetGPUAllowedFramesInFlight({}) failed: {}",
+                  allowed_frames_in_flight_, SDL_GetError());
+    }
+    if (!SDL_ClaimWindowForGPUDevice(device, sdl_window)) {
+      out_error = std::format("SDL_ClaimWindowForGPUDevice ({}) failed: {}", ShaderFormatName(fmt),
+                              SDL_GetError());
+      SDL_DestroyGPUDevice(device);
+      return false;
+    }
+    device_ = device;
+    shader_format_ = fmt;
+    window_ = sdl_window;
+    // Auto-probe SDL_QueryGPUFence polarity once per device to work around vendored SDL 3.4.14
+    // METAL_QueryFence returning inverted busy polarity (false when signaled, true when busy).
+    fence_signaled_polarity_ = true;
+    if (SDL_GPUCommandBuffer* probe_cmd = SDL_AcquireGPUCommandBuffer(device_)) {
+      if (SDL_GPUFence* probe_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(probe_cmd)) {
+        if (SDL_WaitForGPUFences(device_, true, &probe_fence, 1)) {
+          fence_signaled_polarity_ = SDL_QueryGPUFence(device_, probe_fence);
+        }
+        // Drain submittedCommandBuffers on all backends (including Metal, where WaitForFences does
+        // not run CleanCommandBuffer) before releasing probe_fence.
+        SDL_WaitForGPUIdle(device_);
+        SDL_ReleaseGPUFence(device_, probe_fence);
+      }
+    }
+    const bool backend_ok = backend_.Initialize(device_, render_w, render_h, shader_cache_dir, fmt,
+                                                out_supports_aniso);
+    if (!backend_ok) {
+      out_error = std::format("Native renderer ({}) backend initialization failed at {}x{}",
+                              ShaderFormatName(fmt), render_w, render_h);
+      ReleaseSurfaceResources();
+      return false;
+    }
+    return true;
+  };
+
+  bool supports_anisotropy = true;
+  std::string init_error;
+  bool init_ok = init_device_and_backend(active_format, supports_anisotropy, init_error);
+  if (!init_ok && ShouldFallbackD3d12ToVulkan(CurrentPlatform(), backend_override, active_format)) {
+    REXLOG_WARN("[doa4][NATIVE] D3D12 init failed ({}); falling back to Vulkan SPIR-V", init_error);
+    active_format = ShaderFormatKind::kSpirv;
+    init_ok = init_device_and_backend(active_format, supports_anisotropy, init_error);
   }
-  if (!SDL_ClaimWindowForGPUDevice(device, sdl_window)) {
-    const std::string err = std::format("SDL_ClaimWindowForGPUDevice failed: {}", SDL_GetError());
-    SDL_DestroyGPUDevice(device);
-    window_ = nullptr;
-    device_ = nullptr;
-    return rex::Err(rex::ErrorCategory::kPlatform, err);
+  if (!init_ok) {
+    REXLOG_ERROR("[doa4][NATIVE] {}", init_error);
+    return rex::Err(
+        rex::ErrorCategory::kPlatform,
+        std::format("{}. Update your GPU driver or switch to Xenos in dead_or_alive_4.toml "
+                    "(gpu_driver = \"any\").",
+                    init_error));
   }
 
-  device_ = device;
-  shader_format_ = active_format;
-  window_ = sdl_window;
-  // Auto-probe SDL_QueryGPUFence polarity once per device to work around vendored SDL 3.4.14
-  // METAL_QueryFence returning inverted busy polarity (false when signaled, true when busy).
-  fence_signaled_polarity_ = true;
-  if (SDL_GPUCommandBuffer* probe_cmd = SDL_AcquireGPUCommandBuffer(device_)) {
-    if (SDL_GPUFence* probe_fence = SDL_SubmitGPUCommandBufferAndAcquireFence(probe_cmd)) {
-      if (SDL_WaitForGPUFences(device_, true, &probe_fence, 1)) {
-        fence_signaled_polarity_ = SDL_QueryGPUFence(device_, probe_fence);
-      }
-      // Drain submittedCommandBuffers on all backends (including Metal, where WaitForFences does
-      // not run CleanCommandBuffer) before releasing probe_fence.
-      SDL_WaitForGPUIdle(device_);
-      SDL_ReleaseGPUFence(device_, probe_fence);
-    }
-  }
   pacer_.ResetForStart();
   applied_unlocked_rate_ =
       NormalizeUnlockedRateValue(unlocked_rate_requested_.load(std::memory_order_acquire));
@@ -783,19 +808,6 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   diag_submit_samples_ = 0u;
   diag_submit_gt5ms_ = 0u;
   last_swap_steady_ns_.store(0, std::memory_order_relaxed);
-
-  applied_aspect_ = static_cast<NativeAspect>(requested_aspect_.load(std::memory_order_acquire));
-  const RenderExtent extent = ComputeNativeRenderExtent(
-      rex::cvar::Query<int32_t>("resolution_scale"),
-      rex::cvar::Query<int32_t>("doa4_native_scale_pct"), applied_aspect_);
-  const uint32_t render_w = extent.width;
-  const uint32_t render_h = extent.height;
-  const std::filesystem::path shader_cache_dir = REX_PATHS().cache_root.Get();
-  const bool backend_ok = backend_.Initialize(device_, render_w, render_h, shader_cache_dir,
-                                              active_format, supports_anisotropy);
-  if (!backend_ok) {
-    REXLOG_WARN("[doa4][NATIVE] backend initialization failed at {}x{}", render_w, render_h);
-  }
   BindOrRefreshAnisoOverride();
 
   int px_w = 0;
@@ -846,9 +858,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   }
   ui_wakeup_active_.store(ShouldPostUiWakeupEvent(wakeup_ev), std::memory_order_release);
   in_present_ = false;
-  if (backend_ok) {
-    has_surface_.store(true, std::memory_order_release);
-  }
+  has_surface_.store(true, std::memory_order_release);
 
   return rex::Ok();
 }
@@ -3124,26 +3134,36 @@ NativeAspect Doa4NativeGraphicsDriver::GetRenderAspect() const noexcept {
 void Doa4NativeGraphicsDriver::ApplyPendingRenderExtentOnUiThread() {
   const NativeAspect want_aspect =
       static_cast<NativeAspect>(requested_aspect_.load(std::memory_order_acquire));
-  if (want_aspect == applied_aspect_ || !device_) {
+  if (!aspect_resize_.NeedsResize(want_aspect) || !device_) {
     return;
   }
   const RenderExtent extent = ComputeNativeRenderExtent(
       rex::cvar::Query<int32_t>("resolution_scale"),
       rex::cvar::Query<int32_t>("doa4_native_scale_pct"), want_aspect);
   if (extent.width == backend_.RenderWidth() && extent.height == backend_.RenderHeight()) {
-    applied_aspect_ = want_aspect;
+    (void)aspect_resize_.RecordAttempt(want_aspect, true);
     return;
   }
   StandDownAndFlushPredictionOnUiThread();
   DrainAndReleaseAllFencesOnUiThread(false);
-  applied_aspect_ = want_aspect;
-  if (backend_.ResizeRenderExtent(extent.width, extent.height)) {
+  const bool ok = backend_.ResizeRenderExtent(extent.width, extent.height);
+  const NativeAspectResizeOutcome outcome = aspect_resize_.RecordAttempt(want_aspect, ok);
+  const char* aspect_name = (want_aspect == NativeAspect::k32x9)
+                                ? "32:9"
+                                : ((want_aspect == NativeAspect::k21x9) ? "21:9" : "16:9");
+  if (outcome.accepted) {
     force_present_ = true;
-    const char* aspect_name = (want_aspect == NativeAspect::k32x9)
-                                  ? "32:9"
-                                  : ((want_aspect == NativeAspect::k21x9) ? "21:9" : "16:9");
     REXLOG_INFO("[doa4][NATIVE] render extent updated to {}x{} (aspect={})", extent.width,
                 extent.height, aspect_name);
+  } else if (outcome.gave_up) {
+    REXLOG_ERROR(
+        "[doa4][NATIVE] render extent resize to {}x{} (aspect={}) failed {} times; keeping {}x{}",
+        extent.width, extent.height, aspect_name, outcome.attempts, backend_.RenderWidth(),
+        backend_.RenderHeight());
+  } else {
+    REXLOG_WARN(
+        "[doa4][NATIVE] render extent resize to {}x{} (aspect={}) failed (attempt {}/{}); will retry",
+        extent.width, extent.height, aspect_name, outcome.attempts, kMaxAspectResizeRetries);
   }
 }
 
@@ -3192,13 +3212,18 @@ uint64_t Doa4NativeGraphicsDriver::LagMarksDropped() const noexcept {
 
 rex::savestate::GpuDrain Doa4NativeGraphicsDriver::DrainGpu(rex::u32 timeout_ms) {
   (void)timeout_ms;
+  // doa4_native captures and deep-copies all guest textures, buffers, shaders, and draw state
+  // synchronously on the guest thread before OnGuestSwap(). Neither the UI thread nor SDL_GPU
+  // reads or writes guest RAM, and calling SDL_WaitForGPUIdle off the UI thread ignores
+  // timeout_ms and races SDL3 Metal's submittedCommandBuffers. Bumping rollback_epoch_ and
+  // disarming the sub-tick pacer cancels any pending predicted passes safely without touching
+  // SDL_GPU from the guest thread.
   rollback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
   pacer_.Disarm();
-  if (!device_) {
+  if (!has_surface_.load(std::memory_order_acquire)) {
     return rex::savestate::GpuDrain::kNoGpu;
   }
-  return SDL_WaitForGPUIdle(device_) ? rex::savestate::GpuDrain::kIdle
-                                     : rex::savestate::GpuDrain::kTimeout;
+  return rex::savestate::GpuDrain::kIdle;
 }
 
 void Doa4NativeGraphicsDriver::BeginGpuDiscard() {

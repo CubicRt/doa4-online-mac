@@ -22,9 +22,12 @@ namespace {
 using namespace doa4::native_render::ucode_detail;
 
 void EmitGlslHelpers(std::ostringstream& ss, const PreScanState& st) {
+  // Use IEEE-754 integer bit tests (floatBitsToUint) for zero/Inf/NaN checks so Metal's default
+  // fast-math shader compilation cannot fold away 0*Inf=0 or Inf/NaN clamping.
   if (st.uses_xe_mul) {
     ss << "float xe_mul(float a, float b) {\n"
-       << "  return (a == 0.0 || b == 0.0) ? 0.0 : (a * b);\n"
+       << "  return ((floatBitsToUint(a) & 0x7FFFFFFFu) == 0u || "
+          "(floatBitsToUint(b) & 0x7FFFFFFFu) == 0u) ? 0.0 : (a * b);\n"
        << "}\n"
        << "vec2 xe_mul2(vec2 a, vec2 b) {\n"
        << "  return vec2(xe_mul(a.x, b.x), xe_mul(a.y, b.y));\n"
@@ -39,40 +42,46 @@ void EmitGlslHelpers(std::ostringstream& ss, const PreScanState& st) {
   if (st.uses_muls_prev2) {
     ss << "float xe_muls_prev2(float a, float b, float prev) {\n"
        << "  const float fmax = 3.402823466e+38;\n"
-       << "  if (prev == -fmax || isinf(prev) || isnan(prev) || isinf(b) || isnan(b) || b <= 0.0) return -fmax;\n"
+       << "  uint pbits = floatBitsToUint(prev) & 0x7FFFFFFFu;\n"
+       << "  uint bbits = floatBitsToUint(b) & 0x7FFFFFFFu;\n"
+       << "  if (prev == -fmax || pbits >= 0x7F800000u || bbits >= 0x7F800000u || b <= 0.0) return -fmax;\n"
        << "  return xe_mul(a, prev);\n"
        << "}\n";
   }
   if (st.uses_rcpc) {
     ss << "float xe_rcpc(float x) {\n"
        << "  float t = (x == 1.0) ? 1.0 : (1.0 / x);\n"
-       << "  if (isinf(t)) return (t < 0.0) ? -3.402823466e+38 : 3.402823466e+38;\n"
+       << "  uint tb = floatBitsToUint(t);\n"
+       << "  if ((tb & 0x7FFFFFFFu) == 0x7F800000u) return ((tb & 0x80000000u) != 0u) ? -3.402823466e+38 : 3.402823466e+38;\n"
        << "  return t;\n"
        << "}\n";
   }
   if (st.uses_rcpf) {
     ss << "float xe_rcpf(float x) {\n"
        << "  float t = (x == 1.0) ? 1.0 : (1.0 / x);\n"
-       << "  return isinf(t) ? uintBitsToFloat(floatBitsToUint(t) & 0x80000000u) : t;\n"
+       << "  uint tb = floatBitsToUint(t);\n"
+       << "  return ((tb & 0x7FFFFFFFu) == 0x7F800000u) ? uintBitsToFloat(tb & 0x80000000u) : t;\n"
        << "}\n";
   }
   if (st.uses_rsqc) {
     ss << "float xe_rsqc(float x) {\n"
        << "  float t = (x == 1.0) ? 1.0 : (1.0 / sqrt(x));\n"
-       << "  if (isinf(t)) return (t < 0.0) ? -3.402823466e+38 : 3.402823466e+38;\n"
+       << "  uint tb = floatBitsToUint(t);\n"
+       << "  if ((tb & 0x7FFFFFFFu) == 0x7F800000u) return ((tb & 0x80000000u) != 0u) ? -3.402823466e+38 : 3.402823466e+38;\n"
        << "  return t;\n"
        << "}\n";
   }
   if (st.uses_rsqf) {
     ss << "float xe_rsqf(float x) {\n"
        << "  float t = (x == 1.0) ? 1.0 : (1.0 / sqrt(x));\n"
-       << "  return isinf(t) ? uintBitsToFloat(floatBitsToUint(t) & 0x80000000u) : t;\n"
+       << "  uint tb = floatBitsToUint(t);\n"
+       << "  return ((tb & 0x7FFFFFFFu) == 0x7F800000u) ? uintBitsToFloat(tb & 0x80000000u) : t;\n"
        << "}\n";
   }
   if (st.uses_logc) {
     ss << "float xe_logc(float x) {\n"
        << "  float t = (x == 1.0) ? 0.0 : log2(x);\n"
-       << "  return (t == uintBitsToFloat(0xFF800000u)) ? -3.402823466e+38 : t;\n"
+       << "  return (floatBitsToUint(t) == 0xFF800000u) ? -3.402823466e+38 : t;\n"
        << "}\n";
   }
   if (st.uses_cube_dir) {
@@ -638,12 +647,14 @@ void EmitGlslAluInstruction(std::ostringstream& ss,
     ss << inner << "if (has_next_a0) a0 = next_a0;\n";
   }
   if (!is_vs && (vec_kills || sca_kills)) {
+    // Defer OpKill until the end of the pixel shader so quad helper lanes stay alive for any
+    // subsequent implicit-LOD texture fetches (matching HLSL clip() demote semantics).
     if (vec_kills && sca_kills) {
-      ss << inner << "if (vec_kill || sca_kill) discard;\n";
+      ss << inner << "if (vec_kill || sca_kill) xe_killed = true;\n";
     } else if (vec_kills) {
-      ss << inner << "if (vec_kill) discard;\n";
+      ss << inner << "if (vec_kill) xe_killed = true;\n";
     } else {
-      ss << inner << "if (sca_kill) discard;\n";
+      ss << inner << "if (sca_kill) xe_killed = true;\n";
     }
   }
   ss << indent << "}\n";
@@ -1757,6 +1768,9 @@ TranslatedHlslResult TranslateXenosUcodeToGlsl(const XenosShaderTranslateInput& 
     if (st.writes_depth) {
       ss << "  float oDepth = 0.0;\n";
     }
+    if (st.uses_discard) {
+      ss << "  bool xe_killed = false;\n";
+    }
   }
 
   if (st.uses_rel_temp) {
@@ -2077,6 +2091,9 @@ TranslatedHlslResult TranslateXenosUcodeToGlsl(const XenosShaderTranslateInput& 
        << "  gl_Position = oPos;\n"
        << "}\n";
   } else {
+    if (st.uses_discard) {
+      ss << "  if (xe_killed) discard;\n";
+    }
     if (input.enable_alpha_test) {
       ss << "  if (alpha_test.x > 0.5) {\n"
          << "    uint af = uint(alpha_test.y + 0.5);\n"

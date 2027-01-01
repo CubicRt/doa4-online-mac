@@ -438,7 +438,10 @@ struct NativePresentPolicyInput {
   int64_t elapsed_since_present_ns = 0;
 };
 
-inline constexpr int64_t kFocusedIdlePresentIntervalNs = 16000000LL;
+// Focused idle repaint cadence (~30 Hz, strictly > 16.67 ms 60 Hz guest frame interval) so an
+// idle UI repaint never steals a VSync refresh slot from a slightly late guest frame. Pure idle
+// repaints also use non-blocking swapchain acquire so they cannot stall an incoming guest frame.
+inline constexpr int64_t kFocusedIdlePresentIntervalNs = 33000000LL;
 inline constexpr int64_t kUnfocusedIdlePresentIntervalNs = 250000000LL;
 
 constexpr NativePresentAction DecideNativePresentAction(
@@ -448,9 +451,11 @@ constexpr NativePresentAction DecideNativePresentAction(
   }
   const bool clock_jumped = (in.elapsed_since_present_ns < 0);
   if (in.focused) {
-    if (in.has_guest_frame || in.force_present || clock_jumped ||
-        in.elapsed_since_present_ns >= kFocusedIdlePresentIntervalNs) {
+    if (in.has_guest_frame || in.force_present || clock_jumped) {
       return NativePresentAction::kPresentBlocking;
+    }
+    if (in.elapsed_since_present_ns >= kFocusedIdlePresentIntervalNs) {
+      return NativePresentAction::kPresentNonBlocking;
     }
     return NativePresentAction::kSkip;
   }
@@ -542,5 +547,53 @@ constexpr const NativeCompatSettingSpec* FindNativeCompatGuestSetting(
   }
   return nullptr;
 }
+
+inline constexpr uint8_t kMaxAspectResizeRetries = 3u;
+
+struct NativeAspectResizeOutcome {
+  bool accepted = false;
+  bool gave_up = false;
+  uint8_t attempts = 0u;
+};
+
+// Tracks pending native-aspect render-extent resizes with bounded retry on failure.
+// Transient ResizeRenderExtent failures are retried up to kMaxAspectResizeRetries times, while
+// persistent failures stop spinning and preserve a single clear failure boundary.
+struct NativeAspectResizeTracker {
+  NativeAspect applied = NativeAspect::k16x9;
+  NativeAspect failed_target = NativeAspect::k16x9;
+  uint8_t failure_count = 0u;
+
+  constexpr void Reset(NativeAspect current) noexcept {
+    applied = current;
+    failed_target = current;
+    failure_count = 0u;
+  }
+
+  constexpr bool NeedsResize(NativeAspect requested) const noexcept {
+    return requested != applied;
+  }
+
+  constexpr NativeAspectResizeOutcome RecordAttempt(NativeAspect requested,
+                                                    bool succeeded) noexcept {
+    if (succeeded) {
+      applied = requested;
+      failed_target = requested;
+      failure_count = 0u;
+      return NativeAspectResizeOutcome{true, false, 0u};
+    }
+    if (failed_target != requested) {
+      failed_target = requested;
+      failure_count = 1u;
+    } else if (failure_count < kMaxAspectResizeRetries) {
+      ++failure_count;
+    }
+    const bool exhausted = (failure_count >= kMaxAspectResizeRetries);
+    if (exhausted) {
+      applied = requested;
+    }
+    return NativeAspectResizeOutcome{false, exhausted, failure_count};
+  }
+};
 
 }  // namespace doa4::native_render

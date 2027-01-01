@@ -16,8 +16,26 @@ constexpr std::array<const char*, 6> kNativeScaleShortNames = {
 
 }  // namespace
 
+const char* XenosRendererLabel(bool is_windows) noexcept {
+  return is_windows ? "Xenos (D3D12)" : "Xenos (Vulkan)";
+}
+
+bool IsKnownXenosDriverName(std::string_view value) noexcept {
+  return value == "any" || value == "d3d12" || value == "vulkan";
+}
+
+std::string_view ResolveGpuDriverFallback(std::string_view value, bool is_windows) noexcept {
+  if (value == "doa4_native" || value == "any" || value == "vulkan" || value == "null") {
+    return value;
+  }
+  if (value == "d3d12") {
+    return is_windows ? "d3d12" : "vulkan";
+  }
+  return "doa4_native";
+}
+
 int RendererIndex(std::string_view value) {
-  return value == kRenderers[1].value ? 1 : 0;
+  return IsKnownXenosDriverName(value) ? 1 : 0;
 }
 
 int NativeScaleIndex(int32_t resolution_scale, int32_t scale_pct) {

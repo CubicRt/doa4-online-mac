@@ -497,7 +497,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool was_window_active_ = false;
   bool force_present_ = true;
   std::atomic<uint8_t> requested_aspect_{0u};
-  NativeAspect applied_aspect_{NativeAspect::k16x9};
+  NativeAspectResizeTracker aspect_resize_{};
   int64_t last_present_ns_ = 0;
   std::atomic<rex::IPhysicalMemory*> physical_memory_{nullptr};
   std::mutex watch_range_mutex_;

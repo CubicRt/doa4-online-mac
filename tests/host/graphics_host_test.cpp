@@ -73,15 +73,44 @@ static void TestRenderers() {
   CHECK(kRenderers.size() == 2);
   CHECK(std::string(kRenderers[0].label) == "Native (SDL_GPU)");
   CHECK(std::string(kRenderers[0].value) == "doa4_native");
+#if defined(_WIN32)
   CHECK(std::string(kRenderers[1].label) == "Xenos (D3D12)");
-  CHECK(std::string(kRenderers[1].value) == "d3d12");
+#else
+  CHECK(std::string(kRenderers[1].label) == "Xenos (Vulkan)");
+#endif
+  // "any" maps to d3d12 on Windows and vulkan on Linux/macOS in SDK GraphicsSystem::GetDriverName.
+  CHECK(std::string(kRenderers[1].value) == "any");
+  CHECK(std::string(XenosRendererLabel(true)) == "Xenos (D3D12)");
+  CHECK(std::string(XenosRendererLabel(false)) == "Xenos (Vulkan)");
+
+  CHECK(IsKnownXenosDriverName("any"));
+  CHECK(IsKnownXenosDriverName("d3d12"));
+  CHECK(IsKnownXenosDriverName("vulkan"));
+  CHECK(!IsKnownXenosDriverName("doa4_native"));
+  CHECK(!IsKnownXenosDriverName(""));
+  CHECK(!IsKnownXenosDriverName("D3D12"));
+  CHECK(!IsKnownXenosDriverName("unknown"));
+
   CHECK(RendererIndex("doa4_native") == 0);
-  CHECK(RendererIndex("any") == 0);
   CHECK(RendererIndex("") == 0);
-  CHECK(RendererIndex("vulkan") == 0);
   CHECK(RendererIndex("unknown") == 0);
   CHECK(RendererIndex("D3D12") == 0);
+  CHECK(RendererIndex("any") == 1);
   CHECK(RendererIndex("d3d12") == 1);
+  CHECK(RendererIndex("vulkan") == 1);
+
+  // Per-platform driver fallback safety.
+  CHECK(ResolveGpuDriverFallback("doa4_native", true) == "doa4_native");
+  CHECK(ResolveGpuDriverFallback("doa4_native", false) == "doa4_native");
+  CHECK(ResolveGpuDriverFallback("any", true) == "any");
+  CHECK(ResolveGpuDriverFallback("any", false) == "any");
+  CHECK(ResolveGpuDriverFallback("d3d12", true) == "d3d12");
+  CHECK(ResolveGpuDriverFallback("d3d12", false) == "vulkan");
+  CHECK(ResolveGpuDriverFallback("vulkan", true) == "vulkan");
+  CHECK(ResolveGpuDriverFallback("vulkan", false) == "vulkan");
+  CHECK(ResolveGpuDriverFallback("null", false) == "null");
+  CHECK(ResolveGpuDriverFallback("unknown", true) == "doa4_native");
+  CHECK(ResolveGpuDriverFallback("", false) == "doa4_native");
 }
 
 static void TestNativeRenderScales() {

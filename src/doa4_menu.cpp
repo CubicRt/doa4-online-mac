@@ -1673,16 +1673,8 @@ void MenuDialog::DrawVideoSettings() {
     }
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
-    if (ultrawide::Active()) {
-      const auto active_aspect = (ultrawide::Running() == ultrawide::Aspect::k32x9)
-                                     ? doa4::native_render::NativeAspect::k32x9
-                                     : doa4::native_render::NativeAspect::k21x9;
-      const auto wide_extent = doa4::native_render::ComputeNativeRenderExtent(
-          host_.running_scale, host_.running_native_scale_pct, active_aspect);
-      ImGui::TextDisabled("Internal (%ux%u)", wide_extent.width, wide_extent.height);
-    } else {
-      ImGui::TextDisabled("Internal");
-    }
+    // Xenos always renders 16:9 and stretches for ultrawide, so keep plain "Internal" here.
+    ImGui::TextDisabled("Internal");
     if (saved_scale != host_.running_scale) {
       ImGui::TextColored(kNoteColor, "Applies after a restart (running at x%d).",
                          host_.running_scale);

@@ -16,9 +16,15 @@ struct Choice {
 };
 
 // gpu_driver (gpu.driver), read once at start.
+// "any" maps to "d3d12" on Windows and "vulkan" on Linux/macOS (SDK graphics_system.cpp),
+// so saving "any" works cleanly across every platform and portable TOML copies.
 inline constexpr std::array<Choice, 2> kRenderers = {{
     {"Native (SDL_GPU)", "doa4_native"},
-    {"Xenos (D3D12)", "d3d12"},
+#if defined(_WIN32)
+    {"Xenos (D3D12)", "any"},
+#else
+    {"Xenos (Vulkan)", "any"},
+#endif
 }};
 
 // swap_post_effect (rexglue-sdk src/graphics/graphics_system.cpp:44-46).
@@ -82,7 +88,18 @@ inline constexpr std::array<Choice, 4> kFrameRates = {{
     {"Unlocked (Experimental)", "0"},
 }};
 
-// The kRenderers row for a gpu_driver value; 1 for "d3d12", 0 ("doa4_native") otherwise.
+// Platform-specific label for the Xenos menu entry.
+const char* XenosRendererLabel(bool is_windows) noexcept;
+
+// True for any recognised Xenos gpu_driver value ("any", "d3d12", "vulkan").
+bool IsKnownXenosDriverName(std::string_view value) noexcept;
+
+// Maps a gpu_driver setting to a valid driver for the target platform (unknown values fall back
+// to "doa4_native"; "d3d12" off Windows falls back to "vulkan").
+std::string_view ResolveGpuDriverFallback(std::string_view value, bool is_windows) noexcept;
+
+// The kRenderers row for a gpu_driver value; 1 for Xenos ("any", "d3d12", "vulkan"),
+// 0 ("doa4_native") otherwise.
 int RendererIndex(std::string_view value);
 
 // The kNativeRenderScales row for (resolution_scale, doa4_native_scale_pct).

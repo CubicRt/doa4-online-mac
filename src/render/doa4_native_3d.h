@@ -172,10 +172,11 @@ constexpr NativeDepthFormatKind ChooseNativeDepthFormat(bool supports_d24_s8,
   return NativeDepthFormatKind::kD24UnormS8;
 }
 
-// Converts a normalized Xenos PA_SU_POLY_OFFSET_FRONT_OFFSET float into integer
-// D24_UNORM_S8_UINT ULP units expected by SDL_gpu_d3d12.c (SDL_lroundf).
+// Converts a normalized Xenos PA_SU_POLY_OFFSET_FRONT_OFFSET float into integer depth bias ULP
+// units. Both D24_UNORM_S8_UINT and unorm24-emulated D32_FLOAT_S8_UINT use 2^24 - 1 (matching
+// SDK Xenos draw_state.h: float depth bias unit is 2^(exponent - 23), which is 2^-24 on [0.5, 1)).
 inline constexpr float kXenosDepthBiasUnorm24Factor = 16777215.0f;
-inline constexpr float kXenosDepthBiasFloat32Factor = 8388608.0f;
+inline constexpr float kXenosDepthBiasFloat32Factor = 16777215.0f;
 
 inline float ScaleXenosDepthBiasConstantUnorm24(float front_offset) noexcept {
   if (!std::isfinite(front_offset) || front_offset == 0.0f) {

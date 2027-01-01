@@ -32,6 +32,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace doa4::native_render {
@@ -663,7 +665,7 @@ bool WriteFileAtomic(const std::filesystem::path& final_path,
 #ifdef _WIN32
   const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
 #else
-  const unsigned long pid = 0ul;
+  const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
   const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
   const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
