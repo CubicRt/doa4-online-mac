@@ -719,11 +719,14 @@ void TestDecidePredictedSlotActionLatencyInvariants() {
     in.est_pred_cpu_ns = std::numeric_limits<int64_t>::max();
     CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
   }
-  // 1-deep fence gate: previous predicted fence still pending skips immediately.
+  // 1-deep fence gate: previous predicted fence still pending skips at/after slot_target_ns,
+  // but an early wake before slot_target_ns still waits instead of falsely skipping.
   {
     NativeSlotEvalInput in = base_in();
     in.prev_pred_fence_pending = true;
     CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kSkipBusyGpu);
+    in.now_ns = target_ns - 1LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kWait);
   }
   // Before slot_target_ns -> wait.
   {
@@ -853,6 +856,26 @@ void TestNativeBudgetGuardRampAndStepDown() {
     gm.ObserveRealFrame(0.2, 0.3);
     gm.ObservePredFrame(1.0, 3.0, 1u);
     CHECK(gm.AllowedExtraPasses(3u) == 2u);
+
+    // Final-slot UI-CPU guard alignment (next_tick_guard_ms = 2.0 ms):
+    // (a) 360 FPS Slot 4 remaining UI budget is 16.667/6 - 2.0 = 0.778 ms; pred_cpu=1.0 ms
+    //     clamps 5 -> 4 (Slot 3 UI budget = 16.667/5 - 2.0 = 1.333 ms >= 1.0 ms).
+    NativeBudgetGuard g360;
+    g360.ObserveRealFrame(0.3, 0.5);
+    g360.ObservePredFrame(1.0, 0.5, 1u);
+    CHECK(g360.AllowedExtraPasses(5u) == 4u);
+    // (b) 240 FPS Slot 2 remaining UI budget is 16.667/4 - 2.0 = 2.167 ms; pred_cpu=2.3 ms
+    //     clamps 3 -> 2 (Slot 1 UI budget = 16.667/3 - 2.0 = 3.556 ms >= 2.3 ms).
+    NativeBudgetGuard g240;
+    g240.ObserveRealFrame(0.2, 0.3);
+    g240.ObservePredFrame(2.3, 0.5, 1u);
+    CHECK(g240.AllowedExtraPasses(3u) == 2u);
+    // (c) 1-pass Slot 0 remaining UI budget is 8.333 - 2.0 = 6.333 ms; pred_cpu=6.5 ms returns 0
+    //     even though total pred_cost=7.0 ms <= slot0_fit_ms (7.833 ms).
+    NativeBudgetGuard g120;
+    g120.ObserveRealFrame(0.2, 0.3);
+    g120.ObservePredFrame(6.5, 0.5, 1u);
+    CHECK(g120.AllowedExtraPasses(1u) == 0u);
   }
 
   // 4) Sustained misses in 16-tick window step down 5->4->3->2->1, plus single-pass late cooldown.

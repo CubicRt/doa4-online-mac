@@ -828,6 +828,7 @@ class NativeBudgetGuard {
     }
   }
 
+  // Callers must pass disjoint counts (late_or_dropped_count excludes gpu_busy_skips).
   void NoteTickPacing(uint32_t extra_count,
                       uint32_t presented_count,
                       uint32_t late_or_dropped_count,
@@ -953,15 +954,18 @@ class NativeBudgetGuard {
       return 1u;
     }
     const double pred_cost = std::max(EstimatedPredTotalMs(), 0.25);
+    const double pred_cpu = have_pred_cpu_ ? pred_cpu_est_ms_ : 0.0;
     const double slot_gpu_guard_ms = static_cast<double>(kSlotGpuGuardNs) * 1e-6;
     const double avail_one =
         cfg_.tick_ms - cfg_.margin_one_ms - cfg_.next_tick_guard_ms - real_est_ms_;
-    // Slot 0 of a 1-pass schedule fires at tick_ms / 2; require pred_cost to fit within the
-    // remaining half-tick minus kSlotGpuGuardNs so AllowedExtraPasses never schedules a slot that
-    // DecidePredictedSlotAction deterministically rejects as kCancelPastGuard.
+    // Slot 0 of a 1-pass schedule fires at tick_ms / 2; require both total pred_cost (against
+    // kSlotGpuGuardNs) and pred_cpu (against next_tick_guard_ms) to fit within the remaining
+    // half-tick so AllowedExtraPasses never schedules a slot that DecidePredictedSlotAction
+    // deterministically rejects as kCancelPastGuard.
     const double slot0_fit_ms = cfg_.tick_ms * 0.5 - slot_gpu_guard_ms;
+    const double slot0_cpu_fit_ms = cfg_.tick_ms * 0.5 - cfg_.next_tick_guard_ms;
     const double max_one_cost = std::min(avail_one, slot0_fit_ms);
-    if (pred_cost <= max_one_cost) {
+    if (pred_cost <= max_one_cost && pred_cpu <= slot0_cpu_fit_ms) {
       const uint32_t capped_target = std::min(clamped_target, max_extra_cap_);
       if (capped_target <= 1u) {
         return 1u;
@@ -974,12 +978,13 @@ class NativeBudgetGuard {
       const double fit = std::floor(avail_multi / pred_cost);
       uint32_t total = (fit >= 1.0) ? static_cast<uint32_t>(fit) : 1u;
       total = std::min(capped_target, total);
-      // Ensure the final slot (firing at tick_ms * total / (total + 1)) fits within
-      // kSlotGpuGuardNs so DecidePredictedSlotAction will not deterministically cancel it.
+      // Ensure the final slot (firing at tick_ms * total / (total + 1)) fits both the GPU guard
+      // (kSlotGpuGuardNs) and UI guard (next_tick_guard_ms) checked by DecidePredictedSlotAction.
       while (total > 1u) {
-        const double last_slot_rem_ms =
-            cfg_.tick_ms / static_cast<double>(total + 1u) - slot_gpu_guard_ms;
-        if (pred_cost <= last_slot_rem_ms) {
+        const double slot_rem_ms = cfg_.tick_ms / static_cast<double>(total + 1u);
+        const double last_slot_gpu_rem_ms = slot_rem_ms - slot_gpu_guard_ms;
+        const double last_slot_ui_rem_ms = slot_rem_ms - cfg_.next_tick_guard_ms;
+        if (pred_cost <= last_slot_gpu_rem_ms && pred_cpu <= last_slot_ui_rem_ms) {
           break;
         }
         --total;
@@ -1152,11 +1157,11 @@ constexpr NativeSlotDecision DecidePredictedSlotAction(const NativeSlotEvalInput
   if (elapsed_ns > (kUiGuardBudgetNs - est_cpu) || elapsed_ns > (kGpuGuardBudgetNs - est_total)) {
     return NativeSlotDecision::kCancelPastGuard;
   }
-  if (in.prev_pred_fence_pending) {
-    return NativeSlotDecision::kSkipBusyGpu;
-  }
   if (in.now_ns < in.slot_target_ns) {
     return NativeSlotDecision::kWait;
+  }
+  if (in.prev_pred_fence_pending) {
+    return NativeSlotDecision::kSkipBusyGpu;
   }
   if (in.now_ns > in.slot_latest_ns) {
     return NativeSlotDecision::kSkipLate;

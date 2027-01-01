@@ -1196,6 +1196,8 @@ void Doa4NativeGraphicsDriver::StandDownAndFlushPredictionOnUiThread() {
   backend_.ClearPredictedPresentOverride();
   active_bundle_.Clear();
   has_active_bundle_ = false;
+  pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+  has_pending_real_scene_word_ = false;
 }
 
 void Doa4NativeGraphicsDriver::RetireCompletedFence(SDL_GPUFence*& fence) {
@@ -1353,6 +1355,8 @@ void Doa4NativeGraphicsDriver::ResetUnlockedStateOnUiThread() noexcept {
   ui_seen_rollback_epoch_ = rollback_epoch_.load(std::memory_order_acquire);
   scene_span_ = {};
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+  has_pending_real_scene_word_ = false;
   pred_swap_counter_ = 0u;
   pred_cur_swap_ = 0u;
   pred_real_cpu_ms_ = 0.0;
@@ -1414,6 +1418,8 @@ void Doa4NativeGraphicsDriver::HandlePendingRollbackOnUiThread() {
   active_bundle_.Clear();
   has_active_bundle_ = false;
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+  has_pending_real_scene_word_ = false;
   last_present_was_predicted_ = false;
   rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
 }
@@ -1441,6 +1447,8 @@ void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_ra
   ui_seen_rollback_epoch_ = rollback_epoch_.load(std::memory_order_acquire);
   scene_span_ = {};
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+  has_pending_real_scene_word_ = false;
   last_present_was_predicted_ = false;
   present_is_predicted_ = false;
   present_had_real_frame_ = false;
@@ -1684,9 +1692,13 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
     return;
   }
   const uint32_t swap = pred_swap_counter_++;
-  const uint64_t scene_now = env_force_scene_on_
-                                 ? rex::gpu::unlocked::PackScene(true, swap + 1u)
-                                 : rex::gpu::unlocked::ReadScene();
+  const uint64_t scene_now =
+      env_force_scene_on_
+          ? rex::gpu::unlocked::PackScene(true, swap + 1u)
+          : (has_pending_real_scene_word_ ? pending_real_scene_word_
+                                          : rex::gpu::unlocked::ReadScene());
+  pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+  has_pending_real_scene_word_ = false;
   const bool gate_ok = rex::gpu::unlocked::SceneGate(scene_now, scene_prev_);
   scene_prev_ = scene_now;
 
@@ -1832,6 +1844,12 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     // foreground >60 FPS resumes on the very next tick without cooldown hangover.
     if (applied_unlocked_rate_ != 60) {
       budget_guard_.Reset();
+      if (real_fence_ != nullptr) {
+        real_fence_observed_ = true;
+      }
+      if (pred_fence_ != nullptr) {
+        pred_fence_observed_ = true;
+      }
     }
   }
   was_window_active_ = now_active;
@@ -1956,8 +1974,6 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       backend_.ExecuteEvictionsOnly(local_orphans);
     }
     if (ShouldFoldExecuteIntoPresentCmd(shader_format_, local_frames.size())) {
-      const bool cap_pending_now = capture_pending_.load(std::memory_order_acquire);
-      const bool defer_evict = (applied_unlocked_rate_ != 60 && !cap_pending_now);
       cmd_ = SDL_AcquireGPUCommandBuffer(device_);
       if (!cmd_) {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -1971,41 +1987,22 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       folded_into_cmd = true;
       PendingNativeFrame& f = local_frames[0];
       backend_.ExecuteFrame(cmd_, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
-                            f.post_evictions, defer_evict,
-                            defer_evict ? &deferred_post_evictions_ : nullptr);
+                            f.post_evictions, false, nullptr);
       if (f.swap_ordinal != 0u) {
         last_executed_swap_ordinal_ = f.swap_ordinal;
       }
       if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
           !f.post_evictions.empty()) {
-        if (defer_evict) {
-          FlushDeferredPostEvictionsOnUiThread();
-          active_bundle_.Clear();
-          has_active_bundle_ = false;
-        }
         std::lock_guard<std::mutex> lock(frame_mutex_);
         pending_queue_.RestoreUnconsumedFront({}, std::move(f.tex_uploads),
                                               std::move(f.buf_uploads),
                                               std::move(f.pre_evictions),
                                               std::move(f.post_evictions));
-      } else if (defer_evict) {
-        if (cmd_ != nullptr) {
-          CaptureActiveBundleFromFrame(std::move(f.bundle));
-        } else {
-          FlushDeferredPostEvictionsOnUiThread();
-          active_bundle_.Clear();
-          has_active_bundle_ = false;
-        }
       }
       if (!cmd_) {
         folded_into_cmd = false;
       } else if (capture_pending_.load(std::memory_order_acquire)) {
         // Submit before readback so CapturePresentOutput/Readback* reads the frame just executed.
-        if (defer_evict) {
-          FlushDeferredPostEvictionsOnUiThread();
-          active_bundle_.Clear();
-          has_active_bundle_ = false;
-        }
         SDL_SubmitGPUCommandBuffer(cmd_);
         cmd_ = nullptr;
         folded_into_cmd = false;
@@ -2097,10 +2094,20 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
 
   if ((has_guest_frames || has_orphans) && !ran_pending_frames) {
     // Only acquire a GPU timing fence during active fight scenes (zero extra fence overhead in
-    // menus/loading screens).
-    const bool track_real_fence =
-        applied_unlocked_rate_ != 60 && has_guest_frames &&
-        (env_force_scene_on_ || rex::gpu::unlocked::SceneAllows(rex::gpu::unlocked::ReadScene()));
+    // menus/loading screens). ReadScene() atomically clears kSceneFalseSeen, so read it once here
+    // and pass it via pending_real_scene_word_ to PreparePredictionAfterRealPresent().
+    bool track_real_fence = false;
+    pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+    has_pending_real_scene_word_ = false;
+    if (applied_unlocked_rate_ != 60 && has_guest_frames) {
+      if (env_force_scene_on_) {
+        track_real_fence = true;
+      } else {
+        pending_real_scene_word_ = rex::gpu::unlocked::ReadScene();
+        has_pending_real_scene_word_ = true;
+        track_real_fence = rex::gpu::unlocked::SceneAllows(pending_real_scene_word_);
+      }
+    }
     ExecutePendingFramesOnUiThread(track_real_fence);
   }
   present_swap_ordinal_ = last_executed_swap_ordinal_;
@@ -2129,6 +2136,13 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
 
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd_, &color_target, 1, nullptr);
     if (!pass) {
+      if (has_pending_real_scene_word_) {
+        if (!rex::gpu::unlocked::SceneGate(pending_real_scene_word_, scene_prev_)) {
+          scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+        }
+        pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+        has_pending_real_scene_word_ = false;
+      }
       FlushDeferredPostEvictionsOnUiThread();
       active_bundle_.Clear();
       has_active_bundle_ = false;
@@ -2378,6 +2392,12 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   if (run_prepare &&
       rollback_epoch_.load(std::memory_order_acquire) == ui_seen_rollback_epoch_) {
     PreparePredictionAfterRealPresent(real_present_submit_ns);
+  } else if (has_pending_real_scene_word_) {
+    if (!rex::gpu::unlocked::SceneGate(pending_real_scene_word_, scene_prev_)) {
+      scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+    }
+    pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+    has_pending_real_scene_word_ = false;
   }
 }
 

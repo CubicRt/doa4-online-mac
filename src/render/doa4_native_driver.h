@@ -404,6 +404,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   NativeBudgetGuard budget_guard_{};
   rex::gpu::unlocked::SceneSpan scene_span_{};
   uint64_t scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
+  uint64_t pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
+  bool has_pending_real_scene_word_ = false;
   uint32_t pred_swap_counter_ = 0u;
   uint32_t pred_cur_swap_ = 0u;
   bool pred_schedule_active_ = false;
