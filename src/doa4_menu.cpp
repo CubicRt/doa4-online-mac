@@ -301,8 +301,6 @@ constexpr float kRenderScaleComboWidth = 290.0f;
 constexpr float kFrameRateComboWidth = 290.0f;
 constexpr const char* kRendererNote =
     "Native (SDL_GPU) is the default renderer; Xenos is available as a fallback.";
-constexpr const char* kNativeUnlockedFpsNote =
-    "Native renderer currently runs at 60 FPS (high-refresh interpolation coming later).";
 constexpr const char* kNativeShadowsLabel = "Shadows";
 constexpr const char* kNativeDofLabel = "Depth of Field";
 constexpr const char* kNativeBloomLabel = "Bloom";
@@ -1339,7 +1337,6 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
               display::MenuPx(14.0f, ImGui::GetFontSize()));
   w.push_back(row({toggle("Show hitboxes / hurtboxes (F10)"), text(FrameDataLabel()),
                    display::MenuPx(140.0f, ImGui::GetFontSize()), toggle("3D fighter tint")}));
-  w.push_back(text(kNativeUnlockedFpsNote));
   w.push_back(text("VSync has no effect at 120+ FPS. Active in offline and online fights."));
   w.push_back(text("Active in offline and online fights; auto-adapts to GPU headroom."));
   w.push_back(text(fmt::format("Applies after a restart (running at x{}).", graphics::kRenderScales.size())));
@@ -1696,6 +1693,10 @@ void MenuDialog::DrawVideoSettings() {
           std::string error = SaveTomlKey(host_.config_path, "unlocked_frame_rate", graphics::kFrameRates[i].value);
           if (error.empty()) {
             saved_fps = std::atoi(graphics::kFrameRates[i].value);
+            if (host_.native_renderer && host_.set_native_frame_rate) {
+              host_.set_native_frame_rate(saved_fps);
+              host_.running_frame_rate = saved_fps;
+            }
             status_.clear();
           } else {
             status_ = "Could not save settings: " + error;
@@ -1708,9 +1709,7 @@ void MenuDialog::DrawVideoSettings() {
     ImGui::PopID();
     ImGui::SameLine(0.0f, display::MenuPx(14.0f, ImGui::GetFontSize()));
     draw_show_fps();
-    if (doa4::native_render::ShouldStanddownUnlockedFps(host_.native_renderer, saved_fps)) {
-      ImGui::TextColored(kNoteColor, "%s", kNativeUnlockedFpsNote);
-    } else if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
+    if (saved_fps != 60 && rex::cvar::Query<bool>("present_vsync")) {
       ImGui::TextColored(kNoteColor, "VSync has no effect at 120+ FPS. Active in offline and online fights.");
     } else if (saved_fps != 60) {
       ImGui::TextColored(kNoteColor, "Active in offline and online fights; auto-adapts to GPU headroom.");

@@ -2039,11 +2039,6 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
     if (doa4::native_render::IsNativeDriverName(GetGraphics().GetDriverName())) {
       REXLOG_INFO("[doa4][NATIVE] native graphics driver active");
-      const int32_t configured_fps = rex::cvar::Query<int32_t>("unlocked_frame_rate");
-      if (doa4::native_render::ShouldStanddownUnlockedFps(true, configured_fps)) {
-        REXLOG_INFO("[doa4][NATIVE] standing down Xenos-only unlocked_frame_rate={} to 60",
-                    configured_fps);
-      }
     }
 
     // Ensure audio soft limiter matches apu.limiter (DOA4 default true).
@@ -3892,7 +3887,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
       fps_meter_.Sample(GpuSwaps(), now);
       const bool unlocked_on = rex::gpu::unlocked::ActiveRate() != 60;
-      if (unlocked_on) presented_rate_meter_.Sample(rex::gpu::unlocked::PresentedCount(), now);
+      if (unlocked_on) {
+        presented_rate_meter_.Sample(rex::gpu::unlocked::PresentedCount(), now);
+      } else {
+        presented_rate_meter_ = {};
+      }
       if (now >= fps_next_log_) {  // the harness's evidence: a minimized window never paints the box
         fps_next_log_ = now + 10.0;
         REXLOG_INFO("[doa4][UI] fps: {}",
@@ -4231,11 +4230,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     running_native_scale_pct_ = rex::cvar::Query<int32_t>("doa4_native_scale_pct");
     saved_native_scale_pct_ = running_native_scale_pct_;
     saved_frame_rate_ = rex::cvar::Query<int32_t>("unlocked_frame_rate");
-    const bool native_gfx = doa4::native_render::IsNativeDriverName(running_renderer_);
-    running_frame_rate_ =
-        doa4::native_render::ShouldStanddownUnlockedFps(native_gfx, saved_frame_rate_)
-            ? 60
-            : saved_frame_rate_;
+    running_frame_rate_ = saved_frame_rate_;
     running_force_1x_msaa_ = rex::cvar::Query<bool>("force_1x_msaa");
     saved_force_1x_msaa_ = running_force_1x_msaa_;
     running_speakers_ = rex::cvar::Query<std::string>("audio_speakers");
@@ -4949,6 +4944,16 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.close_menu = [this] { CloseMenu(CloseRoute::kMenuControl); };
     host.set_post_effect = [this](int index) { SetPostEffect(index); };
     host.set_xbox_gamma = [this](bool on) { SetXboxGamma(on); };
+    host.set_native_frame_rate = [this](int fps) {
+      running_frame_rate_ = fps;
+      rex::cvar::SetFlagByName("unlocked_frame_rate", std::to_string(fps));
+      if (auto* drv = doa4::native_render::ActiveNativeDriver()) {
+        drv->SetUnlockedFrameRate(fps);
+      }
+      if (fps == 60) {
+        presented_rate_meter_ = {};
+      }
+    };
     host.set_screen_mode = [this](std::optional<doa4::display::ScreenMode> pick) { return ApplyScreenMode(pick); };
     host.set_presentation = [this](std::string_view name, std::string_view value, bool quote) {
       return SetPresentationSetting(name, value, quote);

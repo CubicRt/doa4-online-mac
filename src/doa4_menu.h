@@ -114,6 +114,8 @@ struct MenuHost {
   std::function<void(int index)> set_post_effect;
   // Live-toggles Xbox 360 DC_LUT display gamma on the native renderer.
   std::function<void(bool on)> set_xbox_gamma;
+  // Live-switches unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked) on the native renderer.
+  std::function<void(int fps)> set_native_frame_rate;
   // Hotkeys Task 4 (spec Part 2 P2.C1): the app's one screen-mode change (the window calls, deferred, and the fullscreen,
   // fullscreen_exclusive and doa4_fullscreen_last saves), called by the display radios with the clicked mode; the
   // fullscreen hotkey calls the same function. Returns the first failed save's text, "" on success.
