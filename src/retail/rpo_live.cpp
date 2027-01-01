@@ -1576,7 +1576,7 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
   if (!c || !CarrierRunning()) return 0;  // R91: no room without the carrier; R87: never success with no server
   rp::meet::Record rec = record;
   const bool crossplay = CreateCrossplay();
-  WriteRecordMaxPing(&rec, CreateMaxPing());
+  WriteRecordMaxPing(&rec, crossplay ? uint16_t{0} : CreateMaxPing());
   WriteRecordAlpha152(&rec, crossplay ? false : CreateAlpha152());
   WriteRecordDoa2uStages(&rec, crossplay ? false : CreateDoa2uStages());
   WriteRecordCrossplay(&rec, crossplay);
@@ -1640,7 +1640,7 @@ uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record&
     Rooms& r = RM();
     std::lock_guard<std::mutex> l(r.mu);
     const bool crossplay = RoomCrossplayLocked(r, sid);
-    WriteRecordMaxPing(&record, RoomMaxPingLocked(r, sid));
+    WriteRecordMaxPing(&record, crossplay ? uint16_t{0} : RoomMaxPingLocked(r, sid));
     WriteRecordAlpha152(&record, crossplay ? false : RoomAlpha152Locked(r, sid));
     WriteRecordDoa2uStages(&record, crossplay ? false : RoomDoa2uStagesLocked(r, sid));
     WriteRecordCrossplay(&record, crossplay);

@@ -385,6 +385,7 @@ func (t *Table) CreateWhy(host Member, addrKey string, sid [8]byte, pub, priv ui
 			return token, StatusRefused, CauseCrossplay
 		}
 		cpGroup = host.CrossplayGroup
+		maxPing = 0
 	}
 	var reqStages []wire.StageEntry
 	if doa2uStages {
@@ -644,7 +645,7 @@ func (t *Table) join(m Member, sid [8]byte, withToken *[16]byte, enforceMaxPing 
 			t.mu.Unlock()
 			return token, StatusFull, 0
 		}
-		if enforceMaxPing && r.maxPingMs > 0 {
+		if enforceMaxPing && r.maxPingMs > 0 && !m.Console {
 			t.mu.Unlock()
 			return token, StatusProbeRequired, 0
 		}
@@ -755,6 +756,9 @@ func (t *Table) ClaimWhy(claimer Member, addrKey string, sid [8]byte, pub, priv 
 		total = 255
 	}
 	r.total = uint8(total)
+	if r.crossplay {
+		r.maxPingMs = 0
+	}
 	r.record = withRoomAttrsRecord(record, r.maxPingMs, r.alpha152, r.doa2uStagesRequired, r.crossplay)
 	r.qos = clone(qos)
 	r.last = t.now()

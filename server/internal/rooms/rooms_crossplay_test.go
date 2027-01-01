@@ -217,3 +217,70 @@ func TestRoomClaimPreservesCrossplay(t *testing.T) {
 		t.Fatalf("pcNonCrossplay Join after claim = %d, want StatusRefused", st)
 	}
 }
+
+func TestCrossplayStripsMaxPingAndAllowsConsoleJoin(t *testing.T) {
+	f := newFixture(t, Config{Cap: 4})
+	pcHost := memCP(1, "pc-054", "rev1-1", false)
+	pcOther := memCP(2, "pc-054", "rev1-1", false)
+	xbox := memCP(3, "360-rev1-1", "rev1-1", true)
+
+	// PC host creates a crossplay room while passing rpo_max_ping="100" (e.g. saved preference or older client).
+	// Server strips rpo_max_ping on crossplay rooms and never blocks console joiners with StatusProbeRequired.
+	sidCp := sidOf(40)
+	if _, st, cause := f.tab.CreateWhy(pcHost, "a1", sidCp, 4, 0, nil,
+		encRec(t, map[string]string{"rpo_crossplay": "1", "rpo_max_ping": "100"}), nil, nil); st != StatusDone {
+		t.Fatalf("CreateWhy crossplay with rpo_max_ping=100 = (%d, %q), want Done", st, cause)
+	}
+	got := f.tab.SearchFor(xbox.Number, xbox.Build, xbox.CrossplayGroup, xbox.Console, 25, nil)
+	if len(got) != 1 {
+		t.Fatalf("xbox SearchFor crossplay room = %d, want 1", len(got))
+	}
+	rec := decRec(t, got[0].Record)
+	if rec["rpo_crossplay"] != "1" {
+		t.Fatalf("crossplay room record rpo_crossplay = %q, want 1", rec["rpo_crossplay"])
+	}
+	if _, hasPing := rec["rpo_max_ping"]; hasPing {
+		t.Fatalf("crossplay room record unexpectedly kept rpo_max_ping=%q", rec["rpo_max_ping"])
+	}
+	if maxPing, _, bypass, pst := f.tab.ProbeTarget(sidCp, xbox.Number); pst != StatusDone || !bypass || maxPing != 0 {
+		t.Fatalf("ProbeTarget crossplay = (max=%d, bypass=%v, st=%d), want (0, true, 0)", maxPing, bypass, pst)
+	}
+	if _, st, _ := f.tab.JoinBypass(xbox, sidCp); st != StatusDone {
+		t.Fatalf("xbox JoinBypass crossplay room = %d, want StatusDone (0)", st)
+	}
+
+	// Host migration claim passing rpo_max_ping="100" still strips it on crossplay rooms.
+	if st, _, _ := f.tab.Delete(pcHost.Number, sidCp); st != StatusDone {
+		t.Fatalf("pcHost Delete = %d, want StatusDone", st)
+	}
+	if _, st, cause := f.tab.ClaimWhy(xbox, "ax", sidCp, 4, 0,
+		encRec(t, map[string]string{"rpo_crossplay": "1", "rpo_max_ping": "100"}), nil); st != StatusDone {
+		t.Fatalf("xbox ClaimWhy = (%d, %q), want Done", st, cause)
+	}
+	gotClaimed := f.tab.SearchFor(pcOther.Number, pcOther.Build, pcOther.CrossplayGroup, pcOther.Console, 25, nil)
+	if len(gotClaimed) != 1 {
+		t.Fatalf("pcOther SearchFor claimed crossplay = %d, want 1", len(gotClaimed))
+	}
+	if _, hasPing := decRec(t, gotClaimed[0].Record)["rpo_max_ping"]; hasPing {
+		t.Fatalf("claimed crossplay room kept rpo_max_ping: %+v", decRec(t, gotClaimed[0].Record))
+	}
+
+	// Normal PC<->PC room with rpo_max_ping="100" STILL enforces StatusProbeRequired (12).
+	sidNormal := sidOf(41)
+	pcHost2 := memCP(4, "pc-054", "rev1-1", false)
+	if _, st, cause := f.tab.CreateWhy(pcHost2, "a4", sidNormal, 4, 0, nil,
+		encRec(t, map[string]string{"rpo_max_ping": "100"}), nil, nil); st != StatusDone {
+		t.Fatalf("CreateWhy normal PC room with max_ping=100 = (%d, %q), want Done", st, cause)
+	}
+	if _, st, _ := f.tab.JoinBypass(pcOther, sidNormal); st != StatusProbeRequired {
+		t.Fatalf("PC JoinBypass normal capped room = %d, want StatusProbeRequired (12)", st)
+	}
+	// Even if a room had maxPingMs > 0 in memory, JoinBypass never refuses a console member with StatusProbeRequired.
+	f.tab.mu.Lock()
+	f.tab.bySid[sidCp].maxPingMs = 100
+	f.tab.mu.Unlock()
+	xbox2 := memCP(5, "360-rev1-1", "rev1-1", true)
+	if _, st, _ := f.tab.JoinBypass(xbox2, sidCp); st != StatusDone {
+		t.Fatalf("xbox2 JoinBypass with forced maxPingMs=100 = %d, want StatusDone (0)", st)
+	}
+}

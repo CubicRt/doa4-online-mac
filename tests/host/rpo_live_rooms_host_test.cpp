@@ -5616,8 +5616,10 @@ static void CrossplayRoomSwitchesFpuModeAndEnforcesVanilla() {
   live::Report(wire::kTypeRoomDelete, c_norm.sid);
   CHECK(fpu_events.empty());
 
-  // 2. Hosting a crossplay room writes rpo_crossplay="1", clears alpha152/doa2u, switches FPU -> exact,
-  //    forces LocalRollbackWindow() == 0, hides LocalCatalogIndex(), and reverts FPU -> fast on delete.
+  // 2. Hosting a crossplay room writes rpo_crossplay="1", clears alpha152/doa2u/max_ping (while leaving
+  //    CreateMaxPing() untouched for PC<->PC rooms), switches FPU -> exact, forces LocalRollbackWindow() == 0,
+  //    hides LocalCatalogIndex(), and reverts FPU -> fast on delete.
+  live::SetCreateMaxPing(100);
   live::SetCreateAlpha152(true);
   live::SetCreateDoa2uStages(true);
   live::SetCreateCrossplay(true);
@@ -5628,6 +5630,7 @@ static void CrossplayRoomSwitchesFpuModeAndEnforcesVanilla() {
   CHECK(live::FinishGameCreate(c_cp.ticket) == 0);
   CHECK(live::CurrentRoomCrossplay());
   CHECK(!live::CurrentRoomAlpha152() && !live::CurrentRoomDoa2uStagesRequired());
+  CHECK(live::CreateMaxPing() == 100);
   CHECK(fpu_events.size() == 1 && fpu_events.back() == true);
   CHECK(live::LocalRollbackWindow() == 0);
   CHECK(live::LocalCatalogIndex() == nullptr);
@@ -5637,8 +5640,8 @@ static void CrossplayRoomSwitchesFpuModeAndEnforcesVanilla() {
     if (creates.size() == 2) {
       const auto m = wire::DecodeRoomCreate(creates[1].body);
       const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
-      CHECK(rec && doa4::rpo::ReadRecordCrossplay(*rec) && !doa4::rpo::ReadRecordAlpha152(*rec) &&
-            !doa4::rpo::ReadRecordDoa2uStages(*rec));
+      CHECK(rec && doa4::rpo::ReadRecordCrossplay(*rec) && doa4::rpo::ReadRecordMaxPing(*rec) == 0 &&
+            !doa4::rpo::ReadRecordAlpha152(*rec) && !doa4::rpo::ReadRecordDoa2uStages(*rec));
     }
   }
   live::Report(wire::kTypeRoomDelete, c_cp.sid);
@@ -5646,6 +5649,26 @@ static void CrossplayRoomSwitchesFpuModeAndEnforcesVanilla() {
   CHECK(fpu_events.size() == 2 && fpu_events.back() == false);
   CHECK(live::LocalRollbackWindow() == 8);
   CHECK(live::LocalCatalogIndex() != nullptr);
+
+  // Saved Max Ping preference (100 ms) is still applied to normal PC<->PC rooms.
+  live::SetCreateCrossplay(false);
+  live::SetCreateAlpha152(false);
+  live::SetCreateDoa2uStages(false);
+  At(2500);
+  const auto c_norm_ping = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xC103, 0x23);
+  CHECK(c_norm_ping.ticket != 0 && WaitUntil([&] { return live::Ready(c_norm_ping.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c_norm_ping.ticket) == 0);
+  {
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(creates.size() == 3);
+    if (creates.size() == 3) {
+      const auto m = wire::DecodeRoomCreate(creates[2].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && !doa4::rpo::ReadRecordCrossplay(*rec) && doa4::rpo::ReadRecordMaxPing(*rec) == 100);
+    }
+  }
+  live::Report(wire::kTypeRoomDelete, c_norm_ping.sid);
+  live::SetCreateMaxPing(0);
 
   // 3. Searching & joining an Xbox 360 crossplay room sets CurrentRoomCrossplay(), PeerIsConsole(kXboxNum),
   //    fires FPU exact callback, and reverts cleanly on leave.
