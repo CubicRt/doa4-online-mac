@@ -313,8 +313,11 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void ClearPredictedSchedule(bool record_pacing) noexcept;
   void AdvanceOrFinalizePredictedSlotAfterSkip() noexcept;
   void StandDownAndFlushPredictionOnUiThread();
-  void ReleaseFence(SDL_GPUFence*& fence) noexcept;
-  void PollGpuFencesNonBlocking(int64_t now_ns) noexcept;
+  void RetireCompletedFence(SDL_GPUFence*& fence);
+  void DeferOrRetireFence(SDL_GPUFence*& fence);
+  void FlushRetiredFencesOnUiThread() noexcept;
+  void DrainAndReleaseAllFencesOnUiThread(bool gpu_already_idle = false) noexcept;
+  void PollGpuFencesNonBlocking(int64_t now_ns);
   void HandlePendingRollbackOnUiThread();
   bool TryBeginPredictedPresent();
   void PreparePredictionAfterRealPresent(int64_t real_submit_ns);
@@ -425,6 +428,12 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   uint32_t pred_fence_extra_count_ = 1u;
   double pred_fence_cpu_ms_ = 0.0;
   bool pred_fence_allocated_scratch_ = false;
+  // Vendored SDL 3.4.14 D3D12/Metal non-swapchain SubmitAndAcquireFence fences have refcount=1
+  // while their command buffer still sits in renderer->submittedCommandBuffers[]. Never call
+  // SDL_ReleaseGPUFence until a subsequent swapchain SDL_SubmitGPUCommandBuffer (or WaitForGPUIdle)
+  // has cleaned the completed command buffer after the fence was observed signaled.
+  std::vector<SDL_GPUFence*> pending_release_fences_{};
+  std::vector<SDL_GPUFence*> retired_fences_{};
   bool present_is_predicted_ = false;
   bool present_had_real_frame_ = false;
   bool last_present_was_predicted_ = false;

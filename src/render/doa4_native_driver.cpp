@@ -751,6 +751,9 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
       if (SDL_WaitForGPUFences(device_, true, &probe_fence, 1)) {
         fence_signaled_polarity_ = SDL_QueryGPUFence(device_, probe_fence);
       }
+      // Drain submittedCommandBuffers on all backends (including Metal, where WaitForFences does
+      // not run CleanCommandBuffer) before releasing probe_fence.
+      SDL_WaitForGPUIdle(device_);
       SDL_ReleaseGPUFence(device_, probe_fence);
     }
   }
@@ -1084,7 +1087,7 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     if (exec_cmd) {
       if (track_real_fence && is_final) {
         // Track pure GPU render completion on exec_cmd (uncontaminated by swapchain acquire/present).
-        ReleaseFence(real_fence_);
+        DeferOrRetireFence(real_fence_);
         real_fence_watch_id_ = 0u;
         real_submit_ns_ = SteadyNowNs();
         real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(exec_cmd);
@@ -1195,25 +1198,89 @@ void Doa4NativeGraphicsDriver::StandDownAndFlushPredictionOnUiThread() {
   has_active_bundle_ = false;
 }
 
-void Doa4NativeGraphicsDriver::ReleaseFence(SDL_GPUFence*& fence) noexcept {
+void Doa4NativeGraphicsDriver::RetireCompletedFence(SDL_GPUFence*& fence) {
   if (fence != nullptr) {
-    // Invariant: always detach from pacer before releasing so RunLoop never dereferences freed fence.
+    // Detach from pacer before retiring; SDL_ReleaseGPUFence is deferred until after the next
+    // swapchain-presenting SDL_SubmitGPUCommandBuffer (or SDL_WaitForGPUIdle) cleans the command
+    // buffer in SDL 3.4.14 D3D12/Metal.
     pacer_.ClearWatchFence(fence);
     if (device_ != nullptr) {
-      SDL_ReleaseGPUFence(device_, fence);
+      retired_fences_.push_back(fence);
     }
     fence = nullptr;
   }
 }
 
-void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) noexcept {
+void Doa4NativeGraphicsDriver::DeferOrRetireFence(SDL_GPUFence*& fence) {
+  if (fence != nullptr) {
+    pacer_.ClearWatchFence(fence);
+    if (device_ != nullptr) {
+      if (IsGpuFenceComplete(device_, fence, fence_signaled_polarity_)) {
+        retired_fences_.push_back(fence);
+      } else {
+        pending_release_fences_.push_back(fence);
+      }
+    }
+    fence = nullptr;
+  }
+}
+
+void Doa4NativeGraphicsDriver::FlushRetiredFencesOnUiThread() noexcept {
+  if (retired_fences_.empty()) {
+    return;
+  }
+  if (device_ != nullptr) {
+    for (SDL_GPUFence* f : retired_fences_) {
+      if (f != nullptr) {
+        SDL_ReleaseGPUFence(device_, f);
+      }
+    }
+  }
+  retired_fences_.clear();
+}
+
+void Doa4NativeGraphicsDriver::DrainAndReleaseAllFencesOnUiThread(bool gpu_already_idle) noexcept {
+  pacer_.ClearWatchFence(real_fence_);
+  pacer_.ClearWatchFence(pred_fence_);
+  const bool any_fences = (real_fence_ != nullptr) || (pred_fence_ != nullptr) ||
+                          !pending_release_fences_.empty() || !retired_fences_.empty();
+  if (device_ != nullptr && any_fences) {
+    if (!gpu_already_idle) {
+      SDL_WaitForGPUIdle(device_);
+    }
+    if (real_fence_ != nullptr) {
+      SDL_ReleaseGPUFence(device_, real_fence_);
+    }
+    if (pred_fence_ != nullptr) {
+      SDL_ReleaseGPUFence(device_, pred_fence_);
+    }
+    for (SDL_GPUFence* f : pending_release_fences_) {
+      if (f != nullptr) {
+        SDL_ReleaseGPUFence(device_, f);
+      }
+    }
+    for (SDL_GPUFence* f : retired_fences_) {
+      if (f != nullptr) {
+        SDL_ReleaseGPUFence(device_, f);
+      }
+    }
+  }
+  real_fence_ = nullptr;
+  real_fence_watch_id_ = 0u;
+  real_submit_ns_ = 0;
+  real_fence_observed_ = false;
+  pred_fence_ = nullptr;
+  pred_fence_watch_id_ = 0u;
+  pred_submit_ns_ = 0;
+  pred_fence_observed_ = false;
+  pred_fence_allocated_scratch_ = false;
+  pending_release_fences_.clear();
+  retired_fences_.clear();
+}
+
+void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) {
   if (!device_) {
-    pacer_.ClearWatchFence(real_fence_);
-    pacer_.ClearWatchFence(pred_fence_);
-    real_fence_ = nullptr;
-    real_fence_watch_id_ = 0u;
-    pred_fence_ = nullptr;
-    pred_fence_watch_id_ = 0u;
+    DrainAndReleaseAllFencesOnUiThread(/*gpu_already_idle=*/true);
     return;
   }
   if (real_fence_ != nullptr) {
@@ -1229,7 +1296,7 @@ void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) noexcept
         budget_guard_.ObserveRealFrame(pred_real_cpu_ms_, wall_ms);
         real_fence_observed_ = true;
       }
-      ReleaseFence(real_fence_);
+      RetireCompletedFence(real_fence_);
       real_fence_watch_id_ = 0u;
     }
   }
@@ -1247,9 +1314,20 @@ void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) noexcept
         budget_guard_.ObservePredFrame(observed_cpu_ms, wall_ms, pred_fence_extra_count_);
         pred_fence_observed_ = true;
       }
-      ReleaseFence(pred_fence_);
+      RetireCompletedFence(pred_fence_);
       pred_fence_watch_id_ = 0u;
       pred_fence_allocated_scratch_ = false;
+    }
+  }
+  for (size_t i = pending_release_fences_.size(); i > 0u; --i) {
+    SDL_GPUFence* f = pending_release_fences_[i - 1u];
+    if (f == nullptr) {
+      pending_release_fences_[i - 1u] = pending_release_fences_.back();
+      pending_release_fences_.pop_back();
+    } else if (IsGpuFenceComplete(device_, f, fence_signaled_polarity_)) {
+      retired_fences_.push_back(f);
+      pending_release_fences_[i - 1u] = pending_release_fences_.back();
+      pending_release_fences_.pop_back();
     }
   }
 }
@@ -1343,6 +1421,7 @@ void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_ra
                                                                  bool want_present_vsync) {
   pacer_.Disarm();
   ClearPredictedSchedule(false);
+  DrainAndReleaseAllFencesOnUiThread(/*gpu_already_idle=*/false);
   FlushDeferredPostEvictionsOnUiThread();
   backend_.ReleasePredictedScratchRts();
   active_bundle_.Clear();
@@ -1357,15 +1436,6 @@ void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_ra
   active_plan_ = {};
   active_rt_scan_.Clear();
   pred_const_patch_.Clear();
-  ReleaseFence(real_fence_);
-  ReleaseFence(pred_fence_);
-  real_fence_watch_id_ = 0u;
-  real_submit_ns_ = 0;
-  real_fence_observed_ = false;
-  pred_fence_watch_id_ = 0u;
-  pred_submit_ns_ = 0;
-  pred_fence_observed_ = false;
-  pred_fence_allocated_scratch_ = false;
   budget_guard_.Reset();
   scene_span_ = {};
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
@@ -1505,7 +1575,9 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
               static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
           (void)backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt,
                                          letterbox, GetPostEffect(), GetXboxGammaEnabled());
-          SDL_SubmitGPUCommandBuffer(cmd_);
+          if (SDL_SubmitGPUCommandBuffer(cmd_)) {
+            FlushRetiredFencesOnUiThread();
+          }
           cmd_ = nullptr;
           swapchain_tex_ = nullptr;
           swap_w_ = 0;
@@ -1554,7 +1626,7 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
           return false;
         }
         // Track pure GPU render completion on pred_exec_cmd (uncontaminated by swapchain present).
-        ReleaseFence(pred_fence_);
+        DeferOrRetireFence(pred_fence_);
         pred_fence_watch_id_ = 0u;
         pred_submit_ns_ = SteadyNowNs();
         pred_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(pred_exec_cmd);
@@ -1573,7 +1645,9 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
                                       GetPostEffect(), GetXboxGammaEnabled())) {
           pred_fence_cpu_ms_ = -1.0;
           backend_.ClearPredictedPresentOverride();
-          SDL_SubmitGPUCommandBuffer(cmd_);
+          if (SDL_SubmitGPUCommandBuffer(cmd_)) {
+            FlushRetiredFencesOnUiThread();
+          }
           cmd_ = nullptr;
           swapchain_tex_ = nullptr;
           swap_w_ = 0;
@@ -2011,7 +2085,12 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   const auto present_work_t0 = std::chrono::steady_clock::now();
 
   if ((has_guest_frames || has_orphans) && !ran_pending_frames) {
-    ExecutePendingFramesOnUiThread(applied_unlocked_rate_ != 60 && has_guest_frames);
+    // Only acquire a GPU timing fence during active fight scenes (zero extra fence overhead in
+    // menus/loading screens).
+    const bool track_real_fence =
+        applied_unlocked_rate_ != 60 && has_guest_frames &&
+        (env_force_scene_on_ || rex::gpu::unlocked::SceneAllows(rex::gpu::unlocked::ReadScene()));
+    ExecutePendingFramesOnUiThread(track_real_fence);
   }
   present_swap_ordinal_ = last_executed_swap_ordinal_;
 
@@ -2225,7 +2304,9 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   }
   if (present_is_predicted_) {
     // Latency Invariant #5: predicted sub-frames never emit LagPresentMark.
-    SDL_SubmitGPUCommandBuffer(cmd_);
+    if (SDL_SubmitGPUCommandBuffer(cmd_)) {
+      FlushRetiredFencesOnUiThread();
+    }
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
     swap_w_ = 0;
@@ -2252,17 +2333,21 @@ void Doa4NativeGraphicsDriver::EndPresent() {
 
   const bool run_prepare =
       (applied_unlocked_rate_ != 60 && present_had_real_frame_ && has_active_bundle_);
+  bool submitted = false;
   if (lag_marks_enabled_.load(std::memory_order_relaxed)) {
     rex::pace_stats::LagPresentMark mark{};
     mark.swap_index = present_swap_ordinal_;
     mark.flags = EncodeNativeLagPresentFlags(active_present_mode_);
     mark.qpc_before = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
-    SDL_SubmitGPUCommandBuffer(cmd_);
+    submitted = SDL_SubmitGPUCommandBuffer(cmd_);
     mark.qpc_after = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
     std::lock_guard<std::mutex> lock(lag_marks_mutex_);
     lag_marks_.Push(mark);
   } else {
-    SDL_SubmitGPUCommandBuffer(cmd_);
+    submitted = SDL_SubmitGPUCommandBuffer(cmd_);
+  }
+  if (submitted) {
+    FlushRetiredFencesOnUiThread();
   }
   const int64_t real_present_submit_ns = run_prepare ? SteadyNowNs() : 0;
   cmd_ = nullptr;
@@ -2613,8 +2698,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   const uint64_t write_faults_total = write_faults_total_.exchange(0u, std::memory_order_relaxed);
   if (device_) {
     SDL_WaitForGPUIdle(device_);
-    ReleaseFence(real_fence_);
-    ReleaseFence(pred_fence_);
+    DrainAndReleaseAllFencesOnUiThread(/*gpu_already_idle=*/true);
     FlushDeferredPostEvictionsOnUiThread();
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
     REXLOG_INFO(
@@ -2724,8 +2808,7 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
       SDL_ReleaseGPUTexture(device_, tex);
     }
   } else {
-    ReleaseFence(real_fence_);
-    ReleaseFence(pred_fence_);
+    DrainAndReleaseAllFencesOnUiThread(/*gpu_already_idle=*/true);
     deferred_post_evictions_.clear();
     backend_.Shutdown();
   }
