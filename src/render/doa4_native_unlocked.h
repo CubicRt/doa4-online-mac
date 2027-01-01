@@ -545,8 +545,8 @@ inline constexpr double kBoneDetExtrapRatioMin = 0.25;
 inline constexpr double kBoneDetExtrapRatioMax = 3.0;
 inline constexpr double kSe3SmallAngleRad = 0.02;  // ~1.15 deg: linear is exact to < 0.03%
 inline constexpr double kSe3MaxBoneRotRad = 145.0 * (3.14159265358979323846 / 180.0);
-inline constexpr double kSe3MaxScrewPitch = 3.0;
-inline constexpr double kSe3MaxRotRelTransStep = 6.0;
+inline constexpr double kSe3MaxScrewPitch = 1.5;
+inline constexpr double kSe3MaxRotRelTransStep = 3.5;
 
 enum class Se3BuildStatus : uint8_t {
   kNotRigid = 0,
@@ -1102,6 +1102,46 @@ inline bool IsBoneMatrixExtrapolationSafe(const float* n16,
   return true;
 }
 
+// Builds a pairing DrawKey that isolates distinct mesh slices (ib_cache_key), render passes
+// (guest RT dimensions + rasterizer culling/winding), and primary albedo/RT binding
+// (ps_textures[0]) so symmetric fighter limbs, mirror-match P1/P2 submeshes, and water-reflection
+// vs. main-pass draws never cross-pair on draw-order swaps. Intentionally excludes
+// vf_slots[0].phys_addr (DOA4 double-buffers dynamic skinned VBs) and `used` (shadow/partial
+// register bit changes still pair via `cur.used & prev.used`).
+inline rex::gpu::unlocked::DrawKey BuildNativeDrawPairKey(const Draw3DCmd& draw,
+                                                          uint64_t vs_key,
+                                                          uint64_t ps_key) noexcept {
+  auto mix64 = [](uint64_t h, uint64_t v) noexcept -> uint64_t {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+    h ^= h >> 30u;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27u;
+    h *= 0x94D049BB133111EBull;
+    h ^= h >> 31u;
+    return h;
+  };
+  const uint64_t ib_key = draw.is_indexed ? draw.ib_cache_key : 0u;
+  const uint64_t rt_dims =
+      (static_cast<uint64_t>(draw.guest_rt_w) << 32u) | static_cast<uint64_t>(draw.guest_rt_h);
+  const uint64_t raster_bits =
+      static_cast<uint64_t>(draw.raster_key.cull_mode & 3u) |
+      ((draw.raster_key.front_face_cw ? 1ull : 0ull) << 2u);
+  uint64_t key_vs = mix64(vs_key, ib_key);
+  key_vs = mix64(key_vs, rt_dims);
+  key_vs = mix64(key_vs, raster_bits);
+
+  uint64_t key_ps = mix64(ps_key, draw.ps_textures[0].tex_key);
+  if (draw.ps_textures[0].rt_alias != 0u) {
+    key_ps = mix64(key_ps, draw.ps_textures[0].rt_alias);
+  }
+  return rex::gpu::unlocked::DrawKey{
+      key_vs,
+      key_ps,
+      static_cast<uint32_t>(draw.topology),
+      draw.is_indexed ? draw.index_count : draw.vertex_count,
+  };
+}
+
 // Extracts compact predicted VS constant snapshots for every 3D draw in `d3d`.
 // `lookup_meta(draw, out_vs_key, out_ps_key, out_used_mask)` resolves shader IDs and the 28-bit
 // register mask without allocating or compiling.
@@ -1121,12 +1161,7 @@ inline void BuildNativeCaptureSlot(uint32_t swap,
     uint64_t ps_key = static_cast<uint64_t>(draw.ps_handle);
     uint32_t used_mask = 0u;
     lookup_meta(draw, vs_key, ps_key, used_mask);
-    cap.key = rex::gpu::unlocked::DrawKey{
-        vs_key,
-        ps_key,
-        static_cast<uint32_t>(draw.topology),
-        draw.is_indexed ? draw.index_count : draw.vertex_count,
-    };
+    cap.key = BuildNativeDrawPairKey(draw, vs_key, ps_key);
 
     const uint32_t avail_floats =
         (draw.vs_const_offset < pool_size)

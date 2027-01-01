@@ -1851,6 +1851,180 @@ void TestFastKickSkinnedShinAndRigidBootStayGlued() {
   }
 }
 
+void TestMirrorMatchAndPassIsolationPreventCrossPairing() {
+  constexpr uint32_t kVec4s = 70u;
+  constexpr uint32_t kFloats = kVec4s * 4u;
+
+  const float vp_p[16] = {
+      1.40f, 0.00f, 0.00f, 0.00f, //
+      0.00f, 2.10f, 0.00f, 0.00f, //
+      0.00f, 0.00f, 1.01f, 1.00f, //
+      0.00f, -1.0f, 4.00f, 4.20f, //
+  };
+  const float vp_n[16] = {
+      1.40f, 0.00f, 0.00f, 0.00f, //
+      0.00f, 2.10f, 0.00f, 0.00f, //
+      0.00f, 0.00f, 1.01f, 1.00f, //
+      0.02f, -1.0f, 4.00f, 4.20f, //
+  };
+
+  // Reproduces Spartan-vs-Spartan wall combo: P1's left leg is stationary on the floor while
+  // P2's matching leg (same vs, ps, topology, index_count!) slams violently against the wall AND
+  // their draw order swaps ([P1, P2] -> [P2, P1]). Also includes a water-reflection pass copy of
+  // P1's leg and a symmetric Left/Right boot swap (same tex_key, distinct ib_cache_key), plus
+  // double-buffered dynamic VB address swaps (vf_slots[0].phys_addr changing every tick).
+  double m_p1_d[16]{}, m_p2_p_d[16]{}, m_p2_n_d[16]{}, m_p1_refl_d[16]{};
+  double m_lboot_d[16]{}, m_rboot_p_d[16]{}, m_rboot_n_d[16]{};
+  FillAxisAngleRigidRowMajor(m_p1_d, 0.0, 1.0, 0.0, 0.1, -0.45, 0.50, 0.0);
+  FillAxisAngleRigidRowMajor(m_p2_p_d, 0.0, 1.0, 0.0, 1.6, 0.55, 0.50, 0.0);
+  FillAxisAngleRigidRowMajor(m_p2_n_d, 0.0, 0.2, 0.98, 2.0, -0.25, 0.90, 0.0);
+  std::memcpy(m_p1_refl_d, m_p1_d, sizeof(m_p1_refl_d));
+  for (int r = 0; r < 4; ++r) m_p1_refl_d[r * 4 + 1] = -m_p1_refl_d[r * 4 + 1];
+
+  FillAxisAngleRigidRowMajor(m_lboot_d, 0.0, 1.0, 0.0, 0.0, -0.60, 0.08, 0.0);
+  FillAxisAngleRigidRowMajor(m_rboot_p_d, 0.0, 1.0, 0.0, 0.5, 0.30, 0.08, 0.0);
+  FillAxisAngleRigidRowMajor(m_rboot_n_d, 0.0, 0.0, 1.0, 1.8, -0.30, 0.55, 0.0);
+
+  auto to_f = [](const double d[16], float f[16]) {
+    for (int i = 0; i < 16; ++i) f[i] = static_cast<float>(d[i]);
+  };
+  float m_p1[16]{}, m_p2_p[16]{}, m_p2_n[16]{}, m_p1_refl[16]{};
+  float m_lboot[16]{}, m_rboot_p[16]{}, m_rboot_n[16]{};
+  to_f(m_p1_d, m_p1);
+  to_f(m_p2_p_d, m_p2_p);
+  to_f(m_p2_n_d, m_p2_n);
+  to_f(m_p1_refl_d, m_p1_refl);
+  to_f(m_lboot_d, m_lboot);
+  to_f(m_rboot_p_d, m_rboot_p);
+  to_f(m_rboot_n_d, m_rboot_n);
+
+  auto make_draw = [&](uint32_t vs, uint32_t idx_cnt, uint32_t const_off, uint64_t ib_key,
+                       uint64_t tex_key, uint32_t vb_phys, uint32_t rt_w, uint32_t rt_h,
+                       uint8_t cull) {
+    Draw3DCmd d{};
+    d.vs_handle = vs;
+    d.ps_handle = 1u;
+    d.topology = NativePrimTopology::kTriangleList;
+    d.is_indexed = true;
+    d.index_count = idx_cnt;
+    d.ib_cache_key = ib_key;
+    d.ps_textures[0].tex_key = tex_key;
+    d.vf_slots[0].phys_addr = vb_phys;
+    d.guest_rt_w = rt_w;
+    d.guest_rt_h = rt_h;
+    d.raster_key.cull_mode = cull;
+    d.vs_const_offset = const_off;
+    d.vs_const_count = kFloats;
+    return d;
+  };
+  auto meta_fn = [](const Draw3DCmd& d, uint64_t& vs, uint64_t& ps, uint32_t& used) {
+    vs = d.vs_handle;
+    ps = d.ps_handle;
+    used = (d.vs_handle == 10u) ? 0xFu : ((0xFu << 4u) | (0xFu << 20u));
+  };
+
+  Native3DFrameData prev_d3d{}, cur_d3d{};
+  prev_d3d.const_pool.assign(7u * kFloats, 0.0f);
+  cur_d3d.const_pool.assign(7u * kFloats, 0.0f);
+
+  // Draws 0 & 1: main camera anchors.
+  for (uint32_t k = 0u; k < 2u; ++k) {
+    WriteMat4(prev_d3d.const_pool, k * kFloats, 21u, vp_p);
+    WriteMat4(cur_d3d.const_pool, k * kFloats, 21u, vp_n);
+    prev_d3d.draws_3d.push_back(
+        make_draw(10u, 36u + k, k * kFloats, 0x100u + k, 0x1u, 0x1000u, 1280u, 720u, 2u));
+    cur_d3d.draws_3d.push_back(
+        make_draw(10u, 36u + k, k * kFloats, 0x100u + k, 0x1u, 0x1000u, 1280u, 720u, 2u));
+  }
+
+  // Prev order:
+  //   2: P1 water reflection leg (ib=0x1111, tex=0xAAAA, rt=640x360, cull=1)
+  //   3: P1 main leg             (ib=0x1111, tex=0xAAAA, rt=1280x720, cull=2, vb=0x2000)
+  //   4: P2 main leg             (ib=0x2222, tex=0xBBBB, rt=1280x720, cull=2, vb=0x3000)
+  //   5: P1 Left boot            (ib=0x3333, tex=0xAAAA, rt=1280x720, cull=2, vb=0x4000)
+  //   6: P1 Right boot           (ib=0x4444, tex=0xAAAA, rt=1280x720, cull=2, vb=0x5000)
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 50u, m_p1_refl);
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 29u, vp_p);
+  WriteMat4(prev_d3d.const_pool, 3u * kFloats, 50u, m_p1);
+  WriteMat4(prev_d3d.const_pool, 3u * kFloats, 29u, vp_p);
+  WriteMat4(prev_d3d.const_pool, 4u * kFloats, 50u, m_p2_p);
+  WriteMat4(prev_d3d.const_pool, 4u * kFloats, 29u, vp_p);
+  WriteMat4(prev_d3d.const_pool, 5u * kFloats, 50u, m_lboot);
+  WriteMat4(prev_d3d.const_pool, 5u * kFloats, 29u, vp_p);
+  WriteMat4(prev_d3d.const_pool, 6u * kFloats, 50u, m_rboot_p);
+  WriteMat4(prev_d3d.const_pool, 6u * kFloats, 29u, vp_p);
+  prev_d3d.draws_3d.push_back(
+      make_draw(20u, 507u, 2u * kFloats, 0x1111u, 0xAAAAu, 0x2000u, 640u, 360u, 1u));
+  prev_d3d.draws_3d.push_back(
+      make_draw(20u, 507u, 3u * kFloats, 0x1111u, 0xAAAAu, 0x2000u, 1280u, 720u, 2u));
+  prev_d3d.draws_3d.push_back(
+      make_draw(20u, 507u, 4u * kFloats, 0x2222u, 0xBBBBu, 0x3000u, 1280u, 720u, 2u));
+  prev_d3d.draws_3d.push_back(
+      make_draw(20u, 222u, 5u * kFloats, 0x3333u, 0xAAAAu, 0x4000u, 1280u, 720u, 2u));
+  prev_d3d.draws_3d.push_back(
+      make_draw(20u, 222u, 6u * kFloats, 0x4444u, 0xAAAAu, 0x5000u, 1280u, 720u, 2u));
+
+  // Cur order SWAPPED (P2 before P1, R boot before L boot, and VB phys addresses double-buffered!):
+  //   2: P2 main leg             -> MUST pair with prev 4!
+  //   3: P1 main leg             -> MUST pair with prev 3 (stationary!)
+  //   4: P1 water reflection leg -> MUST pair with prev 2 (reflection!)
+  //   5: P1 Right boot           -> MUST pair with prev 6!
+  //   6: P1 Left boot            -> MUST pair with prev 5 (stationary!)
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 50u, m_p2_n);
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 29u, vp_n);
+  WriteMat4(cur_d3d.const_pool, 3u * kFloats, 50u, m_p1);
+  WriteMat4(cur_d3d.const_pool, 3u * kFloats, 29u, vp_n);
+  WriteMat4(cur_d3d.const_pool, 4u * kFloats, 50u, m_p1_refl);
+  WriteMat4(cur_d3d.const_pool, 4u * kFloats, 29u, vp_n);
+  WriteMat4(cur_d3d.const_pool, 5u * kFloats, 50u, m_rboot_n);
+  WriteMat4(cur_d3d.const_pool, 5u * kFloats, 29u, vp_n);
+  WriteMat4(cur_d3d.const_pool, 6u * kFloats, 50u, m_lboot);
+  WriteMat4(cur_d3d.const_pool, 6u * kFloats, 29u, vp_n);
+  cur_d3d.draws_3d.push_back(
+      make_draw(20u, 507u, 2u * kFloats, 0x2222u, 0xBBBBu, 0x3800u, 1280u, 720u, 2u));
+  cur_d3d.draws_3d.push_back(
+      make_draw(20u, 507u, 3u * kFloats, 0x1111u, 0xAAAAu, 0x2800u, 1280u, 720u, 2u));
+  cur_d3d.draws_3d.push_back(
+      make_draw(20u, 507u, 4u * kFloats, 0x1111u, 0xAAAAu, 0x2800u, 640u, 360u, 1u));
+  cur_d3d.draws_3d.push_back(
+      make_draw(20u, 222u, 5u * kFloats, 0x4444u, 0xAAAAu, 0x5800u, 1280u, 720u, 2u));
+  cur_d3d.draws_3d.push_back(
+      make_draw(20u, 222u, 6u * kFloats, 0x3333u, 0xAAAAu, 0x4800u, 1280u, 720u, 2u));
+
+  NativeCaptureSlot prev_slot{}, cur_slot{};
+  BuildNativeCaptureSlot(1u, prev_d3d, meta_fn, prev_slot);
+  BuildNativeCaptureSlot(2u, cur_d3d, meta_fn, cur_slot);
+
+  PairScratch pair_scratch{};
+  CameraScratch cam_scratch{};
+  std::vector<DrawConsts> view_cur, view_prev;
+  std::vector<uint32_t> cur_partners;
+  NativePredictedPlan plan{};
+  BuildNativePredictedPlan(cur_slot, prev_slot, nullptr, {}, 1.0, pair_scratch, cam_scratch,
+                           view_cur, view_prev, cur_partners, plan);
+
+  CHECK(plan.status == StandDown::kNone);
+  CHECK(plan.draws[2].partner == 4u);
+  CHECK(plan.draws[3].partner == 3u);
+  CHECK(plan.draws[4].partner == 2u);
+  CHECK(plan.draws[5].partner == 6u);
+  CHECK(plan.draws[6].partner == 5u);
+
+  // Stationary P1 main leg (draw 3) and P1 Left boot (draw 6) must NOT move at t=0.75!
+  NativePredConstPatch patch{};
+  PatchDrawConstantsForFraction(0.75f, cur_d3d, cur_slot, prev_slot, plan, patch);
+  CHECK(patch.draw_override_offset[3] != UINT32_MAX);
+  CHECK(patch.draw_override_offset[6] != UINT32_MAX);
+  const float* p1_leg_75 =
+      patch.patched_const_pool.data() + patch.draw_override_offset[3] + 50u * 4u;
+  const float* p1_lboot_75 =
+      patch.patched_const_pool.data() + patch.draw_override_offset[6] + 50u * 4u;
+  for (int i = 0; i < 16; ++i) {
+    CHECK(std::fabs(p1_leg_75[i] - m_p1[i]) < 1e-5f);
+    CHECK(std::fabs(p1_lboot_75[i] - m_lboot[i]) < 1e-5f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1867,6 +2041,7 @@ int main() {
   TestBoolAwarePredRegCfProgram();
   TestSe3MathAndRigidBoneExtrapolation();
   TestFastKickSkinnedShinAndRigidBootStayGlued();
+  TestMirrorMatchAndPassIsolationPreventCrossPairing();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;
