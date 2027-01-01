@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <unordered_set>
 
+#include "doa4_streamer_mode.h"
+
 namespace doa4::jukebox {
 
 namespace {
@@ -21,11 +23,14 @@ bool IsSparringContext(const PlayContext& ctx) {
          ctx.cue_id == kCueSparring;
 }
 
-Resolution ResolveTrackResult(const TrackInfo* track, uint32_t cue_id) {
+Resolution ResolveTrackResult(const TrackInfo* track, const PlayContext& ctx) {
   if (!track || !track->available) {
     return {Resolution::Action::kKeepRetail, {}};
   }
-  if (MatchesDoa4Cue(*track, cue_id)) {
+  if (ctx.streamer_mode && doa4::streamer_mode::IsBlockedJukeboxTrackId(track->id)) {
+    return {Resolution::Action::kKeepRetail, {}};
+  }
+  if (MatchesDoa4Cue(*track, ctx.cue_id)) {
     return {Resolution::Action::kKeepRetail, {}};
   }
   return {Resolution::Action::kPlayHostTrack, track->id};
@@ -116,7 +121,7 @@ Resolution PlaylistEngine::ResolveSlot(const SlotConfig& slot, const PlayContext
       return DrawFromPlaylist(ctx, cfg, catalog, rng_seed_step);
     case SlotMode::kPinned: {
       if (slot.track_id.empty()) return {Resolution::Action::kKeepRetail, {}};
-      return ResolveTrackResult(catalog.FindById(slot.track_id), ctx.cue_id);
+      return ResolveTrackResult(catalog.FindById(slot.track_id), ctx);
     }
   }
   return {Resolution::Action::kKeepRetail, {}};
@@ -126,6 +131,9 @@ Resolution PlaylistEngine::DrawFromPlaylist(const PlayContext& ctx, const Config
                                             const Catalog& catalog, uint64_t rng_seed_step) {
   std::vector<const TrackInfo*> pool;
   for (const TrackInfo& t : catalog.AllTracks()) {
+    if (ctx.streamer_mode && doa4::streamer_mode::IsBlockedJukeboxTrackId(t.id)) {
+      continue;
+    }
     if (t.available && IsTrackEnabled(cfg, t)) {
       pool.push_back(&t);
     }
@@ -139,7 +147,7 @@ Resolution PlaylistEngine::DrawFromPlaylist(const PlayContext& ctx, const Config
   const TrackInfo* chosen = (cfg.play_order == PlayOrder::kShuffle)
                                 ? DrawShuffle(pool, rng_seed_step)
                                 : DrawInOrder(pool);
-  return ResolveTrackResult(chosen, ctx.cue_id);
+  return ResolveTrackResult(chosen, ctx);
 }
 
 const TrackInfo* PlaylistEngine::DrawInOrder(const std::vector<const TrackInfo*>& pool) {

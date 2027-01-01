@@ -147,6 +147,7 @@ struct MenuHost {
   std::function<bool()> rpo_in_room;
   std::function<void()> on_extra_costume_toggled;
   std::function<void()> on_random_select_accessories_toggled;
+  std::function<void(bool)> on_streamer_mode_toggled;
   tweaks::ProtectFn protect;
   // DOAX2 swimsuits: the import's one-line status, and each suit not loaded with why.
   std::string suits_summary;

@@ -371,6 +371,8 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "doa4_player_name",
                                               // host-only music (BGM) mute toggle beside Volume; never carried
                                               "doa4_mute_music",
+                                              // host-only Extras toggle silencing DOA4's copyrighted Aerosmith tracks; never carried
+                                              "doa4_streamer_mode",
                                               // host-only Extras toggle for Story Mode random CPU costumes; never carried
                                               "doa4_story_random_cpu_costumes",
                                               // host-only Friends tab toast notification toggles; never carried

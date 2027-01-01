@@ -1070,6 +1070,139 @@ void TestXwbGaplessHelpers() {
   }
 }
 
+bool WriteMinimalXwbV23ForRuntime(const fs::path& path, uint32_t entry_count) {
+  std::error_code ec;
+  fs::create_directories(path.parent_path(), ec);
+  constexpr uint32_t kBankDataOff = 0x30u;
+  constexpr uint32_t kBankDataLen = 96u;
+  constexpr uint32_t kEntrySize = 24u;
+  const uint32_t entry_meta_off = kBankDataOff + kBankDataLen;
+  const uint32_t entry_meta_len = entry_count * kEntrySize;
+  const uint32_t data_off = (entry_meta_off + entry_meta_len + 0xFFFu) & ~0xFFFu;
+  constexpr uint32_t kDataLen = 4096u;
+  std::vector<uint8_t> buf(data_off + kDataLen, 0u);
+  buf[0] = 'D';
+  buf[1] = 'N';
+  buf[2] = 'B';
+  buf[3] = 'W';
+  WriteBe32(buf, 4, 23u);
+  WriteBe32(buf, 8, kBankDataOff);
+  WriteBe32(buf, 12, kBankDataLen);
+  WriteBe32(buf, 16, entry_meta_off);
+  WriteBe32(buf, 20, entry_meta_len);
+  WriteBe32(buf, 40, data_off);
+  WriteBe32(buf, 44, kDataLen);
+  WriteBe32(buf, kBankDataOff, 1u);
+  WriteBe32(buf, kBankDataOff + 4, entry_count);
+  WriteBe32(buf, kBankDataOff + 72, kEntrySize);
+  for (uint32_t i = 0; i < entry_count; ++i) {
+    const size_t eo = entry_meta_off + size_t(i) * kEntrySize;
+    WriteBe32(buf, eo + 0, 48000u << 4);
+    WriteBe32(buf, eo + 4, 1u | (2u << 1) | (48000u << 4));
+    WriteBe32(buf, eo + 12, kDataLen);
+  }
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out) return false;
+  out.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+  return bool(out);
+}
+
+void TestRuntimeStreamerModeLiveToggleAndPreview(const fs::path& tmp) {
+  const fs::path root = tmp / "streamer_mode_rt";
+  const fs::path game_root = root / "game";
+  const fs::path user_data = root / "user";
+  const fs::path doa2u_dir = user_data / "jukebox" / "doa2u";
+  fs::create_directories(doa2u_dir);
+
+  CHECK(WriteMinimalXwbV23ForRuntime(game_root / "SOUND" / "bgm_stream.xwb", 86u));
+  const fs::path wav_dreamon = doa2u_dir / "dreamon.wav";
+  WriteConstantPcm16Wav(wav_dreamon, 48000u, 9600u, 11000, 11000);
+  TrackInfo t_dreamon = MakeWavTrack(Game::kDoa2u, "doa2u:dreamon", wav_dreamon, 0.5f);
+  CHECK(WriteGameManifest(doa2u_dir / "manifest.json", Game::kDoa2u, {t_dreamon}));
+
+  FakeAudioSystem fake_audio;
+  Runtime runtime;
+  runtime.Initialize(game_root, user_data, &fake_audio);
+  CHECK(!runtime.IsStreamerMode());
+
+  // 1. Live toggle ON while previewing doa4:bgm_eat with has_last_guest_ctx_ == false.
+  CHECK(runtime.StartPreview("doa4:bgm_eat"));
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa4:bgm_eat");
+  runtime.SetStreamerMode(true);
+  CHECK(runtime.IsStreamerMode());
+  CHECK(!runtime.NowPlaying().has_value());
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+
+  // 2. With Streamer Mode ON, DOA4 Aerosmith previews are rejected synchronously;
+  // safe DOA4 tracks and non-DOA4 tracks still preview and stay playing across SetStreamerMode(true).
+  CHECK(!runtime.StartPreview("doa4:bgm_eat"));
+  CHECK(!runtime.NowPlaying().has_value());
+  CHECK(!runtime.StartPreview("doa4:bgm_amazing"));
+  CHECK(!runtime.NowPlaying().has_value());
+
+  CHECK(runtime.StartPreview("doa4:bgm_kas"));
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa4:bgm_kas");
+  runtime.SetStreamerMode(true);
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa4:bgm_kas");
+  CHECK(runtime.IsHostTrackActive());
+  runtime.StopPreviewAndRestoreMenu();
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+
+  CHECK(runtime.StartPreview("doa2u:dreamon"));
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa2u:dreamon");
+  runtime.SetStreamerMode(true);
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa2u:dreamon");
+  CHECK(runtime.IsHostTrackActive());
+  runtime.StopPreviewAndRestoreMenu();
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+
+  // 3. Active non-preview pinned doa4:bgm_eat on Main Menu: suppressed while ON,
+  // and falls back to retail immediately when toggled ON mid-track.
+  Config cfg = runtime.GetConfig();
+  cfg.menu_slot = SlotConfig{SlotMode::kPinned, "doa4:bgm_eat"};
+  CHECK(runtime.UpdateConfig(cfg, true));
+  runtime.OnGuestPlayBgm(kCueMainMenu, 0u, 0u, false);
+  CHECK(!runtime.NowPlaying().has_value());
+
+  runtime.SetStreamerMode(false);
+  CHECK(!runtime.IsStreamerMode());
+  runtime.OnGuestPlayBgm(kCueMainMenu, 0u, 0u, false);
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa4:bgm_eat");
+  runtime.SetStreamerMode(true);
+  CHECK(!runtime.NowPlaying().has_value());
+  CHECK(WaitUntil([&] { return !runtime.IsHostTrackActive(); }));
+
+  // 4. Active non-preview mixed playlist {doa4:bgm_eat, doa2u:dreamon}: toggling ON
+  // mid-track immediately advances to the safe track instead of stopping dead.
+  cfg = runtime.GetConfig();
+  cfg.preset = Preset::kPlaylist1;
+  cfg.play_order = PlayOrder::kInOrder;
+  cfg.custom_playlists[0].tracks = {"doa4:bgm_eat", "doa2u:dreamon"};
+  cfg.menu_slot = SlotConfig{SlotMode::kPlaylist, {}};
+  CHECK(runtime.UpdateConfig(cfg, true));
+  runtime.SetStreamerMode(false);
+  runtime.OnGuestPlayBgm(kCueMainMenu, 0u, 0u, false);
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa4:bgm_eat");
+  runtime.SetStreamerMode(true);
+  CHECK(runtime.NowPlaying().has_value());
+  CHECK(runtime.NowPlaying()->track_id == "doa2u:dreamon");
+  CHECK(WaitUntil([&] { return runtime.IsHostTrackActive(); }));
+
+  runtime.Shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -1087,6 +1220,7 @@ int main() {
   TestSplitOversizedXma1Packet();
   TestXwbGaplessHelpers();
   TestOpusPlaybackAndTiming(tmp);
+  TestRuntimeStreamerModeLiveToggleAndPreview(tmp);
 
   fs::remove_all(tmp, ec);
 

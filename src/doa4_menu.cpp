@@ -270,6 +270,9 @@ constexpr const char* kHideDuplicateCostumesLabel = "Hide duplicate imported cos
 constexpr const char* kHideDuplicateCostumesNote =
     "(Shows an outfit you have from several games once, keeping DOA4 > DOAX2 > DOA2U > DOA3; "
     "DOA4 outfits hide their copies even while locked)";
+constexpr const char* kStreamerModeLabel = "Streamer mode";
+constexpr const char* kStreamerModeNote =
+    "(Silences DOA4's copyrighted Aerosmith songs: Eat the Rich, Amazing, Helena's ending, and the US commercial)";
 constexpr const char* kStoryRandomCpuCostumesLabel = "Random CPU costumes in Story Mode";
 constexpr const char* kStoryRandomCpuCostumesNote =
     "CPUs use all installed costumes, variants, and Alpha-152 custom colours. Some costumes may glitch during "
@@ -1494,6 +1497,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(text("Waiting for the game to save..."));
   w.push_back(toggle("Vanilla DoA4 content only"));  // kVanillaNote beside it is wrapped: not measured
   w.push_back(toggle(kHideDuplicateCostumesLabel));  // kHideDuplicateCostumesNote beside it is wrapped: not measured
+  w.push_back(toggle(kStreamerModeLabel));  // kStreamerModeNote beside it is wrapped: not measured
   w.push_back(toggle(kStoryRandomCpuCostumesLabel));  // kStoryRandomCpuCostumesNote below it is wrapped: not measured
   w.push_back(toggle(kRandomSelectAccessoriesLabel));  // kRandomSelectAccessoriesNote below it is wrapped: not measured
   w.push_back(row({text(kMottoLabel), display::MenuPx(kMottoFieldWidth, ImGui::GetFontSize()),
@@ -2867,6 +2871,25 @@ void MenuDialog::DrawExtrasTab() {
         ImGui::TextColored(kErrorColor, "%s", warning);
       }
     }
+  }
+  {
+    // Host-only live audio toggle (like doa4_mute_music): stays enabled in online sessions and uses
+    // SetPresentationSetting so it updates in memory without touching dead_or_alive_4.toml during a session (R60).
+    const bool locked = SessionLocked();
+    bool streamer_mode = rex::cvar::Query<bool>("doa4_streamer_mode");
+    if (ImGui::Checkbox(kStreamerModeLabel, &streamer_mode)) {
+      if (SetPresentationSetting("doa4_streamer_mode", streamer_mode ? "true" : "false", false)) {
+        if (locked) {
+          REXLOG_INFO("[doa4][UI] doa4_streamer_mode = {} (this session only, not saved)", streamer_mode);
+        }
+        if (host_.on_streamer_mode_toggled) host_.on_streamer_mode_toggled(streamer_mode);
+      }
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s", kStreamerModeNote);
+    ImGui::PopStyleColor();
+    if (locked) ImGui::TextColored(kNoteColor, "%s", kFollowSpeedSessionNote);
   }
 
   if (ImGui::CollapsingHeader("Overlays", ImGuiTreeNodeFlags_DefaultOpen)) {
