@@ -4287,15 +4287,21 @@ def test_pgo_np_build_wiring(root):
 
 
 def check_no_v3_build_route():
-    """No build route may name the AVX2 CPU level; the sole exemption is tests/host/suitconv_fp_control.cpp."""
+    """No build route may name the AVX2 CPU level outside the narrow runtime-CPUID-gated exemptions."""
     needle = "x86-64-v" + "3"  # built at run time so this file does not match itself
     r = subprocess.run(["git", "grep", "-n", "-I", needle, "--", ".", ":!thirdparty", ":!generated"],
                        cwd=REPO, capture_output=True, text=True)
     # git grep exits 0 (hits) or 1 (none); anything else, or any stderr, means the search did not run
     check(r.returncode in (0, 1) and not r.stderr.strip(), f"git grep ran: rc {r.returncode}, stderr {r.stderr.strip()!r}")
     # one table: file -> text a hit must hold to be exempt (None: every hit in the file).
-    # suitconv_fp_control.cpp is the FMA control (dev PC only).
-    exempt = {"tests/host/suitconv_fp_control.cpp": None}
+    # suitconv_fp_control.cpp is the FMA control (dev PC only); doa4_fpu_v3.cpp is the
+    # runtime-CPUID-gated AVX2+FMA dispatch TU and its host test.
+    exempt = {
+        "CMakeLists.txt": "src/doa4_fpu_v3.cpp",
+        "src/doa4_fpu_v3.cpp": None,
+        "tests/host/run_doa4_fpu_dispatch_test.bat": "doa4_fpu_v3.cpp",
+        "tests/host/suitconv_fp_control.cpp": None,
+    }
 
     def is_exempt(line):
         path, _, rest = line.partition(":")
@@ -6770,6 +6776,8 @@ def test_ci_shard_ninja(root):
     check(mod.norm_path("/home/runner/work/build/foo.h") == "/home/runner/work/build/foo.h",
           "ci_shard_ninja: norm_path preserves leading slash on POSIX absolute paths")
     check(mod.norm_path("./sub/a.o") == "sub/a.o", "ci_shard_ninja: norm_path strips leading ./")
+    check(mod.classify_output("CMakeFiles/doa4_fpu_dispatch.dir/src/doa4_fpu_v3.cpp.obj") == "host",
+          "ci_shard_ninja: doa4_fpu_dispatch compiles in host shard")
     for bad in ("unknown", "host-0of2", "host-3of2", "host-1of0"):
         got = None
         try:

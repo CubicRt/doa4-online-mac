@@ -97,7 +97,9 @@ void SetFlush(bool nj) {
 
 int main() {
   uint64_t fails = 0;
+  int checks = 0;
   auto require = [&](bool cond, const char* msg) {
+    ++checks;
     if (!cond) {
       std::printf("FAIL: %s\n", msg);
       ++fails;
@@ -137,6 +139,7 @@ int main() {
   // 2. Exhaustive bit-exact verification in exact mode (v3 + v2 + live dispatch table).
   doa4::fpu_mode::SetExact(true);
   auto check = [&](const char* name, simde__m128 got, simde__m128 ref, bool nj) {
+    ++checks;
     if (!VecEq(got, ref)) {
       if (fails < 10) {
         uint32_t ug[4], ur[4];
@@ -182,7 +185,7 @@ int main() {
   doa4::fpu_mode::SetExact(false);
   require(!doa4::fpu_mode::IsExact(), "final SetExact(false) restores fast mode");
 
-  std::printf("doa4_fpu_dispatch_host_test: backend=%s checks=1000007 fails=%llu\n",
-              doa4::fpu_mode::ExactBackendName(), static_cast<unsigned long long>(fails));
+  std::printf("doa4_fpu_dispatch: backend=%s\n", doa4::fpu_mode::ExactBackendName());
+  std::printf("%s: %d checks, %d failures\n", fails ? "FAILED" : "PASSED", checks, static_cast<int>(fails));
   return fails == 0 ? 0 : 1;
 }

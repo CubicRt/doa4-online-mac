@@ -9,12 +9,12 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_fpu_dispatch_test"
 if not exist "%OUT%" mkdir "%OUT%"
 set "INC=-I%REXSDK_DIR%\include -I%REXSDK_DIR%\thirdparty\simde -I%REXSDK_DIR%\thirdparty\simde\simde -I%~dp0..\..\src"
-clang++ -std=c++23 -O3 -march=x86-64-v3 -ffp-contract=off -fno-math-errno -fno-async-exceptions %INC% -c "%~dp0..\..\src\doa4_fpu_v3.cpp" -o "%OUT%\v3.obj"
+clang-cl /nologo /std:c++latest /EHsc /O2 /clang:-march=x86-64-v3 /clang:-ffp-contract=off /clang:-fno-math-errno /clang:-fno-async-exceptions %INC% /c "%~dp0..\..\src\doa4_fpu_v3.cpp" /Fo"%OUT%\v3.obj"
 if errorlevel 1 exit /b 1
-clang++ -std=c++23 -O3 -march=x86-64-v2 -ffp-contract=off -fno-math-errno -fno-async-exceptions %INC% -c "%~dp0..\..\src\doa4_fpu_v2.cpp" -o "%OUT%\v2.obj"
+clang-cl /nologo /std:c++latest /EHsc /O2 /clang:-march=x86-64-v2 /clang:-ffp-contract=off /clang:-fno-math-errno /clang:-fno-async-exceptions %INC% /c "%~dp0..\..\src\doa4_fpu_v2.cpp" /Fo"%OUT%\v2.obj"
 if errorlevel 1 exit /b 1
-clang++ -std=c++23 -O3 -march=x86-64-v2 -ffp-contract=off -fno-math-errno -fno-async-exceptions %INC% -c "%~dp0..\..\src\doa4_fpu_dispatch.cpp" -o "%OUT%\disp.obj"
+clang-cl /nologo /std:c++latest /EHsc /O2 /clang:-march=x86-64-v2 /clang:-ffp-contract=off /clang:-fno-math-errno /clang:-fno-async-exceptions %INC% /c "%~dp0..\..\src\doa4_fpu_dispatch.cpp" /Fo"%OUT%\disp.obj"
 if errorlevel 1 exit /b 1
-clang++ -std=c++23 -O3 -march=x86-64-v2 -ffp-contract=off -fno-math-errno %INC% "%~dp0doa4_fpu_dispatch_host_test.cpp" "%OUT%\v3.obj" "%OUT%\v2.obj" "%OUT%\disp.obj" -o "%OUT%\doa4_fpu_dispatch_host_test.exe"
+clang-cl /nologo /std:c++latest /EHsc /O2 /clang:-march=x86-64-v2 /clang:-ffp-contract=off /clang:-fno-math-errno %INC% "%~dp0doa4_fpu_dispatch_host_test.cpp" "%OUT%\v3.obj" "%OUT%\v2.obj" "%OUT%\disp.obj" /Fo"%OUT%\\" /Fe"%OUT%\doa4_fpu_dispatch_host_test.exe"
 if errorlevel 1 exit /b 1
 "%OUT%\doa4_fpu_dispatch_host_test.exe"
