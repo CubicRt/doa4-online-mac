@@ -1350,6 +1350,7 @@ void Doa4NativeGraphicsDriver::ResetUnlockedStateOnUiThread() noexcept {
   active_rt_scan_.Clear();
   pred_const_patch_.Clear();
   budget_guard_.Reset();
+  ui_seen_rollback_epoch_ = rollback_epoch_.load(std::memory_order_acquire);
   scene_span_ = {};
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
   pred_swap_counter_ = 0u;
@@ -1437,6 +1438,7 @@ void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_ra
   active_rt_scan_.Clear();
   pred_const_patch_.Clear();
   budget_guard_.Reset();
+  ui_seen_rollback_epoch_ = rollback_epoch_.load(std::memory_order_acquire);
   scene_span_ = {};
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
   last_present_was_predicted_ = false;
@@ -1822,6 +1824,11 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   }
   if (!was_window_active_ && now_active) {
     force_present_ = true;
+    // Clear any unfocused/background DWM throttle history immediately upon regaining focus so
+    // foreground >60 FPS resumes on the very next tick without cooldown hangover.
+    if (applied_unlocked_rate_ != 60) {
+      budget_guard_.Reset();
+    }
   }
   was_window_active_ = now_active;
 
@@ -2321,7 +2328,10 @@ void Doa4NativeGraphicsDriver::EndPresent() {
     ++uf_presented_;
     ++pred_next_slot_;
     if (pred_schedule_active_) {
-      if (pred_next_slot_ < pred_extra_count_) {
+      if (rollback_epoch_.load(std::memory_order_acquire) != ui_seen_rollback_epoch_) {
+        ClearPredictedSchedule(false);
+        pacer_.Disarm();
+      } else if (pred_next_slot_ < pred_extra_count_) {
         pacer_.Arm(PredictedSlotTargetNs(pred_real_anchor_ns_, pred_next_slot_, pred_extra_count_));
       } else {
         ClearPredictedSchedule(true);
@@ -2361,7 +2371,8 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   present_count_.fetch_add(1, std::memory_order_relaxed);
 
   // Latency Invariant #3: prediction preparation runs strictly after real-frame GPU submission.
-  if (run_prepare) {
+  if (run_prepare &&
+      rollback_epoch_.load(std::memory_order_acquire) == ui_seen_rollback_epoch_) {
     PreparePredictionAfterRealPresent(real_present_submit_ns);
   }
 }
