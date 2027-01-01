@@ -58,6 +58,8 @@ static const char *const k_drives[] = {
 };
 #define D4_NUM_DRIVES 5
 
+static CRITICAL_SECTION s_log_cs;
+static volatile LONG    s_log_cs_ready = 0;
 static int   s_write_drive = -1;
 static char  s_log_path[96];
 static DWORD s_log_pos = 0;
@@ -125,6 +127,12 @@ static int write_file_drive(int drive_idx, const char *name, const d4_u8 *data, 
 int d4_360_storage_init(void)
 {
     int i;
+    int ok = 0;
+    if (!s_log_cs_ready) {
+        InitializeCriticalSection(&s_log_cs);
+        InterlockedExchange(&s_log_cs_ready, 1);
+    }
+    EnterCriticalSection(&s_log_cs);
     s_write_drive = -1;
     s_log_path[0] = '\0';
     s_log_pos = 0;
@@ -136,14 +144,19 @@ int d4_360_storage_init(void)
         if (raw_open(s_log_path, GENERIC_WRITE, 5 /* FILE_OVERWRITE_IF */, &h) >= 0) {
             NtClose(h);
             s_write_drive = i;
-            return 1;
+            ok = 1;
+            break;
         }
     }
-    s_log_path[0] = '\0';
-    return 0;
+    if (!ok) {
+        s_log_path[0] = '\0';
+    }
+    LeaveCriticalSection(&s_log_cs);
+    return ok;
 }
 
-void d4_360_log_flush(void)
+/* Must be called with s_log_cs held (strict leaf lock: never acquires g_d4_cs). */
+static void log_flush_locked(void)
 {
     HANDLE h;
     D4_IOSB io;
@@ -160,12 +173,20 @@ void d4_360_log_flush(void)
     s_log_buf_len = 0;
 }
 
+void d4_360_log_flush(void)
+{
+    if (!s_log_cs_ready) return;
+    EnterCriticalSection(&s_log_cs);
+    log_flush_locked();
+    LeaveCriticalSection(&s_log_cs);
+}
+
 void d4_360_log(const char *fmt, ...)
 {
     char line[384];
     va_list ap;
     int n, pfx;
-    if (!s_log_path[0]) return;
+    if (!s_log_cs_ready) return;
     pfx = _snprintf(line, sizeof line - 4, "[%08u] ", (unsigned)GetTickCount());
     if (pfx < 0) pfx = 0;
     va_start(ap, fmt);
@@ -176,18 +197,23 @@ void d4_360_log(const char *fmt, ...)
     line[n++] = '\n';
     line[n] = '\0';
 
-    if (s_log_buf_len + (DWORD)n > sizeof s_log_buf) {
-        d4_360_log_flush();
+    EnterCriticalSection(&s_log_cs);
+    if (s_log_path[0]) {
+        if (s_log_buf_len + (DWORD)n > sizeof s_log_buf) {
+            log_flush_locked();
+        }
+        if ((DWORD)n <= sizeof s_log_buf) {
+            memcpy(s_log_buf + s_log_buf_len, line, (DWORD)n);
+            s_log_buf_len += (DWORD)n;
+        }
+        log_flush_locked();
     }
-    if ((DWORD)n <= sizeof s_log_buf) {
-        memcpy(s_log_buf + s_log_buf_len, line, (DWORD)n);
-        s_log_buf_len += (DWORD)n;
-    }
-    d4_360_log_flush();
+    LeaveCriticalSection(&s_log_cs);
 }
 
 /* ---- Config (built-in defaults + optional d4ro_360.ini), Profile Gamertag, & Identity ---- */
-typedef DWORD (*D4XamUserGetNameFn)(DWORD user, char *buf, DWORD len);
+static int    s_profile_tag_loaded = 0;
+static d4_u32 s_last_tag_poll_ms = 0u;
 
 int d4_360_load_config(D4IniConfig *out)
 {
@@ -205,20 +231,44 @@ int d4_360_load_config(D4IniConfig *out)
     return out->server_host[0] != '\0' && out->has_server_pub;
 }
 
-/* Reads the signed-in user-0 Xbox 360 profile gamertag via DOA4's unhooked
- * XamUserGetName import thunk. Must be called BEFORE d4_360_hooks_install().
+/* Reads the signed-in user-0 Xbox 360 profile gamertag safely both before and
+ * after d4_360_hooks_install() via d4_360_read_live_profile_gamertag().
  */
 int d4_360_read_console_gamertag(char *out, size_t cap)
 {
-    D4XamUserGetNameFn fn = (D4XamUserGetNameFn)D4_IMP_XamUserGetName;
-    if (!out || cap < 2u) return 0;
-    memset(out, 0, cap);
-    if (fn(0u, out, (DWORD)cap) != 0u) {
-        out[0] = '\0';
-        return 0;
+    return d4_360_read_live_profile_gamertag(out, cap);
+}
+
+/* Queries the live console profile gamertag when no custom .ini gamertag is set
+ * and a signed-in profile name has not been loaded yet. Returns 1 if a live
+ * profile gamertag was read; sets *changed_out = 1 if it replaced the current tag.
+ */
+int d4_360_refresh_profile_gamertag(int *changed_out)
+{
+    char raw_tag[64];
+    char clean_tag[D4_MAX_NAME + 1];
+    int changed = 0;
+
+    if (changed_out) *changed_out = 0;
+    if (g_d4_cfg.has_custom_gamertag || s_profile_tag_loaded) return 0;
+    if (!d4_360_read_live_profile_gamertag(raw_tag, sizeof raw_tag)) return 0;
+
+    d4_sanitize_gamertag(raw_tag, clean_tag);
+    s_profile_tag_loaded = 1;
+
+    EnterCriticalSection(&g_d4_cs);
+    if (strcmp(g_d4_cfg.gamertag, clean_tag) != 0) {
+        changed = 1;
     }
-    out[cap - 1u] = '\0';
-    return out[0] != '\0';
+    strncpy(g_d4_cfg.gamertag, clean_tag, D4_MAX_NAME);
+    g_d4_cfg.gamertag[D4_MAX_NAME] = '\0';
+    strncpy(g_d4_proto.cfg.name, clean_tag, D4_MAX_NAME);
+    g_d4_proto.cfg.name[D4_MAX_NAME] = '\0';
+    LeaveCriticalSection(&g_d4_cs);
+
+    if (changed_out) *changed_out = changed;
+    d4_360_log("console profile gamertag: '%s'", clean_tag);
+    return 1;
 }
 
 int d4_360_rand_bytes(void *ctx, d4_u8 *buf, size_t len)
@@ -271,6 +321,7 @@ static NetVarFn      s_xTitleXnAddr;
 static SOCKET             s_tcp_sock = INVALID_SOCKET;
 static SOCKET             s_udp_sock = INVALID_SOCKET;
 static int                s_tcp_connected = 0;
+static int                s_tcp_tried_once = 0;
 static d4_u32             s_tcp_last_try_ms = 0;
 static d4_u32             s_tcp_retry_ms = 3000u;
 static int                s_tcp_reconnect_halted = 0;
@@ -431,14 +482,17 @@ int d4_360_net_init(void)
     memset(&xn, 0, sizeof xn);
     s_xTitleXnAddr(D4_CALLER, &xn);
 
-    if (!resolve_server_ip(g_d4_cfg.server_host, &s_srv_ip_be)) {
-        d4_360_log("net_init: DNS resolve failed for '%s'", g_d4_cfg.server_host);
-        return 0;
+    s_srv_ip_be = 0u;
+    if (resolve_server_ip(g_d4_cfg.server_host, &s_srv_ip_be)) {
+        d4_360_log("net_init: resolved server %u.%u.%u.%u:%u",
+                   (s_srv_ip_be >> 24) & 0xFFu, (s_srv_ip_be >> 16) & 0xFFu,
+                   (s_srv_ip_be >> 8) & 0xFFu, s_srv_ip_be & 0xFFu,
+                   (unsigned)g_d4_cfg.server_port);
+    } else {
+        s_srv_ip_be = 0u;
+        d4_360_log("net_init: initial DNS resolve failed for '%s'; will retry in network loop",
+                   g_d4_cfg.server_host);
     }
-    d4_360_log("net_init: resolved server %u.%u.%u.%u:%u",
-               (s_srv_ip_be >> 24) & 0xFFu, (s_srv_ip_be >> 16) & 0xFFu,
-               (s_srv_ip_be >> 8) & 0xFFu, s_srv_ip_be & 0xFFu,
-               (unsigned)g_d4_cfg.server_port);
 
     s_udp_sock = (SOCKET)s_xSocket(D4_CALLER, AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s_udp_sock == INVALID_SOCKET) {
@@ -463,6 +517,8 @@ void d4_360_net_shutdown(void)
     if (s_tcp_sock != INVALID_SOCKET) { s_xClose(D4_CALLER, s_tcp_sock); s_tcp_sock = INVALID_SOCKET; }
     if (s_udp_sock != INVALID_SOCKET) { s_xClose(D4_CALLER, s_udp_sock); s_udp_sock = INVALID_SOCKET; }
     s_tcp_connected = 0;
+    s_srv_ip_be = 0u;
+    s_srv_udp_addr.sin_addr.s_addr = 0u;
 }
 
 int d4_360_tcp_send_cb(void *ctx, const d4_u8 *buf, size_t len)
@@ -482,7 +538,8 @@ int d4_360_tcp_send_cb(void *ctx, const d4_u8 *buf, size_t len)
 int d4_360_udp_send_cb(void *ctx, const d4_u8 *buf, size_t len)
 {
     (void)ctx;
-    if (s_udp_sock == INVALID_SOCKET) return 0;
+    if (s_udp_sock == INVALID_SOCKET || s_srv_ip_be == 0u) return 0;
+    s_srv_udp_addr.sin_addr.s_addr = s_srv_ip_be;
     if (g_d4_proto.udp_port != 0u) {
         s_srv_udp_addr.sin_port = g_d4_proto.udp_port;
     }
@@ -502,6 +559,8 @@ static void close_tcp_and_notify(const char *why)
         s_tcp_sock = INVALID_SOCKET;
     }
     s_tcp_connected = 0;
+    s_srv_ip_be = 0u;
+    s_srv_udp_addr.sin_addr.s_addr = 0u;
     InterlockedExchange(&g_d4_online_ready, 0);
     d4_proto_on_tcp_disconnected(&g_d4_proto, why);
     d4_360_log("tcp closed: %s", why);
@@ -513,32 +572,80 @@ void d4_360_net_step(void)
     d4_u8 buf[2048];
     int n;
 
-    /* 1. Maintain TCP connection (with refusal backoff / halt on RefuseBuild or RefuseBanned) */
+    /* 0. If user signed in manually post-boot while connected outside a room, update Gamertag and re-signin */
+    if (s_tcp_sock != INVALID_SOCKET && s_tcp_connected &&
+        !g_d4_cfg.has_custom_gamertag && !s_profile_tag_loaded &&
+        (s_last_tag_poll_ms == 0u || (d4_u32)(now - s_last_tag_poll_ms) >= 1000u)) {
+        int tag_changed = 0;
+        s_last_tag_poll_ms = now;
+        if (d4_360_refresh_profile_gamertag(&tag_changed) && tag_changed) {
+            int can_bounce = 0;
+            EnterCriticalSection(&g_d4_cs);
+            if (g_d4_proto.tcp_state == D4_TCP_READY &&
+                !g_d4_proto.has_room &&
+                !g_d4_proto.req_create.pending &&
+                !g_d4_proto.req_join.pending &&
+                !g_d4_proto.req_search.pending) {
+                can_bounce = 1;
+                close_tcp_and_notify("profile_gamertag_updated");
+            }
+            LeaveCriticalSection(&g_d4_cs);
+            if (can_bounce) {
+                s_tcp_tried_once = 0;
+                s_tcp_last_try_ms = 0u;
+                s_tcp_retry_ms = d4_reconnect_backoff_ms(0u);
+            }
+        }
+    }
+
+    /* 1. Maintain TCP connection (with DNS retry/re-resolve and refusal backoff/halt) */
     if (s_tcp_sock == INVALID_SOCKET && !s_tcp_reconnect_halted) {
-        if (s_tcp_last_try_ms == 0u || (d4_u32)(now - s_tcp_last_try_ms) >= s_tcp_retry_ms) {
-            SOCKET s;
-            BOOL yes = TRUE;
-            u_long nb = 1;
-            struct sockaddr_in dst;
+        if (!s_tcp_tried_once || (d4_u32)(now - s_tcp_last_try_ms) >= s_tcp_retry_ms) {
+            s_tcp_tried_once = 1;
             s_tcp_last_try_ms = now;
-            s = (SOCKET)s_xSocket(D4_CALLER, AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            if (s != INVALID_SOCKET) {
-                s_xSetOpt(D4_CALLER, s, SOL_SOCKET, 0x5801, &yes, 4);
-                memset(&dst, 0, sizeof dst);
-                dst.sin_family = AF_INET;
-                dst.sin_addr.s_addr = s_srv_ip_be;
-                dst.sin_port = g_d4_cfg.server_port;
-                if (s_xConnect(D4_CALLER, s, &dst, sizeof dst) == 0) {
-                    s_xIoctl(D4_CALLER, s, FIONBIO, &nb);
-                    s_tcp_sock = s;
-                    s_tcp_connected = 1;
-                    EnterCriticalSection(&g_d4_cs);
-                    d4_proto_on_tcp_connected(&g_d4_proto);
-                    LeaveCriticalSection(&g_d4_cs);
-                    d4_360_log("tcp connected, HELLO queued");
+            if (s_srv_ip_be == 0u) {
+                if (resolve_server_ip(g_d4_cfg.server_host, &s_srv_ip_be)) {
+                    s_srv_udp_addr.sin_addr.s_addr = s_srv_ip_be;
+                    d4_360_log("net_step: resolved server %u.%u.%u.%u:%u",
+                               (s_srv_ip_be >> 24) & 0xFFu, (s_srv_ip_be >> 16) & 0xFFu,
+                               (s_srv_ip_be >> 8) & 0xFFu, s_srv_ip_be & 0xFFu,
+                               (unsigned)g_d4_cfg.server_port);
                 } else {
-                    d4_360_log("tcp connect failed err=%d", s_xError(D4_CALLER));
-                    s_xClose(D4_CALLER, s);
+                    s_srv_ip_be = 0u;
+                    s_srv_udp_addr.sin_addr.s_addr = 0u;
+                    s_tcp_last_try_ms = (d4_u32)GetTickCount();
+                    d4_360_log("net_step: DNS resolve failed for '%s', retrying in %u ms",
+                               g_d4_cfg.server_host, (unsigned)s_tcp_retry_ms);
+                }
+            }
+            if (s_srv_ip_be != 0u) {
+                SOCKET s;
+                BOOL yes = TRUE;
+                u_long nb = 1;
+                struct sockaddr_in dst;
+                d4_360_refresh_profile_gamertag(NULL);
+                s = (SOCKET)s_xSocket(D4_CALLER, AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s != INVALID_SOCKET) {
+                    s_xSetOpt(D4_CALLER, s, SOL_SOCKET, 0x5801, &yes, 4);
+                    memset(&dst, 0, sizeof dst);
+                    dst.sin_family = AF_INET;
+                    dst.sin_addr.s_addr = s_srv_ip_be;
+                    dst.sin_port = g_d4_cfg.server_port;
+                    if (s_xConnect(D4_CALLER, s, &dst, sizeof dst) == 0) {
+                        s_xIoctl(D4_CALLER, s, FIONBIO, &nb);
+                        s_tcp_sock = s;
+                        s_tcp_connected = 1;
+                        EnterCriticalSection(&g_d4_cs);
+                        d4_proto_on_tcp_connected(&g_d4_proto);
+                        LeaveCriticalSection(&g_d4_cs);
+                        d4_360_log("tcp connected, HELLO queued");
+                    } else {
+                        d4_360_log("tcp connect failed err=%d", s_xError(D4_CALLER));
+                        s_xClose(D4_CALLER, s);
+                        s_srv_ip_be = 0u;
+                        s_srv_udp_addr.sin_addr.s_addr = 0u;
+                        s_tcp_last_try_ms = (d4_u32)GetTickCount();
+                    }
                 }
             }
         }
@@ -637,7 +744,7 @@ void d4_360_net_step(void)
             int slen = (int)sizeof src;
             n = s_xRecvFrom(D4_CALLER, s_udp_sock, buf, (int)sizeof buf, 0, &src, &slen);
             if (n > 0) {
-                if (src.sin_addr.s_addr == s_srv_ip_be) {
+                if (s_srv_ip_be != 0u && src.sin_addr.s_addr == s_srv_ip_be) {
                     EnterCriticalSection(&g_d4_cs);
                     d4_proto_on_udp_datagram(&g_d4_proto, buf, (size_t)n);
                     LeaveCriticalSection(&g_d4_cs);

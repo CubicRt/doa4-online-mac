@@ -1,9 +1,10 @@
-/* DOA4 Crossplay Step 2 - Standalone Xbox 360 Rev 1 Crossplay Plugin Entry Point.
+/* DOA4 Crossplay Step 3 - Standalone Xbox 360 Rev 1 Crossplay Plugin Entry Point.
  * Plain C89 for VS2010 Xbox 360 XDK (/TC).
  *
  * Load as a standalone title DLL via patched Rev 1 default.xex (NO doa4mods loaded).
- * Connects to DOA4 Online (D4RO protocol 3 + D4RM UDP relay) for private vanilla 1v1
- * PC <-> Xbox 360 crossplay with delay-based lockstep and live 0xFFB4 desync checks.
+ * Connects to DOA4 Online (D4RO protocol 3 + D4RM UDP relay) for vanilla PC <-> Xbox 360
+ * crossplay with delay-based lockstep, all 17 retail stages, host migration, unranked
+ * match attestation, and live 0xFFB4 desync checks.
  */
 #include "d4ro_360_internal.h"
 #include <stdio.h>
@@ -70,16 +71,12 @@ static DWORD WINAPI d4_worker_thread(LPVOID param)
     }
 
     /* Auto-read signed-in console profile Gamertag via unhooked XamUserGetName
-     * BEFORE d4_proto_init and BEFORE d4_360_hooks_install(), unless overridden in .ini.
+     * before hooks install (and re-checked via Tramp_XamUserGetName in d4_360_net_step()
+     * if the user signs in manually after launch), unless overridden in d4ro_360.ini.
      */
-    if (!g_d4_cfg.has_custom_gamertag) {
-        char raw_tag[64];
-        if (d4_360_read_console_gamertag(raw_tag, sizeof raw_tag)) {
-            d4_sanitize_gamertag(raw_tag, g_d4_cfg.gamertag);
-            d4_360_log("console profile gamertag: '%s'", g_d4_cfg.gamertag);
-        } else {
-            d4_360_log("console profile gamertag unavailable; using '%s'", g_d4_cfg.gamertag);
-        }
+    if (!g_d4_cfg.has_custom_gamertag && !d4_360_refresh_profile_gamertag(NULL)) {
+        d4_360_log("console profile gamertag unavailable; using '%s' (will retry on sign-in)",
+                   g_d4_cfg.gamertag);
     }
 
     d4_360_load_or_create_seed(seed);

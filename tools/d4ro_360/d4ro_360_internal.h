@@ -1,4 +1,4 @@
-/* DOA4 Crossplay Step 2 - Internal shared header for Xbox 360 plugin files.
+/* DOA4 Crossplay Step 3 - Internal shared header for Xbox 360 plugin files.
  * Plain C89 for VS2010 Xbox 360 XDK (/TC).
  */
 #ifndef D4RO_360_INTERNAL_H
@@ -98,6 +98,7 @@ void d4_360_log_flush(void);
 int  d4_360_storage_init(void);
 int  d4_360_load_config(D4IniConfig *out);
 int  d4_360_read_console_gamertag(char *out, size_t cap);
+int  d4_360_refresh_profile_gamertag(int *changed_out);
 int  d4_360_load_or_create_seed(d4_u8 seed_out[32]);
 int  d4_360_rand_bytes(void *ctx, d4_u8 *buf, size_t len);
 int  d4_360_net_init(void);
@@ -108,6 +109,7 @@ int  d4_360_udp_send_cb(void *ctx, const d4_u8 *buf, size_t len);
 d4_u32 d4_360_now_ms_cb(void *ctx);
 
 /* ---- d4ro_360_hooks.c ---- */
+int  d4_360_read_live_profile_gamertag(char *out, size_t cap);
 void d4_360_hooks_install(void);
 
 #endif /* D4RO_360_INTERNAL_H */

@@ -510,6 +510,12 @@ static void test_host_migration_unit(void)
           memcmp(p.req_create.sid, orig_sid, 8u) == 0 && p.hosting == 1 && p.has_room == 1,
           "claim success sets hosting=1 and final_sid=orig_sid");
 
+    /* Post-claim ROOM_LEAVE(orig_sid) while hosting MUST return 1 without sending TCP frame */
+    check(d4_proto_room_leave(&p, orig_sid) == 1, "post-claim ROOM_LEAVE while hosting returns 1");
+    check(m.tx_len == 0u, "post-claim ROOM_LEAVE while hosting did NOT send TCP frame");
+    check(p.has_room == 1 && p.hosting == 1 && memcmp(p.room_sid, orig_sid, 8u) == 0,
+          "post-claim ROOM_LEAVE while hosting preserves hosted room state");
+
     m.now_ms += 15000u;
     d4_proto_tick(&p);
     check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 &&

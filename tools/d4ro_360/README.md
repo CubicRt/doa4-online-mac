@@ -33,7 +33,7 @@ Standalone no-DashLaunch Xbox 360 title plugin for **PC ↔ Xbox 360 crossplay**
 
 ## Running PC ↔ Xbox 360 Crossplay
 
-1. **Xbox 360:** boot DOA4 Rev 1 with `d4ro_360.xex` beside `default.xex` (no `.ini` needed for production; drop a partial `d4ro_360.ini` from `d4ro_360.ini.example` only to override server/port/key/gamertag). Wait for `"DOA4 Online ready! Player #<N>"`, then enter **DOA ONLINE** via the normal menus.
+1. **Xbox 360:** boot DOA4 Rev 1 with `d4ro_360.xex` beside `default.xex` (no `.ini` needed for production; drop a partial `d4ro_360.ini` from `d4ro_360.ini.example` only to override server/port/key/gamertag). Sign in to your Xbox 360 profile before entering **DOA ONLINE** (or keep auto-sign-in enabled) so your real console profile Gamertag is picked up automatically instead of the `Xbox360Player` fallback. Wait for `"DOA4 Online ready! Player #<N>"`, then enter **DOA ONLINE** via the normal menus.
 2. **PC (universal Option 1 build):**
    - To **host** from PC: in Create Lobby, set **Xbox 360 Crossplay** to **ON** (locks Alpha-152 & DOA2U Stages off, forces delay-based lockstep, suppresses custom outfits, and switches PC vector math to bit-exact Xbox 360 mode while in the room).
    - To **join** a 360-hosted room: open Search / Quick Match and join the room (the lobby rules card displays `Xbox 360 Crossplay (Delay)` and PC automatically switches to bit-exact mode on entry, switching back to fast rollback mode on exit).

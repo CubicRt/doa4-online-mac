@@ -1525,7 +1525,7 @@ static int dispatch_xmsg(DWORD app, DWORD msg, DWORD ov_addr, DWORD buf_addr, DW
             } else if ((flags & 8u) != 0u) {
                 /* Joiner create */
                 d4_u8 sid[8];
-                if (!info_p) { rc = 0x80070057u; break; }
+                if (!info_p) { se->used = 0; rc = 0x80070057u; break; }
                 memcpy(sid, (const d4_u8 *)info_p, 8u);
                 se->is_room = 1; se->is_host = 0; se->left = 0;
                 memcpy(se->sid, sid, 8u);
@@ -1851,14 +1851,33 @@ static DWORD Hook_XamUserGetXUID(DWORD user, DWORD type_mask, d4_u64 *out)
     return ((XamUserXuidFn)Tramp_XamUserGetXUID)(user, type_mask, out);
 }
 
+static volatile LONG s_xam_getname_hooked = 0;
+
 static DWORD Hook_XamUserGetName(DWORD user, char *buf, DWORD len)
 {
     if (user == 0u && buf != NULL && len > 0u) {
+        EnterCriticalSection(&g_d4_cs);
         strncpy(buf, g_d4_cfg.gamertag, len - 1u);
+        LeaveCriticalSection(&g_d4_cs);
         buf[len - 1u] = '\0';
         return 0u;
     }
     return ((XamUserNameFn)Tramp_XamUserGetName)(user, buf, len);
+}
+
+int d4_360_read_live_profile_gamertag(char *out, size_t cap)
+{
+    XamUserNameFn fn;
+    if (!out || cap < 2u) return 0;
+    memset(out, 0, cap);
+    fn = s_xam_getname_hooked ? (XamUserNameFn)Tramp_XamUserGetName
+                              : (XamUserNameFn)D4_IMP_XamUserGetName;
+    if (fn(0u, out, (DWORD)cap) != 0u) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[cap - 1u] = '\0';
+    return out[0] != '\0';
 }
 
 static DWORD Hook_XamUserCheckPrivilege(DWORD user, DWORD mask, DWORD *out)
@@ -2658,6 +2677,7 @@ void d4_360_hooks_install(void)
     install_hook(D4_IMP_XamUserGetSigninState,   (DWORD)Hook_XamUserGetSigninState,        (DWORD)Tramp_XamUserSigninState);
     install_hook(D4_IMP_XamUserGetXUID,          (DWORD)Hook_XamUserGetXUID,               (DWORD)Tramp_XamUserGetXUID);
     install_hook(D4_IMP_XamUserGetName,          (DWORD)Hook_XamUserGetName,               (DWORD)Tramp_XamUserGetName);
+    InterlockedExchange(&s_xam_getname_hooked, 1);
     install_hook(D4_IMP_XamUserCheckPrivilege,   (DWORD)Hook_XamUserCheckPrivilege,        (DWORD)Tramp_XamUserCheckPriv);
     install_hook(D4_IMP_XamShowSigninUI,         (DWORD)Hook_XamShowSigninUI,              (DWORD)Tramp_XamShowSigninUI);
     install_hook(D4_IMP_XamUserCreateStatsEnum,  (DWORD)Hook_XamUserCreateStatsEnumerator, (DWORD)Tramp_XamStatsEnum);

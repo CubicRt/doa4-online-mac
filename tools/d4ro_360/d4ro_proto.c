@@ -1092,8 +1092,14 @@ int d4_proto_room_leave(D4Proto *p, const d4_u8 sid[8])
 {
     d4_u8 body[8];
     if (!p || !sid || p->tcp_state != D4_TCP_READY) return 0;
-    /* Host migration: suppress same-frame ROOM_LEAVE for the room currently being claimed. */
+    /* Host migration: suppress same-frame or post-claim ROOM_LEAVE for the room being
+     * claimed or already hosted (matches PC rpo_live.cpp and closes the Core 4 -> Core 0
+     * window right after ROOM_CLAIM succeeds).
+     */
     if (p->claim.active && memcmp(p->claim.orig_sid, sid, 8u) == 0) {
+        return 1;
+    }
+    if (p->has_room && p->hosting && memcmp(p->room_sid, sid, 8u) == 0) {
         return 1;
     }
     d4_enc_sid_only(sid, body, sizeof body);
