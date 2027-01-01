@@ -14,6 +14,7 @@
 #include <limits>
 #include <list>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -1106,6 +1107,31 @@ struct Draw3DTexBinding {
   float exp_adjust_scale = 1.0f;
 };
 
+struct XenosConstSlotRange {
+  uint16_t guest_start = 0u;
+  uint16_t count = 0u;
+  constexpr bool operator==(const XenosConstSlotRange&) const noexcept = default;
+};
+
+// Computes a deterministic non-zero 64-bit hash identifying a sparse compacted constant-range
+// layout; returns 0 when `ranges` is empty (uncompacted identity layout).
+inline uint64_t HashConstSlotRanges(std::span<const XenosConstSlotRange> ranges) noexcept {
+  if (ranges.empty()) {
+    return 0u;
+  }
+  uint64_t h = 0xCBF29CE484222325ULL;
+  for (const XenosConstSlotRange& r : ranges) {
+    const uint32_t packed =
+        (static_cast<uint32_t>(r.guest_start) << 16u) | static_cast<uint32_t>(r.count);
+    h ^= static_cast<uint64_t>(packed);
+    h *= 0x100000001B3ULL;
+  }
+  h ^= h >> 33u;
+  h *= 0xFF51AFD7ED558CCDULL;
+  h ^= h >> 33u;
+  return h != 0u ? h : 1u;
+}
+
 struct Draw3DCmd {
   uint32_t vs_handle = 0;
   uint32_t ps_handle = 0;
@@ -1139,8 +1165,10 @@ struct Draw3DCmd {
   Draw3DTexBinding vs_textures[4]{};
   uint32_t vs_const_offset = 0;
   uint32_t vs_const_count = 0;
+  uint64_t vs_const_layout_hash = 0;
   uint32_t ps_const_offset = 0;
   uint32_t ps_const_count = 0;
+  uint64_t ps_const_layout_hash = 0;
   uint32_t vs_bools[4]{};
   uint32_t ps_bools[4]{};
   int32_t vs_ints[16]{};
@@ -1173,6 +1201,63 @@ struct NativeFrameBundle {
     d3d.Clear();
   }
   bool Empty() const noexcept { return cmds.Empty() && d3d.Empty(); }
+};
+
+// Bounded warm-capacity NativeFrameBundle recycler (mutex-free core; caller synchronizes across
+// threads). Eliminates per-frame multi-megabyte heap allocations and OS page faults while capping
+// post-burst retained memory.
+class NativeFrameBundlePool {
+ public:
+  static constexpr size_t kMaxPooledBundles = 4u;
+  static constexpr size_t kMaxRetainedDraws3D = 4096u;
+  static constexpr size_t kMaxRetainedConstFloats = 524288u;
+  static constexpr size_t kMaxRetainedInlineVbBytes = 8u * 1024u * 1024u;
+  static constexpr size_t kMaxRetainedInlineIndices = 524288u;
+  static constexpr size_t kMaxRetainedOrderEntries = 8192u;
+  static constexpr size_t kMaxRetained2DVertices = 65536u;
+
+  size_t Size() const noexcept { return pool_.size(); }
+
+  NativeFrameBundle Acquire() {
+    if (pool_.empty()) {
+      return NativeFrameBundle{};
+    }
+    NativeFrameBundle out = std::move(pool_.back());
+    pool_.pop_back();
+    out.Clear();
+    return out;
+  }
+
+  void Recycle(NativeFrameBundle&& bundle) {
+    bundle.Clear();
+    if (pool_.size() >= kMaxPooledBundles) {
+      return;
+    }
+    if (bundle.d3d.draws_3d.capacity() > kMaxRetainedDraws3D) {
+      std::vector<Draw3DCmd>().swap(bundle.d3d.draws_3d);
+    }
+    if (bundle.d3d.const_pool.capacity() > kMaxRetainedConstFloats) {
+      std::vector<float>().swap(bundle.d3d.const_pool);
+    }
+    if (bundle.d3d.inline_vb_bytes.capacity() > kMaxRetainedInlineVbBytes) {
+      std::vector<uint8_t>().swap(bundle.d3d.inline_vb_bytes);
+    }
+    if (bundle.d3d.inline_indices.capacity() > kMaxRetainedInlineIndices) {
+      std::vector<uint32_t>().swap(bundle.d3d.inline_indices);
+    }
+    if (bundle.cmds.order.capacity() > kMaxRetainedOrderEntries) {
+      std::vector<NativeCmdEntry>().swap(bundle.cmds.order);
+    }
+    if (bundle.cmds.vertices.capacity() > kMaxRetained2DVertices) {
+      std::vector<Native2DVertex>().swap(bundle.cmds.vertices);
+    }
+    pool_.push_back(std::move(bundle));
+  }
+
+  void Clear() { pool_.clear(); }
+
+ private:
+  std::vector<NativeFrameBundle> pool_;
 };
 
 struct FrameEvictionQueues {
@@ -1853,6 +1938,65 @@ inline bool SnapshotBeFloatsIfChanged(const uint8_t* guest_be,
   return true;
 }
 
+// Returns true iff every guest float4 range in `ranges` matches the tightly packed raw BE words
+// cached in `last_raw_be` (capped at `packed_float_count`).
+inline bool CompactedBeFloatsMatchRaw(const uint8_t* guest_be_base,
+                                      std::span<const XenosConstSlotRange> ranges,
+                                      const uint32_t* last_raw_be,
+                                      uint32_t packed_float_count) noexcept {
+  if (guest_be_base == nullptr || last_raw_be == nullptr || packed_float_count == 0u) {
+    return false;
+  }
+  uint32_t dst_floats = 0u;
+  for (const XenosConstSlotRange& r : ranges) {
+    if (dst_floats >= packed_float_count) {
+      break;
+    }
+    const uint32_t want_floats = static_cast<uint32_t>(r.count) * 4u;
+    const uint32_t take = std::min(want_floats, packed_float_count - dst_floats);
+    const uint8_t* src = guest_be_base + static_cast<size_t>(r.guest_start) * 16u;
+    if (std::memcmp(src, last_raw_be + dst_floats, static_cast<size_t>(take) * sizeof(uint32_t)) !=
+        0) {
+      return false;
+    }
+    dst_floats += take;
+  }
+  return true;
+}
+
+// Single-pass sparse BE->LE snapshot of `ranges` from `guest_be_base` into tightly packed
+// `dst_le[0..packed_float_count)` while saving raw BE words into `last_raw_be` and zero-filling
+// any trailing 16-vec4 alignment padding.
+inline void CopyCompactedBeFloatsToLeAndSaveRaw(const uint8_t* guest_be_base,
+                                                std::span<const XenosConstSlotRange> ranges,
+                                                uint32_t* last_raw_be,
+                                                float* dst_le,
+                                                uint32_t packed_float_count) noexcept {
+  if (dst_le == nullptr || packed_float_count == 0u) {
+    return;
+  }
+  uint32_t dst_floats = 0u;
+  if (guest_be_base != nullptr && last_raw_be != nullptr) {
+    for (const XenosConstSlotRange& r : ranges) {
+      if (dst_floats >= packed_float_count) {
+        break;
+      }
+      const uint32_t want_floats = static_cast<uint32_t>(r.count) * 4u;
+      const uint32_t take = std::min(want_floats, packed_float_count - dst_floats);
+      const uint8_t* src = guest_be_base + static_cast<size_t>(r.guest_start) * 16u;
+      CopyBeFloatsToLeAndSaveRaw(src, last_raw_be + dst_floats, dst_le + dst_floats, take);
+      dst_floats += take;
+    }
+  }
+  if (dst_floats < packed_float_count) {
+    const uint32_t rem = packed_float_count - dst_floats;
+    std::memset(dst_le + dst_floats, 0, static_cast<size_t>(rem) * sizeof(float));
+    if (last_raw_be != nullptr) {
+      std::memset(last_raw_be + dst_floats, 0, static_cast<size_t>(rem) * sizeof(uint32_t));
+    }
+  }
+}
+
 // Pure telemetry formatting helpers (POSIX-testable).
 constexpr double ComputeNativeExecCpuMs(uint64_t exec_cpu_us_total,
                                         uint64_t blit_cpu_us_total,
@@ -2107,6 +2251,7 @@ struct PendingNativeFrame {
   std::vector<EvictResourceCmd> pre_evictions{};
   std::vector<EvictResourceCmd> post_evictions{};
   uint32_t swap_ordinal = 0u;
+  bool is_partial_chunk = false;
 };
 
 // Bounded RT-preserving FIFO frame queue between the guest submission thread and the UI present
@@ -2121,6 +2266,17 @@ class PendingNativeFrameQueue {
 
   size_t FrameCount() const noexcept { return frames_.size(); }
   bool HasPendingFrames() const noexcept { return !frames_.empty(); }
+  bool HasCompletedFrames() const noexcept {
+    for (const PendingNativeFrame& f : frames_) {
+      if (!f.is_partial_chunk) {
+        return true;
+      }
+    }
+    return false;
+  }
+  bool HasLeadingPartialChunk() const noexcept {
+    return !frames_.empty() && frames_.front().is_partial_chunk;
+  }
   bool HasPendingOrphanEvictions() const noexcept { return !orphan_evictions_.empty(); }
   bool HasPendingWork() const noexcept { return !frames_.empty() || !orphan_evictions_.empty(); }
 
@@ -2134,7 +2290,8 @@ class PendingNativeFrameQueue {
                std::vector<BufferUploadCmd>&& buf_uploads,
                std::vector<EvictResourceCmd>&& evictions,
                bool is_discard,
-               uint32_t swap_ordinal = 0u) {
+               uint32_t swap_ordinal = 0u,
+               bool is_partial_chunk = false) {
     if (is_discard) {
       if (!evictions.empty()) {
         if (!frames_.empty()) {
@@ -2152,7 +2309,8 @@ class PendingNativeFrameQueue {
     next.bundle = std::move(bundle);
     next.tex_uploads = std::move(tex_uploads);
     next.buf_uploads = std::move(buf_uploads);
-    next.swap_ordinal = swap_ordinal;
+    next.swap_ordinal = is_partial_chunk ? 0u : swap_ordinal;
+    next.is_partial_chunk = is_partial_chunk;
     for (const EvictResourceCmd& ev : evictions) {
       if (ev.run_before_copy) {
         next.pre_evictions.push_back(ev);
@@ -2179,6 +2337,17 @@ class PendingNativeFrameQueue {
       out_frames.push_back(std::move(f));
     }
     frames_.clear();
+  }
+
+  void DrainLeadingPartialChunks(std::vector<PendingNativeFrame>& out_chunks,
+                                 std::vector<EvictResourceCmd>& out_orphan_evictions) {
+    out_orphan_evictions = std::move(orphan_evictions_);
+    orphan_evictions_.clear();
+    out_chunks.clear();
+    while (!frames_.empty() && frames_.front().is_partial_chunk) {
+      out_chunks.push_back(std::move(frames_.front()));
+      frames_.pop_front();
+    }
   }
 
   void DrainOrphanEvictions(std::vector<EvictResourceCmd>& out_orphan_evictions) {
@@ -2444,7 +2613,8 @@ class PendingNativeFrameQueue {
       const std::vector<FrameSummary> summaries = rebuild_summaries();
       bool merged = false;
       for (size_t i = 0u; i + 1u < frames_.size(); ++i) {
-        if (CanDropFrame(i, summaries, /*allow_pingpong_drop=*/false)) {
+        if (!frames_[i].is_partial_chunk &&
+            CanDropFrame(i, summaries, /*allow_pingpong_drop=*/false)) {
           MergeFrameIntoNext(i);
           merged = true;
           break;
@@ -2461,7 +2631,8 @@ class PendingNativeFrameQueue {
       const std::vector<FrameSummary> summaries = rebuild_summaries();
       bool merged = false;
       for (size_t i = 0u; i + 1u < frames_.size(); ++i) {
-        if (CanDropFrame(i, summaries, /*allow_pingpong_drop=*/true)) {
+        if (!frames_[i].is_partial_chunk &&
+            CanDropFrame(i, summaries, /*allow_pingpong_drop=*/true)) {
           MergeFrameIntoNext(i);
           merged = true;
           break;

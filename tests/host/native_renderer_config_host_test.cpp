@@ -794,6 +794,63 @@ void TestAspectResizeRetryTracker() {
   }
 }
 
+void TestLatencyReductionPolicies() {
+  using doa4::native_render::ChooseNativeFramesInFlight;
+  using doa4::native_render::kMaxMidFrameChunksPerFrame;
+  using doa4::native_render::kMidFrameChunkMinDraws;
+  using doa4::native_render::kNativeFrameDelayAuto;
+  using doa4::native_render::kNativeFrameDelayMaxMs;
+  using doa4::native_render::kNativeFrameDelayOff;
+  using doa4::native_render::NativePresentMode;
+  using doa4::native_render::NormalizeNativeFrameDelayMs;
+  using doa4::native_render::ShouldEnableMidFrameChunkStreaming;
+  using doa4::native_render::ShouldEnableNativeFrameDelay;
+  using doa4::native_render::ShouldFlushMidFrameChunk;
+
+  // Mid-frame chunk streaming policy (#3): 60 FPS active non-capture windows only.
+  CHECK(ShouldEnableMidFrameChunkStreaming(60, true, false));
+  CHECK(!ShouldEnableMidFrameChunkStreaming(120, true, false));
+  CHECK(!ShouldEnableMidFrameChunkStreaming(240, true, false));
+  CHECK(!ShouldEnableMidFrameChunkStreaming(0, true, false));
+  CHECK(!ShouldEnableMidFrameChunkStreaming(60, false, false));
+  CHECK(!ShouldEnableMidFrameChunkStreaming(60, true, true));
+
+  CHECK(ShouldFlushMidFrameChunk(true, true, false, false, 0u, kMidFrameChunkMinDraws));
+  CHECK(!ShouldFlushMidFrameChunk(true, true, false, false, 0u, kMidFrameChunkMinDraws - 1u));
+  CHECK(!ShouldFlushMidFrameChunk(true, true, false, false, kMaxMidFrameChunksPerFrame, 500u));
+  CHECK(!ShouldFlushMidFrameChunk(false, true, false, false, 0u, 500u));
+  CHECK(!ShouldFlushMidFrameChunk(true, false, false, false, 0u, 500u));
+  CHECK(!ShouldFlushMidFrameChunk(true, true, true, false, 0u, 500u));
+  CHECK(!ShouldFlushMidFrameChunk(true, true, false, true, 0u, 500u));
+
+  // Allowed frames in flight (#4): 1 on 60 Hz VSync, 2 on VSync Off or >60 FPS.
+  CHECK(ChooseNativeFramesInFlight(NativePresentMode::kVsync, 60) == 1u);
+  CHECK(ChooseNativeFramesInFlight(NativePresentMode::kImmediate, 60) == 2u);
+  CHECK(ChooseNativeFramesInFlight(NativePresentMode::kMailbox, 60) == 2u);
+  CHECK(ChooseNativeFramesInFlight(NativePresentMode::kVsync, 120) == 2u);
+  CHECK(ChooseNativeFramesInFlight(NativePresentMode::kVsync, 240) == 2u);
+  CHECK(ChooseNativeFramesInFlight(NativePresentMode::kVsync, 0) == 2u);
+
+  // Frame delay normalization & offline 60 Hz VSync gating (#4).
+  CHECK(NormalizeNativeFrameDelayMs(-99) == kNativeFrameDelayAuto);
+  CHECK(NormalizeNativeFrameDelayMs(-1) == kNativeFrameDelayAuto);
+  CHECK(NormalizeNativeFrameDelayMs(0) == kNativeFrameDelayOff);
+  CHECK(NormalizeNativeFrameDelayMs(6) == 6);
+  CHECK(NormalizeNativeFrameDelayMs(kNativeFrameDelayMaxMs) == kNativeFrameDelayMaxMs);
+  CHECK(NormalizeNativeFrameDelayMs(99) == kNativeFrameDelayMaxMs);
+
+  CHECK(ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 60.0f, false, false, -1));
+  CHECK(ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 59.94f, false, false, 6));
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 60.0f, true, false, -1));   // online
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 60.0f, false, true, -1));   // discard
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kImmediate, 60, 60.0f, false, false, -1));
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kMailbox, 60, 60.0f, false, false, -1));
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 120, 60.0f, false, false, -1));
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 144.0f, false, false, -1)); // non-60Hz
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 50.0f, false, false, -1));
+  CHECK(!ShouldEnableNativeFrameDelay(NativePresentMode::kVsync, 60, 60.0f, false, false, 0));   // Off
+}
+
 }  // namespace
 
 int main() {
@@ -816,6 +873,7 @@ int main() {
   TestChooseNativePresentModeForRate();
   TestUltrawideAndOffscreenTuningPolicy();
   TestAspectResizeRetryTracker();
+  TestLatencyReductionPolicies();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

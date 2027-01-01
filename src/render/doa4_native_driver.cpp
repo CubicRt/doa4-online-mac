@@ -37,10 +37,13 @@
 #include <rex/savestate.h>
 
 #include "doa4_sdk.h"
+#include "net/np_session.h"
 #include "render/doa4_native_capture.h"
 #include "render/doa4_native_config.h"
 #include "render/doa4_native_shaders.h"
 #include "render/doa4_native_sync.h"
+#include "retail/rpo_live.h"
+#include "retail/rpo_rollback_runtime.h"
 #include "rollback/rb_wait.h"
 
 namespace doa4::native_render {
@@ -110,6 +113,74 @@ constexpr const char* PresentModeName(NativePresentMode mode) noexcept {
       return "vsync";
   }
 }
+
+#if defined(_WIN32)
+// Queries Windows DWM's exact hardware QPC VBlank timestamp and converts it to steady_clock ns
+// without linking dwmapi.lib directly (safe no-op on Wine/non-DWM/exclusive fullscreen).
+bool QueryDwmVblankSteadyNs(int64_t steady_now_ns,
+                            int64_t& out_vblank_ns,
+                            int64_t& out_period_ns) noexcept {
+  using DwmGetCompFn = HRESULT(WINAPI*)(HWND, void*);
+  static std::once_flag s_init;
+  static DwmGetCompFn s_fn = nullptr;
+  static int64_t s_qpc_freq = 0;
+  std::call_once(s_init, [] {
+    LARGE_INTEGER freq{};
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+      s_qpc_freq = static_cast<int64_t>(freq.QuadPart);
+    }
+    HMODULE mod = GetModuleHandleA("dwmapi.dll");
+    if (mod == nullptr) {
+      mod = LoadLibraryA("dwmapi.dll");
+    }
+    if (mod != nullptr) {
+      s_fn = reinterpret_cast<DwmGetCompFn>(GetProcAddress(mod, "DwmGetCompositionTimingInfo"));
+    }
+  });
+  if (s_fn == nullptr || s_qpc_freq <= 0) {
+    return false;
+  }
+  // DWM_TIMING_INFO is packed to 1 byte on Win32 (sizeof == 292 bytes). Use raw byte buffer to
+  // avoid struct alignment mismatch with dwmapi.h across MSVC/clang-cl.
+  alignas(8) uint8_t buf[304]{};
+  constexpr uint32_t kDwmTimingInfoSize = 292u;
+  std::memcpy(buf, &kDwmTimingInfoSize, sizeof(kDwmTimingInfoSize));
+  if (FAILED(s_fn(nullptr, buf))) {
+    return false;
+  }
+  uint32_t rate_num = 0u;
+  uint32_t rate_den = 0u;
+  uint64_t qpc_vblank = 0u;
+  std::memcpy(&rate_num, buf + 4u, sizeof(rate_num));
+  std::memcpy(&rate_den, buf + 8u, sizeof(rate_den));
+  std::memcpy(&qpc_vblank, buf + 20u, sizeof(qpc_vblank));
+  if (qpc_vblank == 0u) {
+    return false;
+  }
+  LARGE_INTEGER qpc_now{};
+  if (!QueryPerformanceCounter(&qpc_now) || qpc_now.QuadPart <= 0) {
+    return false;
+  }
+  const int64_t dqpc = static_cast<int64_t>(qpc_vblank) - static_cast<int64_t>(qpc_now.QuadPart);
+  const double delta_ns =
+      (static_cast<double>(dqpc) * 1e9) / static_cast<double>(s_qpc_freq);
+  if (!std::isfinite(delta_ns) || std::fabs(delta_ns) > 5e8) {
+    return false;
+  }
+  out_vblank_ns = steady_now_ns + static_cast<int64_t>(std::llround(delta_ns));
+  if (rate_num > 0u && rate_den > 0u) {
+    const double hz = static_cast<double>(rate_num) / static_cast<double>(rate_den);
+    if (hz >= 24.0 && hz <= 500.0) {
+      out_period_ns = static_cast<int64_t>(std::llround(1e9 / hz));
+    }
+  }
+  return true;
+}
+#else
+bool QueryDwmVblankSteadyNs(int64_t, int64_t&, int64_t&) noexcept {
+  return false;
+}
+#endif
 
 constexpr SDL_GPUPresentMode ToSdlPresentMode(NativePresentMode mode) noexcept {
   switch (mode) {
@@ -621,6 +692,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
     xbox_gamma_enabled_.store(rex::cvar::Query<bool>("doa4_native_xbox_gamma"),
                               std::memory_order_relaxed);
   }
+  if (!rex::cvar::GetFlagByName("doa4_native_frame_delay").empty()) {
+    frame_delay_ms_.store(
+        NormalizeNativeFrameDelayMs(rex::cvar::Query<int32_t>("doa4_native_frame_delay")),
+        std::memory_order_relaxed);
+  }
   static std::once_flag s_xbox_gamma_cb_once;
   std::call_once(s_xbox_gamma_cb_once, [] {
     rex::cvar::RegisterChangeCallback(
@@ -631,7 +707,37 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
             drv->SetXboxGammaEnabled(on);
           }
         });
+    rex::cvar::RegisterChangeCallback(
+        "doa4_native_frame_delay", [](std::string_view, std::string_view val) {
+          if (auto* drv = ActiveNativeDriver()) {
+            int32_t parsed = kNativeFrameDelayAuto;
+            if (!val.empty()) {
+              char* end = nullptr;
+              const std::string s(val);
+              const long v = std::strtol(s.c_str(), &end, 10);
+              if (end != s.c_str()) {
+                parsed = static_cast<int32_t>(v);
+              }
+            }
+            drv->SetFrameDelayMs(parsed);
+          }
+        });
   });
+  env_midframe_chunks_enabled_ = IsEnvFlagDefaultTrue("DOA4_NATIVE_MIDFRAME_CHUNKS");
+  chunk_streaming_enabled_.store(false, std::memory_order_release);
+  diag_midframe_chunks_exec_ = 0u;
+  pending_chunk_work_us_ = 0;
+  vsync_active_for_delay_.store(false, std::memory_order_release);
+  display_hz_x100_.store(6000, std::memory_order_release);
+  refresh_period_ns_.store(NativeFrameDelayController::kDefaultPeriodNs, std::memory_order_release);
+  last_vblank_anchor_ns_.store(0, std::memory_order_release);
+  last_guest_wake_ns_.store(0, std::memory_order_release);
+  last_frame_work_ns_.store(0, std::memory_order_release);
+  frame_delay_active_last_.store(false, std::memory_order_release);
+  frame_delay_overrun_.store(false, std::memory_order_release);
+  diag_frame_delay_frames_.store(0u, std::memory_order_relaxed);
+  diag_frame_delay_us_sum_.store(0u, std::memory_order_relaxed);
+  frame_delay_ctrl_.Reset();
   has_surface_.store(false, std::memory_order_release);
   present_dirty_.store(false, std::memory_order_release);
   frame_ready_.store(false, std::memory_order_release);
@@ -879,6 +985,11 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
   rex::IGuestInterrupts* const interrupts_ptr = &interrupts;
   pacer_.ResetForStart();
   swap_pacer_.Reset();
+  frame_delay_ctrl_.Reset();
+  last_guest_wake_ns_.store(0, std::memory_order_release);
+  last_frame_work_ns_.store(0, std::memory_order_release);
+  frame_delay_active_last_.store(false, std::memory_order_release);
+  frame_delay_overrun_.store(false, std::memory_order_release);
   vsync_running_.store(true, std::memory_order_release);
 
   // Match XenosGraphicsDriverBase::AttachTitle host-thread layout ("GPU Commands" before
@@ -951,6 +1062,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
 }
 
 void Doa4NativeGraphicsDriver::DetachTitle() {
+  chunk_streaming_enabled_.store(false, std::memory_order_release);
   pacer_.Stop();
   rollback_epoch_.fetch_add(1u, std::memory_order_acq_rel);
   rex::gpu::unlocked::SetStoodDown(true);
@@ -987,6 +1099,10 @@ void Doa4NativeGraphicsDriver::DetachTitle() {
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     pending_queue_.Clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(bundle_pool_mutex_);
+    bundle_pool_.Clear();
   }
   backend_.ClearGuestShaders();
   backend_.ResetXboxGammaLut();
@@ -1076,9 +1192,11 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
   const bool cap_pending_now = capture_pending_.load(std::memory_order_acquire);
   for (size_t i = 0u; i < local_frames.size(); ++i) {
     PendingNativeFrame& f = local_frames[i];
+    const bool is_partial = f.is_partial_chunk;
     const bool is_final = (i + 1u == local_frames.size());
     const bool defer_evict =
-        (applied_unlocked_rate_ != 60 && is_final && !cap_pending_now && allow_prediction_capture);
+        (!is_partial && applied_unlocked_rate_ != 60 && is_final && !cap_pending_now &&
+         allow_prediction_capture);
     // Use a dedicated command buffer so ExecuteFrame can split submissions before overflowing
     // SDL3 D3D12's per-command-buffer GPU sampler/view descriptor heaps (SDL_gpu_d3d12.c:5041).
     SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
@@ -1094,13 +1212,15 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     }
     backend_.ExecuteFrame(exec_cmd, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
                           f.post_evictions, defer_evict,
-                          defer_evict ? &deferred_post_evictions_ : nullptr);
-    if (f.swap_ordinal != 0u) {
+                          defer_evict ? &deferred_post_evictions_ : nullptr, is_partial);
+    if (is_partial) {
+      ++diag_midframe_chunks_exec_;
+    } else if (f.swap_ordinal != 0u) {
       last_executed_swap_ordinal_ = f.swap_ordinal;
     }
     const bool cmd_ok = (exec_cmd != nullptr);
     if (exec_cmd) {
-      if (allow_prediction_capture && is_final) {
+      if (!is_partial && allow_prediction_capture && is_final) {
         // Stamp when the final real-frame GPU work enters the queue; real_fence_ is acquired on
         // the swapchain-presenting cmd_ in EndPresent() so it covers BlitToSwapchain + ImGui too.
         real_exec_submit_ns_ = SteadyNowNs();
@@ -1111,9 +1231,9 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
         !f.post_evictions.empty()) {
       if (defer_evict) {
         FlushDeferredPostEvictionsOnUiThread();
-        active_bundle_.Clear();
-        has_active_bundle_ = false;
+        ReleaseActiveBundleToPool();
       }
+      RecycleBundle(std::move(f.bundle));
       std::vector<PendingNativeFrame> remaining;
       remaining.reserve(local_frames.size() - (i + 1u));
       for (size_t j = i + 1u; j < local_frames.size(); ++j) {
@@ -1129,11 +1249,58 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
       if (cmd_ok) {
         CaptureActiveBundleFromFrame(std::move(f.bundle));
       } else {
+        RecycleBundle(std::move(f.bundle));
         FlushDeferredPostEvictionsOnUiThread();
-        active_bundle_.Clear();
-        has_active_bundle_ = false;
+        ReleaseActiveBundleToPool();
       }
+    } else {
+      RecycleBundle(std::move(f.bundle));
     }
+  }
+}
+
+void Doa4NativeGraphicsDriver::ExecutePartialChunksOnUiThread(
+    std::vector<PendingNativeFrame>& local_chunks) {
+  const auto t0 = std::chrono::steady_clock::now();
+  for (size_t i = 0u; i < local_chunks.size(); ++i) {
+    PendingNativeFrame& f = local_chunks[i];
+    SDL_GPUCommandBuffer* exec_cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (!exec_cmd) {
+      std::vector<PendingNativeFrame> remaining;
+      remaining.reserve(local_chunks.size() - i);
+      for (size_t j = i; j < local_chunks.size(); ++j) {
+        remaining.push_back(std::move(local_chunks[j]));
+      }
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      pending_queue_.RestoreUnconsumedFront(std::move(remaining), {}, {}, {}, {});
+      break;
+    }
+    backend_.ExecuteFrame(exec_cmd, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
+                          f.post_evictions, false, nullptr, /*is_partial_chunk=*/true);
+    ++diag_midframe_chunks_exec_;
+    if (exec_cmd) {
+      SDL_SubmitGPUCommandBuffer(exec_cmd);
+    }
+    RecycleBundle(std::move(f.bundle));
+    if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
+        !f.post_evictions.empty()) {
+      std::vector<PendingNativeFrame> remaining;
+      remaining.reserve(local_chunks.size() - (i + 1u));
+      for (size_t j = i + 1u; j < local_chunks.size(); ++j) {
+        remaining.push_back(std::move(local_chunks[j]));
+      }
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      pending_queue_.RestoreUnconsumedFront(std::move(remaining), std::move(f.tex_uploads),
+                                            std::move(f.buf_uploads), std::move(f.pre_evictions),
+                                            std::move(f.post_evictions));
+      break;
+    }
+  }
+  const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count();
+  if (dt_us > 0) {
+    pending_chunk_work_us_ += dt_us;
   }
 }
 
@@ -1160,11 +1327,23 @@ void Doa4NativeGraphicsDriver::FlushDeferredPostEvictionsOnUiThread() {
   deferred_post_evictions_.clear();
 }
 
+void Doa4NativeGraphicsDriver::ReleaseActiveBundleToPool() {
+  if (has_active_bundle_) {
+    RecycleBundle(std::move(active_bundle_));
+    has_active_bundle_ = false;
+  } else {
+    active_bundle_.Clear();
+  }
+}
+
 void Doa4NativeGraphicsDriver::CaptureActiveBundleFromFrame(NativeFrameBundle&& bundle) {
+  ReleaseActiveBundleToPool();
   active_bundle_ = std::move(bundle);
-  // inline_vb_bytes is upload-only; retain cmds.vertices and d3d.inline_indices because
-  // ExecuteRenderCommands bounds-checks their sizes for 2D draws and inline-IB 3D draws.
-  std::vector<uint8_t>().swap(active_bundle_.d3d.inline_vb_bytes);
+  // inline_vb_bytes is upload-only; clear its logical size while retaining heap capacity so
+  // ReleaseActiveBundleToPool() hands a warm buffer back to the guest capture thread at >60 FPS.
+  // Retain cmds.vertices and d3d.inline_indices because ExecuteRenderCommands bounds-checks their
+  // sizes for 2D draws and inline-IB 3D draws.
+  active_bundle_.d3d.inline_vb_bytes.clear();
   has_active_bundle_ = !active_bundle_.Empty();
   if (!has_active_bundle_) {
     FlushDeferredPostEvictionsOnUiThread();
@@ -1200,8 +1379,7 @@ void Doa4NativeGraphicsDriver::StandDownAndFlushPredictionOnUiThread() {
   rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
   FlushDeferredPostEvictionsOnUiThread();
   backend_.ClearPredictedPresentOverride();
-  active_bundle_.Clear();
-  has_active_bundle_ = false;
+  ReleaseActiveBundleToPool();
   pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
   has_pending_real_scene_word_ = false;
 }
@@ -1436,8 +1614,7 @@ void Doa4NativeGraphicsDriver::HandlePendingRollbackOnUiThread() {
   active_plan_ = {};
   active_rt_scan_.Clear();
   pred_const_patch_.Clear();
-  active_bundle_.Clear();
-  has_active_bundle_ = false;
+  ReleaseActiveBundleToPool();
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
   pending_real_scene_word_ = rex::gpu::unlocked::kSceneWordDefault;
   has_pending_real_scene_word_ = false;
@@ -1447,13 +1624,13 @@ void Doa4NativeGraphicsDriver::HandlePendingRollbackOnUiThread() {
 
 void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_rate,
                                                                  bool want_present_vsync) {
+  chunk_streaming_enabled_.store(false, std::memory_order_release);
   pacer_.Disarm();
   ClearPredictedSchedule(false);
   DrainAndReleaseAllFencesOnUiThread(/*gpu_already_idle=*/false);
   FlushDeferredPostEvictionsOnUiThread();
   backend_.ReleasePredictedScratchRts();
-  active_bundle_.Clear();
-  has_active_bundle_ = false;
+  ReleaseActiveBundleToPool();
   for (auto& slot : capture_slots_) {
     slot.Reset();
   }
@@ -1722,8 +1899,9 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
   if (rex::gpu::unlocked::SceneAllows(scene_now)) {
     BuildNativeCaptureSlot(
         swap, active_bundle_.d3d,
-        [this](const Draw3DCmd& draw, uint64_t& vs_key, uint64_t& ps_key, uint32_t& used_mask) {
-          backend_.QueryDrawPredictionMeta(draw, vs_key, ps_key, used_mask);
+        [this](const Draw3DCmd& draw, uint64_t& vs_key, uint64_t& ps_key, uint32_t& used_mask,
+               std::array<uint16_t, rex::gpu::unlocked::kPredRegCount>& pred_slots) {
+          backend_.QueryDrawPredictionMeta(draw, vs_key, ps_key, used_mask, &pred_slots);
         },
         capture_slots_[swap % 3u]);
   } else {
@@ -1884,15 +2062,45 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     }
   }
   was_window_active_ = now_active;
+  const bool cap_pending = capture_pending_.load(std::memory_order_acquire);
+  chunk_streaming_enabled_.store(
+      env_midframe_chunks_enabled_ &&
+          ShouldEnableMidFrameChunkStreaming(applied_unlocked_rate_, !minimized && !occluded,
+                                             cap_pending),
+      std::memory_order_release);
 
   bool has_guest_frames = false;
+  bool has_leading_chunk = false;
   bool has_orphans = false;
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    has_guest_frames = pending_queue_.HasPendingFrames();
+    has_guest_frames = pending_queue_.HasCompletedFrames();
+    has_leading_chunk = pending_queue_.HasLeadingPartialChunk();
     has_orphans = pending_queue_.HasPendingOrphanEvictions();
   }
-  const bool cap_pending = capture_pending_.load(std::memory_order_acquire);
+
+  // Mid-frame streaming submission (#3): when Chunk 0 arrives before VdSwap, record & submit it
+  // immediately on a non-swapchain command buffer while the guest finishes Chunk 1, then return
+  // false without touching the swapchain (zero half-frame presents, zero FPS double-counting).
+  if (has_leading_chunk && !has_guest_frames && !minimized && !occluded &&
+      applied_unlocked_rate_ == 60) {
+    std::vector<PendingNativeFrame> local_chunks;
+    std::vector<EvictResourceCmd> local_orphans;
+    {
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      pending_queue_.DrainLeadingPartialChunks(local_chunks, local_orphans);
+    }
+    if (!local_orphans.empty()) {
+      backend_.ExecuteEvictionsOnly(local_orphans);
+    }
+    if (!local_chunks.empty()) {
+      in_present_ = true;
+      ExecutePartialChunksOnUiThread(local_chunks);
+      in_present_ = false;
+    }
+    return false;
+  }
+
   const bool dirty_present = present_dirty_.exchange(false, std::memory_order_acq_rel);
   const int64_t elapsed_ns =
       has_presented_once_ ? (now_ns - last_present_ns_) : kFocusedIdlePresentIntervalNs;
@@ -1913,8 +2121,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       ClearPredictedSchedule(false);
       FlushDeferredPostEvictionsOnUiThread();
       backend_.ClearPredictedPresentOverride();
-      active_bundle_.Clear();
-      has_active_bundle_ = false;
+      ReleaseActiveBundleToPool();
       rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
     }
   } else if (has_guest_frames) {
@@ -1925,8 +2132,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       ClearPredictedSchedule(true);
       FlushDeferredPostEvictionsOnUiThread();
       backend_.ClearPredictedPresentOverride();
-      active_bundle_.Clear();
-      has_active_bundle_ = false;
+      ReleaseActiveBundleToPool();
     }
   } else if (cap_pending || has_orphans) {
     if (pred_schedule_active_ || has_active_bundle_ || !deferred_post_evictions_.empty()) {
@@ -1934,8 +2140,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       ClearPredictedSchedule(false);
       FlushDeferredPostEvictionsOnUiThread();
       backend_.ClearPredictedPresentOverride();
-      active_bundle_.Clear();
-      has_active_bundle_ = false;
+      ReleaseActiveBundleToPool();
     }
   } else if (pred_schedule_active_ && has_active_bundle_ && applied_unlocked_rate_ != 60) {
     if (TryBeginPredictedPresent()) {
@@ -2007,7 +2212,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     if (!local_orphans.empty()) {
       backend_.ExecuteEvictionsOnly(local_orphans);
     }
-    if (ShouldFoldExecuteIntoPresentCmd(shader_format_, local_frames.size())) {
+    if (ShouldFoldExecuteIntoPresentCmd(shader_format_, local_frames.size()) &&
+        !local_frames[0].is_partial_chunk) {
       cmd_ = SDL_AcquireGPUCommandBuffer(device_);
       if (!cmd_) {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -2021,10 +2227,11 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       folded_into_cmd = true;
       PendingNativeFrame& f = local_frames[0];
       backend_.ExecuteFrame(cmd_, f.bundle, f.tex_uploads, f.buf_uploads, f.pre_evictions,
-                            f.post_evictions, false, nullptr);
+                            f.post_evictions, false, nullptr, false);
       if (f.swap_ordinal != 0u) {
         last_executed_swap_ordinal_ = f.swap_ordinal;
       }
+      RecycleBundle(std::move(f.bundle));
       if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
           !f.post_evictions.empty()) {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -2054,8 +2261,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     cmd_ = SDL_AcquireGPUCommandBuffer(device_);
     if (!cmd_) {
       FlushDeferredPostEvictionsOnUiThread();
-      active_bundle_.Clear();
-      has_active_bundle_ = false;
+      ReleaseActiveBundleToPool();
       const uint64_t frames_after = backend_.FramesExecuted();
       if (frames_after > frames_before) {
         backend_frames_executed_.store(frames_after, std::memory_order_release);
@@ -2077,10 +2283,12 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
                                                               &swap_w_, &swap_h_)
                       : SDL_AcquireGPUSwapchainTexture(cmd_, window_, &swapchain_tex_, &swap_w_,
                                                        &swap_h_);
+  const auto acq_t1 = std::chrono::steady_clock::now();
   const uint64_t acq_us = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::microseconds>(
-          std::chrono::steady_clock::now() - acq_t0)
-          .count());
+      std::chrono::duration_cast<std::chrono::microseconds>(acq_t1 - acq_t0).count());
+  present_acq_us_ = acq_us;
+  present_acq_done_ns_ =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(acq_t1.time_since_epoch()).count();
   diag_acquire_us_sum_ += acq_us;
   if (acq_us > 5000u) {
     ++diag_acquire_gt5ms_;
@@ -2093,8 +2301,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   if (!IsSwapchainDrawable(ok, swapchain_tex_ != nullptr, swap_w_, swap_h_)) {
     ++diag_acquire_fails_;
     FlushDeferredPostEvictionsOnUiThread();
-    active_bundle_.Clear();
-    has_active_bundle_ = false;
+    ReleaseActiveBundleToPool();
     SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
@@ -2182,8 +2389,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
         has_pending_real_scene_word_ = false;
       }
       FlushDeferredPostEvictionsOnUiThread();
-      active_bundle_.Clear();
-      has_active_bundle_ = false;
+      ReleaseActiveBundleToPool();
       present_track_real_fence_ = false;
       present_allow_prediction_ = false;
       real_exec_submit_ns_ = 0;
@@ -2207,7 +2413,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     backend_frames_executed_.store(frames_after, std::memory_order_release);
   }
   const auto present_work_t1 = std::chrono::steady_clock::now();
-  const int64_t work_us = pre_acquire_work_us +
+  const int64_t chunk_work_us = pending_chunk_work_us_;
+  pending_chunk_work_us_ = 0;
+  const int64_t work_us = chunk_work_us + pre_acquire_work_us +
                           std::chrono::duration_cast<std::chrono::microseconds>(
                               present_work_t1 - present_work_t0)
                               .count();
@@ -2497,6 +2705,32 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   }
   const int64_t submit_t1 = SteadyNowNs();
   record_submit_diag(submit_t0, submit_t1);
+  if (submitted && active_present_mode_ == NativePresentMode::kVsync &&
+      applied_unlocked_rate_ == 60 && present_had_real_frame_) {
+    const int64_t wake_ns = last_guest_wake_ns_.load(std::memory_order_acquire);
+    if (wake_ns > 0 && submit_t0 >= wake_ns) {
+      last_frame_work_ns_.store(submit_t0 - wake_ns, std::memory_order_release);
+    }
+    int64_t dwm_vblank_ns = 0;
+    int64_t dwm_period_ns = 0;
+    if (QueryDwmVblankSteadyNs(submit_t1, dwm_vblank_ns, dwm_period_ns)) {
+      last_vblank_anchor_ns_.store(dwm_vblank_ns, std::memory_order_release);
+      if (dwm_period_ns > 0) {
+        refresh_period_ns_.store(dwm_period_ns, std::memory_order_release);
+      }
+    } else {
+      const int64_t submit_wait_ns = (submit_t1 > submit_t0) ? (submit_t1 - submit_t0) : 0;
+      const int64_t acq_wait_ns = static_cast<int64_t>(present_acq_us_) * 1000LL;
+      if (acq_wait_ns >= 1000000LL && acq_wait_ns >= submit_wait_ns && present_acq_done_ns_ > 0) {
+        last_vblank_anchor_ns_.store(present_acq_done_ns_, std::memory_order_release);
+      } else if (submit_wait_ns >= 1000000LL) {
+        last_vblank_anchor_ns_.store(submit_t1, std::memory_order_release);
+      }
+    }
+    if (frame_delay_active_last_.load(std::memory_order_acquire) && present_acq_us_ >= 4000u) {
+      frame_delay_overrun_.store(true, std::memory_order_release);
+    }
+  }
   if (submitted) {
     // Flush previously retired fences BEFORE retiring real_fence_ so cmd_'s own fence waits for a
     // subsequent swapchain submit to clean cmd_ before SDL_ReleaseGPUFence.
@@ -2570,11 +2804,51 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active, bool swap_al
     WakeUiLoop();
   }
   if (ShouldPaceGuestSwap(discard, false)) {
-    const int64_t sleep_ns = swap_pacer_.NextSleepNs(SteadyNowNs());
+    const int64_t pace_now_ns = SteadyNowNs();
+    int64_t sleep_ns = swap_pacer_.NextSleepNs(pace_now_ns);
+    const bool online_active =
+        doa4::np::Active() || doa4::rpo::live::InRoom() || doa4::rpo::rollback::Active();
+    const bool vsync_on = vsync_active_for_delay_.load(std::memory_order_acquire);
+    const float disp_hz =
+        static_cast<float>(display_hz_x100_.load(std::memory_order_acquire)) * 0.01f;
+    const int32_t delay_setting = frame_delay_ms_.load(std::memory_order_acquire);
+    const bool delay_enabled = ShouldEnableNativeFrameDelay(
+        vsync_on ? NativePresentMode::kVsync : NativePresentMode::kImmediate,
+        unlocked_rate_requested_.load(std::memory_order_acquire), disp_hz, online_active, discard,
+        delay_setting);
+    if (delay_enabled) {
+      const bool overrun = frame_delay_overrun_.exchange(false, std::memory_order_acq_rel);
+      const int64_t delta_ns = frame_delay_ctrl_.ComputePhaseAdjustNs(
+          NativeFrameDelayController::StepInput{
+              /*enabled=*/true,
+              /*setting_ms=*/delay_setting,
+              /*now_ns=*/pace_now_ns,
+              /*base_sleep_ns=*/sleep_ns,
+              /*vblank_anchor_ns=*/last_vblank_anchor_ns_.load(std::memory_order_acquire),
+              /*refresh_period_ns=*/refresh_period_ns_.load(std::memory_order_acquire),
+              /*last_work_ns=*/last_frame_work_ns_.load(std::memory_order_acquire),
+              /*had_overrun=*/overrun,
+          });
+      if (delta_ns != 0) {
+        swap_pacer_.AdjustPhaseNs(delta_ns);
+        sleep_ns = std::max<int64_t>(0, sleep_ns + delta_ns);
+      }
+      frame_delay_active_last_.store(true, std::memory_order_release);
+      diag_frame_delay_frames_.fetch_add(1u, std::memory_order_relaxed);
+      const int64_t cur_delay_ns = frame_delay_ctrl_.LastDelayNs();
+      if (cur_delay_ns > 0) {
+        diag_frame_delay_us_sum_.fetch_add(static_cast<uint64_t>(cur_delay_ns / 1000LL),
+                                           std::memory_order_relaxed);
+      }
+    } else if (frame_delay_active_last_.exchange(false, std::memory_order_acq_rel)) {
+      frame_delay_ctrl_.Reset();
+      frame_delay_overrun_.store(false, std::memory_order_release);
+    }
     if (sleep_ns > 0) {
       DOA4_RB_WAIT(4);
       rex::platform::SleepFor(std::chrono::nanoseconds(sleep_ns));
     }
+    last_guest_wake_ns_.store(SteadyNowNs(), std::memory_order_release);
   }
 }
 
@@ -2683,6 +2957,41 @@ bool Doa4NativeGraphicsDriver::DrainEvictedFeedback(uint64_t& io_last_gen,
   return backend_.DrainEvictedFeedback(io_last_gen, out_tex_keys, out_vb_keys, out_ib_keys);
 }
 
+NativeFrameBundle Doa4NativeGraphicsDriver::AcquireRecycledBundle() {
+  std::lock_guard<std::mutex> lock(bundle_pool_mutex_);
+  return bundle_pool_.Acquire();
+}
+
+void Doa4NativeGraphicsDriver::RecycleBundle(NativeFrameBundle&& bundle) {
+  std::lock_guard<std::mutex> lock(bundle_pool_mutex_);
+  bundle_pool_.Recycle(std::move(bundle));
+}
+
+bool Doa4NativeGraphicsDriver::SubmitNativeChunk(NativeFrameBundle&& bundle,
+                                                 std::vector<TextureUploadCmd>&& tex_uploads,
+                                                 std::vector<BufferUploadCmd>&& buf_uploads,
+                                                 std::vector<EvictResourceCmd>&& pre_evictions) {
+  if (!HasSurface() || gpu_discard_active_.load(std::memory_order_acquire)) {
+    RecycleBundle(std::move(bundle));
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
+                           std::move(pre_evictions), false, 0u, /*is_partial_chunk=*/true);
+  }
+  WakeUiLoop();
+  return true;
+}
+
+void Doa4NativeGraphicsDriver::SetFrameDelayMs(int32_t ms) noexcept {
+  frame_delay_ms_.store(NormalizeNativeFrameDelayMs(ms), std::memory_order_release);
+}
+
+int32_t Doa4NativeGraphicsDriver::GetFrameDelayMs() const noexcept {
+  return frame_delay_ms_.load(std::memory_order_acquire);
+}
+
 bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
                                                  std::vector<TextureUploadCmd>&& tex_uploads,
                                                  std::vector<BufferUploadCmd>&& buf_uploads,
@@ -2706,6 +3015,11 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
     std::lock_guard<std::mutex> lock(frame_mutex_);
     pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
                            std::move(evictions), discard, swap_ordinal);
+    if (discard) {
+      RecycleBundle(std::move(bundle));
+    }
+  } else {
+    RecycleBundle(std::move(bundle));
   }
   OnGuestSwap(discard, signal);
   return !discard;
@@ -2812,14 +3126,31 @@ void Doa4NativeGraphicsDriver::ApplyPresentModeOnUiThread(bool present_vsync) {
     applied = NativePresentMode::kVsync;
   }
   RefreshDisplayHzOnUiThread();
+  const uint32_t want_fif = ChooseNativeFramesInFlight(applied, applied_unlocked_rate_);
+  if (want_fif != allowed_frames_in_flight_) {
+    DrainAndReleaseAllFencesOnUiThread(/*gpu_already_idle=*/false);
+    if (SDL_SetGPUAllowedFramesInFlight(device_, want_fif)) {
+      allowed_frames_in_flight_ = want_fif;
+    }
+  }
   const bool changed = (applied != active_present_mode_) || (present_vsync != applied_present_vsync_);
   active_present_mode_ = applied;
   applied_present_vsync_ = present_vsync;
+  vsync_active_for_delay_.store(active_present_mode_ == NativePresentMode::kVsync,
+                                std::memory_order_release);
+  display_hz_x100_.store(static_cast<int32_t>(std::lround(display_hz_ * 100.0f)),
+                         std::memory_order_release);
+  refresh_period_ns_.store(
+      (std::isfinite(display_hz_) && display_hz_ >= 24.0f)
+          ? static_cast<int64_t>(std::llround(1e9 / static_cast<double>(display_hz_)))
+          : NativeFrameDelayController::kDefaultPeriodNs,
+      std::memory_order_release);
   if (logged_backend_ && changed) {
     REXLOG_INFO(
-        "[doa4][NATIVE] present_mode updated: present_mode={} present_vsync={} display_hz={:.1f}",
+        "[doa4][NATIVE] present_mode updated: present_mode={} present_vsync={} display_hz={:.1f} "
+        "frames_in_flight={}",
         PresentModeName(active_present_mode_), applied_present_vsync_ ? "true" : "false",
-        display_hz_);
+        display_hz_, allowed_frames_in_flight_);
   }
 }
 
@@ -2838,6 +3169,8 @@ void Doa4NativeGraphicsDriver::WakeUiLoop() noexcept {
 
 void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   has_surface_.store(false, std::memory_order_release);
+  chunk_streaming_enabled_.store(false, std::memory_order_release);
+  vsync_active_for_delay_.store(false, std::memory_order_release);
   ui_wakeup_active_.store(false, std::memory_order_release);
   pacer_.Stop();
   rex::gpu::unlocked::SetStoodDown(true);
@@ -2950,12 +3283,19 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
                static_cast<double>(diag_submit_samples_)) *
                   1e-3
             : 0.0;
+    const uint64_t fd_frames = diag_frame_delay_frames_.exchange(0u, std::memory_order_relaxed);
+    const uint64_t fd_us_sum = diag_frame_delay_us_sum_.exchange(0u, std::memory_order_relaxed);
+    const double avg_fd_ms =
+        fd_frames > 0u ? (static_cast<double>(fd_us_sum) / static_cast<double>(fd_frames)) * 1e-3
+                       : 0.0;
     REXLOG_INFO(
         "[doa4][NATIVE] present diag: focused={} unfocused={} skip_occl={} acq_fail={} "
-        "wake_ms={:.3f}(gt5={}/{}) acq_ms={:.3f}(gt5={}) submit_ms={:.3f}(gt5={})",
+        "wake_ms={:.3f}(gt5={}/{}) acq_ms={:.3f}(gt5={}) submit_ms={:.3f}(gt5={}) "
+        "midframe_chunks={} frame_delay_ms={:.2f}(n={}) fif={}",
         diag_focused_presents_, diag_unfocused_presents_, diag_skip_occluded_, diag_acquire_fails_,
         avg_wake_ms, diag_wake_gt5ms_, diag_wake_samples_, avg_acq_ms, diag_acquire_gt5ms_,
-        avg_submit_ms, diag_submit_gt5ms_);
+        avg_submit_ms, diag_submit_gt5ms_, diag_midframe_chunks_exec_, avg_fd_ms, fd_frames,
+        allowed_frames_in_flight_);
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown diag: exec_cpu_ms={:.3f} max_ms={:.2f} gt16={} "
         "pool_hits=tex:{}/rt:{} untile_ms={:.1f} watch_arms={} "
@@ -3009,6 +3349,12 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     pending_queue_.Clear();
   }
+  {
+    std::lock_guard<std::mutex> lock(bundle_pool_mutex_);
+    bundle_pool_.Clear();
+  }
+  diag_midframe_chunks_exec_ = 0u;
+  pending_chunk_work_us_ = 0;
   has_presented_once_ = false;
   was_window_active_ = false;
   force_present_ = true;

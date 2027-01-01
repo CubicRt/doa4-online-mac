@@ -109,7 +109,21 @@ bool TryMatchTier1OverrideForGuest(const ParsedGuestShader& parsed,
                           expected_sems.end());
       match.expected_semantic_ids = expected_sems;
     }
-    return LookupTier1OverrideShader(match, out);
+    if (!LookupTier1OverrideShader(match, out)) {
+      return false;
+    }
+    const uint32_t full_vec4 = ComputeShaderConstVec4Count(
+        parsed.host_ucode_dwords.data(), static_cast<uint32_t>(parsed.host_ucode_dwords.size()));
+    const XenosConstSlotMap slot_map = ComputeShaderConstSlotMap(
+        parsed.host_ucode_dwords.data(), static_cast<uint32_t>(parsed.host_ucode_dwords.size()));
+    const bool use_sparse = slot_map.compacted && (slot_map.packed_vec4_count < full_vec4);
+    const std::span<const XenosConstSlotRange> expected_ranges =
+        use_sparse ? std::span<const XenosConstSlotRange>(slot_map.ranges)
+                   : std::span<const XenosConstSlotRange>{};
+    if (HashConstSlotRanges(out->const_ranges) != HashConstSlotRanges(expected_ranges)) {
+      return false;
+    }
+    return true;
   } catch (...) {
     return false;
   }
@@ -2753,6 +2767,18 @@ void Doa4NativeBackend::Shutdown() {
   last_inline_3d_vb_uploaded_ = false;
   last_inline_3d_ib_uploaded_ = false;
   last_inline_3d_vb_valid_bytes_ = 0u;
+  chunk_drew_to_main_color_ = false;
+  chunk_color_resolves_count_ = 0u;
+  chunk_last_full_color_resolve_alias_ = 0u;
+  chunk_exec_us_accum_ = 0u;
+  chunk_upload_us_accum_ = 0u;
+  chunk_pso_pre_us_accum_ = 0u;
+  chunk_precompile_us_accum_ = 0u;
+  chunk_shader_us_accum_ = 0u;
+  chunk_pso_us_accum_ = 0u;
+  chunk_ps_jobs_accum_ = 0u;
+  chunk_vs_jobs_accum_ = 0u;
+  chunk_psos_created_accum_ = 0u;
   capture_rgba8_ = nullptr;
   capture_rgba8_w_ = 0u;
   capture_rgba8_h_ = 0u;
@@ -3656,6 +3682,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
           entry.parsed->host_ucode_dwords.data(),
           static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
       created.const_ranges = std::move(tier1.const_ranges);
+      created.const_ranges_hash = HashConstSlotRanges(created.const_ranges);
       if (!created.const_ranges.empty()) {
         uint32_t sum_vec4 = 0u;
         for (const XenosConstSlotRange& r : created.const_ranges) {
@@ -3666,6 +3693,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
         created.const_vec4_count = std::clamp<uint32_t>(tier1.const_vec4_count, 16u, 256u);
       }
       if (is_vs) {
+        BuildPredRegPackedSlots(created.const_ranges, created.pred_reg_packed_slots);
         created.pred_cf_program = BuildPredRegCfProgramFromUcode(
             entry.parsed->host_ucode_dwords.data(),
             static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
@@ -3783,6 +3811,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
       entry.parsed->host_ucode_dwords.data(),
       static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
   created.const_ranges = compiled.const_ranges;
+  created.const_ranges_hash = HashConstSlotRanges(created.const_ranges);
   if (!created.const_ranges.empty()) {
     uint32_t sum_vec4 = 0u;
     for (const XenosConstSlotRange& r : created.const_ranges) {
@@ -3793,6 +3822,7 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
     created.const_vec4_count = created.uncompacted_const_vec4_count;
   }
   if (is_vs) {
+    BuildPredRegPackedSlots(created.const_ranges, created.pred_reg_packed_slots);
     created.pred_cf_program = BuildPredRegCfProgramFromUcode(
         entry.parsed->host_ucode_dwords.data(),
         static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
@@ -3829,13 +3859,20 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2V
                                  ps_entry->semantic_ids);
 }
 
-void Doa4NativeBackend::QueryDrawPredictionMeta(const Draw3DCmd& draw,
-                                                uint64_t& out_vs_key,
-                                                uint64_t& out_ps_key,
-                                                uint32_t& out_used_mask) const noexcept {
+void Doa4NativeBackend::QueryDrawPredictionMeta(
+    const Draw3DCmd& draw,
+    uint64_t& out_vs_key,
+    uint64_t& out_ps_key,
+    uint32_t& out_used_mask,
+    std::array<uint16_t, rex::gpu::unlocked::kPredRegCount>* out_pred_slots) const noexcept {
   out_vs_key = static_cast<uint64_t>(draw.vs_handle);
   out_ps_key = static_cast<uint64_t>(draw.ps_handle);
   out_used_mask = 0u;
+  if (out_pred_slots != nullptr) {
+    for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+      (*out_pred_slots)[r] = static_cast<uint16_t>(kPredXenosRegIndices[r]);
+    }
+  }
 
   auto vit = exec_guest_shaders_.find(draw.vs_handle);
   if (vit == exec_guest_shaders_.end() || !vit->second.parsed) {
@@ -3903,6 +3940,14 @@ void Doa4NativeBackend::QueryDrawPredictionMeta(const Draw3DCmd& draw,
   }
   const Tier2ShaderEntry& vs_entry = vs_it->second;
   out_vs_key = vs_entry.shader_id;
+  if (draw.vs_const_layout_hash != 0u) {
+    if (draw.vs_const_layout_hash != vs_entry.const_ranges_hash) {
+      return;
+    }
+    if (out_pred_slots != nullptr) {
+      *out_pred_slots = vs_entry.pred_reg_packed_slots;
+    }
+  }
   if (!vs_entry.pred_cf_program.has_bool_dep) {
     out_used_mask = vs_entry.pred_reg_used_mask;
     return;
@@ -4368,7 +4413,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                                      std::vector<EvictResourceCmd>& prior_evictions,
                                      std::vector<EvictResourceCmd>& post_evictions,
                                      bool defer_post_evictions,
-                                     std::vector<EvictResourceCmd>* deferred_evictions_out) {
+                                     std::vector<EvictResourceCmd>* deferred_evictions_out,
+                                     bool is_partial_chunk) {
   pred_present_override_ = {};
   const NativeFrameCommands& frame = bundle.cmds;
   const Native3DFrameData& d3d = bundle.d3d;
@@ -5181,27 +5227,48 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
       post_evictions.clear();
       DrainPendingShaderEvictions();
     }
-    if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
-      stats_.max_frame_upload_us = cur_frame_upload_us_;
-    }
-    if (cur_frame_pso_pre_us_ > stats_.max_frame_pso_pre_us) {
-      stats_.max_frame_pso_pre_us = cur_frame_pso_pre_us_;
-    }
     const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
                                   std::chrono::steady_clock::now() - exec_t0)
                                   .count();
-    if (exec_elapsed > 0) {
-      const uint64_t us = static_cast<uint64_t>(exec_elapsed);
-      stats_.exec_cpu_us_total += us;
-      if (us > stats_.exec_max_us) {
-        stats_.exec_max_us = us;
-        stats_.worst_frame_upload_us = cur_frame_upload_us_;
-        stats_.worst_frame_pso_pre_us = cur_frame_pso_pre_us_;
+    const uint64_t us = exec_elapsed > 0 ? static_cast<uint64_t>(exec_elapsed) : 0u;
+    if (is_partial_chunk) {
+      chunk_exec_us_accum_ += us;
+      chunk_upload_us_accum_ += cur_frame_upload_us_;
+      chunk_pso_pre_us_accum_ += cur_frame_pso_pre_us_;
+      return;
+    }
+    const uint64_t total_upload_us = cur_frame_upload_us_ + chunk_upload_us_accum_;
+    const uint64_t total_pso_pre_us = cur_frame_pso_pre_us_ + chunk_pso_pre_us_accum_;
+    const uint64_t total_us = us + chunk_exec_us_accum_;
+    chunk_drew_to_main_color_ = false;
+    chunk_color_resolves_count_ = 0u;
+    chunk_last_full_color_resolve_alias_ = 0u;
+    chunk_exec_us_accum_ = 0u;
+    chunk_upload_us_accum_ = 0u;
+    chunk_pso_pre_us_accum_ = 0u;
+    chunk_precompile_us_accum_ = 0u;
+    chunk_shader_us_accum_ = 0u;
+    chunk_pso_us_accum_ = 0u;
+    chunk_ps_jobs_accum_ = 0u;
+    chunk_vs_jobs_accum_ = 0u;
+    chunk_psos_created_accum_ = 0u;
+    if (total_upload_us > stats_.max_frame_upload_us) {
+      stats_.max_frame_upload_us = total_upload_us;
+    }
+    if (total_pso_pre_us > stats_.max_frame_pso_pre_us) {
+      stats_.max_frame_pso_pre_us = total_pso_pre_us;
+    }
+    if (total_us > 0u) {
+      stats_.exec_cpu_us_total += total_us;
+      if (total_us > stats_.exec_max_us) {
+        stats_.exec_max_us = total_us;
+        stats_.worst_frame_upload_us = total_upload_us;
+        stats_.worst_frame_pso_pre_us = total_pso_pre_us;
         stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
         stats_.worst_frame_shader_us = cur_frame_shader_us_;
         stats_.worst_frame_pso_us = cur_frame_pso_us_;
       }
-      if (us >= kFrameSpikeThresholdUs) {
+      if (total_us >= kFrameSpikeThresholdUs) {
         stats_.exec_spikes_gt16ms += 1u;
       }
     }
@@ -5231,7 +5298,8 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
   uint32_t last_full_color_resolve_alias = 0u;
   ExecuteRenderCommands(cmd, bundle, current_frame, vtx_uploaded, inline_3d_vb_uploaded,
                         inline_3d_ib_uploaded, inline_3d_vb_valid_bytes, nullptr, nullptr,
-                        drew_to_main_color, color_resolves_count, last_full_color_resolve_alias);
+                        drew_to_main_color, color_resolves_count, last_full_color_resolve_alias,
+                        nullptr, nullptr, is_partial_chunk);
 
   // Execute current-frame evictions strictly after all render passes close so no in-pass handle
   // is released, and even if a mid-frame descriptor split returned !cmd.
@@ -5251,6 +5319,56 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     post_evictions.clear();
     DrainPendingShaderEvictions();
   }
+
+  const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - exec_t0)
+                                .count();
+  const uint64_t this_us = exec_elapsed > 0 ? static_cast<uint64_t>(exec_elapsed) : 0u;
+  if (is_partial_chunk) {
+    chunk_drew_to_main_color_ = chunk_drew_to_main_color_ || drew_to_main_color;
+    chunk_color_resolves_count_ += color_resolves_count;
+    if (last_full_color_resolve_alias != 0u) {
+      chunk_last_full_color_resolve_alias_ = last_full_color_resolve_alias;
+    }
+    chunk_exec_us_accum_ += this_us;
+    chunk_upload_us_accum_ += cur_frame_upload_us_;
+    chunk_pso_pre_us_accum_ += cur_frame_pso_pre_us_;
+    chunk_precompile_us_accum_ += cur_frame_precompile_us_;
+    chunk_shader_us_accum_ += cur_frame_shader_us_;
+    chunk_pso_us_accum_ += cur_frame_pso_us_;
+    chunk_ps_jobs_accum_ += cur_frame_ps_jobs_;
+    chunk_vs_jobs_accum_ += cur_frame_vs_jobs_;
+    chunk_psos_created_accum_ += cur_frame_psos_created_;
+    return;
+  }
+
+  drew_to_main_color = drew_to_main_color || chunk_drew_to_main_color_;
+  color_resolves_count += chunk_color_resolves_count_;
+  if (last_full_color_resolve_alias == 0u) {
+    last_full_color_resolve_alias = chunk_last_full_color_resolve_alias_;
+  }
+  const uint64_t total_us = this_us + chunk_exec_us_accum_;
+  const uint64_t total_upload_us = cur_frame_upload_us_ + chunk_upload_us_accum_;
+  const uint64_t total_pso_pre_us = cur_frame_pso_pre_us_ + chunk_pso_pre_us_accum_;
+  const uint64_t total_precompile_us = cur_frame_precompile_us_ + chunk_precompile_us_accum_;
+  const uint64_t total_shader_us = cur_frame_shader_us_ + chunk_shader_us_accum_;
+  const uint64_t total_pso_us = cur_frame_pso_us_ + chunk_pso_us_accum_;
+  const uint32_t total_ps_jobs = cur_frame_ps_jobs_ + chunk_ps_jobs_accum_;
+  const uint32_t total_vs_jobs = cur_frame_vs_jobs_ + chunk_vs_jobs_accum_;
+  const uint32_t total_psos_created = cur_frame_psos_created_ + chunk_psos_created_accum_;
+  chunk_drew_to_main_color_ = false;
+  chunk_color_resolves_count_ = 0u;
+  chunk_last_full_color_resolve_alias_ = 0u;
+  chunk_exec_us_accum_ = 0u;
+  chunk_upload_us_accum_ = 0u;
+  chunk_pso_pre_us_accum_ = 0u;
+  chunk_precompile_us_accum_ = 0u;
+  chunk_shader_us_accum_ = 0u;
+  chunk_pso_us_accum_ = 0u;
+  chunk_ps_jobs_accum_ = 0u;
+  chunk_vs_jobs_accum_ = 0u;
+  chunk_psos_created_accum_ = 0u;
+
   // Safe even when post-evictions are deferred: EnforceCacheCaps/SelectLruEvictions never evict
   // entries with last_used_frame >= current_frame, so every resource used by tick N (and its
   // predicted replays) stays resident while keeping caches strictly bounded under sustained >60 FPS.
@@ -5266,42 +5384,38 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
     present_alias_addr_ = 0u;
   }
   stats_.frames_executed = current_frame;
-  if (cur_frame_upload_us_ > stats_.max_frame_upload_us) {
-    stats_.max_frame_upload_us = cur_frame_upload_us_;
+  if (total_upload_us > stats_.max_frame_upload_us) {
+    stats_.max_frame_upload_us = total_upload_us;
   }
-  if (cur_frame_pso_pre_us_ > stats_.max_frame_pso_pre_us) {
-    stats_.max_frame_pso_pre_us = cur_frame_pso_pre_us_;
+  if (total_pso_pre_us > stats_.max_frame_pso_pre_us) {
+    stats_.max_frame_pso_pre_us = total_pso_pre_us;
   }
-  const auto exec_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                                std::chrono::steady_clock::now() - exec_t0)
-                                .count();
-  if (exec_elapsed > 0) {
-    const uint64_t us = static_cast<uint64_t>(exec_elapsed);
-    stats_.exec_cpu_us_total += us;
-    if (us > stats_.exec_max_us) {
-      stats_.exec_max_us = us;
-      stats_.worst_frame_upload_us = cur_frame_upload_us_;
-      stats_.worst_frame_pso_pre_us = cur_frame_pso_pre_us_;
-      stats_.worst_frame_precompile_us = cur_frame_precompile_us_;
-      stats_.worst_frame_shader_us = cur_frame_shader_us_;
-      stats_.worst_frame_pso_us = cur_frame_pso_us_;
+  if (total_us > 0u) {
+    stats_.exec_cpu_us_total += total_us;
+    if (total_us > stats_.exec_max_us) {
+      stats_.exec_max_us = total_us;
+      stats_.worst_frame_upload_us = total_upload_us;
+      stats_.worst_frame_pso_pre_us = total_pso_pre_us;
+      stats_.worst_frame_precompile_us = total_precompile_us;
+      stats_.worst_frame_shader_us = total_shader_us;
+      stats_.worst_frame_pso_us = total_pso_us;
     }
-    if (us >= kFrameSpikeThresholdUs) {
+    if (total_us >= kFrameSpikeThresholdUs) {
       stats_.exec_spikes_gt16ms += 1u;
     }
-    if (ShouldLogSlowFrame(us, logged_slow_frames_)) {
+    if (ShouldLogSlowFrame(total_us, logged_slow_frames_)) {
       logged_slow_frames_ += 1u;
       const NativeShaderCacheStats sc_now = shader_cache_.GetStats();
       REXLOG_INFO(
           "[doa4][NATIVE] slow frame {}: exec_ms={:.2f} upload_ms={:.2f} "
           "pre_ms={:.2f}(ps_jobs={} vs_jobs={}) pso_pre_ms={:.2f} sh_ms={:.2f} pso_ms={:.2f}(+{}) "
           "cache_delta_ms=tr:{:.1f}/cmp:{:.1f}/disk:{:.1f} hit:+{} miss:+{}",
-          current_frame, static_cast<double>(us) * 1e-3,
-          static_cast<double>(cur_frame_upload_us_) * 1e-3,
-          static_cast<double>(cur_frame_precompile_us_) * 1e-3, cur_frame_ps_jobs_,
-          cur_frame_vs_jobs_, static_cast<double>(cur_frame_pso_pre_us_) * 1e-3,
-          static_cast<double>(cur_frame_shader_us_) * 1e-3,
-          static_cast<double>(cur_frame_pso_us_) * 1e-3, cur_frame_psos_created_,
+          current_frame, static_cast<double>(total_us) * 1e-3,
+          static_cast<double>(total_upload_us) * 1e-3,
+          static_cast<double>(total_precompile_us) * 1e-3, total_ps_jobs,
+          total_vs_jobs, static_cast<double>(total_pso_pre_us) * 1e-3,
+          static_cast<double>(total_shader_us) * 1e-3,
+          static_cast<double>(total_pso_us) * 1e-3, total_psos_created,
           static_cast<double>(sc_now.translate_us - frame_sc_start.translate_us) * 1e-3,
           static_cast<double>(sc_now.compile_us - frame_sc_start.compile_us) * 1e-3,
           static_cast<double>(sc_now.disk_read_us - frame_sc_start.disk_read_us) * 1e-3,
@@ -5381,7 +5495,8 @@ void Doa4NativeBackend::ExecuteRenderCommands(
     uint32_t& out_color_resolves_count,
     uint32_t& out_last_full_color_resolve_alias,
     unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color,
-    bool* out_allocated_scratch) {
+    bool* out_allocated_scratch,
+    bool is_partial_chunk) {
   const NativeFrameCommands& frame = bundle.cmds;
   const Native3DFrameData& d3d = bundle.d3d;
   const bool is_predicted = (pred_patch != nullptr);
@@ -5426,6 +5541,9 @@ void Doa4NativeBackend::ExecuteRenderCommands(
     }
   }
   auto is_depth_alias_read_in_frame = [&](uint32_t addr) noexcept -> bool {
+    if (is_partial_chunk) {
+      return true;  // Partial chunk cannot know whether a later chunk in the same frame reads it.
+    }
     if (frame_read_depth_alias_count >= frame_read_depth_aliases.size()) {
       return true;  // Overflowed small set: fail-safe to keeping the depth resolve.
     }
@@ -6910,8 +7028,8 @@ void Doa4NativeBackend::ExecuteRenderCommands(
         float stage_c0_scratch[kVsConstMaxFloats];
         auto push_stage_c0 = [&](bool is_vs, const Tier2ShaderEntry* shader_entry,
                                  uint32_t const_offset, uint32_t const_count,
-                                 const float* override_ptr, uint32_t override_avail_floats,
-                                 uint32_t cache_offset_key) {
+                                 uint64_t const_layout_hash, const float* override_ptr,
+                                 uint32_t override_avail_floats, uint32_t cache_offset_key) {
           const uint32_t max_floats = is_vs ? kVsConstMaxFloats : kPsConstMaxFloats;
           const uint32_t need_floats =
               std::clamp<uint32_t>(shader_entry->const_vec4_count * 4u, 64u, max_floats);
@@ -6954,8 +7072,10 @@ void Doa4NativeBackend::ExecuteRenderCommands(
                 std::min<size_t>(const_count, d3d.const_pool.size() - const_offset));
           }
 
+          const bool precompacted =
+              (const_layout_hash != 0u && const_layout_hash == shader_entry->const_ranges_hash);
           const float* push_ptr = nullptr;
-          if (!shader_entry->const_ranges.empty()) {
+          if (!precompacted && !shader_entry->const_ranges.empty()) {
             PackUniformConstantsFromRanges(src_ptr, avail_floats, shader_entry->const_ranges,
                                            stage_c0_scratch, need_floats);
             push_ptr = stage_c0_scratch;
@@ -7010,8 +7130,9 @@ void Doa4NativeBackend::ExecuteRenderCommands(
             vs_cache_off_key = 0x80000000u | override_off;
           }
         }
-        push_stage_c0(true, vs_entry, draw.vs_const_offset, draw.vs_const_count, vs_override_ptr,
-                      vs_override_avail, vs_cache_off_key);
+        push_stage_c0(true, vs_entry, draw.vs_const_offset, draw.vs_const_count,
+                      draw.vs_const_layout_hash, vs_override_ptr, vs_override_avail,
+                      vs_cache_off_key);
         if (!pass_state.has_vs_meta ||
             std::memcmp(&pass_state.last_vs_meta, &vs_meta, sizeof(vs_meta)) != 0) {
           SDL_PushGPUVertexUniformData(cmd, 1u, &vs_meta, static_cast<Uint32>(sizeof(vs_meta)));
@@ -7021,8 +7142,8 @@ void Doa4NativeBackend::ExecuteRenderCommands(
 
         if (!depth_only && ps_entry) {
           // Push PS b0 (sparse-packed or trimmed float4 c[N]) and b1 (PsMeta).
-          push_stage_c0(false, ps_entry, draw.ps_const_offset, draw.ps_const_count, nullptr, 0u,
-                        UINT32_MAX);
+          push_stage_c0(false, ps_entry, draw.ps_const_offset, draw.ps_const_count,
+                        draw.ps_const_layout_hash, nullptr, 0u, UINT32_MAX);
           if (!pass_state.has_ps_meta ||
               std::memcmp(&pass_state.last_ps_meta, &ps_meta, sizeof(ps_meta)) != 0) {
             SDL_PushGPUFragmentUniformData(cmd, 1u, &ps_meta, static_cast<Uint32>(sizeof(ps_meta)));

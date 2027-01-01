@@ -367,6 +367,117 @@ void TestLagMarkRing() {
   CHECK(ring.Dropped() == 0u);
 }
 
+void TestFrameDelayControllerAndPacerPhaseAdjust() {
+  using doa4::native_render::NativeFrameDelayController;
+
+  // 1) FramePacer60Hz::AdjustPhaseNs shifts anchor forward/backward without breaking cadence.
+  {
+    FramePacer60Hz pacer;
+    CHECK(pacer.NextSleepNs(1'000'000'000LL) == 0LL);
+    pacer.AdjustPhaseNs(500'000LL);
+    CHECK(pacer.NextSleepNs(1'000'000'000LL) == 17'166'666LL);
+    pacer.AdjustPhaseNs(-1'000'000LL);
+    CHECK(pacer.NextSleepNs(1'017'166'666LL) == 15'666'667LL);
+  }
+
+  // 2) Disabled, Off, unanchored, or stale VBlank anchor must return 0.
+  {
+    NativeFrameDelayController ctrl;
+    NativeFrameDelayController::StepInput in{};
+    in.enabled = false;
+    in.setting_ms = -1;
+    in.now_ns = 1'000'000'000LL;
+    in.base_sleep_ns = 12'000'000LL;
+    in.vblank_anchor_ns = 995'000'000LL;
+    CHECK(ctrl.ComputePhaseAdjustNs(in) == 0LL);
+
+    in.enabled = true;
+    in.setting_ms = 0;
+    CHECK(ctrl.ComputePhaseAdjustNs(in) == 0LL);
+
+    in.setting_ms = -1;
+    in.vblank_anchor_ns = 0LL;
+    CHECK(ctrl.ComputePhaseAdjustNs(in) == 0LL);
+
+    in.vblank_anchor_ns = in.now_ns - (NativeFrameDelayController::kVblankStaleNs + 1LL);
+    CHECK(ctrl.ComputePhaseAdjustNs(in) == 0LL);
+  }
+
+  // 3) Auto mode: asymmetric EWMA adapts fast on heavy work, converges wake phase to VBlank + delay,
+  //    and instantly backs off on overrun then decays smoothly.
+  {
+    NativeFrameDelayController ctrl;
+    constexpr int64_t kPeriod = 16'666'667LL;
+    const int64_t vblank0 = 10'000'000'000LL;
+    // Start guest wake right at VBlank + 1 ms, work = 4 ms; target delay = 16.67 - (4.0 + 2.5) = 10.17 ms.
+    int64_t wake_ns = vblank0 + 1'000'000LL;
+    for (int f = 0; f < 30; ++f) {
+      const int64_t swap_ns = wake_ns + 4'000'000LL;
+      const int64_t base_sleep_ns = kPeriod - 4'000'000LL;
+      NativeFrameDelayController::StepInput in{};
+      in.enabled = true;
+      in.setting_ms = -1;
+      in.now_ns = swap_ns;
+      in.base_sleep_ns = base_sleep_ns;
+      in.vblank_anchor_ns = vblank0;
+      in.refresh_period_ns = kPeriod;
+      in.last_work_ns = 4'000'000LL;
+      in.had_overrun = false;
+      const int64_t adj = ctrl.ComputePhaseAdjustNs(in);
+      CHECK(adj <= NativeFrameDelayController::kMaxPhaseSlewForwardNs);
+      CHECK(adj >= -NativeFrameDelayController::kMaxPhaseSlewBackNs);
+      wake_ns = swap_ns + base_sleep_ns + adj;
+    }
+    // After 30 frames, wake_ns mod kPeriod should be locked right onto desired delay (~10.17 ms)!
+    int64_t phase = (wake_ns - vblank0) % kPeriod;
+    if (phase < 0) phase += kPeriod;
+    const int64_t target_delay = ctrl.LastDelayNs();
+    CHECK(target_delay >= 9'500'000LL && target_delay <= 10'500'000LL);
+    int64_t err = phase - target_delay;
+    if (err < 0) err = -err;
+    CHECK(err <= 250'000LL);
+
+    // Overrun triggers immediate +2 ms backoff (reducing desired delay by 2 ms).
+    NativeFrameDelayController::StepInput over{};
+    over.enabled = true;
+    over.setting_ms = -1;
+    over.now_ns = wake_ns + 4'000'000LL;
+    over.base_sleep_ns = kPeriod - 4'000'000LL;
+    over.vblank_anchor_ns = vblank0;
+    over.refresh_period_ns = kPeriod;
+    over.last_work_ns = 4'000'000LL;
+    over.had_overrun = true;
+    const int64_t backoff_adj = ctrl.ComputePhaseAdjustNs(over);
+    CHECK(ctrl.BackoffNs() == NativeFrameDelayController::kOverrunBackoffStepNs);
+    CHECK(ctrl.LastDelayNs() == target_delay - NativeFrameDelayController::kOverrunBackoffStepNs);
+    CHECK(backoff_adj < 0LL);
+
+    // Next clean frame decays backoff by kBackoffDecayStepNs.
+    over.had_overrun = false;
+    (void)ctrl.ComputePhaseAdjustNs(over);
+    CHECK(ctrl.BackoffNs() == NativeFrameDelayController::kOverrunBackoffStepNs -
+                                  NativeFrameDelayController::kBackoffDecayStepNs);
+  }
+
+  // 4) Manual setting (e.g. 8 ms) overrides auto budget and clamps at 12 ms.
+  {
+    NativeFrameDelayController ctrl;
+    NativeFrameDelayController::StepInput in{};
+    in.enabled = true;
+    in.setting_ms = 8;
+    in.now_ns = 1'000'000'000LL;
+    in.base_sleep_ns = 12'000'000LL;
+    in.vblank_anchor_ns = 995'000'000LL;
+    in.last_work_ns = 10'000'000LL;
+    (void)ctrl.ComputePhaseAdjustNs(in);
+    CHECK(ctrl.LastDelayNs() == 8'000'000LL);
+
+    in.setting_ms = 25;
+    (void)ctrl.ComputePhaseAdjustNs(in);
+    CHECK(ctrl.LastDelayNs() == NativeFrameDelayController::kMaxDelayNs);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -380,6 +491,7 @@ int main() {
   TestDecideOverlayTextureUpdate();
   TestDispatchGuestSwapWithWatcher();
   TestLagMarkRing();
+  TestFrameDelayControllerAndPacerPhaseAdjust();
   // Match XenosGraphicsDriverBase::AttachTitle host-thread count (GPU Commands + GPU VSync)
   // so guest object handles (+4) and 256 KB host-thread stacks stay aligned in crossplay.
   CHECK(doa4::native_render::kCompatHostThreadCount == 2u);

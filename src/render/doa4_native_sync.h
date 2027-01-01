@@ -2,6 +2,7 @@
 // Standalone C++23 header with zero SDL or SDK dependencies; POSIX-testable.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -164,11 +165,151 @@ class FramePacer60Hz {
     return target_ns > now_ns ? (target_ns - now_ns) : 0;
   }
 
+  // Shifts the 60 Hz pacing phase by `delta_ns` without introducing drift.
+  void AdjustPhaseNs(int64_t delta_ns) noexcept {
+    if (anchored_) {
+      anchor_ns_ += delta_ns;
+    }
+  }
+
  private:
   bool anchored_ = false;
   int64_t anchor_ns_ = 0;
   int64_t frame_index_ = 0;
   int64_t last_now_ns_ = 0;
+};
+
+// Pure offline 60 Hz VSync Frame Delay controller (POSIX-testable, zero SDL/Win32/SDK deps).
+// Smoothly aligns the guest 60 Hz wake phase to `vblank_edge + delay_ns` so pad polling starts
+// just-in-time before the next 60 Hz VBlank, shaving 7-11 ms of swapchain VSync wait while
+// adapting immediately to heavy frames or VBlank overruns.
+class NativeFrameDelayController {
+ public:
+  static constexpr int64_t kDefaultPeriodNs = 16666667LL;
+  static constexpr int64_t kMinWorkBudgetNs = 4000000LL;
+  static constexpr int64_t kMaxDelayNs = 12000000LL;
+  static constexpr int64_t kAutoSafetyMarginNs = 2500000LL;
+  static constexpr int64_t kMaxPhaseSlewForwardNs = 500000LL;
+  static constexpr int64_t kMaxPhaseSlewBackNs = 1500000LL;
+  static constexpr int64_t kOverrunBackoffStepNs = 2000000LL;
+  static constexpr int64_t kMaxBackoffNs = 6000000LL;
+  static constexpr int64_t kBackoffDecayStepNs = 50000LL;
+  static constexpr int64_t kVblankStaleNs = 2000000000LL;
+
+  struct StepInput {
+    bool enabled = false;
+    int32_t setting_ms = -1;  // -1 = Auto, 0 = Off, 1..12 = Manual ms
+    int64_t now_ns = 0;
+    int64_t base_sleep_ns = 0;
+    int64_t vblank_anchor_ns = 0;
+    int64_t refresh_period_ns = kDefaultPeriodNs;
+    int64_t last_work_ns = 0;  // Measured guest-wake -> UI-present-submit work duration
+    bool had_overrun = false;  // True if prior frame missed its VBlank or stalled in present/acquire
+  };
+
+  void Reset() noexcept {
+    work_ewma_ns_ = 6000000LL;
+    has_work_sample_ = false;
+    backoff_ns_ = 0;
+    last_delay_ns_ = 0;
+    last_phase_adjust_ns_ = 0;
+  }
+
+  // Returns the bounded phase adjustment `delta_ns` to apply to `base_sleep_ns` (and to
+  // `FramePacer60Hz::AdjustPhaseNs(delta_ns)`). Returns 0 whenever disabled or unanchored.
+  int64_t ComputePhaseAdjustNs(const StepInput& in) noexcept {
+    last_phase_adjust_ns_ = 0;
+    if (!in.enabled || in.setting_ms == 0) {
+      last_delay_ns_ = 0;
+      return 0;
+    }
+
+    const int64_t period_ns =
+        (in.refresh_period_ns >= 14000000LL && in.refresh_period_ns <= 20000000LL)
+            ? in.refresh_period_ns
+            : kDefaultPeriodNs;
+
+    // Asymmetric EWMA for measured frame work: fast attack (0.5) on heavier frames so we never
+    // drop a VBlank on scene transitions, slow decay (1/32) so latency recovers smoothly.
+    if (in.last_work_ns > 0 && in.last_work_ns < period_ns * 2LL) {
+      if (!has_work_sample_) {
+        work_ewma_ns_ = in.last_work_ns;
+        has_work_sample_ = true;
+      } else if (in.last_work_ns > work_ewma_ns_) {
+        work_ewma_ns_ = work_ewma_ns_ + (in.last_work_ns - work_ewma_ns_) / 2LL;
+      } else {
+        work_ewma_ns_ = work_ewma_ns_ - (work_ewma_ns_ - in.last_work_ns) / 32LL;
+      }
+    }
+
+    if (in.had_overrun) {
+      backoff_ns_ = std::min<int64_t>(backoff_ns_ + kOverrunBackoffStepNs, kMaxBackoffNs);
+    } else if (backoff_ns_ > 0) {
+      backoff_ns_ = std::max<int64_t>(0, backoff_ns_ - kBackoffDecayStepNs);
+    }
+
+    int64_t desired_delay_ns = 0;
+    if (in.setting_ms > 0) {
+      const int64_t clamped_ms = std::min<int64_t>(in.setting_ms, 12LL);
+      desired_delay_ns = std::min<int64_t>(clamped_ms * 1000000LL, kMaxDelayNs);
+    } else {
+      const int64_t budget_ns =
+          std::max<int64_t>(work_ewma_ns_ + kAutoSafetyMarginNs + backoff_ns_, kMinWorkBudgetNs);
+      desired_delay_ns = std::clamp<int64_t>(period_ns - budget_ns, 0, kMaxDelayNs);
+    }
+    last_delay_ns_ = desired_delay_ns;
+
+    if (in.vblank_anchor_ns <= 0) {
+      return 0;
+    }
+    const int64_t anchor_age = (in.now_ns >= in.vblank_anchor_ns)
+                                   ? (in.now_ns - in.vblank_anchor_ns)
+                                   : (in.vblank_anchor_ns - in.now_ns);
+    if (anchor_age > kVblankStaleNs) {
+      return 0;
+    }
+
+    // Project `vblank_anchor_ns` modulo `period_ns` to find the VBlank edge `v_cur` immediately
+    // following `now_ns` (which the frame just submitted at `now_ns` targets). Frame N+1 should
+    // wake at `v_cur + desired_delay_ns` (i.e. `period_ns - desired_delay_ns` before `v_cur + period`).
+    const int64_t diff = in.now_ns - in.vblank_anchor_ns;
+    int64_t rem = diff % period_ns;
+    if (rem < 0) {
+      rem += period_ns;
+    }
+    const int64_t v_cur_ns = in.now_ns + (period_ns - rem);
+    const int64_t desired_wake_ns = v_cur_ns + desired_delay_ns;
+    const int64_t base_wake_ns = in.now_ns + std::max<int64_t>(in.base_sleep_ns, 0);
+
+    // Choose the closest periodic phase equivalent to `desired_wake_ns` (within [-period/2, +period/2])
+    // so we smoothly slew to the target VBlank phase without ever skipping or doubling a frame.
+    int64_t phase_err = (desired_wake_ns - base_wake_ns) % period_ns;
+    if (phase_err > period_ns / 2LL) {
+      phase_err -= period_ns;
+    } else if (phase_err < -(period_ns / 2LL)) {
+      phase_err += period_ns;
+    }
+
+    int64_t delta_ns =
+        std::clamp<int64_t>(phase_err, -kMaxPhaseSlewBackNs, kMaxPhaseSlewForwardNs);
+    if (in.base_sleep_ns + delta_ns < 0) {
+      delta_ns = -in.base_sleep_ns;
+    }
+    last_phase_adjust_ns_ = delta_ns;
+    return delta_ns;
+  }
+
+  int64_t LastDelayNs() const noexcept { return last_delay_ns_; }
+  int64_t WorkEwmaNs() const noexcept { return work_ewma_ns_; }
+  int64_t BackoffNs() const noexcept { return backoff_ns_; }
+  int64_t LastPhaseAdjustNs() const noexcept { return last_phase_adjust_ns_; }
+
+ private:
+  int64_t work_ewma_ns_ = 6000000LL;
+  bool has_work_sample_ = false;
+  int64_t backoff_ns_ = 0;
+  int64_t last_delay_ns_ = 0;
+  int64_t last_phase_adjust_ns_ = 0;
 };
 
 // Fixed-capacity FIFO ring for DOA4_LAG_TRACE=1 host present marks.

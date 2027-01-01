@@ -596,4 +596,66 @@ struct NativeAspectResizeTracker {
   }
 };
 
+// Mid-frame streaming chunk policy: overlaps UI-thread CopyPass + early RenderPass recording
+// (shadow/reflection/early scene passes) with the guest CPU capturing the second half of the
+// frame during 60 FPS gameplay. Disabled at >60 FPS so predicted sub-frame slots are never
+// preempted and active_bundle_ inline buffers remain intact for ExecutePredictedFrame.
+inline constexpr uint32_t kMidFrameChunkMinDraws = 200u;
+inline constexpr uint32_t kMaxMidFrameChunksPerFrame = 1u;
+
+constexpr bool ShouldEnableMidFrameChunkStreaming(int32_t unlocked_rate,
+                                                  bool window_active,
+                                                  bool capture_pending) noexcept {
+  return unlocked_rate == 60 && window_active && !capture_pending;
+}
+
+constexpr bool ShouldFlushMidFrameChunk(bool enabled,
+                                        bool has_surface,
+                                        bool discard_active,
+                                        bool pending_draw_active,
+                                        uint32_t chunks_emitted_this_frame,
+                                        uint32_t accumulated_draws_3d) noexcept {
+  return enabled && has_surface && !discard_active && !pending_draw_active &&
+         chunks_emitted_this_frame < kMaxMidFrameChunksPerFrame &&
+         accumulated_draws_3d >= kMidFrameChunkMinDraws;
+}
+
+// Chooses SDL_SetGPUAllowedFramesInFlight for minimum swapchain queue latency under 60 Hz VSync
+// (1 frame in flight eliminates the extra swapchain queue frame) while keeping 2 frames in flight
+// for VSync Off and >60 FPS so fast submits never stall on the prior GPU frame.
+constexpr uint32_t ChooseNativeFramesInFlight(NativePresentMode mode,
+                                              int32_t unlocked_rate) noexcept {
+  return (mode == NativePresentMode::kVsync && unlocked_rate == 60) ? 1u : 2u;
+}
+
+// Normalizes doa4_native_frame_delay: -1 = Auto (60 Hz VSync), 0 = Off, 1..12 = manual ms.
+inline constexpr int32_t kNativeFrameDelayAuto = -1;
+inline constexpr int32_t kNativeFrameDelayOff = 0;
+inline constexpr int32_t kNativeFrameDelayMaxMs = 12;
+
+constexpr int32_t NormalizeNativeFrameDelayMs(int32_t raw) noexcept {
+  if (raw < 0) {
+    return kNativeFrameDelayAuto;
+  }
+  if (raw == 0) {
+    return kNativeFrameDelayOff;
+  }
+  return raw > kNativeFrameDelayMaxMs ? kNativeFrameDelayMaxMs : raw;
+}
+
+// Offline 60 Hz VSync Frame Delay gate: strictly disabled during online/record/replay sessions,
+// rollback GPU discard, VSync Off, >60 FPS, or non-60 Hz displays (where VSync wait is already
+// <= 8 ms and a 60 Hz guest cadence would beat against a 120/144/240 Hz VBlank).
+constexpr bool ShouldEnableNativeFrameDelay(NativePresentMode mode,
+                                            int32_t unlocked_rate,
+                                            float display_hz,
+                                            bool online_session_active,
+                                            bool discard_active,
+                                            int32_t frame_delay_setting) noexcept {
+  return !online_session_active && !discard_active && unlocked_rate == 60 &&
+         mode == NativePresentMode::kVsync &&
+         NormalizeNativeFrameDelayMs(frame_delay_setting) != kNativeFrameDelayOff &&
+         display_hz >= 55.0f && display_hz <= 65.0f;
+}
+
 }  // namespace doa4::native_render

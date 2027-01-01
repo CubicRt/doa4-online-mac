@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include <rex/gpu/unlocked/mode.h>
@@ -103,6 +104,36 @@ inline uint32_t ComputeNativeTargetExtraPasses(rex::gpu::unlocked::Rate rate,
     return std::min(std::max(base, hz_extra), kMaxNativeExtraPasses);
   }
   return std::min(base, kMaxNativeExtraPasses);
+}
+
+inline constexpr uint16_t kInvalidPredRegSlot = 0xFFFFu;
+
+// Maps each of the 28 predicted Xenos VS registers (c12-15, c21-24, c29-32, c50-65) to its
+// float4 slot index inside a compacted constant pool (`const_ranges`), or identity register index
+// when `const_ranges` is empty (uncompacted layout). Unmapped registers receive kInvalidPredRegSlot.
+inline void BuildPredRegPackedSlots(
+    std::span<const XenosConstSlotRange> const_ranges,
+    std::array<uint16_t, rex::gpu::unlocked::kPredRegCount>& out_slots) noexcept {
+  if (const_ranges.empty()) {
+    for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+      out_slots[r] = static_cast<uint16_t>(kPredXenosRegIndices[r]);
+    }
+    return;
+  }
+  out_slots.fill(kInvalidPredRegSlot);
+  for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+    const uint32_t reg = kPredXenosRegIndices[r];
+    uint32_t packed = 0u;
+    for (const XenosConstSlotRange& range : const_ranges) {
+      const uint32_t start = static_cast<uint32_t>(range.guest_start);
+      const uint32_t end = start + static_cast<uint32_t>(range.count);
+      if (reg >= start && reg < end) {
+        out_slots[r] = static_cast<uint16_t>(packed + (reg - start));
+        break;
+      }
+      packed += static_cast<uint32_t>(range.count);
+    }
+  }
 }
 
 // Builds the 28-bit DrawConsts::used bitmask from a vertex shader's compacted const_ranges,
@@ -883,6 +914,9 @@ struct NativeDrawCap {
   rex::gpu::unlocked::DrawKey key{};
   float regs[rex::gpu::unlocked::kPredFloatCount]{};
   uint32_t used = 0u;
+  // Float4 slot index inside `d3d.const_pool[draw.vs_const_offset..]` for each predicted register
+  // (identity Xenos register index when uncompacted; packed index when vs_const_layout_hash != 0).
+  std::array<uint16_t, rex::gpu::unlocked::kPredRegCount> pred_reg_slots{};
 };
 
 struct NativeCaptureSlot {
@@ -1160,8 +1194,22 @@ inline void BuildNativeCaptureSlot(uint32_t swap,
     uint64_t vs_key = static_cast<uint64_t>(draw.vs_handle);
     uint64_t ps_key = static_cast<uint64_t>(draw.ps_handle);
     uint32_t used_mask = 0u;
-    lookup_meta(draw, vs_key, ps_key, used_mask);
+    std::array<uint16_t, rex::gpu::unlocked::kPredRegCount> reg_slots{};
+    for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+      reg_slots[r] = static_cast<uint16_t>(kPredXenosRegIndices[r]);
+    }
+    if constexpr (std::is_invocable_v<MetaLookupFn, const Draw3DCmd&, uint64_t&, uint64_t&,
+                                      uint32_t&,
+                                      std::array<uint16_t, rex::gpu::unlocked::kPredRegCount>&>) {
+      lookup_meta(draw, vs_key, ps_key, used_mask, reg_slots);
+    } else {
+      lookup_meta(draw, vs_key, ps_key, used_mask);
+      if (draw.vs_const_layout_hash != 0u) {
+        used_mask = 0u;
+      }
+    }
     cap.key = BuildNativeDrawPairKey(draw, vs_key, ps_key);
+    cap.pred_reg_slots = reg_slots;
 
     const uint32_t avail_floats =
         (draw.vs_const_offset < pool_size)
@@ -1171,8 +1219,11 @@ inline void BuildNativeCaptureSlot(uint32_t swap,
     const float* src = (avail_floats > 0u) ? (d3d.const_pool.data() + draw.vs_const_offset) : nullptr;
     uint32_t effective_used = 0u;
     for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
-      const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
-      if (src != nullptr && (used_mask & (1u << r)) != 0u && reg_float_off + 4u <= avail_floats) {
+      const uint16_t slot = reg_slots[r];
+      const uint32_t reg_float_off =
+          (slot != kInvalidPredRegSlot) ? (static_cast<uint32_t>(slot) * 4u) : UINT32_MAX;
+      if (src != nullptr && (used_mask & (1u << r)) != 0u && slot != kInvalidPredRegSlot &&
+          reg_float_off + 4u <= avail_floats) {
         std::memcpy(&cap.regs[r * 4u], src + reg_float_off, 4u * sizeof(float));
         effective_used |= (1u << r);
       } else {
@@ -1591,6 +1642,13 @@ inline void PatchDrawConstantsForFraction(float t,
                 static_cast<size_t>(avail_floats) * sizeof(float));
 
     bool any_patched = false;
+    const NativeDrawCap& cur_cap = cur.draws[i];
+    auto resolve_pred_float_off = [&](uint32_t r) noexcept -> uint32_t {
+      const uint16_t slot = (draw.vs_const_layout_hash != 0u)
+                                ? cur_cap.pred_reg_slots[r]
+                                : static_cast<uint16_t>(kPredXenosRegIndices[r]);
+      return (slot != kInvalidPredRegSlot) ? (static_cast<uint32_t>(slot) * 4u) : UINT32_MAX;
+    };
     if (dp.camera_fallback) {
       uint32_t pred_bits[rex::gpu::unlocked::kPredFloatCount]{};
       rex::gpu::unlocked::PredictCameraFallbackRows(plan.cam_n, plan.cam_p, dp.rows,
@@ -1599,15 +1657,15 @@ inline void PatchDrawConstantsForFraction(float t,
         if ((dp.rows & (1u << r)) == 0u) {
           continue;
         }
-        const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
-        if (reg_float_off + 4u > avail_floats) {
+        const uint32_t reg_float_off = resolve_pred_float_off(r);
+        if (reg_float_off == UINT32_MAX || reg_float_off + 4u > avail_floats) {
           continue;
         }
         std::memcpy(dst + reg_float_off, &pred_bits[r * 4u], 4u * sizeof(uint32_t));
         any_patched = true;
       }
     } else {
-      const NativeDrawCap& nc = cur.draws[i];
+      const NativeDrawCap& nc = cur_cap;
       const NativeDrawCap& pc = prev.draws[dp.partner];
       for (uint32_t g = 0u; g < rex::gpu::unlocked::kPredGroupCount; ++g) {
         const uint32_t gbase = g * 4u;
@@ -1628,8 +1686,8 @@ inline void PatchDrawConstantsForFraction(float t,
             std::memcpy(final_m, m_ext, sizeof(final_m));
           }
           for (uint32_t r_off = 0u; r_off < 4u; ++r_off) {
-            const uint32_t reg_float_off = kPredXenosRegIndices[gbase + r_off] * 4u;
-            if (reg_float_off + 4u > avail_floats) {
+            const uint32_t reg_float_off = resolve_pred_float_off(gbase + r_off);
+            if (reg_float_off == UINT32_MAX || reg_float_off + 4u > avail_floats) {
               continue;
             }
             for (uint32_t k = 0u; k < 4u; ++k) {
@@ -1646,8 +1704,8 @@ inline void PatchDrawConstantsForFraction(float t,
           if ((group_rows & (1u << r)) == 0u) {
             continue;
           }
-          const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
-          if (reg_float_off + 4u > avail_floats) {
+          const uint32_t reg_float_off = resolve_pred_float_off(r);
+          if (reg_float_off == UINT32_MAX || reg_float_off + 4u > avail_floats) {
             continue;
           }
           for (uint32_t k = 0u; k < 4u; ++k) {

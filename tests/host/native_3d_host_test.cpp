@@ -2947,6 +2947,139 @@ void TestDepthFormatFallbackAndSwizzleFastPath() {
   CHECK(PackPsTexExpAdjustBits(0.5f) == std::bit_cast<uint32_t>(0.5f));
 }
 
+void TestCompactedConstPoolBundlePoolAndPartialChunks() {
+  using doa4::native_render::CompactedBeFloatsMatchRaw;
+  using doa4::native_render::CopyCompactedBeFloatsToLeAndSaveRaw;
+  using doa4::native_render::Draw3DCmd;
+  using doa4::native_render::EvictResourceCmd;
+  using doa4::native_render::HashConstSlotRanges;
+  using doa4::native_render::NativeCmdEntry;
+  using doa4::native_render::NativeCmdType;
+  using doa4::native_render::NativeFrameBundle;
+  using doa4::native_render::NativeFrameBundlePool;
+  using doa4::native_render::PendingNativeFrame;
+  using doa4::native_render::PendingNativeFrameQueue;
+  using doa4::native_render::ResolveCmd;
+  using doa4::native_render::XenosConstSlotRange;
+
+  // 1) HashConstSlotRanges: empty -> 0, distinct non-empty -> distinct non-zero hashes.
+  CHECK(HashConstSlotRanges({}) == 0u);
+  const XenosConstSlotRange r_a[2] = {{21u, 4u}, {50u, 4u}};
+  const XenosConstSlotRange r_b[2] = {{21u, 4u}, {50u, 8u}};
+  const uint64_t ha = HashConstSlotRanges(r_a);
+  const uint64_t hb = HashConstSlotRanges(r_b);
+  CHECK(ha != 0u);
+  CHECK(hb != 0u);
+  CHECK(ha != hb);
+
+  // 2) CompactedBeFloatsMatchRaw + CopyCompactedBeFloatsToLeAndSaveRaw.
+  std::vector<uint8_t> guest_be(256u * 16u, 0u);
+  auto put_be_u32 = [&](uint32_t reg, uint32_t comp, uint32_t host_bits) {
+    const size_t off = static_cast<size_t>(reg) * 16u + static_cast<size_t>(comp) * 4u;
+    guest_be[off + 0u] = static_cast<uint8_t>((host_bits >> 24u) & 0xFFu);
+    guest_be[off + 1u] = static_cast<uint8_t>((host_bits >> 16u) & 0xFFu);
+    guest_be[off + 2u] = static_cast<uint8_t>((host_bits >> 8u) & 0xFFu);
+    guest_be[off + 3u] = static_cast<uint8_t>(host_bits & 0xFFu);
+  };
+  const uint32_t neg_zero = 0x80000000u;
+  const uint32_t quiet_nan = 0x7FC01234u;
+  put_be_u32(21u, 0u, std::bit_cast<uint32_t>(1.5f));
+  put_be_u32(21u, 1u, neg_zero);
+  put_be_u32(24u, 3u, quiet_nan);
+  put_be_u32(50u, 0u, std::bit_cast<uint32_t>(-42.25f));
+  put_be_u32(53u, 2u, std::bit_cast<uint32_t>(3.75f));
+
+  // Packed layout is 16 vec4s = 64 floats (8 active vec4s + 8 trailing zero-padded vec4s).
+  uint32_t last_raw[64]{};
+  float dst_le[64]{};
+  std::fill(dst_le, dst_le + 64, 99.0f);
+  CopyCompactedBeFloatsToLeAndSaveRaw(guest_be.data(), r_a, last_raw, dst_le, 64u);
+  CHECK(std::bit_cast<uint32_t>(dst_le[0]) == std::bit_cast<uint32_t>(1.5f));
+  CHECK(std::bit_cast<uint32_t>(dst_le[1]) == neg_zero);
+  CHECK(std::bit_cast<uint32_t>(dst_le[15]) == quiet_nan);
+  CHECK(std::bit_cast<uint32_t>(dst_le[16]) == std::bit_cast<uint32_t>(-42.25f));
+  CHECK(std::bit_cast<uint32_t>(dst_le[30]) == std::bit_cast<uint32_t>(3.75f));
+  for (uint32_t i = 32u; i < 64u; ++i) {
+    CHECK(std::bit_cast<uint32_t>(dst_le[i]) == 0u);
+  }
+  CHECK(CompactedBeFloatsMatchRaw(guest_be.data(), r_a, last_raw, 64u));
+  // Mutating an UNREFERENCED register (c10) must still match!
+  put_be_u32(10u, 0u, 0x3F800000u);
+  CHECK(CompactedBeFloatsMatchRaw(guest_be.data(), r_a, last_raw, 64u));
+  // Mutating a referenced register (c53.z) must trigger mismatch.
+  put_be_u32(53u, 2u, std::bit_cast<uint32_t>(4.0f));
+  CHECK(!CompactedBeFloatsMatchRaw(guest_be.data(), r_a, last_raw, 64u));
+
+  // 3) NativeFrameBundlePool: warm capacity reuse, runaway capacity trim, bounded 4-slot cap.
+  NativeFrameBundlePool pool;
+  CHECK(pool.Size() == 0u);
+  {
+    NativeFrameBundle b{};
+    b.d3d.draws_3d.reserve(512u);
+    b.d3d.const_pool.reserve(65536u);
+    b.d3d.draws_3d.emplace_back();
+    pool.Recycle(std::move(b));
+    CHECK(pool.Size() == 1u);
+    NativeFrameBundle warm = pool.Acquire();
+    CHECK(pool.Size() == 0u);
+    CHECK(warm.Empty());
+    CHECK(warm.d3d.draws_3d.capacity() >= 512u);
+    CHECK(warm.d3d.const_pool.capacity() >= 65536u);
+  }
+  {
+    NativeFrameBundle huge{};
+    huge.d3d.draws_3d.reserve(NativeFrameBundlePool::kMaxRetainedDraws3D + 64u);
+    huge.d3d.const_pool.reserve(NativeFrameBundlePool::kMaxRetainedConstFloats + 64u);
+    pool.Recycle(std::move(huge));
+    NativeFrameBundle trimmed = pool.Acquire();
+    CHECK(trimmed.d3d.draws_3d.capacity() == 0u);
+    CHECK(trimmed.d3d.const_pool.capacity() == 0u);
+  }
+  for (size_t i = 0u; i < 8u; ++i) {
+    pool.Recycle(NativeFrameBundle{});
+  }
+  CHECK(pool.Size() == NativeFrameBundlePool::kMaxPooledBundles);
+
+  // 4) PendingNativeFrameQueue: partial chunk ordering, non-dropping in Compact(), leading drain.
+  PendingNativeFrameQueue q;
+  auto make_resolve_bundle = [](uint32_t rt_addr, uint32_t front_addr) {
+    NativeFrameBundle b{};
+    b.cmds.front_buffer_addr = front_addr;
+    ResolveCmd r{};
+    r.dest_tex_addr = rt_addr;
+    r.dest_w = 1280u;
+    r.dest_h = 720u;
+    b.cmds.resolves.push_back(r);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kResolve, 0u});
+    return b;
+  };
+  q.Enqueue(make_resolve_bundle(0x1000u, 0u), {}, {}, {}, false, 0u, /*is_partial_chunk=*/true);
+  CHECK(q.HasLeadingPartialChunk());
+  CHECK(!q.HasCompletedFrames());
+
+  // Enqueue completing Chunk 1 with same RT resolve: Compact() must NOT drop Chunk 0!
+  q.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, 11u, /*is_partial_chunk=*/false);
+  CHECK(q.HasLeadingPartialChunk());
+  CHECK(q.HasCompletedFrames());
+  CHECK(q.FrameCount() == 2u);
+
+  // DrainLeadingPartialChunks pulls ONLY Chunk 0, leaving Chunk 1 queued.
+  std::vector<PendingNativeFrame> chunks;
+  std::vector<EvictResourceCmd> orphans;
+  q.DrainLeadingPartialChunks(chunks, orphans);
+  CHECK(chunks.size() == 1u);
+  CHECK(chunks[0].is_partial_chunk);
+  CHECK(!q.HasLeadingPartialChunk());
+  CHECK(q.HasCompletedFrames());
+  CHECK(q.FrameCount() == 1u);
+
+  std::vector<PendingNativeFrame> rest;
+  q.DrainAll(rest, orphans);
+  CHECK(rest.size() == 1u);
+  CHECK(!rest[0].is_partial_chunk);
+  CHECK(rest[0].swap_ordinal == 11u);
+}
+
 }  // namespace
 
 int main() {
@@ -2977,6 +3110,7 @@ int main() {
   TestSnapshotBeFloatsIfChanged();
   TestPendingNativeFrameQueueSwapOrdinal();
   TestDepthFormatFallbackAndSwizzleFastPath();
+  TestCompactedConstPoolBundlePoolAndPartialChunks();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

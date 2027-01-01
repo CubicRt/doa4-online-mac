@@ -80,6 +80,16 @@ inline constexpr std::array<Choice, 3> kNativeShadowScaleChoices = {{
     {"High (200%)", "200"},
 }};
 
+// doa4_native_frame_delay (-1 = Auto, 0 = Off, 1..12 = manual ms), applied live on the host side.
+inline constexpr std::array<Choice, 6> kNativeFrameDelayChoices = {{
+    {"Auto (60 Hz VSync)", "-1"},
+    {"Off", "0"},
+    {"4 ms", "4"},
+    {"6 ms", "6"},
+    {"8 ms", "8"},
+    {"10 ms", "10"},
+}};
+
 // unlocked_frame_rate (60 / 120 / 240 / 0 = unlocked), read once at start.
 inline constexpr std::array<Choice, 4> kFrameRates = {{
     {"60 FPS (Default)", "60"},
@@ -120,6 +130,10 @@ int NativeReflectionsIndex(int32_t value);
 
 // The kNativeShadowScaleChoices row for a doa4_native_shadow_scale value (50/100/200).
 int NativeShadowScaleIndex(int32_t value);
+
+// The kNativeFrameDelayChoices row for a doa4_native_frame_delay value (-1/0/4/6/8/10),
+// or -1 for any custom manual millisecond value (e.g. 1..3, 5, 7, 9, 11..12) set in TOML.
+int NativeFrameDelayIndex(int32_t value);
 
 // The kFrameRates row for an unlocked_frame_rate value; 0 (60 FPS) when unknown.
 int FrameRateIndex(int32_t value);

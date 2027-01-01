@@ -105,11 +105,7 @@ struct XenosUsedVfetchBinding {
   uint8_t host_register = 0;
 };
 
-struct XenosConstSlotRange {
-  uint16_t guest_start = 0;
-  uint16_t count = 0;
-  bool operator==(const XenosConstSlotRange&) const noexcept = default;
-};
+// XenosConstSlotRange is defined in render/doa4_native_3d.h.
 
 struct XenosConstSlotMap {
   bool compacted = false;

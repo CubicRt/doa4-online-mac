@@ -87,6 +87,16 @@ int NativeShadowScaleIndex(int32_t value) {
   return 2;
 }
 
+int NativeFrameDelayIndex(int32_t value) {
+  if (value < 0) return 0;
+  if (value == 0) return 1;
+  if (value == 4) return 2;
+  if (value == 6) return 3;
+  if (value == 8) return 4;
+  if (value == 10) return 5;
+  return -1;
+}
+
 int AntiAliasingIndex(std::string_view value) {
   for (size_t i = 0; i < kAntiAliasing.size(); ++i) {
     if (value == kAntiAliasing[i].value) return int(i);

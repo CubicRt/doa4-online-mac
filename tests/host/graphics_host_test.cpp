@@ -218,6 +218,26 @@ static void TestNativeReflectionsAndShadowScaleChoices() {
   CHECK(NativeShadowScaleIndex(151) == 2);
   CHECK(NativeShadowScaleIndex(200) == 2);
   CHECK(NativeShadowScaleIndex(400) == 2);
+
+  CHECK(kNativeFrameDelayChoices.size() == 6);
+  CHECK(std::string(kNativeFrameDelayChoices[0].label) == "Auto (60 Hz VSync)");
+  CHECK(std::string(kNativeFrameDelayChoices[0].value) == "-1");
+  CHECK(std::string(kNativeFrameDelayChoices[1].label) == "Off");
+  CHECK(std::string(kNativeFrameDelayChoices[1].value) == "0");
+  CHECK(std::string(kNativeFrameDelayChoices[2].value) == "4");
+  CHECK(std::string(kNativeFrameDelayChoices[3].value) == "6");
+  CHECK(std::string(kNativeFrameDelayChoices[4].value) == "8");
+  CHECK(std::string(kNativeFrameDelayChoices[5].value) == "10");
+  CHECK(NativeFrameDelayIndex(-5) == 0);
+  CHECK(NativeFrameDelayIndex(-1) == 0);
+  CHECK(NativeFrameDelayIndex(0) == 1);
+  CHECK(NativeFrameDelayIndex(4) == 2);
+  CHECK(NativeFrameDelayIndex(6) == 3);
+  CHECK(NativeFrameDelayIndex(8) == 4);
+  CHECK(NativeFrameDelayIndex(10) == 5);
+  CHECK(NativeFrameDelayIndex(1) == -1);
+  CHECK(NativeFrameDelayIndex(5) == -1);
+  CHECK(NativeFrameDelayIndex(12) == -1);
 }
 
 static void TestFrameRatesAndUnlockedGate() {

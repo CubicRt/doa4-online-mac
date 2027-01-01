@@ -2025,6 +2025,132 @@ void TestMirrorMatchAndPassIsolationPreventCrossPairing() {
   }
 }
 
+void TestCompactedConstPoolPredictionExtractionAndPatching() {
+  using doa4::native_render::BuildPredRegPackedSlots;
+  using doa4::native_render::HashConstSlotRanges;
+  using doa4::native_render::kInvalidPredRegSlot;
+  using doa4::native_render::XenosConstSlotRange;
+
+  // 1) BuildPredRegPackedSlots: empty -> identity Xenos register indices.
+  std::array<uint16_t, rex::gpu::unlocked::kPredRegCount> id_slots{};
+  BuildPredRegPackedSlots({}, id_slots);
+  CHECK(id_slots[0] == 21u);
+  CHECK(id_slots[4] == 50u);
+  CHECK(id_slots[20] == 29u);
+  CHECK(id_slots[24] == 12u);
+
+  // Sparse compacted layout: c21-24 -> packed 0..3, c29-32 -> packed 4..7, c50-53 -> packed 8..11.
+  const XenosConstSlotRange ranges[3] = {{21u, 4u}, {29u, 4u}, {50u, 4u}};
+  const uint64_t layout_hash = HashConstSlotRanges(ranges);
+  CHECK(layout_hash != 0u);
+
+  std::array<uint16_t, rex::gpu::unlocked::kPredRegCount> packed_slots{};
+  BuildPredRegPackedSlots(ranges, packed_slots);
+  for (uint32_t i = 0u; i < 4u; ++i) {
+    CHECK(packed_slots[i] == i);            // c21-24 -> 0..3
+    CHECK(packed_slots[20u + i] == 4u + i); // c29-32 -> 4..7
+    CHECK(packed_slots[4u + i] == 8u + i);  // c50-53 -> 8..11
+    CHECK(packed_slots[8u + i] == kInvalidPredRegSlot);   // c54-57 unused
+    CHECK(packed_slots[24u + i] == kInvalidPredRegSlot);  // c12-15 unused
+  }
+
+  // 2) End-to-end compacted const_pool capture -> plan -> patch at t=0.5f.
+  // Draw 0: camera-bearing world draw (c21-24 at packed 0..3), Draw 1: moving skinned draw (c29-32
+  // at packed 4..7, bone0 c50-53 at packed 8..11), each only 16 vec4s = 64 floats in const_pool!
+  constexpr uint32_t kPackedFloats = 64u;
+  auto write_packed = [](std::vector<float>& pool, uint32_t base, uint32_t slot, const float m[16]) {
+    std::memcpy(pool.data() + base + slot * 4u, m, 16u * sizeof(float));
+  };
+
+  float cam_p[16]{}, cam_n[16]{}, bone_p[16]{}, bone_n[16]{};
+  FillRotYMat4(cam_p, 0.0f, 0.0f, 0.0f, 0.0f);
+  FillRotYMat4(cam_n, 0.0f, 0.4f, 0.0f, 0.0f);
+  FillRotYMat4(bone_p, 0.0f, 1.0f, 2.0f, 3.0f);
+  FillRotYMat4(bone_n, 0.0f, 1.8f, 2.0f, 3.0f);
+
+  Native3DFrameData prev_d3d{}, cur_d3d{};
+  prev_d3d.const_pool.assign(2u * kPackedFloats, 0.0f);
+  cur_d3d.const_pool.assign(2u * kPackedFloats, 0.0f);
+  // Write sentinel in packed slot 12 (unpredicted) to ensure patching never clobbers it.
+  prev_d3d.const_pool[1u * kPackedFloats + 12u * 4u] = 7.75f;
+  cur_d3d.const_pool[1u * kPackedFloats + 12u * 4u] = 7.75f;
+
+  write_packed(prev_d3d.const_pool, 0u, 0u, cam_p);
+  write_packed(prev_d3d.const_pool, kPackedFloats, 4u, cam_p);
+  write_packed(prev_d3d.const_pool, kPackedFloats, 8u, bone_p);
+
+  write_packed(cur_d3d.const_pool, 0u, 0u, cam_n);
+  write_packed(cur_d3d.const_pool, kPackedFloats, 4u, cam_n);
+  write_packed(cur_d3d.const_pool, kPackedFloats, 8u, bone_n);
+
+  auto make_draw = [&](uint32_t vs_h, uint32_t off, uint64_t ib_key) {
+    Draw3DCmd d{};
+    d.vs_handle = vs_h;
+    d.ps_handle = 0x200u;
+    d.decl_hash = 0xABCDEu;
+    d.index_count = 300u;
+    d.is_indexed = true;
+    d.ib_cache_key = ib_key;
+    d.vs_const_offset = off;
+    d.vs_const_count = kPackedFloats;
+    d.vs_const_layout_hash = layout_hash;
+    d.guest_rt_w = 1280u;
+    d.guest_rt_h = 720u;
+    d.vf_slots[0].vf_index = 95u;
+    d.vf_slots[0].phys_addr = 0x10000u + off;
+    return d;
+  };
+  prev_d3d.draws_3d.push_back(make_draw(10u, 0u, 0x1111u));
+  prev_d3d.draws_3d.push_back(make_draw(20u, kPackedFloats, 0x2222u));
+  cur_d3d.draws_3d.push_back(make_draw(10u, 0u, 0x1111u));
+  cur_d3d.draws_3d.push_back(make_draw(20u, kPackedFloats, 0x2222u));
+
+  auto meta_fn = [&](const Draw3DCmd& d, uint64_t& vs_key, uint64_t& ps_key, uint32_t& used_mask,
+                     std::array<uint16_t, rex::gpu::unlocked::kPredRegCount>& out_slots) {
+    vs_key = d.vs_handle;
+    ps_key = d.ps_handle;
+    out_slots = packed_slots;
+    if (d.vs_handle == 10u) {
+      used_mask = 0xFu;  // c21-24
+    } else {
+      used_mask = (0xFu << 4u) | (0xFu << 20u);  // c50-53 + c29-32
+    }
+  };
+
+  NativeCaptureSlot prev_slot{}, cur_slot{};
+  BuildNativeCaptureSlot(1u, prev_d3d, meta_fn, prev_slot);
+  BuildNativeCaptureSlot(2u, cur_d3d, meta_fn, cur_slot);
+
+  PairScratch pair_scratch{};
+  CameraScratch cam_scratch{};
+  std::vector<DrawConsts> view_cur, view_prev;
+  std::vector<uint32_t> cur_partners;
+  NativePredictedPlan plan{};
+  BuildNativePredictedPlan(cur_slot, prev_slot, nullptr, {}, 1.0, pair_scratch, cam_scratch,
+                           view_cur, view_prev, cur_partners, plan);
+  CHECK(plan.status == StandDown::kNone);
+  CHECK(plan.draws.size() == 2u);
+  CHECK(plan.draws[0].partner == 0u);
+  CHECK(plan.draws[1].partner == 1u);
+
+  NativePredConstPatch patch{};
+  PatchDrawConstantsForFraction(0.5f, cur_d3d, cur_slot, prev_slot, plan, patch);
+  CHECK(patch.draw_override_offset[0] != UINT32_MAX);
+  CHECK(patch.draw_override_offset[1] != UINT32_MAX);
+  // Rigid cam draw c21-24 patched at packed slot 0..3: tx extrapolated from 0.0->0.4 at t=0.5 -> 0.6.
+  const float* p_cam = patch.patched_const_pool.data() + patch.draw_override_offset[0] + 0u * 4u;
+  CHECK(std::fabs(p_cam[12] - 0.6f) < 1e-4f);
+  // Skinned draw: c29-32 at packed slot 4..7 (tx=0.6), bone0 c50-53 at packed slot 8..11 (tx=2.2),
+  // and unpredicted sentinel at packed slot 12 preserved untouched!
+  const float* p_vp = patch.patched_const_pool.data() + patch.draw_override_offset[1] + 4u * 4u;
+  const float* p_bone = patch.patched_const_pool.data() + patch.draw_override_offset[1] + 8u * 4u;
+  const float sentinel =
+      patch.patched_const_pool[patch.draw_override_offset[1] + 12u * 4u];
+  CHECK(std::fabs(p_vp[12] - 0.6f) < 1e-4f);
+  CHECK(std::fabs(p_bone[12] - 2.2f) < 1e-4f);
+  CHECK(std::fabs(sentinel - 7.75f) < 1e-6f);
+}
+
 }  // namespace
 
 int main() {
@@ -2042,6 +2168,7 @@ int main() {
   TestSe3MathAndRigidBoneExtrapolation();
   TestFastKickSkinnedShinAndRigidBootStayGlued();
   TestMirrorMatchAndPassIsolationPreventCrossPairing();
+  TestCompactedConstPoolPredictionExtractionAndPatching();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

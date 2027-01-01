@@ -131,14 +131,19 @@ class Doa4NativeBackend {
                             std::vector<uint64_t>& out_ib_keys);
 
   // UI-thread read-only lookup into the active shader caches (zero allocations/compiles).
-  void QueryDrawPredictionMeta(const Draw3DCmd& draw,
-                               uint64_t& out_vs_key,
-                               uint64_t& out_ps_key,
-                               uint32_t& out_used_mask) const noexcept;
+  void QueryDrawPredictionMeta(
+      const Draw3DCmd& draw,
+      uint64_t& out_vs_key,
+      uint64_t& out_ps_key,
+      uint32_t& out_used_mask,
+      std::array<uint16_t, rex::gpu::unlocked::kPredRegCount>* out_pred_slots =
+          nullptr) const noexcept;
 
   // On D3D12, may submit and replace `cmd` mid-frame to stay below SDL3's descriptor heap limits;
   // callers must pass a non-swapchain command buffer (before acquiring any swapchain texture on
   // it) and submit or reuse `cmd` if non-null on return.
+  // When `is_partial_chunk` is true, records an in-progress mid-frame chunk (deferring
+  // frames_executed, EnforceCacheCaps, and present_alias_addr_ until the final chunk).
   void ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
                     const NativeFrameBundle& bundle,
                     std::vector<TextureUploadCmd>& tex_uploads,
@@ -146,7 +151,8 @@ class Doa4NativeBackend {
                     std::vector<EvictResourceCmd>& prior_evictions,
                     std::vector<EvictResourceCmd>& post_evictions,
                     bool defer_post_evictions = false,
-                    std::vector<EvictResourceCmd>* deferred_evictions_out = nullptr);
+                    std::vector<EvictResourceCmd>* deferred_evictions_out = nullptr,
+                    bool is_partial_chunk = false);
   void ExecutePredictedFrame(SDL_GPUCommandBuffer*& cmd,
                              const NativeFrameBundle& bundle,
                              const NativePredConstPatch& patch,
@@ -331,6 +337,8 @@ class Doa4NativeBackend {
     mutable PredBoolMaskCacheSlot pred_bool_cache[8]{};
     mutable uint8_t pred_bool_cache_next = 0u;
     std::vector<XenosConstSlotRange> const_ranges;
+    uint64_t const_ranges_hash = 0u;
+    std::array<uint16_t, rex::gpu::unlocked::kPredRegCount> pred_reg_packed_slots{};
     std::vector<XenosUsedSamplerBinding> samplers;
     std::vector<XenosUsedVfetchBinding> vfetch_buffers;
     std::vector<uint8_t> semantic_ids;  // Pre-sorted and deduplicated at creation time.
@@ -515,7 +523,8 @@ class Doa4NativeBackend {
       uint32_t& out_color_resolves_count,
       uint32_t& out_last_full_color_resolve_alias,
       unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color = nullptr,
-      bool* out_allocated_scratch = nullptr);
+      bool* out_allocated_scratch = nullptr,
+      bool is_partial_chunk = false);
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
   void ReleaseCachedBuffer(CachedBuffer& entry, bool is_index);
@@ -595,6 +604,20 @@ class Doa4NativeBackend {
   bool last_inline_3d_vb_uploaded_ = false;
   bool last_inline_3d_ib_uploaded_ = false;
   uint32_t last_inline_3d_vb_valid_bytes_ = 0u;
+
+  // Mid-frame chunk accumulation state (UI-thread only; folded into the final chunk at VdSwap).
+  bool chunk_drew_to_main_color_ = false;
+  uint32_t chunk_color_resolves_count_ = 0u;
+  uint32_t chunk_last_full_color_resolve_alias_ = 0u;
+  uint64_t chunk_exec_us_accum_ = 0u;
+  uint64_t chunk_upload_us_accum_ = 0u;
+  uint64_t chunk_pso_pre_us_accum_ = 0u;
+  uint64_t chunk_precompile_us_accum_ = 0u;
+  uint64_t chunk_shader_us_accum_ = 0u;
+  uint64_t chunk_pso_us_accum_ = 0u;
+  uint32_t chunk_ps_jobs_accum_ = 0u;
+  uint32_t chunk_vs_jobs_accum_ = 0u;
+  uint32_t chunk_psos_created_accum_ = 0u;
 
   std::unordered_map<uint64_t, CachedTexture> texture_cache_;
   uint64_t texture_cache_bytes_ = 0;

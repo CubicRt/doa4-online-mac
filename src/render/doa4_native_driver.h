@@ -85,7 +85,16 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
                             std::vector<uint64_t>& out_vb_keys,
                             std::vector<uint64_t>& out_ib_keys);
 
-  // Phase 1C bundled 2D+3D frame submission.
+  // Phase 1C bundled 2D+3D frame submission + recycled warm bundle pool + mid-frame chunks.
+  NativeFrameBundle AcquireRecycledBundle();
+  void RecycleBundle(NativeFrameBundle&& bundle);
+  bool IsMidFrameChunkStreamingEnabled() const noexcept {
+    return chunk_streaming_enabled_.load(std::memory_order_acquire);
+  }
+  bool SubmitNativeChunk(NativeFrameBundle&& bundle,
+                         std::vector<TextureUploadCmd>&& tex_uploads,
+                         std::vector<BufferUploadCmd>&& buf_uploads,
+                         std::vector<EvictResourceCmd>&& pre_evictions);
   bool SubmitNativeFrame(NativeFrameBundle&& bundle,
                          std::vector<TextureUploadCmd>&& tex_uploads,
                          std::vector<BufferUploadCmd>&& buf_uploads,
@@ -99,6 +108,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   // Title-control / telemetry overrides
   void SetUnlockedFrameRate(int32_t rate);
   int32_t GetUnlockedFrameRate() const noexcept;
+  void SetFrameDelayMs(int32_t ms) noexcept;
+  int32_t GetFrameDelayMs() const noexcept;
   void SetPostEffect(NativePostEffect effect) noexcept;
   NativePostEffect GetPostEffect() const noexcept;
   void SetXboxGammaEnabled(bool enabled) noexcept;
@@ -303,6 +314,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void ExecuteDrainedFramesOnUiThread(std::vector<PendingNativeFrame>& local_frames,
                                       bool allow_prediction_capture = false);
   void ExecutePendingFramesOnUiThread(bool allow_prediction_capture = false);
+  void ExecutePartialChunksOnUiThread(std::vector<PendingNativeFrame>& local_chunks);
   void DrainOrphanEvictionsOnUiThread();
   void ServicePendingCaptureOnUiThread();
   void BindOrRefreshAnisoOverride();
@@ -313,6 +325,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void RefreshDisplayHzOnUiThread() noexcept;
   void FlushDeferredPostEvictionsOnUiThread();
   void CaptureActiveBundleFromFrame(NativeFrameBundle&& bundle);
+  void ReleaseActiveBundleToPool();
   void ClearPredictedSchedule(bool record_pacing) noexcept;
   void AdvanceOrFinalizePredictedSlotAfterSkip() noexcept;
   void StandDownAndFlushPredictionOnUiThread();
@@ -380,6 +393,23 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   uint64_t diag_submit_us_sum_ = 0u;
   uint64_t diag_submit_samples_ = 0u;
   uint64_t diag_submit_gt5ms_ = 0u;
+  uint64_t diag_midframe_chunks_exec_ = 0u;
+  int64_t pending_chunk_work_us_ = 0;
+  std::atomic<bool> chunk_streaming_enabled_{false};
+  bool env_midframe_chunks_enabled_ = true;
+  std::atomic<int32_t> frame_delay_ms_{-1};
+  std::atomic<bool> vsync_active_for_delay_{false};
+  std::atomic<int32_t> display_hz_x100_{6000};
+  std::atomic<int64_t> refresh_period_ns_{NativeFrameDelayController::kDefaultPeriodNs};
+  std::atomic<int64_t> last_vblank_anchor_ns_{0};
+  std::atomic<int64_t> last_guest_wake_ns_{0};
+  std::atomic<int64_t> last_frame_work_ns_{0};
+  std::atomic<bool> frame_delay_active_last_{false};
+  std::atomic<bool> frame_delay_overrun_{false};
+  std::atomic<uint64_t> diag_frame_delay_frames_{0u};
+  std::atomic<uint64_t> diag_frame_delay_us_sum_{0u};
+  int64_t present_acq_done_ns_ = 0;
+  uint64_t present_acq_us_ = 0u;
   std::atomic<int64_t> last_swap_steady_ns_{0};
   std::atomic<bool> lag_marks_enabled_{false};
   mutable std::mutex lag_marks_mutex_;
@@ -490,7 +520,10 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::shared_ptr<PendingCapture> active_capture_;
 
   FramePacer60Hz swap_pacer_{};
+  NativeFrameDelayController frame_delay_ctrl_{};
   Doa4NativeBackend backend_{};
+  std::mutex bundle_pool_mutex_;
+  NativeFrameBundlePool bundle_pool_{};
   std::mutex frame_mutex_;
   PendingNativeFrameQueue pending_queue_{};
   bool has_presented_once_ = false;

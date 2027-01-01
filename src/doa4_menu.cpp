@@ -311,6 +311,10 @@ constexpr const char* kNativeFurLabel = "Stage fur";
 constexpr const char* kNativeReflectionsLabel = "Reflections";
 constexpr const char* kNativeShadowScaleLabel = "Shadow res";
 constexpr const char* kNativeXboxGammaLabel = "Xbox 360 gamma (DC_LUT)";
+constexpr const char* kNativeFrameDelayLabel = "Frame delay (60 Hz VSync)";
+constexpr float kNativeFrameDelayComboWidth = 210.0f;
+constexpr const char* kNativeFrameDelayNote =
+    "Offline 60 Hz VSync only; auto-disabled online and at 120+ FPS.";
 constexpr const char* kNativeQualityNote =
     "Applies live with zero effect on online play or rollback determinism.";
 constexpr const char* kDisplayModeNote = "Experimental: measured no lower input lag than borderless fullscreen.";
@@ -1388,6 +1392,8 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
     w.push_back(row(shadow_row));
   }
   w.push_back(toggle(kNativeXboxGammaLabel));
+  w.push_back(row({text(kNativeFrameDelayLabel), display::MenuPx(kNativeFrameDelayComboWidth, ImGui::GetFontSize())}));
+  w.push_back(text(kNativeFrameDelayNote));
   w.push_back(text(kNativeQualityNote));
   for (const char* t : kSpeakersNote) w.push_back(text(t));
   w.push_back(text(kVolumeSessionNote));
@@ -1892,6 +1898,30 @@ void MenuDialog::DrawVideoSettings() {
         host_.set_xbox_gamma) {
       host_.set_xbox_gamma(xbox_gamma);
     }
+    ImGui::PushID("frame_delay");
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(kNativeFrameDelayLabel);
+    ImGui::SameLine();
+    const int32_t fd_val = doa4::native_render::NormalizeNativeFrameDelayMs(
+        rex::cvar::Query<int32_t>("doa4_native_frame_delay"));
+    const int fd_idx = graphics::NativeFrameDelayIndex(fd_val);
+    const std::string fd_preview = (fd_idx >= 0)
+                                       ? std::string(graphics::kNativeFrameDelayChoices[fd_idx].label)
+                                       : fmt::format("Custom ({} ms)", fd_val);
+    ImGui::SetNextItemWidth(display::MenuPx(kNativeFrameDelayComboWidth, ImGui::GetFontSize()));
+    if (ImGui::BeginCombo("##native_frame_delay", fd_preview.c_str())) {
+      for (int i = 0; i < int(graphics::kNativeFrameDelayChoices.size()); ++i) {
+        const bool selected = (fd_idx == i);
+        if (ImGui::Selectable(graphics::kNativeFrameDelayChoices[i].label, selected) && !selected) {
+          SetPresentationSetting("doa4_native_frame_delay",
+                                 graphics::kNativeFrameDelayChoices[i].value, false);
+        }
+        if (selected) ImGui::SetItemDefaultFocus();
+      }
+      ImGui::EndCombo();
+    }
+    ImGui::TextDisabled("%s", kNativeFrameDelayNote);
+    ImGui::PopID();
     ImGui::TextDisabled("%s", kNativeQualityNote);
     ImGui::PopID();
   } else {

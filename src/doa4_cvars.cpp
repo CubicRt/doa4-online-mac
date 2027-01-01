@@ -285,6 +285,9 @@ REXCVAR_DEFINE_INT32(doa4_native_shadow_scale, 100, "DOA4",
     .range(50, 200);
 REXCVAR_DEFINE_BOOL(doa4_native_xbox_gamma, true, "DOA4",
                     "Native renderer: apply Xbox 360 display gamma ramp (DC_LUT) on present (host-only, live)");
+REXCVAR_DEFINE_INT32(doa4_native_frame_delay, -1, "DOA4",
+                     "Native renderer: offline 60 Hz VSync frame delay (-1 = Auto, 0 = Off, 1-12 = ms; host-only, live)")
+    .range(-1, 12);
 // Controls tab, Controller: disable the controller Guide / Share / PlayStation touchpad menu trigger across all pads.
 // Host-only, live (applies on the next pad poll), never carried into a session.
 REXCVAR_DEFINE_BOOL(doa4_disable_guide_button, false, "DOA4",
