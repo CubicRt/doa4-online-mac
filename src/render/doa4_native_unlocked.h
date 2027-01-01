@@ -160,12 +160,724 @@ inline uint32_t ComputePredRegUsedMaskFromUcode(const uint32_t* host_ucode_dword
       ucode_detail::ScanStaticConstUsage(host_ucode_dwords, ucode_dword_count));
 }
 
+// Compact Xenos control-flow program for evaluating the exact active 28-bit predicted VS constant
+// register mask for a given draw's vs_bools[4] (e.g. DOA4's 4-bone character uber-shader branching
+// on b16/b17/b18 between 1-bone rigid c21-24 and 2/3/4-bone skinned c50-65 + c29-32).
+struct NativePredRegCfOp {
+  enum class Kind : uint8_t {
+    kPassThrough = 0,   // NOP / ALLOC / MARKVSFETCHDONE / LOOP_START / LOOP_END
+    kExec = 1,          // Unconditional EXEC / EXEC_END
+    kCondExecBool = 2,  // Bool-conditioned EXEC / EXEC_END
+    kCondExecPred = 3,  // p0-predicated EXEC (conservative: always scanned & falls through)
+    kJumpUncond = 4,    // Unconditional JMP to target
+    kJumpBool = 5,      // Bool-conditioned JMP to target
+    kJumpPred = 6,      // p0-predicated JMP (conservative: both target & fallthrough)
+    kCallUncond = 7,    // Unconditional CALL to target
+    kCallBool = 8,      // Bool-conditioned CALL to target
+    kCallPred = 9,      // p0-predicated CALL (conservative: both target & fallthrough)
+    kReturn = 10,       // RET (stops current path; caller queues fallthrough)
+  };
+  Kind kind = Kind::kPassThrough;
+  uint8_t bool_local = 0u;  // bool_addr & 127u
+  uint8_t want_true = 0u;   // 0 or 1
+  uint8_t is_end = 0u;      // 0 or 1
+  uint16_t target = 0u;     // CF instruction target index
+  uint32_t pred_mask = 0u;  // 28-bit predicted register mask read by this EXEC
+};
+
+inline constexpr uint32_t kMaxPredRegCfOps = 512u;
+
+struct NativePredRegCfProgram {
+  uint32_t static_mask = 0u;
+  bool has_bool_dep = false;
+  bool has_dynamic_const = false;
+  uint32_t bool_dep_mask[4]{};
+  std::vector<NativePredRegCfOp> ops;
+};
+
+namespace pred_cf_detail {
+
+inline uint32_t MapXenosRegToPredBit(uint32_t reg) noexcept {
+  for (uint32_t bit = 0u; bit < rex::gpu::unlocked::kPredRegCount; ++bit) {
+    if (kPredXenosRegIndices[bit] == reg) {
+      return 1u << bit;
+    }
+  }
+  return 0u;
+}
+
+inline bool EvalBoolConst(uint8_t bool_local, uint8_t want_true, const uint32_t vs_bools[4]) noexcept {
+  const uint32_t bit_val = (vs_bools[bool_local >> 5u] >> (bool_local & 31u)) & 1u;
+  return bit_val == static_cast<uint32_t>(want_true);
+}
+
+inline uint32_t EvalCfOps(const std::vector<NativePredRegCfOp>& ops,
+                          const uint32_t* vs_bools) noexcept {
+  const uint32_t n = static_cast<uint32_t>(ops.size());
+  if (n == 0u || n > kMaxPredRegCfOps) {
+    return 0u;
+  }
+  uint8_t visited[kMaxPredRegCfOps]{};
+  uint16_t stack[kMaxPredRegCfOps]{};
+  uint32_t sp = 0u;
+  auto push_pc = [&](uint32_t pc) noexcept {
+    if (pc < n && !visited[pc] && sp < kMaxPredRegCfOps) {
+      visited[pc] = 1u;
+      stack[sp++] = static_cast<uint16_t>(pc);
+    }
+  };
+  push_pc(0u);
+  uint32_t mask = 0u;
+  while (sp > 0u) {
+    const uint32_t pc = static_cast<uint32_t>(stack[--sp]);
+    const NativePredRegCfOp& op = ops[pc];
+    switch (op.kind) {
+      case NativePredRegCfOp::Kind::kPassThrough:
+        push_pc(pc + 1u);
+        break;
+      case NativePredRegCfOp::Kind::kExec:
+        mask |= op.pred_mask;
+        if (!op.is_end) {
+          push_pc(pc + 1u);
+        }
+        break;
+      case NativePredRegCfOp::Kind::kCondExecBool:
+        if (vs_bools == nullptr) {
+          mask |= op.pred_mask;
+          push_pc(pc + 1u);
+        } else if (EvalBoolConst(op.bool_local, op.want_true, vs_bools)) {
+          mask |= op.pred_mask;
+          if (!op.is_end) {
+            push_pc(pc + 1u);
+          }
+        } else {
+          push_pc(pc + 1u);
+        }
+        break;
+      case NativePredRegCfOp::Kind::kCondExecPred:
+        mask |= op.pred_mask;
+        push_pc(pc + 1u);
+        break;
+      case NativePredRegCfOp::Kind::kJumpUncond:
+        push_pc(op.target);
+        break;
+      case NativePredRegCfOp::Kind::kJumpBool:
+        if (vs_bools == nullptr) {
+          push_pc(pc + 1u);
+          push_pc(op.target);
+        } else {
+          push_pc(EvalBoolConst(op.bool_local, op.want_true, vs_bools) ? op.target : (pc + 1u));
+        }
+        break;
+      case NativePredRegCfOp::Kind::kJumpPred:
+        push_pc(pc + 1u);
+        push_pc(op.target);
+        break;
+      case NativePredRegCfOp::Kind::kCallUncond:
+      case NativePredRegCfOp::Kind::kCallPred:
+        push_pc(pc + 1u);
+        push_pc(op.target);
+        break;
+      case NativePredRegCfOp::Kind::kCallBool:
+        push_pc(pc + 1u);
+        if (vs_bools == nullptr || EvalBoolConst(op.bool_local, op.want_true, vs_bools)) {
+          push_pc(op.target);
+        }
+        break;
+      case NativePredRegCfOp::Kind::kReturn:
+        break;
+    }
+  }
+  return mask;
+}
+
+}  // namespace pred_cf_detail
+
+inline NativePredRegCfProgram BuildPredRegCfProgramFromUcode(const uint32_t* host_ucode_dwords,
+                                                             uint32_t ucode_dword_count) {
+  NativePredRegCfProgram prog{};
+  if (host_ucode_dwords == nullptr || ucode_dword_count < 3u) {
+    return prog;
+  }
+  const uint32_t total_triples = ucode_dword_count / 3u;
+  uint32_t cf_pair_bound = total_triples;
+  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+    ucode_detail::ControlFlowInstruction ab[2]{};
+    ucode_detail::UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u,
+                                                ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      bool is_end = false;
+      if (ucode_detail::ExtractExecFields(ab[j], exec_addr, exec_count, seq, is_end) &&
+          exec_count > 0u) {
+        cf_pair_bound = std::min(cf_pair_bound, exec_addr);
+      }
+    }
+  }
+  const uint32_t cf_count = cf_pair_bound * 2u;
+  if (cf_count == 0u || cf_count > kMaxPredRegCfOps) {
+    prog.static_mask = ComputePredRegUsedMaskFromUcode(host_ucode_dwords, ucode_dword_count);
+    return prog;
+  }
+
+  prog.ops.resize(cf_count);
+  for (uint32_t i = 0u; i < cf_pair_bound; ++i) {
+    ucode_detail::ControlFlowInstruction ab[2]{};
+    ucode_detail::UnpackControlFlowInstructions(host_ucode_dwords + static_cast<size_t>(i) * 3u,
+                                                ab);
+    for (uint32_t j = 0u; j < 2u; ++j) {
+      const uint32_t pc = i * 2u + j;
+      const ucode_detail::ControlFlowInstruction& cf = ab[j];
+      const ucode_detail::ControlFlowOpcode cf_op = cf.GetOpcode();
+      NativePredRegCfOp out_op{};
+
+      uint32_t exec_addr = 0u;
+      uint32_t exec_count = 0u;
+      uint32_t seq = 0u;
+      bool is_end = false;
+      if (ucode_detail::ExtractExecFields(cf, exec_addr, exec_count, seq, is_end)) {
+        uint32_t exec_mask = 0u;
+        for (uint32_t k = 0u; k < exec_count; ++k, seq >>= 2u) {
+          const uint32_t instr_idx = exec_addr + k;
+          if (instr_idx >= total_triples) {
+            prog.ops.clear();
+            prog.static_mask = 0u;
+            return prog;
+          }
+          if ((seq & 1u) != 0u) {
+            continue;
+          }
+          const uint32_t* ptr = host_ucode_dwords + static_cast<size_t>(instr_idx) * 3u;
+          ucode_detail::AluInstruction aop{};
+          std::memcpy(&aop, ptr, sizeof(aop));
+          if (aop.IsConst0Addressed() || aop.IsConst1Addressed()) {
+            prog.ops.clear();
+            prog.has_dynamic_const = true;
+            prog.static_mask = (1u << rex::gpu::unlocked::kPredRegCount) - 1u;
+            return prog;
+          }
+          const ucode_detail::AluVectorOpcode vop = aop.GetVectorOpcode();
+          const ucode_detail::AluScalarOpcode sop = aop.GetScalarOpcode();
+          const bool do_vec =
+              (aop.GetVectorWriteMask() != 0u) || ucode_detail::VecOpChangesState(vop);
+          const bool do_sca =
+              (aop.GetScalarWriteMask() != 0u) || ucode_detail::ScaOpUpdatesPs(sop);
+          if (do_vec) {
+            const uint32_t vcnt = ucode_detail::GetVecOpCount(vop);
+            for (uint32_t s = 1u; s <= vcnt; ++s) {
+              if (!aop.IsSrcTemp(s)) {
+                exec_mask |= pred_cf_detail::MapXenosRegToPredBit(aop.GetSrcReg(s) & 0xFFu);
+              }
+            }
+          }
+          if (do_sca && sop != ucode_detail::AluScalarOpcode::kRetainPrev &&
+              sop != ucode_detail::AluScalarOpcode::kSetpClr) {
+            if (ucode_detail::ScaOpIsConstReg(sop) || !aop.IsSrcTemp(3u)) {
+              exec_mask |= pred_cf_detail::MapXenosRegToPredBit(aop.GetSrcReg(3u) & 0xFFu);
+            }
+          }
+        }
+        out_op.pred_mask = exec_mask;
+        out_op.is_end = is_end ? 1u : 0u;
+        if (cf_op == ucode_detail::ControlFlowOpcode::kExec ||
+            cf_op == ucode_detail::ControlFlowOpcode::kExecEnd) {
+          out_op.kind = NativePredRegCfOp::Kind::kExec;
+        } else if (cf_op == ucode_detail::ControlFlowOpcode::kCondExecPred ||
+                   cf_op == ucode_detail::ControlFlowOpcode::kCondExecPredEnd) {
+          out_op.kind = NativePredRegCfOp::Kind::kCondExecPred;
+        } else {
+          out_op.kind = NativePredRegCfOp::Kind::kCondExecBool;
+          out_op.bool_local = static_cast<uint8_t>(cf.cond_exec.GetBoolAddress() & 127u);
+          out_op.want_true = cf.cond_exec.GetCondition() ? 1u : 0u;
+        }
+      } else if (cf_op == ucode_detail::ControlFlowOpcode::kCondJmp) {
+        const uint32_t target = cf.cond_jmp.GetAddress();
+        out_op.target = static_cast<uint16_t>(std::min<uint32_t>(target, cf_count));
+        if (cf.cond_jmp.IsUnconditional()) {
+          out_op.kind = NativePredRegCfOp::Kind::kJumpUncond;
+        } else if (cf.cond_jmp.IsPredicated()) {
+          out_op.kind = NativePredRegCfOp::Kind::kJumpPred;
+        } else {
+          out_op.kind = NativePredRegCfOp::Kind::kJumpBool;
+          out_op.bool_local = static_cast<uint8_t>(cf.cond_jmp.GetBoolAddress() & 127u);
+          out_op.want_true = cf.cond_jmp.GetCondition() ? 1u : 0u;
+        }
+      } else if (cf_op == ucode_detail::ControlFlowOpcode::kCondCall) {
+        const uint32_t target = cf.cond_call.GetAddress();
+        out_op.target = static_cast<uint16_t>(std::min<uint32_t>(target, cf_count));
+        if (cf.cond_call.IsUnconditional()) {
+          out_op.kind = NativePredRegCfOp::Kind::kCallUncond;
+        } else if (cf.cond_call.IsPredicated()) {
+          out_op.kind = NativePredRegCfOp::Kind::kCallPred;
+        } else {
+          out_op.kind = NativePredRegCfOp::Kind::kCallBool;
+          out_op.bool_local = static_cast<uint8_t>(cf.cond_call.GetBoolAddress() & 127u);
+          out_op.want_true = cf.cond_call.GetCondition() ? 1u : 0u;
+        }
+      } else if (cf_op == ucode_detail::ControlFlowOpcode::kReturn) {
+        out_op.kind = NativePredRegCfOp::Kind::kReturn;
+      } else {
+        out_op.kind = NativePredRegCfOp::Kind::kPassThrough;
+      }
+      prog.ops[pc] = out_op;
+    }
+  }
+
+  prog.static_mask = pred_cf_detail::EvalCfOps(prog.ops, nullptr);
+  if (prog.static_mask == 0u) {
+    prog.ops.clear();
+    return prog;
+  }
+
+  // Backward may/must predicted-register reachability over prog.ops to find the exact subset of
+  // vs_bools bits that can affect which predicted registers are read (filtering out lighting/fog
+  // bools so per-draw caching stays small and fast).
+  uint32_t may_reach[kMaxPredRegCfOps + 1u]{};
+  uint32_t must_reach[kMaxPredRegCfOps + 1u]{};
+  for (uint32_t pc = 0u; pc < cf_count; ++pc) {
+    must_reach[pc] = prog.static_mask;
+  }
+  must_reach[cf_count] = 0u;
+  for (uint32_t iter = 0u; iter < cf_count + 2u; ++iter) {
+    bool changed = false;
+    for (uint32_t pc = cf_count; pc-- > 0u;) {
+      const NativePredRegCfOp& op = prog.ops[pc];
+      const uint32_t ft = pc + 1u;
+      uint32_t new_may = 0u;
+      uint32_t new_must = 0u;
+      switch (op.kind) {
+        case NativePredRegCfOp::Kind::kPassThrough:
+          new_may = may_reach[ft];
+          new_must = must_reach[ft];
+          break;
+        case NativePredRegCfOp::Kind::kExec:
+          new_may = op.pred_mask | (op.is_end ? 0u : may_reach[ft]);
+          new_must = op.pred_mask | (op.is_end ? 0u : must_reach[ft]);
+          break;
+        case NativePredRegCfOp::Kind::kCondExecBool: {
+          const uint32_t taken_may = op.pred_mask | (op.is_end ? 0u : may_reach[ft]);
+          const uint32_t taken_must = op.pred_mask | (op.is_end ? 0u : must_reach[ft]);
+          new_may = taken_may | may_reach[ft];
+          new_must = taken_must & must_reach[ft];
+          break;
+        }
+        case NativePredRegCfOp::Kind::kCondExecPred:
+          new_may = op.pred_mask | may_reach[ft];
+          new_must = op.pred_mask | must_reach[ft];
+          break;
+        case NativePredRegCfOp::Kind::kJumpUncond:
+          new_may = may_reach[op.target];
+          new_must = must_reach[op.target];
+          break;
+        case NativePredRegCfOp::Kind::kJumpBool:
+          new_may = may_reach[ft] | may_reach[op.target];
+          new_must = must_reach[ft] & must_reach[op.target];
+          break;
+        case NativePredRegCfOp::Kind::kJumpPred:
+          new_may = may_reach[ft] | may_reach[op.target];
+          new_must = must_reach[ft] | must_reach[op.target];
+          break;
+        case NativePredRegCfOp::Kind::kCallUncond:
+        case NativePredRegCfOp::Kind::kCallPred:
+          new_may = may_reach[ft] | may_reach[op.target];
+          new_must = must_reach[ft] | must_reach[op.target];
+          break;
+        case NativePredRegCfOp::Kind::kCallBool:
+          new_may = may_reach[ft] | may_reach[op.target];
+          new_must = must_reach[ft];
+          break;
+        case NativePredRegCfOp::Kind::kReturn:
+          new_may = 0u;
+          new_must = 0u;
+          break;
+      }
+      if (new_may != may_reach[pc] || new_must != must_reach[pc]) {
+        may_reach[pc] = new_may;
+        must_reach[pc] = new_must;
+        changed = true;
+      }
+    }
+    if (!changed) {
+      break;
+    }
+  }
+
+  for (uint32_t pc = 0u; pc < cf_count; ++pc) {
+    const NativePredRegCfOp& op = prog.ops[pc];
+    const uint32_t ft = pc + 1u;
+    bool affects = false;
+    if (op.kind == NativePredRegCfOp::Kind::kCondExecBool) {
+      affects = (op.pred_mask != 0u) || (op.is_end && may_reach[ft] != 0u);
+    } else if (op.kind == NativePredRegCfOp::Kind::kJumpBool) {
+      affects = (may_reach[ft] != may_reach[op.target]) ||
+                (may_reach[ft] != must_reach[ft]) ||
+                (may_reach[op.target] != must_reach[op.target]);
+    } else if (op.kind == NativePredRegCfOp::Kind::kCallBool) {
+      affects = (may_reach[op.target] != 0u);
+    }
+    if (affects) {
+      prog.bool_dep_mask[op.bool_local >> 5u] |= (1u << (op.bool_local & 31u));
+      prog.has_bool_dep = true;
+    }
+  }
+  if (!prog.has_bool_dep) {
+    prog.ops.clear();
+  }
+  return prog;
+}
+
+inline uint32_t EvaluatePredRegUsedMask(const NativePredRegCfProgram& prog,
+                                        const uint32_t vs_bools[4]) noexcept {
+  if (!prog.has_bool_dep || prog.has_dynamic_const || vs_bools == nullptr || prog.ops.empty()) {
+    return prog.static_mask;
+  }
+  return pred_cf_detail::EvalCfOps(prog.ops, vs_bools);
+}
+
 inline constexpr uint32_t kPredBoneRowsMask = 0x000FFFF0u;  // groups 1..4: c50-c65 (bits 4..19)
+inline constexpr uint32_t kPredShadowRowsMask = 0x0F000000u;  // group 6: c12-c15 (bits 24..27)
 inline constexpr double kBoneDetMinAbs = 1e-4;
 inline constexpr double kBoneDetStepRatioMin = 0.5;
 inline constexpr double kBoneDetStepRatioMax = 2.0;
 inline constexpr double kBoneDetExtrapRatioMin = 0.25;
 inline constexpr double kBoneDetExtrapRatioMax = 3.0;
+inline constexpr double kSe3SmallAngleRad = 0.02;  // ~1.15 deg: linear is exact to < 0.03%
+inline constexpr double kSe3MaxBoneRotRad = 145.0 * (3.14159265358979323846 / 180.0);
+inline constexpr double kSe3MaxScrewPitch = 3.0;
+inline constexpr double kSe3MaxRotRelTransStep = 6.0;
+
+enum class Se3BuildStatus : uint8_t {
+  kNotRigid = 0,
+  kSmallLinear = 1,
+  kSe3Active = 2,
+  kDiscontinuity = 3,
+};
+
+// Precomputed SE(3) rigid-body geodesic motion (row-vector convention: x_world = v * M) between
+// tick N-1 and tick N. Evaluated cleanly at any sub-tick fraction t with det(R(t)) == det(R_N)
+// (zero linear scale ballooning, exact circular pivot arc, and symmetric handling of 1-bone rigid
+// c21-c24 draws via M = C * inv(VP) and multi-bone skinned c50-c65 draws).
+struct NativeSe3Motion {
+  float mn[16]{};
+  float k01 = 0.0f;
+  float k02 = 0.0f;
+  float k12 = 0.0f;
+  float theta = 0.0f;
+  float u[3]{};
+  float log_sigma = 0.0f;
+  bool hold_at_n = false;  // For rigid c21-c24 discontinuity: hold M_n and lock to VP(t)
+};
+
+inline void MulMat4RowMajor(const double a[16], const double b[16], double out[16]) noexcept {
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      out[r * 4 + c] = a[r * 4 + 0] * b[0 * 4 + c] + a[r * 4 + 1] * b[1 * 4 + c] +
+                       a[r * 4 + 2] * b[2 * 4 + c] + a[r * 4 + 3] * b[3 * 4 + c];
+    }
+  }
+}
+
+inline bool InvertMat4RowMajor(const float m[16], double out[16]) noexcept {
+  double a[4][8]{};
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      const double v = static_cast<double>(m[r * 4 + c]);
+      if (!std::isfinite(v)) {
+        return false;
+      }
+      a[r][c] = v;
+    }
+    a[r][4 + r] = 1.0;
+  }
+  for (int i = 0; i < 4; ++i) {
+    int piv = i;
+    double best = std::fabs(a[i][i]);
+    for (int r = i + 1; r < 4; ++r) {
+      const double av = std::fabs(a[r][i]);
+      if (av > best) {
+        best = av;
+        piv = r;
+      }
+    }
+    if (best < 1e-12) {
+      return false;
+    }
+    if (piv != i) {
+      for (int c = 0; c < 8; ++c) {
+        std::swap(a[i][c], a[piv][c]);
+      }
+    }
+    const double d = a[i][i];
+    for (int c = 0; c < 8; ++c) {
+      a[i][c] /= d;
+    }
+    for (int r = 0; r < 4; ++r) {
+      if (r == i) {
+        continue;
+      }
+      const double f = a[r][i];
+      for (int c = 0; c < 8; ++c) {
+        a[r][c] -= f * a[i][c];
+      }
+    }
+  }
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      if (!std::isfinite(a[r][4 + c])) {
+        return false;
+      }
+      out[r * 4 + c] = a[r][4 + c];
+    }
+  }
+  return true;
+}
+
+inline bool TryExtractSimilarityRowMajor(const double m[16],
+                                         double& out_scale,
+                                         double& out_det,
+                                         double out_rot[9]) noexcept {
+  for (int i = 0; i < 16; ++i) {
+    if (!std::isfinite(m[i])) {
+      return false;
+    }
+  }
+  // Row-vector affine transform requires column 3 == [0, 0, 0, 1].
+  if (std::fabs(m[3]) > 0.02 || std::fabs(m[7]) > 0.02 || std::fabs(m[11]) > 0.02 ||
+      std::fabs(m[15] - 1.0) > 0.02) {
+    return false;
+  }
+  const double r0[3] = {m[0], m[1], m[2]};
+  const double r1[3] = {m[4], m[5], m[6]};
+  const double r2[3] = {m[8], m[9], m[10]};
+  const double d00 = r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2];
+  const double d11 = r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2];
+  const double d22 = r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2];
+  const double s2 = (d00 + d11 + d22) / 3.0;
+  if (!(s2 >= 1e-6 && s2 <= 1e8)) {
+    return false;
+  }
+  const double inv_s2 = 1.0 / s2;
+  const double d01 = r0[0] * r1[0] + r0[1] * r1[1] + r0[2] * r1[2];
+  const double d02 = r0[0] * r2[0] + r0[1] * r2[1] + r0[2] * r2[2];
+  const double d12 = r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2];
+  if (std::fabs(d00 * inv_s2 - 1.0) > 0.05 || std::fabs(d11 * inv_s2 - 1.0) > 0.05 ||
+      std::fabs(d22 * inv_s2 - 1.0) > 0.05 || std::fabs(d01 * inv_s2) > 0.05 ||
+      std::fabs(d02 * inv_s2) > 0.05 || std::fabs(d12 * inv_s2) > 0.05) {
+    return false;
+  }
+  const double det = r0[0] * (r1[1] * r2[2] - r1[2] * r2[1]) -
+                     r0[1] * (r1[0] * r2[2] - r1[2] * r2[0]) +
+                     r0[2] * (r1[0] * r2[1] - r1[1] * r2[0]);
+  const double s = std::sqrt(s2);
+  if (!(std::fabs(det) >= 0.5 * s2 * s)) {
+    return false;
+  }
+  const double inv_s = 1.0 / s;
+  out_scale = s;
+  out_det = det;
+  out_rot[0] = r0[0] * inv_s;
+  out_rot[1] = r0[1] * inv_s;
+  out_rot[2] = r0[2] * inv_s;
+  out_rot[3] = r1[0] * inv_s;
+  out_rot[4] = r1[1] * inv_s;
+  out_rot[5] = r1[2] * inv_s;
+  out_rot[6] = r2[0] * inv_s;
+  out_rot[7] = r2[1] * inv_s;
+  out_rot[8] = r2[2] * inv_s;
+  return true;
+}
+
+inline Se3BuildStatus BuildSe3MotionRowMajor(const double mn[16],
+                                             const double mp[16],
+                                             NativeSe3Motion& out) noexcept {
+  out = NativeSe3Motion{};
+  double sn = 0.0, det_n = 0.0, rn[9]{};
+  double sp = 0.0, det_p = 0.0, rp[9]{};
+  const bool ok_n = TryExtractSimilarityRowMajor(mn, sn, det_n, rn);
+  const bool ok_p = TryExtractSimilarityRowMajor(mp, sp, det_p, rp);
+  if (!ok_n || !ok_p) {
+    // One tick rigid and the other non-rigid indicates a slot/mode switch discontinuity.
+    if (ok_n != ok_p) {
+      return Se3BuildStatus::kDiscontinuity;
+    }
+    return Se3BuildStatus::kNotRigid;
+  }
+  if ((det_n * det_p) <= 0.0) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+  const double sigma = sn / sp;
+  if (!(sigma >= 0.5 && sigma <= 2.0)) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+
+  // Relative rotation dR = R_p^T * R_n in SO(3) (even if det(R_n) == det(R_p) == -1).
+  double dR[9]{};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      dR[r * 3 + c] = rp[0 * 3 + r] * rn[0 * 3 + c] + rp[1 * 3 + r] * rn[1 * 3 + c] +
+                      rp[2 * 3 + r] * rn[2 * 3 + c];
+    }
+  }
+  const double tr = dR[0] + dR[4] + dR[8];
+  const double cos_th = std::clamp((tr - 1.0) * 0.5, -1.0, 1.0);
+  const double th = std::acos(cos_th);
+  if (!std::isfinite(th) || th > kSe3MaxBoneRotRad) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+
+  const double pn[3] = {mn[12], mn[13], mn[14]};
+  const double pp[3] = {mp[12], mp[13], mp[14]};
+  double p_rel_step = 0.0;
+  for (int k = 0; k < 3; ++k) {
+    const double s = std::fabs(pn[k] - pp[k]) / std::max(1.0, std::fabs(pn[k]));
+    if (s > p_rel_step) {
+      p_rel_step = s;
+    }
+  }
+  if (th < kSe3SmallAngleRad) {
+    if (p_rel_step > static_cast<double>(kNativeDrawStepThreshold)) {
+      return Se3BuildStatus::kDiscontinuity;
+    }
+    return Se3BuildStatus::kSmallLinear;
+  }
+
+  const double sin_th = std::sin(th);
+  if (sin_th < 1e-6) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+  double k01 = (dR[1] - dR[3]) / (2.0 * sin_th);
+  double k02 = (dR[2] - dR[6]) / (2.0 * sin_th);
+  double k12 = (dR[5] - dR[7]) / (2.0 * sin_th);
+  const double kn = std::sqrt(k01 * k01 + k02 * k02 + k12 * k12);
+  if (!(kn > 1e-6)) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+  k01 /= kn;
+  k02 /= kn;
+  k12 /= kn;
+
+  // dd = p_n - p_p * dR (row vector).
+  double dd[3]{};
+  for (int c = 0; c < 3; ++c) {
+    dd[c] = pn[c] - (pp[0] * dR[0 * 3 + c] + pp[1] * dR[1 * 3 + c] + pp[2] * dR[2 * 3 + c]);
+  }
+  // Unit rotation axis omega satisfying omega^T * K = 0 is (-k12, k02, -k01).
+  const double pitch = std::fabs(-k12 * dd[0] + k02 * dd[1] - k01 * dd[2]);
+  if (pitch > kSe3MaxScrewPitch || p_rel_step > kSe3MaxRotRelTransStep) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+
+  // V(th * K)^-1 = I - (th/2)*K + (1 - (th/2)*cot(th/2))*K^2.
+  const double K[3][3] = {
+      {0.0, k01, k02},
+      {-k01, 0.0, k12},
+      {-k02, -k12, 0.0},
+  };
+  double K2[3][3]{};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      K2[r][c] = K[r][0] * K[0][c] + K[r][1] * K[1][c] + K[r][2] * K[2][c];
+    }
+  }
+  const double half_th = 0.5 * th;
+  const double tan_half = std::tan(half_th);
+  if (std::fabs(tan_half) < 1e-12) {
+    return Se3BuildStatus::kDiscontinuity;
+  }
+  const double c2_inv = 1.0 - half_th / tan_half;
+  double Vinv[3][3]{};
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      Vinv[r][c] = ((r == c) ? 1.0 : 0.0) - half_th * K[r][c] + c2_inv * K2[r][c];
+    }
+  }
+  double u[3]{};
+  for (int c = 0; c < 3; ++c) {
+    u[c] = dd[0] * Vinv[0][c] + dd[1] * Vinv[1][c] + dd[2] * Vinv[2][c];
+    if (!std::isfinite(u[c])) {
+      return Se3BuildStatus::kDiscontinuity;
+    }
+  }
+
+  for (int i = 0; i < 16; ++i) {
+    out.mn[i] = static_cast<float>(mn[i]);
+  }
+  out.k01 = static_cast<float>(k01);
+  out.k02 = static_cast<float>(k02);
+  out.k12 = static_cast<float>(k12);
+  out.theta = static_cast<float>(th);
+  out.u[0] = static_cast<float>(u[0]);
+  out.u[1] = static_cast<float>(u[1]);
+  out.u[2] = static_cast<float>(u[2]);
+  const double log_sig = (std::fabs(sigma - 1.0) > 1e-5) ? std::log(sigma) : 0.0;
+  out.log_sigma = static_cast<float>(log_sig);
+  out.hold_at_n = false;
+  return Se3BuildStatus::kSe3Active;
+}
+
+inline void EvalSe3MotionRowMajor(const NativeSe3Motion& m, float t, double out_m[16]) noexcept {
+  if (m.hold_at_n || t == 0.0f) {
+    for (int i = 0; i < 16; ++i) {
+      out_m[i] = static_cast<double>(m.mn[i]);
+    }
+    return;
+  }
+  const double td = static_cast<double>(t);
+  const double a = td * static_cast<double>(m.theta);
+  const double sa = std::sin(a);
+  const double ca = std::cos(a);
+  const double omc = 1.0 - ca;
+  const double K[3][3] = {
+      {0.0, static_cast<double>(m.k01), static_cast<double>(m.k02)},
+      {-static_cast<double>(m.k01), 0.0, static_cast<double>(m.k12)},
+      {-static_cast<double>(m.k02), -static_cast<double>(m.k12), 0.0},
+  };
+  double K2[3][3]{};
+  double dRt[3][3]{};
+  double Vt[3][3]{};
+  const double c1 = (std::fabs(a) < 1e-4) ? (0.5 * a) : (omc / a);
+  const double c2 = (std::fabs(a) < 1e-4) ? ((a * a) / 6.0) : ((a - sa) / a);
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      K2[r][c] = K[r][0] * K[0][c] + K[r][1] * K[1][c] + K[r][2] * K[2][c];
+      const double eye = (r == c) ? 1.0 : 0.0;
+      dRt[r][c] = eye + sa * K[r][c] + omc * K2[r][c];
+      Vt[r][c] = eye + c1 * K[r][c] + c2 * K2[r][c];
+    }
+  }
+  const double sc = (m.log_sigma == 0.0f) ? 1.0 : std::exp(td * static_cast<double>(m.log_sigma));
+  for (int r = 0; r < 3; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      out_m[r * 4 + c] =
+          sc * (static_cast<double>(m.mn[r * 4 + 0]) * dRt[0][c] +
+                static_cast<double>(m.mn[r * 4 + 1]) * dRt[1][c] +
+                static_cast<double>(m.mn[r * 4 + 2]) * dRt[2][c]);
+    }
+    out_m[r * 4 + 3] = 0.0;
+  }
+  const double tu[3] = {
+      td * static_cast<double>(m.u[0]),
+      td * static_cast<double>(m.u[1]),
+      td * static_cast<double>(m.u[2]),
+  };
+  for (int c = 0; c < 3; ++c) {
+    const double dt_c = tu[0] * Vt[0][c] + tu[1] * Vt[1][c] + tu[2] * Vt[2][c];
+    out_m[12 + c] = static_cast<double>(m.mn[12]) * dRt[0][c] +
+                    static_cast<double>(m.mn[13]) * dRt[1][c] +
+                    static_cast<double>(m.mn[14]) * dRt[2][c] + dt_c;
+  }
+  out_m[15] = 1.0;
+  for (int i = 0; i < 16; ++i) {
+    if (!std::isfinite(out_m[i])) {
+      for (int j = 0; j < 16; ++j) {
+        out_m[j] = static_cast<double>(m.mn[j]);
+      }
+      return;
+    }
+  }
+}
 
 struct NativeDrawCap {
   rex::gpu::unlocked::DrawKey key{};
@@ -195,14 +907,21 @@ struct NativeDrawPredPlan {
   bool camera_fallback = false;
   float group_damp[rex::gpu::unlocked::kPredGroupCount]{1.0f, 1.0f, 1.0f, 1.0f,
                                                         1.0f, 1.0f, 1.0f};
+  // Per-group index into NativePredictedPlan::se3_motions for g=0 (rigid c21-c24) and
+  // g=1..4 (skinned bones c50-c65). UINT32_MAX selects linear PredictBits fast path.
+  uint32_t group_se3_idx[5]{UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
 };
 
 struct NativePredictedPlan {
   rex::gpu::unlocked::StandDown status = rex::gpu::unlocked::StandDown::kOff;
   float cam_n[16]{};
   float cam_p[16]{};
+  double inv_cam_n[16]{};
+  double inv_cam_p[16]{};
+  bool has_inv_cam = false;
   float cam_damp = 1.0f;
   std::vector<NativeDrawPredPlan> draws;
+  std::vector<NativeSe3Motion> se3_motions;
   uint32_t paired_count = 0u;
   uint32_t fallback_count = 0u;
   uint32_t patched_draw_count = 0u;
@@ -450,8 +1169,12 @@ inline void BuildNativePredictedPlan(
   out_plan.status = rex::gpu::unlocked::StandDown::kOff;
   std::memset(out_plan.cam_n, 0, sizeof(out_plan.cam_n));
   std::memset(out_plan.cam_p, 0, sizeof(out_plan.cam_p));
+  std::memset(out_plan.inv_cam_n, 0, sizeof(out_plan.inv_cam_n));
+  std::memset(out_plan.inv_cam_p, 0, sizeof(out_plan.inv_cam_p));
+  out_plan.has_inv_cam = false;
   out_plan.cam_damp = 1.0f;
   out_plan.draws.clear();
+  out_plan.se3_motions.clear();
   out_plan.paired_count = 0u;
   out_plan.fallback_count = 0u;
   out_plan.patched_draw_count = 0u;
@@ -496,6 +1219,9 @@ inline void BuildNativePredictedPlan(
 
   std::memcpy(out_plan.cam_n, cur.cam, sizeof(out_plan.cam_n));
   std::memcpy(out_plan.cam_p, prev.cam, sizeof(out_plan.cam_p));
+  out_plan.has_inv_cam =
+      InvertMat4RowMajor(out_plan.cam_n, out_plan.inv_cam_n) &&
+      InvertMat4RowMajor(out_plan.cam_p, out_plan.inv_cam_p);
   const bool have_prev2 = (prev2 != nullptr && prev2->swap != UINT32_MAX);
   if (have_prev2 && prev2->have_cam) {
     out_plan.cam_damp =
@@ -509,6 +1235,34 @@ inline void BuildNativePredictedPlan(
       14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u, 25u, 26u, 27u,
   };
 
+  auto group_draw_step = [](const NativeDrawCap& nc, const NativeDrawCap& pc, uint32_t mask) noexcept {
+    float step = 0.0f;
+    for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
+      if ((mask & (1u << r)) == 0u) {
+        continue;
+      }
+      for (uint32_t k = 0u; k < 4u; ++k) {
+        const float a = nc.regs[r * 4u + k];
+        const float b = pc.regs[r * 4u + k];
+        if (!std::isfinite(a) || !std::isfinite(b)) {
+          return std::numeric_limits<float>::infinity();
+        }
+        const float s = std::fabs(a - b) / std::max(1.0f, std::fabs(a));
+        if (s > step) {
+          step = s;
+        }
+      }
+    }
+    return step;
+  };
+
+  double cam_n_d[16]{};
+  if (out_plan.has_inv_cam) {
+    for (int k = 0; k < 16; ++k) {
+      cam_n_d[k] = static_cast<double>(out_plan.cam_n[k]);
+    }
+  }
+
   out_plan.draws.resize(cur.draws.size());
   for (size_t i = 0u; i < cur.draws.size(); ++i) {
     NativeDrawPredPlan dp{};
@@ -518,68 +1272,211 @@ inline void BuildNativePredictedPlan(
       dp.partner = partner;
       const uint32_t both = cur.draws[i].used & prev.draws[partner].used;
       if (both != 0u) {
-        const float draw_step = rex::gpu::unlocked::DrawStep(view_cur[i], view_prev[partner]);
-        if (draw_step <= kNativeDrawStepThreshold) {
-          dp.rows = both;
-          if (have_prev2 && partner < prev_partners.size()) {
-            const uint32_t pp = prev_partners[partner];
-            if (pp != rex::gpu::unlocked::kNoPartner && pp < prev2->draws.size()) {
-              for (uint32_t g = 0u; g < rex::gpu::unlocked::kPredGroupCount; ++g) {
-                const uint32_t gbase = g * 4u;
-                const uint32_t gmask = 0xFu << gbase;
-                const uint32_t group_rows = dp.rows & gmask;
-                if (group_rows == 0u || (prev2->draws[pp].used & group_rows) != group_rows) {
-                  continue;
+        const NativeDrawCap& nc = cur.draws[i];
+        const NativeDrawCap& pc = prev.draws[partner];
+
+        // Camera VP group 5 (c29-c32) step check: a large jump on the draw's own camera rejects
+        // the whole draw. Shadow MVP group 6 (c12-c15) is guarded independently so shadow frustum
+        // shifts never freeze fighter limbs.
+        const uint32_t cam29_rows = both & (0xFu << 20u);
+        bool draw_rejected =
+            (cam29_rows != 0u && group_draw_step(nc, pc, cam29_rows) > kNativeDrawStepThreshold);
+
+        uint32_t active_rows = both;
+        const uint32_t shadow_rows = both & kPredShadowRowsMask;
+        if (shadow_rows != 0u &&
+            group_draw_step(nc, pc, shadow_rows) > kNativeDrawStepThreshold) {
+          active_rows &= ~kPredShadowRowsMask;
+        }
+
+        const size_t saved_se3_size = out_plan.se3_motions.size();
+        bool rigid_c21_handled = false;
+        bool any_bone_discontinuity = false;
+        bool pure_trans_bone_teleport = false;
+
+        if (!draw_rejected) {
+          // Group 0 (c21-c24): recover 1-bone rigid world transform M = C * inv(VP) so 1-bone
+          // character armor pieces (e.g. boots/helmets) extrapolate via the exact same SE(3)
+          // geodesic and discontinuity rules as multi-bone skinned meshes (c50-c65).
+          const uint32_t g0_rows = active_rows & 0xFu;
+          if (g0_rows == 0xFu) {
+            const bool is_main_cam =
+                (std::memcmp(nc.regs, out_plan.cam_n, 16u * sizeof(float)) == 0 &&
+                 std::memcmp(pc.regs, out_plan.cam_p, 16u * sizeof(float)) == 0);
+            if (!is_main_cam && out_plan.has_inv_cam) {
+              double cn_d[16]{}, cp_d[16]{}, mn[16]{}, mp[16]{}, check_c[16]{};
+              for (int k = 0; k < 16; ++k) {
+                cn_d[k] = static_cast<double>(nc.regs[k]);
+                cp_d[k] = static_cast<double>(pc.regs[k]);
+              }
+              MulMat4RowMajor(cn_d, out_plan.inv_cam_n, mn);
+              MulMat4RowMajor(cp_d, out_plan.inv_cam_p, mp);
+              MulMat4RowMajor(mn, cam_n_d, check_c);
+              bool roundtrip_ok = true;
+              for (int k = 0; k < 16; ++k) {
+                const double tol = 1e-3 * std::max(1.0, std::fabs(cn_d[k]));
+                if (!std::isfinite(check_c[k]) || std::fabs(check_c[k] - cn_d[k]) > tol) {
+                  roundtrip_ok = false;
+                  break;
                 }
-                if (group_rows == gmask) {
-                  dp.group_damp[g] = static_cast<float>(rex::gpu::unlocked::DampFor(
-                      cur.draws[i].regs + g * 16u, prev.draws[partner].regs + g * 16u,
-                      prev2->draws[pp].regs + g * 16u, 16u, damp));
-                } else {
-                  float n_buf[16]{};
-                  float p_buf[16]{};
-                  float pp_buf[16]{};
-                  size_t packed = 0u;
-                  for (uint32_t r = 0u; r < 4u; ++r) {
-                    if ((group_rows & (1u << (gbase + r))) == 0u) {
-                      continue;
+              }
+              if (roundtrip_ok) {
+                NativeSe3Motion mot{};
+                const Se3BuildStatus st = BuildSe3MotionRowMajor(mn, mp, mot);
+                if (st == Se3BuildStatus::kSe3Active) {
+                  dp.group_se3_idx[0] = static_cast<uint32_t>(out_plan.se3_motions.size());
+                  out_plan.se3_motions.push_back(mot);
+                  rigid_c21_handled = true;
+                } else if (st == Se3BuildStatus::kSmallLinear) {
+                  rigid_c21_handled = true;
+                } else if (st == Se3BuildStatus::kDiscontinuity) {
+                  // Hold 1-bone rigid part at tick N while multiplying by VP(t) so it stays locked
+                  // to the moving camera without vortexing or detaching from held skinned limbs.
+                  double sn_tmp = 0.0, det_tmp = 0.0, rn_tmp[9]{};
+                  if (TryExtractSimilarityRowMajor(mn, sn_tmp, det_tmp, rn_tmp)) {
+                    NativeSe3Motion hold_mot{};
+                    for (int k = 0; k < 16; ++k) {
+                      hold_mot.mn[k] = static_cast<float>(mn[k]);
                     }
-                    const size_t src_off = static_cast<size_t>(gbase + r) * 4u;
-                    std::memcpy(n_buf + packed, &cur.draws[i].regs[src_off], 4u * sizeof(float));
-                    std::memcpy(p_buf + packed, &prev.draws[partner].regs[src_off],
-                                4u * sizeof(float));
-                    std::memcpy(pp_buf + packed, &prev2->draws[pp].regs[src_off],
-                                4u * sizeof(float));
-                    packed += 4u;
+                    hold_mot.hold_at_n = true;
+                    dp.group_se3_idx[0] = static_cast<uint32_t>(out_plan.se3_motions.size());
+                    out_plan.se3_motions.push_back(hold_mot);
+                    rigid_c21_handled = true;
+                  } else {
+                    draw_rejected = true;
                   }
-                  dp.group_damp[g] = static_cast<float>(
-                      rex::gpu::unlocked::DampFor(n_buf, p_buf, pp_buf, packed, damp));
                 }
               }
             }
+            if (!draw_rejected && !rigid_c21_handled &&
+                group_draw_step(nc, pc, g0_rows) > kNativeDrawStepThreshold) {
+              draw_rejected = true;
+            }
+          } else if (g0_rows != 0u &&
+                     group_draw_step(nc, pc, g0_rows) > kNativeDrawStepThreshold) {
+            draw_rejected = true;
           }
-          // Hold all 4 bone groups (c50-c65) at tick N if any bone's 3x3 linear extrapolation
-          // flips handedness or explodes/collapses volume, while keeping world camera VP (c29-c32)
-          // extrapolated so skinned characters stay locked to the camera without vortex artifacts.
-          bool bone_safe = true;
+        }
+
+        // Compute per-group reversal damping before evaluating non-rigid bone guards.
+        if (!draw_rejected && have_prev2 && partner < prev_partners.size()) {
+          const uint32_t pp = prev_partners[partner];
+          if (pp != rex::gpu::unlocked::kNoPartner && pp < prev2->draws.size()) {
+            for (uint32_t g = 0u; g < rex::gpu::unlocked::kPredGroupCount; ++g) {
+              const uint32_t gbase = g * 4u;
+              const uint32_t gmask = 0xFu << gbase;
+              const uint32_t group_rows = active_rows & gmask;
+              if (group_rows == 0u || (prev2->draws[pp].used & group_rows) != group_rows) {
+                continue;
+              }
+              if (group_rows == gmask) {
+                dp.group_damp[g] = static_cast<float>(rex::gpu::unlocked::DampFor(
+                    nc.regs + g * 16u, pc.regs + g * 16u, prev2->draws[pp].regs + g * 16u, 16u,
+                    damp));
+              } else {
+                float n_buf[16]{};
+                float p_buf[16]{};
+                float pp_buf[16]{};
+                size_t packed = 0u;
+                for (uint32_t r = 0u; r < 4u; ++r) {
+                  if ((group_rows & (1u << (gbase + r))) == 0u) {
+                    continue;
+                  }
+                  const size_t src_off = static_cast<size_t>(gbase + r) * 4u;
+                  std::memcpy(n_buf + packed, &nc.regs[src_off], 4u * sizeof(float));
+                  std::memcpy(p_buf + packed, &pc.regs[src_off], 4u * sizeof(float));
+                  std::memcpy(pp_buf + packed, &prev2->draws[pp].regs[src_off], 4u * sizeof(float));
+                  packed += 4u;
+                }
+                dp.group_damp[g] = static_cast<float>(
+                    rex::gpu::unlocked::DampFor(n_buf, p_buf, pp_buf, packed, damp));
+              }
+            }
+          }
+        }
+
+        // Groups 1..4 (c50-c65): SE(3) rigid-body geodesic extrapolation for skinned bones.
+        // Fast kicks (e.g. 75-120 deg/tick) preserve det == 1.000 along their true pivot arc
+        // instead of ballooning or tripping a low linear-det cutoff and detaching from rigid limbs.
+        if (!draw_rejected) {
+          const size_t bone_se3_base = out_plan.se3_motions.size();
           for (uint32_t g = 1u; g <= 4u; ++g) {
-            const uint32_t rot_mask = 0x7u << (g * 4u);
-            if ((dp.rows & rot_mask) != rot_mask) {
+            const uint32_t gmask = 0xFu << (g * 4u);
+            const uint32_t group_rows = active_rows & gmask;
+            if (group_rows == 0u) {
               continue;
             }
-            if (!IsBoneMatrixExtrapolationSafe(cur.draws[i].regs + g * 16u,
-                                               prev.draws[partner].regs + g * 16u,
-                                               static_cast<double>(dp.group_damp[g]))) {
-              bone_safe = false;
-              break;
+            if (group_rows == gmask) {
+              double mn[16]{}, mp[16]{};
+              for (int k = 0; k < 16; ++k) {
+                mn[k] = static_cast<double>(nc.regs[g * 16u + k]);
+                mp[k] = static_cast<double>(pc.regs[g * 16u + k]);
+              }
+              NativeSe3Motion mot{};
+              const Se3BuildStatus st = BuildSe3MotionRowMajor(mn, mp, mot);
+              if (st == Se3BuildStatus::kSe3Active) {
+                dp.group_se3_idx[g] = static_cast<uint32_t>(out_plan.se3_motions.size());
+                out_plan.se3_motions.push_back(mot);
+              } else if (st == Se3BuildStatus::kSmallLinear) {
+                // Fast linear path (rotation < 1.15 deg, translation step <= 2.0).
+              } else if (st == Se3BuildStatus::kDiscontinuity) {
+                any_bone_discontinuity = true;
+                // A pure-translation bone teleport without camera c29-c32 (e.g. cross-paired or
+                // teleported prop draw) rejects the whole draw matching Xenos DrawStep > 2.0.
+                if (cam29_rows == 0u &&
+                    group_draw_step(nc, pc, group_rows) > kNativeDrawStepThreshold) {
+                  pure_trans_bone_teleport = true;
+                }
+                break;
+              } else {
+                // Non-rigid matrix in c50-c65: keep DrawStep + linear det safety check.
+                if (group_draw_step(nc, pc, group_rows) > kNativeDrawStepThreshold) {
+                  if (cam29_rows == 0u) {
+                    pure_trans_bone_teleport = true;
+                  }
+                  any_bone_discontinuity = true;
+                  break;
+                }
+                if (!IsBoneMatrixExtrapolationSafe(nc.regs + g * 16u, pc.regs + g * 16u,
+                                                   static_cast<double>(dp.group_damp[g]))) {
+                  any_bone_discontinuity = true;
+                  break;
+                }
+              }
+            } else {
+              // Partial bone register mask (e.g. 3 rows or single vec4 in synthetic/custom shader).
+              if (group_draw_step(nc, pc, group_rows) > kNativeDrawStepThreshold) {
+                draw_rejected = true;
+                break;
+              }
+              const uint32_t rot_mask = 0x7u << (g * 4u);
+              if ((group_rows & rot_mask) == rot_mask &&
+                  !IsBoneMatrixExtrapolationSafe(nc.regs + g * 16u, pc.regs + g * 16u,
+                                                 static_cast<double>(dp.group_damp[g]))) {
+                any_bone_discontinuity = true;
+                break;
+              }
             }
           }
-          if (!bone_safe) {
-            dp.rows &= ~kPredBoneRowsMask;
+          if (pure_trans_bone_teleport) {
+            draw_rejected = true;
+          } else if (any_bone_discontinuity) {
+            active_rows &= ~kPredBoneRowsMask;
+            for (uint32_t g = 1u; g <= 4u; ++g) {
+              dp.group_se3_idx[g] = UINT32_MAX;
+            }
+            out_plan.se3_motions.resize(bone_se3_base);
           }
-          if (dp.rows != 0u) {
-            ++out_plan.paired_count;
+        }
+
+        if (draw_rejected) {
+          out_plan.se3_motions.resize(saved_se3_size);
+          for (uint32_t g = 0u; g < 5u; ++g) {
+            dp.group_se3_idx[g] = UINT32_MAX;
           }
+        } else if (active_rows != 0u) {
+          dp.rows = active_rows;
+          ++out_plan.paired_count;
         }
       }
     } else {
@@ -620,6 +1517,16 @@ inline void PatchDrawConstantsForFraction(float t,
 
   const size_t pool_size = d3d.const_pool.size();
   constexpr size_t kMaxOverrideOffset = 0x80000000u;
+
+  double vp_t[16]{};
+  if (plan.has_inv_cam) {
+    const double t_cam = static_cast<double>(t) * static_cast<double>(plan.cam_damp);
+    for (int k = 0; k < 16; ++k) {
+      const double n = static_cast<double>(plan.cam_n[k]);
+      const double p = static_cast<double>(plan.cam_p[k]);
+      vp_t[k] = (std::isfinite(n) && std::isfinite(p)) ? (n + t_cam * (n - p)) : n;
+    }
+  }
 
   for (size_t i = 0u; i < draw_count && i < cur.draws.size() && i < plan.draws.size(); ++i) {
     const NativeDrawPredPlan& dp = plan.draws[i];
@@ -667,25 +1574,57 @@ inline void PatchDrawConstantsForFraction(float t,
     } else {
       const NativeDrawCap& nc = cur.draws[i];
       const NativeDrawCap& pc = prev.draws[dp.partner];
-      for (uint32_t r = 0u; r < rex::gpu::unlocked::kPredRegCount; ++r) {
-        if ((dp.rows & (1u << r)) == 0u) {
+      for (uint32_t g = 0u; g < rex::gpu::unlocked::kPredGroupCount; ++g) {
+        const uint32_t gbase = g * 4u;
+        const uint32_t gmask = 0xFu << gbase;
+        const uint32_t group_rows = dp.rows & gmask;
+        if (group_rows == 0u) {
           continue;
         }
-        const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
-        if (reg_float_off + 4u > avail_floats) {
-          continue;
-        }
-        const uint32_t g = r >> 2u;
         const float tr = t * dp.group_damp[g];
-        for (uint32_t k = 0u; k < 4u; ++k) {
-          uint32_t n_bits = 0u;
-          uint32_t p_bits = 0u;
-          std::memcpy(&n_bits, &nc.regs[r * 4u + k], sizeof(uint32_t));
-          std::memcpy(&p_bits, &pc.regs[r * 4u + k], sizeof(uint32_t));
-          const uint32_t pred = rex::gpu::unlocked::PredictBits(n_bits, p_bits, tr);
-          std::memcpy(&dst[reg_float_off + k], &pred, sizeof(uint32_t));
+        if (g < 5u && dp.group_se3_idx[g] != UINT32_MAX &&
+            dp.group_se3_idx[g] < plan.se3_motions.size() && group_rows == gmask) {
+          double m_ext[16]{};
+          EvalSe3MotionRowMajor(plan.se3_motions[dp.group_se3_idx[g]], tr, m_ext);
+          double final_m[16]{};
+          if (g == 0u && plan.has_inv_cam) {
+            MulMat4RowMajor(m_ext, vp_t, final_m);
+          } else {
+            std::memcpy(final_m, m_ext, sizeof(final_m));
+          }
+          for (uint32_t r_off = 0u; r_off < 4u; ++r_off) {
+            const uint32_t reg_float_off = kPredXenosRegIndices[gbase + r_off] * 4u;
+            if (reg_float_off + 4u > avail_floats) {
+              continue;
+            }
+            for (uint32_t k = 0u; k < 4u; ++k) {
+              const float vf = static_cast<float>(final_m[r_off * 4u + k]);
+              dst[reg_float_off + k] =
+                  std::isfinite(vf) ? vf : nc.regs[(gbase + r_off) * 4u + k];
+            }
+            any_patched = true;
+          }
+          continue;
         }
-        any_patched = true;
+        for (uint32_t r_off = 0u; r_off < 4u; ++r_off) {
+          const uint32_t r = gbase + r_off;
+          if ((group_rows & (1u << r)) == 0u) {
+            continue;
+          }
+          const uint32_t reg_float_off = kPredXenosRegIndices[r] * 4u;
+          if (reg_float_off + 4u > avail_floats) {
+            continue;
+          }
+          for (uint32_t k = 0u; k < 4u; ++k) {
+            uint32_t n_bits = 0u;
+            uint32_t p_bits = 0u;
+            std::memcpy(&n_bits, &nc.regs[r * 4u + k], sizeof(uint32_t));
+            std::memcpy(&p_bits, &pc.regs[r * 4u + k], sizeof(uint32_t));
+            const uint32_t pred = rex::gpu::unlocked::PredictBits(n_bits, p_bits, tr);
+            std::memcpy(&dst[reg_float_off + k], &pred, sizeof(uint32_t));
+          }
+          any_patched = true;
+        }
       }
     }
 

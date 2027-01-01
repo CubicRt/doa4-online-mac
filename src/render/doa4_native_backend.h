@@ -319,6 +319,14 @@ class Doa4NativeBackend {
     uint32_t const_vec4_count = 256u;
     uint32_t uncompacted_const_vec4_count = 256u;
     uint32_t pred_reg_used_mask = 0u;
+    NativePredRegCfProgram pred_cf_program{};
+    struct PredBoolMaskCacheSlot {
+      uint32_t masked_bools[4]{};
+      uint32_t used_mask = 0u;
+      bool valid = false;
+    };
+    mutable PredBoolMaskCacheSlot pred_bool_cache[8]{};
+    mutable uint8_t pred_bool_cache_next = 0u;
     std::vector<XenosConstSlotRange> const_ranges;
     std::vector<XenosUsedSamplerBinding> samplers;
     std::vector<XenosUsedVfetchBinding> vfetch_buffers;

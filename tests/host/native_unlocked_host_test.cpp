@@ -29,6 +29,8 @@ int g_failures = 0;
 using doa4::native_render::AnalyzeFrameStatefulRts;
 using doa4::native_render::BuildNativeCaptureSlot;
 using doa4::native_render::BuildNativePredictedPlan;
+using doa4::native_render::BuildPredRegCfProgramFromUcode;
+using doa4::native_render::BuildSe3MotionRowMajor;
 using doa4::native_render::ClearCmd;
 using doa4::native_render::ComputeNativeTargetExtraPasses;
 using doa4::native_render::ComputePredRegUsedMask;
@@ -37,6 +39,9 @@ using doa4::native_render::ComputePredRegUsedMaskFromUcode;
 using doa4::native_render::DecidePredictedSlotAction;
 using doa4::native_render::Draw2DCmd;
 using doa4::native_render::Draw3DCmd;
+using doa4::native_render::EvalSe3MotionRowMajor;
+using doa4::native_render::EvaluatePredRegUsedMask;
+using doa4::native_render::InvertMat4RowMajor;
 using doa4::native_render::IsBoneMatrixExtrapolationSafe;
 using doa4::native_render::kMaxNativeExtraPasses;
 using doa4::native_render::kNativeCameraCutThreshold;
@@ -48,6 +53,7 @@ using doa4::native_render::kPredXenosRegIndices;
 using doa4::native_render::kSlotGpuGuardNs;
 using doa4::native_render::kSubmitStallFenceDiscardMs;
 using doa4::native_render::kTickDurationNs;
+using doa4::native_render::MulMat4RowMajor;
 using doa4::native_render::Native3DFrameData;
 using doa4::native_render::NativeBudgetConfig;
 using doa4::native_render::NativeBudgetGuard;
@@ -56,9 +62,11 @@ using doa4::native_render::NativeCmdEntry;
 using doa4::native_render::NativeCmdType;
 using doa4::native_render::NativeFrameBundle;
 using doa4::native_render::NativePredConstPatch;
+using doa4::native_render::NativePredRegCfProgram;
 using doa4::native_render::NativePredictedPlan;
 using doa4::native_render::NativePresentMode;
 using doa4::native_render::NativePrimTopology;
+using doa4::native_render::NativeSe3Motion;
 using doa4::native_render::NativeSlotDecision;
 using doa4::native_render::NativeSlotEvalInput;
 using doa4::native_render::NativeStatefulRtScan;
@@ -67,6 +75,7 @@ using doa4::native_render::PredictedSlotFraction;
 using doa4::native_render::PredictedSlotLatestNs;
 using doa4::native_render::PredictedSlotTargetNs;
 using doa4::native_render::ResolveCmd;
+using doa4::native_render::Se3BuildStatus;
 using doa4::native_render::SetRenderTargetCmd;
 using doa4::native_render::ShouldObserveImmediateFenceWallMs;
 using doa4::native_render::ShouldStandDownForNativeVsync;
@@ -1289,6 +1298,559 @@ void TestBoneMatrixExtrapolationGuard() {
   CHECK(ApproxEq(patch.patched_const_pool[off2 + 50u * 4u], m_45[0]));
 }
 
+// Packs two 48-bit Xenos ControlFlowInstructions into 3 host uint32_t dwords (inverse of
+// UnpackControlFlowInstructions).
+void PackCfPair(const rex::xenos::ucode::ControlFlowInstruction& a,
+                const rex::xenos::ucode::ControlFlowInstruction& b,
+                uint32_t out[3]) {
+  const uint64_t va = (static_cast<uint64_t>(a.dword_0) |
+                       (static_cast<uint64_t>(a.dword_1) << 32u)) &
+                      0x0000FFFFFFFFFFFFULL;
+  const uint64_t vb = (static_cast<uint64_t>(b.dword_0) |
+                       (static_cast<uint64_t>(b.dword_1) << 32u)) &
+                      0x0000FFFFFFFFFFFFULL;
+  out[0] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+  out[1] = static_cast<uint32_t>(((va >> 32u) & 0xFFFFULL) | ((vb & 0xFFFFULL) << 16u));
+  out[2] = static_cast<uint32_t>((vb >> 16u) & 0xFFFFFFFFULL);
+}
+
+rex::xenos::ucode::ControlFlowInstruction MakeCfNop() {
+  rex::xenos::ucode::ControlFlowInstruction cf{};
+  cf.dword_0 = 0u;
+  cf.dword_1 = 0u;
+  return cf;
+}
+
+rex::xenos::ucode::ControlFlowInstruction MakeCfExec(uint32_t addr, uint32_t count, bool is_end) {
+  rex::xenos::ucode::ControlFlowInstruction cf{};
+  const uint32_t op = static_cast<uint32_t>(is_end ? rex::xenos::ucode::ControlFlowOpcode::kExecEnd
+                                                   : rex::xenos::ucode::ControlFlowOpcode::kExec);
+  cf.dword_0 = (addr & 0xFFFu) | ((count & 0x7u) << 12u);
+  cf.dword_1 = (op & 0xFu) << 12u;
+  return cf;
+}
+
+rex::xenos::ucode::ControlFlowInstruction MakeCfCondExecBool(uint32_t addr,
+                                                             uint32_t count,
+                                                             uint32_t bool_addr,
+                                                             bool cond,
+                                                             bool is_end) {
+  rex::xenos::ucode::ControlFlowInstruction cf{};
+  const uint32_t op =
+      static_cast<uint32_t>(is_end ? rex::xenos::ucode::ControlFlowOpcode::kCondExecEnd
+                                   : rex::xenos::ucode::ControlFlowOpcode::kCondExec);
+  cf.dword_0 = (addr & 0xFFFu) | ((count & 0x7u) << 12u);
+  cf.dword_1 = ((bool_addr & 0xFFu) << 2u) | ((cond ? 1u : 0u) << 10u) | ((op & 0xFu) << 12u);
+  return cf;
+}
+
+rex::xenos::ucode::ControlFlowInstruction MakeCfJump(uint32_t target,
+                                                     bool uncond,
+                                                     bool predicated,
+                                                     uint32_t bool_addr,
+                                                     bool cond) {
+  rex::xenos::ucode::ControlFlowInstruction cf{};
+  const uint32_t op = static_cast<uint32_t>(rex::xenos::ucode::ControlFlowOpcode::kCondJmp);
+  cf.dword_0 = (target & 0x1FFFu) | ((uncond ? 1u : 0u) << 13u) | ((predicated ? 1u : 0u) << 14u);
+  cf.dword_1 = ((bool_addr & 0xFFu) << 2u) | ((cond ? 1u : 0u) << 10u) | ((op & 0xFu) << 12u);
+  return cf;
+}
+
+void MakeAluReadTwoConsts(uint32_t reg_a, uint32_t reg_b, uint32_t out[3]) {
+  // Vector ADD writing xyzw, reading const reg_a (src1) and const reg_b (src2); scalar kRetainPrev.
+  const uint32_t sca_op = static_cast<uint32_t>(rex::xenos::ucode::AluScalarOpcode::kRetainPrev);
+  const uint32_t vec_op = static_cast<uint32_t>(rex::xenos::ucode::AluVectorOpcode::kAdd);
+  out[0] = (0xFu << 16u) | ((sca_op & 0x3Fu) << 26u);
+  out[1] = 0u;
+  out[2] = ((reg_b & 0xFFu) << 8u) | ((reg_a & 0xFFu) << 16u) | ((vec_op & 0x1Fu) << 24u) |
+           (1u << 29u);  // src3_sel=1 (temp), src2_sel=0 (const), src1_sel=0 (const)
+}
+
+void TestBoolAwarePredRegCfProgram() {
+  using namespace rex::xenos::ucode;
+  // Build a synthetic Xenos VS matching DOA4's 4BONE_SKIN kCondJmp if/else-if/else chain:
+  //   CF 0:  CondExecBool(b3 == true) -> ALU reading c96, c97 (unrelated lighting; NOT in 28 pred regs)
+  //   CF 1:  CondJmp(b16 == false -> CF 4)  // if (b16) { 1-bone: c21..c24 } else ...
+  //   CF 2:  Exec(c21..c24)                 // 2 ALUs
+  //   CF 3:  JmpUncond(-> CF 12)
+  //   CF 4:  CondJmp(b17 == false -> CF 7)  // else if (b17) { 2-bone: c50..57 + c29..32 } else ...
+  //   CF 5:  Exec(c50..57 + c29..32)        // 6 ALUs
+  //   CF 6:  JmpUncond(-> CF 12)
+  //   CF 7:  CondJmp(b18 == false -> CF 10) // else if (b18) { 3-bone: c50..61 + c29..32 } else ...
+  //   CF 8:  Exec(c50..57 + c29..32), CF 9: Exec(c58..61) + JmpUncond? Put merge at CF 14:
+  //   Let's lay out 16 CF ops (8 pairs -> ALU starts at triple 8):
+  //   CF 0:  CondExecBool(b3 == true) -> c96, c97 (1 ALU)
+  //   CF 1:  CondJmp(b16 == false -> CF 4)
+  //   CF 2:  Exec(c21..c24) (2 ALUs)
+  //   CF 3:  JmpUncond(-> CF 14)
+  //   CF 4:  CondJmp(b17 == false -> CF 7)
+  //   CF 5:  Exec(c50..57 + c29..32) (6 ALUs)
+  //   CF 6:  JmpUncond(-> CF 14)
+  //   CF 7:  CondJmp(b18 == false -> CF 11)
+  //   CF 8:  Exec(c50..57 + c29..32) (6 ALUs)
+  //   CF 9:  Exec(c58..61) (2 ALUs)
+  //   CF 10: JmpUncond(-> CF 14)
+  //   CF 11: Exec(c50..57 + c29..32) (6 ALUs)
+  //   CF 12: Exec(c58..65) (4 ALUs)
+  //   CF 13: Nop
+  //   CF 14: ExecEnd(c12..c15) (2 ALUs)
+  //   CF 15: Nop
+  std::vector<uint32_t> ucode;
+  auto push_triple = [&](const uint32_t t[3]) {
+    ucode.push_back(t[0]);
+    ucode.push_back(t[1]);
+    ucode.push_back(t[2]);
+  };
+  uint32_t alu_base = 8u;
+  const uint32_t a_lit = alu_base; alu_base += 1u;
+  const uint32_t a_1b  = alu_base; alu_base += 2u;
+  const uint32_t a_2b  = alu_base; alu_base += 6u;
+  const uint32_t a_b2  = alu_base; alu_base += 2u;
+  const uint32_t a_b23 = alu_base; alu_base += 4u;
+  const uint32_t a_shd = alu_base; alu_base += 2u;
+
+  ControlFlowInstruction cfs[16]{};
+  cfs[0]  = MakeCfCondExecBool(a_lit, 1u, 3u, true, false);
+  cfs[1]  = MakeCfJump(4u, false, false, 16u, false);
+  cfs[2]  = MakeCfExec(a_1b, 2u, false);
+  cfs[3]  = MakeCfJump(14u, true, false, 0u, false);
+  cfs[4]  = MakeCfJump(7u, false, false, 17u, false);
+  cfs[5]  = MakeCfExec(a_2b, 6u, false);
+  cfs[6]  = MakeCfJump(14u, true, false, 0u, false);
+  cfs[7]  = MakeCfJump(11u, false, false, 18u, false);
+  cfs[8]  = MakeCfExec(a_2b, 6u, false);
+  cfs[9]  = MakeCfExec(a_b2, 2u, false);
+  cfs[10] = MakeCfJump(14u, true, false, 0u, false);
+  cfs[11] = MakeCfExec(a_2b, 6u, false);
+  cfs[12] = MakeCfExec(a_b23, 4u, false);
+  cfs[13] = MakeCfNop();
+  cfs[14] = MakeCfExec(a_shd, 2u, true);
+  cfs[15] = MakeCfNop();
+
+  for (uint32_t p = 0u; p < 16u; p += 2u) {
+    uint32_t pair[3]{};
+    PackCfPair(cfs[p], cfs[p + 1u], pair);
+    push_triple(pair);
+  }
+
+  uint32_t alu[3]{};
+  MakeAluReadTwoConsts(96u, 97u, alu); push_triple(alu);
+  // a_1b: c21..24
+  MakeAluReadTwoConsts(21u, 22u, alu); push_triple(alu);
+  MakeAluReadTwoConsts(23u, 24u, alu); push_triple(alu);
+  // a_2b: c50..57 + c29..32
+  for (uint32_t r = 50u; r < 58u; r += 2u) { MakeAluReadTwoConsts(r, r + 1u, alu); push_triple(alu); }
+  MakeAluReadTwoConsts(29u, 30u, alu); push_triple(alu);
+  MakeAluReadTwoConsts(31u, 32u, alu); push_triple(alu);
+  // a_b2: c58..61
+  MakeAluReadTwoConsts(58u, 59u, alu); push_triple(alu);
+  MakeAluReadTwoConsts(60u, 61u, alu); push_triple(alu);
+  // a_b23: c58..65
+  for (uint32_t r = 58u; r < 66u; r += 2u) { MakeAluReadTwoConsts(r, r + 1u, alu); push_triple(alu); }
+  // a_shd: c12..15
+  MakeAluReadTwoConsts(12u, 13u, alu); push_triple(alu);
+  MakeAluReadTwoConsts(14u, 15u, alu); push_triple(alu);
+
+  const NativePredRegCfProgram prog =
+      BuildPredRegCfProgramFromUcode(ucode.data(), static_cast<uint32_t>(ucode.size()));
+  CHECK(prog.has_bool_dep == true);
+  CHECK(prog.static_mask == ((1u << kPredRegCount) - 1u));
+  // Unrelated lighting bool b3 must NOT be in bool_dep_mask!
+  CHECK((prog.bool_dep_mask[0] & (1u << 3u)) == 0u);
+  const uint32_t want_bmask = (1u << 16u) | (1u << 17u) | (1u << 18u);
+  CHECK((prog.bool_dep_mask[0] & want_bmask) == want_bmask);
+
+  const uint32_t shadow_mask = 0xFu << 24u;
+  const uint32_t cam29_mask = 0xFu << 20u;
+
+  uint32_t b_1bone[4] = {(1u << 16u) | (1u << 3u), 0u, 0u, 0u};
+  CHECK(EvaluatePredRegUsedMask(prog, b_1bone) == (0xFu | shadow_mask));
+
+  uint32_t b_2bone[4] = {(1u << 17u), 0u, 0u, 0u};
+  CHECK(EvaluatePredRegUsedMask(prog, b_2bone) == ((0xFFu << 4u) | cam29_mask | shadow_mask));
+
+  uint32_t b_3bone[4] = {(1u << 18u), 0u, 0u, 0u};
+  CHECK(EvaluatePredRegUsedMask(prog, b_3bone) == ((0xFFFu << 4u) | cam29_mask | shadow_mask));
+
+  uint32_t b_4bone[4] = {0u, 0u, 0u, 0u};
+  CHECK(EvaluatePredRegUsedMask(prog, b_4bone) == (kPredBoneRowsMask | cam29_mask | shadow_mask));
+
+  // Sub-check: p0-predicated jump conservatively unions both paths without bool dependence.
+  {
+    std::vector<uint32_t> p_ucode;
+    auto push_t = [&](const uint32_t t[3]) {
+      p_ucode.push_back(t[0]);
+      p_ucode.push_back(t[1]);
+      p_ucode.push_back(t[2]);
+    };
+    ControlFlowInstruction pcfs[4]{};
+    pcfs[0] = MakeCfJump(2u, false, true, 0u, false);  // predicated jump to CF 2
+    pcfs[1] = MakeCfExec(2u, 1u, true);                // c21, c22
+    pcfs[2] = MakeCfExec(3u, 1u, true);                // c29, c30
+    pcfs[3] = MakeCfNop();
+    for (uint32_t p = 0u; p < 4u; p += 2u) {
+      uint32_t pair[3]{};
+      PackCfPair(pcfs[p], pcfs[p + 1u], pair);
+      push_t(pair);
+    }
+    uint32_t a[3]{};
+    MakeAluReadTwoConsts(21u, 22u, a); push_t(a);
+    MakeAluReadTwoConsts(29u, 30u, a); push_t(a);
+    const NativePredRegCfProgram p_prog =
+        BuildPredRegCfProgramFromUcode(p_ucode.data(), static_cast<uint32_t>(p_ucode.size()));
+    CHECK(p_prog.has_bool_dep == false);
+    CHECK(p_prog.static_mask == (0x3u | (0x3u << 20u)));
+    CHECK(EvaluatePredRegUsedMask(p_prog, b_4bone) == (0x3u | (0x3u << 20u)));
+  }
+
+  // Sub-check: dynamic-const-addressed ALU (const_0_rel_abs) conservatively marks all 28 regs.
+  {
+    std::vector<uint32_t> d_ucode;
+    ControlFlowInstruction dcfs[2]{MakeCfExec(1u, 1u, true), MakeCfNop()};
+    uint32_t pair[3]{};
+    PackCfPair(dcfs[0], dcfs[1], pair);
+    d_ucode.insert(d_ucode.end(), pair, pair + 3);
+    uint32_t a[3]{};
+    MakeAluReadTwoConsts(50u, 51u, a);
+    a[1] |= (1u << 31u);  // const_0_rel_abs = 1
+    d_ucode.insert(d_ucode.end(), a, a + 3);
+    const NativePredRegCfProgram d_prog =
+        BuildPredRegCfProgramFromUcode(d_ucode.data(), static_cast<uint32_t>(d_ucode.size()));
+    CHECK(d_prog.has_dynamic_const == true);
+    CHECK(d_prog.has_bool_dep == false);
+    CHECK(d_prog.static_mask == ((1u << kPredRegCount) - 1u));
+  }
+}
+
+void FillAxisAngleRigidRowMajor(double out[16],
+                                double ax,
+                                double ay,
+                                double az,
+                                double radians,
+                                double px,
+                                double py,
+                                double pz,
+                                double scale = 1.0) {
+  const double len = std::sqrt(ax * ax + ay * ay + az * az);
+  ax /= len;
+  ay /= len;
+  az /= len;
+  const double c = std::cos(radians);
+  const double s = std::sin(radians);
+  const double omc = 1.0 - c;
+  // Row-vector right-hand rotation around (ax, ay, az): v' = v * R.
+  const double k01 = az, k02 = -ay, k12 = ax;
+  // K = [[0, k01, k02], [-k01, 0, k12], [-k02, -k12, 0]]
+  double K[3][3] = {{0.0, k01, k02}, {-k01, 0.0, k12}, {-k02, -k12, 0.0}};
+  double R[3][3]{};
+  for (int r = 0; r < 3; ++r) {
+    for (int col = 0; col < 3; ++col) {
+      double k2 = 0.0;
+      for (int m = 0; m < 3; ++m) k2 += K[r][m] * K[m][col];
+      R[r][col] = ((r == col) ? 1.0 : 0.0) + s * K[r][col] + omc * k2;
+    }
+  }
+  std::memset(out, 0, 16u * sizeof(double));
+  for (int r = 0; r < 3; ++r) {
+    for (int col = 0; col < 3; ++col) out[r * 4 + col] = scale * R[r][col];
+  }
+  out[12] = px;
+  out[13] = py;
+  out[14] = pz;
+  out[15] = 1.0;
+}
+
+void TransformPointRowMajor(const double m[16], const double v[3], double out[3]) {
+  out[0] = v[0] * m[0] + v[1] * m[4] + v[2] * m[8] + m[12];
+  out[1] = v[0] * m[1] + v[1] * m[5] + v[2] * m[9] + m[13];
+  out[2] = v[0] * m[2] + v[1] * m[6] + v[2] * m[10] + m[14];
+}
+
+void TestSe3MathAndRigidBoneExtrapolation() {
+  constexpr double kPi = 3.14159265358979323846;
+
+  // 1) InvertMat4RowMajor on realistic perspective VP.
+  const float vp[16] = {
+      1.4f, 0.1f, 0.0f, 0.0f,   //
+      0.0f, 2.1f, 0.05f, 0.05f, //
+      0.1f, 0.0f, 1.01f, 1.0f,  //
+      0.2f, -1.5f, 4.0f, 4.2f,  //
+  };
+  double inv_vp[16]{};
+  CHECK(InvertMat4RowMajor(vp, inv_vp) == true);
+  double vp_d[16]{};
+  for (int i = 0; i < 16; ++i) vp_d[i] = vp[i];
+  double prod[16]{};
+  MulMat4RowMajor(vp_d, inv_vp, prod);
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      CHECK(std::fabs(prod[r * 4 + c] - (r == c ? 1.0 : 0.0)) < 1e-6);
+    }
+  }
+
+  // 2) 95 deg/tick whip kick around stationary world knee pivot q = (1.2, 0.7, -0.3)
+  //    with non-zero bind-pose knee v_knee = (0.0, 0.5, 0.0).
+  const double q_knee[3] = {1.2, 0.7, -0.3};
+  const double v_knee[3] = {0.0, 0.5, 0.0};
+  const double v_ankle[3] = {0.0, 0.1, 0.0};
+  double rp[16]{}, rn[16]{}, r_gt[16]{};
+  FillAxisAngleRigidRowMajor(rp, 0.3, 0.2, 0.93, 0.0, 0.0, 0.0, 0.0);
+  FillAxisAngleRigidRowMajor(rn, 0.3, 0.2, 0.93, 95.0 * kPi / 180.0, 0.0, 0.0, 0.0);
+  FillAxisAngleRigidRowMajor(r_gt, 0.3, 0.2, 0.93, 1.75 * 95.0 * kPi / 180.0, 0.0, 0.0, 0.0);
+  auto pin_pivot = [&](double m[16]) {
+    double cur_k[3]{};
+    TransformPointRowMajor(m, v_knee, cur_k);
+    m[12] = q_knee[0] - cur_k[0];
+    m[13] = q_knee[1] - cur_k[1];
+    m[14] = q_knee[2] - cur_k[2];
+  };
+  pin_pivot(rp);
+  pin_pivot(rn);
+  pin_pivot(r_gt);
+
+  NativeSe3Motion motion{};
+  CHECK(BuildSe3MotionRowMajor(rn, rp, motion) == Se3BuildStatus::kSe3Active);
+
+  // t = 0 reproduces M_n; t = -1 reproduces M_p.
+  double m0[16]{}, mm1[16]{}, m75[16]{};
+  EvalSe3MotionRowMajor(motion, 0.0f, m0);
+  EvalSe3MotionRowMajor(motion, -1.0f, mm1);
+  EvalSe3MotionRowMajor(motion, 0.75f, m75);
+  for (int i = 0; i < 16; ++i) {
+    CHECK(std::fabs(m0[i] - rn[i]) < 1e-5);
+    CHECK(std::fabs(mm1[i] - rp[i]) < 1e-5);
+  }
+  // Exact unit determinant at t=0.75 (NO 3.85x linear ballooning!).
+  float m75_f[16]{};
+  for (int i = 0; i < 16; ++i) m75_f[i] = static_cast<float>(m75[i]);
+  CHECK(std::fabs(doa4::native_render::unlocked_detail::Det3x3FromMat4Rows(m75_f) - 1.0) < 1e-5);
+  // Knee pivot stays pinned, ankle follows exact circular kick arc!
+  double knee_75[3]{}, ankle_75[3]{}, ankle_gt[3]{};
+  TransformPointRowMajor(m75, v_knee, knee_75);
+  TransformPointRowMajor(m75, v_ankle, ankle_75);
+  TransformPointRowMajor(r_gt, v_ankle, ankle_gt);
+  for (int k = 0; k < 3; ++k) {
+    CHECK(std::fabs(knee_75[k] - q_knee[k]) < 1e-5);
+    CHECK(std::fabs(ankle_75[k] - ankle_gt[k]) < 1e-5);
+  }
+
+  // 3) Water reflection (det = -1 on both ticks) stays det = -1 and exact.
+  double refl_p[16]{}, refl_n[16]{};
+  std::memcpy(refl_p, rp, sizeof(refl_p));
+  std::memcpy(refl_n, rn, sizeof(refl_n));
+  for (int r = 0; r < 4; ++r) {
+    refl_p[r * 4 + 1] = -refl_p[r * 4 + 1];
+    refl_n[r * 4 + 1] = -refl_n[r * 4 + 1];
+  }
+  NativeSe3Motion refl_mot{};
+  CHECK(BuildSe3MotionRowMajor(refl_n, refl_p, refl_mot) == Se3BuildStatus::kSe3Active);
+  double refl_75[16]{};
+  EvalSe3MotionRowMajor(refl_mot, 0.75f, refl_75);
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      const double expect = (c == 1) ? -m75[r * 4 + c] : m75[r * 4 + c];
+      CHECK(std::fabs(refl_75[r * 4 + c] - expect) < 1e-5);
+    }
+  }
+
+  // 4) Discontinuities: 170 deg facing flip, handedness flip, 3x scale jump -> kDiscontinuity.
+  double r_170[16]{}, r_scale3[16]{};
+  FillAxisAngleRigidRowMajor(r_170, 0.0, 1.0, 0.0, 170.0 * kPi / 180.0, 1.0, 0.0, 0.0);
+  FillAxisAngleRigidRowMajor(r_scale3, 0.0, 1.0, 0.0, 0.3, 1.0, 0.0, 0.0, 3.0);
+  NativeSe3Motion bad_mot{};
+  CHECK(BuildSe3MotionRowMajor(r_170, rp, bad_mot) == Se3BuildStatus::kDiscontinuity);
+  CHECK(BuildSe3MotionRowMajor(refl_n, rp, bad_mot) == Se3BuildStatus::kDiscontinuity);
+  CHECK(BuildSe3MotionRowMajor(r_scale3, rp, bad_mot) == Se3BuildStatus::kDiscontinuity);
+}
+
+void TestFastKickSkinnedShinAndRigidBootStayGlued() {
+  constexpr double kPi = 3.14159265358979323846;
+  constexpr uint32_t kVec4s = 70u;
+  constexpr uint32_t kFloats = kVec4s * 4u;
+
+  // Realistic moving perspective camera VP_p -> VP_n.
+  const float vp_p[16] = {
+      1.40f, 0.10f, 0.00f, 0.00f, //
+      0.00f, 2.10f, 0.05f, 0.05f, //
+      0.10f, 0.00f, 1.01f, 1.00f, //
+      0.20f, -1.50f, 4.00f, 4.20f, //
+  };
+  const float vp_n[16] = {
+      1.38f, 0.12f, 0.01f, 0.01f, //
+      0.00f, 2.10f, 0.04f, 0.04f, //
+      0.12f, 0.00f, 1.01f, 1.00f, //
+      0.15f, -1.52f, 3.95f, 4.15f, //
+  };
+  double vp_p_d[16]{}, vp_n_d[16]{}, vp_75_d[16]{};
+  for (int i = 0; i < 16; ++i) {
+    vp_p_d[i] = vp_p[i];
+    vp_n_d[i] = vp_n[i];
+    vp_75_d[i] = vp_n_d[i] + 0.75 * (vp_n_d[i] - vp_p_d[i]);
+  }
+
+  // Fast 95 deg/tick whip kick around knee pivot with large bind-pose offset so raw DrawStep > 2.0
+  // (reproducing live swap=4303 step=2.08 + Spartan detached-boot scenario!).
+  const double q_knee[3] = {1.2, 0.7, -0.3};
+  const double v_knee[3] = {0.0, 1.4, 0.0};
+  const double v_ankle[3] = {0.0, 0.9, 0.0};
+  double m_shin_p_d[16]{}, m_shin_n_d[16]{}, m_snap_n_d[16]{};
+  FillAxisAngleRigidRowMajor(m_shin_p_d, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0);
+  FillAxisAngleRigidRowMajor(m_shin_n_d, 0.0, 0.0, 1.0, 95.0 * kPi / 180.0, 0.0, 0.0, 0.0);
+  FillAxisAngleRigidRowMajor(m_snap_n_d, 0.0, 1.0, 0.0, kPi, 1.5, 0.0, 0.0);
+  auto pin_pivot = [&](double m[16]) {
+    double cur_k[3]{};
+    TransformPointRowMajor(m, v_knee, cur_k);
+    m[12] = q_knee[0] - cur_k[0];
+    m[13] = q_knee[1] - cur_k[1];
+    m[14] = q_knee[2] - cur_k[2];
+  };
+  pin_pivot(m_shin_p_d);
+  pin_pivot(m_shin_n_d);
+
+  double c_boot_p_d[16]{}, c_boot_n_d[16]{}, c_snap_p_d[16]{}, c_snap_n_d[16]{};
+  MulMat4RowMajor(m_shin_p_d, vp_p_d, c_boot_p_d);
+  MulMat4RowMajor(m_shin_n_d, vp_n_d, c_boot_n_d);
+  MulMat4RowMajor(m_shin_p_d, vp_p_d, c_snap_p_d);
+  MulMat4RowMajor(m_snap_n_d, vp_n_d, c_snap_n_d);
+
+  auto to_f = [](const double d[16], float f[16]) {
+    for (int i = 0; i < 16; ++i) f[i] = static_cast<float>(d[i]);
+  };
+  float m_shin_p[16]{}, m_shin_n[16]{}, c_boot_p[16]{}, c_boot_n[16]{};
+  float c_snap_p[16]{}, c_snap_n[16]{};
+  to_f(m_shin_p_d, m_shin_p);
+  to_f(m_shin_n_d, m_shin_n);
+  to_f(c_boot_p_d, c_boot_p);
+  to_f(c_boot_n_d, c_boot_n);
+  to_f(c_snap_p_d, c_snap_p);
+  to_f(c_snap_n_d, c_snap_n);
+
+  // Also test shadow matrix (c12-15) jumping > 2.0 on the shin draw without freezing the shin!
+  // DrawStep is |n - p| / max(1, |n|), so p=10 -> n=0 yields step 10.0 > 2.0.
+  float shd_p[16]{}, shd_n[16]{};
+  FillIdentityCam(shd_p, 10.0f);
+  FillIdentityCam(shd_n, 0.0f);
+
+  auto make_draw = [&](uint32_t vs, uint32_t idx_cnt, uint32_t const_off) {
+    Draw3DCmd d{};
+    d.vs_handle = vs;
+    d.ps_handle = 1u;
+    d.topology = NativePrimTopology::kTriangleList;
+    d.is_indexed = true;
+    d.index_count = idx_cnt;
+    d.vs_const_offset = const_off;
+    d.vs_const_count = kFloats;
+    return d;
+  };
+  auto meta_fn = [](const Draw3DCmd& d, uint64_t& vs, uint64_t& ps, uint32_t& used) {
+    vs = d.vs_handle;
+    ps = d.ps_handle;
+    if (d.vs_handle == 10u) {
+      used = 0xFu;  // rigid c21-24
+    } else {
+      used = (0xFFu << 4u) | (0xFu << 20u) | (0xFu << 24u);  // 2-bone c50-57 + c29-32 + c12-15
+    }
+  };
+
+  Native3DFrameData prev_d3d{}, cur_d3d{};
+  prev_d3d.const_pool.assign(5u * kFloats, 0.0f);
+  cur_d3d.const_pool.assign(5u * kFloats, 0.0f);
+
+  // Draws 0 & 1: two camera anchors so SelectCamera unambiguously picks VP.
+  for (uint32_t k = 0u; k < 2u; ++k) {
+    WriteMat4(prev_d3d.const_pool, k * kFloats, 21u, vp_p);
+    WriteMat4(cur_d3d.const_pool, k * kFloats, 21u, vp_n);
+    prev_d3d.draws_3d.push_back(make_draw(10u, 36u + k, k * kFloats));
+    cur_d3d.draws_3d.push_back(make_draw(10u, 36u + k, k * kFloats));
+  }
+  // Draw 2: 2-bone skinned shin (c50-57 + c29-32 + jumping c12-15).
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 50u, m_shin_p);
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 54u, m_shin_p);
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 29u, vp_p);
+  WriteMat4(prev_d3d.const_pool, 2u * kFloats, 12u, shd_p);
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 50u, m_shin_n);
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 54u, m_shin_n);
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 29u, vp_n);
+  WriteMat4(cur_d3d.const_pool, 2u * kFloats, 12u, shd_n);
+  prev_d3d.draws_3d.push_back(make_draw(20u, 300u, 2u * kFloats));
+  cur_d3d.draws_3d.push_back(make_draw(20u, 300u, 2u * kFloats));
+
+  // Draw 3: 1-bone rigid boot (c21-24 = M_boot * VP) attached to the exact same shin motion!
+  WriteMat4(prev_d3d.const_pool, 3u * kFloats, 21u, c_boot_p);
+  WriteMat4(cur_d3d.const_pool, 3u * kFloats, 21u, c_boot_n);
+  prev_d3d.draws_3d.push_back(make_draw(10u, 222u, 3u * kFloats));
+  cur_d3d.draws_3d.push_back(make_draw(10u, 222u, 3u * kFloats));
+
+  // Draw 4: 1-bone rigid limb undergoing a 180 deg facing snap -> must hold M_n and lock to VP(t)!
+  WriteMat4(prev_d3d.const_pool, 4u * kFloats, 21u, c_snap_p);
+  WriteMat4(cur_d3d.const_pool, 4u * kFloats, 21u, c_snap_n);
+  prev_d3d.draws_3d.push_back(make_draw(10u, 333u, 4u * kFloats));
+  cur_d3d.draws_3d.push_back(make_draw(10u, 333u, 4u * kFloats));
+
+  NativeCaptureSlot prev_slot{}, cur_slot{};
+  BuildNativeCaptureSlot(1u, prev_d3d, meta_fn, prev_slot);
+  BuildNativeCaptureSlot(2u, cur_d3d, meta_fn, cur_slot);
+
+  PairScratch pair_scratch{};
+  CameraScratch cam_scratch{};
+  std::vector<DrawConsts> view_cur, view_prev;
+  std::vector<uint32_t> cur_partners;
+  NativePredictedPlan plan{};
+  BuildNativePredictedPlan(cur_slot, prev_slot, nullptr, {}, 1.0, pair_scratch, cam_scratch,
+                           view_cur, view_prev, cur_partners, plan);
+
+  CHECK(plan.status == StandDown::kNone);
+  // Draw 2 (shin): bones c50-57 AND camera c29-32 stay active; jumping shadow c12-15 is cleared!
+  CHECK((plan.draws[2].rows & (0xFFu << 4u)) == (0xFFu << 4u));
+  CHECK((plan.draws[2].rows & (0xFu << 20u)) == (0xFu << 20u));
+  CHECK((plan.draws[2].rows & (0xFu << 24u)) == 0u);
+  // Draw 3 (boot): c21-24 active via SE(3).
+  CHECK((plan.draws[3].rows & 0xFu) == 0xFu);
+  // Draw 4 (180-deg rigid snap): c21-24 still patched (camera-locked hold M_n * VP(t)!).
+  CHECK((plan.draws[4].rows & 0xFu) == 0xFu);
+
+  NativePredConstPatch patch{};
+  PatchDrawConstantsForFraction(0.75f, cur_d3d, cur_slot, prev_slot, plan, patch);
+  CHECK(patch.draw_override_offset[2] != UINT32_MAX);
+  CHECK(patch.draw_override_offset[3] != UINT32_MAX);
+  CHECK(patch.draw_override_offset[4] != UINT32_MAX);
+
+  const float* shin_bone_75 =
+      patch.patched_const_pool.data() + patch.draw_override_offset[2] + 50u * 4u;
+  const float* shin_vp_75 =
+      patch.patched_const_pool.data() + patch.draw_override_offset[2] + 29u * 4u;
+  const float* boot_c_75 =
+      patch.patched_const_pool.data() + patch.draw_override_offset[3] + 21u * 4u;
+  const float* snap_c_75 =
+      patch.patched_const_pool.data() + patch.draw_override_offset[4] + 21u * 4u;
+
+  // 1) Skinned shin has det == 1.000 (NO 3.85x linear stretch!).
+  CHECK(std::fabs(doa4::native_render::unlocked_detail::Det3x3FromMat4Rows(shin_bone_75) - 1.0) < 1e-4);
+
+  // 2) Skinned shin ankle and 1-bone rigid boot ankle match in clip space to < 1e-3 (ZERO detachment!).
+  auto mul_v4 = [](const float m[16], const double v[4], double out[4]) {
+    for (int c = 0; c < 4; ++c) {
+      out[c] = v[0] * m[0 * 4 + c] + v[1] * m[1 * 4 + c] + v[2] * m[2 * 4 + c] +
+               v[3] * m[3 * 4 + c];
+    }
+  };
+  const double va4[4] = {v_ankle[0], v_ankle[1], v_ankle[2], 1.0};
+  double shin_w[4]{}, shin_clip[4]{}, boot_clip[4]{};
+  mul_v4(shin_bone_75, va4, shin_w);
+  mul_v4(shin_vp_75, shin_w, shin_clip);
+  mul_v4(boot_c_75, va4, boot_clip);
+  for (int c = 0; c < 4; ++c) {
+    CHECK(std::fabs(shin_clip[c] - boot_clip[c]) < 1e-3);
+  }
+
+  // 3) 180-deg rigid snap draw equals M_snap_n * VP(0.75) (camera-locked hold, zero vortex!).
+  double expect_snap_75[16]{};
+  MulMat4RowMajor(m_snap_n_d, vp_75_d, expect_snap_75);
+  for (int i = 0; i < 16; ++i) {
+    CHECK(std::fabs(static_cast<double>(snap_c_75[i]) - expect_snap_75[i]) < 1e-3);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1302,6 +1864,9 @@ int main() {
   TestWindowFocusAndSubmitStallPolicies();
   TestComputePredRegUsedMaskFromStaticUsage();
   TestBoneMatrixExtrapolationGuard();
+  TestBoolAwarePredRegCfProgram();
+  TestSe3MathAndRigidBoneExtrapolation();
+  TestFastKickSkinnedShinAndRigidBootStayGlued();
   if (g_failures != 0) {
     std::printf("FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

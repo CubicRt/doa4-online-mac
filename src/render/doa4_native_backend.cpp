@@ -3596,11 +3596,14 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
       } else {
         created.const_vec4_count = std::clamp<uint32_t>(tier1.const_vec4_count, 16u, 256u);
       }
-      created.pred_reg_used_mask =
-          is_vs ? ComputePredRegUsedMaskFromUcode(
-                      entry.parsed->host_ucode_dwords.data(),
-                      static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()))
-                : 0u;
+      if (is_vs) {
+        created.pred_cf_program = BuildPredRegCfProgramFromUcode(
+            entry.parsed->host_ucode_dwords.data(),
+            static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
+        created.pred_reg_used_mask = created.pred_cf_program.static_mask;
+      } else {
+        created.pred_reg_used_mask = 0u;
+      }
       created.samplers = std::move(tier1.samplers);
       created.vfetch_buffers = std::move(tier1.vfetch_buffers);
       created.semantic_ids = std::move(tier1.semantic_ids);
@@ -3720,11 +3723,14 @@ const Doa4NativeBackend::Tier2ShaderEntry* Doa4NativeBackend::GetOrCompileTier2S
   } else {
     created.const_vec4_count = created.uncompacted_const_vec4_count;
   }
-  created.pred_reg_used_mask =
-      is_vs ? ComputePredRegUsedMaskFromUcode(
-                  entry.parsed->host_ucode_dwords.data(),
-                  static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()))
-            : 0u;
+  if (is_vs) {
+    created.pred_cf_program = BuildPredRegCfProgramFromUcode(
+        entry.parsed->host_ucode_dwords.data(),
+        static_cast<uint32_t>(entry.parsed->host_ucode_dwords.size()));
+    created.pred_reg_used_mask = created.pred_cf_program.static_mask;
+  } else {
+    created.pred_reg_used_mask = 0u;
+  }
   created.samplers = compiled.samplers;
   created.vfetch_buffers = compiled.vfetch_buffers;
   created.semantic_ids = compiled.semantic_ids;
@@ -3826,8 +3832,34 @@ void Doa4NativeBackend::QueryDrawPredictionMeta(const Draw3DCmd& draw,
     out_ps_key = static_cast<uint64_t>(draw.ps_handle);
     return;
   }
-  out_vs_key = vs_it->second.shader_id;
-  out_used_mask = vs_it->second.pred_reg_used_mask;
+  const Tier2ShaderEntry& vs_entry = vs_it->second;
+  out_vs_key = vs_entry.shader_id;
+  if (!vs_entry.pred_cf_program.has_bool_dep) {
+    out_used_mask = vs_entry.pred_reg_used_mask;
+    return;
+  }
+  uint32_t key_bools[4]{};
+  for (uint32_t w = 0u; w < 4u; ++w) {
+    key_bools[w] = draw.vs_bools[w] & vs_entry.pred_cf_program.bool_dep_mask[w];
+  }
+  for (uint32_t s = 0u; s < 8u; ++s) {
+    const auto& slot = vs_entry.pred_bool_cache[s];
+    if (slot.valid && slot.masked_bools[0] == key_bools[0] &&
+        slot.masked_bools[1] == key_bools[1] && slot.masked_bools[2] == key_bools[2] &&
+        slot.masked_bools[3] == key_bools[3]) {
+      out_used_mask = slot.used_mask;
+      return;
+    }
+  }
+  const uint32_t active_mask = EvaluatePredRegUsedMask(vs_entry.pred_cf_program, draw.vs_bools);
+  auto& dst_slot = vs_entry.pred_bool_cache[vs_entry.pred_bool_cache_next & 7u];
+  vs_entry.pred_bool_cache_next = static_cast<uint8_t>((vs_entry.pred_bool_cache_next + 1u) & 7u);
+  for (uint32_t w = 0u; w < 4u; ++w) {
+    dst_slot.masked_bools[w] = key_bools[w];
+  }
+  dst_slot.used_mask = active_mask;
+  dst_slot.valid = true;
+  out_used_mask = active_mask;
 }
 
 bool Doa4NativeBackend::EnsureTransferBuffer(SDL_GPUTransferBuffer** buf,
