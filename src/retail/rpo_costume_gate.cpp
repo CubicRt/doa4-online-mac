@@ -20,6 +20,8 @@ RetailMax g_max_storage;
 std::atomic<const RetailMax*> g_max{nullptr};
 RetailSelect g_select_storage;
 std::atomic<const RetailSelect*> g_select{nullptr};
+RetailTagStages g_tag_stages_storage;
+std::atomic<const RetailTagStages*> g_tag_stages{nullptr};
 LoadFacts g_facts_storage;
 std::atomic<const LoadFacts*> g_facts{nullptr};
 
@@ -282,6 +284,34 @@ bool WriteFixedSnapshot(std::span<uint8_t> snap, const RetailSelect& s, const Re
   snap[26] = 1;
   return true;
 }
+
+bool ClampCrossplaySnapshot(std::span<uint8_t> snap, const RetailSelect& s, const RetailMax& max) {
+  if (snap.size() != kSnapshotBytes) return false;
+  for (size_t i = 0; i < kProfileChars; ++i) {
+    const uint8_t c = s.profile_char[i];
+    snap[2 + i] = (c == kAlpha152Char) ? uint8_t(0) : ClampCount(c, snap[2 + i], max);
+  }
+  return true;
+}
+
+std::optional<RetailTagStages> CaptureRetailTagStages(uint8_t default_cursor, std::span<const uint8_t> allowed17) {
+  if (allowed17.size() != kTagStageCount) return std::nullopt;
+  RetailTagStages stages;
+  stages.default_cursor = default_cursor;
+  std::copy(allowed17.begin(), allowed17.end(), stages.allowed.begin());
+  return stages;
+}
+
+void SetRetailTagStages(std::optional<RetailTagStages> stages) {
+  if (!stages) {
+    g_tag_stages.store(nullptr, std::memory_order_release);
+    return;
+  }
+  g_tag_stages_storage = *stages;
+  g_tag_stages.store(&g_tag_stages_storage, std::memory_order_release);
+}
+
+const RetailTagStages* CapturedRetailTagStages() { return g_tag_stages.load(std::memory_order_acquire); }
 
 void WriteRoomRow(std::span<uint8_t> row, const RetailSelect& s, const RetailMax& max, const catalog::Catalog* cat,
                   bool include_alpha152) {
@@ -654,6 +684,8 @@ void ResetForTest() {
   g_max_storage = RetailMax{};
   g_select.store(nullptr, std::memory_order_release);
   g_select_storage = RetailSelect{};
+  g_tag_stages.store(nullptr, std::memory_order_release);
+  g_tag_stages_storage = RetailTagStages{};
   g_facts.store(nullptr, std::memory_order_release);
   g_facts_storage = LoadFacts{};
   g_in_room.store(false, std::memory_order_release);
