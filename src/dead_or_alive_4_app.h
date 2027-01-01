@@ -63,6 +63,8 @@
 #include <rex/path_settings.h>
 #include <rex/platform/file.h>
 #include <rex/platform/native_window.h>
+
+#include "doa4_fpu_mode.h"
 #include <rex/platform/thread.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -2316,6 +2318,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     costume_filter_overlay_.Reset();
     doa4::rpo::gate::SetRoomEnterCallback(nullptr);
     doa4::rpo::gate::SetRoomAlphaCallback({});
+    doa4::rpo::live::SetCrossplayModeCallback({});
+    doa4::fpu_mode::SetExact(false);
     doa4::acc_overlay::SetOverlayVisibilityCallback(nullptr);
     doa4::acc_overlay::ClearAllPanels();
     acc_overlay_.Reset();
@@ -7865,6 +7869,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                       orig_alpha_confirm_cam.size());
           doa4::suits::WriteSelectSwitch(want ? 1u : 0u);
         });
+    doa4::rpo::live::SetCrossplayModeCallback([](bool active) {
+      doa4::fpu_mode::SetExact(active);
+      REXLOG_INFO("[doa4][RPO] crossplay FPU mode -> {} (backend={})", doa4::fpu_mode::CurrentModeName(),
+                  doa4::fpu_mode::ExactBackendName());
+    });
     StartExtrasTestWatcher();
   }
 

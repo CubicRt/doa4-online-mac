@@ -21,6 +21,7 @@
 #include "doa4_stage_tiers_copies.h"
 #include "doa4_stage_tiers_hooks.h"
 #include "net/np_session.h"
+#include "retail/rpo_live.h"
 
 #if defined(_MSC_VER) || defined(__SSE__)
 #include <rex/ppc/context.h>
@@ -308,8 +309,12 @@ int PollUpDownDirectionForActivePicker(const uint8_t* base) {
 // Returns the Story spoof parameters when a Story-mode stage variant is active outside real Story Mode.
 // Purely read-only: never writes shared guest globals (DAT_83035CC0/DAT_82FCCC43/DAT_830ACFCD), so
 // parallel stage worker threads (sub_825689E8 -> sub_825FFB30) can never race with fight_FighterTask.
+bool StageTiersDisabled() noexcept {
+  return doa4::np::Online() || doa4::rpo::live::CurrentRoomCrossplay();
+}
+
 std::optional<st::StorySpoofParams> ActiveStorySpoof(const uint8_t* base, uint8_t expected_stage) {
-  if (!base || doa4::np::Online()) return std::nullopt;
+  if (!base || StageTiersDisabled()) return std::nullopt;
   if (base[kGameModeAddr] == 3u || base[kRtmActiveAddr] == 1u) return std::nullopt;
   const uint8_t slot = base[kActiveStageIdxAddr];
   if (slot >= 2u || base[kActiveStageSlotsAddr + slot] != expected_stage) return std::nullopt;
@@ -418,7 +423,7 @@ REX_HOOK_RAW(sub_825379D0) {
   g_preview_tick.store(0u, std::memory_order_release);
   g_preview_stage.store(0xFFu, std::memory_order_release);
   g_story_variant.store(st::StoryVariant::kNone, std::memory_order_release);
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint32_t cur = Be32(base, kSelectedStageAddr);
     const uint32_t norm = st::NormalizeForStageList(cur);
     if (norm != cur) {
@@ -438,7 +443,7 @@ REX_HOOK_RAW(sub_82538A88) {
 
   __imp__sub_82538A88(ctx, base);
 
-  if (doa4::np::Online()) return;
+  if (StageTiersDisabled()) return;
   if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) return;
 
   const uint32_t scene_state = Be32(base, scene_obj + 0x28u);
@@ -478,7 +483,7 @@ REX_HOOK_RAW(sub_82538D50) {
   const uint32_t scene_obj = ctx.r3.u32;
   __imp__sub_82538D50(ctx, base);
 
-  if (doa4::np::Online()) return;
+  if (StageTiersDisabled()) return;
   if (!Mapped(scene_obj + 0x28u, 4u, rex::memory::PageAccess::kReadOnly)) {
     g_preview_ttl.store(0u, std::memory_order_release);
     return;
@@ -497,7 +502,7 @@ REX_HOOK_RAW(sub_82538D50) {
 // ---- 3. Stage Select Banner Parent Lookup + Role-Aware Native Tier Badge ----
 
 REX_HOOK_RAW(sub_82538438) {
-  if (doa4::np::Online()) {
+  if (StageTiersDisabled()) {
     __imp__sub_82538438(ctx, base);
     return;
   }
@@ -587,7 +592,7 @@ REX_HOOK_RAW(sub_82538438) {
 // ---- 4. Explicit Alternate Pass-Through & Story Variant Random Rolls in stage_PickRandomStage ----
 
 REX_HOOK_RAW(sub_825382A8) {
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint32_t raw_stage = Be32(base, kSelectedStageAddr);
     const bool mode2_early = (Be32(base, kSelectOnlineAddr) != 0u && CallSelectMode(ctx, base) == 2u);
     if (!mode2_early && raw_stage < 0x100u) {
@@ -641,7 +646,7 @@ REX_HOOK_RAW(sub_8252C2A8) {
     ctx.r3.u64 = 0u;
     return;
   }
-  if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
+  if (!StageTiersDisabled() && ctx.r3.u32 < 0x100u) {
     const uint8_t req = static_cast<uint8_t>(ctx.r3.u32);
     const auto new_var = st::StoryVariantForStage(req);
     const uint8_t real = st::RealStageId(req);
@@ -660,7 +665,7 @@ REX_HOOK_RAW(sub_8252C2A8) {
 
 REX_HOOK_RAW(sub_823E45F8) {
   doa4::doa2u_stages::OnFightStageLoad(base);  // online too: Tatami is Tatami before a match's stage is asked for
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint8_t req = base[kLoadStagePrimaryAddr];
     if (req != 0xFFu) {
       const auto variant = st::StoryVariantForStage(req);
@@ -689,7 +694,7 @@ REX_HOOK_RAW(sub_823E45F8) {
 // ---- 4d. Story Stage Variant Hooks: DOATEC Great Hall (0x0D) ----
 
 REX_HOOK_RAW(sub_826CB9C8) {
-  if (!doa4::np::Online() && base[kRtmActiveAddr] != 1u) {
+  if (!StageTiersDisabled() && base[kRtmActiveAddr] != 1u) {
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u && base[kActiveStageSlotsAddr + slot] == st::kStageGreatHallNormal &&
         g_story_variant.load(std::memory_order_acquire) == st::StoryVariant::kGreatHallBurning) {
@@ -714,7 +719,7 @@ DOA4_STORY_COPY_HOOK(sub_826D4530, st::kStageGreatHallNormal)
 // ---- 4e. Story Stage Variant Hooks: Tritower Heliport (0x25) ----
 
 REX_HOOK_RAW(sub_825F9290) {
-  if (!doa4::np::Online() && base[kRtmActiveAddr] != 1u) {
+  if (!StageTiersDisabled() && base[kRtmActiveAddr] != 1u) {
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u && base[kActiveStageSlotsAddr + slot] == st::kStageHeliportNormal) {
       const auto variant = g_story_variant.load(std::memory_order_acquire);
@@ -755,7 +760,7 @@ DOA4_STORY_COPY_HOOK(sub_82606440, st::kStageHeliportNormal)
 // ---- 5. Sparring Reset Lower-Tier Preservation (Retail Upper->Drop->Reset Untouched) ----
 
 REX_HOOK_RAW(sub_8272FC68) {
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     doa4::doa2u_stages::OnSparringReset(ctx, base);
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u) {
@@ -777,7 +782,7 @@ REX_HOOK_RAW(sub_8272FC68) {
 // ---- 6. Optional Deterministic Lower-Tier Spawn & Preview Camera Overrides ----
 
 REX_HOOK_RAW(sub_823E20E0) {
-  if (!doa4::np::Online()) {
+  if (!StageTiersDisabled()) {
     const uint8_t slot = base[kActiveStageIdxAddr];
     if (slot < 2u) {
       const uint8_t active_stage = base[kActiveStageSlotsAddr + slot];
@@ -808,7 +813,7 @@ REX_HOOK_RAW(sub_823E20E0) {
 }
 
 REX_HOOK_RAW(sub_8231F140) {
-  if (!doa4::np::Online() && ctx.r3.u32 < 0x100u) {
+  if (!StageTiersDisabled() && ctx.r3.u32 < 0x100u) {
     const uint8_t stage_id = static_cast<uint8_t>(ctx.r3.u32);
     g_preview_stage.store(stage_id, std::memory_order_release);
     g_preview_tick.store(0u, std::memory_order_release);
@@ -823,7 +828,7 @@ REX_HOOK_RAW(sub_8231F140) {
 namespace doa4::stage_tiers::hooks {
 
 void ApplyStageSelectPreviewCamera(uint8_t* base, uint32_t view_ptr) {
-  if (!base || doa4::np::Online()) return;
+  if (!base || StageTiersDisabled()) return;
   uint32_t ttl = g_preview_ttl.load(std::memory_order_acquire);
   if (ttl == 0u) return;
 

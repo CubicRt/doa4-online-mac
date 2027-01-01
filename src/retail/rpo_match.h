@@ -968,4 +968,13 @@ class RoomPhaseQueryRetry {
   uint32_t retries_ = 0;
 };
 
+// 12. Retail DOA ONLINE -1 frame input bubble fix (sub_8242F558 -> sub_824060A8):
+//     Re-running sub_824060A8 immediately after sub_8242F558 applies each lockstep tick's virtual-pad inputs
+//     1 frame earlier in active fight scenes (scene_state == 4). Both peers must agree on this timing: PC <-> PC
+//     rooms enable it, while crossplay rooms against stock Xbox 360 consoles must disable it so both sides apply
+//     every fight input on the exact same lockstep tick.
+inline bool ShouldRemoveInputBubble(bool in_room, bool crossplay, uint8_t scene_state) {
+  return in_room && !crossplay && scene_state == 4u;
+}
+
 }  // namespace doa4::rpo::match

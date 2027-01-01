@@ -5550,6 +5550,134 @@ static void Doa2uStagesSyncIntersectionRefusalAndCompat() {
   }
 }
 
+static void CrossplayRoomSwitchesFpuModeAndEnforcesVanilla() {
+  using doa4::rpo::fake::Received;
+  using doa4::rpo::fake::Reply;
+  constexpr uint64_t kSidCp = 0x8000000000000901ull;
+  constexpr uint64_t kSidNormal = 0x8000000000000902ull;
+  constexpr uint32_t kXboxNum = 77;
+  constexpr uint64_t kXboxXuid = 0x000900000000004Dull;
+
+  auto make_record = [](uint32_t host_num, bool crossplay) {
+    doa4::rp::meet::Record rec = session::SessionRecord(host_num, HostCreate(), 0x42, SomeSettings());
+    doa4::rpo::WriteRecordCrossplay(&rec, crossplay);
+    return wire::EncodeRecord(rec);
+  };
+
+  FakeServer fake({});
+  fake.set_handler([&](const Received& r) -> std::vector<Reply> {
+    if (r.type == wire::kTypeRoomSearch) {
+      return {{wire::kTypeRoomList,
+               wire::Encode(wire::RoomList{r.seq,
+                                           {Entry(kSidCp, kXboxNum, make_record(kXboxNum, true)),
+                                            Entry(kSidNormal, kHostNumber, make_record(kHostNumber, false))}})}};
+    }
+    if (r.type == wire::kTypeRoomJoin) {
+      const auto m = wire::DecodeRoomJoin(r.body);
+      if (m && live::SidValue(m->sid) == kSidCp) {
+        const wire::Token tok{9, 9, 9, 9};
+        const wire::Members mem{
+            m->sid,
+            tok,
+            2,
+            {{kXboxNum, kXboxXuid, "XBOX360", uint8_t(wire::kMemberFlagHost | wire::kMemberFlagConsole), {127, 0, 0, 1}, 7240},
+             {live::Number(), live::Xuid(), "PCPLAYER", 0, {127, 0, 0, 1}, 7241}},
+        };
+        return {{wire::kTypeMembers, wire::Encode(mem)},
+                {wire::kTypeRoomJoined, wire::Encode(wire::RoomJoined{r.seq, 0, tok})}};
+      }
+    }
+    return FakeServer::DefaultReply(r);
+  });
+  CHECK(fake.Start());
+  GateFresh();
+  CHECK(StartOnline(fake));
+
+  // Populate a non-empty local catalog & local rollback window = 8 to verify crossplay suppresses both.
+  doa4::rpo::catalog::LocalIndex local_idx{};
+  live::SetLocalCatalogIndex(local_idx, {});
+  live::SetLocalRollbackWindow(8);
+  CHECK(live::LocalCatalogIndex() != nullptr);
+  CHECK(live::LocalRollbackWindow() == 8);
+
+  std::vector<bool> fpu_events;
+  live::SetCrossplayModeCallback([&](bool active) { fpu_events.push_back(active); });
+
+  // 1. Hosting a normal PC room leaves crossplay OFF, FPU callback untouched, rollback window 8, catalog visible.
+  live::SetCreateCrossplay(false);
+  At(1000);
+  const auto c_norm = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xC101, 0x21);
+  CHECK(c_norm.ticket != 0 && WaitUntil([&] { return live::Ready(c_norm.ticket); }, 500));
+  CHECK(live::FinishGameCreate(c_norm.ticket) == 0);
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(fpu_events.empty());
+  CHECK(live::LocalRollbackWindow() == 8);
+  CHECK(live::LocalCatalogIndex() != nullptr);
+  live::Report(wire::kTypeRoomDelete, c_norm.sid);
+  CHECK(fpu_events.empty());
+
+  // 2. Hosting a crossplay room writes rpo_crossplay="1", clears alpha152/doa2u, switches FPU -> exact,
+  //    forces LocalRollbackWindow() == 0, hides LocalCatalogIndex(), and reverts FPU -> fast on delete.
+  live::SetCreateAlpha152(true);
+  live::SetCreateDoa2uStages(true);
+  live::SetCreateCrossplay(true);
+  At(2000);
+  const auto c_cp = live::BeginGameCreate(HostCreate(), std::nullopt, SomeSettings(), 0xC102, 0x22);
+  CHECK(c_cp.ticket != 0 && WaitUntil([&] { return live::Ready(c_cp.ticket); }, 500));
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(live::FinishGameCreate(c_cp.ticket) == 0);
+  CHECK(live::CurrentRoomCrossplay());
+  CHECK(!live::CurrentRoomAlpha152() && !live::CurrentRoomDoa2uStagesRequired());
+  CHECK(fpu_events.size() == 1 && fpu_events.back() == true);
+  CHECK(live::LocalRollbackWindow() == 0);
+  CHECK(live::LocalCatalogIndex() == nullptr);
+  {
+    const auto creates = fake.received_of(wire::kTypeRoomCreate);
+    CHECK(creates.size() == 2);
+    if (creates.size() == 2) {
+      const auto m = wire::DecodeRoomCreate(creates[1].body);
+      const auto rec = m ? wire::DecodeRecord(m->record) : std::nullopt;
+      CHECK(rec && doa4::rpo::ReadRecordCrossplay(*rec) && !doa4::rpo::ReadRecordAlpha152(*rec) &&
+            !doa4::rpo::ReadRecordDoa2uStages(*rec));
+    }
+  }
+  live::Report(wire::kTypeRoomDelete, c_cp.sid);
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(fpu_events.size() == 2 && fpu_events.back() == false);
+  CHECK(live::LocalRollbackWindow() == 8);
+  CHECK(live::LocalCatalogIndex() != nullptr);
+
+  // 3. Searching & joining an Xbox 360 crossplay room sets CurrentRoomCrossplay(), PeerIsConsole(kXboxNum),
+  //    fires FPU exact callback, and reverts cleanly on leave.
+  live::SetCreateCrossplay(false);
+  const uint32_t st = live::BeginSearch();
+  CHECK(st != 0 && WaitUntil([&] { return live::Ready(st); }, 500));
+  uint32_t scode = 99;
+  CHECK(live::FinishSearch(st, &scode).size() == 2 && scode == 0);
+  CHECK(live::RoomHasCrossplay(kSidCp));
+  CHECK(!live::RoomHasCrossplay(kSidNormal));
+
+  At(3000);
+  const uint32_t jt = live::BeginJoin(kSidCp);
+  CHECK(jt != 0 && WaitUntil([&] { return live::Ready(jt); }, 500));
+  CHECK(live::FinishJoin(jt) == 0);
+  CHECK(live::CurrentRoomCrossplay());
+  CHECK(live::PeerIsConsole(kXboxNum));
+  CHECK(!live::PeerIsConsole(live::Number()));
+  CHECK(fpu_events.size() == 3 && fpu_events.back() == true);
+  CHECK(live::LocalRollbackWindow() == 0);
+  CHECK(!live::SendReadyPacket(kXboxXuid, std::array<uint8_t, 4>{0xFF, 0xB2, 0, 1}));
+
+  live::Report(wire::kTypeRoomLeave, kSidCp);
+  CHECK(!live::CurrentRoomCrossplay());
+  CHECK(!live::PeerIsConsole(kXboxNum));
+  CHECK(fpu_events.size() == 4 && fpu_events.back() == false);
+  CHECK(live::LocalRollbackWindow() == 8);
+
+  live::SetCrossplayModeCallback({});
+  live::ResetForTest();
+}
+
 int main() {
   InitialValues();
   Pure();
@@ -5634,6 +5762,7 @@ int main() {
   ReviewFixJoinAndPreflightCases();
   CreateAlpha152SearchJoinClaimAndClear();
   Doa2uStagesSyncIntersectionRefusalAndCompat();
+  CrossplayRoomSwitchesFpuModeAndEnforcesVanilla();
 
   live::SetRoomStartedHook({});
   live::SetClockForTest({});

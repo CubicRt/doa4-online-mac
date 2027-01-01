@@ -506,6 +506,7 @@ struct ListedRoom {
   bool alpha152 = false;          // true when the room record advertises rpo_alpha152="1"
   bool doa2u_stages_required = false;  // true when the room record advertises rpo_doa2u_stages="1"
   bool doa2u_incompat = false;         // true when the room record advertises rpo_doa2u_compat="0"
+  bool crossplay = false;              // true when the room record advertises rpo_crossplay="1"
 };
 std::map<uint64_t, ListedRoom> LastRoomList();  // the kept entries of the latest ROOM_LIST, by sid
 
@@ -848,6 +849,16 @@ bool CreateDoa2uStages();
 bool CurrentRoomDoa2uStagesRequired();
 bool RoomHasDoa2uStagesRequired(uint64_t sid_be);
 bool RoomIsDoa2uIncompat(uint64_t sid_be);
+
+// Create-lobby & current-room Xbox 360 Crossplay flag (default false; never persisted across lobbies).
+// Entering a crossplay room switches FPU math to exact Xbox 360 mode (via SetCrossplayModeCallback),
+// disables PC rollback and custom content, and switches back to fast PC mode immediately on exit.
+void SetCreateCrossplay(bool enabled);
+bool CreateCrossplay();
+bool CurrentRoomCrossplay();
+bool RoomHasCrossplay(uint64_t sid_be);
+bool PeerIsConsole(uint32_t number);
+void SetCrossplayModeCallback(std::function<void(bool active)> cb);
 
 // Suppresses online STATS_WRITE forwarding while ending an unranked Alpha-152 match.
 void SetSuppressStatsWrite(bool suppress);

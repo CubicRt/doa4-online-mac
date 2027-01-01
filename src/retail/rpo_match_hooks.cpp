@@ -362,9 +362,11 @@ REX_HOOK_RAW(sub_8242FA90) {
 // into 0x831011E0 AFTER slot-0 input polling already copied the previous frame into 0x830366E0. Re-running the
 // idempotent pad-record copy sub_824060A8 immediately in active fight scenes (base[0x830AD1B2] == 4) removes the
 // hidden 1-frame retail latency bubble with zero edge/hold side effects.
+// Disabled in crossplay rooms so PC matches stock Xbox 360's exact per-tick input application timing.
 REX_HOOK_RAW(sub_8242F558) {
   __imp__sub_8242F558(ctx, base);
-  if (g_in_room.load(std::memory_order_relaxed) && base[0x830AD1B2u] == 4u) {
+  if (mt::ShouldRemoveInputBubble(g_in_room.load(std::memory_order_relaxed), live::CurrentRoomCrossplay(),
+                                  base[0x830AD1B2u])) {
     const PPCContext saved = ctx;
     const uint32_t host_csr = ctx.fpscr.GetCSR();
     sub_824060A8(ctx, base);

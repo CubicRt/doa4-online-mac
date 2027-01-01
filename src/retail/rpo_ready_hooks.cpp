@@ -167,7 +167,7 @@ void RunPostMatchHook(PPCContext& ctx, uint8_t* base, void (*orig)(PPCContext&, 
   const bool dialog_open = LoadU32(base, kDialogFlagAddr) != 0;
   const uint32_t mgr = LoadU32(base, kMgrPtrAddr);
 
-  if (dialog_open || mgr == 0) {
+  if (dialog_open || mgr == 0 || doa4::rpo::live::CurrentRoomCrossplay()) {
     doa4::rpo::ready::PublishHud(doa4::rpo::ready::HudState{}, now);
     orig(ctx, base);
     return;

@@ -73,6 +73,7 @@ inline constexpr float kMaxBottomY = 590.0f;    // < 82% of 720p, clear of NetOv
 inline constexpr const char* kAlpha152IndicatorText = "Alpha-152: ON";
 inline constexpr const char* kDoa2uStagesIndicatorText = "DOA2U Stages: Required";
 inline constexpr const char* kAlphaAndDoa2uIndicatorText = "Alpha-152: ON  |  DOA2U: Req";
+inline constexpr const char* kCrossplayIndicatorText = "Xbox 360 Crossplay (Delay)";
 
 struct Rules {
   uint8_t game_mode = 0;      // 0..5 (Winner-Stays..Kumite)
@@ -83,6 +84,7 @@ struct Rules {
   uint8_t time_limit = 0;     // 0..5 (30, 40, 50, 60, 99, No Limit)
   bool alpha152 = false;      // true when room has rpo_alpha152="1"
   bool doa2u_stages = false;  // true when room has rpo_doa2u_stages="1"
+  bool crossplay = false;     // true when room has rpo_crossplay="1"
   bool operator==(const Rules&) const = default;
 };
 
@@ -127,6 +129,7 @@ struct RulesCardLayout {
   SpritePlacement timer_icon{};
   bool show_alpha152 = false;
   bool show_doa2u_stages = false;
+  bool show_crossplay = false;
   TextPlacement alpha152_text{};
   bool operator==(const RulesCardLayout&) const = default;
 };
@@ -146,7 +149,7 @@ bool IsWinStreakTextVisible(uint8_t game_mode, int16_t win_streak);
 
 // Computes compact native card coordinates in 1280x720 virtual space, centered under the crown holder on the left.
 RulesCardLayout ComputeRulesCardLayout(const Rules& rules, bool streak_text_visible = false, bool alpha152 = false,
-                                       bool doa2u_stages = false);
+                                       bool doa2u_stages = false, bool crossplay = false);
 
 // Returns the shifted Y anchor (for sub_823934A0 at x = 348) for the lobby countdown timer when the left-side
 // rules card is active, or std::nullopt when the mode's native timer position (Tournament / Team) stays untouched.
