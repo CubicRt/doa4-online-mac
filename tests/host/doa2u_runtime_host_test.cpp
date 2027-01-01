@@ -143,6 +143,7 @@ extern "C" REX_FUNC(sub_82334FE8) {
 extern "C" REX_FUNC(sub_82335418) { ++g_guest.other; }
 extern "C" REX_FUNC(sub_82377B18) { ++g_guest.other; }
 extern "C" REX_FUNC(sub_82377EE0) { ++g_guest.other; }
+extern "C" REX_FUNC(sub_825265E0) { ++g_guest.other; }
 // The shader creators answer a non-zero handle (r3 keeps the blob's address), as the game's do on success.
 extern "C" REX_FUNC(sub_827517E8) { ++g_guest.pixel_shader; }
 extern "C" REX_FUNC(sub_82751AF0) { ++g_guest.vertex_shader; }
