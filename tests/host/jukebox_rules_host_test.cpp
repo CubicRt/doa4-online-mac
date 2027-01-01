@@ -497,6 +497,128 @@ void TestEmptyPoolFallbacks() {
   CHECK(engine.Resolve(fight, cfg, env.catalog, 5).action == Resolution::Action::kKeepRetail);
 }
 
+void TestStreamerModeFiltersOnlyDoa4Aerosmith() {
+  TestEnv env;
+  // Also add DOA2U Dream On, DOA3 Amazing, and DOAX2 Bob Marley to prove non-DOA4 tracks stay untouched.
+  const fs::path d2 = env.user_data / "jukebox" / "doa2u";
+  const fs::path d3 = env.user_data / "jukebox" / "doa3";
+  const fs::path dx = env.user_data / "jukebox" / "doax2";
+  {
+    std::vector<TrackInfo> d2_tracks;
+    for (const char* id : {"doa2u:bgm_doa2_ks", "doa2u:dreamon"}) {
+      std::string fn = std::string(id + 6) + ".adx";
+      CHECK(TouchFile(d2 / fn));
+      TrackInfo t;
+      t.id = id;
+      t.game = Game::kDoa2u;
+      t.format = AudioFormat::kAdx;
+      t.default_in_pool = true;
+      t.file_path = d2 / fn;
+      d2_tracks.push_back(t);
+    }
+    CHECK(WriteGameManifest(d2 / "manifest.json", Game::kDoa2u, d2_tracks));
+
+    TrackInfo d3_amz;
+    d3_amz.id = "doa3:amazing";
+    d3_amz.game = Game::kDoa3;
+    d3_amz.format = AudioFormat::kAdx;
+    d3_amz.default_in_pool = true;
+    CHECK(TouchFile(d3 / "amazing.adx"));
+    d3_amz.file_path = d3 / "amazing.adx";
+    CHECK(WriteGameManifest(d3 / "manifest.json", Game::kDoa3, {d3_amz}));
+
+    TrackInfo dx_bob;
+    dx_bob.id = "doax2:BobMarley";
+    dx_bob.game = Game::kDoaX2;
+    dx_bob.format = AudioFormat::kMp3;
+    dx_bob.default_in_pool = true;
+    CHECK(TouchFile(dx / "BobMarley.mp3"));
+    dx_bob.file_path = dx / "BobMarley.mp3";
+    CHECK(WriteGameManifest(dx / "manifest.json", Game::kDoaX2, {dx_bob}));
+    env.catalog.Load(env.game_root, env.user_data);
+  }
+
+  // 1. Playlist containing ONLY DOA4 Aerosmith tracks falls back to kKeepRetail when streamer_mode is ON.
+  {
+    Config cfg = DefaultConfig();
+    ApplyPreset(cfg, Preset::kDoa4);
+    SetGameBatch(cfg, env.catalog, Game::kDoa4, Batch::kNone);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_eat"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_amazing"), true);
+
+    PlayContext fight{0x80000015u, 0, 1, false, false, MenuZone::kMainMenu, true};
+    PlaylistEngine engine;
+    cfg.play_order = PlayOrder::kInOrder;
+    CHECK(engine.Resolve(fight, cfg, env.catalog, 1).action == Resolution::Action::kKeepRetail);
+    cfg.play_order = PlayOrder::kShuffle;
+    CHECK(engine.Resolve(fight, cfg, env.catalog, 2).action == Resolution::Action::kKeepRetail);
+
+    // Same config with streamer_mode OFF still plays DOA4 Aerosmith tracks normally.
+    fight.streamer_mode = false;
+    cfg.play_order = PlayOrder::kInOrder;
+    const Resolution off_res = engine.Resolve(fight, cfg, env.catalog, 3);
+    CHECK(off_res.action == Resolution::Action::kPlayHostTrack);
+    CHECK(off_res.track_id == "doa4:bgm_amazing" || off_res.track_id == "doa4:bgm_eat");
+  }
+
+  // 2. Mixed pool: DOA4 Aerosmith excluded; DOA4 Kasumi, Halo (bgm_spa), DOA2U Dream On, DOA3 Amazing,
+  //    and DOAX2 Bob Marley all remain playable in both In-Order and Shuffle.
+  {
+    Config cfg = DefaultConfig();
+    ApplyPreset(cfg, Preset::kAllGames);
+    SetGameBatch(cfg, env.catalog, Game::kDoa4, Batch::kNone);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_eat"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_amazing"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_kas"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa4:bgm_spa"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa2u:dreamon"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doa3:amazing"), true);
+    SetTrackEnabled(cfg, *env.catalog.FindById("doax2:BobMarley"), true);
+
+    const PlayContext fight{0x80000002u, 0, 1, false, false, MenuZone::kMainMenu, true};
+    for (PlayOrder order : {PlayOrder::kInOrder, PlayOrder::kShuffle}) {
+      cfg.play_order = order;
+      PlaylistEngine engine;
+      std::set<std::string> seen;
+      for (uint64_t step = 1; step <= 24; ++step) {
+        const Resolution r = engine.Resolve(fight, cfg, env.catalog, step);
+        CHECK(r.action == Resolution::Action::kPlayHostTrack);
+        CHECK(r.track_id != "doa4:bgm_eat");
+        CHECK(r.track_id != "doa4:bgm_amazing");
+        seen.insert(r.track_id);
+      }
+      CHECK(seen.contains("doa4:bgm_kas"));
+      CHECK(seen.contains("doa4:bgm_spa"));
+      CHECK(seen.contains("doa2u:dreamon"));
+      CHECK(seen.contains("doa3:amazing"));
+      CHECK(seen.contains("doax2:BobMarley"));
+    }
+  }
+
+  // 3. Pinned Menu & Sparring slots: DOA4 Aerosmith blocked when streamer_mode is ON, allowed when OFF.
+  {
+    Config cfg = DefaultConfig();
+    cfg.menu_slot = SlotConfig{SlotMode::kPinned, "doa4:bgm_eat"};
+    cfg.sparring_slot = SlotConfig{SlotMode::kPinned, "doa4:bgm_amazing"};
+
+    PlaylistEngine engine;
+    const PlayContext menu_on{kCueMainMenu, 0, 0, false, false, MenuZone::kMainMenu, true};
+    const PlayContext menu_off{kCueMainMenu, 0, 0, false, false, MenuZone::kMainMenu, false};
+    const PlayContext spar_on{kCueSparring, 9, 1, false, false, MenuZone::kMainMenu, true};
+    const PlayContext spar_off{kCueSparring, 9, 1, false, false, MenuZone::kMainMenu, false};
+    CHECK(engine.Resolve(menu_on, cfg, env.catalog, 1).action == Resolution::Action::kKeepRetail);
+    CHECK(engine.Resolve(spar_on, cfg, env.catalog, 2).action == Resolution::Action::kKeepRetail);
+    CHECK(engine.Resolve(menu_off, cfg, env.catalog, 3).track_id == "doa4:bgm_eat");
+    CHECK(engine.Resolve(spar_off, cfg, env.catalog, 4).track_id == "doa4:bgm_amazing");
+
+    // Pinned Halo and DOA2U Dream On still play with streamer_mode ON.
+    cfg.menu_slot = SlotConfig{SlotMode::kPinned, "doa4:bgm_spa"};
+    cfg.sparring_slot = SlotConfig{SlotMode::kPinned, "doa2u:dreamon"};
+    CHECK(engine.Resolve(menu_on, cfg, env.catalog, 5).track_id == "doa4:bgm_spa");
+    CHECK(engine.Resolve(spar_on, cfg, env.catalog, 6).track_id == "doa2u:dreamon");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -505,6 +627,7 @@ int main() {
   TestStoryTimeAttackAndVersusStageExceptions();
   TestInOrderShuffleAndSameCue();
   TestEmptyPoolFallbacks();
+  TestStreamerModeFiltersOnlyDoa4Aerosmith();
   if (g_failures != 0) {
     std::fprintf(stderr, "FAILED: %d checks, %d failures\n", g_checks, g_failures);
     return 1;

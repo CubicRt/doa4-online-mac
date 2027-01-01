@@ -35,6 +35,7 @@ struct PlayContext {
   bool rtm_active = false;
   bool preview_active = false;
   MenuZone menu_zone = MenuZone::kMainMenu;
+  bool streamer_mode = false;
 };
 
 struct Resolution {

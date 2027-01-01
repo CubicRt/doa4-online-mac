@@ -24,7 +24,9 @@ class IAudioSystem {
 #include "doa4_sdk.h"
 
 REXCVAR_DECLARE(bool, doa4_mute_music);
+REXCVAR_DECLARE(bool, doa4_streamer_mode);
 #endif
+#include "doa4_streamer_mode.h"
 #include "doa4_utf8.h"
 
 namespace doa4::jukebox {
@@ -39,6 +41,7 @@ std::function<void()> g_open_ui_cb;
 std::atomic<bool> g_host_track_active{false};
 std::atomic<float> g_guest_bgm_vol{0.8f};
 std::atomic<bool> g_music_muted{false};
+std::atomic<bool> g_streamer_mode{false};
 
 std::mutex g_settings_row_mu;
 SettingsRowState g_settings_row{};
@@ -117,6 +120,8 @@ void Runtime::Initialize(const fs::path& game_root, const fs::path& user_data,
     config_ = config_path_.empty() ? DefaultConfig() : LoadConfig(config_path_);
     engine_.ResetShuffle();
     preview_active_ = false;
+    streamer_mode_ = REXCVAR_GET(doa4_streamer_mode);
+    g_streamer_mode.store(streamer_mode_, std::memory_order_relaxed);
     has_last_guest_ctx_ = false;
     last_guest_ctx_ = PlayContext{};
     now_playing_.reset();
@@ -180,6 +185,34 @@ void Runtime::SetMusicMuted(bool muted) noexcept {
   player_.SetMuted(muted);
 }
 
+void Runtime::SetStreamerMode(bool enabled) {
+  std::unique_lock<std::mutex> lk(mu_);
+  streamer_mode_ = enabled;
+  g_streamer_mode.store(enabled, std::memory_order_release);
+  if (!initialized_ || !enabled) return;
+  if (!now_playing_ || !doa4::streamer_mode::IsBlockedJukeboxTrackId(now_playing_->track_id)) {
+    return;
+  }
+  preview_active_ = false;
+  if (has_last_guest_ctx_) {
+    PlayContext ctx = last_guest_ctx_;
+    ctx.preview_active = false;
+    ctx.streamer_mode = true;
+    const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
+    ApplyResolutionLocked(res, false, lk);
+    return;
+  }
+  ++play_seq_;
+  now_playing_.reset();
+  lk.unlock();
+  player_.Stop(false);
+}
+
+bool Runtime::IsStreamerMode() const noexcept {
+  std::lock_guard<std::mutex> lk(mu_);
+  return streamer_mode_;
+}
+
 bool Runtime::IsGameSwappingLocked(Game game) const noexcept {
   const size_t idx = static_cast<size_t>(game);
   return idx < swapping_games_.size() && swapping_games_[idx];
@@ -240,6 +273,7 @@ void Runtime::OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_i
 
   PlayContext ctx = last_guest_ctx_;
   ctx.preview_active = preview_active_;
+  ctx.streamer_mode = streamer_mode_;
   const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
   ApplyResolutionLocked(res, false, lk);
 }
@@ -266,6 +300,7 @@ void Runtime::OnGuestMenuZoneChanged(MenuZone menu_zone) {
 
   PlayContext ctx = last_guest_ctx_;
   ctx.preview_active = false;
+  ctx.streamer_mode = streamer_mode_;
   const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
   ApplyResolutionLocked(res, false, lk);
 }
@@ -294,6 +329,7 @@ bool Runtime::StartPreview(std::string_view track_id) {
   if (!initialized_) return false;
   const TrackInfo* track = catalog_.FindById(track_id);
   if (!track || !track->available || IsGameSwappingLocked(track->game)) return false;
+  if (streamer_mode_ && doa4::streamer_mode::IsBlockedJukeboxTrackId(track->id)) return false;
 
   TrackInfo copy = *track;
   fs::path root = game_root_;
@@ -325,6 +361,7 @@ void Runtime::StopPreviewAndRestoreMenu(bool force_restore) {
   if (has_last_guest_ctx_) {
     PlayContext ctx = last_guest_ctx_;
     ctx.preview_active = false;
+    ctx.streamer_mode = streamer_mode_;
     const Resolution res = engine_.Resolve(ctx, config_, catalog_, ++rng_step_);
     ApplyResolutionLocked(res, false, lk);
     return;
@@ -474,6 +511,14 @@ void SetGuestBgmVolume(float vol) noexcept {
 
 void SetMusicMuted(bool muted) noexcept {
   g_music_muted.store(muted, std::memory_order_relaxed);
+}
+
+void SetStreamerMode(bool enabled) {
+  g_streamer_mode.store(enabled, std::memory_order_release);
+  std::lock_guard<std::mutex> lk(g_runtime_mu);
+  if (g_active_runtime) {
+    g_active_runtime->SetStreamerMode(enabled);
+  }
 }
 
 void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,

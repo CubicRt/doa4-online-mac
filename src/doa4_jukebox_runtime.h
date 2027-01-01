@@ -52,6 +52,8 @@ class Runtime {
   bool IsHostTrackActive() const noexcept { return player_.IsHostTrackActive(); }
   void SetGuestBgmVolume(float vol) noexcept;
   void SetMusicMuted(bool muted) noexcept;
+  void SetStreamerMode(bool enabled);
+  bool IsStreamerMode() const noexcept;
 
   void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
                       MenuZone menu_zone = MenuZone::kMainMenu);
@@ -96,6 +98,7 @@ class Runtime {
   PlaylistEngine engine_;
   JukeboxPlayer player_;
   bool preview_active_ = false;
+  bool streamer_mode_ = false;
   bool has_last_guest_ctx_ = false;
   PlayContext last_guest_ctx_{};
   std::optional<NowPlayingInfo> now_playing_;
@@ -110,6 +113,7 @@ void RequestOpenUi();
 bool IsHostTrackActive() noexcept;
 void SetGuestBgmVolume(float vol) noexcept;
 void SetMusicMuted(bool muted) noexcept;
+void SetStreamerMode(bool enabled);
 void OnGuestPlayBgm(uint32_t cue_id, uint8_t game_mode, uint8_t stage_id, bool rtm_active,
                     MenuZone menu_zone = MenuZone::kMainMenu);
 void OnGuestMenuZoneChanged(MenuZone menu_zone);

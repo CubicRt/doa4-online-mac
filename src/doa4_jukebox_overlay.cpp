@@ -28,6 +28,7 @@
 #include "doa4_hitboxes.h"
 #include "doa4_jukebox_art.h"
 #include "doa4_jukebox_runtime.h"
+#include "doa4_streamer_mode.h"
 
 namespace doa4::jukebox_ui {
 
@@ -1152,7 +1153,11 @@ void JukeboxDialog::ApplyStepResult(const StepResult& res) {
     if (res.stop_preview) {
       host_.runtime->StopPreviewAndRestoreMenu();
     } else if (!host_.runtime->StartPreview(*res.toggle_preview_track_id)) {
-      status_flash_ = "Track unavailable for preview.";
+      const bool blocked_by_streamer =
+          host_.runtime->IsStreamerMode() &&
+          doa4::streamer_mode::IsBlockedJukeboxTrackId(*res.toggle_preview_track_id);
+      status_flash_ = blocked_by_streamer ? "Blocked by Streamer mode (Esc -> Extras)."
+                                          : "Track unavailable for preview.";
       status_flash_until_ = ImGui::GetTime() + 2.0;
       jukebox::QueueMenuSfx(jukebox::MenuSfx::kCancel);
     }
