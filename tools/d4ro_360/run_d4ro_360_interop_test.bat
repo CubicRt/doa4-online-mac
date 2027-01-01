@@ -32,8 +32,11 @@ if errorlevel 1 exit /b 1
 clang -std=c89 -pedantic-errors -Werror -Wno-comment -Wno-long-long -Wdeclaration-after-statement -c ^
   -I"%KIT%\third_party" "%KIT%\third_party\monocypher-ed25519.c" -o "%OUT%\monocypher_ed25519_c89.o"
 if errorlevel 1 exit /b 1
-clang %C89_FLAGS% -DD4_TEST_XXH_BE -D_M_PPCBE -c -I"%KIT%" -isystem "%KIT%\third_party" ^
+clang %C89_FLAGS% -DD4_TEST_XXH_BE -D_M_PPCBE -D_XBOX -c -I"%KIT%" -isystem "%KIT%\third_party" ^
   "%KIT%\d4ro_host_interop_test.c" -o "%OUT%\d4ro_xxh_be_c89.o"
+if errorlevel 1 exit /b 1
+clang %C89_FLAGS% -D_M_PPCBE -D_XBOX -c -I"%KIT%" -isystem "%KIT%\third_party" ^
+  "%KIT%\d4ro_match_guard.c" -o "%OUT%\d4ro_match_guard_ppcbe_c89.o"
 if errorlevel 1 exit /b 1
 
 echo [2/4] MSVC strict /TC C89 build (Monocypher + d4ro_* all /TC /W3 for VS2010 XDK parity)...
@@ -52,10 +55,15 @@ cl /nologo /TC /c /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /D_WINSOCK_DEPRECATED_NO_WAR
   "%KIT%\d4ro_proto.c" ^
   /Fo"%OUT%\\"
 if errorlevel 1 exit /b 1
-cl /nologo /TC /c /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /DD4_TEST_XXH_BE /D_M_PPCBE ^
+cl /nologo /TC /c /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /DD4_TEST_XXH_BE /D_M_PPCBE /D_XBOX ^
   /I"%KIT%" /I"%KIT%\third_party" ^
   "%KIT%\d4ro_host_interop_test.c" ^
   /Fo"%OUT%\d4ro_xxh_be_test.obj"
+if errorlevel 1 exit /b 1
+cl /nologo /TC /c /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /D_M_PPCBE /D_XBOX ^
+  /I"%KIT%" /I"%KIT%\third_party" ^
+  "%KIT%\d4ro_match_guard.c" ^
+  /Fo"%OUT%\d4ro_match_guard_ppcbe.obj"
 if errorlevel 1 exit /b 1
 link /nologo ^
   "%OUT%\d4ro_host_interop_test.obj" ^

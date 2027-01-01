@@ -23,6 +23,19 @@ d4_u64 d4_test_xxh64_be_path(const d4_u8 *data, size_t len, d4_u64 seed)
     return (d4_u64)XXH64(data, len, seed);
 }
 
+d4_u64 d4_test_xxh3_be_path(const d4_u8 *data, size_t len)
+{
+    d4_u8 sec_be[sizeof XXH3_kSecret];
+    size_t i, j;
+    /* Byte-swap each 8-byte lane of XXH3_kSecret to simulate PPCBE XXH_read64 on an x86-64 LE host. */
+    for (i = 0u; i < sizeof sec_be; i += 8u) {
+        for (j = 0u; j < 8u; j++) {
+            sec_be[i + j] = XXH3_kSecret[i + (7u - j)];
+        }
+    }
+    return (d4_u64)XXH3_64bits_withSecret(data, len, sec_be, sizeof sec_be);
+}
+
 #else /* !D4_TEST_XXH_BE */
 
 #define WIN32_LEAN_AND_MEAN
@@ -43,6 +56,7 @@ d4_u64 d4_test_xxh64_be_path(const d4_u8 *data, size_t len, d4_u64 seed)
 #include "third_party/monocypher.h"
 
 extern d4_u64 d4_test_xxh64_be_path(const d4_u8 *data, size_t len, d4_u64 seed);
+extern d4_u64 d4_test_xxh3_be_path(const d4_u8 *data, size_t len);
 
 static int g_checks = 0;
 static int g_fails = 0;
@@ -623,6 +637,102 @@ static void test_host_migration_unit(void)
         check(d4_should_update_migrated_host_addr(pkt0c, sizeof pkt0c, 0x0A000003u, sid_be, 0u, 1u, 0u, 2u) == 0,
               "0x0C rejected on wrong type");
     }
+
+    /* 5f. d4_proto_cancel_create: cancel during claim wait-retry, cancel in-flight + late ROOM_CREATED, cancel done */
+    {
+        /* Case 1: cancel during D4_CLAIM_WAIT_RETRY -> no fallback, ROOM_LEAVE no longer suppressed */
+        mock_init_ready(&p, &m, 2u);
+        p.has_room = 1; p.hosting = 0;
+        memcpy(p.room_sid, orig_sid, 8u);
+        memcpy(p.room_token, tok_old, 16u);
+        check(d4_proto_room_claim(&p, orig_sid, fb_sid, 2u, 0u, rec, sizeof rec, qos, sizeof qos) == 1,
+              "cancel-wait-retry: start claim");
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 && ftype == D4_TYPE_ROOM_CLAIM,
+              "cancel-wait-retry: claim sent");
+        {
+            d4_u8 rep[21];
+            memset(rep, 0, sizeof rep);
+            d4_put_le32(rep + 0, fseq);
+            rep[4] = 2u; /* StatusRefused -> D4_CLAIM_WAIT_RETRY */
+            check(mock_inject_server_frame(&p, &m, D4_TYPE_ROOM_CREATED, rep, sizeof rep) == 1,
+                  "cancel-wait-retry: inject StatusRefused");
+        }
+        d4_proto_cancel_create(&p);
+        m.now_ms += 3000u; /* past both 350ms retry and 2500ms fallback window */
+        d4_proto_tick(&p);
+        check(m.tx_len == 0u && !p.claim.active && !p.req_create.pending,
+              "cancel-wait-retry: no retry or fallback ROOM_CREATE sent after cancel");
+        check(d4_proto_room_leave(&p, orig_sid) == 1,
+              "cancel-wait-retry: ROOM_LEAVE succeeds after cancel");
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 &&
+              ftype == D4_TYPE_ROOM_LEAVE && memcmp(out, orig_sid, 8u) == 0,
+              "cancel-wait-retry: ROOM_LEAVE is no longer suppressed after cancel");
+
+        /* Case 2: cancel while ROOM_CLAIM is in flight -> late ROOM_CREATED(0) posts ROOM_DELETE */
+        mock_init_ready(&p, &m, 2u);
+        p.has_room = 1; p.hosting = 0;
+        memcpy(p.room_sid, orig_sid, 8u);
+        memcpy(p.room_token, tok_old, 16u);
+        check(d4_proto_room_claim(&p, orig_sid, fb_sid, 2u, 0u, rec, sizeof rec, qos, sizeof qos) == 1,
+              "cancel-inflight-claim: start claim");
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 && ftype == D4_TYPE_ROOM_CLAIM,
+              "cancel-inflight-claim: claim sent");
+        d4_proto_cancel_create(&p);
+        {
+            d4_u8 rep[21];
+            d4_put_le32(rep + 0, fseq);
+            rep[4] = 0u;
+            memcpy(rep + 5, tok_old, 16u);
+            check(mock_inject_server_frame(&p, &m, D4_TYPE_ROOM_CREATED, rep, sizeof rep) == 1,
+                  "cancel-inflight-claim: inject late ROOM_CREATED(0)");
+        }
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 &&
+              ftype == D4_TYPE_ROOM_DELETE && memcmp(out, orig_sid, 8u) == 0,
+              "cancel-inflight-claim: late ROOM_CREATED(0) immediately posts ROOM_DELETE");
+        check(!p.hosting && !p.has_room && !p.req_create.done,
+              "cancel-inflight-claim: no ghost hosting state left behind");
+
+        /* Case 3: cancel while fresh ROOM_CREATE is in flight -> late ROOM_CREATED(0) posts ROOM_DELETE */
+        mock_init_ready(&p, &m, 2u);
+        check(d4_proto_room_create(&p, fb_sid, 2u, 0u, rec, sizeof rec, qos, sizeof qos) == 1,
+              "cancel-inflight-create: start create");
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 && ftype == D4_TYPE_ROOM_CREATE,
+              "cancel-inflight-create: create sent");
+        d4_proto_cancel_create(&p);
+        {
+            d4_u8 rep[21];
+            d4_put_le32(rep + 0, fseq);
+            rep[4] = 0u;
+            memcpy(rep + 5, tok_new, 16u);
+            check(mock_inject_server_frame(&p, &m, D4_TYPE_ROOM_CREATED, rep, sizeof rep) == 1,
+                  "cancel-inflight-create: inject late ROOM_CREATED(0)");
+        }
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 &&
+              ftype == D4_TYPE_ROOM_DELETE && memcmp(out, fb_sid, 8u) == 0,
+              "cancel-inflight-create: late ROOM_CREATED(0) immediately posts ROOM_DELETE");
+        check(!p.hosting && !p.has_room, "cancel-inflight-create: no ghost room");
+
+        /* Case 4: cancel AFTER ROOM_CREATED(0) already set req_create.done -> immediately posts ROOM_DELETE */
+        mock_init_ready(&p, &m, 2u);
+        check(d4_proto_room_create(&p, fb_sid, 2u, 0u, rec, sizeof rec, qos, sizeof qos) == 1,
+              "cancel-already-done: start create");
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 && ftype == D4_TYPE_ROOM_CREATE,
+              "cancel-already-done: create sent");
+        {
+            d4_u8 rep[21];
+            d4_put_le32(rep + 0, fseq);
+            rep[4] = 0u;
+            memcpy(rep + 5, tok_new, 16u);
+            check(mock_inject_server_frame(&p, &m, D4_TYPE_ROOM_CREATED, rep, sizeof rep) == 1,
+                  "cancel-already-done: inject ROOM_CREATED(0)");
+        }
+        check(p.req_create.done && p.hosting && p.has_room, "cancel-already-done: completed before cancel");
+        d4_proto_cancel_create(&p);
+        check(mock_pop_client_frame(&p, &m, &ftype, &fseq, out, sizeof out, &fblen) == 1 &&
+              ftype == D4_TYPE_ROOM_DELETE && memcmp(out, fb_sid, 8u) == 0,
+              "cancel-already-done: cancel immediately posts ROOM_DELETE for undelivered create");
+        check(!p.hosting && !p.has_room && !p.req_create.done, "cancel-already-done: cleaned up room state");
+    }
 }
 
 static void test_match_attestation_and_stages_unit(void)
@@ -747,6 +857,12 @@ static void test_xxh64_and_crypto_kat(void)
     h_ramp_be = d4_test_xxh64_be_path(ramp_be, 64u, 0u);
     check(h_ramp_le == h_ramp_be && h_ramp_le != 0u,
           "XXH64 64-byte ramp matches between XXH_CPU_LITTLE_ENDIAN=1 and 0");
+    /* Exercise portable XXH3_64bits + XXH_mult64to128 under _M_PPCBE/_XBOX (no <intrin.h> / _umul128) */
+    check(d4_test_xxh3_be_path((const d4_u8 *)"", 0u) ==
+          ((((d4_u64)0x2D068005u) << 32) | ((d4_u64)0x38D394C2u)),
+          "XXH3_64bits(\"\") under _M_PPCBE/_XBOX matches canonical 0x2D06800538D394C2");
+    check(d4_test_xxh3_be_path(ramp_be, 64u) != 0u,
+          "XXH3_64bits(64-byte ramp) under _M_PPCBE/_XBOX exercises portable XXH_mult64to128");
 
     /* 9. C89 Monocypher KATs: Ed25519 (RFC 8032), X25519 (RFC 7748), BLAKE2b (RFC 7693), SHA-512 (FIPS 180-4) */
     {

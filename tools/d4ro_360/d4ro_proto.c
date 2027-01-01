@@ -400,6 +400,8 @@ int d4_proto_on_tcp_connected(D4Proto *p)
     p->refuse_code = 0u;
     p->refuse_text[0] = '\0';
     p->last_err[0] = '\0';
+    p->cancelled_create_pending = 0;
+    p->cancelled_create_seq = 0u;
 
     if (!p->cfg.rand_bytes(p->cfg.ctx, p->client_eph_sec, 32u)) return 0;
     if (!p->cfg.rand_bytes(p->cfg.ctx, nonce, 16u)) return 0;
@@ -429,6 +431,8 @@ void d4_proto_on_tcp_disconnected(D4Proto *p, const char *reason)
     if (p->req_create.pending) { p->req_create.pending = 0; p->req_create.done = 1; p->req_create.status = 0xFFu; }
     p->claim.active = 0;
     p->claim.stage = D4_CLAIM_NONE;
+    p->cancelled_create_pending = 0;
+    p->cancelled_create_seq = 0u;
     if (p->req_join.pending)   { p->req_join.pending = 0;   p->req_join.done = 1;   p->req_join.status = 0xFFu; }
     if (p->req_search.pending) { p->req_search.pending = 0; p->req_search.done = 1; p->req_search.count = 0u; }
 }
@@ -537,50 +541,68 @@ static int handle_tcp_frame(D4Proto *p, d4_u8 type, d4_u32 seq, const d4_u8 *bod
     case D4_TYPE_ACK: {
         d4_u32 req = 0u;
         d4_u8 status = 0u;
-        if (d4_dec_ack(body, blen, &req, &status) &&
-            p->claim.active && p->claim.stage == D4_CLAIM_CLAIMING &&
-            p->req_create.pending && req == p->req_create.seq) {
-            claim_handle_failure(p, now, status == D4_STATUS_RETRY_ACK, 1);
+        if (d4_dec_ack(body, blen, &req, &status)) {
+            if (p->cancelled_create_pending && req == p->cancelled_create_seq) {
+                p->cancelled_create_pending = 0;
+                p->cancelled_create_seq = 0u;
+                return 1;
+            }
+            if (p->claim.active && p->claim.stage == D4_CLAIM_CLAIMING &&
+                p->req_create.pending && req == p->req_create.seq) {
+                claim_handle_failure(p, now, status == D4_STATUS_RETRY_ACK, 1);
+            }
         }
         return 1;
     }
     case D4_TYPE_ROOM_CREATED: {
         D4RoomReply rep;
-        if (d4_dec_room_reply(body, blen, &rep) && p->req_create.pending && rep.req == p->req_create.seq) {
-            if (p->claim.active && p->claim.stage == D4_CLAIM_CLAIMING) {
+        if (d4_dec_room_reply(body, blen, &rep)) {
+            if (p->cancelled_create_pending && rep.req == p->cancelled_create_seq) {
+                d4_u8 csid[8];
+                memcpy(csid, p->cancelled_create_sid, 8u);
+                p->cancelled_create_pending = 0;
+                p->cancelled_create_seq = 0u;
                 if (rep.status == D4_STATUS_DONE) {
-                    p->claim.active = 0;
-                    p->claim.stage = D4_CLAIM_NONE;
+                    d4_proto_room_delete(p, csid);
+                }
+                return 1;
+            }
+            if (p->req_create.pending && rep.req == p->req_create.seq) {
+                if (p->claim.active && p->claim.stage == D4_CLAIM_CLAIMING) {
+                    if (rep.status == D4_STATUS_DONE) {
+                        p->claim.active = 0;
+                        p->claim.stage = D4_CLAIM_NONE;
+                        p->req_create.pending = 0;
+                        p->req_create.done = 1;
+                        p->req_create.status = 0u;
+                        memcpy(p->req_create.sid, p->claim.orig_sid, 8u);
+                        memcpy(p->req_create.token, rep.token, 16u);
+                        p->has_room = 1;
+                        p->hosting = 1;
+                        memcpy(p->room_sid, p->claim.orig_sid, 8u);
+                        memcpy(p->room_token, rep.token, 16u);
+                        p->last_hb_ms = now;
+                    } else {
+                        claim_handle_failure(p, now, rep.status == D4_STATUS_REFUSED,
+                                             rep.status != D4_STATUS_NO_ROOM);
+                    }
+                } else {
+                    if (p->claim.active && p->claim.stage == D4_CLAIM_FALLBACK) {
+                        p->claim.active = 0;
+                        p->claim.stage = D4_CLAIM_NONE;
+                        memcpy(p->req_create.sid, p->claim.fallback_sid, 8u);
+                    }
                     p->req_create.pending = 0;
                     p->req_create.done = 1;
-                    p->req_create.status = 0u;
-                    memcpy(p->req_create.sid, p->claim.orig_sid, 8u);
-                    memcpy(p->req_create.token, rep.token, 16u);
-                    p->has_room = 1;
-                    p->hosting = 1;
-                    memcpy(p->room_sid, p->claim.orig_sid, 8u);
-                    memcpy(p->room_token, rep.token, 16u);
-                    p->last_hb_ms = now;
-                } else {
-                    claim_handle_failure(p, now, rep.status == D4_STATUS_REFUSED,
-                                         rep.status != D4_STATUS_NO_ROOM);
-                }
-            } else {
-                if (p->claim.active && p->claim.stage == D4_CLAIM_FALLBACK) {
-                    p->claim.active = 0;
-                    p->claim.stage = D4_CLAIM_NONE;
-                    memcpy(p->req_create.sid, p->claim.fallback_sid, 8u);
-                }
-                p->req_create.pending = 0;
-                p->req_create.done = 1;
-                p->req_create.status = rep.status;
-                memcpy(p->req_create.token, rep.token, 16);
-                if (rep.status == 0u) {
-                    p->has_room = 1;
-                    p->hosting = 1;
-                    memcpy(p->room_sid, p->req_create.sid, 8);
-                    memcpy(p->room_token, rep.token, 16);
-                    p->last_hb_ms = now;
+                    p->req_create.status = rep.status;
+                    memcpy(p->req_create.token, rep.token, 16);
+                    if (rep.status == 0u) {
+                        p->has_room = 1;
+                        p->hosting = 1;
+                        memcpy(p->room_sid, p->req_create.sid, 8);
+                        memcpy(p->room_token, rep.token, 16);
+                        p->last_hb_ms = now;
+                    }
                 }
             }
         }
@@ -1015,6 +1037,23 @@ int d4_proto_room_claim(D4Proto *p, const d4_u8 orig_sid[8], const d4_u8 fallbac
     p->hosted_qos_len = qos_len;
     if (qos && qos_len > 0u) memcpy(p->hosted_qos, qos, qos_len);
     return 1;
+}
+
+void d4_proto_cancel_create(D4Proto *p)
+{
+    if (!p) return;
+    if (p->req_create.done && p->req_create.status == D4_STATUS_DONE) {
+        d4_proto_room_delete(p, p->req_create.sid);
+    } else if (p->req_create.pending && p->req_create.seq != 0u) {
+        p->cancelled_create_pending = 1;
+        p->cancelled_create_seq = p->req_create.seq;
+        memcpy(p->cancelled_create_sid, p->req_create.sid, 8u);
+    }
+    p->req_create.pending = 0;
+    p->req_create.done = 0;
+    p->req_create.seq = 0u;
+    p->claim.active = 0;
+    p->claim.stage = D4_CLAIM_NONE;
 }
 
 int d4_proto_room_search(D4Proto *p, d4_u8 max_rooms)

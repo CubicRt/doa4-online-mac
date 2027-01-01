@@ -2792,7 +2792,7 @@ static int XXH_isLittleEndian(void)
 #  define XXH_rotl32 __builtin_stdc_rotate_left
 #  define XXH_rotl64 __builtin_stdc_rotate_left
 /* Note: although _rotl exists for minGW (GCC under windows), performance seems poor */
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) && !defined(_M_PPCBE) && !defined(_XBOX)
 #  define XXH_rotl32(x,r) _rotl(x,r)
 #  define XXH_rotl64(x,r) _rotl64(x,r)
 #else
@@ -2808,7 +2808,7 @@ static int XXH_isLittleEndian(void)
  * @param x The 32-bit integer to byteswap.
  * @return @p x, byteswapped.
  */
-#if defined(_MSC_VER)     /* Visual Studio */
+#if defined(_MSC_VER) && !defined(_M_PPCBE) && !defined(_XBOX)     /* Visual Studio */
 #  define XXH_swap32 _byteswap_ulong
 #elif XXH_GCC_VERSION >= 403
 #  define XXH_swap32 __builtin_bswap32
@@ -3374,7 +3374,7 @@ static xxh_u64 XXH_read64(const void* memPtr)
 
 #endif   /* XXH_FORCE_DIRECT_MEMORY_ACCESS */
 
-#if defined(_MSC_VER)     /* Visual Studio */
+#if defined(_MSC_VER) && !defined(_M_PPCBE) && !defined(_XBOX)     /* Visual Studio */
 #  define XXH_swap64 _byteswap_uint64
 #elif XXH_GCC_VERSION >= 403
 #  define XXH_swap64 __builtin_bswap64
@@ -3863,7 +3863,7 @@ XXH_PUBLIC_API XXH64_hash_t XXH64_hashFromCanonical(XXH_NOESCAPE const XXH64_can
 #  endif
 #endif
 
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(_M_PPCBE) && !defined(_XBOX)
 #  include <intrin.h>
 #endif
 
@@ -4343,7 +4343,7 @@ do { \
 #else
 #  if XXH_SIZE_OPT >= 1
 #    define XXH_PREFETCH(ptr) (void)(ptr)
-#  elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))  /* _mm_prefetch() not defined outside of x86/x64 */
+#  elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_PPCBE) && !defined(_XBOX)  /* _mm_prefetch() not defined outside of x86/x64 */
 #    include <mmintrin.h>   /* https://msdn.microsoft.com/fr-fr/library/84szxsww(v=vs.90).aspx */
 #    define XXH_PREFETCH(ptr)  _mm_prefetch((const char*)(ptr), _MM_HINT_T0)
 #  elif defined(__GNUC__) && ( (__GNUC__ >= 4) || ( (__GNUC__ == 3) && (__GNUC_MINOR__ >= 1) ) )
@@ -4409,7 +4409,7 @@ XXH_mult32to64(xxh_u64 x, xxh_u64 y)
 {
    return (x & 0xFFFFFFFF) * (y & 0xFFFFFFFF);
 }
-#elif defined(_MSC_VER) && defined(_M_IX86)
+#elif defined(_MSC_VER) && defined(_M_IX86) && !defined(_M_PPCBE) && !defined(_XBOX)
 #    define XXH_mult32to64(x, y) __emulu((unsigned)(x), (unsigned)(y))
 #else
 /*
@@ -4466,7 +4466,7 @@ XXH_mult64to128(xxh_u64 lhs, xxh_u64 rhs)
      *
      * This compiles to single operand MUL on x64.
      */
-#elif (defined(_M_X64) || defined(_M_IA64)) && !defined(_M_ARM64EC)
+#elif (defined(_M_X64) || defined(_M_IA64)) && !defined(_M_ARM64EC) && !defined(_M_PPCBE) && !defined(_XBOX)
 
 #ifndef _MSC_VER
 #   pragma intrinsic(_umul128)

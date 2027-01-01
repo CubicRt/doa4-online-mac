@@ -48,6 +48,8 @@
 #define D4_ADDR_STAGE_TATAMI        0x82537350u
 #define D4_ADDR_SELECT_SNAP_FN      0x82523A38u
 #define D4_ADDR_TAG_STAGE_TABLE     0x82C32AF8u
+#define D4_ADDR_BIOLAB_FLAGS        0x831030DCu
+#define D4_ADDR_TATAMI_FLAGS        0x83103214u
 #define D4_ADDR_SELECT_SNAPSHOT     0x831035B0u
 
 /* Verified DOA4 Rev 1 import thunk addresses (16-byte 4-insn thunks) */

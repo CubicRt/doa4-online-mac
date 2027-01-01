@@ -1773,7 +1773,18 @@ static DWORD Hook_XMsgCancelIORequest(DWORD ov, DWORD wait)
     size_t i;
     for (i = 0; i < 16u; i++) {
         if (s_async_ops[i].used && s_async_ops[i].ov_addr == ov) {
-            if (s_async_ops[i].kind == D4_ASYNC_CREATE || s_async_ops[i].kind == D4_ASYNC_JOIN) {
+            if (s_async_ops[i].kind == D4_ASYNC_CREATE) {
+                int fell_back = 0;
+                D4SessEntry *se = find_session(s_async_ops[i].create_obj);
+                if (se) se->used = 0;
+                EnterCriticalSection(&g_d4_cs);
+                fell_back = g_d4_proto.claim.fell_back;
+                d4_proto_cancel_create(&g_d4_proto);
+                LeaveCriticalSection(&g_d4_cs);
+                if (s_async_ops[i].is_claim && fell_back) {
+                    mark_joined_sessions_left(s_async_ops[i].create_obj, s_async_ops[i].claim_orig_sid);
+                }
+            } else if (s_async_ops[i].kind == D4_ASYNC_JOIN) {
                 D4SessEntry *se = find_session(s_async_ops[i].create_obj);
                 if (se) se->used = 0;
             }
@@ -2571,15 +2582,31 @@ static DWORD Hook_StageListInit(DWORD init_stage)
 {
     DWORD ret;
     d4_u8 *tbl;
+    d4_u8 *tatami_flags;
+    d4_u8 *biolab_flags;
+    d4_u8 saved_tatami[4];
+    d4_u8 saved_biolab[4];
     d4_u32 opened;
     if (!in_online_room()) {
         return ((StageListInitFn)Tramp_StageListInit)(init_stage);
     }
-    /* Open only closed Tag stage flags (do NOT touch 0x82C32AF7 default cursor). */
+    /* Open only closed Tag stage flags (do NOT touch 0x82C32AF7 default cursor),
+     * and temporarily open all 4 slots of inline Tatami (0x83103214) & Biolab (0x831030DC)
+     * flags because online sub_82537458 reads 0x83103214[slot] directly before peer
+     * snapshots populate it on a fresh save.
+     */
     tbl = (d4_u8 *)D4_ADDR_TAG_STAGE_TABLE;
+    tatami_flags = (d4_u8 *)D4_ADDR_TATAMI_FLAGS;
+    biolab_flags = (d4_u8 *)D4_ADDR_BIOLAB_FLAGS;
+    memcpy(saved_tatami, tatami_flags, 4u);
+    memcpy(saved_biolab, biolab_flags, 4u);
+    memset(tatami_flags, 1, 4u);
+    memset(biolab_flags, 1, 4u);
     opened = d4_open_tag_stage_window(tbl, D4_TAG_STAGE_COUNT);
     ret = ((StageListInitFn)Tramp_StageListInit)(init_stage);
     d4_close_tag_stage_window(tbl, D4_TAG_STAGE_COUNT, opened);
+    memcpy(tatami_flags, saved_tatami, 4u);
+    memcpy(biolab_flags, saved_biolab, 4u);
     return ret;
 }
 

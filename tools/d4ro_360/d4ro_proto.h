@@ -186,6 +186,9 @@ typedef struct {
     D4PendingRoomOp req_join;
     D4PendingSearch req_search;
     D4ClaimState    claim;
+    int             cancelled_create_pending;
+    d4_u32          cancelled_create_seq;
+    d4_u8           cancelled_create_sid[8];
 
     /* Room state */
     int        has_room;
@@ -259,6 +262,7 @@ int  d4_proto_room_claim(D4Proto *p, const d4_u8 orig_sid[8], const d4_u8 fallba
                          d4_u8 pub_slots, d4_u8 priv_slots,
                          const d4_u8 *record, size_t record_len,
                          const d4_u8 *qos, size_t qos_len);
+void d4_proto_cancel_create(D4Proto *p);
 int  d4_proto_room_search(D4Proto *p, d4_u8 max_rooms);
 int  d4_proto_room_join(D4Proto *p, const d4_u8 sid[8]);
 int  d4_proto_room_leave(D4Proto *p, const d4_u8 sid[8]);
