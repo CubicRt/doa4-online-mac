@@ -103,6 +103,7 @@ jukebox_ui | tests/host/jukebox_ui_host_test.cpp src/doa4_durable.cpp src/doa4_j
 lagtrace | tests/host/lagtrace_host_test.cpp src/doa4_lagtrace.cpp |
 launcher | tests/host/launcher_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 lobby_tv | tests/host/lobby_tv_host_test.cpp |
+mod_signal | tests/host/mod_signal_host_test.cpp src/doa4_mod_signal.cpp | -D_GLIBCXX_ASSERTIONS
 motto | tests/host/motto_host_test.cpp src/doa4_motto.cpp |
 move_guard | tests/host/move_guard_host_test.cpp |
 music_mute | tests/host/music_mute_host_test.cpp |
@@ -248,6 +249,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !native_shader_cache | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !native_texture | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\src\xenos\texture_info.cpp, %REXSDK_DIR%\src\xenos\texture_info_format.cpp, %REXSDK_DIR%\src\xenos\texture_extent.cpp, %REXSDK_DIR%\src\xenos\texture_layout.cpp, %REXSDK_DIR%\src\xenos\texture_conversion.cpp, %REXSDK_DIR%\src\base\byte_swap.cpp, %REXSDK_DIR%\include, %REXSDK_DIR%\src, %REXSDK_DIR%\thirdparty\xxHash, %REXSDK_DIR%\thirdparty\simde
 !native_ucode_hlsl | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!native_unlocked | needs the SDK: %REXSDK_DIR%, ../sdk-native-renderer/include
 !np_exec | windows header: tests/host/np_exec_host_test.cpp:22 windows.h
 !np_files | windows header: tests/host/np_files_host_test.cpp:21 windows.h
 !np_gateway | windows header: tests/host/np_gateway_host_test.cpp:4 windows.h
