@@ -168,6 +168,7 @@ struct NativeStatefulRtScan {
   std::vector<uint32_t> protected_depth_aliases;
   std::vector<uint32_t> partial_color_aliases;
   std::vector<uint32_t> partial_depth_aliases;
+  std::vector<uint32_t> protected_offscreen_rts;
   bool has_persistent_offscreen_load = false;
 
   static bool ContainsAddr(const std::vector<uint32_t>& list, uint32_t addr) noexcept {
@@ -191,12 +192,16 @@ struct NativeStatefulRtScan {
   bool IsDepthAliasPartial(uint32_t addr) const noexcept {
     return addr != 0u && ContainsAddr(partial_depth_aliases, addr);
   }
+  bool IsOffscreenRtProtected(uint32_t addr) const noexcept {
+    return addr != 0u && ContainsAddr(protected_offscreen_rts, addr);
+  }
 
   void Clear() noexcept {
     protected_color_aliases.clear();
     protected_depth_aliases.clear();
     partial_color_aliases.clear();
     partial_depth_aliases.clear();
+    protected_offscreen_rts.clear();
     has_persistent_offscreen_load = false;
   }
 };
@@ -572,8 +577,9 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
       }
     }
   };
-  auto note_draw = [&]() {
+  auto note_offscreen_write = [&]() {
     if (active_rt_key != 0u && !cleared_offscreen_rts.Contains(active_rt_key)) {
+      push_unique(out.protected_offscreen_rts, active_rt_key);
       out.has_persistent_offscreen_load = true;
     }
   };
@@ -595,9 +601,12 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
           break;
         }
         const ClearCmd& clr = cmds.clears[entry.index];
-        if (active_rt_key != 0u && !clr.has_rect &&
-            (clr.flags & unlocked_detail::kClearColorMask) != 0u) {
-          cleared_offscreen_rts.Insert(active_rt_key);
+        if (active_rt_key != 0u && (clr.flags & unlocked_detail::kClearColorMask) != 0u) {
+          if (!clr.has_rect) {
+            cleared_offscreen_rts.Insert(active_rt_key);
+          } else {
+            note_offscreen_write();
+          }
         }
         break;
       }
@@ -632,8 +641,10 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
         if (entry.index >= cmds.draws.size()) {
           break;
         }
-        note_draw();
         const Draw2DCmd& d = cmds.draws[entry.index];
+        if (d.blend_key.write_mask != 0u) {
+          note_offscreen_write();
+        }
         for (uint32_t slot = 0u; slot < 3u; ++slot) {
           note_sample(d.tex_rt_aliases[slot], false);
         }
@@ -643,8 +654,13 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
         if (entry.index >= d3d.draws_3d.size()) {
           break;
         }
-        note_draw();
         const Draw3DCmd& d = d3d.draws_3d[entry.index];
+        if (d.raster_key.cull_mode == 3u) {
+          break;
+        }
+        if (d.ps_handle != 0u && d.blend_key.write_mask != 0u) {
+          note_offscreen_write();
+        }
         for (uint32_t slot = 0u; slot < 16u; ++slot) {
           if (d.ps_textures[slot].rt_alias != 0u) {
             note_sample(d.ps_textures[slot].rt_alias, d.ps_textures[slot].is_depth_alias);
@@ -666,6 +682,7 @@ inline void AnalyzeFrameStatefulRts(const NativeFrameBundle& bundle, NativeState
 
 inline constexpr double kNextTickGuardMs = 2.0;
 inline constexpr int64_t kNextTickGuardNs = 2000000LL;
+inline constexpr int64_t kSlotGpuGuardNs = 500000LL;
 inline constexpr int64_t kTickDurationNs = 16666667LL;
 
 struct NativeBudgetConfig {
@@ -783,6 +800,15 @@ class NativeBudgetGuard {
 
   void NoteSubmittedExtra(uint32_t extra_count) noexcept {
     last_extra_ = (extra_count == 0u) ? 1u : std::min(extra_count, kMaxNativeExtraPasses);
+    if (cfg_.probe_interval > 0u && skipped_streak_ >= cfg_.probe_interval) {
+      // Recovery probe: clear stale pre-skip spike so DecidePredictedSlotAction allows the probe
+      // to execute and measure fresh GPU cost instead of self-canceling on stale EWMA history.
+      if (have_pred_) {
+        const double probe_reset_ms = have_real_ ? std::max(real_est_ms_ * 0.75, 1.5) : 2.0;
+        pred_est_ms_ = std::min(pred_est_ms_, probe_reset_ms);
+      }
+      skipped_streak_ = 0u;
+    }
     if (multi_backoff_ > 0u) {
       --multi_backoff_;
       if (multi_backoff_ == 0u && max_extra_cap_ < kMaxNativeExtraPasses) {
@@ -917,9 +943,15 @@ class NativeBudgetGuard {
       return 1u;
     }
     const double pred_cost = std::max(EstimatedPredTotalMs(), 0.25);
+    const double slot_gpu_guard_ms = static_cast<double>(kSlotGpuGuardNs) * 1e-6;
     const double avail_one =
         cfg_.tick_ms - cfg_.margin_one_ms - cfg_.next_tick_guard_ms - real_est_ms_;
-    if (pred_cost <= avail_one) {
+    // Slot 0 of a 1-pass schedule fires at tick_ms / 2; require pred_cost to fit within the
+    // remaining half-tick minus kSlotGpuGuardNs so AllowedExtraPasses never schedules a slot that
+    // DecidePredictedSlotAction deterministically rejects as kCancelPastGuard.
+    const double slot0_fit_ms = cfg_.tick_ms * 0.5 - slot_gpu_guard_ms;
+    const double max_one_cost = std::min(avail_one, slot0_fit_ms);
+    if (pred_cost <= max_one_cost) {
       const uint32_t capped_target = std::min(clamped_target, max_extra_cap_);
       if (capped_target <= 1u) {
         return 1u;
@@ -1078,19 +1110,25 @@ struct NativeSlotEvalInput {
   int64_t slot_target_ns = 0;
   int64_t slot_latest_ns = 0;
   int64_t est_pred_total_ns = 0;
+  int64_t est_pred_cpu_ns = 0;
 };
 
 constexpr NativeSlotDecision DecidePredictedSlotAction(const NativeSlotEvalInput& in) noexcept {
   if (in.has_pending_real_frame || in.rollback_cancelled) {
     return NativeSlotDecision::kPreemptedByReal;
   }
-  const int64_t est = (in.est_pred_total_ns > 0) ? in.est_pred_total_ns : 0;
-  constexpr int64_t kGuardBudgetNs = kTickDurationNs - kNextTickGuardNs;
-  if (est >= kGuardBudgetNs) {
+  const int64_t est_total = (in.est_pred_total_ns > 0) ? in.est_pred_total_ns : 0;
+  const int64_t est_cpu = (in.est_pred_cpu_ns > 0) ? in.est_pred_cpu_ns : 0;
+  constexpr int64_t kUiGuardBudgetNs = kTickDurationNs - kNextTickGuardNs;
+  constexpr int64_t kGpuGuardBudgetNs = kTickDurationNs - kSlotGpuGuardNs;
+  if (est_cpu >= kUiGuardBudgetNs || est_total >= kGpuGuardBudgetNs) {
     return NativeSlotDecision::kCancelPastGuard;
   }
   const int64_t elapsed_ns = (in.now_ns >= in.real_swap_ns) ? (in.now_ns - in.real_swap_ns) : 0;
-  if (elapsed_ns > (kGuardBudgetNs - est)) {
+  // Latency Invariant #1: UI thread must finish recording >= kNextTickGuardNs (2.0 ms) before the
+  // next 60 Hz guest swap, and GPU must finish >= kSlotGpuGuardNs (0.5 ms) before the next guest
+  // swap (~2.0 ms before the next real frame reaches the GPU).
+  if (elapsed_ns > (kUiGuardBudgetNs - est_cpu) || elapsed_ns > (kGpuGuardBudgetNs - est_total)) {
     return NativeSlotDecision::kCancelPastGuard;
   }
   if (in.prev_pred_fence_pending) {

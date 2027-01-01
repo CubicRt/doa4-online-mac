@@ -147,7 +147,8 @@ class Doa4NativeBackend {
   void ExecutePredictedFrame(SDL_GPUCommandBuffer*& cmd,
                              const NativeFrameBundle& bundle,
                              const NativePredConstPatch& patch,
-                             const NativeStatefulRtScan& rt_scan);
+                             const NativeStatefulRtScan& rt_scan,
+                             bool* out_allocated_scratch = nullptr);
   void ClearPredictedPresentOverride() noexcept;
   void ReleasePredictedScratchRts();
   void ExecuteEvictionsOnly(std::vector<EvictResourceCmd>& evictions);
@@ -502,7 +503,8 @@ class Doa4NativeBackend {
       bool& out_drew_to_main_color,
       uint32_t& out_color_resolves_count,
       uint32_t& out_last_full_color_resolve_alias,
-      unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color = nullptr);
+      unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color = nullptr,
+      bool* out_allocated_scratch = nullptr);
   void DrainPendingShaderEvictions();
   void EvictShaderHandleOnUiThread(uint32_t handle);
   void ReleaseCachedBuffer(CachedBuffer& entry, bool is_index);
@@ -593,6 +595,7 @@ class Doa4NativeBackend {
   std::unordered_map<uint32_t, CachedTexture> depth_aliases_;
   std::unordered_map<uint32_t, CachedTexture> pred_rt_overrides_;
   std::unordered_map<uint32_t, CachedTexture> pred_depth_overrides_;
+  std::unordered_map<uint32_t, CachedTexture> pred_offscreen_overrides_;
   NativeResourcePool<RtPoolKey, SDL_GPUTexture*, RtPoolKeyHash> rt_pool_{
       32u, 512ull * 1024ull * 1024ull};
 

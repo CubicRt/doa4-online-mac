@@ -4018,6 +4018,7 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       }
       erase_pred_rt(pred_rt_overrides_);
       erase_pred_rt(pred_depth_overrides_);
+      erase_pred_rt(pred_offscreen_overrides_);
       if (auto it = rt_aliases_.find(target); it != rt_aliases_.end()) {
         RecycleRtToPool(it->second);
         rt_aliases_.erase(it);
@@ -4047,6 +4048,7 @@ void Doa4NativeBackend::ExecuteEviction(const EvictResourceCmd& ev) {
       }
       erase_pred_rt(pred_rt_overrides_);
       erase_pred_rt(pred_depth_overrides_);
+      erase_pred_rt(pred_offscreen_overrides_);
       auto erase_rt = [&](std::unordered_map<uint32_t, CachedTexture>& m) {
         if (auto it = m.find(target); it != m.end()) {
           RecycleRtToPool(it->second);
@@ -4137,6 +4139,16 @@ void Doa4NativeBackend::ReleasePredictedScratchRts() {
     }
   }
   pred_depth_overrides_.clear();
+  for (auto& [key, entry] : pred_offscreen_overrides_) {
+    (void)key;
+    if (entry.texture) {
+      if (device_) {
+        RecycleRtToPool(entry);
+      }
+      entry.texture = nullptr;
+    }
+  }
+  pred_offscreen_overrides_.clear();
 }
 
 void Doa4NativeBackend::TrimIdlePools() {
@@ -5188,7 +5200,11 @@ void Doa4NativeBackend::ExecuteFrame(SDL_GPUCommandBuffer*& cmd,
 void Doa4NativeBackend::ExecutePredictedFrame(SDL_GPUCommandBuffer*& cmd,
                                               const NativeFrameBundle& bundle,
                                               const NativePredConstPatch& patch,
-                                              const NativeStatefulRtScan& rt_scan) {
+                                              const NativeStatefulRtScan& rt_scan,
+                                              bool* out_allocated_scratch) {
+  if (out_allocated_scratch != nullptr) {
+    *out_allocated_scratch = false;
+  }
   pred_present_override_ = {};
   if (!device_ || !cmd || !main_color_) {
     return;
@@ -5206,7 +5222,7 @@ void Doa4NativeBackend::ExecutePredictedFrame(SDL_GPUCommandBuffer*& cmd,
                         last_inline_3d_vb_uploaded_, last_inline_3d_ib_uploaded_,
                         last_inline_3d_vb_valid_bytes_, &patch, &rt_scan, drew_to_main_color,
                         color_resolves_count, last_full_color_resolve_alias,
-                        &resolved_protected_color);
+                        &resolved_protected_color, out_allocated_scratch);
 
   const NativeFrameCommands& frame = bundle.cmds;
   uint32_t chosen_alias = 0u;
@@ -5249,7 +5265,8 @@ void Doa4NativeBackend::ExecuteRenderCommands(
     bool& out_drew_to_main_color,
     uint32_t& out_color_resolves_count,
     uint32_t& out_last_full_color_resolve_alias,
-    unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color) {
+    unlocked_detail::SmallAddrSet<16u>* out_resolved_protected_color,
+    bool* out_allocated_scratch) {
   const NativeFrameCommands& frame = bundle.cmds;
   const Native3DFrameData& d3d = bundle.d3d;
   const bool is_predicted = (pred_patch != nullptr);
@@ -5258,6 +5275,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
   auto& resolved_protected_color =
       out_resolved_protected_color ? *out_resolved_protected_color : local_resolved_protected_color;
   unlocked_detail::SmallAddrSet<8u> resolved_protected_depth;
+  unlocked_detail::SmallAddrSet<16u> initialized_protected_offscreen;
 
   // Exact dead-pass pre-scan for depth resolves: record every depth_alias address actually
   // sampled by a 3D draw in this frame so unused full-res D24S8->R32F depth resolves (e.g., when
@@ -5306,6 +5324,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
 
   SDL_GPUTexture* active_rt = main_color_;
   uint32_t active_rt_key = 0u;
+  bool active_rt_is_pred_offscreen = false;
   bool active_has_color = true;
   uint32_t active_w = render_w_;
   uint32_t active_h = render_h_;
@@ -5500,16 +5519,92 @@ void Doa4NativeBackend::ExecuteRenderCommands(
     return active_depth_w == active_w && active_depth_h == active_h;
   };
 
+  auto seed_partial_scratch_alias =
+      [&](const std::unordered_map<uint32_t, CachedTexture>& real_cache, uint32_t addr,
+          SDL_GPUTexture* dst_tex, uint32_t dst_w, uint32_t dst_h, int32_t dst_fmt,
+          bool& io_is_new) -> bool {
+    auto real_it = real_cache.find(addr);
+    if (real_it == real_cache.end() || !real_it->second.texture || real_it->second.width == 0u ||
+        real_it->second.height == 0u) {
+      return true;
+    }
+    SDL_GPUBlitInfo seed_blit{};
+    seed_blit.source.texture = real_it->second.texture;
+    seed_blit.source.x = 0u;
+    seed_blit.source.y = 0u;
+    seed_blit.source.w = real_it->second.width;
+    seed_blit.source.h = real_it->second.height;
+    seed_blit.destination.texture = dst_tex;
+    seed_blit.destination.x = 0u;
+    seed_blit.destination.y = 0u;
+    seed_blit.destination.w = dst_w;
+    seed_blit.destination.h = dst_h;
+    seed_blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
+    seed_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
+    seed_blit.flip_mode = SDL_FLIP_NONE;
+    const bool seed_nearest =
+        (real_it->second.format == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
+        (dst_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
+        (real_it->second.width == dst_w && real_it->second.height == dst_h);
+    seed_blit.filter = seed_nearest ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
+    seed_blit.cycle = ShouldCycleResolveAlias(shader_format_, true, io_is_new);
+    if (!ensure_cmd_descriptors(1u, 1u)) {
+      return false;
+    }
+    SDL_BlitGPUTexture(cmd, &seed_blit);
+    io_is_new = false;
+    return true;
+  };
+
+  auto ensure_protected_offscreen_seeded = [&](bool will_clear_full_color) -> bool {
+    if (!active_rt_is_pred_offscreen || active_rt_key == 0u || !active_rt) {
+      return true;
+    }
+    if (will_clear_full_color) {
+      initialized_protected_offscreen.Insert(active_rt_key);
+      return true;
+    }
+    if (initialized_protected_offscreen.Contains(active_rt_key)) {
+      return true;
+    }
+    CachedTexture* pred_entry = nullptr;
+    bool seed_is_new = false;
+    if (auto it = pred_offscreen_overrides_.find(active_rt_key);
+        it != pred_offscreen_overrides_.end() && it->second.texture == active_rt) {
+      pred_entry = &it->second;
+      seed_is_new = pred_entry->needs_init_clear;
+    }
+    if (auto real_it = offscreen_rts_.find(active_rt_key);
+        real_it != offscreen_rts_.end() && real_it->second.texture && real_it->second.width > 0u &&
+        real_it->second.height > 0u) {
+      if (!seed_partial_scratch_alias(offscreen_rts_, active_rt_key, active_rt, active_w, active_h,
+                                      active_fmt, seed_is_new)) {
+        return false;
+      }
+      if (pred_entry) {
+        pred_entry->needs_init_clear = false;
+      }
+    }
+    initialized_protected_offscreen.Insert(active_rt_key);
+    return true;
+  };
+
   auto begin_pass = [&](bool want_color, bool want_depth, bool clr_color, const float clr_rgba[4],
                         bool clr_depth, float clr_z, bool clr_stencil, uint32_t clr_s) -> bool {
     if (!want_color && !want_depth) {
       return false;
     }
+    if (want_color && active_rt_is_pred_offscreen) {
+      if (!ensure_protected_offscreen_seeded(clr_color)) {
+        return false;
+      }
+    }
     CachedTexture* color_entry = nullptr;
     bool color_needs_init_clear = false;
     if (want_color && active_rt_key != 0u) {
-      if (auto it = offscreen_rts_.find(active_rt_key);
-          it != offscreen_rts_.end() && it->second.texture == active_rt) {
+      auto& off_cache = active_rt_is_pred_offscreen ? pred_offscreen_overrides_ : offscreen_rts_;
+      if (auto it = off_cache.find(active_rt_key);
+          it != off_cache.end() && it->second.texture == active_rt) {
         color_entry = &it->second;
         color_needs_init_clear = color_entry->needs_init_clear;
       }
@@ -5597,43 +5692,6 @@ void Doa4NativeBackend::ExecuteRenderCommands(
     const bool want_color = has_color && (do_color || (!do_depth && !do_stencil));
     const bool want_depth = do_depth || do_stencil || (has_depth && do_color);
     begin_pass(want_color, want_depth, do_color, rgba, do_depth, clear_z, do_stencil, clear_s);
-  };
-
-  auto seed_partial_scratch_alias =
-      [&](const std::unordered_map<uint32_t, CachedTexture>& real_cache, uint32_t addr,
-          SDL_GPUTexture* dst_tex, uint32_t dst_w, uint32_t dst_h, int32_t dst_fmt,
-          bool& io_is_new) -> bool {
-    auto real_it = real_cache.find(addr);
-    if (real_it == real_cache.end() || !real_it->second.texture || real_it->second.width == 0u ||
-        real_it->second.height == 0u) {
-      return true;
-    }
-    SDL_GPUBlitInfo seed_blit{};
-    seed_blit.source.texture = real_it->second.texture;
-    seed_blit.source.x = 0u;
-    seed_blit.source.y = 0u;
-    seed_blit.source.w = real_it->second.width;
-    seed_blit.source.h = real_it->second.height;
-    seed_blit.destination.texture = dst_tex;
-    seed_blit.destination.x = 0u;
-    seed_blit.destination.y = 0u;
-    seed_blit.destination.w = dst_w;
-    seed_blit.destination.h = dst_h;
-    seed_blit.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
-    seed_blit.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    seed_blit.flip_mode = SDL_FLIP_NONE;
-    const bool seed_nearest =
-        (real_it->second.format == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
-        (dst_fmt == static_cast<int32_t>(SDL_GPU_TEXTUREFORMAT_R32_FLOAT)) ||
-        (real_it->second.width == dst_w && real_it->second.height == dst_h);
-    seed_blit.filter = seed_nearest ? SDL_GPU_FILTER_NEAREST : SDL_GPU_FILTER_LINEAR;
-    seed_blit.cycle = ShouldCycleResolveAlias(shader_format_, true, io_is_new);
-    if (!ensure_cmd_descriptors(1u, 1u)) {
-      return false;
-    }
-    SDL_BlitGPUTexture(cmd, &seed_blit);
-    io_is_new = false;
-    return true;
   };
 
   uint32_t last_full_color_resolve_alias = 0u;
@@ -5731,6 +5789,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
           active_has_color = false;
           active_rt = nullptr;
           active_rt_key = 0u;
+          active_rt_is_pred_offscreen = false;
           active_w = 0u;
           active_h = 0u;
           active_guest_w = std::clamp(rt.width, 1u, kMaxOffscreenRtDim);
@@ -5739,6 +5798,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
           active_has_color = true;
           active_rt = main_color_;
           active_rt_key = 0u;
+          active_rt_is_pred_offscreen = false;
           active_w = render_w_;
           active_h = render_h_;
           active_guest_w = (rt.width > 0u) ? rt.width : 1280u;
@@ -5750,16 +5810,26 @@ void Doa4NativeBackend::ExecuteRenderCommands(
           uint32_t target_rt_h = 0u;
           ComputeScaledAliasDims(rt.width, rt.height, render_w_, render_h_, target_rt_w,
                                  target_rt_h);
+          const bool protect_offscreen =
+              is_predicted && rt_scan && rt_scan->IsOffscreenRtProtected(rt.rt_guest_addr);
+          auto& target_offscreen_cache =
+              protect_offscreen ? pred_offscreen_overrides_ : offscreen_rts_;
           uint32_t new_w = 0u;
           uint32_t new_h = 0u;
+          bool off_new = false;
           SDL_GPUTexture* off = GetOrCreateRenderTarget(
-              offscreen_rts_, rt.rt_guest_addr, target_rt_w, target_rt_h,
+              target_offscreen_cache, rt.rt_guest_addr, target_rt_w, target_rt_h,
               static_cast<int32_t>(sdl_fmt),
-              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &new_w, &new_h);
+              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &new_w, &new_h,
+              &off_new);
+          if (protect_offscreen && off_new && out_allocated_scratch != nullptr) {
+            *out_allocated_scratch = true;
+          }
           if (off) {
             active_has_color = true;
             active_rt = off;
             active_rt_key = rt.rt_guest_addr;
+            active_rt_is_pred_offscreen = protect_offscreen;
             active_w = new_w;
             active_h = new_h;
             active_guest_w = std::clamp(rt.width, 1u, kMaxOffscreenRtDim);
@@ -5769,6 +5839,7 @@ void Doa4NativeBackend::ExecuteRenderCommands(
             active_has_color = false;
             active_rt = nullptr;
             active_rt_key = 0u;
+            active_rt_is_pred_offscreen = false;
             active_w = 0u;
             active_h = 0u;
           }
@@ -5869,6 +5940,9 @@ void Doa4NativeBackend::ExecuteRenderCommands(
                 static_cast<int32_t>(kDepthAliasFormat),
                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w,
                 &alias_h, &depth_alias_new);
+            if (protect_depth && depth_alias_new && out_allocated_scratch != nullptr) {
+              *out_allocated_scratch = true;
+            }
             SDL_GPUSampler* point_clamp = GetOrCreateSampler(NativeSamplerKey{2u, 2u, 2u, 0u, 0u});
             HelperPipelineKey pkey{};
             pkey.kind = 1u;
@@ -5966,9 +6040,14 @@ void Doa4NativeBackend::ExecuteRenderCommands(
             }
           }
         } else if (active_has_color && active_rt) {
+          if (active_rt_is_pred_offscreen && !ensure_protected_offscreen_seeded(false)) {
+            break;
+          }
           if (active_rt_key != 0u) {
-            if (auto it = offscreen_rts_.find(active_rt_key);
-                it != offscreen_rts_.end() && it->second.texture == active_rt &&
+            auto& off_cache =
+                active_rt_is_pred_offscreen ? pred_offscreen_overrides_ : offscreen_rts_;
+            if (auto it = off_cache.find(active_rt_key);
+                it != off_cache.end() && it->second.texture == active_rt &&
                 it->second.needs_init_clear) {
               static constexpr float kZeroRgba[4] = {};
               if (begin_pass(true, false, true, kZeroRgba, false, 1.0f, false, 0u)) {
@@ -5990,6 +6069,9 @@ void Doa4NativeBackend::ExecuteRenderCommands(
               target_color_cache, res.dest_tex_addr, target_alias_w, target_alias_h, active_fmt,
               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER, &alias_w, &alias_h,
               &alias_new);
+          if (protect_color && alias_new && out_allocated_scratch != nullptr) {
+            *out_allocated_scratch = true;
+          }
           if (alias) {
             uint32_t src_x = 0u;
             uint32_t src_y = 0u;

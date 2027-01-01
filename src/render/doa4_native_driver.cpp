@@ -1,5 +1,15 @@
 #include "render/doa4_native_driver.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -231,12 +241,54 @@ Doa4NativeGraphicsDriver::~Doa4NativeGraphicsDriver() {
   Shutdown();
 }
 
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::SignalWakeLocked(bool broadcast) noexcept {
+  if (broadcast) {
+    cv_.notify_all();
+  } else {
+    cv_.notify_one();
+  }
+#if defined(_WIN32)
+  if (win_wake_event_ != nullptr) {
+    SetEvent(static_cast<HANDLE>(win_wake_event_));
+  }
+#endif
+}
+
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::EnsureWin32WaitHandlesLocked() noexcept {
+#if defined(_WIN32)
+  if (win_wake_event_ == nullptr) {
+    win_wake_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  }
+  if (win_hr_timer_ == nullptr) {
+    win_hr_timer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_ALL_ACCESS);
+    if (win_hr_timer_ == nullptr) {
+      win_hr_timer_ = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+  }
+#endif
+}
+
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::DestroyWin32WaitHandles() noexcept {
+#if defined(_WIN32)
+  if (win_hr_timer_ != nullptr) {
+    CloseHandle(static_cast<HANDLE>(win_hr_timer_));
+    win_hr_timer_ = nullptr;
+  }
+  if (win_wake_event_ != nullptr) {
+    CloseHandle(static_cast<HANDLE>(win_wake_event_));
+    win_wake_event_ = nullptr;
+  }
+#endif
+}
+
 void Doa4NativeGraphicsDriver::NativeSubtickPacer::Arm(int64_t target_ns) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (stopping_) {
     return;
   }
   if (!thread_.joinable()) {
+    EnsureWin32WaitHandlesLocked();
     thread_ = std::thread([this] { RunLoop(); });
   }
   if (armed_ && target_ns_ == target_ns) {
@@ -244,26 +296,25 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::Arm(int64_t target_ns) {
   }
   armed_ = true;
   target_ns_ = target_ns;
-  cv_.notify_one();
+  SignalWakeLocked();
 }
 
 void Doa4NativeGraphicsDriver::NativeSubtickPacer::Disarm() noexcept {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!armed_) {
-      return;
-    }
-    armed_ = false;
-    target_ns_ = 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!armed_) {
+    return;
   }
-  cv_.notify_one();
+  armed_ = false;
+  target_ns_ = 0;
+  SignalWakeLocked();
 }
 
-void Doa4NativeGraphicsDriver::NativeSubtickPacer::WatchFence(SDL_GPUDevice* device,
+void Doa4NativeGraphicsDriver::NativeSubtickPacer::WatchFence(uint32_t slot,
+                                                              SDL_GPUDevice* device,
                                                               bool signaled_polarity,
                                                               SDL_GPUFence* fence,
                                                               uint64_t watch_id) {
-  if (device == nullptr || fence == nullptr || watch_id == 0u) {
+  if (slot >= kWatchSlotCount || device == nullptr || fence == nullptr || watch_id == 0u) {
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
@@ -271,15 +322,17 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::WatchFence(SDL_GPUDevice* dev
     return;
   }
   if (!thread_.joinable()) {
+    EnsureWin32WaitHandlesLocked();
     thread_ = std::thread([this] { RunLoop(); });
   }
-  watch_device_ = device;
-  watch_polarity_ = signaled_polarity;
-  watch_fence_ = fence;
-  watch_id_ = watch_id;
-  watch_done_ = false;
-  watch_done_ns_ = 0;
-  cv_.notify_one();
+  WatchSlot& w = watches_[slot];
+  w.device = device;
+  w.polarity = signaled_polarity;
+  w.fence = fence;
+  w.id = watch_id;
+  w.done = false;
+  w.done_ns = 0;
+  SignalWakeLocked();
 }
 
 void Doa4NativeGraphicsDriver::NativeSubtickPacer::ClearWatchFence(SDL_GPUFence* fence) noexcept {
@@ -287,24 +340,33 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::ClearWatchFence(SDL_GPUFence*
     return;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (watch_fence_ == fence) {
-    watch_fence_ = nullptr;
-    watch_device_ = nullptr;
+  bool cleared = false;
+  for (WatchSlot& w : watches_) {
+    if (w.fence == fence) {
+      w.fence = nullptr;
+      w.device = nullptr;
+      cleared = true;
+    }
+  }
+  if (cleared) {
+    SignalWakeLocked();
   }
 }
 
 bool Doa4NativeGraphicsDriver::NativeSubtickPacer::TakeWatchDoneNs(
+    uint32_t slot,
     uint64_t watch_id,
     int64_t& out_done_ns) noexcept {
-  if (watch_id == 0u) {
+  if (slot >= kWatchSlotCount || watch_id == 0u) {
     return false;
   }
   std::lock_guard<std::mutex> lock(mutex_);
-  if (watch_id_ == watch_id && watch_done_) {
-    out_done_ns = watch_done_ns_;
-    watch_done_ = false;
-    watch_done_ns_ = 0;
-    watch_id_ = 0u;
+  WatchSlot& w = watches_[slot];
+  if (w.id == watch_id && w.done) {
+    out_done_ns = w.done_ns;
+    w.done = false;
+    w.done_ns = 0;
+    w.id = 0u;
     return true;
   }
   return false;
@@ -317,14 +379,10 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::Stop() noexcept {
     stopping_ = true;
     armed_ = false;
     target_ns_ = 0;
-    watch_device_ = nullptr;
-    watch_fence_ = nullptr;
-    watch_id_ = 0u;
-    watch_done_ = false;
-    watch_done_ns_ = 0;
+    watches_.fill(WatchSlot{});
     to_join = std::move(thread_);
+    SignalWakeLocked(true);
   }
-  cv_.notify_all();
   if (to_join.joinable()) {
     to_join.join();
   }
@@ -336,37 +394,70 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::ResetForStart() noexcept {
     stopping_ = false;
     armed_ = false;
     target_ns_ = 0;
-    watch_device_ = nullptr;
-    watch_fence_ = nullptr;
-    watch_id_ = 0u;
-    watch_done_ = false;
-    watch_done_ns_ = 0;
+    watches_.fill(WatchSlot{});
   }
 }
 
 void Doa4NativeGraphicsDriver::NativeSubtickPacer::RunLoop() {
-  constexpr int64_t kCoarseMarginNs = 1500000LL;
+  constexpr int64_t kCoarseMarginNs = 1000000LL;
   constexpr int64_t kFineStepMaxNs = 250000LL;
-  constexpr int64_t kFencePollNs = 500000LL;
+  constexpr int64_t kFencePollNs = 250000LL;
+
+  // Interruptible high-resolution timed wait that avoids Windows 11 SleepConditionVariableSRW
+  // 15.6 ms timer coalescing on unfocused windows while keeping 0% CPU when idle.
+  auto wait_interruptible = [this](std::unique_lock<std::mutex>& lock, int64_t wait_ns,
+                                   auto&& wake_pred) {
+    if (wait_ns <= 0 || wake_pred()) {
+      return;
+    }
+#if defined(_WIN32)
+    if (win_wake_event_ != nullptr && win_hr_timer_ != nullptr) {
+      HANDLE wake_h = static_cast<HANDLE>(win_wake_event_);
+      HANDLE timer_h = static_cast<HANDLE>(win_hr_timer_);
+      // Reset while holding mutex_ so any SignalWakeLocked() after unlock latches immediately.
+      ResetEvent(wake_h);
+      LARGE_INTEGER due{};
+      due.QuadPart = -std::max<int64_t>(1LL, (wait_ns + 99LL) / 100LL);
+      const bool armed_timer = SetWaitableTimer(timer_h, &due, 0, nullptr, nullptr, FALSE) != 0;
+      lock.unlock();
+      if (armed_timer) {
+        HANDLE handles[2] = {wake_h, timer_h};
+        WaitForMultipleObjects(2u, handles, FALSE, INFINITE);
+      } else {
+        rex::platform::SleepFor(std::chrono::nanoseconds(wait_ns));
+      }
+      lock.lock();
+      return;
+    }
+#endif
+    const auto wake_tp =
+        std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
+    cv_.wait_until(lock, wake_tp, wake_pred);
+  };
+
   for (;;) {
     int64_t target_ns = 0;
     bool is_armed = false;
     bool should_wake_now = false;
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_.wait(lock, [this] { return stopping_ || armed_ || watch_fence_ != nullptr; });
+      cv_.wait(lock, [this] { return stopping_ || armed_ || AnyWatchActiveLocked(); });
       if (stopping_) {
         return;
       }
 
-      if (watch_fence_ != nullptr) {
+      if (AnyWatchActiveLocked()) {
         // SDL_QueryGPUFence is lock-free and read-only on D3D12/Vulkan/Metal; holding mutex_
         // guarantees ClearWatchFence() cannot race SDL_ReleaseGPUFence().
-        if (IsGpuFenceComplete(watch_device_, watch_fence_, watch_polarity_)) {
-          watch_done_ns_ = SteadyNowNs();
-          watch_done_ = true;
-          watch_fence_ = nullptr;
-          watch_device_ = nullptr;
+        for (WatchSlot& w : watches_) {
+          if (w.fence != nullptr && IsGpuFenceComplete(w.device, w.fence, w.polarity)) {
+            w.done_ns = SteadyNowNs();
+            w.done = true;
+            w.fence = nullptr;
+            w.device = nullptr;
+          }
+        }
+        if (!AnyWatchActiveLocked()) {
           if (!armed_) {
             continue;
           }
@@ -386,14 +477,16 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::RunLoop() {
             }
           }
           if (!should_wake_now) {
-            const auto wake_tp =
-                std::chrono::steady_clock::now() + std::chrono::nanoseconds(wait_ns);
-            const uint64_t cur_watch_id = watch_id_;
+            const SDL_GPUFence* f0 = watches_[0].fence;
+            const uint64_t id0 = watches_[0].id;
+            const SDL_GPUFence* f1 = watches_[1].fence;
+            const uint64_t id1 = watches_[1].id;
             const int64_t cur_target = target_ns_;
             const bool cur_armed = armed_;
-            cv_.wait_until(lock, wake_tp, [this, cur_watch_id, cur_target, cur_armed] {
-              return stopping_ || watch_fence_ == nullptr || watch_id_ != cur_watch_id ||
-                     armed_ != cur_armed || (cur_armed && target_ns_ != cur_target);
+            wait_interruptible(lock, wait_ns, [this, f0, id0, f1, id1, cur_target, cur_armed] {
+              return stopping_ || watches_[0].fence != f0 || watches_[0].id != id0 ||
+                     watches_[1].fence != f1 || watches_[1].id != id1 || armed_ != cur_armed ||
+                     (cur_armed && target_ns_ != cur_target);
             });
             if (stopping_) {
               return;
@@ -424,49 +517,30 @@ void Doa4NativeGraphicsDriver::NativeSubtickPacer::RunLoop() {
       continue;
     }
 
-    const int64_t now_coarse = SteadyNowNs();
-    const int64_t coarse_wait_ns = (target_ns - kCoarseMarginNs) - now_coarse;
-    if (coarse_wait_ns > 0) {
-      std::unique_lock<std::mutex> lock(mutex_);
-      if (stopping_ || !armed_ || target_ns_ != target_ns || watch_fence_ != nullptr) {
-        continue;
-      }
-      const auto wake_tp =
-          std::chrono::steady_clock::now() + std::chrono::nanoseconds(coarse_wait_ns);
-      cv_.wait_until(lock, wake_tp, [this, target_ns] {
-        return stopping_ || !armed_ || target_ns_ != target_ns || watch_fence_ != nullptr;
-      });
-      if (stopping_) {
-        return;
-      }
-      if (!armed_ || target_ns_ != target_ns || watch_fence_ != nullptr) {
-        continue;
-      }
-    }
-
     bool should_wake = false;
-    for (;;) {
-      const int64_t now_ns = SteadyNowNs();
-      const int64_t rem_ns = target_ns - now_ns;
-      if (rem_ns <= 0) {
-        std::lock_guard<std::mutex> lock(mutex_);
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      for (;;) {
         if (stopping_) {
           return;
         }
-        if (armed_ && target_ns_ == target_ns) {
+        if (!armed_ || target_ns_ != target_ns || AnyWatchActiveLocked()) {
+          break;
+        }
+        const int64_t now_ns = SteadyNowNs();
+        const int64_t rem_ns = target_ns - now_ns;
+        if (rem_ns <= 0) {
           armed_ = false;
           target_ns_ = 0;
           should_wake = true;
+          break;
         }
-        break;
-      }
-      rex::platform::SleepFor(std::chrono::nanoseconds(std::min<int64_t>(rem_ns, kFineStepMaxNs)));
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (stopping_) {
-        return;
-      }
-      if (!armed_ || target_ns_ != target_ns || watch_fence_ != nullptr) {
-        break;
+        const int64_t step_ns =
+            (rem_ns > kCoarseMarginNs) ? (rem_ns - kCoarseMarginNs)
+                                       : std::min<int64_t>(rem_ns, kFineStepMaxNs);
+        wait_interruptible(lock, step_ns, [this, target_ns] {
+          return stopping_ || !armed_ || target_ns_ != target_ns || AnyWatchActiveLocked();
+        });
       }
     }
 
@@ -980,7 +1054,8 @@ void Doa4NativeGraphicsDriver::DrainOrphanEvictionsOnUiThread() {
 }
 
 void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
-    std::vector<PendingNativeFrame>& local_frames) {
+    std::vector<PendingNativeFrame>& local_frames,
+    bool track_real_fence) {
   const bool cap_pending_now = capture_pending_.load(std::memory_order_acquire);
   for (size_t i = 0u; i < local_frames.size(); ++i) {
     PendingNativeFrame& f = local_frames[i];
@@ -1007,7 +1082,21 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
     }
     const bool cmd_ok = (exec_cmd != nullptr);
     if (exec_cmd) {
-      SDL_SubmitGPUCommandBuffer(exec_cmd);
+      if (track_real_fence && is_final) {
+        // Track pure GPU render completion on exec_cmd (uncontaminated by swapchain acquire/present).
+        ReleaseFence(real_fence_);
+        real_fence_watch_id_ = 0u;
+        real_submit_ns_ = SteadyNowNs();
+        real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(exec_cmd);
+        real_fence_observed_ = false;
+        if (real_fence_ != nullptr) {
+          real_fence_watch_id_ = ++next_fence_watch_id_;
+          pacer_.WatchFence(NativeSubtickPacer::kWatchReal, device_, fence_signaled_polarity_,
+                            real_fence_, real_fence_watch_id_);
+        }
+      } else {
+        SDL_SubmitGPUCommandBuffer(exec_cmd);
+      }
     }
     if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
         !f.post_evictions.empty()) {
@@ -1039,7 +1128,7 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
   }
 }
 
-void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
+void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread(bool track_real_fence) {
   std::vector<PendingNativeFrame> local_frames;
   std::vector<EvictResourceCmd> local_orphans;
   {
@@ -1049,7 +1138,7 @@ void Doa4NativeGraphicsDriver::ExecutePendingFramesOnUiThread() {
   if (!local_orphans.empty()) {
     backend_.ExecuteEvictionsOnly(local_orphans);
   }
-  ExecuteDrainedFramesOnUiThread(local_frames);
+  ExecuteDrainedFramesOnUiThread(local_frames, track_real_fence);
 }
 
 void Doa4NativeGraphicsDriver::FlushDeferredPostEvictionsOnUiThread() {
@@ -1129,7 +1218,8 @@ void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) noexcept
   }
   if (real_fence_ != nullptr) {
     int64_t done_ns = 0;
-    const bool watch_done = pacer_.TakeWatchDoneNs(real_fence_watch_id_, done_ns);
+    const bool watch_done =
+        pacer_.TakeWatchDoneNs(NativeSubtickPacer::kWatchReal, real_fence_watch_id_, done_ns);
     if (watch_done || IsGpuFenceComplete(device_, real_fence_, fence_signaled_polarity_)) {
       const int64_t complete_ns = watch_done ? done_ns : now_ns;
       if (!real_fence_observed_) {
@@ -1145,18 +1235,21 @@ void Doa4NativeGraphicsDriver::PollGpuFencesNonBlocking(int64_t now_ns) noexcept
   }
   if (pred_fence_ != nullptr) {
     int64_t done_ns = 0;
-    const bool watch_done = pacer_.TakeWatchDoneNs(pred_fence_watch_id_, done_ns);
+    const bool watch_done =
+        pacer_.TakeWatchDoneNs(NativeSubtickPacer::kWatchPred, pred_fence_watch_id_, done_ns);
     if (watch_done || IsGpuFenceComplete(device_, pred_fence_, fence_signaled_polarity_)) {
       const int64_t complete_ns = watch_done ? done_ns : now_ns;
       if (!pred_fence_observed_) {
         const double wall_ms = (complete_ns >= pred_submit_ns_)
                                    ? static_cast<double>(complete_ns - pred_submit_ns_) * 1e-6
                                    : 0.0;
-        budget_guard_.ObservePredFrame(pred_fence_cpu_ms_, wall_ms, pred_fence_extra_count_);
+        const double observed_cpu_ms = pred_fence_allocated_scratch_ ? -1.0 : pred_fence_cpu_ms_;
+        budget_guard_.ObservePredFrame(observed_cpu_ms, wall_ms, pred_fence_extra_count_);
         pred_fence_observed_ = true;
       }
       ReleaseFence(pred_fence_);
       pred_fence_watch_id_ = 0u;
+      pred_fence_allocated_scratch_ = false;
     }
   }
 }
@@ -1193,6 +1286,7 @@ void Doa4NativeGraphicsDriver::ResetUnlockedStateOnUiThread() noexcept {
   pred_fence_observed_ = false;
   pred_fence_extra_count_ = 1u;
   pred_fence_cpu_ms_ = 0.0;
+  pred_fence_allocated_scratch_ = false;
   present_is_predicted_ = false;
   present_had_real_frame_ = false;
   last_present_was_predicted_ = false;
@@ -1204,8 +1298,11 @@ void Doa4NativeGraphicsDriver::ResetUnlockedStateOnUiThread() noexcept {
   uf_acq_skip_ = 0u;
   uf_cut_ = 0u;
   uf_nocam_ = 0u;
+  uf_noprev_ = 0u;
   uf_vsync_sd_ = 0u;
   uf_rb_cancels_ = 0u;
+  uf_prot_offscreen_max_ = 0u;
+  uf_prot_alias_max_ = 0u;
 }
 
 void Doa4NativeGraphicsDriver::HandlePendingRollbackOnUiThread() {
@@ -1216,7 +1313,9 @@ void Doa4NativeGraphicsDriver::HandlePendingRollbackOnUiThread() {
   ui_seen_rollback_epoch_ = epoch;
   pacer_.Disarm();
   ClearPredictedSchedule(false);
-  ++uf_rb_cancels_;
+  if (applied_unlocked_rate_ != 60) {
+    ++uf_rb_cancels_;
+  }
   const auto rate_choice = rex::gpu::unlocked::ChooseRate(applied_unlocked_rate_);
   const uint32_t target_extra =
       ComputeNativeTargetExtraPasses(rate_choice.rate, active_present_mode_, display_hz_);
@@ -1266,6 +1365,7 @@ void Doa4NativeGraphicsDriver::ApplyUnlockedRateChangeOnUiThread(int32_t want_ra
   pred_fence_watch_id_ = 0u;
   pred_submit_ns_ = 0;
   pred_fence_observed_ = false;
+  pred_fence_allocated_scratch_ = false;
   budget_guard_.Reset();
   scene_span_ = {};
   scene_prev_ = rex::gpu::unlocked::kSceneWordDefault;
@@ -1296,6 +1396,8 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
         PredictedSlotLatestNs(pred_real_anchor_ns_, pred_next_slot_, pred_extra_count_);
     const int64_t est_pred_total_ns =
         static_cast<int64_t>(std::max(0.0, budget_guard_.EstimatedPredTotalMs()) * 1e6);
+    const int64_t est_pred_cpu_ns =
+        static_cast<int64_t>(std::max(0.0, budget_guard_.pred_cpu_est_ms()) * 1e6);
     const bool real_fence_pending = (real_fence_ != nullptr);
     // Honor early-wake ordering: unrelated UI events waking before slot_target_ns must not skip
     // this slot as kSkipBusyGpu solely because the prior predicted fence is still completing.
@@ -1313,12 +1415,13 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
         /*slot_target_ns=*/slot_target_ns,
         /*slot_latest_ns=*/slot_latest_ns,
         /*est_pred_total_ns=*/est_pred_total_ns,
+        /*est_pred_cpu_ns=*/est_pred_cpu_ns,
     });
 
     switch (decision) {
       case NativeSlotDecision::kWait:
         if (real_fence_pending && eval_now_ns >= slot_target_ns) {
-          pacer_.Arm(std::min<int64_t>(eval_now_ns + 1000000LL, slot_latest_ns));
+          pacer_.Arm(std::min<int64_t>(eval_now_ns + 500000LL, slot_latest_ns));
         } else {
           pacer_.Arm(slot_target_ns);
         }
@@ -1359,7 +1462,6 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
       case NativeSlotDecision::kPresentNow: {
         pacer_.Disarm();
         in_present_ = true;
-        const auto pred_cpu_t0 = std::chrono::steady_clock::now();
         cmd_ = SDL_AcquireGPUCommandBuffer(device_);
         if (!cmd_) {
           ++uf_acq_skip_;
@@ -1386,6 +1488,37 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
           in_present_ = false;
           return false;
         }
+        const int64_t post_acq_ns = SteadyNowNs();
+        const int64_t post_acq_elapsed_ns =
+            (post_acq_ns >= pred_real_swap_ns_) ? (post_acq_ns - pred_real_swap_ns_) : 0;
+        const bool post_acq_late =
+            (post_acq_ns > slot_latest_ns) ||
+            (post_acq_elapsed_ns > (kTickDurationNs - kNextTickGuardNs - est_pred_cpu_ns)) ||
+            (post_acq_elapsed_ns > (kTickDurationNs - kSlotGpuGuardNs - est_pred_total_ns));
+        if (post_acq_late) {
+          // Swapchain acquire stalled past this slot's window: re-blit the existing real frame
+          // onto the acquired swapchain image (zero 3D replay) so we neither cancel an acquired
+          // swapchain command buffer nor bleed predicted GPU work into the next real 60 Hz tick.
+          backend_.ClearPredictedPresentOverride();
+          const bool letterbox = compat_settings_.present_letterbox.Get();
+          const int32_t swap_fmt =
+              static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
+          (void)backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt,
+                                         letterbox, GetPostEffect(), GetXboxGammaEnabled());
+          SDL_SubmitGPUCommandBuffer(cmd_);
+          cmd_ = nullptr;
+          swapchain_tex_ = nullptr;
+          swap_w_ = 0;
+          swap_h_ = 0;
+          ++uf_acq_skip_;
+          ++pred_tick_missed_;
+          AdvanceOrFinalizePredictedSlotAfterSkip();
+          in_present_ = false;
+          return false;
+        }
+        // Start predicted CPU recording timer strictly AFTER swapchain acquire so driver acquire
+        // latency never contaminates pred_cpu_est_ms_.
+        const auto pred_cpu_t0 = std::chrono::steady_clock::now();
         const float t = PredictedSlotFraction(pred_next_slot_, pred_extra_count_, env_override_t_);
         const NativeCaptureSlot& cur_slot = capture_slots_[pred_cur_swap_ % 3u];
         const NativeCaptureSlot& prev_slot = capture_slots_[(pred_cur_swap_ + 2u) % 3u];
@@ -1404,8 +1537,9 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
           in_present_ = false;
           return false;
         }
+        bool allocated_scratch = false;
         backend_.ExecutePredictedFrame(pred_exec_cmd, active_bundle_, pred_const_patch_,
-                                       active_rt_scan_);
+                                       active_rt_scan_, &allocated_scratch);
         if (!pred_exec_cmd) {
           backend_.ClearPredictedPresentOverride();
           SDL_SubmitGPUCommandBuffer(cmd_);
@@ -1419,12 +1553,25 @@ bool Doa4NativeGraphicsDriver::TryBeginPredictedPresent() {
           in_present_ = false;
           return false;
         }
-        SDL_SubmitGPUCommandBuffer(pred_exec_cmd);
+        // Track pure GPU render completion on pred_exec_cmd (uncontaminated by swapchain present).
+        ReleaseFence(pred_fence_);
+        pred_fence_watch_id_ = 0u;
+        pred_submit_ns_ = SteadyNowNs();
+        pred_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(pred_exec_cmd);
+        pred_fence_observed_ = false;
+        pred_fence_extra_count_ = pred_extra_count_;
+        pred_fence_allocated_scratch_ = allocated_scratch;
+        if (pred_fence_ != nullptr) {
+          pred_fence_watch_id_ = ++next_fence_watch_id_;
+          pacer_.WatchFence(NativeSubtickPacer::kWatchPred, device_, fence_signaled_polarity_,
+                            pred_fence_, pred_fence_watch_id_);
+        }
         const bool letterbox = compat_settings_.present_letterbox.Get();
         const int32_t swap_fmt =
             static_cast<int32_t>(SDL_GetGPUSwapchainTextureFormat(device_, window_));
         if (!backend_.BlitToSwapchain(cmd_, swapchain_tex_, swap_w_, swap_h_, swap_fmt, letterbox,
                                       GetPostEffect(), GetXboxGammaEnabled())) {
+          pred_fence_cpu_ms_ = -1.0;
           backend_.ClearPredictedPresentOverride();
           SDL_SubmitGPUCommandBuffer(cmd_);
           cmd_ = nullptr;
@@ -1485,6 +1632,14 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
   scene_span_.NoteFightSwap(swap);
   ++uf_fight_ticks_;
 
+  if (pred_real_swap_ns_ > 0 && real_submit_ns > pred_real_swap_ns_ &&
+      (real_submit_ns - pred_real_swap_ns_) >= (kTickDurationNs - kNextTickGuardNs - 1000000LL)) {
+    // Real frame itself finished too close to the next 60 Hz tick (e.g. OS/DWM stall); skip
+    // prediction prep for this tick without tripping false budget/late cooldowns.
+    StandDownAndFlushPredictionOnUiThread();
+    return;
+  }
+
   RefreshDisplayHzOnUiThread();
   if (ShouldStandDownForNativeVsync(active_present_mode_, display_hz_)) {
     ++uf_vsync_sd_;
@@ -1503,14 +1658,16 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
   }
 
   AnalyzeFrameStatefulRts(active_bundle_, active_rt_scan_);
-  if (active_rt_scan_.has_persistent_offscreen_load) {
-    StandDownAndFlushPredictionOnUiThread();
-    return;
-  }
+  uf_prot_offscreen_max_ =
+      std::max<uint64_t>(uf_prot_offscreen_max_, active_rt_scan_.protected_offscreen_rts.size());
+  uf_prot_alias_max_ = std::max<uint64_t>(
+      uf_prot_alias_max_, active_rt_scan_.protected_color_aliases.size() +
+                              active_rt_scan_.protected_depth_aliases.size());
 
   NativeCaptureSlot& cur_slot = capture_slots_[swap % 3u];
   NativeCaptureSlot& prev_slot = capture_slots_[(swap + 2u) % 3u];
   if (swap == 0u || prev_slot.swap != swap - 1u) {
+    ++uf_noprev_;
     partners_swap_[swap & 1u] = UINT32_MAX;
     StandDownAndFlushPredictionOnUiThread();
     return;
@@ -1534,12 +1691,21 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
       ++uf_nocam_;
     } else if (active_plan_.status == rex::gpu::unlocked::StandDown::kCut) {
       ++uf_cut_;
+    } else {
+      ++uf_noprev_;
     }
     StandDownAndFlushPredictionOnUiThread();
     return;
   }
   partners_swap_[swap & 1u] = swap;
 
+  // Anchor predicted slot targets to the guest 60 Hz swap timestamp so slots stay evenly
+  // distributed across [S_N, S_{N+1}] without drifting into the next tick by wake + exec CPU time.
+  const int64_t slot_anchor_ns =
+      (pred_real_swap_ns_ > 0 && pred_real_swap_ns_ <= real_submit_ns &&
+       (real_submit_ns - pred_real_swap_ns_) < kTickDurationNs)
+          ? pred_real_swap_ns_
+          : real_submit_ns;
   pred_schedule_active_ = true;
   pred_extra_count_ = allowed;
   pred_next_slot_ = 0u;
@@ -1547,11 +1713,11 @@ void Doa4NativeGraphicsDriver::PreparePredictionAfterRealPresent(int64_t real_su
   pred_tick_missed_ = 0u;
   pred_tick_busy_skips_ = 0u;
   pred_cur_swap_ = swap;
-  pred_real_anchor_ns_ = real_submit_ns;
+  pred_real_anchor_ns_ = slot_anchor_ns;
   budget_guard_.NoteSubmittedExtra(allowed);
   rex::gpu::unlocked::SetStoodDown(false);
   ++uf_made_;
-  pacer_.Arm(PredictedSlotTargetNs(real_submit_ns, 0u, allowed));
+  pacer_.Arm(PredictedSlotTargetNs(slot_anchor_ns, 0u, allowed));
 }
 
 bool Doa4NativeGraphicsDriver::BeginPresent() {
@@ -1688,7 +1854,8 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   bool ran_pending_frames = false;
   bool folded_into_cmd = false;
 
-  if ((has_guest_frames || has_orphans) && shader_format_ == ShaderFormatKind::kSpirv) {
+  if ((has_guest_frames || has_orphans) && shader_format_ == ShaderFormatKind::kSpirv &&
+      applied_unlocked_rate_ == 60) {
     // Execute single-frame Vulkan work on `cmd_` before acquiring the swapchain texture so any
     // mid-frame split remains safe before swapchain acquire, and EndPresent()'s submit runs with
     // swapchainRequested == true so VULKAN_Submit triggers performCleanups every frame.
@@ -1844,7 +2011,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
   const auto present_work_t0 = std::chrono::steady_clock::now();
 
   if ((has_guest_frames || has_orphans) && !ran_pending_frames) {
-    ExecutePendingFramesOnUiThread();
+    ExecutePendingFramesOnUiThread(applied_unlocked_rate_ != 60 && has_guest_frames);
   }
   present_swap_ordinal_ = last_executed_swap_ordinal_;
 
@@ -2058,16 +2225,7 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   }
   if (present_is_predicted_) {
     // Latency Invariant #5: predicted sub-frames never emit LagPresentMark.
-    ReleaseFence(pred_fence_);
-    pred_fence_watch_id_ = 0u;
-    pred_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
-    pred_submit_ns_ = SteadyNowNs();
-    pred_fence_observed_ = false;
-    pred_fence_extra_count_ = pred_extra_count_;
-    if (pred_fence_ != nullptr) {
-      pred_fence_watch_id_ = ++next_fence_watch_id_;
-      pacer_.WatchFence(device_, fence_signaled_polarity_, pred_fence_, pred_fence_watch_id_);
-    }
+    SDL_SubmitGPUCommandBuffer(cmd_);
     cmd_ = nullptr;
     swapchain_tex_ = nullptr;
     swap_w_ = 0;
@@ -2092,43 +2250,21 @@ void Doa4NativeGraphicsDriver::EndPresent() {
     return;
   }
 
-  const bool track_real_fence = (applied_unlocked_rate_ != 60 && present_had_real_frame_);
-  int64_t real_submit_ns = 0;
-  if (track_real_fence) {
-    ReleaseFence(real_fence_);
-  }
+  const bool run_prepare =
+      (applied_unlocked_rate_ != 60 && present_had_real_frame_ && has_active_bundle_);
   if (lag_marks_enabled_.load(std::memory_order_relaxed)) {
     rex::pace_stats::LagPresentMark mark{};
     mark.swap_index = present_swap_ordinal_;
     mark.flags = EncodeNativeLagPresentFlags(active_present_mode_);
     mark.qpc_before = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
-    if (track_real_fence) {
-      real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
-      real_submit_ns = SteadyNowNs();
-    } else {
-      SDL_SubmitGPUCommandBuffer(cmd_);
-    }
+    SDL_SubmitGPUCommandBuffer(cmd_);
     mark.qpc_after = static_cast<rex::i64>(rex::Clock::GetHostTickCount());
     std::lock_guard<std::mutex> lock(lag_marks_mutex_);
     lag_marks_.Push(mark);
   } else {
-    if (track_real_fence) {
-      real_fence_ = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd_);
-      real_submit_ns = SteadyNowNs();
-    } else {
-      SDL_SubmitGPUCommandBuffer(cmd_);
-    }
+    SDL_SubmitGPUCommandBuffer(cmd_);
   }
-  if (track_real_fence) {
-    real_fence_watch_id_ = 0u;
-    real_submit_ns_ = real_submit_ns;
-    real_fence_observed_ = false;
-    if (real_fence_ != nullptr) {
-      real_fence_watch_id_ = ++next_fence_watch_id_;
-      pacer_.WatchFence(device_, fence_signaled_polarity_, real_fence_, real_fence_watch_id_);
-    }
-  }
-  const bool run_prepare = (track_real_fence && has_active_bundle_);
+  const int64_t real_present_submit_ns = run_prepare ? SteadyNowNs() : 0;
   cmd_ = nullptr;
   swapchain_tex_ = nullptr;
   swap_w_ = 0;
@@ -2141,7 +2277,7 @@ void Doa4NativeGraphicsDriver::EndPresent() {
 
   // Latency Invariant #3: prediction preparation runs strictly after real-frame GPU submission.
   if (run_prepare) {
-    PreparePredictionAfterRealPresent(real_submit_ns);
+    PreparePredictionAfterRealPresent(real_present_submit_ns);
   }
 }
 
@@ -2483,12 +2619,17 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
     const Doa4NativeBackend::Stats stats = backend_.GetStats();
     REXLOG_INFO(
         "[doa4][NATIVE] unlocked: rate={} mode={} display_hz={:.1f} fight_ticks={} made={} "
-        "presented={} late={} busy_skip={} acq_skip={} cut={} nocam={} vsync_sd={} rb_cancels={} "
-        "skips={} stall_bumps={} late_bumps={} rb_bumps={} pred_exec={}",
+        "presented={} late={} busy_skip={} acq_skip={} cut={} nocam={} noprev={} vsync_sd={} "
+        "rb_cancels={} skips={} stall_bumps={} late_bumps={} rb_bumps={} cap={} "
+        "real_ms={:.2f} pred_gpu_ms={:.2f} pred_cpu_ms={:.2f} prot_off={} prot_alias={} "
+        "pred_exec={}",
         applied_unlocked_rate_, PresentModeName(active_present_mode_), display_hz_, uf_fight_ticks_,
         uf_made_, uf_presented_, uf_late_, uf_busy_skip_, uf_acq_skip_, uf_cut_, uf_nocam_,
-        uf_vsync_sd_, uf_rb_cancels_, budget_guard_.skips(), budget_guard_.stall_bumps(),
-        budget_guard_.late_bumps(), budget_guard_.rollback_bumps(), stats.pred_frames_executed);
+        uf_noprev_, uf_vsync_sd_, uf_rb_cancels_, budget_guard_.skips(),
+        budget_guard_.stall_bumps(), budget_guard_.late_bumps(), budget_guard_.rollback_bumps(),
+        budget_guard_.max_extra_cap(), budget_guard_.real_est_ms(), budget_guard_.pred_est_ms(),
+        budget_guard_.pred_cpu_est_ms(), uf_prot_offscreen_max_, uf_prot_alias_max_,
+        stats.pred_frames_executed);
     REXLOG_INFO(
         "[doa4][NATIVE] shutdown stats: frames={} draws={} yuv_draws={} draws_3d={} textures={} "
         "textures_unique={} tex_failed_cap={} tex_failed_gpu={} resolves={} depth_resolves={} "

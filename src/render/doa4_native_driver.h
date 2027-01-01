@@ -1,6 +1,7 @@
 // DOA4 native SDL_GPU graphics driver (Phase 1C 2D/3D backend + ImGui overlay backend).
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <memory>
@@ -234,24 +235,52 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
 
   class NativeSubtickPacer {
    public:
+    static constexpr uint32_t kWatchReal = 0u;
+    static constexpr uint32_t kWatchPred = 1u;
+    static constexpr uint32_t kWatchSlotCount = 2u;
+
     explicit NativeSubtickPacer(Doa4NativeGraphicsDriver* owner) noexcept : owner_(owner) {}
-    ~NativeSubtickPacer() { Stop(); }
+    ~NativeSubtickPacer() {
+      Stop();
+      DestroyWin32WaitHandles();
+    }
 
     NativeSubtickPacer(const NativeSubtickPacer&) = delete;
     NativeSubtickPacer& operator=(const NativeSubtickPacer&) = delete;
 
     void Arm(int64_t target_ns);
     void Disarm() noexcept;
-    void WatchFence(SDL_GPUDevice* device,
+    void WatchFence(uint32_t slot,
+                    SDL_GPUDevice* device,
                     bool signaled_polarity,
                     SDL_GPUFence* fence,
                     uint64_t watch_id);
     void ClearWatchFence(SDL_GPUFence* fence) noexcept;
-    bool TakeWatchDoneNs(uint64_t watch_id, int64_t& out_done_ns) noexcept;
+    bool TakeWatchDoneNs(uint32_t slot, uint64_t watch_id, int64_t& out_done_ns) noexcept;
     void Stop() noexcept;
     void ResetForStart() noexcept;
 
    private:
+    struct WatchSlot {
+      SDL_GPUDevice* device = nullptr;
+      bool polarity = true;
+      SDL_GPUFence* fence = nullptr;
+      uint64_t id = 0u;
+      bool done = false;
+      int64_t done_ns = 0;
+    };
+
+    bool AnyWatchActiveLocked() const noexcept {
+      for (const WatchSlot& w : watches_) {
+        if (w.fence != nullptr) {
+          return true;
+        }
+      }
+      return false;
+    }
+    void SignalWakeLocked(bool broadcast = false) noexcept;
+    void EnsureWin32WaitHandlesLocked() noexcept;
+    void DestroyWin32WaitHandles() noexcept;
     void RunLoop();
 
     Doa4NativeGraphicsDriver* owner_ = nullptr;
@@ -261,17 +290,17 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
     bool stopping_ = false;
     bool armed_ = false;
     int64_t target_ns_ = 0;
-    SDL_GPUDevice* watch_device_ = nullptr;
-    bool watch_polarity_ = true;
-    SDL_GPUFence* watch_fence_ = nullptr;
-    uint64_t watch_id_ = 0u;
-    bool watch_done_ = false;
-    int64_t watch_done_ns_ = 0;
+    std::array<WatchSlot, kWatchSlotCount> watches_{};
+#if defined(_WIN32)
+    void* win_wake_event_ = nullptr;
+    void* win_hr_timer_ = nullptr;
+#endif
   };
 
   bool DispatchCaptureRequest(const std::shared_ptr<PendingCapture>& req);
-  void ExecuteDrainedFramesOnUiThread(std::vector<PendingNativeFrame>& local_frames);
-  void ExecutePendingFramesOnUiThread();
+  void ExecuteDrainedFramesOnUiThread(std::vector<PendingNativeFrame>& local_frames,
+                                      bool track_real_fence = false);
+  void ExecutePendingFramesOnUiThread(bool track_real_fence = false);
   void DrainOrphanEvictionsOnUiThread();
   void ServicePendingCaptureOnUiThread();
   void BindOrRefreshAnisoOverride();
@@ -395,6 +424,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool pred_fence_observed_ = false;
   uint32_t pred_fence_extra_count_ = 1u;
   double pred_fence_cpu_ms_ = 0.0;
+  bool pred_fence_allocated_scratch_ = false;
   bool present_is_predicted_ = false;
   bool present_had_real_frame_ = false;
   bool last_present_was_predicted_ = false;
@@ -406,8 +436,11 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   uint64_t uf_acq_skip_ = 0u;
   uint64_t uf_cut_ = 0u;
   uint64_t uf_nocam_ = 0u;
+  uint64_t uf_noprev_ = 0u;
   uint64_t uf_vsync_sd_ = 0u;
   uint64_t uf_rb_cancels_ = 0u;
+  uint64_t uf_prot_offscreen_max_ = 0u;
+  uint64_t uf_prot_alias_max_ = 0u;
   NativeSubtickPacer pacer_{this};
   std::atomic<rex::u64> detached_tex_failed_cap_{0};
   std::atomic<uint64_t> watch_arms_{0};

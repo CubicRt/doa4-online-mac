@@ -41,6 +41,7 @@ using doa4::native_render::kNativeDrawStepThreshold;
 using doa4::native_render::kNextTickGuardMs;
 using doa4::native_render::kNextTickGuardNs;
 using doa4::native_render::kPredXenosRegIndices;
+using doa4::native_render::kSlotGpuGuardNs;
 using doa4::native_render::kTickDurationNs;
 using doa4::native_render::Native3DFrameData;
 using doa4::native_render::NativeBudgetConfig;
@@ -500,7 +501,7 @@ void TestAnalyzeFrameStatefulRts() {
     CHECK(!scan.has_persistent_offscreen_load);
   }
 
-  // 5a) Offscreen RT 0x5000 drawn before any clear -> has_persistent_offscreen_load == true.
+  // 5a) Offscreen RT 0x5000 drawn before any clear -> protected_offscreen_rts contains 0x5000.
   {
     NativeFrameBundle b{};
     NativeStatefulRtScan scan{};
@@ -514,9 +515,11 @@ void TestAnalyzeFrameStatefulRts() {
     b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw2D, 0u});
     AnalyzeFrameStatefulRts(b, scan);
     CHECK(scan.has_persistent_offscreen_load == true);
+    CHECK(scan.IsOffscreenRtProtected(0x5000u) == true);
+    CHECK(scan.protected_offscreen_rts.size() == 1u);
   }
 
-  // 5b) Offscreen RT 0x5000 cleared before drawing -> has_persistent_offscreen_load == false.
+  // 5b) Offscreen RT 0x5000 cleared before drawing -> NOT protected.
   {
     NativeFrameBundle b{};
     NativeStatefulRtScan scan{};
@@ -530,10 +533,58 @@ void TestAnalyzeFrameStatefulRts() {
     clr.flags = 0x0Fu;
     b.cmds.clears.push_back(clr);
     b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kClear, 0u});
-    b.d3d.draws_3d.push_back(Draw3DCmd{});
+    Draw3DCmd d3{};
+    d3.ps_handle = 0x1111u;
+    b.d3d.draws_3d.push_back(d3);
     b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, 0u});
     AnalyzeFrameStatefulRts(b, scan);
     CHECK(scan.has_persistent_offscreen_load == false);
+    CHECK(scan.IsOffscreenRtProtected(0x5000u) == false);
+  }
+
+  // 5c) Depth-only 3D draw (ps_handle == 0) or color-masked draw (write_mask == 0) or
+  // cull_mode == 3 on offscreen RT does NOT flag the offscreen color RT as protected;
+  // partial-rect color clear or color-writing 3D draw DOES protect it.
+  {
+    NativeFrameBundle b{};
+    NativeStatefulRtScan scan{};
+    SetRenderTargetCmd rt{};
+    rt.rt_guest_addr = 0x6000u;
+    rt.is_main_rt = false;
+    rt.has_color_target = true;
+    b.cmds.set_rts.push_back(rt);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kSetRt, 0u});
+
+    Draw3DCmd depth_only{};
+    depth_only.ps_handle = 0u;
+    b.d3d.draws_3d.push_back(depth_only);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, 0u});
+
+    Draw3DCmd masked{};
+    masked.ps_handle = 0x2222u;
+    masked.blend_key.write_mask = 0u;
+    b.d3d.draws_3d.push_back(masked);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, 1u});
+
+    Draw3DCmd culled{};
+    culled.ps_handle = 0x2222u;
+    culled.raster_key.cull_mode = 3u;
+    b.d3d.draws_3d.push_back(culled);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kDraw3D, 2u});
+
+    AnalyzeFrameStatefulRts(b, scan);
+    CHECK(scan.has_persistent_offscreen_load == false);
+    CHECK(scan.IsOffscreenRtProtected(0x6000u) == false);
+
+    // Partial-rect color clear without prior full clear protects 0x6000.
+    ClearCmd partial_clr{};
+    partial_clr.flags = 0x0Fu;
+    partial_clr.has_rect = true;
+    b.cmds.clears.push_back(partial_clr);
+    b.cmds.order.push_back(NativeCmdEntry{NativeCmdType::kClear, 0u});
+    AnalyzeFrameStatefulRts(b, scan);
+    CHECK(scan.has_persistent_offscreen_load == true);
+    CHECK(scan.IsOffscreenRtProtected(0x6000u) == true);
   }
 }
 
@@ -598,20 +649,47 @@ void TestDecidePredictedSlotActionLatencyInvariants() {
     in.rollback_cancelled = true;
     CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPreemptedByReal);
   }
-  // Pre-tick guard boundary: exact fit passes, +1 ns cancels.
+  // Pre-tick guard boundaries:
+  // (a) GPU finish guard: exact fit at kTickDurationNs - kSlotGpuGuardNs - est_total passes, +1 ns cancels.
   {
     NativeSlotEvalInput in = base_in();
-    in.est_pred_total_ns = 2000000LL;
-    in.now_ns = swap_ns + kTickDurationNs - kNextTickGuardNs - in.est_pred_total_ns;
+    in.est_pred_total_ns = 3000000LL;
+    in.est_pred_cpu_ns = 1000000LL;
+    in.now_ns = swap_ns + kTickDurationNs - kSlotGpuGuardNs - in.est_pred_total_ns;
     in.slot_latest_ns = in.now_ns + 1000000LL;
     CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
     in.now_ns += 1LL;
     CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
   }
-  // Overflow-safe extreme estimate cancels instead of wrapping signed int64.
+  // (b) UI-thread idle guard: exact fit at kTickDurationNs - kNextTickGuardNs - est_cpu passes, +1 ns cancels.
+  {
+    NativeSlotEvalInput in = base_in();
+    in.est_pred_total_ns = 1500000LL;
+    in.est_pred_cpu_ns = 1200000LL;
+    in.now_ns = swap_ns + kTickDurationNs - kNextTickGuardNs - in.est_pred_cpu_ns;
+    in.slot_latest_ns = in.now_ns + 1000000LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
+    in.now_ns += 1LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
+  }
+  // (c) 240 FPS Slot 2 (+12.50 ms) with realistic dGPU cost (0.94 ms CPU, 2.66 ms total) passes cleanly.
+  {
+    NativeSlotEvalInput in{};
+    in.real_swap_ns = swap_ns;
+    in.slot_target_ns = PredictedSlotTargetNs(swap_ns, 2u, 3u);
+    in.slot_latest_ns = PredictedSlotLatestNs(swap_ns, 2u, 3u);
+    in.now_ns = in.slot_target_ns;
+    in.est_pred_cpu_ns = 940000LL;
+    in.est_pred_total_ns = 2660000LL;
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kPresentNow);
+  }
+  // Overflow-safe extreme estimates cancel instead of wrapping signed int64.
   {
     NativeSlotEvalInput in = base_in();
     in.est_pred_total_ns = std::numeric_limits<int64_t>::max();
+    CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
+    in.est_pred_total_ns = 1000000LL;
+    in.est_pred_cpu_ns = std::numeric_limits<int64_t>::max();
     CHECK(DecidePredictedSlotAction(in) == NativeSlotDecision::kCancelPastGuard);
   }
   // 1-deep fence gate: previous predicted fence still pending skips immediately.
@@ -692,7 +770,7 @@ void TestNativeBudgetGuardRampAndStepDown() {
   {
     NativeBudgetGuard g;
     g.ObserveRealFrame(0.0, 9.0);
-    g.ObservePredFrame(0.0, 8.0, 1u);
+    g.ObservePredFrame(0.0, 6.0, 1u);
     CHECK(g.AllowedExtraPasses(3u) == 0u);
     // Drop real to 4.0 ms; should leave headroom to run again.
     for (int i = 0; i < 40; ++i) {
@@ -700,19 +778,32 @@ void TestNativeBudgetGuardRampAndStepDown() {
     }
     CHECK(g.AllowedExtraPasses(3u) >= 1u);
 
-    // Explicit periodic probe check: keep pred_est above avail_one across 59 skips so only probe fires at 60.
+    // Slot-0 guard alignment: a transient 9.5 ms pred_est_ms_ with fast real_est_ms_ (3.0 ms)
+    // must NOT schedule a 1-pass tick that DecidePredictedSlotAction would deterministically
+    // cancel as kCancelPastGuard (8.33 + 9.5 > 16.17). Once probe_interval skips elapse, the
+    // recovery probe fires and NoteSubmittedExtra resets stale pred_est_ms_ so the probe can run.
     NativeBudgetGuard gp;
     NativeBudgetConfig cfg{};
     cfg.probe_interval = 60u;
     gp = NativeBudgetGuard(cfg);
-    gp.ObserveRealFrame(0.0, 5.5);  // avail_one = 16.667 - 0.8 - 2.0 - 5.5 = 8.367 ms (>= 1.5)
-    gp.ObservePredFrame(0.0, 16.0, 1u);  // 16.0 * 0.99^60 = 8.755 > 8.367
+    gp.ObserveRealFrame(0.0, 3.0);
+    gp.ObservePredFrame(0.0, 16.0, 1u);  // 16.0 * 0.99^60 = 8.755 > slot0_fit_ms (7.833)
     for (uint32_t i = 0u; i < 60u; ++i) {
       CHECK(gp.AllowedExtraPasses(3u) == 0u);
       gp.NoteSkipped();
     }
     CHECK(gp.skips() == 60u);
     CHECK(gp.AllowedExtraPasses(3u) == 1u);
+    gp.NoteSubmittedExtra(1u);
+    CHECK(gp.EstimatedPredTotalMs() <= 3.0);
+    // Cold scratch-RT frame exclusion: negative pred_cpu_ms skips CPU EWMA while still observing GPU.
+    NativeBudgetGuard gc;
+    gc.ObserveRealFrame(1.0, 0.5);
+    gc.ObservePredFrame(-1.0, 0.6, 1u);
+    CHECK(std::fabs(gc.pred_est_ms() - 0.6) < 1e-6);
+    CHECK(gc.pred_cpu_est_ms() == 0.0);
+    gc.ObservePredFrame(1.2, 0.5, 3u);
+    CHECK(std::fabs(gc.pred_cpu_est_ms() - 1.2) < 1e-6);
   }
 
   // 4) Sustained misses in 16-tick window step down 5->4->3->2->1, plus single-pass late cooldown.
