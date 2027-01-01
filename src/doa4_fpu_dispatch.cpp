@@ -30,6 +30,12 @@
 #define DOA4_FPU_CC
 #endif
 
+#if defined(__clang__) && DOA4_FPU_X86_64
+#define DOA4_FPU_MUSTTAIL [[clang::musttail]]
+#else
+#define DOA4_FPU_MUSTTAIL
+#endif
+
 #if DOA4_FPU_X86_64
 namespace doa4::fpu_v2 {
 f64 DOA4_FPU_CC ScalarRecip(f64 x) noexcept;
@@ -285,37 +291,37 @@ const char* CurrentModeName() noexcept { return IsExact() ? "exact" : "fast"; }
 namespace rex::ppc {
 
 f64 DOA4_FPU_CC ReciprocalEstimate(f64 x) noexcept {
-  [[clang::musttail]] return g_tbl.scalar_recip.load(std::memory_order_relaxed)(x);
+  DOA4_FPU_MUSTTAIL return g_tbl.scalar_recip.load(std::memory_order_relaxed)(x);
 }
 f64 DOA4_FPU_CC ReciprocalSqrtEstimate(f64 x) noexcept {
-  [[clang::musttail]] return g_tbl.scalar_rsqrt.load(std::memory_order_relaxed)(x);
+  DOA4_FPU_MUSTTAIL return g_tbl.scalar_rsqrt.load(std::memory_order_relaxed)(x);
 }
 
 namespace simd {
 
 simde__m128 DOA4_FPU_CC ReciprocalEstimate(simde__m128 v, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.vec_recip.load(std::memory_order_relaxed)(v, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.vec_recip.load(std::memory_order_relaxed)(v, nj);
 }
 simde__m128 DOA4_FPU_CC ReciprocalSqrtEstimate(simde__m128 v, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.vec_rsqrt.load(std::memory_order_relaxed)(v, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.vec_rsqrt.load(std::memory_order_relaxed)(v, nj);
 }
 simde__m128 DOA4_FPU_CC Log2Estimate(simde__m128 v, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.vec_log2.load(std::memory_order_relaxed)(v, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.vec_log2.load(std::memory_order_relaxed)(v, nj);
 }
 simde__m128 DOA4_FPU_CC Exp2Estimate(simde__m128 v, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.vec_exp2.load(std::memory_order_relaxed)(v, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.vec_exp2.load(std::memory_order_relaxed)(v, nj);
 }
 simde__m128 DOA4_FPU_CC DotProduct3(simde__m128 a, simde__m128 b, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.dot3.load(std::memory_order_relaxed)(a, b, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.dot3.load(std::memory_order_relaxed)(a, b, nj);
 }
 simde__m128 DOA4_FPU_CC DotProduct4(simde__m128 a, simde__m128 b, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.dot4.load(std::memory_order_relaxed)(a, b, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.dot4.load(std::memory_order_relaxed)(a, b, nj);
 }
 simde__m128 DOA4_FPU_CC MultiplyAdd(simde__m128 a, simde__m128 b, simde__m128 c, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.madd.load(std::memory_order_relaxed)(a, b, c, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.madd.load(std::memory_order_relaxed)(a, b, c, nj);
 }
 simde__m128 DOA4_FPU_CC NegativeMultiplySubtract(simde__m128 a, simde__m128 b, simde__m128 c, bool nj) noexcept {
-  [[clang::musttail]] return g_tbl.nmsub.load(std::memory_order_relaxed)(a, b, c, nj);
+  DOA4_FPU_MUSTTAIL return g_tbl.nmsub.load(std::memory_order_relaxed)(a, b, c, nj);
 }
 
 }  // namespace simd

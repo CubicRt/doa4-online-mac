@@ -507,7 +507,7 @@ target_link_libraries(dead_or_alive_4_common PRIVATE rex::apu)
 # Runtime-switchable FPU/VMX dispatch (Option 1: kFast by default for PC-PC rollback; bit-exact Xbox 360
 # helpers activated on Xbox 360 crossplay room entry). Keeps universal x86-64-v2 compatibility + tiny size.
 set(DOA4_FPU_DISPATCH_SOURCES src/doa4_fpu_dispatch.cpp)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "(^|;)arm64(;|$)"))
     list(APPEND DOA4_FPU_DISPATCH_SOURCES src/doa4_fpu_v2.cpp src/doa4_fpu_v3.cpp)
 else()
     list(APPEND DOA4_FPU_DISPATCH_SOURCES src/doa4_fpu_arm64.cpp)
@@ -519,7 +519,7 @@ target_compile_options(doa4_fpu_dispatch PRIVATE -ffp-contract=off -fno-math-err
 if(WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(doa4_fpu_dispatch PRIVATE -fno-async-exceptions)
 endif()
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES STREQUAL "arm64"))
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64|x64)$" AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$" AND NOT (APPLE AND CMAKE_OSX_ARCHITECTURES MATCHES "(^|;)arm64(;|$)"))
     set_source_files_properties(src/doa4_fpu_v3.cpp PROPERTIES COMPILE_OPTIONS "-march=x86-64-v3")
 endif()
 foreach(_doa4_fpu_t dead_or_alive_4_recompiled dead_or_alive_4_common dead_or_alive_4)
