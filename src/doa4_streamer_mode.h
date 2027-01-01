@@ -23,7 +23,7 @@
 //   SndBgmSourceManager::cs         = +0x260 (608, 28-byte RTL_CRITICAL_SECTION)
 //   SndBgmSource::inUse             = +0x08 (manager + 0x10)
 //   SndBgmSource::volume            = +0x14 (manager + 0x1C)
-//   SndBgmSource::voice             = +0x84 (manager + 0x8C)
+//   SndBgmSource::cue               = +0x84 (manager + 0x8C; XactCue* checked != 0 in sub_82771650)
 //   SndBgmSource::cueId             = +0x8C (manager + 0x94)
 //
 // Header-only, zero SDK/OS/ImGui dependencies; host-tested by tests/host/streamer_mode_host_test.cpp.

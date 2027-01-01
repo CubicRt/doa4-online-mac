@@ -4900,6 +4900,9 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       PublishRpoLocalCatalog();
     };
     host.on_random_select_accessories_toggled = [this] { PublishRpoLocalCatalog(); };
+    host.on_streamer_mode_toggled = [this](bool on) {
+      if (jukebox_runtime_) jukebox_runtime_->SetStreamerMode(on);
+    };
     host.patcher = &patcher_;
     host.protect = protect_;
     host.suits_summary = suits_status_.Summary();

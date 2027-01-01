@@ -20,6 +20,7 @@
 #include "doa4_jukebox_runtime.h"
 #include "doa4_music_mute.h"
 #include "doa4_doa2u_stages.h"
+#include "doa4_streamer_mode.h"
 
 #include <bit>
 #include <cmath>
@@ -32,6 +33,7 @@
 #include "generated/default/dead_or_alive_4_funcs.h"
 
 REXCVAR_DECLARE(bool, doa4_mute_music);
+REXCVAR_DECLARE(bool, doa4_streamer_mode);
 
 extern "C" {
 REX_EXTERN(__imp__RtlEnterCriticalSection);
@@ -64,8 +66,57 @@ bool ShouldMuteGuestBgm() noexcept {
 REX_HOOK_RAW(sub_82771650) {
   if (const auto volume = doa4::music_mute::EffectsVolume(base)) doa4::doa2u_stages::SetHostSeVolume(*volume);
   doa4::jukebox::SetGuestBgmVolume(ReadGuestBgmVolume(base));
-  doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
-  __imp__sub_82771650(ctx, base);
+  auto map = [base](uint32_t addr, uint32_t size, bool write) -> uint8_t* {
+    if (!base || !doa4::streamer_mode::detail::ValidRange(addr, size, doa4::streamer_mode::kGuestFlatEnd) ||
+        !doa4::sdk::IsGuestMapped(addr, size, write)) {
+      return nullptr;
+    }
+    return rex::memory::GuestPtr(base, addr);
+  };
+  const std::optional<uint32_t> bgm_manager =
+      REXCVAR_GET(doa4_streamer_mode)
+          ? doa4::streamer_mode::ResolveBgmSourceManagerMapped(ctx.r3.u32, map)
+          : std::nullopt;
+  auto enter_bgm_cs = [&](uint32_t manager) {
+    const uint64_t saved_r3 = ctx.r3.u64;
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = manager + doa4::streamer_mode::kBgmManagerCsOff;
+    __imp__RtlEnterCriticalSection(ctx, base);
+    ctx.r3.u64 = saved_r3;
+    ctx.lr = saved_lr;
+  };
+  auto leave_bgm_cs = [&](uint32_t manager) {
+    const uint64_t saved_r3 = ctx.r3.u64;
+    const uint64_t saved_lr = ctx.lr;
+    ctx.r3.u64 = manager + doa4::streamer_mode::kBgmManagerCsOff;
+    __imp__RtlLeaveCriticalSection(ctx, base);
+    ctx.r3.u64 = saved_r3;
+    ctx.lr = saved_lr;
+  };
+  doa4::streamer_mode::BgmSourceSilencer streamer_silencer;
+  bool hold_bgm_cs = false;
+  if (bgm_manager) {
+    enter_bgm_cs(*bgm_manager);
+    if (streamer_silencer.ApplyMapped(*bgm_manager, map) > 0u) {
+      // sub_82771650 copies bgmSources->criticalSection by value onto its stack before calling
+      // RtlEnter/LeaveCriticalSection. Keeping recursion_count >= 2 while held ensures its
+      // stack-copied RtlLeaveCriticalSection always takes the (--recursion_count != 0) early
+      // return and never calls KeSetEvent on a stack address if another thread contends.
+      enter_bgm_cs(*bgm_manager);
+      hold_bgm_cs = true;
+    } else {
+      leave_bgm_cs(*bgm_manager);
+    }
+  }
+  {
+    doa4::music_mute::ScopedBgmMute mute(base, ShouldMuteGuestBgm());
+    __imp__sub_82771650(ctx, base);
+  }
+  if (hold_bgm_cs) {
+    streamer_silencer.RestoreMapped(map);
+    leave_bgm_cs(*bgm_manager);
+    leave_bgm_cs(*bgm_manager);
+  }
 }
 
 REX_HOOK_RAW(sub_827723A0) {

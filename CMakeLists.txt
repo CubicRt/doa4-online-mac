@@ -101,6 +101,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_age_sync.cpp
     src/doa4_age_sync_hooks.cpp
     src/doa4_music_mute_hooks.cpp
+    src/doa4_streamer_mode_hooks.cpp
     src/doa4_audio_guard_hooks.cpp
     src/doa4_title_word.cpp
     src/doa4_button_prompts.cpp
