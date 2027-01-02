@@ -56,12 +56,14 @@ shasum ../xex/DOA4/default.xex
 ```
 
 Build the standalone SDK code generator first; the game itself cannot be
-configured until its generated sources exist:
+configured until its generated sources exist. Select the Vulkan loader dylib
+explicitly so SDK install rules do not mistake the framework for a file:
 
 ```sh
 cmake -S out/sdk-source/rexglue-sdk -B out/build/mac-codegen -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DREXGLUE_BUILD_TESTS=OFF
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DREXGLUE_BUILD_TESTS=OFF \
+  -DVulkan_LIBRARY="$VULKAN_SDK/lib/libvulkan.dylib"
 cmake --build out/build/mac-codegen --target rexglue
 out/sdk-source/rexglue-sdk/out/mac-arm64/rexglue codegen dead_or_alive_4_manifest.toml
 ```
