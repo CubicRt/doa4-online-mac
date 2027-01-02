@@ -29,7 +29,7 @@ checkout_pin https://github.com/xenios-jp/metal-shader-converter.git 2bbd3665b01
 
 # Build only the native DXIL conversion target, without SPIR-V or LLVM tools (reusing cache when restored).
 if [[ ! -f "$sdk/DirectXShaderCompiler/build_dxilconv_macos/lib/libdxilconv.dylib" ]]; then
-    checkout_pin https://github.com/bourbonicfisky/DirectXShaderCompiler.git 664855f893862e9b01ec25891ce1eed3eca1cde5 "$sdk/DirectXShaderCompiler"
+    checkout_pin https://github.com/xenios-jp/DirectXShaderCompiler.git 664855f893862e9b01ec25891ce1eed3eca1cde5 "$sdk/DirectXShaderCompiler"
     cmake -S "$sdk/DirectXShaderCompiler" -B "$sdk/DirectXShaderCompiler/build_dxilconv_macos" -G Ninja \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3 \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CXX_STANDARD=17 \
