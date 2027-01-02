@@ -3402,6 +3402,7 @@ uint8_t PeerRollbackWindow(uint32_t number) {
 }
 
 bool PeerSupportsSuggestions(uint32_t number) {
+  if (g_current_room_crossplay.load(std::memory_order_acquire)) return false;
   std::lock_guard<std::mutex> l(g_peer_rb_mu);
   const auto it = g_peer_rb_flags.find(number);
   return it != g_peer_rb_flags.end() && (it->second & rb_core::kRbCapFlagSuggestions) != 0u;

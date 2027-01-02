@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.53 (2027-01-01)
+
+### Added
+- **Native SDL3 GPU renderer (`doa4_native`, new default):** Lightweight native renderer targeting D3D12/Vulkan on Windows, Vulkan on Linux/SteamOS, and native Metal (via vendored SPIRV-Cross MSL 2.2) on macOS Apple Silicon, with lower input latency, iGPU/low-spec compatibility, native-aspect 21:9/32:9 ultrawide with live reflection and shadow scaling, unlocked FPS (>60 FPS) with live **Esc -> Video** switching, and boot-time background Tier 2 shader pipeline prewarm. Legacy Xenos backends remain selectable in **Esc -> Game -> Video**.
+- **Xbox 360 crossplay (DOA ONLINE):** Toggle **Xbox 360 Crossplay** in **Create Lobby** (or join a crossplay lobby from the lobby list) to play DOA ONLINE matches against modded Xbox 360 consoles (`d4ro_360`). Crossplay rooms automatically switch FPU/SIMD math to bit-exact Xbox 360 mode while in the room (leaving fast PC math and 8-frame rollback untouched for PC-to-PC lobbies), run delay-based lockstep with retail characters/costumes and all 17 retail stages, settle matches unranked while awarding Zack Cash, and support Tag mode and host migration.
+- **Streamer Mode (`Esc -> Extras`):** Filters licensed Aerosmith tracks across menus, fights, and the Jukebox.
+- **Sub-frame rollback input suggestions (`0xFFB5`) & online scene pacing:** Reduces rollback corrections in PC-to-PC rollback matches with advisory mid-frame input suggestions and adds smoother online frame/scene pacing (`PaceLeadTracker`).
+- **Outdated costume import notice:** Checks at startup for outdated DOA2U/DOAX2 costume imports and shows a title notice (toggleable in **Esc -> Extras**).
+- **Software renderer warning:** Detects CPU/software graphics adapters at startup and displays a visible warning.
+- **External mod signal (`doa4mods` compatibility):** Exposes an online-state signal so external plugins stay inactive during DOA ONLINE sessions.
+
+### Fixed
+- **Survival Single KO:** Fixed opponents vanishing and reload hitches after a KO in Survival Single.
+- **DOA2U stage transitions:** Eliminated the Frame-1 gull flash on The Island and the stage-confirm camera snap on The Aquarium.
+- **DOAX2 mirror portrait previews:** Fixed DOAX2 swimsuit portrait previews inheriting the already-taken variant on mirror picks.
+- **Linux filesystem compatibility:** Added a fallback when `renameat2(RENAME_NOREPLACE)` is unsupported by the host filesystem.
+
 ## 0.4.52 (2026-12-31)
 
 > **Note:** Please re-import your **DOA2U** and **DOAX2** costumes (**Esc -> Extras -> Import again...**) for the most up-to-date costumes and fixes.
