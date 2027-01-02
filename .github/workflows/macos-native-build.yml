@@ -56,6 +56,7 @@ jobs:
           git clone --filter=blob:none "$repo" rexglue-sdk
           git -C rexglue-sdk checkout "$commit"
           git -C rexglue-sdk submodule update --init --recursive
+          git -C rexglue-sdk apply "$GITHUB_WORKSPACE/doa4-recomp/patches/rexglue-b6fa242d-macos-native-compat.patch"
       - name: Install build deps and Vulkan SDK
         env:
           VULKAN_SDK_VERSION: "1.4.363.1"
