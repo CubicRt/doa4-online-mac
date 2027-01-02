@@ -111,7 +111,7 @@ std::optional<int16_t> ComputeShiftedLobbyTimerY(uint8_t game_mode, bool streak_
 }
 
 RulesCardLayout ComputeRulesCardLayout(const Rules& rules, bool streak_text_visible, bool alpha152,
-                                       bool doa2u_stages) {
+                                       bool doa2u_stages, bool crossplay) {
   const uint8_t mode = std::min<uint8_t>(rules.game_mode, kMaxGameMode);
   const bool force_single = (mode == 2u || mode == 3u);
   const uint8_t battle = force_single ? uint8_t{0} : std::min<uint8_t>(rules.battle_type, kMaxBattleType);
@@ -120,9 +120,10 @@ RulesCardLayout ComputeRulesCardLayout(const Rules& rules, bool streak_text_visi
   const uint8_t life = std::min<uint8_t>(rules.life_gauge, kMaxLifeGauge);
   const uint8_t life_filled = static_cast<uint8_t>(life + 1u);
   const uint8_t time_idx = std::min<uint8_t>(rules.time_limit, kMaxTimeLimit);
-  const bool show_alpha = alpha152 || rules.alpha152;
-  const bool show_doa2u = doa2u_stages || rules.doa2u_stages;
-  const bool show_indicator = show_alpha || show_doa2u;
+  const bool show_cp = crossplay || rules.crossplay;
+  const bool show_alpha = !show_cp && (alpha152 || rules.alpha152);
+  const bool show_doa2u = !show_cp && (doa2u_stages || rules.doa2u_stages);
+  const bool show_indicator = show_cp || show_alpha || show_doa2u;
 
   float base_cy = kPanelCyDefault;
   if (mode == 4u) {
@@ -178,6 +179,7 @@ RulesCardLayout ComputeRulesCardLayout(const Rules& rules, bool streak_text_visi
   if (show_indicator) {
     lay.show_alpha152 = show_alpha;
     lay.show_doa2u_stages = show_doa2u;
+    lay.show_crossplay = show_cp;
     lay.alpha152_text = {kLabelX, row3_y + kAlphaRowStepY, kIndicatorTextMaxW, kLabelScale, 0x10u};
   }
 

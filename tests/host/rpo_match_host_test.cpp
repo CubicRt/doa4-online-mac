@@ -4173,6 +4173,14 @@ int main() {
       CHECK(q.ShouldRetryBeforeStep(t, false, true, false, 1, 1, kMe, kLeader) == Act::kNone);
     }
   }
+  {
+    // Crossplay input-bubble gate (sub_8242F558): active for PC <-> PC fight scenes only, off for crossplay.
+    CHECK(mt::ShouldRemoveInputBubble(true, false, 4u));
+    CHECK(!mt::ShouldRemoveInputBubble(true, true, 4u));
+    CHECK(!mt::ShouldRemoveInputBubble(false, false, 4u));
+    CHECK(!mt::ShouldRemoveInputBubble(true, false, 3u));
+    CHECK(!mt::ShouldRemoveInputBubble(true, false, 0u));
+  }
   std::printf("%s: %d checks, %d failures\n", g_failures ? "FAILED" : "PASSED", g_checks, g_failures);
   return g_failures ? 1 : 0;
 }

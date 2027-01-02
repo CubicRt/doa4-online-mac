@@ -358,8 +358,16 @@ void TestComputeRulesCardLayout() {
         r_both.doa2u_stages = true;
         const auto lay_field = lr::ComputeRulesCardLayout(r_both, streak, true, false);
         Check(lay_field.show_alpha152 && lay_field.show_doa2u_stages, "rules.doa2u_stages enables indicator");
+
+        const auto lay_cp = lr::ComputeRulesCardLayout(base, streak, false, false, true);
+        CheckLayoutBounds(lay_cp, "crossplay fits within kMaxBottomY");
+        Check(lay_cp.show_crossplay && !lay_cp.show_alpha152 && !lay_cp.show_doa2u_stages,
+              "crossplay sets show_crossplay exclusively");
+        Check(std::abs(lay_cp.panel_h - lay_alpha.panel_h) < 0.01f,
+              "crossplay reuses single indicator row height");
       }
     }
+    Check(std::string(lr::kCrossplayIndicatorText) == "Xbox 360 Crossplay (Delay)", "crossplay indicator copy");
   }
 }
 

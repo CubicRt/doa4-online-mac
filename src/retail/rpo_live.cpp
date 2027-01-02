@@ -138,8 +138,19 @@ std::function<ConnType(uint32_t, uint16_t)>& ConnDetectSeamFn() {
 std::atomic<uint16_t> g_create_max_ping{0};
 std::atomic<bool> g_create_alpha152{false};
 std::atomic<bool> g_create_doa2u_stages{false};
+std::atomic<bool> g_create_crossplay{false};
+std::atomic<bool> g_current_room_crossplay{false};
 std::atomic<bool> g_room_has_shared_doa2u_stages{false};
 std::atomic<bool> g_suppress_stats_write{false};
+
+std::mutex& CrossplayCbMu() {
+  static std::mutex* m = new std::mutex;
+  return *m;
+}
+std::function<void(bool)>& CrossplayCb() {
+  static std::function<void(bool)>* f = new std::function<void(bool)>;
+  return *f;
+}
 
 std::vector<wire::StageEntry> ToWireStages(const std::vector<doa4::doa2u_stages::StageDigest>& stages) {
   std::vector<wire::StageEntry> out;
@@ -909,6 +920,7 @@ void ResetForTest() {
   g_create_max_ping.store(0, std::memory_order_relaxed);
   g_create_alpha152.store(false, std::memory_order_relaxed);
   g_create_doa2u_stages.store(false, std::memory_order_relaxed);
+  g_create_crossplay.store(false, std::memory_order_relaxed);
   g_suppress_stats_write.store(false, std::memory_order_release);
   p.log = nullptr;
   p.notices_asked.store(0);
@@ -1158,6 +1170,9 @@ struct Rooms {
   bool current_room_alpha152 = false;
   // DOA2U stages required flag: true while hosting or a member of a room with rpo_doa2u_stages="1".
   bool doa2u_stages_required = false;
+  // Xbox 360 Crossplay room flag: true while hosting or a member of a room with rpo_crossplay="1" or a console peer.
+  bool current_room_crossplay = false;
+  std::set<uint32_t> console_members;
   // Feature 1: xuid -> ConnType decoded from the current room's MEMBERS flags bits 1..2.
   std::map<uint64_t, ConnType> member_conn_types;
   // One-shot reason of a refused join (TakeJoinRefusal).
@@ -1210,10 +1225,25 @@ bool HasHeldClaimLocked(const Rooms& r, uint64_t sid) {
   return false;
 }
 
+// Strict lock order: RM().mu (held by caller) -> leaf CrossplayCbMu().
+// Publishes the current crossplay state atomically and fires the FPU mode callback on transitions.
+void SyncCrossplayModeLocked(const Rooms& r) {
+  const bool active = r.sid != 0 && (r.hosting || r.member) && r.current_room_crossplay;
+  const bool prev = g_current_room_crossplay.exchange(active, std::memory_order_acq_rel);
+  if (active != prev) {
+    std::function<void(bool)> cb;
+    {
+      std::lock_guard<std::mutex> cl(CrossplayCbMu());
+      cb = CrossplayCb();
+    }
+    if (cb) cb(active);
+  }
+}
+
 // Strict lock order: RM().mu (held by caller) -> leaf P().stages_mu.
 void RefreshRoomHasSharedDoa2uStagesLocked(const Rooms& r) {
   bool has_shared = false;
-  if (r.sid != 0 && (r.hosting || r.member) && r.members) {
+  if (r.sid != 0 && (r.hosting || r.member) && !r.current_room_crossplay && r.members) {
     std::vector<uint32_t> others;
     others.reserve(r.members->members.size());
     const uint32_t own = Number();
@@ -1241,6 +1271,7 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.rejoin = r.rejoin_now = false;
   r.members.reset();
   r.member_conn_types.clear();
+  r.console_members.clear();
   r.member_catalogs.clear();
   r.bad_catalog_logged.clear();
   P().catalog_generation.fetch_add(1, std::memory_order_release);
@@ -1250,6 +1281,8 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   r.in_match = false;
   r.current_room_alpha152 = false;
   r.doa2u_stages_required = false;
+  r.current_room_crossplay = false;
+  SyncCrossplayModeLocked(r);
   RefreshRoomHasSharedDoa2uStagesLocked(r);
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
@@ -1270,16 +1303,20 @@ std::string SidHex(uint64_t sid) { return Hex32(uint32_t(sid >> 32)) + Hex32(uin
 // Task 26 I1 (P6-R28, P6-R32): each also keeps Rooms::gate_sid / gate_host (on: the sid and kind; off: cleared).
 void GateOnLocked(Rooms& r, const char* cause, uint64_t sid, bool host, std::vector<std::string>& lines) {
   const bool was = gate::RetailOnly();
-  gate::OnRoomEntered(r.current_room_alpha152);
+  gate::OnRoomEntered(r.current_room_crossplay ? false : r.current_room_alpha152);
   r.gate_sid = sid;
   r.gate_host = host;
-  lines.push_back(std::string("gate: retail only on (") + cause + ", room " + SidHex(sid) + (was ? "; it was on)" : ")"));
+  SyncCrossplayModeLocked(r);
+  lines.push_back(std::string("gate: retail only on (") + cause + ", room " + SidHex(sid) +
+                  (r.current_room_crossplay ? ", crossplay" : "") + (was ? "; it was on)" : ")"));
 }
 void GateOffLocked(Rooms& r, const char* cause, uint64_t sid, std::vector<std::string>& lines) {
   const bool was = gate::RetailOnly();
   gate::OnRoomLeft();
   r.gate_sid = 0;
   r.gate_host = false;
+  r.current_room_crossplay = false;
+  SyncCrossplayModeLocked(r);
   lines.push_back(std::string("gate: retail only off (") + cause + ", room " + SidHex(sid) + (was ? ")" : "; it was off)"));
 }
 
@@ -1354,8 +1391,20 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     r.token = m.token;
     r.members = m;
     r.member_conn_types.clear();
+    r.console_members.clear();
+    bool any_console = false;
     for (const wire::Member& x : m.members) {
       if (x.xuid != 0) r.member_conn_types[x.xuid] = ConnTypeFromMemberFlags(x.flags);
+      if ((x.flags & wire::kMemberFlagConsole) != 0) {
+        r.console_members.insert(x.number);
+        any_console = true;
+      }
+    }
+    if (any_console && !r.current_room_crossplay) {
+      r.current_room_crossplay = true;
+      r.current_room_alpha152 = false;
+      r.doa2u_stages_required = false;
+      SyncCrossplayModeLocked(r);
     }
     ++r.members_gen;
     accepted_members = true;
@@ -1415,6 +1464,8 @@ void DrainPushesLocked(Rooms& r, Client& c, std::vector<std::string>& lines) {
     } else if (g.reason != 1 && r.sid != 0 && SidValue(g.sid) == r.sid) {
       r.current_room_alpha152 = false;
       r.doa2u_stages_required = false;
+      r.current_room_crossplay = false;
+      SyncCrossplayModeLocked(r);
     }
   }
 }
@@ -1474,6 +1525,7 @@ void ResetRoomsForTest() {
   r.rejoin_last = r.rejoin_ticket = 0;
   r.members.reset();
   r.member_conn_types.clear();
+  r.console_members.clear();
   r.pending_join_refusal.reset();
   r.members_gen = 0;
   r.signins_known = false;
@@ -1498,6 +1550,8 @@ void ResetRoomsForTest() {
   r.in_match = false;
   r.current_room_alpha152 = false;
   r.doa2u_stages_required = false;
+  r.current_room_crossplay = false;
+  SyncCrossplayModeLocked(r);
   RefreshRoomHasSharedDoa2uStagesLocked(r);
   {
     std::lock_guard<std::mutex> gl(CG().mu);
@@ -1545,14 +1599,24 @@ static bool RoomDoa2uStagesLocked(const Rooms& r, uint64_t sid) {
   return it != r.listed.end() && it->second.doa2u_stages_required;
 }
 
+static bool RoomCrossplayLocked(const Rooms& r, uint64_t sid) {
+  if (r.joined && r.joined->first == sid) return r.joined->second.crossplay;
+  if (r.hosting && r.sid == sid) return ReadRecordCrossplay(r.room.record);
+  if (r.sid == sid && r.current_room_crossplay) return true;
+  const auto it = r.listed.find(sid);
+  return it != r.listed.end() && it->second.crossplay;
+}
+
 uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<const uint8_t> qos, uint8_t pub,
                      uint8_t priv) {
   Client* c = TheClient();
   if (!c || !CarrierRunning()) return 0;  // R91: no room without the carrier; R87: never success with no server
   rp::meet::Record rec = record;
-  WriteRecordMaxPing(&rec, CreateMaxPing());
-  WriteRecordAlpha152(&rec, CreateAlpha152());
-  WriteRecordDoa2uStages(&rec, CreateDoa2uStages());
+  const bool crossplay = CreateCrossplay();
+  WriteRecordMaxPing(&rec, crossplay ? uint16_t{0} : CreateMaxPing());
+  WriteRecordAlpha152(&rec, crossplay ? false : CreateAlpha152());
+  WriteRecordDoa2uStages(&rec, crossplay ? false : CreateDoa2uStages());
+  WriteRecordCrossplay(&rec, crossplay);
   wire::RoomCreate m;
   m.sid = SidBytes(sid);
   m.public_slots = pub;
@@ -1593,6 +1657,9 @@ uint32_t BeginCreate(uint64_t sid, const rp::meet::Record& record, std::span<con
     r.rejoin = r.rejoin_now = false;
     r.current_room_alpha152 = false;
     r.doa2u_stages_required = false;
+    r.current_room_crossplay = false;
+    r.console_members.clear();
+    SyncCrossplayModeLocked(r);
     RefreshRoomHasSharedDoa2uStagesLocked(r);
   }
   if (fire) RunRoomStartedHook();
@@ -1603,15 +1670,17 @@ uint32_t BeginClaim(uint64_t sid, uint64_t fallback_sid, const rp::meet::Record&
                     std::span<const uint8_t> qos, uint8_t pub, uint8_t priv) {
   Client* c = TheClient();
   if (!c || !CarrierRunning() || sid == 0 || fallback_sid == 0) return 0;
-  // The room keeps the Max Ping and Alpha-152 flag its first host gave it. The server does that for a claim it grants;
-  // the fallback create and a re-create after a server restart carry only this record.
+  // The room keeps the Max Ping, Alpha-152, DOA2U, and Crossplay flags its first host gave it. The server does that
+  // for a claim it grants; the fallback create and a re-create after a server restart carry only this record.
   rp::meet::Record record = game_record;
   {
     Rooms& r = RM();
     std::lock_guard<std::mutex> l(r.mu);
-    WriteRecordMaxPing(&record, RoomMaxPingLocked(r, sid));
-    WriteRecordAlpha152(&record, RoomAlpha152Locked(r, sid));
-    WriteRecordDoa2uStages(&record, RoomDoa2uStagesLocked(r, sid));
+    const bool crossplay = RoomCrossplayLocked(r, sid);
+    WriteRecordMaxPing(&record, crossplay ? uint16_t{0} : RoomMaxPingLocked(r, sid));
+    WriteRecordAlpha152(&record, crossplay ? false : RoomAlpha152Locked(r, sid));
+    WriteRecordDoa2uStages(&record, crossplay ? false : RoomDoa2uStagesLocked(r, sid));
+    WriteRecordCrossplay(&record, crossplay);
   }
   wire::RoomClaim m;
   m.sid = SidBytes(sid);
@@ -1744,6 +1813,9 @@ uint32_t BeginJoin(uint64_t sid) {
     r.rejoin = r.rejoin_now = false;
     r.current_room_alpha152 = false;
     r.doa2u_stages_required = false;
+    r.current_room_crossplay = false;
+    r.console_members.clear();
+    SyncCrossplayModeLocked(r);
     RefreshRoomHasSharedDoa2uStagesLocked(r);
   }
   if (fire) RunRoomStartedHook();
@@ -1817,8 +1889,9 @@ uint32_t FinishCreate(uint32_t ticket) {
         r.joined.reset();
         r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
         r.in_match = false;
-        r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
-        r.doa2u_stages_required = ReadRecordDoa2uStages(r.room.record);
+        r.current_room_crossplay = ReadRecordCrossplay(r.room.record) || !r.console_members.empty();
+        r.current_room_alpha152 = r.current_room_crossplay ? false : ReadRecordAlpha152(r.room.record);
+        r.doa2u_stages_required = r.current_room_crossplay ? false : ReadRecordDoa2uStages(r.room.record);
         RefreshRoomHasSharedDoa2uStagesLocked(r);
         result = 0;
         GateOnLocked(r, "create ok", r.sid, true, lines);  // Task 21: the game hosts a DOA ONLINE room from here
@@ -1885,8 +1958,9 @@ uint32_t FinishClaim(uint32_t ticket) {
       r.qos_sent = r.room.qos;
       r.joined.reset();
       r.room_cap = uint32_t(r.room.pub) + uint32_t(r.room.priv);
-      r.current_room_alpha152 = ReadRecordAlpha152(r.room.record);
-      r.doa2u_stages_required = ReadRecordDoa2uStages(r.room.record);
+      r.current_room_crossplay = ReadRecordCrossplay(r.room.record) || !r.console_members.empty();
+      r.current_room_alpha152 = r.current_room_crossplay ? false : ReadRecordAlpha152(r.room.record);
+      r.doa2u_stages_required = r.current_room_crossplay ? false : ReadRecordDoa2uStages(r.room.record);
       DrainPushesLocked(r, *c, lines);
       RefreshRoomHasSharedDoa2uStagesLocked(r);
       result = 0;
@@ -1969,8 +2043,9 @@ std::vector<rp::meet::Entry> FinishSearch(uint32_t ticket, uint32_t* result) {
             const bool alpha152 = ReadRecordAlpha152(*rec);
             const bool doa2u_req = ReadRecordDoa2uStages(*rec);
             const bool doa2u_incompat = !ReadRecordDoa2uCompat(*rec);
+            const bool crossplay = ReadRecordCrossplay(*rec);
             r.listed[sid] = ListedRoom{e.host_number, e.host_rtt_ms, e.qos, listed_total, max_ping, max_ping, false,
-                                       alpha152, doa2u_req, doa2u_incompat};
+                                       alpha152, doa2u_req, doa2u_incompat, crossplay};
           }
           r.counters.rooms_dropped += dropped;
           lines.push_back("rooms: search kept " + std::to_string(out.size()) + " dropped " + std::to_string(dropped) +
@@ -2049,11 +2124,13 @@ uint32_t FinishJoin(uint32_t ticket) {
         r.joined = std::make_pair(h.sid, lit->second);
         if (h.max_ping_ms != 0) r.joined->second.room_max_ping_ms = h.max_ping_ms;  // the probe grant's is the newer one
         r.room_cap = lit->second.total;
-        r.current_room_alpha152 = lit->second.alpha152;
-        r.doa2u_stages_required = lit->second.doa2u_stages_required;
+        r.current_room_crossplay = lit->second.crossplay || !r.console_members.empty();
+        r.current_room_alpha152 = r.current_room_crossplay ? false : lit->second.alpha152;
+        r.doa2u_stages_required = r.current_room_crossplay ? false : lit->second.doa2u_stages_required;
       } else {
         r.joined.reset();
         r.room_cap = 0;
+        r.current_room_crossplay = !r.console_members.empty();
         r.current_room_alpha152 = false;
         r.doa2u_stages_required = false;
       }
@@ -3033,6 +3110,7 @@ void SetLocalCatalogIndex(catalog::LocalIndex index, std::vector<uint8_t> encode
 }
 
 std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex() {
+  if (g_current_room_crossplay.load(std::memory_order_acquire)) return nullptr;
   Process& p = P();
   std::lock_guard<std::mutex> l(p.catalog_mu);
   return p.local_catalog_index;
@@ -3041,7 +3119,7 @@ std::shared_ptr<const catalog::LocalIndex> LocalCatalogIndex() {
 std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number) {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
-  if (r.sid == 0) return std::nullopt;
+  if (r.sid == 0 || r.current_room_crossplay) return std::nullopt;
   const auto it = r.member_catalogs.find(number);
   if (it == r.member_catalogs.end() || (it->second.entries.empty() && !it->second.random_select_accessories)) {
     return std::nullopt;
@@ -3052,7 +3130,7 @@ std::optional<catalog::Catalog> MemberCatalogCopy(uint32_t number) {
 bool AnyRemoteOutfits() {
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
-  if (r.sid == 0) return false;
+  if (r.sid == 0 || r.current_room_crossplay) return false;
   for (const auto& [num, cat] : r.member_catalogs) {
     if (catalog::HasAnyOutfits(cat)) return true;
   }
@@ -3060,6 +3138,7 @@ bool AnyRemoteOutfits() {
 }
 
 bool AnyRemoteMultiCategory() {
+  if (g_current_room_crossplay.load(std::memory_order_acquire)) return false;
   const uint64_t gen = CatalogGeneration();
   static std::atomic<uint64_t> s_cached_gen{0};
   static std::atomic<bool> s_cached_val{false};
@@ -3142,7 +3221,7 @@ std::vector<std::string> RoomSharedDoa2uStages() {
   const uint32_t own = Number();
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
-  if (r.sid == 0 || (!r.hosting && !r.member) || !r.members) return {};
+  if (r.sid == 0 || (!r.hosting && !r.member) || r.current_room_crossplay || !r.members) return {};
   std::vector<uint32_t> others;
   others.reserve(r.members->members.size());
   for (const wire::Member& m : r.members->members) {
@@ -3166,7 +3245,7 @@ std::vector<std::string> RoomSharedDoa2uStagesForMembers(std::span<const uint32_
   if (local.empty()) return {};
   Rooms& r = RM();
   std::lock_guard<std::mutex> l(r.mu);
-  if (r.sid == 0 || (!r.hosting && !r.member)) return {};
+  if (r.sid == 0 || (!r.hosting && !r.member) || r.current_room_crossplay) return {};
   return doa4::doa2u_stages::ComputeRoomSharedStages(
       local, other_member_numbers,
       [&](uint32_t num) -> std::optional<std::vector<doa4::doa2u_stages::StageDigest>> {
@@ -3295,8 +3374,9 @@ void ClearEnd() {
 }
 
 bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes) {
+  if (g_current_room_crossplay.load(std::memory_order_acquire)) return false;
   const std::optional<uint32_t> n = NumberOfXuid(to_xuid);
-  if (!n) return false;
+  if (!n || PeerIsConsole(*n)) return false;
   Carrier* k = TheCarrier();
   return k != nullptr && k->SendFromGame(*n, bytes);
 }
@@ -3310,7 +3390,10 @@ void SetLocalRollbackWindow(uint8_t window) {
   g_local_rb_window.store(window > 8u ? 8u : window, std::memory_order_relaxed);
 }
 
-uint8_t LocalRollbackWindow() { return g_local_rb_window.load(std::memory_order_relaxed); }
+uint8_t LocalRollbackWindow() {
+  if (g_current_room_crossplay.load(std::memory_order_acquire)) return 0u;
+  return g_local_rb_window.load(std::memory_order_relaxed);
+}
 
 uint8_t PeerRollbackWindow(uint32_t number) {
   std::lock_guard<std::mutex> l(g_peer_rb_mu);
@@ -3325,13 +3408,14 @@ bool PeerSupportsSuggestions(uint32_t number) {
 }
 
 void BroadcastRbCap(std::span<const uint8_t> bytes) {
+  if (g_current_room_crossplay.load(std::memory_order_acquire)) return;
   Carrier* k = TheCarrier();
   if (!k) return;
   const std::optional<wire::Members> m = CurrentMembers();
   if (!m) return;
   const uint32_t self = Number();
   for (const auto& mb : m->members) {
-    if (mb.number != 0 && mb.number != self) {
+    if (mb.number != 0 && mb.number != self && (mb.flags & wire::kMemberFlagConsole) == 0) {
       k->SendFromGame(mb.number, bytes);
     }
   }
@@ -4155,7 +4239,8 @@ void FinishFriendsJoinSuccess(FriendsRt& fr, uint64_t sid, uint64_t inviter_xuid
                                rec ? ReadRecordMaxPing(*rec) : uint16_t{0}, invited,
                                rec && ReadRecordAlpha152(*rec),
                                rec && ReadRecordDoa2uStages(*rec),
-                               rec && !ReadRecordDoa2uCompat(*rec)};
+                               rec && !ReadRecordDoa2uCompat(*rec),
+                               rec && ReadRecordCrossplay(*rec)};
   }
   fr.store.ClearInvitesForSid(SidBytes(sid));
   fr.store.SetJoinBusy(false);
@@ -4939,6 +5024,30 @@ bool RoomIsDoa2uIncompat(uint64_t sid_be) {
   std::lock_guard<std::mutex> l(r.mu);
   const auto it = r.listed.find(sid_be);
   return it != r.listed.end() && it->second.doa2u_incompat;
+}
+
+void SetCreateCrossplay(bool enabled) { g_create_crossplay.store(enabled, std::memory_order_relaxed); }
+
+bool CreateCrossplay() { return g_create_crossplay.load(std::memory_order_relaxed); }
+
+bool CurrentRoomCrossplay() { return g_current_room_crossplay.load(std::memory_order_acquire); }
+
+bool RoomHasCrossplay(uint64_t sid_be) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  const auto it = r.listed.find(sid_be);
+  return it != r.listed.end() && it->second.crossplay;
+}
+
+bool PeerIsConsole(uint32_t number) {
+  Rooms& r = RM();
+  std::lock_guard<std::mutex> l(r.mu);
+  return r.console_members.contains(number);
+}
+
+void SetCrossplayModeCallback(std::function<void(bool active)> cb) {
+  std::lock_guard<std::mutex> l(CrossplayCbMu());
+  CrossplayCb() = std::move(cb);
 }
 
 void SetSuppressStatsWrite(bool suppress) { g_suppress_stats_write.store(suppress, std::memory_order_release); }

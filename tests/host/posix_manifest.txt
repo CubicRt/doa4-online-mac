@@ -235,6 +235,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !doa2u_stage_view | other: multi-step build (2 compile lines)
 !doa3_import_flow | other: multi-step build (2 compile lines)
 !doa3_import_swap | other: multi-step build (2 compile lines)
+!doa4_fpu_dispatch | other: multi-step build (4 compile lines)
 !dot_product | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde, %REXSDK_DIR%\thirdparty\fmt\include, %REXSDK_DIR%\thirdparty\spdlog\include
 !dpps | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\thirdparty\simde
 !early_swap | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include

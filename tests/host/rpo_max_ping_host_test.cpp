@@ -29,6 +29,7 @@ using doa4::rpo::CreateLobbyMaxPingMenuState;
 using doa4::rpo::CreateLobbyMaxPingStepResult;
 using doa4::rpo::EncodeUtf16BeNullTerminated;
 using doa4::rpo::FormatAlpha152Label;
+using doa4::rpo::FormatCrossplayLabel;
 using doa4::rpo::FormatMaxPingLabel;
 using doa4::rpo::FormatJoinRefusalUtf16Be;
 using doa4::rpo::FormatPingRefusalMessage;
@@ -39,6 +40,9 @@ using doa4::rpo::kCreateAlpha152FirstTimeNotice;
 using doa4::rpo::kCreateAlpha152HelpText;
 using doa4::rpo::kCreateAlpha152Label;
 using doa4::rpo::kCreateAlpha152RowIndex;
+using doa4::rpo::kCreateCrossplayHelpText;
+using doa4::rpo::kCreateCrossplayLabel;
+using doa4::rpo::kCreateCrossplayRowIndex;
 using doa4::rpo::kCreateFocusMoveSfxId;
 using doa4::rpo::kCreateLobbyPageAddr;
 using doa4::rpo::kCreateMaxPingHelpText;
@@ -51,12 +55,14 @@ using doa4::rpo::kJoinSearchLostNoticePageAddr;
 using doa4::rpo::kLrApplyMessageToWidgets;
 using doa4::rpo::kQuickMatchNoticePageAddr;
 using doa4::rpo::kRecordKeyAlpha152;
+using doa4::rpo::kRecordKeyCrossplay;
 using doa4::rpo::kRecordKeyDoa2uCompat;
 using doa4::rpo::kRecordKeyDoa2uStages;
 using doa4::rpo::kRecordKeyMaxPing;
 using doa4::rpo::PreJoinProbePlanner;
 using doa4::rpo::PreJoinProbeResult;
 using doa4::rpo::ReadRecordAlpha152;
+using doa4::rpo::ReadRecordCrossplay;
 using doa4::rpo::ReadRecordDoa2uCompat;
 using doa4::rpo::ReadRecordDoa2uStages;
 using doa4::rpo::ReadRecordMaxPing;
@@ -64,6 +70,7 @@ using doa4::rpo::SanitizeMaxPing;
 using doa4::rpo::ShouldSwapJoinRefusalDialog;
 using doa4::rpo::StepMaxPing;
 using doa4::rpo::WriteRecordAlpha152;
+using doa4::rpo::WriteRecordCrossplay;
 using doa4::rpo::WriteRecordDoa2uStages;
 using doa4::rpo::WriteRecordMaxPing;
 
@@ -214,6 +221,24 @@ void TestRecordCodec() {
   }
   srec.erase(kRecordKeyDoa2uCompat);
   CHECK(ReadRecordDoa2uCompat(srec));
+
+  // Crossplay record codec & formatting.
+  CHECK(std::string(kRecordKeyCrossplay) == "rpo_crossplay");
+  CHECK(FormatCrossplayLabel(false) == "Off");
+  CHECK(FormatCrossplayLabel(true) == "On");
+  Record crec;
+  CHECK(!ReadRecordCrossplay(crec));
+  WriteRecordCrossplay(&crec, true);
+  CHECK(crec.count(kRecordKeyCrossplay) == 1 && crec[kRecordKeyCrossplay] == "1");
+  CHECK(ReadRecordCrossplay(crec));
+  WriteRecordCrossplay(&crec, false);
+  CHECK(crec.find(kRecordKeyCrossplay) == crec.end());
+  CHECK(!ReadRecordCrossplay(crec));
+  for (const char* bad : {"", "0", "2", "true", "yes", "01", "1 ", " 1"}) {
+    crec[kRecordKeyCrossplay] = bad;
+    CHECK(!ReadRecordCrossplay(crec));
+  }
+  WriteRecordCrossplay(nullptr, true);
 }
 
 void TestPreJoinProbeScheduleAndEarlyDirect() {
@@ -530,9 +555,10 @@ void TestCreateLobbyMaxPingMenuState() {
   CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{15});
   CHECK(r.sfx_id == kCreateFocusMoveSfxId);
 
-  // Full 2x2 grid traversal:
+  // Full bottom grid traversal:
   // Flag -> Down -> Alpha-152 -> Right -> DOA2U Stages -> Left -> Alpha-152 -> Left -> DOA2U Stages
-  // -> Up -> Max Ping -> Down -> DOA2U Stages -> Down -> Create (0) -> Up -> DOA2U Stages (remembers right col).
+  // -> Up -> Max Ping -> Down -> DOA2U Stages -> Down -> Crossplay -> Down -> Create (0)
+  // -> Up -> Crossplay -> Up -> DOA2U Stages (remembers right col).
   CHECK(menu.HandleInput(15, false, true, false, false, false, false).focus == CustomFocus::kAlpha152);
   r = menu.HandleInput(15, false, false, false, true, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && !r.doa2u_stages_changed && !r.alpha152_changed);
@@ -546,19 +572,26 @@ void TestCreateLobbyMaxPingMenuState() {
   r = menu.HandleInput(15, false, true, false, false, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && r.sfx_id == kCreateFocusMoveSfxId);
   r = menu.HandleInput(15, false, true, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kCrossplay && r.sfx_id == kCreateFocusMoveSfxId);
+  r = menu.HandleInput(15, false, true, false, false, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{0});
   CHECK(r.sfx_id == kCreateFocusMoveSfxId);
-  // Remembering right column: Create (0) + Up -> DOA2U Stages (18).
+  // Create (0) + Up -> Crossplay (19), Crossplay + Up -> DOA2U Stages (18) (remembered right col).
+  r = menu.HandleInput(0, true, false, false, false, false, false);
+  CHECK(r.handled && r.focus == CustomFocus::kCrossplay && r.sfx_id == kCreateFocusMoveSfxId);
   r = menu.HandleInput(0, true, false, false, false, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kDoa2uStages && r.sfx_id == kCreateFocusMoveSfxId);
-  // Move back to Alpha-152, exit Down -> Create (0) -> Up -> Alpha-152 (remembers left col).
+  // Move back to Alpha-152, exit Down -> Crossplay -> Down -> Create (0) -> Up -> Crossplay -> Up -> Alpha-152.
   CHECK(menu.HandleInput(0, false, false, true, false, false, false).focus == CustomFocus::kAlpha152);
+  CHECK(menu.HandleInput(0, false, true, false, false, false, false).focus == CustomFocus::kCrossplay);
   r = menu.HandleInput(0, false, true, false, false, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kNone && r.exited_to_native_row == uint16_t{0});
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
   r = menu.HandleInput(0, true, false, false, false, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && r.sfx_id == kCreateFocusMoveSfxId);
-  // Fresh open defaults Create (0) + Up to Alpha-152 (left col).
+  // Fresh open defaults Create (0) + Up -> Crossplay -> Up -> Alpha-152 (left col).
   menu.Open(0, true);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
   r = menu.HandleInput(0, true, false, false, false, false, false);
   CHECK(r.handled && r.focus == CustomFocus::kAlpha152 && r.sfx_id == kCreateFocusMoveSfxId);
 
@@ -614,6 +647,7 @@ void TestCreateLobbyMaxPingMenuState() {
 
   // Alpha-152 (17) edit flow: A enters, Left/Right toggles, B reverts / A confirms.
   menu.Open(50, true);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
   CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kAlpha152);
   r = menu.HandleInput(0, false, false, false, false, true, false);
   CHECK(r.handled && r.editing && r.sfx_id == 0x3Cu);
@@ -648,17 +682,52 @@ void TestCreateLobbyMaxPingMenuState() {
   r = menu.HandleInput(0, false, false, false, false, true, false);
   CHECK(r.handled && !r.editing && menu.doa2u_stages_required() && r.sfx_id == 0x3Cu);
 
-  // Confirm commits all three; reopening keeps Max Ping but ALWAYS resets Alpha-152 & DOA2U Stages to false.
+  // Confirm commits all three; reopening keeps Max Ping but ALWAYS resets Alpha-152, DOA2U Stages, & Crossplay to false.
   CHECK(menu.Confirm() == 50);
   CHECK(!menu.open() && menu.focus() == CustomFocus::kNone && !menu.editing());
-  CHECK(menu.confirmed_ms() == 50 && menu.confirmed_alpha152() && menu.confirmed_doa2u_stages());
+  CHECK(menu.confirmed_ms() == 50 && menu.confirmed_alpha152() && menu.confirmed_doa2u_stages() &&
+        !menu.confirmed_crossplay());
+
+  // Crossplay (19) mutual exclusivity with Alpha-152 & DOA2U Stages, plus B-revert restoration.
+  menu.Open(50, true);
+  CHECK(kCreateCrossplayRowIndex == 19u);
+  CHECK(std::string(kCreateCrossplayLabel) == "Xbox 360 Crossplay");
+  CHECK(!std::string(kCreateCrossplayHelpText).empty());
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kAlpha152);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).alpha152_enabled);
+  CHECK(!menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).focus == CustomFocus::kDoa2uStages);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).doa2u_stages_required);
+  CHECK(!menu.HandleInput(0, false, false, false, false, true, false).editing);
+  // Move down to Crossplay, toggle ON -> automatically clears Alpha-152 and DOA2U Stages!
+  CHECK(menu.HandleInput(0, false, true, false, false, false, false).focus == CustomFocus::kCrossplay);
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  r = menu.HandleInput(0, false, false, false, true, false, false);
+  CHECK(r.handled && r.editing && r.crossplay_changed && r.crossplay_enabled && r.alpha152_changed &&
+        !r.alpha152_enabled && r.doa2u_stages_changed && !r.doa2u_stages_required);
+  CHECK(menu.crossplay_label() == "On");
+  // B while editing Crossplay reverts Crossplay OFF and restores Alpha-152 & DOA2U Stages!
+  r = menu.HandleInput(0, false, false, false, false, false, true);
+  CHECK(r.handled && !r.editing && !r.cancelled_page && !menu.crossplay_enabled() && menu.alpha152_enabled() &&
+        menu.doa2u_stages_required());
+  // Toggle Crossplay ON again and confirm with A, then Confirm() commits Crossplay=true and clears alpha/doa2u.
+  CHECK(menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.HandleInput(0, false, false, false, true, false, false).crossplay_enabled);
+  CHECK(!menu.HandleInput(0, false, false, false, false, true, false).editing);
+  CHECK(menu.Confirm() == 50);
+  CHECK(menu.confirmed_crossplay() && !menu.confirmed_alpha152() && !menu.confirmed_doa2u_stages());
 
   // DOA2U Stages (18) with has_local_doa2u_stages == false: A rejects without entering edit; Left/Right still browse.
   menu.Open(50, false);
   CHECK(!menu.has_local_doa2u_stages());
   CHECK(!menu.alpha152_enabled() && !menu.confirmed_alpha152());
   CHECK(!menu.doa2u_stages_required() && !menu.confirmed_doa2u_stages());
+  CHECK(!menu.crossplay_enabled() && !menu.confirmed_crossplay());
   CHECK(menu.doa2u_stages_label() == "Off");
+  CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kCrossplay);
   CHECK(menu.HandleInput(0, true, false, false, false, false, false).focus == CustomFocus::kAlpha152);
   CHECK(menu.HandleInput(0, false, false, false, true, false, false).focus == CustomFocus::kDoa2uStages);
   r = menu.HandleInput(0, false, false, false, false, true, false);
@@ -843,6 +912,15 @@ void TestQuickMatchResults() {
   CHECK(kept_doa2u({full, full3}, kNone, {}, {}, {1, 3}) == (Ids{1, 3}));
   // Incompatible overrides required / alpha.
   CHECK(kept_doa2u({free2, free4}, kNone, {2}, {2}, {2, 4}) == (Ids{4}));
+
+  // Crossplay lobbies bucket with special-rule lobbies so Quick Match prefers normal PC rollback rooms first.
+  {
+    std::vector<uint8_t> all;
+    for (const auto& e : {free2, free4}) all.insert(all.end(), e.begin(), e.end());
+    const std::vector<uint8_t> out = doa4::rpo::QuickMatchResults(
+        all, [&](uint64_t) { return false; }, {}, {}, {}, [&](uint64_t sid) { return (sid & 0xFFu) == 2u; });
+    CHECK(out.size() == 0x88 && out[7] == 4);
+  }
 }
 
 }  // namespace

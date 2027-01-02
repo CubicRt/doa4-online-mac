@@ -81,6 +81,7 @@ const (
 	MemberFlagHost      uint8 = 1 << 0
 	MemberFlagConnMask  uint8 = 0x06
 	MemberFlagConnShift uint8 = 1
+	MemberFlagConsole   uint8 = 1 << 3
 
 	ConnUnknown uint8 = 0
 	ConnWired   uint8 = 1

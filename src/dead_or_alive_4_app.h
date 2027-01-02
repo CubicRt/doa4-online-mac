@@ -64,6 +64,8 @@
 #include <rex/path_settings.h>
 #include <rex/platform/file.h>
 #include <rex/platform/native_window.h>
+
+#include "doa4_fpu_mode.h"
 #include <rex/platform/thread.h>
 #include <rex/setting.h>
 #include <rex/settings_registry.h>
@@ -2401,6 +2403,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     costume_filter_overlay_.Reset();
     doa4::rpo::gate::SetRoomEnterCallback(nullptr);
     doa4::rpo::gate::SetRoomAlphaCallback({});
+    doa4::rpo::live::SetCrossplayModeCallback({});
+    doa4::fpu_mode::SetExact(false);
     doa4::acc_overlay::SetOverlayVisibilityCallback(nullptr);
     doa4::acc_overlay::ClearAllPanels();
     acc_overlay_.Reset();
@@ -7945,6 +7949,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     const rex::memory::GuestMembase membase = title.GetMembase();
     std::optional<doa4::rpo::gate::RetailMax> max;
     std::optional<doa4::rpo::gate::RetailSelect> select;
+    std::optional<doa4::rpo::gate::RetailTagStages> tag_stages;
     if (membase.TranslateVirtual<uint8_t*>(0) != nullptr) {
       namespace gate = doa4::rpo::gate;
       const uint8_t* kmax = membase.TranslateVirtual<uint8_t*>(doa4::costume_lists::kMax);
@@ -7987,9 +7992,22 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                            std::span<const uint8_t>(stand_in, gate::kCellBytes),
                                            std::span<const uint8_t>(chars, gate::kProfileChars));
       }
+      constexpr uint32_t kTagDefaultCursor = 0x82C32AF7u;
+      constexpr uint32_t kTagAllowed = 0x82C32AF9u;
+      constexpr uint32_t kTagStride = 16u;
+      const uint8_t* tag_cursor = membase.TranslateVirtual<uint8_t*>(kTagDefaultCursor);
+      const uint8_t* tag_first = membase.TranslateVirtual<uint8_t*>(kTagAllowed);
+      if (tag_cursor && tag_first) {
+        std::array<uint8_t, gate::kTagStageCount> allowed{};
+        for (size_t k = 0; k < gate::kTagStageCount; ++k) {
+          allowed[k] = tag_first[k * kTagStride];
+        }
+        tag_stages = gate::CaptureRetailTagStages(*tag_cursor, allowed);
+      }
     }
     if (!select) max.reset();
     doa4::rpo::gate::SetRetailSelect(select);
+    doa4::rpo::gate::SetRetailTagStages(tag_stages);
     doa4::rpo::gate::SetRetailMax(max);
     if (max) {
       REXLOG_INFO("[doa4][RPO] retail max captured: {} characters", max->count);
@@ -8214,6 +8232,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                       orig_alpha_confirm_cam.size());
           doa4::suits::WriteSelectSwitch(want ? 1u : 0u);
         });
+    doa4::rpo::live::SetCrossplayModeCallback([](bool active) {
+      doa4::fpu_mode::SetExact(active);
+      REXLOG_INFO("[doa4][RPO] crossplay FPU mode -> {} (backend={})", doa4::fpu_mode::CurrentModeName(),
+                  doa4::fpu_mode::ExactBackendName());
+    });
     StartExtrasTestWatcher();
   }
 

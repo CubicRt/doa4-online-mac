@@ -1156,7 +1156,8 @@ func (c *conn) member() rooms.Member {
 	}
 	c.srv.mu.Unlock()
 	return rooms.Member{Number: c.sess.Player.Number, Xuid: c.sess.Player.Xuid, Name: c.sess.Player.Name,
-		Build: c.sess.BuildId, Fp: c.sess.Fp, HasFp: c.sess.HasFp, ConnType: ct, Stages: stages}
+		Build: c.sess.BuildId, CrossplayGroup: c.sess.CrossplayGroup, Console: c.sess.Console,
+		Fp: c.sess.Fp, HasFp: c.sess.HasFp, ConnType: ct, Stages: stages}
 }
 
 // guardConn closes the connection when one Write takes longer than limit on
@@ -1412,7 +1413,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
-		return s.replyHeld(c, wire.TypeRoomList, s.roomList(f.Seq, s.rooms.Search(n, c.sess.BuildId, int(m.Max), s.playerStages(n))))
+		return s.replyHeld(c, wire.TypeRoomList, s.roomList(f.Seq, s.rooms.SearchFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, int(m.Max), s.playerStages(n))))
 
 	case wire.TypeRoomJoin:
 		m, err := wire.UnmarshalRoomJoin(f.Body)
@@ -1454,7 +1455,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if sid, _, _, in := s.rooms.MemberRoom(n); in && sid == m.Sid {
 			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: rooms.StatusInRoom})
 		}
-		lr := s.rooms.LookupWithStages(n, c.sess.BuildId, m.Sid, false, s.playerStages(n))
+		lr := s.rooms.LookupFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, m.Sid, false, s.playerStages(n))
 		if lr.Status != rooms.StatusDone {
 			return s.reply(c, wire.TypeRoomProbeGrant, wire.RoomProbeGrant{Req: f.Seq, Status: lr.Status})
 		}
@@ -1503,7 +1504,7 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		}
 		joiner := c.member()
 		if !s.rooms.InAnyRoom(n) {
-			if lr := s.rooms.LookupWithStages(n, c.sess.BuildId, m.Sid, false, joiner.Stages); lr.Status == rooms.StatusDoa2uStagesRequired {
+			if lr := s.rooms.LookupFor(n, c.sess.BuildId, c.sess.CrossplayGroup, c.sess.Console, m.Sid, false, joiner.Stages); lr.Status == rooms.StatusDoa2uStagesRequired {
 				return s.finishJoin(c, f.Seq, m.Sid, [16]byte{}, rooms.StatusDoa2uStagesRequired, 0)
 			}
 		}
@@ -1917,12 +1918,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		if !s.okBody(err) {
 			return false
 		}
+		unrankedCrossplay := s.rooms.IsCrossplay(m.Sid)
 		xuids, _ := s.rooms.MemberXuids(m.Sid)
 		roomMembers := make(map[uint64]bool, len(xuids))
 		for _, x := range xuids {
 			roomMembers[x] = true
 		}
-		if _, err := s.matches.Start(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, roomMembers, s.st.MatchSnapshot); err != nil {
+		if _, err := s.matches.StartWithPolicy(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, false, false, unrankedCrossplay, roomMembers, s.st.MatchSnapshot); err != nil {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
@@ -1939,12 +1941,13 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
+		unrankedCrossplay := s.rooms.IsCrossplay(m.Sid)
 		xuids, _ := s.rooms.MemberXuids(m.Sid)
 		roomMembers := make(map[uint64]bool, len(xuids))
 		for _, x := range xuids {
 			roomMembers[x] = true
 		}
-		if _, err := s.matches.StartWithFlags(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, unrankedAlpha, unrankedStage, roomMembers, s.st.MatchSnapshot); err != nil {
+		if _, err := s.matches.StartWithPolicy(m.Sid, m.MatchSeq, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, m.TeamA, m.TeamB, unrankedAlpha, unrankedStage, unrankedCrossplay, roomMembers, s.st.MatchSnapshot); err != nil {
 			s.log.Count("match_start_refused", 1)
 			return s.ack(c, f.Seq, StatusInvalid)
 		}
@@ -1972,6 +1975,10 @@ func (s *Server) dispatch(c *conn, f wire.Frame) bool {
 		m, err := wire.UnmarshalRoomBonusClaim(f.Body)
 		if !s.okBody(err) {
 			return false
+		}
+		if s.rooms.IsCrossplay(m.Sid) {
+			s.log.Count("room_bonus_refused", 1)
+			return s.ack(c, f.Seq, StatusInvalid)
 		}
 		set, err := s.matches.ClaimRoomBonus(m.Sid, c.sess.Player.Xuid, m.Track, m.Mode, m.Rounds, s.st.MatchSnapshot)
 		if err != nil {
@@ -2449,6 +2456,9 @@ func (s *Server) queueMembersLocked(snap *rooms.Snapshot) []waiter {
 			flags |= wire.MemberFlagHost
 		}
 		flags |= (rm.ConnType << wire.MemberFlagConnShift) & wire.MemberFlagConnMask
+		if rm.Console {
+			flags |= wire.MemberFlagConsole
+		}
 		e := wire.Member{Number: rm.Number, Xuid: rm.Xuid, Name: rm.Name, Flags: flags}
 		if ep != nil {
 			if ap, ok := ep(rm.Number); ok && ap.Addr().Unmap().Is4() {

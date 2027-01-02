@@ -62,9 +62,13 @@ var (
 
 // Build is one build id the server knows. An empty RefuseText means the build
 // is served; otherwise its HELLO gets REFUSE code 1 with that text.
+// Builds with a matching non-empty CrossplayGroup can meet in rpo_crossplay="1"
+// rooms; Console builds can only host or join crossplay rooms in their group.
 type Build struct {
-	Id         string
-	RefuseText string
+	Id             string
+	RefuseText     string
+	CrossplayGroup string
+	Console        bool
 }
 
 // Config is what the handshake needs from the server's settings.
@@ -130,6 +134,15 @@ func (c Config) Check() error {
 		if err := checkText(b.RefuseText); err != nil {
 			return fmt.Errorf("%w: build %q: refuse text: %v", ErrConfig, b.Id, err)
 		}
+		if len(b.CrossplayGroup) > wire.MaxBuildId {
+			return fmt.Errorf("%w: build %q: crossplay_group of %d bytes, at most %d", ErrConfig, b.Id, len(b.CrossplayGroup), wire.MaxBuildId)
+		}
+		if err := checkText(b.CrossplayGroup); err != nil {
+			return fmt.Errorf("%w: build %q: crossplay_group: %v", ErrConfig, b.Id, err)
+		}
+		if b.Console && b.RefuseText == "" && b.CrossplayGroup == "" {
+			return fmt.Errorf("%w: build %q: console build requires crossplay_group", ErrConfig, b.Id)
+		}
 	}
 	if err := checkText(c.UnknownBuildText); err != nil {
 		return fmt.Errorf("%w: unknown-build text: %v", ErrConfig, err)
@@ -142,10 +155,12 @@ func (c Config) Check() error {
 // Session is a signed-in connection. One goroutine reads (Read); any goroutine
 // may Send, Replace or Close.
 type Session struct {
-	Player     store.Player
-	Pubkey     [32]byte
-	BuildId    string
-	HasFp      bool
+	Player         store.Player
+	Pubkey         [32]byte
+	BuildId        string
+	CrossplayGroup string
+	Console        bool
+	HasFp          bool
 	Fp         [32]byte
 	UdpTicket  [16]byte
 	SignedInAt time.Time
@@ -459,10 +474,12 @@ func handshake(conn net.Conn, cfg Config, st *store.Store) (*Session, error) {
 		return nil, err
 	}
 	s := &Session{
-		Player:     p,
-		Pubkey:     si.Pubkey,
-		BuildId:    hello.BuildId,
-		HasFp:      si.HasFp == 1,
+		Player:         p,
+		Pubkey:         si.Pubkey,
+		BuildId:        hello.BuildId,
+		CrossplayGroup: b.CrossplayGroup,
+		Console:        b.Console,
+		HasFp:          si.HasFp == 1,
 		Fp:         si.Fp,
 		UdpTicket:  ticket,
 		SignedInAt: cfg.Now(),

@@ -1516,3 +1516,99 @@ func TestMatchUnrankedStageSettlementAndStickyOr(t *testing.T) {
 		}
 	}
 }
+
+func TestUnrankedCrossplaySettlesCashOnlyAndNoForfeitPenalty(t *testing.T) {
+	clk := newClock()
+	tbl := New(clk.now)
+	sid := [8]byte{91}
+	const a, b uint64 = 301, 302
+	members := makeRoomMembers(a, b)
+	snaps := snapStore{
+		a: {Xuid: a, Gp: 10_000, Streak: 3},
+		b: {Xuid: b, Gp: 10_000, Streak: 5},
+	}
+
+	// 1. Both peers start with unrankedCrossplay=true (alpha=false, stage=false).
+	if ok, err := tbl.StartWithPolicy(sid, 1, a, 1, ModeTournament, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil || ok {
+		t.Fatalf("first StartWithPolicy = (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := tbl.StartWithPolicy(sid, 1, b, 1, ModeTournament, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil || !ok {
+		t.Fatalf("second StartWithPolicy = (%v, %v), want (true, nil)", ok, err)
+	}
+	if _, _, err := tbl.Report(sid, 1, a, wire.MatchOutcomeTeamAWin); err != nil {
+		t.Fatalf("report A: %v", err)
+	}
+	s, conflict, err := tbl.Report(sid, 1, b, wire.MatchOutcomeTeamAWin)
+	if err != nil || conflict || s == nil || s.Status != wire.MatchStatusSettled {
+		t.Fatalf("crossplay settle = (%+v, %v, %v)", s, conflict, err)
+	}
+	// Equal 10k GP, 2 rounds: winner winDelta = 100 + 3*10 = 130; loser winDelta = 100 + 5*10 = 150 -> half = 75.
+	if c := findChange(t, s, a); c.GpDelta != 0 || c.NewGP != 10_000 || c.CashBase != 130 || c.NewStreak != 3 || !c.KeepStreak || !c.Won {
+		t.Fatalf("winner ca = %+v, want GpDelta=0 CashBase=130 NewStreak=3 KeepStreak=true Won=true", c)
+	}
+	if c := findChange(t, s, b); c.GpDelta != 0 || c.NewGP != 10_000 || c.CashBase != 75 || c.NewStreak != 5 || !c.KeepStreak || c.Won {
+		t.Fatalf("loser cb = %+v, want GpDelta=0 CashBase=75 NewStreak=5 KeepStreak=true Won=false", c)
+	}
+
+	// Tournament run is tainted by unrankedCrossplay match -> ClaimRoomBonus rejected.
+	if _, err := tbl.ClaimRoomBonus(sid, a, 1, ModeTournament, 2, snaps.snap); !errors.Is(err, ErrBonusIneligible) {
+		t.Fatalf("ClaimRoomBonus on crossplay room = %v, want ErrBonusIneligible", err)
+	}
+
+	// 2. Sticky OR: peer A sets unrankedCrossplay=true, peer B sends plain Start -> still unrankedCrossplay.
+	if _, err := tbl.StartWithPolicy(sid, 2, a, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := tbl.Start(sid, 2, b, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, members, snaps.snap); err != nil || !ok {
+		t.Fatalf("sticky-OR crossplay confirm = (%v, %v)", ok, err)
+	}
+	if _, _, err := tbl.Report(sid, 2, a, wire.MatchOutcomeTeamBWin); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err = tbl.Report(sid, 2, b, wire.MatchOutcomeTeamBWin)
+	if err != nil || s == nil {
+		t.Fatalf("sticky-OR crossplay settle = (%v, %v)", s, err)
+	}
+	if c := findChange(t, s, b); c.GpDelta != 0 || c.CashBase != 150 || !c.KeepStreak || !c.Won {
+		t.Fatalf("sticky-OR winner B = %+v, want GpDelta=0 CashBase=150 KeepStreak=true", c)
+	}
+	if c := findChange(t, s, a); c.GpDelta != 0 || c.CashBase != 65 || !c.KeepStreak || c.Won {
+		t.Fatalf("sticky-OR loser A = %+v, want GpDelta=0 CashBase=65 KeepStreak=true", c)
+	}
+
+	// 3. Forfeit in unrankedCrossplay match incurs zero DC GP penalty and keeps streaks intact.
+	sidForf := [8]byte{92}
+	if _, err := tbl.StartWithPolicy(sidForf, 1, a, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.StartWithPolicy(sidForf, 1, b, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil {
+		t.Fatal(err)
+	}
+	tbl.OnMemberLeft(sidForf, a)
+	s, _, err = tbl.Report(sidForf, 1, b, wire.MatchOutcomeForfeitByOther)
+	if err != nil || s == nil || s.Status != wire.MatchStatusForfeit {
+		t.Fatalf("crossplay forfeit = (%+v, %v)", s, err)
+	}
+	for _, x := range []uint64{a, b} {
+		if c := findChange(t, s, x); c.GpDelta != 0 || c.NewGP != c.OldGP || c.CashBase != 0 || !c.KeepStreak {
+			t.Fatalf("crossplay forfeit change %d = %+v, want no-op", x, c)
+		}
+	}
+
+	// Self-forfeit also incurs zero DC GP penalty.
+	if _, err := tbl.StartWithPolicy(sidForf, 2, a, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.StartWithPolicy(sidForf, 2, b, 1, ModeSingle, 2, []uint64{a}, []uint64{b}, false, false, true, members, snaps.snap); err != nil {
+		t.Fatal(err)
+	}
+	s, _, err = tbl.Report(sidForf, 2, a, wire.MatchOutcomeForfeitBySelf)
+	if err != nil || s == nil || s.Status != wire.MatchStatusForfeit {
+		t.Fatalf("crossplay self-forfeit = (%+v, %v)", s, err)
+	}
+	for _, x := range []uint64{a, b} {
+		if c := findChange(t, s, x); c.GpDelta != 0 || c.NewGP != c.OldGP || c.CashBase != 0 || !c.KeepStreak {
+			t.Fatalf("crossplay self-forfeit change %d = %+v, want no-op", x, c)
+		}
+	}
+}

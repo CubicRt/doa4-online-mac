@@ -779,7 +779,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
   DisarmMidframePoller();
   if (doa4::np::Online()) return FrameHeadAction::kInactive;
 
-  const uint8_t win = ConfiguredWindow();
+  const uint8_t win = doa4::rpo::live::CurrentRoomCrossplay() ? uint8_t{0} : ConfiguredWindow();
   doa4::rpo::live::SetLocalRollbackWindow(win);
 
   RuntimeState& s = St();

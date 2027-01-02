@@ -1,4 +1,0 @@
-game=736859b2adc8cf87c4de5d209390e0661d77e1946c01d3f622743bd5284fcfe0
-sdk=b6f6d1166177070ada7820a9b4bd7f4af6e68aac
-llvm=23
-names=portable

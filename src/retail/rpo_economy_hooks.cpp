@@ -192,6 +192,7 @@ struct ActiveMatchInfo {
   uint8_t local_team = 0;
   bool unranked_alpha = false;
   bool unranked_stage = false;
+  bool unranked_crossplay = false;
 };
 
 struct LocalOnlineStatsSnapshot {
@@ -825,7 +826,8 @@ REX_HOOK_RAW(sub_823E95E0) {
   const bool unranked_alpha =
       doa4::rpo::live::CurrentRoomAlpha152() && doa4::rpo::economy::IsAlpha152InBout(base, tag_pre);
   const bool unranked_stage = doa4::doa2u_stages::IsDoa2uMatchStage(base);
-  const bool unranked = unranked_alpha || unranked_stage;
+  const bool unranked_crossplay = doa4::rpo::live::CurrentRoomCrossplay();
+  const bool unranked = doa4::rpo::economy::IsUnrankedBout(unranked_alpha, unranked_stage, unranked_crossplay);
   LocalOnlineStatsSnapshot pre_stats{};
   if (unranked) {
     pre_stats = SnapshotLocalOnlineStats(base);
@@ -896,14 +898,17 @@ REX_HOOK_RAW(sub_823E95E0) {
       g_next_match_seq = 1u;
     }
     seq = g_next_match_seq;
-    g_active_match = {true, *sid, seq, local_team, unranked_alpha, unranked_stage};
+    g_active_match = {true, *sid, seq, local_team, unranked_alpha, unranked_stage, unranked_crossplay};
     if (!unranked) {
       g_last_match_unranked = false;
       g_last_match_unranked_sid.fill(0);
     }
   }
 
-  if (unranked) {
+  // Send MatchStartEx only for client-attested Alpha-152 / DOA2U stage flags so wire
+  // MatchStartFlagsMask remains strictly 0x03; crossplay rooms send plain MatchStart (70)
+  // while the server enforces unrankedCrossplay authoritatively via s.rooms.IsCrossplay(sid).
+  if (unranked_alpha || unranked_stage) {
     doa4::rpo::wire::MatchStartEx msg{};
     msg.sid = *sid;
     msg.match_seq = seq;
@@ -957,7 +962,9 @@ REX_HOOK_RAW(sub_823E98D8) {
        (doa4::rpo::live::CurrentRoomAlpha152() && doa4::rpo::economy::IsAlpha152InBout(base, tag)));
   const bool unranked_stage =
       (active_flag != 0u) && (match_info.unranked_stage || doa4::doa2u_stages::IsDoa2uMatchStage(base));
-  const bool unranked = unranked_alpha || unranked_stage;
+  const bool unranked_crossplay =
+      (active_flag != 0u) && (match_info.unranked_crossplay || doa4::rpo::live::CurrentRoomCrossplay());
+  const bool unranked = doa4::rpo::economy::IsUnrankedBout(unranked_alpha, unranked_stage, unranked_crossplay);
 
   LocalOnlineStatsSnapshot pre_stats{};
   if (unranked) {
@@ -1020,6 +1027,7 @@ REX_HOOK_RAW(sub_824B0298) {
   const uint8_t rounds =
       std::clamp<uint8_t>(static_cast<uint8_t>((LoadU8(base, kMatchRoundsRawAddr) & 0x7Fu) + 1u), 1u, 5u);
 
+  const bool is_crossplay = doa4::rpo::live::CurrentRoomCrossplay();
   bool skip_bonus_for_unranked = false;
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -1027,7 +1035,7 @@ REX_HOOK_RAW(sub_824B0298) {
       g_last_match_unranked = false;
       g_last_match_unranked_sid.fill(0);
     }
-    skip_bonus_for_unranked = g_last_match_unranked;
+    skip_bonus_for_unranked = g_last_match_unranked || is_crossplay;
   }
 
   LocalOnlineStatsSnapshot pre_stats{};
@@ -1041,11 +1049,12 @@ REX_HOOK_RAW(sub_824B0298) {
     RestoreLocalOnlineStats(base, pre_stats);
   }
 
-  // Always send the claim to the server even when skip_bonus_for_unranked is true:
-  // ClaimRoomBonus refuses tainted Tournament/Team runs with StatusInvalid (zero GP) while
-  // atomically resetting tourneyTainted / teamTainted so the next clean run in the same room
-  // is not permanently poisoned, and refuses Survival-100 when survivalWins < 100.
-  if (pending != 0 && sid) {
+  // Always send the claim to the server in non-crossplay rooms even when skip_bonus_for_unranked
+  // is true: ClaimRoomBonus refuses tainted Tournament/Team runs with StatusInvalid (zero GP)
+  // while atomically resetting tourneyTainted / teamTainted so the next clean run in the same room
+  // is not permanently poisoned, and refuses Survival-100 when survivalWins < 100. Crossplay
+  // rooms are always unranked, so skip sending RoomBonusClaim entirely.
+  if (pending != 0 && sid && !is_crossplay) {
     doa4::rpo::wire::RoomBonusClaim msg{};
     msg.sid = *sid;
     msg.track = track;

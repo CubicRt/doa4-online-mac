@@ -100,7 +100,7 @@ inline constexpr uint8_t kTypeHello = 1, kTypeChallenge = 2, kTypeRefuse = 3, kT
                          kTypeStagesSet = 101, kTypeMemberStages = 102;
 // Member.Flags bits, connection types, and room reply statuses (proto 3 additive).
 inline constexpr uint8_t kMemberFlagHost = 1u << 0, kMemberFlagConnMask = 0x06u,
-                         kMemberFlagConnShift = 1u;
+                         kMemberFlagConnShift = 1u, kMemberFlagConsole = 1u << 3;
 inline constexpr uint8_t kConnUnknown = 0, kConnWired = 1, kConnWifi = 2;
 inline constexpr uint8_t kStatusFull = 4, kStatusPingTooHigh = 11, kStatusProbeRequired = 12,
                          kStatusDoa2uStagesRequired = 13;
@@ -179,7 +179,7 @@ struct Member {  // MEMBER
   uint32_t number = 0;
   uint64_t xuid = 0;
   std::string name;  // str15
-  uint8_t flags = 0;  // bit 0 = host, bits 1..2 = conn type (0..2)
+  uint8_t flags = 0;  // bit 0 = host, bits 1..2 = conn type (0..2), bit 3 = console (Xbox 360)
   std::array<uint8_t, 4> ip{};
   uint16_t port = 0;
 };

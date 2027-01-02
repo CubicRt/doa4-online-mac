@@ -151,7 +151,8 @@ def classify_output(out_path: str) -> str:
     if "CMakeFiles/dead_or_alive_4_recompiled.dir/" in out_path:
         return "recomp"
     if ("CMakeFiles/dead_or_alive_4_common.dir/" in out_path
-            or "CMakeFiles/dead_or_alive_4.dir/" in out_path):
+            or "CMakeFiles/dead_or_alive_4.dir/" in out_path
+            or "CMakeFiles/doa4_fpu_dispatch.dir/" in out_path):
         return "host"
     if out_path.startswith("rexglue-sdk/src/"):
         return "sdk-rex"

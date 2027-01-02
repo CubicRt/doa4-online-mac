@@ -20,6 +20,7 @@ inline constexpr const char* kRecordKeyMaxPing = "rpo_max_ping";
 inline constexpr const char* kRecordKeyAlpha152 = "rpo_alpha152";
 inline constexpr const char* kRecordKeyDoa2uStages = "rpo_doa2u_stages";
 inline constexpr const char* kRecordKeyDoa2uCompat = "rpo_doa2u_compat";
+inline constexpr const char* kRecordKeyCrossplay = "rpo_crossplay";
 inline constexpr const char* kDoa2uStagesRefusalText =
     "This lobby requires DOA2U stages. Import DOA2U stages in Extras to join.";
 
@@ -29,6 +30,7 @@ uint16_t StepMaxPing(uint16_t cur, int delta);
 std::string FormatMaxPingLabel(uint16_t ms);
 std::string FormatAlpha152Label(bool enabled);
 std::string FormatDoa2uStagesLabel(bool required, bool has_local_stages);
+std::string FormatCrossplayLabel(bool enabled);
 
 uint16_t ReadRecordMaxPing(const rp::meet::Record& rec);
 void WriteRecordMaxPing(rp::meet::Record* rec, uint16_t ms);
@@ -38,6 +40,8 @@ bool ReadRecordDoa2uStages(const rp::meet::Record& rec);
 void WriteRecordDoa2uStages(rp::meet::Record* rec, bool enabled);
 // True unless rec["rpo_doa2u_compat"] == "0".
 bool ReadRecordDoa2uCompat(const rp::meet::Record& rec);
+bool ReadRecordCrossplay(const rp::meet::Record& rec);
+void WriteRecordCrossplay(rp::meet::Record* rec, bool enabled);
 
 struct PreJoinProbeResult {
   bool done = false;
@@ -112,6 +116,7 @@ inline constexpr uint16_t kCreateFlagRowIndex = 15;
 inline constexpr uint16_t kCreateMaxPingRowIndex = 16;
 inline constexpr uint16_t kCreateAlpha152RowIndex = 17;
 inline constexpr uint16_t kCreateDoa2uStagesRowIndex = 18;
+inline constexpr uint16_t kCreateCrossplayRowIndex = 19;
 inline constexpr uint32_t kCreateMaxPingSfxId = 0xBCu;
 inline constexpr uint32_t kCreateFocusMoveSfxId = 9u;
 inline constexpr uint32_t kCreateEditEnterSfxId = 0x3Cu;
@@ -132,8 +137,11 @@ inline constexpr const char* kCreateDoa2uStagesNoStagesHelpText =
 inline constexpr const char* kCreateDoa2uStagesFirstTimeNotice =
     "Matches on DOA2U stages are unranked and will not count for grade points or leaderboard stats.\nYou will still "
     "earn Zack Cash as normal.";
+inline constexpr const char* kCreateCrossplayLabel = "Xbox 360 Crossplay";
+inline constexpr const char* kCreateCrossplayHelpText =
+    "Allow Xbox 360 players to join (retail content only, delay netcode).";
 
-enum class CustomFocus : uint8_t { kNone = 0, kMaxPing = 1, kAlpha152 = 2, kDoa2uStages = 3 };
+enum class CustomFocus : uint8_t { kNone = 0, kMaxPing = 1, kAlpha152 = 2, kDoa2uStages = 3, kCrossplay = 4 };
 
 struct CreateLobbyMaxPingStepResult {
   bool handled = false;
@@ -143,12 +151,14 @@ struct CreateLobbyMaxPingStepResult {
   bool value_changed = false;
   bool alpha152_changed = false;
   bool doa2u_stages_changed = false;
+  bool crossplay_changed = false;
   bool cancelled_page = false;
   bool rejected = false;
   uint32_t sfx_id = 0;
   uint16_t value_ms = 0;
   bool alpha152_enabled = false;
   bool doa2u_stages_required = false;
+  bool crossplay_enabled = false;
 
   bool operator==(const CreateLobbyMaxPingStepResult&) const = default;
 };
@@ -183,6 +193,9 @@ class CreateLobbyMaxPingMenuState {
   std::string doa2u_stages_label() const {
     return FormatDoa2uStagesLabel(doa2u_stages_required_, has_local_doa2u_stages_);
   }
+  bool crossplay_enabled() const { return crossplay_enabled_; }
+  bool confirmed_crossplay() const { return confirmed_crossplay_; }
+  std::string crossplay_label() const { return FormatCrossplayLabel(crossplay_enabled_); }
 
   CreateLobbyMaxPingStepResult HandleInput(uint8_t native_focused_row, bool up, bool down, bool left, bool right,
                                            bool confirm_a, bool cancel_b);
@@ -201,9 +214,12 @@ class CreateLobbyMaxPingMenuState {
   bool confirmed_alpha152_ = false;
   bool doa2u_stages_required_ = false;
   bool confirmed_doa2u_stages_ = false;
+  bool crossplay_enabled_ = false;
+  bool confirmed_crossplay_ = false;
   uint16_t edit_saved_ms_ = 0;
   bool edit_saved_alpha152_ = false;
   bool edit_saved_doa2u_stages_ = false;
+  bool edit_saved_crossplay_ = false;
 };
 
 // Encodes UTF-8 text into null-terminated big-endian UTF-16 bytes (Xbox 360 guest layout).
@@ -237,6 +253,7 @@ inline constexpr size_t kSearchResultBytes = 0x88;
 std::vector<uint8_t> QuickMatchResults(std::span<const uint8_t> results, const std::function<bool(uint64_t)>& invited,
                                        const std::function<bool(uint64_t)>& is_alpha152 = {},
                                        const std::function<bool(uint64_t)>& is_doa2u_incompat = {},
-                                       const std::function<bool(uint64_t)>& is_doa2u_required = {});
+                                       const std::function<bool(uint64_t)>& is_doa2u_required = {},
+                                       const std::function<bool(uint64_t)>& is_crossplay = {});
 
 }  // namespace doa4::rpo
