@@ -308,6 +308,8 @@ class MenuDialog : public doa4::ui::ImGuiDialog, public rex::ui::IUIEventListene
   void DrawLanguageSettings();
   // The Game tab's "Skip the intro at start-up" box (doa4_skip_intro, read at the next start; doa4_intro_skip.h).
   void DrawIntroSettings();
+  // The Game tab's Start-up checkbox for outdated imported costumes/stages (doa4_import_update_notice).
+  void DrawImportNoticeCheckbox();
   void DrawAspectSettings();
   void DrawDiscordSettings();
   void DrawOverlaySettings();

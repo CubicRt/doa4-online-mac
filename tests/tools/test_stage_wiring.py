@@ -112,7 +112,9 @@ class StageWiring(unittest.TestCase):
                       "ExeFolder(), doa4::doa2u_importer::GameReleasePin(), {.swap_problem = doa2u_swap_problem_, "
                       ".stages_swap_problem = stages_swap_problem_, .stages_damaged = stages_damaged_, "
                       ".custom_stages = stages_listed_.custom}, flow.answered()); }", inside)
-        self.assertEqual(app.count("ReadSection("), 1)
+        # One call in Doa2uMenuInfo (gated by doa2u_section_for_), one in ComputeImportNoticeText (start-up & flow completions).
+        self.assertEqual(app.count("ReadSection("), 2)
+        self.assertEqual(app.count("ComputeImportNoticeText("), 3)  # definition, StartImportNotice, PollUpdateNotice transition
         self.assertNotRegex(after, "ReadSection|ReimportNote|StagesCurrent|exists")  # every frame
         # the copy of the last import is filled in only once and never over one the player picked
         self.assertIn("if (!doa2u_section_for_ && flow.stage() == doa4::doa2u_import::Stage::kChoose && flow.source().empty()) {", inside)

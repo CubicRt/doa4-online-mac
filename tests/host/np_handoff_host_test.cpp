@@ -336,13 +336,15 @@ static const NotCarried kSdkNotCarried[] = {
 // touches no guest memory.
 // doa4_update_notice (update G7, Task 15): not carried, host-only; a session relaunch never checks or shows the notice
 // (doa4_update_notice.h), and nothing it does touches guest memory.
+// doa4_import_update_notice: not carried, host-only; local start-up check for outdated imported costumes/stages
+// (doa4_import_notice.h), suppressed in session relaunches and non-lobby processes, touches no guest memory.
 // doa4_idle_waits (issue #4, CPU heat): not carried, host-only; it changes only the host time between the guest's own checks
 // (the loader and fence waits sleep instead of spinning), never a guest-visible value: a fight recorded with it off and with
 // it on is equal on every digest frame, sweep block and progress counter (ou_runs/cpu det_off / det_on, 2026-11-11).
 // doa4_colour_costumes_dir (colour costumes, plan D1): not carried, host-only; it names a folder on this PC, and what a
 // session reads from that folder changes texture bytes only (every colour entry is overlaid with its file or a stand-in
 // of the same size, and the table rows are compiled in), so the two PCs' tables are equal whatever each one's folder is.
-static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_suits_source", "doa4_show_fps", "doa4_show_hitboxes", "doa4_frame_data", "doa4_frame_data_tint", "doa4_freecam_enabled", "doa4_freecam_pause_on_enter", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
+static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_import_pending", "doa4_suits_source", "doa4_show_fps", "doa4_show_hitboxes", "doa4_frame_data", "doa4_frame_data_tint", "doa4_freecam_enabled", "doa4_freecam_pause_on_enter", "doa4_freecam_look_sens", "doa4_freecam_pad_binds", "doa4_freecam_key_binds", "doa4_skip_intro", "doa4_discord_status", "doa4_update_notice", "doa4_import_update_notice", "doa4_idle_waits", "doa4_low_latency_sync", "doa4_disable_native_msaa", "doa4_photo_auto","doa4_photo_dir", "doa4_photo_format", "doa4_user_data",
                                               "doa4_colour_costumes_dir",
                                               // never carried: a window setting of this PC (the fullscreen hotkey's mode)
                                               "doa4_fullscreen_last",

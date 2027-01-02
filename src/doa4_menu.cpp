@@ -368,6 +368,7 @@ constexpr const char* kSkipIntroLabel = "Skip the intro at start-up";
 constexpr const char* kSkipIntroNote = "Starts at the title screen. Applies at the next start.";
 constexpr const char* kSkippableEndingsLabel = "Story endings can be skipped the first time";
 constexpr const char* kSkippableEndingsNote = "Every story ending can be skipped, even before you have seen it.";
+constexpr const char* kImportNoticeLabel = "Tell me about outdated costumes/stages at start-up";
 constexpr std::array<const char*, 2> kAspectNote = {
     "Pick your screen's shape. 21:9 and 32:9 widen the 3D view over",
     "the whole screen; the HUD and menus stay 16:9, centred."};
@@ -1412,6 +1413,7 @@ float MenuDialog::WidestRow(const friends_view::View& friends_view) {
   w.push_back(row({display::MenuPx(kLanguageComboWidth, ImGui::GetFontSize()), text(online_view::kLockedText)}));
   w.push_back(toggle(kSkipIntroLabel));
   w.push_back(toggle(kSkippableEndingsLabel));
+  w.push_back(toggle(kImportNoticeLabel));
   w.push_back(toggle(kDiscordLabel));
   w.push_back(text(DiscordNote()));
   if (!rpo::live::NameFieldShown(rpo::live::Started())) {
@@ -3765,6 +3767,17 @@ void MenuDialog::DrawIntroSettings() {
   ImGui::TextDisabled("%s", kSkippableEndingsNote);
 }
 
+void MenuDialog::DrawImportNoticeCheckbox() {
+  // Read at the next start, matching DrawUpdateNoticeCheckbox; stays visible under RecompLauncher because the launcher
+  // updates the executable, not user-imported costumes or stages. Uses SetPresentationSetting to honor SessionLocked (R60).
+  ImGui::PushID("import_update_notice");
+  bool notice = rex::cvar::Query<bool>("doa4_import_update_notice");
+  if (ImGui::Checkbox(kImportNoticeLabel, &notice)) {
+    SetPresentationSetting("doa4_import_update_notice", notice ? "true" : "false", false);
+  }
+  ImGui::PopID();
+}
+
 // The aspect ratio (doa4_ultrawide.h): saved for the next start, like the render scale; the running process keeps the ratio
 // it latched. A match process always runs 16:9, so there the choice is only shown, locked.
 void MenuDialog::DrawAspectSettings() {
@@ -4217,6 +4230,7 @@ void MenuDialog::DrawGameTab() {
     if (online_in && online_view_desc) {
       OnlineTab::DrawUpdateNoticeCheckbox(*online_in, *online_view_desc, save_fn);
     }
+    DrawImportNoticeCheckbox();
     ImGui::PopID();
     if (!rpo::live::NameFieldShown(rpo::live::Started())) {
       ImGui::SeparatorText("Player name");
