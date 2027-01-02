@@ -667,11 +667,13 @@ bool WriteFileAtomic(const std::filesystem::path& final_path,
 #else
   const unsigned long pid = static_cast<unsigned long>(getpid());
 #endif
-  const size_t tid_hash = std::hash<std::thread::id>{}(std::this_thread::get_id());
   const uint64_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-  std::filesystem::path tmp_path = final_path;
-  tmp_path += ".tmp." + std::to_string(pid) + "." + std::to_string(tid_hash) + "." +
-              std::to_string(seq);
+  char tmp_name[48];
+  std::snprintf(tmp_name, sizeof(tmp_name), ".tmp.%lx.%llx", pid,
+                static_cast<unsigned long long>(seq));
+  const std::filesystem::path tmp_path = final_path.parent_path().empty()
+                                             ? std::filesystem::path(tmp_name)
+                                             : (final_path.parent_path() / tmp_name);
 
   std::error_code ec;
   {
