@@ -3116,11 +3116,12 @@ void TestCompactedConstPoolBundlePoolAndPartialChunks() {
     std::vector<EvictResourceCmd> empty_ev;
     CHECK(stalled_q2.CanEnqueuePartialChunk());
     CHECK(stalled_q2.TryEnqueueChunk(first_chunk, empty_tex, empty_buf, empty_ev));
-    stalled_q2.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, 1u, false);
+    stalled_q2.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, 1u, false, 1000LL);
     for (uint32_t ord = 2u; ord <= 26u; ++ord) {
       NativeFrameBundle chunk_try = make_resolve_bundle(0x1000u, 0u);
       CHECK(!stalled_q2.TryEnqueueChunk(chunk_try, empty_tex, empty_buf, empty_ev));
-      stalled_q2.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, ord, false);
+      stalled_q2.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, ord, false,
+                         static_cast<int64_t>(ord) * 1000LL);
     }
     CHECK(stalled_q2.FrameCount() == 2u);
     std::vector<PendingNativeFrame> out_frames;
@@ -3128,8 +3129,10 @@ void TestCompactedConstPoolBundlePoolAndPartialChunks() {
     stalled_q2.DrainAll(out_frames, out_orphans);
     CHECK(out_frames.size() == 2u);
     CHECK(out_frames[0].is_partial_chunk);
+    CHECK(out_frames[0].guest_wake_ns == 0LL);
     CHECK(out_frames[0].bundle.cmds.resolves[0].dest_tex_addr == 0x2000u);
     CHECK(out_frames[1].swap_ordinal == 26u);
+    CHECK(out_frames[1].guest_wake_ns == 26000LL);
   }
 }
 

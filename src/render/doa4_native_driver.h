@@ -387,6 +387,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<rex::u32> last_swap_ordinal_{0};
   uint32_t last_executed_swap_ordinal_ = 0u;  // UI-thread only
   uint32_t present_swap_ordinal_ = 0u;        // UI-thread only (BeginPresent..EndPresent)
+  int64_t last_executed_guest_wake_ns_ = 0;   // UI-thread only
+  int64_t present_guest_wake_ns_ = 0;         // UI-thread only (BeginPresent..EndPresent)
   uint64_t diag_focused_presents_ = 0u;
   uint64_t diag_unfocused_presents_ = 0u;
   uint64_t diag_skip_occluded_ = 0u;

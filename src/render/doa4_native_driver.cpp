@@ -753,6 +753,8 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   last_swap_ordinal_.store(0, std::memory_order_release);
   last_executed_swap_ordinal_ = 0u;
   present_swap_ordinal_ = 0u;
+  last_executed_guest_wake_ns_ = 0;
+  present_guest_wake_ns_ = 0;
   {
     std::lock_guard<std::mutex> lock(lag_marks_mutex_);
     lag_marks_.Clear();
@@ -909,6 +911,8 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   last_present_ns_ = 0;
   last_executed_swap_ordinal_ = 0u;
   present_swap_ordinal_ = 0u;
+  last_executed_guest_wake_ns_ = 0;
+  present_guest_wake_ns_ = 0;
   diag_focused_presents_ = 0u;
   diag_unfocused_presents_ = 0u;
   diag_skip_occluded_ = 0u;
@@ -1233,8 +1237,13 @@ void Doa4NativeGraphicsDriver::ExecuteDrainedFramesOnUiThread(
                           defer_evict ? &deferred_post_evictions_ : nullptr, is_partial);
     if (is_partial) {
       ++diag_midframe_chunks_exec_;
-    } else if (f.swap_ordinal != 0u) {
-      last_executed_swap_ordinal_ = f.swap_ordinal;
+    } else {
+      if (f.swap_ordinal != 0u) {
+        last_executed_swap_ordinal_ = f.swap_ordinal;
+      }
+      if (f.guest_wake_ns > 0) {
+        last_executed_guest_wake_ns_ = f.guest_wake_ns;
+      }
     }
     const bool cmd_ok = (exec_cmd != nullptr);
     if (exec_cmd) {
@@ -2249,6 +2258,9 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
       if (f.swap_ordinal != 0u) {
         last_executed_swap_ordinal_ = f.swap_ordinal;
       }
+      if (f.guest_wake_ns > 0) {
+        last_executed_guest_wake_ns_ = f.guest_wake_ns;
+      }
       RecycleBundle(std::move(f.bundle));
       if (!f.tex_uploads.empty() || !f.buf_uploads.empty() || !f.pre_evictions.empty() ||
           !f.post_evictions.empty()) {
@@ -2374,6 +2386,7 @@ bool Doa4NativeGraphicsDriver::BeginPresent() {
     ExecutePendingFramesOnUiThread(allow_pred);
   }
   present_swap_ordinal_ = last_executed_swap_ordinal_;
+  present_guest_wake_ns_ = last_executed_guest_wake_ns_;
 
   // Service any cross-thread CaptureGuestOutput request right after ExecuteFrame and before
   // BlitToSwapchain / RenderOverlays so the newest guest frame is captured with zero overlays.
@@ -2657,6 +2670,7 @@ void Doa4NativeGraphicsDriver::EndPresent() {
     swap_w_ = 0;
     swap_h_ = 0;
     present_swap_ordinal_ = 0u;
+    present_guest_wake_ns_ = 0;
     present_is_predicted_ = false;
     present_had_real_frame_ = false;
     present_track_real_fence_ = false;
@@ -2725,11 +2739,12 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   record_submit_diag(submit_t0, submit_t1);
   if (submitted && active_present_mode_ == NativePresentMode::kVsync &&
       applied_unlocked_rate_ == 60 && present_had_real_frame_) {
-    const int64_t wake_ns = last_guest_wake_ns_.load(std::memory_order_acquire);
+    const int64_t wake_ns = present_guest_wake_ns_;
     const int64_t acq_wait_ns = static_cast<int64_t>(present_acq_us_) * 1000LL;
     const int64_t raw_elapsed_ns = (wake_ns > 0 && submit_t0 >= wake_ns) ? (submit_t0 - wake_ns) : 0;
+    // Discard anomalous samples where acquire wait exceeds elapsed time since this frame's wake.
     const int64_t work_ns =
-        (raw_elapsed_ns > acq_wait_ns) ? (raw_elapsed_ns - acq_wait_ns) : raw_elapsed_ns;
+        (raw_elapsed_ns > acq_wait_ns) ? (raw_elapsed_ns - acq_wait_ns) : 0;
     if (work_ns > 0) {
       last_frame_work_ns_.store(work_ns, std::memory_order_release);
     }
@@ -2755,7 +2770,7 @@ void Doa4NativeGraphicsDriver::EndPresent() {
       const int64_t budget_ns = std::max<int64_t>(0, period_ns - active_delay_ns);
       if (active_delay_ns > 0 &&
           ((work_ns > 0 && work_ns + 1000000LL > budget_ns) ||
-           (present_acq_us_ >= 4000u && total_ns > period_ns + 2000000LL))) {
+           (total_ns > period_ns + 1500000LL))) {
         frame_delay_overrun_.store(true, std::memory_order_release);
       }
     }
@@ -2789,6 +2804,7 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   swap_w_ = 0;
   swap_h_ = 0;
   present_swap_ordinal_ = 0u;
+  present_guest_wake_ns_ = 0;
   present_is_predicted_ = false;
   present_had_real_frame_ = false;
   last_present_was_predicted_ = false;
@@ -3022,11 +3038,12 @@ bool Doa4NativeGraphicsDriver::SubmitNativeChunk(NativeFrameBundle&& bundle,
     return false;
   }
   {
+    // CanStreamMidFrameChunk() already verified the queue was empty before capture split the
+    // bundle; enqueue unconditionally here so a rare UI restore race never drops half a frame.
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    if (!pending_queue_.TryEnqueueChunk(bundle, tex_uploads, buf_uploads, pre_evictions)) {
-      RecycleBundle(std::move(bundle));
-      return false;
-    }
+    pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
+                           std::move(pre_evictions), /*is_discard=*/false, /*swap_ordinal=*/0u,
+                           /*is_partial_chunk=*/true);
   }
   WakeUiLoop();
   return true;
@@ -3063,12 +3080,14 @@ bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
     // presents a frame with an unassigned ordinal or a present timestamp earlier than t_guest_swap.
     swap_ordinal = RecordGuestSwap();
   }
+  const int64_t frame_wake_ns = last_guest_wake_ns_.load(std::memory_order_acquire);
   if (ShouldEnqueueNativeFrame(HasSurface(), discard, !evictions.empty())) {
     // Preserve one-shot & read-before-resolve RT-producing frames in FIFO order while compacting
     // redundant frames with coalesced uploads and deduplicated evictions.
     std::lock_guard<std::mutex> lock(frame_mutex_);
     pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
-                           std::move(evictions), discard, swap_ordinal);
+                           std::move(evictions), discard, swap_ordinal,
+                           /*is_partial_chunk=*/false, frame_wake_ns);
     if (discard) {
       RecycleBundle(std::move(bundle));
     }
@@ -3433,6 +3452,8 @@ void Doa4NativeGraphicsDriver::ReleaseSurfaceResources() {
   last_present_ns_ = 0;
   last_executed_swap_ordinal_ = 0u;
   present_swap_ordinal_ = 0u;
+  last_executed_guest_wake_ns_ = 0;
+  present_guest_wake_ns_ = 0;
   diag_focused_presents_ = 0u;
   diag_unfocused_presents_ = 0u;
   diag_skip_occluded_ = 0u;

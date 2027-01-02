@@ -2251,6 +2251,7 @@ struct PendingNativeFrame {
   std::vector<EvictResourceCmd> pre_evictions{};
   std::vector<EvictResourceCmd> post_evictions{};
   uint32_t swap_ordinal = 0u;
+  int64_t guest_wake_ns = 0;
   bool is_partial_chunk = false;
 };
 
@@ -2304,7 +2305,8 @@ class PendingNativeFrameQueue {
                std::vector<EvictResourceCmd>&& evictions,
                bool is_discard,
                uint32_t swap_ordinal = 0u,
-               bool is_partial_chunk = false) {
+               bool is_partial_chunk = false,
+               int64_t guest_wake_ns = 0) {
     if (is_discard) {
       if (!evictions.empty()) {
         if (!frames_.empty()) {
@@ -2323,6 +2325,7 @@ class PendingNativeFrameQueue {
     next.tex_uploads = std::move(tex_uploads);
     next.buf_uploads = std::move(buf_uploads);
     next.swap_ordinal = is_partial_chunk ? 0u : swap_ordinal;
+    next.guest_wake_ns = is_partial_chunk ? 0 : guest_wake_ns;
     next.is_partial_chunk = is_partial_chunk;
     for (const EvictResourceCmd& ev : evictions) {
       if (ev.run_before_copy) {
@@ -2606,6 +2609,9 @@ class PendingNativeFrameQueue {
     }
     if (newer.swap_ordinal == 0u && older.swap_ordinal != 0u) {
       newer.swap_ordinal = older.swap_ordinal;
+    }
+    if (newer.guest_wake_ns == 0 && older.guest_wake_ns != 0) {
+      newer.guest_wake_ns = older.guest_wake_ns;
     }
 
     frames_.erase(frames_.begin() + static_cast<ptrdiff_t>(idx));
