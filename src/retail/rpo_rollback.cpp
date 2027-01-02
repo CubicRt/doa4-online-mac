@@ -13,6 +13,29 @@ bool InputsEqualForRollback(const InputBytes& a, const InputBytes& b) {
 
 namespace {
 
+void PutBe32(uint8_t* dst, uint32_t v) {
+  dst[0] = static_cast<uint8_t>(v >> 24);
+  dst[1] = static_cast<uint8_t>(v >> 16);
+  dst[2] = static_cast<uint8_t>(v >> 8);
+  dst[3] = static_cast<uint8_t>(v);
+}
+
+uint32_t LoadBe32(const uint8_t* src) {
+  return (static_cast<uint32_t>(src[0]) << 24) | (static_cast<uint32_t>(src[1]) << 16) |
+         (static_cast<uint32_t>(src[2]) << 8) | static_cast<uint32_t>(src[3]);
+}
+
+void AppendSuggestionMetrics(std::string& out, uint64_t sent, uint64_t recv, uint64_t used, uint64_t hit,
+                             uint64_t miss, uint64_t late_diff) {
+  if (sent == 0 && recv == 0 && used == 0) return;
+  char sug[128];
+  std::snprintf(sug, sizeof sug, " sug=%llu/%llu/%llu(%llu/%llu,late=%llu)",
+                static_cast<unsigned long long>(sent), static_cast<unsigned long long>(recv),
+                static_cast<unsigned long long>(used), static_cast<unsigned long long>(hit),
+                static_cast<unsigned long long>(miss), static_cast<unsigned long long>(late_diff));
+  out += sug;
+}
+
 uint32_t EncodeStickOctant(int16_t x, int16_t y, int16_t dz, int16_t rad) {
   const int32_t xi = x;
   const int32_t yi = y;
@@ -274,7 +297,9 @@ std::string MeterLine(uint64_t match_id, uint32_t delay, uint8_t window, const M
                 static_cast<unsigned long long>(d.resim_frames), static_cast<unsigned long long>(d.pred_hits),
                 static_cast<unsigned long long>(d.pred_misses), static_cast<unsigned long long>(d.window_stalls),
                 static_cast<double>(ahead_ema), pace_us);
-  return std::string(buf);
+  std::string out(buf);
+  AppendSuggestionMetrics(out, d.sug_sent, d.sug_recv, d.sug_used, d.sug_hit, d.sug_miss, d.sug_late_diff);
+  return out;
 }
 
 std::string SummaryLine(const MatchSummary& s) {
@@ -292,7 +317,9 @@ std::string SummaryLine(const MatchSummary& s) {
                 static_cast<unsigned long long>(s.window_stalls), static_cast<unsigned long long>(s.load_refused),
                 load_avg, s.load_us_max, resim_avg_ms, resim_max_ms,
                 static_cast<unsigned long long>(s.proactive_resends));
-  return std::string(buf);
+  std::string out(buf);
+  AppendSuggestionMetrics(out, s.sug_sent, s.sug_recv, s.sug_used, s.sug_hit, s.sug_miss, s.sug_late_diff);
+  return out;
 }
 
 void RollbackEngine::Reset() {
@@ -450,7 +477,8 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
 
   if (s.has_used && s.used_tick == tick && s.used_predicted) {
     s.used_predicted = false;
-    if (InputsEqualForRollback(s.used_bytes, bytes)) {
+    const bool hit = InputsEqualForRollback(s.used_bytes, bytes);
+    if (hit) {
       ++summary_.pred_hits;
       ++meter_.pred_hits;
     } else {
@@ -461,8 +489,62 @@ void RollbackEngine::OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint
         earliest_mispred_tick_ = tick;
       }
     }
+    if (s.used_from_sug) {
+      s.used_from_sug = false;
+      if (hit) {
+        ++summary_.sug_hit;
+        ++meter_.sug_hit;
+      } else {
+        ++summary_.sug_miss;
+        ++meter_.sug_miss;
+      }
+    }
   }
   AdvanceConfirmedTick();
+}
+
+void RollbackEngine::NoteSuggestionsSent(uint32_t count) {
+  if (!active_) return;
+  summary_.sug_sent += count;
+  meter_.sug_sent += count;
+}
+
+void RollbackEngine::OnRemoteSuggestion(uint32_t match_key, uint64_t sender_xuid, uint32_t tick, uint32_t pad_buttons,
+                                        uint8_t seq) {
+  if (!active_ || match_key != SuggestionMatchKey(match_id_) || seq == 0u) return;
+  const int idx = FindParticipant(sender_xuid);
+  if (idx < 0 || static_cast<uint32_t>(idx) == local_index_) return;
+
+  Participant& p = participants_[static_cast<size_t>(idx)];
+  if (tick <= confirmed_tick_) return;
+  if (p.has_last_confirmed && tick <= p.last_confirmed_tick) return;
+  if ((tick - confirmed_tick_) > kHistoryTicks / 2u) return;
+
+  Slot& s = p.ring[tick & kHistoryMask];
+  if (s.has_real && s.real_tick == tick) return;
+  if (s.has_sug && s.sug_tick == tick && seq <= s.sug_seq) return;
+
+  s.has_sug = true;
+  s.sug_tick = tick;
+  s.sug_seq = seq;
+  s.sug_buttons = pad_buttons;
+
+  if (!p.has_last_sug || tick > p.last_sug_tick || (tick == p.last_sug_tick && seq > p.last_sug_seq)) {
+    p.has_last_sug = true;
+    p.last_sug_tick = tick;
+    p.last_sug_seq = seq;
+    p.last_sug_buttons = pad_buttons;
+  }
+
+  ++summary_.sug_recv;
+  ++meter_.sug_recv;
+
+  if (s.has_used && s.used_tick == tick && s.used_predicted) {
+    if (pad_buttons != LoadBe32(s.used_bytes.data())) {
+      ++summary_.sug_late_diff;
+      ++meter_.sug_late_diff;
+    }
+  }
 }
 
 void RollbackEngine::AdvanceConfirmedTick() {
@@ -509,6 +591,7 @@ void RollbackEngine::BeginResim(const RollbackPlan& plan) {
       if (s.has_used && s.used_tick == t) {
         s.has_used = false;
         s.used_predicted = false;
+        s.used_from_sug = false;
       }
     }
   }
@@ -612,6 +695,7 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
       s.used_tick = tick;
       s.used_bytes = s.real_bytes;
       s.used_predicted = false;
+      s.used_from_sug = false;
     } else if (i == local_index_) {
       // Early startup ticks (tick <= delay) before first local send carry neutral bytes.
       out_inputs[i] = InputBytes{};
@@ -619,14 +703,31 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
       s.used_tick = tick;
       s.used_bytes = out_inputs[i];
       s.used_predicted = false;
+      s.used_from_sug = false;
     } else {
-      // Predict from the latest confirmed real input for this remote participant (or neutral if none yet).
-      const InputBytes pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+      // Predict from exact-tick suggestion, newer earlier suggestion, or latest confirmed real input.
+      InputBytes pred{};
+      bool from_sug = false;
+      if (s.has_sug && s.sug_tick == tick) {
+        PutBe32(pred.data(), s.sug_buttons);
+        from_sug = true;
+      } else if (p.has_last_sug && p.last_sug_tick < tick &&
+                 (!p.has_last_confirmed || p.last_sug_tick > p.last_confirmed_tick)) {
+        PutBe32(pred.data(), p.last_sug_buttons);
+        from_sug = true;
+      } else {
+        pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+      }
       out_inputs[i] = pred;
       s.has_used = true;
       s.used_tick = tick;
       s.used_bytes = pred;
       s.used_predicted = true;
+      s.used_from_sug = from_sug;
+      if (from_sug) {
+        ++summary_.sug_used;
+        ++meter_.sug_used;
+      }
       used_pred = true;
     }
   }
@@ -659,6 +760,7 @@ void RollbackEngine::ClearPredictedMarkers() {
   for (uint32_t i = 0; i < member_count_; ++i) {
     for (Slot& s : participants_[i].ring) {
       s.used_predicted = false;
+      s.used_from_sug = false;
     }
   }
 }

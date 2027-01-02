@@ -122,6 +122,12 @@ struct MatchSummary {
   uint64_t window_stalls = 0;
   uint64_t load_refused = 0;
   uint64_t proactive_resends = 0;
+  uint64_t sug_sent = 0;
+  uint64_t sug_recv = 0;
+  uint64_t sug_used = 0;
+  uint64_t sug_hit = 0;
+  uint64_t sug_miss = 0;
+  uint64_t sug_late_diff = 0;
   double load_us_sum = 0.0;
   double load_us_max = 0.0;
   double resim_us_sum = 0.0;
@@ -135,6 +141,12 @@ struct MeterDelta {
   uint64_t pred_hits = 0;
   uint64_t pred_misses = 0;
   uint64_t window_stalls = 0;
+  uint64_t sug_sent = 0;
+  uint64_t sug_recv = 0;
+  uint64_t sug_used = 0;
+  uint64_t sug_hit = 0;
+  uint64_t sug_miss = 0;
+  uint64_t sug_late_diff = 0;
 };
 
 // Compares two 28-byte DOA4 type-9 inputs for rollback misprediction detection.
@@ -412,6 +424,10 @@ class RollbackEngine {
   void OnRemoteInput(uint64_t match_id, uint64_t sender_xuid, uint32_t tick, const InputBytes& bytes,
                      int64_t now_us = 0);
 
+  // Advisory mid-frame input suggestion (0xFFB5): never updates confirmed/frontier state or triggers rollback.
+  void NoteSuggestionsSent(uint32_t count);
+  void OnRemoteSuggestion(uint32_t match_key, uint64_t sender_xuid, uint32_t tick, uint32_t pad_buttons, uint8_t seq);
+
   // Checks if a misprediction occurred for any tick <= current_tick.
   std::optional<RollbackPlan> CheckRollback(uint32_t current_tick) const;
 
@@ -500,6 +516,11 @@ class RollbackEngine {
     uint32_t used_tick = 0;
     InputBytes used_bytes{};
     bool used_predicted = false;
+    bool used_from_sug = false;
+    bool has_sug = false;
+    uint8_t sug_seq = 0;
+    uint32_t sug_tick = 0;
+    uint32_t sug_buttons = 0;
   };
 
   struct Participant {
@@ -508,6 +529,10 @@ class RollbackEngine {
     bool has_last_confirmed = false;
     uint32_t last_confirmed_tick = 0;
     InputBytes last_confirmed_bytes{};
+    bool has_last_sug = false;
+    uint8_t last_sug_seq = 0;
+    uint32_t last_sug_tick = 0;
+    uint32_t last_sug_buttons = 0;
     uint32_t max_remote_frame = 0;
     int64_t last_remote_advance_us = 0;
     uint32_t last_resend_tick = 0;

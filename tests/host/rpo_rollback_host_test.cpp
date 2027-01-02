@@ -2173,6 +2173,362 @@ void TestRelaySuggestionBudget() {
   CHECK(!budget.Allow(2000000, 1));
 }
 
+void TestRollbackEngineSuggestions() {
+  const uint64_t xuids[kMaxParticipants] = {0x1001u, 0x2002u, 0, 0};
+  const InputBytes zero_in{};
+
+  // 1. Exact-tick suggestion hit (0 rollback).
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x1122334455667788ull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    CHECK(eng.ConfirmedTick() == 5u);
+
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x00001000u, 1u);
+    CHECK(eng.Summary().sug_recv == 1u);
+
+    eng.RecordLocalInput(6u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(pred);
+    CHECK(out[1] == MakeInput(0x00001000u, 0u));
+    CHECK(eng.Summary().sug_used == 1u);
+
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x00001000u, 7u));
+    CHECK(!eng.CheckRollback(6u).has_value());
+    CHECK(eng.Summary().sug_hit == 1u);
+    CHECK(eng.Summary().sug_miss == 0u);
+    CHECK(eng.Summary().pred_hits == 1u);
+    CHECK(eng.Summary().pred_misses == 0u);
+  }
+
+  // 2. Suggestion mismatch triggers normal rollback.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x2233445566778899ull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 6; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x00001000u, 1u);
+    eng.RecordLocalInput(7u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00001000u, 0u));
+
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x00002000u, 0u));
+    const auto plan = eng.CheckRollback(7u);
+    CHECK(plan.has_value());
+    CHECK(plan->first_resim_tick == 7u);
+    CHECK(eng.Summary().sug_miss == 1u);
+    CHECK(eng.Summary().pred_misses == 1u);
+  }
+
+  // 3. Carry-forward of newer suggestion, cleared once canonical tick arrives.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x33445566778899AAull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x00004000u, 1u);
+
+    // Predict tick 6 (exact suggestion) and tick 7 (carries forward 0x4000 because last_sug_tick 6 > last_confirmed_tick 5).
+    eng.RecordLocalInput(6u, zero_in);
+    eng.RecordLocalInput(7u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00004000u, 0u));
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00004000u, 0u));
+    CHECK(eng.Summary().sug_used == 2u);
+
+    // Once canonical tick 6 arrives (0x4000), last_confirmed_tick == 6 == last_sug_tick; predicting tick 7
+    // (or re-predicting after a rollback) falls back to last_confirmed_bytes with used_from_sug == false.
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x00004000u, 0u));
+    CHECK(eng.Summary().sug_hit == 1u);
+    // Re-predict tick 7 via a second engine or after clearing/resim; use a clean sub-check for direct fallback:
+    RollbackEngine eng2;
+    eng2.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng2.RecordLocalInput(t, zero_in);
+      eng2.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng2.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x00004000u, 1u);
+    eng2.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x00004000u, 0u));
+    eng2.RecordLocalInput(7u, zero_in);
+    CHECK(eng2.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00004000u, 0u));
+    CHECK(eng2.Summary().sug_used == 0u);  // used_from_sug == false (last_confirmed_bytes fallback)
+  }
+
+  // 4. Guards (spoofing, wrong match_key, seq ordering, stale & wraparound ticks, reset).
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x445566778899AABBull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    // Out-of-order canonical tick 7 arrives (confirmed_tick_ stays 5, last_confirmed_tick == 7).
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x00000001u, 0u));
+    CHECK(eng.ConfirmedTick() == 5u);
+    CHECK(eng.ParticipantMaxRemoteFrame(1u) == 7u);
+
+    // Reject wrong match_key, local xuid, unknown xuid, seq==0, stale ticks, far ticks, already has_real.
+    eng.OnRemoteSuggestion(mkey ^ 1u, 0x2002u, 6u, 0x10u, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x1001u, 6u, 0x10u, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x9999u, 6u, 0x10u, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x10u, 0u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 5u, 0x10u, 1u);  // <= confirmed_tick_
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x10u, 1u);  // <= last_confirmed_tick (7)
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x10u, 1u);  // already has_real & <= last_confirmed_tick
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 5u + kHistoryTicks / 2u + 1u, 0x10u, 1u);
+    CHECK(eng.Summary().sug_recv == 0u);
+    CHECK(eng.ConfirmedTick() == 5u);
+    CHECK(eng.ParticipantMaxRemoteFrame(1u) == 7u);
+
+    // Valid tick 8, seq 2; then out-of-order seq 1 and duplicate seq 2 are rejected; seq 3 overwrites.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000AAAAu, 2u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000BBBBu, 1u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000CCCCu, 2u);
+    CHECK(eng.Summary().sug_recv == 1u);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x0000DDDDu, 3u);
+    CHECK(eng.Summary().sug_recv == 2u);
+    // Suggestion must never modify ConfirmedTick or ParticipantMaxRemoteFrame.
+    CHECK(eng.ConfirmedTick() == 5u);
+    CHECK(eng.ParticipantMaxRemoteFrame(1u) == 7u);
+
+    // Already has_real at tick 6 (even if last_confirmed_tick were somehow < 6, verify has_real guard explicitly):
+    RollbackEngine eng_real;
+    eng_real.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    eng_real.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x22u));
+    eng_real.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x33u, 1u);
+    CHECK(eng_real.Summary().sug_recv == 0u);
+
+    // Verify seq 3 value (0xDDDD) is what PrepareTickInputs uses for tick 8.
+    eng.RecordLocalInput(6u, zero_in);
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, zero_in);
+    eng.RecordLocalInput(7u, zero_in);
+    eng.RecordLocalInput(8u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x0000DDDDu, 0u));
+
+    // Ring wraparound: suggestion stored at tick 10 is NOT read when predicting tick 10 + 128 = 138.
+    RollbackEngine eng_wrap;
+    eng_wrap.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng_wrap.RecordLocalInput(t, zero_in);
+      eng_wrap.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng_wrap.OnRemoteSuggestion(mkey, 0x2002u, 10u, 0x0000EEEEu, 1u);
+    for (uint32_t t = 6; t <= 137; ++t) {
+      eng_wrap.RecordLocalInput(t, zero_in);
+      eng_wrap.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    CHECK(eng_wrap.ConfirmedTick() == 137u);
+    eng_wrap.RecordLocalInput(138u, zero_in);
+    CHECK(eng_wrap.PrepareTickInputs(138u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == zero_in);
+    CHECK(eng_wrap.Summary().sug_used == 0u);
+
+    // Match reset clears last_sug_* so a new match does not carry forward an older suggestion.
+    const uint64_t match_id2 = 0x5566778899AABBCCull;
+    const uint32_t mkey2 = SuggestionMatchKey(match_id2);
+    eng.SyncMatch(match_id2, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id2, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey2, 0x2002u, 6u, 0x00007777u, 1u);
+    const uint64_t match_id3 = 0x66778899AABBCCDDull;
+    eng.SyncMatch(match_id3, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id3, 0x2002u, t, zero_in);
+    }
+    eng.RecordLocalInput(7u, zero_in);
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == zero_in);
+    CHECK(eng.Summary().sug_used == 0u);
+  }
+
+  // 5. Approach A non-rollback invariant + sug_late_diff.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x778899AABBCCDDEEull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 7; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.RecordLocalInput(8u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == zero_in);
+
+    // Late disagreeing suggestion -> increments sug_late_diff, NEVER triggers rollback.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x00008000u, 1u);
+    CHECK(!eng.CheckRollback(8u).has_value());
+    CHECK(!eng.HasPendingMisprediction());
+    CHECK(eng.Summary().sug_late_diff == 1u);
+
+    // Same-buttons late suggestion does NOT increment sug_late_diff.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 8u, 0x00000000u, 2u);
+    CHECK(!eng.CheckRollback(8u).has_value());
+    CHECK(eng.Summary().sug_late_diff == 1u);
+  }
+
+  // 6. Re-sim preservation.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x8899AABBCCDDEEFFull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 6; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 9u, 0x00003000u, 1u);
+
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    for (uint32_t t = 7; t <= 9; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      CHECK(eng.PrepareTickInputs(t, true, out, &pred) == StepDecision::kAdvancePredicted);
+    }
+    CHECK(eng.Summary().sug_used == 1u);  // tick 9 used exact suggestion
+
+    // Canonical tick 7 mispredicts -> BeginResim 7..9.
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x00000010u));
+    const auto plan = eng.CheckRollback(9u);
+    CHECK(plan.has_value());
+    CHECK(plan->first_resim_tick == 7u);
+    CHECK(plan->target_tick == 9u);
+    eng.BeginResim(*plan);
+
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvanceReal);
+    eng.CompleteResimTick();
+    CHECK(eng.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng.CompleteResimTick();
+    CHECK(eng.PrepareTickInputs(9u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x00003000u, 0u));
+    CHECK(eng.Summary().sug_used == 2u);
+    eng.CompleteResimTick();
+    CHECK(!eng.ResimActive());
+
+    eng.OnRemoteInput(match_id, 0x2002u, 9u, MakeInput(0x00003000u));
+    CHECK(eng.Summary().sug_hit == 1u);
+  }
+
+  // 7. Telemetry formatting + NoteSuggestionsSent + TakeMeterDelta.
+  {
+    RollbackEngine eng;
+    const uint64_t match_id = 0x99AABBCCDDEEFF00ull;
+    const uint32_t mkey = SuggestionMatchKey(match_id);
+    eng.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng.RecordLocalInput(t, zero_in);
+      eng.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+
+    // All suggestion counters 0 -> sug= omitted from both MeterLine and SummaryLine.
+    RollbackEngine inactive_eng;
+    inactive_eng.NoteSuggestionsSent(5u);
+    CHECK(inactive_eng.Summary().sug_sent == 0u);
+    const MeterDelta empty_delta = eng.TakeMeterDelta();
+    const std::string empty_meter = MeterLine(match_id, 1u, 8u, empty_delta, 0.0f, 16667);
+    const std::string empty_summary = SummaryLine(eng.Summary());
+    CHECK(empty_meter.find("sug=") == std::string::npos);
+    CHECK(empty_summary.find("sug=") == std::string::npos);
+
+    // Produce sug_sent=3, sug_recv=2, sug_used=2, sug_hit=1, sug_miss=1, sug_late_diff=1.
+    eng.NoteSuggestionsSent(3u);
+
+    // Tick 6: exact suggestion hit.
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x1000u, 1u);
+    eng.RecordLocalInput(6u, zero_in);
+    std::array<InputBytes, kMaxParticipants> out{};
+    bool pred = false;
+    CHECK(eng.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x1000u));
+
+    // Tick 7: predicted without suggestion -> late disagreeing suggestion arrives (sug_late_diff=1) -> canonical differs (sug_miss? wait: tick 7 was NOT from sug, so test tick 8 for sug_miss).
+    eng.RecordLocalInput(7u, zero_in);
+    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x2000u, 1u);
+    CHECK(eng.Summary().sug_late_diff == 1u);
+    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x1000u));
+
+    // Tick 8: predicted from carried-forward suggestion (0x2000 from tick 7 > confirmed 7? No, tick 7 is now confirmed, so use explicit suggestion on tick 8?
+    // Wait: we want sug_recv=2 total, so use tick 6 (recv=1, used=1, hit=1) + tick 7 (used=2 via carry-forward? No, tick 7 had late recv=2!).
+    // Wait: if tick 7 had late recv=2 AFTER PrepareTickInputs(7), tick 7 wasn't used_from_sug. If tick 8 carries forward tick 7's sug (since last_sug_tick=7? No, 7 is confirmed).
+    // If tick 7 is NOT confirmed yet when tick 8 is predicted:
+    //   - Predict tick 7 (no sug -> fallback 0x1000, sug_used=1)
+    //   - Late sug arrives for tick 7 (0x2000, recv=2, late_diff=1)
+    //   - Predict tick 8 (carries forward tick 7's 0x2000 because last_sug_tick=7 > last_confirmed_tick=6 -> sug_used=2!)
+    //   - Canonical tick 8 arrives as 0x3000 -> sug_miss=1!
+    // Let's verify that cleanly in a dedicated engine so the counts are exact: 3/2/2(1/1,late=1)!
+    RollbackEngine eng_tel;
+    eng_tel.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
+    for (uint32_t t = 1; t <= 5; ++t) {
+      eng_tel.RecordLocalInput(t, zero_in);
+      eng_tel.OnRemoteInput(match_id, 0x2002u, t, zero_in);
+    }
+    eng_tel.NoteSuggestionsSent(3u);
+
+    // Tick 6: recv #1, used #1, hit #1.
+    eng_tel.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x1000u, 1u);
+    eng_tel.RecordLocalInput(6u, zero_in);
+    CHECK(eng_tel.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng_tel.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x1000u));
+
+    // Tick 7: predicted without sug (fallback 0x1000), then late recv #2 (0x2000) -> late_diff #1.
+    eng_tel.RecordLocalInput(7u, zero_in);
+    CHECK(eng_tel.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    eng_tel.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x2000u, 1u);
+
+    // Tick 8: carries forward tick 7's suggestion (last_sug_tick 7 > last_confirmed_tick 6) -> used #2 -> canonical 0x3000 -> miss #1.
+    eng_tel.RecordLocalInput(8u, zero_in);
+    CHECK(eng_tel.PrepareTickInputs(8u, true, out, &pred) == StepDecision::kAdvancePredicted);
+    CHECK(out[1] == MakeInput(0x2000u, 0u));
+    eng_tel.OnRemoteInput(match_id, 0x2002u, 8u, MakeInput(0x3000u));
+
+    const MeterDelta d = eng_tel.TakeMeterDelta();
+    CHECK(d.sug_sent == 3u && d.sug_recv == 2u && d.sug_used == 2u && d.sug_hit == 1u && d.sug_miss == 1u &&
+          d.sug_late_diff == 1u);
+    const std::string meter = MeterLine(match_id, 1u, 8u, d, 0.0f, 16667);
+    const std::string summary = SummaryLine(eng_tel.Summary());
+    CHECK(meter.find(" sug=3/2/2(1/1,late=1)") != std::string::npos);
+    CHECK(summary.find(" sug=3/2/2(1/1,late=1)") != std::string::npos);
+
+    // TakeMeterDelta reset meter_ to 0.
+    const MeterDelta zero_d = eng_tel.TakeMeterDelta();
+    CHECK(zero_d.sug_sent == 0u && zero_d.sug_recv == 0u && zero_d.sug_used == 0u && zero_d.sug_hit == 0u &&
+          zero_d.sug_miss == 0u && zero_d.sug_late_diff == 0u);
+    CHECK(MeterLine(match_id, 1u, 8u, zero_d, 0.0f, 16667).find("sug=") == std::string::npos);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2217,6 +2573,7 @@ int main() {
   TestRbCapFlagsAndSuggestionWire();
   TestEncodeDoa4PadButtonsAndTapMirror();
   TestRelaySuggestionBudget();
+  TestRollbackEngineSuggestions();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,
