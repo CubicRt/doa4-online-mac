@@ -228,7 +228,11 @@ class StageWiring(unittest.TestCase):
         hooks = re.findall(r"REX_HOOK_RAW\((\w+)\) \{ (?=(.{0,200}))", text)
         self.assertEqual(len(hooks), text.count("REX_HOOK_RAW("))
         self.assertGreaterEqual(len(hooks), 29)
+        clear_cam = "doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera(); "
         for name, body in hooks:
+            if name in ("sub_825381A0", "sub_82538178", "sub_82522F30", "sub_823E1B30"):
+                self.assertTrue(body.startswith(clear_cam), name)
+                body = body[len(clear_cam):]
             self.assertTrue(body.startswith("if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; }" % name), name)
         # what other files' hooks ask first
         self.assertIn("bool IsCustomStageActiveInAqu(const uint8_t* base) { if (NoStages()) return false;", text)
@@ -358,7 +362,11 @@ class StageWiring(unittest.TestCase):
         special, hooks = 0, self.hooks()
         lists = (self.HOOKS_RESTORE, self.HOOKS_ASK, self.HOOKS_ALWAYS_RESTORE)
         self.assertEqual(sorted(hooks), sorted(name for names in lists for name in names))  # each in one list
+        clear_cam = "doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera(); "
         for name, body in hooks.items():
+            if name in ("sub_825381A0", "sub_82538178", "sub_82522F30", "sub_823E1B30"):
+                self.assertTrue(body.startswith(clear_cam), name)
+                body = body[len(clear_cam):]
             idle = "if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } " % name
             self.assertTrue(body.startswith(idle), name)
             closed, more = self.closed_gate(name)
@@ -475,8 +483,9 @@ class StageWiring(unittest.TestCase):
                          r"else \{ doa4::doa2u_stages::RestoreTatami\(base\); \} "
                          r"__imp__sub_825381A0\(ctx, base\); \}")
         # the stage page and the character page left with B, always
+        clear_cam = "doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera(); "
         for name in ("sub_82538178", "sub_82522F30"):
-            self.assertTrue(hooks[name].startswith("if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } %s "
+            self.assertTrue(hooks[name].startswith(clear_cam + "if (doa4::doa2u_stages::NoStages()) { __imp__%s(ctx, base); return; } %s "
                                                    "doa4::doa2u_stages::RestoreTatami(base); __imp__%s(ctx, base); }"
                                                    % (name, self.closed_gate(name)[0], name)), name)
         # a new choice begins; a fight somewhere else; the title and the online menus; a replay vs online spectator join
@@ -498,7 +507,7 @@ class StageWiring(unittest.TestCase):
                       "__imp__sub_823E8AF8(ctx, base); "
                       "doa4::doa2u_stages::OnOnlineRoomSelectionEnd(base, saved_raw_stage);", suits)
         # and the two callers, before the game's own function
-        self.assertIn("REX_HOOK_RAW(sub_823E45F8) { doa4::doa2u_stages::OnFightStageLoad(base); ", tiers)
+        self.assertIn("REX_HOOK_RAW(sub_823E45F8) { doa4::stage_tiers::hooks::ClearStageSelectPreviewCamera(); doa4::doa2u_stages::OnFightStageLoad(base); ", tiers)
         self.assertIn("doa4::doa2u_stages::OnStagePageOpen(ctx, base); __imp__sub_825379D0(ctx, base); }", tiers)
 
     # Every address and size was traced to the game's code; a wrong one would overwrite something else.
