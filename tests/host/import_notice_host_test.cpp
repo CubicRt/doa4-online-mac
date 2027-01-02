@@ -172,7 +172,8 @@ static void TestEvaluate() {
 }
 
 static void TestReadAccessoriesConverter(const fs::path& root) {
-  // Missing folder / manifest -> empty string.
+  // Empty user_data path or missing folder / manifest -> empty string.
+  CHECK_EQ(in::ReadAccessoriesConverter(fs::path{}), "");
   CHECK_EQ(in::ReadAccessoriesConverter(root / "absent"), "");
 
   // Valid manifest with UTF-8 BOM, CRLF, blank lines, and '#' comments.
@@ -215,6 +216,15 @@ static void TestReadAccessoriesConverter(const fs::path& root) {
   std::error_code ec;
   fs::create_directories(is_dir / "doax2_accessories" / "manifest.txt", ec);
   CHECK_EQ(in::ReadAccessoriesConverter(is_dir), "");
+
+  // Converter line straddling the 4096-byte read cap without LF -> empty string (never a truncated word like "proto-4").
+  const fs::path torn = root / "torn";
+  std::string big = "doax2-accessories 1\n";
+  while (big.size() < 4080) big += "# padding comment line to push converter past 4096 bytes\n";
+  big.resize(4080, 'x');
+  big += "\nconverter proto-4h\n";
+  WriteBytes(torn / "doax2_accessories" / "manifest.txt", big);
+  CHECK_EQ(in::ReadAccessoriesConverter(torn), "");
 }
 
 static void TestParseTestOverride() {
@@ -222,6 +232,9 @@ static void TestParseTestOverride() {
   CHECK(!in::ParseTestOverride("   ").has_value());
   CHECK(!in::ParseTestOverride("bogus").has_value());
   CHECK(!in::ParseTestOverride("doax2,bogus").has_value());
+  CHECK(!in::ParseTestOverride("none,doax2").has_value());
+  CHECK(!in::ParseTestOverride("doax2,").has_value());
+  CHECK(!in::ParseTestOverride(",doax2").has_value());
 
   {
     const auto o = in::ParseTestOverride("none");
@@ -240,6 +253,11 @@ static void TestParseTestOverride() {
   {
     const auto o = in::ParseTestOverride("doax2_acc,doa2u_costumes,doa3");
     CHECK(o.has_value() && !o->doax2_suits && o->doax2_accessories && o->doa2u_costumes && !o->doa2u_stages &&
+          o->doa3_costumes);
+  }
+  {
+    const auto o = in::ParseTestOverride("doax2_suits,doax2_accessories,doa3_costumes");
+    CHECK(o.has_value() && o->doax2_suits && o->doax2_accessories && !o->doa2u_costumes && !o->doa2u_stages &&
           o->doa3_costumes);
   }
 }

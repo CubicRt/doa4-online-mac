@@ -3499,12 +3499,11 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
       if (net_closing_.load(std::memory_order_acquire)) return;
       import_notice_enabled_ = true;
       import_notice_text_ = std::move(text);
-      import_notice_seen_suits_restart_ = menu_suits_flow_ && menu_suits_flow_->restart_needed();
-      import_notice_seen_doa2u_results_ = doa2u_flow_ ? doa2u_flow_->results() : 0;
-      import_notice_seen_doa3_ready_ = doa3_flow_ &&
-                                       doa3_flow_->stage() == doa4::doa3_import::Stage::kResult &&
-                                       doa3_flow_->result() &&
-                                       doa3_flow_->result()->outcome == doa4::doa3_import::Outcome::kReady;
+      // Match ComputeImportNoticeText(from_startup=true)'s pre-flow assumptions so PollUpdateNotice immediately
+      // refreshes if any queued/test-seam import already finished before this PostToUI callback ran.
+      import_notice_seen_suits_restart_ = false;
+      import_notice_seen_doa2u_results_ = 0;
+      import_notice_seen_doa3_ready_ = false;
       PollUpdateNotice();
     });
   }

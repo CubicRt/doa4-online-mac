@@ -3767,18 +3767,13 @@ void MenuDialog::DrawIntroSettings() {
   ImGui::TextDisabled("%s", kSkippableEndingsNote);
 }
 
-void MenuDialog::DrawImportNoticeCheckbox(bool in_session) {
+void MenuDialog::DrawImportNoticeCheckbox() {
   // Read at the next start, matching DrawUpdateNoticeCheckbox; stays visible under RecompLauncher because the launcher
-  // updates the executable, not user-imported costumes or stages.
+  // updates the executable, not user-imported costumes or stages. Uses SetPresentationSetting to honor SessionLocked (R60).
   ImGui::PushID("import_update_notice");
   bool notice = rex::cvar::Query<bool>("doa4_import_update_notice");
   if (ImGui::Checkbox(kImportNoticeLabel, &notice)) {
-    const char* value = notice ? "true" : "false";
-    if (in_session) {
-      rex::cvar::SetFlagByName("doa4_import_update_notice", value);
-    } else {
-      SaveThenSet("doa4_import_update_notice", value, false);
-    }
+    SetPresentationSetting("doa4_import_update_notice", notice ? "true" : "false", false);
   }
   ImGui::PopID();
 }
@@ -4235,7 +4230,7 @@ void MenuDialog::DrawGameTab() {
     if (online_in && online_view_desc) {
       OnlineTab::DrawUpdateNoticeCheckbox(*online_in, *online_view_desc, save_fn);
     }
-    DrawImportNoticeCheckbox(online_in && online_in->in_session);
+    DrawImportNoticeCheckbox();
     ImGui::PopID();
     if (!rpo::live::NameFieldShown(rpo::live::Started())) {
       ImGui::SeparatorText("Player name");

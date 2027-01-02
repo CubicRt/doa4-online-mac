@@ -102,11 +102,12 @@ std::string ReadAccessoriesConverter(const std::filesystem::path& user_data) {
   if (!std::filesystem::is_regular_file(manifest, ec) || ec) return {};
   std::ifstream in(manifest, std::ios::binary);
   if (!in) return {};
-  std::string text(kMaxHeaderReadBytes, '\0');
+  std::string text(kMaxHeaderReadBytes + 1, '\0');
   in.read(text.data(), static_cast<std::streamsize>(text.size()));
   const std::streamsize got = in.gcount();
   if (got <= 0) return {};
-  text.resize(static_cast<size_t>(got));
+  const bool truncated = static_cast<size_t>(got) > kMaxHeaderReadBytes;
+  text.resize(truncated ? kMaxHeaderReadBytes : static_cast<size_t>(got));
 
   std::string_view view(text);
   if (view.size() >= 3 && static_cast<uint8_t>(view[0]) == 0xEF && static_cast<uint8_t>(view[1]) == 0xBB &&
@@ -117,6 +118,7 @@ std::string ReadAccessoriesConverter(const std::filesystem::path& user_data) {
   bool saw_header = false;
   while (!view.empty()) {
     const size_t nl = view.find('\n');
+    if (nl == std::string_view::npos && truncated) return {};  // refuse a torn final line straddling the read cap
     std::string_view line = (nl == std::string_view::npos) ? view : view.substr(0, nl);
     view.remove_prefix((nl == std::string_view::npos) ? view.size() : nl + 1);
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
