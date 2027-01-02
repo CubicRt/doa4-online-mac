@@ -56,6 +56,10 @@ jobs:
           DOA4_RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
+          # Redirect the deleted bourbonicfisky DXC mirror to xenios-jp (same pinned commit SHA)
+          # so tagged releases like alpha-v0.4.53 build unmodified with identical cross-play BuildId.
+          git config --global url."https://github.com/xenios-jp/DirectXShaderCompiler.git".insteadOf \
+            "https://github.com/bourbonicfisky/DirectXShaderCompiler.git"
           PORT_COMMIT="$(git rev-parse HEAD)"
           GITHUB_SHA="$PORT_COMMIT" bash tools/build_macos_release.sh 2>&1 | tee macos-build.log
       - name: Stage verified release

@@ -194,7 +194,7 @@ the recovered BSD-licensed Metal reference driver and local adaptations,
 so downloading the removed fork again is not necessary.
 
 The shader dependencies used in this build:
-- `bourbonicfisky/DirectXShaderCompiler`, branch `dxilconv-ios-support-xe`,
+- `xenios-jp/DirectXShaderCompiler`, branch `dxilconv-ios-support-xe`,
   commit `664855f893862e9b01ec25891ce1eed3eca1cde5`.
 - `xenios-jp/metal-shader-converter`, branch `ios-support-3.1.1`,
   commit `2bbd3665b0143c1f18043ddd9a20de77ba65e834`.
