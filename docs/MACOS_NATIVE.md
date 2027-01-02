@@ -45,12 +45,22 @@ git -C out/sdk-source/rexglue-sdk apply "$PWD/patches/rexglue-b6fa242d-macos-nat
 
 If you did not fetch the generated sources, extract the disc you own into
 `../xex/DOA4` (see [BUILDING.md sections 1 and 5](BUILDING.md#5-the-game-files)).
-If you already have matching extracted files, use those instead. Verify the
-SHA-1 of the executable before generating code:
+The manifest always reads `../xex/DOA4`, so existing matching extracted files
+must be moved or symlinked there. If that path is absent, choose one of the two
+methods below (do not run both):
 
 ```sh
-# Only if the game files have not been extracted yet:
+# Extract from your own disc image:
 python3 tools/xdvdfs_extract.py "/path/to/DOA4.iso" ../xex/DOA4
+
+# OR symlink an existing extracted game folder:
+mkdir -p ../xex
+ln -s "/absolute/path/to/extracted/DOA4" ../xex/DOA4
+```
+
+Verify the SHA-1 of the executable before generating code:
+
+```sh
 shasum ../xex/DOA4/default.xex
 # Expected: af8011945037b37c98fb8a78d5a4e844dd56c33f
 ```

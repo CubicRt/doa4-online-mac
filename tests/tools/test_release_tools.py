@@ -6663,7 +6663,7 @@ def test_macos_metal_only_archive(root):
                 "librexbase.dylib", "librexgpu.dylib", "librexgpu-xenos-null.dylib",
                 "librexui-sdl3.dylib", "librexhid-sdl3.dylib", "librexapu-sdl3.dylib"}
     stale_modules = {"librexgpu-xenos-vulkan.dylib", "librexgpu-xenos-metal.dylib",
-                     "libdxcompiler.dylib", "libmetalirconverter.dylib"}
+                     "libdxilconv.dylib", "libmetalirconverter.dylib"}
     for name in required | stale_modules:
         (build / name).touch()
     stale = build / "vulkan/lib"
