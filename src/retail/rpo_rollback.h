@@ -310,6 +310,14 @@ double CatchupVblankRateHz(int pace_us);
 //   - Returns microseconds to sleep (clamped to [0, 25000]).
 int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadline_us);
 
+// Wall-clock polling window for mid-frame input suggestions, anchored to the frame's actual wake time.
+struct MidframePollWindow {
+  bool arm = false;
+  int64_t anchor_us = 0;      // frame wake time used as base for +4500/+8500/+12000 checkpoints
+  int64_t window_end_us = 0;  // latest allowed checkpoint timestamp (leaving >=4.5 ms buffer)
+};
+MidframePollWindow ComputeMidframePollWindow(int64_t frame_wake_us, int64_t arm_now_us, int last_pace_us);
+
 // ---- The local input that goes out in one step ----
 // Which input a copy plays for a tick is settled by the first bytes it sent for it, so each copy may choose for itself how
 // far ahead it sends (np_rules.h RoomSceneLead): the match's delay in the fight, further ahead in the scenes that are not

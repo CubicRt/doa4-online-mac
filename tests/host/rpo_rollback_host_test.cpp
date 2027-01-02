@@ -2462,32 +2462,8 @@ void TestRollbackEngineSuggestions() {
     CHECK(empty_summary.find("sug=") == std::string::npos);
 
     // Produce sug_sent=3, sug_recv=2, sug_used=2, sug_hit=1, sug_miss=1, sug_late_diff=1.
-    eng.NoteSuggestionsSent(3u);
-
-    // Tick 6: exact suggestion hit.
-    eng.OnRemoteSuggestion(mkey, 0x2002u, 6u, 0x1000u, 1u);
-    eng.RecordLocalInput(6u, zero_in);
     std::array<InputBytes, kMaxParticipants> out{};
     bool pred = false;
-    CHECK(eng.PrepareTickInputs(6u, true, out, &pred) == StepDecision::kAdvancePredicted);
-    eng.OnRemoteInput(match_id, 0x2002u, 6u, MakeInput(0x1000u));
-
-    // Tick 7: predicted without suggestion -> late disagreeing suggestion arrives (sug_late_diff=1) -> canonical differs (sug_miss? wait: tick 7 was NOT from sug, so test tick 8 for sug_miss).
-    eng.RecordLocalInput(7u, zero_in);
-    CHECK(eng.PrepareTickInputs(7u, true, out, &pred) == StepDecision::kAdvancePredicted);
-    eng.OnRemoteSuggestion(mkey, 0x2002u, 7u, 0x2000u, 1u);
-    CHECK(eng.Summary().sug_late_diff == 1u);
-    eng.OnRemoteInput(match_id, 0x2002u, 7u, MakeInput(0x1000u));
-
-    // Tick 8: predicted from carried-forward suggestion (0x2000 from tick 7 > confirmed 7? No, tick 7 is now confirmed, so use explicit suggestion on tick 8?
-    // Wait: we want sug_recv=2 total, so use tick 6 (recv=1, used=1, hit=1) + tick 7 (used=2 via carry-forward? No, tick 7 had late recv=2!).
-    // Wait: if tick 7 had late recv=2 AFTER PrepareTickInputs(7), tick 7 wasn't used_from_sug. If tick 8 carries forward tick 7's sug (since last_sug_tick=7? No, 7 is confirmed).
-    // If tick 7 is NOT confirmed yet when tick 8 is predicted:
-    //   - Predict tick 7 (no sug -> fallback 0x1000, sug_used=1)
-    //   - Late sug arrives for tick 7 (0x2000, recv=2, late_diff=1)
-    //   - Predict tick 8 (carries forward tick 7's 0x2000 because last_sug_tick=7 > last_confirmed_tick=6 -> sug_used=2!)
-    //   - Canonical tick 8 arrives as 0x3000 -> sug_miss=1!
-    // Let's verify that cleanly in a dedicated engine so the counts are exact: 3/2/2(1/1,late=1)!
     RollbackEngine eng_tel;
     eng_tel.SyncMatch(match_id, 3u, 2u, xuids, 0u, /*delay=*/1u, /*window=*/8u);
     for (uint32_t t = 1; t <= 5; ++t) {
@@ -2526,6 +2502,70 @@ void TestRollbackEngineSuggestions() {
     CHECK(zero_d.sug_sent == 0u && zero_d.sug_recv == 0u && zero_d.sug_used == 0u && zero_d.sug_hit == 0u &&
           zero_d.sug_miss == 0u && zero_d.sug_late_diff == 0u);
     CHECK(MeterLine(match_id, 1u, 8u, zero_d, 0.0f, 16667).find("sug=") == std::string::npos);
+  }
+}
+
+void TestComputeMidframePollWindow() {
+  constexpr int64_t kOffsetsUs[3] = {4500, 8500, 12000};
+
+  // Normal 60 Hz (last_pace_us = 16667 and 0): arms and permits all 3 checkpoints with >= 4.5 ms buffer.
+  for (const int pace_us : {16667, 0}) {
+    const int64_t wake_us = 1000000;
+    const int64_t arm_us = wake_us + 500;
+    const MidframePollWindow win = ComputeMidframePollWindow(wake_us, arm_us, pace_us);
+    CHECK(win.arm);
+    CHECK(win.anchor_us == wake_us);
+    CHECK(win.window_end_us == wake_us + 12167);
+    const int64_t next_frame_us = win.anchor_us + 16667;
+    for (const int64_t off : kOffsetsUs) {
+      const int64_t cp_us = win.anchor_us + off;
+      CHECK(cp_us > arm_us + 1000);
+      CHECK(cp_us <= win.window_end_us);
+      CHECK(next_frame_us - cp_us >= 4500);
+    }
+  }
+
+  // 62.5 Hz catch-up (last_pace_us = 16000): window_end = anchor + 11500 (permits 4500/8500, excludes 12000).
+  {
+    const int64_t wake_us = 2000000;
+    const int64_t arm_us = wake_us + 500;
+    const MidframePollWindow win = ComputeMidframePollWindow(wake_us, arm_us, 16000);
+    CHECK(win.arm);
+    CHECK(win.anchor_us == wake_us);
+    CHECK(win.window_end_us == wake_us + 11500);
+    CHECK(win.anchor_us + kOffsetsUs[0] > arm_us + 1000);
+    CHECK(win.anchor_us + kOffsetsUs[0] <= win.window_end_us);
+    CHECK(win.anchor_us + kOffsetsUs[1] > arm_us + 1000);
+    CHECK(win.anchor_us + kOffsetsUs[1] <= win.window_end_us);
+    CHECK(win.anchor_us + kOffsetsUs[2] > win.window_end_us);
+  }
+
+  // Single-frame overrun skips arming, and the next normal frame after a 33 ms hitch immediately recovers.
+  {
+    const int64_t wake_us = 3000000;
+    const MidframePollWindow skip = ComputeMidframePollWindow(wake_us, wake_us + 12000, 16667);
+    CHECK(!skip.arm);
+    CHECK(skip.anchor_us == 0);
+    CHECK(skip.window_end_us == 0);
+
+    const int64_t next_wake_us = wake_us + 33000;
+    const MidframePollWindow rec = ComputeMidframePollWindow(next_wake_us, next_wake_us + 500, 16667);
+    CHECK(rec.arm);
+    CHECK(rec.anchor_us == next_wake_us);
+    CHECK(rec.window_end_us == next_wake_us + 12167);
+  }
+
+  // 59.94 Hz (1,000 consecutive frames spaced by 16683 us): remains armed on frame 1000 with zero drift.
+  {
+    int64_t wake_us = 4000000;
+    for (int frame = 1; frame <= 1000; ++frame) {
+      const int64_t arm_us = wake_us + 500;
+      const MidframePollWindow win = ComputeMidframePollWindow(wake_us, arm_us, 16667);
+      CHECK(win.arm);
+      CHECK(win.anchor_us == wake_us);
+      CHECK(win.window_end_us == wake_us + 12167);
+      wake_us += 16683;
+    }
   }
 }
 
@@ -2574,6 +2614,7 @@ int main() {
   TestEncodeDoa4PadButtonsAndTapMirror();
   TestRelaySuggestionBudget();
   TestRollbackEngineSuggestions();
+  TestComputeMidframePollWindow();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

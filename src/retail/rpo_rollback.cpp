@@ -28,7 +28,7 @@ uint32_t LoadBe32(const uint8_t* src) {
 void AppendSuggestionMetrics(std::string& out, uint64_t sent, uint64_t recv, uint64_t used, uint64_t hit,
                              uint64_t miss, uint64_t late_diff) {
   if (sent == 0 && recv == 0 && used == 0) return;
-  char sug[128];
+  char sug[160];
   std::snprintf(sug, sizeof sug, " sug=%llu/%llu/%llu(%llu/%llu,late=%llu)",
                 static_cast<unsigned long long>(sent), static_cast<unsigned long long>(recv),
                 static_cast<unsigned long long>(used), static_cast<unsigned long long>(hit),
@@ -234,6 +234,17 @@ int64_t AdvancePaceDeadlineUs(int64_t now_us, int target_us, int64_t* next_deadl
   if (deadline > now_us + 25000) deadline = now_us + 25000;
   *next_deadline_us = deadline;
   return deadline > now_us ? (deadline - now_us) : 0;
+}
+
+MidframePollWindow ComputeMidframePollWindow(int64_t frame_wake_us, int64_t arm_now_us, int last_pace_us) {
+  const int64_t effective_pace_us = last_pace_us > 0 ? static_cast<int64_t>(last_pace_us) : 16667;
+  const int64_t anchor_us = (frame_wake_us > 0 && arm_now_us >= frame_wake_us) ? frame_wake_us : arm_now_us;
+  const int64_t next_frame_us = anchor_us + effective_pace_us;
+  if ((next_frame_us - arm_now_us) < 5000) return MidframePollWindow{false, 0, 0};
+  const int64_t span_us = std::clamp<int64_t>(effective_pace_us - 4500, 4000, 12500);
+  const int64_t window_end_us = anchor_us + span_us;
+  if (window_end_us <= arm_now_us + 1000) return MidframePollWindow{false, 0, 0};
+  return MidframePollWindow{true, anchor_us, window_end_us};
 }
 
 SendSpan LocalSendSpan(uint32_t next_tick, uint32_t match_delay, uint32_t lead, uint32_t sent_max_tick) {
