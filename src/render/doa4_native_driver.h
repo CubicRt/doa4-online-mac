@@ -57,6 +57,9 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool RequiresMainThreadPresent() const override { return true; }
   [[nodiscard]] rex::Result<void> SetSurface(const rex::NativeWindow& window) override;
   bool HasSurface() const noexcept { return has_surface_.load(std::memory_order_acquire); }
+  std::string ActiveAdapterName() const;
+  std::string ActiveDriverName() const;
+  std::string ActiveBackendName() const;
   [[nodiscard]] rex::Result<void> AttachTitle(const rex::TitleInfo& info,
                                               rex::IPhysicalMemory& memory,
                                               rex::IPhysicalWriteWatch& watch,
@@ -556,6 +559,10 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool aniso_watch_bound_ = false;
   rex::ScopeGuard present_vsync_watch_{};
   bool present_vsync_watch_bound_ = false;
+  mutable std::mutex active_adapter_mutex_;
+  std::string active_backend_name_;
+  std::string active_adapter_name_;
+  std::string active_driver_name_;
 };
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();

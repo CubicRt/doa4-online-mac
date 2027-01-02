@@ -1565,6 +1565,11 @@ void MenuDialog::DrawVideoSettings() {
     }
     ImGui::PopID();
     ImGui::TextDisabled("%s", kRendererNote);
+    if (!host_.software_renderer_warning.empty()) {
+      ImGui::PushTextWrapPos(0.0f);
+      ImGui::TextColored(kErrorColor, "%s", host_.software_renderer_warning.c_str());
+      ImGui::PopTextWrapPos();
+    }
     if (cur_idx != running_idx) {
       ImGui::TextColored(kNoteColor, "Applies after a restart (running on %s).",
                          graphics::kRenderers[running_idx].label);

@@ -182,6 +182,7 @@ safari_stampede_shake | tests/host/safari_stampede_shake_host_test.cpp |
 sea_fish_motion | tests/host/sea_fish_motion_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 select_window | tests/host/select_window_host_test.cpp src/doa4_select_window.cpp src/doa4_suits_labels.cpp src/doa4_afs_overlay.cpp | -D_GLIBCXX_ASSERTIONS
 setup_flow | tests/host/setup_flow_host_test.cpp src/doa4_setup_flow.cpp src/doa4_gamefiles.cpp src/doa4_xdvdfs.cpp |
+software_renderer | tests/host/software_renderer_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 spectator_camera_toggle | tests/host/spectator_camera_toggle_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 stage11_headlight | tests/host/stage11_headlight_host_test.cpp |
 stage_seam_weld | tests/host/stage_seam_weld_host_test.cpp src/doa4_stage_seam_weld.cpp | -D_GLIBCXX_ASSERTIONS -fsanitize=undefined -fsanitize-trap=undefined

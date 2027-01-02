@@ -159,6 +159,7 @@
 #include "doa4_doa2u_stage_choice.h"
 #include "doa4_doa2u_upscale_job.h"
 #include "doa4_gpu_info.h"
+#include "doa4_software_renderer.h"
 #include "doa4_doa2u_select.h"
 #include "doa4_doa3_import_disc.h"
 #include "doa4_doa3_import_flow.h"
@@ -345,6 +346,51 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     bool cancellable_ = false;
     float fraction_ = -1.0f;
     std::chrono::steady_clock::time_point shown_;
+  };
+
+  class SoftwareRendererBanner final : public doa4::ui::ImGuiDialog {
+   public:
+    SoftwareRendererBanner(rex::ui::IUISystem* ui, std::string title, std::string body,
+                           std::function<void()> on_dismiss)
+        : doa4::ui::ImGuiDialog(ui),
+          title_(std::move(title)),
+          body_(std::move(body)),
+          on_dismiss_(std::move(on_dismiss)) {}
+
+    bool NeedsContinuousPaint() const override { return false; }
+    bool WantsExclusiveInput() const override { return false; }
+
+   protected:
+    void OnDraw(ImGuiIO& io) override {
+      const float width = (std::min)(640.0f, (std::max)(340.0f, io.DisplaySize.x - 48.0f));
+      ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 16.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+      ImGui::SetNextWindowSize(ImVec2(width, 0.0f), ImGuiCond_Always);
+      ImGui::SetNextWindowBgAlpha(0.92f);
+      ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.96f, 0.65f, 0.14f, 0.95f));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 2.0f);
+      const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
+                                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+      if (ImGui::Begin("##doa4_sw_renderer_warn", nullptr, flags)) {
+        ImGui::TextColored(ImVec4(1.0f, 0.78f, 0.25f, 1.0f), "%s", title_.c_str());
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(body_.c_str());
+        ImGui::PopTextWrapPos();
+        if (!dismissed_ && ImGui::SmallButton("Dismiss")) {
+          dismissed_ = true;
+          if (on_dismiss_) on_dismiss_();
+        }
+      }
+      ImGui::End();
+      ImGui::PopStyleVar();
+      ImGui::PopStyleColor();
+    }
+
+   private:
+    std::string title_;
+    std::string body_;
+    std::function<void()> on_dismiss_;
+    bool dismissed_ = false;
   };
 
   // Runs a potentially slow startup step off the UI thread while continuing to pump RunFrame() so the OS never
@@ -2318,6 +2364,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     StopSetupTestTick();
     EndStartupSuits();
     photo_notice_.Reset();
+    sw_renderer_banner_.Reset();
     net_overlay_.Reset();
     menu_.Reset();
     // Disarm & stop music runners before shutting down Jukebox runtime and costume flows they can chain into.
@@ -3843,6 +3890,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (startup_busy_) return;
     SyncCostumeCounts();
     LatchSuitsRestart();
+    if (!sw_renderer_checked_) EvaluateSoftwareRendererWarning();
     if (doa2u_flow_) doa2u_flow_->Tick();
     if (doa3_flow_) doa3_flow_->Tick();
     TickUpscaling();
@@ -4242,6 +4290,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                 rex::cvar::Query<std::string>("swap_post_effect"),
                 rex::cvar::Query<int32_t>("anisotropic_override"), running_force_1x_msaa_,
                 rex::cvar::Query<bool>("doa4_native_xbox_gamma"));
+    EvaluateSoftwareRendererWarning();
 
     const char* menu_env = std::getenv("DOA4_MENU_OPEN");  // for tests
     if (menu_env && menu_env[0] == '1') {
@@ -4924,6 +4973,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     host.config_path = ConfigPath();
     host.running_renderer = running_renderer_;
     host.saved_renderer = &saved_renderer_;
+    host.software_renderer_warning = sw_renderer_warn_.menu_note;
     host.running_scale = running_scale_;
     host.saved_scale = &saved_scale_;
     host.running_native_scale_pct = running_native_scale_pct_;
@@ -5912,8 +5962,67 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   std::atomic<bool> test_inject_on_{false};
   int test_inject_reads_logged_ = 0;
   int test_guide_bits_logged_ = 0;
+  void EvaluateSoftwareRendererWarning() {
+    if (sw_renderer_checked_) return;
+#if defined(__linux__)
+    constexpr bool kIsLinux = true;
+#else
+    constexpr bool kIsLinux = false;
+#endif
+    const bool native_active = doa4::native_render::IsNativeDriverName(running_renderer_);
+    if (native_active) {
+      auto* drv = doa4::native_render::ActiveNativeDriver();
+      if (!drv || !drv->HasSurface()) return;
+      sw_renderer_checked_ = true;
+      const std::string adapter = drv->ActiveAdapterName();
+      const std::string driver = drv->ActiveDriverName();
+      const std::string backend = drv->ActiveBackendName();
+      if (doa4::software_renderer::IsSoftwareRenderer(adapter, driver)) {
+        const std::string detected_hw = doa4::gpu_info::AdapterText(doa4::gpu_info::Read());
+        sw_renderer_warn_ =
+            doa4::software_renderer::BuildWarning(adapter, driver, backend, detected_hw, kIsLinux, false);
+      }
+    } else if (running_renderer_ == "vulkan") {
+      sw_renderer_checked_ = true;
+      const auto devices = doa4::software_renderer::ProbeLoadedVulkanDevices();
+      int32_t forced_idx = -1;
+      const std::string dev_setting = rex::cvar::GetFlagByName("gpu.vulkan.device");
+      if (!dev_setting.empty()) {
+        char* end = nullptr;
+        const long parsed = std::strtol(dev_setting.c_str(), &end, 10);
+        if (end && end != dev_setting.c_str() && *end == '\0') {
+          forced_idx = static_cast<int32_t>(parsed);
+        }
+      }
+      if (const auto sw_dev = doa4::software_renderer::PickSoftwareVulkanDevice(devices, forced_idx)) {
+        const std::string detected_hw = doa4::gpu_info::AdapterText(doa4::gpu_info::Read());
+        sw_renderer_warn_ =
+            doa4::software_renderer::BuildWarning(sw_dev->name, "", "vulkan", detected_hw, kIsLinux, true);
+      }
+    } else {
+      sw_renderer_checked_ = true;
+    }
+    if (!sw_renderer_warn_.active) return;
+    REXLOG_WARN("[doa4][GPU] {}", sw_renderer_warn_.log_line);
+    if (HasUIWindow() && !sw_renderer_dismissed_ && !sw_renderer_banner_) {
+      sw_renderer_banner_.Attach(
+          FindUI(),
+          std::make_unique<SoftwareRendererBanner>(
+              FindUI(), sw_renderer_warn_.banner_title, sw_renderer_warn_.banner_body, [this] {
+                PostToUI([this] {
+                  sw_renderer_dismissed_ = true;
+                  sw_renderer_banner_.Reset();
+                });
+              }));
+    }
+  }
+
   std::string running_renderer_ = "doa4_native";
   std::string saved_renderer_ = "doa4_native";
+  bool sw_renderer_checked_ = false;
+  bool sw_renderer_dismissed_ = false;
+  doa4::software_renderer::Warning sw_renderer_warn_;
+  ManagedDialog<SoftwareRendererBanner> sw_renderer_banner_;
   int running_scale_ = 1;
   int saved_scale_ = 1;  // what the menu last saved for the next start
   int32_t running_native_scale_pct_ = 0;
