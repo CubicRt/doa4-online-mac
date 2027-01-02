@@ -94,6 +94,10 @@ REXCVAR_DEFINE_BOOL(doa4_discord_status, true, "DOA4", "Show 'Playing Dead or Al
 // player (a session relaunch never checks and never shows it).
 REXCVAR_DEFINE_BOOL(doa4_update_notice, true, "DOA4", "Tell me about new versions at start-up");
 
+// Game tab (Start-up): the start-up outdated imported costumes/stages notice (doa4_import_notice.h), read at start-up.
+// Host-only: not carried to the other player (a session relaunch never checks and never shows it).
+REXCVAR_DEFINE_BOOL(doa4_import_update_notice, true, "DOA4", "Tell me about outdated costumes/stages at start-up");
+
 // First-run setup (doa4_gamefiles.h): the folder the setup chose. The command
 // line's --game_data_root overrides it.
 REXCVAR_DEFINE_STRING(doa4_game_files, "", "DOA4",

@@ -133,6 +133,7 @@
 #include "doa4_photo_service.h"
 #include "doa4_photo_watch.h"
 #include "doa4_durable.h"
+#include "doa4_import_notice.h"
 #include "doa4_update_notice.h"
 #include "doa4_launcher.h"
 #include "render/doa4_native_config.h"
@@ -2232,6 +2233,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 #if !defined(__APPLE__)
     StartUpdateNotice();
 #endif
+    StartImportNotice();
 
     // ---- Phase 3 (OnPreLaunchModule): final guard and lagtrace before main guest thread ----
     if (launch_refused_) {
@@ -3424,6 +3426,89 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     if (!started) REXLOG_WARN("[doa4][UPDATE] start-up check: could not start");
   }
 
+  // ---- the start-up outdated imported costumes/stages notice (doa4_import_notice.h) ----
+  // Local-only check reusing Extras's own version rules; runs on all platforms including RecompLauncher and dev builds.
+  // Test seam (inert unless set; one log line when used):
+  //   DOA4_TEST_IMPORT_NOTICE=none|all|doax2|doax2_acc|doa2u_costumes|doa2u_stages|doa3 (comma-separated)
+  std::string ComputeImportNoticeText(bool from_startup) {
+    namespace imn = doa4::import_notice;
+    if (const char* ov = std::getenv("DOA4_TEST_IMPORT_NOTICE"); ov && *ov) {
+      if (const auto parsed = imn::ParseTestOverride(ov)) {
+        const std::string text = imn::DisplayText(*parsed);
+        if (from_startup) {
+          REXLOG_INFO("[doa4][IMPORT-NOTICE] TEST SEAM: DOA4_TEST_IMPORT_NOTICE={} -> \"{}\"", ov, text);
+        }
+        return text;
+      }
+      if (from_startup) {
+        REXLOG_WARN("[doa4][IMPORT-NOTICE] TEST SEAM: invalid DOA4_TEST_IMPORT_NOTICE=\"{}\": ignored", ov);
+      }
+    }
+    imn::Inputs in;
+    in.check_doax2 = true;
+    in.suits_converter = suits_status_.converter;
+    const bool menu_suits_waiting = !from_startup && menu_suits_flow_ && menu_suits_flow_->restart_needed();
+    in.suits_waiting = !suits_swap_problem_.empty() || menu_suits_waiting;
+    const std::string acc_conv = imn::ReadAccessoriesConverter(user_data_);
+    in.accessories_converter = acc_conv;
+    in.expected_doax2_converter = doa4::suitconv::kConverterWord;
+
+    in.check_doa2u_and_doa3 = doa4::doa2u_import::kWindows;
+    if (in.check_doa2u_and_doa3) {
+      const auto pin = doa4::doa2u_importer::GameReleasePin();
+      const doa4::doa2u_import::Answered answered =
+          (!from_startup && doa2u_flow_) ? doa2u_flow_->answered() : doa4::doa2u_import::Answered{};
+      const doa4::doa2u_import::Section sec = doa4::doa2u_import::ReadSection(
+          user_data_, ExeFolder(), pin,
+          {.swap_problem = doa2u_swap_problem_, .stages_swap_problem = stages_swap_problem_,
+           .stages_damaged = stages_damaged_, .custom_stages = stages_listed_.custom},
+          answered);
+      in.doa2u_costumes_outdated = !sec.reimport_note.empty() && !sec.costumes_wait;
+      using Stages = doa4::doa2u_import::Section::Stages;
+      in.doa2u_stages_outdated =
+          (sec.stages == Stages::kOlder || sec.stages == Stages::kIncomplete) && !sec.stages_wait;
+
+      const bool doa3_ready_this_run = !from_startup && doa3_flow_ &&
+                                       doa3_flow_->stage() == doa4::doa3_import::Stage::kResult &&
+                                       doa3_flow_->result() &&
+                                       doa3_flow_->result()->outcome == doa4::doa3_import::Outcome::kReady;
+      const bool doa3_waiting =
+          doa3_ready_this_run || doa4::doa2u_import::FindInUse(doa4::doa3_import::kSwapGame, user_data_).waits;
+      if (!doa3_waiting) {
+        const std::string doa3_note = doa4::doa3_import::ReimportNote(
+            user_data_, ExeFolder(), std::nullopt, doa4::doa3_import::PinConversionVersion(ExeFolder(), pin));
+        in.doa3_costumes_outdated = !doa3_note.empty();
+      }
+    }
+    return imn::DisplayText(imn::Evaluate(in));
+  }
+
+  void StartImportNotice() {
+    const bool enabled = rex::cvar::Query<bool>("doa4_import_update_notice");
+    const bool relaunch = update_relaunch_ || doa4::np::Active();
+    const bool lobby = Doa2uLobby();
+    const bool vanilla = doa4::vanilla::Running();
+    if (!doa4::import_notice::EnabledAtStart(enabled, relaunch, lobby, vanilla)) {
+      REXLOG_INFO("[doa4][IMPORT-NOTICE] start-up notice: off (doa4_import_update_notice {}, relaunch {}, lobby {}, vanilla {})",
+                  enabled ? "on" : "off", relaunch ? "yes" : "no", lobby ? "yes" : "no", vanilla ? "yes" : "no");
+      return;
+    }
+    std::string text = ComputeImportNoticeText(/*from_startup=*/true);
+    REXLOG_INFO("[doa4][IMPORT-NOTICE] start-up notice: {}", text.empty() ? "all installed imports up to date" : text);
+    PostToUI([this, text = std::move(text)]() mutable {
+      if (net_closing_.load(std::memory_order_acquire)) return;
+      import_notice_enabled_ = true;
+      import_notice_text_ = std::move(text);
+      import_notice_seen_suits_restart_ = menu_suits_flow_ && menu_suits_flow_->restart_needed();
+      import_notice_seen_doa2u_results_ = doa2u_flow_ ? doa2u_flow_->results() : 0;
+      import_notice_seen_doa3_ready_ = doa3_flow_ &&
+                                       doa3_flow_->stage() == doa4::doa3_import::Stage::kResult &&
+                                       doa3_flow_->result() &&
+                                       doa3_flow_->result()->outcome == doa4::doa3_import::Outcome::kReady;
+      PollUpdateNotice();
+    });
+  }
+
   // The memory file in the user-data folder (<U>/update_notice.txt); never written in an online session (R51): a process
   // started for one (session_, guest_touched_: also after an aborted start) or any netplay session running (np::Active).
   void SetUpdateMemory(const std::string& tag) {
@@ -3505,16 +3590,49 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                     now, w.LastVisibleSwap() - 1);
       }
     }
-    const bool shown = !update_notice_tag_.empty() && !update_title_ended_ && w.DrawnNow(now);
-    if (shown != update_notice_shown_) {
-      update_notice_shown_ = shown;
-      if (shown) {
+    if (import_notice_enabled_ && !update_title_ended_) {
+      const bool suits_restart = menu_suits_flow_ && menu_suits_flow_->restart_needed();
+      const int doa2u_results = doa2u_flow_ ? doa2u_flow_->results() : 0;
+      const bool doa3_ready = doa3_flow_ &&
+                              doa3_flow_->stage() == doa4::doa3_import::Stage::kResult &&
+                              doa3_flow_->result() &&
+                              doa3_flow_->result()->outcome == doa4::doa3_import::Outcome::kReady;
+      if (suits_restart != import_notice_seen_suits_restart_ ||
+          doa2u_results != import_notice_seen_doa2u_results_ ||
+          doa3_ready != import_notice_seen_doa3_ready_) {
+        import_notice_seen_suits_restart_ = suits_restart;
+        import_notice_seen_doa2u_results_ = doa2u_results;
+        import_notice_seen_doa3_ready_ = doa3_ready;
+        const std::string refreshed = ComputeImportNoticeText(/*from_startup=*/false);
+        if (refreshed != import_notice_text_) {
+          import_notice_text_ = refreshed;
+          REXLOG_INFO("[doa4][IMPORT-NOTICE] refreshed on title: {}",
+                      import_notice_text_.empty() ? "none" : import_notice_text_);
+        }
+      }
+    }
+    const bool update_shown = !update_notice_tag_.empty() && !update_title_ended_ && w.DrawnNow(now);
+    const bool import_shown = !import_notice_text_.empty() && !update_title_ended_ && w.DrawnNow(now);
+    bool overlay_dirty = false;
+    if (update_shown != update_notice_shown_) {
+      update_notice_shown_ = update_shown;
+      if (update_shown) {
         REXLOG_INFO("[doa4][UPDATE] notice: shown \"{}\" (swap {})", un::DisplayText(update_notice_tag_), now);
       } else {
         REXLOG_INFO("[doa4][UPDATE] notice: hidden (swap {})", now);
       }
-      UpdateNetOverlay();
+      overlay_dirty = true;
     }
+    if (import_shown != import_notice_shown_) {
+      import_notice_shown_ = import_shown;
+      if (import_shown) {
+        REXLOG_INFO("[doa4][IMPORT-NOTICE] notice: shown \"{}\" (swap {})", import_notice_text_, now);
+      } else {
+        REXLOG_INFO("[doa4][IMPORT-NOTICE] notice: hidden (swap {})", now);
+      }
+      overlay_dirty = true;
+    }
+    if (overlay_dirty) UpdateNetOverlay();
   }
 
   // The host's save: every file below <U>/B13EBABEBABEBABE/544307D1/, named from <U> with '/' separators.
@@ -3728,6 +3846,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
                                           rex::gpu::unlocked::ActiveRate() != 60);
     }
     if (update_notice_shown_) c.notice = doa4::update_notice::DisplayText(update_notice_tag_);
+    if (import_notice_shown_) c.import_notice = import_notice_text_;
     const auto ready_hud = doa4::rpo::ready::PublishedHud(ReadyNowMs());
     c.ready_mode = static_cast<uint8_t>(ready_hud.mode);
     c.ready_peer = ready_hud.peer_name;
@@ -3751,6 +3870,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     fight_conn_hud_active_ = fight_conn_up;
     const bool want = match_box_.overlay || REXCVAR_GET(doa4_show_fps) ||
                       update_notice_shown_ ||  // Task 15: the start-up update notice on the title
+                      import_notice_shown_ ||  // start-up outdated imported costumes/stages notice on the title
                       (net_overlay_ && net_overlay_->TimedUp()) ||  // real online Task 12: a timed text is up
                       ready_hud_active_ ||
                       friend_toast_up ||
@@ -5767,6 +5887,12 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
   bool update_title_pending_ = false;
   int update_title_lines_ = 0;
   bool update_notice_shown_ = false;
+  bool import_notice_enabled_ = false;
+  std::string import_notice_text_;
+  bool import_notice_shown_ = false;
+  bool import_notice_seen_suits_restart_ = false;
+  int import_notice_seen_doa2u_results_ = 0;
+  bool import_notice_seen_doa3_ready_ = false;
   bool online_notice_up_ = false;
   bool rpo_upnp_started_ = false;
   bool rpo_upnp_logged_ = false;
