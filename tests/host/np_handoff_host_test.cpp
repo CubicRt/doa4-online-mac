@@ -391,6 +391,7 @@ static const char* const kPortNotCarried[] = {"doa4_game_files", "doa4_suits_imp
                                               "netplay_rollback", "netplay_rollback_window",
                                               // DOA ONLINE lobby rollback (Option A): local lobby-rollback toggle & window cap, never carried
                                               "rpo_rollback", "rpo_rollback_window",
+                                              "rpo_subframe_suggestions",
                                               // DOA ONLINE Create Lobby Max Ping preference: local room-creation UI setting, never carried
                                               "online_create_max_ping",
                                               // DOA ONLINE Create Lobby one-time Alpha-152 notice seen flag: local UI setting, never carried

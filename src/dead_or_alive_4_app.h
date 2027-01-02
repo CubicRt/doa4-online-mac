@@ -2203,6 +2203,8 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     last_p2p_session_active_ = InOnlineSession();
     doa4::rpo::live::SetP2pSessionActive(last_p2p_session_active_);
     StartRetailUpnp();
+    doa4::rpo::rollback::SetPeekLocalPad(
+        [this](uint32_t user, doa4::rpo::rb_core::RawPadSnapshot* out) { return PeekLocalPad(user, out); });
     StartThreadSnapshotter();
     StartTestLobbyWatch();
     {
@@ -2250,6 +2252,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
 
   void OnRun() override {
     TitleApp::OnRun();
+    doa4::rpo::rollback::Shutdown();
 #if defined(DOA4_ROLLBACK)
     // T15 (ledger R214 K3): stop the rollback driver cleanly before TitleApp::OnStop unloads the title.
     doa4::rb::Close();
@@ -2273,6 +2276,7 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     doa4_arm_shutdown_watchdog();
     doa4::rp::FlushLog();
     doa4::rp::hash::FlushBetween();
+    doa4::rpo::rollback::Shutdown();
 #if defined(DOA4_ROLLBACK)
     doa4::rb::Close();
 #endif
@@ -3160,6 +3164,27 @@ class DeadOrAlive4App : public rex::app::TitleApp, public rex::ui::IUIEventListe
     pad->ly = st.thumb_ly;
     pad->rx = st.thumb_rx;
     pad->ry = st.thumb_ry;
+    return true;
+  }
+
+  // Non-consuming pad snapshot for mid-frame input suggestions (does not touch TapLatch or test logs).
+  bool PeekLocalPad(uint32_t user, doa4::rpo::rb_core::RawPadSnapshot* out) {
+    if (!out) return false;
+    if (menu_open_.load(std::memory_order_acquire) ||
+        jukebox_open_.load(std::memory_order_acquire) ||
+        setup_open_.load(std::memory_order_acquire)) return false;
+    rex::hid::IInputSystem* input = Input();
+    if (!input) return false;
+    auto reading = input->PeekState(user);
+    if (!reading) return false;
+    const rex::hid::PadState& st = reading->state;
+    out->buttons = st.buttons;
+    out->lt = st.left_trigger;
+    out->rt = st.right_trigger;
+    out->lx = st.thumb_lx;
+    out->ly = st.thumb_ly;
+    out->rx = st.thumb_rx;
+    out->ry = st.thumb_ry;
     return true;
   }
 

@@ -195,6 +195,8 @@ REXCVAR_DEFINE_BOOL(rpo_rollback, true, "DOA4",
 REXCVAR_DEFINE_INT32(rpo_rollback_window, 8, "DOA4",
                      "Online rooms: maximum rollback frames during fights (0-8, 0 = lockstep)")
     .range(0, 8);
+REXCVAR_DEFINE_BOOL(rpo_subframe_suggestions, true, "DOA4",
+                    "Online rooms: send mid-frame input suggestions during rollback fights (host-only)");
 // The game's text and subtitles language (doa4_language.h), saved when the player changes them on the game's own options
 // screen and applied at boot (doa4_language_hooks.cpp). -1: never saved, the game's own. Carried into a session (np_handoff
 // kPortSettings): both PCs boot with the host's, and nothing in a session saves them.
