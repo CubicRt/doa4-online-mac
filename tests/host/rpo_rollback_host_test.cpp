@@ -1877,6 +1877,302 @@ void TestCatchupVblankRateAndPhaseConvergence() {
   CHECK(res_locked_b.final_ema_a < 0.65f);
 }
 
+void TestRbCapFlagsAndSuggestionWire() {
+  // 0xFFB3 RB_CAP with kRbCapFlagSuggestions.
+  const auto cap_sug = PackRbCap(8, kRbCapFlagSuggestions);
+  CHECK(cap_sug.size() == kRbCapBytes);
+  CHECK(cap_sug[5] == 0x01u);
+  CHECK(ParseRbCap(cap_sug) == 8u);
+  const auto cap_sug_ex = ParseRbCapEx(cap_sug);
+  CHECK(cap_sug_ex.has_value());
+  CHECK(cap_sug_ex->window == 8u);
+  CHECK(cap_sug_ex->flags == 0x01u);
+
+  // Legacy 0xFFB3 RB_CAP (flags == 0).
+  const auto cap_legacy = PackRbCap(8);
+  CHECK(cap_legacy.size() == kRbCapBytes);
+  CHECK(cap_legacy[5] == 0u);
+  const auto cap_legacy_ex = ParseRbCapEx(cap_legacy);
+  CHECK(cap_legacy_ex.has_value());
+  CHECK(cap_legacy_ex->window == 8u);
+  CHECK(cap_legacy_ex->flags == 0u);
+
+  // SuggestionMatchKey XORs high and low 32-bit halves.
+  const uint32_t key = SuggestionMatchKey(0x1122334455667788ull);
+  CHECK(key == (0x11223344u ^ 0x55667788u));
+
+  // 0xFFB5 RB_SUG pack & parse round-trip.
+  const RbSuggestion orig{key, 123u, 0x89ABCDEFu, 2u};
+  const auto pkt = PackRbSuggestion(orig);
+  CHECK(pkt.size() == kRbSugBytes);
+  CHECK(pkt.size() < 21);
+  CHECK(pkt[0] == 0xFFu && pkt[1] == 0xB5u && pkt[2] == 0x53u && pkt[3] == 1u);
+  CHECK(pkt[17] == 0u);
+  CHECK(IsRbSuggestionPacket(pkt));
+  const auto parsed = ParseRbSuggestion(pkt);
+  CHECK(parsed.has_value());
+  CHECK(parsed->match_key == orig.match_key);
+  CHECK(parsed->tick == orig.tick);
+  CHECK(parsed->pad_buttons == orig.pad_buttons);
+  CHECK(parsed->seq == orig.seq);
+
+  // Reject truncated (17 bytes).
+  CHECK(!ParseRbSuggestion(std::span<const uint8_t>(pkt.data(), 17)).has_value());
+  // Reject oversized (19 and >= 21 bytes).
+  std::array<uint8_t, 21> oversized{};
+  std::memcpy(oversized.data(), pkt.data(), pkt.size());
+  CHECK(!ParseRbSuggestion(std::span<const uint8_t>(oversized.data(), 19)).has_value());
+  CHECK(!ParseRbSuggestion(oversized).has_value());
+  // Reject wrong version.
+  auto bad_ver = pkt;
+  bad_ver[3] = 2u;
+  CHECK(!ParseRbSuggestion(bad_ver).has_value());
+  // Reject seq == 0.
+  auto bad_seq = pkt;
+  bad_seq[16] = 0u;
+  CHECK(!ParseRbSuggestion(bad_seq).has_value());
+  // Reject wrong tag.
+  auto bad_tag = pkt;
+  bad_tag[2] = kRbCapTag;
+  CHECK(!IsRbSuggestionPacket(bad_tag));
+  CHECK(!ParseRbSuggestion(bad_tag).has_value());
+}
+
+void TestEncodeDoa4PadButtonsAndTapMirror() {
+  // Build a 24-entry identity remap table covering low-16 buttons, LT/RT, and LS/RS bits.
+  PadBitRemapTable test_id{};
+  for (size_t i = 0; i < 12; ++i) {
+    test_id[i] = PadBitRemapPair{1u << i, 1u << i};
+  }
+  test_id[12] = PadBitRemapPair{0x1000u, 0x1000u};
+  test_id[13] = PadBitRemapPair{0x2000u, 0x2000u};
+  test_id[14] = PadBitRemapPair{0x00010000u, 0x00010000u};
+  test_id[15] = PadBitRemapPair{0x00020000u, 0x00020000u};
+  test_id[16] = PadBitRemapPair{0x01000000u, 0x01000000u};
+  test_id[17] = PadBitRemapPair{0x02000000u, 0x02000000u};
+  test_id[18] = PadBitRemapPair{0x04000000u, 0x04000000u};
+  test_id[19] = PadBitRemapPair{0x08000000u, 0x08000000u};
+  test_id[20] = PadBitRemapPair{0x10000000u, 0x10000000u};
+  test_id[21] = PadBitRemapPair{0x20000000u, 0x20000000u};
+  test_id[22] = PadBitRemapPair{0x40000000u, 0x40000000u};
+  test_id[23] = PadBitRemapPair{0x80000000u, 0x80000000u};
+
+  // octant_mode == 0 box deadzones for LT, RT, LS, RS.
+  {
+    PadMgrConfig cfg{};
+    cfg.octant_mode = 0;
+    cfg.ls_dz = 7849;
+    cfg.rs_dz = 8689;
+    cfg.trig_dz = 30;
+
+    RawPadSnapshot raw{};
+    raw.buttons = 0x3005u;
+    raw.lt = 30;
+    raw.rt = 31;
+    raw.lx = 7849;
+    raw.ly = -7849;
+    raw.rx = 8689;
+    raw.ry = -8689;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x3005u | 0x00020000u));
+
+    raw.buttons = 0;
+    raw.lt = 31;
+    raw.rt = 0;
+    raw.lx = -7850;
+    raw.ly = 7850;
+    raw.rx = 8690;
+    raw.ry = -8690;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x00010000u | 0x05000000u | 0xA0000000u));
+
+    raw.lx = 7850;
+    raw.ly = -7850;
+    raw.rx = -8690;
+    raw.ry = 8690;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x00010000u | 0x0A000000u | 0x50000000u));
+  }
+
+  // octant_mode == 1 dual trigger check, circular radius check, all 8 octants + boundaries + int16_t(-32768).
+  {
+    PadMgrConfig cfg{};
+    cfg.octant_mode = 1;
+    cfg.ls_dz = 7849;
+    cfg.rs_dz = 8689;
+    cfg.trig_dz = 30;
+    cfg.ls_rad = 12000;
+    cfg.rs_rad = 13000;
+    cfg.lt_dz2 = 100;
+    cfg.rt_dz2 = 120;
+
+    // Dual trigger threshold: > trig_dz AND > lt_dz2 / rt_dz2.
+    RawPadSnapshot raw{};
+    raw.lt = 100;
+    raw.rt = 120;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == 0u);
+    raw.lt = 101;
+    raw.rt = 121;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == (0x00010000u | 0x00020000u));
+
+    // Circular radius deadzone: (8000, 8000) is outside box dz 7849, but 8000^2 + 8000^2 = 128M <= 12000^2 = 144M -> 0.
+    raw = RawPadSnapshot{};
+    raw.lx = 8000;
+    raw.ly = 8000;
+    raw.rx = 9000;
+    raw.ry = 9000;  // 9000^2 + 9000^2 = 162M <= 13000^2 = 169M -> 0.
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == 0u);
+
+    // Just outside circular radius: (9000, 9000) on LS (162M > 144M) -> Up-Right (0x09000000).
+    raw.lx = 9000;
+    raw.ly = 9000;
+    raw.rx = 0;
+    raw.ry = 0;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, test_id) == 0x09000000u);
+
+    // All 8 octants for LS and RS.
+    struct OctantCase {
+      int16_t x;
+      int16_t y;
+      uint32_t ls_bits;
+    };
+    const OctantCase cases[] = {
+        {0, 20000, 0x01000000u},       // Up
+        {20000, 20000, 0x09000000u},   // Up-Right
+        {20000, 0, 0x08000000u},       // Right (y == 0, x > 0)
+        {20000, -20000, 0x0A000000u},  // Down-Right
+        {0, -20000, 0x02000000u},      // Down
+        {-20000, -20000, 0x06000000u}, // Down-Left
+        {-20000, 0, 0x04000000u},      // Left (y == 0, x < 0)
+        {-20000, 20000, 0x05000000u},  // Up-Left
+        // tan(22.5°) and tan(67.5°) boundaries (y > 0):
+        {4142, 10000, 0x01000000u},    // d = -0.4142 > -0.41421356 -> Up
+        {4143, 10000, 0x09000000u},    // d = -0.4143 < -0.41421356 -> Up-Right
+        {24142, 10000, 0x09000000u},   // d = -2.4142 > -2.41421356 -> Up-Right
+        {24143, 10000, 0x08000000u},   // d = -2.4143 <= -2.41421356 -> Right
+        // tan(22.5°) and tan(67.5°) boundaries (y < 0):
+        {-4142, -10000, 0x02000000u},  // d = -0.4142 > -0.41421356 -> Down
+        {-4143, -10000, 0x06000000u},  // d = -0.4143 < -0.41421356 -> Down-Left
+        {-24142, -10000, 0x06000000u}, // d = -2.4142 > -2.41421356 -> Down-Left
+        {-24143, -10000, 0x04000000u}, // d = -2.4143 <= -2.41421356 -> Left
+        // Extreme int16_t(-32768) under UBSan:
+        {-32768, 0, 0x04000000u},
+        {0, -32768, 0x02000000u},
+        {-32768, -32768, 0x06000000u},
+    };
+    cfg.ls_rad = 0;
+    cfg.rs_rad = 0;
+    for (const auto& c : cases) {
+      RawPadSnapshot ls_raw{};
+      ls_raw.lx = c.x;
+      ls_raw.ly = c.y;
+      CHECK(EncodeDoa4PadButtons(ls_raw, cfg, test_id) == c.ls_bits);
+
+      RawPadSnapshot rs_raw{};
+      rs_raw.rx = c.x;
+      rs_raw.ry = c.y;
+      CHECK(EncodeDoa4PadButtons(rs_raw, cfg, test_id) == (c.ls_bits << 4));
+    }
+  }
+
+  // Non-identity 24-entry remap table (permuting bits) verifies Stage 2 ORs out_mask iff (raw_word & in_mask) != 0.
+  {
+    PadBitRemapTable perm{};
+    perm[0] = PadBitRemapPair{0x00001000u, 0x00000001u};
+    perm[1] = PadBitRemapPair{0x00010000u, 0x00000002u};
+    perm[2] = PadBitRemapPair{0x01000000u, 0x00000004u};
+    perm[3] = PadBitRemapPair{0x10000000u, 0x00000008u};
+    perm[23] = PadBitRemapPair{0x00000001u | 0x00000002u, 0x80000000u};
+
+    PadMgrConfig cfg{};
+    cfg.octant_mode = 1;
+    RawPadSnapshot raw{};
+    raw.buttons = 0x1002u;
+    raw.lt = 100;
+    raw.ly = 20000;
+    raw.ry = 20000;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, perm) == (0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x80000000u));
+
+    raw.buttons = 0x2000u;
+    raw.lt = 0;
+    raw.ly = 0;
+    raw.ry = 0;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, perm) == 0u);
+  }
+
+  // Verify bits 14 and 15 (0x4000, 0x8000) pass through Stage 1 as well.
+  {
+    PadBitRemapTable high16{};
+    high16[0] = PadBitRemapPair{0x4000u, 0x4000u};
+    high16[1] = PadBitRemapPair{0x8000u, 0x8000u};
+    PadMgrConfig cfg{};
+    RawPadSnapshot raw{};
+    raw.buttons = 0xC000u;
+    CHECK(EncodeDoa4PadButtons(raw, cfg, high16) == 0xC000u);
+  }
+
+  // MidframeTapMirror: short tap latching & checkpoint release.
+  {
+    MidframeTapMirror mirror;
+    mirror.Reset(0u);
+    CHECK(mirror.Step(0x1000u) == 0x1000u);
+    CHECK(mirror.Step(0u) == 0x1000u);  // short tap remains latched!
+
+    mirror.Reset(0x1000u);
+    CHECK(mirror.Step(0u) == 0u);  // already-held button released!
+  }
+
+  // Opposite D-pad cancellation (Up 0x0001 vs Down 0x0002, Left 0x0004 vs Right 0x0008).
+  {
+    CHECK(OppositeDpadMask(0x0001u) == 0x0002u);
+    CHECK(OppositeDpadMask(0x0002u) == 0x0001u);
+    CHECK(OppositeDpadMask(0x0004u) == 0x0008u);
+    CHECK(OppositeDpadMask(0x0008u) == 0x0004u);
+    CHECK(OppositeDpadMask(0x1000u) == 0u);
+
+    MidframeTapMirror mirror;
+    mirror.Reset(0u);
+    CHECK(mirror.Step(0x0004u) == 0x0004u);  // Left latched
+    CHECK(mirror.Step(0x0008u) == 0x0008u);  // Right clears latched Left!
+    CHECK(mirror.Step(0u) == 0x0008u);       // Right remains latched, Left stays cleared
+
+    mirror.Reset(0u);
+    CHECK(mirror.Step(0x0001u) == 0x0001u);  // Up latched
+    CHECK(mirror.Step(0x0002u) == 0x0002u);  // Down clears latched Up!
+    CHECK(mirror.Step(0u) == 0x0002u);
+  }
+}
+
+void TestRelaySuggestionBudget() {
+  RelaySuggestionBudget budget;
+  budget.Reset();
+
+  // Disabled for 0 or >= 2 relay targets (3-4p relayed Tag protection).
+  CHECK(!budget.Allow(0, 0));
+  CHECK(!budget.Allow(0, 2));
+  CHECK(!budget.Allow(0, 3));
+
+  // Burst 3 at t=0 for single relay target.
+  CHECK(budget.Allow(0, 1));
+  CHECK(budget.Allow(0, 1));
+  CHECK(budget.Allow(0, 1));
+  CHECK(!budget.Allow(0, 1));  // 4th immediate call rejected
+
+  // Non-monotonic timestamp does not grant tokens.
+  CHECK(!budget.Allow(-100000, 1));
+
+  // +40 ms = 1 token at 25/sec.
+  CHECK(budget.Allow(40000, 1));
+  CHECK(!budget.Allow(40000, 1));
+
+  // Still disabled for >= 2 targets even after full refill.
+  CHECK(!budget.Allow(1000000, 2));
+
+  // Reset restores full burst.
+  budget.Reset();
+  CHECK(budget.Allow(2000000, 1));
+  CHECK(budget.Allow(2000000, 1));
+  CHECK(budget.Allow(2000000, 1));
+  CHECK(!budget.Allow(2000000, 1));
+}
+
 }  // namespace
 
 int main() {
@@ -1918,6 +2214,9 @@ int main() {
   TestProactiveResendDoesNotStarveStallBurst();
   TestTrailingHeadSlowFpsSuppressesResends();
   TestCatchupVblankRateAndPhaseConvergence();
+  TestRbCapFlagsAndSuggestionWire();
+  TestEncodeDoa4PadButtonsAndTapMirror();
+  TestRelaySuggestionBudget();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

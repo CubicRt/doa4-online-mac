@@ -11,21 +11,129 @@ bool InputsEqualForRollback(const InputBytes& a, const InputBytes& b) {
   return std::memcmp(a.data(), b.data(), 4) == 0;
 }
 
-std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window) {
-  const uint8_t w = window > kMaxWindow ? kMaxWindow : window;
-  return {kRbCapMagic0, kRbCapMagic1, kRbCapTag, kRbCapVersion, w, 0u, 0u, 0u};
+namespace {
+
+uint32_t EncodeStickOctant(int16_t x, int16_t y, int16_t dz, int16_t rad) {
+  const int32_t xi = x;
+  const int32_t yi = y;
+  const int32_t dzi = dz;
+  if (-dzi <= xi && xi <= dzi && -dzi <= yi && yi <= dzi) return 0u;
+  const int64_t x64 = xi;
+  const int64_t y64 = yi;
+  const int64_t r64 = rad;
+  if (y64 * y64 + x64 * x64 <= r64 * r64) return 0u;
+  if (yi == 0) return xi < 0 ? 0x04000000u : 0x08000000u;
+
+  const double d = -(static_cast<double>(xi) / static_cast<double>(yi));
+  uint32_t bits = 0u;
+  if (yi < 0) {
+    if (d <= 0.41421356237309503) {
+      if (d < -0.41421356237309503) bits = 0x04000000u;
+    } else {
+      bits = 0x08000000u;
+    }
+    if (d <= -2.414213562373095 || 2.414213562373095 <= d) return bits;
+    return bits | 0x02000000u;
+  }
+  if (d <= 0.41421356237309503) {
+    if (d < -0.41421356237309503) bits = 0x08000000u;
+  } else {
+    bits = 0x04000000u;
+  }
+  if (d <= -2.414213562373095 || 2.414213562373095 <= d) return bits;
+  return bits | 0x01000000u;
 }
 
-bool IsRbCapPacket(std::span<const uint8_t> d) {
-  return d.size() >= 3 && d[0] == kRbCapMagic0 && d[1] == kRbCapMagic1 && d[2] == kRbCapTag;
+}  // namespace
+
+uint32_t EncodeDoa4PadButtons(const RawPadSnapshot& raw, const PadMgrConfig& cfg, const PadBitRemapTable& remap) {
+  uint32_t raw_word = static_cast<uint32_t>(raw.buttons);
+  const int16_t lt = static_cast<int16_t>(raw.lt);
+  const int16_t rt = static_cast<int16_t>(raw.rt);
+
+  if (cfg.octant_mode == 0) {
+    if (cfg.trig_dz < lt) raw_word |= 0x00010000u;
+    if (cfg.trig_dz < rt) raw_word |= 0x00020000u;
+
+    const int32_t ls_dz = cfg.ls_dz;
+    if (static_cast<int32_t>(raw.lx) < -ls_dz) {
+      raw_word |= 0x04000000u;
+    } else if (ls_dz < static_cast<int32_t>(raw.lx)) {
+      raw_word |= 0x08000000u;
+    }
+    if (static_cast<int32_t>(raw.ly) < -ls_dz) {
+      raw_word |= 0x02000000u;
+    } else if (ls_dz < static_cast<int32_t>(raw.ly)) {
+      raw_word |= 0x01000000u;
+    }
+
+    const int32_t rs_dz = cfg.rs_dz;
+    if (static_cast<int32_t>(raw.rx) < -rs_dz) {
+      raw_word |= 0x40000000u;
+    } else if (rs_dz < static_cast<int32_t>(raw.rx)) {
+      raw_word |= 0x80000000u;
+    }
+    if (static_cast<int32_t>(raw.ry) < -rs_dz) {
+      raw_word |= 0x20000000u;
+    } else if (rs_dz < static_cast<int32_t>(raw.ry)) {
+      raw_word |= 0x10000000u;
+    }
+  } else {
+    if (cfg.trig_dz < lt && cfg.lt_dz2 < lt) raw_word |= 0x00010000u;
+    if (cfg.trig_dz < rt && cfg.rt_dz2 < rt) raw_word |= 0x00020000u;
+    const uint32_t ls_bits = EncodeStickOctant(raw.lx, raw.ly, cfg.ls_dz, cfg.ls_rad);
+    const uint32_t rs_bits = EncodeStickOctant(raw.rx, raw.ry, cfg.rs_dz, cfg.rs_rad);
+    raw_word = ((rs_bits & 0x0FFFFFFFu) << 4) | ls_bits | raw_word;
+  }
+
+  uint32_t out = 0u;
+  for (const PadBitRemapPair& pair : remap) {
+    if ((raw_word & pair.in_mask) != 0u) out |= pair.out_mask;
+  }
+  return out;
 }
 
-std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d) {
-  if (d.size() < kRbCapBytes || d.size() >= 21) return std::nullopt;
-  if (!IsRbCapPacket(d)) return std::nullopt;
-  if (d[3] != kRbCapVersion) return std::nullopt;
-  if (d[4] > kMaxWindow) return std::nullopt;
-  return d[4];
+uint16_t OppositeDpadMask(uint16_t buttons) {
+  uint16_t opp = 0u;
+  if ((buttons & 0x0001u) != 0u) opp |= 0x0002u;
+  if ((buttons & 0x0002u) != 0u) opp |= 0x0001u;
+  if ((buttons & 0x0004u) != 0u) opp |= 0x0008u;
+  if ((buttons & 0x0008u) != 0u) opp |= 0x0004u;
+  return opp;
+}
+
+void MidframeTapMirror::Reset(uint16_t initial_buttons) {
+  prev_ = initial_buttons;
+  latched_ = 0u;
+}
+
+uint16_t MidframeTapMirror::Step(uint16_t cur_buttons) {
+  const uint16_t newly_pressed = static_cast<uint16_t>(cur_buttons & static_cast<uint16_t>(~prev_));
+  const uint16_t keep_mask = static_cast<uint16_t>(~OppositeDpadMask(cur_buttons));
+  latched_ = static_cast<uint16_t>((latched_ & keep_mask) | newly_pressed);
+  prev_ = cur_buttons;
+  return static_cast<uint16_t>(cur_buttons | latched_);
+}
+
+void RelaySuggestionBudget::Reset() {
+  tokens_ = 3.0;
+  last_us_ = 0;
+  has_last_ = false;
+}
+
+bool RelaySuggestionBudget::Allow(int64_t now_us, size_t relay_target_count) {
+  if (relay_target_count != 1u) return false;
+  if (!has_last_) {
+    has_last_ = true;
+    last_us_ = now_us;
+  } else if (now_us > last_us_) {
+    const double dt_us = static_cast<double>(now_us - last_us_);
+    tokens_ = std::min(3.0, tokens_ + dt_us * 25.0 / 1000000.0);
+    last_us_ = now_us;
+  }
+  if (tokens_ < 1.0) return false;
+  tokens_ -= 1.0;
+  return true;
 }
 
 int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t delay, float* ema_ahead) {

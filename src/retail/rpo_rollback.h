@@ -21,7 +21,7 @@ inline constexpr uint32_t kHistoryMask = kHistoryTicks - 1;
 inline constexpr uint8_t kMaxWindow = 8;
 
 // 8-byte chan 0 peer rollback-capability packet:
-//   [0]=0xFF, [1]=0xB3, [2]=0x52 ('R' > 26), [3]=version (1), [4]=window (0..8), [5..7]=0
+//   [0]=0xFF, [1]=0xB3, [2]=0x52 ('R' > 26), [3]=version (1), [4]=window (0..8), [5]=flags, [6..7]=0
 // Strictly < 21 bytes with byte +2 > 26 (not 8 or 9) so older lockstep builds neither count
 // nonmember_inputs nor dispatch in sub_8242BD10, dropping it harmlessly at sub_82449EA8's n < 21 check.
 inline constexpr uint8_t kRbCapMagic0 = 0xFFu;
@@ -29,6 +29,34 @@ inline constexpr uint8_t kRbCapMagic1 = 0xB3u;
 inline constexpr uint8_t kRbCapTag = 0x52u;
 inline constexpr uint8_t kRbCapVersion = 1u;
 inline constexpr size_t kRbCapBytes = 8;
+inline constexpr uint8_t kRbCapFlagSuggestions = 0x01u;
+
+struct RbCapInfo {
+  uint8_t window = 0;
+  uint8_t flags = 0;
+};
+
+// 18-byte chan 0 mid-frame input suggestion packet (0xFFB5):
+//   [0]=0xFF, [1]=0xB5, [2]=0x53 ('S' > 26), [3]=version (1),
+//   [4..7]=match_key (BE u32), [8..11]=tick (BE u32), [12..15]=pad_buttons (BE u32),
+//   [16]=seq (1..255; 0 invalid), [17]=reserved (0)
+inline constexpr uint8_t kRbSugMagic0 = 0xFFu;
+inline constexpr uint8_t kRbSugMagic1 = 0xB5u;
+inline constexpr uint8_t kRbSugTag = 0x53u;
+inline constexpr uint8_t kRbSugVersion = 1u;
+inline constexpr size_t kRbSugBytes = 18;
+inline constexpr uint8_t kMaxSuggestionsPerTick = 3u;
+
+inline constexpr uint32_t SuggestionMatchKey(uint64_t match_id) {
+  return static_cast<uint32_t>(match_id) ^ static_cast<uint32_t>(match_id >> 32);
+}
+
+struct RbSuggestion {
+  uint32_t match_key = 0;
+  uint32_t tick = 0;
+  uint32_t pad_buttons = 0;
+  uint8_t seq = 0;
+};
 
 using InputBytes = std::array<uint8_t, kInputBytes>;
 
@@ -116,10 +144,118 @@ struct MeterDelta {
 // consumed by fight simulation; comparing bytes 0..3 eliminates false rollbacks without missing any real input change.
 bool InputsEqualForRollback(const InputBytes& a, const InputBytes& b);
 
-// Wire helpers for 0xFFB3 RB_CAP.
-std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window);
-bool IsRbCapPacket(std::span<const uint8_t> d);
-std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d);
+// Wire helpers for 0xFFB3 RB_CAP and 0xFFB5 RB_SUG (inline for header-only use in rpo_live.cpp).
+inline std::array<uint8_t, kRbCapBytes> PackRbCap(uint8_t window, uint8_t flags = 0u) {
+  const uint8_t w = window > kMaxWindow ? kMaxWindow : window;
+  return {kRbCapMagic0, kRbCapMagic1, kRbCapTag, kRbCapVersion, w, flags, 0u, 0u};
+}
+
+inline bool IsRbCapPacket(std::span<const uint8_t> d) {
+  return d.size() >= 3 && d[0] == kRbCapMagic0 && d[1] == kRbCapMagic1 && d[2] == kRbCapTag;
+}
+
+inline std::optional<RbCapInfo> ParseRbCapEx(std::span<const uint8_t> d) {
+  if (d.size() < kRbCapBytes || d.size() >= 21) return std::nullopt;
+  if (!IsRbCapPacket(d)) return std::nullopt;
+  if (d[3] != kRbCapVersion) return std::nullopt;
+  if (d[4] > kMaxWindow) return std::nullopt;
+  return RbCapInfo{d[4], d[5]};
+}
+
+inline std::optional<uint8_t> ParseRbCap(std::span<const uint8_t> d) {
+  const auto info = ParseRbCapEx(d);
+  if (!info.has_value()) return std::nullopt;
+  return info->window;
+}
+
+inline std::array<uint8_t, kRbSugBytes> PackRbSuggestion(const RbSuggestion& s) {
+  return {
+      kRbSugMagic0,
+      kRbSugMagic1,
+      kRbSugTag,
+      kRbSugVersion,
+      static_cast<uint8_t>(s.match_key >> 24),
+      static_cast<uint8_t>(s.match_key >> 16),
+      static_cast<uint8_t>(s.match_key >> 8),
+      static_cast<uint8_t>(s.match_key),
+      static_cast<uint8_t>(s.tick >> 24),
+      static_cast<uint8_t>(s.tick >> 16),
+      static_cast<uint8_t>(s.tick >> 8),
+      static_cast<uint8_t>(s.tick),
+      static_cast<uint8_t>(s.pad_buttons >> 24),
+      static_cast<uint8_t>(s.pad_buttons >> 16),
+      static_cast<uint8_t>(s.pad_buttons >> 8),
+      static_cast<uint8_t>(s.pad_buttons),
+      s.seq,
+      0u,
+  };
+}
+
+inline bool IsRbSuggestionPacket(std::span<const uint8_t> d) {
+  return d.size() >= 3 && d[0] == kRbSugMagic0 && d[1] == kRbSugMagic1 && d[2] == kRbSugTag;
+}
+
+inline std::optional<RbSuggestion> ParseRbSuggestion(std::span<const uint8_t> d) {
+  if (d.size() != kRbSugBytes) return std::nullopt;
+  if (!IsRbSuggestionPacket(d)) return std::nullopt;
+  if (d[3] != kRbSugVersion) return std::nullopt;
+  if (d[16] == 0u) return std::nullopt;
+  auto be32 = [&](size_t off) -> uint32_t {
+    return (static_cast<uint32_t>(d[off]) << 24) | (static_cast<uint32_t>(d[off + 1]) << 16) |
+           (static_cast<uint32_t>(d[off + 2]) << 8) | static_cast<uint32_t>(d[off + 3]);
+  };
+  return RbSuggestion{be32(4), be32(8), be32(12), d[16]};
+}
+
+// Exact DOA4 Stage 1 (input_PollPads + FUN_827755e8) + Stage 2 (Function_824F34D8) pad_buttons encoder.
+struct RawPadSnapshot {
+  uint16_t buttons = 0;
+  uint8_t lt = 0, rt = 0;
+  int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+};
+
+struct PadMgrConfig {
+  uint8_t octant_mode = 1;
+  int16_t ls_dz = 7849, rs_dz = 8689, trig_dz = 30;
+  int16_t ls_rad = 0, rs_rad = 0, lt_dz2 = 0, rt_dz2 = 0;
+};
+
+struct PadBitRemapPair {
+  uint32_t in_mask = 0;
+  uint32_t out_mask = 0;
+};
+
+inline constexpr size_t kPadBitRemapPairs = 24;
+using PadBitRemapTable = std::array<PadBitRemapPair, kPadBitRemapPairs>;
+
+uint32_t EncodeDoa4PadButtons(const RawPadSnapshot& raw, const PadMgrConfig& cfg, const PadBitRemapTable& remap);
+
+// Returns opposite D-pad direction bits for any D-pad direction held in `buttons`.
+uint16_t OppositeDpadMask(uint16_t buttons);
+
+// Mirrors SDK TapLatch between checkpoints: newly pressed buttons stay latched until the next Reset(),
+// except holding an opposite D-pad direction clears the opposing latched D-pad bit.
+class MidframeTapMirror {
+ public:
+  void Reset(uint16_t initial_buttons);
+  uint16_t Step(uint16_t cur_buttons);
+
+ private:
+  uint16_t prev_ = 0;
+  uint16_t latched_ = 0;
+};
+
+// Token-bucket rate limiter for relayed mid-frame suggestions (25 pkt/s, burst 3, single relay target only).
+class RelaySuggestionBudget {
+ public:
+  void Reset();
+  bool Allow(int64_t now_us, size_t relay_target_count);
+
+ private:
+  double tokens_ = 3.0;
+  int64_t last_us_ = 0;
+  bool has_last_ = false;
+};
 
 // Per-peer observation for multi-peer time-sync frame pacing.
 struct PeerPaceSample {
