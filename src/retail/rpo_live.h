@@ -743,11 +743,23 @@ bool SendReadyPacket(uint64_t to_xuid, std::span<const uint8_t> bytes);
 void SetReadyPacketSink(std::function<void(uint32_t from, std::span<const uint8_t> payload)> sink);
 
 // Lobby rollback capability signaling (0xFFB3 on chan 0; rpo_rollback.h): advertises this peer's
-// rollback window (0..8) to other room members and reads each remote member's advertised window.
+// rollback window (0..8) and feature flags to other room members and reads each remote member's capability.
 void SetLocalRollbackWindow(uint8_t window);
 uint8_t LocalRollbackWindow();
 uint8_t PeerRollbackWindow(uint32_t number);
+bool PeerSupportsSuggestions(uint32_t number);
 void BroadcastRbCap(std::span<const uint8_t> bytes);
+
+// Mid-frame input suggestion peer signaling (0xFFB5 on chan 0; rpo_rollback.h): plain POD record so rpo_live.h
+// stays independent of rpo_rollback.h.
+struct InboundRbSuggestion {
+  uint64_t sender_xuid = 0;
+  uint32_t match_key = 0;
+  uint32_t tick = 0;
+  uint32_t pad_buttons = 0;
+  uint8_t seq = 0;
+};
+size_t DrainRbSuggestions(std::vector<InboundRbSuggestion>& out);
 
 // The in-match desync check (0xFFB4 on chan 0; rpo_desync.h). OnFightRow: a confirmed tick of the running fight, on the
 // guest thread (rp_hash.h's row sink, rpo_match_hooks.cpp). Every kEveryTicks-th one goes to the other fighters and is

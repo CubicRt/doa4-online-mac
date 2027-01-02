@@ -29,6 +29,7 @@
 #include "rpo_costume_gate.h"  // Task 21: the capture's check at the start, the rooms feed the gate
 #include "rpo_match.h"   // match-wait Task 7: LivePort::Recv's guard and LivePort::Send's end notice
 #include "rpo_ping.h"    // Task 14: RttReportDue
+#include "rpo_rollback.h"      // inline wire helpers for 0xFFB3 RB_CAP and 0xFFB5 RB_SUG
 #include "rpo_stats.h"   // Task 16a: the player's own rows
 #include "rpo_unsent.h"  // Task 16a: the unsent stats writes
 #include "../doa4_mod_signal.h"
@@ -267,6 +268,10 @@ std::function<void(uint32_t, std::span<const uint8_t>)> g_ready_sink;
 std::atomic<uint8_t> g_local_rb_window{0};
 std::mutex g_peer_rb_mu;
 std::unordered_map<uint32_t, uint8_t> g_peer_rb_windows;
+std::unordered_map<uint32_t, uint8_t> g_peer_rb_flags;
+std::mutex g_sug_mu;
+std::deque<InboundRbSuggestion> g_sug_in;
+constexpr size_t kSugInMax = 64;
 // The in-match desync check (rpo_live.h OnFightRow). g_desync_mu is a leaf: the carrier's thread only leaves a digest in
 // g_desync_in (it holds the carrier's lock, so it may take neither the rooms' nor the friends' one), and the guest thread
 // does everything else at its next row. The bound: 16 members, two digests a second each, for the 8 seconds Watch keeps.
@@ -283,6 +288,11 @@ void ClearDesync() {
   std::lock_guard<std::mutex> l(g_desync_mu);
   g_desync_in.clear();
   g_desync_watch.Reset();
+}
+
+void ClearRbSuggestions() {
+  std::lock_guard<std::mutex> l(g_sug_mu);
+  g_sug_in.clear();
 }
 
 void ClearReplay() {
@@ -701,11 +711,27 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
         if (sink) sink(from, payload);
       };
       c.on_rb_cap = [](uint32_t from, std::span<const uint8_t> payload) {
-        if (payload.size() >= 8 && payload.size() < 21 && payload[0] == 0xFFu && payload[1] == 0xB3u &&
-            payload[2] == 0x52u && payload[3] == 1u && payload[4] <= 8u) {
-          std::lock_guard<std::mutex> l(g_peer_rb_mu);
-          g_peer_rb_windows[from] = payload[4];
-        }
+        const auto cap = rb_core::ParseRbCapEx(payload);
+        if (!cap) return;
+        std::lock_guard<std::mutex> l(g_peer_rb_mu);
+        g_peer_rb_windows[from] = cap->window;
+        g_peer_rb_flags[from] = cap->flags;
+      };
+      c.on_rb_sug = [](uint32_t from, std::span<const uint8_t> payload) {
+        if (from == 0) return;
+        const auto sug = rb_core::ParseRbSuggestion(payload);
+        if (!sug) return;
+        const uint64_t sender_xuid = XuidOf(from);
+        if (sender_xuid == 0) return;
+        std::lock_guard<std::mutex> l(g_sug_mu);
+        g_sug_in.push_back(InboundRbSuggestion{
+            sender_xuid,
+            sug->match_key,
+            sug->tick,
+            sug->pad_buttons,
+            sug->seq,
+        });
+        if (g_sug_in.size() > kSugInMax) g_sug_in.pop_front();
       };
       c.on_desync = [](uint32_t from, std::span<const uint8_t> payload) {
         const std::optional<desync::Check> check = desync::Parse(payload);
@@ -892,8 +918,10 @@ void ResetForTest() {
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
     g_peer_rb_windows.clear();
+    g_peer_rb_flags.clear();
   }
   g_local_rb_window.store(0, std::memory_order_relaxed);
+  ClearRbSuggestions();
   ClearDesync();
   ClearReplay();
   {
@@ -1219,7 +1247,9 @@ void EndRoomLocked(Rooms& r, uint64_t sid) {
   {
     std::lock_guard<std::mutex> l(g_peer_rb_mu);
     g_peer_rb_windows.clear();
+    g_peer_rb_flags.clear();
   }
+  ClearRbSuggestions();
   ClearDesync();
   ClearReplay();
 }
@@ -3281,6 +3311,12 @@ uint8_t PeerRollbackWindow(uint32_t number) {
   return it != g_peer_rb_windows.end() ? it->second : 0u;
 }
 
+bool PeerSupportsSuggestions(uint32_t number) {
+  std::lock_guard<std::mutex> l(g_peer_rb_mu);
+  const auto it = g_peer_rb_flags.find(number);
+  return it != g_peer_rb_flags.end() && (it->second & rb_core::kRbCapFlagSuggestions) != 0u;
+}
+
 void BroadcastRbCap(std::span<const uint8_t> bytes) {
   Carrier* k = TheCarrier();
   if (!k) return;
@@ -3292,6 +3328,15 @@ void BroadcastRbCap(std::span<const uint8_t> bytes) {
       k->SendFromGame(mb.number, bytes);
     }
   }
+}
+
+size_t DrainRbSuggestions(std::vector<InboundRbSuggestion>& out) {
+  out.clear();
+  std::lock_guard<std::mutex> l(g_sug_mu);
+  if (g_sug_in.empty()) return 0;
+  out.assign(g_sug_in.begin(), g_sug_in.end());
+  g_sug_in.clear();
+  return out.size();
 }
 
 void LobbyReplayHead(uint32_t tick) {

@@ -359,6 +359,11 @@ struct Carrier::Impl {
       if (cfg.on_desync) cfg.on_desync(from, payload);
       return false;
     }
+    // Mid-frame input suggestion peer signal (0xFFB5, rpo_rollback.h): never enters DOA4's inbound ring.
+    if (payload.size() >= 2 && payload[0] == 0xFFu && payload[1] == 0xB5u) {
+      if (cfg.on_rb_sug) cfg.on_rb_sug(from, payload);
+      return false;
+    }
     bool primary_in = false, raised = false;
     if (!match::IsBundle(payload)) {
       if (const auto sender = match::InputSender(payload); sender && RefuseSenderLocked(from, *sender, now)) return false;
@@ -1595,6 +1600,14 @@ std::optional<uint32_t> Carrier::PingMs(uint32_t number, Path path) const {
   if (it == impl_->members.end()) return std::nullopt;
   const Impl::Member& m = it->second;
   return (path == Path::kDirect ? m.direct_rtt : m.relay_rtt).Median(PingTable::kMinAnswers);
+}
+
+std::optional<Path> Carrier::PeerPath(uint32_t number) const {
+  std::lock_guard<std::mutex> l(impl_->mu);
+  if (!impl_->room) return std::nullopt;
+  auto it = impl_->members.find(number);
+  if (it == impl_->members.end()) return std::nullopt;
+  return it->second.path.Current();
 }
 
 std::optional<uint32_t> Carrier::DelayRttMs(uint32_t number) const {
