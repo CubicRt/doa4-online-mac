@@ -2432,7 +2432,7 @@ void TestRollbackEngineSuggestions() {
     eng.CompleteResimTick();
     CHECK(eng.PrepareTickInputs(9u, true, out, &pred) == StepDecision::kAdvancePredicted);
     CHECK(out[1] == MakeInput(0x00003000u, 0u));
-    CHECK(eng.Summary().sug_used == 2u);
+    CHECK(eng.Summary().sug_used == 1u);  // L2: tick 9 already counted on live pass (no double-count on re-sim)
     eng.CompleteResimTick();
     CHECK(!eng.ResimActive());
 
@@ -2654,6 +2654,84 @@ void TestSceneFramePaceAndLeadTransition() {
   }
 }
 
+void TestSuggestionRingScanAndOncePerTickUsed() {
+  constexpr uint64_t kMatchId = 0xCAFEBABE12345678ull;
+  const uint32_t kKey = SuggestionMatchKey(kMatchId);
+  const uint64_t xuids[kMaxParticipants] = {0x1111ull, 0x2222ull, 0, 0};
+
+  // L1: An out-of-order suggestion for tick t+1 (tick 8) must NOT hide a usable earlier
+  //     suggestion for tick t-1 (tick 6) when predicting tick 7.
+  {
+    RollbackEngine eng;
+    (void)eng.SyncMatch(kMatchId, 3u, 2u, xuids, 0u, 1u, 8u);
+    InputBytes neutral{};
+    for (uint32_t t = 1u; t <= 5u; ++t) {
+      eng.RecordLocalInput(t, neutral);
+      eng.OnRemoteInput(kMatchId, xuids[1], t, neutral);
+    }
+    eng.RecordLocalInput(6u, neutral);
+    eng.RecordLocalInput(7u, neutral);
+    eng.RecordLocalInput(8u, neutral);
+
+    eng.OnRemoteSuggestion(kKey, xuids[1], 6u, 0x4000u, 1u);
+    eng.OnRemoteSuggestion(kKey, xuids[1], 8u, 0x9000u, 1u);  // out-of-order tick t+1
+
+    std::array<InputBytes, kMaxParticipants> inputs{};
+    bool used_pred = false;
+    CHECK(eng.PrepareTickInputs(7u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(used_pred);
+    CHECK(inputs[1][0] == 0x00u && inputs[1][1] == 0x00u && inputs[1][2] == 0x40u &&
+          inputs[1][3] == 0x00u);
+    CHECK(eng.Summary().sug_used == 1u);
+  }
+
+  // L2: Tick 9 predicted from a suggestion on live pass AND again on re-sim counts sug_used ONCE
+  //     (so sug_used == sug_hit + sug_miss).
+  {
+    RollbackEngine eng;
+    (void)eng.SyncMatch(kMatchId, 3u, 2u, xuids, 0u, 1u, 8u);
+    InputBytes neutral{};
+    for (uint32_t t = 1u; t <= 6u; ++t) {
+      eng.RecordLocalInput(t, neutral);
+      eng.OnRemoteInput(kMatchId, xuids[1], t, neutral);
+    }
+    for (uint32_t t = 7u; t <= 9u; ++t) {
+      eng.RecordLocalInput(t, neutral);
+    }
+    eng.OnRemoteSuggestion(kKey, xuids[1], 9u, 0x3000u, 1u);
+
+    std::array<InputBytes, kMaxParticipants> inputs{};
+    bool used_pred = false;
+    CHECK(eng.PrepareTickInputs(7u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(eng.PrepareTickInputs(8u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(eng.PrepareTickInputs(9u, true, inputs, &used_pred) == StepDecision::kAdvancePredicted);
+    CHECK(eng.Summary().sug_used == 1u);
+
+    // Trigger rollback on tick 7 (canonical != neutral).
+    InputBytes miss_7{};
+    miss_7[2] = 0x10u;
+    eng.OnRemoteInput(kMatchId, xuids[1], 7u, miss_7);
+    const auto plan = eng.CheckRollback(9u);
+    CHECK(plan.has_value());
+    eng.BeginResim(*plan);
+    while (eng.ResimActive()) {
+      const uint32_t rt = eng.ResimNextTick();
+      (void)eng.PrepareTickInputs(rt, true, inputs, &used_pred);
+      eng.CompleteResimTick();
+    }
+    // Re-sim of tick 9 used suggestion 0x3000 again, but sug_used must NOT double-count.
+    CHECK(inputs[1][2] == 0x30u);
+    CHECK(eng.Summary().sug_used == 1u);
+
+    InputBytes canon_9{};
+    canon_9[2] = 0x30u;
+    eng.OnRemoteInput(kMatchId, xuids[1], 9u, canon_9);
+    CHECK(eng.Summary().sug_hit == 1u);
+    CHECK(eng.Summary().sug_miss == 0u);
+    CHECK(eng.Summary().sug_used == eng.Summary().sug_hit + eng.Summary().sug_miss);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2701,6 +2779,7 @@ int main() {
   TestRollbackEngineSuggestions();
   TestComputeMidframePollWindow();
   TestSceneFramePaceAndLeadTransition();
+  TestSuggestionRingScanAndOncePerTickUsed();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

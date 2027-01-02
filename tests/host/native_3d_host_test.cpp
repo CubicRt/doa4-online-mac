@@ -3078,6 +3078,59 @@ void TestCompactedConstPoolBundlePoolAndPartialChunks() {
   CHECK(rest.size() == 1u);
   CHECK(!rest[0].is_partial_chunk);
   CHECK(rest[0].swap_ordinal == 11u);
+
+  // 5) H1 regression: one-shot RT frame followed by 25 stalled frames attempting chunk streaming.
+  //    TryEnqueueChunk must refuse whenever the queue is non-empty (leaving bundle intact),
+  //    so stalled frames submit whole and compact cleanly without evicting the one-shot RT.
+  {
+    PendingNativeFrameQueue stalled_q;
+    stalled_q.Enqueue(make_resolve_bundle(0x2000u, 0x1000u), {}, {}, {}, false, 1u, false);
+    CHECK(!stalled_q.CanEnqueuePartialChunk());
+    for (uint32_t ord = 2u; ord <= 26u; ++ord) {
+      NativeFrameBundle chunk_try = make_resolve_bundle(0x1000u, 0u);
+      std::vector<TextureUploadCmd> empty_tex;
+      std::vector<BufferUploadCmd> empty_buf;
+      std::vector<EvictResourceCmd> empty_ev;
+      CHECK(!stalled_q.TryEnqueueChunk(chunk_try, empty_tex, empty_buf, empty_ev));
+      CHECK(!chunk_try.Empty());  // Refusal must preserve caller's bundle.
+      stalled_q.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, ord, false);
+    }
+    CHECK(stalled_q.FrameCount() == 2u);
+    std::vector<PendingNativeFrame> out_frames;
+    std::vector<EvictResourceCmd> out_orphans;
+    stalled_q.DrainAll(out_frames, out_orphans);
+    CHECK(out_frames.size() == 2u);
+    CHECK(out_frames[0].swap_ordinal == 1u);
+    CHECK(out_frames[0].bundle.cmds.resolves.size() == 1u);
+    CHECK(out_frames[0].bundle.cmds.resolves[0].dest_tex_addr == 0x2000u);
+    CHECK(out_frames[1].swap_ordinal == 26u);
+  }
+
+  // Also verify: an initial chunk on an empty queue + completing frame, followed by 25 stalled
+  // frames, never accumulates multiple partial chunks or overflows kHardMaxPendingFrames.
+  {
+    PendingNativeFrameQueue stalled_q2;
+    NativeFrameBundle first_chunk = make_resolve_bundle(0x2000u, 0u);
+    std::vector<TextureUploadCmd> empty_tex;
+    std::vector<BufferUploadCmd> empty_buf;
+    std::vector<EvictResourceCmd> empty_ev;
+    CHECK(stalled_q2.CanEnqueuePartialChunk());
+    CHECK(stalled_q2.TryEnqueueChunk(first_chunk, empty_tex, empty_buf, empty_ev));
+    stalled_q2.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, 1u, false);
+    for (uint32_t ord = 2u; ord <= 26u; ++ord) {
+      NativeFrameBundle chunk_try = make_resolve_bundle(0x1000u, 0u);
+      CHECK(!stalled_q2.TryEnqueueChunk(chunk_try, empty_tex, empty_buf, empty_ev));
+      stalled_q2.Enqueue(make_resolve_bundle(0x1000u, 0x1000u), {}, {}, {}, false, ord, false);
+    }
+    CHECK(stalled_q2.FrameCount() == 2u);
+    std::vector<PendingNativeFrame> out_frames;
+    std::vector<EvictResourceCmd> out_orphans;
+    stalled_q2.DrainAll(out_frames, out_orphans);
+    CHECK(out_frames.size() == 2u);
+    CHECK(out_frames[0].is_partial_chunk);
+    CHECK(out_frames[0].bundle.cmds.resolves[0].dest_tex_addr == 0x2000u);
+    CHECK(out_frames[1].swap_ordinal == 26u);
+  }
 }
 
 }  // namespace

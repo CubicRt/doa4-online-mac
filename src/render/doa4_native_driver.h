@@ -94,6 +94,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool IsMidFrameChunkStreamingEnabled() const noexcept {
     return chunk_streaming_enabled_.load(std::memory_order_acquire);
   }
+  bool CanStreamMidFrameChunk();
   bool SubmitNativeChunk(NativeFrameBundle&& bundle,
                          std::vector<TextureUploadCmd>&& tex_uploads,
                          std::vector<BufferUploadCmd>&& buf_uploads,
@@ -113,6 +114,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   int32_t GetUnlockedFrameRate() const noexcept;
   void SetFrameDelayMs(int32_t ms) noexcept;
   int32_t GetFrameDelayMs() const noexcept;
+  void AdjustSwapPacerPhaseNs(int64_t delta_ns) noexcept;
   void SetPostEffect(NativePostEffect effect) noexcept;
   NativePostEffect GetPostEffect() const noexcept;
   void SetXboxGammaEnabled(bool enabled) noexcept;
@@ -322,6 +324,7 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   void ServicePendingCaptureOnUiThread();
   void BindOrRefreshAnisoOverride();
   void BindOrRefreshPresentVsync();
+  void BindOrRefreshVblankRate();
   void ApplyPresentModeOnUiThread(bool present_vsync);
   void ApplyUnlockedRateChangeOnUiThread(int32_t want_rate, bool want_present_vsync);
   void ApplyPendingRenderExtentOnUiThread();
@@ -407,8 +410,11 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   std::atomic<int64_t> last_vblank_anchor_ns_{0};
   std::atomic<int64_t> last_guest_wake_ns_{0};
   std::atomic<int64_t> last_frame_work_ns_{0};
+  std::atomic<int64_t> last_applied_delay_ns_{0};
   std::atomic<bool> frame_delay_active_last_{false};
   std::atomic<bool> frame_delay_overrun_{false};
+  std::atomic<int64_t> vblank_rate_x100_{FramePacer60Hz::kDefaultRateX100};
+  std::atomic<int64_t> pending_swap_phase_adjust_ns_{0};
   std::atomic<uint64_t> diag_frame_delay_frames_{0u};
   std::atomic<uint64_t> diag_frame_delay_us_sum_{0u};
   int64_t present_acq_done_ns_ = 0;
@@ -559,6 +565,8 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
   bool aniso_watch_bound_ = false;
   rex::ScopeGuard present_vsync_watch_{};
   bool present_vsync_watch_bound_ = false;
+  rex::ScopeGuard vblank_rate_watch_{};
+  bool vblank_rate_watch_bound_ = false;
   mutable std::mutex active_adapter_mutex_;
   std::string active_backend_name_;
   std::string active_adapter_name_;
@@ -567,5 +575,6 @@ class Doa4NativeGraphicsDriver final : public rex::gpu::IGraphicsDriver {
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver();
 Doa4NativeGraphicsDriver* ActiveNativeDriver() noexcept;
+void AdjustActiveSwapPacerPhaseNs(int64_t delta_ns) noexcept;
 
 }  // namespace doa4::native_render

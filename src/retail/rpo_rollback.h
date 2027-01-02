@@ -547,6 +547,8 @@ class RollbackEngine {
     InputBytes used_bytes{};
     bool used_predicted = false;
     bool used_from_sug = false;
+    bool sug_used_counted = false;
+    uint32_t sug_used_counted_tick = 0;
     bool has_sug = false;
     uint8_t sug_seq = 0;
     uint32_t sug_tick = 0;
@@ -559,10 +561,6 @@ class RollbackEngine {
     bool has_last_confirmed = false;
     uint32_t last_confirmed_tick = 0;
     InputBytes last_confirmed_bytes{};
-    bool has_last_sug = false;
-    uint8_t last_sug_seq = 0;
-    uint32_t last_sug_tick = 0;
-    uint32_t last_sug_buttons = 0;
     uint32_t max_remote_frame = 0;
     int64_t last_remote_advance_us = 0;
     uint32_t last_resend_tick = 0;

@@ -2852,7 +2852,7 @@ inline std::span<const std::byte> AcquirePhysMemSpanLocked(CaptureState& state) 
 void MaybeFlushMidFrameChunk(uint8_t* base) {
   (void)base;
   Doa4NativeGraphicsDriver* drv = ActiveNativeDriver();
-  if (drv == nullptr || !drv->IsMidFrameChunkStreamingEnabled() || !drv->HasSurface()) {
+  if (drv == nullptr || !drv->CanStreamMidFrameChunk()) {
     return;
   }
   const bool effective_discard =

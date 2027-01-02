@@ -609,13 +609,6 @@ void RollbackEngine::OnRemoteSuggestion(uint32_t match_key, uint64_t sender_xuid
   s.sug_seq = seq;
   s.sug_buttons = pad_buttons;
 
-  if (!p.has_last_sug || tick > p.last_sug_tick || (tick == p.last_sug_tick && seq > p.last_sug_seq)) {
-    p.has_last_sug = true;
-    p.last_sug_tick = tick;
-    p.last_sug_seq = seq;
-    p.last_sug_buttons = pad_buttons;
-  }
-
   ++summary_.sug_recv;
   ++meter_.sug_recv;
 
@@ -785,18 +778,32 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
       s.used_predicted = false;
       s.used_from_sug = false;
     } else {
-      // Predict from exact-tick suggestion, newer earlier suggestion, or latest confirmed real input.
+      // Predict from exact-tick suggestion, newest earlier unconfirmed suggestion in the ring
+      // (scanning backwards so an out-of-order suggestion for tick+1 never hides tick-1), or latest
+      // confirmed real input.
       InputBytes pred{};
       bool from_sug = false;
       if (s.has_sug && s.sug_tick == tick) {
         PutBe32(pred.data(), s.sug_buttons);
         from_sug = true;
-      } else if (p.has_last_sug && p.last_sug_tick < tick &&
-                 (!p.has_last_confirmed || p.last_sug_tick > p.last_confirmed_tick)) {
-        PutBe32(pred.data(), p.last_sug_buttons);
-        from_sug = true;
       } else {
-        pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+        const uint32_t floor_tick =
+            p.has_last_confirmed ? std::max(p.last_confirmed_tick, confirmed_tick_) : confirmed_tick_;
+        if (tick > floor_tick + 1u) {
+          const uint32_t max_back = std::min<uint32_t>(tick - floor_tick, kHistoryTicks);
+          for (uint32_t back = 1u; back < max_back; ++back) {
+            const uint32_t cand_tick = tick - back;
+            const Slot& cs = p.ring[cand_tick & kHistoryMask];
+            if (cs.has_sug && cs.sug_tick == cand_tick) {
+              PutBe32(pred.data(), cs.sug_buttons);
+              from_sug = true;
+              break;
+            }
+          }
+        }
+        if (!from_sug) {
+          pred = p.has_last_confirmed ? p.last_confirmed_bytes : InputBytes{};
+        }
       }
       out_inputs[i] = pred;
       s.has_used = true;
@@ -804,7 +811,9 @@ StepDecision RollbackEngine::PrepareTickInputs(uint32_t tick, bool allow_predict
       s.used_bytes = pred;
       s.used_predicted = true;
       s.used_from_sug = from_sug;
-      if (from_sug) {
+      if (from_sug && !(s.sug_used_counted && s.sug_used_counted_tick == tick)) {
+        s.sug_used_counted = true;
+        s.sug_used_counted_tick = tick;
         ++summary_.sug_used;
         ++meter_.sug_used;
       }

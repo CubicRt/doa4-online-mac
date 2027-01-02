@@ -8,11 +8,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #endif
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstdint>
 #include <format>
@@ -140,20 +142,18 @@ bool QueryDwmVblankSteadyNs(int64_t steady_now_ns,
   if (s_fn == nullptr || s_qpc_freq <= 0) {
     return false;
   }
-  // DWM_TIMING_INFO is packed to 1 byte on Win32 (sizeof == 292 bytes). Use raw byte buffer to
-  // avoid struct alignment mismatch with dwmapi.h across MSVC/clang-cl.
-  alignas(8) uint8_t buf[304]{};
-  constexpr uint32_t kDwmTimingInfoSize = 292u;
-  std::memcpy(buf, &kDwmTimingInfoSize, sizeof(kDwmTimingInfoSize));
-  if (FAILED(s_fn(nullptr, buf))) {
+  static_assert(sizeof(DWM_TIMING_INFO) == 292u,
+                "Unexpected DWM_TIMING_INFO size (expected 1-byte packed 292 bytes)");
+  static_assert(offsetof(DWM_TIMING_INFO, qpcVBlank) == 28u,
+                "Unexpected DWM_TIMING_INFO::qpcVBlank byte offset");
+  DWM_TIMING_INFO info{};
+  info.cbSize = sizeof(info);
+  if (FAILED(s_fn(nullptr, &info))) {
     return false;
   }
-  uint32_t rate_num = 0u;
-  uint32_t rate_den = 0u;
-  uint64_t qpc_vblank = 0u;
-  std::memcpy(&rate_num, buf + 4u, sizeof(rate_num));
-  std::memcpy(&rate_den, buf + 8u, sizeof(rate_den));
-  std::memcpy(&qpc_vblank, buf + 20u, sizeof(qpc_vblank));
+  const uint32_t rate_num = info.rateRefresh.uiNumerator;
+  const uint32_t rate_den = info.rateRefresh.uiDenominator;
+  const uint64_t qpc_vblank = info.qpcVBlank;
   if (qpc_vblank == 0u) {
     return false;
   }
@@ -645,6 +645,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   }
   BindOrRefreshAnisoOverride();
   BindOrRefreshPresentVsync();
+  BindOrRefreshVblankRate();
   present_mode_override_ = ReadEnvString("DOA4_NATIVE_PRESENT_MODE");
   allowed_frames_in_flight_ =
       ResolveNativeAllowedFramesInFlight(ReadEnvString("DOA4_NATIVE_FRAMES_IN_FLIGHT"));
@@ -900,6 +901,7 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
   rex::gpu::unlocked::SetActiveRate(applied_unlocked_rate_);
   rex::gpu::unlocked::SetStoodDown(applied_unlocked_rate_ != 60);
   BindOrRefreshPresentVsync();
+  BindOrRefreshVblankRate();
   ApplyPresentModeOnUiThread(present_vsync_requested_.load(std::memory_order_acquire));
   has_presented_once_ = false;
   was_window_active_ = false;
@@ -1039,7 +1041,8 @@ rex::Result<void> Doa4NativeGraphicsDriver::AttachTitle(const rex::TitleInfo& in
         rex::savestate::BindHostThreadKind(3, rex::savestate::kNameGpuVsync);
         FramePacer60Hz vblank_pacer;
         while (vsync_running_.load(std::memory_order_acquire) && !stop.stop_requested()) {
-          const int64_t sleep_ns = vblank_pacer.NextSleepNs(SteadyNowNs());
+          const int64_t sleep_ns = vblank_pacer.NextSleepNs(
+              SteadyNowNs(), vblank_rate_x100_.load(std::memory_order_acquire));
           if (sleep_ns > 0) {
             const int64_t clamped_ns = std::min<int64_t>(sleep_ns, 50000000LL);
             rex::savestate::WaitScope ss_wait(true);
@@ -2723,8 +2726,12 @@ void Doa4NativeGraphicsDriver::EndPresent() {
   if (submitted && active_present_mode_ == NativePresentMode::kVsync &&
       applied_unlocked_rate_ == 60 && present_had_real_frame_) {
     const int64_t wake_ns = last_guest_wake_ns_.load(std::memory_order_acquire);
-    if (wake_ns > 0 && submit_t0 >= wake_ns) {
-      last_frame_work_ns_.store(submit_t0 - wake_ns, std::memory_order_release);
+    const int64_t acq_wait_ns = static_cast<int64_t>(present_acq_us_) * 1000LL;
+    const int64_t raw_elapsed_ns = (wake_ns > 0 && submit_t0 >= wake_ns) ? (submit_t0 - wake_ns) : 0;
+    const int64_t work_ns =
+        (raw_elapsed_ns > acq_wait_ns) ? (raw_elapsed_ns - acq_wait_ns) : raw_elapsed_ns;
+    if (work_ns > 0) {
+      last_frame_work_ns_.store(work_ns, std::memory_order_release);
     }
     int64_t dwm_vblank_ns = 0;
     int64_t dwm_period_ns = 0;
@@ -2735,15 +2742,22 @@ void Doa4NativeGraphicsDriver::EndPresent() {
       }
     } else {
       const int64_t submit_wait_ns = (submit_t1 > submit_t0) ? (submit_t1 - submit_t0) : 0;
-      const int64_t acq_wait_ns = static_cast<int64_t>(present_acq_us_) * 1000LL;
       if (acq_wait_ns >= 1000000LL && acq_wait_ns >= submit_wait_ns && present_acq_done_ns_ > 0) {
         last_vblank_anchor_ns_.store(present_acq_done_ns_, std::memory_order_release);
       } else if (submit_wait_ns >= 1000000LL) {
         last_vblank_anchor_ns_.store(submit_t1, std::memory_order_release);
       }
     }
-    if (frame_delay_active_last_.load(std::memory_order_acquire) && present_acq_us_ >= 4000u) {
-      frame_delay_overrun_.store(true, std::memory_order_release);
+    if (frame_delay_active_last_.load(std::memory_order_acquire)) {
+      const int64_t active_delay_ns = last_applied_delay_ns_.load(std::memory_order_acquire);
+      const int64_t period_ns = refresh_period_ns_.load(std::memory_order_acquire);
+      const int64_t total_ns = (wake_ns > 0 && submit_t1 >= wake_ns) ? (submit_t1 - wake_ns) : 0;
+      const int64_t budget_ns = std::max<int64_t>(0, period_ns - active_delay_ns);
+      if (active_delay_ns > 0 &&
+          ((work_ns > 0 && work_ns + 1000000LL > budget_ns) ||
+           (present_acq_us_ >= 4000u && total_ns > period_ns + 2000000LL))) {
+        frame_delay_overrun_.store(true, std::memory_order_release);
+      }
     }
   }
   if (submitted) {
@@ -2820,7 +2834,13 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active, bool swap_al
   }
   if (ShouldPaceGuestSwap(discard, false)) {
     const int64_t pace_now_ns = SteadyNowNs();
-    int64_t sleep_ns = swap_pacer_.NextSleepNs(pace_now_ns);
+    const int64_t ext_phase_ns =
+        pending_swap_phase_adjust_ns_.exchange(0, std::memory_order_acq_rel);
+    if (ext_phase_ns != 0) {
+      swap_pacer_.AdjustPhaseNs(ext_phase_ns);
+    }
+    int64_t sleep_ns =
+        swap_pacer_.NextSleepNs(pace_now_ns, vblank_rate_x100_.load(std::memory_order_acquire));
     const bool online_active =
         doa4::np::Active() || doa4::rpo::live::InRoom() || doa4::rpo::rollback::Active();
     const bool vsync_on = vsync_active_for_delay_.load(std::memory_order_acquire);
@@ -2848,15 +2868,17 @@ void Doa4NativeGraphicsDriver::OnGuestSwap(bool gpu_discard_active, bool swap_al
         swap_pacer_.AdjustPhaseNs(delta_ns);
         sleep_ns = std::max<int64_t>(0, sleep_ns + delta_ns);
       }
-      frame_delay_active_last_.store(true, std::memory_order_release);
-      diag_frame_delay_frames_.fetch_add(1u, std::memory_order_relaxed);
       const int64_t cur_delay_ns = frame_delay_ctrl_.LastDelayNs();
+      last_applied_delay_ns_.store(cur_delay_ns, std::memory_order_release);
+      frame_delay_active_last_.store(cur_delay_ns > 0, std::memory_order_release);
       if (cur_delay_ns > 0) {
+        diag_frame_delay_frames_.fetch_add(1u, std::memory_order_relaxed);
         diag_frame_delay_us_sum_.fetch_add(static_cast<uint64_t>(cur_delay_ns / 1000LL),
                                            std::memory_order_relaxed);
       }
     } else if (frame_delay_active_last_.exchange(false, std::memory_order_acq_rel)) {
       frame_delay_ctrl_.Reset();
+      last_applied_delay_ns_.store(0, std::memory_order_release);
       frame_delay_overrun_.store(false, std::memory_order_release);
     }
     if (sleep_ns > 0) {
@@ -2982,6 +3004,15 @@ void Doa4NativeGraphicsDriver::RecycleBundle(NativeFrameBundle&& bundle) {
   bundle_pool_.Recycle(std::move(bundle));
 }
 
+bool Doa4NativeGraphicsDriver::CanStreamMidFrameChunk() {
+  if (!chunk_streaming_enabled_.load(std::memory_order_acquire) || !HasSurface() ||
+      gpu_discard_active_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(frame_mutex_);
+  return pending_queue_.CanEnqueuePartialChunk();
+}
+
 bool Doa4NativeGraphicsDriver::SubmitNativeChunk(NativeFrameBundle&& bundle,
                                                  std::vector<TextureUploadCmd>&& tex_uploads,
                                                  std::vector<BufferUploadCmd>&& buf_uploads,
@@ -2992,8 +3023,10 @@ bool Doa4NativeGraphicsDriver::SubmitNativeChunk(NativeFrameBundle&& bundle,
   }
   {
     std::lock_guard<std::mutex> lock(frame_mutex_);
-    pending_queue_.Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
-                           std::move(pre_evictions), false, 0u, /*is_partial_chunk=*/true);
+    if (!pending_queue_.TryEnqueueChunk(bundle, tex_uploads, buf_uploads, pre_evictions)) {
+      RecycleBundle(std::move(bundle));
+      return false;
+    }
   }
   WakeUiLoop();
   return true;
@@ -3005,6 +3038,12 @@ void Doa4NativeGraphicsDriver::SetFrameDelayMs(int32_t ms) noexcept {
 
 int32_t Doa4NativeGraphicsDriver::GetFrameDelayMs() const noexcept {
   return frame_delay_ms_.load(std::memory_order_acquire);
+}
+
+void Doa4NativeGraphicsDriver::AdjustSwapPacerPhaseNs(int64_t delta_ns) noexcept {
+  if (delta_ns != 0) {
+    pending_swap_phase_adjust_ns_.fetch_add(delta_ns, std::memory_order_acq_rel);
+  }
 }
 
 bool Doa4NativeGraphicsDriver::SubmitNativeFrame(NativeFrameBundle&& bundle,
@@ -3092,6 +3131,24 @@ void Doa4NativeGraphicsDriver::BindOrRefreshPresentVsync() {
     const std::string raw = rex::cvar::GetFlagByName("present_vsync");
     const bool val = !raw.empty() ? rex::cvar::Query<bool>("present_vsync") : false;
     present_vsync_requested_.store(val, std::memory_order_release);
+  }
+}
+
+void Doa4NativeGraphicsDriver::BindOrRefreshVblankRate() {
+  if (!vblank_rate_watch_bound_ && settings_registry_ != nullptr) {
+    auto res = settings_registry_->Find("gpu.vblank_rate");
+    if (res && *res != nullptr && (*res)->GetType() == rex::SettingType::kF64) {
+      auto* setting = static_cast<rex::Setting<rex::f64>*>(*res);
+      vblank_rate_watch_ = setting->Bind([this](const rex::f64& val) {
+        vblank_rate_x100_.store(FramePacer60Hz::NormalizeRateX100(val), std::memory_order_release);
+      });
+      vblank_rate_watch_bound_ = true;
+      return;
+    }
+  }
+  if (!vblank_rate_watch_bound_) {
+    const double val = rex::cvar::Query<double>("vblank_rate");
+    vblank_rate_x100_.store(FramePacer60Hz::NormalizeRateX100(val), std::memory_order_release);
   }
 }
 
@@ -3436,6 +3493,10 @@ void Doa4NativeGraphicsDriver::Shutdown() {
   aniso_watch_bound_ = false;
   present_vsync_watch_ = rex::ScopeGuard{};
   present_vsync_watch_bound_ = false;
+  vblank_rate_watch_ = rex::ScopeGuard{};
+  vblank_rate_watch_bound_ = false;
+  vblank_rate_x100_.store(FramePacer60Hz::kDefaultRateX100, std::memory_order_release);
+  pending_swap_phase_adjust_ns_.store(0, std::memory_order_release);
   post_effect_watch_ = rex::ScopeGuard{};
   ReleaseSurfaceResources();
   if (settings_registry_ != nullptr) {
@@ -3809,6 +3870,12 @@ std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver() {
 
 Doa4NativeGraphicsDriver* ActiveNativeDriver() noexcept {
   return g_active_driver.load(std::memory_order_acquire);
+}
+
+void AdjustActiveSwapPacerPhaseNs(int64_t delta_ns) noexcept {
+  if (Doa4NativeGraphicsDriver* drv = ActiveNativeDriver(); drv != nullptr) {
+    drv->AdjustSwapPacerPhaseNs(delta_ns);
+  }
 }
 
 }  // namespace doa4::native_render

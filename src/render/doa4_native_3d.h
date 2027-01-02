@@ -2277,6 +2277,19 @@ class PendingNativeFrameQueue {
   bool HasLeadingPartialChunk() const noexcept {
     return !frames_.empty() && frames_.front().is_partial_chunk;
   }
+  bool CanEnqueuePartialChunk() const noexcept { return frames_.empty(); }
+  bool TryEnqueueChunk(NativeFrameBundle& bundle,
+                       std::vector<TextureUploadCmd>& tex_uploads,
+                       std::vector<BufferUploadCmd>& buf_uploads,
+                       std::vector<EvictResourceCmd>& evictions) {
+    if (!CanEnqueuePartialChunk()) {
+      return false;
+    }
+    Enqueue(std::move(bundle), std::move(tex_uploads), std::move(buf_uploads),
+            std::move(evictions), /*is_discard=*/false, /*swap_ordinal=*/0u,
+            /*is_partial_chunk=*/true);
+    return true;
+  }
   bool HasPendingOrphanEvictions() const noexcept { return !orphan_evictions_.empty(); }
   bool HasPendingWork() const noexcept { return !frames_.empty() || !orphan_evictions_.empty(); }
 

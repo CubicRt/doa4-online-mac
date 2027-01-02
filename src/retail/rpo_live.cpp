@@ -270,8 +270,9 @@ std::mutex g_peer_rb_mu;
 std::unordered_map<uint32_t, uint8_t> g_peer_rb_windows;
 std::unordered_map<uint32_t, uint8_t> g_peer_rb_flags;
 std::mutex g_sug_mu;
-std::deque<InboundRbSuggestion> g_sug_in;
-constexpr size_t kSugInMax = 64;
+std::unordered_map<uint64_t, std::deque<InboundRbSuggestion>> g_sug_in;
+constexpr size_t kSugInMaxPerSender = 16;
+constexpr size_t kSugInMaxSenders = 16;
 // The in-match desync check (rpo_live.h OnFightRow). g_desync_mu is a leaf: the carrier's thread only leaves a digest in
 // g_desync_in (it holds the carrier's lock, so it may take neither the rooms' nor the friends' one), and the guest thread
 // does everything else at its next row. The bound: 16 members, two digests a second each, for the 8 seconds Watch keeps.
@@ -724,14 +725,20 @@ StartReport AtPostSetup(const rp::Switch& sw, const std::filesystem::path& user_
         const uint64_t sender_xuid = XuidOf(from);
         if (sender_xuid == 0) return;
         std::lock_guard<std::mutex> l(g_sug_mu);
-        g_sug_in.push_back(InboundRbSuggestion{
+        auto it = g_sug_in.find(sender_xuid);
+        if (it == g_sug_in.end()) {
+          if (g_sug_in.size() >= kSugInMaxSenders) return;
+          it = g_sug_in.emplace(sender_xuid, std::deque<InboundRbSuggestion>{}).first;
+        }
+        auto& q = it->second;
+        q.push_back(InboundRbSuggestion{
             sender_xuid,
             sug->match_key,
             sug->tick,
             sug->pad_buttons,
             sug->seq,
         });
-        if (g_sug_in.size() > kSugInMax) g_sug_in.pop_front();
+        if (q.size() > kSugInMaxPerSender) q.pop_front();
       };
       c.on_desync = [](uint32_t from, std::span<const uint8_t> payload) {
         const std::optional<desync::Check> check = desync::Parse(payload);
@@ -3334,7 +3341,10 @@ size_t DrainRbSuggestions(std::vector<InboundRbSuggestion>& out) {
   out.clear();
   std::lock_guard<std::mutex> l(g_sug_mu);
   if (g_sug_in.empty()) return 0;
-  out.assign(g_sug_in.begin(), g_sug_in.end());
+  for (auto& [xuid, q] : g_sug_in) {
+    (void)xuid;
+    out.insert(out.end(), q.begin(), q.end());
+  }
   g_sug_in.clear();
   return out.size();
 }

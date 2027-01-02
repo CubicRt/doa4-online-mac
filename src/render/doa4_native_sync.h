@@ -122,60 +122,94 @@ constexpr OverlayTexUpdateAction DecideOverlayTextureUpdate(
   return OverlayTexUpdateAction::kNone;
 }
 
-// Drift-free 60 Hz pacer with stall re-anchoring and backwards clock-jump guard.
+// Drift-free guest frame pacer (60 Hz default, dynamically adjustable in 0.01 Hz steps for
+// rollback catch-up) with stall re-anchoring and backwards clock-jump guard.
 class FramePacer60Hz {
  public:
   static constexpr int64_t kNsPerSecond = 1000000000LL;
   static constexpr int64_t kTargetHz = 60LL;
+  static constexpr int64_t kRateScale = 100LL;
+  static constexpr int64_t kDefaultRateX100 = kTargetHz * kRateScale;  // 60.00 Hz
+  static constexpr int64_t kMinRateX100 = 100LL;                       // 1.00 Hz
+  static constexpr int64_t kMaxRateX100 = 100000LL;                    // 1000.00 Hz
   static constexpr int64_t kMaxCatchupFrames = 2LL;
+
+  static constexpr int64_t NormalizeRateX100(double target_hz) noexcept {
+    if (!(target_hz > 0.0) || !(target_hz <= 10000.0)) {
+      return kDefaultRateX100;
+    }
+    const double clamped = std::clamp(target_hz, 1.0, 1000.0);
+    return std::clamp<int64_t>(static_cast<int64_t>(clamped * 100.0 + 0.5), kMinRateX100,
+                               kMaxRateX100);
+  }
 
   void Reset() noexcept {
     anchored_ = false;
     anchor_ns_ = 0;
+    last_target_ns_ = 0;
     frame_index_ = 0;
+    rate_x100_ = kDefaultRateX100;
     last_now_ns_ = 0;
   }
 
-  int64_t NextSleepNs(int64_t now_ns) noexcept {
+  int64_t NextSleepNs(int64_t now_ns, int64_t rate_x100 = kDefaultRateX100) noexcept {
+    const int64_t eff_rate =
+        (rate_x100 >= kMinRateX100 && rate_x100 <= kMaxRateX100) ? rate_x100 : kDefaultRateX100;
     if (!anchored_ || now_ns < last_now_ns_) {
       anchored_ = true;
       anchor_ns_ = now_ns;
+      last_target_ns_ = now_ns;
       frame_index_ = 0;
+      rate_x100_ = eff_rate;
       last_now_ns_ = now_ns;
       return 0;
+    }
+
+    if (eff_rate != rate_x100_) {
+      // Smoothly pivot onto the new cadence from the last frame target without phase discontinuity.
+      anchor_ns_ = last_target_ns_;
+      frame_index_ = 0;
+      rate_x100_ = eff_rate;
     }
 
     ++frame_index_;
-    if (frame_index_ >= kTargetHz) {
-      // Rebase anchor every second to prevent frame_index_ * kNsPerSecond overflow.
-      anchor_ns_ += kNsPerSecond;
-      frame_index_ -= kTargetHz;
+    if (frame_index_ >= rate_x100_) {
+      // Rebase anchor every 100 seconds (exact zero-remainder multiple for any 0.01 Hz rate).
+      anchor_ns_ += kRateScale * kNsPerSecond;
+      frame_index_ -= rate_x100_;
     }
 
-    const int64_t target_ns = anchor_ns_ + (frame_index_ * kNsPerSecond) / kTargetHz;
-    constexpr int64_t kMaxCatchupNs = (kMaxCatchupFrames * kNsPerSecond) / kTargetHz;
-    if (now_ns > target_ns + kMaxCatchupNs) {
+    const int64_t target_ns = anchor_ns_ + (frame_index_ * kRateScale * kNsPerSecond) / rate_x100_;
+    const int64_t max_catchup_ns = (kMaxCatchupFrames * kRateScale * kNsPerSecond) / rate_x100_;
+    if (now_ns > target_ns + max_catchup_ns) {
       anchor_ns_ = now_ns;
+      last_target_ns_ = now_ns;
       frame_index_ = 0;
       last_now_ns_ = now_ns;
       return 0;
     }
 
+    last_target_ns_ = target_ns;
     last_now_ns_ = now_ns;
     return target_ns > now_ns ? (target_ns - now_ns) : 0;
   }
 
-  // Shifts the 60 Hz pacing phase by `delta_ns` without introducing drift.
+  // Shifts the pacing phase by `delta_ns` without introducing drift.
   void AdjustPhaseNs(int64_t delta_ns) noexcept {
     if (anchored_) {
       anchor_ns_ += delta_ns;
+      last_target_ns_ += delta_ns;
     }
   }
+
+  int64_t CurrentRateX100() const noexcept { return rate_x100_; }
 
  private:
   bool anchored_ = false;
   int64_t anchor_ns_ = 0;
+  int64_t last_target_ns_ = 0;
   int64_t frame_index_ = 0;
+  int64_t rate_x100_ = kDefaultRateX100;
   int64_t last_now_ns_ = 0;
 };
 
@@ -257,17 +291,19 @@ class NativeFrameDelayController {
           std::max<int64_t>(work_ewma_ns_ + kAutoSafetyMarginNs + backoff_ns_, kMinWorkBudgetNs);
       desired_delay_ns = std::clamp<int64_t>(period_ns - budget_ns, 0, kMaxDelayNs);
     }
-    last_delay_ns_ = desired_delay_ns;
 
     if (in.vblank_anchor_ns <= 0) {
+      last_delay_ns_ = 0;
       return 0;
     }
     const int64_t anchor_age = (in.now_ns >= in.vblank_anchor_ns)
                                    ? (in.now_ns - in.vblank_anchor_ns)
                                    : (in.vblank_anchor_ns - in.now_ns);
     if (anchor_age > kVblankStaleNs) {
+      last_delay_ns_ = 0;
       return 0;
     }
+    last_delay_ns_ = desired_delay_ns;
 
     // Project `vblank_anchor_ns` modulo `period_ns` to find the VBlank edge `v_cur` immediately
     // following `now_ns` (which the frame just submitted at `now_ns` targets). Frame N+1 should

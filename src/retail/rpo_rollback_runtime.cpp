@@ -29,6 +29,7 @@
 #include "../net/np_det.h"
 #include "../net/np_rules.h"
 #include "../net/np_session.h"
+#include "../render/doa4_native_driver.h"
 #include "../rollback/rb_announce.h"
 #include "../rollback/rb_changed.h"
 #include "../rollback/rb_driver.h"
@@ -504,6 +505,12 @@ void PaceLiveFrame(int target_us, int64_t* next_deadline_us) {
   const int64_t now = NowUs();
   const int64_t rem = rb_core::AdvancePaceDeadlineUs(now, target_us, next_deadline_us);
   if (rem > 0) {
+    // M3: During rollback braking (target_us > 16667), shift the native swap pacer by the same
+    // braking delay so inter-frame idle time stays before OnFrameHead (while the mid-frame
+    // suggestion poller is armed) instead of accumulating inside PaceLiveFrame after disarm.
+    if (target_us > 16667) {
+      doa4::native_render::AdjustActiveSwapPacerPhaseNs(rem * 1000LL);
+    }
     const int64_t target_end = now + rem;
     if (rem > 1500) {
       std::this_thread::sleep_for(std::chrono::microseconds(rem - 1000));

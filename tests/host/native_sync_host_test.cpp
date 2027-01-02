@@ -221,6 +221,63 @@ void TestFramePacer60Hz() {
     CHECK(pacer.NextSleepNs(500'000'000LL) == 0LL);
     CHECK(pacer.NextSleepNs(500'000'000LL) == 16'666'666LL);
   }
+
+  // M2: Adjustable rollback catch-up rate (62.50 Hz = 16 ms exact, zero drift across 125 frames,
+  // and smooth 60.00 -> 62.50 -> 60.00 Hz transitions with zero phase jump).
+  {
+    CHECK(FramePacer60Hz::NormalizeRateX100(0.0) == 6000LL);
+    CHECK(FramePacer60Hz::NormalizeRateX100(-5.0) == 6000LL);
+    CHECK(FramePacer60Hz::NormalizeRateX100(62.5) == 6250LL);
+    CHECK(FramePacer60Hz::NormalizeRateX100(60.25) == 6025LL);
+
+    FramePacer60Hz pacer;
+    int64_t t = 0LL;
+    CHECK(pacer.NextSleepNs(t, 6250LL) == 0LL);
+    for (int i = 0; i < 125; ++i) {
+      const int64_t sl = pacer.NextSleepNs(t, 6250LL);
+      CHECK(sl == 16'000'000LL);
+      t += sl;
+    }
+    CHECK(t == 2'000'000'000LL);
+
+    // Mid-stream 60 -> 62.5 -> 60 Hz transition.
+    pacer.Reset();
+    int64_t now = 1'000'000'000LL;
+    CHECK(pacer.NextSleepNs(now, 6000LL) == 0LL);
+    now += pacer.NextSleepNs(now, 6000LL);
+    CHECK(now == 1'016'666'666LL);
+    const int64_t s_fast = pacer.NextSleepNs(now, 6250LL);
+    CHECK(s_fast == 16'000'000LL);
+    now += s_fast;
+    const int64_t s_back = pacer.NextSleepNs(now, 6000LL);
+    CHECK(s_back == 16'666'666LL);
+  }
+
+  // M3: Sustained rollback braking (17.167 ms/frame) with AdjustPhaseNs(+rem) keeps inter-frame
+  // idle wait (~13.67 ms) ahead of OnFrameHead instead of migrating into PaceLiveFrame.
+  {
+    FramePacer60Hz swap_pacer;
+    constexpr int64_t kWorkNs = 3'000'000LL;
+    constexpr int64_t kBrakePeriodNs = 17'167'000LL;
+    int64_t frame_head_ns = 1'000'000'000LL;
+    int64_t pace_deadline_ns = frame_head_ns;
+    // Anchor swap_pacer on frame 0 swap.
+    CHECK(swap_pacer.NextSleepNs(frame_head_ns + kWorkNs, 6000LL) == 0LL);
+    for (int f = 1; f <= 60; ++f) {
+      const int64_t swap_ns = frame_head_ns + kWorkNs;
+      const int64_t swap_sleep = swap_pacer.NextSleepNs(swap_ns, 6000LL);
+      // Idle wait before OnFrameHead must stay >= 13.5 ms on every single braking frame!
+      CHECK(swap_sleep >= 13'500'000LL);
+      const int64_t next_head_ns = swap_ns + swap_sleep;
+      pace_deadline_ns += kBrakePeriodNs;
+      const int64_t brake_rem =
+          (pace_deadline_ns > next_head_ns) ? (pace_deadline_ns - next_head_ns) : 0LL;
+      // Braking sleep after OnFrameHead disarm must stay bounded to ~500 us (never grows to ms).
+      CHECK(brake_rem <= 600'000LL);
+      swap_pacer.AdjustPhaseNs(brake_rem);
+      frame_head_ns = next_head_ns + brake_rem;
+    }
+  }
 }
 
 void TestDecideOverlayTextureUpdate() {
@@ -398,9 +455,11 @@ void TestFrameDelayControllerAndPacerPhaseAdjust() {
     in.setting_ms = -1;
     in.vblank_anchor_ns = 0LL;
     CHECK(ctrl.ComputePhaseAdjustNs(in) == 0LL);
+    CHECK(ctrl.LastDelayNs() == 0LL);
 
     in.vblank_anchor_ns = in.now_ns - (NativeFrameDelayController::kVblankStaleNs + 1LL);
     CHECK(ctrl.ComputePhaseAdjustNs(in) == 0LL);
+    CHECK(ctrl.LastDelayNs() == 0LL);
   }
 
   // 3) Auto mode: asymmetric EWMA adapts fast on heavy work, converges wake phase to VBlank + delay,
