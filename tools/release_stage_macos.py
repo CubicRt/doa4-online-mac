@@ -127,8 +127,8 @@ def stage(build, out, tag, port_commit, sdk_commit):
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ValueError(f"Output must be an empty directory: {out}")
     sdk = ROOT / "out/sdk-source/rexglue-sdk"
-    # An old incremental local build can still contain the diagnostic
-    # Vulkan module. Never pick it up in a native Metal-only archive.
+    # An incremental build may contain old Xenos Vulkan/Metal modules.
+    # The SDL_GPU native renderer uses the null Xenos driver instead.
     libs = {p.name: p for p in build.glob("*.dylib")
             if p.is_file() and not p.name.startswith(("librexgpu-xenos-vulkan", "librexgpu-xenos-metal"))
             and (p.name.startswith("librex") or p.name in REQUIRED or p.name == "libTracyClient.dylib")}

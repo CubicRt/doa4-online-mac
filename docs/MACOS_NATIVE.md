@@ -7,28 +7,77 @@ runtime is needed by this renderer.
 
 ## Build
 
-Use the SDK repository and commit in `netplay_sdk.txt` and the corresponding
-generated sources (or regenerate from your own matching Rev 1 disc files as
-described in [BUILDING.md](BUILDING.md)). The fixed SDK compatibility patch is
-scoped to the pinned SDK revision and is applied by the macOS workflows:
+Install Git, Python 3, CMake, Ninja, Xcode 26+ and the Vulkan SDK (including
+Vulkan Memory Allocator) required by the pinned SDK. The release workflow uses
+Vulkan SDK 1.4.363.1. Initialize its environment in the shell before
+configuring CMake (adjust the path to your installation):
 
-From the project root, if the SDK compatibility patch has not yet been applied:
+```sh
+source "$HOME/VulkanSDK/1.4.363.1/setup-env.sh"
+```
+
+From a fresh checkout of this repository, run the following from the project
+root. The SDK location matches the `mac-arm64-metal` preset:
+
+```sh
+repo=$(sed -n 's/^repo=//p' netplay_sdk.txt)
+commit=$(sed -n 's/^commit=//p' netplay_sdk.txt)
+mkdir -p out/sdk-source
+git clone --filter=blob:none "$repo" out/sdk-source/rexglue-sdk
+git -C out/sdk-source/rexglue-sdk checkout "$commit"
+git -C out/sdk-source/rexglue-sdk submodule update --init --recursive
+```
+
+The generated game sources are not tracked in this repository. If you have
+authorized access to the private generated-source repository, fetch the exact
+commit in `generated_pin.txt`:
+
+```sh
+python3 -I tools/fetch_generated.py
+```
+
+Otherwise, regenerate from your own matching Rev 1 game files as shown below.
+Apply the compatibility patch once to the pinned SDK before building it:
 
 ```sh
 git -C out/sdk-source/rexglue-sdk apply "$PWD/patches/rexglue-b6fa242d-macos-native-compat.patch"
 ```
 
-Install CMake, Ninja, Xcode 26+ and the Vulkan SDK version required by the
-pinned upstream SDK. The Vulkan SDK is a build dependency; the native SDL
-Metal-only release does not distribute the Vulkan loader or shader converter.
+If you did not fetch the generated sources, extract the disc you own into
+`../xex/DOA4` (see [BUILDING.md sections 1 and 5](BUILDING.md#5-the-game-files)).
+If you already have matching extracted files, use those instead. Verify the
+SHA-1 of the executable before generating code:
 
 ```sh
-# From the project root, with the Vulkan SDK environment initialized:
+# Only if the game files have not been extracted yet:
+python3 tools/xdvdfs_extract.py "/path/to/DOA4.iso" ../xex/DOA4
+shasum ../xex/DOA4/default.xex
+# Expected: af8011945037b37c98fb8a78d5a4e844dd56c33f
+```
+
+Build the standalone SDK code generator first; the game itself cannot be
+configured until its generated sources exist:
+
+```sh
+cmake -S out/sdk-source/rexglue-sdk -B out/build/mac-codegen -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DREXGLUE_BUILD_TESTS=OFF
+cmake --build out/build/mac-codegen --target rexglue
+out/sdk-source/rexglue-sdk/out/mac-arm64/rexglue codegen dead_or_alive_4_manifest.toml
+```
+
+With either source preparation method, configure and build from the project root:
+
+```sh
+test -f generated/default/sources.cmake
 cmake --preset mac-arm64-metal
 cmake --build --preset mac-arm64-metal --target doa4_spirv_compiler_test dead_or_alive_4
 out/build/mac-arm64-metal/doa4_spirv_compiler_test
 ./tools/run_macos.sh
 ```
+
+The Vulkan SDK is a build dependency; the native SDL Metal-only release does
+not distribute the Vulkan loader or shader converter.
 
 The `mac-arm64-metal` preset includes rollback and the built-in online server
 configuration. To run offline, use `./tools/run_macos.sh --offline`.

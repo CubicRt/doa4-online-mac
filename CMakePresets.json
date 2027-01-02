@@ -217,7 +217,6 @@
             "displayName": "macOS ARM64 Release (native Metal with rollback and online play)",
             "inherits": "mac-arm64-release",
             "cacheVariables": {
-                "CMAKE_OSX_DEPLOYMENT_TARGET": "26.0",
                 "REXSDK_DIR": "${sourceDir}/out/sdk-source/rexglue-sdk",
                 "REXGLUE_SKIP_CODEGEN": "ON",
                 "REXGLUE_BUILD_TESTS": "OFF",
