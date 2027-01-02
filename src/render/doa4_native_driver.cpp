@@ -782,6 +782,12 @@ rex::Result<void> Doa4NativeGraphicsDriver::Initialize(rex::IDriverContext& cont
   }
   in_present_ = false;
   logged_backend_ = false;
+  {
+    std::lock_guard<std::mutex> lock(active_adapter_mutex_);
+    active_backend_name_.clear();
+    active_adapter_name_.clear();
+    active_driver_name_.clear();
+  }
   g_active_driver.store(this, std::memory_order_release);
   return rex::Ok();
 }
@@ -925,16 +931,25 @@ rex::Result<void> Doa4NativeGraphicsDriver::SetSurface(const rex::NativeWindow& 
 
   const SDL_GPUTextureFormat swap_fmt = SDL_GetGPUSwapchainTextureFormat(device_, window_);
 
+  const char* backend_name = SDL_GetGPUDeviceDriver(device_);
+  const char* adapter_name = nullptr;
+  const char* driver_name = nullptr;
+  if (const SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(device_); dev_props != 0) {
+    adapter_name = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr);
+    driver_name = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, nullptr);
+  }
+  {
+    std::lock_guard<std::mutex> lock(active_adapter_mutex_);
+    active_backend_name_ = backend_name ? backend_name : "";
+    active_adapter_name_ = adapter_name ? adapter_name : "";
+    active_driver_name_ = driver_name ? driver_name : "";
+  }
+
   if (!logged_backend_) {
     logged_backend_ = true;
     // Match Xenos GPU Present thread priority (GraphicsSystem::Start) so guest CPU workers cannot
     // preempt main-thread presentation after WakeUiLoop().
     rex::platform::SetCurrentThreadPriority(rex::platform::ThreadPriority::kAboveNormal);
-    const char* backend_name = SDL_GetGPUDeviceDriver(device_);
-    const char* adapter_name = nullptr;
-    if (const SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(device_); dev_props != 0) {
-      adapter_name = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_NAME_STRING, nullptr);
-    }
     REXLOG_INFO(
         "[doa4][NATIVE] SDL_GPU backend='{}' adapter='{}' shader_format={} render={}x{} "
         "swapchain_format={} debug={} low_power={} msaa=1 post_effect={} present_mode={} "
@@ -3771,6 +3786,21 @@ bool Doa4NativeGraphicsDriver::GetGpuTimingStats(rex::pace_stats::GpuTimingStats
   stats.gpu_timestamps_valid = false;
   *out = stats;
   return true;
+}
+
+std::string Doa4NativeGraphicsDriver::ActiveAdapterName() const {
+  std::lock_guard<std::mutex> lock(active_adapter_mutex_);
+  return active_adapter_name_;
+}
+
+std::string Doa4NativeGraphicsDriver::ActiveDriverName() const {
+  std::lock_guard<std::mutex> lock(active_adapter_mutex_);
+  return active_driver_name_;
+}
+
+std::string Doa4NativeGraphicsDriver::ActiveBackendName() const {
+  std::lock_guard<std::mutex> lock(active_adapter_mutex_);
+  return active_backend_name_;
 }
 
 std::unique_ptr<rex::IDriver> CreateDoa4NativeDriver() {

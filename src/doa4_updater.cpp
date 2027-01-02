@@ -48,6 +48,7 @@ extern char** environ;
 
 #include "doa4_durable.h"
 #include "doa4_launcher.h"
+#include "doa4_rename_noreplace.h"
 #include "doa4_utf8.h"
 #include "net/np_rules.h"
 
@@ -116,15 +117,7 @@ void SetLast(uint32_t e) { errno = int(e); }
 
 // Renames that never replace (false when `to` exists) and that replace in one step; LastError() says why one failed.
 bool RenameNoReplace(const fs::path& from, const fs::path& to) {
-#if defined(_WIN32)
-  const bool ok = MoveFileExW(from.c_str(), to.c_str(), 0) != 0;
-#else
-#if defined(__APPLE__)
-  const bool ok = renamex_np(from.c_str(), to.c_str(), RENAME_EXCL) == 0;
-#else
-  const bool ok = renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0;
-#endif
-#endif
+  const bool ok = doa4::rename_noreplace::RenameNoReplace(from, to);
   if (ok) durable::Step("rename", to);
   return ok;
 }

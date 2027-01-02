@@ -78,6 +78,7 @@ struct MenuHost {
   // Graphics renderer (gpu_driver / gpu.driver): read once at start, saved for next start.
   std::string running_renderer = "doa4_native";
   std::string* saved_renderer = nullptr;
+  std::string software_renderer_warning;  // non-empty when running on a CPU software renderer (e.g. llvmpipe)
   int running_scale = 1;              // resolution_scale the game started with
   // resolution_scale saved for the next start; owned by the app so it survives
   // the menu being closed and reopened. Changed only after a successful save.
