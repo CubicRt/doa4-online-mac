@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1859,7 +1860,7 @@ void TestCatchupVblankRateAndPhaseConvergence() {
       float final_ema_a;
       float final_ema_b;
     };
-    return SimResult{fabs(send_time_b[n] - send_time_a[n]) / 16666.6667, ema_a, ema_b};
+    return SimResult{std::fabs(send_time_b[n] - send_time_a[n]) / 16666.6667, ema_a, ema_b};
   };
 
   // Scenario A: both peers have live vblank catch-up -> 1.0-frame split closes within 2 seconds (120 ticks).
