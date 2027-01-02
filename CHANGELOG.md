@@ -13,9 +13,13 @@
 
 ### Fixed
 - **Survival Single KO:** Fixed opponents vanishing and reload hitches after a KO in Survival Single.
-- **DOA2U stage transitions:** Eliminated the Frame-1 gull flash on The Island and the stage-confirm camera snap on The Aquarium.
-- **DOAX2 mirror portrait previews:** Fixed DOAX2 swimsuit portrait previews inheriting the already-taken variant on mirror picks.
+- **DOA2U stages & costumes:** Fixed Aquarium jellyfish tentacles (re-import DOA2U stages to apply), eliminated the Frame-1 gull flash on The Island and the stage-confirm camera snap on The Aquarium, and added pulsing Xbox logo material glow on DOA2U Xbox costumes.
+- **DOA3 & DOAX2 costumes:** Fixed Zack's DOA3 alien taunt light, DOAX2 neck Z seam and panty poke-through on skirted/cloth swimsuits, DOAX2 mirror portrait previews inheriting the already-taken variant, and startup UI hangs during DOAX2 auto-pack and costume loading.
+- **Free Camera paused hair flicker:** Serialized overlapping cloth vertex-buffer writes to stop paused hair flicker in Free Camera.
 - **Linux filesystem compatibility:** Added a fallback when `renameat2(RENAME_NOREPLACE)` is unsupported by the host filesystem.
+
+### Improved
+- **Performance (PGO):** Refreshed Windows and Linux LLVM 23 performance optimization profiles (PGO) for `0.4.53`.
 
 ## 0.4.52 (2026-12-31)
 
