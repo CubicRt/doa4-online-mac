@@ -150,6 +150,7 @@ rb_main | tests/host/rb_main_host_test.cpp tests/host/rb_main_host_test_rb.cpp |
 rb_owner | tests/host/rb_owner_host_test.cpp src/rollback/rb_owner.cpp | -D_GLIBCXX_ASSERTIONS
 rb_owner_table | tests/host/rb_owner_table_host_test.cpp src/rollback/rb_owner_table.cpp | -D_GLIBCXX_ASSERTIONS
 rb_spans | tests/host/rb_spans_host_test.cpp src/rollback/rb_spans.cpp | -D_GLIBCXX_ASSERTIONS
+rename_noreplace | tests/host/rename_noreplace_host_test.cpp | -D_GLIBCXX_ASSERTIONS
 rp_answers | tests/host/rp_answers_host_test.cpp src/retail/rp_answers.cpp | -D_GLIBCXX_ASSERTIONS
 rp_async | tests/host/rp_async_host_test.cpp src/retail/rp_async.cpp | -D_GLIBCXX_ASSERTIONS
 rp_board_ui | tests/host/rp_board_ui_host_test.cpp | -D_GLIBCXX_ASSERTIONS
