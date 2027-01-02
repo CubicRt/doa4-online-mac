@@ -79,6 +79,75 @@ int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint3
   return ComputeFramePaceUs(local_tick, std::span<const PeerPaceSample>(&sample, 1), delay, ema_ahead);
 }
 
+int ComputeSceneFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t scene_lead,
+                            float* ema_ahead) {
+  if (peers.empty() || ema_ahead == nullptr) return 0;
+  for (const PeerPaceSample& p : peers) {
+    if (p.max_remote_frame == 0) return 0;
+  }
+  for (const PeerPaceSample& p : peers) {
+    if (!p.rtt_ms.has_value()) return 16667;
+  }
+  float raw_ahead = -1e9f;
+  for (const PeerPaceSample& p : peers) {
+    const double est_remote_tick = static_cast<double>(p.max_remote_frame) - static_cast<double>(scene_lead);
+    const double one_way_frames = static_cast<double>(*p.rtt_ms) / 33.3333333333;
+    const float peer_ahead = static_cast<float>(static_cast<double>(local_tick) - est_remote_tick - one_way_frames);
+    if (peer_ahead > raw_ahead) raw_ahead = peer_ahead;
+  }
+  const float smoothed = 0.85f * (*ema_ahead) + 0.15f * raw_ahead;
+  *ema_ahead = smoothed;
+  // Wider (-1.25f, +1.25f) deadband than fight pacing so a +/-1 frame RoomSceneLead mismatch between builds or p90
+  // ping hysteresis stays locked at exact 60.000 Hz, while a 2+ frame round-reset hitch converges before FIGHT!.
+  if (smoothed <= -1.50f) return 16000;
+  if (smoothed <= -1.25f) {
+    const int shave = std::clamp(static_cast<int>(std::lround((-1.25 - static_cast<double>(smoothed)) * 1200.0)), 50, 300);
+    return 16667 - shave;
+  }
+  if (peers.size() == 1) {
+    if (smoothed < 1.25f) return 16667;
+    if (smoothed < 2.50f) {
+      const int micro =
+          std::clamp(30 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 1.25) * 76.0)), 30, 125);
+      return 16667 + micro;
+    }
+    const int extra =
+        std::clamp(125 + static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 125, 500);
+    return 16667 + extra;
+  }
+  if (smoothed < 2.50f) return 16667;
+  const int extra = std::clamp(static_cast<int>(std::lround((static_cast<double>(smoothed) - 2.50) * 250.0)), 0, 500);
+  return 16667 + extra;
+}
+
+void PaceLeadTracker::Reset() {
+  active_ = false;
+  last_lead_ = 0;
+  settle_ticks_ = 0;
+}
+
+bool PaceLeadTracker::Step(uint32_t pace_lead, uint32_t rtt_ms, float* ema_ahead) {
+  if (!active_) {
+    active_ = true;
+    last_lead_ = pace_lead;
+    settle_ticks_ = 0;
+    return false;
+  }
+  if (pace_lead != last_lead_) {
+    const uint32_t drain = last_lead_ > pace_lead ? (last_lead_ - pace_lead) : 0u;
+    const uint32_t one_way = (rtt_ms + 33u) / 33u;
+    settle_ticks_ = std::clamp<uint32_t>(drain + one_way + 1u, 2u, 16u);
+    last_lead_ = pace_lead;
+    if (ema_ahead) *ema_ahead = 0.0f;
+  }
+  if (settle_ticks_ > 0u) {
+    --settle_ticks_;
+    if (ema_ahead) *ema_ahead = 0.0f;
+    return true;
+  }
+  return false;
+}
+
 double CatchupVblankRateHz(int pace_us) {
   if (pace_us <= 0 || pace_us >= 16667) return 0.0;
   const double raw_hz = 1000000.0 / static_cast<double>(pace_us);

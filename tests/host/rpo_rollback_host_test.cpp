@@ -1876,6 +1876,91 @@ void TestCatchupVblankRateAndPhaseConvergence() {
   CHECK(res_locked_b.final_ema_a < 0.65f);
 }
 
+void TestSceneFramePaceAndLeadTransition() {
+  // 1) Synced peers with +/-1 frame lead mismatch (e.g. 0.4.53 lead=4 vs 0.4.52 lead=3 at 53 ms RTT -> 1.59f one-way):
+  //    Peer A sees max_remote_frame = 100 + 3 - 2 = 101 -> est = 97 -> raw_ahead = 100 - 97 - 1.59 = +1.41? Wait:
+  //    Exact continuous sync: max_remote_frame = local_tick + 3 - 1.59 = 101.41 -> integer 101 or 102 (avg 101.41):
+  //    ahead_A = 100 - (101.41 - 4) - 1.59 = +1.00f; ahead_B = -1.00f.
+  //    Both stay inside the (-1.25f, +1.25f) scene deadband -> exact 16667 us (zero artificial skew!).
+  {
+    float ema_a = 1.00f;
+    const PeerPaceSample p_a{102u, 53u};  // raw_ahead = 100 - (102 - 4) - 1.59 = +0.41
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_a, 1), 4u, &ema_a) == 16667);
+    float ema_hi = 1.10f;
+    const PeerPaceSample p_hi{101u, 53u};  // raw_ahead = 100 - (101 - 4) - 1.59 = +1.41 -> ema = 1.146 < 1.25
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_hi, 1), 4u, &ema_hi) == 16667);
+    float ema_lo = -1.00f;
+    const PeerPaceSample p_lo{103u, 53u};  // raw_ahead = 100 - (103 - 4) - 1.59 = -0.59 -> inside deadband
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_lo, 1), 4u, &ema_lo) == 16667);
+  }
+
+  // 2) Aquarium 53 ms round-reset hitch: Peer B hitches 2.2 frames behind -> Peer A brakes gently, Peer B catches up.
+  {
+    float ema_a = 2.0f;
+    const PeerPaceSample p_behind{100u, 53u};  // raw_ahead = 100 - (100 - 4) - 1.59 = +2.41
+    const int pace_a = ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_behind, 1), 4u, &ema_a);
+    CHECK(pace_a > 16667 && pace_a <= 17167);
+
+    float ema_b = -2.0f;
+    const PeerPaceSample p_ahead{105u, 53u};  // raw_ahead = 100 - (105 - 4) - 1.59 = -2.59
+    const int pace_b = ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&p_ahead, 1), 4u, &ema_b);
+    CHECK(pace_b == 16000);
+  }
+
+  // 3) Missing RTT holds 16667 without corrupting EMA; max_remote_frame == 0 returns 0.
+  {
+    float ema = 0.5f;
+    const PeerPaceSample no_rtt{102u, std::nullopt};
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&no_rtt, 1), 4u, &ema) == 16667);
+    CHECK(ema == 0.5f);
+    const PeerPaceSample zero_frame{0u, 53u};
+    CHECK(ComputeSceneFramePaceUs(100u, std::span<const PeerPaceSample>(&zero_frame, 1), 4u, &ema) == 0);
+  }
+
+  // 4) PaceLeadTracker: fresh start is immediately ready; dropping lead 4 -> 1 at 53 ms RTT resets ema & settles for
+  //    (4 - 1) + ceil(53/33) + 1 = 6 ticks; rising lead 1 -> 4 settles for ceil(53/33) + 1 = 3 ticks; Reset() clears.
+  {
+    PaceLeadTracker tr;
+    float ema = 1.25f;
+    CHECK(!tr.Step(/*pace_lead=*/4u, /*rtt_ms=*/53u, &ema));
+    CHECK(ema == 1.25f);  // steady first tick does not clobber
+    CHECK(!tr.Step(4u, 53u, &ema));
+
+    // Intro -> FIGHT! (4 -> 1): settles 6 ticks and zeroes ema.
+    int settled = 0;
+    for (int k = 0; k < 10; ++k) {
+      if (tr.Step(1u, 53u, &ema)) {
+        ++settled;
+        CHECK(ema == 0.0f);
+      } else {
+        break;
+      }
+    }
+    CHECK(settled == 6);
+    CHECK(!tr.Step(1u, 53u, &ema));
+
+    // FIGHT! -> KO! (1 -> 4): settles 3 ticks and zeroes ema.
+    ema = -0.9f;
+    settled = 0;
+    for (int k = 0; k < 10; ++k) {
+      if (tr.Step(4u, 53u, &ema)) {
+        ++settled;
+        CHECK(ema == 0.0f);
+      } else {
+        break;
+      }
+    }
+    CHECK(settled == 3);
+    CHECK(!tr.Step(4u, 53u, &ema));
+
+    // Reset allows starting fresh at a different lead with zero settle hold.
+    tr.Reset();
+    ema = 0.25f;
+    CHECK(!tr.Step(2u, 53u, &ema));
+    CHECK(ema == 0.25f);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1917,6 +2002,7 @@ int main() {
   TestProactiveResendDoesNotStarveStallBurst();
   TestTrailingHeadSlowFpsSuppressesResends();
   TestCatchupVblankRateAndPhaseConvergence();
+  TestSceneFramePaceAndLeadTransition();
   std::printf("lead model: %u of 200 matches ended armed, %u of 200 differ when sent inputs are not kept\n", g_armed,
               g_unprotected);
   std::printf("lead model, 30%% loss: %u of 200 needed an answer after the end, %u of 200 hang without it\n", g_answered,

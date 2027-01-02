@@ -147,6 +147,28 @@ int ComputeFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peer
 int ComputeFramePaceUs(uint32_t local_tick, uint32_t min_remote_max_frame, uint32_t delay,
                        std::optional<uint32_t> max_rtt_ms, float* ema_ahead);
 
+// Non-fight scene frame-period pacer (intros, round resets, KO breaks, win poses where peers send at RoomSceneLead):
+// Uses a wider (-1.25f, +1.25f) deadband than ComputeFramePaceUs so a +/-1 frame lead mismatch between builds or p90
+// ping hysteresis stays locked at 16667 us (60.000 Hz), while a 2+ frame round-reset hitch converges cleanly before
+// FIGHT! instead of stalling WaitForOthers for dozens of consecutive frames.
+int ComputeSceneFramePaceUs(uint32_t local_tick, std::span<const PeerPaceSample> peers, uint32_t scene_lead,
+                            float* ema_ahead);
+
+// Guards time-sync pacing across send-lead transitions (e.g. scene lead 4 -> fight delay 1 at FIGHT!, or 1 -> 4 at KO!):
+// resets *ema_ahead and holds 16667 us while pre-sent ticks from the previous lead drain and packets at the new lead
+// cross one-way transit.
+class PaceLeadTracker {
+ public:
+  void Reset();
+  // Returns true while settling (caller holds 16667 us and skips Compute*FramePaceUs); false when ready to pace.
+  bool Step(uint32_t pace_lead, uint32_t rtt_ms, float* ema_ahead);
+
+ private:
+  bool active_ = false;
+  uint32_t last_lead_ = 0;
+  uint32_t settle_ticks_ = 0;
+};
+
 // Guest vblank rate (Hz) to apply to gpu.vblank_rate during rollback catch-up:
 //   - Returns 0.0 (title 60 Hz default) when pace_us <= 0 or pace_us >= 16667 (inactive, synced, or braking).
 //   - Returns 1e6 / pace_us quantized to 0.25 Hz steps and clamped to [60.25, 62.5] Hz when pace_us < 16667,

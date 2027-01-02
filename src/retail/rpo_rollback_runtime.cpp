@@ -112,6 +112,7 @@ struct RuntimeState {
   uint64_t no_pred_cut = 0;
   rb_core::LoadRefuser refuser;  // DOA4_RPO_SIM_REFUSE_LOADS
   rb_core::SentInputs sent;
+  rb_core::PaceLeadTracker pace_lead_tracker;
   int scene_lead = 0;       // RoomSceneLead's state
   uint32_t lead_used = 0;   // the lead of the last step (the log's line at a change)
   uint32_t lead_lines = 0;  // such lines this match
@@ -635,6 +636,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       s.last_pace_us = 0;
       s.last_paced_tick = 0;
       s.pace_deadline_us = 0;
+      s.pace_lead_tracker.Reset();
     }
     if (!active_now) {
       EndGpuDiscardLocked(s);
@@ -647,6 +649,7 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       s.last_pace_us = 0;
       s.last_paced_tick = 0;
       s.pace_deadline_us = 0;
+      s.pace_lead_tracker.Reset();
       s.last_meter_us = 0;
       s.last_known_rtt_ms = 0;
       s.last_fight_state = fight_state;
@@ -839,16 +842,28 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
       should_cut = s.eng.ShouldSaveCut(cut_key);
     }
 
-    // Time-sync pacing (per-peer RTT + max frame) and proactive resend during active fight rounds (ticks >= 10).
-    if (fight_active && current_tick >= 10u) {
+    // Time-sync pacing (per-peer RTT + max frame): runs during active fights (ticks >= 10, at match delay) AND
+    // non-fight lockstep scenes (intros, round resets, KO breaks, ticks >= 4, at active scene lead with a wider
+    // deadband + lead-transition settle window so round-reset peer hitches converge instead of stalling WaitForOthers).
+    // Proactive resends remain strictly gated to active fight rounds (ticks >= 10).
+    const bool pace_active = (fight_active && current_tick >= 10u) || (!fight_active && current_tick >= 4u);
+    if (pace_active) {
       std::array<rb_core::PeerPaceSample, rb_core::kMaxParticipants> peer_samples{};
       std::optional<uint32_t> max_rtt_opt;
       const size_t peer_count = CollectPeerPaceSamples(v, me.index, s.eng, &peer_samples, &max_rtt_opt);
       if (max_rtt_opt) s.last_known_rtt_ms = *max_rtt_opt;
+      const uint32_t rtt_for_lead = max_rtt_opt.value_or(s.last_known_rtt_ms);
+      const uint32_t active_scene_lead =
+          (s.lead_match == v.match_id) ? std::max<uint32_t>(v.delay, s.lead_used) : v.delay;
+      const uint32_t pace_lead = fight_active ? v.delay : active_scene_lead;
       if (!s.stall_active && current_tick > s.last_paced_tick) {
-        pace_us = rb_core::ComputeFramePaceUs(
-            current_tick, std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count), v.delay,
-            &s.ahead_ema);
+        if (s.pace_lead_tracker.Step(pace_lead, rtt_for_lead, &s.ahead_ema)) {
+          pace_us = 16667;
+        } else {
+          const auto sample_span = std::span<const rb_core::PeerPaceSample>(peer_samples.data(), peer_count);
+          pace_us = fight_active ? rb_core::ComputeFramePaceUs(current_tick, sample_span, pace_lead, &s.ahead_ema)
+                                 : rb_core::ComputeSceneFramePaceUs(current_tick, sample_span, pace_lead, &s.ahead_ema);
+        }
         s.last_paced_tick = current_tick;
       } else {
         // Hold exact 60 Hz during stalls or non-advancing ticks without feeding duplicate stalled samples into
@@ -856,17 +871,20 @@ FrameHeadAction OnFrameHead(::PPCContext& ctx, uint8_t* base) {
         pace_us = (s.last_pace_us > 0) ? 16667 : 0;
       }
       s.last_pace_us = pace_us;
-      const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
-      const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
-      const uint32_t gap_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/true);
-      const uint32_t stall_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/false);
-      send_proactive_resend =
-          s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
+      if (fight_active && current_tick >= 10u) {
+        const uint32_t resend_rtt = max_rtt_opt.value_or(s.last_known_rtt_ms);
+        const int64_t cooldown_us = rb_core::ProactiveResendCooldownUs(resend_rtt);
+        const uint32_t gap_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/true);
+        const uint32_t stall_age = rb_core::ProactiveResendMinAgeTicks(resend_rtt, v.delay, /*is_gap=*/false);
+        send_proactive_resend =
+            s.eng.NeedsProactiveResend(current_tick, gap_age, now_us, cooldown_us, &resend_idx, &resend_tick, stall_age);
+      }
     } else {
       s.last_pace_us = 0;
       s.last_paced_tick = 0;
       s.ahead_ema = 0.0f;
       s.pace_deadline_us = 0;
+      s.pace_lead_tracker.Reset();
     }
 
     // Per-second rb-meter telemetry.
