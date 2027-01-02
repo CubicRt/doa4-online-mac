@@ -119,6 +119,12 @@ jobs:
               exit 1
             fi
           done < <(awk '/^[[:space:]]+@rpath\// { print $1 }' <<< "$libs")
+      - name: Repeated Darwin write-watch recovery
+        working-directory: doa4-recomp
+        run: |
+          set -o pipefail
+          REXSDK_DIR="$GITHUB_WORKSPACE/rexglue-sdk" DOA4_MAC_BUILD_DIR="$PWD/out/build/mac-arm64-release" \
+            bash tests/macos/run_repeated_write_watch.sh 512 2>&1 | tee write_watch_test.log
       - name: Host tests
         working-directory: doa4-recomp
         run: |
@@ -138,3 +144,4 @@ jobs:
             doa4-recomp/msl_compiler_test.log
             doa4-recomp/runtime_libs.log
             doa4-recomp/host_tests.log
+            doa4-recomp/write_watch_test.log
