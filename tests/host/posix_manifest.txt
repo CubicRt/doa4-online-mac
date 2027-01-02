@@ -251,7 +251,7 @@ worker_fast | tests/host/worker_fast_host_test.cpp | -march=x86-64-v2 -mno-fma -
 !library | other: multi-step build (2 compile lines)
 !library_layout | other: multi-step build (2 compile lines)
 !native_driver_policy | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include, %REXSDK_DIR%\src
-!native_shader_cache | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
+!native_shader_cache | needs the SDK: %REXSDK_DIR%, %TEMP%\doa4_native_shader_cache_test\generated_shaders, %REXSDK_DIR%\include
 !native_texture | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\src\xenos\texture_info.cpp, %REXSDK_DIR%\src\xenos\texture_info_format.cpp, %REXSDK_DIR%\src\xenos\texture_extent.cpp, %REXSDK_DIR%\src\xenos\texture_layout.cpp, %REXSDK_DIR%\src\xenos\texture_conversion.cpp, %REXSDK_DIR%\src\base\byte_swap.cpp, %REXSDK_DIR%\include, %REXSDK_DIR%\src, %REXSDK_DIR%\thirdparty\xxHash, %REXSDK_DIR%\thirdparty\simde
 !native_ucode_hlsl | needs the SDK: %REXSDK_DIR%, %REXSDK_DIR%\include
 !native_unlocked | needs the SDK: %REXSDK_DIR%, ../sdk-native-renderer/include

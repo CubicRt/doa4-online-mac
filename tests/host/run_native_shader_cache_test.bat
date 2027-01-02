@@ -13,16 +13,13 @@ set "PATH=%DOA4_LLVM_BIN%;%PATH%"
 set "OUT=%TEMP%\doa4_native_shader_cache_test"
 if not exist "%OUT%" mkdir "%OUT%"
 if not defined DOA4_SHADER_INC set "DOA4_SHADER_INC=%~dp0..\..\out\build\win-amd64-release\generated_shaders"
-if not exist "%DOA4_SHADER_INC%\doa4_native_shaders_dxbc.h" (
-  echo MISSING "%DOA4_SHADER_INC%\doa4_native_shaders_dxbc.h"
-  echo Build dead_or_alive_4 first, or run tools\compile_native_shaders.py and pass DOA4_SHADER_INC.
-  exit /b 1
-)
-if not exist "%DOA4_SHADER_INC%\doa4_native_shaders_spirv.h" (
-  echo MISSING "%DOA4_SHADER_INC%\doa4_native_shaders_spirv.h"
-  echo Build dead_or_alive_4 or doa4_native_shaders_spirv first and pass DOA4_SHADER_INC.
-  exit /b 1
-)
+if exist "%DOA4_SHADER_INC%\doa4_native_shaders_dxbc.h" goto have_dxbc
+set "DOA4_SHADER_INC=%OUT%\generated_shaders"
+set "PY_CMD=python"
+where python >nul 2>&1 || set "PY_CMD=py -3"
+%PY_CMD% -I "%~dp0..\..\tools\compile_native_shaders.py" --shader-dir "%~dp0..\..\src\render\shaders" --out "%DOA4_SHADER_INC%\doa4_native_shaders_dxbc.h"
+if errorlevel 1 exit /b 1
+:have_dxbc
 clang-cl /nologo /std:c++latest /EHsc /O2 /D_MSVC_STL_HARDENING=1 /DREX_PHYSICAL_OFFSET_IN_CODE=0 -I "%~dp0..\..\src" -I "%DOA4_SHADER_INC%" /I"%REXSDK_DIR%\include" "%~dp0native_shader_cache_host_test.cpp" "%~dp0..\..\src\render\doa4_native_shader_cache.cpp" "%~dp0..\..\src\render\doa4_native_ucode_hlsl.cpp" "%~dp0..\..\src\render\doa4_native_ucode_glsl.cpp" /Fo"%OUT%\\" /Fe"%OUT%\native_shader_cache_host_test.exe"
 if errorlevel 1 (
   echo BUILD FAILED

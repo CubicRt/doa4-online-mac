@@ -1745,6 +1745,7 @@ void TestTier1OverrideShaderRegistry() {
     CHECK(std::memcmp(out.bytecode.data, "DXBC", 4u) == 0);
 #endif
 
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     Tier1OverrideMatchInput spv_in = in;
     spv_in.format = doa4::native_render::ShaderFormatKind::kSpirv;
     Tier1OverrideShader spv_out{};
@@ -1759,6 +1760,7 @@ void TestTier1OverrideShaderRegistry() {
     CHECK(spv_out.bytecode.size >= 20u);
     CHECK((spv_out.bytecode.size % 4u) == 0u);
     CHECK(std::memcmp(spv_out.bytecode.data, kSpirvMagic, 4u) == 0);
+#endif
 
 #if DOA4_NATIVE_HAVE_MSL_SHADERS
     Tier1OverrideMatchInput msl_in = in;
@@ -1930,6 +1932,7 @@ void TestTier1OverrideShaderRegistry() {
       CHECK(by_hash.semantic_ids == exp.semantic_ids);
     }
 #endif
+#if DOA4_NATIVE_HAVE_SPIRV_SHADERS
     {
       Tier1OverrideShader by_hash{};
       CHECK(LookupTier1OverrideByHash(exp.stage, ShaderFormatKind::kSpirv, hash, &by_hash));
@@ -1942,6 +1945,7 @@ void TestTier1OverrideShaderRegistry() {
       CHECK(by_hash.samplers.size() == exp.samplers);
       CHECK(by_hash.semantic_ids == exp.semantic_ids);
     }
+#endif
 #if DOA4_NATIVE_HAVE_MSL_SHADERS
     {
       Tier1OverrideShader by_hash{};
