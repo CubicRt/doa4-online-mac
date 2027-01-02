@@ -112,6 +112,7 @@ src/doa4_texture_guard_hooks.cpp
     src/doa4_discord.cpp
     src/doa4_discord_proto.cpp
     src/doa4_update_notice.cpp
+    src/doa4_import_notice.cpp
     src/doa4_suits_manifest.cpp
     src/doa4_acc_manifest.cpp
     src/doa4_acc_runtime.cpp

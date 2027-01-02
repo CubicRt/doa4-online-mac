@@ -94,6 +94,7 @@ heliport_danger | tests/host/heliport_danger_host_test.cpp |
 hitboxes | tests/host/hitboxes_host_test.cpp src/doa4_hitboxes.cpp |
 host_sfx | tests/host/host_sfx_host_test.cpp src/doa4_host_sfx.cpp | -D_GLIBCXX_ASSERTIONS -DDOA4_HOST_SFX_TEST
 idle_wait | tests/host/idle_wait_host_test.cpp |
+import_notice | tests/host/import_notice_host_test.cpp src/doa4_import_notice.cpp | -D_GLIBCXX_ASSERTIONS
 intro_skip | tests/host/intro_skip_host_test.cpp src/doa4_intro_skip.cpp |
 jannlee_taunt | tests/host/jannlee_taunt_host_test.cpp src/doa4_jannlee_taunt.cpp |
 jukebox_audio | tests/host/jukebox_audio_host_test.cpp src/doa4_jukebox_adx.cpp src/doa4_jukebox_loudness.cpp src/doa4_jukebox_containers.cpp | -D_GLIBCXX_ASSERTIONS
